@@ -1,13 +1,13 @@
 {
   "covers": {
-    "cutoff_at": "2026-11-29T15:31:09Z",
-    "main_sha": "aef998e084b71c7d8257d02cfe6f1d69a87c735c"
+    "cutoff_at": "2026-11-30T19:08:57Z",
+    "main_sha": "f2f48ac155794cbb14a9d99289bb5341a7990435"
   },
   "policy": {
     "config_sha256": "0123f241efc5e833980aab81e71f8bea6d64fe8902f8b16c3bc4ea8b2fcc2bb2",
     "scorecard_policy": "scorecard.v1"
   },
-  "prev_ledger_sha256": "c7c39bbc7a334c95bcb6f9da307a4312530c9c02861a9c4d24e9d3992fec1c74",
+  "prev_ledger_sha256": "64a8996d146cbedc5c33eeb5d91fae25ed252566378314159a618f9560c304e4",
   "schema": "brigade.outcome_ledger.v1",
   "subjects": {
     "skill:note": {
@@ -21,22 +21,24 @@
       ],
       "band": "candidate",
       "current": {
-        "commit": "aef998e084b71c7d8257d02cfe6f1d69a87c735c",
+        "commit": "f2f48ac155794cbb14a9d99289bb5341a7990435",
         "fingerprint": "394ee1b104916188c8706b6ba719c4b5deafce05b690f87a731096698a30a120"
       },
       "decision": {
-        "action": "install",
-        "code": null,
-        "decided_at": "2026-11-29T15:31:09Z",
-        "reason": "verified helped outnumbers regressions"
+        "action": "hold",
+        "code": "no_approved_target",
+        "decided_at": "2026-11-30T19:08:57Z",
+        "reason": "verified regression measured; no approved text to restore"
       },
-      "demoted": [],
+      "demoted": [
+        "394ee1b104916188c8706b6ba719c4b5deafce05b690f87a731096698a30a120"
+      ],
       "last_action_at": "2026-11-29T15:31:09Z",
       "manifest_id": "skill-note",
       "manifest_sha256": "28e3d0939827de26c0cf63a816579b97185399f92ed3b017ffb12f4f4b6af1a0",
       "restore": null,
       "since_commit": "f61f9b67f4aa63d0118ad993cd8ac5e63e92ba62",
-      "status": "promoted",
+      "status": "demoted",
       "subject_path": "src/brigade/templates/skills/note/SKILL.md",
       "trials": [
         {
