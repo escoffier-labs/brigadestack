@@ -6173,3 +6173,11 @@ def test_verify_run_repeat_during_actual_slow_child_cleanup_keeps_evidence(
     assert len(result["events"]) == 1
     assert result["events"][0]["exit_status"] == 130
     assert result["events"][0]["digest"] == digest
+
+def test_resolve_verify_receipt_rejects_empty_run_id(tmp_target):
+    from brigade.work_cmd import verification
+
+    receipt, error = verification._resolve_verify_receipt(tmp_target, "")
+
+    assert receipt is None
+    assert error == "verification run id cannot be empty"

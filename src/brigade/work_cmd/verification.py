@@ -1265,6 +1265,9 @@ def _verify_receipts(target: Path) -> list[dict[str, Any]]:
 
 
 def _resolve_verify_receipt(target: Path, run_id: str) -> tuple[dict[str, Any] | None, str | None]:
+    if not run_id:
+        return None, "verification run id cannot be empty"
+
     receipts = _verify_receipts(target)
     if run_id == "latest":
         return (receipts[0], None) if receipts else (None, "verification run not found: latest")
