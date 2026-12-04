@@ -1889,6 +1889,11 @@ def search(
     include_archived: bool = False,
     repair_citations: Path | None = None,
 ) -> int:
+    if limit < 0:
+        # A negative limit is a Python slice from the end, so `--limit -1`
+        # returned one match and still exited 0 (issue #3172).
+        print("error: --limit must be zero or a positive integer", file=sys.stderr)
+        return 2
     try:
         payload = search_cards_payload(
             target, query, limit=limit, include_archived=include_archived, repair_citations=repair_citations
