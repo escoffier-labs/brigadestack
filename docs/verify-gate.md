@@ -16,7 +16,7 @@ The receipt records the command, exit status, log paths, and the fingerprint of 
 
 ## How a check counts
 
-The diagram below shows when a local verification receipt counts for the Stop hook and the push check.
+A receipt counts when the run finished on a stable tree and, if the repository declares a required check, the run meets that check. [The local verify gate](#the-local-verify-gate) and [Limits](#limits) give the full rules.
 
 ```mermaid
 flowchart TD
@@ -24,16 +24,15 @@ flowchart TD
     B -->|no| X["Receipt does not count"]
     B -->|yes| C{"Repository declares a<br/>required check?"}
     C -->|no| E["Receipt counts<br/>(audit-only repository)"]
-    C -->|yes| D{"Command prefix, arguments,<br/>passed tests and any planned<br/>test files all match?"}
+    C -->|yes| D{"Run meets the declared<br/>required check?"}
     D -->|no| X
     D -->|yes| G["Receipt counts"]
     E --> S["Stop hook, strict mode only:<br/>same session and target,<br/>started after the last write"]
     G --> S
-    E --> P["Push check: a receipt for the<br/>pushed tree; warn mode advises,<br/>enforce mode blocks"]
-    G --> P
+    G --> P["Push check, declared check only:<br/>a receipt for the pushed tree;<br/>warn mode advises, enforce mode blocks"]
 ```
 
-Required CI is separate. No code compares a local receipt with the `ci-gate` result. [`brigade work verify ci`](verify-ci.md) reads that result for `HEAD` and records it next to your receipts.
+Required CI is separate. No code compares a local receipt with the `ci-gate` result. [`brigade work verify ci`](verify-ci.md) reads that result for `HEAD` and records it under `.brigade/work/verify-ci/`.
 
 ## The local verify gate
 
