@@ -97,7 +97,7 @@ Multilingual Plane as surrogate pairs. A golden vector in
 | Batch execution reserves, creates, and validates one checkout per isolated task before submitting any worker. | [Per-task worktrees](#per-task-worktrees) |
 | Setting `verify` to true runs the repository's required tests after local workers exit and their isolated worktrees settle. | [Coordinator verification](#coordinator-verification) |
 | An explicit integrate command merges retained candidate commits in order onto a new integration branch without touching the caller checkout. | [Integration](#integration) |
-| Removing a per-task worktree is an explicit final step that checks for a retained copy before deleting the checkout. | [Disposal](#disposal) |
+| Removing a per-task worktree is an explicit final step that refuses to delete a checkout holding the only copy of work. | [Disposal](#disposal) |
 | The adapter builds assignments by topological layer and permits at most one worker invocation per task. | [Execution and retries](#execution-and-retries) |
 | Optional synthesis runs one call on its declared seat after tasks settle and never changes a task outcome. | [Synthesis](#synthesis) |
 | An explicit cancel command requests cancellation for selected tasks and records cancel intent separately from the worker outcome. | [Cancellation](#cancellation) |

@@ -36,7 +36,7 @@ A protected-file change needs one such review at the pull request head. A push t
 
 ## Approval flow
 
-The guard runs from the default branch on `pull_request_target` events (`opened`, `synchronize`, `reopened`, `edited`, `labeled`, `unlabeled`, and `ready_for_review`). When a protected path changes, a new push clears the label and each head commit needs its own recorded approval status.
+The guard runs from the default branch on `pull_request_target` events (`opened`, `synchronize`, `reopened`, `edited`, `labeled`, `unlabeled`, and `ready_for_review`). A new push clears the label, and each head commit needs its own recorded approval status.
 
 ```mermaid
 flowchart TD

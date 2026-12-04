@@ -74,7 +74,7 @@ flowchart TD
     H --> I["Final run receipt<br/>written to run.json"]
 ```
 
-A worker-pinned run (`--worker`) skips planning, and a batch run (`brigade run batch`) makes no planner call.
+A worker-pinned run (`--worker`) skips planning and health-checks only the pinned worker and its fallbacks. A batch run (`brigade run batch`) makes no planner call.
 
 See [route brief](route-brief.md) and [explicit task batches](run-batch.md).
 
