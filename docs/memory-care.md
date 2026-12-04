@@ -4,7 +4,7 @@ Brigade memory care scans durable memory cards and tends them. The scan is local
 
 ## The memory loop
 
-Memory care is the last step in a loop that starts and ends with an agent session. Ingest files a handoff automatically only when its flags and the handoff's origin allow it. Everything else waits in the review inbox for a person.
+Agent sessions write handoffs, and ingest files a handoff automatically only when its flags and the handoff's origin allow it. Everything else goes to the review inbox. After a successful ingest, tending drains that inbox: it resolves drafts that are already applied, retries transient failures and holds the rest with a recorded reason. The care scan reports cards that need refresh and never edits them.
 
 ```mermaid
 flowchart TD
@@ -13,9 +13,10 @@ flowchart TD
     C --> D{"brigade ingest:<br/>can it file this handoff?"}
     D -->|"card action with<br/>--promote-cards"| E["Memory card"]
     D -->|"no-card action with<br/>--route-documents"| F["Document such as<br/>rules or learnings"]
-    D -->|"otherwise"| G["Review inbox<br/>for a person"]
-    E --> H["brigade memory care scans cards<br/>for staleness, evidence and links"]
-    H --> A
+    D -->|"otherwise"| G["Review inbox"]
+    G --> T["Tending resolves applied drafts,<br/>retries failures, holds the rest"]
+    E -->|"recalled in a later session"| A
+    E --> H["memory care scan reports cards<br/>that need refresh"]
 ```
 
 [Reviewed handoff promotion](handoff-promotion.md) covers how reviewed imports become handoff drafts, and its origin gate section covers which handoffs may file automatically.
