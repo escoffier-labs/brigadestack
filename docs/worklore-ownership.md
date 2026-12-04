@@ -315,14 +315,14 @@ stateDiagram-v2
     [*] --> unowned
     unowned --> offered: offer (operator)
     offered --> unowned: withdraw (operator)
-    offered --> owned: accept (named node, generation + 1)
+    offered --> owned: accept (named target node, generation + 1)
     owned --> owned: checkpoint or report (holder)
     owned --> handoff_pending: handoff (holder)
-    handoff_pending --> owned: accept (new target, generation + 1)
+    handoff_pending --> owned: accept (named target node, generation + 1)
     owned --> unowned: release (holder)
     handoff_pending --> unowned: release (holder)
-    owned --> unowned: recover (operator, campaign members only)
-    handoff_pending --> unowned: recover (operator, campaign members only)
+    owned --> unowned: recover (operator, campaign members only, generation + 1)
+    handoff_pending --> unowned: recover (operator, campaign members only, generation + 1)
 ```
 
 These per-item offer and handoff rules apply to noncampaign items. Campaign members
@@ -576,10 +576,10 @@ It retains the existing 201-event ceiling and never deletes history. An exact
 replay returns its original result without clearing a newer holder or incrementing
 again. Conflicting replay is refused. No real fleet recovery is performed by tests.
 
+To read an item's Worklore history page by page, see [Reading Worklore history for recovery](worklore-recovery.md).
+
 Atomic checkpoint path admission is implemented as described in the
 phase document (historical `phase-worklore-path-scope-admission.md` in git history). Dependencies,
 authoritative verification and review ingestion, GitHub merge reconciliation,
 resource arbitration, delegated scope, bounded client detail propagation,
 noncampaign lost-holder recovery, and issue completion require later slices.
-
-To read an item's Worklore history page by page, see [Reading Worklore history for recovery](worklore-recovery.md).
