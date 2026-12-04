@@ -10,6 +10,12 @@ if (( $# == 0 )); then
 fi
 
 PY=${PY:-.venv/bin}
+if [[ ! -x "$PY/python" ]]; then
+  echo "verify-focused: missing interpreter at $PY/python" >&2
+  echo 'Set PY to the bin directory of the dev environment for this checkout, or run:' >&2
+  echo '  python -m venv .venv && .venv/bin/pip install -e ".[dev]"' >&2
+  exit 1
+fi
 "$PY/python" scripts/verify_env.py
 "$PY/ruff" check .
 "$PY/ruff" format --check .

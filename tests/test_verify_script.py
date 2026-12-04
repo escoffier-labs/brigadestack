@@ -67,6 +67,20 @@ def test_verify_focused_requires_a_pytest_selector():
 
 
 @pytest.mark.skipif(os.name == "nt", reason="Bash verification entrypoint")
+def test_verify_focused_reports_missing_environment(tmp_path, monkeypatch):
+    missing = tmp_path / "missing"
+    monkeypatch.setenv("PY", str(missing))
+    completed = subprocess.run(
+        [str(ROOT / "scripts/verify-focused"), "tests/test_verify_script.py"],
+        capture_output=True,
+        text=True,
+    )
+    assert completed.returncode != 0
+    assert str(missing / "python") in completed.stderr
+    assert 'pip install -e ".[dev]"' in completed.stderr
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Bash verification entrypoint")
 def test_verify_focused_forwards_only_selected_tests(tmp_path, monkeypatch):
     tool_dir, log_path = _fake_tool_dir(tmp_path)
     monkeypatch.setenv("PY", str(tool_dir))

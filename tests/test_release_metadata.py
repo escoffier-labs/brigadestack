@@ -1,5 +1,7 @@
 from pathlib import Path
 
+from brigade.cli import main
+
 ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -40,13 +42,13 @@ def test_v0261_release_notes_remain_complete():
         assert expected in text
 
 
-def test_repo_memory_handoff_template_matches_agents_guidance():
+def test_handoff_template_command_prints_packaged_template(capsys):
     template = Path("src/brigade/templates/claude/memory-handoffs/TEMPLATE.md")
     path = ROOT / template
 
-    assert f"]({template.as_posix()})" in (ROOT / "AGENTS.md").read_text()
-    assert path.is_file()
-    text = path.read_text()
+    assert main(["handoff-template"]) == 0
+    text = capsys.readouterr().out
+    assert text == path.read_text(encoding="utf-8")
     for heading in (
         "# Memory Handoff",
         "## Type",

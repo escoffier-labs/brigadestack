@@ -1,0 +1,37 @@
+lines	claim	class	check or decision
+3-6	Published package names and zero dependencies	restates	tests/test_brigadestack_distribution.py
+3-6	Source, tests and manifest locations	restates	Git tree and pyproject.toml
+8-10	Route consumer setup and contributor work to different sources	judgment	User's requested role determines destination
+14-21	Generate a selective verification plan and run its entire argv	mechanical	src/brigade/work_cmd/verify_required.py and tests/test_verify_required.py generate the plan; command execution evidence requires a receipt
+16-17	Choose a relevant focused check on broad edits	judgment	Relevance depends on changed behavior
+24-26	List of focused checks	restates	scripts/verify-focused
+26-27	Report observed results and reproduce failures faithfully	judgment	Receipt can prove exit status but not the scope of a narrative claim
+29-30	Full suite supplied by required aggregate job	restates	.github/workflows/ci.yml
+30	Wait for current-head checks	mechanical	Pull request merge gate; external branch settings not verified here
+30-34	Full local gate by explicit operator request only	judgment	Operator authorization
+33-34	Exit 75 means busy, do not retry	mechanical	scripts/verify slot handling; do not infer client retry behavior
+36-38	Names of CI-only jobs	restates	.github/workflows/ci.yml and tests/test_ci_workflow.py
+40-44	Create virtual environment with dev dependencies	restates	pyproject.toml dev extra; environment provisioning is separate
+48-53	Verify independent actor, protected-path approval and commit freshness	mechanical	scripts/workflow_guard.py and tests/test_workflow_guard.py; ensure independent review covers actual content
+49-52	Decide if protected change should ship	judgment	Review outcome needs independent human or agent judgment
+54-55	Do not weaken tests to obtain a pass; discuss incorrect contracts	judgment	Semantic adequacy of replacement test
+56-57	Assigned internal PR authority	judgment	Current assignment and repository ownership
+57	Never push to main	mechanical	Server-side branch protection (settings outside repo)
+57-59	Prevent flagged content at push/CI	mechanical	content-guard job; CLI hook avoidance itself not covered by CI
+58-59	Review exceptions for false positives	judgment	Review actual content and justification
+60-62	Use repository-defined commands	judgment	Unregistered commands can still be legitimate
+63-65	Isolate mutating developer commands from operator data	mechanical	tests/conftest.py temp fixtures; shell outside pytest needs sandbox isolation
+66-68	Exclude private input from product assets	mechanical	content-guard recognizers cover known patterns; novel identifiers need review
+69-70	Require agreement to expand public scope	judgment	Approval may be in discussion outside the repository
+71-73	Validate fragment format and release history	mechanical	scripts/changelog_fragments.py and tests/test_changelog_fragments.py
+71-73	Determine whether a change is user-visible	judgment	Depends on observable behavior
+74-76	Keep package and template versions synchronized	mechanical	scripts/version_sync.py and tests/test_version_sync_script.py
+77-80	Commit conventions and attribution by repository ownership	mechanical	Git metadata and repository identity are inspectable; correct model credit depends on work performed
+84-86	Entry points and module layout	restates	pyproject.toml and src/brigade/cli
+87-88	Harness adapter integration checklist	mechanical	Manifest, template and CI matrix are enumerable; docs relevance requires review
+89-90	Doctor status vocabulary and interpretation	restates	Doctor implementation and tests
+91-92	Local smoke command matches CI	restates	CI installation and smoke jobs
+93-95	Ignored scratch paths and Beads reference	restates	.gitignore and docs/beads-with-brigade.md
+99-100	Decide whether new knowledge is durable and absent elsewhere	judgment	Requires knowledge of existing records
+100-103	Handoff command, format and template	restates	src/brigade/cli/handoff_template.py and packaged template
+103	Close with reason when no handoff is needed	judgment	Operator reporting preference

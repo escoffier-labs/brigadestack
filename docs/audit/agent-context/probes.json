@@ -1,0 +1,100 @@
+[
+  {
+    "brief": [
+      "b.py",
+      "c.py"
+    ],
+    "delta": [
+      "a.py",
+      "b.py"
+    ],
+    "extra": [
+      "c.py"
+    ],
+    "count": 1
+  },
+  {
+    "brief": [
+      "z.py",
+      "a.py",
+      "d.py"
+    ],
+    "delta": [
+      "d.py"
+    ],
+    "extra": [
+      "a.py",
+      "z.py"
+    ],
+    "count": 2
+  },
+  {
+    "brief": [
+      "a.py:12:4",
+      "b.py:4"
+    ],
+    "delta": [
+      "a.py:5"
+    ],
+    "extra": [
+      "b.py"
+    ],
+    "count": 1
+  },
+  {
+    "brief": [
+      "z.py",
+      "z.py:3",
+      "z.py"
+    ],
+    "delta": [],
+    "extra": [
+      "z.py"
+    ],
+    "count": 1
+  },
+  {
+    "brief": [
+      "guide.md",
+      "a.py",
+      "foo.invalid"
+    ],
+    "delta": [],
+    "extra": [
+      "a.py"
+    ],
+    "count": 1
+  },
+  {
+    "brief": [],
+    "delta": [
+      "x.py"
+    ],
+    "extra": [],
+    "count": 0
+  },
+  {
+    "brief": [
+      "y.py"
+    ],
+    "delta": [],
+    "extra": [
+      "y.py"
+    ],
+    "count": 1
+  },
+  {
+    "brief": [
+      "a.py",
+      "b.py"
+    ],
+    "delta": [
+      "b.py",
+      "c.py"
+    ],
+    "extra": [
+      "a.py"
+    ],
+    "count": 1
+  }
+]
