@@ -4,6 +4,7 @@ import hashlib
 import importlib.util
 import json
 import os
+import re
 import select
 import shlex
 import shutil
@@ -458,6 +459,15 @@ def test_npm_compat_launcher_resolves_brigadestack_not_itself():
     assert "require.resolve" not in launcher
     assert "path.join(dir, 'node_modules', 'brigadestack')" in launcher
     assert "@escoffier-labs/brigade/launcher.cjs" not in launcher
+
+
+def test_first_run_npm_version_pin_matches_expected_output():
+    walkthrough = (ROOT / "docs/first-10-minutes.md").read_text()
+    install_version = re.search(r"npm install --global brigadestack@([^\s`]+)", walkthrough)
+    output_version = re.search(r"Expected version: `brigade ([^`]+)`", walkthrough)
+    assert install_version is not None
+    assert output_version is not None
+    assert install_version.group(1) == output_version.group(1)
 
 
 def test_npm_launcher_contracts():
