@@ -1,0 +1,1 @@
+- Add a diagram to the verification gate guide that shows when a local check counts for the Stop hook and the push check, and how required CI relates to it.

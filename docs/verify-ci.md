@@ -5,6 +5,8 @@ Use `--target` to select a different checkout, `--check` to look at a check
 other than `ci-gate`, and `--json` for machine-readable output. Authenticate the GitHub CLI (`gh`) for the checkout's
 GitHub origin before running the command.
 
+For how this record relates to local receipts, see [How a check counts](verify-gate.md#how-a-check-counts).
+
 Brigade records the newest run of `ci-gate` that was not cancelled, for the exact commit, in
 `.brigade/work/verify-ci/<head-sha>.json`. A run with `--check` is recorded in
 its own file next to it. The record includes the commit and
