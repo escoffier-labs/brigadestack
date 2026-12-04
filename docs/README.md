@@ -15,7 +15,7 @@ flowchart TD
     B -->|"Pick an install route,<br/>then configure one repository"| G["BrigadeStack Quickstart"]
     B -->|"Guided first run in one<br/>Git repository, step by step"| D["First 10 Minutes With BrigadeStack"]
     B -->|"Fuller setup, workspaces<br/>and troubleshooting"| E["New User Quickstart"]
-    B -->|"Try the Fleet Hub<br/>on Linux"| F["Try the Fleet Hub on Linux"]
+    B -->|"Try the default Python Hub<br/>as your regular user"| F["Try the Fleet Hub on Linux"]
 ```
 
 The Brigade memory MCP server offers a small set of six tools. Setup does not wire it into a harness. Install the agent plugin, run `brigade harness install cursor --write`, or add it to your MCP config by hand.
