@@ -35,3 +35,4 @@ The verification skill now points to one maintained feature map. A test resolves
 - [File inventory with original Git blob sizes](inventory.tsv). The 535 entries include 475 tracked Markdown files and supporting assets. There were no tracked Cursor rule files.
 - [Exposure by file and replicate](exposure.tsv). A dash means no observation in that column.
 - [Root instruction claims and enforcement evidence](root-claims.tsv)
+- [Harness and installer claim ledger](harness-claims.tsv). The workspace install guide now directs operators to the scheduler for active jobs. The adapter ships a sample cron fragment.

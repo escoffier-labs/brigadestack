@@ -733,10 +733,10 @@
         "sha256": "f9d92ede54fd60564cb2b39dc776491111498f2b2f45ebbb0c5de759c6f8bd02"
       },
       {
-        "byte_size": 4524,
+        "byte_size": 4240,
         "dst": "INSTALL_FOR_AGENTS.md",
         "rendered": true,
-        "sha256": "73ddd05c2a91aa74fa4f599a2f444e7cb0802d57bbfab550aa64d5dd9cb60f5c"
+        "sha256": "76924a277ad37c5832baa48ecf3da277a7730aa5c6bfc0a75306a936fb2cb2ce"
       },
       {
         "byte_size": 5029,

@@ -31,17 +31,9 @@ Follow the `brigade-work` skill every session:
 
 Make sure the built-in skills are actually loaded in your harness. `brigade-work` ships at `skills/brigade-work/SKILL.md`; `ultra-work-scout` ships at `skills/ultra-work-scout/SKILL.md` for broad Scout-style scoping before large work. `brigade init` wires both into selected harnesses, including Codex at `.codex/skills/`.
 
-## Daily rhythm
+## Scheduled sessions
 
-This workspace runs three short cron-driven sessions per day:
-
-- **~21:00** Nightshift pipeline standup - recap of the day across all harnesses.
-- **~22:00** Memory sweep - session-review pass that promotes durable findings.
-- **~08:00** Morning report - briefing for the day ahead.
-
-You may be invoked as the agent behind any of these. They are isolated sessions; read the prompt, do the job, deliver to the configured channel, exit. Do not pollute the main agent's context.
-
-See `memory/cards/pipeline-standups.md` and `memory/cards/memory-scanner.md` for the full job shape.
+Check the workspace scheduler for active jobs and delivery settings. The OpenClaw adapter ships a sample schedule in `.brigade/openclaw/memory-sweep-cron.openclaw.json`. For standup and sweep responsibilities, see `memory/cards/pipeline-standups.md` and `memory/cards/memory-scanner.md`.
 
 If this workspace is one of several agent homes, read `memory/cards/multi-workspace-handoff-admin.md`. Secondary setups should inform the canonical owner through handoffs rather than keeping separate durable truth.
 
