@@ -116,7 +116,9 @@ def parse_merged_pull(pull: object) -> MergedPull:
     return MergedPull(number, title, base, merged_at, head_sha, names)
 
 
-def search_range(repo: str, start: datetime, end: datetime, request: Callable[..., object]) -> list[MergedPull] | None:
+def search_range(
+    repo: str, start: datetime, end: datetime, request: Callable[..., object]
+) -> tuple[int, dict[int, MergedPull] | None]:
     start_iso = start.isoformat(timespec="seconds").replace("+00:00", "Z")
     end_iso = end.isoformat(timespec="seconds").replace("+00:00", "Z")
     flags = (
@@ -147,6 +149,8 @@ def search_range(repo: str, start: datetime, end: datetime, request: Callable[..
             raise ValueError("Invalid pull request search page.")
         for node in nodes:
             pull = parse_merged_pull(node)
+            if not start <= pull.merged_at <= end:
+                raise ValueError("Pull request merge timestamp is outside the search range.")
             if pull.number in pulls:
                 raise ValueError("Duplicate pull request search entry.")
             pulls[pull.number] = pull
@@ -155,9 +159,9 @@ def search_range(repo: str, start: datetime, end: datetime, request: Callable[..
         if type(has_next) is not bool:
             raise ValueError("Invalid pull request search page.")
         if count > SEARCH_LIMIT:
-            return None
+            return count, None
         if has_next is False and len(pulls) == expected_count:
-            return list(pulls.values())
+            return count, pulls
         cursor = workflow_guard.object_field(page_info, "endCursor")
         if has_next is not True or len(pulls) >= expected_count or not nodes:
             raise ValueError("Incomplete pull request search.")
@@ -179,24 +183,25 @@ def merged_pull_requests(repo: str, start: datetime, end: datetime) -> list[Merg
         remaining -= 1
         return workflow_guard.gh_api("graphql", *flags)
 
-    # Partition at the API's second precision. The caller applies the exact digest window.
-    pending = [(start.replace(microsecond=0), end.replace(microsecond=0))]
-    pulls: dict[int, MergedPull] = {}
-    while pending:
-        lower, upper = pending.pop()
-        matches = search_range(repo, lower, upper, request)
-        if matches is not None:
-            for pull in matches:
-                # Both halves include the midpoint, so its merges may appear twice.
-                pulls.setdefault(pull.number, pull)
-            continue
+    def collect(lower: datetime, upper: datetime) -> dict[int, MergedPull]:
+        count, pulls = search_range(repo, lower, upper, request)
+        if pulls is not None:
+            return pulls
 
         span = upper - lower
         if span < 2 * SEARCH_MIN_SPAN:
             raise ValueError("Pull request search count exceeds the cap at the minimum span.")
         midpoint = (lower + span / 2).replace(microsecond=0)
-        pending.extend(((midpoint, upper), (lower, midpoint)))
-    return list(pulls.values())
+        pulls = collect(lower, midpoint)
+        for number, pull in collect(midpoint, upper).items():
+            # Both halves include the midpoint, so its merges may appear twice.
+            pulls.setdefault(number, pull)
+        if len(pulls) != count:
+            raise ValueError("Split pull request search count does not match its parent.")
+        return pulls
+
+    # Partition at the API's second precision. The caller applies the exact digest window.
+    return list(collect(start.replace(microsecond=0), end.replace(microsecond=0)).values())
 
 
 def approval_record(repo: str, head_sha: str, number: int, base: str, *, allow_legacy: bool) -> tuple[str, str] | None:
@@ -229,6 +234,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--repo", required=True, metavar="OWNER/NAME")
     parser.add_argument("--days", type=int, default=7)
     parser.add_argument("--since", default=GUARD_START.isoformat().replace("+00:00", "Z"), metavar="ISO-DATE")
+    parser.add_argument("--until", metavar="ISO-DATETIME", help="End of the audit window (default: current UTC time).")
     args = parser.parse_args(argv)
     if not REPO.fullmatch(args.repo) or args.days < 1:
         print("Invalid repository or day range.", file=sys.stderr)
@@ -238,8 +244,11 @@ def main(argv: list[str] | None = None) -> int:
     try:
         start = now - timedelta(days=args.days)
         since = parse_since(args.since)
+        end = now if args.until is None else parse_timestamp(args.until)
+        if not start <= end <= now or end < since:
+            raise ValueError("Window end is outside the date range.")
     except (ValueError, OverflowError):
-        print("Invalid date range for --days or --since.", file=sys.stderr)
+        print("Invalid date range for --days, --since or --until.", file=sys.stderr)
         return 2
 
     try:
@@ -247,13 +256,13 @@ def main(argv: list[str] | None = None) -> int:
         default_branch = workflow_guard.object_field(repository, "default_branch")
         if not isinstance(default_branch, str) or not default_branch:
             raise ValueError("Invalid repository response.")
-        pulls = merged_pull_requests(args.repo, start, now)
+        pulls = merged_pull_requests(args.repo, start, end)
         status_rows = []
         missing_rows = []
         excluded_before_cutoff = 0
         for pull in pulls:
             number, base, merged_at = pull.number, pull.base, pull.merged_at
-            if not start <= merged_at <= now or not workflow_guard.is_allowed_base(base, default_branch):
+            if not start <= merged_at <= end or not workflow_guard.is_allowed_base(base, default_branch):
                 continue
             paths, head_sha = workflow_guard.read_pull_request(args.repo, number, base)
             if head_sha != pull.head_sha:
@@ -281,8 +290,8 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     begin = start.date().isoformat()
-    end = now.date().isoformat()
-    print(f"# Workflow approval digest: {begin} to {end} UTC")
+    end_date = end.date().isoformat()
+    print(f"# Workflow approval digest: {begin} to {end_date} UTC")
     cutoff = since.isoformat().replace("+00:00", "Z")
     print(
         f"Cutoff: {cutoff}. Excluded {excluded_before_cutoff} merged protected pull request(s) in this date range because they merged at or before the cutoff."

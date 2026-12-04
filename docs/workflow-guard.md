@@ -76,7 +76,9 @@ from a separate account.
 
 ## Approval digest
 
-Run `python scripts/workflow_approval_digest.py --repo OWNER/NAME` to print the last seven days of merges that changed protected paths on the default branch and every `release/x.y` base, including release branches deleted after the merge. Whoever audits approvals should run the script once a week. Use `--days N` to choose another range or `--since ISO-DATE-OR-DATETIME` to choose another cutoff. The digest lists the base branch, approval status timestamps, and label presence, then calls out protected changes without an approval status for audit. API failures stop the command with exit status 2 and no partial digest. GitHub search can lag a merge by a few minutes, so run the audit a few minutes after the window ends or rerun it if a recent merge is missing.
+Run `python scripts/workflow_approval_digest.py --repo OWNER/NAME` to print the last seven days of merges that changed protected paths. Coverage includes the repository's current default branch and every `release/x.y` base as recorded on each pull request, including release branches deleted after the merge. A merge into the default branch under an earlier name is omitted unless that name matches `release/x.y`.
+
+For the weekly audit, set a fixed `--since ISO-DATE-OR-DATETIME` cutoff and `--until ISO-DATETIME` end time, and choose `--days N` so the lookback from the time you run the command reaches the cutoff. For example, run `python scripts/workflow_approval_digest.py --repo OWNER/NAME --days 8 --since 2026-11-23T00:00:00Z --until 2026-11-30T00:00:00Z` shortly after that week ends. Choose an end time that passed several minutes ago. Search counts can only indicate completeness after GitHub's index has caught up. Rerun the same interval if a recent merge is missing. The digest lists the base branch, approval status timestamps, and label presence, then calls out protected changes without an approval status. API or count validation failures stop the command with exit status 2 and no partial digest.
 
 ## Before making the check required
 
