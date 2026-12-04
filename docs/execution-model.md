@@ -60,13 +60,14 @@ in 0.32.0 (retirement notice (historical `grokbot-t3-dispatch.md` in git history
 
 ## How `brigade run` proceeds
 
-A standard `brigade run` starts with preflight checks, builds a deterministic route brief from task text and changed paths, and lets the orchestrator plan and synthesize worker stages. Brigade checks for drift between steps, and any isolation breach of the parent worktree fails the run. Run artifacts and the final `run.json` receipt live under `.brigade/runs/`.
+A standard `brigade run` records Git state, builds a deterministic route brief from task text and changed paths, and lets the orchestrator plan and synthesize worker stages. Brigade checks for drift between steps, and any isolation breach of the parent worktree fails the run. Run artifacts and the final `run.json` receipt live under `.brigade/runs/`.
 
 ```mermaid
 flowchart TD
-    A["Operator or agent runs brigade run"] --> B["Preflight: record Git state<br/>and check orchestrator seat health"]
+    A["Operator or agent runs brigade run"] --> B["Preflight: record Git state"]
     B --> C["Route brief names the stages<br/>the plan must cover, no model call"]
-    C --> D["Orchestrator plans worker<br/>assignments by stage"]
+    C --> S["Probe seat health and route<br/>unhealthy seats to fallbacks"]
+    S --> D["Orchestrator plans worker<br/>assignments by stage"]
     D --> E["Worker seats run stage by stage<br/>within any declared run budget"]
     E --> F{"Branch, HEAD and<br/>isolation unchanged?"}
     F -->|no| G["Run fails and records<br/>the failure phase"]
@@ -74,7 +75,7 @@ flowchart TD
     H --> I["Final run receipt<br/>written to run.json"]
 ```
 
-A worker-pinned run (`--worker`) skips planning and health-checks only the pinned worker and its fallbacks. A batch run (`brigade run batch`) makes no planner call.
+A worker-pinned run (`--worker`) skips planning. Every seat is still probed and recorded, but only the pinned worker and its declared fallbacks are health-gated. A batch run (`brigade run batch`) makes no planner call.
 
 See [route brief](route-brief.md) and [explicit task batches](run-batch.md).
 

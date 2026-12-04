@@ -92,7 +92,7 @@ Multilingual Plane as surrogate pairs. A golden vector in
 | Step | Section |
 | --- | --- |
 | A task may name an admitted capability instead of a seat, resolved once at acceptance before any worker launches. | [Capability selection](#capability-selection) |
-| Each task declares shared or worktree isolation, and multiple shared writable tasks in the same dependency layer are refused. | [Isolation and concurrency](#isolation-and-concurrency) |
+| Each task is shared (the default) or worktree isolated, and multiple shared writable tasks in the same dependency layer are refused. | [Isolation and concurrency](#isolation-and-concurrency) |
 | When any task requests worktree isolation, the request pins a clean 40-character Git HEAD revision at acceptance. | [Base revision pin](#base-revision-pin) |
 | Batch execution reserves, creates, and validates one checkout per isolated task before submitting any worker. | [Per-task worktrees](#per-task-worktrees) |
 | Setting `verify` to true runs the repository's required tests after local workers exit and their isolated worktrees settle. | [Coordinator verification](#coordinator-verification) |
