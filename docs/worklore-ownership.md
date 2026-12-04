@@ -307,6 +307,24 @@ explicit `Idempotency-Key`. Ownership revisions are separate from item versions.
 | `release` | `generation` | Current holder | Owned or handoff-pending to unowned |
 | `recover` | `generation`, `holder_quiesced: true`, `evidence_ref` | Admin or configured operator node, campaign members only | Owned or handoff-pending to unowned, increments generation |
 
+The same transitions as a diagram:
+
+```mermaid
+stateDiagram-v2
+    state "handoff-pending" as handoff_pending
+    [*] --> unowned
+    unowned --> offered: offer (operator)
+    offered --> unowned: withdraw (operator)
+    offered --> owned: accept (named node, generation + 1)
+    owned --> owned: checkpoint or report (holder)
+    owned --> handoff_pending: handoff (holder)
+    handoff_pending --> owned: accept (new target, generation + 1)
+    owned --> unowned: release (holder)
+    handoff_pending --> unowned: release (holder)
+    owned --> unowned: recover (operator, campaign members only)
+    handoff_pending --> unowned: recover (operator, campaign members only)
+```
+
 These per-item offer and handoff rules apply to noncampaign items. Campaign members
 use the bounded campaign offer and `take` described in [fleet campaigns](fleet-campaigns.md).
 
@@ -563,3 +581,5 @@ phase document (historical `phase-worklore-path-scope-admission.md` in git histo
 authoritative verification and review ingestion, GitHub merge reconciliation,
 resource arbitration, delegated scope, bounded client detail propagation,
 noncampaign lost-holder recovery, and issue completion require later slices.
+
+To read an item's Worklore history page by page, see [Reading Worklore history for recovery](worklore-recovery.md).
