@@ -15,11 +15,11 @@ The flow below shows the main steps on this page, from install to committing the
 
 ```mermaid
 flowchart LR
-    A["Install"] --> B["Preview:<br/>brigade operator quickstart --dry-run"]
+    A["Install"] --> B["Preview:<br/>brigade operator quickstart<br/>--dry-run"]
     B --> C["Apply:<br/>brigade operator quickstart"]
     C --> D["Check:<br/>brigade operator doctor"]
     D --> E["Commit the<br/>repo-shareable files"]
-    C -.->|"if it fails"| F["Collect the report:<br/>brigade operator quickstart --json"]
+    C -.->|"if it fails"| F["Collect the report:<br/>brigade operator quickstart<br/>--json"]
 ```
 
 ## Install
