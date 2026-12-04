@@ -23,6 +23,31 @@ covers the loopback service. The VM rehearsal did not establish minimum
 resource requirements. Backup and rollback were tested in a separate
 disposable Python container.
 
+## How the pieces connect
+
+The Hub listens only on loopback (`127.0.0.1:3774`). For remote access, put a
+separate frontend in front of it that handles authentication and transport
+security. Each machine that runs Brigade reports events with its own node
+token. When a report fails, the client keeps the event in a size-capped local
+spool and sends it again on the next report or on `brigade fleet flush`. The
+service reads its admin token, `BRIGADE_FLEET_TOKEN`, from the
+`EnvironmentFile` created in section 2. Node tokens are separate credentials
+from `brigade fleet nodes add`, and writes need one.
+
+```mermaid
+flowchart LR
+    subgraph M["Each machine that runs Brigade"]
+        C["brigade reports run events<br/>with its node token"]
+        S["Local spool"]
+    end
+    C -->|"hub URL"| F["Separate frontend for remote access:<br/>authentication and transport security"]
+    C -.->|"report fails"| S
+    S -->|"next report or<br/>brigade fleet flush"| F
+    F --> H["brigade fleet serve<br/>on 127.0.0.1:3774"]
+    K["EnvironmentFile with the<br/>admin token BRIGADE_FLEET_TOKEN"] --> H
+    H --> D["SQLite database in<br/>/var/lib/brigade-hub"]
+```
+
 ## 1. Verify the runtime
 
 Install Python 3.11 or newer, its `venv` support, and `curl` with the host's
