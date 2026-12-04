@@ -11,5 +11,5 @@ Operator procedures that are safe to follow as written:
 - [Research live acceptance](research-live-acceptance.md), live checks for first-class multi-lane research.
 - [Cold-start release gate](cold-start-gate.json), the receipt-backed release smoke test and its [shell wrapper](cold-start-gate.sh).
 - [CI runner pilot](ci-runner-pilot.md), merge-group classification and one optional Linux canary.
-- [GitHub webhook relay](github-webhook-relay.md), the separate relay Worker that stores signed repository events for Brigade nodes to pull.
+- [GitHub webhook relay](github-webhook-relay.md), the separate relay Worker that accepts signed repository events and serves them to Brigade nodes.
 - [Assisted native T3 result closeout](native-t3-assisted-closeout.md), closing out one accepted child result under its parent.

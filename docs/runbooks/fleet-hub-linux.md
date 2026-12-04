@@ -27,10 +27,12 @@ disposable Python container.
 
 The Hub listens only on loopback (`127.0.0.1:3774`). For remote access, put a
 separate frontend in front of it that handles authentication and transport
-security. Each machine that runs Brigade reports events with its node token.
-When a report fails, the client keeps the event in a local spool and sends it
-again on the next report or on `brigade fleet flush`. The service reads
-`BRIGADE_FLEET_TOKEN` from the `EnvironmentFile` created in section 2.
+security. Each machine that runs Brigade reports events with its own node
+token. When a report fails, the client keeps the event in a size-capped local
+spool and sends it again on the next report or on `brigade fleet flush`. The
+service reads its admin token, `BRIGADE_FLEET_TOKEN`, from the
+`EnvironmentFile` created in section 2. Node tokens are separate credentials
+from `brigade fleet nodes add`, and writes need one.
 
 ```mermaid
 flowchart LR
@@ -42,7 +44,7 @@ flowchart LR
     C -.->|"report fails"| S
     S -->|"next report or<br/>brigade fleet flush"| F
     F --> H["brigade fleet serve<br/>on 127.0.0.1:3774"]
-    K["EnvironmentFile with<br/>BRIGADE_FLEET_TOKEN"] --> H
+    K["EnvironmentFile with the<br/>admin token BRIGADE_FLEET_TOKEN"] --> H
     H --> D["SQLite database in<br/>/var/lib/brigade-hub"]
 ```
 
