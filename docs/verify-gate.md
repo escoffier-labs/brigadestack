@@ -32,6 +32,8 @@ flowchart TD
     G --> P["Push check, declared check only:<br/>a receipt for the pushed tree;<br/>warn mode advises, enforce mode blocks"]
 ```
 
+With plan coverage off, a completed manifest run on a stable tree also counts, as [Limits](#limits) notes.
+
 Required CI is separate. No code compares a local receipt with the `ci-gate` result. [`brigade work verify ci`](verify-ci.md) reads that result for `HEAD` and records it under `.brigade/work/verify-ci/`.
 
 ## The local verify gate
