@@ -34,6 +34,25 @@ The author of a change does not approve it, and a builder that wrote the change 
 
 A protected-file change needs one such review at the pull request head. A push that changes protected files again needs a new review and label. A push that leaves the protected files unchanged still needs the label again, but may cite the earlier review in a comment that says so. No pull request gets more than two of these reviews without the operator's agreement. The approval is recorded and audited after the fact. It does not come from a separate account.
 
+## Approval flow
+
+The guard runs from the default branch on `pull_request_target` events (`opened`, `synchronize`, `reopened`, `edited`, `labeled`, `unlabeled`, and `ready_for_review`). When a protected path changes, a new push clears the label and each head commit needs its own recorded approval status.
+
+```mermaid
+flowchart TD
+    A["Pull request opened or updated"] --> B{"Changes a protected path?"}
+    B -->|no| C["workflow-guard passes"]
+    B -->|yes| D{"Approval recorded for<br/>this head commit?"}
+    D -->|yes| C
+    D -->|no| E["workflow-guard fails and asks<br/>for the approval label"]
+    E --> F["Independent security review<br/>of the protected changes"]
+    F --> G["Admin or maintainer applies<br/>workflow-change-approved"]
+    G --> H["Guard records an approval<br/>status on the head commit"]
+    H --> D
+    I["New push to the pull request"] --> J["Guard removes the label"]
+    J --> D
+```
+
 ## Approval
 
 The approval label counts only when a repository admin or maintainer applied it.

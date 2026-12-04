@@ -1,0 +1,1 @@
+- Add flow diagrams for the workflow guard approval and for how `brigade run` proceeds, plus an at-a-glance table for explicit task batches.
