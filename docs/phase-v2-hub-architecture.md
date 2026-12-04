@@ -189,7 +189,7 @@ Goals:
    the reference machine, up from about 460. That target is unverified until
    S6 measures it.
 3. Long-poll capacity in the thousands: 3,072 waiters in the default profile
-   and 10,000 in a high-capacity profile, up from 8 across the whole fleet.
+   and a proposed target of 10,000 in a high-capacity profile. The [shipped waiter limit](../engines/hub/src/messages/wake.rs) caps the total at 3,072.
 4. Shared memory on the hub that any enrolled principal can read and write,
    curated by a policy that names who may promote what.
 5. Ranked retrieval that beats the current BM25 on

@@ -1,6 +1,6 @@
 # Evidence Eligibility Sanitizer: a provably-last chokepoint for #1030 / #1031 / #1032
 
-Status: design pass (no code). Supersedes the parked partial sanitizer in PR #1055.
+Historical design for the sanitizer that superseded PR #1055. The shipped finalizer is in [evidence_sanitize.go](../../engines/evidence-ledger/internal/app/evidence_sanitize.go). The [regression tests](../../engines/evidence-ledger/internal/app/evidence_sanitizer_test.go) check the eligible and ineligible response paths.
 Scope: `engines/evidence-ledger/internal/app/` — `app.go`, `mcp.go`, `integrity.go`
 (plus one mandatory delegation edit in `server.go`, see §9).
 

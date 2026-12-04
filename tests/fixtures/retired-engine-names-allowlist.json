@@ -70,6 +70,24 @@
     }
   },
   {
+    "path": "docs/audit/agent-context/exposure.tsv",
+    "kind": "history",
+    "reason": "Exact tracked paths from the pre-registered instruction study at 37b594379.",
+    "literals": {
+      "graphtrail": 2,
+      "miseledger": 1
+    }
+  },
+  {
+    "path": "docs/audit/agent-context/inventory.tsv",
+    "kind": "history",
+    "reason": "Exact tracked paths from the pre-registered instruction study at 37b594379.",
+    "literals": {
+      "graphtrail": 2,
+      "miseledger": 1
+    }
+  },
+  {
     "path": "docs/design/evidence-eligibility-sanitizer.md",
     "kind": "history",
     "reason": "Historical plan, changelog or captured research; original identities remain unchanged.",

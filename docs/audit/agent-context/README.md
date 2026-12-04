@@ -36,3 +36,9 @@ The verification skill now points to one maintained feature map. A test resolves
 - [Exposure by file and replicate](exposure.tsv). A dash means no observation in that column.
 - [Root instruction claims and enforcement evidence](root-claims.tsv)
 - [Harness and installer claim ledger](harness-claims.tsv). The workspace install guide now directs operators to the scheduler for active jobs. The adapter ships a sample cron fragment.
+
+## Claim review coverage
+
+The static reviews classified 36 root claims, 172 harness and template entries, 367 skill and rule claims, and 1,577 design and specification entries. The skill census covers all 18 SKILL.md paths plus two workspace rules. The design census covers the 12 tracked Markdown paths under design or specs directories or with architecture in the name. Eight skill claims need external or historical confirmation. For 490 hub design entries the review identified related code or tests without verifying each clause. Other prose was indexed mechanically at sentence or list-item level. Those labels are candidates for review and cannot establish that a claim is enforced.
+
+Two historical documents needed corrections. The evidence sanitizer has shipped and has tests. The hub's 10,000-waiter profile is a design target. Its current constructor limits the total to 3,072.
