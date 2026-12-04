@@ -6,13 +6,14 @@
 - [Agent-Assisted Setup](agent-assisted-setup.md)
 - [Try the Fleet Hub on Linux](fleet-hub-linux-quickstart.md)
 
-Pick the page that fits how you want to start:
+If a coding agent will do the setup for you, start with Agent-Assisted Setup. To set it up yourself, pick the page that fits:
 
 ```mermaid
 flowchart TD
     A["New to BrigadeStack"] --> B{"How do you want to start?"}
     B -->|"Let a coding agent<br/>install and wire it"| C["Agent-Assisted Setup"]
-    B -->|"Shortest hands-on path<br/>in one Git repository"| D["First 10 Minutes With BrigadeStack"]
+    B -->|"Pick an install route,<br/>then configure one repository"| G["BrigadeStack Quickstart"]
+    B -->|"Guided first run in one<br/>Git repository, step by step"| D["First 10 Minutes With BrigadeStack"]
     B -->|"Fuller setup, workspaces<br/>and troubleshooting"| E["New User Quickstart"]
     B -->|"Try the Fleet Hub<br/>on Linux"| F["Try the Fleet Hub on Linux"]
 ```

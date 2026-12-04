@@ -11,15 +11,15 @@ For Herdr and Agent Deck, see [Shared memory tested](shared-memory-hosts.md).
 
 ## The steps at a glance
 
-The flow below shows the main steps on this page, from install to committing the shareable files.
+The flow below shows the main steps on this page, from install to committing the repo-shareable files.
 
 ```mermaid
 flowchart LR
-    A["Install"] --> B["Preview:<br/>operator quickstart --dry-run"]
-    B --> C["Apply:<br/>operator quickstart"]
-    C --> D["Check:<br/>operator doctor"]
-    D --> E["Commit the<br/>shareable files"]
-    C -.->|"if it fails"| F["Collect the report:<br/>operator quickstart --json"]
+    A["Install"] --> B["Preview:<br/>brigade operator quickstart --dry-run"]
+    B --> C["Apply:<br/>brigade operator quickstart"]
+    C --> D["Check:<br/>brigade operator doctor"]
+    D --> E["Commit the<br/>repo-shareable files"]
+    C -.->|"if it fails"| F["Collect the report:<br/>brigade operator quickstart --json"]
 ```
 
 ## Install
