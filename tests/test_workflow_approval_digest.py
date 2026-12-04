@@ -3,6 +3,7 @@
 from datetime import datetime, timedelta, timezone
 import json
 import os
+import re
 from pathlib import Path
 import subprocess
 import sys
@@ -92,12 +93,32 @@ def pull_on(number, base):
     return {**PULLS[0], "number": number, "title": f"Example {number}", "base": {"ref": base}}
 
 
-def fake_gh(monkeypatch, *, fail_endpoint=None, include_release=False, extra_pulls=(), search_pages=None):
+class FrozenDateTime(datetime):
+    @classmethod
+    def now(cls, tz=None):
+        return NOW.astimezone(tz)
+
+
+def fake_gh(
+    monkeypatch,
+    *,
+    fail_endpoint=None,
+    include_release=False,
+    extra_pulls=(),
+    search_pages=None,
+    search=None,
+    window_days=7,
+):
+    monkeypatch.setattr(workflow_approval_digest, "datetime", FrozenDateTime)
     release = "release/0.32"
     release_pull = {**PULLS[0], "number": 15, "title": "Release approval", "base": {"ref": release}}
     release_head = head_for(15)
     pulls = [*PULLS, *([release_pull] if include_release else []), *extra_pulls]
     search_calls = []
+    start = NOW - timedelta(days=window_days)
+    query_prefix = "searchQuery=repo:example/project is:pr is:merged merged:"
+    timestamp = r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z"
+    expected_query = f"{query_prefix}{start:%Y-%m-%dT%H:%M:%SZ}..{NOW:%Y-%m-%dT%H:%M:%SZ}"
 
     def run(args, **kwargs):
         assert args[:2] == ["gh", "api"]
@@ -110,8 +131,14 @@ def fake_gh(monkeypatch, *, fail_endpoint=None, include_release=False, extra_pul
         elif endpoint == "graphql":
             cursor = next((arg.removeprefix("cursor=") for arg in args if arg.startswith("cursor=")), None)
             search_calls.append(cursor)
-            assert any(arg.startswith("searchQuery=repo:example/project is:pr is:merged merged:>=") for arg in args)
-            payload = search_page(pulls, count=len(pulls)) if search_pages is None else search_pages[cursor]
+            query = next(arg for arg in args if arg.startswith("searchQuery="))
+            assert re.fullmatch(rf"{re.escape(query_prefix)}{timestamp}\.\.{timestamp}", query)
+            if len(search_calls) == 1 or (cursor is not None and search is None):
+                assert query == expected_query
+            if search is None:
+                payload = search_page(pulls, count=len(pulls)) if search_pages is None else search_pages[cursor]
+            else:
+                payload = search(query, cursor)
             if payload is None:
                 raise subprocess.CalledProcessError(1, args, stderr="API unavailable")
         elif endpoint.endswith("/files?per_page=100"):
@@ -314,6 +341,86 @@ def test_digest_rejects_malformed_search_data(monkeypatch, capsys, problem):
     assert_incomplete_digest(capsys)
 
 
+def window_search(pulls, requests, *, on_first_page=None):
+    def search(query, cursor):
+        qualifier = query.rsplit(" merged:", 1)[1]
+        start_text, end_text = qualifier.split("..")
+        start = datetime.fromisoformat(start_text)
+        end = datetime.fromisoformat(end_text)
+        matching = [pull for pull in pulls if start <= datetime.fromisoformat(pull["merged_at"]) <= end]
+        offset = int(cursor) if cursor else 0
+        stop = min(offset + 100, len(matching))
+        requests.append((start, end, len(matching)))
+        if len(requests) == 1 and on_first_page is not None:
+            on_first_page()
+        return search_page(matching[offset:stop], count=len(matching), cursor=str(stop), has_next=stop < len(matching))
+
+    return search
+
+
+def test_digest_closed_window_ignores_merge_during_paging(monkeypatch, capsys):
+    pulls = [pull_on(number, "main") for number in range(100, 201)]
+    late_pull = {**pull_on(201, "main"), "merged_at": (NOW + timedelta(seconds=1)).isoformat()}
+    requests = []
+    search = window_search(pulls, requests, on_first_page=lambda: pulls.append(late_pull))
+    fake_gh(monkeypatch, extra_pulls=pulls, search=search)
+
+    assert workflow_approval_digest.main(["--repo", "example/project"]) == 0, "A later merge changed the search count."
+    assert requests == [(NOW - timedelta(days=7), NOW, 101)] * 2
+    assert len(re.findall(r"^\| \d+ \|", capsys.readouterr().out, re.MULTILINE)) == 101
+
+
+def test_digest_splits_busy_window_and_lists_each_merge_once(monkeypatch, capsys):
+    start = NOW - timedelta(days=7)
+    midpoint = start + (NOW - start) / 2
+    pulls = []
+    for number in range(100, 1600):
+        days = 0 if number == 849 else -1 if number < 849 else 1
+        pulls.append({**pull_on(number, "main"), "merged_at": (midpoint + timedelta(days=days)).isoformat()})
+    requests = []
+    fake_gh(monkeypatch, extra_pulls=pulls, search=window_search(pulls, requests))
+
+    assert workflow_approval_digest.main(["--repo", "example/project"]) == 0, "A busy window must be split."
+    rows = re.findall(r"^\| (\d+) \|", capsys.readouterr().out, re.MULTILINE)
+    assert sorted(map(int, rows)) == list(range(100, 1600))
+    assert requests == [(start, NOW, 1500)] + [(start, midpoint, 750)] * 8 + [(midpoint, NOW, 751)] * 8
+
+
+def test_digest_rejects_an_hour_with_too_many_merges(monkeypatch, capsys):
+    start = NOW - timedelta(days=1)
+    pulls = [
+        {**pull_on(number, "main"), "merged_at": (start + timedelta(seconds=number)).isoformat()}
+        for number in range(100, 1101)
+    ]
+    requests = []
+    fake_gh(monkeypatch, extra_pulls=pulls, search=window_search(pulls, requests), window_days=1)
+
+    assert workflow_approval_digest.main(["--repo", "example/project", "--days", "1"]) == 2
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err == "Could not build a complete workflow approval digest.\n"
+    assert timedelta(hours=1) <= requests[-1][1] - requests[-1][0] < timedelta(hours=2), (
+        "The search must narrow the window to the minimum span before giving up."
+    )
+
+
+def test_digest_stops_at_total_search_request_bound(monkeypatch, capsys):
+    monkeypatch.setattr(workflow_approval_digest, "SEARCH_REQUEST_LIMIT", 2, raising=False)
+    midpoint = NOW - timedelta(days=3, hours=12)
+    pulls = [
+        {
+            **pull_on(number, "main"),
+            "merged_at": (midpoint + timedelta(days=-1 if number < 601 else 1)).isoformat(),
+        }
+        for number in range(100, 1101)
+    ]
+    requests = []
+    fake_gh(monkeypatch, extra_pulls=pulls, search=window_search(pulls, requests))
+
+    assert_incomplete_digest(capsys)
+    assert len(requests) == 2, "Both the oversized root request and a child page must count toward the bound."
+
+
 @pytest.mark.parametrize(
     "window",
     [["--days", "99999999"], ["--since", "0001-01-01T00:00:00+01:00"], ["--since", "10000-01-01"]],
@@ -340,14 +447,14 @@ def test_days_excludes_older_merged_pull_requests(monkeypatch, capsys):
 
 
 def test_cutoff_excludes_pre_guard_pull_requests_and_counts_them(monkeypatch, capsys):
-    fake_gh(monkeypatch)
+    # Widen the window so it still reaches GUARD_START as the real date moves past it.
+    days = (NOW - workflow_approval_digest.GUARD_START).days + 2
+    fake_gh(monkeypatch, window_days=days)
     old_dates = [PULLS[number - 11]["merged_at"] for number in (11, 12)]
     PULLS[0]["merged_at"] = workflow_approval_digest.GUARD_START.isoformat().replace("+00:00", "Z")
     PULLS[1]["merged_at"] = (
         (workflow_approval_digest.GUARD_START + timedelta(seconds=1)).isoformat().replace("+00:00", "Z")
     )
-    # Widen the window so it still reaches GUARD_START as the real date moves past it.
-    days = (NOW - workflow_approval_digest.GUARD_START).days + 2
     try:
         assert workflow_approval_digest.main(["--repo", "example/project", "--days", str(days)]) == 0
         output = capsys.readouterr().out

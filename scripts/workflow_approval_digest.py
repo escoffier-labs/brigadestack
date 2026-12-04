@@ -2,6 +2,7 @@
 """Print an audit digest of merged pull requests with workflow approvals."""
 
 import argparse
+from collections.abc import Callable
 from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
 import re
@@ -22,6 +23,8 @@ GUARD_START = datetime(2026, 11, 22, 3, 47, 17, tzinfo=timezone.utc)
 
 SEARCH_LIMIT = 1000
 SEARCH_PAGE_SIZE = 100
+SEARCH_MIN_SPAN = timedelta(hours=1)
+SEARCH_REQUEST_LIMIT = 128
 SEARCH_QUERY = """
 query($searchQuery: String!, $cursor: String, $pageSize: Int!) {
   search(type: ISSUE, query: $searchQuery, first: $pageSize, after: $cursor) {
@@ -113,14 +116,14 @@ def parse_merged_pull(pull: object) -> MergedPull:
     return MergedPull(number, title, base, merged_at, head_sha, names)
 
 
-def merged_pull_requests(repo: str, start: datetime) -> list[MergedPull]:
-    # Search at second precision. The caller applies the exact digest window.
+def search_range(repo: str, start: datetime, end: datetime, request: Callable[..., object]) -> list[MergedPull] | None:
     start_iso = start.isoformat(timespec="seconds").replace("+00:00", "Z")
+    end_iso = end.isoformat(timespec="seconds").replace("+00:00", "Z")
     flags = (
         "-f",
         f"query={SEARCH_QUERY}",
         "-f",
-        f"searchQuery=repo:{repo} is:pr is:merged merged:>={start_iso}",
+        f"searchQuery=repo:{repo} is:pr is:merged merged:{start_iso}..{end_iso}",
         "-F",
         f"pageSize={SEARCH_PAGE_SIZE}",
     )
@@ -129,14 +132,14 @@ def merged_pull_requests(repo: str, start: datetime) -> list[MergedPull]:
     cursor_flags: tuple[str, ...] = ()
     expected_count = None
     for _ in range(SEARCH_LIMIT // SEARCH_PAGE_SIZE):
-        response = workflow_guard.gh_api("graphql", *flags, *cursor_flags)
+        response = request(*flags, *cursor_flags)
         if not isinstance(response, dict) or "errors" in response:
             raise ValueError("Invalid pull request search response.")
         search = workflow_guard.object_field(response.get("data"), "search")
         if not isinstance(search, dict):
             raise ValueError("Invalid pull request search response.")
         count, nodes, page_info = (search.get(key) for key in ("issueCount", "nodes", "pageInfo"))
-        if type(count) is not int or not 0 <= count <= SEARCH_LIMIT:
+        if type(count) is not int or count < 0:
             raise ValueError("Invalid pull request search count.")
         if expected_count is None:
             expected_count = count
@@ -149,6 +152,10 @@ def merged_pull_requests(repo: str, start: datetime) -> list[MergedPull]:
             pulls[pull.number] = pull
 
         has_next = workflow_guard.object_field(page_info, "hasNextPage")
+        if type(has_next) is not bool:
+            raise ValueError("Invalid pull request search page.")
+        if count > SEARCH_LIMIT:
+            return None
         if has_next is False and len(pulls) == expected_count:
             return list(pulls.values())
         cursor = workflow_guard.object_field(page_info, "endCursor")
@@ -160,6 +167,36 @@ def merged_pull_requests(repo: str, start: datetime) -> list[MergedPull]:
         cursor_flags = ("-f", f"cursor={cursor}")
 
     raise ValueError("Pull request search exceeded its page limit.")
+
+
+def merged_pull_requests(repo: str, start: datetime, end: datetime) -> list[MergedPull]:
+    remaining = SEARCH_REQUEST_LIMIT
+
+    def request(*flags: str) -> object:
+        nonlocal remaining
+        if remaining <= 0:
+            raise ValueError("Pull request search exceeded its request limit.")
+        remaining -= 1
+        return workflow_guard.gh_api("graphql", *flags)
+
+    # Partition at the API's second precision. The caller applies the exact digest window.
+    pending = [(start.replace(microsecond=0), end.replace(microsecond=0))]
+    pulls: dict[int, MergedPull] = {}
+    while pending:
+        lower, upper = pending.pop()
+        matches = search_range(repo, lower, upper, request)
+        if matches is not None:
+            for pull in matches:
+                # Both halves include the midpoint, so its merges may appear twice.
+                pulls.setdefault(pull.number, pull)
+            continue
+
+        span = upper - lower
+        if span < 2 * SEARCH_MIN_SPAN:
+            raise ValueError("Pull request search count exceeds the cap at the minimum span.")
+        midpoint = (lower + span / 2).replace(microsecond=0)
+        pending.extend(((midpoint, upper), (lower, midpoint)))
+    return list(pulls.values())
 
 
 def approval_record(repo: str, head_sha: str, number: int, base: str, *, allow_legacy: bool) -> tuple[str, str] | None:
@@ -210,7 +247,7 @@ def main(argv: list[str] | None = None) -> int:
         default_branch = workflow_guard.object_field(repository, "default_branch")
         if not isinstance(default_branch, str) or not default_branch:
             raise ValueError("Invalid repository response.")
-        pulls = merged_pull_requests(args.repo, start)
+        pulls = merged_pull_requests(args.repo, start, now)
         status_rows = []
         missing_rows = []
         excluded_before_cutoff = 0
