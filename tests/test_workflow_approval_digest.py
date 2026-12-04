@@ -527,6 +527,30 @@ def test_digest_rejects_explicit_days_with_since(monkeypatch, capsys):
     assert "--since" in captured.err and "--days" in captured.err
 
 
+def test_digest_heading_keeps_fractional_window_bounds(monkeypatch, capsys):
+    end = NOW - timedelta(hours=1, microseconds=500000)
+    start = end - timedelta(days=1, microseconds=250000)
+    fake_gh(
+        monkeypatch,
+        search_pages={None: search_page([], count=0)},
+        window_start=start,
+        window_end=end,
+    )
+
+    assert (
+        workflow_approval_digest.main(
+            ["--repo", "example/project", "--since", start.isoformat(), "--until", end.isoformat()]
+        )
+        == 0
+    )
+
+    heading = capsys.readouterr().out.splitlines()[0]
+    start_text = start.isoformat().replace("+00:00", "Z")
+    end_text = end.isoformat().replace("+00:00", "Z")
+    assert "." in start_text and "." in end_text
+    assert heading == f"# Workflow approval digest: {start_text} to {end_text} UTC"
+
+
 def test_digest_rejects_equal_since_and_until(monkeypatch, capsys):
     end = NOW - timedelta(hours=1)
     calls = fake_gh(monkeypatch, search_pages={None: search_page([], count=0)}, window_end=end)

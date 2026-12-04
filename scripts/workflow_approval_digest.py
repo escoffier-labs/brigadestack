@@ -302,7 +302,8 @@ def main(argv: list[str] | None = None) -> int:
         print("Could not build a complete workflow approval digest.", file=sys.stderr)
         return 2
 
-    print(f"# Workflow approval digest: {format_search_time(start)} to {format_search_time(end)} UTC")
+    heading_start, heading_end = (bound.isoformat().replace("+00:00", "Z") for bound in (start, end))
+    print(f"# Workflow approval digest: {heading_start} to {heading_end} UTC")
     cutoff = since.isoformat().replace("+00:00", "Z")
     print(
         f"Cutoff: {cutoff}. Excluded {excluded_before_cutoff} merged protected pull request(s) in this date range because they merged at or before the cutoff."
