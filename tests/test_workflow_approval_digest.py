@@ -62,10 +62,42 @@ def unescaped_pipe_count(line: str) -> int:
     return sum(char == "|" and (index == 0 or line[index - 1] != "\\") for index, char in enumerate(line))
 
 
-def fake_gh(monkeypatch, *, fail_endpoint: str | None = None, include_release: bool = False):
-    release = workflow_guard.RELEASE_BRANCH
+def search_page(pulls, *, count, cursor=None, has_next=False):
+    return {
+        "data": {
+            "search": {
+                "issueCount": count,
+                "pageInfo": {"hasNextPage": has_next, "endCursor": cursor},
+                "nodes": [
+                    {
+                        "number": pull["number"],
+                        "title": pull["title"],
+                        "baseRefName": pull["base"]["ref"],
+                        "headRefOid": head_for(pull["number"]),
+                        "mergedAt": pull["merged_at"],
+                        "labels": {"totalCount": len(pull["labels"]), "nodes": pull["labels"]},
+                    }
+                    for pull in pulls
+                ],
+            }
+        }
+    }
+
+
+def head_for(number):
+    return HEADS.get(number, f"{number:040x}")
+
+
+def pull_on(number, base):
+    return {**PULLS[0], "number": number, "title": f"Example {number}", "base": {"ref": base}}
+
+
+def fake_gh(monkeypatch, *, fail_endpoint=None, include_release=False, extra_pulls=(), search_pages=None):
+    release = "release/0.32"
     release_pull = {**PULLS[0], "number": 15, "title": "Release approval", "base": {"ref": release}}
-    release_head = "e" * 40
+    release_head = head_for(15)
+    pulls = [*PULLS, *([release_pull] if include_release else []), *extra_pulls]
+    search_calls = []
 
     def run(args, **kwargs):
         assert args[:2] == ["gh", "api"]
@@ -75,13 +107,17 @@ def fake_gh(monkeypatch, *, fail_endpoint: str | None = None, include_release: b
             raise subprocess.CalledProcessError(1, args, stderr="API unavailable")
         if endpoint == "repos/example/project":
             payload = {"default_branch": "main"}
-        elif endpoint.startswith("repos/example/project/pulls?"):
-            assert args[3:] == ["--paginate", "--slurp"]
-            payload = [[release_pull] if include_release else []] if "base=release%2F0.32&" in endpoint else [PULLS]
+        elif endpoint == "graphql":
+            cursor = next((arg.removeprefix("cursor=") for arg in args if arg.startswith("cursor=")), None)
+            search_calls.append(cursor)
+            assert any(arg.startswith("searchQuery=repo:example/project is:pr is:merged merged:>=") for arg in args)
+            payload = search_page(pulls, count=len(pulls)) if search_pages is None else search_pages[cursor]
+            if payload is None:
+                raise subprocess.CalledProcessError(1, args, stderr="API unavailable")
         elif endpoint.endswith("/files?per_page=100"):
             assert args[3:] == ["--paginate", "--slurp"]
             number = int(endpoint.split("/pulls/")[1].split("/")[0])
-            payload = [[{"filename": FILES[11 if number == 15 else number], "status": "modified"}]]
+            payload = [[{"filename": FILES.get(number, FILES[11]), "status": "modified"}]]
         elif endpoint.endswith("/statuses?per_page=100"):
             assert args[3:] == ["--paginate", "--slurp"]
             if release_head in endpoint:
@@ -89,7 +125,7 @@ def fake_gh(monkeypatch, *, fail_endpoint: str | None = None, include_release: b
                 status["description"] = f"pull request 15 approved [{workflow_guard.base_scope(release)}:10]"
                 payload = [[revoked_status(15), status]]
             else:
-                number = next(number for number, sha in HEADS.items() if sha in endpoint)
+                number = next(pull["number"] for pull in pulls if head_for(pull["number"]) in endpoint)
                 payload = (
                     [[approval_status(number)]]
                     if number == 11
@@ -99,16 +135,18 @@ def fake_gh(monkeypatch, *, fail_endpoint: str | None = None, include_release: b
                 )
         elif "/pulls/" in endpoint:
             number = int(endpoint.rsplit("/", 1)[1])
+            pull = next(pull for pull in pulls if pull["number"] == number)
             payload = {
                 "changed_files": 1,
-                "head": {"sha": release_head if number == 15 else HEADS[number]},
-                "base": {"ref": release if number == 15 else "main", "sha": "f" * 40},
+                "head": {"sha": head_for(number)},
+                "base": {"ref": pull["base"]["ref"], "sha": "f" * 40},
             }
         else:
             raise AssertionError(f"Unexpected API endpoint: {endpoint}")
         return subprocess.CompletedProcess(args, 0, stdout=json.dumps(payload))
 
     monkeypatch.setattr(workflow_guard.subprocess, "run", run)
+    return search_calls
 
 
 def test_digest_includes_approved_and_missing_and_omits_unprotected(monkeypatch, capsys):
@@ -153,13 +191,141 @@ def test_digest_reports_the_release_branch_with_its_own_approval(monkeypatch, ca
 def test_api_failure_exits_two_without_partial_digest(monkeypatch, capsys):
     fake_gh(
         monkeypatch,
-        fail_endpoint="repos/example/project/pulls?state=closed&base=main&sort=updated&direction=desc&per_page=100",
+        fail_endpoint="repos/example/project/pulls/12/files?per_page=100",
     )
 
     assert workflow_approval_digest.main(["--repo", "example/project"]) == 2
     captured = capsys.readouterr()
     assert captured.out == ""
     assert captured.err == "Could not build a complete workflow approval digest.\n"
+
+
+def test_digest_lists_active_and_deleted_release_bases(monkeypatch, capsys):
+    fake_gh(monkeypatch, include_release=True, extra_pulls=[pull_on(16, "release/0.34"), pull_on(17, "release/0.33")])
+
+    assert workflow_approval_digest.main(["--repo", "example/project"]) == 0
+
+    output = capsys.readouterr().out
+    assert "| 11 | `Example 11` | `main` |" in output
+    assert "| 15 | `Release approval` | `release/0.32` |" in output
+    assert "| 16 | `Example 16` | `release/0.34` |" in output
+    assert "| 17 | `Example 17` | `release/0.33` |" in output
+
+
+def test_digest_filters_disallowed_bases_from_search(monkeypatch, capsys):
+    calls = fake_gh(monkeypatch, extra_pulls=[pull_on(16, "feature/x")])
+
+    assert workflow_approval_digest.main(["--repo", "example/project"]) == 0
+
+    assert calls == [None], "Expected an unfiltered merged-PR search before applying the base rule."
+    assert "feature/x" not in capsys.readouterr().out
+
+
+def test_digest_follows_three_cursor_pages_once_each(monkeypatch, capsys):
+    later_pulls = [pull_on(16, "release/0.34"), pull_on(17, "release/0.33")]
+    calls = fake_gh(
+        monkeypatch,
+        extra_pulls=later_pulls,
+        search_pages={
+            None: search_page([PULLS[0]], count=3, cursor="one", has_next=True),
+            "one": search_page(later_pulls[:1], count=3, cursor="two", has_next=True),
+            "two": search_page(later_pulls[1:], count=3, cursor="three"),
+        },
+    )
+
+    assert workflow_approval_digest.main(["--repo", "example/project"]) == 0
+
+    output = capsys.readouterr().out
+    for number in (11, 16, 17):
+        assert output.count(f"| {number} |") == 1, f"Expected PR {number} exactly once across search pages."
+    assert calls == [None, "one", "two"]
+
+
+def assert_incomplete_digest(capsys):
+    assert workflow_approval_digest.main(["--repo", "example/project"]) == 2
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err == "Could not build a complete workflow approval digest.\n"
+
+
+@pytest.mark.parametrize(
+    ("cursor", "pulls"),
+    [("one", [PULLS[1]]), ("two", []), ("two", [PULLS[0]])],
+    ids=["repeated-cursor", "no-entries", "duplicate-entry"],
+)
+def test_digest_rejects_a_page_without_progress(monkeypatch, capsys, cursor, pulls):
+    fake_gh(
+        monkeypatch,
+        search_pages={
+            None: search_page([PULLS[0]], count=3, cursor="one", has_next=True),
+            "one": search_page(pulls, count=3, cursor=cursor, has_next=True),
+            "two": search_page([PULLS[1], PULLS[3]], count=3),
+        },
+    )
+
+    assert_incomplete_digest(capsys)
+
+
+def test_digest_stops_at_search_page_bound(monkeypatch, capsys):
+    pages = {
+        (str(index) if index else None): search_page(
+            [pull_on(20 + index, "main")], count=11, cursor=str(index + 1), has_next=index < 10
+        )
+        for index in range(11)
+    }
+    calls = fake_gh(monkeypatch, search_pages=pages)
+
+    assert_incomplete_digest(capsys)
+    assert len(calls) == 10
+
+
+@pytest.mark.parametrize("count", [2, 1001], ids=["count-mismatch", "search-cap"])
+def test_digest_rejects_an_incomplete_search_count(monkeypatch, capsys, count):
+    fake_gh(monkeypatch, search_pages={None: search_page([PULLS[0]], count=count)})
+
+    assert_incomplete_digest(capsys)
+
+
+@pytest.mark.parametrize("failed_cursor", [None, "one", "two"], ids=["first", "middle", "last"])
+def test_digest_search_api_failure_exits_without_partial_output(monkeypatch, capsys, failed_cursor):
+    pages = {
+        None: search_page([PULLS[0]], count=3, cursor="one", has_next=True),
+        "one": search_page([PULLS[1]], count=3, cursor="two", has_next=True),
+        "two": search_page([PULLS[3]], count=3),
+    }
+    pages[failed_cursor] = None
+    fake_gh(monkeypatch, search_pages=pages)
+
+    assert_incomplete_digest(capsys)
+
+
+@pytest.mark.parametrize("problem", ["graphql-errors", "invalid-timestamp", "incomplete-labels"])
+def test_digest_rejects_malformed_search_data(monkeypatch, capsys, problem):
+    page = search_page([PULLS[0]], count=1)
+    node = page["data"]["search"]["nodes"][0]
+    if problem == "graphql-errors":
+        page["errors"] = [{"message": "Search failed"}]
+    elif problem == "invalid-timestamp":
+        node["mergedAt"] = "invalid"
+    else:
+        node["labels"]["totalCount"] += 1
+    fake_gh(monkeypatch, search_pages={None: page})
+
+    assert_incomplete_digest(capsys)
+
+
+@pytest.mark.parametrize(
+    "window",
+    [["--days", "99999999"], ["--since", "0001-01-01T00:00:00+01:00"], ["--since", "10000-01-01"]],
+    ids=["days-overflow", "since-overflow", "since-invalid"],
+)
+def test_digest_rejects_out_of_range_window(monkeypatch, capsys, window):
+    fake_gh(monkeypatch)
+
+    assert workflow_approval_digest.main(["--repo", "example/project", *window]) == 2
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "Invalid date range" in captured.err
 
 
 def test_days_excludes_older_merged_pull_requests(monkeypatch, capsys):
@@ -233,8 +399,9 @@ def test_script_path_runs_with_fake_gh_from_another_directory(tmp_path):
         "endpoint = sys.argv[2]\n"
         "if endpoint == 'repos/example/project':\n"
         "    print(json.dumps({'default_branch': 'main'}))\n"
-        "elif endpoint.startswith('repos/example/project/pulls?'):\n"
-        "    print(json.dumps([[]]))\n"
+        "elif endpoint == 'graphql':\n"
+        "    print(json.dumps({'data': {'search': {'issueCount': 0, 'nodes': [],\n"
+        "        'pageInfo': {'hasNextPage': False, 'endCursor': None}}}}))\n"
         "else:\n"
         "    raise SystemExit(1)\n",
         encoding="utf-8",

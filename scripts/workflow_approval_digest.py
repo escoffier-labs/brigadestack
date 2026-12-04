@@ -7,9 +7,8 @@ from pathlib import Path
 import re
 import subprocess
 import sys
-from typing import Any
+from typing import NamedTuple
 import unicodedata
-from urllib.parse import quote
 
 # Support execution by path from outside the repository as well as package imports.
 if __package__ in (None, ""):
@@ -19,6 +18,37 @@ from scripts import workflow_guard
 
 REPO = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
 GUARD_START = datetime(2026, 11, 22, 3, 47, 17, tzinfo=timezone.utc)
+
+
+SEARCH_LIMIT = 1000
+SEARCH_PAGE_SIZE = 100
+SEARCH_QUERY = """
+query($searchQuery: String!, $cursor: String, $pageSize: Int!) {
+  search(type: ISSUE, query: $searchQuery, first: $pageSize, after: $cursor) {
+    issueCount
+    pageInfo { hasNextPage endCursor }
+    nodes {
+      ... on PullRequest {
+        number
+        title
+        baseRefName
+        mergedAt
+        headRefOid
+        labels(first: 100) { totalCount nodes { name } }
+      }
+    }
+  }
+}
+"""
+
+
+class MergedPull(NamedTuple):
+    number: int
+    title: str
+    base: str
+    merged_at: datetime
+    head_sha: str
+    labels: set[str]
 
 
 def code_span(value: str) -> str:
@@ -54,31 +84,82 @@ def parse_since(value: str) -> datetime:
     return parse_timestamp(value)
 
 
-def merged_pull_requests(repo: str, base_branch: str) -> list[dict[str, Any]]:
-    pulls = workflow_guard.paginated_entries(
-        f"repos/{repo}/pulls?state=closed&base={quote(base_branch, safe='')}&sort=updated&direction=desc"
-    )
-    result = []
-    for pull in pulls:
-        if not isinstance(pull, dict):
-            raise ValueError("Invalid pull request entry.")
-        number, title, merged_at, base, labels = (
-            pull.get("number"),
-            pull.get("title"),
-            pull.get("merged_at"),
-            pull.get("base"),
-            pull.get("labels"),
-        )
-        if type(number) is not int or not isinstance(title, str) or not isinstance(base, dict):
-            raise ValueError("Invalid pull request entry.")
-        if base.get("ref") != base_branch or not isinstance(labels, list):
-            raise ValueError("Invalid pull request entry.")
-        if merged_at is not None:
-            parse_timestamp(merged_at)
-        if any(not isinstance(label, dict) or not isinstance(label.get("name"), str) for label in labels):
+def parse_merged_pull(pull: object) -> MergedPull:
+    if not isinstance(pull, dict):
+        raise ValueError("Invalid pull request entry.")
+    number, title, base, head_sha = (pull.get(key) for key in ("number", "title", "baseRefName", "headRefOid"))
+    if (
+        type(number) is not int
+        or number < 1
+        or not isinstance(title, str)
+        or not isinstance(base, str)
+        or not base
+        or not isinstance(head_sha, str)
+        or not workflow_guard.COMMIT_SHA.fullmatch(head_sha)
+    ):
+        raise ValueError("Invalid pull request entry.")
+    merged_at = parse_timestamp(pull.get("mergedAt"))
+    labels = pull.get("labels")
+    nodes = workflow_guard.object_field(labels, "nodes")
+    count = workflow_guard.object_field(labels, "totalCount")
+    if not isinstance(nodes, list) or type(count) is not int or len(nodes) != count:
+        raise ValueError("Incomplete pull request labels.")
+    names: set[str] = set()
+    for label in nodes:
+        name = workflow_guard.object_field(label, "name")
+        if not isinstance(name, str) or not name or name in names:
             raise ValueError("Invalid pull request labels.")
-        result.append(pull)
-    return result
+        names.add(name)
+    return MergedPull(number, title, base, merged_at, head_sha, names)
+
+
+def merged_pull_requests(repo: str, start: datetime) -> list[MergedPull]:
+    # Search at second precision. The caller applies the exact digest window.
+    start_iso = start.isoformat(timespec="seconds").replace("+00:00", "Z")
+    flags = (
+        "-f",
+        f"query={SEARCH_QUERY}",
+        "-f",
+        f"searchQuery=repo:{repo} is:pr is:merged merged:>={start_iso}",
+        "-F",
+        f"pageSize={SEARCH_PAGE_SIZE}",
+    )
+    pulls: dict[int, MergedPull] = {}
+    cursors: set[str] = set()
+    cursor_flags: tuple[str, ...] = ()
+    expected_count = None
+    for _ in range(SEARCH_LIMIT // SEARCH_PAGE_SIZE):
+        response = workflow_guard.gh_api("graphql", *flags, *cursor_flags)
+        if not isinstance(response, dict) or "errors" in response:
+            raise ValueError("Invalid pull request search response.")
+        search = workflow_guard.object_field(response.get("data"), "search")
+        if not isinstance(search, dict):
+            raise ValueError("Invalid pull request search response.")
+        count, nodes, page_info = (search.get(key) for key in ("issueCount", "nodes", "pageInfo"))
+        if type(count) is not int or not 0 <= count <= SEARCH_LIMIT:
+            raise ValueError("Invalid pull request search count.")
+        if expected_count is None:
+            expected_count = count
+        if count != expected_count or not isinstance(nodes, list) or len(nodes) > SEARCH_PAGE_SIZE:
+            raise ValueError("Invalid pull request search page.")
+        for node in nodes:
+            pull = parse_merged_pull(node)
+            if pull.number in pulls:
+                raise ValueError("Duplicate pull request search entry.")
+            pulls[pull.number] = pull
+
+        has_next = workflow_guard.object_field(page_info, "hasNextPage")
+        if has_next is False and len(pulls) == expected_count:
+            return list(pulls.values())
+        cursor = workflow_guard.object_field(page_info, "endCursor")
+        if has_next is not True or len(pulls) >= expected_count or not nodes:
+            raise ValueError("Incomplete pull request search.")
+        if not isinstance(cursor, str) or not cursor or cursor in cursors:
+            raise ValueError("Pull request search cursor did not advance.")
+        cursors.add(cursor)
+        cursor_flags = ("-f", f"cursor={cursor}")
+
+    raise ValueError("Pull request search exceeded its page limit.")
 
 
 def approval_record(repo: str, head_sha: str, number: int, base: str, *, allow_legacy: bool) -> tuple[str, str] | None:
@@ -117,48 +198,48 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     now = datetime.now(timezone.utc)
-    start = now - timedelta(days=args.days)
     try:
+        start = now - timedelta(days=args.days)
         since = parse_since(args.since)
+    except (ValueError, OverflowError):
+        print("Invalid date range for --days or --since.", file=sys.stderr)
+        return 2
+
+    try:
         repository = workflow_guard.gh_api(f"repos/{args.repo}")
-        if not isinstance(repository, dict) or not isinstance(repository.get("default_branch"), str):
+        default_branch = workflow_guard.object_field(repository, "default_branch")
+        if not isinstance(default_branch, str) or not default_branch:
             raise ValueError("Invalid repository response.")
-        default_branch = repository["default_branch"]
-        branches = dict.fromkeys((default_branch, workflow_guard.RELEASE_BRANCH))
-        pulls = [pull for branch in branches for pull in merged_pull_requests(args.repo, branch)]
+        pulls = merged_pull_requests(args.repo, start)
         status_rows = []
         missing_rows = []
         excluded_before_cutoff = 0
         for pull in pulls:
-            merged_value = pull.get("merged_at")
-            if merged_value is None:
+            number, base, merged_at = pull.number, pull.base, pull.merged_at
+            if not start <= merged_at <= now or not workflow_guard.is_allowed_base(base, default_branch):
                 continue
-            merged_at = parse_timestamp(merged_value)
-            if not start <= merged_at <= now:
-                continue
-            number = pull["number"]
-            base = pull["base"]["ref"]
             paths, head_sha = workflow_guard.read_pull_request(args.repo, number, base)
+            if head_sha != pull.head_sha:
+                raise ValueError("Pull request head changed while building the digest.")
             protected = workflow_guard.protected_paths(paths)
             if not protected:
                 continue
             if merged_at <= since:
                 excluded_before_cutoff += 1
                 continue
-            label_names = {item["name"] for item in pull["labels"]}
             approval = approval_record(args.repo, head_sha, number, base, allow_legacy=base == default_branch)
             row = (
                 number,
-                pull["title"],
+                pull.title,
                 base,
                 merged_at.isoformat().replace("+00:00", "Z"),
                 ", ".join(code_span(path) for path in protected),
                 approval[0] if approval is not None else "no",
                 approval[1] if approval is not None else "none",
-                "yes" if workflow_guard.APPROVAL_LABEL in label_names else "no",
+                "yes" if workflow_guard.APPROVAL_LABEL in pull.labels else "no",
             )
             (status_rows if approval is not None else missing_rows).append(row)
-    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+    except (OSError, ValueError, OverflowError, KeyError, TypeError, subprocess.SubprocessError):
         print("Could not build a complete workflow approval digest.", file=sys.stderr)
         return 2
 

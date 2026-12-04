@@ -76,7 +76,7 @@ from a separate account.
 
 ## Approval digest
 
-Run `python scripts/workflow_approval_digest.py --repo OWNER/NAME` to print the last seven days of merges that changed protected paths on the default branch or `release/0.32`. The digest does not yet list merges into other release branches, so whoever audits approvals lists those by hand. Whoever audits approvals should run the script once a week. Use `--days N` to choose another range or `--since ISO-DATE-OR-DATETIME` to choose another cutoff. The digest lists the base branch, approval status timestamps, and label presence, then calls out protected changes without an approval status for audit. API failures stop the command with exit status 2 and no partial digest.
+Run `python scripts/workflow_approval_digest.py --repo OWNER/NAME` to print the last seven days of merges that changed protected paths on the default branch and every `release/x.y` base, including release branches deleted after the merge. Whoever audits approvals should run the script once a week. Use `--days N` to choose another range or `--since ISO-DATE-OR-DATETIME` to choose another cutoff. The digest lists the base branch, approval status timestamps, and label presence, then calls out protected changes without an approval status for audit. API failures stop the command with exit status 2 and no partial digest.
 
 ## Before making the check required
 
@@ -95,6 +95,4 @@ When a release maintenance branch closes, remove its ref from any shared
 ruleset's include list. Remove a ruleset only if it targets the retiring branch
 alone. Revert any Actions policy exception scoped only to that branch.
 The guard's admission rule covers every `release/x.y` branch, so it needs no
-edit when a maintenance branch opens or closes. Keep the branch on the
-audit's hand-listed release branches until a weekly audit has covered its
-last merge, then remove it.
+edit when a maintenance branch opens or closes.

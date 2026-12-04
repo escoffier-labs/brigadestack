@@ -1,0 +1,1 @@
+- Include all release branch bases in the workflow approval digest, even after branch deletion, and validate the completeness of GitHub search results.

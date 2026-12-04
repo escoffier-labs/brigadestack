@@ -92,8 +92,6 @@ PROTECTED_PATTERNS = (
     "verify/*",
 )
 APPROVAL_LABEL = "workflow-change-approved"
-# The approval digest still lists merges into this one release branch only.
-RELEASE_BRANCH = "release/0.32"
 RELEASE_BRANCH_PATTERN = re.compile(r"release/(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)")
 APPROVAL_DESCRIPTION = re.compile(
     r"pull request ([1-9][0-9]*) (approved|approval removed)(?: \[([0-9a-f]{64}):([1-9][0-9]*)\])?"
