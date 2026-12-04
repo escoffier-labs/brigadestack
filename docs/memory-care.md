@@ -4,7 +4,7 @@ Brigade memory care scans durable memory cards and tends them. The scan is local
 
 ## The memory loop
 
-Agent sessions write handoffs, and ingest files a handoff automatically only when its flags and the handoff's origin allow it. Everything else goes to the review inbox. After a successful ingest, tending drains that inbox: it resolves drafts that are already applied, retries transient failures and holds the rest with a recorded reason. The care scan reports cards that need refresh and never edits them.
+Agent sessions write handoffs, and ingest files a handoff automatically only when its flags and the handoff's origin allow it. Handoffs it does not file usually go to the review inbox. After a successful ingest, tending drains that inbox: it resolves drafts that are already applied, retries transient failures and keeps the rest with a recorded reason, marking trust or security problems for a person to check. The care scan reports cards that need refresh and never edits them.
 
 ```mermaid
 flowchart TD
@@ -14,7 +14,7 @@ flowchart TD
     D -->|"card action with<br/>--promote-cards"| E["Memory card"]
     D -->|"no-card action with<br/>--route-documents"| F["Document such as<br/>rules or learnings"]
     D -->|"otherwise"| G["Review inbox"]
-    G --> T["Tending resolves applied drafts,<br/>retries failures, holds the rest"]
+    G --> T["Tending resolves applied drafts,<br/>retries failures, keeps<br/>the rest with a reason"]
     E -->|"recalled in a later session"| A
     E --> H["memory care scan reports cards<br/>that need refresh"]
 ```
