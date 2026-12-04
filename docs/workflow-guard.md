@@ -78,7 +78,9 @@ from a separate account.
 
 Run `python scripts/workflow_approval_digest.py --repo OWNER/NAME` to print the last seven days of merges that changed protected paths. Coverage includes the repository's current default branch and every `release/x.y` base as recorded on each pull request, including release branches deleted after the merge. A merge into the default branch under an earlier name is omitted unless that name matches `release/x.y`.
 
-For the weekly audit, set a fixed `--since ISO-DATE-OR-DATETIME` cutoff and `--until ISO-DATETIME` end time, and choose `--days N` so the lookback from the time you run the command reaches the cutoff. For example, run `python scripts/workflow_approval_digest.py --repo OWNER/NAME --days 8 --since 2026-11-23T00:00:00Z --until 2026-11-30T00:00:00Z` shortly after that week ends. Choose an end time that passed several minutes ago. Search counts can only indicate completeness after GitHub's index has caught up. Rerun the same interval if a recent merge is missing. The digest lists the base branch, approval status timestamps, and label presence, then calls out protected changes without an approval status. API or count validation failures stop the command with exit status 2 and no partial digest.
+For the weekly audit, use fixed bounds. For example, run `python scripts/workflow_approval_digest.py --repo OWNER/NAME --since 2026-11-23T00:00:00Z --until 2026-11-30T00:00:00Z`. The digest excludes merges at the `--since` cutoff and includes merges at `--until`. To choose a day count instead, use `--days N`. The count looks back from `--until` or from the current time if you omit `--until`. Use either `--since` or `--days`.
+
+Choose an end time well in the past. While GitHub's index catches up, a recent merge can be missing even when the command exits 0. If the command exits 2 on a recent window, wait and rerun the same fixed interval. The digest lists the base branch, approval status timestamps, and label presence, then calls out protected changes without an approval status. API or count validation failures stop the command with exit status 2 and no partial digest.
 
 ## Before making the check required
 

@@ -116,11 +116,15 @@ def parse_merged_pull(pull: object) -> MergedPull:
     return MergedPull(number, title, base, merged_at, head_sha, names)
 
 
+def format_search_time(timestamp: datetime) -> str:
+    return timestamp.isoformat(timespec="seconds").replace("+00:00", "Z")
+
+
 def search_range(
     repo: str, start: datetime, end: datetime, request: Callable[..., object]
-) -> tuple[int, dict[int, MergedPull] | None]:
-    start_iso = start.isoformat(timespec="seconds").replace("+00:00", "Z")
-    end_iso = end.isoformat(timespec="seconds").replace("+00:00", "Z")
+) -> tuple[int, dict[int, MergedPull]]:
+    start_iso = format_search_time(start)
+    end_iso = format_search_time(end)
     flags = (
         "-f",
         f"query={SEARCH_QUERY}",
@@ -159,7 +163,7 @@ def search_range(
         if type(has_next) is not bool:
             raise ValueError("Invalid pull request search page.")
         if count > SEARCH_LIMIT:
-            return count, None
+            return count, pulls
         if has_next is False and len(pulls) == expected_count:
             return count, pulls
         cursor = workflow_guard.object_field(page_info, "endCursor")
@@ -184,9 +188,9 @@ def merged_pull_requests(repo: str, start: datetime, end: datetime) -> list[Merg
         return workflow_guard.gh_api("graphql", *flags)
 
     def collect(lower: datetime, upper: datetime) -> dict[int, MergedPull]:
-        count, pulls = search_range(repo, lower, upper, request)
-        if pulls is not None:
-            return pulls
+        count, observed = search_range(repo, lower, upper, request)
+        if count <= SEARCH_LIMIT:
+            return observed
 
         span = upper - lower
         if span < 2 * SEARCH_MIN_SPAN:
@@ -198,6 +202,8 @@ def merged_pull_requests(repo: str, start: datetime, end: datetime) -> list[Merg
             pulls.setdefault(number, pull)
         if len(pulls) != count:
             raise ValueError("Split pull request search count does not match its parent.")
+        if not observed.keys() <= pulls.keys():
+            raise ValueError("Split pull request search omitted a pull request from its parent.")
         return pulls
 
     # Partition at the API's second precision. The caller applies the exact digest window.
@@ -232,20 +238,27 @@ def table(rows: list[tuple[int, str, str, str, str, str, str, str]]) -> str:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo", required=True, metavar="OWNER/NAME")
-    parser.add_argument("--days", type=int, default=7)
-    parser.add_argument("--since", default=GUARD_START.isoformat().replace("+00:00", "Z"), metavar="ISO-DATE")
+    parser.add_argument("--days", type=int, help="Days to look back from the end (default: 7).")
+    parser.add_argument("--since", metavar="ISO-DATE", help="Exclusive start of the audit window.")
     parser.add_argument("--until", metavar="ISO-DATETIME", help="End of the audit window (default: current UTC time).")
     args = parser.parse_args(argv)
-    if not REPO.fullmatch(args.repo) or args.days < 1:
+    if not REPO.fullmatch(args.repo) or (args.days is not None and args.days < 1):
         print("Invalid repository or day range.", file=sys.stderr)
+        return 2
+    if args.since is not None and args.days is not None:
+        print("--since and --days cannot be used together.", file=sys.stderr)
         return 2
 
     now = datetime.now(timezone.utc)
     try:
-        start = now - timedelta(days=args.days)
-        since = parse_since(args.since)
         end = now if args.until is None else parse_timestamp(args.until)
-        if not start <= end <= now or end < since:
+        if args.since is None:
+            days = 7 if args.days is None else args.days
+            start = end - timedelta(days=days)
+            since = GUARD_START
+        else:
+            since = start = parse_since(args.since)
+        if not start < end <= now:
             raise ValueError("Window end is outside the date range.")
     except (ValueError, OverflowError):
         print("Invalid date range for --days, --since or --until.", file=sys.stderr)
@@ -289,9 +302,7 @@ def main(argv: list[str] | None = None) -> int:
         print("Could not build a complete workflow approval digest.", file=sys.stderr)
         return 2
 
-    begin = start.date().isoformat()
-    end_date = end.date().isoformat()
-    print(f"# Workflow approval digest: {begin} to {end_date} UTC")
+    print(f"# Workflow approval digest: {format_search_time(start)} to {format_search_time(end)} UTC")
     cutoff = since.isoformat().replace("+00:00", "Z")
     print(
         f"Cutoff: {cutoff}. Excluded {excluded_before_cutoff} merged protected pull request(s) in this date range because they merged at or before the cutoff."

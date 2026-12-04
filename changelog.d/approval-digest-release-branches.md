@@ -1,2 +1,2 @@
 - Include all release branch bases in the workflow approval digest, even after branch deletion, and validate the completeness of GitHub search results.
-- Set a fixed end time for the workflow approval digest with `--until`.
+- Set a fixed workflow approval digest window with `--since` and `--until`, or count back from the end with `--days`. Use either `--since` or `--days`.

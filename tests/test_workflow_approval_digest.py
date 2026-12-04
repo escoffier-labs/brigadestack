@@ -109,6 +109,7 @@ def fake_gh(
     search=None,
     window_days=7,
     window_end=NOW,
+    window_start=None,
 ):
     monkeypatch.setattr(workflow_approval_digest, "datetime", FrozenDateTime)
     release = "release/0.32"
@@ -116,7 +117,7 @@ def fake_gh(
     release_head = head_for(15)
     pulls = [*PULLS, *([release_pull] if include_release else []), *extra_pulls]
     search_calls = []
-    start = NOW - timedelta(days=window_days)
+    start = window_end - timedelta(days=window_days) if window_start is None else window_start
     query_prefix = "searchQuery=repo:example/project is:pr is:merged merged:"
     timestamp = r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z"
     expected_query = f"{query_prefix}{start:%Y-%m-%dT%H:%M:%SZ}..{window_end:%Y-%m-%dT%H:%M:%SZ}"
@@ -310,13 +311,17 @@ def test_digest_stops_at_search_page_bound(monkeypatch, capsys):
 
 @pytest.mark.parametrize("count", [2, 1001], ids=["count-mismatch", "search-cap"])
 def test_digest_rejects_an_incomplete_search_count(monkeypatch, capsys, count):
+    requests = []
     if count == 1001:
         busy_pulls = [pull_on(number, "main") for number in range(100, 100 + count)]
-        fake_gh(monkeypatch, search=window_search(busy_pulls, []))
+        fake_gh(monkeypatch, extra_pulls=busy_pulls, search=window_search(busy_pulls, requests))
     else:
         fake_gh(monkeypatch, search_pages={None: search_page([PULLS[0]], count=count)})
 
     assert_incomplete_digest(capsys)
+    if count == 1001:
+        lower, upper, _ = requests[-1]
+        assert timedelta(hours=1) <= upper - lower < timedelta(hours=2)
 
 
 @pytest.mark.parametrize("failed_cursor", [None, "one", "two"], ids=["first", "middle", "last"])
@@ -457,8 +462,8 @@ def test_digest_rejects_node_past_search_range_end(monkeypatch, capsys):
 
 
 def test_digest_uses_fixed_end_and_accepts_matching_split_counts(monkeypatch, capsys):
-    start = NOW - timedelta(days=7)
     end = NOW - timedelta(hours=12)
+    start = end - timedelta(days=7)
     midpoint = start + (end - start) / 2
     pulls = [
         {
@@ -475,8 +480,111 @@ def test_digest_uses_fixed_end_and_accepts_matching_split_counts(monkeypatch, ca
     assert workflow_approval_digest.main(argv) == 0
     assert requests == [(start, end, 1001)] + [(start, midpoint, 501)] * 6 + [(midpoint, end, 500)] * 5
     output = capsys.readouterr().out
-    assert f"to {end.date().isoformat()} UTC" in output
+    assert output.splitlines()[0] == (
+        f"# Workflow approval digest: {start:%Y-%m-%dT%H:%M:%SZ} to {end:%Y-%m-%dT%H:%M:%SZ} UTC"
+    )
     assert sorted(map(int, re.findall(r"^\| (\d+) \|", output, re.MULTILINE))) == list(range(100, 1101))
+
+
+def test_digest_searches_full_explicit_since_until_window(monkeypatch, capsys):
+    end = NOW - timedelta(hours=12)
+    start = end - timedelta(days=10)
+    at_cutoff = {**pull_on(16, "main"), "merged_at": start.isoformat()}
+    after_cutoff = {**pull_on(17, "main"), "merged_at": (start + timedelta(seconds=1)).isoformat()}
+    pulls = [at_cutoff, after_cutoff]
+    fake_gh(
+        monkeypatch,
+        extra_pulls=pulls,
+        search_pages={None: search_page(pulls, count=2)},
+        window_start=start,
+        window_end=end,
+    )
+
+    assert (
+        workflow_approval_digest.main(
+            ["--repo", "example/project", "--since", start.isoformat(), "--until", end.isoformat()]
+        )
+        == 0
+    )
+
+    output = capsys.readouterr().out
+    assert (
+        output.splitlines()[0]
+        == f"# Workflow approval digest: {start:%Y-%m-%dT%H:%M:%SZ} to {end:%Y-%m-%dT%H:%M:%SZ} UTC"
+    )
+    assert "| 16 |" not in output
+    assert "| 17 |" in output
+
+
+def test_digest_rejects_explicit_days_with_since(monkeypatch, capsys):
+    calls = fake_gh(monkeypatch)
+    since = (NOW - timedelta(days=1)).isoformat()
+
+    assert workflow_approval_digest.main(["--repo", "example/project", "--since", since, "--days", "7"]) == 2
+    captured = capsys.readouterr()
+    assert calls == []
+    assert captured.out == ""
+    assert "--since" in captured.err and "--days" in captured.err
+
+
+def test_digest_rejects_equal_since_and_until(monkeypatch, capsys):
+    end = NOW - timedelta(hours=1)
+    calls = fake_gh(monkeypatch, search_pages={None: search_page([], count=0)}, window_end=end)
+    date = end.isoformat()
+
+    assert workflow_approval_digest.main(["--repo", "example/project", "--since", date, "--until", date]) == 2
+    captured = capsys.readouterr()
+    assert calls == []
+    assert captured.out == ""
+    assert "Invalid date range" in captured.err
+
+
+def test_digest_anchors_days_on_until(monkeypatch, capsys):
+    end = NOW - timedelta(days=1)
+    start = end - timedelta(days=2)
+    pull = {**pull_on(16, "main"), "merged_at": (start + timedelta(hours=1)).isoformat()}
+    fake_gh(
+        monkeypatch,
+        extra_pulls=[pull],
+        search_pages={None: search_page([pull], count=1)},
+        window_start=start,
+        window_end=end,
+    )
+
+    assert workflow_approval_digest.main(["--repo", "example/project", "--days", "2", "--until", end.isoformat()]) == 0
+    output = capsys.readouterr().out
+    assert (
+        output.splitlines()[0]
+        == f"# Workflow approval digest: {start:%Y-%m-%dT%H:%M:%SZ} to {end:%Y-%m-%dT%H:%M:%SZ} UTC"
+    )
+    assert "| 16 |" in output
+
+
+def test_digest_rejects_split_missing_a_parent_pr_with_matching_counts(monkeypatch, capsys):
+    start = NOW - timedelta(days=7)
+    midpoint = start + (NOW - start) / 2
+    pulls = [
+        {
+            **pull_on(number, "main"),
+            "merged_at": (midpoint + timedelta(days=-1 if number < 601 else 1)).isoformat(),
+        }
+        for number in range(100, 1101)
+    ]
+    requests = []
+    pages = window_search(pulls, requests)
+
+    def search(query, cursor):
+        page = pages(query, cursor)
+        if len(requests) == 1:
+            node = page["data"]["search"]["nodes"][0]
+            node["number"] = 1101
+            node["headRefOid"] = head_for(1101)
+        return page
+
+    fake_gh(monkeypatch, extra_pulls=pulls, search=search)
+
+    assert_incomplete_digest(capsys)
+    assert requests == [(start, NOW, 1001)] + [(start, midpoint, 501)] * 6 + [(midpoint, NOW, 500)] * 5
 
 
 @pytest.mark.parametrize(
@@ -484,15 +592,16 @@ def test_digest_uses_fixed_end_and_accepts_matching_split_counts(monkeypatch, ca
     [
         (NOW - timedelta(hours=1), NOW - timedelta(hours=2)),
         (NOW - timedelta(days=1), NOW + timedelta(seconds=1)),
-        (NOW - timedelta(days=9), NOW - timedelta(days=8)),
+        (None, "0001-01-04T00:00:00Z"),
         (NOW - timedelta(days=1), "0001-01-01T00:00:00+01:00"),
     ],
-    ids=["before-since", "future", "before-start", "overflow"],
+    ids=["before-since", "future", "days-before-minimum", "overflow"],
 )
 def test_digest_rejects_invalid_until(monkeypatch, capsys, since, until):
     calls = fake_gh(monkeypatch)
     until_text = until if isinstance(until, str) else until.isoformat()
-    argv = ["--repo", "example/project", "--since", since.isoformat(), "--until", until_text]
+    lower_bound = ["--days", "7"] if since is None else ["--since", since.isoformat()]
+    argv = ["--repo", "example/project", *lower_bound, "--until", until_text]
 
     assert workflow_approval_digest.main(argv) == 2
     captured = capsys.readouterr()
