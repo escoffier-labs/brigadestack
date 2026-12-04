@@ -4,6 +4,8 @@
 
 ![Reviewed imports promote into memory handoff drafts](assets/handoff-promotion-flow.svg)
 
+For the whole loop from session start to memory care, see [the memory loop](memory-care.md#the-memory-loop).
+
 ## Commands
 
 ```bash

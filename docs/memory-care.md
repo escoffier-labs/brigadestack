@@ -2,6 +2,24 @@
 
 Brigade memory care scans durable memory cards and tends them. The scan is local and never edits cards. It detects cards that need review, writes findings and a refresh queue, and routes review tasks into the existing work inbox. Tending then retries pending hub operations, applies an allowlist of derived fixes, evaluates retirement eligibility, drains the review inbox and reports instruction budgets. Every automatic card change is recorded with undo. Tending runs when you call `memory care tend`, and a successful CLI ingest runs its inbox stage. It is not on a schedule unless you add one. See [Safe Fix Planning](#safe-fix-planning), [Boundary](#boundary) and [Tending](#tending).
 
+## The memory loop
+
+Memory care is the last step in a loop that starts and ends with an agent session. Ingest files a handoff automatically only when its flags and the handoff's origin allow it. Everything else waits in the review inbox for a person.
+
+```mermaid
+flowchart TD
+    A["Session start: work brief<br/>plus recalled memory"] --> B["Agent works"]
+    B --> C["brigade handoff draft lints<br/>and writes to an inbox"]
+    C --> D{"brigade ingest:<br/>can it file this handoff?"}
+    D -->|"card action with<br/>--promote-cards"| E["Memory card"]
+    D -->|"no-card action with<br/>--route-documents"| F["Document such as<br/>rules or learnings"]
+    D -->|"otherwise"| G["Review inbox<br/>for a person"]
+    E --> H["brigade memory care scans cards<br/>for staleness, evidence and links"]
+    H --> A
+```
+
+[Reviewed handoff promotion](handoff-promotion.md) covers how reviewed imports become handoff drafts, and its origin gate section covers which handoffs may file automatically.
+
 ## Commands
 
 ```bash
