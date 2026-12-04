@@ -1,0 +1,2 @@
+- Add opt-in read-only Hub memory access for eligible Linux direct workers, scoped to the repository admitted for each attempt.
+- Opted-in Linux worker memory grants now verify cleanup before retrying an interrupted dispatch.

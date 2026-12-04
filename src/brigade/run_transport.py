@@ -1156,6 +1156,32 @@ def dispatch(
             remote_disposition[0] = None
             if resume_session_id is None:
                 recording.prompt = selected_prompt
+            from . import run_worker_memory
+
+            require_worker_grant = (
+                roster.local_worker_memory_grant
+                and direct
+                and sys.platform == "linux"
+                and selected_agent.cli is not None
+                and not selected_agent.cli.startswith("codex-cloud:")
+                and _receipt_transport(selected_agent, appserver=appserver) == "cli"
+            )
+
+            if require_worker_grant:
+                try:
+                    if output_dir is None or cwd is None or run_id is None or remote_transport is None:
+                        raise run_worker_memory.LaunchRefusal(run_worker_memory.REFUSAL)
+                    run_worker_memory.finish_previous(output_dir, policy_workspace or cwd, run_id)
+                except run_worker_memory.LaunchRefusal:
+                    return agents.AgentResult(
+                        text="",
+                        ok=False,
+                        detail=run_worker_memory.REFUSAL,
+                        failure_phase="preflight",
+                        failure_kind="worker-memory-refused",
+                        requested_model=selected_agent.model,
+                    )
+
             attempt = None
             if on_dispatch_requested is not None:
                 try:
@@ -1177,37 +1203,61 @@ def dispatch(
                         transport=_receipt_transport(selected_agent, appserver=appserver),
                         requested_model=selected_agent.model,
                     )
+
+            def launch_local() -> agents.AgentResult:
+                if require_worker_grant:
+                    with run_worker_memory.authorize():
+                        return _invoke_external(selected_agent, selected_prompt, resume_session_id=resume_session_id)
+                return _invoke_external(selected_agent, selected_prompt, resume_session_id=resume_session_id)
+
             try:
-                # The fleet route is resolved before the model lease is entered.
-                # A remote or blocked route returns from here, so the source
-                # never leases a seat or calls a provider for work that another
-                # machine owns, and never silently falls back to origin.
-                dispatched = (
-                    remote_transport(selected_agent.name, assignment.task, selected_prompt)
-                    if remote_transport is not None
-                    else None
+                from contextlib import nullcontext
+
+                grant_context = (
+                    run_worker_memory.dispatch_authority(
+                        output_dir, policy_workspace or cwd, run_id, selected_agent.name, attempt
+                    )
+                    if require_worker_grant
+                    else nullcontext()
                 )
-                if dispatched is not None:
-                    remote_disposition[0] = dispatched.receipt()
-                    result = _remote_agent_result(dispatched)
-                elif model_lease is None:
-                    result = _invoke_external(selected_agent, selected_prompt, resume_session_id=resume_session_id)
-                else:
-                    with model_lease(selected_agent) as lease_error:
-                        if lease_error is not None:
-                            result = agents.AgentResult(
-                                text="",
-                                ok=False,
-                                detail=lease_error,
-                                failure_phase="preflight",
-                                failure_kind="fleet-model-policy",
-                                transport=_receipt_transport(selected_agent, appserver=appserver),
-                                requested_model=selected_agent.model,
-                            )
-                        else:
-                            result = _invoke_external(
-                                selected_agent, selected_prompt, resume_session_id=resume_session_id
-                            )
+                with grant_context:
+                    # The fleet route is resolved before the model lease is entered.
+                    # A remote or blocked route returns from here, so the source
+                    # never leases a seat or calls a provider for work that another
+                    # machine owns, and never silently falls back to origin.
+                    dispatched = (
+                        remote_transport(selected_agent.name, assignment.task, selected_prompt)
+                        if remote_transport is not None
+                        else None
+                    )
+                    if dispatched is not None:
+                        remote_disposition[0] = dispatched.receipt()
+                        result = _remote_agent_result(dispatched)
+                    elif model_lease is None:
+                        result = launch_local()
+                    else:
+                        with model_lease(selected_agent) as lease_error:
+                            if lease_error is not None:
+                                result = agents.AgentResult(
+                                    text="",
+                                    ok=False,
+                                    detail=lease_error,
+                                    failure_phase="preflight",
+                                    failure_kind="fleet-model-policy",
+                                    transport=_receipt_transport(selected_agent, appserver=appserver),
+                                    requested_model=selected_agent.model,
+                                )
+                            else:
+                                result = launch_local()
+            except run_worker_memory.LaunchRefusal:
+                result = agents.AgentResult(
+                    text="",
+                    ok=False,
+                    detail=run_worker_memory.REFUSAL,
+                    failure_phase="preflight",
+                    failure_kind="worker-memory-refused",
+                    requested_model=selected_agent.model,
+                )
             except BaseException:
                 if attempt is not None and on_dispatch_failed is not None:
                     on_dispatch_failed(selected_agent, attempt)

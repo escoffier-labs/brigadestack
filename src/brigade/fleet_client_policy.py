@@ -329,6 +329,7 @@ def route_work(
     override_reason: str | None = None,
     work_id: str | None = None,
     decision_id: str | None = None,
+    worker_authority: tuple[str, str] | None = None,
 ) -> dict[str, Any]:
     body: dict[str, Any] = {
         "action": "route",
@@ -348,6 +349,10 @@ def route_work(
         body["work_id"] = work_id
     if decision_id:
         body["decision_id"] = decision_id
+    if worker_authority is not None:
+        hub, token = worker_authority
+        body["worker_memory"] = True
+        return _checked(*_request("POST", "/policy", token=token, hub_url=hub, body=body))
     return post_policy(body, admin=False)
 
 

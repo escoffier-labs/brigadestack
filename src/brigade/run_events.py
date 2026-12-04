@@ -130,6 +130,21 @@ EVENT_TYPES: dict[str, frozenset[str]] = {
             "attestation_path",
         }
     ),
+    "run.worker-memory.cleanup": frozenset(
+        {
+            "phase",
+            "hub",
+            "node_id",
+            "enrolled_at",
+            "seat",
+            "attempt",
+            "decision_id",
+            "selected_seat",
+            "admission_id",
+            "delivery_name",
+            "ended_ms",
+        }
+    ),
     "run.recovery.started": frozenset({"detail"}),
     "run.recovery.completed": frozenset({"detail"}),
     "run.completed": frozenset({"status", "detail"}),

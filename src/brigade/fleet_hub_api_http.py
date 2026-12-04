@@ -442,4 +442,11 @@ def _post_policy(
         message = "the admin token may not resolve or prepare policy: " + _ADMIN_WRITE_HINT
         request._send_json(403, {"error": {"code": "auth-failed", "message": message}})
         return None
-    return fleet_hub_policy_api.handle_policy(conn, parsed, caller_node=caller_node, is_admin=is_admin)
+    generation = None
+    if caller_node is not None and (action == "worker-route-proof" or action == "route" and "worker_memory" in parsed):
+        presented = request._bearer()
+        if presented is not None:
+            generation = _hub.hash_node_token(presented)
+    return fleet_hub_policy_api.handle_policy(
+        conn, parsed, caller_node=caller_node, is_admin=is_admin, node_generation=generation
+    )

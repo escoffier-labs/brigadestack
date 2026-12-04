@@ -18,9 +18,11 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Mapping, Sequence
 
 from . import fleet_hub, fleet_hub_policy, fleet_policy, fleet_quota, fleet_status_sessions, task_roles
+from . import fleet_hub_worker_route as worker_route
 from .fleet_center_links import validate_center_url
 from .fleet_hub import FleetHubConflict, FleetHubError, FleetHubForbidden
 from .fleet_hub_status import machine_center_urls, store_machine_center_url
+from .fleet_hub_worker_route import worker_route_proof as worker_route_proof
 from .fleet_model_roster import canonical_json
 
 
@@ -540,21 +542,6 @@ def _chain(start: str | None, records: Mapping[str, Any], field: str) -> list[st
     return ordered
 
 
-def _request_digest(request: Mapping[str, Any]) -> str:
-    material = {
-        "consumer": request.get("consumer"),
-        "repo_identity": request.get("repo_identity"),
-        "session_id": request.get("session_id"),
-        "origin": request.get("origin"),
-        "workload": request.get("workload"),
-        "machine": request.get("machine"),
-        "seat": request.get("seat"),
-        "override_reason": request.get("override_reason"),
-        "work_id": request.get("work_id"),
-    }
-    return "sha256:" + hashlib.sha256(canonical_json(material).encode("ascii")).hexdigest()
-
-
 def _parse_route_request(raw: Any) -> dict[str, Any]:
     if not isinstance(raw, Mapping):
         raise FleetHubError("fleet routing request must be a JSON object")
@@ -569,11 +556,15 @@ def _parse_route_request(raw: Any) -> dict[str, Any]:
         "override_reason",
         "work_id",
         "decision_id",
+        "worker_memory",
     }
     unknown = sorted(set(raw).difference(allowed))
     if unknown:
         raise FleetHubError(f"unknown fleet routing field(s): {', '.join(unknown)}")
-    return {
+    worker_memory = raw.get("worker_memory", False)
+    if not isinstance(worker_memory, bool):
+        raise FleetHubError("invalid worker memory routing request")
+    parsed = {
         "consumer": _bounded(raw.get("consumer"), "consumer"),
         "repo_identity": _bounded(raw.get("repo_identity"), "repo_identity", required=False),
         "session_id": _bounded(raw.get("session_id"), "session_id"),
@@ -585,6 +576,7 @@ def _parse_route_request(raw: Any) -> dict[str, Any]:
         "work_id": _bounded(raw.get("work_id"), "work_id", required=False),
         "decision_id": _bounded(raw.get("decision_id"), "decision_id", required=False),
     }
+    return {**parsed, "worker_memory": True} if worker_memory else parsed
 
 
 def _candidate(
@@ -841,7 +833,7 @@ def _store_decision(
                 session_id=request["session_id"],
                 generation=generation,
             ),
-            _request_digest(request),
+            worker_route.request_digest(request),
             generation,
             current["revision"],
             current["digest"],
@@ -857,7 +849,7 @@ def _store_decision(
             reservation_id,
             reason,
             override_reason,
-            _dump_json(dict(request)),
+            _dump_json({key: value for key, value in request.items() if key != "worker_memory"}),
             _dump_json(payload),
             payload["created_at"],
         ),
@@ -1153,7 +1145,9 @@ def _collect_candidates(
     return candidates, eligible, selected_row, None
 
 
-def route(conn: sqlite3.Connection, request: Any, caller_node: str) -> dict[str, Any]:
+def route(
+    conn: sqlite3.Connection, request: Any, caller_node: str, *, node_generation: str | None = None
+) -> dict[str, Any]:
     """Select a machine/seat under the current policy, or record a structured denial."""
     ensure_schema(conn)
     parsed = _parse_route_request(request)
@@ -1175,6 +1169,7 @@ def route(conn: sqlite3.Connection, request: Any, caller_node: str) -> dict[str,
 
             if validate_repo_identity(parsed["repo_identity"]) is None:
                 raise FleetHubError("repo_identity must be a credential-free canonical id")
+        enrollment, worker_attempt = worker_route.authorize_attempt(conn, parsed, caller, node_generation)
         if parsed["decision_id"]:
             payload = _revalidate(conn, parsed, caller)
             if opened:
@@ -1186,13 +1181,17 @@ def route(conn: sqlite3.Connection, request: Any, caller_node: str) -> dict[str,
             consumer=parsed.get("consumer"),
             repo_identity=parsed.get("repo_identity"),
         )
-        digest = _request_digest(parsed)
+        digest = worker_route.request_digest(parsed)
         generation = 0
         if existing is not None:
             if existing["_origin_node"] != caller:
                 raise FleetHubForbidden("session key is owned by another node")
             if existing["_request_digest"] != digest:
                 raise FleetHubConflict("request-conflict: session already has a different routing request")
+            if worker_attempt is not None:
+                if opened:
+                    conn.commit()
+                return _public(existing)
             live = _reservation_live(conn, existing.get("_reservation_id"), now=now)
             if existing.get("selected") and live is not None and live["state"] != "released":
                 expires = _parse_stamp(live.get("expires_at"))
@@ -1400,6 +1399,22 @@ def route(conn: sqlite3.Connection, request: Any, caller_node: str) -> dict[str,
             generation=generation,
             task_role=task_role,
         )
+        if worker_attempt is not None and node_id == caller and selected_row["machine"] == parsed["origin"]:
+            worker_route.prebind(
+                conn,
+                parsed,
+                document,
+                caller,
+                worker_attempt,
+                selected_row,
+                decision_id,
+                enrollment,
+                node_generation,
+                now,
+                expires_at,
+                _parse_stamp,
+                _mint,
+            )
         if opened:
             conn.commit()
         return payload

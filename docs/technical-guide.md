@@ -313,6 +313,8 @@ It is intentionally bounded: two orchestrator calls plus the worker calls in the
 
 With a Fleet `impl` preference, naming any roster seat in task prose suppresses the default worker pin and leaves planning to the orchestrator. This includes the new default seat name `orchestrator`, even in a task such as "Fix the orchestrator module". Use an explicit `--worker SEAT` when you want direct dispatch regardless of the task wording.
 
+Set the top-level roster option `local_worker_memory_grant = true` to require a Hub admission for Linux direct CLI workers. The Hub must authorize the enrolled node and repository. An admitted worker receives short-lived, read-only access to that repository’s Hub memory. If admission or credential delivery fails, the worker does not start. The setting defaults to `false`, which preserves standalone direct launches.
+
 Hard run-budget ceilings (`wall_clock_seconds`, `worker_dispatch_count`) apply
 only when a run persists `run_budget` or `verification_contract.budget` (#593).
 Operators can supply a versioned JSON declaration with `--run-budget PATH` on

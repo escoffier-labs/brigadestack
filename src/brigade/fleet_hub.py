@@ -726,6 +726,8 @@ def _apply_schema(
     fleet_hub_identity.ensure_schema(conn)
     fleet_hub_findings.ensure_schema(conn)
     fleet_hub_status_projection.ensure_schema(conn)
+
+    conn.execute(fleet_hub_schema_repair.WORKER_MEMORY_ADMISSIONS_DDL)
     conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
 
 

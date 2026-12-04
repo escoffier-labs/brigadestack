@@ -3173,9 +3173,11 @@ _TERMINAL_LIFECYCLE_EVENT_TYPES = _TERMINAL_BRANCH_EVENT_TYPES
 
 
 def _lifecycle_event_record(event: Any) -> dict[str, object]:
-    from . import run_event_cursor
+    from . import run_event_cursor, run_worker_memory_recovery
 
     payload = event.to_dict()
+    if event.event_type == run_worker_memory_recovery.EVENT:
+        payload["payload"] = {}
     payload["cursor"] = run_event_cursor.encode(
         run_event_cursor.DecodedCursor(
             schema=run_event_cursor.SUPPORTED_SCHEMA,

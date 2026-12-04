@@ -1272,6 +1272,12 @@ def run_agent(
         child_env = dict(os.environ)
         child_env.update(overrides)
 
+    from . import run_worker_memory
+
+    grant_path = run_worker_memory.active_path.get()
+    if grant_path is not None:
+        child_env = run_worker_memory.environment(child_env if child_env is not None else dict(os.environ), grant_path)
+
     executable_path = None
     if resolved_overrides is not None and "PATH" in resolved_overrides:
         assert child_env is not None

@@ -185,6 +185,12 @@ def main(argv=None) -> int:
     if func is None:
         parser.error(f"unknown command: {args.command}")
         return 2
+    from .. import run_worker_memory
+
+    if run_worker_memory.worker_mode():
+        if args.command == "memory":
+            return run_worker_memory.dispatch(args)
+        return run_worker_memory.refuse(args)
     if args.command == "fleet" and args.fleet_command == "keys" and args.keys_command in {"init", "show", "rotate"}:
         # Offline custody must not persist global diagnostics or launch an
         # update refresh, including after invalid scope or a lost return.

@@ -1739,6 +1739,217 @@
           }
         },
         "sql": "CREATE TABLE work_edges (edge_id TEXT PRIMARY KEY, source_work_id TEXT NOT NULL REFERENCES work_items(work_id) ON DELETE RESTRICT, target_work_id TEXT NOT NULL REFERENCES work_items(work_id) ON DELETE RESTRICT, edge_type TEXT NOT NULL, created_at TEXT NOT NULL, UNIQUE (source_work_id, target_work_id, edge_type))"
+      },
+      "worker_memory_admissions": {
+        "autoincrement": false,
+        "checks": [],
+        "column_order": [
+          "admission_id",
+          "decision_id",
+          "run_id",
+          "attempt_id",
+          "node_id",
+          "enrolled_at",
+          "generation",
+          "repo",
+          "deadline_ms",
+          "created_ms",
+          "grant_digest",
+          "issued_ms",
+          "expires_ms",
+          "ended_ms"
+        ],
+        "columns": [
+          [
+            "admission_id",
+            "TEXT",
+            1,
+            null,
+            1,
+            0
+          ],
+          [
+            "attempt_id",
+            "TEXT",
+            1,
+            null,
+            0,
+            0
+          ],
+          [
+            "created_ms",
+            "INTEGER",
+            1,
+            null,
+            0,
+            0
+          ],
+          [
+            "deadline_ms",
+            "INTEGER",
+            1,
+            null,
+            0,
+            0
+          ],
+          [
+            "decision_id",
+            "TEXT",
+            1,
+            null,
+            0,
+            0
+          ],
+          [
+            "ended_ms",
+            "INTEGER",
+            0,
+            null,
+            0,
+            0
+          ],
+          [
+            "enrolled_at",
+            "TEXT",
+            1,
+            null,
+            0,
+            0
+          ],
+          [
+            "expires_ms",
+            "INTEGER",
+            0,
+            null,
+            0,
+            0
+          ],
+          [
+            "generation",
+            "TEXT",
+            1,
+            null,
+            0,
+            0
+          ],
+          [
+            "grant_digest",
+            "TEXT",
+            0,
+            null,
+            0,
+            0
+          ],
+          [
+            "issued_ms",
+            "INTEGER",
+            0,
+            null,
+            0,
+            0
+          ],
+          [
+            "node_id",
+            "TEXT",
+            1,
+            null,
+            0,
+            0
+          ],
+          [
+            "repo",
+            "TEXT",
+            1,
+            null,
+            0,
+            0
+          ],
+          [
+            "run_id",
+            "TEXT",
+            1,
+            null,
+            0,
+            0
+          ]
+        ],
+        "foreign_keys": [],
+        "indexes": {
+          "sqlite_autoindex_worker_memory_admissions_1": {
+            "columns": [
+              [
+                0,
+                "admission_id",
+                0,
+                "BINARY",
+                1
+              ],
+              [
+                1,
+                null,
+                0,
+                "BINARY",
+                0
+              ]
+            ],
+            "origin": "pk",
+            "partial": 0,
+            "sql": "",
+            "unique": 1
+          },
+          "sqlite_autoindex_worker_memory_admissions_2": {
+            "columns": [
+              [
+                0,
+                "grant_digest",
+                0,
+                "BINARY",
+                1
+              ],
+              [
+                1,
+                null,
+                0,
+                "BINARY",
+                0
+              ]
+            ],
+            "origin": "u",
+            "partial": 0,
+            "sql": "",
+            "unique": 1
+          },
+          "sqlite_autoindex_worker_memory_admissions_3": {
+            "columns": [
+              [
+                0,
+                "decision_id",
+                0,
+                "BINARY",
+                1
+              ],
+              [
+                1,
+                "attempt_id",
+                0,
+                "BINARY",
+                1
+              ],
+              [
+                2,
+                null,
+                0,
+                "BINARY",
+                0
+              ]
+            ],
+            "origin": "u",
+            "partial": 0,
+            "sql": "",
+            "unique": 1
+          }
+        },
+        "sql": "CREATE TABLE worker_memory_admissions (admission_id TEXT NOT NULL PRIMARY KEY, decision_id TEXT NOT NULL, run_id TEXT NOT NULL, attempt_id TEXT NOT NULL, node_id TEXT NOT NULL, enrolled_at TEXT NOT NULL, generation TEXT NOT NULL, repo TEXT NOT NULL, deadline_ms INTEGER NOT NULL, created_ms INTEGER NOT NULL, grant_digest TEXT UNIQUE, issued_ms INTEGER, expires_ms INTEGER, ended_ms INTEGER, UNIQUE (decision_id, attempt_id))"
       }
     },
     "triggers": {
@@ -34762,6 +34973,219 @@
           }
         },
         "sql": "CREATE TABLE work_sync_cursors (adapter_id TEXT PRIMARY KEY, source_type TEXT NOT NULL, owner_node TEXT NOT NULL, cursor TEXT, last_success_at TEXT, last_error_code TEXT, updated_at TEXT NOT NULL)"
+      }
+    ],
+    "worker_memory_admissions": [
+      {
+        "autoincrement": false,
+        "checks": [],
+        "column_order": [
+          "admission_id",
+          "decision_id",
+          "run_id",
+          "attempt_id",
+          "node_id",
+          "enrolled_at",
+          "generation",
+          "repo",
+          "deadline_ms",
+          "created_ms",
+          "grant_digest",
+          "issued_ms",
+          "expires_ms",
+          "ended_ms"
+        ],
+        "columns": [
+          [
+            "admission_id",
+            "TEXT",
+            1,
+            null,
+            1,
+            0
+          ],
+          [
+            "attempt_id",
+            "TEXT",
+            1,
+            null,
+            0,
+            0
+          ],
+          [
+            "created_ms",
+            "INTEGER",
+            1,
+            null,
+            0,
+            0
+          ],
+          [
+            "deadline_ms",
+            "INTEGER",
+            1,
+            null,
+            0,
+            0
+          ],
+          [
+            "decision_id",
+            "TEXT",
+            1,
+            null,
+            0,
+            0
+          ],
+          [
+            "ended_ms",
+            "INTEGER",
+            0,
+            null,
+            0,
+            0
+          ],
+          [
+            "enrolled_at",
+            "TEXT",
+            1,
+            null,
+            0,
+            0
+          ],
+          [
+            "expires_ms",
+            "INTEGER",
+            0,
+            null,
+            0,
+            0
+          ],
+          [
+            "generation",
+            "TEXT",
+            1,
+            null,
+            0,
+            0
+          ],
+          [
+            "grant_digest",
+            "TEXT",
+            0,
+            null,
+            0,
+            0
+          ],
+          [
+            "issued_ms",
+            "INTEGER",
+            0,
+            null,
+            0,
+            0
+          ],
+          [
+            "node_id",
+            "TEXT",
+            1,
+            null,
+            0,
+            0
+          ],
+          [
+            "repo",
+            "TEXT",
+            1,
+            null,
+            0,
+            0
+          ],
+          [
+            "run_id",
+            "TEXT",
+            1,
+            null,
+            0,
+            0
+          ]
+        ],
+        "foreign_keys": [],
+        "indexes": {
+          "sqlite_autoindex_worker_memory_admissions_1": {
+            "columns": [
+              [
+                0,
+                "admission_id",
+                0,
+                "BINARY",
+                1
+              ],
+              [
+                1,
+                null,
+                0,
+                "BINARY",
+                0
+              ]
+            ],
+            "origin": "pk",
+            "partial": 0,
+            "sql": "",
+            "unique": 1
+          },
+          "sqlite_autoindex_worker_memory_admissions_2": {
+            "columns": [
+              [
+                0,
+                "grant_digest",
+                0,
+                "BINARY",
+                1
+              ],
+              [
+                1,
+                null,
+                0,
+                "BINARY",
+                0
+              ]
+            ],
+            "origin": "u",
+            "partial": 0,
+            "sql": "",
+            "unique": 1
+          },
+          "sqlite_autoindex_worker_memory_admissions_3": {
+            "columns": [
+              [
+                0,
+                "decision_id",
+                0,
+                "BINARY",
+                1
+              ],
+              [
+                1,
+                "attempt_id",
+                0,
+                "BINARY",
+                1
+              ],
+              [
+                2,
+                null,
+                0,
+                "BINARY",
+                0
+              ]
+            ],
+            "origin": "u",
+            "partial": 0,
+            "sql": "",
+            "unique": 1
+          }
+        },
+        "sql": "CREATE TABLE worker_memory_admissions (admission_id TEXT NOT NULL PRIMARY KEY, decision_id TEXT NOT NULL, run_id TEXT NOT NULL, attempt_id TEXT NOT NULL, node_id TEXT NOT NULL, enrolled_at TEXT NOT NULL, generation TEXT NOT NULL, repo TEXT NOT NULL, deadline_ms INTEGER NOT NULL, created_ms INTEGER NOT NULL, grant_digest TEXT UNIQUE, issued_ms INTEGER, expires_ms INTEGER, ended_ms INTEGER, UNIQUE (decision_id, attempt_id))"
       }
     ]
   }

@@ -842,6 +842,7 @@ def parse_memory(raw: Any) -> dict[str, Any]:
             "evidence_freshness_seconds",
             "retrieval_eval",
             "rollback_watch_seconds",
+            "local_worker_reads",
         ),
         "memory",
     )
@@ -849,6 +850,24 @@ def parse_memory(raw: Any) -> dict[str, Any]:
         raise FleetPolicyError("fleet policy memory.auto_apply must be a boolean")
     parsed: dict[str, Any] = {"auto_apply": body.get("auto_apply", False)}
     # Do not add defaults to older documents, preserving their canonical digest.
+    if "local_worker_reads" in body:
+        from .fleet_node_projects import normalize_repo_key
+
+        by_node = _records(body["local_worker_reads"], "memory.local_worker_reads")
+        local_worker_reads = {}
+        for node, entry in sorted(by_node.items()):
+            _identity(node, "memory.local_worker_reads node")
+            _reject_unknown(entry, ("repositories",), "memory.local_worker_reads")
+            repos = entry.get("repositories")
+            if not isinstance(repos, list) or not repos or len(repos) > MAX_LIST_ITEMS:
+                raise FleetPolicyError("fleet policy memory.local_worker_reads requires a bounded repository list")
+            canonical = [normalize_repo_key(repo) for repo in repos]
+            if any(
+                key is None or len(key) > 200 or key != original for key, original in zip(canonical, repos, strict=True)
+            ):
+                raise FleetPolicyError("fleet policy memory.local_worker_reads requires canonical repository keys")
+            local_worker_reads[node] = {"repositories": sorted(set(repos))}
+        parsed["local_worker_reads"] = local_worker_reads
     if "rollback_watch_seconds" in body:
         window = body["rollback_watch_seconds"]
         if type(window) is not int or not 1 <= window <= 604800:

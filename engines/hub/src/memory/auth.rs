@@ -21,6 +21,7 @@ pub const RIGHTS: &[&str] = &[
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Credential {
     Admin,
+    Worker { digest: String },
     Node { id: String, digest: String },
     Principal { id: String, digest: String },
 }
@@ -28,12 +29,14 @@ impl Credential {
     pub fn principal(&self) -> &str {
         match self {
             Credential::Admin => ADMIN,
+            Credential::Worker { .. } => "worker",
             Credential::Node { id, .. } | Credential::Principal { id, .. } => id,
         }
     }
     pub fn class(&self) -> &'static str {
         match self {
             Credential::Admin => "admin",
+            Credential::Worker { .. } => "worker",
             Credential::Node { .. } => "node",
             Credential::Principal { .. } => "principal",
         }
@@ -102,6 +105,7 @@ pub fn still_valid<T: ReadTx + ?Sized>(
 ) -> rusqlite::Result<Result<(), Reply>> {
     let digest = match credential {
         Credential::Admin => return Ok(Ok(())),
+        Credential::Worker { .. } => return Ok(Err(unauthorized("unauthorized"))),
         Credential::Node { digest, .. } | Credential::Principal { digest, .. } => digest,
     };
     Ok(match resolve(hub, digest, admin)? {

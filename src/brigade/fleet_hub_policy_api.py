@@ -33,6 +33,7 @@ NODE_ACTIONS = frozenset(
         "prepare",
         "acknowledge",
         "route",
+        "worker-route-proof",
         "work-next",
         "place",
         "reservation-accept",
@@ -662,6 +663,7 @@ def handle_policy(
     *,
     caller_node: str | None,
     is_admin: bool,
+    node_generation: str | None = None,
 ) -> tuple[int, dict[str, Any]]:
     """Dispatch one POST /policy action. Tokens are never included in the body."""
     body = _require_mapping(raw)
@@ -820,7 +822,15 @@ def handle_policy(
             if caller_node is None:
                 raise _error("auth-failed", "a node token is required to route", status=403)
             routed = {key: value for key, value in body.items() if key != "action"}
-            status_payload = (200, fleet_hub_routing.public_route(fleet_hub_routing.route(conn, routed, caller_node)))
+            status_payload = (
+                200,
+                fleet_hub_routing.public_route(
+                    fleet_hub_routing.route(conn, routed, caller_node, node_generation=node_generation)
+                ),
+            )
+        elif action == "worker-route-proof":
+            assert caller_node is not None
+            status_payload = (200, fleet_hub_routing.worker_route_proof(conn, body, caller_node, node_generation))
         elif action == "reservation-accept":
             assert caller_node is not None
             status_payload = (200, _accept_reservation(conn, body, caller_node))

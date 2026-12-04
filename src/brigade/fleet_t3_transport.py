@@ -228,6 +228,7 @@ def resolve_route(
     machine_override: str | None = None,
     override_reason: str | None = None,
     work_id: str | None = None,
+    worker_authority: tuple[str, str] | None = None,
 ) -> RouteResolution:
     """Ask the central routing authority where this seat's work runs.
 
@@ -270,6 +271,7 @@ def resolve_route(
             seat=seat if machine_override or override_reason else None,
             override_reason=override_reason,
             work_id=work_id,
+            **({"worker_authority": worker_authority} if worker_authority is not None else {}),
         )
     except FleetPolicyClientError as exc:
         return RouteResolution(
@@ -879,10 +881,15 @@ class SourceTransport:
     def parent_request_id(self, seat: str) -> str:
         return f"brigade-run:{self.run_id}:{seat}"
 
-    def resolve(self, seat: str) -> RouteResolution:
+    def resolve(
+        self, seat: str, *, dispatch_attempt: int | None = None, worker_authority: tuple[str, str] | None = None
+    ) -> RouteResolution:
+        session_id = self.session_id(seat)
+        if dispatch_attempt is not None:
+            session_id = f"{session_id}:{dispatch_attempt}"
         return resolve_route(
             seat=seat,
-            session_id=self.session_id(seat),
+            session_id=session_id,
             workload=self.workload,
             repo_identity=self.repo_identity,
             node_id=self.node_id,
@@ -890,11 +897,21 @@ class SourceTransport:
             policy_client=self.policy_client,
             machine_override=self.machine_override,
             override_reason=self.override_reason,
+            worker_authority=worker_authority,
         )
 
     def __call__(self, seat: str, task: str, prompt: str) -> RemoteDispatch | None:
         self.client.check_cancellation()
-        resolution = self.resolve(seat)
+        from . import run_worker_memory
+
+        grant = run_worker_memory.route_context.get()
+        resolution = (
+            self.resolve(seat, dispatch_attempt=grant.attempt, worker_authority=grant.route_authority)
+            if grant is not None
+            else self.resolve(seat)
+        )
+        if grant is not None:
+            grant.routed(resolution.decision_id, resolution.seat, local=resolution.route == ROUTE_ORIGIN)
         self.client.check_cancellation()
         if resolution.route == ROUTE_ORIGIN:
             return None

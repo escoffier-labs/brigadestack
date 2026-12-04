@@ -111,6 +111,9 @@ use crate::{
     writer::{Arbiter, ReadTx, worker},
 };
 pub use auth::Credential;
+mod worker_grant;
+pub use worker_grant::PREFIX as WORKER_TOKEN_PREFIX;
+
 use ops::{Action, Base, Prepared, error};
 use rusqlite::types::Value;
 use scan::{Scan, Scanner};
@@ -172,6 +175,8 @@ pub struct Options {
 }
 
 pub struct Store {
+    worker_hub_path: PathBuf,
+    worker_turn: tokio::sync::Mutex<()>,
     writer: writer::Writer,
     arbiter: Arc<Arbiter>,
     readers: ReaderPool,
@@ -288,7 +293,7 @@ impl Store {
         let dense = Arc::new(dense::Index::default());
         let mut config = writer::Config::new(
             options.memory.clone(),
-            options.hub,
+            options.hub.clone(),
             options.admin_digest.clone(),
         );
         config.hook = options.hook;
@@ -304,6 +309,8 @@ impl Store {
         let proposal_cursors = Arc::new(proposal_cursor::Cursors::new(&options.admin_digest));
         let read_stats_cursors = Arc::new(read_stats::cursors(&options.admin_digest));
         Ok(Self {
+            worker_hub_path: options.hub,
+            worker_turn: tokio::sync::Mutex::new(()),
             writer,
             arbiter: options.arbiter,
             readers,
@@ -983,6 +990,14 @@ impl Store {
     /// cannot turn a memory request into `credential-lookup`.
     pub async fn authenticate(&self, token: &str) -> Result<Credential, Reply> {
         let digest = ids::sha256_hex(token.as_bytes());
+        if token.starts_with(WORKER_TOKEN_PREFIX)
+            && !bool::from(subtle::ConstantTimeEq::ct_eq(
+                digest.as_bytes(),
+                self.admin.as_bytes(),
+            ))
+        {
+            return Ok(Credential::Worker { digest });
+        }
         let admin = self.admin.clone();
         match self
             .lookups
@@ -1041,8 +1056,10 @@ impl Store {
         .await
     }
     pub async fn handle(&self, credential: &Credential, body: &[u8]) -> Reply {
-        if let Some(refusal) = self.verifier_refusal(credential).await {
-            return refusal;
+        if !matches!(credential, Credential::Worker { .. }) {
+            if let Some(refusal) = self.verifier_refusal(credential).await {
+                return refusal;
+            }
         }
         let raw: Json = match serde_json::from_slice(body) {
             Ok(v) => v,
@@ -1052,6 +1069,19 @@ impl Store {
             return invalid("body must be a JSON object");
         };
         let action = map.get("action").and_then(Json::as_str).unwrap_or("");
+        if matches!(credential, Credential::Worker { .. }) {
+            return self.worker_action(credential, map.clone()).await;
+        }
+        if matches!(
+            action,
+            "worker_admit"
+                | "worker_issue"
+                | "worker_cleanup"
+                | "worker_cleanup_proof"
+                | "worker_identity"
+        ) {
+            return self.worker_action(credential, map.clone()).await;
+        }
         match action {
             "card"
             | "log"
@@ -2455,3 +2485,6 @@ mod merge_drift_tests;
 mod merge_unreviewed_tests;
 #[cfg(test)]
 mod ranking_gate_tests;
+
+#[cfg(test)]
+mod worker_grant_tests;

@@ -96,6 +96,7 @@ class Roster:
     task_role_instructions: dict[str, str] = field(default_factory=dict)
     worker_instructions: str = field(default="", repr=False)
     orca_targets: dict[str, dict[str, object]] = field(default_factory=dict)
+    local_worker_memory_grant: bool = False
 
     def find_role(self, role: str) -> Agent | None:
         return next((a for a in self.agents.values() if a.role == role), None)
@@ -468,6 +469,8 @@ def load_roster(path: Path, *, resolution: RosterResolution | None = None, text:
         choices = ", ".join(CODEX_TRANSPORT_CHOICES)
         raise ValueError(f"codex_transport must be one of: {choices}")
 
+    local_worker_memory_grant = _as_bool(data.get("local_worker_memory_grant", False), "local_worker_memory_grant")
+
     raw_allow_models = limits.get("allow_models", [])
     if raw_allow_models is None:
         raw_allow_models = []
@@ -688,6 +691,7 @@ def load_roster(path: Path, *, resolution: RosterResolution | None = None, text:
         resolution=resolution,
         t3_targets=t3_targets,
         orca_targets=orca_targets,
+        local_worker_memory_grant=local_worker_memory_grant,
     )
 
 

@@ -722,6 +722,22 @@ def resume(run_dir: Path) -> int:
     if workspace is None:
         print("error: run artifact has no workspace cwd; cannot verify lock ownership", file=sys.stderr)
         return 2
+    roster_snapshot = _load_json(run_dir, "roster.json")
+    if (
+        sys.platform == "linux"
+        and isinstance(run_meta.get("worker"), str)
+        and run_meta.get("codex_transport") != "app-server"
+        and roster_snapshot is not None
+        and roster_snapshot.get("local_worker_memory_grant") is True
+    ):
+        from . import run_worker_memory
+
+        try:
+            with runguard.run_lock(workspace, run_dir=run_dir, stale_action="claim"):
+                run_worker_memory.finish_previous(run_dir, workspace, run_dir.name)
+        except (runguard.RunLockError, run_worker_memory.LaunchRefusal):
+            print(f"error: {run_worker_memory.REFUSAL}", file=sys.stderr)
+            return 2
     try:
         runguard.recover_stale_run(workspace, run_dir, required=False)
         with runguard.run_lock(workspace, run_dir=run_dir):

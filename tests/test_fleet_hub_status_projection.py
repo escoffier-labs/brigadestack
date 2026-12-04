@@ -175,6 +175,9 @@ def test_rust_first_upgrade_and_rollback_preserve_the_previous_contract(tmp_path
         assert hashlib.sha256(encoded).hexdigest() == previous
         # Rolling back the projection preserves the separate Rex schema addition.
         reference.execute("ALTER TABLE interactive_sessions ADD COLUMN rex_metadata_json TEXT")
+        from brigade.fleet_hub_schema_repair import WORKER_MEMORY_ADMISSIONS_DDL
+
+        reference.execute(WORKER_MEMORY_ADMISSIONS_DDL)
         expected_without_projection = snapshot(reference)
 
     path = tmp_path / "hub.db"

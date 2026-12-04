@@ -138,6 +138,13 @@ pub fn credential(class: &str, principal: &str, digest: &str) -> String {
 pub fn check<T: ReadTx + ?Sized>(tx: &T, who: &Credential) -> rusqlite::Result<Option<Reply>> {
     let digest = match who {
         Credential::Admin => return Ok(None),
+        Credential::Worker { .. } => {
+            return Ok(Some(error(
+                403,
+                "worker_memory_refused",
+                "worker memory authority is unavailable",
+            )));
+        }
         Credential::Node { digest, .. } | Credential::Principal { digest, .. } => digest,
     };
     let principal = who.principal();

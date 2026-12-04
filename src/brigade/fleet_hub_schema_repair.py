@@ -7,6 +7,27 @@ import sqlite3
 from . import fleet_ci_schema, fleet_hub_events, fleet_hub_messages
 
 
+WORKER_MEMORY_ADMISSIONS_DDL = """
+CREATE TABLE IF NOT EXISTS worker_memory_admissions (
+    admission_id TEXT NOT NULL PRIMARY KEY,
+    decision_id TEXT NOT NULL,
+    run_id TEXT NOT NULL,
+    attempt_id TEXT NOT NULL,
+    node_id TEXT NOT NULL,
+    enrolled_at TEXT NOT NULL,
+    generation TEXT NOT NULL,
+    repo TEXT NOT NULL,
+    deadline_ms INTEGER NOT NULL,
+    created_ms INTEGER NOT NULL,
+    grant_digest TEXT UNIQUE,
+    issued_ms INTEGER,
+    expires_ms INTEGER,
+    ended_ms INTEGER,
+    UNIQUE (decision_id, attempt_id)
+)
+"""
+
+
 def missing_column_ddl(
     conn: sqlite3.Connection, columns: tuple[tuple[str, str, str], ...], *, created: set[str] | None = None
 ) -> list[str]:
@@ -31,6 +52,7 @@ def missing_additive_schema(
     schema_objects = (
         *fleet_hub_events.SCHEMA_OBJECTS,
         *fleet_ci_schema.LOCAL_GATE_SCHEMA_OBJECTS,
+        ("table", "worker_memory_admissions", WORKER_MEMORY_ADMISSIONS_DDL),
     )
     absent = [(kind, name, ddl) for kind, name, ddl in schema_objects if (kind, name) not in existing]
     missing = [ddl for kind, _, ddl in absent if kind == "table"]

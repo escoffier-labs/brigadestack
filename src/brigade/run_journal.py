@@ -1254,6 +1254,9 @@ def append_event(
                         )
                     ) from exc
 
+    if event_type == "run.worker-memory.cleanup":
+        return _envelope_to_event(envelope)
+
     # Fleet sync (issue #1123): best-effort report of the appended event to the
     # configured fleet hub. The journal line is already durable here, so no
     # exception from reporting may surface as a failure of this append: the

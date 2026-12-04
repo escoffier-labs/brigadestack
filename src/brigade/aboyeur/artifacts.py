@@ -625,6 +625,8 @@ def _roster_payload(roster: Roster) -> dict[str, object]:
             for name, agent in roster.agents.items()
         },
     }
+    if roster.local_worker_memory_grant:
+        payload["local_worker_memory_grant"] = True
     if resolution := _roster_resolution_payload(roster):
         payload["resolution"] = resolution
     return payload

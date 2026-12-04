@@ -488,6 +488,10 @@ def register(sub: argparse._SubParsersAction) -> None:
 
 
 def dispatch(args) -> int:
+    from .. import run_worker_memory
+
+    if run_worker_memory.worker_mode():
+        return run_worker_memory.dispatch(args)
     if args.memory_command == "lessons":
         from .. import lesson_cmd
 

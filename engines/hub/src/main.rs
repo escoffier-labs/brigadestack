@@ -785,6 +785,21 @@ async fn handle_inner(State(app): State<App>, req: Request<Body>) -> Response<Bo
             .body(Body::from("Dashboard request refused.\n"))
             .unwrap();
     }
+    if req.uri().path() != "/memory"
+        && !admin_authorized(&app, &req)
+        && req.headers().get_all("authorization").iter().any(|value| {
+            value.to_str().ok().is_some_and(|header| {
+                header.split_whitespace().nth(1).is_some_and(|token| {
+                    token.starts_with(brigade_hub::memory::WORKER_TOKEN_PREFIX)
+                })
+            })
+        })
+    {
+        return json(
+            StatusCode::FORBIDDEN,
+            serde_json::json!({"code":"worker_memory_refused"}),
+        );
+    }
     if req.method() == "GET"
         && req.uri().path() == "/health"
         && app.modes.get("health") == brigade_hub::modes::Mode::Native

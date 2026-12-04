@@ -76,6 +76,7 @@ pub fn credential_id(class: &str, principal: &str, digest: &str) -> String {
 pub fn identity(who: &Credential, authority: &Authority) -> String {
     match who {
         Credential::Admin => authority.admin_credential.clone(),
+        Credential::Worker { .. } => String::new(),
         Credential::Node { digest, .. } | Credential::Principal { digest, .. } => {
             credential_id(who.class(), who.principal(), digest)
         }

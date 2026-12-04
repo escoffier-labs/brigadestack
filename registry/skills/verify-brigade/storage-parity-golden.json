@@ -2,7 +2,7 @@
  "parity_version": 1,
  "profiles": {
   "defaults": {
-   "digest": "810a8ee515db916e6c16f767b87b89ddab495afa0830b285273e4b813bc5596b",
+   "digest": "49c9866e6089d3fb75dfef6ae17f815ed876693c4987259e19cf8ede8dec6e72",
    "tables": {
     "action_broker_grants": {
      "columns": [
@@ -1844,13 +1844,32 @@
       "owner_node",
       "source_type",
       "updated_at"
+     ],
+     "rows": []
+    },
+    "worker_memory_admissions": {
+     "columns": [
+      "admission_id",
+      "attempt_id",
+      "created_ms",
+      "deadline_ms",
+      "decision_id",
+      "ended_ms",
+      "enrolled_at",
+      "expires_ms",
+      "generation",
+      "grant_digest",
+      "issued_ms",
+      "node_id",
+      "repo",
+      "run_id"
      ],
      "rows": []
     }
    }
   },
   "migrated-v22": {
-   "digest": "fa893285295260155dbe243763eadfa00ffa6228375d2ff5603674e4e6a04456",
+   "digest": "3ddd05894f6648bb190d007937ca6246a29f84d9dd240d18347d7fc3f052d683",
    "tables": {
     "action_broker_grants": {
      "columns": [
@@ -3692,13 +3711,32 @@
       "owner_node",
       "source_type",
       "updated_at"
+     ],
+     "rows": []
+    },
+    "worker_memory_admissions": {
+     "columns": [
+      "admission_id",
+      "attempt_id",
+      "created_ms",
+      "deadline_ms",
+      "decision_id",
+      "ended_ms",
+      "enrolled_at",
+      "expires_ms",
+      "generation",
+      "grant_digest",
+      "issued_ms",
+      "node_id",
+      "repo",
+      "run_id"
      ],
      "rows": []
     }
    }
   },
   "migrated-v34": {
-   "digest": "fa893285295260155dbe243763eadfa00ffa6228375d2ff5603674e4e6a04456",
+   "digest": "3ddd05894f6648bb190d007937ca6246a29f84d9dd240d18347d7fc3f052d683",
    "tables": {
     "action_broker_grants": {
      "columns": [
@@ -5542,11 +5580,30 @@
       "updated_at"
      ],
      "rows": []
+    },
+    "worker_memory_admissions": {
+     "columns": [
+      "admission_id",
+      "attempt_id",
+      "created_ms",
+      "deadline_ms",
+      "decision_id",
+      "ended_ms",
+      "enrolled_at",
+      "expires_ms",
+      "generation",
+      "grant_digest",
+      "issued_ms",
+      "node_id",
+      "repo",
+      "run_id"
+     ],
+     "rows": []
     }
    }
   },
   "outbox": {
-   "digest": "5a808b0ad53d70c12f11668050cc7c96acfad4dec70e9ea03bd11f17fd5ac816",
+   "digest": "b421753025cc2d86b409fa075e1e7413d1cf1e539045cce925414fa6ef2ec1c2",
    "tables": {
     "action_broker_grants": {
      "columns": [
@@ -7447,6 +7504,25 @@
       "owner_node",
       "source_type",
       "updated_at"
+     ],
+     "rows": []
+    },
+    "worker_memory_admissions": {
+     "columns": [
+      "admission_id",
+      "attempt_id",
+      "created_ms",
+      "deadline_ms",
+      "decision_id",
+      "ended_ms",
+      "enrolled_at",
+      "expires_ms",
+      "generation",
+      "grant_digest",
+      "issued_ms",
+      "node_id",
+      "repo",
+      "run_id"
      ],
      "rows": []
     }
