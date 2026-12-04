@@ -313,16 +313,16 @@ The same transitions as a diagram:
 stateDiagram-v2
     state "handoff-pending" as handoff_pending
     [*] --> unowned
-    unowned --> offered: offer (operator)
-    offered --> unowned: withdraw (operator)
+    unowned --> offered: offer (admin or operator)
+    offered --> unowned: withdraw (admin or operator)
     offered --> owned: accept (named target node, generation + 1)
     owned --> owned: checkpoint or report (holder)
     owned --> handoff_pending: handoff (holder)
     handoff_pending --> owned: accept (named target node, generation + 1)
     owned --> unowned: release (holder)
     handoff_pending --> unowned: release (holder)
-    owned --> unowned: recover (operator, campaign members only, generation + 1)
-    handoff_pending --> unowned: recover (operator, campaign members only, generation + 1)
+    owned --> unowned: recover (admin or operator, campaign members only, generation + 1)
+    handoff_pending --> unowned: recover (admin or operator, campaign members only, generation + 1)
 ```
 
 These per-item offer and handoff rules apply to noncampaign items. Campaign members
