@@ -1767,3 +1767,28 @@ def test_bounded_status_call_binds_slow_section_without_sigalrm(monkeypatch):
     assert result == "fallback"
     assert check["status"] == "warn"
     assert "RuntimeError" in check["detail"]
+
+
+def test_daily_history_rejects_negative_limit(tmp_path, capsys):
+    runs_root = tmp_path / ".brigade" / "daily" / "runs"
+    for i in (1, 2):
+        run_dir = runs_root / f"run-{i}"
+        run_dir.mkdir(parents=True, exist_ok=True)
+        (run_dir / "run.json").write_text(
+            json.dumps({"run_id": f"run-{i}", "status": "ok", "started_at": f"2026-12-0{i}T00:00:00Z"}),
+            encoding="utf-8",
+        )
+
+    assert cli.main(["daily", "history", "--target", str(tmp_path), "--limit", "-1", "--json"]) == 2
+    err = capsys.readouterr().err
+    assert "--limit" in err
+
+    assert cli.main(["daily", "history", "--target", str(tmp_path), "--limit", "0", "--json"]) == 0
+    zero_payload = json.loads(capsys.readouterr().out)
+    assert zero_payload["runs"] == []
+    assert zero_payload["run_count"] == 2
+
+    assert cli.main(["daily", "history", "--target", str(tmp_path), "--limit", "1", "--json"]) == 0
+    one_payload = json.loads(capsys.readouterr().out)
+    assert len(one_payload["runs"]) == 1
+
