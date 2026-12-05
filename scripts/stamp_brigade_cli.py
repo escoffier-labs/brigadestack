@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Write a temporary copy of the project that builds as the ``brigade-cli`` distribution.
 
-Through 0.35.0 ``brigade-cli`` is a full build of the same source under the old distribution
+Through 0.36.0 ``brigade-cli`` is a full build of the same source under the old distribution
 name, so ``pipx upgrade brigade-cli`` stays an ordinary in-place upgrade. The copy differs from
 the checkout in exactly three ways: the distribution name, the console scripts, and the long
 description. Version, dependencies, extras and package contents are the checkout's own.

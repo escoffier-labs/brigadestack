@@ -31,13 +31,13 @@ The same pin works with `pip install 'brigadestack==0.32.0.dev20261120'`. Bare
 `pipx install brigadestack` or `pip install brigadestack` resolves the latest stable
 release only; prerelease wheels are never selected as `latest`.
 
-`brigadestack` is the real PyPI package. Through 0.35.0, `brigade-cli` is the same code under
+`brigadestack` is the real PyPI package. Through 0.36.0, `brigade-cli` is the same code under
 the old name: the release build publishes both from one tree with the same version,
 dependencies, extras and `brigade` package files, and only the distribution name and the
 console scripts differ (`brigade`, `brigade-cli` and `brigade-hook` for `brigade-cli`).
 It does not depend on `brigadestack`, so `pipx upgrade brigade-cli` is an ordinary in-place
 upgrade, and the publish job refuses to upload until an installed previous `brigade-cli`
-release upgrades to the built wheel and still runs. After 0.35.0 the last `brigade-cli`
+release upgrades to the built wheel and still runs. After 0.36.0 the last `brigade-cli`
 release becomes a stub that prints the migration command.
 `brigade update` installs `brigadestack` on both channels, so it moves an install off
 `brigade-cli`: the last `brigade-cli` release becomes a stub, and an update must never install

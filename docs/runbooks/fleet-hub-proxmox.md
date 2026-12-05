@@ -604,7 +604,7 @@ Python package during the Rust upgrade and check `/health`, `/ready`, and
 
 Once the roster table exists, the oldest supported rollback pair is the
 first signed released roster-aware Rust Hub binary and the Python package
-from that same release. Release v0.34.1 was published on 2026-12-04 (tag
+from that same release. That release is v0.34.1, published on 2026-12-04 (tag
 commit `690b5c4b`). The SHA-256 for `brigade-hub-linux-amd64` is
 `97cb87800ddff0cb7f084176e4af659dad2259a2626715dd3c9c4af473f4b727`.
 The SHA-256 for `brigade-hub-linux-arm64` is

@@ -4,7 +4,7 @@ Install the latest stable release, then configure one repository and record a ch
 
 ## 1. Install
 
-Choose one route. Git is required for the repository walkthrough. These commands install the latest stable release. Run `--version` as shown. It prints the underlying CLI version, for example `brigade 0.35.0`. To pin an exact version or choose a development build, see [Brigade update channels](docs/update-channels.md).
+Choose one route. Git is required for the repository walkthrough. These commands install the latest stable release. Run `--version` as shown. It prints the underlying CLI version, for example `brigade 0.36.0`. To pin an exact version or choose a development build, see [Brigade update channels](docs/update-channels.md).
 
 ### npm
 

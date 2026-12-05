@@ -5,7 +5,7 @@ builds it, and it contains the whole CLI. On npm [`npm/feasibility`](../../npm/f
 builds it: a launcher that bundles the same wheel and a managed Python runtime.
 
 `brigade-cli` (PyPI) is the same code under the old name, and `@escoffier-labs/brigade` (npm)
-is a compatibility package. Through 0.35.0 the release build publishes `brigade-cli` as a full
+is a compatibility package. Through 0.36.0 the release build publishes `brigade-cli` as a full
 copy of the `brigadestack` build with only the distribution name and console scripts changed,
 so `pipx upgrade brigade-cli` stays an ordinary in-place upgrade. The npm package depends on
 exactly `brigadestack` at the same version and declares its own `brigade` command, so
