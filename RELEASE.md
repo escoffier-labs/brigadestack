@@ -21,6 +21,13 @@ Set the version in `pyproject.toml`, then synchronize every stamped location:
 .venv/bin/python scripts/version_sync.py --check
 ```
 
+The bundled template-profile snapshot records the Brigade version and render digests that depend on it. Regenerate it in the same commit:
+
+```bash
+.venv/bin/python scripts/template_profile_snapshot.py --write
+.venv/bin/python scripts/template_profile_snapshot.py --check
+```
+
 Regenerate the shipped-file history, which records every released text of the bundled `SKILL.md` files and care runbooks so an upgrade can refresh an installed copy that has no local edits. Do it before the version-bump commit, with every `v*` tag fetched, and commit the result with the bump:
 
 ```bash
