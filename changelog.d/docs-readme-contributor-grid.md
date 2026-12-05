@@ -1,1 +1,0 @@
-- Add a hand-made contributors grid to the bottom of the README, one avatar square per person with a change on `main`.

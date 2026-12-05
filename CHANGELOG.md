@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.36.0] - 2026-12-05
+
+- Add admin publication and live enrolled-node retrieval for the fleet master roster. Fetch reports the Hub's current revision and leaves the local roster untouched.
+- Document native Python Fleet Hub hosting with Windows Task Scheduler and add a hosted Windows qualification for noninteractive operation, NTFS access, process recovery and online backup restore.
+- Add native import and crawl support for Antigravity CLI step transcripts and subagent metadata.
+- Memory care backfill now fills an empty `last_reviewed`, `fresh_until`, `id` or `fingerprint` line in place instead of appending a second line, and treats an empty review key as absent so `fresh_until` is derived from the new review date.
+- Memory care scan, plan, backfill and repair now read an inline comment on a date key the same way (`last_reviewed: 2026-01-01 # ok` is a valid date). Retirement, search and recall read frontmatter as before. Backfill leaves a card with duplicate keys, a nested or continued key line, a non-empty non-canonical `id`, or a freshness value that is not a date untouched, and reports it as `skipped_unsafe_frontmatter` in its output and receipt. Backfill also re-checks each field when it writes. Its newline behavior is unchanged.
+- Enabled memory-care repair now fills an empty review or freshness key line in place instead of refusing with `already-present`. A freshness value that is not a date is refused with `requires-operator-freshness-date`: its line is never changed and no second freshness line is added. Undo restores the original bytes, and a card with duplicate keys is still left alone.
+- Memory care backfill keeps each card's bytes exact. It now reads and writes a card as bytes, so a card keeps its own newline style (an LF card stays LF on Windows, and a card whose every line ends in CRLF is backfilled with CRLF kept on Windows and left untouched on Linux, where the scan does not see its frontmatter) and a new line takes the ending of the line it follows.
+- Memory care backfill now refuses a card that is not valid UTF-8 when it would otherwise write it, and leaves it as it is, instead of rewriting it with replacement characters. It is counted as `skipped_unsafe_frontmatter`, in a dry run and an apply alike.
+- Memory care backfill skips a card with an unusual line break in its frontmatter when it would otherwise write it (a bare carriage return, U+2028, U+2029, or a vertical tab, form feed, file, group, record or next-line separator) as unsafe, so a bare carriage return before the closing fence no longer lets backfill write new keys into the card body. This includes a frontmatter value that holds one of those characters and a closing fence that ends in a bare carriage return at the end of the file. Such a card is left untouched and counted as `skipped_unsafe_frontmatter`. Remove the character or give the card LF line endings to have it backfilled.
+- `brigade center readiness list --limit` now rejects a negative value with exit code 2 instead of slicing the list from the end.
+- `brigade daily approvals list --limit` now rejects a negative value with exit code 2 instead of slicing the list from the end.
+- `brigade outcome diff` now exits 2 and names the file when a fork projection is missing or unreadable, instead of reporting `changed: none` and exiting 0.
+- `brigade daily history --limit` now rejects negative values with exit code 2 instead of slicing the receipt list from the end.
+- Add a hand-made contributors grid to the bottom of the README, one avatar square per person with a change on `main`.
+- Speed up dense memory search by scoring only vector rows used by live documents in the caller's allowed scopes.
+- Speed up Hub dense index refreshes after a deletion by tracking deleted hashes.
+- Fleet Hub limits active status reads with an exact UTC bound on the plain receipt index and removes the computed status index to keep the database compatible across SQLite versions.
+- The Python Hub now exits cleanly when it receives a second stop signal during shutdown.
+
 ## [0.35.0] - 2026-12-04
 
 - Show up to ten repository statuses per Worklore campaign in Deck Work, with a count of additional repositories.

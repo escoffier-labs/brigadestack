@@ -1,1 +1,0 @@
-- Speed up dense memory search by scoring only vector rows used by live documents in the caller's allowed scopes.

@@ -1,1 +1,0 @@
-- Add admin publication and live enrolled-node retrieval for the fleet master roster. Fetch reports the Hub's current revision and leaves the local roster untouched.

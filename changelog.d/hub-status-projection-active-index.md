@@ -1,1 +1,0 @@
-- Fleet Hub limits active status reads with an exact UTC bound on the plain receipt index and removes the computed status index to keep the database compatible across SQLite versions.

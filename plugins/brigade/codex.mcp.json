@@ -2,7 +2,7 @@
   "mcpServers": {
     "brigade-memory": {
       "command": "npx",
-      "args": ["-y", "brigadestack@0.35.0", "memory", "serve-mcp", "--stdio", "--inbox", "codex"]
+      "args": ["-y", "brigadestack@0.36.0", "memory", "serve-mcp", "--stdio", "--inbox", "codex"]
     }
   }
 }

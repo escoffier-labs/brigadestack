@@ -1,1 +1,0 @@
-- The Python Hub now exits cleanly when it receives a second stop signal during shutdown.

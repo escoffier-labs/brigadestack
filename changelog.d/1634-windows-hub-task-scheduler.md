@@ -1,1 +1,0 @@
-- Document native Python Fleet Hub hosting with Windows Task Scheduler and add a hosted Windows qualification for noninteractive operation, NTFS access, process recovery and online backup restore.
