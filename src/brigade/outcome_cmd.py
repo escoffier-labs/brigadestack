@@ -1569,8 +1569,11 @@ def fork(
     return 0
 
 
-def _load_projection(path: Path) -> dict[str, dict]:
-    payload = localio.read_json_dict(path) or {}
+def _load_projection(path: Path) -> dict[str, dict] | None:
+    """The projection's artifacts, or None when the file is missing or not a JSON object."""
+    payload = localio.read_json_dict(path)
+    if payload is None:
+        return None
     artifacts = payload.get("artifacts")
     return artifacts if isinstance(artifacts, dict) else {}
 
@@ -1585,7 +1588,13 @@ def diff(*, target: Path, fork_a: Path, fork_b: Path, json_output: bool = False)
     """
     _ = target
     a = _load_projection(fork_a.expanduser())
+    if a is None:
+        print(f"error: cannot read outcome fork projection: {fork_a}", file=sys.stderr)
+        return 2
     b = _load_projection(fork_b.expanduser())
+    if b is None:
+        print(f"error: cannot read outcome fork projection: {fork_b}", file=sys.stderr)
+        return 2
     changed: list[dict] = []
     for artifact_id in sorted(set(a) | set(b)):
         ea = a.get(artifact_id)

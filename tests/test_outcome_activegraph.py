@@ -264,3 +264,25 @@ def test_fork_and_diff_reflect_config_sensitivity(tmp_path, capsys):
     capsys.readouterr()
     assert outcome_cmd.diff(target=tmp_path, fork_a=fork_a, fork_b=fork_c, json_output=True) == 0
     assert json.loads(capsys.readouterr().out)["identical"] is True
+
+
+@pytest.mark.parametrize("contents", [None, "{not json", "[]"])
+def test_diff_rejects_a_missing_or_unreadable_projection(tmp_path, capsys, contents):
+    good = tmp_path / "good.json"
+    good.write_text('{"artifacts": {}}', encoding="utf-8")
+    broken = tmp_path / "broken.json"
+    if contents is not None:
+        broken.write_text(contents, encoding="utf-8")
+
+    for fork_a, fork_b in ((broken, good), (good, broken)):
+        assert outcome_cmd.diff(target=tmp_path, fork_a=fork_a, fork_b=fork_b) == 2
+        captured = capsys.readouterr()
+        assert str(broken) in captured.err
+        assert "changed: none" not in captured.out
+
+
+def test_diff_treats_an_empty_artifacts_map_as_a_valid_projection(tmp_path, capsys):
+    empty = tmp_path / "empty.json"
+    empty.write_text('{"artifacts": {}}', encoding="utf-8")
+    assert outcome_cmd.diff(target=tmp_path, fork_a=empty, fork_b=empty) == 0
+    assert "changed: none" in capsys.readouterr().out
