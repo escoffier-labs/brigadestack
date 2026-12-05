@@ -14,7 +14,6 @@ from .command_tokens import (
     MAX_COMMAND_CHARS,
     MAX_OBSERVED_ROOTS,
     RecognitionLimit,
-    UnreadableCommand,
     event_wired_target as resolve_wired_target,
 )
 
@@ -410,13 +409,9 @@ def touches_worktree(target: Path, command: object, *, cwd: object = None) -> bo
     return bash_scopes(command, effective).get(target.resolve(), False)
 
 
-def mark_analysis_failure(event: str, exc: Exception) -> None:
+def mark_analysis_failure(exc: Exception) -> None:
     budget = EVENT_BUDGET.get()
-    if (
-        budget is None
-        or isinstance(exc, SessionIntegrityError)
-        or (event == "PreToolUse" and not isinstance(exc, (RecognitionLimit, UnreadableCommand)))
-    ):
+    if budget is None or isinstance(exc, SessionIntegrityError):
         raise exc
     budget.attribution_incomplete = True
     budget.unreadable |= not isinstance(exc, RecognitionLimit)
@@ -458,7 +453,7 @@ def post_bash_write(
         updated_fingerprint = fingerprint(target) if wrote else None
         return wrote, capture, handoff, updated_fingerprint
     except Exception as exc:  # noqa: BLE001 - only attribution, never state updates
-        mark_analysis_failure(event, exc)
+        mark_analysis_failure(exc)
         return True, None, False, None
 
 
@@ -550,7 +545,7 @@ def handle_event(event: str, payload: dict[str, Any], *, pin: Path | None) -> di
         )
         scopes = bash_scopes(command, cwd)
     except Exception as exc:  # noqa: BLE001 - target discovery and attribution only
-        mark_analysis_failure(event, exc)
+        mark_analysis_failure(exc)
         primary = rt._bash_fallback_target(payload, pin)
         if primary is None:
             return None
@@ -573,8 +568,6 @@ def handle_event(event: str, payload: dict[str, Any], *, pin: Path | None) -> di
             current = rt._handle_event(event, payload, pin=pin, target_override=target, bash_starts=bash_starts)
         if current is not None:
             result = current
-            if current.get("hookSpecificOutput", {}).get("permissionDecision") == "deny":
-                return result
     for start in bash_starts:
         start()
     return result

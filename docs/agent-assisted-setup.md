@@ -121,7 +121,7 @@ Session start then injects the work brief. An unwired repo prints the exact `bri
 
 ## Strict, observe and off modes and safety rails
 
-Both `brigade init` and `brigade operator quickstart` set `off` in fresh workspaces. In `off`, checks run directly and hooks skip passive verification observations. In `observe`, supported hooks record check observations, including unclassified ones, and checks can still run directly. In `strict`, hooks route checks through `brigade work verify run`, and the Stop gate asks for a receipt after code changes. You can record a manual receipt in every mode. When a receipt signing key is configured, Brigade signs the receipt.
+Both `brigade init` and `brigade operator quickstart` set `off` in fresh workspaces. Claude Code allows direct checks in every mode. In `observe`, supported hooks record classified and unclassified check observations. In `strict`, the Claude Stop gate asks for a receipt after code changes. Run `brigade work verify run` in any mode to record a receipt. When a receipt signing key is configured, Brigade signs the receipt.
 
 ```bash
 brigade init --target . --depth repo --harnesses claude --observe

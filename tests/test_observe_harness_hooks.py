@@ -166,7 +166,7 @@ def test_codex_write_marker(target, monkeypatch, capsys, mode):
 
 
 def test_codex_install_preserves_and_refuses(tmp_path):
-    from brigade.codex_observe_hooks import install_codex_observe_hooks, codex_observe_hooks_installed
+    from brigade.codex_observe_hooks import codex_observe_hooks_installed, install_codex_observe_hooks
 
     directory = tmp_path / ".codex"
     directory.mkdir()
@@ -275,6 +275,7 @@ def test_mode_installs_only_for_codex(tmp_path, monkeypatch, capsys, harness, mo
 @pytest.mark.parametrize("tool", ["Bash", "apply_patch"])
 def test_installed_command_pins_target(target, tmp_path, monkeypatch, capsys, tool):
     import shlex
+
     from brigade import cli
     from brigade.claude_hooks.package import COMMAND_PREFIX
     from brigade.codex_observe_hooks import observe_session_path
@@ -444,19 +445,19 @@ def test_lesson_contention_preserves_existing_capture(target, monkeypatch, tool)
         assert observe_session_path(target, "private-session").exists()
 
 
-@pytest.mark.parametrize("mode", ["observe", "off"])
-def test_unclassified_capture_has_an_explicit_marker(target, monkeypatch, capsys, mode):
+@pytest.mark.parametrize("mode", ["strict", "observe", "off"])
+@pytest.mark.parametrize("command", ["echo " + "x" * 70_000, "echo a\x00b"], ids=["long", "unreadable"])
+def test_unclassified_capture_has_an_explicit_marker(target, monkeypatch, capsys, mode, command):
     from brigade import lesson_activity
 
     monkeypatch.setattr(observed_checks, "_capture_clock", lambda: 0.0)
     _set_mode(target, mode, capsys)
     lessons = []
     monkeypatch.setattr(lesson_activity, "on_event", lambda _target, event, _payload: lessons.append(event))
-    command = "echo " + "x" * 70_000
     assert run(monkeypatch, "codex", payload(target, "codex", tool_input={"command": command})) == 0
     assert lessons == ["PostToolUse"]
     records = observed_checks.read_checks(target)[0]
-    if mode == "off":
+    if mode != "observe":
         assert records == []
         return
     (record,) = records
@@ -487,7 +488,7 @@ def test_codex_bash_event_work_bound(target, monkeypatch, shape):
     ["surrogate", "null", "long-component", "windows-missing-component", "windows-invalid-component", "attribution"],
 )
 def test_codex_observation_does_not_classify_unreadable_commands(target, monkeypatch, capsys, mode, case):
-    from brigade.claude_hooks import command_tokens, verification_mode
+    from brigade.claude_hooks import command_tokens, observed_verifiers
 
     _set_mode(target, mode, capsys)
     if case == "attribution":
@@ -495,7 +496,7 @@ def test_codex_observation_does_not_classify_unreadable_commands(target, monkeyp
         def unavailable(*_args, **_kwargs):
             raise RuntimeError("fixture attribution error")
 
-        monkeypatch.setattr(verification_mode, "governing_modes", unavailable)
+        monkeypatch.setattr(observed_verifiers, "governing_modes", unavailable)
     if case == "windows-missing-component":
         monkeypatch.setattr(command_tokens, "_WINDOWS", True)
     if case == "windows-invalid-component":
