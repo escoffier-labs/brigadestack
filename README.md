@@ -204,6 +204,8 @@ See [verification modes and receipts](docs/verify-gate.md) for recording checks,
   <a href="https://github.com/NginxL"><img src="https://github.com/NginxL.png?size=128" width="64" height="64" alt="NginxL"></a>
   <a href="https://github.com/yashbhise459"><img src="https://github.com/yashbhise459.png?size=128" width="64" height="64" alt="yashbhise459"></a>
   <a href="https://github.com/faizulr"><img src="https://github.com/faizulr.png?size=128" width="64" height="64" alt="faizulr"></a>
+  <a href="https://github.com/md1qamar"><img src="https://github.com/md1qamar.png?size=128" width="64" height="64" alt="md1qamar"></a>
+  <a href="https://github.com/techkayacodes"><img src="https://github.com/techkayacodes.png?size=128" width="64" height="64" alt="techkayacodes"></a>
 </p>
 
 <p align="center">
