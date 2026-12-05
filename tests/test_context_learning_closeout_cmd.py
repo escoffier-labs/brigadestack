@@ -1065,7 +1065,9 @@ def test_import_learnings_redacts_secrets_and_urls(tmp_path, capsys):
     assert "<redacted>" in detail
 
 
-def _learn_closeout_help(capsys) -> str:
+def _learn_closeout_help(capsys, monkeypatch) -> str:
+    # Pin the width: argparse wraps at the terminal width and can split "accepted-risk" at its hyphen.
+    monkeypatch.setenv("COLUMNS", "200")
     try:
         cli.main(["learn", "--help"])
     except SystemExit as exc:
@@ -1074,8 +1076,8 @@ def _learn_closeout_help(capsys) -> str:
     return " ".join(capsys.readouterr().out.split())
 
 
-def test_learn_closeout_help_names_the_statuses_the_command_accepts(capsys):
-    text = _learn_closeout_help(capsys)
+def test_learn_closeout_help_names_the_statuses_the_command_accepts(capsys, monkeypatch):
+    text = _learn_closeout_help(capsys, monkeypatch)
     statuses = sorted(learn_cmd.LEARNING_CLOSEOUT_STATUSES)
     assert f"Close out a learning candidate as {', '.join(statuses)}." in text
     assert "accepted-risk" in text
