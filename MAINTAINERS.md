@@ -26,12 +26,12 @@ Brigade is early-stage open-source infrastructure. The repository is public, MIT
 
 When a first-time contributor's pull request merges to `main`:
 
-1. Post one welcome comment on the merged pull request. Name one specific thing their change does, link the [open good first issues](https://github.com/escoffier-labs/brigadestack/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22), and add at most one line saying a star helps other people find the project if it is useful to them. Wait for the merge before posting it. A returning contributor gets a short, specific thanks and no star line.
-2. Add their square to the Contributors section at the bottom of `README.md`. Copy the form of an existing line and append it in merge order. People credited only through a `Co-authored-by` trailer count. Bots and agent accounts do not.
+1. Post one welcome comment on the merged pull request. Name one specific thing their change does, link the [open good first issues](https://github.com/escoffier-labs/brigadestack/issues?q=is%3Aissue%20is%3Aopen%20label%3Areserved-for-humans%20label%3A%22good%20first%20issue%22), and add at most one line saying a star helps other people find the project if it is useful to them. Wait for the merge before posting it. A returning contributor gets a short, specific thanks and no star line.
+2. Add their square to the `## Contributors` section of `README.md`. Copy the form of an existing line and append it in merge order. People credited only through a `Co-authored-by` trailer count. Bots and agent accounts do not.
 
 Several squares can share one small README pull request, but nobody waits more than a week for theirs.
 
-Build the list from the history on `main`. The GitHub contributors page lists only commits whose email maps to a GitHub account, so it misses co-authors and anyone who committed with another email. List every author and every co-author, then remove bots, agents and maintainers by hand:
+Build the list from the history on `main`. The GitHub contributors page lists only commits whose email maps to a GitHub account, so it misses co-authors and anyone who committed with another email. List every author and every co-author, then remove bots, agents and maintainers by hand. One person can appear under several names or emails, so match entries to a GitHub login before counting them:
 
 ```bash
 git fetch origin main
