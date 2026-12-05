@@ -420,6 +420,31 @@ def test_the_durable_receipt_records_the_unsafe_skip_count(tmp_path, capsys):
     assert json.loads(stamped[0].read_text())["skipped_unsafe_frontmatter"] == 1
 
 
+def test_an_apply_that_skips_every_card_as_unsafe_still_writes_a_receipt(tmp_path, capsys):
+    path = write_card(tmp_path, "tags: [a]\ntags: [b]\n", name="unsafe", topic="unsafe")
+    before = path.read_bytes()
+    payload = backfill(tmp_path, capsys)
+    assert payload["candidate_count"] == 0 and payload["skipped_unsafe_frontmatter"] == 1
+    receipts = tmp_path / ".brigade" / "memory-care" / "backfills"
+    stamped = [p for p in receipts.glob("*.json") if p.name != "dry-run-mapping.json"]
+    assert len(stamped) == 1
+    assert payload["receipt_path"] == str(stamped[0])
+    receipt = json.loads(stamped[0].read_text())
+    assert receipt["skipped_unsafe_frontmatter"] == 1
+    assert receipt["written_count"] == 0 and receipt["refused_count"] == 0
+    assert receipt["dry_run"] is False
+    assert receipt["identity_mapping"] == []
+    assert path.read_bytes() == before
+
+
+def test_a_dry_run_that_skips_every_card_as_unsafe_writes_no_receipt(tmp_path, capsys):
+    write_card(tmp_path, "tags: [a]\ntags: [b]\n", name="unsafe", topic="unsafe")
+    payload = backfill(tmp_path, capsys, apply=False)
+    assert payload["candidate_count"] == 0 and payload["skipped_unsafe_frontmatter"] == 1
+    assert payload["receipt_path"] is None
+    assert not (tmp_path / ".brigade" / "memory-care" / "backfills").exists()
+
+
 def test_the_printed_backfill_output_names_the_unsafe_skip_count(tmp_path, capsys):
     write_card(tmp_path, "tags: [a]\ntags: [b]\n", name="unsafe")
     assert memory_cmd.backfill(target=tmp_path) == 0

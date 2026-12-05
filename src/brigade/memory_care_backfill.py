@@ -238,7 +238,8 @@ def backfill(*, target: Path, apply: bool = False, json_output: bool = False) ->
         stale_after_days=config.stale_after_days,
         skipped_unsafe_frontmatter=skipped_unsafe,
     )
-    if apply and candidates:
+    # An apply that skipped every card as unsafe still records the skip count.
+    if apply and (candidates or skipped_unsafe):
         written_candidates: list[dict[str, Any]] = []
         for candidate in candidates:
             written_fields = _backfill_write_fields(target, candidate)
