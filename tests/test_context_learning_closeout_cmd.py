@@ -1063,3 +1063,27 @@ def test_import_learnings_redacts_secrets_and_urls(tmp_path, capsys):
     assert "sk-secret123" not in detail
     assert "internal.example.com" not in detail
     assert "<redacted>" in detail
+
+
+def _learn_closeout_help(capsys) -> str:
+    try:
+        cli.main(["learn", "--help"])
+    except SystemExit as exc:
+        assert exc.code == 0
+    # argparse wraps long help lines; join them so the sentence reads as one line.
+    return " ".join(capsys.readouterr().out.split())
+
+
+def test_learn_closeout_help_names_the_statuses_the_command_accepts(capsys):
+    text = _learn_closeout_help(capsys)
+    statuses = sorted(learn_cmd.LEARNING_CLOSEOUT_STATUSES)
+    assert f"Close out a learning candidate as {', '.join(statuses)}." in text
+    assert "accepted-risk" in text
+    assert "as accepted," not in text
+
+
+def test_every_status_named_in_learn_closeout_help_parses():
+    for status in sorted(learn_cmd.LEARNING_CLOSEOUT_STATUSES):
+        argv = ["learn", "closeout", "candidate-1", "--status", status, "--reason", "reviewed"]
+        args = cli._build_parser_for(argv).parse_args(argv)
+        assert args.status == status

@@ -67,14 +67,14 @@ def register(sub: argparse._SubParsersAction) -> None:
         "--force", action="store_true", help="Refresh an existing generated skill source."
     )
     p_learn_propose_skill.add_argument("--json", action="store_true", help="Print machine-readable JSON.")
+    # Name the statuses from the same set --status accepts, so the help cannot drift from it.
+    closeout_statuses = sorted(learn_cmd.LEARNING_CLOSEOUT_STATUSES)
     p_learn_closeout = learn_sub.add_parser(
-        "closeout", help="Close out a learning candidate as accepted, dismissed, archived, or deferred."
+        "closeout", help=f"Close out a learning candidate as {', '.join(closeout_statuses)}."
     )
     p_learn_closeout.add_argument("candidate_id", help="Learning candidate id.")
     p_learn_closeout.add_argument("--subsystem", default=None, help="Disambiguate by subsystem.")
-    p_learn_closeout.add_argument(
-        "--status", choices=sorted(learn_cmd.LEARNING_CLOSEOUT_STATUSES), required=True, help="Closeout status."
-    )
+    p_learn_closeout.add_argument("--status", choices=closeout_statuses, required=True, help="Closeout status.")
     p_learn_closeout.add_argument("--reason", required=True, help="Review reason.")
     p_learn_closeout.add_argument("--target", "-t", type=Path, default=Path("."), help="Repo or workspace to update.")
     p_learn_closeout.add_argument("--json", action="store_true", help="Print machine-readable JSON.")
