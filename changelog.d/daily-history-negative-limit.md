@@ -1,0 +1,1 @@
+- `brigade daily history --limit` now rejects negative values with exit code 2 instead of slicing the receipt list from the end.

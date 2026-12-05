@@ -250,6 +250,47 @@ def test_daily_init_schema_history_show_and_doctor(tmp_path, monkeypatch, capsys
     assert doctor_payload["health"]["run_count"] == 1
 
 
+def test_daily_history_rejects_negative_limit_and_preserves_zero_and_positive_limits(tmp_path, capsys, monkeypatch):
+    from brigade.daily_cmd import telemetry_ops
+
+    for i in (1, 2):
+        run_dir = tmp_path / ".brigade" / "daily" / "runs" / f"run-{i}"
+        run_dir.mkdir(parents=True)
+        (run_dir / "run.json").write_text(
+            json.dumps(
+                {
+                    "run_id": f"run-{i}",
+                    "status": "ok",
+                    "started_at": f"2026-12-0{i}T00:00:00Z",
+                }
+            )
+        )
+
+    def fail_if_receipts_are_read(*args, **kwargs):
+        raise AssertionError("negative limit must be rejected before reading receipts")
+
+    with monkeypatch.context() as m:
+        m.setattr(telemetry_ops._run_loop_mod, "_iter_receipts", fail_if_receipts_are_read)
+        assert cli.main(["daily", "history", "--target", str(tmp_path), "--limit", "-1", "--json"]) == 2
+        captured = capsys.readouterr()
+        assert captured.out == ""
+        assert "--limit must be zero or a positive integer" in captured.err
+
+    def history_json(limit):
+        assert cli.main(["daily", "history", "--target", str(tmp_path), "--limit", str(limit), "--json"]) == 0
+        return json.loads(capsys.readouterr().out)
+
+    all_runs = history_json(20)["runs"]
+    zero = history_json(0)
+    one = history_json(1)
+
+    assert [run["run_id"] for run in all_runs] == ["run-2", "run-1"]
+    assert zero["runs"] == []
+    assert zero["run_count"] == 2
+    assert [run["run_id"] for run in one["runs"]] == [all_runs[0]["run_id"]]
+    assert one["run_count"] == 2
+
+
 def test_daily_config_validation_preferred_mode_and_unsafe_warning(tmp_path, capsys):
     _seed_ready_repo(tmp_path, capsys)
     (tmp_path / ".brigade").mkdir(exist_ok=True)
