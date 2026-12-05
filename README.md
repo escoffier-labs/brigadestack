@@ -192,6 +192,18 @@ See [verification modes and receipts](docs/verify-gate.md) for recording checks,
 <!-- mcp-name: io.github.escoffier-labs/brigade-memory -->
 <!-- mcp-name: io.github.escoffier-labs/brigade-skills -->
 
+## Contributors
+
+<p>
+  <a href="https://github.com/solomonneas"><img src="https://github.com/solomonneas.png?size=128" width="64" height="64" alt="solomonneas"></a>
+  <a href="https://github.com/rahul05ranjan"><img src="https://github.com/rahul05ranjan.png?size=128" width="64" height="64" alt="rahul05ranjan"></a>
+  <a href="https://github.com/adembilge"><img src="https://github.com/adembilge.png?size=128" width="64" height="64" alt="adembilge"></a>
+  <a href="https://github.com/jay23606"><img src="https://github.com/jay23606.png?size=128" width="64" height="64" alt="jay23606"></a>
+  <a href="https://github.com/jal-co"><img src="https://github.com/jal-co.png?size=128" width="64" height="64" alt="jal-co"></a>
+  <a href="https://github.com/mikemikimike"><img src="https://github.com/mikemikimike.png?size=128" width="64" height="64" alt="mikemikimike"></a>
+  <a href="https://github.com/yashbhise459"><img src="https://github.com/yashbhise459.png?size=128" width="64" height="64" alt="yashbhise459"></a>
+</p>
+
 <p align="center">
   <a href="https://github.com/escoffier-labs/brigadestack/blob/main/docs/command-inventory.md">Commands</a> ·
   <a href="https://github.com/escoffier-labs/brigadestack/blob/main/docs/execution-model.md">Execution model</a> ·
