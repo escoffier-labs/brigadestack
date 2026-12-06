@@ -111,6 +111,8 @@ The operator can inspect or stop work and place gates where approval is needed. 
 
 ### Agent activity
 
+Both `brigade center activity` and `brigade center reviews` accept non-negative `--limit` values (default 50). Zero returns no rows; negative values fail with exit code 2 before center data is read, in text and JSON modes.
+
 `brigade center activity --json` keeps its existing receipt list and adds a version 2 `agent_activity` section. BrigadeStack run records are local authoritative observations. Codex and Cursor session files are best-effort observations: Center reads only a short head of each session file to derive a truncated task label (dated cwd folder name preferred, otherwise the first user prompt line) and an optional model id. Absolute paths, full transcripts, and environment values stay out of the payload. A missing source is shown as stale, never as completed. Missing task text renders as `Unknown task`.
 
 The Agent Activity dashboard is visual-first: machine cards (one per configured host, plus cloud) group agent tiles, with the spreadsheet table retained as a secondary section. Completed items older than `completed_window_seconds` (configurable in the sources file, default 3600) collapse behind a per-card expander. The Cloud card is fed by the local cloud dispatch registry (`brigade run cloud status`); when empty it shows the #890 placeholder, and when the registry has entries it renders real cloud rows.

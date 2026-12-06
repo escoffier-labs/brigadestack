@@ -4,6 +4,8 @@
 
 `brigade daily` is the agent-facing driver on top of the same local evidence. The center commands answer "what exists"; the daily commands answer "what is the best next safe thing to do, what evidence supports it, and how do I close it out?"
 
+`brigade center activity` and `brigade center reviews` accept a non-negative `--limit` (default 50). Zero returns no rows. Negative limits return exit code 2 with an error on stderr and no stdout, including with `--json`.
+
 Commands:
 
 ```bash
