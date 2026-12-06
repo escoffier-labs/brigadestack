@@ -12,6 +12,8 @@ External contributions are welcome. This section is the short path. [Pull reques
 4. **Open a pull request.** Required CI checks run automatically on the branch. You do not need to dispatch all required checks yourself.
 5. **Review turnaround.** Target an initial review within a few business days once required checks are green. Merge waits on the applicable review and gate rules in [Pull requests](#pull-requests), plus any explicit maintainer hold.
 
+Starring the repository is optional and never part of claiming, review or merge. A star helps the next first-time contributor find these starter issues.
+
 ### From fork to green checks
 
 This example uses GitHub CLI and a POSIX shell. Install Python 3.11 or newer and sign in with `gh auth login` first. Claim the issue before editing.
