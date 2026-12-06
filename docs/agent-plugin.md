@@ -140,7 +140,7 @@ Executor v1 can use the stdio command instead. Executor v2 needs the HTTP mode. 
 The plugin starts memory-first and ships no enforcement hooks. Ask the agent to use the `enforce` skill (`/brigade:enforce` in Claude Code) when you want the full loop in one repository. After showing you the command, it runs:
 
 ```
-brigade init --target . --depth repo --harnesses <harness> --owner <harness> --git-exclude
+brigade init --target . --depth repo --harnesses <harness> --owner <harness> --strict --git-exclude
 ```
 
-That writes `.brigade/`, the `brigade-work` skill, AGENTS guidance, and a handoff inbox into the repo. The full enforced hooks (verification capture, raw-check blocking, and the handoff-before-stop gate) are installed for Claude Code only, into `.claude/settings.json`; they take effect in the next session. Codex gets the skills and AGENTS guidance from `brigade init`, but no hooks. `--git-exclude` keeps Brigade's own files out of git through local excludes. Some repos already track `.claude/settings.json`, and there the hook entries show up as a change to that file. The skill then runs `brigade work brief --target .`.
+That writes `.brigade/`, the `brigade-work` skill, AGENTS guidance, and a handoff inbox into the repo. The project hooks go into Claude Code's `.claude/settings.json` and take effect in the next session. Direct checks can run in any mode. Use `brigade work verify run` to create a receipt. The strict Stop hook checks receipts after code changes. Codex gets the skills and AGENTS guidance from `brigade init`, but no hooks. `--git-exclude` keeps Brigade's own files out of git through local excludes. Some repos already track `.claude/settings.json`, and there the hook entries show up as a change to that file. The skill then runs `brigade work brief --target .`.
