@@ -1337,7 +1337,7 @@ def candidate_artifacts(tmp_path, candidate_source):
             "publishConfig": {"access": "public"},
             "repository": {
                 "type": "git",
-                "url": "git+https://github.com/escoffier-labs/brigade.git",
+                "url": "git+https://github.com/escoffier-labs/brigadestack.git",
                 "directory": "npm/feasibility",
             },
             "homepage": "https://brigadestack.com",

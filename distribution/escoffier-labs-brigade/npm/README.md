@@ -38,7 +38,7 @@ identities. A previous npm install keeps its provisioned runtime under
 `~/.cache/brigade-npm/payloads`. The new package provisions its own runtime beside
 it and leaves the old one untouched.
 
-[Homepage](https://brigade.tools) |
-[Documentation](https://brigade.tools/docs) |
+[Homepage](https://brigadestack.com) |
+[Documentation](https://brigadestack.com/docs) |
 [Source](https://github.com/escoffier-labs/brigadestack/tree/main/distribution/escoffier-labs-brigade/npm) |
 [Issues](https://github.com/escoffier-labs/brigadestack/issues)

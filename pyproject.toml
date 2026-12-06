@@ -10,13 +10,14 @@ readme = "README.md"
 requires-python = ">=3.11"
 license = { text = "MIT" }
 authors = [{ name = "Solomon Neas", email = "me@solomonneas.dev" }] # content-guard: allow email
-keywords = ["agents", "ai-agents", "agent-memory", "agent-handoffs", "ai-memory", "mcp", "mcp-config", "mcp-sync", "model-context-protocol", "openclaw", "claude-code", "codex", "opencode", "grok", "hermes", "memory", "bootstrap", "brigade", "brigadestack", "brigade-cli", "operator", "local-first", "guardrails", "agents-md", "code-graph", "evidence-ledger", "mcp-server", "agent-skills"]
+keywords = ["agents", "ai-agents", "coding-agents", "agent-memory", "agent-handoffs", "ai-memory", "mcp", "mcp-config", "mcp-sync", "model-context-protocol", "openclaw", "claude-code", "codex", "cursor", "opencode", "grok", "hermes", "multi-agent", "memory", "bootstrap", "brigade", "brigadestack", "brigade-cli", "operator", "local-first", "guardrails", "agents-md", "code-graph", "evidence-ledger", "mcp-server", "agent-skills"]
 classifiers = [
     "Development Status :: 3 - Alpha",
     "License :: OSI Approved :: MIT License",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
     "Operating System :: Microsoft :: Windows",
     "Operating System :: MacOS",
     "Operating System :: POSIX :: Linux",
@@ -33,22 +34,22 @@ research = ["playwright>=1.64.0"]
 
 [project.urls]
 Homepage = "https://brigadestack.com"
-Documentation = "https://brigade.tools/docs"
-Compare = "https://brigade.tools/compare/sync-mcp-servers-across-coding-agents"
-Handoffs = "https://brigade.tools/compare/memory-handoffs-across-coding-agents"
-CodeGraph = "https://brigade.tools/compare/local-code-graph-for-ai-coding-agents"
-Evidence = "https://brigade.tools/compare/local-evidence-ledger-for-agent-work"
-Skills = "https://brigade.tools/compare/portable-skills-across-coding-agents"
-LLMs = "https://brigade.tools/llms.txt"
-Repository = "https://github.com/escoffier-labs/brigade"
+Documentation = "https://brigadestack.com/docs"
+Compare = "https://brigadestack.com/compare/sync-mcp-servers-across-coding-agents"
+Handoffs = "https://brigadestack.com/compare/memory-handoffs-across-coding-agents"
+CodeGraph = "https://brigadestack.com/compare/local-code-graph-for-ai-coding-agents"
+Evidence = "https://brigadestack.com/evidence-memory#when-to-use"
+Skills = "https://brigadestack.com/compare/portable-skills-across-coding-agents"
+LLMs = "https://brigadestack.com/llms.txt"
+Repository = "https://github.com/escoffier-labs/brigadestack"
 Cookbook = "https://escoffierlabs.dev/cookbook/"
 CookbookSource = "https://github.com/escoffier-labs/solos-cookbook"
 OpenClaw = "https://github.com/solomonneas/openclaw"
 ContentGuard = "https://github.com/escoffier-labs/content-guard"
 AgentPantry = "https://github.com/escoffier-labs/agentpantry"
-EvidenceMemory = "https://brigade.tools/evidence-memory"
-CodeIntelligence = "https://brigade.tools/code-intelligence"
-Issues = "https://github.com/escoffier-labs/brigade/issues"
+EvidenceMemory = "https://brigadestack.com/evidence-memory"
+CodeIntelligence = "https://brigadestack.com/docs/code-intelligence"
+Issues = "https://github.com/escoffier-labs/brigadestack/issues"
 
 [project.scripts]
 brigade = "brigade.cli:process_main"

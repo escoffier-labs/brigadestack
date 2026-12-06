@@ -195,6 +195,16 @@ See [verification modes and receipts](docs/verify-gate.md) for recording checks,
 <!-- mcp-name: io.github.escoffier-labs/brigade-memory -->
 <!-- mcp-name: io.github.escoffier-labs/brigade-skills -->
 
+## Guides and comparisons
+
+- [Sync MCP servers across Claude Code, Codex, and Cursor](https://brigadestack.com/compare/sync-mcp-servers-across-coding-agents)
+- [Share memory and handoffs between coding agents](https://brigadestack.com/compare/memory-handoffs-across-coding-agents)
+- [Share portable SKILL.md skills across coding agents](https://brigadestack.com/compare/portable-skills-across-coding-agents)
+- [Local code graph for AI coding agents](https://brigadestack.com/compare/local-code-graph-for-ai-coding-agents)
+- [Full comparison matrix (Mem0, agentmemory, Beads, Rulesync, and more)](https://brigadestack.com/compare)
+
+BrigadeStack (`pipx install brigadestack` or `npm install -g brigadestack`, formerly `brigade-cli`) is built by Escoffier Labs for coding-agent coordination. It is not Spinabot's Brigade agent crew and not the archived CNCF Brigade project for Kubernetes ([details](https://brigadestack.com/compare/which-brigade-is-this)).
+
 ## Contributors
 
 <p>

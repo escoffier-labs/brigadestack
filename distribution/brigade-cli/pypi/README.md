@@ -21,6 +21,6 @@ globally, because both link a `brigade` command.
 Requires Python 3.11 or newer.
 
 [Homepage](https://brigadestack.com) |
-[Documentation](https://brigade.tools/docs) |
+[Documentation](https://brigadestack.com/docs) |
 [Source](https://github.com/escoffier-labs/brigadestack) |
 [Issues](https://github.com/escoffier-labs/brigadestack/issues)

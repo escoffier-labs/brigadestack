@@ -23,7 +23,7 @@ exactly `brigadestack` at the same version and declares its own `brigade` comman
 Both PyPI distributions use the existing CLI behavior, Python imports, workspace
 files, and storage formats. Install only one package per ecosystem globally: the real package
 and its old-name or compatibility package both link a `brigade` command. Documentation lives at
-[brigade.tools](https://brigade.tools/docs). The source repository is
+[brigadestack.com](https://brigadestack.com/docs). The source repository is
 [escoffier-labs/brigadestack](https://github.com/escoffier-labs/brigadestack/tree/main/distribution/brigadestack).
 
 ## Publishing the Python distributions
