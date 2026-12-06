@@ -53,12 +53,14 @@ brigadestack init --target . --harnesses codex --dry-run
 ## 4. Apply
 
 ```bash
-brigadestack operator quickstart --target . --harnesses codex
+brigadestack operator quickstart --target . --harnesses codex --no-care
 ```
 
 The isolated Linux smoke returned `status: ok` and exit 0. Other hosts may report warnings or failures. Inspect the named step and its suggested command before treating setup as ready. A warning is not proof that every check passed.
 
-Quickstart creates local configuration under `.brigade/`, including MCP catalog and work-loop configuration. It selects handoff source folders for the writer harnesses you chose. For Codex, that inbox is `.codex/memory-handoffs/`. It does not start services or install schedulers.
+Quickstart creates local configuration under `.brigade/`, including MCP catalog and work-loop configuration. It selects handoff source folders for the writer harnesses you chose. For Codex, that inbox is `.codex/memory-handoffs/`. It does not start services.
+
+By default, quickstart also turns on extras and installs the care schedule after a successful install (the same step `brigade init` runs, so the weekly outcome ratchet runs without another command). Passing `--no-care` skips both steps for a disposable walkthrough target and prints the commands to run later (`brigade extras on` and `brigade care install --target <target>`). Omit `--no-care` when setting up a real repository if you want the care schedule installed on a supported host; on Windows or hosts without a scheduler, quickstart still succeeds and reports the `care-schedule` step status.
 
 Generated agent instructions and printed next-step suggestions still say `brigade`. If you installed only the bridge, substitute `brigadestack` (or the npx prefix) and tell your agents to do the same. Existing `brigade` installs need no change.
 
