@@ -386,6 +386,10 @@ def _find_skill_pack(target: Path, pack_id: str) -> tuple[dict[str, Any] | None,
 
 
 def pack_list(*, target: Path, json_output: bool = False, limit: int = 20) -> int:
+    if limit < 0:
+        print("error: --limit must be a non-negative integer", file=sys.stderr)
+        return 2
+
     target = target.expanduser().resolve()
     packs = _skill_packs(target)[:limit]
     payload = {"target": str(target), "pack_count": len(packs), "packs": packs}

@@ -1,0 +1,1 @@
+- Reject negative limits when listing skill packs.

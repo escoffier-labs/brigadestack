@@ -3786,6 +3786,14 @@ def test_registry_read_commands_never_echo_symlinked_entry_content(tmp_path, cap
     _assert_no_marker(json.dumps(issues), "health issues")
 
 
+@pytest.mark.parametrize("output_flags", [[], ["--json"]], ids=["text", "json"])
+def test_pack_list_rejects_negative_limit(tmp_path, capsys, output_flags):
+    assert cli.main(["skills", "pack", "list", "--target", str(tmp_path), "--limit", "-1", *output_flags]) == 2
+    captured = capsys.readouterr()
+    assert captured.err == "error: --limit must be a non-negative integer\n"
+    assert captured.out == ""
+
+
 @pytest.mark.skipif(not hasattr(os, "symlink"), reason="platform cannot create symlinks")
 def test_pack_list_and_show_refuse_symlinked_pack_dir_and_manifest(tmp_path, capsys):
     workspace = _import_sync_skill(tmp_path)
