@@ -385,8 +385,8 @@ def _packs(target: Path) -> list[dict[str, Any]]:
 
 
 def list_packs(*, target: Path, json_output: bool = False, limit: int = 20) -> int:
-    if limit is not None and limit < 0:
-        print("error: limit must be non-negative", file=sys.stderr)
+    if limit < 0:
+        print("error: --limit must be a non-negative integer", file=sys.stderr)
         return 2
     target = target.expanduser().resolve()
     packs = _packs(target)[:limit]

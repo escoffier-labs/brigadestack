@@ -118,7 +118,7 @@ def test_context_list_rejects_negative_limit_before_reading(tmp_path, monkeypatc
     for flags in ([], ["--json"]):
         assert cli.main(["context", "list", "--target", str(tmp_path), "--limit", "-1", *flags]) == 2
         captured = capsys.readouterr()
-        assert "limit must be non-negative" in captured.err
+        assert "error: --limit must be a non-negative integer" in captured.err
         assert captured.out == ""
         assert reads == []
 
