@@ -111,6 +111,31 @@ def test_context_pack_build_list_show_archive_excludes_private_evidence(tmp_path
     assert json.loads(capsys.readouterr().out)["status"] == "archived"
 
 
+def test_context_list_rejects_negative_limit_before_reading(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("BRIGADE_EXTRAS", "1")
+    reads = []
+    monkeypatch.setattr(context_cmd, "_packs", lambda target: reads.append(target) or [])
+    for flags in ([], ["--json"]):
+        assert cli.main(["context", "list", "--target", str(tmp_path), "--limit", "-1", *flags]) == 2
+        captured = capsys.readouterr()
+        assert "limit must be non-negative" in captured.err
+        assert captured.out == ""
+        assert reads == []
+
+
+def test_context_list_positive_limit_preserves_order(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("BRIGADE_EXTRAS", "1")
+    for pack_id, created in (("older", "2026-01-01"), ("newest", "2026-03-01"), ("middle", "2026-02-01")):
+        _write_json(
+            tmp_path / ".brigade" / "context" / "packs" / pack_id / "context.json",
+            {"pack_id": pack_id, "created_at": created},
+        )
+    assert cli.main(["context", "list", "--target", str(tmp_path), "--limit", "2", "--json"]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["pack_count"] == 2
+    assert [pack["pack_id"] for pack in result["packs"]] == ["newest", "middle"]
+
+
 def test_context_sync_plan_receipts_freshness_conflicts_and_release_center_integration(tmp_path, monkeypatch, capsys):
     _seed_task(tmp_path)
     (tmp_path / "README.md").write_text("local readme\n")
