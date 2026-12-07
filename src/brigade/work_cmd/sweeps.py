@@ -195,6 +195,9 @@ def sweep(
 
 
 def sweeps(*, target: Path, json_output: bool = False, limit: int = 20) -> int:
+    if limit < 0:
+        print("error: --limit must be zero or a positive integer", file=sys.stderr)
+        return 2
     target = target.expanduser().resolve()
     if not target.is_dir():
         print(f"error: --target is not a directory: {target}", file=sys.stderr)

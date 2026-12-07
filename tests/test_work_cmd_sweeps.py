@@ -8,6 +8,7 @@ from brigade import cli
 from brigade import dirfd
 from brigade import dogfood_cmd
 from brigade import work_cmd
+from brigade.work_cmd import scanners as scanners_mod
 
 from tests.work_cmd_test_helpers import (
     _write_json,
@@ -585,6 +586,58 @@ conflict_window = "02:00-02:10"
     assert work_cmd.doctor(target=tmp_path) == 0
     out = capsys.readouterr().out
     assert "[ok] chat_surfaces_config: 1 surface(s)" in out
+
+
+def test_work_sweeps_rejects_negative_limit_before_reading_reports(tmp_path, capsys, monkeypatch):
+    tmp_path.mkdir(exist_ok=True)
+    work_cmd._write_sweep_report(
+        tmp_path,
+        {
+            "sweep_id": "sweep-old",
+            "status": "completed",
+            "started_at": "2026-05-28T12:00:00+00:00",
+            "completed_at": "2026-05-28T12:01:00+00:00",
+            "scanner_run_ids": [],
+        },
+    )
+    work_cmd._write_sweep_report(
+        tmp_path,
+        {
+            "sweep_id": "sweep-new",
+            "status": "completed",
+            "started_at": "2026-05-29T12:00:00+00:00",
+            "completed_at": "2026-05-29T12:01:00+00:00",
+            "scanner_run_ids": [],
+        },
+    )
+    read: list[Path] = []
+    original = scanners_mod._scanner_sweeps
+
+    def spy(target: Path):
+        read.append(target)
+        return original(target)
+
+    monkeypatch.setattr(scanners_mod, "_scanner_sweeps", spy)
+
+    # Plain text and JSON modes: exit 2, name --limit on stderr, stdout empty.
+    assert work_cmd.sweeps(target=tmp_path, limit=-1) == 2
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "--limit" in captured.err
+    assert work_cmd.sweeps(target=tmp_path, limit=-1, json_output=True) == 2
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "--limit" in captured.err
+
+    # Invalid input never reaches the report reader.
+    assert read == []
+
+    # Zero stays valid, and positive-limit results keep their order.
+    assert work_cmd.sweeps(target=tmp_path, limit=0) == 0
+    assert "sweeps: none" in capsys.readouterr().out
+    assert work_cmd.sweeps(target=tmp_path, limit=5, json_output=True) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert [sweep["sweep_id"] for sweep in payload["sweeps"]] == ["sweep-new", "sweep-old"]
 
 
 def test_work_sweep_cli(tmp_path, monkeypatch):
