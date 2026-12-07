@@ -1379,7 +1379,9 @@ jobs:
           python-version: "3.12"
       - name: pipx install
         run: |
-          python -m pip install --upgrade pip pipx
+          # pipx 1.19.3 fails on the runner with "Cannot write the shared pip path".
+          # 1.19.2 is the last version these jobs passed with.
+          python -m pip install --upgrade pip "pipx==1.19.2"
           pipx install .
           brigade --version
       - name: Init + doctor
@@ -1424,7 +1426,9 @@ jobs:
           python-version: "3.12"
       - name: pipx install
         run: |
-          python -m pip install --upgrade pip pipx
+          # pipx 1.19.3 fails on the runner with "Cannot write the shared pip path".
+          # 1.19.2 is the last version these jobs passed with.
+          python -m pip install --upgrade pip "pipx==1.19.2"
           pipx install .
           brigade --version
       - name: Quickstart (minimal default, Linux/macOS)
