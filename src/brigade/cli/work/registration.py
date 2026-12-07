@@ -202,7 +202,7 @@ def register(sub: argparse._SubParsersAction) -> None:
     )
     p_work_sweeps = work_sub.add_parser("sweeps", help="List scanner sweep reports.")
     p_work_sweeps.add_argument("--target", "-t", type=Path, default=Path("."), help="Repo or workspace to inspect.")
-    p_work_sweeps.add_argument("--limit", type=int, default=20, help="Maximum sweeps to list.")
+    p_work_sweeps.add_argument("--limit", type=int, default=20, help="Maximum sweeps to list (zero or greater).")
     p_work_sweeps.add_argument("--json", action="store_true", help="Print machine-readable JSON.")
     p_work_plans = work_sub.add_parser("plans", help="List task plan artifacts.")
     p_work_plans.add_argument("--target", "-t", type=Path, default=Path("."), help="Repo or workspace to inspect.")
