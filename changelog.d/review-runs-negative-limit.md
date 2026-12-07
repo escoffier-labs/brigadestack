@@ -1,0 +1,1 @@
+- Reject negative `work review runs --limit` values before reading receipts, with exit code 2 and an error on stderr in text and JSON modes; zero remains valid.

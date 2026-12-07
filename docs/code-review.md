@@ -18,6 +18,8 @@ brigade work review closeout <run-id>
 brigade work review closeout latest
 ```
 
+`work review runs --limit N` accepts a non-negative integer (default 20). Zero lists no receipts. Negative limits return exit code 2 with an error on stderr and no stdout, including with `--json`.
+
 `init` writes `.brigade/reviews.toml`. `plan` validates the local config and shows the exact command, cwd, timeout, target paths, base ref, output path, findings path, and command blockers. `run` executes only the selected configured reviewer. `import-findings` reads the run's findings file and appends normalized `code-review` imports. `findings` and `finding-show` inspect imported review findings and their downstream state. `closeout` summarizes whether a run's findings are pending, dismissed, promoted, completed, or changed and needing re-review.
 
 ## Config Contract
