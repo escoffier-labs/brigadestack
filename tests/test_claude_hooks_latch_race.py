@@ -1662,3 +1662,65 @@ def test_latched_stop_is_silent_outside_strict_mode(tmp_path: Path, monkeypatch,
     assert runtime.work_mode.is_strict(target) is False
     assert runtime._hook_run_body("Stop", payload, pin_target=target)["result"] is None
     assert "latched_stop_blocked_at" not in runtime.read_session_state(target, session_id)
+
+
+def test_truncated_detail_line_at_journal_cap_is_not_counted(tmp_path: Path) -> None:
+    """Partial trailing lines at the 4096-byte read cap never count as timeouts (#3388)."""
+    target = _wired_claude(tmp_path)
+
+    for marker_count in range(session_state._TIMEOUT_JOURNAL_MAX_LINES):
+        session_id = f"cap-{marker_count}"
+        for _ in range(marker_count):
+            session_state._append_timeout_marker(target, session_id)
+        while session_state._append_journal_line(
+            target,
+            session_id,
+            f"detail {runtime.localio.utc_now_iso()} unknown unknown\n".encode("ascii"),
+        ):
+            pass
+        assert session_state._journal_timeout_count(target, session_id) == marker_count
+
+    for cut in range(1, 10):
+        session_id = f"cut-{cut}"
+        session_state._append_timeout_marker(target, session_id)
+        session_state._append_timeout_marker(target, session_id)
+        journal = session_state._journal_path(target, session_id)
+        existing = journal.read_bytes()
+        pad_len = session_state._TIMEOUT_JOURNAL_MAX_BYTES - cut - len(existing)
+        assert pad_len > 1
+        journal.write_bytes(existing + b"detail " + b"x" * (pad_len - len(b"detail ") - 1) + b"\n")
+        assert session_state._append_journal_line(
+            target,
+            session_id,
+            f"detail {runtime.localio.utc_now_iso()} PreToolUse unknown\n".encode("ascii"),
+        )
+        assert session_state._journal_timeout_count(target, session_id) == 2
+
+    assert session_state._parse_timeout_journal(b"2026-01-01T00:00:00Z PreToolUse unknown\ndetai") == (1, False, None)
+    assert session_state._parse_timeout_journal(b"2026-01-01T00:00:00Z PreToolUse unknown") == (0, False, None)
+    assert session_state._parse_timeout_journal(b"announced claim-1\nd") == (0, True, "claim-1")
+
+
+def test_marker_crossing_journal_byte_cap_spills_to_pending(tmp_path: Path, monkeypatch) -> None:
+    """A lock-timeout marker pushed past the 4096-byte read window spills to pending instead of being lost."""
+    target = _wired_claude(tmp_path)
+    journal = session_state._journal_path(target, "spill")
+    journal.parent.mkdir(parents=True, exist_ok=True)
+    # Leave ~80 bytes before the 4096 cap so the leading detail line fits, and the real marker crosses the cap.
+    detail_pad = b"detail " + b"x" * (session_state._TIMEOUT_JOURNAL_MAX_BYTES - 80 - len(b"detail ") - 1) + b"\n"
+    journal.write_bytes(detail_pad)
+
+    @contextlib.contextmanager
+    def timeout_lock(_target: Path, _session_id: str):
+        raise inbox_lock.InboxLockTimeout("busy")
+        yield
+
+    with monkeypatch.context() as patch:
+        patch.setattr(runtime, "_session_state_lock", timeout_lock)
+        with pytest.raises(inbox_lock.InboxLockTimeout, match="busy"):
+            runtime._record_hook_timeout(target, "spill", event="PreToolUse")
+
+    assert _persisted_timeout_count(target, "spill") == 1
+    recovered = runtime._record_hook_timeout(target, "spill", event="PreToolUse")
+    assert recovered["hook_timeout_count"] == 2
+    assert recovered["hook_latched"] is True

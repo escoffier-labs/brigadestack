@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import itertools
 import os
 import threading
 import time
@@ -14,6 +15,7 @@ from . import anchored_io, check_events, dependencies, envelope, producer_sessio
 
 _SESSION_STATE_PROCESS_LOCKS_GUARD = threading.Lock()
 _SESSION_STATE_PROCESS_LOCKS: dict[str, threading.Lock] = {}
+_JOURNAL_MARKER_SEQ = itertools.count(1)
 _TIMEOUT_JOURNAL_MAX_LINES = 16
 _TIMEOUT_JOURNAL_MAX_BYTES = 4096
 _PENDING_MAX_BYTES = 65536
@@ -111,18 +113,24 @@ def _pending_increment_path(target: Path, session_id: str) -> Path:
     return _pending_path(state_path)
 
 
+def _complete_journal_lines(data: bytes) -> list[bytes]:
+    """Return only complete, newline-terminated records from a bounded journal read."""
+    return [line.rstrip(b"\r") for line in data.split(b"\n")[:-1]]
+
+
 def _parse_timeout_journal(data: bytes) -> tuple[int, bool, str | None]:
     """Return marker count, whether announce was claimed, and the first claim id.
 
     Timeout-marker lines count toward the latch. Standalone ``announced``
     lines claim the one-shot notice and do not count. Older timestamp-only
     markers still count. A legacy ``{iso} announced {id}`` line both counts
-    and claims.
+    and claims. Truncated trailing lines without a terminating newline are
+    ignored so a capped read never counts a cut ``detail`` line as a timeout.
     """
     count = 0
     announced = False
     first_claim: str | None = None
-    for raw in data.splitlines():
+    for raw in _complete_journal_lines(data):
         if not raw.strip():
             continue
         parts = raw.split()
@@ -175,9 +183,13 @@ def _append_timeout_journal(
     journal_lines, _already_announced, _first = _read_timeout_journal(target, session_id)
     if journal_lines >= _TIMEOUT_JOURNAL_MAX_LINES:
         return journal_lines, False
-    if not _append_journal_line(target, session_id, f"{localio.utc_now_iso()} {event} {step}\n".encode()):
+    marker_id = f"{os.getpid()}-{threading.get_ident()}-{next(_JOURNAL_MARKER_SEQ)}"
+    line_body = f"{localio.utc_now_iso()} {event} {step} {marker_id}".encode("ascii", "replace")
+    if not _append_journal_line(target, session_id, line_body + b"\n"):
         return journal_lines, False
-    return _read_timeout_journal(target, session_id)[0], True
+    data = _read_sidecar_bytes(_journal_path(target, session_id), _TIMEOUT_JOURNAL_MAX_BYTES)
+    count, _already_announced, _first = _parse_timeout_journal(data)
+    return count, line_body in _complete_journal_lines(data)
 
 
 def _append_timeout_marker(target: Path, session_id: str) -> int:
@@ -232,14 +244,14 @@ def has_latched_stop_claim(target: Path, session_id: str, task_epoch: object) ->
         data = _read_sidecar_bytes(_journal_path(target, session_id), _TIMEOUT_JOURNAL_MAX_BYTES)
     except (OSError, ValueError):
         return False
-    return any(line.startswith(prefix) for line in data.splitlines())
+    return any(line.startswith(prefix) for line in _complete_journal_lines(data))
 
 
 def claim_latched_stop(target: Path, session_id: str, task_epoch: object) -> bool:
     """Elect one latched Stop blocker per task epoch in the append-only journal."""
     prefix = _stop_claim_prefix(task_epoch)
     data = _read_sidecar_bytes(_journal_path(target, session_id), _TIMEOUT_JOURNAL_MAX_BYTES)
-    if any(line.startswith(prefix) for line in data.splitlines()):
+    if any(line.startswith(prefix) for line in _complete_journal_lines(data)):
         return False
     claim_id = f"{os.getpid()}-{threading.get_ident()}-{time.monotonic_ns()}"
     line = prefix + claim_id.encode("ascii") + b"\n"
@@ -250,7 +262,7 @@ def claim_latched_stop(target: Path, session_id: str, task_epoch: object) -> boo
     if not _append_journal_line(target, session_id, line):
         return False
     data = _read_sidecar_bytes(_journal_path(target, session_id), _TIMEOUT_JOURNAL_MAX_BYTES)
-    claims = [line for line in data.splitlines() if line.startswith(prefix)]
+    claims = [line for line in _complete_journal_lines(data) if line.startswith(prefix)]
     return bool(claims) and claims[0] == prefix + claim_id.encode("ascii")
 
 
