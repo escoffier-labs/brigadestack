@@ -3824,6 +3824,20 @@ def test_history_limit_returns_newest_install_first(tmp_path, capsys):
     assert [row["skill_id"] for row in payload["history"]] == ["newer"]
 
 
+def test_history_applies_harness_filter_before_limit(tmp_path, capsys):
+    installs = tmp_path / ".brigade" / "skills" / "installs"
+    installs.mkdir(parents=True)
+    codex = {"skill_id": "demo", "target": "codex", "installed_at": "2026-01-01T00:00:00Z"}
+    claude = {"skill_id": "demo", "target": "claude", "installed_at": "2026-01-02T00:00:00Z"}
+    (installs / "history.jsonl").write_text(f"{json.dumps(codex)}\n{json.dumps(claude)}\n", encoding="utf-8")
+
+    args = ["skills", "history", "demo", "--harness", "codex", "--limit", "1", "--json"]
+    assert cli.main([*args, "--target", str(tmp_path)]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["count"] == 1
+    assert payload["history"] == [codex]
+
+
 @pytest.mark.skipif(not hasattr(os, "symlink"), reason="platform cannot create symlinks")
 def test_pack_list_and_show_refuse_symlinked_pack_dir_and_manifest(tmp_path, capsys):
     workspace = _import_sync_skill(tmp_path)
