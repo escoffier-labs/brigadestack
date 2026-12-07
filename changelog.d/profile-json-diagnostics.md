@@ -1,0 +1,1 @@
+- Keep unknown-profile diagnostics on stderr with empty stdout for `profiles show --json` and `components list --profile ... --json` (including the `stations` alias), preserving exit code 2 and text-mode behavior.

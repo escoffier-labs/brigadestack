@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import sys
 import os
 from pathlib import Path
 import re
@@ -54,7 +55,7 @@ def _surface_payload(surface: managed.MachineSurface) -> dict[str, Any]:
 def list_stations(*, profile_name: str = "repo", json_output: bool = False) -> int:
     profile = profiles.resolve(profile_name)
     if profile is None:
-        print(f"unknown profile: {profile_name}")
+        print(f"unknown profile: {profile_name}", file=sys.stderr if json_output else sys.stdout)
         return 2
 
     rows: list[dict[str, Any]] = []

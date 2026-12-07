@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import sys
 from typing import Any
 
 from . import profiles, registry
@@ -46,7 +47,7 @@ def list_profiles(*, json_output: bool = False) -> int:
 def show_profile(name: str, *, json_output: bool = False) -> int:
     profile = profiles.resolve(name)
     if profile is None:
-        print(f"unknown profile: {name}")
+        print(f"unknown profile: {name}", file=sys.stderr if json_output else sys.stdout)
         return 2
 
     payload = _profile_payload(profile)
