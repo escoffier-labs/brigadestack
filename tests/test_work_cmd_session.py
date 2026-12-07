@@ -1092,6 +1092,36 @@ def test_work_plans_lists_newest_first_and_empty(tmp_path, capsys):
     assert first in text_out
 
 
+def _write_plan_receipts(target, updated_at_by_id):
+    plans_dir = target / ".brigade" / "work" / "plans"
+    plans_dir.mkdir(parents=True)
+    for task_id, updated_at in updated_at_by_id.items():
+        (plans_dir / f"{task_id}.json").write_text(json.dumps({"task_id": task_id, "updated_at": updated_at}))
+
+
+@pytest.mark.parametrize("json_output", [False, True])
+def test_work_plans_rejects_negative_limit(tmp_path, capsys, json_output):
+    _write_plan_receipts(tmp_path, {"one": "2026-01-01T00:00:00Z", "two": "2026-01-02T00:00:00Z"})
+
+    assert work_cmd.plans(target=tmp_path, json_output=json_output, limit=-1) == 2
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err == "error: --limit must be zero or a positive integer\n"
+
+
+def test_work_plans_zero_and_positive_limits(tmp_path, capsys):
+    _write_plan_receipts(
+        tmp_path,
+        {"one": "2026-01-01T00:00:00Z", "two": "2026-01-02T00:00:00Z", "three": "2026-01-03T00:00:00Z"},
+    )
+
+    assert work_cmd.plans(target=tmp_path, json_output=True, limit=0) == 0
+    assert json.loads(capsys.readouterr().out) == []
+
+    assert work_cmd.plans(target=tmp_path, json_output=True, limit=2) == 0
+    assert [entry["task_id"] for entry in json.loads(capsys.readouterr().out)] == ["three", "two"]
+
+
 def test_work_plans_unreadable_json_does_not_crash(tmp_path, capsys):
     _init_git_repo(tmp_path)
     task_id = _plan_task_id(tmp_path, capsys)
