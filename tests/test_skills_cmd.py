@@ -3794,6 +3794,22 @@ def test_pack_list_rejects_negative_limit(tmp_path, capsys, output_flags):
     assert captured.out == ""
 
 
+@pytest.mark.parametrize("output_flags", [[], ["--json"]], ids=["text", "json"])
+def test_history_rejects_negative_limit(tmp_path, capsys, output_flags):
+    installs = tmp_path / ".brigade" / "skills" / "installs"
+    installs.mkdir(parents=True)
+    (installs / "history.jsonl").write_text('{"skill_id":"one"}\n{"skill_id":"two"}\n')
+    assert cli.main(["skills", "history", "--target", str(tmp_path), "--limit", "-1", *output_flags]) == 2
+    captured = capsys.readouterr()
+    assert captured.err == "error: --limit must be a non-negative integer\n"
+    assert captured.out == ""
+    assert cli.main(["skills", "history", "--target", str(tmp_path), "--limit", "0", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["count"] == 0
+    assert cli.main(["skills", "history", "--target", str(tmp_path), "--limit", "2", "--json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert [row["skill_id"] for row in payload["history"]] == ["one", "two"]
+
+
 @pytest.mark.skipif(not hasattr(os, "symlink"), reason="platform cannot create symlinks")
 def test_pack_list_and_show_refuse_symlinked_pack_dir_and_manifest(tmp_path, capsys):
     workspace = _import_sync_skill(tmp_path)
