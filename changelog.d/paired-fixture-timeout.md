@@ -1,0 +1,1 @@
+- Give paired trial verification commands time to start on busy hosts while retaining the short deadline in the deliberate timeout case.
