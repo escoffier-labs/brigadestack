@@ -8,11 +8,12 @@ from __future__ import annotations
 
 import json
 import bisect
+import functools
 import hashlib
 import re
 import unicodedata
-from importlib.resources import files
-from typing import Iterable, Iterator
+from pathlib import Path
+from typing import Any, Iterable, Iterator
 
 BIDI_RULE = "bidi-control"
 INVISIBLE_RULE = "invisible-character"
@@ -114,7 +115,19 @@ def _selector_exempt(text: str, index: int) -> bool:
     return text[index] == "\ufe0f" and previous in "#*0123456789" and text[index + 1 : index + 2] == "\u20e3"
 
 
-_BUNDLE_BYTES = files("brigade.guard").joinpath("memory-rules.json").read_bytes()
+def _read_bundle() -> bytes:
+    # Read the file beside this module. importlib.resources plus the brigade.guard
+    # package import cost more than the scan itself on a cold start. A loader
+    # that has no real file path falls back to the resource API.
+    try:
+        return (Path(__file__).parent / "guard" / "memory-rules.json").read_bytes()
+    except FileNotFoundError:
+        from importlib.resources import files
+
+        return files("brigade.guard").joinpath("memory-rules.json").read_bytes()
+
+
+_BUNDLE_BYTES = _read_bundle()
 _BUNDLE = json.loads(_BUNDLE_BYTES.decode("utf-8"))
 NFKC_UNICODE = "14.0.0"
 
@@ -170,14 +183,66 @@ def _compile(items: list[dict], ascii_mode: bool = False) -> list[tuple[str, str
     ]
 
 
-_INJECTIONS = _compile(_BUNDLE["injections"]) + _compile(_BUNDLE["injections"], True)
 _ACTIONS = {item["id"]: item["action"] for item in _BUNDLE["injections"] + _BUNDLE["rules"]} | {
     BIDI_RULE: "block",
     INVISIBLE_RULE: "block",
     JOINER_RULE: "warn",
     **{rule: "private" for rule in _PRIVATE_CHARACTERS.values()},
 }
-_RULES = _INJECTIONS + _compile(_BUNDLE["rules"]) + _compile(_BUNDLE["rules"], True)
+
+
+# Compile on first use: a recall with no card to scan never pays for it, and
+# text with no non-ASCII copy never compiles the ASCII-mode twins (the scan
+# skips them on ASCII copies). The orders are the scan order.
+@functools.cache
+def _bundle_patterns(kind: str, ascii_mode: bool) -> list[tuple[str, str, re.Pattern[str]]]:
+    return _compile(_BUNDLE[kind], ascii_mode)
+
+
+@functools.cache
+def _injection_patterns(with_ascii: bool) -> list[tuple[str, str, re.Pattern[str]]]:
+    return _bundle_patterns("injections", False) + (_bundle_patterns("injections", True) if with_ascii else [])
+
+
+@functools.cache
+def _rule_patterns(with_ascii: bool) -> list[tuple[str, str, re.Pattern[str]]]:
+    return (
+        _injection_patterns(with_ascii)
+        + _bundle_patterns("rules", False)
+        + (_bundle_patterns("rules", True) if with_ascii else [])
+    )
+
+
+class _LazyPatterns:
+    """A scan-ordered pattern list that compiles when first read.
+
+    Callers iterate or index it like the list it replaces. The scan asks for
+    ``scan(with_ascii)`` instead, so the ASCII-mode twins stay uncompiled until
+    a non-ASCII copy needs them.
+    """
+
+    def __init__(self, patterns: Any) -> None:
+        self._patterns = patterns
+
+    def scan(self, with_ascii: bool) -> list[tuple[str, str, re.Pattern[str]]]:
+        return self._patterns(with_ascii)
+
+    def __iter__(self) -> Iterator[tuple[str, str, re.Pattern[str]]]:
+        return iter(self._patterns(True))
+
+    def __len__(self) -> int:
+        return len(self._patterns(True))
+
+    def __getitem__(self, index: int) -> tuple[str, str, re.Pattern[str]]:
+        return self._patterns(True)[index]
+
+
+_INJECTIONS = _LazyPatterns(_injection_patterns)
+_RULES = _LazyPatterns(_rule_patterns)
+
+
+def _for_scan(patterns: Any, with_ascii: bool) -> Any:
+    return patterns.scan(with_ascii) if isinstance(patterns, _LazyPatterns) else patterns
 
 
 def invisible_rule(text: str) -> str | None:
@@ -307,9 +372,11 @@ def _findings(texts: Iterable[str], *, blocking_only: bool = False) -> Iterator[
             )
             if copy not in copies
         )
+        # An ASCII-mode pattern only runs on a non-ASCII copy.
+        with_ascii = not all(copy.isascii() for copy in (*copies, *extra_copies))
         literal_copies = {copy: _BUNDLE_LITERAL.search(copy) is not None for copy in copies}
         possible: dict[tuple[str, str], bool] = {}
-        for name, action, pattern in _RULES:
+        for name, action, pattern in _for_scan(_RULES, with_ascii):
             if blocking_only and action != "block":
                 continue
             for copy in copies:
@@ -325,7 +392,7 @@ def _findings(texts: Iterable[str], *, blocking_only: bool = False) -> Iterator[
                 ):
                     yield name, action
                     break
-        for name, action, pattern in _INJECTIONS:
+        for name, action, pattern in _for_scan(_INJECTIONS, with_ascii):
             if blocking_only and action != "block":
                 continue
             if any(pattern.search(copy) for copy in extra_copies if not (pattern.flags & re.ASCII and copy.isascii())):

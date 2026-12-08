@@ -1,0 +1,1 @@
+- Memory prompt recall starts faster: the content scanner now reads its rules without importing the guard package and compiles its patterns on first scan, which cuts about 17 ms from a recall with nothing to scan and about 9 ms from one that scans ASCII cards. Verdicts are unchanged. The scanner source digest in the ruleset ID changes, so hubs rescan after upgrading.
