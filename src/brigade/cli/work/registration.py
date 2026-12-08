@@ -11,7 +11,7 @@ from pathlib import Path
 from ... import extras as _extras_mod
 from ...claude_hooks.package import MANAGED_EVENTS as _CLAUDE_HOOK_EVENTS
 from ...dogfood_cmd import DEFAULT_TIMEOUT_SECONDS
-from ...work_cmd import TASK_PRIORITIES, TASK_SEAT_CLASSES, TASK_TYPES
+from ...work_cmd import IMPORT_KINDS, TASK_PRIORITIES, TASK_SEAT_CLASSES, TASK_TYPES
 from ...work_cmd.verify_ci import DEFAULT_CHECK_NAME
 from .. import extras as _extras_cli
 from .dispatching import dispatch
@@ -927,7 +927,7 @@ def register(sub: argparse._SubParsersAction) -> None:
     p_work_import_list.add_argument("--source", default=None, help="Filter by import source.")
     p_work_import_list.add_argument(
         "--kind",
-        choices=["task", "finding", "decision", "preference", "incident", "link", "command"],
+        choices=IMPORT_KINDS,
         default=None,
         help="Filter by import kind.",
     )
