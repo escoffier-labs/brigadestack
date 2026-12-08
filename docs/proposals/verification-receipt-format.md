@@ -484,7 +484,7 @@ vocabulary and shared concerns only.
 | Cross-cutting "Completeness and sampling" and E3/E4 audit trails: declare gaps, signed or chain-linked records. | Explicit unknowns, `previous` link, receipt digest. | The receipt claims no completeness and is not a log. `previous` links attempts only. |
 | C1/C2: code attribution is Agent Trace's area; the group lists a missing bridge between attribution and behavior. | `subject.commit` is a possible join key to Agent Trace `vcs.revision`. | Different question. Attribution says who wrote lines, the receipt says what was checked. The join works only when a `commit` is recorded. |
 | A3: reproducing behavior; the group notes exact reproduction may be impossible. | The reviewer rerun in section 3. | Different scope. The rerun reproduces checks on a tree, not a session. |
-| Plan Task 7: two independently implemented readers should produce the same answers from the same records, including when records are missing, duplicated, delayed or conflicting. | Sections 2.3 and 5 are written so two gates can agree. | Direct parallel. Duplicate and conflicting receipts are not specified here (section 7, question 7). |
+| Plan Task 7: two independently implemented readers should produce the same answers from the same records, including when records are missing, duplicated, delayed or conflicting. | Sections 2.3 and 5 are written so two gates can agree. | Direct parallel. Conflicting receipts follow the conflict rule in section 5 step 4. |
 | Plan: sessions, turns, calls, retries, approvals, effects, traced through OpenTelemetry. | None of these. | Out of scope. The receipt has no trace or span identity. Whether to reserve an optional correlation reference is an open question. |
 
 Not verified: the working group's OCSF, AOS and ATIF entries (read only as
@@ -565,6 +565,11 @@ attempt line, an unusable member and an absent log body are `unknown`. A digest
 mismatch, a tree mismatch, an absent required check, and a known nonpass are
 `fail`. A reused receipt, where policy accepts reuse, is reported as reused
 (section 2.5).
+
+A reader whose policy requires fresh execution per section 2.5 consults the
+independently bound stored receipt. Recorded reuse fails that requirement. If the
+source evidence is unavailable, freshness is unknown and the decision is
+`insufficient`.
 
 ## 6. Mapping today's stored receipts
 
