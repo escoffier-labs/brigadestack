@@ -20,7 +20,7 @@ import subprocess
 import tomllib
 from typing import Any, Iterable, Sequence
 
-from .. import component_bins, engine_paths, proc
+from .. import bounded_read, component_bins, engine_paths, proc
 
 DEFAULT_AFFECTED_DEPTH = 3
 # Soft cap on how many single-file candidate commands we surface.
@@ -186,7 +186,7 @@ def _ranking_from_affected_report(target: Path, report: dict[str, Any], *, depth
     if candidates and candidate_prefix is None:
         # Keep Go commands on individual candidates. A combined suggestion would
         # also become a default planned command.
-        go_commands = _go_package_commands(target, by_path)
+        go_commands = _go_package_commands(target, (item["test_path"] for item in candidates))
         for candidate in candidates:
             path = candidate["test_path"]
             if path in go_commands:
@@ -229,6 +229,24 @@ def _quote_test_path(path: str) -> str:
     return quoted
 
 
+# Filename constraints recognized by Go's go/build package (knownOS and knownArch).
+_GO_PLATFORM_SUFFIXES = frozenset(
+    "aix android darwin dragonfly freebsd hurd illumos ios js linux nacl netbsd openbsd plan9 solaris wasip1 windows zos "
+    "386 amd64 amd64p32 arm armbe arm64 arm64be loong64 mips mipsle mips64 mips64le mips64p32 mips64p32le "
+    "ppc ppc64 ppc64le riscv riscv64 s390 s390x sparc sparc64 wasm".split()
+)
+
+
+def _go_test_has_unconditional_header(file: Path) -> bool:
+    stem = file.name.partition(".")[0].removesuffix("_test")
+    if "_" in stem and stem.rsplit("_", 1)[1] in _GO_PLATFORM_SUFFIXES:
+        return False
+    # Conservatively decline any build marker, even in a comment or string.
+    # Files over the inspection budget keep their original path suggestion.
+    source = bounded_read.read_regular_file(file, max_bytes=64 * 1024, no_follow=True, require_stable=True).data
+    return source is not None and re.search(rb"//(?:go:build|[ \t]*\+build)", source) is None
+
+
 def _go_package_commands(target: Path, candidates: Iterable[str]) -> dict[str, str]:
     """Return package selectors only for test paths in the target's root module."""
     commands: dict[str, str] = {}
@@ -250,7 +268,7 @@ def _go_package_commands(target: Path, candidates: Iterable[str]) -> dict[str, s
             if {"vendor", "testdata"}.intersection(parts[:-1]):
                 return {}
             file = target.joinpath(*parts)
-            if file.resolve(strict=True) != file or not file.is_file():
+            if file.resolve(strict=True) != file or not file.is_file() or not _go_test_has_unconditional_header(file):
                 return {}
             for directory in file.relative_to(target).parents:
                 if directory == Path("."):

@@ -621,3 +621,33 @@ def test_go_candidate_advice_rejects_symlink_into_another_package(tmp_path):
     )
 
     assert ranking["candidates"][0]["command"] == "linked/b_test.go"
+
+
+@pytest.mark.parametrize(
+    ("name", "header"),
+    [
+        ("x_windows_test.go", ""),
+        ("x_arm64_test.go", ""),
+        ("x_linux_arm64_test.go", ""),
+        ("x_test.go", "//go:build integration\n\n"),
+        ("x_test.go", "// +build integration\n\n"),
+        ("x_test.go", "// license\n" * 1024 + "//go:build integration\n\n"),
+    ],
+)
+def test_go_candidate_declines_conditional_test(tmp_path, name, header):
+    (tmp_path / "go.mod").touch()
+    (tmp_path / name).write_text(header + "package demo\n")
+    ranking = verify_ranking._ranking_from_affected_report(tmp_path, {"affected_tests": [{"file_path": name}]}, depth=3)
+    assert ranking["candidates"][0]["command"] == name
+
+
+def test_go_candidate_ignores_rows_beyond_display_cap(tmp_path):
+    (tmp_path / "go.mod").touch()
+    rows = []
+    for i in range(verify_ranking.CANDIDATE_FILE_CAP):
+        name = f"a{i}_test.go"
+        (tmp_path / name).write_text("// license\n\npackage demo\n")
+        rows.append({"file_path": name})
+    rows.append({"file_path": "z.sh"})
+    ranking = verify_ranking._ranking_from_affected_report(tmp_path, {"affected_tests": rows}, depth=3)
+    assert [item["command"] for item in ranking["candidates"]] == ["go test ."] * verify_ranking.CANDIDATE_FILE_CAP
