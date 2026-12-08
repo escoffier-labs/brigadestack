@@ -726,3 +726,186 @@ def test_parse_rejects_string_subclass_keys() -> None:
 
     with pytest.raises(fleet_master_roster.MasterRosterError, match="keys must be strings"):
         fleet_master_roster.parse(document)
+
+
+# --- publish error messages (#1259 follow-ups) ---------------------------------
+
+_HUB = "https://fleet-hub.invalid"
+_REFUSED_409 = "master roster publication refused (HTTP 409)"
+
+
+def _parsed() -> dict[str, object]:
+    return fleet_master_roster.parse(_document())
+
+
+def _forbid_exchange(monkeypatch) -> None:
+    from brigade import fleet_master_roster_client as client
+
+    def exchange(*args, **kwargs):
+        raise AssertionError("publication must not contact the Hub")
+
+    monkeypatch.setattr(client, "_exchange", exchange)
+
+
+def _serve_conflict(monkeypatch, body: bytes) -> tuple[object, list[int]]:
+    import urllib.error
+    from email.message import Message
+    from io import BytesIO
+
+    from brigade import fleet_master_roster_client as client
+
+    reads: list[int] = []
+
+    class ConflictBody(BytesIO):
+        def read(self, size=-1):
+            reads.append(size)
+            return super().read(size)
+
+    stream = ConflictBody(body)
+
+    def open_(req, timeout):
+        raise urllib.error.HTTPError(req.full_url, 409, "fixture conflict", Message(), stream)
+
+    monkeypatch.setattr(client._ROSTER_OPENER, "open", open_)
+    return stream, reads
+
+
+@pytest.mark.parametrize(
+    "hub, message",
+    [
+        ("", "master roster publication not sent: invalid fleet hub URL"),
+        ("https://fleet-hub.invalid/?fixture", "master roster publication not sent: invalid fleet hub URL"),
+        (
+            "http://fleet-hub.invalid",
+            "master roster publication not sent: fleet hub URL must use https (http is allowed only for loopback)",
+        ),
+    ],
+)
+def test_publish_reports_hub_url_problems_before_any_request(monkeypatch, hub: str, message: str) -> None:
+    from brigade import fleet_client, fleet_master_roster_client as client
+
+    _forbid_exchange(monkeypatch)
+    with pytest.raises(fleet_client.FleetClientError) as excinfo:
+        client.publish(hub, "fixture-admin", _parsed(), 0)
+    assert str(excinfo.value) == message
+    assert "could not be confirmed" not in str(excinfo.value)
+
+
+def test_fleet_roster_publish_cli_reports_empty_hub_url(tmp_path, monkeypatch, capsys) -> None:
+    from brigade import fleet_client
+
+    path = tmp_path / "roster.json"
+    path.write_text(json.dumps(_document()), encoding="utf-8")
+    settings = {"hub_url": "", "admin_token": "fixture-admin", "node_token": ""}
+    monkeypatch.setattr(fleet_client, "load_fleet_settings", lambda **kwargs: dict(settings))
+    _forbid_exchange(monkeypatch)
+
+    assert cli.main(["fleet", "roster", "publish", "--file", str(path), "--expect-revision", "6"]) == 1
+
+    assert capsys.readouterr().err == "error: master roster publication not sent: invalid fleet hub URL\n"
+
+
+def test_publish_conflict_reports_current_hub_revision(monkeypatch) -> None:
+    from brigade import fleet_client, fleet_master_roster_client as client
+
+    stream, reads = _serve_conflict(monkeypatch, b'{"error":"master roster revision conflict","current_revision":12}')
+
+    with pytest.raises(fleet_client.FleetClientError) as excinfo:
+        client.publish(_HUB, "fixture-admin", _parsed(), 6)
+
+    assert str(excinfo.value) == (
+        "master roster publication refused (HTTP 409): the Hub is at revision 12; "
+        "publish with --expect-revision 12 and a document revision above 12"
+    )
+    assert reads == [client._CONFLICT_LIMIT + 1]
+    assert stream.closed
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        b'{"current_revision":-1}',
+        b'{"current_revision":true}',
+        b'{"current_revision":"12"}',
+        b'{"current_revision":12.0}',
+        b'{"current_revision":null}',
+        json.dumps({"current_revision": fleet_master_roster.MAX_REVISION + 1}).encode(),
+        b'{"current_revision":3,"current_revision":4}',
+        b'{"error":"fixture conflict"}',
+        b"[12]",
+        b"fixture conflict text",
+        b"\xff\xfe",
+        b"",
+    ],
+)
+def test_publish_conflict_omits_invalid_current_revision(monkeypatch, body: bytes) -> None:
+    from brigade import fleet_client, fleet_master_roster_client as client
+
+    stream, _ = _serve_conflict(monkeypatch, body)
+
+    with pytest.raises(fleet_client.FleetClientError) as excinfo:
+        client.publish(_HUB, "fixture-admin", _parsed(), 6)
+
+    assert str(excinfo.value) == _REFUSED_409
+    assert stream.closed
+
+
+def test_publish_conflict_ignores_oversized_body(monkeypatch) -> None:
+    from brigade import fleet_client, fleet_master_roster_client as client
+
+    padding = b" " * client._CONFLICT_LIMIT
+    stream, reads = _serve_conflict(monkeypatch, b'{"current_revision":12}' + padding)
+
+    with pytest.raises(fleet_client.FleetClientError) as excinfo:
+        client.publish(_HUB, "fixture-admin", _parsed(), 6)
+
+    assert str(excinfo.value) == _REFUSED_409
+    assert reads == [client._CONFLICT_LIMIT + 1]
+    assert stream.closed
+
+
+def test_fleet_roster_publish_cli_shows_conflict_revision(tmp_path, monkeypatch, capsys) -> None:
+    from brigade import fleet_client
+
+    path = tmp_path / "roster.json"
+    path.write_text(json.dumps(_document()), encoding="utf-8")
+    settings = {"hub_url": _HUB, "admin_token": "fixture-admin", "node_token": ""}
+    monkeypatch.setattr(fleet_client, "load_fleet_settings", lambda **kwargs: dict(settings))
+    _serve_conflict(monkeypatch, b'{"current_revision":6}')
+
+    assert cli.main(["fleet", "roster", "publish", "--file", str(path), "--expect-revision", "5"]) == 1
+
+    err = capsys.readouterr().err
+    assert "HTTP 409" in err
+    assert "--expect-revision 6" in err
+
+
+@pytest.mark.parametrize("args", [["--expect-revision", "-1"], ["--expect-revision=-9007199254740991"]])
+def test_fleet_roster_publish_rejects_negative_expected_revision(tmp_path, monkeypatch, capsys, args) -> None:
+    from brigade import fleet_client, fleet_master_roster_client as client
+
+    path = tmp_path / "roster.json"
+    path.write_text(json.dumps(_document()), encoding="utf-8")
+
+    def refuse(*args, **kwargs):
+        raise AssertionError("a negative expected revision must not reach settings or the Hub")
+
+    monkeypatch.setattr(fleet_client, "load_fleet_settings", refuse)
+    monkeypatch.setattr(client, "publish", refuse)
+
+    with pytest.raises(SystemExit) as excinfo:
+        cli.main(["fleet", "roster", "publish", "--file", str(path), *args])
+
+    assert excinfo.value.code == 2
+    assert "--expect-revision: must be zero or a positive integer" in capsys.readouterr().err
+
+
+def test_fleet_roster_publish_rejects_non_integer_expected_revision(tmp_path, capsys) -> None:
+    path = tmp_path / "roster.json"
+    path.write_text(json.dumps(_document()), encoding="utf-8")
+
+    with pytest.raises(SystemExit) as excinfo:
+        cli.main(["fleet", "roster", "publish", "--file", str(path), "--expect-revision", "one"])
+
+    assert excinfo.value.code == 2
+    assert "--expect-revision: must be an integer" in capsys.readouterr().err

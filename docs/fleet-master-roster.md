@@ -119,6 +119,15 @@ document at a committed revision returns HTTP 409. Publication metadata
 includes the revision, canonical SHA-256, time, and authenticated principal
 label `admin`.
 
+To find the current revision, run `brigade fleet roster fetch --json` on an
+enrolled machine and read `roster.revision`. A conflict also reports it: the
+HTTP 409 error names the Hub's current revision, which is the value to pass to
+`--expect-revision` with a document revision above it. Publish refuses a
+negative `--expect-revision` before contacting the Hub. An empty Hub URL, or a
+plain `http://` URL for a Hub that is not on loopback, stops publication with a
+"not sent" error before any request. "Could not be confirmed" means a request
+was attempted but the client could not confirm its result.
+
 A machine with a current node enrollment can fetch the published roster.
 
 ```bash
@@ -144,5 +153,10 @@ handler.
 
 The roster client refuses HTTP redirects, bypasses environment proxies, and
 checks the response size, document, digest, publisher metadata, and node ID.
+The digest check confirms that the response is internally consistent: the
+document matches the SHA-256 and revision the Hub reported. It does not prove
+who sent the document. Authenticity comes from the TLS connection to the
+enrolled Hub, so use an `https://` Hub URL for any Hub that is not on
+loopback.
 Publication and fetch are explicit operations. Each machine continues to use
 its local roster for execution and sign-in.

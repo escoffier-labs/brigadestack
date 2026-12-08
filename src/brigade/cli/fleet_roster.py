@@ -9,6 +9,17 @@ from pathlib import Path
 from typing import Any
 
 
+def _expected_revision(text: str) -> int:
+    """Parse ``--expect-revision`` locally so a negative value never reaches the Hub."""
+    try:
+        value = int(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError("must be an integer") from None
+    if value < 0:
+        raise argparse.ArgumentTypeError("must be zero or a positive integer")
+    return value
+
+
 def register(fleet_sub: argparse._SubParsersAction) -> None:
     parser = fleet_sub.add_parser("roster", help="Validate, preview, publish or fetch the fleet master roster.")
     commands = parser.add_subparsers(dest="fleet_roster_command", metavar="<roster-command>")
@@ -25,7 +36,7 @@ def register(fleet_sub: argparse._SubParsersAction) -> None:
     publish = commands.add_parser("publish", help="Publish a master roster to the configured Hub as admin.")
     publish.add_argument("--file", type=Path, required=True, help="Path to the master-roster JSON file.")
     publish.add_argument(
-        "--expect-revision", type=int, required=True, help="Current Hub revision (0 before publication)."
+        "--expect-revision", type=_expected_revision, required=True, help="Current Hub revision (0 before publication)."
     )
     publish.add_argument("--json", action="store_true", help="Emit publication metadata as JSON.")
     publish.set_defaults(func=dispatch_publish)

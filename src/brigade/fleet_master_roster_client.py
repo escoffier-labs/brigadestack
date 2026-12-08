@@ -16,6 +16,8 @@ from . import fleet_client, fleet_master_roster as roster
 # V1 roster values are ASCII. Allow space for the response envelope.
 _WIRE_LIMIT = roster.MAX_DOCUMENT_BYTES + 65536
 _TIMEOUT = fleet_client.REPORT_TIMEOUT_SECONDS
+# A revision conflict body is a short JSON object; read no more than this.
+_CONFLICT_LIMIT = 4096
 _HTTP_REFUSALS = {
     401: "authorization-refused",
     403: "authorization-refused",
@@ -31,6 +33,14 @@ class FetchResult:
     source: str
     reason: str
     roster: dict[str, Any] | None = None
+
+
+class _RevisionConflict(Exception):
+    """HTTP 409 from a publication, with the Hub's current revision when it was valid."""
+
+    def __init__(self, current_revision: int | None) -> None:
+        super().__init__("master roster revision conflict")
+        self.current_revision = current_revision
 
 
 class _RosterRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -64,6 +74,23 @@ def _hub_url(hub: str) -> str:
     return urllib.parse.urlunsplit((parsed.scheme, authority, parsed.path.rstrip("/"), "", ""))
 
 
+def _conflict_revision(exc: urllib.error.HTTPError) -> int | None:
+    """Read a bounded 409 body and return its ``current_revision`` only when it is valid."""
+    try:
+        raw = exc.read(_CONFLICT_LIMIT + 1)
+        if not isinstance(raw, bytes) or len(raw) > _CONFLICT_LIMIT:
+            return None
+        value = json.loads(raw.decode("utf-8"), object_pairs_hook=roster._object_without_duplicate_keys)
+    except (AttributeError, OSError, ValueError, RecursionError, http.client.HTTPException):
+        return None
+    finally:
+        exc.close()
+    revision = value.get("current_revision") if isinstance(value, dict) else None
+    if type(revision) is not int or not 0 <= revision <= roster.MAX_REVISION:
+        return None
+    return revision
+
+
 def _encode(record: dict[str, Any]) -> bytes:
     return json.dumps(record, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
 
@@ -81,7 +108,14 @@ def _exchange(
     )
 
     def get() -> dict[str, Any]:
-        with _ROSTER_OPENER.open(req, timeout=_TIMEOUT) as response:
+        try:
+            opened = _ROSTER_OPENER.open(req, timeout=_TIMEOUT)
+        except urllib.error.HTTPError as exc:
+            # Read the conflict body inside the deadline, then close it.
+            if exc.code == 409 and body is not None:
+                raise _RevisionConflict(_conflict_revision(exc)) from None
+            raise
+        with opened as response:
             if response.status != 200 or response.geturl() != req.full_url:
                 raise ValueError("unexpected master roster response")
             raw = response.read(_WIRE_LIMIT + 1)
@@ -119,13 +153,27 @@ def publish(hub: str, admin_token: str, parsed: dict[str, Any], expected_revisio
     """Send one CAS request and return only validated publication metadata."""
     if not admin_token:
         raise fleet_client.FleetClientError("a fleet admin credential is required")
+    # URL problems are local configuration errors: no request was attempted.
+    try:
+        hub = _hub_url(hub)
+    except fleet_client.FleetClientError as exc:
+        raise fleet_client.FleetClientError(f"master roster publication not sent: {exc}") from None
+    except ValueError:
+        raise fleet_client.FleetClientError("master roster publication not sent: invalid fleet hub URL") from None
     try:
         body = {"expected_revision": expected_revision, "document": roster.canonical_document(parsed)}
-        value = _exchange(_hub_url(hub), admin_token, body=body)
+        value = _exchange(hub, admin_token, body=body)
         if set(value) != {"revision", "sha256", "published_by", "published_at"}:
             raise ValueError("invalid master roster metadata")
         _validate_metadata(value, parsed)
         return value
+    except _RevisionConflict as exc:
+        message = "master roster publication refused (HTTP 409)"
+        if exc.current_revision is not None:
+            current = exc.current_revision
+            message += f": the Hub is at revision {current}; publish with --expect-revision {current}"
+            message += f" and a document revision above {current}"
+        raise fleet_client.FleetClientError(message) from None
     except urllib.error.HTTPError as exc:
         exc.close()
         raise fleet_client.FleetClientError(f"master roster publication refused (HTTP {exc.code})") from None

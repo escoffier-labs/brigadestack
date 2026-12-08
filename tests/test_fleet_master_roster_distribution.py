@@ -359,3 +359,16 @@ def test_roster_redirect_refuses_body_and_destination(hub, monkeypatch, status):
     assert (result.source, result.reason, opened, reads) == ("local", "hub-refused", [url + ROUTE], [])
     assert body.closed
     assert result.roster is None
+
+
+def test_publish_conflict_names_live_hub_revision(hub):
+    from brigade import fleet_client
+
+    url, _, _ = hub
+    assert request(url, ADMIN, submission(3, 0))[0] == 200
+    with pytest.raises(fleet_client.FleetClientError) as excinfo:
+        client.publish(url, ADMIN, fleet_master_roster.parse(document(4)), 1)
+    assert str(excinfo.value) == (
+        "master roster publication refused (HTTP 409): the Hub is at revision 3; "
+        "publish with --expect-revision 3 and a document revision above 3"
+    )

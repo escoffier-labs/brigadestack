@@ -1,0 +1,3 @@
+- `brigade fleet roster publish` now says "not sent" for an empty Hub URL or a plain `http://` URL for a remote Hub, instead of "could not be confirmed".
+- A publish conflict (HTTP 409) now names the Hub's current revision, the value to pass to `--expect-revision`.
+- `brigade fleet roster publish` rejects a negative `--expect-revision` before contacting the Hub.
