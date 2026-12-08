@@ -15,22 +15,56 @@ import hashlib
 import os
 import re
 import stat
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from heapq import nlargest
 from itertools import groupby
 from pathlib import Path
 from typing import Any
 
+from .. import receipt_json
 from ..localio import check_git_ignored
+from . import helpers
 
 MAX_ARGV_FILE_BYTES = 16 * 1024 * 1024
 MAX_REUSE_RECEIPTS = 64
 _RUN_NAME = re.compile(r"[0-9]{8}-[0-9]{6}-work-verify-[0-9a-f]{6}")
 
 
-def _recent_receipts(target: Path) -> Iterator[dict[str, Any]]:
-    from . import helpers, verification
+def _verify_read_receipt(path: Path, *, read_json: Callable[[Path], Any] | None = None) -> dict[str, Any] | None:
+    receipt = path / "receipt.json" if path.is_dir() else path
+    if not receipt.is_file():
+        return None
+    try:
+        data = (read_json or receipt_json.read)(receipt)
+    except (OSError, ValueError, RecursionError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    data.setdefault("path", str(receipt.parent))
+    return data
 
+
+def _verify_receipts(
+    target: Path, *, read_receipt: Callable[[Path], dict[str, Any] | None] | None = None
+) -> list[dict[str, Any]]:
+    from . import verification
+
+    root = helpers._verify_runs_root(target)
+    if not root.is_dir():
+        return []
+    read_receipt = read_receipt or verification._verify_read_receipt
+    receipts = [read_receipt(path) for path in root.iterdir() if path.is_dir()]
+    valid = [item for item in receipts if isinstance(item, dict)]
+    valid.sort(key=lambda item: str(item.get("started_at") or item.get("run_id") or ""), reverse=True)
+    return valid
+
+
+def _recent_receipts(
+    target: Path, read_receipt: Callable[[Path], dict[str, Any] | None] | None = None
+) -> Iterator[dict[str, Any]]:
+    from . import verification
+
+    read_receipt = read_receipt or verification._verify_read_receipt
     root = helpers._verify_runs_root(target)
     try:
         with os.scandir(root) as entries:
@@ -57,7 +91,7 @@ def _recent_receipts(target: Path) -> Iterator[dict[str, Any]]:
     for _, group in groupby(names, key=lambda name: "" if legacy else name[:15]):
         receipts = []
         for name in group:
-            receipt = verification._verify_read_receipt(root / name)
+            receipt = read_receipt(root / name)
             if receipt is None or not verification._receipt_planned_commands_identity(receipt, require_complete=True):
                 # An unreadable receipt or unknown command makes this group ambiguous.
                 return
@@ -75,13 +109,15 @@ def select_reuse_receipt(
     planned_display: list[str],
     planned_identity: list[str],
     fingerprint: str | None,
+    *,
+    read_receipt: Callable[[Path], dict[str, Any] | None] | None = None,
 ) -> tuple[dict[str, Any] | None, str | None]:
     """Consider the newest relevant execution within the bounded local history."""
     from . import verification
 
     if fingerprint is None:
         return None, None
-    for index, receipt in enumerate(_recent_receipts(target)):
+    for index, receipt in enumerate(_recent_receipts(target, read_receipt)):
         if receipt.get("tree_fingerprint") != fingerprint:
             continue
         if verification._receipt_planned_commands_identity(receipt) != planned_identity:

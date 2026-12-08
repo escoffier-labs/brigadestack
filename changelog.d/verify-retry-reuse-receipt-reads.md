@@ -1,0 +1,1 @@
+- Reduce duplicate receipt payload reads when verify checks both retry history and reuse candidates.

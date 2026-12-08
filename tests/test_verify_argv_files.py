@@ -4,7 +4,10 @@ import json
 import os
 import subprocess
 import sys
+from contextlib import contextmanager
 from datetime import datetime, timezone
+from pathlib import Path
+from unittest.mock import Mock
 from uuid import UUID
 
 import pytest
@@ -236,6 +239,62 @@ def test_interleaved_pytest_reuses_executed_source(verify_target, monkeypatch, p
     assert reused["commands"] == source["commands"]
     assert reused["gating"] == source["gating"]
     assert reused["brigade_install"] == source["brigade_install"] == original_build
+
+
+def test_reuse_reads_each_unchanged_retry_receipt_payload_once(verify_target, monkeypatch, capsys):
+    command = ["true"]
+    assert verification.verify_run(target=verify_target, commands=[command], json_output=True) == 0
+    source = json.loads(capsys.readouterr().out)
+    assert verification.verify_run(target=verify_target, commands=[["echo", "interleaved"]], json_output=True) == 0
+    other = json.loads(capsys.readouterr().out)
+    reads = {Path(run["path"]) / "receipt.json": 0 for run in (source, other)}
+    original_open = Path.open
+
+    @contextmanager
+    def count_read(path, *args, **kwargs):
+        with original_open(path, *args, **kwargs) as stream:
+            wrapped = Mock(wraps=stream)
+            yield wrapped
+            reads[path] += wrapped.read.call_count
+
+    def open_path(path, *args, **kwargs):
+        if path in reads:
+            return count_read(path, *args, **kwargs)
+        return original_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", open_path)
+    assert verification.verify_run(target=verify_target, commands=[command], json_output=True) == 0
+    assert json.loads(capsys.readouterr().out)["reused_from"] == source["run_id"]
+    assert list(reads.values()) == [1, 1]
+
+
+@pytest.mark.parametrize("replace", [True, False], ids=["replace-receipt", "publish-new-receipt"])
+def test_reuse_observes_failure_published_after_retry_scan(verify_target, monkeypatch, capsys, replace):
+    from brigade.work_cmd import verify_argv_files
+
+    command = ["true"]
+    with monkeypatch.context() as clock:
+        clock.setattr(verification.helpers, "_now", lambda: datetime(2026, 1, 1, tzinfo=timezone.utc))
+        assert verification.verify_run(target=verify_target, commands=[command], json_output=True) == 0
+    source = json.loads(capsys.readouterr().out)
+    source_dir = Path(source["path"])
+    receipt_path = source_dir / "receipt.json"
+    select = verify_argv_files.select_reuse_receipt
+
+    def publish_failure(*args, **kwargs):
+        destination = receipt_path
+        failed = {**source, "status": "failed"}
+        if not replace:
+            started = datetime.fromisoformat(source["started_at"]).replace(microsecond=999999)
+            run_id = f"{started:%Y%m%d-%H%M%S}-work-verify-ffffff"
+            destination = source_dir.parent / run_id / "receipt.json"
+            failed.update(run_id=run_id, started_at=started.isoformat(), path=str(destination.parent))
+        verification.helpers._write_json(destination, failed)
+        return select(*args, **kwargs)
+
+    monkeypatch.setattr(verify_argv_files, "select_reuse_receipt", publish_failure)
+    assert verification.verify_run(target=verify_target, commands=[command], json_output=True) == 0
+    assert "reused_from" not in json.loads(capsys.readouterr().out)
 
 
 @pytest.mark.parametrize(

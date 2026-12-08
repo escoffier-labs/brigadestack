@@ -14,6 +14,7 @@ import subprocess
 import sys
 from collections.abc import Callable
 from contextlib import redirect_stderr, redirect_stdout, suppress
+from functools import partial
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -37,6 +38,7 @@ from . import constants, helpers, ledger as ledger_mod
 from . import reviews as reviews_mod
 from . import scanners as scanners_mod
 from . import verify_argv_files, verify_ci, verify_gate, verify_ranking, verify_receipt_details, verify_runtime
+from .verify_argv_files import _verify_read_receipt, _verify_receipts
 from .closeout_receipt import write_markdown as _write_work_closeout_markdown
 from .verify_receipt_details import _capture_verify_identity, _git_head_branch, _receipt_git_snapshot
 from .verify_scoreability import _print_graph_impact, _print_scoreability_notice, _scoreability_notice
@@ -1140,8 +1142,13 @@ def _verify_receipt_has_outcome_capture(target: Path, receipt: dict[str, Any]) -
     return False
 
 
-def _find_uncaptured_failed_verify_receipt(target: Path, planned_identity: list[str]) -> dict[str, Any] | None:
-    for receipt in _verify_receipts(target):
+def _find_uncaptured_failed_verify_receipt(
+    target: Path,
+    planned_identity: list[str],
+    *,
+    scan: Callable[[Path], list[dict[str, Any]]] | None = None,
+) -> dict[str, Any] | None:
+    for receipt in (scan or _verify_receipts)(target):
         # A busy run did not test anything, so it does not clear an older uncaptured failure.
         if _receipt_planned_commands_identity(receipt) != planned_identity or receipt.get("status") == "busy":
             continue
@@ -1201,11 +1208,12 @@ def _enforce_capture_before_retry(
     *,
     mode: str,
     capture_artifact_id: str | None = None,
+    scan: Callable[[Path], list[dict[str, Any]]] | None = None,
 ) -> int | None:
     """Block or warn when the latest matching failed receipt has no outcome capture."""
     if mode == "off":
         return None
-    failed = _find_uncaptured_failed_verify_receipt(target, planned_identity)
+    failed = _find_uncaptured_failed_verify_receipt(target, planned_identity, scan=scan)
     if failed is None:
         return None
     from .. import outcome_cmd
@@ -1240,30 +1248,6 @@ def _verify_receipt_reference(receipt: dict[str, Any] | None) -> dict[str, Any] 
         "digest": digests.get("receipt_sha256"),
         "command_count": len(commands) if isinstance(commands, list) else 0,
     }
-
-
-def _verify_read_receipt(path: Path) -> dict[str, Any] | None:
-    receipt = path / "receipt.json" if path.is_dir() else path
-    if not receipt.is_file():
-        return None
-    try:
-        data = receipt_json.read(receipt)
-    except (OSError, ValueError, RecursionError):
-        return None
-    if not isinstance(data, dict):
-        return None
-    data.setdefault("path", str(receipt.parent))
-    return data
-
-
-def _verify_receipts(target: Path) -> list[dict[str, Any]]:
-    root = helpers._verify_runs_root(target)
-    if not root.is_dir():
-        return []
-    receipts = [_verify_read_receipt(path) for path in root.iterdir() if path.is_dir()]
-    valid = [item for item in receipts if isinstance(item, dict)]
-    valid.sort(key=lambda item: str(item.get("started_at") or item.get("run_id") or ""), reverse=True)
-    return valid
 
 
 def _resolve_verify_receipt(target: Path, run_id: str) -> tuple[dict[str, Any] | None, str | None]:
@@ -1981,12 +1965,25 @@ def verify_run(
     except ValueError as exc:
         verify_runtime._print_verify_console(f"error: {exc}", file=sys.stderr)
         return 2
+    preflight_reads = (
+        receipt_json.PreflightReceiptReads(verify_argv_files.MAX_REUSE_RECEIPTS)
+        if reuse and manifest is None and capture_before_retry != "off"
+        else None
+    )
+    retry_scan = None
+    if preflight_reads is not None:
+        retry_scan = partial(
+            _verify_receipts,
+            read_receipt=partial(_verify_read_receipt, read_json=partial(preflight_reads.read, remember=True)),
+        )
     blocked_rc = _enforce_capture_before_retry(
         target,
         planned_identity,
         mode=capture_before_retry,
         capture_artifact_id=outcome_attribution.AUTO_CAPTURE if auto_observed else capture,
+        scan=retry_scan,
     )
+    retry_scan = None
     if blocked_rc is not None:
         return blocked_rc
     receipt = None
@@ -2011,8 +2008,16 @@ def verify_run(
             if before is not None:
                 fingerprint = before.tree[0]
                 latest, reuse_skipped = verify_argv_files.select_reuse_receipt(
-                    target, planned, planned_display, planned_identity, fingerprint
+                    target,
+                    planned,
+                    planned_display,
+                    planned_identity,
+                    fingerprint,
+                    read_receipt=partial(_verify_read_receipt, read_json=preflight_reads.read)
+                    if preflight_reads is not None
+                    else None,
                 )
+                preflight_reads = None
                 if (
                     latest is not None
                     and (gating := verify_gate.reuse_gating(target, latest, current_tree=fingerprint, facts=before))
