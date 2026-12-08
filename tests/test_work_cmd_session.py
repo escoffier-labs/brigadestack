@@ -670,6 +670,25 @@ def test_work_recap_rejects_bad_since(tmp_path, capsys):
     assert "--since must use YYYY-MM-DD" in capsys.readouterr().err
 
 
+def test_work_recap_since_includes_sessions_at_midnight_utc(tmp_path, capsys):
+    midnight = "2026-05-26T00:00:00+00:00"
+    before = "2026-05-25T23:59:59+00:00"
+    sessions = {
+        "active": {"title": "Active At Midnight", "started_at": midnight},
+        "ended": {"title": "Ended At Midnight", "started_at": before, "ended_at": midnight},
+        "early": {"title": "Active Before Midnight", "started_at": before},
+    }
+    for name, payload in sessions.items():
+        path = tmp_path / ".brigade" / "work" / name
+        path.mkdir(parents=True)
+        _write_json(path / "session.json", payload)
+
+    assert cli.main(["work", "recap", "--target", str(tmp_path), "--since", "2026-05-26"]) == 0
+    lines = capsys.readouterr().out.splitlines()
+    assert "sessions: 2" in lines
+    assert {line for line in lines if line.startswith("- ")} == {"- Active At Midnight", "- Ended At Midnight"}
+
+
 def test_work_resume_reports_active_session(tmp_path, monkeypatch, capsys):
     _init_git_repo(tmp_path)
     dogfood_cmd.init(target=tmp_path)
