@@ -29,14 +29,13 @@ Brigade is the hub. Most components wire an optional standalone tool, installed 
 
 Use `brigade profiles list` to see built-in component bundles and `brigade components list` to see which components are selected by the default repo profile before installing any component tools. With `--json`, an unknown profile passed to `brigade profiles show` or `brigade components list --profile` returns exit code 2, the diagnostic on stderr and empty stdout; text-mode output is unchanged. `brigade components list --json` also shows each managed tool's machine surfaces: doctor JSON, markdown briefs, summary JSON, and verify commands where the tool supports them.
 
-To inspect the default bundle directly before installing tools, run `brigade profiles show default --json` (which resolves to the canonical `repo` profile, matching `brigade profiles show repo --json`):
+To inspect the default bundle directly before installing tools, run `brigade profiles show default --json` (which resolves to the canonical `repo` profile, matching `brigade profiles show repo --json`). The JSON excerpt below lists the first three selected components:
 
 ```json
-// Excerpt from `brigade profiles show default --json`
 {
   "name": "repo",
   "aliases": ["default"],
-  "selected_stations": ["core", "skills", "memory", "..."],
+  "selected_stations": ["core", "skills", "memory"],
   "optional_stations": ["mcp", "pantry", "notifications"]
 }
 ```
