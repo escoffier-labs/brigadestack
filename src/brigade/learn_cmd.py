@@ -1110,6 +1110,9 @@ def _read_replay_compares(target: Path) -> list[dict[str, Any]]:
 
 
 def _find_replay(target: Path, replay_id: str) -> tuple[dict[str, Any] | None, str | None]:
+    # An empty string is a prefix of every ID, so it would pick a replay nobody named.
+    if not replay_id:
+        return None, "learning replay id must not be empty"
     replays = _read_replays(target)
     if replay_id == "latest":
         if not replays:

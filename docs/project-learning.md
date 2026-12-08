@@ -87,6 +87,22 @@ Learning closeouts support `accepted-risk`, `dismissed`, `archived`, and `deferr
 
 `brigade learn skill-candidates` groups repeated learning evidence into reviewed skill candidates. Use `--source security-scan` to focus on repeated security findings such as exposed credentials in session transcripts. Candidates explain why evidence was grouped, carry review risk, preserve redacted response options, and stay manual-only. `brigade learn propose-skill <candidate-id> --dry-run` previews generated source and planned inbox writes. Without `--dry-run`, it writes source under `.brigade/learn/skill-workshop/` and submits it to `.brigade/skills/inbox/` using the normal skill proposal flow. The proposal is never installed automatically; review it with `brigade skills inbox show`, `diff`, `accept`, or `reject`.
 
-Learning replay receipts store safe before/after summaries under `.brigade/learn/replays/`. The optional `--before-count` and `--after-count` values must be zero or positive; zero records an explicit count of no candidates, while an omitted count stays unset. Negative values are rejected before a receipt is written. `brigade learn replay compare` writes a compare receipt under `.brigade/learn/replay-compares/`, reports improved, unchanged, regressed, or unknown outcomes, and surfaces regressions in release evidence and operator-center reviews.
+Learning replay receipts store safe before/after summaries under `.brigade/learn/replays/`. The optional `--before-count` and `--after-count` values must be zero or positive; zero records an explicit count of no candidates, while an omitted count stays unset. Negative values are rejected before a receipt is written. `brigade learn replay compare` writes a compare receipt under `.brigade/learn/replay-compares/`, reports improved, unchanged, regressed, or unknown outcomes, and surfaces regressions in release evidence and operator-center reviews. `show` and `compare` reject an empty replay ID.
+
+Compare a measured zero with an omitted count in a disposable directory. Capture each replay ID from the export output so each comparison uses the intended replay.
+
+```bash
+demo=$(mktemp -d)
+zero_id=$(brigade learn replay export zero-after --target "$demo" --before-summary "before" --after-summary "after" --before-count 1 --after-count 0 --json | python -c 'import json, sys; print(json.load(sys.stdin)["replay_id"])')
+brigade learn replay compare "$zero_id" --target "$demo" --json
+
+omitted_id=$(brigade learn replay export omitted-after --target "$demo" --before-summary "before" --after-summary "after" --before-count 1 --json | python -c 'import json, sys; print(json.load(sys.stdin)["replay_id"])')
+brigade learn replay compare "$omitted_id" --target "$demo" --json
+```
+
+| Export | `before_count` | `after_count` | `candidate_delta` | `outcome` |
+|---|---:|---:|---:|---|
+| Measured zero | 1 | 0 | -1 | `improved` |
+| Omitted | 1 | null | null | `unknown` |
 
 Learning receipts store safe summaries only. Brigade does not edit canonical memory, source files, tool configs, or policies automatically.

@@ -122,9 +122,8 @@ def _run(
             if any(word in output for word in ("pre-push", "content-guard", "hook declined", "guard refused")):
                 category = "guard-refused"
             elif any(
-                word in output
-                for word in ("authentication", "could not read username", "permission denied", "403", "401")
-            ):
+                word in output for word in ("authentication", "could not read username", "permission denied")
+            ) or re.search(r"\b(?:the requested url returned error:|http(?:/[0-9.]+)?)\s+(?:401|403)\b", output):
                 category = "auth"
             elif result.code == 124 or any(
                 word in output for word in ("resolve host", "timed out", "timeout", "connect", "network", "tls")

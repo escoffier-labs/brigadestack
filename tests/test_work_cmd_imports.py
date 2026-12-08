@@ -3644,6 +3644,26 @@ def test_work_import_triage_groups_pending_imports(tmp_path, monkeypatch, capsys
     assert payload["groups"]["slack"]["decision"][0]["text"] == "Check chat decision"
 
 
+def test_work_import_list_cli_filters_context_records(tmp_path, capsys):
+    context = {"id": "context-1", "kind": "context", "status": "pending", "text": "Review imported context"}
+    task = {"id": "task-1", "kind": "task", "status": "pending", "text": "Review pending task"}
+    inbox = tmp_path / ".brigade" / "work" / "imports" / "inbox.jsonl"
+    inbox.parent.mkdir(parents=True)
+    inbox.write_text(f"{json.dumps(context)}\n{json.dumps(task)}\n", encoding="utf-8")
+
+    assert cli.main(["work", "import", "list", "--target", str(tmp_path), "--kind", "context", "--json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["imports"] == [context]
+
+
+def test_work_import_list_cli_rejects_unknown_kind(tmp_path, capsys):
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["work", "import", "list", "--target", str(tmp_path), "--kind", "unknown", "--json"])
+
+    assert exc.value.code == 2
+    assert "invalid choice" in capsys.readouterr().err
+
+
 def test_work_import_list_and_triage_filter_by_metadata(tmp_path, monkeypatch, capsys):
     _init_git_repo(tmp_path)
     monkeypatch.setattr(
@@ -3698,6 +3718,27 @@ def test_work_import_list_and_triage_filter_by_metadata(tmp_path, monkeypatch, c
     payload = json.loads(capsys.readouterr().out)
     assert payload["counts"]["total"] == 1
     assert payload["groups"]["handoff-ingest"]["task"][0]["text"] == "Repair route skip"
+
+
+def test_work_import_list_filters_by_source_before_limit(tmp_path, monkeypatch, capsys):
+    _init_git_repo(tmp_path)
+    for hour, source in ((8, "alpha"), (9, "beta")):
+        monkeypatch.setattr(
+            work_cmd.helpers,
+            "_now",
+            lambda hour=hour: datetime(2026, 5, 26, hour, 0, 0, tzinfo=timezone.utc),
+        )
+        assert work_cmd.import_add(target=tmp_path, text=f"Note from {source}", source=source) == 0
+    capsys.readouterr()
+
+    argv = ["work", "import", "list", "--target", str(tmp_path), "--limit", "1", "--json"]
+    assert cli.main(argv) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert [item["text"] for item in payload["imports"]] == ["Note from alpha"]
+
+    assert cli.main([*argv, "--source", "beta"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert [item["text"] for item in payload["imports"]] == ["Note from beta"]
 
 
 def test_work_import_promote_all_filters_by_source_and_kind(tmp_path, monkeypatch, capsys):

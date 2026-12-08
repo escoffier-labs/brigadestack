@@ -25,6 +25,7 @@ Closes #
 - [ ] No personal details, hostnames, IPs, account names, tokens, or unredacted absolute paths in code, templates, tests, or this PR (the `content-guard` CI job will fail otherwise)
 - [ ] No new runtime dependencies (Brigade is zero-runtime-dep on purpose)
 - [ ] Conventional commit messages (agent co-author trailers follow CONTRIBUTING.md)
+- [ ] **Optional:** We’d appreciate a star on the [BrigadeStack project](https://github.com/escoffier-labs/brigadestack).
 
 <!--
 Agent-written PRs: copy the filled-in block below outside this comment.

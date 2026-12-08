@@ -29,6 +29,17 @@ Brigade is the hub. Most components wire an optional standalone tool, installed 
 
 Use `brigade profiles list` to see built-in component bundles and `brigade components list` to see which components are selected by the default repo profile before installing any component tools. With `--json`, an unknown profile passed to `brigade profiles show` or `brigade components list --profile` returns exit code 2, the diagnostic on stderr and empty stdout; text-mode output is unchanged. `brigade components list --json` also shows each managed tool's machine surfaces: doctor JSON, markdown briefs, summary JSON, and verify commands where the tool supports them.
 
+To inspect the default bundle directly before installing tools, run `brigade profiles show default --json` (which resolves to the canonical `repo` profile, matching `brigade profiles show repo --json`). The JSON excerpt below lists the first three selected components:
+
+```json
+{
+  "name": "repo",
+  "aliases": ["default"],
+  "selected_stations": ["core", "skills", "memory"],
+  "optional_stations": ["mcp", "pantry", "notifications"]
+}
+```
+
 Fresh repo installs use the `repo` profile: core, skills, memory, guard, security, tokens, evidence, and search are selected up front. `brigade init` wires the built-in skills immediately, including `brigade-work` and `ultra-work-scout`, so new Codex users can run the Brigade work loop and broad Scout scoping from the start. Init writes a wired `SKILL.md` only when it is missing; `--force` and `brigade reconfigure` never overwrite one, and a differing bundled template is filed as a skills inbox proposal (see `docs/skill-revision-contracts.md`). External components stay in their own repos and install only when you run `brigade add <component>`.
 
 ## The `brigade add` reference

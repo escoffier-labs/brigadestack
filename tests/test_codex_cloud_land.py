@@ -805,6 +805,9 @@ def test_r1_shallow_refused_up_front(landing):
     [
         ("pre-push: content-guard refused secret", "guard-refused"),
         ("Authentication failed secret", "auth"),
+        ("fatal: unable to access 'https://example.invalid/repo': The requested URL returned error: 403", "auth"),
+        ("error: RPC failed; HTTP 401 curl 22", "auth"),
+        ("To /tmp/work-401/repo.git\n ! [rejected] HEAD -> refs/heads/task-403 (stale info)", "rejected"),
         ("Could not resolve host secret", "network"),
         ("rejected non-fast-forward secret", "rejected"),
     ],

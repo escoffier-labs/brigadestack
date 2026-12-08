@@ -763,6 +763,32 @@ def test_learning_replay_export_rejects_negative_counts_before_writing(tmp_path,
     assert not (tmp_path / ".brigade" / "learn" / "replays").exists()
 
 
+@pytest.mark.parametrize("command", ["show", "compare"])
+def test_learning_replay_rejects_an_empty_id(tmp_path, capsys, command):
+    assert (
+        learn_cmd.replay_export(
+            target=tmp_path,
+            scenario_id="scenario-one",
+            before_summary="before",
+            after_summary="after",
+            json_output=True,
+        )
+        == 0
+    )
+    replay_id = json.loads(capsys.readouterr().out)["replay_id"]
+
+    result = cli.main(["learn", "replay", command, "", "--target", str(tmp_path), "--json"])
+
+    captured = capsys.readouterr()
+    assert result == 1
+    assert captured.out == ""
+    assert "learning replay id must not be empty" in captured.err
+    assert not (tmp_path / ".brigade" / "learn" / "replay-compares").exists()
+    for selector in (replay_id, replay_id[:8], "latest"):
+        assert cli.main(["learn", "replay", "show", selector, "--target", str(tmp_path), "--json"]) == 0
+        assert json.loads(capsys.readouterr().out)["replay"]["replay_id"] == replay_id
+
+
 def test_learning_replay_export_distinguishes_zero_and_omitted_after_count(tmp_path, capsys):
     assert (
         cli.main(
