@@ -1,0 +1,1 @@
+- `outcome explain --json` now shows each receipt trail row's existing `attestation` value. Reporting only; scoring and gates are unchanged.

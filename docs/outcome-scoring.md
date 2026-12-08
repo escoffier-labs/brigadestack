@@ -314,6 +314,9 @@ so it is forgeable. It may only veto, never promote:
   `brigade outcome capture <observed-id>`.
 - Route and capability breakdowns in `outcome explain` leave out
   `session_observed` helped rows, as the score does.
+- Each `scorecard.receipt_trail` row of `outcome explain --json` shows that
+  receipt's `attestation` (`local` or `attested`), the value the scorecard
+  already computes. It is display only and changes no count, score or gate.
 - Scorecards are built from receipts only, with verifier-authored
   `subject_binding`. They never read `session_observed` rows, and promotion
   stays verifier-only (see skill scorecards (historical `proposals/skill-scorecards.md` in git history)).

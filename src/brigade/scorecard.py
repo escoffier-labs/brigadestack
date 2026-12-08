@@ -599,6 +599,7 @@ def _receipt_audit_to_dict(audit: ReceiptAudit) -> dict[str, Any]:
         "effectiveness": audit.effectiveness,
         "verifier_cost_s": audit.verifier_cost_s,
         "reused": audit.reused,
+        "attestation": audit.attestation,
         "evidence_unit_key": list(audit.evidence_unit_key) if audit.evidence_unit_key is not None else None,
     }
 

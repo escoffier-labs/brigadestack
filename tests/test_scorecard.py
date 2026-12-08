@@ -5,6 +5,7 @@ from __future__ import annotations
 import datetime as dt
 import json
 import sys
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -377,6 +378,27 @@ def test_explain_json_includes_receipt_trail_keyed_by_subject_binding(scoreable_
     assert len(trail) == 1
     assert trail[0]["subject_binding"]["artifact_id"] == "brigade-work"
     assert trail[0]["eligible"] is True
+    assert trail[0]["attestation"] == "local"
+
+
+def test_receipt_trail_row_reports_the_computed_attestation_value():
+    # Reporting only: the serializer shows ReceiptAudit.attestation verbatim and computes nothing.
+    audit = scorecard.ReceiptAudit(
+        receipt_path="r/receipt.json",
+        run_id="run-a",
+        started_at="2026-01-01T00:00:00Z",
+        eligible=True,
+        reason="eligible",
+        attributed=True,
+        subject_binding=None,
+        effectiveness=1,
+        verifier_cost_s=1.0,
+        reused=False,
+        evidence_unit_key=None,
+        attestation="attested",
+    )
+    assert scorecard._receipt_audit_to_dict(audit)["attestation"] == "attested"
+    assert scorecard._receipt_audit_to_dict(replace(audit, attestation="local"))["attestation"] == "local"
 
 
 def test_poisoned_non_verifier_inputs_do_not_change_dimensions(scoreable_target):
