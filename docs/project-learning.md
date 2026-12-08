@@ -89,4 +89,18 @@ Learning closeouts support `accepted-risk`, `dismissed`, `archived`, and `deferr
 
 Learning replay receipts store safe before/after summaries under `.brigade/learn/replays/`. The optional `--before-count` and `--after-count` values must be zero or positive; zero records an explicit count of no candidates, while an omitted count stays unset. Negative values are rejected before a receipt is written. `brigade learn replay compare` writes a compare receipt under `.brigade/learn/replay-compares/`, reports improved, unchanged, regressed, or unknown outcomes, and surfaces regressions in release evidence and operator-center reviews.
 
+For example, exporting two synthetic replays in a disposable target — one with `--after-count 0` and one with `--after-count` omitted — produces different `outcome` and `candidate_delta` values when you compare each exported replay by its own ID:
+
+```bash
+# Measured zero after-count
+brigade learn replay export zero-after --target /tmp/replay-demo --before-summary "before" --after-summary "after" --before-count 1 --after-count 0
+brigade learn replay compare <zero-replay-id> --target /tmp/replay-demo --json
+# -> { "before_count": 1, "after_count": 0, "candidate_delta": -1, "outcome": "improved" }
+
+# Omitted after-count
+brigade learn replay export omitted-after --target /tmp/replay-demo --before-summary "before" --after-summary "after" --before-count 1
+brigade learn replay compare <omitted-replay-id> --target /tmp/replay-demo --json
+# -> { "before_count": 1, "after_count": null, "candidate_delta": null, "outcome": "unknown" }
+```
+
 Learning receipts store safe summaries only. Brigade does not edit canonical memory, source files, tool configs, or policies automatically.

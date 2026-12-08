@@ -1,0 +1,1 @@
+- Add a worked `brigade learn replay compare` example in `docs/project-learning.md` contrasting `--after-count 0` (`outcome: improved`, `candidate_delta: -1`) with an omitted count (`outcome: unknown`, `candidate_delta: null`).
