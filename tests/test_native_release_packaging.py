@@ -177,6 +177,7 @@ def release_cli(tmp_path, monkeypatch):
                 ]
                 assert not releases
                 releases.append({"id": 42, "tag_name": "v1.2.3", "draft": True, "assets": []})
+                state["created"] = True
                 state_file.write_text(json.dumps(state))
                 sys.exit(0)
             assert args[0] == "api"
@@ -193,8 +194,13 @@ def release_cli(tmp_path, monkeypatch):
                     sys.exit(1)
             elif endpoint == base + "?per_page=100":
                 assert args[2:] == ["--paginate", "--slurp"]
-                if state.get("deny_list"):
+                if state.get("deny_list") or (state.get("created") and state.get("deny_list_after_create")):
                     sys.exit("gh: Forbidden (HTTP 403)")
+                if state.get("created") and state.get("hidden_lists", 0) != 0:
+                    state["hidden_lists"] -= 1
+                    state_file.write_text(json.dumps(state))
+                    print(json.dumps([[{"id": 8, "tag_name": "v0.0.1", "draft": True}]]))
+                    sys.exit(0)
                 print(json.dumps([[{"id": 8, "tag_name": "v0.0.1", "draft": True}], *([r] for r in releases)]))
             else:
                 release = releases[0]
@@ -339,6 +345,37 @@ def test_draft_stays_unpublished_if_final_inventory_is_incomplete(release_cli):
     assert "missing assets" in result.stderr
     assert [call[3] for call in _mutations(calls)] == ["POST"]
     assert releases[0]["draft"] is True
+
+
+def _list_calls(calls):
+    return [call for call in calls if call[1] == "repos/fixture/project/releases?per_page=100"]
+
+
+def test_created_draft_is_found_after_transient_listing_absence(release_cli):
+    assets, run = release_cli
+    result, calls, releases = run([], hidden_lists=2)
+    assert result.returncode == 0, result.stderr
+    assert releases == [_release(assets, draft=False)]
+    assert sum(call[:2] == ["release", "create"] for call in calls) == 1
+    assert len(_list_calls(calls)) == 4  # pre-create lookup, two hidden, then visible
+
+
+def test_created_draft_permanently_absent_fails_unchanged_without_rewrite(release_cli):
+    _, run = release_cli
+    result, calls, _ = run([], hidden_lists=-1)
+    assert result.returncode != 0
+    assert "Created draft for 'v1.2.3' was not found" in result.stderr
+    assert sum(call[:2] == ["release", "create"] for call in calls) == 1
+    assert len(_mutations(calls)) == 1
+    assert 2 < len(_list_calls(calls)) <= 10
+
+
+def test_created_draft_listing_error_is_not_retried(release_cli):
+    _, run = release_cli
+    result, calls, _ = run([], deny_list_after_create=True)
+    assert result.returncode != 0
+    assert "HTTP 403" in result.stderr
+    assert len(_list_calls(calls)) == 2 and len(_mutations(calls)) == 1
 
 
 def test_release_lookup_rejects_two_drafts_for_same_tag(release_cli):

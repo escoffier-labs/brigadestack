@@ -8,10 +8,14 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import time
 from urllib.parse import quote, urlencode
 
 MANIFEST = "component-manifest-v1.json"
 CHECKSUMS = "checksums.txt"
+# A just-created draft can lag in the release list; only that read is retried.
+DRAFT_LIST_ATTEMPTS = 5
+DRAFT_LIST_DELAY_SECONDS = 0.5
 
 
 def local_inventory(directory):
@@ -72,6 +76,16 @@ def exact_tag_release(endpoint, tag):
     return matches[0] if matches else None
 
 
+def created_draft(endpoint, tag):
+    for attempt in range(DRAFT_LIST_ATTEMPTS):
+        if attempt:
+            time.sleep(DRAFT_LIST_DELAY_SECONDS)
+        release = exact_tag_release(endpoint, tag)
+        if release is not None:
+            return release
+    raise ValueError(f"Created draft for {tag!r} was not found")
+
+
 def release_id(release, tag):
     identifier = release["id"]
     if (
@@ -122,9 +136,7 @@ def publish(repository, tag, directory, notes):
                 "--notes",
                 notes,
             )
-            release = exact_tag_release(endpoint, tag)
-            if release is None:
-                raise ValueError(f"Created draft for {tag!r} was not found")
+            release = created_draft(endpoint, tag)
     else:
         _, separator, body = response.partition("\n\n")
         if not separator:
