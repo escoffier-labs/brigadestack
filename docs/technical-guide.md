@@ -1843,6 +1843,41 @@ Inspect local work sessions with:
 - `brigade work recap`
 - `brigade work recap --since YYYY-MM-DD`
 
+To see only your most recent session since a date, add `--limit 1`. This example uses a throwaway directory with two made-up sessions:
+
+```bash
+demo=$(mktemp -d)
+mkdir -p "$demo/.brigade/work/older" "$demo/.brigade/work/newer"
+echo '{"title": "Draft the parser", "status": "ended", "started_at": "2026-05-25T12:00:00+00:00", "ended_at": "2026-05-25T13:00:00+00:00"}' > "$demo/.brigade/work/older/session.json"
+echo '{"title": "Test the parser", "status": "ended", "started_at": "2026-05-26T12:00:00+00:00", "ended_at": "2026-05-26T13:00:00+00:00"}' > "$demo/.brigade/work/newer/session.json"
+
+brigade work recap --target "$demo" --since 2026-05-25 --limit 1
+```
+
+Both sessions are on or after that date, and the limit keeps the newer one. Relevant lines of the output:
+
+```text
+since: 2026-05-25
+sessions: 1
+- Test the parser
+  status: ended
+  ended: 2026-05-26T13:00:00+00:00
+```
+
+A date after both sessions excludes them:
+
+```bash
+brigade work recap --target "$demo" --since 2026-05-27 --limit 1
+```
+
+```text
+since: 2026-05-27
+sessions: 0
+no work sessions found in <demo>/.brigade/work
+```
+
+The command exits 0 in both cases. The date means midnight UTC and is compared with each session's end time, or its start time if it has not ended.
+
 Inspect a completed run without opening each JSON file:
 
 ```bash
