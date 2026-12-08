@@ -120,7 +120,7 @@
           [
             [
               "fixture.echo-ok",
-              "<PYTHON> -c \"print('ok')\""
+              "brigade-fixture-python -c \"print('ok')\""
             ]
           ]
         ],
@@ -141,13 +141,13 @@
           },
           "manifest_binding": {
             "base_commit": "<SHA>",
-            "base_payload_sha256": "sha256:59809025293049deb25cc1e248ae1d3fa4e057474b58dc4a816db75de6fa60ba",
+            "base_payload_sha256": "sha256:0bc9b8748481c88f6decb542434352b4b52086832e369466c10f59576ca68fff",
             "base_reference": "HEAD",
             "base_source": "no_remote",
             "manifest_id": "scorecard-skill-fixture-utility-passing",
             "manifest_worktree_missing": false,
             "manifest_worktree_modified": false,
-            "payload_sha256": "sha256:59809025293049deb25cc1e248ae1d3fa4e057474b58dc4a816db75de6fa60ba",
+            "payload_sha256": "sha256:0bc9b8748481c88f6decb542434352b4b52086832e369466c10f59576ca68fff",
             "source_path": "verify/manifests/scorecard-skill-fixture-utility-passing.json"
           },
           "verifier_identity": {
@@ -172,7 +172,7 @@
           [
             [
               "fixture.echo-ok",
-              "<PYTHON> -c \"print('ok')\""
+              "brigade-fixture-python -c \"print('ok')\""
             ]
           ]
         ],
@@ -193,13 +193,13 @@
           },
           "manifest_binding": {
             "base_commit": "<SHA>",
-            "base_payload_sha256": "sha256:3602fb9a084d531dcfcab8ef29e7f586d99943396a8472e848551f5f060b3746",
+            "base_payload_sha256": "sha256:00b01f85fd09ba9214ff9b752d5a5b3c21ad4ed006bec42babe95f4356be4b67",
             "base_reference": "HEAD",
             "base_source": "no_remote",
             "manifest_id": "scorecard-skill-fixture-utility",
             "manifest_worktree_missing": false,
             "manifest_worktree_modified": false,
-            "payload_sha256": "sha256:3602fb9a084d531dcfcab8ef29e7f586d99943396a8472e848551f5f060b3746",
+            "payload_sha256": "sha256:00b01f85fd09ba9214ff9b752d5a5b3c21ad4ed006bec42babe95f4356be4b67",
             "source_path": "verify/manifests/scorecard-skill-fixture-utility.json"
           },
           "verifier_identity": {

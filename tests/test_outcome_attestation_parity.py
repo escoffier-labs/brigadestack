@@ -26,14 +26,15 @@ pytest_plugins = ["tests.test_scorecard"]
 FIXTURES = Path(__file__).parent / "fixtures" / "outcome_attestation_parity"
 PINNED_NOW = dt.datetime(2026, 7, 1, 12, 0, 0, tzinfo=dt.timezone.utc)
 TARGET_TOKEN = "<TARGET>"
+FIXTURE_PYTHON = "brigade-fixture-python"
 _BASE_COMMIT = re.compile(r'("base_commit": ")[0-9a-f]{40}')
 
 
 def _normalise(text: str, target: Path) -> str:
-    """Swap the run-specific values: temp path, interpreter path and fixture git commit shas."""
-    for raw, token in ((str(target), TARGET_TOKEN), (sys.executable, "<PYTHON>")):
-        # Also the JSON-escaped spelling, which differs from the raw path on Windows.
-        text = text.replace(json.dumps(raw)[1:-1], token).replace(raw, token)
+    """Swap the run-specific values: temp path and fixture git commit shas."""
+    raw = str(target)
+    # Also the JSON-escaped spelling, which differs from the raw path on Windows.
+    text = text.replace(json.dumps(raw)[1:-1], TARGET_TOKEN).replace(raw, TARGET_TOKEN)
     return _BASE_COMMIT.sub(r"\1<SHA>", text)
 
 
@@ -47,8 +48,10 @@ def _stdout_of(call) -> str:
 def capture_outputs(target: Path, monkeypatch) -> dict[str, str]:
     """Run the three scorecard surfaces on a two-receipt scorecard with a pinned clock.
 
-    The only normalisation is `_normalise`: the temp target path, interpreter path and fixture commit shas.
+    The seeded check commands name `FIXTURE_PYTHON`, never the running interpreter. The only
+    normalisation is `_normalise`: the temp target path and fixture commit shas.
     """
+    monkeypatch.setattr(sys, "executable", FIXTURE_PYTHON)
     _seed_dual_gate_promotion_ready(target)
     monkeypatch.setattr(localio, "utc_now", lambda: PINNED_NOW)
     explain_text = _stdout_of(lambda: outcome_cmd.explain(target=target, artifact_id="brigade-work"))
