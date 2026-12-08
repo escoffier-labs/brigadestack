@@ -88,7 +88,7 @@ def test_repair_keeps_the_comment_on_a_comment_only_freshness_key(tmp_path):
     path = write_card(tmp_path, f"last_reviewed: {REVIEWED}\nfresh_until:   # todo  \n", newline="\r\n")
     before = path.read_bytes()
     assert repair(tmp_path)["applied"] == 1
-    assert path.read_bytes() == before.replace(b"fresh_until:", b"fresh_until: 2027-01-30", 1)
+    assert path.read_bytes() == before.replace(b"fresh_until:   # todo  ", b"# todo  \r\nfresh_until: 2027-01-30", 1)
     assert repair(tmp_path)["applied"] == 0
 
 
