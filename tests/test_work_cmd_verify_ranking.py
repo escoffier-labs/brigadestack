@@ -540,3 +540,84 @@ def test_dependency_detection_does_not_execute_or_follow_declarations(tmp_path, 
 
     monkeypatch.setattr(verify_ranking.proc, "run", unexpected_run)
     assert verify_ranking._verification_command_prefix(tmp_path) is None
+
+
+def test_verify_plan_advises_go_packages_without_promoting_them(tmp_path, monkeypatch, capsys):
+    _init_git_repo(tmp_path)
+    (tmp_path / "go.mod").write_text("module example.invalid/demo\n")
+    paths = ["pkg-v1/a_test.go", "pkg-v1/b_test.go", "root_test.go"]
+    (tmp_path / "pkg-v1").mkdir()
+    for path in paths:
+        (tmp_path / path).touch()
+    db = tmp_path / ".brigade" / "code-graph" / "code-graph.db"
+    db.parent.mkdir(parents=True)
+    db.touch()
+    monkeypatch.setattr(verify_ranking.component_bins, "resolve", lambda _name: "/fake/graphtrail")
+    monkeypatch.setattr(
+        verify_ranking,
+        "_run_graphtrail_affected",
+        lambda *_: {"affected_tests": [{"file_path": path} for path in paths]},
+    )
+
+    assert work_cmd.verify_plan(target=tmp_path, files=paths, json_output=True) == 1
+    payload = json.loads(capsys.readouterr().out)
+    assert [row["test_path"] for row in payload["ranked_candidates"]] == paths
+    assert [shlex.split(row["command"]) for row in payload["ranked_candidates"]] == [
+        ["go", "test", "./pkg-v1"],
+        ["go", "test", "./pkg-v1"],
+        ["go", "test", "."],
+    ]
+    assert payload["graph_impact"]["suggested_command"] is None
+    assert payload["commands"] == []
+    assert "suggested_from_graph_impact" not in payload
+
+
+@pytest.mark.parametrize(
+    ("paths", "marker", "fallback"),
+    [
+        (["a_test.go"], None, ["a_test.go"]),
+        (["missing_test.go"], "go.mod", ["missing_test.go"]),
+        (["nested/b_test.go"], "nested/go.mod", ["nested/b_test.go"]),
+        (["a_test.go"], "go.work", ["a_test.go"]),
+        (["a_test.go", "tests/test_a.py"], "go.mod", ["a_test.go", "tests/test_a.py"]),
+        (["../a_test.go"], "go.mod", ["../a_test.go"]),
+        (["/a_test.go"], "go.mod", ["/a_test.go"]),
+        (["C:/a_test.go"], "go.mod", ["C:/a_test.go"]),
+        (["-pkg/b_test.go"], "go.mod", ["-pkg/b_test.go"]),
+        (["wild...card/b_test.go"], "go.mod", ["wild...card/b_test.go"]),
+        (["space dir/b_test.go"], "go.mod", ["space dir/b_test.go"]),
+        (["a_test.go"], "pytest.ini", ["python3 -m pytest -q a_test.go"]),
+        (["a_test.go"], "package.json", ["npm test -- a_test.go"]),
+    ],
+)
+def test_go_candidate_advice_keeps_existing_fallbacks(tmp_path, paths, marker, fallback):
+    for path in ("a_test.go", "nested/b_test.go", "-pkg/b_test.go", "wild...card/b_test.go", "space dir/b_test.go"):
+        file = tmp_path / path
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.touch()
+    if marker:
+        (tmp_path / "go.mod").write_text("module example.invalid/demo\n")
+        (tmp_path / marker).touch()
+
+    ranking = verify_ranking._ranking_from_affected_report(
+        tmp_path, {"affected_tests": [{"file_path": path} for path in paths]}, depth=3
+    )
+
+    assert [row["command"] for row in ranking["candidates"]] == fallback
+
+
+def test_go_candidate_advice_rejects_symlink_into_another_package(tmp_path):
+    (tmp_path / "go.mod").write_text("module example.invalid/demo\n")
+    package = tmp_path / "other"
+    package.mkdir()
+    (package / "b_test.go").touch()
+    try:
+        (tmp_path / "linked").symlink_to(package, target_is_directory=True)
+    except OSError:
+        pytest.skip("directory symlinks unavailable")
+
+    ranking = verify_ranking._ranking_from_affected_report(
+        tmp_path, {"affected_tests": [{"file_path": "linked/b_test.go"}]}, depth=3
+    )
+
+    assert ranking["candidates"][0]["command"] == "linked/b_test.go"

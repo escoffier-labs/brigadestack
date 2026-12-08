@@ -18,7 +18,7 @@ import re
 import shlex
 import subprocess
 import tomllib
-from typing import Any, Sequence
+from typing import Any, Iterable, Sequence
 
 from .. import component_bins, engine_paths, proc
 
@@ -183,6 +183,15 @@ def _ranking_from_affected_report(target: Path, report: dict[str, Any], *, depth
     if len(candidates) > CANDIDATE_FILE_CAP:
         candidates = candidates[:CANDIDATE_FILE_CAP]
 
+    if candidates and candidate_prefix is None:
+        # Keep Go commands on individual candidates. A combined suggestion would
+        # also become a default planned command.
+        go_commands = _go_package_commands(target, by_path)
+        for candidate in candidates:
+            path = candidate["test_path"]
+            if path in go_commands:
+                candidate["command"] = go_commands[path]
+
     suggested_command = None
     if candidates and combined_prefix:
         # Prefer a single combined command covering the highest-confidence tests.
@@ -218,6 +227,43 @@ def _quote_test_path(path: str) -> str:
         # Windows verify parsing removes one outer quote pair without POSIX escapes.
         return f'"{path}"'
     return quoted
+
+
+def _go_package_commands(target: Path, candidates: Iterable[str]) -> dict[str, str]:
+    """Return package selectors only for test paths in the target's root module."""
+    commands: dict[str, str] = {}
+    try:
+        module = target / "go.mod"
+        if not module.is_file() or module.is_symlink():
+            return {}
+        for directory in (target, *target.parents):
+            workspace = directory / "go.work"
+            if workspace.exists() or workspace.is_symlink():
+                return {}
+        for path in candidates:
+            parts = path.split("/")
+            if not path.endswith("_test.go") or any(
+                not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", part) or part.endswith(".") or "..." in part
+                for part in parts
+            ):
+                return {}
+            if {"vendor", "testdata"}.intersection(parts[:-1]):
+                return {}
+            file = target.joinpath(*parts)
+            if file.resolve(strict=True) != file or not file.is_file():
+                return {}
+            for directory in file.relative_to(target).parents:
+                if directory == Path("."):
+                    break
+                nested_module = target / directory / "go.mod"
+                if nested_module.exists() or nested_module.is_symlink():
+                    return {}
+            package = f"./{'/'.join(parts[:-1])}" if len(parts) > 1 else "."
+            commands[path] = f"go test {_quote_test_path(package)}"
+    except (OSError, RuntimeError):
+        # A stale index or unreadable path cannot establish module membership.
+        return {}
+    return commands
 
 
 def _verification_command_prefix(target: Path) -> str | None:
