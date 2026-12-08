@@ -337,7 +337,9 @@ def init(
     return 0
 
 
-def _parse_frontmatter(text: str) -> tuple[dict[str, Any], bool]:
+def _parse_frontmatter(
+    text: str, *, normalize_value: Callable[[str, str], str] | None = None
+) -> tuple[dict[str, Any], bool]:
     if not text.startswith("---\n"):
         return {}, False
     lines = text.splitlines()
@@ -357,6 +359,8 @@ def _parse_frontmatter(text: str) -> tuple[dict[str, Any], bool]:
         value = value.strip()
         if not key:
             continue
+        if normalize_value is not None:
+            value = normalize_value(key, value)
         if value.startswith("[") and value.endswith("]"):
             data[key] = bounded_literal_list(value)
         elif value.lower() in {"true", "false"}:

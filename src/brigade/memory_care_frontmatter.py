@@ -78,24 +78,10 @@ def date_value(key: str, value: str) -> str:
 
 
 def care_frontmatter(text: str) -> tuple[dict[str, Any], bool]:
-    """Card frontmatter as memory care reads it: the default parse, with the comment rule on date keys.
-
-    The default parser feeds search, recall and the hub's lexical scorer, so it stays as it is.
-    Scan, plan and backfill call this instead. It strips the comment from each date key's line,
-    then hands the text to the default parser, so every other field parses exactly as before.
-    """
+    """Parse card frontmatter with care's date comment rule before value coercion."""
     from .memory_cmd import _parse_frontmatter
 
-    if text.startswith("---\n"):
-        lines = text.splitlines()
-        for index in range(1, len(lines)):
-            if lines[index].strip() == "---":
-                break
-            key, colon, value = lines[index].partition(":")
-            if colon:
-                lines[index] = f"{key}:{date_value(key.strip(), value.strip())}"
-        text = "\n".join(lines)
-    return _parse_frontmatter(text)
+    return _parse_frontmatter(text, normalize_value=date_value)
 
 
 def closing_index(lines: list[str]) -> int | None:
