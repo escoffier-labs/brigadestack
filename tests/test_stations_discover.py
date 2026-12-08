@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 
 import pytest
 
@@ -175,3 +176,21 @@ def test_catalog_discover_cli_preserves_legacy_contract(command, tmp_path, capsy
     assert payload["docs"]["list"] == "brigade stations list"
     assert cli.main([command, "discover", "--root", str(tmp_path)]) == 0
     assert "brigade components discover:" in capsys.readouterr().out
+
+
+def test_discover_cli_reports_valid_component_beside_broken_manifest(tmp_path, capsys):
+    _write_lifecycle_manifest(tmp_path, "valid-component", "embedded")
+    bad_dir = tmp_path / "broken"
+    bad_dir.mkdir()
+    bad_manifest = bad_dir / "station.json"
+    bad_manifest.write_text(json.dumps({"schema": "unknown.schema.v0"}))
+
+    assert cli.main(["components", "discover", "--root", str(tmp_path), "--json"]) == 0
+    captured = capsys.readouterr()
+    assert captured.err == ""
+    payload = json.loads(captured.out)
+    assert payload["count"] == 1
+    assert [manifest["name"] for manifest in payload["manifests"]] == ["valid-component"]
+    assert len(payload["errors"]) == 1
+    assert "schema" in payload["errors"][0]["error"]
+    assert Path(payload["errors"][0]["path"]).resolve() == bad_manifest.resolve()
