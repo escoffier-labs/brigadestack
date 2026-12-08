@@ -240,8 +240,8 @@ def plans(*, target: Path, json_output: bool = False, limit: int = 20) -> int:
                 task_id = name[: -len(".json")]
             _, md_path = helpers._plan_paths(target, task_id, kind)
             try:
-                data = json.loads(json_path.read_text())
-            except (json.JSONDecodeError, OSError):
+                data = json.loads(json_path.read_text(encoding="utf-8"))
+            except (json.JSONDecodeError, OSError, UnicodeDecodeError):
                 data = None
             if not isinstance(data, dict):
                 entries.append(

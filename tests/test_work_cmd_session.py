@@ -1136,6 +1136,25 @@ def test_work_plans_unreadable_json_does_not_crash(tmp_path, capsys):
     assert entries[0]["status"] == "unreadable"
 
 
+def test_work_plans_undecodable_json_keeps_healthy_sibling(tmp_path, capsys):
+    _init_git_repo(tmp_path)
+    task_id = _plan_task_id(tmp_path, capsys, text="Healthy plan")
+    assert work_cmd.task_plan(target=tmp_path, task_id=task_id[:12], write=True) == 0
+    capsys.readouterr()
+    valid_json, _ = work_cmd._plan_paths(tmp_path, task_id)
+    broken_json = valid_json.parent / "broken.json"
+    broken_json.write_bytes(b"\xff")
+
+    assert cli.main(["work", "plans", "--target", str(tmp_path), "--json"]) == 0
+    entries = json.loads(capsys.readouterr().out)
+    by_id = {entry["task_id"]: entry for entry in entries}
+    assert set(by_id) == {task_id, "broken"}
+    assert by_id[task_id]["status"] == "draft"
+    assert by_id["broken"]["status"] == "unreadable"
+    assert valid_json.exists()
+    assert broken_json.read_bytes() == b"\xff"
+
+
 def test_work_plans_lists_both_kinds(tmp_path, capsys):
     _init_git_repo(tmp_path)
     task_id = _plan_task_id(tmp_path, capsys, text="Coexisting kinds")
