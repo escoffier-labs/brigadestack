@@ -500,6 +500,15 @@ def test_work_list_prints_recent_sessions(tmp_path, monkeypatch, capsys):
     assert "dirty=" in out
 
 
+def test_work_list_ignores_plans_directory(tmp_path, capsys):
+    (tmp_path / ".brigade" / "work" / "plans").mkdir(parents=True)
+
+    assert cli.main(["work", "list", "--target", str(tmp_path)]) == 0
+    captured = capsys.readouterr()
+    assert captured.err == ""
+    assert "no work sessions" in captured.out
+
+
 def test_work_latest_shows_latest_session(tmp_path, monkeypatch, capsys):
     _init_git_repo(tmp_path)
     times = iter(

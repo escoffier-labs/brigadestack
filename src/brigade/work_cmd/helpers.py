@@ -288,7 +288,7 @@ def _collect_sessions(root: Path) -> tuple[list[tuple[Path, dict[str, Any]]], in
     if not root.is_dir():
         return sessions, skipped
     for child in root.iterdir():
-        if not child.is_dir():
+        if not child.is_dir() or child.name == "plans":
             continue
         payload = _read_session(child)
         if payload is None:
