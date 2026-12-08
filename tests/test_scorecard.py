@@ -397,8 +397,11 @@ def test_receipt_trail_row_reports_the_computed_attestation_value():
         evidence_unit_key=None,
         attestation="attested",
     )
-    assert scorecard._receipt_audit_to_dict(audit)["attestation"] == "attested"
-    assert scorecard._receipt_audit_to_dict(replace(audit, attestation="local"))["attestation"] == "local"
+    assert scorecard._receipt_audit_to_dict(audit, include_attestation=True)["attestation"] == "attested"
+    assert (
+        scorecard._receipt_audit_to_dict(replace(audit, attestation="local"), include_attestation=True)["attestation"]
+        == "local"
+    )
 
 
 def test_poisoned_non_verifier_inputs_do_not_change_dimensions(scoreable_target):

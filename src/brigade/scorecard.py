@@ -587,8 +587,8 @@ def scorecard_for_artifact(
     return None
 
 
-def _receipt_audit_to_dict(audit: ReceiptAudit) -> dict[str, Any]:
-    return {
+def _receipt_audit_to_dict(audit: ReceiptAudit, *, include_attestation: bool = False) -> dict[str, Any]:
+    row = {
         "receipt_path": audit.receipt_path,
         "run_id": audit.run_id,
         "started_at": audit.started_at,
@@ -599,12 +599,16 @@ def _receipt_audit_to_dict(audit: ReceiptAudit) -> dict[str, Any]:
         "effectiveness": audit.effectiveness,
         "verifier_cost_s": audit.verifier_cost_s,
         "reused": audit.reused,
-        "attestation": audit.attestation,
         "evidence_unit_key": list(audit.evidence_unit_key) if audit.evidence_unit_key is not None else None,
     }
+    if include_attestation:
+        # Display only, and only for `outcome explain --json`; reconcile output and its
+        # persisted decision receipts keep their pre-existing bytes.
+        row["attestation"] = audit.attestation
+    return row
 
 
-def subject_scorecard_to_dict(card: SubjectScorecard) -> dict[str, Any]:
+def subject_scorecard_to_dict(card: SubjectScorecard, *, include_attestation: bool = False) -> dict[str, Any]:
     return {
         "schema_version": 1,
         "policy_version": SCORECARD_POLICY_VERSION,
@@ -616,7 +620,9 @@ def subject_scorecard_to_dict(card: SubjectScorecard) -> dict[str, Any]:
         "dimensions": card.dimensions,
         "utility_guardrails": card.utility_guardrails,
         "ineligible_summary": card.ineligible_summary,
-        "receipt_trail": [_receipt_audit_to_dict(audit) for audit in card.receipt_trail],
+        "receipt_trail": [
+            _receipt_audit_to_dict(audit, include_attestation=include_attestation) for audit in card.receipt_trail
+        ],
     }
 
 
@@ -624,7 +630,7 @@ def explain_payload(target: Path, artifact_id: str, *, artifact_kind: str | None
     card = scorecard_for_artifact(target, artifact_id, artifact_kind=artifact_kind)
     if card is None:
         return None
-    return subject_scorecard_to_dict(card)
+    return subject_scorecard_to_dict(card, include_attestation=True)
 
 
 def _receipt_audit_sort_key(audit: ReceiptAudit) -> tuple[str, str, str]:

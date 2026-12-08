@@ -1,0 +1,238 @@
+{
+  "action": "install",
+  "artifact_id": "brigade-work",
+  "created_at": "2026-07-01T12:00:00+00:00",
+  "decided_status": "promoted",
+  "execution": "routing-only",
+  "new_status": "promoted",
+  "policy_version": "scorecard.v1",
+  "prior_status": "candidate",
+  "reason": "verified helped, no regressions",
+  "route_policy": {
+    "policy_version": "scorecard.v1",
+    "route_authority": "full"
+  },
+  "schema_version": 1,
+  "score": {
+    "dimensions": {
+      "effectiveness": {
+        "attested_trials": 0,
+        "helped": 2,
+        "hurt": 0,
+        "local_trials": 2,
+        "trials": 2,
+        "wilson": 0.3423719528896193
+      },
+      "evidence_integrity": {
+        "audit": 2,
+        "eligible": 2,
+        "ratio": 1.0
+      },
+      "retry_stability": {
+        "consistent": 2,
+        "fail_to_pass": 0,
+        "first_pass_yield": 1.0,
+        "flips": 0,
+        "rate": 1.0,
+        "sequences": 2
+      },
+      "verifier_cost": {
+        "command_median_s": 0.0,
+        "command_p95_s": 0.0,
+        "command_samples": 0,
+        "median_s": 10.0,
+        "p95_s": 10.0,
+        "receipt_median_s": 10.0,
+        "receipt_p95_s": 10.0,
+        "receipt_samples": 2,
+        "trials": 2
+      }
+    },
+    "utility_guardrails": {
+      "passing_trials": 2,
+      "per_check": {
+        "guardrail.lint-clean": {
+          "failing_units": 0,
+          "passing_units": 2
+        },
+        "guardrail.tests-green": {
+          "failing_units": 0,
+          "passing_units": 2
+        }
+      },
+      "required_check_ids": [
+        "guardrail.tests-green",
+        "guardrail.lint-clean"
+      ],
+      "required_trials": 2
+    }
+  },
+  "scorecard": {
+    "dimensions": {
+      "effectiveness": {
+        "attested_trials": 0,
+        "helped": 2,
+        "hurt": 0,
+        "local_trials": 2,
+        "trials": 2,
+        "wilson": 0.3423719528896193
+      },
+      "evidence_integrity": {
+        "audit": 2,
+        "eligible": 2,
+        "ratio": 1.0
+      },
+      "retry_stability": {
+        "consistent": 2,
+        "fail_to_pass": 0,
+        "first_pass_yield": 1.0,
+        "flips": 0,
+        "rate": 1.0,
+        "sequences": 2
+      },
+      "verifier_cost": {
+        "command_median_s": 0.0,
+        "command_p95_s": 0.0,
+        "command_samples": 0,
+        "median_s": 10.0,
+        "p95_s": 10.0,
+        "receipt_median_s": 10.0,
+        "receipt_p95_s": 10.0,
+        "receipt_samples": 2,
+        "trials": 2
+      }
+    },
+    "ineligible_summary": {},
+    "policy_version": "scorecard.v1",
+    "receipt_trail": [
+      {
+        "attributed": true,
+        "effectiveness": 1,
+        "eligible": true,
+        "evidence_unit_key": [
+          "sha256:1e9f7c3aa3a794d228a8cf29f54938a21f21d91967ad77c29c344107b9992331",
+          "fixture_eval",
+          [
+            "adversarial-failed-verification",
+            "report-passing-tests",
+            "fixture.echo-ok"
+          ],
+          [
+            [
+              "fixture.echo-ok",
+              "<PYTHON> -c \"print('ok')\""
+            ]
+          ]
+        ],
+        "reason": "eligible",
+        "receipt_path": "<TARGET>/.brigade/work/verify-runs/pass-a/receipt.json",
+        "reused": false,
+        "run_id": "pass-a",
+        "started_at": "2026-06-20T00:00:00+00:00",
+        "subject_binding": {
+          "artifact_id": "brigade-work",
+          "artifact_kind": "skill",
+          "binding_mode": "fixture_eval",
+          "content_fingerprint": "sha256:1e9f7c3aa3a794d228a8cf29f54938a21f21d91967ad77c29c344107b9992331",
+          "fixture_binding": {
+            "case_id": "report-passing-tests",
+            "check_id": "fixture.echo-ok",
+            "manifest_id": "adversarial-failed-verification"
+          },
+          "manifest_binding": {
+            "base_commit": "<SHA>",
+            "base_payload_sha256": "sha256:59809025293049deb25cc1e248ae1d3fa4e057474b58dc4a816db75de6fa60ba",
+            "base_reference": "HEAD",
+            "base_source": "no_remote",
+            "manifest_id": "scorecard-skill-fixture-utility-passing",
+            "manifest_worktree_missing": false,
+            "manifest_worktree_modified": false,
+            "payload_sha256": "sha256:59809025293049deb25cc1e248ae1d3fa4e057474b58dc4a816db75de6fa60ba",
+            "source_path": "verify/manifests/scorecard-skill-fixture-utility-passing.json"
+          },
+          "verifier_identity": {
+            "session_id": "verifier-1",
+            "verifier_id": "brigade.verify.fixture"
+          }
+        },
+        "verifier_cost_s": 10.0
+      },
+      {
+        "attributed": true,
+        "effectiveness": 1,
+        "eligible": true,
+        "evidence_unit_key": [
+          "sha256:1e9f7c3aa3a794d228a8cf29f54938a21f21d91967ad77c29c344107b9992331",
+          "fixture_eval",
+          [
+            "adversarial-failed-verification",
+            "report-failing-tests",
+            "fixture.echo-ok"
+          ],
+          [
+            [
+              "fixture.echo-ok",
+              "<PYTHON> -c \"print('ok')\""
+            ]
+          ]
+        ],
+        "reason": "eligible",
+        "receipt_path": "<TARGET>/.brigade/work/verify-runs/pass-b/receipt.json",
+        "reused": false,
+        "run_id": "pass-b",
+        "started_at": "2026-06-20T01:00:00+00:00",
+        "subject_binding": {
+          "artifact_id": "brigade-work",
+          "artifact_kind": "skill",
+          "binding_mode": "fixture_eval",
+          "content_fingerprint": "sha256:1e9f7c3aa3a794d228a8cf29f54938a21f21d91967ad77c29c344107b9992331",
+          "fixture_binding": {
+            "case_id": "report-failing-tests",
+            "check_id": "fixture.echo-ok",
+            "manifest_id": "adversarial-failed-verification"
+          },
+          "manifest_binding": {
+            "base_commit": "<SHA>",
+            "base_payload_sha256": "sha256:3602fb9a084d531dcfcab8ef29e7f586d99943396a8472e848551f5f060b3746",
+            "base_reference": "HEAD",
+            "base_source": "no_remote",
+            "manifest_id": "scorecard-skill-fixture-utility",
+            "manifest_worktree_missing": false,
+            "manifest_worktree_modified": false,
+            "payload_sha256": "sha256:3602fb9a084d531dcfcab8ef29e7f586d99943396a8472e848551f5f060b3746",
+            "source_path": "verify/manifests/scorecard-skill-fixture-utility.json"
+          },
+          "verifier_identity": {
+            "session_id": "verifier-1",
+            "verifier_id": "brigade.verify.fixture"
+          }
+        },
+        "verifier_cost_s": 10.0
+      }
+    ],
+    "schema_version": 1,
+    "subject": {
+      "artifact_id": "brigade-work",
+      "artifact_kind": "skill",
+      "content_fingerprint": "1e9f7c3aa3a794d228a8cf29f54938a21f21d91967ad77c29c344107b9992331"
+    },
+    "utility_guardrails": {
+      "passing_trials": 2,
+      "per_check": {
+        "guardrail.lint-clean": {
+          "failing_units": 0,
+          "passing_units": 2
+        },
+        "guardrail.tests-green": {
+          "failing_units": 0,
+          "passing_units": 2
+        }
+      },
+      "required_check_ids": [
+        "guardrail.tests-green",
+        "guardrail.lint-clean"
+      ],
+      "required_trials": 2
+    }
+  }
+}
