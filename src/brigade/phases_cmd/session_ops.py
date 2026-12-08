@@ -701,6 +701,9 @@ def session_report_build(*, target: Path, session_id: str, json_output: bool = F
 
 
 def session_report_list(*, target: Path, limit: int = 20, json_output: bool = False) -> int:
+    if limit < 0:
+        print("error: --limit must be non-negative", file=sys.stderr)
+        return 2
     target = target.expanduser().resolve()
     reports = [
         {

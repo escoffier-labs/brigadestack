@@ -1,0 +1,1 @@
+- `brigade work phases session report list --limit -1` now fails with exit code 2 and an error on stderr instead of silently dropping the oldest saved session report. Zero and positive limits still list reports newest first.

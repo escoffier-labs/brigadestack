@@ -3349,3 +3349,54 @@ def test_phase_report_list_zero_and_positive_limits(tmp_path, capsys):
     listed = json.loads(capsys.readouterr().out)
     assert listed["report_count"] == 2
     assert [item["report_id"] for item in listed["reports"]] == ["report-02", "report-01"]
+
+
+def _write_session_report_bundles(tmp_path):
+    reports_root = tmp_path / ".brigade" / "work" / "phases" / "session-reports"
+    bundles = (
+        ("report-01", "2026-12-01T00:00:00Z"),
+        ("report-02", "2026-12-02T00:00:00Z"),
+    )
+    for report_id, created_at in bundles:
+        bundle_dir = reports_root / report_id
+        bundle_dir.mkdir(parents=True, exist_ok=True)
+        (bundle_dir / "SESSION_EVIDENCE.json").write_text(
+            json.dumps(
+                {
+                    "report_id": report_id,
+                    "created_at": created_at,
+                    "session": {"session_id": f"session-{report_id}"},
+                    "phase_range": "1-2",
+                    "doctor": {"issue_count": 0},
+                }
+            ),
+            encoding="utf-8",
+        )
+
+
+def test_phase_session_report_list_rejects_negative_limit(tmp_path, capsys):
+    _write_session_report_bundles(tmp_path)
+    args = ["work", "phases", "session", "report", "list", "--target", str(tmp_path), "--limit", "-1"]
+
+    for flags in ([], ["--json"]):
+        assert cli.main(args + flags) == 2
+        captured = capsys.readouterr()
+        assert captured.out == ""
+        assert "--limit" in captured.err
+
+
+def test_phase_session_report_list_zero_and_positive_limits(tmp_path, capsys):
+    _write_session_report_bundles(tmp_path)
+    args = ["work", "phases", "session", "report", "list", "--target", str(tmp_path), "--json"]
+
+    assert cli.main(args + ["--limit", "0"]) == 0
+    assert json.loads(capsys.readouterr().out)["reports"] == []
+
+    assert cli.main(args + ["--limit", "1"]) == 0
+    newest = json.loads(capsys.readouterr().out)
+    assert [item["report_id"] for item in newest["reports"]] == ["report-02"]
+
+    assert cli.main(args + ["--limit", "5"]) == 0
+    listed = json.loads(capsys.readouterr().out)
+    assert listed["report_count"] == 2
+    assert [item["report_id"] for item in listed["reports"]] == ["report-02", "report-01"]
