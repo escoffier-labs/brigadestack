@@ -1,0 +1,1 @@
+- `brigade learn closeout-show` now rejects an empty closeout ID instead of showing a saved receipt.

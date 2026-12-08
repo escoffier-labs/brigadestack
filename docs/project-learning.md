@@ -74,6 +74,8 @@ brigade learn replay show latest
 brigade learn replay compare latest
 ```
 
+`brigade learn closeout-show` rejects an empty closeout ID.
+
 `brigade learn import-learnings` reads structured `.learnings/` markdown logs that some operator workflows already keep on disk and proposes one local work-import per logged entry. Each entry is a level-two heading carrying a typed id such as `ERR-20260311-001`, `LRN-20260311-001`, or `FEAT-20260311-001`, with optional `**Priority**`, `**Status**`, and `**Area**` fields and free-form prose. `ERR` entries become `incident` imports, `LRN` entries become `finding` imports, and `FEAT` entries become `feature` task imports. By default the importer scans `.learnings/ERRORS.md`, `.learnings/LEARNINGS.md`, and `.learnings/FEATURE_REQUESTS.md`; pass `--file` to override. Entry text, fields, and prose are redacted and prompt-injection-guarded before they become imports, and the importer never edits the log files or canonical memory. Imported entries flow through `learn plan`, `learn doctor`, and `learn skill-candidates`, so repeated entries that share a logged area surface as one reviewed promote-candidate.
 
 Every candidate should end in one reviewed path:

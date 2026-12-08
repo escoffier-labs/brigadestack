@@ -1215,6 +1215,24 @@ def test_import_learnings_redacts_secrets_and_urls(tmp_path, capsys):
     assert "<redacted>" in detail
 
 
+def test_learning_closeout_show_rejects_an_empty_id(tmp_path, capsys):
+    closeout_id = "20260526-120000-learning-closeout"
+    _write_json(
+        tmp_path / ".brigade" / "learn" / "closeouts" / "only" / "closeout.json",
+        {"closeout_id": closeout_id, "status": "dismissed"},
+    )
+    show = ["learn", "closeout-show"]
+    options = ["--target", str(tmp_path), "--json"]
+
+    assert cli.main([*show, "", *options]) == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "learning closeout id must not be empty" in captured.err
+    for selector in (closeout_id, closeout_id[:8], "latest"):
+        assert cli.main([*show, selector, *options]) == 0
+        assert json.loads(capsys.readouterr().out)["closeout"]["closeout_id"] == closeout_id
+
+
 def _learn_closeout_help(capsys, monkeypatch) -> str:
     # Pin the width: argparse wraps at the terminal width and can split "accepted-risk" at its hyphen.
     monkeypatch.setenv("COLUMNS", "200")
