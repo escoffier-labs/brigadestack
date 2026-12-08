@@ -1,6 +1,7 @@
 """Installed build metadata used by verification evidence."""
 
 import os
+import stat
 import sys
 
 import pytest
@@ -111,6 +112,86 @@ def test_unreadable_direct_url_is_unknown(dist_info):
     (dist_info / "direct_url.json").write_bytes(b"\xff")
 
     assert install_provenance.installed_build() == expected("unknown")
+
+
+def test_package_root_is_the_directory_holding_the_brigade_package(tmp_path, monkeypatch):
+    import brigade
+
+    layout = tmp_path / "site-packages"
+    package = layout / "brigade"
+    package.mkdir(parents=True)
+    detour = tmp_path / "detour"
+    detour.mkdir()
+    init = package / "__init__.py"
+    init.write_text("", encoding="utf-8")
+    # An unnormalized path proves the result is resolved, not echoed back.
+    monkeypatch.setattr(brigade, "__file__", str(detour / ".." / "site-packages" / "brigade" / "__init__.py"))
+
+    assert install_provenance._package_root() == layout.resolve()
+
+
+def test_package_root_of_the_imported_package_holds_brigade():
+    import brigade
+
+    root = install_provenance._package_root()
+
+    assert (root / "brigade" / "__init__.py").samefile(brigade.__file__)
+
+
+def test_installed_build_reads_metadata_next_to_the_real_package_root(tmp_path, monkeypatch):
+    import brigade
+
+    layout = tmp_path / "site-packages"
+    (layout / "brigade").mkdir(parents=True)
+    (layout / "brigade" / "__init__.py").write_text("", encoding="utf-8")
+    dist = layout / "brigadestack-1.2.3.dist-info"
+    dist.mkdir()
+    (dist / "direct_url.json").write_text('{"archive_info": {}}', encoding="utf-8")
+    nested = layout / "brigade" / "brigadestack-9.9.9.dist-info"
+    nested.mkdir()
+    (nested / "direct_url.json").write_text('{"dir_info": {"editable": true}}', encoding="utf-8")
+    monkeypatch.setattr(brigade, "__file__", str(layout / "brigade" / "__init__.py"))
+    monkeypatch.setattr(install_provenance, "_provenance", None)
+
+    assert install_provenance.installed_build() == expected("archive")
+
+
+@pytest.fixture
+def directory_reads(monkeypatch):
+    """Record os.read calls made on a directory descriptor, passing every call through."""
+    attempts = []
+    real_read = os.read
+
+    def spy(fd, length):
+        if stat.S_ISDIR(os.fstat(fd).st_mode):
+            attempts.append(fd)
+        return real_read(fd, length)
+
+    monkeypatch.setattr(install_provenance.os, "read", spy)
+    return attempts
+
+
+def test_directory_record_is_rejected_before_any_read(dist_info, directory_reads):
+    (dist_info / "direct_url.json").mkdir()
+
+    try:
+        install_provenance._read_direct_url(dist_info)
+    except ValueError as error:
+        # The regular-file check fired; an attempted read would raise IsADirectoryError instead.
+        assert "regular file" in str(error)
+    except OSError:
+        # Native Windows refuses to open a directory at all, so no descriptor exists to read.
+        assert sys.platform == "win32"
+    else:
+        pytest.fail("a directory was accepted as direct_url.json")
+    assert directory_reads == []
+
+
+def test_directory_record_is_unknown_without_reading_it(dist_info, directory_reads):
+    (dist_info / "direct_url.json").mkdir()
+
+    assert install_provenance.installed_build() == expected("unknown")
+    assert directory_reads == []
 
 
 def test_repeated_calls_do_not_read_metadata_again(dist_info):
