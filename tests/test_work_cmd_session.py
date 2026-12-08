@@ -1205,7 +1205,7 @@ def test_work_plans_keeps_malformed_meta_plan_with_ordinary_plan(tmp_path, capsy
         encoding="utf-8",
     )
 
-    assert work_cmd.plans(target=tmp_path, json_output=True) == 0
+    assert cli.main(["work", "plans", "--target", str(tmp_path), "--json"]) == 0
     entries = json.loads(capsys.readouterr().out)
 
     by_kind = {entry["kind"]: entry for entry in entries}
