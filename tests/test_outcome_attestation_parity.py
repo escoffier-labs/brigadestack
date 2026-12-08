@@ -17,6 +17,8 @@ import re
 import sys
 from pathlib import Path
 
+import pytest
+
 from brigade import localio, outcome_cmd
 
 from tests.test_scorecard_reconcile import _decisions_dir, _seed_dual_gate_promotion_ready
@@ -28,6 +30,15 @@ PINNED_NOW = dt.datetime(2026, 7, 1, 12, 0, 0, tzinfo=dt.timezone.utc)
 TARGET_TOKEN = "<TARGET>"
 FIXTURE_PYTHON = "brigade-fixture-python"
 _BASE_COMMIT = re.compile(r'("base_commit": ")[0-9a-f]{40}')
+
+# The goldens were captured on Linux. Main's own fixtures are platform dependent: the skill file is
+# written with text-mode `write_text`, so Windows stores CRLF and the content fingerprint (a sha256
+# of the raw bytes) changes, and receipt paths use backslashes. The leak test below stays
+# cross-platform because it compares no golden bytes.
+linux_captured_golden = pytest.mark.skipif(
+    not sys.platform.startswith("linux"),
+    reason="byte goldens were captured on Linux; main's fixtures hash CRLF skill bytes and use backslash paths on Windows",
+)
 
 
 def _normalise(text: str, target: Path) -> str:
@@ -75,11 +86,13 @@ def test_scenario_has_receipt_rows_to_discriminate_on(scoreable_target, monkeypa
     assert len(receipt["scorecard"]["receipt_trail"]) >= 2
 
 
+@linux_captured_golden
 def test_reconcile_json_stdout_is_byte_identical_to_main(scoreable_target, monkeypatch):
     outputs = capture_outputs(scoreable_target, monkeypatch)
     assert outputs["reconcile.json"] == _golden("reconcile.json")
 
 
+@linux_captured_golden
 def test_persisted_decision_receipt_is_byte_identical_to_main(scoreable_target, monkeypatch):
     outputs = capture_outputs(scoreable_target, monkeypatch)
     assert outputs["decision-receipt.json"] == _golden("decision-receipt.json")
