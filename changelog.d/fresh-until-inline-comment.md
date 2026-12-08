@@ -1,0 +1,1 @@
+- Preserve inline comments when memory care backfills or repairs a comment-only `fresh_until` field.

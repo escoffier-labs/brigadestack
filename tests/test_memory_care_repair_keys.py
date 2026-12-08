@@ -84,6 +84,14 @@ def test_repair_replaces_an_empty_key_in_place(tmp_path, extra, after, passes):
     assert date.fromisoformat(care._frontmatter_value(meta, *care.FRESHNESS_KEYS)) >= care.first_review_date(meta)
 
 
+def test_repair_keeps_the_comment_on_a_comment_only_freshness_key(tmp_path):
+    path = write_card(tmp_path, f"last_reviewed: {REVIEWED}\nfresh_until:   # todo  \n", newline="\r\n")
+    before = path.read_bytes()
+    assert repair(tmp_path)["applied"] == 1
+    assert path.read_bytes() == before.replace(b"fresh_until:", b"fresh_until: 2027-01-30", 1)
+    assert repair(tmp_path)["applied"] == 0
+
+
 @pytest.mark.parametrize("newline", ["\n", "\r\n"], ids=["lf", "crlf"])
 @pytest.mark.parametrize("final_newline", [True, False], ids=["trailing-newline", "no-trailing-newline"])
 def test_undo_of_an_in_place_replacement_restores_the_original_bytes(tmp_path, newline, final_newline):
