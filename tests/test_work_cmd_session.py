@@ -1186,6 +1186,41 @@ def test_work_plans_lists_both_kinds(tmp_path, capsys):
     assert "[meta]" in text_out
 
 
+def test_work_plans_keeps_malformed_meta_plan_with_ordinary_plan(tmp_path, capsys):
+    plans_dir = tmp_path / ".brigade" / "work" / "plans"
+    plans_dir.mkdir(parents=True)
+
+    (plans_dir / "demo.json").write_text(
+        json.dumps(
+            {
+                "task_id": "demo",
+                "kind": "plan",
+                "status": "draft",
+            }
+        ),
+        encoding="utf-8",
+    )
+    (plans_dir / "demo.meta.json").write_text(
+        "{ this is not valid JSON",
+        encoding="utf-8",
+    )
+
+    assert work_cmd.plans(target=tmp_path, json_output=True) == 0
+    entries = json.loads(capsys.readouterr().out)
+
+    by_kind = {entry["kind"]: entry for entry in entries}
+
+    assert set(by_kind) == {"plan", "meta"}
+
+    assert by_kind["plan"]["task_id"] == "demo"
+    assert by_kind["plan"]["status"] == "draft"
+    assert by_kind["plan"]["path"].endswith("demo.plan.md")
+
+    assert by_kind["meta"]["task_id"] == "demo"
+    assert by_kind["meta"]["status"] == "unreadable"
+    assert by_kind["meta"]["path"].endswith("demo.meta.plan.md")
+
+
 def test_work_doctor_warns_on_unclosed_review_run(tmp_path, monkeypatch, capsys):
     _init_git_repo(tmp_path)
     dogfood_cmd.init(target=tmp_path)
