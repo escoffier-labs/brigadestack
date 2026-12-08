@@ -155,6 +155,9 @@ pub fn sync_repo_force(conn: &Connection, root: &Path, force: bool) -> Result<Sy
 
 fn index_entries(conn: &Connection, root: &Path, entries: &[&Entry], now: i64) -> Result<()> {
     const MAX_PARSERS: usize = 4;
+    // Extractors walk syntax trees recursively. Give workers the headroom of
+    // a typical Linux CLI main stack so deeply nested source still indexes.
+    const PARSER_STACK_BYTES: usize = 8 * 1024 * 1024;
     let parse = |entry: &Entry| index_file(root, &entry.path, entry.lang);
     // An unreadable or unparseable file is skipped after its old rows were
     // purged. Only database errors abort writes.
@@ -188,6 +191,7 @@ fn index_entries(conn: &Connection, root: &Path, entries: &[&Entry], now: i64) -
             .map(|lane| {
                 let (sender, receiver) = sync_channel(0);
                 thread::Builder::new()
+                    .stack_size(PARSER_STACK_BYTES)
                     .spawn_scoped(scope, move || {
                         for entry in entries[lane..].iter().step_by(workers) {
                             if sender.send(parse(entry)).is_err() {

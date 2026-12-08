@@ -947,6 +947,45 @@ fn sync_reclaims_lock_from_dead_process() {
 }
 
 #[test]
+fn cli_multi_file_sync_indexes_deeply_nested_javascript() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    // Keep the generated expression on short lines so the minified-file
+    // heuristic does not skip it before the extractor walks the nested AST.
+    let open = format!("{}\n", "(".repeat(64)).repeat(24);
+    let close = format!("{}\n", ")".repeat(64)).repeat(24);
+    write_file(
+        root.join("deep.js"),
+        &format!("function deep() {{\nreturn (\n{open}leaf(){close});\n}}\n"),
+    );
+    write_file(root.join("other.py"), "def other():\n    pass\n");
+    write_bytes(root.join("bad.py"), b"x = 1\n\xff\xfe\n");
+
+    let db = root.join("g.db");
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_brigade-code-graph"))
+        .arg("sync")
+        .arg(root)
+        .arg("--db")
+        .arg(&db)
+        .env("RUST_MIN_STACK", "2097152")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "sync failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let conn = open_db(&db).unwrap();
+    assert_eq!(indexed_paths(&conn), paths(["deep.js", "other.py"]));
+    assert_eq!(symbol_count(&conn, "deep"), 1);
+    assert_eq!(
+        skipped_rows(&conn),
+        vec![("bad.py".to_string(), "unreadable_utf8".to_string())]
+    );
+}
+
+#[test]
 fn multi_file_sync_rolls_back_after_a_write_error_and_can_retry() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
