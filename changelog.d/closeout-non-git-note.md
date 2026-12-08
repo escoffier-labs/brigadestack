@@ -1,0 +1,1 @@
+- Explain in the work closeout doc that closeout blocks, though it is still recorded, for non-Git targets and repositories before the first commit.

@@ -133,6 +133,18 @@ comparison is unavailable, the blocker notes that only Brigade state may have
 changed. If a receipt for the session is available, closeout includes its
 summary for diagnosis.
 
+### Non-Git targets and repositories with no commit
+
+Closeout needs a Git tree fingerprint to tie a receipt to the current tree. In a
+directory that is not a Git repository, or in a repository before its first
+commit, `brigade work verify run` still records a completed receipt, but
+`brigade work closeout` blocks with `could not read the current tree
+fingerprint`. The command exits 1 and the blocked record is still written under
+`.brigade/work/closeouts/` and referenced from `session.json`, so a recorded
+closeout does not mean the work is ready. There is no fallback to the receipt
+status alone. Make an initial commit to get a ready closeout. A repository with
+a commit and no other blocker reports ready and exits 0.
+
 ## Boundary
 
 Local verification commands run only on an explicit `brigade work verify run` invocation. Closeout reads local records. `brigade work verify ci` contacts GitHub to refresh the saved CI result.
