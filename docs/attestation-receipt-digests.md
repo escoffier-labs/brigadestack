@@ -48,8 +48,17 @@ re-derivation cannot disagree with the collector's digest.
 
 A run holds two signed decisions from the same synthetic approver,
 `test-approver`: an allow, and then a later deny. The target's agent-change
-policy lists `human-approval` under `required_references`. Export the
-agent-change statement and verify it:
+policy lists `human-approval` under `required_references`. The commands
+and output below illustrate verification in a target that already contains
+this run, its signed decisions, its lifecycle journal and its trusted keys.
+To reproduce the example from a development checkout, run the integration
+test that creates the temporary target, exports the statement and verifies it:
+
+```bash
+python -m pytest -q tests/test_agent_change_approval_integration.py::test_group_d_historical_signed_allow_is_unevaluated_and_cannot_count
+```
+
+Inside the prepared target, the two CLI commands are:
 
 ```bash
 brigade receipts export agent-change --target . --run-id run-001 --force
