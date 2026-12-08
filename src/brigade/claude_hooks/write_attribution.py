@@ -176,6 +176,51 @@ def begin_bash(
     )
 
 
+def record_unclassified_start(payload: dict[str, Any], pin: Path | None, *, since: datetime) -> None:
+    """Conservatively save a pending Bash start when PreToolUse handling failed.
+
+    Runs with the event budget cleared so an exhausted budget cannot stop the
+    bookkeeping, and restores it afterwards. Off mode and any storage failure
+    leave the hook result unchanged.
+    """
+    rt = _rt()
+    session_id = payload.get("session_id")
+    if not isinstance(session_id, str) or not session_id:
+        return
+    context = EVENT_BUDGET.set(None)
+    try:
+        target = rt._bash_fallback_target(payload, pin)
+        if target is None or rt.work_mode.resolve_mode(target) == "off":
+            return
+        persisted = rt.read_session_state(target, session_id)
+        if isinstance(persisted, dict):
+            tool_id = _tool_use_id(payload)
+            if tool_id is not None:
+                if tool_id in _pending_commands(persisted):
+                    return
+            elif any(
+                (started := localio.parse_iso_datetime(record[1])) is not None and started >= since
+                for record in _pending_commands(persisted).values()
+            ):
+                return
+        state = rt._normalize_state(
+            target,
+            session_id,
+            persisted,
+            task_epoch=rt._current_task_epoch(session_id),
+            fingerprint=lambda _target: rt._UNAVAILABLE_FINGERPRINT,
+        )
+        if persisted is None:
+            producer_session.stamp_start(state, target)
+        begin_bash(target, session_id, state, payload, None)
+    except SessionIntegrityError:
+        raise
+    except Exception:  # noqa: BLE001 - bookkeeping must never replace the hook result
+        pass
+    finally:
+        EVENT_BUDGET.reset(context)
+
+
 def _rt() -> Any:
     # Runtime owns the shell lexer and state machinery, including test seams.
     from . import runtime

@@ -1818,13 +1818,21 @@ def _handle_user_prompt_submit(payload: dict[str, Any], *, pin: Path | None = No
 def handle_payload(event: str, payload: dict[str, Any], *, pin: Path | None = None) -> dict[str, Any] | None:
     if payload.get("tool_name") != "Bash" or event not in {"PreToolUse", "PostToolUse", "PostToolUseFailure"}:
         return _handle_payload(event, payload, pin=pin)
+    began = localio.utc_now()
     with command_event() as budget, budget.in_phase("attribution"):
         try:
             return _handle_payload(event, payload, pin=pin)
         except (RecognitionLimit, UnreadableCommand):
             if event != "PreToolUse":
                 raise
+            write_attribution.record_unclassified_start(payload, pin, since=began)
             return None
+        except anchored_io.SessionIntegrityError:
+            raise
+        except Exception:
+            if event == "PreToolUse":
+                write_attribution.record_unclassified_start(payload, pin, since=began)
+            raise
 
 
 def _bash_fallback_target(payload: dict[str, Any], pin: Path | None) -> Path | None:

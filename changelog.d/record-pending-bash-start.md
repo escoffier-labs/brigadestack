@@ -1,0 +1,1 @@
+- The Claude Code Bash PreToolUse hook records a pending start when it cannot handle a command, so strict sessions still check receipts at Stop.

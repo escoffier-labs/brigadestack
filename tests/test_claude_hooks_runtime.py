@@ -3572,6 +3572,14 @@ def test_recognizer_windows_env_lexer_matches_shlex(monkeypatch):
             assert command_tokens._split_env_words(command) == expected
 
 
+def _assert_pending_start_blocks_stop(target: Path, session_id: str = "session-1") -> None:
+    state = runtime.read_session_state(target, session_id)
+    assert state is not None
+    assert runtime.write_attribution.pending_start(state, unknown_at=localio.utc_now()) is not None
+    stop = runtime.handle_payload("Stop", _payload(target, "Stop", session_id=session_id))
+    assert (stop or {}).get("decision") == "block"
+
+
 @pytest.mark.parametrize("mode", ["strict", "observe", "off"])
 @pytest.mark.parametrize("limit", ["length", "work"])
 def test_undecided_recognition_has_no_permission_decision(target, monkeypatch, mode, limit):
@@ -3590,6 +3598,8 @@ def test_undecided_recognition_has_no_permission_decision(target, monkeypatch, m
         "PreToolUse", _payload(target, "PreToolUse", tool_name="Bash", tool_input={"command": command})
     )
     assert result is None
+    if mode == "strict" and limit == "work":
+        _assert_pending_start_blocks_stop(target)
 
 
 def test_recognizer_finds_verifier_after_long_control_prefix():
@@ -4027,6 +4037,8 @@ def test_bash_pretooluse_unreadable_command_has_no_permission_decision(target, m
     assert result is None
     state = runtime.read_session_state(target, "session-1")
     assert state is None or not state.get("write_observed")
+    if mode == "strict":
+        _assert_pending_start_blocks_stop(target)
 
 
 def test_bash_hook_transport_allows_unreadable_verifier(target, capsys):
