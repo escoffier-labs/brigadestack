@@ -14,13 +14,13 @@ tree, what did they return, and what does the writer not know.
 
 **Non-goals.** The receipt is not:
 
-- a transcript of the agent session, its prompts, or its reasoning;
-- authorship attribution of lines or files (that is the job of formats such as
-  Agent Trace, see section 4);
+- a transcript of the agent session, its prompts, or its reasoning.
+- authorship attribution of lines or files (formats such as Agent Trace cover
+  that, see section 4).
 - a signed attestation by itself. A signature or an in-toto wrapper can be added
-  around it, and the receipt stays useful and readable without either;
+  around it, and the receipt stays useful and readable without either.
 - a human approval, a policy decision, or a replacement for CI on the head
-  commit;
+  commit.
 - a complete event log. It describes one batch of checks, and anything the writer
   did not record is stated as unknown.
 
@@ -43,17 +43,17 @@ optional, or only on some runs. **Absent** means no field carries it.
 | Needed fact | Today's field and code behavior | Status |
 | --- | --- | --- |
 | Command argv | `commands[].argv` is the requested argv after validation, written after the child runs (`verification.py` line 1598). It is not the vector the child received: `_verify_execution_argv` makes a path-like first element absolute under the target (and on Windows may run a script through a host), and only the child gets that result. The executed vector is not stored. A command rejected before execution has no `argv`. | Partial: requested argv only |
-| Rendered command string | `commands[].command` and `planned_commands`. For argv input it is `shlex.join(argv)`; for string input it is the original text. Display only. | Present, display-only |
+| Rendered command string | `commands[].command` and `planned_commands`. For argv input it is `shlex.join(argv)`. For string input it is the original text. Display only. | Present, display-only |
 | Inline environment | `commands[].env`, sorted `KEY=value` strings from leading assignments of a string command. Argv-form input yields an empty list. The inherited environment is not recorded except the `inherited_test_env` subset. | Partial |
 | Exit code | `commands[].exit_code`. `null` for a timed-out or interrupted child. `2` for a rejected command, which is a synthesized code and not a child's exit status. | Present |
-| Start and end time | Receipt `started_at` and `completed_at` (the latter optional). Per command `started_at`, `completed_at`, `duration_seconds`. Rejected commands have no `completed_at` or duration. The clock is the writing host's wall clock; no field records its source or skew. | Present, clock source unknown |
+| Start and end time | Receipt `started_at` and `completed_at` (the latter optional). Per command `started_at`, `completed_at`, `duration_seconds`. Rejected commands have no `completed_at` or duration. The clock is the writing host's wall clock, and no field records its source or skew. | Present, clock source unknown |
 | Commit | `baseline_commit` is the `HEAD` commit when identity was captured, `null` when capture failed. There is no field naming the commit that the tested tree equals. | Partial |
 | Tree fingerprint | `tree_fingerprint` is a Git tree object hash of a snapshot of the live workspace: a private index is built from `HEAD`, `add -A` is applied, and excluded evidence paths are reset to `HEAD` (`localio.tree_fingerprint_with_head`). Companions: `tree_fingerprint_head`, `changes_patch_sha256`, and the additive `tree_fingerprint_after` and `tree_stable`. All of the first four are `null` when capture is unavailable. | Present, snapshot kind only |
 | Snapshot versus commit | The snapshot equals a commit's tree only when the workspace had no changes outside the excluded paths. The receipt expresses that only indirectly through the optional `git.dirty_files` count. | Unknown for any given receipt |
-| Tool name and version | `brigade_install` (`version`, `source`, `source_commit`) names the build that wrote the receipt. It is optional and additive. The checked tool (a test runner, linter) has no name or version field; only `argv[0]` and, for pytest-shaped output, `test_outcomes` counts. Operating system and interpreter versions are not recorded. | Partial for the writer, absent for the checked tool |
-| Model ID when known | `agent_identity.model` with `model_source` (`env`, `hook-session-start`, `hook-model-switch`, `hook-event`, or `unknown`). The value is kept only if it matches a closed set of family prefixes; otherwise it is `unknown`. It comes from `BRIGADE_CONTEXT_MODEL` or a Claude hook cache, so it is declared by the environment and not observed from a provider. Documented in the technical guide, not in the verify table of receipt-schemas.md. | Partial |
-| Who or what ran it | `agent_identity.harness`, `harness_source`, `agent_type`; `harness_session` (`harness` is `claude` only); `producer_run_id`; `producer_work_session_id` and `producer_attempt_id` (code only, not in the schema table); `target` (an absolute local path). No human principal, host, or CI job identity. | Partial |
-| Producer versus executor | The fields above describe the agent session that requested the check. No field separates it from the process that ran the argv; `brigade_install` is the nearest executor fact. | Absent |
+| Tool name and version | `brigade_install` (`version`, `source`, `source_commit`) names the build that wrote the receipt. It is optional and additive. The checked tool (a test runner, linter) has no name or version field, only `argv[0]` and, for pytest-shaped output, `test_outcomes` counts. Operating system and interpreter versions are not recorded. | Partial for the writer, absent for the checked tool |
+| Model ID when known | `agent_identity.model` with `model_source` (`env`, `hook-session-start`, `hook-model-switch`, `hook-event`, or `unknown`). The value is kept only if it matches a closed set of family prefixes. Otherwise it is `unknown`. It comes from `BRIGADE_CONTEXT_MODEL` or a Claude hook cache, so it is declared by the environment and not observed from a provider. Documented in the technical guide, not in the verify table of receipt-schemas.md. | Partial |
+| Who or what ran it | `agent_identity.harness`, `harness_source`, `agent_type`, `harness_session` (`harness` is `claude` only), `producer_run_id`, `producer_work_session_id` and `producer_attempt_id` (code only, not in the schema table), `target` (an absolute local path). No human principal, host, or CI job identity. | Partial |
+| Producer versus executor | The fields above describe the agent session that requested the check. No field separates it from the process that ran the argv. `brigade_install` is the nearest executor fact. | Absent |
 | Log digests | `digests.logs` maps run-directory-relative log names to SHA-256, built at finalize from `stdout_log_path` and `stderr_log_path` plus the graph sidecar. A log that cannot be read at that moment is skipped silently, and a reused receipt (`reused_from`) gets none. Nothing records whether a log was captured, so absence from the map is ambiguous. | Partial |
 | Log bodies | Stored at absolute local `*_log_path` values. The [evidence package](../evidence-package.md) copies `receipt.json`, `changes.patch`, attestation files and `summary.md`, and never command logs. Inline `stdout_summary` and `stderr_summary` are summaries, not logs. | Absent from any exported package |
 | Receipt digest | `digests.receipt_sha256`, SHA-256 of compact sorted-key JSON with only the top-level `digests` member omitted ([attestation-receipt-digests.md](../attestation-receipt-digests.md)). Present only when finalize succeeded. Legacy receipts may lack it. | Present, conditional |
@@ -66,7 +66,7 @@ optional, or only on some runs. **Absent** means no field carries it.
 ### 2.2 Proposed minimal receipt (design)
 
 One document per batch of checks. Required members are the ones a gate needs to
-decide, as written by a writer that recorded the facts first-hand; everything
+decide, as written by a writer that recorded the facts first-hand. Everything
 else is optional. A projection of a stored receipt may not be able to supply
 every required member (see "Required members and projections" below). The member names reuse today's names where
 a mapping exists, so a projection (section 6) stays mechanical.
@@ -74,7 +74,7 @@ a mapping exists, so a projection (section 6) stays mechanical.
 | Member | Required | Meaning |
 | --- | --- | --- |
 | `format` | yes | Identifier and integer version of this format. Name is open (section 7, question 1). |
-| `subject` | yes | What was checked. `vcs` (`git`), `tree` (40-hex tree object), `tree_kind` (`snapshot` or `commit`), and optional `commit`, `base_commit`, `patch_sha256`. `tree_kind: commit` means `tree` is the tree of `commit`; `snapshot` means it is not claimed to be. |
+| `subject` | yes | What was checked. `vcs` (`git`), `tree` (40-hex tree object), `tree_kind` (`snapshot` or `commit`), and optional `commit`, `base_commit`, `patch_sha256`. `tree_kind: commit` means `tree` is the tree of `commit`, and `snapshot` means it is not claimed to be. |
 | `producer` | yes | The party that requested and reported the checks. `tool` (`name`, `version`), optional `session_id`, optional `model` (`id`, `attribution`). |
 | `executor` | no | The party that ran the argv, when it differs from the producer. `tool` (`name`, `version`). When absent the reader assumes nothing about it. |
 | `checks[]` | yes | One entry per command, in run order. `argv` (array of strings), `display` (string, optional, never used for matching), `exit_code` (integer or `null`), `status`, `started_at`, `ended_at`, `stdout` and `stderr` (each `{sha256, bytes, captured}`), optional `tool` (`name`, `version`) of the checked program. |
@@ -375,7 +375,7 @@ raw source from the `main` branch).
 
 - Fields: `_type` (required, always `https://in-toto.io/Statement/v1`),
   `subject` (required array of ResourceDescriptor, each element must set
-  `digest`; subjects are assumed immutable), `predicateType` (required type
+  `digest`, and subjects are assumed immutable), `predicateType` (required type
   URI), `predicate` (optional object).
 - `name` is optional and its meaning is left to producer and consumer. Subjects
   are matched purely by digest.
@@ -443,19 +443,19 @@ not stable.
   `gen_ai.tool.type`, `gen_ai.tool.call.id`, `gen_ai.tool.call.arguments`,
   `gen_ai.tool.call.result`, `gen_ai.usage.input_tokens`,
   `gen_ai.usage.output_tokens`.
-- The execute-tool span: `gen_ai.operation.name` should be `execute_tool`; the
-  span name should be `{gen_ai.operation.name} {gen_ai.tool.name}`;
-  `gen_ai.tool.name` is Required; `gen_ai.tool.call.id` is Conditionally
-  Required; `error.type` (a stable attribute from the general registry) is
+- The execute-tool span: `gen_ai.operation.name` should be `execute_tool`. The
+  span name should be `{gen_ai.operation.name} {gen_ai.tool.name}`.
+  `gen_ai.tool.name` is Required. `gen_ai.tool.call.id` is Conditionally
+  Required. `error.type` (a stable attribute from the general registry) is
   Conditionally Required when the call failed.
 - Mapping: `producer.model.id` corresponds to `gen_ai.request.model` (what was
-  asked for) and, when known, `gen_ai.response.model` (what answered); a receipt
+  asked for) and, when known, `gen_ai.response.model` (what answered). A receipt
   with one model field cannot say which. `producer.session_id` corresponds to
   `gen_ai.conversation.id`. `producer.tool` has no direct counterpart in the
   `gen_ai.agent.*` set read, which names an agent, not a client tool build.
 - Mapping limit: none of the attributes read carries an exit code, a process
   argv, a file or log digest, or a git tree. `gen_ai.tool.call.arguments` is
-  typed `any`; its requirement level and content-capture guidance were not read
+  typed `any`. Its requirement level and content-capture guidance were not read
   and are **not verified**. The general `process.*` attributes were not read:
   **not verified**. OTel records live telemetry, and a receipt is a file written
   after the fact, so this proposal defines no trace or span fields.
@@ -478,12 +478,12 @@ vocabulary and shared concerns only.
 
 | Working-document statement | This receipt | Overlap or difference |
 | --- | --- | --- |
-| Plan, Evidence: "missing observations mean unknown, not zero or success"; observed approval is not proof of enforcement; a service-side receipt is not cryptographic attestation. | Section 2.3 treats omitted and `null` as unknown, and section 1 disclaims attestation and approval. | Same rule. The receipt applies it to one batch of checks. |
+| Plan, Evidence: "missing observations mean unknown, not zero or success". Observed approval is not proof of enforcement. A service-side receipt is not cryptographic attestation. | Section 2.3 treats omitted and `null` as unknown, and section 1 disclaims attestation and approval. | Same rule. The receipt applies it to one batch of checks. |
 | `USE-CASES.md` cross-cutting "Source and trust": telemetry should say who produced it and where it was observed, separating agent self-report from framework, gateway, sandbox or OS evidence. | `producer`, `executor`, reviewer, and `attribution` (`observed`, `declared`, `inferred`). | Partial overlap. The receipt has three attribution levels and two parties. The group asks for a richer observation-point taxonomy. |
 | Cross-cutting "Schema evolution": identify schema, instrumentation, agent, model, tool and configuration versions. | `format` version, `producer.tool`, `executor.tool`, `checks[].tool`. | Overlap in intent. The receipt carries no configuration version. |
 | Cross-cutting "Completeness and sampling" and E3/E4 audit trails: declare gaps, signed or chain-linked records. | Explicit unknowns, `previous` link, receipt digest. | The receipt claims no completeness and is not a log. `previous` links attempts only. |
-| C1/C2: code attribution is Agent Trace's area; the group lists a missing bridge between attribution and behavior. | `subject.commit` is a possible join key to Agent Trace `vcs.revision`. | Different question. Attribution says who wrote lines, the receipt says what was checked. The join works only when a `commit` is recorded. |
-| A3: reproducing behavior; the group notes exact reproduction may be impossible. | The reviewer rerun in section 3. | Different scope. The rerun reproduces checks on a tree, not a session. |
+| C1/C2: code attribution is Agent Trace's area, and the group lists a missing bridge between attribution and behavior. | `subject.commit` is a possible join key to Agent Trace `vcs.revision`. | Different question. Attribution says who wrote lines, the receipt says what was checked. The join works only when a `commit` is recorded. |
+| A3: reproducing behavior. The group notes exact reproduction may be impossible. | The reviewer rerun in section 3. | Different scope. The rerun reproduces checks on a tree, not a session. |
 | Plan Task 7: two independently implemented readers should produce the same answers from the same records, including when records are missing, duplicated, delayed or conflicting. | Sections 2.3 and 5 are written so two gates can agree. | Direct parallel. Conflicting receipts follow the conflict rule in section 5 step 4. |
 | Plan: sessions, turns, calls, retries, approvals, effects, traced through OpenTelemetry. | None of these. | Out of scope. The receipt has no trace or span identity. Whether to reserve an optional correlation reference is an open question. |
 
