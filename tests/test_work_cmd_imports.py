@@ -3700,6 +3700,27 @@ def test_work_import_list_and_triage_filter_by_metadata(tmp_path, monkeypatch, c
     assert payload["groups"]["handoff-ingest"]["task"][0]["text"] == "Repair route skip"
 
 
+def test_work_import_list_filters_by_source_before_limit(tmp_path, monkeypatch, capsys):
+    _init_git_repo(tmp_path)
+    for hour, source in ((8, "alpha"), (9, "beta")):
+        monkeypatch.setattr(
+            work_cmd.helpers,
+            "_now",
+            lambda hour=hour: datetime(2026, 5, 26, hour, 0, 0, tzinfo=timezone.utc),
+        )
+        assert work_cmd.import_add(target=tmp_path, text=f"Note from {source}", source=source) == 0
+    capsys.readouterr()
+
+    argv = ["work", "import", "list", "--target", str(tmp_path), "--limit", "1", "--json"]
+    assert cli.main(argv) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert [item["text"] for item in payload["imports"]] == ["Note from alpha"]
+
+    assert cli.main([*argv, "--source", "beta"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert [item["text"] for item in payload["imports"]] == ["Note from beta"]
+
+
 def test_work_import_promote_all_filters_by_source_and_kind(tmp_path, monkeypatch, capsys):
     _init_git_repo(tmp_path)
     monkeypatch.setattr(
