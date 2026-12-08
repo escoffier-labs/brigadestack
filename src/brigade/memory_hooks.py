@@ -336,7 +336,8 @@ def _recall_cards_payload_impl(
     matches = memory_hook_hub.without_ids(matches, excluded)[:capped]
     if query_source in QUERY_TEXT_SOURCES:
         memory_recall_log.record_recall(memory_root, query=query, query_source=query_source, matches=matches)
-    if audience is not None:
+    # No match means no line to scan: skip the scanner import (its rules compile at import).
+    if audience is not None and matches:
         try:
             matches = memory_hook_hub.scan_matches(matches, audience)
         except Exception:  # noqa: BLE001 - a scan that cannot run injects nothing
