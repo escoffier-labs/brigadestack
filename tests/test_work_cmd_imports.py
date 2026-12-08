@@ -2893,6 +2893,43 @@ def test_work_import_plan_previews_promoted_task(tmp_path, monkeypatch, capsys):
     assert payload["guidance"] == list(work_cmd.TASK_TEMPLATES["bugfix"]["guidance"])
 
 
+@pytest.mark.parametrize("json_output", [False, True])
+def test_work_import_validate_reports_invalid_utf8(tmp_path, capsys, json_output):
+    import_file = tmp_path / "invalid-utf8.jsonl"
+    import_file.write_bytes(b"\xff\n")
+    argv = ["work", "import", "validate", str(import_file)]
+    if json_output:
+        argv.append("--json")
+
+    assert cli.main(argv) == 1
+    captured = capsys.readouterr()
+    assert captured.err == ""
+    assert "Traceback" not in captured.out
+    if json_output:
+        payload = json.loads(captured.out)
+        assert payload["valid"] is False
+        assert payload["records"] == 0
+        assert len(payload["errors"]) == 1
+        error = payload["errors"][0]
+    else:
+        assert "records: 0" in captured.out
+        error = captured.out
+    assert "invalid UTF-8" in error
+    assert str(import_file) in error
+
+
+def test_work_import_validate_accepts_non_ascii_utf8(tmp_path, capsys):
+    import_file = tmp_path / "utf8.jsonl"
+    record = {"text": "Review café résumé — नमस्ते", "kind": "task", "source": "scanner"}
+    import_file.write_bytes((json.dumps(record, ensure_ascii=False) + "\n").encode("utf-8"))
+
+    assert cli.main(["work", "import", "validate", str(import_file), "--json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["valid"] is True
+    assert payload["records"] == 1
+    assert payload["errors"] == []
+
+
 def test_work_import_validate_reports_schema_errors(tmp_path, capsys):
     import_file = tmp_path / "bad-imports.jsonl"
     import_file.write_text('{"kind":"nope","metadata":[]}\nnot-json\n')

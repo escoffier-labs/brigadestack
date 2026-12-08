@@ -4,6 +4,11 @@ Brigade work imports are the local handoff contract for scanners, wrappers, and 
 
 Imports are local review items. They do not write canonical memory directly.
 
+Import files must use UTF-8 encoding, including for non-ASCII text. If decoding
+fails, `brigade work import validate` exits with status 1 and reports the encoding
+error without parsing records. With `--json`, the report contains `valid: false`,
+`records: 0`, and an explanation in `errors`; text output also explains the error.
+
 ## Commands
 
 ```bash

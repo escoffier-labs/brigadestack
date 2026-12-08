@@ -1,0 +1,1 @@
+- Report invalid UTF-8 import files as validation errors instead of raising a traceback, preserving JSON reports with zero parsed records and supporting valid non-ASCII UTF-8 text.
