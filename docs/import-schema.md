@@ -361,3 +361,65 @@ not delivered. Legacy run messages synthesize
 ### Legacy banner
 
 When an item carries no provenance, `synthesize_legacy_provenance()` returns a non-null envelope with `origin = unknown`, `modality = unknown`, `attribution = inferred`, `trust.label = unknown`, null `repository`/`session`/`collection_id`/`item_id`/`locator`, and a null content digest. The display string is `UNKNOWN PROVENANCE - legacy item` (`provenance.LEGACY_DISPLAY`). A missing envelope is never treated as trusted. Legacy messages use the same unknown envelope shape with `hashes.content_scope = message.text.utf8.v1` and display `UNKNOWN PROVENANCE - legacy message`.
+
+## Troubleshooting
+
+To check an import file before ingesting it, run `brigade work import validate <file> --json` against a temporary file.
+
+Write two synthetic records where the second line uses an invalid `kind` (`"unknown"`):
+
+```bash
+tmpdir="$(mktemp -d)"
+cat <<'EOF' > "$tmpdir/input.jsonl"
+{"text":"Verify release notes link","kind":"task"}
+{"text":"Check import validation output","kind":"unknown"}
+EOF
+brigade work import validate "$tmpdir/input.jsonl" --json
+echo "exit status: $?"
+```
+
+Output excerpt (the `path` field is omitted because it contains a machine-specific resolved path):
+
+```json
+{
+  "errors": [
+    "line 2: kind must be one of: task, finding, decision, preference, incident, link, command, context"
+  ],
+  "records": 1,
+  "valid": false
+}
+```
+
+```text
+exit status: 1
+```
+
+Line 1 parsed (`"records": 1`), while line 2 failed with `"valid": false` and exit status `1`, reporting the line number and accepted `kind` values.
+
+Correct `kind` on line 2 to `"task"`, re-run validation, and remove the temporary directory:
+
+```bash
+cat <<'EOF' > "$tmpdir/input.jsonl"
+{"text":"Verify release notes link","kind":"task"}
+{"text":"Check import validation output","kind":"task"}
+EOF
+brigade work import validate "$tmpdir/input.jsonl" --json
+echo "exit status: $?"
+rm -rf "$tmpdir"
+```
+
+Output excerpt (with the `path` field omitted):
+
+```json
+{
+  "errors": [],
+  "records": 2,
+  "valid": true
+}
+```
+
+```text
+exit status: 0
+```
+
+A successful validation reports `"errors": []`, `"records": 2`, `"valid": true`, and exit status `0`.
