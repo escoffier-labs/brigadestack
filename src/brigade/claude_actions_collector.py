@@ -1,4 +1,9 @@
-"""Bounded job and artifact metadata reads for a caller-confirmed Actions run."""
+"""Bounded job and artifact metadata reads for a caller-confirmed Actions run.
+
+A caller may also supply the parsed workflow document for the run's confirmed
+definition revision. Its declaration evidence is classified offline and returned
+with the run metadata; the collector never fetches or resolves definitions.
+"""
 
 from __future__ import annotations
 
@@ -18,6 +23,7 @@ from brigade.claude_actions_evidence import (
     normalize_artifacts,
     normalize_jobs,
 )
+from brigade.claude_actions_workflow_discovery import WorkflowDefinition, WorkflowDiscovery, classify_workflow
 from brigade.claude_review_import import Limits, decode_evidence_json
 from brigade.github_reader import GitHubReader
 
@@ -38,10 +44,18 @@ class ActionMetadataSource:
 
 @dataclass(frozen=True)
 class ActionMetadataCollection:
+    """Run metadata plus optional declaration evidence for the same definition revision.
+
+    ``workflow`` is ``None`` when the caller supplied no definition. Declaration
+    evidence never confirms that a job ran the action, and job names never
+    establish a declaration.
+    """
+
     jobs: ActionMetadataPage[ActionJobEvidence]
     artifacts: ActionMetadataPage[ActionArtifactEvidence]
     jobs_source: ActionMetadataSource
     artifacts_source: ActionMetadataSource
+    workflow: WorkflowDiscovery | None = None
 
 
 class _Projection(TypedDict):
@@ -175,15 +189,42 @@ class _Collector:
         return listing.stop("page-budget")
 
 
+def _workflow_discovery(
+    run: ActionRunEvidence, definition: WorkflowDefinition | None, document: object
+) -> WorkflowDiscovery | None:
+    if definition is None:
+        if document is not None:
+            raise ActionEvidenceError("a workflow document requires its definition provenance")
+        return None
+    if not isinstance(definition, WorkflowDefinition) or (definition.repository, definition.revision) != (
+        run.workflow.repository,
+        run.workflow.revision,
+    ):
+        raise ActionEvidenceError("workflow definition must match the run's confirmed repository and revision")
+    return classify_workflow(document, definition=definition)
+
+
 def collect_action_metadata(
-    reader: GitHubReader, run: ActionRunEvidence, *, limits: Limits | None = None
+    reader: GitHubReader,
+    run: ActionRunEvidence,
+    *,
+    limits: Limits | None = None,
+    workflow_definition: WorkflowDefinition | None = None,
+    workflow_document: object = None,
 ) -> ActionMetadataCollection:
-    """Read jobs for this exact attempt, then artifacts for the run."""
+    """Read jobs for this exact attempt, then artifacts for the run.
+
+    ``workflow_document`` is the already parsed definition that the caller read
+    at ``workflow_definition``. It must name the run's confirmed repository and
+    definition revision. It is classified before any request, so a denied,
+    missing or rate-limited metadata read leaves the declaration evidence intact.
+    """
     repository, run_id, attempt = run.identity
     if repository != reader.repository.lower() or _provider_id(run_id) is None or _provider_id(attempt) is None:
         raise ActionEvidenceError("Actions collection requires valid run identity in the reader repository")
     if reader.visibility == "public" and reader.allow_public_fallback:
         raise ActionEvidenceError("public Actions collection requires a reader with fallback disabled")
+    workflow = _workflow_discovery(run, workflow_definition, workflow_document)
 
     collector = _Collector(reader, limits or Limits(), _provider_id(run.repository_id))
     root = f"/actions/runs/{run_id}"
@@ -194,4 +235,5 @@ def collect_action_metadata(
         artifacts=replace(normalize_artifacts(run, **artifacts.projection("artifacts")), truncated=artifacts.truncated),
         jobs_source=jobs.source,
         artifacts_source=artifacts.source,
+        workflow=workflow,
     )

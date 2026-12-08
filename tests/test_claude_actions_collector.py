@@ -6,11 +6,12 @@ from dataclasses import replace
 import pytest
 
 from brigade import claude_actions_collector as collector
+from brigade import claude_actions_workflow_discovery as discovery
 from brigade.claude_actions_evidence import ActionEvidenceError
 from brigade.claude_review_import import Limits
 from brigade.github_read_ledger import BudgetLedger
 from brigade.github_reader import CommandResult, GitHubReader
-from tests.test_claude_actions_evidence import REPO, normalize, workflow
+from tests.test_claude_actions_evidence import REPO, REVISION, normalize, workflow
 from tests.test_github_reader import FakeRunner, gh, relay
 
 RUN = f"/repos/{REPO}/actions/runs/101"
@@ -262,3 +263,151 @@ def test_truncated_relay_envelope_exhausts_shared_byte_budget(tmp_path):
     assert result.jobs_source.reader_state == result.jobs_source.stop_reason == "inconclusive"
     assert result.artifacts_source.stop_reason == "byte-budget"
     assert sum(call[0][:2] == ["octopool", "request"] for call in runner.calls) == 1
+
+
+# Workflow-definition evidence travels with the run metadata (#1602).
+
+ACTION = "anthropics/claude-code-action"
+PINNED = "c" * 40
+
+
+def definition(path=".github/workflows/renamed-review.yml", **overrides):
+    fields = {
+        "repository": REPO,
+        "path": path,
+        "revision": REVISION,
+        "observed_at": "2026-10-06T10:00:00Z",
+        "source_status": "complete",
+    }
+    return discovery.WorkflowDefinition(**{**fields, **overrides})
+
+
+def document(*steps, job_name="triage"):
+    return {"on": {"pull_request": None}, "jobs": {job_name: {"runs-on": "ubuntu-latest", "steps": list(steps)}}}
+
+
+def empty_reads():
+    return listing("jobs", 0), listing("artifacts", 0)
+
+
+def collect(tmp_path, document, *responses, path=".github/workflows/renamed-review.yml"):
+    reader, runner = client(tmp_path, *(responses or empty_reads()))
+    result = collector.collect_action_metadata(
+        reader, normalize(), workflow_definition=definition(path), workflow_document=document
+    )
+    return result, runner
+
+
+def test_renamed_workflow_and_step_are_found_by_action_reference(tmp_path):
+    steps = ({"name": "Review this", "uses": f"{ACTION}@v1"},)
+    result, runner = collect(tmp_path, document(*steps), listing("jobs", 1, job(1)), listing("artifacts", 0))
+    found = result.workflow
+    assert found.definition.path == ".github/workflows/renamed-review.yml"
+    assert (found.definition.repository, found.definition.revision) == (REPO, REVISION)
+    assert (found.scan_status, found.direct, found.triggers) == ("complete", "declared", ("pull_request",))
+    assert [(item.job_index, item.step_index, item.ref_kind) for item in found.declarations] == [(1, 1, "symbolic")]
+    assert [row.job_id for row in result.jobs.rows] == [1]
+    assert paths(runner) == [f"{JOBS}?page=1&per_page=100", f"{ARTIFACTS}?page=1&per_page=100"]
+
+
+def test_pinned_reference_reports_declared_auth_without_the_secret(tmp_path):
+    step = {"uses": f"{ACTION}@{PINNED}", "with": {"anthropic_api_key": "${{ secrets.ANTHROPIC_API_KEY }}"}}
+    result, _ = collect(tmp_path, document(step))
+    [declaration] = result.workflow.declarations
+    assert (declaration.ref_kind, declaration.auth_mode) == ("pinned-sha", "api-key")
+    assert "secrets." not in repr(result) and "ANTHROPIC_API_KEY" not in repr(result)
+
+
+def test_reusable_workflow_stays_unresolved(tmp_path):
+    called = {"on": "pull_request", "jobs": {"review": {"uses": "example-owner/shared/.github/workflows/r.yml@v2"}}}
+    result, runner = collect(tmp_path, called)
+    assert result.workflow.scan_status == "partial"
+    assert result.workflow.direct == "unknown"
+    assert result.workflow.unresolved == ("reusable-workflow",)
+    assert result.workflow.declarations == ()
+    # The called definition is never fetched; only the two metadata listings are read.
+    assert paths(runner) == [f"{JOBS}?page=1&per_page=100", f"{ARTIFACTS}?page=1&per_page=100"]
+
+
+def test_claude_named_ci_job_is_not_the_claude_action(tmp_path):
+    steps = ({"name": "Claude Code Review", "run": f"echo {ACTION}@v1"}, {"uses": "actions/checkout@v4"})
+    named = job(1, name="Claude Code Review")
+    result, _ = collect(
+        tmp_path,
+        document(*steps, job_name="claude-code-review"),
+        listing("jobs", 1, named),
+        listing("artifacts", 0),
+        path=".github/workflows/claude.yml",
+    )
+    assert result.workflow.direct == "unknown"
+    assert result.workflow.declarations == ()
+    assert result.workflow.unresolved == ("remote-action",)
+    assert [row.job_id for row in result.jobs.rows] == [1]
+
+
+def test_claude_named_run_only_job_is_absent_in_complete_scope(tmp_path):
+    steps = ({"name": "Claude review", "run": "npm test -- --grep claude"},)
+    result, _ = collect(tmp_path, document(*steps, job_name="claude"), path=".github/workflows/claude-review.yml")
+    assert (result.workflow.scan_status, result.workflow.direct) == ("complete", "absent-in-complete-scope")
+    assert result.workflow.declarations == ()
+
+
+@pytest.mark.parametrize(
+    "status, state, reader_state",
+    [(403, "inaccessible", "access-denied"), (404, "inaccessible", "unavailable"), (429, "unknown", "rate-limited")],
+)
+def test_reader_failures_keep_declaration_evidence(tmp_path, status, state, reader_state):
+    doc = document({"uses": f"{ACTION}@{PINNED}"})
+    result, runner = collect(tmp_path, doc, gh(status), gh(status))
+    assert result.workflow == discovery.classify_workflow(doc, definition=definition())
+    assert result.workflow.direct == "declared"
+    assert result.jobs.rows == result.artifacts.rows == ()
+    assert result.jobs.state == state
+    assert result.jobs_source.http_status == status
+    assert result.jobs_source.reader_state == reader_state
+    assert len(runner.calls) == 2
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [{"revision": "d" * 40}, {"repository": "other-owner/example-repo"}],
+)
+def test_definition_must_match_the_confirmed_run_before_any_request(tmp_path, changes):
+    reader, runner = client(tmp_path)
+    with pytest.raises(ActionEvidenceError):
+        collector.collect_action_metadata(
+            reader, normalize(), workflow_definition=definition(**changes), workflow_document=document()
+        )
+    with pytest.raises(ActionEvidenceError):
+        collector.collect_action_metadata(reader, normalize(), workflow_document=document())
+    assert runner.calls == []
+
+
+def test_without_a_definition_the_collection_carries_no_workflow_evidence(tmp_path):
+    reader, _ = client(tmp_path, *empty_reads())
+    assert collector.collect_action_metadata(reader, normalize()).workflow is None
+
+
+def test_collection_with_workflow_only_reads_and_never_writes_or_reads_secrets(tmp_path, monkeypatch):
+    import builtins
+    import os
+    import subprocess
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("collection attempted a credential, file or process read")
+
+    monkeypatch.setattr(builtins, "open", forbidden)
+    monkeypatch.setattr(os, "getenv", forbidden)
+    monkeypatch.setattr(subprocess, "Popen", forbidden)
+    monkeypatch.setattr(subprocess, "run", forbidden)
+    step = {"uses": f"{ACTION}@v1", "with": {"claude_code_oauth_token": "${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}"}}
+    result, runner = collect(tmp_path, document(step), listing("jobs", 1, job(1)), listing("artifacts", 0))
+    assert result.workflow.declarations[0].auth_mode == "oauth-token"
+    for argv, env, _, _ in runner.calls:
+        assert argv[argv.index("--method") + 1] == "GET"
+        assert not {"-f", "-F", "--field", "--raw-field", "--input"} & set(argv)
+        assert "CLAUDE_CODE_OAUTH_TOKEN" not in env
+    assert all(
+        not any(word in path for word in ("dispatches", "rerun", "cancel", "comments", "secrets"))
+        for path in paths(runner)
+    )

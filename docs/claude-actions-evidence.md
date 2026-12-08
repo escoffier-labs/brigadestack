@@ -159,9 +159,20 @@ stop reason. If a later read fails, earlier verified rows remain partial and
 the source retains the terminal outcome. Successful execution leaves review,
 findings and merge readiness unknown.
 
+A caller that already read and parsed the run's workflow file can pass
+`workflow_definition=` and `workflow_document=`. The definition must name the
+run's confirmed repository and definition revision, or the call is rejected
+before any request. The collector classifies the document with
+[`classify_workflow`](claude-actions-workflow-discovery.md) before reading jobs
+and returns the report as the collection's `workflow` field, so a denied,
+missing or rate-limited listing leaves the declaration evidence intact. The
+collector does not fetch the definition, resolve reusable workflows or remote
+actions, or read secret values, and a job name never counts as a declaration.
+Without a definition the field is `None`.
+
 ## Remaining #1602 acceptance
 
-- Workflow definition resolution, job and artifact persistence and readouts,
+- Workflow definition fetching and resolution, job and artifact persistence and readouts,
   and CLI and FleetHub integration remain open. Actions records,
   managed review, Claude cloud adoption and cloud capacity/admission have
   separate contracts.
