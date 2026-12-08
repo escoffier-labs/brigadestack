@@ -789,6 +789,26 @@ def test_learning_replay_rejects_an_empty_id(tmp_path, capsys, command):
         assert json.loads(capsys.readouterr().out)["replay"]["replay_id"] == replay_id
 
 
+def test_learning_replay_compare_ambiguous_prefix_writes_nothing(tmp_path, capsys):
+    learn = tmp_path / ".brigade" / "learn"
+    for replay_id in ("sample-one", "sample-two"):
+        _write_json(learn / "replays" / replay_id / "replay.json", {"replay_id": replay_id})
+    compare = ["learn", "replay", "compare"]
+    options = ["--target", str(tmp_path), "--json"]
+
+    # Control: a unique prefix works and leaves one receipt, so there is history to protect.
+    assert cli.main([*compare, "sample-o", *options]) == 0
+    assert json.loads(capsys.readouterr().out)["replay_id"] == "sample-one"
+    history = {path: path.read_bytes() for path in (learn / "replay-compares").rglob("*") if path.is_file()}
+    assert len(history) == 1
+
+    assert cli.main([*compare, "sample-", *options]) == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "learning replay id is ambiguous: sample-" in captured.err
+    assert {path: path.read_bytes() for path in (learn / "replay-compares").rglob("*") if path.is_file()} == history
+
+
 def test_learning_replay_export_distinguishes_zero_and_omitted_after_count(tmp_path, capsys):
     assert (
         cli.main(
