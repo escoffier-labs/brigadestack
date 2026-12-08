@@ -509,6 +509,21 @@ def test_work_list_ignores_plans_directory(tmp_path, capsys):
     assert "no work sessions" in captured.out
 
 
+def test_work_list_skips_a_session_file_that_cannot_be_decoded(tmp_path, capsys):
+    work = tmp_path / ".brigade" / "work"
+    files = {"healthy": b'{"title": "Healthy Session"}', "bad": b"\xff"}
+    for name, content in files.items():
+        (work / name).mkdir(parents=True)
+        (work / name / "session.json").write_bytes(content)
+
+    assert cli.main(["work", "list", "--target", str(tmp_path)]) == 0
+    captured = capsys.readouterr()
+    assert "Healthy Session" in captured.out
+    assert "skipped 1 invalid work session\n" in captured.err
+    for name, content in files.items():
+        assert (work / name / "session.json").read_bytes() == content
+
+
 def test_work_latest_shows_latest_session(tmp_path, monkeypatch, capsys):
     _init_git_repo(tmp_path)
     times = iter(

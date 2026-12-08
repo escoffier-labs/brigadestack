@@ -1,0 +1,1 @@
+- A work session file that cannot be decoded is now skipped and counted as invalid, so `brigade work list` and other session readers keep showing healthy sessions instead of failing.

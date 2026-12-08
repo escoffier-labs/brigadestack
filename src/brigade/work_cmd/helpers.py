@@ -258,7 +258,7 @@ def _session_snapshot(target: Path) -> dict[str, Any]:
 def _read_session(path: Path) -> dict[str, Any] | None:
     try:
         payload = json.loads((path / "session.json").read_text())
-    except (OSError, json.JSONDecodeError):
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
         return None
     return payload if isinstance(payload, dict) else None
 
