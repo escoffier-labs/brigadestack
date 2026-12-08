@@ -42,7 +42,7 @@ optional, or only on some runs. **Absent** means no field carries it.
 
 | Needed fact | Today's field and code behavior | Status |
 | --- | --- | --- |
-| Exact command argv | `commands[].argv` is the resolved argv, written after the child runs (`verification.py` line 1598). A command rejected before execution has no `argv`. The path-normalized argv that was actually passed to the child (`_verify_execution_argv`) is not stored. | Partial |
+| Command argv | `commands[].argv` is the requested argv after validation, written after the child runs (`verification.py` line 1598). It is not the vector the child received: `_verify_execution_argv` makes a path-like first element absolute under the target (and on Windows may run a script through a host), and only the child gets that result. The executed vector is not stored. A command rejected before execution has no `argv`. | Partial: requested argv only |
 | Rendered command string | `commands[].command` and `planned_commands`. For argv input it is `shlex.join(argv)`; for string input it is the original text. Display only. | Present, display-only |
 | Inline environment | `commands[].env`, sorted `KEY=value` strings from leading assignments of a string command. Argv-form input yields an empty list. The inherited environment is not recorded except the `inherited_test_env` subset. | Partial |
 | Exit code | `commands[].exit_code`. `null` for a timed-out or interrupted child. `2` for a rejected command, which is a synthesized code and not a child's exit status. | Present |
@@ -59,11 +59,16 @@ optional, or only on some runs. **Absent** means no field carries it.
 | Receipt digest | `digests.receipt_sha256`, SHA-256 of compact sorted-key JSON with only the top-level `digests` member omitted ([attestation-receipt-digests.md](../attestation-receipt-digests.md)). Present only when finalize succeeded. Legacy receipts may lack it. | Present, conditional |
 | Signature | Optional `digests.signature` and `digests.key_id` from a local key. Other signing paths were not read for this proposal. | Unknown |
 | Check identity | `check_id`, `check_role`, `obligation_id` exist only for manifest-selected runs. | Partial |
+| Reused receipt | A receipt with `reused_from` is a new receipt directory whose `commands` are copies of an earlier run's records: `argv`, `command`, `exit_code`, per-command times and log paths all belong to that earlier run. No command ran under the new `run_id`. Its top-level times and tree identity are the reuse event, `tree_stable` is `null`, `digests.logs` is empty, and `brigade_install` is copied from the source. `reused_from` is the source's run ID string. It is not a digest and does not bind the source's bytes. The [control crosswalk](../control-crosswalk.md) calls such a receipt recorded, reused evidence and not a new execution. The writer's `gating` rules also treat reuse separately: the plan stamp for a receipt with `reused_from` is not eligible, and `reuse_gating` copies a source stamp only while the current policy still applies. | Partial |
+| Tree stability | `tree_fingerprint` is taken before the run and `tree_fingerprint_after` after it. `tree_stable` is `true` when they are equal or differ only under `.brigade/`, `false` when they differ or cannot be compared, and `null` when either is missing or the receipt was reused. The writer records it without making it a verdict, but the Stop gate blocks `false` and selective plan coverage requires `true` (`verify_gate.py`). | Present, advisory at write time |
+| Test selection and environment | Per command, `test_outcomes` holds pytest summary counts (including `deselected`) and `no_tests_ran`, or `null` when no summary line parsed or the command was rejected. Inline `env` holds leading assignments only. Receipt-level `inherited_test_env` holds `PYTEST_ADDOPTS` and `PYTEST_PLUGINS` (each cut at 2048 characters) and whether `PYTHONPATH` was set. Selectors such as paths or `-k` appear only in `argv`. For a declaration that asks for passing tests, the gate requires at least one passed test, no failures or errors, and `no_tests_ran` false. For selective plan coverage it also counts a command only when `deselected` is 0, no listed override is set in the inherited or inline environment, and every option is on a short fixed list. Any other option makes the command cover nothing. This is the repository's pytest-shaped policy and is not a general rule for other suites. | Partial |
 
 ### 2.2 Proposed minimal receipt (design)
 
 One document per batch of checks. Required members are the ones a gate needs to
-decide; everything else is optional. The member names reuse today's names where
+decide, as written by a writer that recorded the facts first-hand; everything
+else is optional. A projection of a stored receipt may not be able to supply
+every required member (see "Required members and projections" below). The member names reuse today's names where
 a mapping exists, so a projection (section 6) stays mechanical.
 
 | Member | Required | Meaning |
@@ -72,9 +77,9 @@ a mapping exists, so a projection (section 6) stays mechanical.
 | `subject` | yes | What was checked. `vcs` (`git`), `tree` (40-hex tree object), `tree_kind` (`snapshot` or `commit`), and optional `commit`, `base_commit`, `patch_sha256`. `tree_kind: commit` means `tree` is the tree of `commit`; `snapshot` means it is not claimed to be. |
 | `producer` | yes | The party that requested and reported the checks. `tool` (`name`, `version`), optional `session_id`, optional `model` (`id`, `attribution`). |
 | `executor` | no | The party that ran the argv, when it differs from the producer. `tool` (`name`, `version`). When absent the reader assumes nothing about it. |
-| `checks[]` | yes | One entry per command, in run order. `argv` (array of strings, required), `display` (string, optional, never used for matching), `exit_code` (integer or `null`), `status`, `started_at`, `ended_at`, `stdout` and `stderr` (each `{sha256, bytes, captured}`), optional `tool` (`name`, `version`) of the checked program. |
+| `checks[]` | yes | One entry per command, in run order. `argv` (array of strings), `display` (string, optional, never used for matching), `exit_code` (integer or `null`), `status`, `started_at`, `ended_at`, `stdout` and `stderr` (each `{sha256, bytes, captured}`), optional `tool` (`name`, `version`) of the checked program. |
 | `started_at`, `ended_at` | yes | Whole-batch window, UTC, RFC 3339. |
-| `previous` | no | SHA-256 of an earlier receipt this one follows (retry chain). |
+| `previous` | no | SHA-256 of an earlier receipt this one follows (retry chain). It always names a receipt. |
 | `digests` | no | Optional member omitted from the receipt digest, same rule as today. |
 
 Value rules:
@@ -83,19 +88,52 @@ Value rules:
   An explicit `null` means the writer tried and could not determine it. This is
   the same convention as the verify v2 identity tuple in
   [receipt-schemas.md](../receipt-schemas.md#evolution-rules-all-families).
-- **`argv` versus `display`.** `argv` is the array the writer passed to the
-  process. `display` is for people. A check with only `display` has `argv`
-  omitted, and a gate cannot match it.
+- **`argv` versus `display`.** `argv` is the argument array the writer says it
+  requested for the check. It does not claim to be the vector the child process
+  received. A writer or projection must not describe it as the executed argv
+  without evidence of that vector, and today's stored receipts hold none (section
+  2.1). Which program actually ran, after path or `PATH` resolution, is unknown
+  to a reader. `display` is for people and is never matched. A check with only
+  `display` has `argv` omitted, and a gate cannot match it.
 - **`captured`.** `true` means the writer hashed the bytes it kept, `false` means
   the stream was not retained and `sha256` is omitted. A digest without the log
-  body is a claim a reader cannot check until the body arrives.
+  body is a claim a reader cannot check until the body arrives, and no export
+  today carries log bodies. A digest with no body is `digest-only`. A stream
+  with `captured: false`, or with no `captured` member at all, has no log
+  evidence.
 - **`model.attribution`.** Reuse the closed set from the
   [provenance envelope](provenance-envelope.md): `observed`, `declared`,
-  `inferred`. A model ID read from an environment variable is `declared`.
+  `inferred`. A model ID read from an environment variable is `declared`. A
+  value cached from a Claude hook event is also `declared`: the harness reports
+  it, and the writer never observed the provider. When Brigade's identity
+  mapper yields `unknown`, `model` is omitted. Omission means the writer did not
+  record a recognized model. It does not mean no model was used.
+- **Check status and gate meaning.** The status words today's writer uses are
+  `completed`, `failed`, `timed_out`, `rejected`, `interrupted` and `busy`. A
+  check is a pass only when `status` is `completed` and `exit_code` is the
+  integer `0`. A check is a known nonpass when `status` is any other known word,
+  or `exit_code` is a nonzero integer, with a rejected check's `2` being
+  synthesized and `busy` meaning a verification slot was refused. Any known
+  nonpass signal decides, even when the other member says pass. A check is
+  unknown when `status` or `exit_code` is omitted, `null`, or a word the reader
+  does not know, and nothing known is nonpass. Summary text, counts and
+  `display` never turn a check into a pass. A stored receipt's top-level
+  `status` and `gating.eligible` are the writer's own verdicts under Brigade
+  policy, and a projection does not copy either as a pass. The reader's gate
+  result comes from section 5.
 - **Digest scope.** The receipt digest is SHA-256 of compact sorted-key JSON with
-  the top-level `digests` member omitted, matching
+  the top-level `digests` member omitted, the same scope rule as
   [attestation-receipt-digests.md](../attestation-receipt-digests.md). Log
-  digests sit inside `checks[]`, so the receipt digest covers them.
+  digests sit inside `checks[]`, so the receipt digest covers them. Section 2.4
+  fixes the byte encoding.
+
+**Required members and projections.** A required member is required of a native
+writer. A projection (section 6) is a partial document: it has no
+`producer.tool`, no `argv` for a rejected command, and no batch `ended_at` for a
+receipt that was still running or was interrupted. A projection lists the
+required members it could not fill. A reader whose step needs one of them
+rejects the projection as incomplete and does not accept a default. Each step in
+section 5 reads only the members it names.
 
 Sample, with synthetic values. This is a proposal, and no Brigade command emits
 it today.
@@ -142,15 +180,112 @@ check from what it can only carry forward.
 | Receipt is intact | Recompute the digest and compare it to the one the gate holds out of band. | That the writer was honest. |
 | Subject | Compute the tree of the candidate checkout and compare to `subject.tree`. With `tree_kind: commit`, also confirm `commit^{tree}` equals `tree`. | That nothing outside the tree influenced the run. |
 | Patch | Hash a supplied patch and compare to `patch_sha256`. | That the patch is the whole change when none is supplied. |
-| Argv and exit code | Match `argv` exactly against the required check. Compare exit codes. | That the process ran, or that it exited with that code, without a rerun (section 3). |
+| Argv and exit code | Match the requested `argv` exactly against the required check. Compare exit codes. | The vector the child received, which program resolved, that the process ran, or that it exited with that code, without an independent rerun (section 3). |
+| Tree stability, test selection, environment | Read the stored receipt's own records when the reader holds it (section 2.6). | Anything the minimal receipt has no member for, when the stored receipt is not available. |
 | Logs | When bodies are supplied, hash them and compare. | Anything about a log with `captured: false` or no body. |
 | Times | Check ordering and plausibility. | Clock accuracy or source. |
 | Model and producer identity | Read as declared text. | That the named model produced anything. |
 
 Rules for missing data: an omitted or `null` member is `unknown`, never a
-default, never `0`, never success. A check with `exit_code: null` is not a pass.
+default, never `0`, never success. A named step that cannot read its member
+reports `unknown`, and `unknown` blocks (section 5). A check with `exit_code: null` is not a pass.
 A receipt with `tree_kind: snapshot` may satisfy a gate only by tree equality,
 and the reader must not derive a commit from `base_commit`.
+
+### 2.4 Digest encoding
+
+Two encodings exist and stay separate.
+
+**Existing Brigade digest.** Stored receipts use `localio.canonical_json_digest`:
+Python `json.dumps(sort_keys=True, separators=(",", ":"), default=str)` over the
+receipt without its top-level `digests` member, encoded as UTF-8, then SHA-256.
+Non-ASCII characters become `\uXXXX` escapes, floats use Python's text form, and
+a value JSON cannot represent is turned into a string. Reproducing it needs those
+Python rules. A stored receipt is always checked under this rule and never under
+the proposed one.
+
+**Proposed wire encoding.** A document in the proposed format uses the JSON
+Canonicalization Scheme (RFC 8785) restricted to strings, integers, booleans,
+`null`, arrays and objects. It has no floating-point numbers, no duplicate member
+names, integers within plus or minus 2^53 minus 1, and ASCII member names (every
+name in this proposal is ASCII). The steps are: drop the top-level `digests`
+member, write no whitespace, sort member names ascending, escape only `"`, `\`
+and characters below U+0020 (`\b`, `\t`, `\n`, `\f`, `\r`, otherwise `\u00xx`
+in lowercase hex), emit every other character as UTF-8, then take the SHA-256
+of those bytes as lowercase hex. Under the restriction this equals Python
+`json.dumps(sort_keys=True, separators=(",", ":"), ensure_ascii=False)`.
+
+The two encodings agree on ASCII-only integer content and differ on non-ASCII
+text, floats and non-JSON values. A reader never recomputes a stored receipt
+under the wire encoding, and never compares a projection's wire digest to a
+stored `digests.receipt_sha256`. A projection carries the stored digest as
+`source_receipt_sha256` (section 6), which is verified against the stored file
+under the existing rule.
+
+Worked vectors, checked with two independent implementations (Python and
+Node.js) while writing this proposal:
+
+- The sample in section 2.2, serialized under the wire encoding, is 881 bytes
+  beginning `{"checks":[{"argv":["example-test","--quiet","tests/test_example.py"],`
+  and its digest is
+  `6628512cf498bbf09868e4f4436c6d14e16d1592bbae1ce1d117df7830be4d50`. The sample
+  is ASCII with integer numbers, so the existing rule gives the same bytes and
+  the same digest.
+- `{"a":"é"}` has wire digest
+  `b3a092a6af48807fa9482b2ee140105575daa26d5b24b3c0e60a7e2dee6683b1`
+  (bytes `7b2261223a22c3a9227d`). Under the existing rule the bytes are
+  `{"a":"\u00e9"}` and the digest is
+  `57e512a1ff02f75e939e93d2196b8d29ad3721b70ce25a601402d26410f453a2`.
+
+### 2.5 Fresh and reused receipts
+
+A native receipt describes commands the writer ran for that receipt. A
+projection of a stored receipt that has `reused_from` describes commands run
+under an earlier run ID. Its `checks[]` times, exit codes and log references
+belong to that earlier execution. Its batch times and tree identity are the
+reuse event, and its stability is `null`.
+
+- A reused receipt is not fresh execution evidence. A policy that requires fresh
+  execution rejects it.
+- `reused_from` is a run ID, not a digest. It does not bind the original bytes:
+  the same ID can be looked up in a local runs directory and returns whatever is
+  there. The projection keeps it as a note, never as `previous`.
+- A policy that accepts reuse requires the source receipt too. The reader obtains
+  the source receipt's digest from an independent source as in section 5 step 1,
+  checks it under the existing rule, checks that the source's tree equals the
+  reused tree, and says in its decision that the evidence is reused. Without
+  the source the check is `unknown`.
+- Current limits stay: a reused receipt has no log digests of its own and no
+  tree stability, and nothing here lets reuse stand in for an independent rerun
+  (section 3).
+
+### 2.6 Tree stability and test selection
+
+The minimal receipt has `subject.tree` for one tree and no member for the
+after-run tree, stability, test counts, or inherited and inline environment.
+This proposal adds none. A reader whose policy needs them reads them from the
+stored receipt (`tree_fingerprint_after`, `tree_stable`, `test_outcomes`, `env`,
+`inherited_test_env`), whose bytes are bound by `source_receipt_sha256` and the
+existing digest rule. A projection with no stored receipt at hand cannot satisfy
+such a policy, and the reader rejects it as incomplete. A standalone receipt
+from a writer that has no stored receipt is limited the same way (section 7,
+question 10).
+
+- **Stability.** `tree_stable: false` fails step 5 of section 5. `null`, an
+  omitted value, a missing after-run tree, and any reused receipt are `unknown`.
+  A policy that requires stability needs `true`.
+- **Selection.** A policy that needs evidence that a suite ran needs, for each
+  required check, a `test_outcomes` record that shows tests ran
+  (`no_tests_ran` false). Where selection must be complete it also needs
+  `deselected` of 0 and none of `PYTEST_ADDOPTS`, `PYTEST_PLUGINS` or
+  `PYTHONPATH` in the inherited or inline environment, because those can change
+  selection without appearing in `argv`. An omitted `test_outcomes` is `unknown`.
+  A nonzero `deselected` is a known incomplete selection when the policy needs
+  none. Selectors in `argv` such as paths or `-k` are requested values, and
+  reading them as complete coverage is policy for one suite.
+- **Scope.** This follows this repository's pytest-shaped gate (section 2.1).
+  It is a reference for one reader. Another suite's policy states its own rules,
+  and `unknown` never becomes a pass in any of them.
 
 ## 3. Optional reviewer verdict
 
@@ -161,11 +296,11 @@ the producer claimed with what the reviewer observed.
 | Member | Meaning |
 | --- | --- |
 | `format` | Identifier and version, same naming question as section 2. |
-| `reviewed` | `{sha256}` of the producer receipt (the receipt digest from section 2). |
-| `previous` | `{sha256}` of the earlier verdict or receipt this one follows, so a chain of attempts is visible. Omitted for the first. |
+| `reviewed` | `{sha256}` of the producer receipt it examined (the receipt digest from section 2.4). It always names a receipt. |
+| `previous` | `{sha256}` of the earlier verdict this one follows, so a chain of review attempts is visible. It always names a verdict. Omitted for the first. |
 | `reviewer` | `{tool: {name, version}, session_id?, model?}`, independent of the producer's tool and session. |
 | `checkout` | `{vcs, commit, tree, clean}`. `clean: true` means no uncommitted changes, so `tree` is the tree of `commit`. |
-| `observed[]` | The reviewer's own check records, same shape as `checks[]`. |
+| `observed[]` | The reviewer's own check records, same shape as `checks[]`. See "Independent rerun" below. |
 | `comparison[]` | One row per claimed check: `claimed_index`, `observed_index` or `null`, and `result`. |
 | `verdict` | `reproduced`, `not_reproduced`, `partial`, or `inconclusive`. |
 
@@ -180,6 +315,49 @@ run and why instead of omitting the row.
 The verdict is a claim by the reviewer under the same reading rules as section
 2.3. A verdict from the same session and tool as the producer is recorded
 accurately and a policy can decline to count it.
+
+**Three separate things.** A prior receipt link, a reviewer verdict and an
+independent rerun answer different questions and none stands in for another.
+
+- The prior receipt link is `previous` in a receipt: the producer's own retry
+  chain, by receipt digest.
+- The reviewer verdict is this document. `reviewed` says which receipt the
+  reviewer examined, and `verdict` says what the reviewer concluded.
+- The independent rerun is what the reviewer observed when it ran the checks
+  itself. A verdict of `reproduced` is an assertion about the rerun and is not
+  the rerun.
+
+A digest is typed by the member that holds it. In a receipt `previous` names a
+receipt. In a verdict `reviewed` names a producer receipt and `previous` names a
+verdict. A digest that resolves to the other kind of document, or does not
+resolve, is a broken reference and never a match. A reused receipt's
+`reused_from` is a run ID and is none of these (section 2.5).
+
+**Independent rerun.** A reader counts `reproduced` as an observed rerun only
+with separate observer evidence that is not copied producer data:
+
+- The reviewer's checkout `tree` equals `subject.tree`, with `clean: true`, and
+  the reviewer's run has its own window and its own logs.
+- The rerun is bound by a receipt of its own, written for the reviewer's
+  checkout with its own `subject`, batch window, `checks[]` and log digests. The
+  reader obtains that receipt's expected digest as in section 5 step 1.
+  `observed[]` then restates that receipt's `checks[]`, and the reader compares
+  against the receipt.
+- For each required check, the observed `argv`, `status` and `exit_code` meet
+  the pass rule in section 2.2. For a test suite the reader reads selection and
+  environment evidence (section 2.6) from the reviewer's own stored receipt or
+  log bodies, never from the producer's.
+- `observed[]` records that equal the producer's `checks[]` in times and log
+  digests are one execution reported twice, and count as no observation.
+
+If no separate rerun receipt can be bound, the verdict stays the reviewer's
+claim and the reader treats the rerun as `unknown`. No export writes a verdict
+or a rerun receipt today. The Test Result statement and the evidence package
+(sections 4.2 and 4.6) carry a tree, a receipt digest and a result for one verify
+run, and logs never travel. This section describes what a reader would need and
+does not ask either export to emit it. It reuses the `attribution` set from the
+sibling [provenance envelope](provenance-envelope.md), whose hashes prove byte
+integrity and not truth.
 
 ## 4. Source readings
 
@@ -333,36 +511,69 @@ the group's trace-model proposal documents, which are Google Docs.
 
 A merge gate that reads a receipt performs these steps. Each step ends in
 `pass`, `fail`, or `unknown`, and the gate passes only if every required step
-passes.
+passes. Two readers that follow the same policy over the same inputs reach the
+same result.
 
-1. **Load.** Obtain the receipt and, if present, the reviewer verdict. Refuse a
-   `format` or version the gate does not know.
-2. **Digest.** Recompute the receipt digest. If the gate holds an expected
-   digest, compare it. A mismatch is `fail`.
-3. **Subject.** Check out the candidate head, compute its tree, and compare to
+1. **Bind.** Obtain the expected receipt digest or digests for the candidate
+   head from a source the producer does not control: the gate's own policy or
+   its own record of an earlier collection step, or an attestation the reader
+   verifies under its own key policy. A digest supplied in the same bundle as
+   the receipt, a "latest" or newest pick, and a receipt chosen by the producer
+   are not a binding. With no independently obtained expected digest the result
+   is `unknown` (absent binding). A named receipt that is not supplied is
+   `unknown` (absent evidence).
+2. **Load.** Obtain the bound receipts and, if present, the reviewer verdict.
+   Refuse a `format` or version the gate does not know.
+3. **Digest.** Recompute each digest under the rule for that document (section
+   2.4) and compare it to the bound one. A mismatch is `fail`. A receipt that
+   was supplied but not bound is ignored and noted.
+4. **Attempts.** One bound digest means that receipt alone is evaluated. Several
+   bound digests must form a single line by `previous`: every receipt but the
+   first names its predecessor's digest, and exactly one receipt is named by no
+   other. That head decides. Earlier receipts are listed in the decision and
+   their nonpass results do not decide. A fork, a gap, a cycle, or a receipt
+   whose `previous` names an unlisted digest is `unknown` (conflict). Clock
+   times never order attempts. Within one receipt, every `checks[]` entry with
+   the identical `argv` must pass. One known nonpass entry is `fail`, and
+   otherwise one unknown entry is `unknown`. Array order does not matter. A
+   retry that should count is a new receipt in the line.
+5. **Subject.** Check out the candidate head, compute its tree, and compare to
    `subject.tree`. Not equal is `fail`. If `tree_kind` is `commit`, also check
-   `commit^{tree}`.
-4. **Required checks.** Read the list of required `argv` arrays from the gate's
-   own policy, not from the receipt. For each, find a `checks[]` entry with an
-   identical `argv` array and `exit_code` of `0`. No such entry is `fail`. An
-   entry with `exit_code: null`, or with `display` only, is `unknown`.
-5. **Logs.** If log bodies are supplied, hash each and compare to `sha256`. A
-   difference is `fail`. If bodies are not supplied, record `digest-only` and
-   continue.
-6. **Patch.** If a patch is supplied, hash it and compare to `patch_sha256`.
-7. **Verdict.** If policy requires a reviewer verdict, require `reviewed` to
-   equal the receipt digest, `verdict: reproduced`, and a checkout tree equal to
-   the subject tree. A same-session reviewer is `unknown` when policy requires
-   independence.
-8. **Decide.** Report `pass`, `fail`, or `insufficient`. `insufficient` blocks
-   exactly as `fail` does and names the unknown members.
+   `commit^{tree}`. Where policy requires stability, apply section 2.6:
+   `tree_stable: false` is `fail`, and `null` or absent is `unknown`.
+6. **Required checks.** Read the list of required `argv` arrays from the gate's
+   own policy, not from the receipt. For each, find the `checks[]` entries with
+   an identical `argv` array and classify each as pass, known nonpass or unknown
+   by section 2.2. No such entry is `fail`. A known nonpass is `fail`. An entry
+   that is `display` only, or has no usable `status` or `exit_code`, is
+   `unknown`. Where policy needs selection evidence, apply section 2.6.
+7. **Logs.** If log bodies are supplied, hash each and compare to `sha256`. A
+   difference is `fail`. If bodies are not supplied, record `digest-only`. A
+   policy that requires log content treats `digest-only`, `captured: false` and
+   an omitted `captured` as `unknown`. A policy that does not require it
+   continues.
+8. **Patch.** If a patch is supplied, hash it and compare to `patch_sha256`.
+9. **Verdict.** If policy requires a reviewer verdict, require `reviewed` to
+   equal the bound receipt digest, `verdict: reproduced`, a bound independent
+   rerun as in section 3, and a checkout tree equal to the subject tree. A
+   same-session reviewer is `unknown` when policy requires independence.
+10. **Decide.** Report `pass`, `fail`, or `insufficient`. `insufficient` blocks
+    exactly as `fail` does and names the unknown members.
+
+Explicit results: no expected digest, an unsupplied bound receipt, a conflicting
+attempt line, an unusable member and an absent log body are `unknown`. A digest
+mismatch, a tree mismatch, an absent required check, and a known nonpass are
+`fail`. A reused receipt, where policy accepts reuse, is reported as reused
+(section 2.5).
 
 ## 6. Mapping today's stored receipts
 
 A projection reads a stored `receipt.json` and builds the proposed document in
 memory or beside it. It never rewrites the stored file, which keeps its own
 digest valid. The projection records `source_receipt_sha256` from
-`digests.receipt_sha256` when present, and flags a recomputed mismatch.
+`digests.receipt_sha256` when present, and flags a mismatch when the stored file
+is re-checked under the existing rule (section 2.4). It never recomputes or
+replaces that digest under the wire encoding.
 
 | Proposed member | Source in a verify v2 receipt | Rule |
 | --- | --- | --- |
@@ -373,19 +584,25 @@ digest valid. The projection records `source_receipt_sha256` from
 | `subject.patch_sha256` | `changes_patch_sha256` | Copy, `null` preserved. |
 | `producer.tool` | none | Omit. |
 | `producer.session_id` | `harness_session.fingerprint`, else `producer_run_id` | Copy the first present value and keep which field it came from. |
-| `producer.model.id` | `agent_identity.model` | Copy unless `unknown`, and omit it when `unknown`. Set `attribution` to `declared` when `model_source` is `env`. Leave `attribution` unset for hook-sourced values until a rule is agreed, and never infer `observed`. |
+| `producer.model.id` | `agent_identity.model` | Copy unless `unknown`, and omit it when `unknown`. Set `attribution` to `declared` for every non-`unknown` `model_source` (`env` and the three hook sources). Never infer `observed`. An omitted `model` means not recorded, not no model. |
 | `executor.tool` | `brigade_install.version` | Name is the Brigade runner, version from the field. Omit when the field is absent. |
-| `checks[].argv` | `commands[].argv` | Copy. A rejected command has none and is projected with `display` only. |
+| `checks[].argv` | `commands[].argv` | Copy as the requested argv. It is not claimed to be the executed vector (section 2.2). A rejected command has none and is projected with `display` only. |
+| `checks[].status` | `commands[].status` | Copy the word. Section 2.2 gives its gate meaning. A receipt-level `status` or `gating` is not copied as a pass. |
 | `checks[].display` | `commands[].command` | Copy. |
 | `checks[].exit_code` | `commands[].exit_code` | Copy. A rejected command keeps `2` with `status: rejected`. |
 | `checks[].started_at`, `ended_at` | `commands[].started_at`, `completed_at` | Copy. |
 | `checks[].stdout.sha256` | `digests.logs["command-<n>-stdout.log"]` | Copy when present and mark `captured: true`. When absent, omit `captured` because the receipt cannot say whether the log was retained. |
 | `started_at`, `ended_at` | `started_at`, `completed_at` | Copy. |
-| `previous` | none | Omit. `reused_from` is preserved as an extra note and is not a digest link. |
+| `previous` | none | Omit. `reused_from` is preserved as an extra note and is not a digest link (section 2.5). |
 
-Receipts without `schema_version` (pre-#506) are projected with every
-unrecorded member omitted. Reused receipts keep `reused_from` and have no log
-digests of their own. A receipt from an evidence package has log digests but no
+A projection lists the required members of section 2.2 that it could not fill,
+and a reader whose step needs one rejects it as incomplete. Tree stability, test
+selection and environment have no projected member and are read from the stored
+receipt (section 2.6). Receipts without `schema_version` (pre-#506) are
+projected with every unrecorded member omitted. Reused receipts keep
+`reused_from`, have no log digests of their own, and follow section 2.5. Their
+`checks[]` are the earlier run's records, and `producer.session_id` names the
+session that reused them. A receipt from an evidence package has log digests but no
 log bodies, so the gate records `digest-only`. No member is filled in to make a
 projection look complete.
 
@@ -409,13 +626,28 @@ projection look complete.
 6. **Reviewer independence.** What counts as independent: a different session, a
    different tool, a different model family, or a different principal? The design
    leaves it to gate policy.
-7. **Duplicates and conflicts.** When two receipts cover the same tree with
-   different results, should the format say which wins, or is that always gate
-   policy? The AAIF plan lists conflicting records as a case readers must
-   handle.
+7. **Duplicates and conflicts.** Section 5 step 4 sets a default: bound
+   receipts must form one `previous` line and the head decides, and identical
+   `argv` entries in one receipt must all pass. Is that default right, or should
+   a retry inside one receipt count? The AAIF plan lists conflicting records as
+   a case readers must handle.
 8. **Correlation reference.** Reserve an optional member that points to an
    OpenTelemetry trace or an Agent Trace record, or leave it out until the
    working group's contract settles?
 9. **Sharing with the working group.** Do you want this proposal, once settled,
    offered to the AAIF group as an input? That is outward publication and needs
    your decision first.
+10. **Evidence the minimal receipt cannot carry.** Tree stability, test counts,
+    and inherited or inline environment have no member here, and this revision
+    adds none. A reader gets them from the stored Brigade receipt. A writer with
+    no stored receipt, or a reader that must work from the standalone document
+    alone, cannot satisfy a policy that needs them. Is that limit acceptable, or
+    should a later revision decide how this evidence travels? This is a real
+    constraint of the no-new-members choice, and prose cannot remove it.
+11. **Independent rerun binding.** Section 3 binds a rerun through a separate
+    receipt of the reviewer's own and its independently obtained digest. No
+    Brigade command writes such a pairing today. Is that the intended shape, or
+    should a verdict stand alone with a weaker reading?
+12. **Wire encoding.** Section 2.4 proposes RFC 8785 restricted to a small value
+    set, kept separate from Brigade's existing Python-based digest. Is a second
+    encoding acceptable, or should the format wait and reuse the existing one?
