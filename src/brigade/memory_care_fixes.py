@@ -160,7 +160,9 @@ def rewrite(text: str, fields: dict[str, str]) -> str | None:
     """
     newline = "\r\n" if "\r\n" in text else "\n"
     lines = text.split(newline)
-    updated = write_fields(lines, lines.index("---", 1), fields)
+    # A closing fence that still carries a carriage return is not a fence line here.
+    closing = lines.index("---", 1) if "---" in lines[1:] else None
+    updated = write_fields(lines, closing, fields)
     return None if updated is None else newline.join(updated)
 
 

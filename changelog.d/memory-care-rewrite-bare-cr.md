@@ -1,0 +1,1 @@
+- `memory_care_fixes.rewrite` now returns None for a card whose closing fence follows a bare carriage return, instead of raising `ValueError`.
