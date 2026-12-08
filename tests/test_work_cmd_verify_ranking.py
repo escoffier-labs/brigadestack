@@ -552,14 +552,12 @@ def test_verify_plan_advises_go_packages_without_promoting_them(tmp_path, monkey
     db = tmp_path / ".brigade" / "code-graph" / "code-graph.db"
     db.parent.mkdir(parents=True)
     db.touch()
-    monkeypatch.setattr(verify_ranking.component_bins, "resolve", lambda _name: "/fake/graphtrail")
-    monkeypatch.setattr(
-        verify_ranking,
-        "_run_graphtrail_affected",
-        lambda *_: {"affected_tests": [{"file_path": path} for path in paths]},
-    )
+    monkeypatch.setattr(verify_ranking.component_bins, "resolve", lambda _name: "/fake/code-graph")
 
-    assert work_cmd.verify_plan(target=tmp_path, files=paths, json_output=True) == 1
+    def affected_runner(*_):
+        return {"affected_tests": [{"file_path": path} for path in paths]}
+
+    assert work_cmd.verify_plan(target=tmp_path, files=paths, json_output=True, affected_runner=affected_runner) == 1
     payload = json.loads(capsys.readouterr().out)
     assert [row["test_path"] for row in payload["ranked_candidates"]] == paths
     assert [shlex.split(row["command"]) for row in payload["ranked_candidates"]] == [
@@ -639,6 +637,17 @@ def test_go_candidate_declines_conditional_test(tmp_path, name, header):
     (tmp_path / name).write_text(header + "package demo\n")
     ranking = verify_ranking._ranking_from_affected_report(tmp_path, {"affected_tests": [{"file_path": name}]}, depth=3)
     assert ranking["candidates"][0]["command"] == name
+
+
+@pytest.mark.parametrize("space", ["\u00a0", "\f", "\v", "\u2003", "\u3000"])
+def test_go_candidate_declines_plus_build_with_unicode_space(tmp_path, space):
+    # Go trims Unicode whitespace around constraint markers, so any "+build" must decline.
+    (tmp_path / "go.mod").touch()
+    (tmp_path / "x_test.go").write_text(f"//{space}+build integration\n\npackage demo\n", encoding="utf-8")
+    ranking = verify_ranking._ranking_from_affected_report(
+        tmp_path, {"affected_tests": [{"file_path": "x_test.go"}]}, depth=3
+    )
+    assert ranking["candidates"][0]["command"] == "x_test.go"
 
 
 def test_go_candidate_ignores_rows_beyond_display_cap(tmp_path):

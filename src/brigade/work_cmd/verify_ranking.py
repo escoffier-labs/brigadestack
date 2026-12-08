@@ -241,10 +241,11 @@ def _go_test_has_unconditional_header(file: Path) -> bool:
     stem = file.name.partition(".")[0].removesuffix("_test")
     if "_" in stem and stem.rsplit("_", 1)[1] in _GO_PLATFORM_SUFFIXES:
         return False
-    # Conservatively decline any build marker, even in a comment or string.
+    # Conservatively decline any build marker, even in a comment or string. Go
+    # trims Unicode whitespace before "+build", so match the literal anywhere.
     # Files over the inspection budget keep their original path suggestion.
     source = bounded_read.read_regular_file(file, max_bytes=64 * 1024, no_follow=True, require_stable=True).data
-    return source is not None and re.search(rb"//(?:go:build|[ \t]*\+build)", source) is None
+    return source is not None and re.search(rb"//go:build|\+build", source) is None
 
 
 def _go_package_commands(target: Path, candidates: Iterable[str]) -> dict[str, str]:
