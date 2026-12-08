@@ -36,12 +36,10 @@ def flush_spool(
     bounded dead letter (``fleet_client_flush``); undelivered ones keep their
     order so the next flush resumes where this one stopped. A flush that makes no progress leaves
     the file untouched. Returns the number of delivered events. Never raises
-    for network failures. Local spool errors are not swallowed: a spool that
-    cannot be opened because of permissions or another I/O error (for example
-    an unreadable file or directory) raises the ``OSError`` (such as
-    ``PermissionError``), and a spool that cannot be read or parsed once locked
-    (for example invalid UTF-8) raises ``FleetClientError``. An absent or
-    non-regular spool returns 0.
+    for network failures. A local open error such as a permission failure can
+    propagate as OSError. Once locked, a spool read or decoding error raises
+    FleetClientError. Malformed JSON lines and non-object records are skipped
+    with a warning.
     """
     from . import fleet_client as client
     from .fleet_client_flush import stuck_path
