@@ -3664,6 +3664,24 @@ def test_work_import_list_cli_rejects_unknown_kind(tmp_path, capsys):
     assert "invalid choice" in capsys.readouterr().err
 
 
+def test_work_import_triage_cli_filters_context_records(tmp_path, capsys):
+    context = {"id": "context-1", "kind": "context", "status": "pending", "text": "Review imported context"}
+    task = {"id": "task-1", "kind": "task", "status": "pending", "text": "Review pending task"}
+    inbox = tmp_path / ".brigade" / "work" / "imports" / "inbox.jsonl"
+    inbox.parent.mkdir(parents=True)
+    inbox.write_text(f"{json.dumps(context)}\n{json.dumps(task)}\n", encoding="utf-8")
+    triage = ["work", "import", "triage", "--target", str(tmp_path), "--json", "--kind"]
+
+    assert cli.main([*triage, "context"]) == 0
+    groups = json.loads(capsys.readouterr().out)["groups"]
+    assert [item["id"] for kinds in groups.values() for items in kinds.values() for item in items] == ["context-1"]
+
+    with pytest.raises(SystemExit) as exc:
+        cli.main([*triage, "unknown"])
+    assert exc.value.code == 2
+    assert "invalid choice" in capsys.readouterr().err
+
+
 def test_work_import_list_and_triage_filter_by_metadata(tmp_path, monkeypatch, capsys):
     _init_git_repo(tmp_path)
     monkeypatch.setattr(

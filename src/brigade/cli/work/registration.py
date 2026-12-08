@@ -1028,7 +1028,7 @@ def register(sub: argparse._SubParsersAction) -> None:
     p_work_import_triage.add_argument("--source", default=None, help="Filter by import source.")
     p_work_import_triage.add_argument(
         "--kind",
-        choices=["task", "finding", "decision", "preference", "incident", "link", "command"],
+        choices=IMPORT_KINDS,
         default=None,
         help="Filter by import kind.",
     )
