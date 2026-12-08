@@ -123,40 +123,19 @@ the time of the decision, or that the key was held independently of whoever
 made the change. The signed `approver.kind: human` field is written by the
 signing tool and is not proof of a person.
 
-### Worked example: one person, two identities
+### Reviewing independent human approval
 
 Approval separation of duties compares recorded principal names and key
-fingerprints. It has no record of which person holds a key. In this example one
-person controls the requester identity, `test-signer`, and signs an allow with a
-second identity. The requester's key also signed the test result and is the
-workspace attestation key. The cases use v2 approvals and synthetic identities:
+fingerprints. A valid signature establishes that the signed statement verifies
+with the corresponding key. A trusted signature means the verifier trusts that
+key under its configured policy. Neither result identifies the person who held
+the key at decision time. Key rotation alone does not establish a change of
+person.
 
-```bash
-python -m pytest -q tests/test_agent_change_approval_integration.py -k one_person
-```
-
-| Approving identity | Verification status | Separation checks that fail |
-| --- | --- | --- |
-| New key, same name `test-signer` | `POLICY-FAIL` | `approver-not-requester` |
-| New key, new name `second-name` | `COMPLETE-OK` | none |
-| Requester's key, new name `second-name` | `POLICY-FAIL` | `approver-not-requester`, `approver-not-producer`, `approver-key-not-workspace-key` |
-
-In all three cases the signature is `valid` and `trusted`.
-
-- **A new key does not give the same name a new identity.**
-  `approver-not-requester` fails because the principal name still matches the
-  requester.
-- **A new key under a new name passes.** `COMPLETE-OK` here does not meet a
-  policy that requires two independent people, because one person controls both
-  identities. Brigade cannot detect this from the evidence.
-- **A new name for the same key does not pass.** All three key comparisons
-  fail.
-
-If your policy requires independent people, keep your own record of which
-person controls each principal and key, over which dates, and check approvals
-against it outside Brigade. Where that record cannot say who held a key, treat
-the person as unknown, not as a different person.
-
-The first two cases leave the old key trusted. `brigade receipts attestation-keygen --force`
-removes the replaced public key from `allowed_signers`, which affects how
-earlier signatures verify. These cases do not cover that.
+If your policy requires independent people, check the requester and approver
+against your identity and key-custody records for the date of the decision.
+Confirm who controlled each principal and key, whether each person was
+authorized for their role then, and whether the two people were independent.
+Record the supporting evidence alongside the verification result. If the records
+cannot establish custody or authorization, record it as unknown. A
+`COMPLETE-OK` result alone cannot establish independent human approval.

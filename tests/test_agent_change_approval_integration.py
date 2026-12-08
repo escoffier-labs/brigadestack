@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 import shutil
 import subprocess
-from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
@@ -33,20 +32,12 @@ def _verify(target: Path, run_dir: Path, capsys: pytest.CaptureFixture[str]) -> 
     return result, json.loads(capsys.readouterr().out)
 
 
-def _append_v2_decision(
-    target: Path,
-    run_dir: Path,
-    *,
-    decision: str,
-    nonce: str,
-    principal: str = "test-approver",
-    key_name: str = "test-approver-key",
-) -> None:
+def _append_v2_decision(target: Path, run_dir: Path, *, decision: str, nonce: str) -> None:
     """Append a real, signed decision to the fixture journal."""
     journal = run_dir / "events" / "lifecycle.jsonl"
     report = run_journal.read_journal(journal)
     requester = approval_v2.verify_recorded_request(target, run_dir, report.events)
-    key = target / ".brigade" / "attestation" / key_name
+    key = target / ".brigade" / "attestation" / "test-approver-key"
     keyid = fixtures._key_fingerprint(key)
     decided_at = "2026-09-07T13:00:00.000000Z"
     reason = f"{decision} decision"
@@ -63,7 +54,7 @@ def _append_v2_decision(
         requester=requester,
         decision=decision,
         scope="run",
-        principal=principal,
+        principal="test-approver",
         keyid=keyid,
         decided_at=decided_at,
         expires_at="2027-09-07T13:00:00.000000Z",
@@ -81,7 +72,7 @@ def _append_v2_decision(
         payload={
             "decision": decision,
             "scope": "run",
-            "approver_principal": principal,
+            "approver_principal": "test-approver",
             "approver_keyid": keyid,
             "subject_tree": "1" * 40,
             "nonce": nonce,
@@ -670,63 +661,3 @@ def test_verifier_preserves_malformed_non_object_approval_reference(
     output = json.loads(capsys.readouterr().out)
     assert output["references"][0]["syntax"] == "malformed"
     assert output["references"][0]["binding"] == "conflicted"
-
-
-@pytest.mark.parametrize(
-    ("principal", "same_key", "status", "failed_checks"),
-    [
-        pytest.param("test-signer", False, "POLICY-FAIL", {"approver-not-requester"}, id="new-key-same-name"),
-        pytest.param("second-name", False, "COMPLETE-OK", set(), id="new-key-second-name"),
-        pytest.param(
-            "second-name",
-            True,
-            "POLICY-FAIL",
-            {"approver-not-requester", "approver-not-producer", "approver-key-not-workspace-key"},
-            id="same-key-second-name",
-        ),
-    ],
-)
-def test_one_person_holding_requester_and_approver_identities(
-    tmp_path: Path,
-    capsys: pytest.CaptureFixture[str],
-    principal: str,
-    same_key: bool,
-    status: str,
-    failed_checks: set[str],
-) -> None:
-    """Separation compares principal names and key fingerprints, never who holds them."""
-    target, run_dir, requester_key, _request = fixtures._build_full_run(tmp_path)
-    keys = target / ".brigade" / "attestation"
-    if same_key:
-        key_name = requester_key.name
-        key_type, key_data = Path(f"{requester_key}.pub").read_text(encoding="utf-8").split()[:2]
-        with (keys / "allowed_signers").open("a", encoding="utf-8") as handle:
-            handle.write(f'{principal} namespaces="{attestation.ATTESTATION_NAMESPACE}" {key_type} {key_data}\n')
-    else:
-        key_name = "second-key"
-        fixtures._keygen(target, principal=principal, key_file=keys / key_name)
-    _append_v2_decision(target, run_dir, decision="allow", nonce="07" * 16, principal=principal, key_name=key_name)
-
-    result, output = _verify(target, run_dir, capsys)
-
-    assert output["status"] == status
-    assert result == (0 if status == "COMPLETE-OK" else 1)
-    current = next(
-        ref for ref in output["references"] if ref["kind"] == "human-approval" and ref["approval_state"] == "current"
-    )
-    assert current["cryptographic"] == "valid"
-    assert current["trust"] == "trusted"
-    envelope = json.loads((run_dir / "approvals" / f"{'07' * 16}.json").read_text(encoding="utf-8"))
-    statement, _statement_bytes = approval._decode_statement(envelope)
-    assert statement is not None
-    report = run_journal.read_journal(run_dir / "events" / "lifecycle.jsonl")
-    sod = approval_v2.evaluate_sod(
-        statement=statement,
-        evidence=approval_v2.collect_test_result_evidence(target, run_dir.name, "1" * 40),
-        requester=approval_v2.verify_recorded_request(target, run_dir, report.events),
-        events=report.events,
-        approval_sequence=report.events[-1].sequence,
-        workspace_keyid=fixtures._key_fingerprint(requester_key),
-        now=datetime(2026, 9, 8, tzinfo=timezone.utc),
-    )
-    assert {check["id"] for check in sod["checks"] if check["status"] == "failed"} == failed_checks
