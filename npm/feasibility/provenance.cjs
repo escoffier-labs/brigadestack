@@ -14,7 +14,7 @@ const SOURCE_REPOSITORY_ID='1.3.6.1.4.1.57264.1.15';
 const REPOSITORY_ID='1238165856';
 // The two names the repository has across the rename. The name is only a label; the ID is the identity.
 const ACCEPTED_REPOSITORIES=['escoffier-labs/brigade','escoffier-labs/brigadestack'];
-// Registry provenance policy for a package published by .github/workflows/npm-publish.yml on main in
+// Registry provenance policy for a package published by .github/workflows/npm-publish.yml in
 // the repository the workflow runs in: the name follows GITHUB_REPOSITORY, but only for an accepted
 // name running with the Brigade repository ID, and the signed certificate must carry that ID too.
 function publishingRepository(env) {
@@ -31,28 +31,37 @@ function assertPublishingArchiveRepository(file,expectedUrl) {
   }));
   assert.equal(manifest?.repository?.url,expectedUrl,
     `${path.basename(file)}: repository.url must match the publishing repository`);
+  return manifest;
 }
 function archiveRepository(url) {
   const repository=ACCEPTED_REPOSITORIES.map(githubRepository).find(repo=>packageRepositoryUrl(repo)===url);
   assert.ok(repository,'archive must name an accepted Brigade repository');
   return repository;
 }
-function expectedIdentity(repository,sourceCommit,name,version,verifier) {
+function stableRef(version) {
+  assert.match(version,/^(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}(?![\s\S])/,'canonical stable version required');
+  return `refs/tags/v${version}`;
+}
+function expectedIdentity(repository,sourceCommit,name,version,verifier,ref) {
   assert.match(sourceCommit || '',/^[a-f0-9]{40}$/,'GITHUB_SHA must identify the publishing commit');
   return {
     purl:verifier.purl(name,version),sourceCommit,repository,repositoryId:REPOSITORY_ID,
-    workflow:'.github/workflows/npm-publish.yml',ref:'refs/heads/main',
-    san:`${repository}/.github/workflows/npm-publish.yml@refs/heads/main`,
+    workflow:'.github/workflows/npm-publish.yml',ref,
+    san:`${repository}/.github/workflows/npm-publish.yml@${ref}`,
     issuer:'https://token.actions.githubusercontent.com',builder:'https://github.com/actions/runner/github-hosted',
   };
 }
 function publishingIdentity(env,name,version,verifier) {
-  return expectedIdentity(publishingRepository(env),env.GITHUB_SHA,name,version,verifier);
+  const repository=publishingRepository(env);
+  assert.equal(env.GITHUB_REF,stableRef(version),'publishing ref must match the stable package version');
+  return expectedIdentity(repository,env.GITHUB_SHA,name,version,verifier,env.GITHUB_REF);
 }
 // The packed URL selects the historical name. Verification still requires the signed repository ID,
 // SAN, and workflow predicate to match this policy and the signed subject to bind the archive bytes.
-function archiveIdentity(url,sourceCommit,name,version,verifier) {
-  return expectedIdentity(archiveRepository(url),sourceCommit,name,version,verifier);
+function archiveIdentity(url,sourceCommit,name,version,verifier,tagRef) {
+  // Older archives record the main promotion commit and have no sourceRef.
+  if(tagRef!==undefined) assert.equal(tagRef,stableRef(version),'archive ref must match the stable package version');
+  return expectedIdentity(archiveRepository(url),sourceCommit,name,version,verifier,tagRef ?? 'refs/heads/main');
 }
 function resolveNpmCli() {
   if(process.env.npm_execpath) return fs.realpathSync(process.env.npm_execpath);
@@ -119,4 +128,4 @@ function createVerifier(npmCli,cachePath) {
   }
   return {purl:(name,version)=>npa.toPurl(`${name}@${version}`),verifyRegistry};
 }
-module.exports={createVerifier,resolveNpmCli,publishingIdentity,publishingPackageRepositoryUrl,assertPublishingArchiveRepository,archiveRepository,archiveIdentity,REPOSITORY_ID,ACCEPTED_REPOSITORIES};
+module.exports={createVerifier,resolveNpmCli,publishingIdentity,publishingPackageRepositoryUrl,assertPublishingArchiveRepository,archiveRepository,archiveIdentity,stableRef,REPOSITORY_ID,ACCEPTED_REPOSITORIES};

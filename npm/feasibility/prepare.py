@@ -303,7 +303,7 @@ def build_payload(output: Path, runtime: dict, identity: dict, paths: list[str])
     def git(*args: str) -> bytes:
         return subprocess.check_output(["git", "-C", str(REPO), *args])
 
-    commit = git("rev-parse", f"{tag}^{{commit}}").decode().strip()
+    commit = git("rev-parse", f"refs/tags/{tag}^{{commit}}").decode().strip()
     if commit != pin["sourceCommit"] or not re.fullmatch(r"[a-f0-9]{40}", commit):
         raise ValueError("stable release tag commit mismatch")
     build = output / "build"
@@ -531,15 +531,36 @@ def companion_package_manifest(runtime: dict, platform: str) -> dict:
     return manifest
 
 
-def verify_artifacts(output: Path, *, candidate: bool = False) -> dict:
+def tagged_runtime(runtime: dict, pin: dict, commit: str) -> dict:
+    tag = pin["releaseTag"]
+    version = tag.removeprefix("v")
+    if (
+        not re.fullmatch(r"v(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}", tag)
+        or pin["sourceCommit"] != commit
+        or pin["distribution"] != LAUNCHER_PACKAGE
+    ):
+        raise ValueError("qualified npm release pin must match the exact stable packaging commit")
+    return {**runtime, "version": version, "payloadVersion": version, "payloadWheel": pin}
+
+
+def verify_artifacts(
+    output: Path, *, candidate: bool = False, release_pin: dict | None = None, metadata_sha256: str | None = None
+) -> dict:
     """Bind original archives to clean source and stable pins or candidate bytes."""
-    metadata = json.loads((output / "artifacts.json").read_text())
+    metadata_bytes = (output / "artifacts.json").read_bytes()
+    if metadata_sha256 is not None and digest(metadata_bytes) != metadata_sha256:
+        raise ValueError("archive metadata differs from the build digest")
+    metadata = json.loads(metadata_bytes)
     source, paths = source_snapshot(False)
     for key in ("sourceCommit", "sourceTree", "sourceIdentity", "sourceSha256", "sourceDateEpoch"):
         if metadata.get(key) != source[key]:
             raise ValueError(f"packaging source mismatch: {key}")
     runtime = metadata["runtime"]
     reviewed = json.loads((SOURCE / "runtime.json").read_text())
+    if release_pin is not None:
+        reviewed = tagged_runtime(reviewed, release_pin, source["sourceCommit"])
+        if metadata.get("sourceRef") != "refs/tags/" + release_pin["releaseTag"]:
+            raise ValueError("packaging source ref mismatch")
     expected_runtime = candidate_runtime(reviewed, source) if candidate else reviewed
     if {key: value for key, value in runtime.items() if key != "payload"} != expected_runtime:
         raise ValueError("runtime differs from reviewed source")
@@ -563,6 +584,7 @@ def verify_artifacts(output: Path, *, candidate: bool = False) -> dict:
         or payload["sha256"] != pin["sha256"]
         or payload["componentManifestSha256"] != pin["componentManifest"]["sha256"]
         or payload["distribution"] != pin["distribution"]
+        or payload["version"] != runtime["payloadVersion"]
         or payload["wheel"] != wheel_filename(pin["distribution"], runtime["payloadVersion"])
     ):
         raise ValueError("stable payload pin identity mismatch")
@@ -593,7 +615,9 @@ def verify_artifacts(output: Path, *, candidate: bool = False) -> dict:
             or "sha512-" + base64.b64encode(hashlib.sha512(data).digest()).decode() != item["integrity"]
         ):
             raise ValueError(f"original archive integrity mismatch: {name}")
-    if candidate:
+    if candidate or release_pin is not None:
+        mode = "candidate" if candidate else "stable"
+        repository_url = f"git+https://github.com/{os.environ['GITHUB_REPOSITORY']}.git" if release_pin else None
         # Hash receipts alone are not derivation evidence. Inspect original package
         # bytes without extracting paths or trusting a producer-supplied inventory.
         for item in artifacts:
@@ -603,13 +627,13 @@ def verify_artifacts(output: Path, *, candidate: bool = False) -> dict:
                 for member in archive:
                     total += member.size
                     if not member.isfile() or member.name in files or total > MAX_EXPANDED:
-                        raise ValueError("unsafe candidate archive")
+                        raise ValueError(f"unsafe {mode} archive")
                     stream = archive.extractfile(member)
                     assert stream is not None
                     files[member.name] = stream.read(MAX_EXPANDED + 1)
             manifest = json.loads(files["package/package.json"])
             if manifest["name"] != item["name"] or manifest["version"] != runtime["version"]:
-                raise ValueError("candidate package identity mismatch")
+                raise ValueError(f"{mode} package identity mismatch")
             if "platform" in item:
                 pin = runtime["platforms"][item["platform"]]
                 system, cpu = item["platform"].split("-")
@@ -619,9 +643,12 @@ def verify_artifacts(output: Path, *, candidate: bool = False) -> dict:
                     or manifest.get("cpu") != [cpu]
                     or (manifest.get("libc") != ["glibc"] if system == "linux" else "libc" in manifest)
                 ):
-                    raise ValueError("candidate companion platform mismatch")
-                if manifest != companion_package_manifest(runtime, item["platform"]):
-                    raise ValueError("candidate companion package manifest mismatch")
+                    raise ValueError(f"{mode} companion platform mismatch")
+                expected_package = companion_package_manifest(runtime, item["platform"])
+                if repository_url:
+                    stamp_repository(expected_package, repository_url)
+                if manifest != expected_package:
+                    raise ValueError(f"{mode} companion package manifest mismatch")
                 expected_names = {
                     "package/package.json",
                     "package/manifest.json",
@@ -629,7 +656,7 @@ def verify_artifacts(output: Path, *, candidate: bool = False) -> dict:
                     *("package/" + n for n in runtime["licenses"]),
                 }
                 if set(files) != expected_names or digest(files["package/" + pin["executable"]]) != pin["binarySha256"]:
-                    raise ValueError("candidate companion identity mismatch")
+                    raise ValueError(f"{mode} companion identity mismatch")
                 expected_manifest = {
                     "version": runtime["version"],
                     "uvVersion": runtime["uvVersion"],
@@ -637,9 +664,9 @@ def verify_artifacts(output: Path, *, candidate: bool = False) -> dict:
                     "executable": pin["executable"],
                 }
                 if json.loads(files["package/manifest.json"]) != expected_manifest:
-                    raise ValueError("candidate companion manifest mismatch")
+                    raise ValueError(f"{mode} companion manifest mismatch")
                 if any(digest(files["package/" + name]) != sha for name, sha in runtime["licenses"].items()):
-                    raise ValueError("candidate license mismatch")
+                    raise ValueError(f"{mode} license mismatch")
             else:
                 expected_names = {
                     "package/package.json",
@@ -650,33 +677,36 @@ def verify_artifacts(output: Path, *, candidate: bool = False) -> dict:
                     "package/wheel/" + payload["wheel"],
                 }
                 if set(files) != expected_names:
-                    raise ValueError("candidate launcher inventory mismatch")
+                    raise ValueError(f"{mode} launcher inventory mismatch")
                 expected_manifest = json.loads((SOURCE / "package.json").read_text())
                 expected_manifest["version"] = runtime["version"]
                 expected_manifest["optionalDependencies"] = {
                     p["package"]: runtime["version"] for p in runtime["platforms"].values()
                 }
+                if repository_url:
+                    stamp_repository(expected_manifest, repository_url)
                 if manifest != expected_manifest:
-                    raise ValueError("candidate launcher manifest mismatch")
+                    raise ValueError(f"{mode} launcher manifest mismatch")
                 for name, source_file in (
                     ("launcher.cjs", SOURCE / "launcher.cjs"),
                     ("README.md", SOURCE / "README.md"),
                     ("LICENSE", REPO / "LICENSE"),
                 ):
                     if files["package/" + name] != source_file.read_bytes():
-                        raise ValueError("candidate launcher source mismatch")
+                        raise ValueError(f"{mode} launcher source mismatch")
                 if json.loads(files["package/runtime.json"]) != runtime:
-                    raise ValueError("candidate packed runtime mismatch")
+                    raise ValueError(f"{mode} packed runtime mismatch")
                 data = files["package/wheel/" + payload["wheel"]]
                 if len(data) > MAX_DOWNLOAD:
-                    raise ValueError("candidate wheel must be bounded regular file")
+                    raise ValueError(f"{mode} wheel must be bounded regular file")
         if digest(data) != payload["sha256"] or len(data) != payload["bytes"]:
-            raise ValueError("candidate packed wheel identity mismatch")
-        with tempfile.TemporaryDirectory() as scratch:
-            wheel = Path(scratch) / payload["wheel"]
-            wheel.write_bytes(data)
-            validate_wheel(wheel, runtime["payloadVersion"], payload["distribution"])
-            audit_candidate_wheel(wheel, runtime["payloadVersion"], paths)
+            raise ValueError(f"{mode} packed wheel identity mismatch")
+        if candidate:
+            with tempfile.TemporaryDirectory() as scratch:
+                wheel = Path(scratch) / payload["wheel"]
+                wheel.write_bytes(data)
+                validate_wheel(wheel, runtime["payloadVersion"], payload["distribution"])
+                audit_candidate_wheel(wheel, runtime["payloadVersion"], paths)
     return metadata
 
 
@@ -685,15 +715,24 @@ def main() -> None:
     parser.add_argument("--candidate", action="store_true", help="unreleased clean current-source candidate only")
     parser.add_argument("--out", type=Path)
     parser.add_argument("--verify-artifacts", type=Path)
+    parser.add_argument("--metadata-sha256", help="expected artifacts.json digest from the build job")
     parser.add_argument("--allow-dirty", action="store_true", help="local evidence only, records dirty provenance")
+    parser.add_argument("--release-pin", type=json.loads, help="qualified stable tag's JSON wheel and manifest pin")
     parser.add_argument(
         "--stamp-publishing-repository", action="store_true", help="stamp stable archives for publication"
     )
     args = parser.parse_args()
+    if args.release_pin is not None and (args.candidate or args.allow_dirty):
+        parser.error("--release-pin requires clean stable source")
     if args.stamp_publishing_repository and (args.out is None or args.candidate or args.verify_artifacts):
         parser.error("--stamp-publishing-repository requires a stable archive build with --out")
     if args.verify_artifacts:
-        metadata = verify_artifacts(args.verify_artifacts.resolve(), candidate=args.candidate)
+        metadata = verify_artifacts(
+            args.verify_artifacts.resolve(),
+            candidate=args.candidate,
+            release_pin=args.release_pin,
+            metadata_sha256=args.metadata_sha256,
+        )
         print(json.dumps({"status": "verified", "sourceCommit": metadata["sourceCommit"], "archives": 6}))
         return
     if args.out is None:
@@ -719,6 +758,9 @@ def main() -> None:
     packages = output / "packages"
     packages.mkdir(exist_ok=True)
     runtime = json.loads((SOURCE / "runtime.json").read_text())
+    if args.release_pin is not None:
+        runtime = tagged_runtime(runtime, args.release_pin, identity["sourceCommit"])
+        identity["sourceRef"] = "refs/tags/" + args.release_pin["releaseTag"]
     for platform, pin in runtime["platforms"].items():
         if not isinstance(pin.get("binarySha256"), str) or len(pin["binarySha256"]) != 64:
             raise ValueError(f"missing executable SHA-256 pin: {platform}")
@@ -783,12 +825,12 @@ def main() -> None:
     (launcher / "launcher.cjs").chmod(0o755)
     (launcher / "wheel").mkdir()
     shutil.copyfile(wheel, launcher / "wheel" / wheel.name)
-    if args.candidate or repository_url is not None:
+    if args.candidate or args.release_pin is not None or repository_url is not None:
         manifest = json.loads((launcher / "package.json").read_text())
-        if args.candidate:
+        if args.candidate or args.release_pin is not None:
             manifest["version"] = runtime["version"]
             manifest["optionalDependencies"] = {p["package"]: runtime["version"] for p in runtime["platforms"].values()}
-        elif repository_url is not None:
+        if repository_url is not None:
             stamp_repository(manifest, repository_url)
         write_json(launcher / "package.json", manifest)
     write_json(launcher / "runtime.json", runtime)

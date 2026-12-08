@@ -17,7 +17,7 @@ lets bd-authored plans enter Brigade's existing review and receipt flow.
 
 | Clause | Result on bd 1.3.1 | Observed evidence |
 | --- | --- | --- |
-| Stable shared-server mode | Partial | Shared mode worked with a separate Dolt binary and sql-server. Proxied mode is labelled experimental in `bd init --help`. `bd serve` refused an embedded workspace. |
+| Stable shared-server mode | Partial | Shared mode worked with a separate Dolt binary and sql-server. Proxied mode is labeled experimental in `bd init --help`. `bd serve` refused an embedded workspace. |
 | Claim CAS across clients | Met only in server mode | Six concurrent clients on one server produced one winner and five claim conflicts. Two embedded clones each claimed successfully before syncing. The losing clone's sync exited 2, then an explicit `theirs` merge replaced its claim. |
 | Nested metadata queries | Not met | Nested `--metadata-field`, `--has-metadata-key`, and `bd query` filters returned `[]`. SQL `JSON_EXTRACT` worked only in server mode. |
 | Storage stable across a major version | Not met | No 2.0 release existed. The 1.3.0 notes describe schema v53 to v66. Migration 0071 was on main, and the 1.4 roadmap proposed a new graph model. |

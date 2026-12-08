@@ -30,6 +30,8 @@ Use these before edits that rename symbols or change call shape. `impact` and `c
 
 When a check runs through `brigade work verify run` and the code map is available, the verify receipt (`schema_version: 2`) may include a `code_graph_delta` summary of symbols touched by the change. That delta is evidence for the run, not a substitute for the exit code.
 
+With a fresh graph baseline, matching before and after Git tree fingerprints, and unchanged external ignore rules, verification records zero graph changes and skips the second graph sync. See [code-graph delta receipts](technical-guide.md#code-graph-delta-receipts) for the receipt fields.
+
 Not every Brigade command writes a receipt. Ad hoc shell commands outside `work verify run` do not automatically produce one.
 
 ## Export and Center

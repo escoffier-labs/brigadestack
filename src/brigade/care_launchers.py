@@ -114,14 +114,24 @@ def scoped_entries(target: Path, entries: tuple[CareEntry, ...], scope: str | No
     if scope is None:
         return entries
     from . import memory_hub_client as hubc
+    from . import memory_reflect_near as near
 
     try:
-        table = hubc.read_hub_table(target)
-        scopes = hubc._read_scopes(table, table.get("scope"))
-        if not any(entry.kind == "reflect" for entry in entries) or not hubc.valid_scope(scope) or scope not in scopes:
+        config = near.read_memory_care_config(target)
+        settings = hubc.hub_settings_from_config(config)
+        if (
+            settings.mode == "off"
+            or not any(entry.kind == "reflect" for entry in entries)
+            or scope not in settings.read_scopes
+        ):
             raise ValueError("invalid care scope")
     except (OSError, ValueError):
         raise ValueError("--scope requires memory-reflect and a configured hub read scope") from None
+
+    allowed_scopes = near.reflected_scopes_from_config(config, settings.read_scopes)
+    if scope not in allowed_scopes:
+        raise ValueError("--scope must be listed in [reflect] scopes")
+
     return tuple(replace(entry, reflect_scope=scope) if entry.kind == "reflect" else entry for entry in entries)
 
 

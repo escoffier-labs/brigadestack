@@ -84,6 +84,11 @@ class InstructionsConfig:
     default_limit_bytes: int = budgets.DEFAULT_LIMIT_BYTES
     exclude: tuple[str, ...] = ()
     files: tuple[tuple[str, FileOverride], ...] = ()
+    mode: str = "apply"
+    max_moves_per_file: int = 8
+    min_hours_between_rewrites: int = 20
+    quiet_minutes: int = 10
+    undo_pin_days: int = 30
 
 
 @dataclass(frozen=True)
@@ -233,7 +238,15 @@ def load_instructions_config(target: Path) -> InstructionsConfig:
         ):
             raise ValueError(f"invalid instructions.files.{name}.pin_headings")
         files.append((name, FileOverride(file_class, limit, tuple(pin_headings))))
-    return InstructionsConfig(enabled, act_at, trim_to, default_limit, tuple(exclude), tuple(files))
+    mode = table.get("mode", defaults.mode)
+    if mode not in ("apply", "observe"):
+        raise ValueError("invalid instructions.mode")
+    move_settings = {}
+    for key in ("max_moves_per_file", "min_hours_between_rewrites", "quiet_minutes", "undo_pin_days"):
+        move_settings[key] = _positive(table.get(key, getattr(defaults, key)), f"instructions.{key}")
+    return InstructionsConfig(
+        enabled, act_at, trim_to, default_limit, tuple(exclude), tuple(files), mode, **move_settings
+    )
 
 
 # --- naming ----------------------------------------------------------------
@@ -439,7 +452,9 @@ def discover(
     environ = os.environ if environ is None else environ
     repository_depth = _repository_depth(target)
     index, index_configured = _index_paths(target)
-    overrides = {_resolved(_expand(name, home, target)): override for name, override in config.files}
+    overrides: dict[Path, list[FileOverride]] = {}
+    for name, override in config.files:
+        overrides.setdefault(_resolved(_expand(name, home, target)), []).append(override)
     excluded = [_expand(name, home, target) for name in config.exclude]
     excluded_real = [_resolved(path) for path in excluded]
     excluded_plain = [Path(os.path.abspath(path)) for path in excluded]
@@ -567,6 +582,13 @@ def discover(
         if not (not group.exists and group.root_names == [CODEX_OVERRIDE_NAME])
     ]
     files = _unique_keys(files)
+    # Pointer and card grammars bound the key, including any disambiguation suffix.
+    files = [
+        replace(item, key=f"{item.key[:55]}-{hashlib.sha256(item.key.encode()).hexdigest()[:8]}")
+        if len(item.key) > 64
+        else item
+        for item in files
+    ]
     files.sort(key=lambda item: item.display)
     totals = tuple(
         LoaderTotal(
@@ -591,6 +613,11 @@ def discover(
                 config.default_limit_bytes > budgets.DEFAULT_LIMIT_BYTES,
             ),
             ("enabled", not config.enabled),
+            ("mode", config.mode != defaults.mode),
+            ("max_moves_per_file", config.max_moves_per_file != defaults.max_moves_per_file),
+            ("min_hours_between_rewrites", config.min_hours_between_rewrites != defaults.min_hours_between_rewrites),
+            ("quiet_minutes", config.quiet_minutes != defaults.quiet_minutes),
+            ("undo_pin_days", config.undo_pin_days != defaults.undo_pin_days),
             ("index_paths", index_configured),
         )
         if differs
@@ -669,7 +696,7 @@ def _build(
     config: InstructionsConfig,
     repository_depth: bool,
     index: set[Path],
-    overrides: dict[Path, FileOverride],
+    overrides: dict[Path, list[FileOverride]],
     openclaw_per_file: tuple[LoaderCap, ...],
     openclaw_user_caps: tuple[LoaderCap, ...],
     codex_cap: LoaderCap,
@@ -693,10 +720,8 @@ def _build(
         loaders.add(codex_cap.loader)
         caps.append(codex_cap)
 
-    requested = _merged_override(
-        [found for found in map(overrides.get, group.reals) if found is not None]
-        + [found for path in group.candidates if (found := overrides.get(_resolved(path))) is not None]
-    )
+    override_paths = group.reals | {_resolved(path) for path in group.candidates}
+    requested = _merged_override([entry for path in override_paths for entry in overrides.get(path, [])])
     # A rejected override is recorded but applies nothing.
     override = None if group.rejected else requested
     # One file reached by several per-name files keeps the smallest of their targets,

@@ -354,7 +354,7 @@ def _change_rows(current: Sequence[Mapping[str, Any]], proposed: Sequence[Mappin
 def _plan_panel(
     plan: Plan | None, current: Sequence[Mapping[str, Any]], *, draft: Submission | None, review: str | None
 ) -> str:
-    # A refused plan carries an unvalidated draft document; only a valid one is summarised.
+    # A refused plan carries an unvalidated draft document; only a valid one is summarized.
     if plan is None or plan.document is None or not plan.ok:
         return ""
     changes = _change_rows(current, plan.document.get("pr_rules") or [])

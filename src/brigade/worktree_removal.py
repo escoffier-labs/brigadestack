@@ -55,7 +55,7 @@ def path_removal_allowed() -> bool:
 
 
 def remove_by_path(root: Path, worktree_path: Path, *, force: bool = False) -> None:
-    """Remove by path, which is the pre-PR behaviour kept for Windows.
+    """Remove by path, which is the pre-PR behavior kept for Windows.
 
     Nothing here is bound to a held descriptor: `git worktree remove` gets the
     caller's path unresolved, and its refusal falls back to an rmtree. Other
@@ -78,7 +78,7 @@ def remove_by_path(root: Path, worktree_path: Path, *, force: bool = False) -> N
 
 
 def _deliver_handoffs_by_path(worktree_path: Path, root: Path) -> bool:
-    """Move pending Memory Handoffs before a path removal (pre-PR behaviour).
+    """Move pending Memory Handoffs before a path removal (pre-PR behavior).
 
     Returns False when any handoff could not be delivered; the caller then
     keeps the worktree so the handoff is not deleted with it.

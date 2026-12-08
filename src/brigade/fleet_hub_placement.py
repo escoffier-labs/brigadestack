@@ -82,7 +82,7 @@ def session_load_ratio(sessions: int | None, agent_sessions: int, capacity: int,
         return None
     if capacity <= 0:
         return 1.0
-    if not weight:
+    if weight == 1.0:
         return sessions / capacity
     return min(float_info.max, (sessions - agent_sessions) / capacity + weight * (agent_sessions / capacity))
 
@@ -236,15 +236,11 @@ def _place(
     live: dict[str, int] | None
     try:
         live = count_live_by_node(conn, now_epoch=now.timestamp())
+        standalone = count_standalone_by_node(conn, now_epoch=now.timestamp())
     except Exception:
-        # Fail closed: unreadable sessions must never read as zero sessions.
+        # The floor depends on both counts, including at zero standalone weight.
         live = None
-    try:
-        standalone = count_standalone_by_node(conn, now_epoch=now.timestamp()) if live is not None else {}
-    except Exception:
         standalone = {}
-        if weight:
-            live = None
     # Only nodes whose T3 observer reported recently have a trustworthy count. Expired presence rows
     # read as zero sessions, so a stale node is unknown, and so is one with no health row (every host
     # runs the observer after rollout; the reason differs). None means the health read failed: all unknown.

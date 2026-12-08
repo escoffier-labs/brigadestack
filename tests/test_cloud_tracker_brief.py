@@ -235,9 +235,9 @@ def test_brief_passes_a_cursor_budget_within_the_section_deadline(tmp_path, monk
 
     def observe(target, **kwargs):
         budgets.append(kwargs.get("cursor_budget_seconds"))
-        return {}, {}, False
+        return {"cursor-cloud": cloud_tracker.ProviderObservation(False, False, "unconfigured", {})}, {}
 
-    monkeypatch.setattr(cloud_tracker, "observe_providers", observe)
+    monkeypatch.setattr(cloud_tracker, "observe_provider_details", observe)
     result = cloud_tracker.stale_entries_for_brief(tmp_path, now=NOW)
     assert "error" not in result
     (budget,) = budgets

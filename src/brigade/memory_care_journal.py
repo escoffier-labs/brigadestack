@@ -5,15 +5,20 @@ from __future__ import annotations
 import os
 import re
 import shutil
+import stat
 import threading
 import uuid
+from contextlib import ExitStack, suppress
 from dataclasses import asdict, dataclass
 from functools import wraps
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Sequence, Callable, ParamSpec, TypeVar
 
+from . import dirfd
 from . import memory_hub_store as store
+from .handoff_publish import _write_and_sync
+from .instruction_inventory import INSPECTION_CEILING
 from .memory_paths import read_only_pattern, relative_path
 from .projection import kernel
 
@@ -57,10 +62,19 @@ def serialized(fn: Callable[P, R]) -> Callable[P, R]:
 
 
 JOURNAL_REL = ".brigade/memory-care/journal"
+_BEFORE_STATE_REL = ".brigade/memory-care/before-state"
+# Bound stat work for many small cards independently of the duplicate byte budget.
+_BEFORE_STATE_MAX_ENTRIES = 1024
+_BEFORE_STATE_MAX_BYTES = 64 * INSPECTION_CEILING
+_BEFORE_STATE_NAME = re.compile(r"(?:[0-9a-f]{64}\.bin|\.[0-9a-f]{64}\.bin\.[0-9a-f]{32}\.tmp)")
 
 
 class JournalConflict(ValueError):
     """A path no longer has the expected bytes."""
+
+
+class BeforeStateCapacity(JournalConflict):
+    """The private duplicate store cannot admit more capture bytes."""
 
 
 class SymlinkPath(JournalConflict):
@@ -217,6 +231,156 @@ def _live(target: Path, path: str) -> bytes | None | Linked:
         return LINKED
 
 
+def _open_capture_file(parent: int, name: str, flags: int) -> int:
+    if os.name == "nt":
+        from .work_cmd import nt_private
+
+        return nt_private.open_file(parent, name, flags, share_write=False)
+    return dirfd.open_child_file(parent, name, dirfd.file_flags(flags | os.O_NONBLOCK))
+
+
+def _publish_capture(parent: int, name: str, before: bytes) -> None:
+    staged = f".{name}.{uuid.uuid4().hex}.tmp"
+    fd = _open_capture_file(parent, staged, os.O_WRONLY | os.O_CREAT | os.O_EXCL)
+    try:
+        _write_and_sync(fd, before)
+        dirfd.rename_child_noreplace(parent, staged, parent, name)
+    finally:
+        with suppress(FileNotFoundError):
+            dirfd.unlink_child(parent, staged)
+
+
+def _verify_capture(parent: int, name: str, digest: str, size: int, *, published_stage: str | None = None) -> None:
+    fd = _open_capture_file(parent, name, os.O_RDONLY)
+    with os.fdopen(fd, "rb") as handle:
+        info = os.fstat(fd)
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or info.st_nlink != (2 if published_stage is not None else 1)
+            or info.st_size != size
+            or (os.name == "posix" and (info.st_uid != os.getuid() or info.st_mode & 0o077))
+        ):
+            raise JournalConflict("unsafe before-state capture")
+        stored = handle.read(size + 1)
+        if len(stored) != size or kernel.content_digest(stored) != digest:
+            raise JournalConflict("before-state capture digest mismatch")
+        live = dirfd.stat_child(parent, name)
+        if not os.path.samestat(info, live) or (
+            info.st_mode,
+            info.st_nlink,
+            info.st_size,
+            info.st_mtime_ns,
+            info.st_ctime_ns,
+        ) != (live.st_mode, live.st_nlink, live.st_size, live.st_mtime_ns, live.st_ctime_ns):
+            raise JournalConflict("before-state capture changed")
+        if published_stage is not None and not os.path.samestat(live, dirfd.stat_child(parent, published_stage)):
+            raise JournalConflict("before-state publication pair changed")
+        if os.name == "posix":
+            os.fsync(fd)
+
+
+def _open_capture_directory(parent: int, component: str, *, leaf: bool) -> int:
+    if leaf and os.name == "nt":
+        from .work_cmd import nt_private
+
+        try:
+            return nt_private.open_child_directory(parent, component, create=True)
+        except FileExistsError:
+            return nt_private.open_child_directory(parent, component)
+    with suppress(FileExistsError):
+        dirfd.mkdir_child(parent, component)
+    return dirfd.open_child_directory(parent, component)
+
+
+def _capture_inventory(parent: int) -> tuple[int, int, dict[str, str]]:
+    names = dirfd.child_names(parent, _BEFORE_STATE_MAX_ENTRIES + 1)
+    if len(names) > _BEFORE_STATE_MAX_ENTRIES:
+        raise BeforeStateCapacity("before-state capture store is at capacity")
+    total = 0
+    link_groups: dict[tuple[int, int], list[str]] = {}
+    for name in names:
+        if not _BEFORE_STATE_NAME.fullmatch(name):
+            raise JournalConflict("unsafe before-state inventory entry")
+        if os.name == "nt":
+            # Held private opens validate the DACL and refuse reparse points.
+            fd = _open_capture_file(parent, name, os.O_RDONLY)
+            try:
+                info = os.fstat(fd)
+            finally:
+                os.close(fd)
+        else:
+            info = dirfd.stat_child(parent, name)
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or not 0 <= info.st_size <= INSPECTION_CEILING
+            or (os.name == "posix" and (info.st_uid != os.getuid() or info.st_mode & 0o077))
+        ):
+            raise JournalConflict("unsafe before-state inventory entry")
+        if info.st_nlink != 1:
+            if os.name != "posix" or info.st_nlink != 2:
+                raise JournalConflict("unsafe before-state inventory entry")
+            link_groups.setdefault((info.st_dev, info.st_ino), []).append(name)
+        total += info.st_size
+        if total > _BEFORE_STATE_MAX_BYTES:
+            raise BeforeStateCapacity("before-state capture store is at capacity")
+    published_stages = {}
+    for links in link_groups.values():
+        if len(links) != 2:
+            raise JournalConflict("unsafe before-state publication pair")
+        staged, final = sorted(links)
+        if final.startswith(".") or not staged.startswith(f".{final}."):
+            raise JournalConflict("unsafe before-state publication pair")
+        # An interrupted POSIX no-replace move can leave these two names.
+        # Keep and count both until retention is available.
+        published_stages[final] = staged
+    return len(names), total, published_stages
+
+
+def _capture_before_state(target: Path, before: bytes | None) -> dict[str, str | int | bool]:
+    if before is None:
+        return {"absent": True}
+    if len(before) > INSPECTION_CEILING:
+        raise JournalConflict("before-state capture exceeds inspection limit")
+    digest = kernel.content_digest(before)
+    name = f"{digest}.bin"
+    with ExitStack() as held:
+        parent = dirfd.open_directory_chain(target.absolute())
+        held.callback(os.close, parent)
+        chain = []
+        components = _BEFORE_STATE_REL.split("/")
+        for index, component in enumerate(components):
+            child = _open_capture_directory(parent, component, leaf=index == len(components) - 1)
+            held.callback(os.close, child)
+            chain.append((parent, component, child))
+            parent = child
+        info = os.fstat(parent)
+        if os.name == "posix" and (info.st_uid != os.getuid() or info.st_mode & 0o077):
+            raise JournalConflict("unsafe before-state directory")
+
+        # The checked handoff caller holds proposal.lock throughout inventory and publication.
+        count, total, published_stages = _capture_inventory(parent)
+        try:
+            _verify_capture(parent, name, digest, len(before), published_stage=published_stages.get(name))
+        except FileNotFoundError:
+            # POSIX no-replace may link before unlinking. Reserve both names at full size.
+            slots = 2 if dirfd.posix_available() else 1
+            if count + slots > _BEFORE_STATE_MAX_ENTRIES or total + slots * len(before) > _BEFORE_STATE_MAX_BYTES:
+                raise BeforeStateCapacity("before-state capture store is at capacity") from None
+            try:
+                _publish_capture(parent, name, before)
+            except FileExistsError:
+                pass  # Another publisher won. Verify its bytes before binding the digest.
+            _verify_capture(parent, name, digest, len(before))
+
+        # Sync the name and all ancestors, including after a retry of an interrupted mkdir.
+        dirfd.fsync_directory(parent)
+        for ancestor, component, child in reversed(chain):
+            if not os.path.samestat(os.fstat(child), dirfd.stat_child(ancestor, component)):
+                raise JournalConflict("before-state directory changed")
+            dirfd.fsync_directory(ancestor)
+    return {"sha256": digest, "size_bytes": len(before)}
+
+
 def commit(
     target: Path,
     *,
@@ -230,6 +394,7 @@ def commit(
     metadata: dict[str, Any] | None = None,
     writer: Callable[[Path, bytes], None] | None = None,
     rollback: Callable[[], None] | None = None,
+    capture_before_state: bool = False,
 ) -> Decision:
     from .memory_cmd import _config_or_default
 
@@ -239,12 +404,17 @@ def commit(
         raise JournalConflict("a rollback callback needs a custom writer")
     if writer is not None and (applied or len(changes) != 1 or changes[0].after is None):
         raise JournalConflict("a custom writer needs one pending file write")
+    if capture_before_state and writer is None:
+        raise JournalConflict("before-state capture needs a pending custom write")
     config = _config_or_default(target)
     for change in changes:
         safe_path(target, change.path)
         pattern = read_only_pattern(change.path, config.read_only_paths)
         if pattern:
             raise ReadOnlyPath(f"{change.path}: read_only_paths pattern {pattern}")
+    # Reuse the held destination snapshot. A refused capture never reaches the writer.
+    # A crash can leave an unreferenced blob, which a later decision may verify and reuse.
+    before_state = _capture_before_state(target, changes[0].before) if capture_before_state else None
     stamp = datetime.now(timezone.utc)
     decision_id = f"{stamp:%Y%m%dT%H%M%SZ}-{kind}-{uuid.uuid4().hex[:8]}"
     directory = _directory(target, decision_id)
@@ -274,10 +444,15 @@ def commit(
         **asdict(decision),
         "status": "pending",
         "before_absent": [c.before is None for c in changes],
+        **({"before_state": before_state} if before_state is not None else {}),
     }
     store.write_json(directory / "decision.json", payload)
     store.fsync_dir(directory / "before")
     store.fsync_dir(directory)
+    if capture_before_state:
+        # The pending record must remain reachable even if this is the first journal write.
+        for ancestor in directory.relative_to(target).parents:
+            store.fsync_dir(target / ancestor)
     committed = {**payload, "status": "committed"}
     try:
         if applied:

@@ -111,6 +111,33 @@ def test_search_payload_shape_is_unchanged_and_score_is_float(tmp_path: Path):
     assert isinstance(match["score"], float) and match["score"] > 0
 
 
+def test_search_orders_equal_scores_by_posix_path_under_nested_roots(tmp_path: Path):
+    for rel in (
+        "memory/cards/nested/keep/z.md",
+        "memory/cards/nested/keep/deeper/a.md",
+        "memory/cards/nested/keep/skip/ignored.md",
+        "memory/cards/nested/other/ignored.md",
+    ):
+        path = tmp_path / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("---\ntitle: Same title\n---\nmatching text\n", encoding="utf-8")
+    care = memory_cmd.MemoryCareConfig(
+        card_roots=("memory/cards/nested", "memory/cards/nested/keep"),
+        include_paths=(r"memory\cards\nested\keep",),
+        exclude_paths=("memory/cards/nested/keep/skip",),
+    )
+
+    payload = memory_cmd.search_cards_payload(tmp_path, "matching", config=care)
+
+    assert payload["match_count"] == 2
+    assert [match["path"] for match in payload["matches"]] == [
+        "memory/cards/nested/keep/deeper/a.md",
+        "memory/cards/nested/keep/z.md",
+    ]
+    first, second = payload["matches"]
+    assert first["score"] == second["score"]
+
+
 def test_search_text_output_prints_score_to_two_decimals(tmp_path: Path, capsys):
     _card(tmp_path, "net.md", "Networking", "vlan trunking notes")
     assert memory_cmd.search(target=tmp_path, query="vlan") == 0
@@ -272,6 +299,19 @@ def test_vocabulary_build_scores_match_a_full_build():
     partial = memory_bm25.Bm25Index.build(texts, vocabulary={"restic", "backup"})
     assert partial.scores("restic backup") == full.scores("restic backup")
     assert set(partial.postings) == {"restic", "backup"}
+
+
+def test_mixed_corpus_vocabulary_build_keeps_raw_scores_and_lengths():
+    texts = ["", "CAFÉ café retrieval!", "retrieval café filler filler", "unrelated", "Retrieval"]
+    query = "café retrieval missing café"
+    terms = ["café", "retrieval", "missing"]
+
+    full = memory_bm25.Bm25Index.build(texts)
+    partial = memory_bm25.Bm25Index.build(texts, vocabulary=terms)
+
+    assert partial.doc_lengths == full.doc_lengths == (0, 3, 4, 1, 1)
+    assert partial.scores(query) == full.scores(query)
+    assert set(partial.postings) == {"café", "retrieval"}
 
 
 def test_control_only_prompt_recalls_nothing_and_skips_the_cwd_fallback(wired_with_hub, monkeypatch):

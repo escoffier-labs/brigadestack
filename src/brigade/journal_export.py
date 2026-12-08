@@ -112,7 +112,7 @@ def _validated_events(run_dir: Path, run_id: str) -> list[run_journal.RunEvent]:
         for component in run_dir.parts[1:]:
             if component == "..":
                 # Every preceding component was opened no-follow, even if it
-                # is later cancelled. Never skip a symlink in link/../target.
+                # is later canceled. Never skip a symlink in link/../target.
                 if components:
                     components.pop()
                     descriptors.pop()

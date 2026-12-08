@@ -549,7 +549,7 @@ def _derive_merge_provenance(after: str, sources: list[dict[str, Any]], survivor
             return after
         if not all(labelled):
             raise ProposalError(
-                "mixed declared-label and unlabelled merge requires separate content trust review; use supersede"
+                "mixed declared-label and unlabeled merge requires separate content trust review; use supersede"
             )
         # Admission limits both inputs to consistent reviewed/verified labels.
         # A transformed legacy body can retain at most reviewed trust.

@@ -233,6 +233,9 @@ def _tool_pack_health(target: Path) -> dict[str, Any]:
 
 
 def pack_list(*, target: Path, json_output: bool = False, limit: int = 20) -> int:
+    if limit < 0:
+        print("error: --limit must be a non-negative integer", file=sys.stderr)
+        return 2
     target = target.expanduser().resolve()
     packs = _tool_packs(target)[:limit]
     payload = {"target": str(target), "packs": packs, "pack_count": len(packs)}

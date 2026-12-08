@@ -6,7 +6,7 @@ probing existence. A live process outside the caller's console answers
 ``ERROR_INVALID_PARAMETER`` (87), which reads exactly like "no such process" and
 used to let a second writer judge a live lock holder stale (issue #2287).
 
-The same lock path needs two more Windows behaviours (issue #2747). NTFS refuses
+The same lock path needs two more Windows behaviors (issue #2747). NTFS refuses
 to rename a directory while any handle to a file inside it is open, even one
 opened with ``FILE_SHARE_DELETE``, and ``runguard`` releases a lock by renaming
 its directory while waiters poll ``pid`` and ``owner.json`` inside it. So those
@@ -250,7 +250,7 @@ def delete_file_sharing_readers(path: Path | str) -> bool:
     reader that opened it through :func:`open_shared_delete` no longer keeps the
     directory entry occupied. Returns ``False`` when this Windows build or
     filesystem does not support that, in which case nothing was removed and the
-    caller falls back to its earlier behaviour. The reparse point itself is
+    caller falls back to its earlier behavior. The reparse point itself is
     opened, so deleting a link removes the link rather than its target.
     """
     target = Path(path)

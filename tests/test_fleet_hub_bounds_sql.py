@@ -2,11 +2,16 @@
 
 from __future__ import annotations
 
+import html
+import re
 import time
+from collections import Counter
+from datetime import datetime, timezone
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
-from brigade import fleet_hub, fleet_hub_grokbot, fleet_hub_http, fleet_hub_status
+from brigade import fleet_dashboard, fleet_hub, fleet_hub_grokbot, fleet_hub_http, fleet_hub_status
 from tests.test_fleet_cloud import (
     FEED_NODE,
     WORKER_NODE,
@@ -15,7 +20,7 @@ from tests.test_fleet_cloud import (
     _grokbot_enqueue,
     conn as conn,
 )
-from tests.test_fleet_dashboard import _bearer, _request, hub as hub
+from tests.test_fleet_dashboard import _bearer, _event, _request, hub as hub
 
 
 def test_next_board_offset_never_passes_the_endpoint_maximum():
@@ -53,6 +58,148 @@ def test_board_page_at_the_maximum_offset_emits_no_next_link(hub, monkeypatch):
         assert status == 200
         assert 'class="fleet-more"' not in page
         assert "offset=1000200" not in page
+
+
+@pytest.fixture
+def machine_card_boundary(hub, monkeypatch):
+    # Reach and cross the same HTTP clamp without building a million cards.
+    monkeypatch.setattr(fleet_hub_status, "BOARD_OFFSET_MAX", 3)
+    monkeypatch.setattr(fleet_dashboard, "MACHINE_CARD_LIMIT", 2)
+    unread = {f"board-unread-{index}": 1 for index in range(7)}
+    monkeypatch.setattr(
+        fleet_hub_http.fleet_hub_messages, "unread_counts", lambda _conn, *, storage_policy=None: unread
+    )
+    stamp = "2026-01-01T00:00:00Z"
+    expires = time.time() + 3600
+    db = fleet_hub.open_db(hub[2])
+    try:
+        db.executemany(
+            "INSERT INTO claims "
+            "(target, owner_node, holder_token, acquired_at, renewed_at, ttl_seconds, expires_at) "
+            "VALUES (?, ?, 'test-holder-token', ?, ?, 3600, ?)",
+            [(f"repo-{index}", f"board-claim-{index}", stamp, stamp, expires) for index in range(7)],
+        )
+        db.executemany(
+            "INSERT INTO claim_fences (target, generation) VALUES (?, 1)", [(f"repo-{i}",) for i in range(7)]
+        )
+        db.commit()
+    finally:
+        db.close()
+    return hub
+
+
+@pytest.mark.parametrize(
+    "node,request_query,first_card,card_count,next_query",
+    [
+        ("unread", "", "unread-0", 2, "offset=0&unread_offset=2&unread_only=1&claim_offset=0"),
+        (
+            "unread",
+            "unread_only=1&unread_offset=2",
+            "unread-2",
+            1,
+            "offset=0&unread_offset=3&unread_only=1&claim_offset=0",
+        ),
+        ("unread", "unread_only=1&unread_offset=3", "unread-3", 2, None),
+        ("claim", "", "claim-0", 2, "offset=0&unread_offset=0&claim_offset=2&claim_only=1"),
+        ("claim", "claim_only=1&claim_offset=2", "claim-2", 1, "offset=0&unread_offset=0&claim_offset=3&claim_only=1"),
+        (
+            "board",
+            "claim_only=1&claim_offset=1&unread_offset=9",
+            "claim-1",
+            2,
+            "offset=0&claim_offset=3&unread_offset=3&claim_only=1",
+        ),
+        ("claim", "claim_only=1&claim_offset=3", "claim-3", 2, None),
+        (
+            "board",
+            "unread_only=1&unread_offset=3",
+            "unread-3",
+            2,
+            "offset=0&unread_offset=3&unread_exhausted=1&claim_offset=0&claim_only=1",
+        ),
+        (
+            "board",
+            "claim_only=1&claim_offset=3",
+            "claim-3",
+            2,
+            "offset=0&unread_offset=0&claim_offset=3&claim_exhausted=1&unread_only=1",
+        ),
+        ("board", "claim_only=1&claim_offset=3&unread_offset=3&unread_exhausted=1", "claim-3", 2, None),
+        ("board", "unread_only=1&claim_offset=3&unread_offset=3&claim_exhausted=1", "unread-3", 2, None),
+    ],
+)
+def test_machine_card_continuations_respect_board_offset_cap(
+    machine_card_boundary, node, request_query, first_card, card_count, next_query
+):
+    filters = f"node={node}&all=1&sort=state"
+    status, _headers, page = _request(
+        machine_card_boundary, "GET", f"/view/machines?{filters}&{request_query}", headers=_bearer()
+    )
+    assert status == 200
+    assert f'data-node="board-{first_card}"' in page
+    assert page.count('class="machine-card"') == card_count
+    match = re.search(r'class="fleet-more"><a href="([^"]+)"', page)
+    if next_query is None:
+        assert match is None, html.unescape(match[1]) if match else ""
+    else:
+        assert match is not None
+        next_url = urlsplit(html.unescape(match[1]))
+        assert next_url.path == "/view/machines"
+        assert parse_qs(next_url.query) == parse_qs(f"{filters}&{next_query}")
+
+
+def test_capped_machine_card_streams_leave_a_continuation_for_events(machine_card_boundary, monkeypatch):
+    monkeypatch.setattr(fleet_hub_status, "board_machine_page", lambda *_args, **_kwargs: (set(), [], True))
+    status, _headers, page = _request(
+        machine_card_boundary,
+        "GET",
+        "/view/machines?node=board&claim_only=1&claim_offset=3&unread_offset=3&unread_exhausted=1",
+        headers=_bearer(),
+    )
+    assert status == 200
+    match = re.search(r'class="fleet-more"><a href="([^"]+)"', page)
+    assert match is not None
+    next_url = urlsplit(html.unescape(match[1]))
+    assert next_url.path == "/view/machines"
+    assert parse_qs(next_url.query) == parse_qs(
+        "node=board&offset=3&claim_offset=3&claim_exhausted=1&unread_offset=3&unread_exhausted=1"
+    )
+
+
+@pytest.mark.parametrize("with_unread", [True, False], ids=["mixed", "claims"])
+def test_machine_card_continuation_walk_does_not_repeat_cards(machine_card_boundary, monkeypatch, with_unread):
+    monkeypatch.setattr(fleet_hub_status, "BOARD_LIMIT", 2)
+    if not with_unread:
+        monkeypatch.setattr(
+            fleet_hub_http.fleet_hub_messages, "unread_counts", lambda _conn, *, storage_policy=None: {}
+        )
+    event_nodes = [f"00000000-0000-4000-8000-{index:012d}" for index in range(3)]
+    stamp = datetime.now(timezone.utc).isoformat()
+    events = [
+        _event(node, f"event-{index}", 1, "run.dispatch.observed", repo="events", harness="codex", ts=stamp)
+        for index, node in enumerate(event_nodes)
+    ]
+    status, _headers, body = _request(machine_card_boundary, "POST", "/events", headers=_bearer(), body=events)
+    assert status == 200, body
+
+    path = "/view/machines?all=1"
+    visited = set()
+    rendered = Counter()
+    while path:
+        assert path not in visited, f"repeated continuation: {path}"
+        visited.add(path)
+        status, _headers, page = _request(machine_card_boundary, "GET", path, headers=_bearer())
+        assert status == 200
+        cards = re.findall(r'data-node="([^"]+)"', page)
+        assert 1 <= len(cards) <= 2
+        rendered.update(cards)
+        match = re.search(r'class="fleet-more"><a href="([^"]+)"', page)
+        path = html.unescape(match[1]) if match else ""
+
+    expected = Counter(event_nodes + [f"board-claim-{index}" for index in range(5)])
+    if with_unread:
+        expected.update(f"board-unread-{index}" for index in range(5))
+    assert rendered == expected
 
 
 def _insert_lease(conn, lease_id, *, expires_at, released_at=None, admitted_at="2026-01-01T00:00:00Z"):

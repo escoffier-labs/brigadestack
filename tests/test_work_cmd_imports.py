@@ -2893,6 +2893,43 @@ def test_work_import_plan_previews_promoted_task(tmp_path, monkeypatch, capsys):
     assert payload["guidance"] == list(work_cmd.TASK_TEMPLATES["bugfix"]["guidance"])
 
 
+@pytest.mark.parametrize("json_output", [False, True])
+def test_work_import_validate_reports_invalid_utf8(tmp_path, capsys, json_output):
+    import_file = tmp_path / "invalid-utf8.jsonl"
+    import_file.write_bytes(b"\xff\n")
+    argv = ["work", "import", "validate", str(import_file)]
+    if json_output:
+        argv.append("--json")
+
+    assert cli.main(argv) == 1
+    captured = capsys.readouterr()
+    assert captured.err == ""
+    assert "Traceback" not in captured.out
+    if json_output:
+        payload = json.loads(captured.out)
+        assert payload["valid"] is False
+        assert payload["records"] == 0
+        assert len(payload["errors"]) == 1
+        error = payload["errors"][0]
+    else:
+        assert "records: 0" in captured.out
+        error = captured.out
+    assert "invalid UTF-8" in error
+    assert str(import_file) in error
+
+
+def test_work_import_validate_accepts_non_ascii_utf8(tmp_path, capsys):
+    import_file = tmp_path / "utf8.jsonl"
+    record = {"text": "Review café résumé — नमस्ते", "kind": "task", "source": "scanner"}
+    import_file.write_bytes((json.dumps(record, ensure_ascii=False) + "\n").encode("utf-8"))
+
+    assert cli.main(["work", "import", "validate", str(import_file), "--json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["valid"] is True
+    assert payload["records"] == 1
+    assert payload["errors"] == []
+
+
 def test_work_import_validate_reports_schema_errors(tmp_path, capsys):
     import_file = tmp_path / "bad-imports.jsonl"
     import_file.write_text('{"kind":"nope","metadata":[]}\nnot-json\n')
@@ -3644,6 +3681,44 @@ def test_work_import_triage_groups_pending_imports(tmp_path, monkeypatch, capsys
     assert payload["groups"]["slack"]["decision"][0]["text"] == "Check chat decision"
 
 
+def test_work_import_list_cli_filters_context_records(tmp_path, capsys):
+    context = {"id": "context-1", "kind": "context", "status": "pending", "text": "Review imported context"}
+    task = {"id": "task-1", "kind": "task", "status": "pending", "text": "Review pending task"}
+    inbox = tmp_path / ".brigade" / "work" / "imports" / "inbox.jsonl"
+    inbox.parent.mkdir(parents=True)
+    inbox.write_text(f"{json.dumps(context)}\n{json.dumps(task)}\n", encoding="utf-8")
+
+    assert cli.main(["work", "import", "list", "--target", str(tmp_path), "--kind", "context", "--json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["imports"] == [context]
+
+
+def test_work_import_list_cli_rejects_unknown_kind(tmp_path, capsys):
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["work", "import", "list", "--target", str(tmp_path), "--kind", "unknown", "--json"])
+
+    assert exc.value.code == 2
+    assert "invalid choice" in capsys.readouterr().err
+
+
+def test_work_import_triage_cli_filters_context_records(tmp_path, capsys):
+    context = {"id": "context-1", "kind": "context", "status": "pending", "text": "Review imported context"}
+    task = {"id": "task-1", "kind": "task", "status": "pending", "text": "Review pending task"}
+    inbox = tmp_path / ".brigade" / "work" / "imports" / "inbox.jsonl"
+    inbox.parent.mkdir(parents=True)
+    inbox.write_text(f"{json.dumps(context)}\n{json.dumps(task)}\n", encoding="utf-8")
+    triage = ["work", "import", "triage", "--target", str(tmp_path), "--json", "--kind"]
+
+    assert cli.main([*triage, "context"]) == 0
+    groups = json.loads(capsys.readouterr().out)["groups"]
+    assert [item["id"] for kinds in groups.values() for items in kinds.values() for item in items] == ["context-1"]
+
+    with pytest.raises(SystemExit) as exc:
+        cli.main([*triage, "unknown"])
+    assert exc.value.code == 2
+    assert "invalid choice" in capsys.readouterr().err
+
+
 def test_work_import_list_and_triage_filter_by_metadata(tmp_path, monkeypatch, capsys):
     _init_git_repo(tmp_path)
     monkeypatch.setattr(
@@ -3698,6 +3773,27 @@ def test_work_import_list_and_triage_filter_by_metadata(tmp_path, monkeypatch, c
     payload = json.loads(capsys.readouterr().out)
     assert payload["counts"]["total"] == 1
     assert payload["groups"]["handoff-ingest"]["task"][0]["text"] == "Repair route skip"
+
+
+def test_work_import_list_filters_by_source_before_limit(tmp_path, monkeypatch, capsys):
+    _init_git_repo(tmp_path)
+    for hour, source in ((8, "alpha"), (9, "beta")):
+        monkeypatch.setattr(
+            work_cmd.helpers,
+            "_now",
+            lambda hour=hour: datetime(2026, 5, 26, hour, 0, 0, tzinfo=timezone.utc),
+        )
+        assert work_cmd.import_add(target=tmp_path, text=f"Note from {source}", source=source) == 0
+    capsys.readouterr()
+
+    argv = ["work", "import", "list", "--target", str(tmp_path), "--limit", "1", "--json"]
+    assert cli.main(argv) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert [item["text"] for item in payload["imports"]] == ["Note from alpha"]
+
+    assert cli.main([*argv, "--source", "beta"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert [item["text"] for item in payload["imports"]] == ["Note from beta"]
 
 
 def test_work_import_promote_all_filters_by_source_and_kind(tmp_path, monkeypatch, capsys):
@@ -5939,3 +6035,32 @@ def test_import_dismiss_returns_bounded_error_on_inbox_lock_timeout(tmp_path, mo
     assert "error:" in captured.err
     assert "import inbox lock stayed busy" in captured.err
     assert "Traceback" not in captured.err
+
+
+@pytest.mark.parametrize("json_output", [False, True])
+def test_work_import_ingest_rejects_invalid_utf8_before_appending(tmp_path, capsys, json_output):
+    import_file = tmp_path / "invalid-utf8.jsonl"
+    import_file.write_bytes(b'{"text":"Keep this record","kind":"task"}\n')
+    argv = ["work", "import", "ingest", str(import_file), "--target", str(tmp_path)]
+    assert cli.main(argv) == 0
+    capsys.readouterr()
+    inbox = work_cmd.helpers._imports_path(tmp_path)
+    original = inbox.read_bytes()
+
+    import_file.write_bytes(b'{"text":"Do not append","kind":"task"}\n\xff\n')
+    if json_output:
+        argv.append("--json")
+    assert cli.main(argv) == 2
+    captured = capsys.readouterr()
+    if json_output:
+        assert captured.err == ""
+        payload = json.loads(captured.out)
+        assert payload["valid"] is False
+        assert payload["created"] == 0
+        assert len(payload["errors"]) == 1
+        assert "invalid UTF-8" in payload["errors"][0]
+    else:
+        assert captured.out == ""
+        assert "invalid UTF-8" in captured.err
+        assert "Traceback" not in captured.err
+    assert inbox.read_bytes() == original

@@ -24,7 +24,7 @@ symbol right now?" but not "what did this change do to the call graph?"
 - **Diff of two projections.** ActiveGraph's `compute_diff`
   (`activegraph/runtime/diff.py`) is a structural comparison of two resulting
   states with provenance stripped so equality is structural. GraphTrail's
-  projection is the code graph, so the analogue is a structural diff of two
+  projection is the code graph, so the analog is a structural diff of two
   indexed DBs.
 
 ## How it landed in GraphTrail

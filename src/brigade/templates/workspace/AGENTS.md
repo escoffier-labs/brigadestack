@@ -143,6 +143,8 @@ A typical day has two short cross-harness summaries plus a session-review pass a
 | Memory-care staleness scan | typical: quiet hours | `memory/cards/memory-care-staleness.md` |
 | Morning report | typical: `0 8 * * *` | `memory/cards/pipeline-standups.md` |
 
+These schedules are only typical. The workspace scheduler is the record of what actually runs and when.
+
 Standups summarize state already in memory. The memory scanner promotes durable findings *into* memory from the day's sessions. Memory care checks existing cards for stale facts. Run order: standup -> scanner -> overnight ingester sweeps -> memory-care scan -> morning report next day.
 
 Stagger frequent ingest jobs around updater windows. Avoid putting memory ingest, chat sweeps, crawler repair, and OpenClaw updates on the same minute.

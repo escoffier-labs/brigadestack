@@ -30,6 +30,8 @@ MAX_TTL_SECONDS = 3600
 MAX_DIRTY_PATHS = 64
 MAX_DIRTY_PATH_CHARS = 512
 MAX_DIRTY_JSON_BYTES = 32 * 1024
+REX_PRESENCE_FIELDS = ("rex_session", "rex_block", "rex_server")
+MAX_REX_PRESENCE_CHARS = 256
 MAX_OVERLAP_PATHS = 8
 MAX_PRESENCE_STDIN_BYTES = 1_048_576
 MAX_PRESENCE_ERROR_CHARS = 200
@@ -115,6 +117,7 @@ class SessionSnapshot:
     ttl_seconds: int = DEFAULT_TTL_SECONDS
     cloud_context: Mapping[str, object] | None = None
     provider_link: Mapping[str, str] | None | ProviderLinkState = ProviderLinkState.UNKNOWN
+    rex_metadata: Mapping[str, str] | None = None
 
 
 _IDENTITY_CACHE: dict[str, tuple[RepositoryIdentity, int | None]] = {}
@@ -219,7 +222,17 @@ def build_snapshot(
         dirty_paths=dirty.paths,
         dirty_truncated=dirty.truncated,
         ttl_seconds=_clamp_ttl(ttl_seconds),
+        rex_metadata=_rex_environment(),
     )
+
+
+def _rex_environment() -> dict[str, str] | None:
+    metadata = {}
+    for field in REX_PRESENCE_FIELDS:
+        value = os.environ.get(field.upper(), "")
+        if len(value) <= MAX_REX_PRESENCE_CHARS and value.strip() and not _contains_controls(value):
+            metadata[field] = value
+    return metadata or None
 
 
 def overlap_warnings(

@@ -14,12 +14,13 @@ from pathlib import Path
 
 import pytest
 
-from brigade import localio, verify_manifest_git
+from brigade import code_graph_delta, localio, receipt_signing, verify_manifest_git
 from brigade.cli import main
-from brigade.work_cmd import push_gate_hook, verify_gate, verify_push, verify_required, verify_runtime
+from brigade.work_cmd import push_gate_hook, verification, verify_gate, verify_push, verify_required, verify_runtime
 
 from tests.test_pre_push_hook import HELPER_TIMEOUT_SECONDS, _hook_shell
 from tests.test_verify_gate import DECLARATION, PREFIX, SELECTOR, _declaration, _git
+from tests.test_verify_required import configure, plan, write
 
 EXTRA_SELECTOR = "tests/test_other.py"
 
@@ -146,6 +147,74 @@ def test_verify_then_commit(push_repo, capsys):
     assert _single(push_repo, capsys) == (0, {"ref": "HEAD", "status": "ok", "reason": None, "remedy": None})
 
 
+@pytest.mark.parametrize("legacy", [True, False], ids=["legacy-receipt", "bounded-writer"])
+def test_writer_graph_output_preserves_exact_tree_evidence(push_repo, capsys, monkeypatch, legacy):
+    write(push_repo, "tests/a.py", "")
+    write(push_repo, SELECTOR, "")
+    configure(push_repo)
+    plan(push_repo, [SELECTOR])
+    base = _policy(push_repo, coverage=True)
+    argv = [*PREFIX, SELECTOR]
+    key = b"k" * 32
+    monkeypatch.setattr(receipt_signing, "load_key", lambda _: (key, receipt_signing.key_id(key)))
+    monkeypatch.setattr(verification, "_active_work_session_id", lambda _: "fixture-session")
+    monkeypatch.delenv("PYTEST_ADDOPTS", raising=False)
+    monkeypatch.delenv("PYTHONPATH", raising=False)
+    monkeypatch.delenv("PY", raising=False)
+    monkeypatch.setattr(verify_push, "_BUDGET_SECONDS", 2.0)
+    monkeypatch.setattr(code_graph_delta, "capture_before", lambda *args, **kwargs: {})
+    monkeypatch.setattr(
+        verify_runtime, "_run_verify_child_process", lambda *args, **kwargs: ("completed", 0, "1 passed in 0.01s\n", "")
+    )
+    # The deployed writer duplicated the escaped diff stream in its signed receipt and sidecar.
+    output = '{"path":"src.py","operation":"change","name":"\\u00e9"}\n' * 315_000
+
+    def graph(_target, run_dir, *_args, **_kwargs):
+        commands = {"diff": {"stdout": output, "stderr": "", "returncode": 0}}
+        delta = code_graph_delta._write_and_compact(run_dir, {"ok": True, "status": "ok", "commands": commands})
+        if legacy:
+            delta["commands"] = commands
+        return delta
+
+    # Verify the pinned base first, then write evidence for a distinct exact tree.
+    monkeypatch.setattr(code_graph_delta, "capture_after_and_diff", lambda *args, **kwargs: {})
+    assert verification.verify_run(target=push_repo, commands=[argv], reuse=False) == 0
+    monkeypatch.setattr(code_graph_delta, "capture_after_and_diff", graph)
+    write(push_repo, "src.py", "value = 2\n")
+    assert verification.verify_run(target=push_repo, commands=[argv], reuse=False) == 0
+    capsys.readouterr()
+    root = push_repo / ".brigade" / "work" / "verify-runs"
+    (path,) = [path for path in root.glob("*/receipt.json") if (path.parent / code_graph_delta.SIDECAR_NAME).is_file()]
+    receipt = json.loads(path.read_bytes())
+    assert receipt["gating"]["plan"]["base_commit"] == base
+    assert receipt["gating"]["plan"]["missing_files"] == []
+    assert receipt["gating"]["eligible"] is True
+    assert receipt["planned_commands"] == [shlex.join(argv)]
+    assert receipt["producer_work_session_id"] == "fixture-session"
+    if legacy:
+        assert path.stat().st_size > 18_000_000
+    else:
+        assert path.stat().st_size < 4 * 1024 * 1024
+        assert receipt["code_graph_delta"]["commands"]["diff"] == {
+            "stderr": "",
+            "stdout_in_sidecar": True,
+            "returncode": 0,
+        }
+    sidecar = path.parent / code_graph_delta.SIDECAR_NAME
+    assert json.loads(sidecar.read_bytes())["commands"]["diff"]["stdout"] == output
+    assert receipt["digests"]["logs"][sidecar.name] == localio.file_sha256(sidecar)
+    digest = localio.canonical_json_digest(receipt, exclude_keys={"digests"})
+    assert receipt["digests"]["receipt_sha256"] == digest
+    assert receipt["digests"]["signature"] == receipt_signing.sign(digest, key)
+    before = localio.file_sha256(path)
+    _commit(push_repo)
+    assert _tree(push_repo) == receipt["tree_fingerprint"]
+    assert _single(push_repo, capsys)[1]["status"] == "ok"
+    code, [result] = _check(push_repo, capsys, "--ref", base)
+    assert (code, result["status"]) == (0, "ok")
+    assert localio.file_sha256(path) == before
+
+
 def test_commit_changes_verified_tree(push_repo, capsys):
     _policy(push_repo)
     _receipt(push_repo, _tree(push_repo))
@@ -153,7 +222,7 @@ def test_commit_changes_verified_tree(push_repo, capsys):
     _commit(push_repo)
     code, result = _single(push_repo, capsys)
     assert (code, result["status"]) == (1, "missing_receipt")
-    assert "tests/test_example.py" in result["remedy"]
+    assert verify_gate.REQUIRED_TEST_FILES_PLACEHOLDER in result["remedy"]
     assert "brigade work verify required --worktree" in result["remedy"]
 
 
@@ -316,8 +385,6 @@ def test_intake_refusal_has_no_tree_evidence(push_repo, capsys, newer, older_pas
 
 
 def test_writer_intake_refusal_is_ignored_for_the_pushed_tree(push_repo, capsys):
-    from brigade.work_cmd import verification
-
     _policy(push_repo)
     tree = _tree(push_repo)
     older = _receipt(push_repo, tree)
@@ -471,7 +538,7 @@ def test_rejects_ineligible_command(push_repo, capsys, argv, passed, reason):
     code, result = _single(push_repo, capsys)
     assert (code, result["status"]) == (1, "rejected")
     assert reason in result["reason"]
-    assert json.dumps([*PREFIX, "tests/test_example.py"]) in result["remedy"]
+    assert json.dumps([*PREFIX, verify_gate.REQUIRED_TEST_FILES_PLACEHOLDER]) in result["remedy"]
 
 
 def test_rejection_prefers_latest_required_check(push_repo, capsys):
@@ -768,6 +835,139 @@ def test_malformed_receipt_only_blocks_when_it_could_decide(push_repo, capsys, n
         assert "malformed" in result["reason"] and result["remedy"].startswith("mv -- ")
 
 
+@pytest.mark.parametrize(
+    ("problem", "expected", "reason"),
+    [
+        ("required-failure", (1, "rejected"), "An earlier run had passed"),
+        ("different-policy", (1, "rejected"), "An earlier run had passed"),
+        ("unconfirmed-plan", (3, "indeterminate"), "planned"),
+        ("trailing-data", (3, "indeterminate"), "malformed"),
+        ("truncated", (3, "indeterminate"), "malformed"),
+        ("invalid-escape", (3, "indeterminate"), "malformed"),
+        ("duplicate-status", (3, "indeterminate"), "malformed"),
+        ("unreadable", (3, "indeterminate"), "could not be read"),
+        ("non-regular", (3, "indeterminate"), "not a regular file"),
+        ("oversized", (3, "indeterminate"), "size limit"),
+        ("scan-budget", (3, "indeterminate"), "size limit"),
+        ("decode-budget", (3, "indeterminate"), "decoding limits"),
+        ("large-non-graph-field", (3, "indeterminate"), "outside the graph delta"),
+    ],
+)
+def test_legacy_graph_receipt_failures_are_not_ignored(push_repo, capsys, monkeypatch, problem, expected, reason):
+    _policy(push_repo)
+    tree = _tree(push_repo)
+    _receipt(push_repo, tree)
+    path = _receipt(push_repo, tree, second=2, status="failed" if problem == "required-failure" else "completed")
+    data = json.loads(path.read_bytes())
+    data["code_graph_delta"] = {"commands": {"diff": {"stdout": " " * 8192}}}
+    if problem == "different-policy":
+        data["gating"]["declaration_sha256"] = "f" * 64
+    if problem == "unconfirmed-plan":
+        data["planned_commands"] = [shlex.join([*PREFIX, EXTRA_SELECTOR])]
+    if problem == "large-non-graph-field":
+        data["gating"]["extension"] = "x" * 4096
+    raw = json.dumps(data).encode()
+    if problem == "trailing-data":
+        raw += b"{}"
+    elif problem == "truncated":
+        raw = raw[:-1]
+    elif problem == "invalid-escape":
+        raw = raw.replace(b" " * 8192, b" " * 8192 + b"\\x")
+    elif problem == "duplicate-status":
+        raw = b'{"status":"failed", ' + raw[1:]
+    path.write_bytes(raw)
+    monkeypatch.setattr(verify_push, "_RECEIPT_BYTES", 4096)
+    if problem == "oversized":
+        monkeypatch.setattr(verify_push, "_LEGACY_RECEIPT_BYTES", len(raw) - 1)
+    elif problem == "scan-budget":
+        unrelated = _receipt(push_repo, "f" * len(tree), second=3)
+        other = json.loads(unrelated.read_bytes())
+        other["code_graph_delta"] = data["code_graph_delta"]
+        unrelated.write_text(json.dumps(other), encoding="utf-8")
+        monkeypatch.setattr(verify_push, "_LEGACY_SCAN_BYTES", len(raw) + unrelated.stat().st_size - 1)
+    elif problem == "decode-budget":
+        monkeypatch.setattr(verify_push, "_LEGACY_JSON_ITEMS", 1)
+    elif problem == "unreadable":
+        real_open = type(path).open
+
+        def open_receipt(self, *args, **kwargs):
+            if self == path:
+                raise PermissionError("receipt read denied")
+            return real_open(self, *args, **kwargs)
+
+        monkeypatch.setattr(type(path), "open", open_receipt)
+    elif problem == "non-regular":
+        path.unlink()
+        path.mkdir()
+    code, result = _single(push_repo, capsys)
+    assert (code, result["status"]) == expected
+    assert reason in result["reason"]
+
+
+def test_legacy_scan_never_reads_past_budget(push_repo, capsys, monkeypatch):
+    _policy(push_repo)
+    tree = _tree(push_repo)
+    paths = {}
+    for second in range(1, 5):
+        path = _receipt(push_repo, tree, second=second)
+        data = json.loads(path.read_bytes())
+        data["code_graph_delta"] = {"commands": {"diff": {"stdout": "x" * 8192}}}
+        path.write_text(json.dumps(data), encoding="utf-8")
+        paths[path] = 0
+
+    newest = sorted(paths, reverse=True)
+    budget = sum(path.stat().st_size for path in newest[:2])
+    monkeypatch.setattr(verify_push, "_RECEIPT_BYTES", 4096)
+    monkeypatch.setattr(verify_push, "_LEGACY_SCAN_BYTES", budget)
+    real_open = Path.open
+
+    class Tracked:
+        def __init__(self, path, stream):
+            self.path = path
+            self.stream = stream
+
+        def __enter__(self):
+            self.stream.__enter__()
+            return self
+
+        def __exit__(self, *args):
+            return self.stream.__exit__(*args)
+
+        def fileno(self):
+            return self.stream.fileno()
+
+        def read(self, size):
+            data = self.stream.read(size)
+            paths[self.path] += len(data)
+            return data
+
+    def open_receipt(path, *args, **kwargs):
+        stream = real_open(path, *args, **kwargs)
+        return Tracked(path, stream) if path in paths else stream
+
+    monkeypatch.setattr(Path, "open", open_receipt)
+    _single(push_repo, capsys)
+    assert sum(paths.values()) == budget
+    assert [paths[path] for path in newest[2:]] == [0, 0]
+
+
+def test_receipt_store_scan_error_cannot_be_treated_as_empty(push_repo, capsys, monkeypatch):
+    _policy(push_repo)
+    receipt = _receipt(push_repo, _tree(push_repo))
+    store = receipt.parent.parent
+    real_scandir = os.scandir
+
+    def scandir(path):
+        if path == store:
+            raise FileNotFoundError("receipt store disappeared during the scan")
+        return real_scandir(path)
+
+    monkeypatch.setattr(os, "scandir", scandir)
+    code, result = _single(push_repo, capsys)
+    assert (code, result["status"]) == (3, "indeterminate")
+    assert "disappeared during the scan" in result["reason"]
+
+
 def test_run_directory_without_receipt_is_not_evidence(push_repo, capsys, monkeypatch):
     _policy(push_repo)
     tree = _tree(push_repo)
@@ -859,6 +1059,24 @@ def test_receipt_read_checks_deadline_after_open(push_repo, monkeypatch):
         return UnreadStream()
 
     monkeypatch.setattr(type(path), "open", slow_open)
+    with pytest.raises(verify_push._Indeterminate, match="two-second time limit"):
+        receipts._load(path.parent.name)
+
+
+def test_legacy_receipt_reader_checks_deadline_between_chunks(push_repo, monkeypatch):
+    path = _receipt(push_repo, _tree(push_repo))
+    receipts = verify_push._Receipts(push_repo, time.monotonic() + 2)
+    monkeypatch.setattr(verify_push, "_RECEIPT_BYTES", 32)
+    monkeypatch.setattr(verify_push, "_LEGACY_READ_CHUNK", 16)
+
+    class ExpiringStream(io.BufferedReader):
+        def read(self, size):
+            if size == 16:
+                monkeypatch.setattr(verify_push, "monotonic", lambda: receipts.deadline)
+            return super().read(size)
+
+    real_open = Path.open
+    monkeypatch.setattr(Path, "open", lambda self, *args, **kwargs: ExpiringStream(real_open(self, *args, **kwargs)))
     with pytest.raises(verify_push._Indeterminate, match="two-second time limit"):
         receipts._load(path.parent.name)
 
@@ -1758,3 +1976,23 @@ def test_declared_env_assignment_is_ambiguous():
     invocation = verify_push._Invocation()
     assert verify_push._required_identity(prefix, prefix, windows=False, invocation=invocation) == "ambiguous"
     assert invocation.variables == {"PY"}
+
+
+def test_remedy_without_declaration_shows_command_placeholder(tmp_path):
+    policy = verify_gate._GatePolicy("audit_only", "audit_only")
+    plain = verify_push._remedy(tmp_path, policy, {})
+    fresh = verify_push._remedy(tmp_path, policy, {}, fresh=True)
+    assert plain.endswith(" --command '<your test command>'")
+    assert fresh == plain + " --no-reuse"
+    assert "tests/test_example.py" not in plain
+    assert "--argv-json" not in plain
+
+
+def test_remedy_with_declaration_shows_prefix_and_placeholder(tmp_path):
+    policy = verify_gate._GatePolicy("required_check", "ok", tuple(PREFIX), needs_arguments=True)
+    remedy = verify_push._remedy(tmp_path, policy, {})
+    assert json.dumps([*PREFIX, verify_gate.REQUIRED_TEST_FILES_PLACEHOLDER]) in remedy
+    assert "brigade work verify required --worktree" in remedy
+    planned = verify_push._remedy(tmp_path, policy, {}, argv=[*PREFIX, "tests/test_real.py"])
+    assert json.dumps([*PREFIX, "tests/test_real.py"]) in planned
+    assert verify_gate.REQUIRED_TEST_FILES_PLACEHOLDER not in planned

@@ -580,6 +580,12 @@ Repeat `--exclude-scope <scope>` to omit exact scope names, such as `collection:
 
 Use this when importing a vault into a collection the workspace also reads: exclude that collection from the mirror to avoid duplicate notes in the vault. The importer already skips mirror folders. Exclusions apply only to mirror output and do not change read scopes or the replica. Supersession remains scoped, and retired cards stay omitted.
 
+Retirement applies to one card. If you retire a successor, search and mirror
+can show its predecessor again if it is still eligible under the usual
+visibility and trust rules. To close the topic, explicitly retire the relevant
+live cards. To withdraw a mistaken reviewed supersession, use a reviewed
+rollback while its revisions still match.
+
 `--dry-run` plans writes and deletions without changing the destination. Text and `--json` reports include `excluded_scopes` (the text label is `excluded scopes`) and the skipped card count under `excluded-scope`. Excluded cards are counted once under that reason, even if also retired or withheld.
 
 

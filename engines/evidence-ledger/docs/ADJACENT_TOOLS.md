@@ -21,7 +21,7 @@ brigade-evidence is different:
 
 Each source system is best at its native domain:
 
-- Built-in `brigade-evidence crawl sessions`: Codex, Claude, Pi, OpenClaw, OpenCode, Hermes, Cursor, and Grok local history
+- Built-in `brigade-evidence crawl sessions`: Codex, Claude, Pi, OpenClaw, OpenCode, Hermes, Cursor, Grok, and Antigravity CLI local history
 - `brigade-evidence crawl docs/files/html/json/jsonl/gitlog`: wrappers around the external `sourceharvest` binary for local files, Markdown, HTML, JSON, JSONL, and git history
 - `discrawl`: Discord messages
 - `gitcrawl`: GitHub issues and pull requests

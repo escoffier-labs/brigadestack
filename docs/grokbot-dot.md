@@ -402,7 +402,7 @@ With hub memory on (`mode = "read"` or `"sync"`), hits come from the hub only:
   returns another writer's unreviewed card, a pending, flagged or private
   version or a retired head, never uses the host node credential (or an admin
   token in its slot) and never answers from the replica. Local workspace cards
-  come back apart, in `local_matches`, labelled `source: "local"`. An
+  come back apart, in `local_matches`, labeled `source: "local"`. An
   unavailable or refusing hub leaves `matches` empty with a
   `hub_search_unavailable` or `hub_search_refused` warning.
 - A host with hub memory on and no `[memory_hub]` has no memory hub for Dot and

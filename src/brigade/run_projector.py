@@ -29,8 +29,7 @@ from brigade import run_checkpoint, run_events, run_journal
 PROJECTOR_VERSION: int = 8
 
 # Field ownership over the run.json contract. Every current run.json key is
-# in exactly one of these two sets; see the ownership inventory in
-# docs/phase-568-slice-3-run-projector.md.
+# in exactly one of these two sets.
 DERIVED_FIELDS: frozenset[str] = frozenset(
     {
         "status",

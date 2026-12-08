@@ -694,7 +694,234 @@ def test_status_show_reads_intents_and_receipts(apply_target, capsys):
     assert cli.main(["work", "dispatch-show", result["dispatch_id"], "--target", str(apply_target), "--json"]) == 0
     (session,) = json.loads(capsys.readouterr().out)["sessions"]
     assert session["intents"][0]["state"] == "completed"
-    assert session["events"][-1]["payload"]["state"] == "completed"
+    assert [event for event in session["events"] if event["event_type"] == "work.dispatch.intent"][-1]["payload"][
+        "state"
+    ] == "completed"
+
+
+@requires_dispatch_apply
+def test_dispatch_show_reconstructs_an_apply_from_its_event_log_and_plan_receipt(apply_target, capsys, tmp_path):
+    result = _apply(apply_target, capsys)
+    source = apply_target / ".brigade" / "dispatch" / result["dispatch_id"]
+    session = json.loads((source / "session.json").read_text())
+    (intent,) = _intents(apply_target)
+    target = tmp_path / "receipt-only"
+    directory = target / ".brigade" / "dispatch" / source.name
+    directory.mkdir(parents=True)
+    complete_lines = (source / "events.jsonl").read_bytes().splitlines()
+    plan_line_bytes = [
+        len(line) + 1 for line in complete_lines if json.loads(line)["event_type"] == "work.dispatch.planned"
+    ]
+    assert len(plan_line_bytes) == 1
+    assert max(plan_line_bytes) <= 1024
+    (directory / "plan.receipt.json").write_bytes((source / "plan.receipt.json").read_bytes())
+    log = b"\n".join(complete_lines) + b'\n{"sequence":'
+    (directory / "events.jsonl").write_bytes(log)
+
+    assert cli.main(["work", "dispatch-show", source.name[:20], "--target", str(target), "--json"]) == 0
+    (shown,) = json.loads(capsys.readouterr().out)["sessions"]
+    assert shown["plan"] == result["plan"]
+    for key in ("dispatch_id", "created_at", "base_sha", "plan_digest", "finished_at"):
+        assert shown["session"][key] == session[key]
+    (replayed,) = shown["intents"]
+    for key in ("intent_id", "attempt_no", "task_item_revision", "claimed_item_revision", "seat", "state", "state_seq"):
+        assert replayed[key] == intent[key]
+    assert "worktree" not in replayed and "run_dir" not in replayed
+    assert "diff_stat" not in replayed["terminal"]["changes"]
+    assert [
+        event["payload"]["state"] for event in shown["events"] if event["event_type"] == "work.dispatch.intent"
+    ] == ["planned", "claimed", "workspace_ready", "workspace_ready", "launching", "running", "completed"]
+    assert (directory / "events.jsonl").read_bytes() == log
+
+
+def test_dispatch_show_replays_legacy_digest_only_plan_reference(tmp_path):
+    from brigade.work_cmd import dispatch_state as store
+
+    directory = tmp_path / "dispatch-legacy"
+    directory.mkdir()
+    digest = "a" * 64
+    store.event(directory, "work.dispatch.planned", {"dispatch_id": directory.name, "plan_digest": digest})
+    shown = store._show(directory)
+    assert shown["session"]["plan_digest"] == digest
+    assert shown["plan"] == {"plan_digest": digest}
+    assert shown["plan_receipt_status"] == "missing-or-legacy"
+    assert shown["intents"] == []
+
+
+@pytest.mark.parametrize(
+    ("boolean_cap", "revision"),
+    [(True, 2), (False, None), (False, "legacy")],
+    ids=["roster-boolean-cap", "null-task-revision", "text-task-revision"],
+)
+@requires_dispatch_apply
+def test_dispatch_show_preserves_planner_values(apply_target, capsys, boolean_cap, revision):
+    if boolean_cap:
+        roster = apply_target / ".brigade" / "roster.toml"
+        roster.write_text(roster.read_text().replace("max_workers = 3", "max_workers = true"))
+    tasks = _tasks(apply_target, [["base.txt"]])
+    tasks[0]["item_revision"] = revision
+    work_cmd._write_task_ledger(apply_target, {"version": 2, "tasks": tasks, "edges": []})
+    result = _apply(apply_target, capsys, "--batch-size", "0")
+    if boolean_cap:
+        assert result["plan"]["cap"] is True
+    assert result["plan"]["candidates"][0]["task_item_revision"] == revision
+    directory = apply_target / ".brigade" / "dispatch" / result["dispatch_id"]
+    (directory / "plan.json").unlink()
+    (directory / "session.json").unlink()
+
+    assert cli.main(["work", "dispatch-show", directory.name, "--target", str(apply_target), "--json"]) == 0
+    (shown,) = json.loads(capsys.readouterr().out)["sessions"]
+    assert shown["plan"] == result["plan"]
+    assert shown["intents"] == []
+
+
+@requires_dispatch_apply
+def test_apply_replays_plan_larger_than_an_event_with_checked_planner_values(apply_target, capsys, monkeypatch):
+    from brigade.work_cmd import dispatch_state as store
+
+    # Each CLI argument is under 128 KiB in UTF-8. Canonical JSON expands the
+    # three configured seats enough that even the old inline header cannot fit.
+    mappings = {kind: f"seat-{kind}-" + "😀" * 30_000 for kind in ("mechanical", "judgment", "review")}
+    with (apply_target / ".brigade" / "roster.toml").open("a", encoding="utf-8") as roster:
+        for seat in mappings.values():
+            roster.write(f'\n[agents.{json.dumps(seat, ensure_ascii=False)}]\ncli = "codex"\nrole = "write code"\n')
+    seat_args = [arg for kind, seat in mappings.items() for arg in ("--seat-map", f"{kind}={seat}")]
+    monkeypatch.setattr(store, "MAX_EVENT_LINE_BYTES", 1024)
+    checked_int = str(int(float.fromhex("0x1.fffffffffffffp+1023")))
+    assert (
+        cli.main(
+            [
+                "work",
+                "dispatch",
+                "--target",
+                str(apply_target),
+                "--json",
+                "--max",
+                checked_int,
+                "--max-total",
+                checked_int,
+                "--batch-size",
+                "0",
+                *seat_args,
+            ]
+        )
+        == 0
+    )
+    result = json.loads(capsys.readouterr().out)
+    directory = store.root(apply_target) / result["dispatch_id"]
+    assert (directory / "plan.receipt.json").stat().st_size > 1024 * 1024
+    assert len(json.dumps(result["plan"]["seat_map"]).encode("ascii")) > 1024 * 1024
+    assert result["plan"]["seat_map"] == mappings
+    assert len((directory / "events.jsonl").read_bytes().splitlines()[0]) + 1 <= 1024
+    assert _intents(apply_target) == []
+    (directory / "plan.json").unlink()
+    (directory / "session.json").unlink()
+    shown = store._show(directory)
+    assert shown["plan"] == result["plan"]
+    assert shown["session"]["max_total"] == int(checked_int)
+    assert shown["session"]["finished_at"]
+
+
+@pytest.mark.parametrize(
+    ("damage", "error"),
+    [
+        ("missing", None),
+        ("tampered", "receipt digest mismatch"),
+        ("wrong-session", "invalid dispatch plan receipt session"),
+        ("wrong-plan-shape", "invalid dispatch plan receipt shape"),
+        ("wrong-plan-digest", "dispatch plan digest mismatch"),
+        ("symlink", "receipt must be a regular file"),
+        ("fifo", "receipt must be a regular file"),
+    ],
+)
+@requires_dispatch_apply
+def test_dispatch_show_handles_missing_and_invalid_plan_receipts(apply_target, capsys, damage, error):
+    from brigade.work_cmd import dispatch_state as store
+
+    result = _apply(apply_target, capsys, "--max", "0")
+    directory = store.root(apply_target) / result["dispatch_id"]
+    receipt = directory / "plan.receipt.json"
+    (directory / "plan.json").unlink()
+    (directory / "session.json").unlink()
+
+    if damage == "missing":
+        receipt.unlink()
+    elif damage == "tampered":
+        receipt.write_bytes(receipt.read_bytes()[:-1])
+    elif damage in {"symlink", "fifo"}:
+        outside = directory.parent / "outside.json"
+        receipt.replace(outside)
+        if damage == "symlink":
+            receipt.symlink_to(outside)
+        else:
+            os.mkfifo(receipt)
+    else:
+        body = json.loads(receipt.read_bytes())
+        (planned, _finished) = store.events(directory)
+        if damage == "wrong-session":
+            body["session"]["dispatch_id"] = "dispatch-somewhere-else"
+        elif damage == "wrong-plan-shape":
+            body["plan"]["candidates"][0]["rank"] = False
+            planned["payload"]["plan_digest"] = localio.canonical_json_digest(body["plan"])
+        elif damage == "wrong-plan-digest":
+            body["plan"]["batch_size"] = 1
+        content = json.dumps(body, sort_keys=True, separators=(",", ":")).encode()
+        receipt.write_bytes(content)
+        planned["payload"]["receipt_digest"] = hashlib.sha256(content).hexdigest()
+        (directory / "events.jsonl").unlink()
+        store.event(directory, planned["event_type"], planned["payload"])
+
+    code = cli.main(["work", "dispatch-show", directory.name, "--target", str(apply_target), "--json"])
+    captured = capsys.readouterr()
+    if error is None:
+        assert code == 0
+        (shown,) = json.loads(captured.out)["sessions"]
+        assert shown["plan"] == {"plan_digest": result["plan"]["plan_digest"]}
+        assert shown["plan_receipt_status"] == "missing-or-legacy"
+    else:
+        assert code == 2
+        assert error in captured.err
+        assert not captured.out
+
+
+@pytest.mark.parametrize("failure_point", ["receipt", "reference"])
+@requires_dispatch_apply
+def test_dispatch_interrupted_plan_publication_cannot_be_reconciled(apply_target, capsys, monkeypatch, failure_point):
+    from brigade.work_cmd import dispatch_state as store
+
+    publish = localio.write_bytes_exclusive
+    event = store.event
+
+    def fail_receipt(path, content):
+        if path.name == "plan.receipt.json":
+            raise OSError("interrupted receipt")
+        return publish(path, content)
+
+    def fail_reference(directory, name, payload):
+        if name == "work.dispatch.planned":
+            (directory / "events.jsonl").write_bytes(b'{"sequence":')
+            raise OSError("interrupted reference")
+        return event(directory, name, payload)
+
+    with monkeypatch.context() as patch:
+        if failure_point == "receipt":
+            patch.setattr(localio, "write_bytes_exclusive", fail_receipt)
+        else:
+            patch.setattr(store, "event", fail_reference)
+        failed = _apply(apply_target, capsys, expected=2)
+    assert failed["error"] == f"interrupted {failure_point}"
+
+    (interrupted,) = store.root(apply_target).glob("dispatch-*")
+    assert not (interrupted / "session.json").exists()
+    if failure_point == "reference":
+        (interrupted / "plan.json").unlink()
+        shown = store._show(interrupted)
+        assert shown["plan"] is None
+        assert shown["plan_receipt_status"] == "unreferenced"
+        assert shown["events"] == []
+    _apply(apply_target, capsys, "--max", "0")
+    assert _intents(apply_target) == []
+    assert work_cmd._read_task_ledger(apply_target)["tasks"][0]["status"] == "pending"
 
 
 @requires_dispatch_apply
@@ -741,22 +968,21 @@ def test_partial_event_tail_recovers_without_duplicate_child(apply_target, capsy
 
 @requires_dispatch_apply
 def test_full_event_digest_corruption_refuses_resume(apply_target, capsys, monkeypatch):
-    from brigade.work_cmd import dispatch_state as store
+    from brigade.work_cmd.dispatch_apply import Apply
 
-    event = store.event
     with monkeypatch.context() as patch:
 
-        def crash(directory, name, payload):
-            event(directory, name, payload)
+        def crash(self, directory, **kwargs):
+            assert (directory / "session.json").is_file()
             raise DispatchCrash()
 
-        patch.setattr(store, "event", crash)
+        patch.setattr(Apply, "session", crash)
         with pytest.raises(DispatchCrash):
             cli.main(["work", "dispatch", "--target", str(apply_target), "--worker", "coder"])
     capsys.readouterr()
     (events,) = (apply_target / ".brigade/dispatch").glob("dispatch-*/events.jsonl")
     events.write_text(events.read_text().replace("work.dispatch.planned", "work.dispatch.changed"))
-    _apply(apply_target, capsys, expected=2)
+    assert "digest mismatch" in _apply(apply_target, capsys, expected=2)["error"]
     assert not list((apply_target / ".brigade/runs").glob("*/launch-count"))
 
 

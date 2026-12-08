@@ -21,12 +21,6 @@ PAGE_KEY = "node_id, run_id, CASE WHEN scope_key = 'grokbot' THEN 'grokbot' ELSE
 PAGE_INDEX = "fleet_latest_status_page"
 PAGE_INDEX_DDL = f"CREATE INDEX IF NOT EXISTS {PAGE_INDEX} ON {TABLE} ({PAGE_KEY})"
 RECEIPT_INDEX = "fleet_latest_status_received"
-ACTIVE_INDEX = "fleet_latest_status_active"
-# SQLite treats these special strings as the current time. A journal receipt
-# is a stored instant and the expression index must be deterministic.
-ACTIVE_RECEIPT = (
-    "CASE WHEN lower(trim(received_at)) NOT IN ('now', 'subsec', 'subsecond') THEN julianday(received_at) END"
-)
 WINNER_INDEX = "events_status_winner"
 
 _COLUMNS = "scope_key, node_id, run_id, sequence, digest, received_at"
@@ -60,8 +54,8 @@ _INSERT_NEW = (
 )
 _CAN_WIN = f"NOT EXISTS (SELECT 1 FROM {TABLE} WHERE {_NEW_KEY} AND {_rank(TABLE)} >= {_rank('NEW')})"
 # A native batch gives all events the same receipt. Update only the winner
-# fields when its node and receipt still match, so SQLite leaves both receipt
-# indexes alone. New groups and winners that move use the full upsert.
+# fields when its node and receipt still match, so SQLite leaves the receipt
+# index alone. New groups and winners that move use the full upsert.
 _ADVANCE_NEW = (
     f"UPDATE {TABLE} SET sequence = NEW.sequence, digest = NEW.digest "
     f"WHERE {_NEW_KEY} AND node_id = NEW.node_id AND received_at IS NEW.received_at; "
@@ -93,7 +87,6 @@ _SCHEMA_OBJECTS = (
     ("table", TABLE, TABLE_DDL),
     ("index", PAGE_INDEX, PAGE_INDEX_DDL),
     ("index", RECEIPT_INDEX, f"CREATE INDEX IF NOT EXISTS {RECEIPT_INDEX} ON {TABLE} (received_at DESC)"),
-    ("index", ACTIVE_INDEX, f"CREATE INDEX IF NOT EXISTS {ACTIVE_INDEX} ON {TABLE} ({ACTIVE_RECEIPT})"),
     (
         "index",
         WINNER_INDEX,
@@ -123,17 +116,17 @@ def ready(conn: sqlite3.Connection) -> bool:
 
 def missing_schema(existing: dict[tuple[str, str], str | None]) -> list[str]:
     absent = []
-    replace = []
+    repair = []
+    if ("index", "fleet_latest_status_active") in existing:
+        repair.append("DROP INDEX IF EXISTS fleet_latest_status_active")
     for kind, name, ddl in _SCHEMA_OBJECTS:
         key = (kind, name)
         if key not in existing:
             absent.append((kind, ddl))
         elif kind == "trigger" and existing[key] != ddl:
-            replace.append(f"DROP TRIGGER {name}")
+            repair.append(f"DROP TRIGGER {name}")
             absent.append((kind, ddl))
-    if not absent:
-        return []
-    repair = replace + [ddl for _, ddl in absent]
+    repair.extend(ddl for _, ddl in absent)
     # A missing trigger means writes could have been missed. Rebuild from the
     # journal, including removing rows for events deleted in the meantime.
     if any(kind != "index" for kind, _ in absent):

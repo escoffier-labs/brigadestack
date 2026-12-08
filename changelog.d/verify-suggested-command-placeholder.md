@@ -1,0 +1,1 @@
+- Suggested verify commands in Stop and push-gate messages now show a placeholder for the test files, or a no-declaration hint, instead of a made-up test file name.

@@ -9,6 +9,7 @@ from pathlib import Path
 from time import monotonic
 
 from .. import __version__
+from ..install_provenance import installed_build
 from ..verify_manifest_git import _git
 from . import push_gate_display, push_gate_log, verify_push
 from .push_gate import ENFORCE_V1_NOTICE, _mode, _normalized_mode
@@ -84,6 +85,7 @@ def run(*, hook_v2: bool = False) -> int:
 
     stamp = datetime.now(UTC).isoformat()
     duration = round((monotonic() - started) * 1000)
+    install = installed_build()
     rows = []
     blocked = False
     for item in results:
@@ -128,6 +130,8 @@ def run(*, hook_v2: bool = False) -> int:
                 "would_block": would_block,
                 "duration_ms": duration,
                 "brigade_version": __version__,
+                "brigade_source_commit": install["source_commit"],
+                "brigade_install_source": install["source"],
                 "worktree": str(target),
             }
         )

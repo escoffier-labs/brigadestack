@@ -144,7 +144,7 @@ const OTHER_ROUTE: &str = "other";
 
 route_labels! {
     /// Effective native and Python dispatch paths, classified independently of method.
-    /// Callers pass the effective path; `handle` normalises extra leading slashes.
+    /// Callers pass the effective path; `handle` normalizes extra leading slashes.
     pub fn route_label(path: &str);
     FRONT_ROUTE_LABELS;
     match path;
@@ -193,6 +193,7 @@ route_labels! {
         "/health" => "/health",
         "/icon-192.png" => "/icon-192.png",
         "/icon-512.png" => "/icon-512.png",
+        "/master-roster" => "/master-roster",
         "/mcp/report" => "/mcp/report",
         "/memory" => "/memory",
         "/mesh/identity" => "/mesh/identity",
@@ -352,7 +353,7 @@ mod tests {
             ("/healthcheck", "other"),
             ("/policyX", "other"),
             ("/health/", "other"),
-            // route_label takes the effective path; handle normalises extra
+            // route_label takes the effective path; handle normalizes extra
             // leading slashes before calling it.
             ("//health", "other"),
             // The Python Worklore dispatcher discards empty path segments.

@@ -59,3 +59,46 @@ func BenchmarkSearch(b *testing.B) {
 		}
 	})
 }
+
+// Both variants query the same 2,000-row synthetic Codex archive. Twenty
+// percent of rows have typed encrypted reasoning metadata.
+func BenchmarkRankedSearchQuery(b *testing.B) {
+	db := benchmarkSearchArchive(b)
+	if _, err := db.Exec(`update sources set kind = 'codex' where id = 'source-1';
+update items set metadata_json = case when rowid % 5 = 0
+  then '{"event_type":"response_item","payload_type":"reasoning","encrypted":true}'
+  else '{"event_type":"response_item","payload_type":"function_call","name":"exec_command","encrypted":false}'
+end`); err != nil {
+		b.Fatal(err)
+	}
+
+	b.Run("before", func(b *testing.B) {
+		benchmarkRankedSearchQuery(b, db, SearchOpts{Query: "needle", Limit: 20})
+	})
+	b.Run("after", func(b *testing.B) {
+		benchmarkRankedSearchQuery(b, db, SearchOpts{Query: "needle", Limit: 20, rankedDiscovery: true})
+	})
+}
+
+func benchmarkRankedSearchQuery(b *testing.B, db *sql.DB, opts SearchOpts) {
+	sqlText, params := buildSearchQuery(opts)
+	for b.Loop() {
+		rows, err := db.Query(sqlText, params...)
+		if err != nil {
+			b.Fatal(err)
+		}
+		count := 0
+		for rows.Next() {
+			count++
+		}
+		if err := rows.Close(); err != nil {
+			b.Fatal(err)
+		}
+		if err := rows.Err(); err != nil {
+			b.Fatal(err)
+		}
+		if count != opts.Limit {
+			b.Fatalf("ranked query returned %d hits, want %d", count, opts.Limit)
+		}
+	}
+}

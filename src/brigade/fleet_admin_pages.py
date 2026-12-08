@@ -6,7 +6,7 @@ import json
 import math
 import sqlite3
 from datetime import datetime
-from typing import Any, Mapping
+from typing import Any, Mapping, NamedTuple
 from urllib.parse import parse_qs, urlencode
 
 from . import fleet_admin_explorer as explorer
@@ -18,8 +18,10 @@ from . import fleet_command_deck as deck
 from . import fleet_deck_activity as activity
 from . import fleet_deck_disclosure as disclosure
 from . import fleet_deck_overview as overview
+from . import fleet_machine_resources as machine_resources
 from .fleet_hub_placement import DEFAULT_THRESHOLD
 from .fleet_machine_label import status_label
+from .fleet_t3_unknown import T3_UNKNOWN_LABELS
 from . import worklore_campaigns as campaigns
 from .fleet_campaign import MAX_MEMBERS
 from .fleet_work_page import _reference_url
@@ -58,7 +60,7 @@ def document(
         view=view,
         worklore_enabled=worklore_enabled,
         refresh=False,
-        extra_css=explorer.CSS,
+        extra_css=explorer.CSS + machine_resources.PANEL_CSS,
         script=explorer.SCRIPT,
     )
 
@@ -316,8 +318,129 @@ def render_activity(view: deck.DeckView, now: datetime, *, nonce: str, worklore_
     )
 
 
+def _machine_center_link(machine: deck.MachineState | None) -> str:
+    if machine is None or machine.center_url is None:
+        return ""
+    return f'<a href="{_esc(machine.center_url)}">Open Center</a>'
+
+
+class _MachineLoad(NamedTuple):
+    """Reported CPU load and placement session load for one machine, each a fraction or ``None`` when unknown."""
+
+    cpu: float | None
+    cpu_text: str
+    placement: float | None
+    placement_text: str
+    sessions_text: str
+    sessions_known: bool
+    session_source: str
+    busy_reason: str  # The Overview's "Busy because: ..." text when it applies, else "".
+
+
+def _percent(value: float) -> str:
+    # Placement session load is sessions over policy concurrency, so it can pass 100%. Bound the text, not the value.
+    return ">999%" if value > 9.99 else f"{value:.0%}"
+
+
+def _sessions_reading(
+    view: deck.DeckView, station: deck.StationView, machine: deck.MachineState | None
+) -> tuple[str, bool, str]:
+    """(display text, whether the count is trusted, its source) for a machine's agent sessions.
+
+    The count is the hub's unexpired interactive session reports. Those expire when a node stops
+    reporting, so it is only a count while the node's T3 observer is current; otherwise it is a floor of
+    what has not yet expired. The observer evidence comes from the same snapshot as the count; a view
+    without it falls back to the machine's own unknown reason.
+    """
+    node = station.station.node_id
+    evidence = view.session_observers.get(node)
+    if evidence is None:
+        if machine is not None and machine.unused_reason in T3_UNKNOWN_LABELS:
+            return "unknown (session observer not reporting)", False, "T3 observer not reporting"
+        return str(station.sessions), True, "hub session reports"
+    stamp, reason = evidence
+    seen = f"T3 observer last succeeded {stamp}" if stamp else "T3 observer never reported"
+    if reason is None:
+        return str(station.sessions), True, f"hub session reports; {seen}"
+    return f"unknown ({seen}; {station.sessions} unexpired reports not trusted)", False, f"hub session reports; {seen}"
+
+
+def _machine_load(
+    view: deck.DeckView, station: deck.StationView, machine: deck.MachineState | None, status: str
+) -> _MachineLoad:
+    """Same inputs and freshness rule as the Overview machine row, kept as separate named signals.
+
+    ``machine.load`` is the publisher's reported CPU load: a CPU busy fraction, or the normalized one-minute
+    load average when it cannot sample CPU, so the Deck does not call it utilization. ``view.machine_pressure``
+    carries the hub's placement session load, a weighted session count over the machine's policy
+    concurrency, which is not the Deck's configured slots. They are different measurements, and neither is
+    shown for a stale or offline machine, so a last-known value never reads as current.
+    """
+    sessions_text, sessions_known, source = _sessions_reading(view, station, machine)
+    busy = _overview_machine_load(view, station, machine, status)
+    busy_reason = busy if busy.startswith("Busy because: ") else ""
+    tail = (sessions_text, sessions_known, source, busy_reason)
+    if machine is None:
+        reason = "unknown (no telemetry)"
+        return _MachineLoad(None, reason, None, reason, *tail)
+    if status in {"offline", "stale"}:
+        reason = f"not current ({status} telemetry)"
+        return _MachineLoad(None, reason, None, reason, *tail)
+    try:
+        cpu: float | None = float(machine.load)
+    except ValueError:
+        cpu = None
+    cpu_text = "unknown"
+    if cpu is not None and math.isfinite(cpu):
+        cpu = min(max(cpu, 0.0), 1.0)
+        # A stored 0 is also what the publisher sends when it cannot read load, so it is never a measurement.
+        cpu_text = machine_resources.ZERO_CPU_LABEL if cpu == 0.0 else _percent(cpu)
+    else:
+        cpu = None
+    placement = view.machine_pressure.get(machine.node_id, (None, None))[1]
+    if placement is None or not math.isfinite(placement):
+        return _MachineLoad(cpu, cpu_text, None, "unknown (no session count)", *tail)
+    placement = max(placement, 0.0)
+    policy = machine.capacity if machine.capacity.isdigit() else "unknown"
+    placement_text = f"{_percent(placement)} of policy concurrency {policy}"
+    if placement >= 1.0:
+        placement_text += " (at or over)"
+    return _MachineLoad(cpu, cpu_text, placement, placement_text, *tail)
+
+
+def _machine_bars(station: deck.StationView, load: _MachineLoad) -> str:
+    """List-row resource lines. A bar appears only where a real measurement backs it."""
+    capacity = station.station.capacity
+    rows = [f'<span class="resource-note">Reported CPU load: {_esc(load.cpu_text)}</span>']
+    if load.cpu:  # no meter for None or a stored 0
+        rows.append(
+            f'<progress value="{round(min(load.cpu, 1.0) * 100)}" max="100" aria-label="Reported CPU load {_esc(load.cpu_text)}"></progress>'
+        )
+    rows.append(f'<span class="resource-note">Placement session load: {_esc(load.placement_text)}</span>')
+    if load.placement is not None:
+        high = " load-bar--high" if load.placement >= DEFAULT_THRESHOLD else ""
+        rows.append(
+            f'<progress class="load-bar{high}" value="{round(min(load.placement, 1.0) * 100)}" max="100" '
+            f'aria-label="Placement session load {_esc(_percent(load.placement))}"></progress>'
+        )
+    if load.busy_reason:
+        rows.append(f'<span class="resource-note">{_esc(load.busy_reason)}</span>')
+    rows.append(f'<span class="resource-note">Agent sessions: {_esc(load.sessions_text)}</span>')
+    rows.append(f'<span class="resource-note">Capacity: {capacity} configured slots</span>')
+    rows.append(f'<span class="resource-note">Managed runs: {station.busy} / {capacity} slots</span>')
+    rows.append(f'<progress value="{station.busy}" max="{max(1, capacity)}" aria-label="Managed runs"></progress>')
+    return '<div class="resource-bars">' + "".join(rows) + "</div>"
+
+
 def render_capacity(
-    view: deck.DeckView, now: datetime, *, nonce: str, worklore_enabled: bool, tab: str = "capacity", query: str = ""
+    view: deck.DeckView,
+    now: datetime,
+    *,
+    nonce: str,
+    worklore_enabled: bool,
+    tab: str = "capacity",
+    query: str = "",
+    resources: Mapping[str, machine_resources.MachineResources] | None = None,
 ) -> str:
     if tab == "github-reads":
         # This dedicated tab intentionally shows the whole bounded observation.
@@ -395,19 +518,24 @@ def render_capacity(
         )
     else:
         entries = []
+        readings: dict[str, machine_resources.MachineResources] | None = None
+        if resources is not None:
+            readings = {}
+            for station in view.stations:
+                node = station.station.node_id
+                machine = overview.machine_for(view, station)
+                readings[node] = machine_resources.reconcile(
+                    resources.get(node),
+                    status=overview.station_status(station, machine),
+                    has_machine=machine is not None,
+                )
         for station in view.stations:
             machine = overview.machine_for(view, station)
             status = overview.station_status(station, machine)
             shown = status_label(station, machine, status)
             kind = "warn" if status == "limited" else ""
             capacity = station.station.capacity
-            bars = (
-                '<div class="resource-bars">'
-                f"<span>Capacity: {capacity} configured slots</span>"
-                f'<progress class="capacity-bar" value="{capacity}" max="{max(1, capacity)}" aria-label="Configured slots"></progress>'
-                f"<span>Managed runs: {station.busy} / {capacity} slots</span>"
-                f'<progress value="{station.busy}" max="{max(1, capacity)}" aria-label="Managed runs"></progress></div>'
-            )
+            load = _machine_load(view, station, machine, status)
             entries.append(
                 explorer.Entry(
                     station.station.node_id,
@@ -423,16 +551,24 @@ def render_capacity(
                     explorer.hero(station.label, shown, kind)
                     + facts(
                         {
-                            "Capacity": f"{capacity} slots",
-                            "Managed runs": f"{station.busy} of {capacity} slots",
-                            **({"Agent sessions": station.sessions} if station.sessions else {}),
-                            "Load": overview._load_cell(machine).split("<", 1)[0],
+                            "Configured slots": capacity,
+                            "Policy concurrency": machine.capacity if machine else "unknown",
+                            "Managed runs": f"{station.busy} of {capacity} configured slots",
+                            "Agent sessions": load.sessions_text,
+                            "Reported CPU load": load.cpu_text,
+                            "Placement session load": load.placement_text,
+                            "Busy reason": load.busy_reason.removeprefix("Busy because: "),
                             "Last seen": overview.format_age(overview.seconds_since(machine.last_observed_at, now))
                             if machine
                             else "unknown",
                             "OS": machine.os if machine else "unknown",
                             "Enrollment": "" if station.enrolled else "Not enrolled",
                         }
+                    )
+                    + (
+                        machine_resources.render_panel(readings[station.station.node_id])
+                        if readings is not None
+                        else ""
                     )
                     + explorer.agent(
                         "<h3>Evidence</h3>"
@@ -441,13 +577,21 @@ def render_capacity(
                                 "Status code": status,
                                 "Reason code": machine.unused_reason if machine else "unknown",
                                 "Last run report": station.last_heard or "unknown",
+                                "Session count source": load.session_source,
                                 "Node": station.station.node_id,
                             }
                         )
                         + "<p data-search-exclude>Usable for selected work: unknown. Configured slots do not confirm work eligibility.</p>"
+                        + "<p data-search-exclude>Reported CPU load is the node publisher's CPU busy fraction, or its normalized "
+                        "one-minute load average when it cannot sample CPU. When it can read neither it reports 0, "
+                        "which shows here as 0% and cannot be told from an idle machine. Placement session load is the hub's "
+                        "weighted agent-session count over policy concurrency, which can differ from configured slots, "
+                        "and can exceed 100%. Managed runs count brigade run jobs only. The reason code reports "
+                        "slot occupancy, not CPU or session load.</p>"
                     )
                     + actions(
-                        f'<a href="{_esc("/view/machines?" + urlencode({"node": station.station.node_id}))}">Open machine history</a>'
+                        _machine_center_link(machine),
+                        f'<a href="{_esc("/view/machines?" + urlencode({"node": station.station.node_id}))}">Open machine history</a>',
                     )
                     + (
                         investigation.render(
@@ -459,8 +603,11 @@ def render_capacity(
                                 "Status": status,
                                 "Enrolled": station.enrolled,
                                 "Configured slots": capacity,
+                                "Policy concurrency": machine.capacity if machine else "unknown",
                                 "Managed runs": station.busy,
-                                "Agent sessions": station.sessions,
+                                "Agent sessions": load.sessions_text,
+                                "Reported CPU load": load.cpu_text,
+                                "Placement session load": load.placement_text,
                                 "Telemetry age": overview.format_age(
                                     overview.seconds_since(machine.last_observed_at, now)
                                 )
@@ -475,11 +622,16 @@ def render_capacity(
                         else ""
                     ),
                     # Only problematic telemetry receives an investigation action.
-                    summary_html=bars,
+                    summary_html=_machine_bars(station, load),
                 )
             )
         content = (
             '<div id="machines-table">'
+            + (
+                machine_resources.render_summary(machine_resources.summarize(readings, readings))
+                if readings is not None
+                else ""
+            )
             + explorer.render(
                 entries, label="machines", empty=COPY["no_stations"][0], empty_hint=COPY["no_stations"][1], query=query
             )
@@ -488,9 +640,12 @@ def render_capacity(
     return document(content, view, now, nonce=nonce, title="Capacity", active=tab, worklore_enabled=worklore_enabled)
 
 
-def _overview_live_work(view: deck.DeckView, station: deck.StationView) -> str:
+def _overview_live_work(
+    view: deck.DeckView, station: deck.StationView, machine: deck.MachineState | None = None
+) -> str:
     capacity = station.station.capacity
-    total = station.sessions + station.busy
+    _, sessions_known, source = _sessions_reading(view, station, machine)
+    total = (station.sessions if sessions_known else 0) + station.busy
     groups = view.session_breakdown.get(station.station.node_id, ())
     details = ""
     if groups:
@@ -500,7 +655,11 @@ def _overview_live_work(view: deck.DeckView, station: deck.StationView) -> str:
         overlap = " (may overlap)" if linked and cloud else ""
         details = f"<small>{_esc(harnesses)} ({linked} T3-linked, {cloud} cloud){overlap}</small>"
     managed = f"<small>brigade run {station.busy}/{capacity}</small>" if station.busy else ""
-    headline = f"<span>Agent sessions</span><b>{station.sessions}</b>" if total else "<span>No live work</span>"
+    if not sessions_known:
+        headline = "<span>Agent sessions</span><b>unknown</b>"
+        details = f"<small>{_esc(source)}</small>"
+    else:
+        headline = f"<span>Agent sessions</span><b>{station.sessions}</b>" if total else "<span>No live work</span>"
     return (
         f'<div class="overview-machine-capacity"><div>{headline}</div>'
         f'<progress class="overview-use-bar" value="{total}" max="{max(1, capacity)}" aria-label="Live work"></progress>'
@@ -520,19 +679,32 @@ def _overview_machine_load(
     memory, sessions = view.machine_pressure.get(machine.node_id, (None, None))
     inputs = [
         (label, value)
-        for label, value in (("CPU", cpu), ("memory", memory), ("placement session load", sessions))
+        for label, value in (("reported CPU load", cpu), ("memory", memory), ("placement session load", sessions))
         if value is not None and math.isfinite(value)
     ]
     high = [(label, value) for label, value in inputs if value >= DEFAULT_THRESHOLD]
-    signals = [f"{label} {value:.0%}" for label, value in sorted(high, key=lambda item: item[1], reverse=True)]
+    policy = machine.capacity if machine.capacity.isdigit() else "unknown"
+
+    def reading(label: str, value: float) -> str:
+        # The placement ratio is over the policy's concurrency, which is not the Deck's configured slots.
+        share = f" of policy concurrency {policy}" if label == "placement session load" else ""
+        return f"{label} {_percent(value)}{share}"
+
+    signals = [reading(label, value) for label, value in sorted(high, key=lambda item: item[1], reverse=True)]
     node_busy = machine.state == "busy" or machine.unused_reason == "machine-busy"
     if node_busy:
         signals.append("node reports busy")
     if status in {"offline", "stale"}:
         return "Load unknown"
-    if signals and (node_busy or station.busy or station.sessions):
+    # A session count the T3 observer cannot vouch for is not evidence of work. CPU, memory, a busy node and
+    # managed runs are independent reports, so they still count.
+    working = station.busy or (station.sessions and _sessions_reading(view, station, machine)[1])
+    if signals and (node_busy or working):
         return "Busy because: " + ", ".join(signals)
-    return ", ".join(f"{label} {value:.0%}" for label, value in inputs if label in {"CPU", "memory"}) or "Load unknown"
+    calm = ", ".join(
+        f"{label} {_percent(value)}" for label, value in inputs if label in {"reported CPU load", "memory"}
+    )
+    return calm or "Load unknown"
 
 
 def render_overview_machines(view: deck.DeckView, now: datetime) -> str:
@@ -556,6 +728,7 @@ def render_overview_machines(view: deck.DeckView, now: datetime) -> str:
             state = "telemetry unknown" if machine is None else status_label(station, machine, status)
         else:
             state = status_label(station, machine, status)
+        center_link = _machine_center_link(machine)
         rows.append(
             '<div class="overview-machine-row">'
             '<div class="overview-machine-name"><a href="/deck/capacity'
@@ -566,8 +739,10 @@ def render_overview_machines(view: deck.DeckView, now: datetime) -> str:
             + _esc(machine.os if machine else "unknown")
             + "</span><small>"
             + explorer.pill(state, "warn" if status == "limited" else "")
-            + "</small></div>"
-            + _overview_live_work(view, station)
+            + "</small>"
+            + (f"<small>{center_link}</small>" if center_link else "")
+            + "</div>"
+            + _overview_live_work(view, station, machine)
             + '<div class="overview-machine-load"><b>'
             + _esc(_overview_machine_load(view, station, machine, status))
             + '</b></div><div class="overview-machine-age"><span>Telemetry</span><b>'

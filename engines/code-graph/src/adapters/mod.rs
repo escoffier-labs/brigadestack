@@ -3,6 +3,3 @@
 
 #[cfg(feature = "codesearch")]
 pub mod codesearch;
-
-#[cfg(feature = "miseledger")]
-pub mod miseledger;

@@ -274,7 +274,7 @@ def _require_claim_fences(conn: sqlite3.Connection) -> None:
 
     Runs inside the export's read snapshot and checks every fence, including
     those of expired rows the snapshot hides. A newer schema is refused rather
-    than labelled legacy. A pre-fence schema is refused rather than migrated.
+    than labeled legacy. A pre-fence schema is refused rather than migrated.
     """
     version = conn.execute("PRAGMA user_version").fetchone()[0]
     if version > fleet_hub.SCHEMA_VERSION:

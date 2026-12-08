@@ -18,4 +18,6 @@ PY=${PY:-.venv/bin}
 "$PY/python" scripts/managed_snapshot.py --check
 "$PY/python" scripts/template_profile_snapshot.py --check
 "$PY/python" scripts/shipped_file_history.py --check
+# A focused slice never runs the size ratchet on its own; CI does, so run it here too.
+"$PY/pytest" -q tests/test_module_size_ratchet.py
 "$PY/pytest" -q "$@"

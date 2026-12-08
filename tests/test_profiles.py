@@ -32,6 +32,16 @@ def test_profiles_list_json_is_structured(capsys):
     assert repo["missing_stations"] == []
 
 
+def test_profiles_show_default_alias_matches_repo_json(capsys):
+    payloads = {}
+    for name in ("default", "repo"):
+        assert cli.main(["profiles", "show", name, "--json"]) == 0
+        payloads[name] = json.loads(capsys.readouterr().out)
+    assert payloads["default"] == payloads["repo"]
+    assert payloads["default"]["name"] == "repo"
+    assert "default" in payloads["default"]["aliases"]
+
+
 def test_profiles_show_unknown_returns_cli_error(capsys):
     rc = profiles_cmd.show_profile("nope")
     assert rc == 2
@@ -84,3 +94,20 @@ def test_profile_human_labels_use_components(capsys):
     assert "selected components:" in out
     assert "optional components:" in out
     assert "stations" not in out
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["profiles", "show", "missing-demo"],
+        ["components", "list", "--profile", "missing-demo"],
+        ["stations", "list", "--profile", "missing-demo"],
+    ],
+)
+@pytest.mark.parametrize("json_output", [False, True])
+def test_unknown_profile_cli_output_streams(args, json_output, capsys):
+    assert cli.main(args + (["--json"] if json_output else [])) == 2
+    captured = capsys.readouterr()
+    message = "unknown profile: missing-demo\n"
+    assert captured.out == ("" if json_output else message)
+    assert captured.err == (message if json_output else "")

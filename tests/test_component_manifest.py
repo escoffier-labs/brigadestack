@@ -1034,8 +1034,10 @@ def test_family_manifest_preserves_wire_coordinates(tmp_path, old, new):
     manifest = component_manifest.load_bytes(content, source=path, allow_standalone_legacy_revisions=True)
     assert old not in manifest.components
     assert manifest.components[new].executable == new
+    with pytest.raises(ValueError, match="unknown component"):
+        component_manifest.resolve_asset(manifest, old, "linux-amd64")
     assert (
-        component_manifest.resolve_asset(manifest, old, "linux-amd64").download_url
+        component_manifest.resolve_asset(manifest, new, "linux-amd64").download_url
         == record["assets"]["linux-amd64"]["download_url"]
     )
     assert new in component_manifest.published_component_ids(manifest)

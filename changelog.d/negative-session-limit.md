@@ -1,0 +1,1 @@
+- Reject negative `--limit` values when listing phase sessions, reporting an error on stderr and returning exit code 2.

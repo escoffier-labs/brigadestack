@@ -13,6 +13,7 @@ from typing import Any
 from brigade import memory_bm25
 from brigade.memory_cmd import search_cards_payload
 
+from .bm25f import bm25f_adapter
 from .corpus import CardDoc
 from .hub import HubAdapter, HubOptions
 from brigade.memory_hub_client import MemoryHubClient
@@ -49,12 +50,25 @@ def current_adapter(target: Path) -> AdapterFn:
 
 def bm25_adapter(cards: Sequence[CardDoc]) -> AdapterFn:
     """``memory_bm25`` over the loaded cards, with the index built once per eval run."""
+    return _bm25_adapter(cards, tokenizer=memory_bm25.tokenize)
+
+
+def bm25_split_adapter(cards: Sequence[CardDoc]) -> AdapterFn:
+    """BM25 with identifier parts in both the index and queries."""
+    return _bm25_adapter(cards, tokenizer=memory_bm25.tokenize_identifiers)
+
+
+def _bm25_adapter(cards: Sequence[CardDoc], *, tokenizer: Callable[[str], list[str]]) -> AdapterFn:
     texts = [card.searchable_text for card in cards]
-    index = memory_bm25.Bm25Index.build(texts)
+    index = memory_bm25.Bm25Index.build(texts, tokenizer=tokenizer)
 
     def search(query: str, limit: int) -> list[tuple[str, float]]:
         # A query with no word characters takes production's literal fallback.
-        raw = index.scores(query) if memory_bm25.tokenize(query) else dict(memory_bm25.rank(texts, query))
+        raw = (
+            index.scores(query, tokenizer=tokenizer)
+            if memory_bm25.tokenize(query)
+            else dict(memory_bm25.rank(texts, query))
+        )
         # Ties break by card path, as in ``search_cards_payload``; ids come after sorting.
         scored = [(round(score, memory_bm25.SCORE_DIGITS), cards[doc]) for doc, score in raw.items()]
         scored.sort(key=lambda item: (-item[0], item[1].path))
@@ -184,6 +198,16 @@ def build_adapters(
         }
     if "bm25" in wanted:
         adapters["bm25"] = {"available": True, "reason": None, "search": bm25_adapter(cards)}
+    if "bm25-split" in wanted:
+        adapters["bm25-split"] = {"available": True, "reason": None, "search": bm25_split_adapter(cards)}
+    if "bm25f" in wanted:
+        adapters["bm25f"] = {"available": True, "reason": None, "search": bm25f_adapter(cards)}
+    if "bm25f-split" in wanted:
+        adapters["bm25f-split"] = {
+            "available": True,
+            "reason": None,
+            "search": bm25f_adapter(cards, tokenizer=memory_bm25.tokenize_identifiers),
+        }
     if "substring" in wanted:
         adapters["substring"] = {"available": True, "reason": None, "search": substring_adapter(cards)}
     if "grep" in wanted:

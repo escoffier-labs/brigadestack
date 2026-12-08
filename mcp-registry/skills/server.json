@@ -1,12 +1,12 @@
 {
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.escoffier-labs/brigade-skills",
-  "title": "Brigade Skills",
-  "description": "Read-only access to a local reviewed skill registry: search, read, lint, and compatibility.",
-  "version": "0.33.0",
-  "websiteUrl": "https://brigade.tools",
+  "title": "BrigadeStack Skills",
+  "description": "BrigadeStack skills: read-only local SKILL.md registry with search, read, lint, and compatibility.",
+  "version": "0.36.1",
+  "websiteUrl": "https://brigadestack.com",
   "repository": {
-    "url": "https://github.com/escoffier-labs/brigade",
+    "url": "https://github.com/escoffier-labs/brigadestack",
     "source": "github"
   },
   "packages": [
@@ -14,7 +14,7 @@
       "registryType": "pypi",
       "registryBaseUrl": "https://pypi.org",
       "identifier": "brigadestack",
-      "version": "0.33.0",
+      "version": "0.36.1",
       "runtimeHint": "uvx",
       "transport": {
         "type": "stdio"

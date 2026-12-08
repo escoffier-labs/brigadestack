@@ -5,16 +5,19 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
+import stat
 from collections import OrderedDict
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Iterator, Mapping
 from uuid import uuid4
 
 from .. import localio, runguard
 from ..inbox_lock import InboxLockTimeout, held_file_lock_descriptor
+from .constants import TASK_SEAT_CLASSES
 
 TERMINAL = frozenset({"completed", "failed", "canceled", "orphaned", "lost_race", "unknown"})
 ACTIVE = frozenset({"planned", "claimed", "workspace_ready", "launching", "running"})
@@ -205,7 +208,9 @@ def live_children(target: Path) -> int:
     return sum(row["state"] in {"launching", "running", "unknown"} and child_alive(row) for _, row in intents(target))
 
 
-def events(directory: Path, *, repair_tail: bool = False, last_only: bool = False) -> list[dict[str, Any]]:
+def events(
+    directory: Path, *, repair_tail: bool = False, last_only: bool = False, first_only: bool = False
+) -> list[dict[str, Any]]:
     """Validate bounded records, ignoring an incomplete tail for readers.
 
     Only a lease holder may request repair. Readers leave a concurrent writer's
@@ -236,17 +241,29 @@ def events(directory: Path, *, repair_tail: bool = False, last_only: bool = Fals
             try:
                 row = json.loads(line)
                 digest = row.pop("digest")
-                if row["previous_digest"] != previous or row["sequence"] != sequence:
+                if (
+                    row["previous_digest"] != previous
+                    or type(row["sequence"]) is not int
+                    or row["sequence"] != sequence
+                ):
                     raise ValueError("dispatch event chain is broken")
                 if hashlib.sha256(_canonical(row)).hexdigest() != digest:
                     raise ValueError("dispatch event digest mismatch")
-            except (KeyError, TypeError, AttributeError, UnicodeError) as exc:
+                if (
+                    not isinstance(row.get("event_type"), str)
+                    or not isinstance(row.get("recorded_at"), str)
+                    or not isinstance(row.get("payload"), dict)
+                ):
+                    raise ValueError("invalid dispatch event envelope")
+            except (KeyError, TypeError, AttributeError, UnicodeError, RecursionError) as exc:
                 raise ValueError("invalid dispatch event envelope") from exc
             row["digest"] = digest
             if last_only:
                 rows[:] = [row]
             else:
                 rows.append(row)
+            if first_only:
+                break
             previous = digest
             size += len(line)
     return rows
@@ -269,20 +286,27 @@ def event_room(directory: Path, *, reserve_events: int) -> bool:
     )
 
 
+def _event_line(
+    sequence: int, previous: str | None, recorded_at: str, name: str, payload: dict[str, Any]
+) -> tuple[bytes, str]:
+    row: dict[str, Any] = {
+        "sequence": sequence,
+        "event_type": name,
+        "recorded_at": recorded_at,
+        "previous_digest": previous,
+        "payload": payload,
+    }
+    digest = row["digest"] = hashlib.sha256(_canonical(row)).hexdigest()
+    return _canonical(row) + b"\n", digest
+
+
 def event(directory: Path, name: str, payload: dict[str, Any]) -> None:
     directory = directory.resolve()
     head = _event_head(directory)
-    row: dict[str, Any] = {
-        "sequence": head.sequence + 1,
-        "event_type": name,
-        "recorded_at": localio.utc_now_iso(),
-        "previous_digest": head.digest,
-        "payload": payload,
-    }
-    if row["sequence"] > MAX_EVENTS:
+    sequence = head.sequence + 1
+    if sequence > MAX_EVENTS:
         raise EventCapacityError("dispatch event count bound exceeded", directory)
-    row["digest"] = hashlib.sha256(_canonical(row)).hexdigest()
-    line = _canonical(row) + b"\n"
+    line, digest = _event_line(sequence, head.digest, localio.utc_now_iso(), name, payload)
     if len(line) > MAX_EVENT_LINE_BYTES or head.size + len(line) > MAX_EVENT_BYTES:
         raise EventCapacityError("dispatch event byte bound exceeded", directory)
     path = directory / "events.jsonl"
@@ -300,9 +324,207 @@ def event(directory: Path, name: str, payload: dict[str, Any]) -> None:
     if identity[2] != head.size + len(line) or _file_identity(path) != identity:
         raise ValueError("dispatch event file changed during append")
     if heads is not None:
-        heads[directory] = _EventHead(row["sequence"], row["digest"], identity)
+        heads[directory] = _EventHead(sequence, digest, identity)
         if len(heads) > 32:
             heads.popitem(last=False)
+
+
+def _fields(source: dict[str, Any], keys: tuple[str, ...]) -> dict[str, Any]:
+    return {key: source[key] for key in keys if key in source}
+
+
+_SESSION_FIELDS: dict[str, tuple[type, ...]] = {
+    "schema": (str,),
+    "dispatch_id": (str,),
+    "created_at": (str,),
+    "base_sha": (str,),
+    "tool_version": (str,),
+    "requested_wave": (int, type(None)),
+    "dry_run": (bool,),
+    "max_total": (int, type(None)),
+    "deadline": (float, int, type(None)),
+    "spawn_delay": (float, int),
+    "no_wait": (bool,),
+    "commit": (bool,),
+    "watch": (bool,),
+    "interval": (float, int),
+    "drain_wait": (bool,),
+}
+_PLAN_COUNTS = ("cap", "live_children", "capacity", "batch_size", "ready_in_wave", "dispatch_count")
+_PLAN_SUMMARY = ("cap", "batch_size", "worker", "seat_map", "ledger_digest", "exact_task_id")
+_PLAN_FIELDS: dict[str, tuple[type, ...]] = {
+    **dict.fromkeys(_PLAN_COUNTS, (int,)),
+    # The roster accepts a boolean capacity, which can also supply the batch size and count.
+    **dict.fromkeys(("cap", "batch_size", "dispatch_count"), (int, bool)),
+    "schema": (str,),
+    "ledger_digest": (str,),
+    "wave": (int, type(None)),
+    "worker": (str, type(None)),
+    "seat_map": (dict,),
+    "partition_mode": (str,),
+    "partition_degraded": (bool,),
+    "candidates": (list,),
+    "selected": (list,),
+    "skipped": (list,),
+}
+_CANDIDATE_FIELDS = {
+    "rank": (int,),
+    "task_id": (str,),
+    # The planner copies the ledger value unchanged. Replay only displays it.
+    "task_item_revision": (int, bool, str, float, list, dict, type(None)),
+    "seat": (str,),
+}
+_SKIPPED_FIELDS = {"task_id": (str,), "reason": (str,)}
+_PLAN_RECEIPT = "plan.receipt.json"
+_SHA256 = re.compile(r"[0-9a-f]{64}")
+_PLANNED = "work.dispatch.planned"
+_INTENT = "work.dispatch.intent"
+_FINISHED = "work.dispatch.finished"
+_INTENT_FIELDS = (
+    "intent_id",
+    "task_id",
+    "claim_id",
+    "run_id",
+    "branch",
+    "state",
+    "state_seq",
+    "created_at",
+    "task_item_revision",
+    "attempt_no",
+    "seat",
+    "base_sha",
+    "claimed_item_revision",
+    "released",
+    "retry_exhausted",
+)
+
+
+def _plan_bytes(value: dict[str, Any]) -> bytes:
+    # Match localio.canonical_json_digest, including ASCII escaping.
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("ascii")
+
+
+def record_plan(directory: Path, session: dict[str, Any], plan: dict[str, Any]) -> None:
+    """Publish display evidence before the reference or resumable snapshot."""
+    unsigned = {key: value for key, value in plan.items() if key != "plan_digest"}
+    reference = {"dispatch_id": session["dispatch_id"], "plan_digest": plan["plan_digest"]}
+    if session["watch"]:
+        # The parent's digest alone authenticates these exact canonical bytes.
+        # Keep its planned envelope the same size for the watch reservation.
+        content = _plan_bytes(unsigned)
+    else:
+        metadata = _fields(session, (*_SESSION_FIELDS, "parent_watch"))
+        content = _plan_bytes({"session": metadata, "plan": unsigned})
+        reference["receipt_digest"] = hashlib.sha256(content).hexdigest()
+    localio.write_bytes_exclusive(directory / _PLAN_RECEIPT, content)
+    localio._fsync_parent_directory(directory)
+    event(directory, _PLANNED, reference)
+
+
+def _read_plan_receipt(path: Path, digest: str) -> dict[str, Any] | None:
+    try:
+        entry = path.lstat()
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISREG(entry.st_mode):
+        raise ValueError("dispatch plan receipt must be a regular file")
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    with os.fdopen(os.open(path, flags), "rb") as stream:
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode) or not os.path.samestat(entry, info):
+            raise ValueError("dispatch plan receipt changed before reading")
+        # No journal ceiling applies to plans. Check the initial file extent
+        # in chunks before allocating bytes for JSON, even for corrupt files.
+        remaining = info.st_size
+        checksum = hashlib.sha256()
+        while remaining:
+            chunk = stream.read(min(remaining, 1024 * 1024))
+            if not chunk:
+                break
+            checksum.update(chunk)
+            remaining -= len(chunk)
+        if remaining or checksum.hexdigest() != digest:
+            raise ValueError("dispatch plan receipt digest mismatch")
+        if _identity(os.fstat(stream.fileno())) != _identity(info):
+            raise ValueError("dispatch plan receipt changed during reading")
+        stream.seek(0)
+        content = stream.read(info.st_size)
+    # Verify the actual bytes about to be parsed, including after a concurrent
+    # in-place write between the incremental check and the second read.
+    if hashlib.sha256(content).hexdigest() != digest:
+        raise ValueError("dispatch plan receipt digest mismatch")
+    try:
+        receipt = json.loads(content)
+    except (ValueError, RecursionError) as exc:
+        raise ValueError("invalid dispatch plan receipt JSON") from exc
+    if not isinstance(receipt, dict):
+        raise ValueError("invalid dispatch plan receipt object")
+    return receipt
+
+
+def _matches_shape(value: Any, fields: Mapping[str, tuple[type, ...]], **optional: tuple[type, ...]) -> bool:
+    if not isinstance(value, dict) or not fields.keys() <= value.keys():
+        return False
+    allowed = {**fields, **optional} if optional else fields
+    return all(key in allowed and type(item) in allowed[key] for key, item in value.items())
+
+
+def _validate_plan(plan: dict[str, Any], digest: str) -> None:
+    if (
+        not _matches_shape(plan, _PLAN_FIELDS, exact_task_id=(str,))
+        or plan["schema"] != "brigade.work_dispatch_plan.v1"
+        or not _SHA256.fullmatch(plan["ledger_digest"])
+        or any(plan[key] < 0 for key in _PLAN_COUNTS)
+        or not all(key in TASK_SEAT_CLASSES and isinstance(seat, str) for key, seat in plan["seat_map"].items())
+        or any(
+            not _matches_shape(row, _CANDIDATE_FIELDS) or row["rank"] != rank
+            for rank, row in enumerate(plan["candidates"])
+        )
+        or any(not _matches_shape(row, _CANDIDATE_FIELDS) for row in plan["selected"])
+        or any(not _matches_shape(row, _SKIPPED_FIELDS) for row in plan["skipped"])
+        or plan["capacity"] != max(0, plan["cap"] - plan["live_children"])
+        or plan["ready_in_wave"] != len(plan["candidates"])
+        or plan["dispatch_count"] != min(plan["capacity"], plan["batch_size"], plan["ready_in_wave"])
+        or plan["selected"] != plan["candidates"][: plan["dispatch_count"]]
+    ):
+        raise ValueError("invalid dispatch plan receipt shape")
+    if localio.canonical_json_digest(plan) != digest:
+        raise ValueError("dispatch plan digest mismatch")
+
+
+def _replay_plan(directory: Path, reference: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
+    digest = reference["plan_digest"]
+    has_metadata = "receipt_digest" in reference
+    receipt = _read_plan_receipt(directory / _PLAN_RECEIPT, reference["receipt_digest"] if has_metadata else digest)
+    if receipt is None:
+        # Legacy digest-only events have the same shape as new watch parents.
+        return {"plan_digest": digest}, {}
+    if has_metadata:
+        if receipt.keys() != {"session", "plan"} or not isinstance(receipt["plan"], dict):
+            raise ValueError("invalid dispatch plan receipt envelope")
+        plan, metadata = receipt["plan"], receipt["session"]
+        if (
+            not _matches_shape(metadata, _SESSION_FIELDS, parent_watch=(str,))
+            or metadata["schema"] != "brigade.work_dispatch_session.v1"
+            or metadata["dispatch_id"] != directory.name
+            or metadata["dry_run"]
+            or metadata["watch"]
+        ):
+            raise ValueError("invalid dispatch plan receipt session")
+    else:
+        plan, metadata = receipt, {"watch": True}
+    _validate_plan(plan, digest)
+    return {**plan, "plan_digest": digest}, {**metadata, **_fields(plan, _PLAN_SUMMARY)}
+
+
+def finish_session(directory: Path, session: dict[str, Any]) -> None:
+    session["finished_at"] = localio.utc_now_iso()
+    try:
+        event(directory, _FINISHED, {"finished_at": session["finished_at"]})
+    except EventCapacityError:
+        # Settling a session must still work after the last intent fills its log.
+        pass
+    localio.write_json(directory / "session.json", session)
 
 
 def transition(path: Path, intent: dict[str, Any], state: str, **updates: Any) -> None:
@@ -310,18 +532,16 @@ def transition(path: Path, intent: dict[str, Any], state: str, **updates: Any) -
     next_intent.update(updates, state=state, state_seq=intent.get("state_seq", 0) + 1, updated_at=localio.utc_now_iso())
     # The receipt is a write-ahead transition. If replacement is interrupted,
     # recovery repeats the idempotent side effect from the older snapshot.
-    event(
-        path.parent.parent,
-        "work.dispatch.intent",
-        {
-            **{
-                key: next_intent.get(key)
-                for key in ("intent_id", "task_id", "claim_id", "run_id", "branch", "terminal")
-            },
-            "state": state,
-            "state_seq": next_intent["state_seq"],
-        },
-    )
+    payload = _fields(next_intent, _INTENT_FIELDS)
+    terminal = next_intent.get("terminal")
+    payload["terminal"] = None
+    if isinstance(terminal, dict):
+        payload["terminal"] = _fields(terminal, ("run_status", "failure_kind", "failure_phase", "infrastructure"))
+        if isinstance(terminal.get("changes"), dict):
+            payload["terminal"]["changes"] = _fields(
+                terminal["changes"], ("branch", "head", "commit", "needs_review", "commit_failed")
+            )
+    event(path.parent.parent, _INTENT, payload)
     localio.write_json(path, next_intent)
     intent.update(next_intent)
 
@@ -358,17 +578,131 @@ def exclusions(target: Path) -> dict[str, str]:
     return dispatch_index.exclusions(target)
 
 
+def _replay(
+    directory: Path, rows: list[dict[str, Any]], *, reconstruct_plan: bool
+) -> tuple[dict[str, Any], dict[str, Any] | None, dict[str, dict[str, Any]]]:
+    """Fold evidence for display. In particular, write-ahead events never drive recovery."""
+    session: dict[str, Any] = {"dispatch_id": directory.name}
+    plan: dict[str, Any] | None = None
+    attempts: dict[str, dict[str, Any]] = {}
+    ticks: dict[str, None] = {}
+    for row in rows:
+        payload = row["payload"]
+        kind = row["event_type"]
+        if kind == _PLANNED:
+            dispatch_id = payload.get("dispatch_id")
+            digest = payload.get("plan_digest")
+            if dispatch_id == directory.name:
+                reference_fields = {"dispatch_id", "plan_digest"}
+                if "receipt_digest" in payload:
+                    reference_fields.add("receipt_digest")
+                if (
+                    plan is not None
+                    or payload.keys() != reference_fields
+                    or any(
+                        not isinstance(payload[key], str) or not _SHA256.fullmatch(payload[key])
+                        for key in reference_fields - {"dispatch_id"}
+                    )
+                ):
+                    raise ValueError("invalid dispatch planned reference")
+                session["plan_digest"] = digest
+                session["created_at"] = row["recorded_at"]
+                plan = {"plan_digest": digest}
+                if reconstruct_plan:
+                    plan, metadata = _replay_plan(directory, payload)
+                    session.update(metadata)
+            elif isinstance(dispatch_id, str) and dispatch_id.startswith("dispatch-"):
+                ticks[dispatch_id] = None
+        elif kind == _INTENT:
+            intent_id = payload.get("intent_id")
+            if isinstance(intent_id, str):
+                attempts[intent_id] = _fields(payload, _INTENT_FIELDS + ("terminal",))
+        elif kind == _FINISHED:
+            session.update(_fields(payload, ("finished_at",)))
+        elif kind == "work.dispatch.opened":
+            session["watch"] = True
+        elif kind == "work.dispatch.closed":
+            if isinstance(payload.get("reason"), str):
+                session["close_reason"] = payload["reason"]
+            session.update(_fields(payload, ("finished_at", "drain_wait", "launched")))
+    if session.get("watch"):
+        session["tick_sessions"] = list(ticks)
+    return session, plan, attempts
+
+
+def _show_directory(target: Path, dispatch_id: str) -> Path:
+    directories = [
+        directory
+        for directory in root(target).glob("dispatch-*")
+        if (dispatch_id == "latest" or directory.name.startswith(dispatch_id))
+        and any((directory / name).is_file() for name in ("session.json", "events.jsonl", _PLAN_RECEIPT))
+    ]
+    if dispatch_id == "latest":
+
+        def recorded_start(directory: Path) -> str:
+            path = directory / "session.json"
+            if path.exists():
+                return str(read(path)["created_at"])
+            first = events(directory, first_only=True)
+            if not first:
+                return ""
+            return str(first[0]["recorded_at"])
+
+        directories = sorted(directories, key=lambda directory: (recorded_start(directory), directory.name))[-1:]
+    if len(directories) != 1:
+        raise ValueError(f"dispatch id not found or ambiguous: {dispatch_id}")
+    return directories[0]
+
+
+def _show(directory: Path) -> dict[str, Any]:
+    rows = events(directory)
+    session_path, plan_path = directory / "session.json", directory / "plan.json"
+    has_session, has_plan = session_path.exists(), plan_path.exists()
+    reconstruct_plan = not (has_session and has_plan)
+    session, plan, attempts = _replay(directory, rows, reconstruct_plan=reconstruct_plan)
+    plan_receipt_status = None
+    if reconstruct_plan and plan is not None and plan.keys() == {"plan_digest"}:
+        plan_receipt_status = "missing-or-legacy"
+    elif plan is None and (directory / _PLAN_RECEIPT).exists():
+        plan_receipt_status = "unreferenced"
+    missing = []
+    if has_session:
+        session = read(session_path)
+    else:
+        missing.append("session")
+    if has_plan:
+        plan = read(plan_path)
+    else:
+        missing.append("plan")
+    snapshots = {path.stem: read(path) for path in (directory / "intents").glob("*.json")}
+    if attempts.keys() - snapshots.keys():
+        missing.append("intents")
+    intent_rows = {**attempts, **snapshots}
+    result: dict[str, Any] = {
+        "session": session,
+        "plan": plan,
+        "intents": [intent_rows[key] for key in sorted(intent_rows)],
+        "events": rows,
+    }
+    if missing:
+        result["missing_snapshots"] = missing
+    if plan_receipt_status is not None:
+        result["plan_receipt_status"] = plan_receipt_status
+    return result
+
+
 def status(*, target: Path, dispatch_id: str | None = None, json_output: bool = False) -> int:
-    directories = sessions(target)
     if dispatch_id:
-        matches = (
-            directories[-1:] if dispatch_id == "latest" else [p for p in directories if p.name.startswith(dispatch_id)]
+        row = _show(_show_directory(target, dispatch_id))
+        tripped = (
+            None
+            if row.get("missing_snapshots")
+            else sorted(key for key, count in failure_counts(target).items() if count >= 3)
         )
-        if len(matches) != 1:
-            raise ValueError(f"dispatch id not found or ambiguous: {dispatch_id}")
-        directories = matches
+        print(json.dumps({"sessions": [row], "tripped_tasks": tripped}, indent=2))
+        return 0
     rows: list[dict[str, Any]] = []
-    for directory in directories:
+    for directory in sessions(target):
         rows.append(
             {
                 "session": read(directory / "session.json"),
@@ -381,7 +715,7 @@ def status(*, target: Path, dispatch_id: str | None = None, json_output: bool = 
         "sessions": rows,
         "tripped_tasks": sorted(key for key, count in failure_counts(target).items() if count >= 3),
     }
-    if json_output or dispatch_id is not None:
+    if json_output:
         print(json.dumps(payload, indent=2))
     else:
         for row in rows:

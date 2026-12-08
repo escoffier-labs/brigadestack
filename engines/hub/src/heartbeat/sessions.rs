@@ -1,6 +1,8 @@
 //! Local presence, exact provider links and the read-only cloud projection.
 use super::*;
 const COLUMNS: &str = "node_id,harness,session_id,repo_identity,identity_scope,repo_label,checkout_path,branch,dirty_paths_json,dirty_truncated,state,started_at,heartbeat_at,ended_at,ttl_seconds,expires_at,cloud_context_json,provider_link_json";
+const REX_FIELDS: [&str; 3] = ["rex_session", "rex_block", "rex_server"];
+const MAX_REX_CHARS: usize = 256;
 pub(super) fn python_only(raw: &Json) -> bool {
     raw.get("cloud_context").is_some()
         // Python's frozenset membership raises on unhashable actions.
@@ -52,6 +54,7 @@ struct Request {
     key: Vec<Value>,
     fields: Vec<Value>,
     link: bool,
+    rex: Option<String>,
 }
 fn validate(raw: &Json, caller: Option<&str>) -> Result<Request> {
     let Some(o) = raw.as_object() else {
@@ -88,7 +91,9 @@ fn validate(raw: &Json, caller: Option<&str>) -> Result<Request> {
         ][..]
     };
     for key in o.keys() {
-        if !allowed.contains(&key.as_str()) {
+        if !(allowed.contains(&key.as_str())
+            || action == "upsert" && REX_FIELDS.contains(&key.as_str()))
+        {
             return invalid(&format!("session request has unsupported field '{key}'"));
         }
     }
@@ -123,6 +128,7 @@ fn validate(raw: &Json, caller: Option<&str>) -> Result<Request> {
             key,
             fields: vec![],
             link: false,
+            rex: None,
         });
     }
     let scope = required(raw, "identity_scope", 16)?;
@@ -179,6 +185,29 @@ fn validate(raw: &Json, caller: Option<&str>) -> Result<Request> {
     if !(120..=3600).contains(&ttl) {
         return invalid("session field 'ttl_seconds' must be an integer from 120 to 3600");
     }
+    let mut rex = Vec::new();
+    for field in REX_FIELDS {
+        let Some(value) = raw.get(field) else {
+            continue;
+        };
+        let Some(s) = value.as_str().filter(|s| !py_trim(s).is_empty()) else {
+            return invalid(&format!(
+                "session field '{field}' must be a non-empty string"
+            ));
+        };
+        if controls(s) {
+            return Err(error(
+                422,
+                &format!("session field '{field}' must not contain control characters"),
+            ));
+        }
+        if s.chars().count() > MAX_REX_CHARS {
+            return invalid(&format!(
+                "session field '{field}' must be at most {MAX_REX_CHARS} characters"
+            ));
+        }
+        rex.push((field, quote(s)));
+    }
     let link = raw.get("provider_link").unwrap_or(&Json::Null);
     let link = if link.is_null() {
         Value::Null
@@ -222,6 +251,7 @@ fn validate(raw: &Json, caller: Option<&str>) -> Result<Request> {
             link,
         ],
         link: o.contains_key("provider_link"),
+        rex: (!rex.is_empty()).then(|| object(&rex)),
     })
 }
 fn payload(row: &[Value], now: f64) -> Option<String> {
@@ -255,6 +285,15 @@ fn payload(row: &[Value], now: f64) -> Option<String> {
     if row[17] != Value::Null {
         fields.push(("provider_link", json_wire(&stored_json(string(&row[17]))?)));
     }
+    if row[18] != Value::Null {
+        let rex = stored_json(string(&row[18]))?;
+        let rex = rex.as_object()?;
+        for field in REX_FIELDS {
+            if let Some(value) = rex.get(field) {
+                fields.push((field, quote(value.as_str()?)));
+            }
+        }
+    }
     if row[16] != Value::Null {
         let context = stored_json(string(&row[16]))?;
         fields.push(("cloud_context", json_wire(&context)));
@@ -283,8 +322,9 @@ fn payload(row: &[Value], now: f64) -> Option<String> {
     }
     Some(object(&fields))
 }
-fn fetch(tx: &(impl ReadTx + ?Sized), key: &[Value], now: f64) -> Result<String> {
-    let rows = tx.query(&format!("SELECT {COLUMNS} FROM interactive_sessions WHERE node_id=? AND harness=? AND session_id=? AND repo_identity=?"),key)?;
+fn fetch(tx: &(impl ReadTx + ?Sized), key: &[Value], now: f64, has_rex: bool) -> Result<String> {
+    let rex_column = if has_rex { "rex_metadata_json" } else { "NULL" };
+    let rows = tx.query(&format!("SELECT {COLUMNS},{rex_column} FROM interactive_sessions WHERE node_id=? AND harness=? AND session_id=? AND repo_identity=?"),key)?;
     rows.first().map_or_else(
         || Ok("null".into()),
         |r| payload(r, now).ok_or(Error::Python),
@@ -292,6 +332,19 @@ fn fetch(tx: &(impl ReadTx + ?Sized), key: &[Value], now: f64) -> Result<String>
 }
 pub(super) fn store(tx: &dyn WriteTx, raw: &Json, caller: Option<&str>, now: f64) -> Result<Reply> {
     let r = validate(raw, caller)?;
+    // Python repairs existing v51 databases. External upstreams can still
+    // have the legacy layout, so check inside the same transaction as the write.
+    let columns = tx.query(
+        "SELECT 1 FROM pragma_table_info('interactive_sessions') WHERE name='rex_metadata_json'",
+        &[],
+    )?;
+    let has_rex = !columns.is_empty();
+    if !has_rex && r.rex.is_some() {
+        return Err(error(
+            503,
+            "session Rex metadata requires the Python hub schema repair",
+        ));
+    }
     let (sql, params) = if r.action == "end" {
         (
             "SELECT cloud_context_json FROM interactive_sessions WHERE node_id=? AND harness=? AND session_id=? AND repo_identity=?",
@@ -334,10 +387,36 @@ pub(super) fn store(tx: &dyn WriteTx, raw: &Json, caller: Option<&str>, now: f64
             r.fields[6].clone(),
             Value::Real(now + ttl as f64),
             r.fields[7].clone(),
-            Value::Real(now),
-            Value::Integer(i64::from(r.link)),
         ]);
-        tx.execute("INSERT INTO interactive_sessions(node_id,harness,session_id,repo_identity,identity_scope,repo_label,checkout_path,branch,dirty_paths_json,dirty_truncated,state,started_at,heartbeat_at,ended_at,ttl_seconds,expires_at,cloud_context_json,provider_link_json) VALUES(?,?,?,?,?,?,?,?,?,?,'active',?,?,NULL,?,?,NULL,?) ON CONFLICT(node_id,harness,session_id,repo_identity) DO UPDATE SET identity_scope=excluded.identity_scope,repo_label=excluded.repo_label,checkout_path=excluded.checkout_path,branch=excluded.branch,dirty_paths_json=excluded.dirty_paths_json,dirty_truncated=excluded.dirty_truncated,state='active',started_at=CASE WHEN interactive_sessions.state='active' AND interactive_sessions.expires_at>? THEN interactive_sessions.started_at ELSE excluded.started_at END,heartbeat_at=excluded.heartbeat_at,ended_at=NULL,ttl_seconds=excluded.ttl_seconds,expires_at=excluded.expires_at,cloud_context_json=NULL,provider_link_json=CASE WHEN ? THEN excluded.provider_link_json ELSE interactive_sessions.provider_link_json END",&params)?;
+        let (column, placeholder, assignment) = if has_rex {
+            params.push(r.rex.map_or(Value::Null, Value::Text));
+            (
+                ",rex_metadata_json",
+                ",?",
+                ",rex_metadata_json=excluded.rex_metadata_json",
+            )
+        } else {
+            ("", "", "")
+        };
+        params.extend([Value::Real(now), Value::Integer(i64::from(r.link))]);
+        tx.execute(
+            &format!("INSERT INTO interactive_sessions ({COLUMNS}{column})
+                VALUES (?,?,?,?,?,?,?,?,?,?,'active',?,?,NULL,?,?,NULL,?{placeholder})
+                ON CONFLICT(node_id,harness,session_id,repo_identity) DO UPDATE SET
+                identity_scope=excluded.identity_scope, repo_label=excluded.repo_label,
+                checkout_path=excluded.checkout_path, branch=excluded.branch,
+                dirty_paths_json=excluded.dirty_paths_json, dirty_truncated=excluded.dirty_truncated,
+                state='active', started_at=CASE
+                    WHEN interactive_sessions.state='active' AND interactive_sessions.expires_at>?
+                    THEN interactive_sessions.started_at ELSE excluded.started_at END,
+                heartbeat_at=excluded.heartbeat_at, ended_at=NULL, ttl_seconds=excluded.ttl_seconds,
+                expires_at=excluded.expires_at, cloud_context_json=NULL, provider_link_json=CASE
+                    WHEN ? THEN excluded.provider_link_json ELSE interactive_sessions.provider_link_json END{assignment}"),
+            &params,
+        )?;
     }
-    Ok(Reply::new(200, &[("session", fetch(tx, &r.key, now)?)]))
+    Ok(Reply::new(
+        200,
+        &[("session", fetch(tx, &r.key, now, has_rex)?)],
+    ))
 }

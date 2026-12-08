@@ -26,6 +26,8 @@ from brigade.work_cmd import helpers, ledger, scanners as scanners_mod
 from tests._posix import requires_dirfd
 from tests.support import PRIVATE_DIRECTORY_MODE, PRIVATE_FILE_MODE
 
+from tests.work_cmd_test_helpers import trusted_test_scanner_launches as trusted_test_scanner_launches
+
 
 def _unfixed_open_scanner_runs_directory(target: Path, *, create: bool) -> int:
     """Replica of the pre-#1036 opener: adopt on any create-path OSError."""
@@ -153,6 +155,7 @@ def test_mutation_precreated_unbound_tree_is_adopted_by_unfixed_fallback_and_ref
     assert scanners_mod._scanner_is_due(fixed, {"id": "gate", "cadence": "daily@02:00"}, now=now) is True
 
 
+@pytest.mark.usefixtures("trusted_test_scanner_launches")
 def test_pre_027_unbound_clean_workspace_upgrades_and_sweeps(tmp_path: Path) -> None:
     """(a) Released unbound-but-clean root binds and a due sweep succeeds.
 
@@ -374,6 +377,7 @@ def _install_posix_standin_for_nt_dirfd(monkeypatch: pytest.MonkeyPatch) -> None
 
 
 @pytest.mark.skipif(os.open not in os.supports_dir_fd, reason="stand-in NT helpers need POSIX dir_fd to execute here")
+@pytest.mark.usefixtures("trusted_test_scanner_launches")
 def test_bind_and_sweep_use_nt_dirfd_helpers_when_posix_dirfd_is_unavailable(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

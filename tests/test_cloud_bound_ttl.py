@@ -223,6 +223,10 @@ def codex_sync(monkeypatch, tmp_path, conn, clock, capsys):
     ):
         def status(argv, **kwargs):
             nonlocal elapsed
+            if argv == ["codex", "--help"]:
+                return proc.Result(
+                    0, "Commands:\n  exec  Run Codex\n  cloud  Browse tasks\n  login  Manage login\n", ""
+                )
             assert argv == ["codex", "cloud", "status", task_id]
             duration = probe_seconds if isinstance(probe_seconds, int) else next(probe_seconds)
             clock["now"] += duration

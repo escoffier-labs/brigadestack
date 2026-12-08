@@ -146,7 +146,7 @@ def review_token(key: str, *, scope: str, target: str, expected_version: int, di
 
 @dataclass(frozen=True)
 class Activation:
-    """Whether the policy authority owns runtime behaviour yet.
+    """Whether the policy authority owns runtime behavior yet.
 
     ``state`` is ``active``, ``staged``, or ``unknown``. ``unknown`` is the
     default and the honest answer whenever the migration module has not
@@ -389,7 +389,7 @@ def suggest_models(model: str, available: Sequence[str]) -> list[str]:
     Relatedness only. A shared prefix is evidence of a shared family and of
     nothing else, so the result is presented in a stable alphabetical order
     rather than ranked: ordering by prefix length or version number would imply
-    a quality judgement this page has no evidence for. Recommending a model
+    a quality judgment this page has no evidence for. Recommending a model
     needs benchmark, latency, price/quota, privacy, and task-fit evidence; the
     hub carries none of that here and never fetches it. At most
     ``SUGGEST_LIMIT`` are shown, and nothing is ever applied automatically.

@@ -943,6 +943,9 @@ def schema(*, target: Path, json_output: bool = False) -> int:
 
 
 def activity(*, target: Path, json_output: bool = False, limit: int = 50) -> int:
+    if limit < 0:
+        print("error: --limit must be a non-negative integer", file=sys.stderr)
+        return 2
     target = target.expanduser().resolve()
     items = _activity(target)[:limit]
     agents = agent_activity.collect(target)[:limit]
@@ -967,6 +970,9 @@ def activity(*, target: Path, json_output: bool = False, limit: int = 50) -> int
 
 
 def reviews(*, target: Path, json_output: bool = False, limit: int = 50) -> int:
+    if limit < 0:
+        print("error: --limit must be a non-negative integer", file=sys.stderr)
+        return 2
     target = target.expanduser().resolve()
     items = _reviews(target)[:limit]
     payload = {

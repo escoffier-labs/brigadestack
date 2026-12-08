@@ -297,11 +297,10 @@ def dispatch(
                 session["tick_sessions"] = []
             directory.mkdir(parents=True, exist_ok=False)
             localio.write_json_exclusive(directory / "plan.json", plan)
+            if not dry_run:
+                dispatch_state.record_plan(directory, session, plan)
             localio.write_json_exclusive(directory / "session.json", session)
             if not dry_run:
-                dispatch_state.event(
-                    directory, "work.dispatch.planned", {"dispatch_id": dispatch_id, "plan_digest": plan["plan_digest"]}
-                )
                 if watch:
                     from .dispatch_watch import Watch
 
@@ -343,8 +342,7 @@ def dispatch(
                         }
                         tick_dir.mkdir(parents=True, exist_ok=False)
                         localio.write_json_exclusive(tick_dir / "plan.json", tick_plan)
-                        localio.write_json_exclusive(tick_dir / "session.json", tick_session)
-                        session["tick_sessions"].append(tick_id)
+                        dispatch_state.record_plan(tick_dir, tick_session, tick_plan)
                         dispatch_state.event(
                             directory,
                             "work.dispatch.planned",
@@ -353,6 +351,8 @@ def dispatch(
                                 "plan_digest": tick_plan["plan_digest"],
                             },
                         )
+                        localio.write_json_exclusive(tick_dir / "session.json", tick_session)
+                        session["tick_sessions"].append(tick_id)
                         return max(reconciled, engine.session(tick_dir, no_wait=True))
 
                     result = supervisor.run(tick)

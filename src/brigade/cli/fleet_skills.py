@@ -16,7 +16,7 @@ def register(sub: argparse._SubParsersAction) -> None:
         "report",
         help="Post copy status, conflicts, and outcome scores. No skill contents, credentials, or paths are sent.",
     )
-    report.add_argument("--target", type=Path, default=Path.cwd(), help="Workspace whose skills are summarised.")
+    report.add_argument("--target", type=Path, default=Path.cwd(), help="Workspace whose skills are summarized.")
     report.add_argument("--dry-run", action="store_true", dest="dry_run", help="Build the payload without sending it.")
     report.add_argument("--json", action="store_true", help="Emit JSON.")
     report.set_defaults(func=_dispatch_report)

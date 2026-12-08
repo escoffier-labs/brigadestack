@@ -631,7 +631,7 @@ def _reserved_classes(client: hubc.MemoryHubClient) -> _Reserved:
     The status reply carries `memory_policy` only for a caller with the reflect right. `reserved_scopes`
     names the scopes where this caller reflects and a listed principal does too. Anything short of a
     clear signal returns nothing, so an older hub, a policy with automatic apply off, a scope no listed
-    principal reflects on or a listed caller all keep today's behaviour.
+    principal reflects on or a listed caller all keep today's behavior.
     """
     return _status_admission(client)[0]
 

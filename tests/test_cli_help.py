@@ -35,6 +35,16 @@ def test_top_level_help_lists_all_commands_and_group_titles():
     assert "Components and tools" in help_text
 
 
+@pytest.mark.parametrize("extras", ["0", "1"])
+def test_top_level_help_places_start_first_and_advanced_last(monkeypatch, extras):
+    monkeypatch.setenv("BRIGADE_EXTRAS", extras)
+    help_text = cli._build_parser().format_help()
+    group_titles = {f"{title}:" for title, _ in cli.COMMAND_GROUPS}
+    headings = [line for line in help_text.splitlines() if line in group_titles]
+    assert headings[0] == "Start:"
+    assert headings[-1] == "Advanced:"
+
+
 def test_bare_invocation_prints_start_here_then_usage_error(capsys):
     with pytest.raises(SystemExit) as exc:
         cli.main([])
@@ -71,6 +81,20 @@ def test_subcommand_help_still_lists_subcommands(capsys):
     out = capsys.readouterr().out
     assert "brief" in out
     assert "tasks" in out
+
+
+def test_work_presence_hook_is_hidden_but_has_help(capsys):
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["work", "--help"])
+    assert exc.value.code == 0
+    out = capsys.readouterr().out
+    assert "==SUPPRESS==" not in out
+    assert "presence-hook" not in out
+
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["work", "presence-hook", "--help"])
+    assert exc.value.code == 0
+    assert "usage: brigade work presence-hook" in capsys.readouterr().out
 
 
 def test_work_verify_help_lists_required_planning(capsys):

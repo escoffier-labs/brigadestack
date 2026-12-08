@@ -1,0 +1,1 @@
+- The docs index no longer advertises two retired plan files (Issue #568 Slice 3 and Phase 355), and an offline regression test keeps its local Markdown links resolving.

@@ -1,0 +1,1 @@
+- Reject negative candidate counts in `brigade learn replay export` before writing a replay receipt.

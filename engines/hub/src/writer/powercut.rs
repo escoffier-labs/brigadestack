@@ -771,12 +771,16 @@ fn claim_template() -> PathBuf {
     let path = super::tests::fixture();
     std::fs::remove_file(&path).unwrap();
     let python = std::env::var("BRIGADE_HUB_PYTHON").unwrap_or_else(|_| "python3".into());
-    let status = std::process::Command::new(python)
+    let python_hint = "Set BRIGADE_HUB_PYTHON=/path/to/venv/bin/python to select an interpreter that can import brigade.fleet_hub.";
+    let status = std::process::Command::new(&python)
         .args(["-c", "from pathlib import Path; import sys; from brigade.fleet_hub import init_db; init_db(Path(sys.argv[1])).close()"])
         .arg(&path)
         .status()
-        .unwrap();
-    assert!(status.success());
+        .unwrap_or_else(|err| panic!("Could not run {python:?} for the power-cut fixture: {err}. {python_hint}"));
+    assert!(
+        status.success(),
+        "Power-cut fixture initialization with {python:?} failed ({status}). {python_hint}"
+    );
     let db = rusqlite::Connection::open(&path).unwrap();
     db.execute(
         "INSERT INTO nodes(node_id,token_sha256,label,created_at,revoked_at) VALUES('cut-node',?1,NULL,'2026-01-01T00:00:00+00:00',NULL)",

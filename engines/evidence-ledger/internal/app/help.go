@@ -22,7 +22,7 @@ func usageLine(body string) string { return program + " " + body }
 
 const (
 	filterFlags    = "[--source KIND] [--collection ID] [--kind KIND] [--actor-type TYPE] [--project NAME] [--tags LIST] [--from DATE] [--to DATE]"
-	nativeHarness  = "codex|openclaw|claude|pi|hermes|opencode|cursor|grok"
+	nativeHarness  = "codex|openclaw|claude|pi|hermes|opencode|cursor|grok|antigravity"
 	harvestOptions = "<path> [--source KIND] [--collection ID] [--json] [--dry-run] [sourceharvest options]"
 )
 
@@ -37,7 +37,7 @@ var helpUsage = map[string][]string{
 	"scans diff":                 {"scans diff <path> --json"},
 	"scans changed":              {"scans changed [--json] [--source KIND]"},
 	"sessions":                   {"sessions list|search"},
-	"sessions list":              {"sessions list [--source KIND] [--project NAME] [--model NAME] [--limit N] [--json]"},
+	"sessions list":              {"sessions list [--source KIND] [--project NAME] [--model NAME] [--limit N] [--json] [--budget 25s]"},
 	"sessions search":            {"sessions search <query> [--source KIND] [--project NAME] [--model NAME] [--limit N] [--json]"},
 	"serve":                      {"serve [--addr 127.0.0.1:8765] [--json]"},
 	"watch":                      {"watch once|daemon [--json] [--interval DURATION]"},
@@ -70,7 +70,7 @@ var helpUsage = map[string][]string{
 	"explain":                    {"explain <query> [--json] [--limit N] " + filterFlags + " [--code-reference REF]"},
 	"export":                     {"export markdown --out <dir>"},
 	"relations":                  {"relations backfill [--json]"},
-	"stats":                      {"stats [--json]"},
+	"stats":                      {"stats [--json] [--budget 25s]"},
 	"fork":                       {"fork <dest-db-path> [--json]"},
 	"diff":                       {"diff [<base-db>] <fork-db> [--json]"},
 	"compact":                    {"compact [--json]"},

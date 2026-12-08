@@ -10,7 +10,8 @@ The required `lint` job checks allowlist growth without running tests, using
 `scripts/windows_pytest.py --check-allowlist-only --base-ref <sha>`. It fetches
 the PR base SHA, merge-group base SHA, or previous push SHA at depth one and
 fails if the base or baseline cannot be loaded. A valid base commit without
-the allowlist permits initial creation up to the existing 182-entry cap.
+the allowlist permits initial creation up to the `INITIAL_ALLOWLIST_ENTRIES` cap in
+`scripts/windows_pytest.py`.
 The observer has no PR base reference. Required native Windows acceptance
 retains its existing policy.
 

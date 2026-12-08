@@ -8,7 +8,7 @@ from pathlib import Path
 
 def register(sub: argparse._SubParsersAction) -> None:
     # handoff
-    p_handoff = sub.add_parser("handoff", help="Inspect memory handoff inbox health.")
+    p_handoff = sub.add_parser("handoff", help="Draft, lint and inspect memory handoffs.")
     handoff_sub = p_handoff.add_subparsers(dest="handoff_command", metavar="<handoff-command>")
     handoff_sub.required = True
     p_handoff_sources = handoff_sub.add_parser("sources", help="Manage local handoff source coverage.")
@@ -23,6 +23,15 @@ def register(sub: argparse._SubParsersAction) -> None:
         "--target", "-t", type=Path, default=Path("."), help="Repo or workspace to update."
     )
     p_handoff_sources_init.add_argument("--force", action="store_true", help="Overwrite an existing source config.")
+    p_handoff_sources_init.add_argument(
+        "--harnesses",
+        default=None,
+        help=(
+            "Comma-separated harness ids whose memory-handoff inboxes to cover, for example claude,codex. "
+            "Default: the harnesses selected in Brigade config, otherwise every writer inbox."
+            " Adds to an existing source file unless --force is passed."
+        ),
+    )
     p_handoff_sources_init.add_argument("--json", action="store_true", help="Print machine-readable JSON.")
     p_handoff_doctor = handoff_sub.add_parser("doctor", help="Check handoff inboxes against local source config.")
     p_handoff_doctor.add_argument("--target", "-t", type=Path, default=Path("."), help="Repo or workspace to inspect.")
@@ -112,6 +121,9 @@ def register(sub: argparse._SubParsersAction) -> None:
         type=Path,
         default=None,
         help="Read suggested content from a file. One of --content/--content-file is required.",
+    )
+    p_handoff_draft.add_argument(
+        "--causal-parent", metavar="KIND:ID", help="Bind a checked local causal parent to a card draft."
     )
     p_handoff_draft.add_argument("--id", dest="draft_id", default=None, help="Stable id slug to use in the filename.")
     p_handoff_draft.add_argument("--force", action="store_true", help="Overwrite an existing generated draft path.")
@@ -290,7 +302,12 @@ def _dispatch_impl(args) -> int:
 
     if args.handoff_command == "sources":
         if args.handoff_sources_command == "init":
-            return handoff_cmd.sources_init(target=args.target, force=args.force, json_output=args.json)
+            return handoff_cmd.sources_init(
+                target=args.target,
+                force=args.force,
+                harnesses=None if args.harnesses is None else [args.harnesses],
+                json_output=args.json,
+            )
         args._brigade_parser.error(f"unknown handoff sources command: {args.handoff_sources_command}")
         return 2
     if args.handoff_command == "doctor":
@@ -329,6 +346,7 @@ def _dispatch_impl(args) -> int:
             workspace=args.workspace,
             expected_sha=args.expected_sha,
             superseded_preference=args.superseded_preference,
+            causal_parent=args.causal_parent,
         )
     if args.handoff_command == "list":
         return handoff_cmd.list_drafts(

@@ -233,3 +233,22 @@ def test_context_payload_omits_unknown_and_quarantined_review_findings(tmp_targe
     serialized = json.dumps(payload)
     assert "unknown finding must not enter context" not in serialized
     assert "quarantined finding must not enter context" not in serialized
+
+
+def test_short_cuts_long_text_to_exactly_the_limit():
+    shortened = context_cmd._short("x" * 200)
+    assert len(shortened) == 160
+    assert shortened.endswith("...")
+    assert shortened == "x" * 157 + "..."
+
+    assert context_cmd._short("word " * 20, limit=24) == "word word word word w..."
+
+
+def test_short_keeps_text_at_the_limit_and_shortens_one_past_it():
+    at_limit = "x" * 160
+    assert context_cmd._short(at_limit) == at_limit
+    assert context_cmd._short("y" * 24, limit=24) == "y" * 24
+
+    one_past = context_cmd._short(at_limit + "x")
+    assert len(one_past) == 160
+    assert one_past.endswith("...")

@@ -4,6 +4,8 @@
 
 ![Reviewed imports promote into memory handoff drafts](assets/handoff-promotion-flow.svg)
 
+For the whole loop from session start to memory care, see [the memory loop](memory-care.md#the-memory-loop).
+
 ## Commands
 
 ```bash
@@ -74,6 +76,33 @@ Write handoffs with `brigade handoff draft`, not by hand. Before it writes anyth
 `brigade ingest` applies the same check to a `create-card` handoff. A card that would share an id is routed to the review inbox as `card-id-collision` and never written. A card with no valid `id` is written with a freshly minted `card-<uuid4>` id, so only an explicit id can collide there. Lint is stricter: it flags the id-less topic case too, because other ingesters may write the card as is.
 
 A refused draft prints one `error: draft refused, nothing written:` line per problem and exits 2. `--workspace` points at the memory workspace when it is not `--target`. `--expected-sha` supplies the SHA when the workspace is not reachable, and `draft` says so by name if it needs one of the two. `brigade handoff lint` applies the same rules to files written another way, and `--workspace` works there too.
+
+A handoff that says it supersedes, replaces, or corrects a claim in a named card needs an `update-card` targeting that card, either in the handoff itself or in the same inbox. Lint fails and names the card when the update is missing.
+
+For a `no-card` handoff, Brigade searches existing cards using its title and durable facts. The first-ranked card must share at least 60% of the title's non-stopword terms and three distinctive terms. Lint warns about overlaps and `create-card` near-duplicates and suggests `update-card`. The near-duplicate check uses the configured reflection policy.
+
+After normal routing, ingest flags eligible `no-card` overlaps for review by shortening the matched card's freshness date to the ingest date. It edits the existing date key in place and adds one frontmatter comment per handoff filename. A card whose recorded or derived expiry has already arrived stays byte-identical. A successful batch update for the same card takes precedence, and a malformed date leaves the card untouched. Freshness edits require the handoff to pass ingest's origin checks.
+
+Create-card near-duplicate review and supersedes references produce match records. Native ingest writes matching handoffs, relative card paths, match kinds, and outcomes to `.brigade/handoffs/card-match-runs/`.
+
+A supersedes reference counts only when the named file exists as a regular card in `memory/cards/`. A sentence such as "replaces README.md" with no such card is ordinary prose. A symlinked `memory/cards` directory or a symlinked card file is not counted.
+
+The `outcome` field of a card match records one of these values:
+
+- `recorded`: a supersedes reference to an existing card was noted. No card is edited.
+- `routed-for-review`: a create-card near-duplicate was sent to review.
+- `overlap-check-failed`: the card index could not be read, so the overlap check did not run.
+- `would-check-freshness`: a dry run found an overlap and wrote nothing.
+- `expired`: the matched card's freshness date was set to the ingest date, either added where the card had none or shortened from a later date.
+- `already-expired`: the card's recorded or derived expiry had already arrived, so it was left as is.
+- `already-recorded`: the card already carries this handoff's note, so nothing changed.
+- `skipped-origin`: the handoff failed ingest's origin checks, so no freshness edit was made.
+- `skipped-update-card`: an update-card in the same batch covers the card and takes precedence.
+- `skipped-malformed-date`: the card's frontmatter or date keys were malformed or ambiguous, so it was left untouched.
+- `skipped-card-line-ending`: the card frontmatter uses an unsupported line ending, so it was left untouched.
+- `skipped-card-changed`: the card changed after it was indexed, so the edit was abandoned.
+- `skipped-config-unreadable`: the memory-care config could not be read to derive an expiry, so the card was left untouched.
+- `skipped-card-write`: reading or writing the card failed, so it was left untouched.
 
 ### Publish atomically
 
@@ -265,6 +294,24 @@ was absent. The journal records `decision: content-policy` and preserves the
 draft's origin metadata as recorded. A transient publication failure after the
 claim leaves the draft in review. A busy publication lock leaves the draft
 pending for the next ingest run.
+
+#### Causal parent for card drafts
+
+For a card draft, pass `--causal-parent KIND:ID` to `brigade handoff draft`.
+The writer resolves the named artifact in the source workspace and constructs a
+handoff receipt with the parent's canonical digest. The origin stamp covers
+the receipt digest alongside the exact Markdown bytes and publication
+identity. The existing workspace key signs the stamp.
+
+The content-policy card filing path checks the receipt against the signed
+digest and resolves its parent again before retaining the checked receipt in
+the committed decision. Missing or changed evidence leaves lineage unknown.
+Filing eligibility, content checks, and stamp consumption follow their usual
+rules. An unresolved selector leaves the draft unbound.
+
+This covers the built-in draft writer and the content-policy card journal.
+Older drafts, other writers, reviewed re-apply, and non-card actions are
+outside this coverage. See [local rollback preview](memory-care.md#local-rollback-preview).
 
 ### Threat model
 

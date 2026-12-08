@@ -3,8 +3,12 @@
 import copy
 import importlib
 import json
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
+
+from brigade.github_read_ledger import BudgetLedger
+from brigade.github_reader import CommandResult, GitHubReader
 
 HEAD = "a" * 40
 OLD = "b" * 40
@@ -83,6 +87,165 @@ def collect(transport, **options):
         observed_at=OBSERVED,
         **options,
     )
+
+
+@pytest.fixture
+def managed_reader(tmp_path):
+    ledger = BudgetLedger(tmp_path / "reads.sqlite")
+    calls = []
+
+    def configure(pages, *, repository="example/project", visibility="private", **options):
+        def run(argv, *, env, max_bytes, timeout):
+            calls.append((list(argv), dict(env), max_bytes))
+            if list(argv) == ["octopool", "whoami"]:
+                return CommandResult(0, b"")
+            if argv[0] == "octopool":
+                assert list(argv[:4]) == ["octopool", "request", "--method", "GET"]
+                path = argv[argv.index("--path") + 1]
+                page = next(arg.removeprefix("page=") for arg in argv if arg.startswith("page="))
+            else:
+                assert list(argv[:7]) == ["gh", "api", "--hostname", "github.com", "--method", "GET", "--include"]
+                endpoint = urlsplit(argv[7])
+                path, page = endpoint.path, parse_qs(endpoint.query)["page"][0]
+            empty = {"total_count": 0, "check_runs": []} if path == CHECKS else []
+            status, payload, headers = pages.get((path, int(page)), (200, empty, {}))
+            if argv[0] == "octopool":
+                if isinstance(payload, bytes):
+                    return CommandResult(0, payload)
+                body = {"status": status, "body": payload, "headers": headers, "body_encoding": "json"}
+                return CommandResult(0, json.dumps(body).encode())
+            head = f"HTTP/2.0 {status} fixture\r\n"
+            head += "".join(f"{key}: {value}\r\n" for key, value in headers.items())
+            return CommandResult(int(status >= 400), head.encode() + b"\r\n" + json.dumps(payload).encode())
+
+        return GitHubReader(
+            repository,
+            visibility=visibility,
+            runner=run,
+            ledger=ledger,
+            clock=lambda: 1000.0,
+            **options,
+        )
+
+    return configure, calls
+
+
+def test_managed_reader_preserves_partial_evidence_and_denied_source(managed_reader):
+    configure, calls = managed_reader
+    transport = configure(
+        {
+            (CHECKS, 1): (200, {"total_count": 1, "check_runs": [check()]}, {}),
+            (f"{BASE}/check-runs/10/annotations", 1): (200, [annotation()], {}),
+            (REVIEWS, 1): (403, {"message": "PRIVATE DENIAL"}, {}),
+        }
+    )
+    result = collect(transport)
+    check_row = result["checks"][0]
+    assert check_row["conclusion"] == "neutral"
+    assert check_row["severity"]["counts"]["normal"] == 2
+    assert check_row["current_zero_findings"] is False
+    assert result["finding_totals"] is None
+    assert "approval" not in result
+    assert result["annotations"][0]["location"]["path"] == "src/example.py"
+    assert not result["complete"]
+    sources = {source["resource"]: source for source in result["sources"]}
+    assert sources["reviews"]["http_status"] == 403
+    assert sources["reviews"]["reasons"] == ["access-denied"]
+    assert sources["issue-comments"]["complete"]
+    assert len(calls) == 5
+    assert "PRIVATE" not in json.dumps(result)
+
+
+def test_managed_reader_preserves_shared_ledger_deferral(managed_reader):
+    configure, calls = managed_reader
+    first = configure({(CHECKS, 1): (403, {"message": "PRIVATE LIMIT"}, {"retry-after": "60"})})
+    result = collect(first)
+    assert result["sources"][0]["http_status"] == 403
+    assert result["incomplete_reasons"] == [
+        "check-runs:rate-limited",
+        "reviews:deferred",
+        "inline-comments:deferred",
+        "issue-comments:deferred",
+    ]
+    second = collect(configure({}))
+    assert all(source["reasons"] == ["deferred"] and source["http_status"] is None for source in second["sources"])
+    assert len(calls) == 1
+
+
+def test_managed_reader_preserves_budget_exhaustion(managed_reader):
+    configure, calls = managed_reader
+    result = collect(configure({}, hourly_caps={"user": 0}))
+    assert not result["complete"]
+    assert all(source["reasons"] == ["budget-exhausted"] for source in result["sources"])
+    assert not calls
+
+
+@pytest.mark.parametrize(
+    "limits,reason",
+    [({"max_pages": 1, "per_page": 1}, "page-budget"), ({"max_bytes": 8}, "byte-budget")],
+)
+def test_managed_reader_preserves_collection_limits(managed_reader, limits, reason):
+    configure, calls = managed_reader
+    transport = configure({(CHECKS, 1): (200, {"total_count": 2, "check_runs": [check()]}, {})})
+    result = collect(transport, limits=api().Limits(**limits))
+    assert reason in result["sources"][0]["reasons"]
+    assert not result["complete"]
+    assert not any("page=2" in arg for argv, _, _ in calls for arg in argv)
+    if reason == "byte-budget":
+        assert result["usage"]["bytes"] == 8
+        assert len(calls) == 1
+        assert result["checks"] == []
+    else:
+        assert result["checks"][0]["current_findings_known"] is False
+
+
+def test_managed_reader_retains_stale_checks_and_excludes_spoofed_app(managed_reader):
+    configure, calls = managed_reader
+    spoofed = check(11, app={**APP, "id": 456})
+    transport = configure({(CHECKS, 1): (200, {"total_count": 2, "check_runs": [check(head_sha=OLD), spoofed]}, {})})
+    result = collect(transport)
+    assert [row["check_id"] for row in result["checks"]] == [10]
+    assert result["checks"][0]["coverage"] == "stale"
+    assert result["checks"][0]["current_zero_findings"] is False
+    assert "check-runs:unexpected-reviewed-head" in result["incomplete_reasons"]
+    assert all("/check-runs/11/annotations" not in arg for argv, _, _ in calls for arg in argv)
+
+
+def test_managed_reader_keeps_public_denial_inconclusive_without_fallback(managed_reader):
+    configure, calls = managed_reader
+    transport = configure({(CHECKS, 1): (403, {"message": "PRIVATE DENIAL"}, {})}, visibility="public")
+    result = collect(transport)
+    assert result["sources"][0]["http_status"] == 403
+    assert result["sources"][0]["reasons"] == ["inconclusive"]
+    assert not result["complete"]
+    assert all(argv[0] == "octopool" and env["OCTOPOOL_NO_FALLBACK"] == "1" for argv, env, _ in calls)
+    assert "PRIVATE" not in json.dumps(result)
+
+
+def test_managed_reader_rejects_duplicate_app_keys_in_relay_json(managed_reader):
+    configure, calls = managed_reader
+    body = {"total_count": 1, "check_runs": [check()]}
+    envelope = json.dumps({"status": 200, "body": body, "headers": {}, "body_encoding": "json"})
+    malformed = envelope.replace('"app":', '"app": {"id": 456}, "app":', 1).encode()
+    result = collect(configure({(CHECKS, 1): (200, malformed, {})}, visibility="public"))
+    assert not result["complete"]
+    assert not result["checks"]
+    assert result["sources"][0]["reasons"] == ["inconclusive"]
+    assert all(argv[0] == "octopool" and not any(arg.endswith("/annotations") for arg in argv) for argv, _, _ in calls)
+
+
+@pytest.mark.parametrize(
+    "options,message",
+    [
+        ({"repository": "example/other"}, "bound to the requested repository"),
+        ({"visibility": "public", "allow_public_fallback": True}, "public fallback disabled"),
+    ],
+)
+def test_managed_reader_rejects_unsafe_configuration_before_reads(managed_reader, options, message):
+    configure, calls = managed_reader
+    with pytest.raises(ValueError, match=message):
+        collect(configure({}, **options))
+    assert not calls
 
 
 def test_exact_head_gets_are_allowlisted_and_neutral_findings_are_not_approval():

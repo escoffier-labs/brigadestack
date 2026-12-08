@@ -1,0 +1,320 @@
+#!/usr/bin/env python3
+"""Set up this checkout and verify the worktree snapshot through Brigade."""
+
+from __future__ import annotations
+
+import argparse
+import fcntl
+import json
+import os
+import re
+import subprocess
+import sys
+import tomllib
+from contextlib import contextmanager
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+FOCUSED = "./scripts/verify-focused"
+MAX_LOCAL_FILES = 20  # Keep in step with verify_gate._stamp_plan.
+SMOKE = "tests/test_verify_script.py::test_verify_focused_forwards_only_selected_tests"
+PLAN_FIELDS = ("mode", "base_source", "base_trusted", "planner_digest", "tests", "test_files_total", "run_argv")
+
+
+class BuilderError(RuntimeError):
+    pass
+
+
+def child_env():
+    env = os.environ.copy()
+    for name in (
+        "PY",
+        "PYTHONHOME",
+        "PYTHONPATH",
+        "PYTHONUSERBASE",
+        "PYTEST_ADDOPTS",
+        "PYTEST_PLUGINS",
+        "PYTEST_DISABLE_PLUGIN_AUTOLOAD",
+        "VIRTUAL_ENV",
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_COMMON_DIR",
+        "GIT_INDEX_FILE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    ):
+        env.pop(name, None)
+    return env
+
+
+def run(argv, *, env=None, **kwargs):
+    return subprocess.run(argv, cwd=ROOT, env=child_env() if env is None else env, text=True, **kwargs)
+
+
+def git(*args):
+    return run(["git", *args], stdout=subprocess.PIPE, check=True, timeout=30).stdout
+
+
+def pip(python, *args, quiet=False):
+    # Keep registry access settings while excluding pip's install-location and
+    # behavior overrides. All writes go through this worktree's interpreter.
+    index_settings = {"PIP_INDEX_URL", "PIP_EXTRA_INDEX_URL", "PIP_TRUSTED_HOST", "PIP_CERT", "PIP_CLIENT_CERT"}
+    env = {name: value for name, value in child_env().items() if not name.startswith("PIP_") or name in index_settings}
+    env["PIP_CONFIG_FILE"] = os.devnull
+    return (
+        run(
+            [python, "-I", "-m", "pip", "--disable-pip-version-check", *args],
+            env=env,
+            stdout=subprocess.DEVNULL if quiet else None,
+            stderr=subprocess.DEVNULL if quiet else None,
+        ).returncode
+        == 0
+    )
+
+
+def dev_requirements():
+    with (ROOT / "pyproject.toml").open("rb") as config:
+        return tomllib.load(config)["project"]["optional-dependencies"]["dev"]
+
+
+def missing_launchers(python):
+    # A copied virtualenv can import the right project after pip install -e,
+    # while its console scripts still name the Python from the old checkout.
+    bin_dir = Path(python).parent
+    missing = []
+    for name in ("ruff", "mypy", "pytest"):
+        path = bin_dir / name
+        if path.is_symlink() or not path.is_file() or not os.access(path, os.X_OK):
+            missing.append(name)
+            continue
+        with path.open("rb") as stream:
+            header = stream.read(4096)
+        if header.startswith(b"#!") and os.fsencode(python) not in header:
+            missing.append(name)
+    return missing
+
+
+def environment_ready(python):
+    if missing_launchers(python):
+        return False
+    identity = run(
+        [python, "-I", "scripts/verify_env.py"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    return identity.returncode == 0 and pip(
+        python, "install", "--dry-run", "--no-index", *dev_requirements(), quiet=True
+    )
+
+
+@contextmanager
+def locked_venv(venv):
+    try:
+        venv.mkdir(exist_ok=True)
+        fd = os.open(venv, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError as exc:
+        raise BuilderError(".venv must be a real directory in this worktree.") from exc
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
+def setup():
+    venv = ROOT / ".venv"
+    python = str(venv / "bin/python")
+    config = venv / "pyvenv.cfg"
+    pending = venv / ".verify-worktree-setup"
+    with locked_venv(venv):
+        if any(
+            path.is_symlink()
+            for path in (
+                config,
+                pending,
+                venv / "bin",
+                venv / "lib",
+                *venv.glob("lib/python*/site-packages"),
+                *venv.glob("lib/python*"),
+            )
+        ):
+            raise BuilderError(".venv points outside its own layout. Move it aside and rerun.")
+        if not config.is_file() and not pending.is_file() and any(venv.iterdir()):
+            raise BuilderError(".venv is not a recognized virtual environment. Move it aside and rerun.")
+
+        if Path(python).is_file():
+            prefix = run([python, "-I", "-c", "import sys; print(sys.prefix)"], stdout=subprocess.PIPE)
+            if prefix.returncode == 0 and prefix.stdout.strip() != str(venv):
+                raise BuilderError(".venv uses a different Python prefix. Move it aside and rerun.")
+        if Path(python).is_file() and environment_ready(python):
+            pending.unlink(missing_ok=True)
+            return python
+
+        print("Setting up .venv for this worktree.", flush=True)
+        if not Path(python).is_file() or not pip(python, "--version", quiet=True):
+            pending.touch()
+            run([sys.executable, "-I", "-m", "venv", str(venv)], check=True)
+        if not pip(python, "install", "-e", ".[dev]"):
+            raise BuilderError("Dev dependencies could not be installed. Fix the pip error and rerun.")
+        if missing := missing_launchers(python):
+            requirements = [req for req in dev_requirements() if re.split(r"[^\w.-]", req, maxsplit=1)[0] in missing]
+            if not requirements or not pip(python, "install", "--force-reinstall", "--no-deps", *requirements):
+                raise BuilderError("Dev launchers could not be repaired. Fix the pip error and rerun.")
+        if not environment_ready(python):
+            raise BuilderError(".venv did not pass the checkout and dev dependency checks. Review .venv and rerun.")
+        pending.unlink(missing_ok=True)
+        return python
+
+
+def verify_json(cli, args):
+    result = run([*cli, *args, "--target", str(ROOT), "--json"], stdout=subprocess.PIPE)
+    try:
+        payload = json.loads(result.stdout)
+        if isinstance(payload, dict):
+            return result.returncode, payload
+    except ValueError:
+        pass
+    raise BuilderError(f"Brigade verify {args[0]} returned no JSON record. Check its output and rerun.")
+
+
+def require_plan(result):
+    code, plan = result
+    if not plan.get("tree_id") or not plan.get("head_sha"):
+        raise BuilderError("No usable worktree snapshot. Check the checkout and rerun.")
+    if not plan.get("base"):
+        raise BuilderError(
+            f"Planning base is unresolved. {plan.get('reason') or 'Check the local default-branch ref.'}"
+        )
+    if code or plan.get("mode") not in {"full", "selective"}:
+        raise BuilderError(
+            f"No usable verification plan ({plan.get('mode')}). {plan.get('reason') or 'Check the planner and rerun.'}"
+        )
+    for field in ("tests", "run_argv"):
+        values = plan.get(field)
+        if not isinstance(values, list) or any(not isinstance(value, str) for value in values):
+            raise BuilderError(f"No usable verification plan. Check the planner's {field} field.")
+    return plan
+
+
+def test_file(selector):
+    path = Path(selector.partition("::")[0])
+    return (
+        path.parts
+        and path.parts[0] == "tests"
+        and ".." not in path.parts
+        and path.suffix == ".py"
+        and (ROOT / path).resolve().is_relative_to(ROOT / "tests")
+        and (ROOT / path).is_file()
+    )
+
+
+def choose_argv(plan, selectors):
+    tests = list(dict.fromkeys(plan["tests"]))
+    broad = plan["mode"] == "full" or len(tests) > MAX_LOCAL_FILES or len(tests) == plan.get("test_files_total")
+    if not broad:
+        argv = plan["run_argv"]
+        if not tests or not argv or argv[0] != FOCUSED:
+            raise BuilderError("No usable selective verification command. Check the planner and rerun.")
+        if selectors:
+            raise BuilderError("Explicit selectors apply only when CI is required. Rerun without selectors.")
+        print(f"Running the planned check for {len(tests)} test file(s).", flush=True)
+        return argv, False
+
+    if not selectors:
+        changed = git("diff", "--name-only", "--no-renames", "-z", plan["base"], plan["tree_id"], "--", "tests/")
+        candidates = [*changed.split("\0"), *tests]
+        related = next(
+            (
+                path
+                for path in candidates
+                if test_file(path) and (Path(path).name.startswith("test_") or path.endswith("_test.py"))
+            ),
+            None,
+        )
+        selectors = [related or SMOKE]
+        if related is None:
+            print(f"No related test file found. Running verifier smoke {SMOKE}.", flush=True)
+
+    if len(selectors) > MAX_LOCAL_FILES or not all(map(test_file, selectors)):
+        raise BuilderError("Provide up to 20 pytest selectors rooted in individual files under tests/.")
+    print(
+        f"Running {len(selectors)} focused selector(s). Required CI supplies full coverage on the pushed commit.",
+        flush=True,
+    )
+    return [FOCUSED, "--", *selectors], True
+
+
+def verify(cli, selectors):
+    required = ["required", "--worktree"]
+    plan = require_plan(verify_json(cli, required))
+    if not plan.get("base_trusted"):
+        print("Planning against local HEAD. This checkout has no remote default-branch base.", flush=True)
+    argv, broad = choose_argv(plan, selectors)
+    rc, receipt = verify_json(cli, ["run", "--no-reuse", "--argv-json", json.dumps(argv)])
+    if path := receipt.get("path"):
+        print(f"Receipt saved at {Path(path) / 'receipt.json'}", flush=True)
+
+    current_result = verify_json(cli, required)
+    _, current = current_result
+    tree = plan["tree_id"]
+    head = plan["head_sha"]
+    if current.get("base") and current["base"] != plan["base"]:
+        raise BuilderError("Stale planning base. The local merge base changed. Rerun on the current checkout.")
+    if (
+        (current.get("tree_id") and current["tree_id"] != tree)
+        or (current.get("head_sha") and current["head_sha"] != head)
+        or receipt.get("tree_stable") is not True
+        or receipt.get("tree_fingerprint") != tree
+        or receipt.get("tree_fingerprint_after") != tree
+        or receipt.get("tree_fingerprint_head") != head
+    ):
+        raise BuilderError("Tree mismatch between the plan, receipt or current checkout. Rerun on the intended tree.")
+    require_plan(current_result)
+    if any(current.get(key) != plan.get(key) for key in PLAN_FIELDS):
+        raise BuilderError("Plan changed during verification. Rerun using the current plan.")
+
+    commands = receipt.get("commands") or []
+    if (
+        rc
+        or receipt.get("status") != "completed"
+        or receipt.get("reused_from")
+        or len(commands) != 1
+        or commands[0].get("argv") != argv
+        or commands[0].get("status") != "completed"
+        or commands[0].get("exit_code") != 0
+    ):
+        raise BuilderError("Verification failed. Open the receipt and its command logs, fix the failure, and rerun.")
+    gating = receipt.get("gating") or {}
+    stamp = gating.get("plan") or {}
+    if not gating.get("base_commit") or not stamp.get("base_commit"):
+        raise BuilderError("Planning base is unresolved in the receipt. Check the gate policy and local Git refs.")
+    if gating["base_commit"] != plan["base"] or stamp["base_commit"] != plan["base"]:
+        raise BuilderError("Stale planning base in the receipt. Rerun on the current checkout.")
+    if stamp.get("snapshot_tree") != tree:
+        raise BuilderError("Tree mismatch in the receipt's plan. Rerun on the intended tree.")
+    if stamp.get("mode") != ("ci_required" if broad else "selective") or stamp.get("required_files") != plan["tests"]:
+        raise BuilderError("Plan changed in the receipt. Inspect its gate verdict and rerun.")
+    if not broad and not gating.get("eligible"):
+        raise BuilderError("The receipt lacks required test coverage. Inspect its gate verdict and rerun.")
+    print("Focused local check passed. Use required CI for full coverage." if broad else "Planned local checks passed.")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("selectors", nargs="*", help="pytest file or node selectors for a CI-required plan")
+    args = parser.parse_args()
+    try:
+        if Path(git("rev-parse", "--show-toplevel").strip()).resolve() != ROOT:
+            raise BuilderError("Run the script from a Brigade Git checkout.")
+        verify([setup(), "-I", "-m", "brigade", "work", "verify"], args.selectors)
+    except (BuilderError, OSError, subprocess.SubprocessError, ValueError, KeyError) as exc:
+        print(f"verify-worktree: {exc}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        print("verify-worktree: Interrupted. Rerun to resume setup or verify the current tree.", file=sys.stderr)
+        return 130
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

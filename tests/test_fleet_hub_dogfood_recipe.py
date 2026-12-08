@@ -20,6 +20,7 @@ import sys
 import time
 import tomllib
 import urllib.error
+from contextlib import ExitStack
 from pathlib import Path
 
 import pytest
@@ -1488,7 +1489,7 @@ def _access(
     return result
 
 
-def _http_listener(answer):
+def _http_listener(answer, *, avoid_ports=()):
     """A real loopback HTTP server; `answer(path, headers)` returns (status, headers, body)."""
     import http.server
     import threading
@@ -1507,7 +1508,13 @@ def _http_listener(answer):
         def log_message(self, *_args):
             pass
 
-    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    with ExitStack() as rejected:
+        while True:
+            server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+            if server.server_address[1] not in avoid_ports:
+                break
+            # Keep rejected ports bound during selection so the kernel cannot reuse them.
+            rejected.callback(server.server_close)
     threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
     return server
 
@@ -1618,7 +1625,8 @@ def _exempted_access(monkeypatch, tmp_path, *, exempt_exe, holder_exe, bindings=
 def test_access_skips_the_front_peerapi_and_fails_an_unexempted_loopback_listener(monkeypatch):
     # #2305: the front's peerapi on the holder's address is not probed. A host
     # loopback listener on a hub port fails unless the operator exempts it.
-    server = _http_listener(lambda _path, _headers: PAGE)
+    # The hub listener needs its own port in the synthetic namespace table.
+    server = _http_listener(lambda _path, _headers: PAGE, avoid_ports={34293, 45045, 34717})
     port = server.server_address[1]
     try:
         result = _access(monkeypatch, open_ports={("127.0.0.1", port), ("192.0.2.10", 45045)}, hub_port=port)

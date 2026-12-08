@@ -427,6 +427,9 @@ def _readiness_checklist_markdown(payload: dict[str, Any]) -> str:
 
 
 def readiness_list(*, target: Path, limit: int = 20, json_output: bool = False) -> int:
+    if limit < 0:
+        print("error: --limit must be a non-negative integer", file=sys.stderr)
+        return 2
     target = target.expanduser().resolve()
     receipts = _readiness_receipts(target, include_archived=True)[:limit]
     payload = {

@@ -108,12 +108,10 @@ def run(
         elif stage == "instructions":
             from . import memory_care_instructions as instructions
 
-            # A stage named on the command line fails fast, like a bad [tend] table. In a default
-            # run a bad [instructions] table or an inventory error is recorded, so the stages
-            # after it finish and the state file is written, and the run is marked failed so the
-            # exit status and the payload say so. (`after_command` runs the inbox stage only.)
+            # Only a named instructions stage can move bytes. The default stage reports the
+            # inventory, and the ingest sweep selects only the inbox stage.
             result = instructions.run_stage(
-                target, today=today or memory_cmd._today(), dry_run=dry_run, fail_fast=stages is not None
+                target, today=today or memory_cmd._today(), dry_run=dry_run, explicit=stages is not None
             )
             payload["stages"][stage] = result
             if result.get("error"):
@@ -158,6 +156,10 @@ def undo(target: Path, decision_id: str) -> journal.Decision:
         raise journal.JournalConflict("cannot undo an undo decision")
     if d.undone_by and journal._payload(target, d.undone_by).get("phase") != "abandoned":
         return journal.load(target, d.undone_by)
+    if d.kind == "instructions":
+        from .instruction_moves import restore
+
+        return restore(target, d)
     if d.kind == "archive":
         return memory_archive.restore(target, d)
     reverted = journal.revert(target, decision_id, reason="undo")

@@ -487,6 +487,44 @@ func TestEligibleEvidenceResultSerializesArtifactsList(t *testing.T) {
 	}
 }
 
+func TestFinalizeEligibleAgentSessionSourceKind(t *testing.T) {
+	const itemID = "bbbbbbbbbbbbbbbbbbbbbbbb"
+	for _, tc := range []struct {
+		sourceKind string
+		wantField  bool
+	}{
+		{"antigravity", true},
+		{"unknown-source", false},
+	} {
+		t.Run(tc.sourceKind, func(t *testing.T) {
+			raw, err := finalizeEvidenceResponse(evidenceOutbound{
+				Tree: map[string]any{
+					"results": []map[string]any{{
+						"id":          itemID,
+						"source_kind": tc.sourceKind,
+						"kind":        "message",
+						"collection":  map[string]any{"kind": "agent_session"},
+					}},
+				},
+				Decisions: map[string]evidenceEligibility{
+					itemID: {Status: eligibilityEligible},
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var tree map[string]any
+			if err := json.Unmarshal(raw, &tree); err != nil {
+				t.Fatal(err)
+			}
+			item := firstBundleResult(t, tree)
+			if got, ok := item["source_kind"]; ok != tc.wantField || (ok && got != tc.sourceKind) {
+				t.Fatalf("source_kind = %#v, present = %t, want %q, present = %t", got, ok, tc.sourceKind, tc.wantField)
+			}
+		})
+	}
+}
+
 func TestFinalizeEligibleItemAlwaysEmitsArtifactsList(t *testing.T) {
 	itemID := "bbbbbbbbbbbbbbbbbbbbbbbb"
 	raw, err := finalizeEvidenceResponse(evidenceOutbound{

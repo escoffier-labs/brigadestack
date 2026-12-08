@@ -1,1 +1,0 @@
-- Document tested Brigade handoff retrieval across separate Codex sessions in Herdr and Agent Deck.

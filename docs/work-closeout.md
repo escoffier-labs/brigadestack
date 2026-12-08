@@ -15,9 +15,10 @@ brigade work closeout <session-id>
 ```
 
 `verify plan` checks an explicit command or verifier manifest without running it.
-When the code map is installed and indexed, the plan ranks affected tests from
-changed files (`--file`, or `git diff --name-only HEAD`) and can suggest a
-focused command. With no command, manifest, or ranked suggestion, the plan
+When the code map is installed and indexed, the plan ranks affected tests and
+can suggest a focused command. Pass `--file` to choose the paths, or omit it
+to use staged and unstaged changes plus nonignored untracked files. With no
+command, manifest, or ranked suggestion, the plan
 asks for a focused test selector or a manifest.
 
 `verify run` executes an explicit `--command`, `--argv-json`, or `--manifest`.
@@ -30,6 +31,16 @@ stores stdout, stderr, and the receipt under the following directory.
 ```
 
 `verify runs` and `verify show` inspect those receipts.
+
+For ad hoc commands, Brigade can reuse a passing receipt for the same command
+and exact tree even if other checks ran in between. Reuse looks back through
+the local directory names and reads at most 64 receipt payloads. If a receipt
+is unreadable or its command list cannot be fully identified, reuse stops within
+its start second and all earlier seconds. Brigade runs the command if legacy
+names or a tie at the cutoff prevent it from identifying a match within the
+budget. An identifiable newest receipt can continue a reuse chain.
+When looking further back, Brigade uses an executed run as the source. A newer
+failure or intake refusal for the same command and tree blocks an older pass.
 
 If the tree changes while Brigade prepares a reused receipt, verification runs
 the commands again. The rerun proceeds even if cleanup of the unused receipt
@@ -121,6 +132,18 @@ cannot read the current fingerprint or compare the Git trees. When a tree
 comparison is unavailable, the blocker notes that only Brigade state may have
 changed. If a receipt for the session is available, closeout includes its
 summary for diagnosis.
+
+### Non-Git targets and repositories with no commit
+
+Closeout needs a Git tree fingerprint to tie a receipt to the current tree. In a
+directory that is not a Git repository, or in a repository before its first
+commit, `brigade work verify run` still records a completed receipt, but
+`brigade work closeout` blocks with `could not read the current tree
+fingerprint`. The command exits 1 and the blocked record is still written under
+`.brigade/work/closeouts/` and referenced from `session.json`, so a recorded
+closeout does not mean the work is ready. There is no fallback to the receipt
+status alone. Make an initial commit to get a ready closeout. A repository with
+a commit and no other blocker reports ready and exits 0.
 
 ## Boundary
 

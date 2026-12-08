@@ -295,7 +295,7 @@ def _collect(
     changed, ignored = _split_status(status)
     record["ignored_left"] = ignored
     if changed:
-        # add -A honours the checkout's own ignore rules, so an ignored file the
+        # add -A honors the checkout's own ignore rules, so an ignored file the
         # worker left behind stays uncommitted and out of the candidate.
         _git_line(checkout, "add", "-A", reason="git-add")
         _git_line(

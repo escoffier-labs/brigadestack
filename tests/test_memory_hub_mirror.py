@@ -1406,24 +1406,31 @@ def test_cli_exclusions_dry_run_report(setup, monkeypatch, capsys, json_output):
     assert not out.exists()
 
 
-def test_excluded_successor_does_not_revive_explicitly_superseded_card(setup):
+def test_successor_with_same_id_in_another_scope_does_not_hide_predecessor(setup):
     setup = _collection_setup(setup)
     *_, out, replica = setup
     card(replica, "alpha", text="---\nsuperseded_by: beta\n---\nalpha")
     card(replica, "beta", scope="collection:vault")
     report = run(setup, exclude_scopes=("collection:vault",))
-    assert report["skipped"] == {"excluded-scope": 1, "superseded": 1}
-    assert list(out.glob("*.md")) == [out / mirror.INDEX]
+    assert report["skipped"] == {"excluded-scope": 1}
+    assert len(list(out.glob("alpha-*.md"))) == 1
 
 
-def test_retired_successor_still_suppresses_predecessor_with_exclusions(setup):
-    setup = _collection_setup(setup)
+@pytest.mark.parametrize(
+    ("predecessor", "successor"),
+    [
+        ("alpha", "---\nsupersedes: alpha\n---\nbeta"),
+        ("---\nsuperseded_by: beta\n---\nalpha", "beta"),
+        ('---\nsuperseded_by: "fleet/beta"\n---\nalpha', "beta"),
+    ],
+)
+def test_retired_successor_does_not_hide_predecessor(setup, predecessor, successor):
     *_, out, replica = setup
-    card(replica, "alpha")
-    card(replica, "beta", state="retired", text="---\nsupersedes: alpha\n---\nbeta")
-    report = run(setup, exclude_scopes=("collection:vault",))
-    assert report["skipped"] == {"retired": 1, "superseded": 1}
-    assert list(out.glob("*.md")) == [out / mirror.INDEX]
+    card(replica, "alpha", text=predecessor)
+    card(replica, "beta", state="retired", text=successor)
+    report = run(setup)
+    assert report["skipped"] == {"retired": 1}
+    assert len(list(out.glob("alpha-*.md"))) == 1
 
 
 @pytest.mark.parametrize("scope", ["fleet", "repo:example/project", "principal:example", "collection:notes"])

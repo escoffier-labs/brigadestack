@@ -128,6 +128,53 @@ def test_dispatch_usage_reconciliation_preserves_legacy_replay():
     assert records == [(event["event_type"], event["payload"], event["idempotency_key"])]
 
 
+def test_dispatch_usage_reconciliation_preserves_legacy_event_after_restart(tmp_path, monkeypatch):
+    from brigade import aboyeur, run_journal, run_lifecycle, runguard
+
+    monkeypatch.delenv("BRIGADE_RUN_JOURNAL_AUTHORITY", raising=False)
+    workspace, run_dir, snapshot = _budget_lifecycle_run(tmp_path)
+    journal_path = run_dir / "events/lifecycle.jsonl"
+    task_id, attempt_id = "task-a", "a" * 64
+    request_id = run_budget.dispatch_reservation_request_id("worker", 1)
+
+    def append_event(event_type, payload, idempotency_key):
+        return run_lifecycle.record_lifecycle_event(
+            run_dir, workspace=workspace, event_type=event_type, payload=payload, idempotency_key=idempotency_key
+        )
+
+    with runguard.run_lock(workspace, run_dir=run_dir):
+        aboyeur._write_json(run_dir / "run.json", snapshot)
+        append_event(
+            "task.launch-claimed",
+            {"task_id": task_id, "attempt_id": attempt_id, "seat": "worker", "dispatch_attempt": 1},
+            "task.launch-claimed:task-a",
+        )
+        original = append_event(
+            **run_budget.build_usage_reconciled_event(
+                dimension="output_tokens", usage_source="provider_reconciled", used=5, request_id=request_id
+            )
+        )
+        assert "task_id" not in original.payload and "attempt_id" not in original.payload
+
+    with runguard.run_lock(workspace, run_dir=run_dir):
+        before = run_journal.read_journal_bounded(journal_path)
+        assert before.partial_tail is None and not before.chain_errors
+        restarted = run_budget.BudgetCoordinator(run_budget.parse_declaration(_declaration_payload()), append_event)
+        used_before = restarted.reload(before.events).used["output_tokens"]
+        assert used_before == 5
+        assert restarted._dispatch_task_attempt(request_id) == (task_id, attempt_id)
+
+        restarted.reconcile_usage(
+            dimension="output_tokens", usage_source="provider_reconciled", used=5, request_id=request_id
+        )
+        assert restarted.projection.used["output_tokens"] == used_before
+
+    after = run_journal.read_journal_bounded(journal_path)
+    assert after.partial_tail is None and not after.chain_errors
+    # RunEvent equality also checks the idempotency key and both digests.
+    assert [event for event in after.events if event.event_type == original.event_type] == [original]
+
+
 def test_load_declaration_file_is_versioned_strict_and_canonical(tmp_path):
     declaration_path = tmp_path / "budget.json"
     declaration_path.write_text(json.dumps(_declaration_payload()))
@@ -273,15 +320,7 @@ def test_wall_clock_and_dispatch_enforced_before_new_work():
     assert wall.exhausted is True
 
 
-@pytest.mark.parametrize("authoritative", [False, True], ids=["legacy", "authoritative"])
-@pytest.mark.parametrize("together", [False, True], ids=["separate-reservations", "same-reservation"])
-def test_budget_thresholds_allow_multiple_seats_with_real_lifecycle_journal(
-    tmp_path, monkeypatch, authoritative, together
-):
-    """Budget facts must not prevent subsequent durable dispatch requests."""
-    from brigade import aboyeur, run_checkpoint, run_journal, run_lifecycle, runguard
-
-    monkeypatch.delenv("BRIGADE_RUN_JOURNAL_AUTHORITY", raising=False)
+def _budget_lifecycle_run(tmp_path):
     workspace = tmp_path / "workspace"
     workspace.mkdir()
     run_dir = workspace / ".brigade" / "runs" / "budget-dispatch"
@@ -303,6 +342,19 @@ def test_budget_thresholds_allow_multiple_seats_with_real_lifecycle_journal(
             )
         },
     }
+    return workspace, run_dir, snapshot
+
+
+@pytest.mark.parametrize("authoritative", [False, True], ids=["legacy", "authoritative"])
+@pytest.mark.parametrize("together", [False, True], ids=["separate-reservations", "same-reservation"])
+def test_budget_thresholds_allow_multiple_seats_with_real_lifecycle_journal(
+    tmp_path, monkeypatch, authoritative, together
+):
+    """Budget facts must not prevent subsequent durable dispatch requests."""
+    from brigade import aboyeur, run_checkpoint, run_journal, run_lifecycle, runguard
+
+    monkeypatch.delenv("BRIGADE_RUN_JOURNAL_AUTHORITY", raising=False)
+    workspace, run_dir, snapshot = _budget_lifecycle_run(tmp_path)
     if authoritative:
         monkeypatch.setenv("BRIGADE_RUN_JOURNAL_AUTHORITY", "1")
         snapshot["run_journal_authority_requested"] = True

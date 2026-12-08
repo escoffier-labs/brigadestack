@@ -13,10 +13,13 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from .. import scrub
+from .. import handoff_card_overlap, handoff_origin, handoff_worktrees, scrub
+from ..card_fingerprint import index_cards
+from ..handoff_content import normalize_suggested_card_content
 from ..budgets import HANDOFF_BACKLOG_STALE_SECONDS
 from ..config import load_config as load_brigade_config
-from ..handoff_ingest_rules import CardIdIndex
+from ..handoff_ingest_rules import CARDS_RELATIVE, CardIdIndex
+from ..instruction_inventory import INSPECTION_CEILING
 from ..localio import write_json as _write_json
 from ..selection import WRITER_INBOXES as _WRITER_INBOX_MAP
 
@@ -288,10 +291,49 @@ def lint_targets(
     # instead of re-reading every card.
     lint_workspace = workspace or target
     card_ids = CardIdIndex(lint_workspace)
-    return tuple(lint_file(path, workspace=lint_workspace, card_ids=card_ids) for path in candidates)
+    updates: dict[Path, set[str]] = {}
+    results = []
+    for path in candidates:
+        if path.parent not in updates:
+            updates[path.parent] = _inbox_update_targets(path.parent)
+        results.append(lint_file(path, workspace=lint_workspace, card_ids=card_ids, inbox_updates=updates[path.parent]))
+    return tuple(results)
 
 
-def lint_file(path: Path, *, workspace: Path | None = None, card_ids: CardIdIndex | None = None) -> HandoffLintResult:
+def _inbox_update_targets(inbox: Path) -> set[str]:
+    targets: set[str] = set()
+    try:
+        paths = list(inbox.iterdir())
+    except OSError:
+        return targets
+    for path in paths:
+        if not handoff_worktrees.is_handoff_filename(path.name):
+            continue
+        try:
+            text = handoff_origin.read_handoff(path, max_bytes=INSPECTION_CEILING).decode("utf-8")
+        except (OSError, UnicodeError):
+            continue
+        raw = _issue_ops_mod._parse_markdown_sections(text)
+        sections, collisions, _ = _issue_ops_mod._canonicalize_sections(raw)
+        if not collisions and (name := handoff_card_overlap.update_target(_card_sections(sections))):
+            targets.add(name)
+    return targets
+
+
+def _card_sections(sections: dict[str, str]) -> dict[str, str]:
+    return {
+        key.lower(): _issue_ops_mod._section_value(sections, key)
+        for key in ("Recommended memory action", "Target card")
+    }
+
+
+def lint_file(
+    path: Path,
+    *,
+    workspace: Path | None = None,
+    card_ids: CardIdIndex | None = None,
+    inbox_updates: set[str] | None = None,
+) -> HandoffLintResult:
     path = path.expanduser().resolve()
     try:
         text = path.read_text(encoding="utf-8", errors="replace")
@@ -303,7 +345,7 @@ def lint_file(path: Path, *, workspace: Path | None = None, card_ids: CardIdInde
             errors=(f"cannot read handoff file: {exc}",),
             warnings=(),
         )
-    return lint_text(text, path=path, workspace=workspace, card_ids=card_ids)
+    return lint_text(text, path=path, workspace=workspace, card_ids=card_ids, inbox_updates=inbox_updates)
 
 
 def lint_text(
@@ -312,6 +354,7 @@ def lint_text(
     path: Path | None = None,
     workspace: Path | None = None,
     card_ids: CardIdIndex | None = None,
+    inbox_updates: set[str] | None = None,
 ) -> HandoffLintResult:
     """Lint an in-memory handoff without reopening an untrusted filesystem path.
 
@@ -375,6 +418,18 @@ def lint_text(
         notification = any(name.casefold() == "memory proposal notification" for name in raw_sections)
         _issue_ops_mod._lint_no_card_action(sections, errors, workspace=workspace, ingest_routes=not notification)
 
+    self_update = handoff_card_overlap.update_target(_card_sections(sections))
+    for name in handoff_card_overlap.existing_superseded_cards(text, workspace):
+        if name != self_update and name not in (inbox_updates or ()):
+            errors.append(f"supersedes a claim in {name}; add an update-card for {name} in this inbox")
+
+    if workspace is not None and action in {"no-card", "create-card"}:
+        matched = _overlap_warning_card(workspace, action, sections)
+        if matched is not None:
+            warnings.append(
+                f"matches existing card {matched.relative_to(workspace / CARDS_RELATIVE).as_posix()}; consider update-card"
+            )
+
     readability = scan_standalone_readability(text)
     warnings.extend(_readability_warning(finding) for finding in readability)
 
@@ -388,6 +443,24 @@ def lint_text(
         readability=readability,
         salvageable=salvageable,
     )
+
+
+def _overlap_warning_card(workspace: Path, action: str, sections: dict[str, str]) -> Path | None:
+    if action == "no-card":
+        title = _issue_ops_mod._section_value(sections, "Title")
+        facts = _issue_ops_mod._section_value(sections, "Durable facts")
+        if not title:
+            return None
+        match = handoff_card_overlap.overlap_card(title, facts, index_cards(workspace / CARDS_RELATIVE))
+        return match.path if match is not None else None
+    content, fence_error = normalize_suggested_card_content(sections.get("Suggested card content", ""))
+    if not content or fence_error:
+        return None
+    try:
+        duplicate = handoff_card_overlap.create_card_match(content, workspace, index_cards(workspace / CARDS_RELATIVE))
+    except (OSError, ValueError):
+        return None
+    return duplicate.path if duplicate is not None and duplicate.kind == "near" else None
 
 
 def _loose_field(text: str, name: str) -> str | None:

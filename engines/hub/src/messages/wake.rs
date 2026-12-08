@@ -166,7 +166,7 @@ impl Wake {
         let _ = tokio::time::timeout_at(deadline, notified).await;
     }
 }
-/// A held waiter slot, released on drop (a finished or cancelled poll).
+/// A held waiter slot, released on drop (a finished or canceled poll).
 pub struct Waiter {
     wake: Arc<Wake>,
     recipient: String,

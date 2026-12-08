@@ -1,5 +1,5 @@
 //! Reader-pool routing at the route boundary, and the request log's
-//! credential label. Both are behaviours `handle` owns, so they are tested
+//! credential label. Both are behaviors `handle` owns, so they are tested
 //! through it with a hub database and native routes wired the way `run` wires
 //! them.
 use super::*;
@@ -18,7 +18,7 @@ use tokio::net::TcpListener;
 static REQUEST_LINES: Mutex<Vec<(usize, &'static str, String)>> = Mutex::new(Vec::new());
 
 /// Capture the same formatter stderr uses when the log is dropped, including
-/// when a request is cancelled before producing a response.
+/// when a request is canceled before producing a response.
 pub(super) struct CapturedLog(pub RequestLog);
 
 impl Deref for CapturedLog {

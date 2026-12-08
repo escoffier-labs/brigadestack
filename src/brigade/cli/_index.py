@@ -67,7 +67,7 @@ COMMANDS: tuple[CommandEntry, ...] = (
     CommandEntry("release", "release", "Inspect local release readiness.", extras=True),
     CommandEntry("roadmap", "roadmap", "Inspect roadmap completion state.", extras=True),
     CommandEntry("repos", "repos", "Inspect local repository fleet readiness.", extras=True),
-    CommandEntry("handoff", "handoff", "Inspect memory handoff inbox health."),
+    CommandEntry("handoff", "handoff", "Draft, lint and inspect memory handoffs."),
     CommandEntry("memory", "memory", "Inspect local memory maintenance workflows."),
     CommandEntry("work", "work", "Inspect and manage a daily Brigade work session."),
     CommandEntry("friction", "friction", "Capture and scan workflow friction.", extras=True),

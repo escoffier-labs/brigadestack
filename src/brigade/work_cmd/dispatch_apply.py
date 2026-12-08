@@ -667,8 +667,7 @@ class Apply:
                 if launch:
                     self._retry(directory, session, plan, rows, launch_item)
                 if all(not store.supervised(row) for _, row in rows):
-                    session["finished_at"] = localio.utc_now_iso()
-                    localio.write_json(directory / "session.json", session)
+                    store.finish_session(directory, session)
                 return _session_result(rows)
             prior_result = 0
             while True:
@@ -697,8 +696,7 @@ class Apply:
                 self._cancel_previous()
             raise
         if all(not store.supervised(row) for _, row in rows):
-            session["finished_at"] = localio.utc_now_iso()
-            localio.write_json(directory / "session.json", session)
+            store.finish_session(directory, session)
         return max(prior_result, _session_result(rows))
 
     def _cancel_previous(self) -> None:

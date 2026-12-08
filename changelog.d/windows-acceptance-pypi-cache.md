@@ -1,1 +1,0 @@
-- Fix Windows published-artifact acceptance by checking the PyPI simple index and disabling pip's cache during installation.

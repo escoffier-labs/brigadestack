@@ -1,0 +1,1 @@
+- Show package-scoped `go test` commands alongside affected Go tests when the ranked files belong to the target's root Go module.

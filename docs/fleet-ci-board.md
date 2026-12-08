@@ -104,7 +104,7 @@ Required and PR rollups therefore depend on bounded reconciliation. Workflow
 and PR identities can update from usable relay events. A relay workflow can
 enter the default panel only for the exact current default SHA. Other workflows
 remain in history with unknown branch attribution. Only a known default-branch
-run on an older head is labelled `stale-head`.
+run on an older head is labeled `stale-head`.
 
 The scalar repository, SHA, object ID, and timestamp validators reuse existing
 evidence code. The managed Claude review normalizer is not called for generic CI.

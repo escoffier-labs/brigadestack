@@ -220,7 +220,7 @@ def test_moved_base_refuses_the_whole_batch_before_any_launch(site, capsys, monk
     rc, result, err = invoke(
         site,
         capsys,
-        [site.task("a", isolation="worktree"), site.task("b", read_only=True)],
+        [site.task("a", read_only=True), site.task("b", isolation="worktree", depends_on=["a"])],
     )
     assert rc == 2, err
     assert result["error"]["code"] == "source-changed"
@@ -474,3 +474,244 @@ def test_worktree_task_worktree_is_never_removed_on_failure(site, capsys, monkey
     assert path.is_dir()
     branches = _git(site.repo, "branch", "--list", workspace.branch_name(site.run_dir().name, "a"))
     assert workspace.branch_name(site.run_dir().name, "a") in branches
+
+
+def test_existing_downstream_path_refuses_before_creating_any_checkout(site, capsys, monkeypatch):
+    import hashlib
+
+    seen = record_cwd(monkeypatch)
+    run_id = "batch-" + hashlib.sha256(b"req").hexdigest()
+    downstream = workspace.expected_path(site.repo, run_id, "b")
+    downstream.mkdir(parents=True)
+    rc, result, err = invoke(
+        site, capsys, [site.task("a", isolation="worktree"), site.task("b", isolation="worktree", depends_on=["a"])]
+    )
+    assert rc == 2, err
+    assert result["error"]["code"] == "workspace-exists"
+    assert seen == {}
+    assert not site.path_for("a").exists()
+    assert list(downstream.iterdir()) == []
+    assert _git(site.repo, "branch", "--list", "brigade/batch/*") == ""
+
+
+@pytest.mark.parametrize("succeeds", [False, True])
+def test_dependent_checkout_waits_for_all_prerequisites(site, capsys, monkeypatch, succeeds):
+    calls = []
+
+    def model(agent, prompt, **kwargs):
+        task_id = prompt.split("Batch task_id: ", 1)[1].splitlines()[0]
+        calls.append(task_id)
+        checkout = Path(kwargs["cwd"])
+        assert checkout == site.path_for(task_id)
+        assert _git(checkout, "rev-parse", "HEAD") == site.base_sha
+        assert runguard.run_lock_state(checkout, site.run_dir()) == "live"
+        if task_id != "b":
+            assert not site.path_for("b").exists()
+            if task_id == "a" and not succeeds:
+                return agents.AgentResult(text="failed", ok=False)
+        return agents.AgentResult(text="done", ok=True)
+
+    monkeypatch.setattr(agents, "run_agent", model)
+    tasks = [
+        site.task("a", isolation="worktree"),
+        site.task("c", isolation="worktree"),
+        site.task("b", isolation="worktree", depends_on=["a", "c"]),
+    ]
+    rc, result, err = invoke(site, capsys, tasks)
+    assert rc == (0 if succeeds else 1), err
+    assert sorted(calls) == (["a", "b", "c"] if succeeds else ["a", "c"])
+    assert result["tasks"]["b"]["checkout_created"] is succeeds
+    assert site.path_for("b").is_dir() is succeeds
+    assert runguard.run_lock_state(site.path_for("a"), site.run_dir()) == "absent"
+    if succeeds:
+        assert runguard.run_lock_state(site.path_for("b"), site.run_dir()) == "absent"
+    else:
+        assert _git(site.repo, "branch", "--list", workspace.branch_name(site.run_dir().name, "b")) == ""
+
+
+@pytest.mark.parametrize("materialized", [False, True])
+def test_cancel_dependent_checkout_before_launch(site, capsys, monkeypatch, materialized):
+    from brigade import run_task_inbox
+
+    calls = []
+
+    def cancel():
+        assert run_task_inbox.submit(site.run_dir(), "cancel", "b") == "created"
+
+    def model(agent, prompt, **kwargs):
+        task_id = prompt.split("Batch task_id: ", 1)[1].splitlines()[0]
+        calls.append(task_id)
+        if task_id == "a" and not materialized:
+            cancel()
+        return agents.AgentResult(text="done", ok=True)
+
+    create = workspace.create
+
+    def create_then_cancel(*args, **kwargs):
+        binding = create(*args, **kwargs)
+        if materialized and binding.task_id == "b":
+            cancel()
+        return binding
+
+    monkeypatch.setattr(agents, "run_agent", model)
+    monkeypatch.setattr(workspace, "create", create_then_cancel)
+    tasks = [site.task("a", isolation="worktree"), site.task("b", isolation="worktree", depends_on=["a"])]
+    rc, result, err = invoke(site, capsys, tasks)
+    assert rc == 1, err
+    assert calls == ["a"]
+    assert result["tasks"]["b"]["status"] == "cancelled"
+    assert result["tasks"]["b"]["checkout_created"] is materialized
+    assert site.path_for("b").is_dir() is materialized
+    assert runguard.run_lock_state(site.path_for("b"), site.run_dir()) == "absent"
+
+
+@pytest.mark.parametrize("materialized", [False, True])
+def test_restart_after_prerequisite_does_not_relaunch_or_create_checkouts(site, capsys, monkeypatch, materialized):
+    from brigade.run_batch_execute import BatchExecution
+
+    seen = record_cwd(monkeypatch)
+    dispatch = aboyeur.planning.dispatch
+
+    def interrupt_before_wave(assignments, roster, **kwargs):
+        start = kwargs["on_stage_start"]
+
+        def stage_started(stage, seats):
+            if not materialized and stage == 1:
+                raise KeyboardInterrupt
+            start(stage, seats)
+
+        return dispatch(assignments, roster, **{**kwargs, "on_stage_start": stage_started})
+
+    validate = BatchExecution._validate_at_launch
+
+    def interrupt_before_attempt(self, task_id):
+        if materialized and task_id == "b":
+            raise KeyboardInterrupt
+        validate(self, task_id)
+
+    monkeypatch.setattr(aboyeur.planning, "dispatch", interrupt_before_wave)
+    monkeypatch.setattr(BatchExecution, "_validate_at_launch", interrupt_before_attempt)
+    tasks = [site.task("a", isolation="worktree"), site.task("b", isolation="worktree", depends_on=["a"])]
+    rc, _, err = invoke(site, capsys, tasks)
+    assert rc == 1, err
+    later_path = site.path_for("b")
+    assert "b" not in seen
+    assert later_path.is_dir() is materialized
+    assert runguard.run_lock_state(later_path, site.run_dir()) == "absent"
+    before = run_tasks.read_tasks(site.run_dir())
+    by_id = {state.handle.spec.task_id: state for state in before}
+    assert by_id["a"].status == "completed"
+    assert by_id["b"].status == "queued" and by_id["b"].handle.attempt_id is None
+    assert (by_id["b"].workspace is not None) is materialized
+
+    monkeypatch.setattr(aboyeur.planning, "dispatch", dispatch)
+    monkeypatch.setattr(BatchExecution, "_validate_at_launch", validate)
+    seen.clear()
+    rc, _, err = invoke(site, capsys, tasks)
+    assert rc != 0, err
+    assert seen == {}
+    assert later_path.is_dir() is materialized
+    assert run_tasks.read_tasks(site.run_dir()) == before
+
+
+def test_cancelled_prerequisite_leaves_dependent_pending(site, capsys, monkeypatch):
+    import hashlib
+
+    from brigade import run_task_inbox
+
+    run_id = "batch-" + hashlib.sha256(b"req").hexdigest()
+    run_dir = site.repo / ".brigade" / "runs" / run_id
+    run_dir.mkdir(parents=True)
+    assert run_task_inbox.submit(run_dir, "cancel", "a") == "created"
+    seen = record_cwd(monkeypatch)
+    rc, result, err = invoke(
+        site, capsys, [site.task("a", isolation="worktree"), site.task("b", isolation="worktree", depends_on=["a"])]
+    )
+    assert rc == 1, err
+    assert result["tasks"]["a"]["status"] == "cancelled"
+    assert result["tasks"]["b"]["status"] == "queued"
+    assert result["tasks"]["b"]["refusal"]["code"] == "prerequisite-cancelled"
+    assert seen == {}
+    assert not site.path_for("a").exists()
+    assert not site.path_for("b").exists()
+
+
+def test_downstream_path_taken_after_preflight_is_never_adopted(site, capsys, monkeypatch):
+    calls = []
+
+    def model(agent, prompt, **kwargs):
+        task_id = prompt.split("Batch task_id: ", 1)[1].splitlines()[0]
+        calls.append(task_id)
+        if task_id == "a":
+            path = site.path_for("b")
+            path.mkdir(exist_ok=True)
+            (path / "foreign.txt").write_text("leave in place\n")
+        return agents.AgentResult(text="done", ok=True)
+
+    monkeypatch.setattr(agents, "run_agent", model)
+    rc, result, err = invoke(
+        site, capsys, [site.task("a", isolation="worktree"), site.task("b", isolation="worktree", depends_on=["a"])]
+    )
+    assert rc == 2, err
+    assert calls == ["a"]
+    assert result["tasks"]["b"]["checkout_created"] is False
+    assert result["tasks"]["b"]["refusal"] == {"code": "workspace-exists", "reason": "path"}
+    assert (site.path_for("b") / "foreign.txt").read_text() == "leave in place\n"
+
+
+def test_taken_root_checkout_refuses_only_that_task_in_first_wave(site, capsys, monkeypatch):
+    import hashlib
+
+    seen = record_cwd(monkeypatch)
+    run_id = "batch-" + hashlib.sha256(b"req").hexdigest()
+    taken = workspace.expected_path(site.repo, run_id, "a")
+    taken.mkdir(parents=True)
+    tasks = [
+        site.task("a", isolation="worktree"),
+        site.task("b", isolation="worktree"),
+        site.task("c", isolation="worktree", depends_on=["a"]),
+    ]
+    rc, result, err = invoke(site, capsys, tasks)
+    assert rc == 2, err
+    assert result["tasks"]["a"]["status"] == "queued"
+    assert result["tasks"]["a"]["refusal"] == {"code": "workspace-exists", "reason": "path"}
+    assert seen == {"b": site.path_for("b")}
+    assert result["tasks"]["b"]["status"] == "completed"
+    states = {state.handle.spec.task_id: state for state in run_tasks.read_tasks(site.run_dir())}
+    for task_id in ("a", "c"):
+        assert states[task_id].status == "queued"
+        assert states[task_id].handle.attempt_id is None
+        assert states[task_id].workspace is None
+    assert list(taken.iterdir()) == []
+    assert not site.path_for("c").exists()
+
+
+def test_precancelled_root_reports_cancellation_even_with_taken_checkout(site, capsys, monkeypatch):
+    import hashlib
+
+    from brigade import run_task_inbox
+
+    run_id = "batch-" + hashlib.sha256(b"req").hexdigest()
+    run_dir = site.repo / ".brigade" / "runs" / run_id
+    run_dir.mkdir(parents=True)
+    assert run_task_inbox.submit(run_dir, "cancel", "a", reason="operator") == "created"
+    taken = workspace.expected_path(site.repo, run_id, "a")
+    taken.mkdir(parents=True)
+
+    seen = record_cwd(monkeypatch)
+    rc, result, err = invoke(site, capsys, [site.task("a", isolation="worktree"), site.task("b", isolation="worktree")])
+    assert rc == 1, err
+    assert result["tasks"]["a"]["status"] == "cancelled"
+    assert result["tasks"]["a"]["refusal"] == {
+        "code": "cancelled-before-launch",
+        "reason": "task a was cancelled before it launched",
+    }
+    assert result["tasks"]["a"]["checkout_created"] is False
+    state = next(state for state in run_tasks.read_tasks(run_dir) if state.handle.spec.task_id == "a")
+    assert state.status == "cancelled"
+    assert state.containment == "not-launched"
+    assert state.launch_claim is None
+    assert state.workspace is None
+    assert list(taken.iterdir()) == []
+    assert seen == {"b": site.path_for("b")}
+    assert result["tasks"]["b"]["status"] == "completed"

@@ -1,7 +1,28 @@
 {
   "name": "brigadestack",
   "version": "0.33.0",
-  "description": "Brigade CLI with a verified bundled Python wheel and managed runtime",
+  "description": "Shared memory, handoffs, MCP sync, and task claims across AI coding agents (Claude Code, Codex, Cursor, OpenCode).",
+  "keywords": [
+    "brigadestack",
+    "brigade",
+    "ai-agents",
+    "coding-agents",
+    "agent-memory",
+    "agent-handoffs",
+    "mcp",
+    "mcp-sync",
+    "model-context-protocol",
+    "claude-code",
+    "codex",
+    "cursor",
+    "opencode",
+    "openclaw",
+    "hermes",
+    "multi-agent",
+    "agent-skills",
+    "code-graph",
+    "cli"
+  ],
   "license": "MIT",
   "homepage": "https://brigadestack.com",
   "engines": {
@@ -30,7 +51,10 @@
   },
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/escoffier-labs/brigade.git",
+    "url": "git+https://github.com/escoffier-labs/brigadestack.git",
     "directory": "npm/feasibility"
+  },
+  "bugs": {
+    "url": "https://github.com/escoffier-labs/brigadestack/issues"
   }
 }

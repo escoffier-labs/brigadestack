@@ -118,23 +118,23 @@ def _bound(line: bytes, kind: bytes, card_rel: str, decision_id: str) -> bool:
 
 
 def _trusted(
-    file_key: str, runs: Sequence[RecordedRun], pointers: Sequence[RecordedPointer]
+    file_key: str | frozenset[str], runs: Sequence[RecordedRun], pointers: Sequence[RecordedPointer]
 ) -> tuple[list[RecordedRun], list[RecordedPointer]]:
     """The records recovery may use. A record is used only when its card is under this file's key and its
     recorded pointer line is of the right kind and names that card and decision, so a record can never act on
     another record's pointer. The rest are foreign and counted in `ignored`."""
-    pattern = _card_pattern(file_key)
-    if pattern is None:
-        return [], []
+    keys = (file_key,) if isinstance(file_key, str) else file_key
+    patterns = [pattern for key in keys if (pattern := _card_pattern(key)) is not None]
     good_runs = [
         run
         for run in runs
-        if pattern.fullmatch(run.card_rel) and _bound(run.pointer, b"Moved to", run.card_rel, run.decision_id)
+        if any(pattern.fullmatch(run.card_rel) for pattern in patterns)
+        and _bound(run.pointer, b"Moved to", run.card_rel, run.decision_id)
     ]
     good_pointers = [
         pointer
         for pointer in pointers
-        if pattern.fullmatch(pointer.card_rel)
+        if any(pattern.fullmatch(pointer.card_rel) for pattern in patterns)
         and _bound(pointer.data, b"Overflow in", pointer.card_rel, pointer.decision_id)
     ]
     return good_runs, good_pointers
@@ -233,7 +233,7 @@ def reconcile(
     pointers: Sequence[RecordedPointer],
     cards: Mapping[str, bytes | None],
     *,
-    file_key: str,
+    file_key: str | frozenset[str],
 ) -> Reconciled:
     """What a pass repairs before it plans anything: cards no pointer names whose text is back in the file,
     pointers whose card is gone, and overflow pointers whose card is gone."""

@@ -24,6 +24,66 @@ The Codex plugin ships no hook, because codex-cli 0.163.0 has no verified plugin
 
 `write_handoff` is marked as a write tool, so Codex asks for approval before calling it. Under `codex exec` with the default `never` approval policy the call is rejected; pass `--approve-for-me` to route it through automatic review.
 
+## Use the bundle in OpenClaw
+
+The canary used OpenClaw `2026.11.10`, its bundled Codex app-server
+`0.172.0`, and Brigade bundle and npm package `0.33.0`. Point `HOME`,
+`OPENCLAW_STATE_DIR`, and `OPENCLAW_CONFIG_PATH` at disposable locations. Set
+`agents.defaults.workspace` to an absolute path for a Brigade workspace,
+`agents.defaults.model.primary` to `openai/gpt-6.2-sol`, and `tools.profile`
+to `coding`. The canary set `agents.defaults.skipBootstrap` to `true` and
+`gateway.mode` to `local`. It used a separate `CODEX_HOME` with ChatGPT
+authentication, Standard service, and
+`plugins.entries.codex.config.appServer.homeScope` set to `user`. In that
+mode OpenClaw uses the `CODEX_HOME` supplied to the launch.
+[OpenClaw Codex authentication](https://docs.openclaw.ai/plugins/codex-harness-reference/auth).
+
+From the same isolated environment, install the unmodified bundle directory
+from the Brigade `v0.33.0` release:
+
+```bash
+openclaw plugins install /path/to/release/plugins/brigade --force --accept-capabilities
+openclaw plugins inspect brigade --json
+```
+
+The installed bundle exposes `brigade-memory`. In the canary, the shipped
+server resolved only the user store even though the agent workspace was a
+Brigade repo. A topic present only in the repo returned no matches. A successful
+`write_handoff` returned `origin: user`. The draft landed under
+`~/.brigade/memory/handoffs/` in the disposable home.
+
+To bind Brigade to the repo, replace the server entry by name in the
+isolated config. Set `workspace` to the same absolute path used for the
+agent workspace. The `codex.agents` list limits the configured server
+to OpenClaw's `main` agent in the Codex runtime.
+
+```bash
+openclaw mcp set brigade-memory "$(jq -n --arg target "$workspace" '{
+  command: "npx",
+  args: ["-y", "brigadestack@0.33.0", "memory", "serve-mcp", "--stdio",
+         "--inbox", "codex", "--target", $target],
+  codex: {agents: ["main"]}
+}')"
+openclaw config validate
+```
+
+Start a fresh session and ask it to call the Brigade MCP tools
+`memory_status`, `search_cards`, `get_card`, and `write_handoff`. For the
+read check, give the card's topic and ask the agent to quote a distinctive
+sentence from the card. For the write check, request a `create-card` draft
+with valid card frontmatter. Use a session key you have never used before.
+
+```bash
+openclaw agent --local --session-key agent:main:brigade-targeted-canary \
+  --thinking low --message-file ./canary-prompt.txt --json
+```
+
+With the override, `memory_status` reported a wired repo and the fresh
+session recovered the exact sentence from a `repo:` card using only its
+topic. `write_handoff` returned `origin: repo`. The draft landed under
+`.codex/memory-handoffs/` in the workspace because the server still selected
+the `codex` inbox. Both the default and targeted drafts passed lint.
+
 ## Tools
 
 | Tool | Kind | What it does |
@@ -59,6 +119,8 @@ The repo counts as Brigade-wired only when `.brigade/config.json` loads; a repo 
 The user store is `$BRIGADE_HOME/memory/cards`, with handoffs in `$BRIGADE_HOME/memory/handoffs`. `BRIGADE_HOME` defaults to `~/.brigade`. A missing store returns empty results, not errors.
 
 User-store handoffs are plain Markdown files under `$BRIGADE_HOME/memory/handoffs`. Read them directly, and check one with `brigade handoff lint <file>`.
+
+See [Share a personal preference across repositories](personal-memory.md) for a two-repo example and guidance on client access.
 
 ## Loopback HTTP for MCP gateways
 

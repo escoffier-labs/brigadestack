@@ -49,11 +49,11 @@ def publish_tracked(
             record = {"version": 2, "enabled": False, "process": proof, "snapshot": saved}
             # Disable the previous payload before sending. A failed write,
             # process crash, or failed state save cannot renew stale metadata.
-            anchor.write_json(name, record)
+            anchor.write_json(name, record, ensure_ascii=False)
             result = send()
             if not ended and successful(result):
                 record["enabled"] = proof is not None
-                anchor.write_json(name, record)
+                anchor.write_json(name, record, ensure_ascii=False)
             return result
 
 

@@ -330,7 +330,7 @@ A pass does this for one member:
    gets dispatch's wall-clock deadline: the shorter of the offer's `lease_seconds` and the
    grant's remaining time, less a 15 second margin. It is stopped there and counts as a
    failed attempt. A member with under 45 seconds of lease is handed back unlaunched, and
-   the message names the offer's `lease_seconds`. The local task is cancelled again unless
+   the message names the offer's `lease_seconds`. The local task is canceled again unless
    a run is still using it, so a refused, failed or timed-out pass leaves nothing for a
    plain `work dispatch` to run outside the fence.
 4. **Record.** It links the run (`execution-linked`) and records `started`. A failed run

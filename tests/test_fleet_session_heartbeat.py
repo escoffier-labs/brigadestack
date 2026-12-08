@@ -68,6 +68,27 @@ def setup(tmp_path, monkeypatch):
     return tmp_path, snapshot, processes, sent, observe
 
 
+def test_large_unicode_rex_snapshot_can_renew(setup):
+    target, snapshot, _, sent, observe = setup
+    path_component = "\u754c" * 84
+    paths = tuple(f"{path_component}/{index:02d}{path_component}" for index in range(64))
+    rex = replace(
+        snapshot,
+        dirty_paths=paths,
+        rex_metadata={"rex_session": "session-example", "rex_block": "code", "rex_server": "example"},
+    )
+    assert len(json.dumps(paths, ensure_ascii=False).encode("utf-8")) <= presence.MAX_DIRTY_JSON_BYTES
+    assert _remember(rex)
+
+    report = observe(publish=True)
+    assert report["published"] == 1
+    assert sent == [rex]
+    with anchored_io.session_directory(target) as anchor:
+        name = state.record_name(rex.harness, rex.session_id)
+        raw = anchor.read_bytes(name, state.MAX_RECORD_BYTES + 1)
+    assert len(raw) <= state.MAX_RECORD_BYTES
+
+
 def test_live_session_reuses_exact_snapshot_even_if_checkout_changes(setup):
     target, snapshot, _, sent, observe = setup
     (target / "new-file").write_text("later work")

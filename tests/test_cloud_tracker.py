@@ -522,7 +522,9 @@ def test_cli_run_cloud_register_and_adopt(tmp_path: Path, capsys):
 def test_register_on_dispatch_from_codex_cloud(tmp_path: Path, monkeypatch):
     from brigade import codex_cloud, proc
 
-    def fake_run(command, timeout, cwd=None, process_registry=None):
+    def fake_run(command, timeout, cwd=None, process_registry=None, env=None):
+        if command == ["codex", "--help"]:
+            return proc.Result(0, "Commands:\n  exec  Run Codex\n  cloud  Browse tasks\n  login  Manage login\n", "")
         if command[:3] == ["codex", "cloud", "exec"]:
             (intent,) = cloud_tracker.load_registry(tmp_path)["entries"]
             assert intent["provider"] == "codex-cloud"

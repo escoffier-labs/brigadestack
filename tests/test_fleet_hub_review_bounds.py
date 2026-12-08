@@ -150,6 +150,85 @@ def test_brigade_worklore_contract_batch_fits_request_bounds(hub, monkeypatch):
     assert handled == [envelope]
 
 
+@pytest.fixture
+def worklore_imports(hub, monkeypatch):
+    url, admin_token, db = hub
+    with fleet_hub.open_db(db) as conn:
+        _, node_token = fleet_hub.add_node(conn, "node-example", "node-example")
+        _, operator_token = fleet_hub.add_node(conn, "node-example-ops", "node-example-ops")
+    monkeypatch.setenv("BRIGADE_WORKLORE_ENABLED", "true")
+    monkeypatch.setenv("BRIGADE_WORKLORE_OPERATOR_NODES", "node-example-ops")
+    reader = Mock(wraps=bounds.read_json_body)
+    monkeypatch.setattr(bounds, "read_json_body", reader)
+    operator_nodes = Mock(wraps=worklore_http.operator_nodes)
+    monkeypatch.setattr(worklore_http, "operator_nodes", operator_nodes)
+    return url, {"admin": admin_token, "node": node_token, "operator": operator_token}, reader, operator_nodes
+
+
+@pytest.mark.parametrize("path", ["/work/imports", "/work/imports///?view=example", "/work//imports"])
+def test_worklore_import_refuses_non_operator_before_reading_body(worklore_imports, path):
+    url, tokens, reader, operator_nodes = worklore_imports
+    parsed = urlsplit(url)
+    conn = http.client.HTTPConnection(parsed.hostname, parsed.port, timeout=5)
+    try:
+        conn.request("POST", path, body=b"{}", headers={"Authorization": f"Bearer {tokens['node']}"})
+        with conn.getresponse() as response:
+            assert response.status == 403
+            assert json.load(response) == {"error": "operator token required", "code": "forbidden"}
+            reader.assert_not_called()
+            assert response.getheader("Connection") == "close"
+    finally:
+        conn.close()
+    operator_nodes.assert_called_once_with()
+
+
+@pytest.mark.parametrize("caller", ["admin", "operator"])
+def test_worklore_import_accepts_operator_body(worklore_imports, caller):
+    url, tokens, reader, operator_nodes = worklore_imports
+    body = {
+        "adapter_id": "brigade:example/repo",
+        "source_type": "brigade",
+        "idempotency_key": "example-import",
+        "observations": [],
+    }
+    request = urllib.request.Request(
+        url + "/work/imports?view=example",
+        data=json.dumps(body).encode(),
+        headers={"Authorization": f"Bearer {tokens[caller]}"},
+        method="POST",
+    )
+    with urllib.request.urlopen(request, timeout=5) as response:
+        assert response.status == 200
+        assert json.load(response) == {
+            "created": 0,
+            "updated": 0,
+            "unchanged": 0,
+            "refused": 0,
+            "refused_details": [],
+            "items": [],
+        }
+    reader.assert_called_once()
+    assert reader.call_args.kwargs == {"limit": bounds.WORKLORE_IMPORT_BODY_BYTES, "empty_delete": False}
+    assert operator_nodes.call_count == (1 if caller == "operator" else 0)
+
+
+@pytest.mark.parametrize("disabled,status,error", [(False, 401, "unauthorized"), (True, 404, "not found")])
+def test_worklore_import_preserves_other_refusals(worklore_imports, monkeypatch, disabled, status, error):
+    url, tokens, reader, operator_nodes = worklore_imports
+    headers = {}
+    if disabled:
+        monkeypatch.setenv("BRIGADE_WORKLORE_ENABLED", "false")
+        headers = {"Authorization": f"Bearer {tokens['node']}"}
+    request = urllib.request.Request(url + "/work/imports", data=b"{}", headers=headers, method="POST")
+    with pytest.raises(urllib.error.HTTPError) as refused:
+        urllib.request.urlopen(request, timeout=5)
+    with refused.value as response:
+        assert response.code == status
+        assert json.load(response) == {"error": error}
+    reader.assert_not_called()
+    operator_nodes.assert_not_called()
+
+
 def test_inventory_model_limit_fits_hub_container_budget():
     from brigade.fleet_model_inventory import MAX_MODELS_COUNT
 

@@ -17,7 +17,9 @@ param(
     [Parameter(Mandatory = $false)]
     [string]$EngineBinDir = "",
 
-    [switch]$ProveCanonicalMcpEncoding
+    [switch]$ProveCanonicalMcpEncoding,
+
+    [switch]$QualifyHubTaskScheduler
 )
 
 $ErrorActionPreference = "Stop"
@@ -1382,6 +1384,624 @@ function Get-ManagedExecutablePath {
         throw "managed executable for $ComponentId is outside the clean managed bin: $resolved"
     }
     return $resolved
+}
+
+function Set-HubQualificationAcl {
+    param([string]$Path, [hashtable]$Grants, [switch]$Inherit)
+
+    $acl = Get-Acl -LiteralPath $Path
+    $acl.SetAccessRuleProtection($true, $false)
+    foreach ($rule in $acl.Access) { $acl.RemoveAccessRuleAll($rule) }
+    $flags = if ($Inherit) { 'ContainerInherit, ObjectInherit' } else { 'None' }
+    foreach ($sid in $Grants.Keys) {
+        $identity = [Security.Principal.SecurityIdentifier]::new($sid)
+        $rule = [Security.AccessControl.FileSystemAccessRule]::new(
+            $identity, $Grants[$sid], $flags, 'None', 'Allow'
+        )
+        $acl.AddAccessRule($rule)
+    }
+    Set-Acl -LiteralPath $Path -AclObject $acl
+}
+
+function Assert-HubQualificationAcl {
+    param(
+        [string]$Path, [Security.AccessControl.FileSystemRights]$Rights,
+        [switch]$Directory, [switch]$AllowProbeRead
+    )
+
+    $pathType = if ($Directory) { 'Container' } else { 'Leaf' }
+    if (-not (Test-Path -LiteralPath $Path -PathType $pathType)) {
+        throw "Missing protected Hub $pathType at $Path"
+    }
+    $expected = @{ $hubSid = $Rights }
+    if ($AllowProbeRead) { $expected[$probeSid] = [Security.AccessControl.FileSystemRights]::ReadAndExecute }
+    $acl = Get-Acl -LiteralPath $Path
+    $rules = $acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])
+    $unexpected = $rules | Where-Object { $_.IdentityReference.Value -notin $operators.Keys -and
+        $_.IdentityReference.Value -notin $expected.Keys }
+    if ($unexpected) { throw "Unexpected access rule on protected Hub path $Path" }
+    if ($Rights -eq 'ReadAndExecute' -and
+        $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value -notin $operators.Keys) {
+        throw "Read-only Hub path has an unexpected owner at $Path"
+    }
+
+    $inheritance = if ($Directory) { 'ContainerInherit, ObjectInherit' } else { 'None' }
+    foreach ($sid in $expected.Keys) {
+        $matching = @($rules | Where-Object { $_.IdentityReference.Value -eq $sid })
+        $allowedRights = $expected[$sid] -bor [Security.AccessControl.FileSystemRights]::Synchronize
+        if ($matching.Count -ne 1 -or $matching[0].AccessControlType -ne 'Allow' -or
+            $matching[0].FileSystemRights -ne $allowedRights -or
+            $matching[0].IsInherited -ne (-not $Directory) -or
+            $matching[0].InheritanceFlags -ne $inheritance -or $matching[0].PropagationFlags -ne 'None') {
+            throw "Expected exactly $allowedRights for $sid on protected Hub path $Path"
+        }
+    }
+}
+
+function Wait-HubQualification {
+    param([string]$Description, [int]$Seconds, [scriptblock]$Check)
+
+    $timer = [Diagnostics.Stopwatch]::StartNew()
+    do {
+        $result = & $Check
+        if ($result) { return $result }
+        Start-Sleep -Milliseconds 500
+    } while ($timer.Elapsed.TotalSeconds -lt $Seconds)
+    throw "Timed out waiting for $Description"
+}
+
+function Invoke-HubQualificationRequest {
+    param(
+        [int]$Port, [string]$Route, [int]$Status = 200,
+        [hashtable]$Headers = @{}, [string]$Body, [string]$MediaType = 'application/json'
+    )
+
+    $method = if ($PSBoundParameters.ContainsKey('Body')) { [Net.Http.HttpMethod]::Post } else { [Net.Http.HttpMethod]::Get }
+    $request = [Net.Http.HttpRequestMessage]::new($method, "http://${loopback}:${Port}$Route")
+    try {
+        foreach ($header in $Headers.GetEnumerator()) {
+            if (-not $request.Headers.TryAddWithoutValidation($header.Key, $header.Value)) {
+                throw "Could not set request header $($header.Key)"
+            }
+        }
+        if ($method -eq [Net.Http.HttpMethod]::Post) {
+            $request.Content = [Net.Http.StringContent]::new($Body, [Text.Encoding]::UTF8, $MediaType)
+        }
+        $response = $client.SendAsync($request).GetAwaiter().GetResult()
+        try {
+            if ([int]$response.StatusCode -ne $Status) {
+                throw "$method $Route returned $([int]$response.StatusCode), expected $Status"
+            }
+            $cookie = if ($response.Headers.Contains('Set-Cookie')) {
+                @($response.Headers.GetValues('Set-Cookie'))[0]
+            }
+            return @{
+                Body = $response.Content.ReadAsStringAsync().GetAwaiter().GetResult()
+                Cookie = $cookie
+                Location = [string]$response.Headers.Location
+            }
+        } finally { $response.Dispose() }
+    } finally { $request.Dispose() }
+}
+
+function Get-HubQualificationListener {
+    param([int]$Port, [switch]$ReturnLauncherPid)
+
+    $connections = @(Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue)
+    if ($connections.Count -eq 0) { return }
+    if ($connections.Count -ne 1 -or $connections[0].LocalAddress -ne $loopback) {
+        throw 'Expected exactly one listener on IPv4 loopback'
+    }
+    $process = Get-CimInstance Win32_Process -Filter "ProcessId=$($connections[0].OwningProcess)"
+    if (-not $process) { return }
+    $owner = Invoke-CimMethod -InputObject $process -MethodName GetOwnerSid
+    if ($owner.ReturnValue -ne 0 -or $owner.Sid -ne $hubSid -or $process.SessionId -ne 0 -or
+        $process.Name -ne 'python.exe' -or $process.CommandLine -notlike '*-m brigade fleet serve*') {
+        throw 'The listener is not the Session 0 LocalService Python Hub'
+    }
+    # Depending on the CPython build, the venv redirector can sit between the Hub and the task action.
+    $ancestor = $process
+    for ($level = 0; $level -lt 2; $level++) {
+        $ancestor = Get-CimInstance Win32_Process -Filter "ProcessId=$($ancestor.ParentProcessId)"
+        if (-not $ancestor) { break }
+        if ($ancestor.Name -eq 'powershell.exe' -and $ancestor.CommandLine.Contains($launcher)) {
+            if ($ReturnLauncherPid) { return $ancestor.ProcessId }
+            return $process.ProcessId
+        }
+    }
+    throw 'The listener is outside the qualification task process tree'
+}
+
+function Register-HubQualificationTask {
+    param([string]$Name, [int]$Port, [string]$State)
+
+    $arguments = '-NoProfile -NonInteractive -ExecutionPolicy RemoteSigned -File "{0}" -Python "{1}" -Port {2} -State "{3}"' -f $launcher, $python, $Port, $State
+    $action = New-ScheduledTaskAction -Execute $powershell -Argument $arguments -WorkingDirectory $root
+    $principal = New-ScheduledTaskPrincipal -UserId 'LOCALSERVICE' -LogonType ServiceAccount -RunLevel Limited
+    $settings = New-ScheduledTaskSettingsSet -RestartCount 2 -RestartInterval (New-TimeSpan -Minutes 1) `
+        -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew `
+        -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
+    $startup = New-ScheduledTaskTrigger -AtStartup
+    # A past start enables repetition without a reboot. Omit the duration to repeat indefinitely.
+    $relaunch = New-ScheduledTaskTrigger -Once -At (Get-Date).AddSeconds(-30) -RepetitionInterval (New-TimeSpan -Minutes 1)
+    $relaunch.Repetition.StopAtDurationEnd = $false
+    $null = Register-ScheduledTask -TaskName $Name -Action $action -Principal $principal `
+        -Settings $settings -Trigger @($startup, $relaunch)
+    $definition = [xml](Export-ScheduledTask -TaskName $Name)
+    $namespaces = [Xml.XmlNamespaceManager]::new($definition.NameTable)
+    $namespaces.AddNamespace('task', $definition.DocumentElement.NamespaceURI)
+    $timeTriggers = $definition.SelectNodes('/task:Task/task:Triggers/task:TimeTrigger', $namespaces)
+    $repetition = if ($timeTriggers.Count -eq 1) { $timeTriggers[0].Repetition }
+    if ($null -eq $definition.Task.Triggers.BootTrigger -or
+        $timeTriggers.Count -ne 1 -or
+        $repetition.Interval -cne 'PT1M' -or
+        $null -ne $repetition.Duration -or
+        ($null -ne $repetition.StopAtDurationEnd -and $repetition.StopAtDurationEnd -cne 'false') -or
+        $definition.Task.Actions.Exec.WorkingDirectory -ne $root -or
+        $definition.Task.Settings.RestartOnFailure.Count -ne '2' -or
+        [Xml.XmlConvert]::ToTimeSpan($definition.Task.Settings.RestartOnFailure.Interval) -ne (New-TimeSpan -Minutes 1)) {
+        Write-Host $definition.Task.Triggers.OuterXml
+        throw 'Task registration did not preserve the startup trigger, indefinite one-minute repetition, working directory or restart policy'
+    }
+    Start-ScheduledTask -TaskName $Name
+    try {
+        return (Wait-HubQualification 'Hub health' 45 {
+            $hubProcess = Get-HubQualificationListener -Port $Port
+            if ($hubProcess) {
+                $null = Invoke-HubQualificationRequest -Port $Port -Route '/health'
+                $hubProcess
+            }
+        })
+    } catch {
+        $taskInfo = Get-ScheduledTaskInfo -TaskName $Name
+        Write-Host "Hub task last result: $($taskInfo.LastTaskResult)"
+        throw
+    }
+}
+
+function Remove-HubQualificationTask {
+    param([string]$Name, [int]$Port = 0)
+
+    $task = Get-ScheduledTask -TaskName $Name -ErrorAction SilentlyContinue
+    if (-not $task) { return }
+    Disable-ScheduledTask -TaskName $Name | Out-Null
+    # End the owned listener while its launcher is still identifiable. Stopping
+    # the task action first could leave a child outside the task's process tree.
+    try {
+        if ($Port) {
+            $hubProcess = Get-HubQualificationListener $Port
+            if ($hubProcess) { Stop-Process -Id $hubProcess -Force }
+        }
+    } finally {
+        if ($task.State -in @('Running', 'Queued')) { Stop-ScheduledTask -TaskName $Name | Out-Null }
+        $null = Wait-HubQualification 'scheduled task to stop' 15 {
+            (Get-ScheduledTask -TaskName $Name).State -eq 'Disabled'
+        }
+        Unregister-ScheduledTask -TaskName $Name -Confirm:$false
+        if (Get-ScheduledTask -TaskName $Name -ErrorAction SilentlyContinue) {
+            throw 'Qualification task still registered after removal'
+        }
+    }
+}
+
+function Write-HubRestartTimeoutDiagnostics {
+    param([string]$TaskName, [string]$LogPath, [datetime]$StartTime, [datetime]$EndTime)
+
+    $WarningPreference = 'SilentlyContinue'
+    $VerbosePreference = 'SilentlyContinue'
+    $DebugPreference = 'SilentlyContinue'
+    $ProgressPreference = 'SilentlyContinue'
+
+    try {
+        $stream = [IO.File]::Open($LogPath, 'Open', 'Read', 'ReadWrite')
+        try {
+            $reader = [IO.BinaryReader]::new($stream)
+            $length = $stream.Length
+            $sample = [Text.Encoding]::UTF8.GetString($reader.ReadBytes(32768)).TrimStart([char]0xFEFF)
+            $tailOffset = [Math]::Max([long]32768, $length - 32768)
+            if ($length -gt 32768) {
+                # Keep the head and tail, discarding partial lines at the sample boundaries.
+                $stream.Position = $tailOffset
+                $tail = [Text.Encoding]::UTF8.GetString($reader.ReadBytes(32768))
+                if ($tailOffset -eq 32768) {
+                    $sample += $tail
+                } else {
+                    $sample = $sample.Substring(0, $sample.LastIndexOf("`n") + 1)
+                    $firstNewline = $tail.IndexOf("`n")
+                    if ($firstNewline -ge 0) { $sample += $tail.Substring($firstNewline + 1) }
+                }
+            }
+        } finally { $stream.Dispose() }
+        $markers = 0
+        $sample = $sample.Substring(0, $sample.LastIndexOf("`n") + 1)
+        foreach ($line in ($sample -split '\n')) {
+            if ($line -cmatch '\AQualification start wrapper_pid=([0-9]{1,10}) session=([0-9]{1,10})\r?\z') {
+                Write-Host "Qualification start wrapper_pid=$($Matches[1]) session=$($Matches[2])"
+            } elseif ($line -cmatch '\AQualification exit code=(-?[0-9]{1,10})\r?\z') {
+                Write-Host "Qualification exit code=$($Matches[1])"
+            } else { continue }
+            if (++$markers -ge 12) { break }
+        }
+        if ($markers -eq 0) { Write-Host 'Hub restart wrapper markers: empty' }
+    } catch { Write-Host 'Hub restart wrapper markers: unavailable' }
+
+    try {
+        $state = [string](Get-ScheduledTask -TaskName $TaskName -TaskPath '\' -ErrorAction Stop).State
+        if ($state -notin @('Unknown', 'Disabled', 'Queued', 'Ready', 'Running')) { $state = 'unavailable' }
+        Write-Host "Hub restart task state=$state"
+    } catch { Write-Host 'Hub restart task state=unavailable' }
+    try {
+        $result = [string](Get-ScheduledTaskInfo -TaskName $TaskName -TaskPath '\' -ErrorAction Stop).LastTaskResult
+        if ($result -notmatch '\A-?[0-9]{1,10}\z') { $result = 'unavailable' }
+        Write-Host "Hub restart task LastTaskResult=$result"
+    } catch { Write-Host 'Hub restart task LastTaskResult=unavailable' }
+
+    $logName = 'Microsoft-Windows-TaskScheduler/Operational'
+    $eventIds = @(100, 101, 102, 103, 111, 129, 200, 201, 202, 203, 322)
+    try {
+        $channel = Get-WinEvent -ListLog $logName -ErrorAction Stop
+        if ($null -eq $channel) { Write-Host 'Hub restart scheduler events: unavailable'; return }
+        if (-not $channel.IsEnabled) { Write-Host 'Hub restart scheduler events: disabled'; return }
+
+        $filter = @{ LogName = $logName; Id = $eventIds; StartTime = $StartTime; EndTime = $EndTime }
+        $events = @(Get-WinEvent -FilterHashtable $filter -MaxEvents 128 -ErrorAction Stop)
+        $shown = 0
+        foreach ($event in $events) {
+            if ($event.Id -notin $eventIds -or $event.TimeCreated -lt $StartTime -or $event.TimeCreated -gt $EndTime) { continue }
+            $data = ([xml]($event.ToXml())).Event.EventData.Data
+            $taskField = @($data | Where-Object { $_.GetAttribute('Name') -ceq 'TaskName' })
+            if ($taskField.Count -ne 1 -or $taskField[0].InnerText -cne "\$TaskName") { continue }
+
+            $fields = foreach ($name in @('ResultCode', 'ErrorCode', 'ErrorValue', 'ReturnCode')) {
+                $field = @($data | Where-Object { $_.GetAttribute('Name') -ceq $name })
+                if ($field.Count -eq 1 -and $field[0].InnerText -match '\A(?:-?[0-9]{1,10}|0x[0-9a-f]{1,8})\z') {
+                    "$name=$($field[0].InnerText)"
+                }
+            }
+            $time = $event.TimeCreated.ToUniversalTime().ToString('o', [Globalization.CultureInfo]::InvariantCulture)
+            Write-Host (@("Hub restart scheduler event id=$($event.Id) time=$time") + $fields -join ' ')
+            if (++$shown -ge 12) { break }
+        }
+        if ($shown -eq 0) { Write-Host 'Hub restart scheduler events: empty' }
+        if ($events.Count -eq 128 -or $shown -eq 12) { Write-Host 'Hub restart scheduler events: sample limit reached' }
+    } catch {
+        if ($_.FullyQualifiedErrorId -like 'NoMatchingEventsFound,*') {
+            Write-Host 'Hub restart scheduler events: empty'
+        } else { Write-Host 'Hub restart scheduler events: unavailable' }
+    }
+}
+
+function New-HubQualificationPort {
+    $socket = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0)
+    $socket.Start()
+    try { return $socket.LocalEndpoint.Port } finally { $socket.Stop() }
+}
+
+function Assert-HubQualificationProjection {
+    param([int]$Port, [string]$Run, [hashtable]$DashboardHeaders, [string]$AbsentRun)
+
+    $nodes = Invoke-HubQualificationRequest -Port $Port -Route '/nodes' -Headers $admin
+    $status = Invoke-HubQualificationRequest -Port $Port -Route '/status' -Headers $admin
+    $board = Invoke-HubQualificationRequest -Port $Port -Route '/view/repos' -Headers $DashboardHeaders
+    $runs = ($status.Body | ConvertFrom-Json).runs
+    if ($nodeId -notin ($nodes.Body | ConvertFrom-Json).nodes.node_id -or
+        $Run -notin $runs.run_id -or -not $board.Body.Contains($Run) -or
+        ($AbsentRun -and $AbsentRun -in $runs.run_id)) {
+        throw 'Expected the enrolled node and its run in status and the dashboard for this snapshot'
+    }
+}
+
+function Invoke-HubTaskSchedulerQualification {
+    if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or
+        $env:RUNNER_OS -ne 'Windows' -or -not $IsWindows -or -not (Test-AcceptanceProcessIsElevated)) {
+        throw 'Hub qualification requires an elevated GitHub-hosted native Windows runner'
+    }
+    foreach ($command in @('Get-NetTCPConnection', 'Register-ScheduledTask', 'Get-CimInstance')) {
+        Assert-CommandPresent $command
+    }
+    if ((Get-Service Schedule).Status -ne 'Running') { throw 'Task Scheduler service is unavailable' }
+
+    $repo = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
+    $ref = git -C $repo rev-parse HEAD
+    if ($LASTEXITCODE -ne 0 -or $ref -cne $env:GITHUB_SHA -or (git -C $repo status --porcelain --untracked-files=no)) {
+        throw 'Expected the clean tracked GitHub event commit'
+    }
+    $id = [Guid]::NewGuid().ToString('N')
+    $root = Join-Path $env:ProgramData "Brigade Hub Qualification $id"
+    $drive = [IO.DriveInfo]::new([IO.Path]::GetPathRoot($root))
+    if ($drive.DriveType -ne 'Fixed' -or $drive.DriveFormat -ne 'NTFS') {
+        throw 'Hub qualification requires a local fixed NTFS volume'
+    }
+    $port = $restorePort = 0
+    $hubTask = "Brigade Hub qualification $id"
+    $restoreTask = "Brigade Hub restore $id"
+    $aclTask = "Brigade Hub ACL probe $id"
+    $hubSid = 'S-1-5-19' # LocalService
+    $probeSid = 'S-1-5-20' # NetworkService
+    $operators = @{ 'S-1-5-18' = 'FullControl'; 'S-1-5-32-544' = 'FullControl' }
+    $operators[[Security.Principal.WindowsIdentity]::GetCurrent().User.Value] = 'FullControl'
+    # The elevated runner accesses backups through builtin Administrators.
+    $backupGrants = @{ 'S-1-5-18' = 'FullControl'; 'S-1-5-32-544' = 'FullControl' }
+    $loopback = [Net.IPAddress]::Loopback.IPAddressToString
+    $powershell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+    $launcher = Join-Path $root 'Task Control\Launch Hub.ps1'
+    $runtime = Join-Path $root 'Pinned Python Environment'
+    $python = Join-Path $runtime 'Scripts\python.exe'
+    $tokenFile = Join-Path $root 'Private Tokens\hub admin.token'
+    $nodeId = 'qualification-node'
+    $db = Join-Path $root 'Live State\hub.sqlite'
+    $restoredDb = Join-Path $root 'Restored State\hub.sqlite'
+    $backupRoot = Join-Path $root 'Backup Copies'
+    $liveLog = Join-Path $root 'Hub Logs\Live State.log'
+    $restoreLog = Join-Path $root 'Hub Logs\Restored State.log'
+    $handler = [Net.Http.HttpClientHandler]::new()
+    $handler.AllowAutoRedirect = $false
+    $handler.UseCookies = $false
+    $handler.UseProxy = $false
+    $client = [Net.Http.HttpClient]::new($handler)
+    $client.Timeout = [TimeSpan]::FromSeconds(4)
+
+    $null = New-Item -ItemType Directory -Path $root
+    try {
+        Set-HubQualificationAcl $root ($operators + @{ $hubSid = 'ReadAndExecute'; $probeSid = 'ReadAndExecute' })
+        foreach ($name in @('Task Control', 'Pinned Python Environment', 'Private Tokens', 'Source Checkout', 'Live State',
+                'Restored State', 'Hub Logs', 'ACL Result')) {
+            $directory = Join-Path $root $name
+            $null = New-Item -ItemType Directory -Path $directory
+            $grants = $operators.Clone()
+            switch ($name) {
+                'Task Control' { $grants[$hubSid] = 'ReadAndExecute'; $grants[$probeSid] = 'ReadAndExecute' }
+                { $_ -in @('Pinned Python Environment', 'Private Tokens') } { $grants[$hubSid] = 'ReadAndExecute' }
+                { $_ -in @('Live State', 'Restored State', 'Hub Logs') } { $grants[$hubSid] = 'Modify' }
+                'ACL Result' { $grants[$probeSid] = 'Modify' }
+            }
+            Set-HubQualificationAcl $directory $grants -Inherit
+        }
+        $null = New-Item -ItemType Directory -Path $backupRoot
+        Set-HubQualificationAcl $backupRoot $backupGrants -Inherit
+
+        & python -m venv $runtime
+        if ($LASTEXITCODE -ne 0) { throw 'Could not create the Hub virtual environment' }
+        $source = Join-Path $root 'Source Checkout'
+        $archive = Join-Path $source 'checkout.zip'
+        git -C $repo archive --format=zip "--output=$archive" $ref -- pyproject.toml README.md LICENSE src/brigade
+        if ($LASTEXITCODE -ne 0) { throw 'Could not archive the exact Hub checkout' }
+        $package = Join-Path $source 'package'
+        Expand-Archive -LiteralPath $archive -DestinationPath $package
+        & $python -m pip install --disable-pip-version-check --no-deps $package
+        if ($LASTEXITCODE -ne 0) { throw 'Could not install the pinned Hub checkout' }
+        $windows = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion'
+        $versions = & $python -I -c 'import json, platform, sqlite3; from importlib.metadata import version; print(json.dumps({"brigade": version("brigadestack"), "python": platform.python_version(), "sqlite": sqlite3.sqlite_version, "sqlite_source_id": sqlite3.connect(":memory:").execute("SELECT sqlite_source_id()").fetchone()[0]}))'
+        if ($LASTEXITCODE -ne 0) { throw 'Could not read installed Hub runtime versions' }
+        Write-Host "Hub checkout $ref; Windows $($windows.CurrentBuildNumber).$($windows.UBR); runner image $env:ImageVersion; runtime $versions"
+
+        $random = [Security.Cryptography.RandomNumberGenerator]::GetBytes(32)
+        $token = [Convert]::ToHexString($random)
+        [IO.File]::WriteAllText($tokenFile, $token + "`n")
+        $admin = @{ Authorization = "Bearer $token" }
+        @'
+param([string]$Python, [int]$Port, [string]$State)
+
+$identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+$session = (Get-Process -Id $PID).SessionId
+$principal = [Security.Principal.WindowsPrincipal]::new($identity)
+if ($identity.User.Value -ne 'S-1-5-19' -or $session -ne 0 -or
+    $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { exit 2 }
+
+Remove-Item Env:BRIGADE_FLEET_TOKEN -ErrorAction SilentlyContinue
+$loopback = [Net.IPAddress]::Loopback.IPAddressToString
+$log = Join-Path 'Hub Logs' "$State.log"
+Add-Content -LiteralPath $log -Value "Qualification start wrapper_pid=$PID session=$session" -Encoding UTF8 -ErrorAction Stop
+& $Python -I -u -m brigade fleet serve --engine python --host $loopback --port $Port `
+    --db (Join-Path $State 'hub.sqlite') --token-file 'Private Tokens\hub admin.token' 2>&1 | Out-File -FilePath $log -Append -Encoding UTF8
+$code = $LASTEXITCODE
+Add-Content -LiteralPath $log -Value "Qualification exit code=$code" -Encoding UTF8 -ErrorAction Stop
+exit $code
+'@ | Set-Content -LiteralPath $launcher -Encoding UTF8
+
+        & wevtutil.exe set-log 'Microsoft-Windows-TaskScheduler/Operational' /enabled:true
+        if ($LASTEXITCODE -ne 0) { throw 'Could not enable the Task Scheduler Operational event channel' }
+
+        $port = New-HubQualificationPort
+        $firstPid = Register-HubQualificationTask $hubTask $port 'Live State'
+        $null = Invoke-HubQualificationRequest -Port $port -Route '/nodes' -Status 401
+        $enrolled = Invoke-HubQualificationRequest -Port $port -Route '/nodes' -Headers $admin `
+            -Body (@{action = 'add'; node_id = $nodeId} | ConvertTo-Json -Compress)
+        $nodeToken = ($enrolled.Body | ConvertFrom-Json).token
+        if (-not $nodeToken) { throw 'Enrollment did not issue a node credential' }
+        $nodeTokenFile = Join-Path $root 'Private Tokens\hub node.token'
+        [IO.File]::WriteAllText($nodeTokenFile, $nodeToken + "`n")
+        $node = @{ Authorization = "Bearer $([IO.File]::ReadAllText($nodeTokenFile).Trim())" }
+        $event = @{
+            node_id = $nodeId; run_id = 'qualification-before-backup'; repo = 'sample/project'
+            seat = 'fixture'; harness = 'codex'; state = 'run.started'
+            ts = [DateTimeOffset]::UtcNow.ToString('o'); sequence = 1; digest = 'qualification-event-1'
+        }
+        $body = ConvertTo-Json -InputObject @($event) -Compress
+        $null = Invoke-HubQualificationRequest -Port $port -Route '/events' -Status 401 -Body $body
+        $null = Invoke-HubQualificationRequest -Port $port -Route '/events' -Status 403 -Headers $admin -Body $body
+        $null = Invoke-HubQualificationRequest -Port $port -Route '/events' -Headers $node -Body $body
+
+        $null = Invoke-HubQualificationRequest -Port $port -Route '/view/repos' -Status 401
+        $enrollment = Invoke-HubQualificationRequest -Port $port -Route '/dashboard/enrollment' -Status 201 `
+            -Headers $admin -Body '{}'
+        $code = ($enrollment.Body | ConvertFrom-Json).code
+        if (-not $code) { throw 'Dashboard enrollment did not issue a code' }
+        $session = Invoke-HubQualificationRequest -Port $port -Route '/enroll' -Status 303 `
+            -Headers @{ 'Sec-Fetch-Site' = 'same-origin' } -Body "code=$([Uri]::EscapeDataString($code))" `
+            -MediaType 'application/x-www-form-urlencoded'
+        if ($session.Location -ne '/deck' -or $session.Cookie -notmatch '(?i);\s*HttpOnly(?:;|$)') {
+            throw 'Dashboard enrollment did not return a private browser session and redirect'
+        }
+        $dashboard = @{ Cookie = $session.Cookie.Split(';')[0] }
+        $cookieValue = [regex]::Match($dashboard.Cookie, '^[^=;]+=(?<value>[^;]+)$').Groups['value'].Value
+        if (-not $cookieValue) { throw 'Dashboard enrollment returned an empty or malformed cookie' }
+        $null = Invoke-HubQualificationRequest -Port $port -Route '/status' -Status 401 -Headers $dashboard
+        Assert-HubQualificationProjection $port $event.run_id $dashboard
+        Write-Host 'Session 0 LocalService, loopback health, node enrollment and authenticated dashboard projection passed'
+
+        Assert-HubQualificationAcl (Join-Path $root 'Task Control') ReadAndExecute -Directory -AllowProbeRead
+        Assert-HubQualificationAcl $launcher ReadAndExecute -AllowProbeRead
+        foreach ($path in @($runtime, (Join-Path $root 'Private Tokens'))) {
+            Assert-HubQualificationAcl $path ReadAndExecute -Directory
+        }
+        foreach ($path in @($python, $tokenFile, $nodeTokenFile)) {
+            Assert-HubQualificationAcl $path ReadAndExecute
+        }
+        foreach ($name in @('Live State', 'Restored State', 'Hub Logs')) {
+            Assert-HubQualificationAcl (Join-Path $root $name) Modify -Directory
+        }
+        foreach ($path in @($db, "$db-wal", "$db-shm", $liveLog)) {
+            Assert-HubQualificationAcl $path Modify
+        }
+        $backupAcl = Get-Acl -LiteralPath $backupRoot
+        $backupRules = $backupAcl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])
+        if (-not $backupAcl.AreAccessRulesProtected -or $backupRules.Count -ne $backupGrants.Count) {
+            throw 'Backup Copies must have a protected DACL with exactly two access rules'
+        }
+        foreach ($sid in $backupGrants.Keys) {
+            $matching = @($backupRules | Where-Object { $_.IdentityReference.Value -eq $sid })
+            if ($matching.Count -ne 1 -or $matching[0].AccessControlType -ne 'Allow' -or
+                $matching[0].FileSystemRights -ne $backupGrants[$sid] -or $matching[0].IsInherited -or
+                $matching[0].InheritanceFlags -ne 'ContainerInherit, ObjectInherit' -or
+                $matching[0].PropagationFlags -ne 'None') {
+                throw "Backup Copies must grant only inheritable FullControl to $sid"
+            }
+        }
+        Write-Host 'LocalService has inherited read and execute access to the launcher, interpreter and tokens, and Modify access to state and logs'
+        $aclProbe = Join-Path $root 'Task Control\Read Probe.ps1'
+        @'
+$ErrorActionPreference = 'Stop'
+$sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+if ($sid -ne 'S-1-5-20' -or (Get-Process -Id $PID).SessionId -ne 0) { exit 2 }
+# Positive control before attempting reads. Never print file contents.
+[IO.File]::OpenRead((Join-Path $PWD.Path 'Task Control\Read Probe.ps1')).Dispose()
+foreach ($relative in @('Private Tokens\hub admin.token', 'Private Tokens\hub node.token',
+        'Live State\hub.sqlite', 'Live State\hub.sqlite-wal', 'Live State\hub.sqlite-shm', 'Hub Logs\Live State.log')) {
+    try {
+        [IO.File]::OpenRead((Join-Path $PWD.Path $relative)).Dispose()
+        exit 3
+    } catch {
+        if ($_.Exception.GetBaseException() -isnot [UnauthorizedAccessException]) { throw }
+    }
+}
+# Publish within one directory so the parent only sees the complete result.
+$pending = Join-Path $PWD.Path 'ACL Result\result.tmp'
+[IO.File]::WriteAllText($pending, 'NetworkService reads denied on both tokens, database, WAL, SHM and log')
+[IO.File]::Move($pending, (Join-Path $PWD.Path 'ACL Result\result.txt'))
+'@ | Set-Content -LiteralPath $aclProbe -Encoding UTF8
+        $action = New-ScheduledTaskAction -Execute $powershell -WorkingDirectory $root `
+            -Argument ('-NoProfile -NonInteractive -ExecutionPolicy RemoteSigned -File "{0}"' -f $aclProbe)
+        $principal = New-ScheduledTaskPrincipal -UserId 'NT AUTHORITY\NETWORK SERVICE' -LogonType ServiceAccount -RunLevel Limited
+        $null = Register-ScheduledTask -TaskName $aclTask -Action $action -Principal $principal
+        Start-ScheduledTask -TaskName $aclTask
+        $resultPath = Join-Path $root 'ACL Result\result.txt'
+        $null = Wait-HubQualification 'NetworkService ACL denial evidence' 25 { Test-Path -LiteralPath $resultPath }
+        $result = Get-Content -LiteralPath $resultPath -Raw
+        if ($result -cne 'NetworkService reads denied on both tokens, database, WAL, SHM and log') {
+            throw 'NetworkService evidence was incomplete'
+        }
+        Write-Host $result
+        Remove-HubQualificationTask $aclTask
+
+        # Stop only the validated Hub child. The launcher records the nonzero exit and the next trigger relaunches it.
+        if ((Get-HubQualificationListener $port) -ne $firstPid) { throw 'Hub process changed before the crash test' }
+        $restartStarted = Get-Date
+        Stop-Process -Id $firstPid -Force
+        $null = Wait-HubQualification 'original Hub process to exit' 15 {
+            -not (Get-Process -Id $firstPid -ErrorAction SilentlyContinue)
+        }
+        try {
+            $secondPid = Wait-HubQualification 'automatic Task Scheduler restart after process failure' 125 {
+                $candidate = Get-HubQualificationListener $port
+                if ($candidate -and $candidate -ne $firstPid) { $candidate }
+            }
+        } catch {
+            if ($_.Exception.Message -ceq 'Timed out waiting for automatic Task Scheduler restart after process failure') {
+                try { Write-HubRestartTimeoutDiagnostics $hubTask $liveLog $restartStarted (Get-Date) } catch { }
+            }
+            throw
+        }
+        $trace = Get-Content -LiteralPath $liveLog
+        if (@($trace -match '^Qualification start wrapper_pid=').Count -ne 2 -or
+            -not ($trace -match '^Qualification exit code=-?[1-9]\d*$')) {
+            throw 'Restart did not leave two starts and a nonzero exit in the controlled log'
+        }
+        Assert-HubQualificationProjection $port $event.run_id $dashboard
+        Write-Host "Task Scheduler restarted the failed Hub (process $firstPid to $secondPid), with node, run and dashboard session retained"
+
+        $backupJson = & $python -I -m brigade fleet backup --db $db --dest $backupRoot --min-free-gib 0 --json
+        if ($LASTEXITCODE -ne 0) { throw 'SQLite online backup failed' }
+        $backup = $backupJson | ConvertFrom-Json
+        if ($backup.files.Count -ne 1 -or $backup.files[0].integrity_check -ne 'ok' -or
+            $backup.files[0].user_version -le 0 -or (Get-HubQualificationListener $port) -ne $secondPid) {
+            throw 'Expected one integrity-checked snapshot of the running Hub, with its schema version'
+        }
+
+        $later = $event.Clone()
+        $later.run_id = 'qualification-after-backup'
+        $later.sequence = 2
+        $later.digest = 'qualification-event-2'
+        $null = Invoke-HubQualificationRequest -Port $port -Route '/events' -Headers $node `
+            -Body (ConvertTo-Json -InputObject @($later) -Compress)
+        Assert-HubQualificationProjection $port $later.run_id $dashboard
+
+        $copy = Join-Path $backup.copy $backup.files[0].name
+        $ledger = Join-Path $backupRoot 'recovery-ledger.jsonl'
+        [IO.File]::WriteAllText($ledger, '')
+        & $python -I -m brigade fleet restore --copy $copy --db $restoredDb --ledger $ledger --json | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw 'Restore into the separate clean state failed' }
+        $restorePort = New-HubQualificationPort
+        $null = Register-HubQualificationTask $restoreTask $restorePort 'Restored State'
+        Assert-HubQualificationProjection $restorePort $event.run_id $admin $later.run_id
+        foreach ($path in @($restoredDb, $restoreLog)) {
+            Assert-HubQualificationAcl $path Modify
+        }
+        foreach ($path in @("$restoredDb-wal", "$restoredDb-shm")) {
+            if (Test-Path -LiteralPath $path -PathType Leaf) {
+                Assert-HubQualificationAcl $path Modify
+            }
+        }
+        Write-Host "Online backup and separate restore passed (schema $($backup.files[0].user_version)); the post-backup run exists only in the source"
+
+        foreach ($instance in @(@{ Name = $restoreTask; Port = $restorePort }, @{ Name = $hubTask; Port = $port })) {
+            $launcherPid = Get-HubQualificationListener $instance.Port -ReturnLauncherPid
+            if (-not $launcherPid) { throw 'Hub listener disappeared before task shutdown' }
+            Remove-HubQualificationTask $instance.Name $instance.Port
+            $null = Wait-HubQualification 'Hub launcher and listener to exit after task removal' 20 {
+                -not (Get-Process -Id $launcherPid -ErrorAction SilentlyContinue) -and
+                -not (Get-NetTCPConnection -LocalPort $instance.Port -State Listen -ErrorAction SilentlyContinue)
+            }
+        }
+        Write-Host 'Tasks unregistered and both Hub listeners closed'
+        foreach ($path in @($liveLog, $restoreLog)) {
+            $logText = [IO.File]::ReadAllText($path)
+            foreach ($secret in @($token, $nodeToken, $code, $dashboard.Cookie, $cookieValue)) {
+                if ($logText.Contains($secret)) {
+                    throw "A synthetic credential appeared in $([IO.Path]::GetFileName($path))"
+                }
+            }
+        }
+        Write-Host 'Both Hub logs passed the credential scan after task shutdown'
+    } finally {
+        try {
+            # These are unique, qualified task names. Attempt every cleanup if an earlier one fails.
+            $cleanupErrors = foreach ($instance in @(
+                    @{ Name = $aclTask; Port = 0 }, @{ Name = $restoreTask; Port = $restorePort },
+                    @{ Name = $hubTask; Port = $port })) {
+                try { Remove-HubQualificationTask $instance.Name $instance.Port } catch { $_ }
+            }
+            if ($cleanupErrors) { throw "Could not remove qualification tasks: $cleanupErrors" }
+            Remove-Item -LiteralPath $root -Recurse -Force
+            if (Test-Path -LiteralPath $root) { throw 'Qualification directory still exists' }
+            Write-Host 'Private qualification files removed'
+        } finally { $client.Dispose() }
+    }
+}
+
+if ($QualifyHubTaskScheduler) {
+    Invoke-HubTaskSchedulerQualification
+    exit 0
 }
 
 $acceptRoot = $null

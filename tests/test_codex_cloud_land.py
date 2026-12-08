@@ -16,11 +16,13 @@ from pathlib import Path
 
 import pytest
 
-from brigade import cli, cloud_tracker, codex_cloud, codex_cloud_land, fleet_client, proc
+from brigade import cli, cloud_tracker, codex_cloud, codex_cloud_capability, codex_cloud_land, fleet_client, proc
 from tests._home import set_home
 
 
 GIT_EXECUTABLE = shutil.which("git")
+STAGING_FORK = "example/staging"
+STAGING_URL = "https://github.com/example/staging.git"
 
 
 def git(root, *args):
@@ -29,6 +31,7 @@ def git(root, *args):
 
 @pytest.fixture
 def landing(tmp_path, monkeypatch):
+    monkeypatch.setattr(codex_cloud_capability, "probe", lambda **kwargs: None)
     if os.name != "posix":
         pytest.skip("Landing private-directory and descriptor guarantees require POSIX")
     remote = tmp_path / "remote"
@@ -177,15 +180,28 @@ def landing(tmp_path, monkeypatch):
                 return proc.Result(1, "", state.get("push_error", "network timeout"))
             if callback := state.get("during_push"):
                 callback(kwargs["cwd"])
+            if STAGING_URL in argv:
+                args = ["git", "-c", "protocol.file.allow=always", *argv[1:]]
+                args[args.index(STAGING_URL)] = str(state["staging_remote"])
+                result = original(args, **kwargs)
+                if result.code:
+                    return result
             state["remote_sha"] = git(kwargs["cwd"], "rev-parse", argv[-1].split(":")[0])
             state["commit_message"] = git(kwargs["cwd"], "log", "-1", "--format=%B")
             state["published_file"] = (kwargs["cwd"] / "file.txt").read_text()
+            if state.get("lose_push_response"):
+                return proc.Result(1, "", "network timeout")
             return proc.Result(0, "", "")
         if argv[:2] == ["git", "ls-remote"]:
             if state.get("probe_rewrite"):
                 result = probe_transport(actual_argv, kwargs)
                 if result is not None:
                     return result
+            if "staging_remote" in state:
+                assert argv[-2] in {STAGING_URL, "https://github.com/example/repo.git"}
+                destination = state["staging_remote"] if STAGING_URL in argv else remote
+                args = ["git", "-c", "protocol.file.allow=always", *argv[1:-2], str(destination), argv[-1]]
+                return original(args, **kwargs)
             return proc.Result(0, state.get("remote_sha", "") + "\t" + argv[-1] if state.get("remote_sha") else "", "")
         if argv[:4] == ["git", "config", "--get", "remote.origin.url"]:
             return proc.Result(0, "https://github.com/example/repo.git\n", "")
@@ -195,12 +211,67 @@ def landing(tmp_path, monkeypatch):
                 ["git", "-c", "protocol.file.allow=always", "fetch", "--no-tags", str(remote), refspec],
                 **kwargs,
             )
+        if argv[:2] == ["git", "fetch"] and STAGING_URL in argv:
+            return original(
+                [
+                    "git",
+                    "-c",
+                    "protocol.file.allow=always",
+                    "fetch",
+                    "--no-tags",
+                    str(state["staging_remote"]),
+                    argv[-1],
+                ],
+                **kwargs,
+            )
         if argv[:2] == ["git", "apply"] and "--index" in argv:
             state["applied_diff"] = kwargs["stdin"]
             if state["failure"] == "apply":
                 return proc.Result(1, "", "")
         if argv[:3] == ["gh", "pr", "list"]:
             return proc.Result(0, json.dumps(state["prs"]), "")
+        if argv[:2] == ["gh", "api"]:
+            assert "staging_remote" in state
+            if "repos/example/staging" in argv:
+                return proc.Result(0, json.dumps(state["fork_metadata"]), "")
+            if any(arg.startswith("repos/example/repo/pulls/") for arg in argv):
+                assert f"repos/example/repo/pulls/{state['created_pr']['html_url'].rsplit('/', 1)[1]}" in argv
+                return proc.Result(0, json.dumps(state["created_pr"]), "")
+            assert "repos/example/repo/pulls" in argv and "POST" in argv
+            state["pr_creates"].append(list(argv))
+            state["body"] = Path(
+                next(arg.removeprefix("body=@") for arg in argv if arg.startswith("body=@"))
+            ).read_text()
+            if state["failure"] == "pr":
+                return proc.Result(1, "", "")
+            if callback := state.get("during_pr_create"):
+                callback()
+            head = next(arg.split(":", 1)[1] for arg in argv if arg.startswith("head=example:"))
+            base = git(remote, "rev-parse", "refs/heads/main")
+            commit = git(state["staging_remote"], "rev-parse", f"refs/heads/{head}")
+            url = f"https://github.com/example/repo/pull/{123 + len(state['prs'])}"
+            state["prs"].append(
+                {
+                    "url": url,
+                    "state": "OPEN",
+                    "headRepository": {"nameWithOwner": STAGING_FORK},
+                    "headRefName": head,
+                    "headRefOid": commit,
+                    "baseRefName": "main",
+                    "baseRefOid": base,
+                }
+            )
+            state["created_pr"] = {
+                "html_url": url,
+                "state": "open",
+                "merged": False,
+                "head": {"repo": {"full_name": STAGING_FORK, "id": 20}, "ref": head, "sha": commit},
+                "base": {"repo": {"full_name": "example/repo", "id": 10}, "ref": "main", "sha": base},
+            }
+            if state.get("lose_pr_response"):
+                return proc.Result(1, "", "")
+            response = {**state["created_pr"], "html_url": state.get("pr_response_url", url)}
+            return proc.Result(0, json.dumps(response), "")
         if argv[:3] == ["gh", "pr", "create"]:
             state["pr_creates"].append(list(argv))
             body = Path(argv[argv.index("--body-file") + 1]).read_text()
@@ -734,6 +805,9 @@ def test_r1_shallow_refused_up_front(landing):
     [
         ("pre-push: content-guard refused secret", "guard-refused"),
         ("Authentication failed secret", "auth"),
+        ("fatal: unable to access 'https://example.invalid/repo': The requested URL returned error: 403", "auth"),
+        ("error: RPC failed; HTTP 401 curl 22", "auth"),
+        ("To /tmp/work-401/repo.git\n ! [rejected] HEAD -> refs/heads/task-403 (stale info)", "rejected"),
         ("Could not resolve host secret", "network"),
         ("rejected non-fast-forward secret", "rejected"),
     ],
@@ -852,7 +926,7 @@ def test_r1_land_help_explains_ci_boundary(capsys):
     assert error.value.code == 0
     output = " ".join(capsys.readouterr().out.split())
     assert "no secrets" in output and "write token or trusted caches" in output
-    assert "#2512" in output
+    assert "--staging-fork OWNER/REPO" in output
     assert "--closes" in output
 
 
@@ -2548,3 +2622,422 @@ def test_r5_cleanup_failure_never_fails_a_successful_landing(landing, monkeypatc
     result = codex_cloud_land.land(caller, "task_example", 2473)
     assert result["pr_url"] == "https://github.com/example/repo/pull/123"
     assert removed
+
+
+@pytest.fixture
+def fork_landing(landing, tmp_path):
+    caller, state, calls = landing
+    fork = tmp_path / "staging-fork"
+    git(tmp_path, "clone", "--bare", str(state["remote"]), str(fork))
+    state["staging_remote"] = fork
+    state["fork_metadata"] = {
+        "full_name": STAGING_FORK,
+        "id": 20,
+        "fork": True,
+        "parent": {"full_name": "example/repo", "id": 10},
+    }
+    return caller, state, calls
+
+
+def test_staging_fork_publishes_exact_cross_repo_refs(fork_landing, capsys):
+    caller, state, calls = fork_landing
+    assert (
+        cli.main(
+            [
+                "run",
+                "cloud",
+                "land",
+                "--provider",
+                "codex-cloud",
+                "--target",
+                str(caller),
+                "--task-id",
+                "task_example",
+                "--issue",
+                "2473",
+                "--staging-fork",
+                STAGING_FORK,
+                "--json",
+            ]
+        )
+        == 0
+    )
+    result = json.loads(capsys.readouterr().out)
+    branch = result["branch"]
+    ref = f"refs/heads/{branch}"
+    commit = git(state["staging_remote"], "rev-parse", ref)
+    base = git(state["remote"], "rev-parse", "refs/heads/main")
+    assert git(state["staging_remote"], "rev-parse", f"{commit}^") == base
+    assert git(state["remote"], "for-each-ref", "--format=%(refname)") == "refs/heads/main"
+    assert state["pushes"] == [["git", "push", f"--force-with-lease={ref}:", STAGING_URL, f"{commit}:{ref}"]]
+    pr_argv = state["pr_creates"][0]
+    assert pr_argv == [
+        "gh",
+        "api",
+        "--hostname",
+        "github.com",
+        "--method",
+        "POST",
+        "repos/example/repo/pulls",
+        "--raw-field",
+        f"head=example:{branch}",
+        "--raw-field",
+        "head_repo=staging",
+        "--raw-field",
+        "base=main",
+        "--raw-field",
+        "title=fix: example",
+        "--field",
+        pr_argv[-1],
+    ]
+    assert pr_argv[-1].startswith("body=@") and pr_argv[-1].endswith("/pr-body.md")
+    assert state["body"].startswith("Refs #2473.\n\nCodex Cloud task task_example.")
+    publication_calls = [
+        argv
+        for argv, _ in calls
+        if "repos/example/staging" in argv or argv[:2] in (["git", "ls-remote"], ["git", "push"])
+    ]
+    assert sum("repos/example/staging" in argv for argv in publication_calls) == 2
+    push_index = next(index for index, argv in enumerate(publication_calls) if argv[:2] == ["git", "push"])
+    assert "repos/example/staging" in publication_calls[push_index - 1]
+    assert state["published_file"] == "after\n"
+    assert (caller / "file.txt").read_text() == "caller dirty\n"
+    assert codex_cloud_land.land(caller, "task_example") == result
+    assert len(state["pushes"]) == len(state["pr_creates"]) == 1
+
+
+@pytest.mark.parametrize("lose_response", [False, True])
+def test_staging_fork_resumes_from_its_pinned_refs_after_pr_failure(fork_landing, lose_response):
+    caller, state, calls = fork_landing
+    state.update(failure=None if lose_response else "pr", lose_pr_response=lose_response)
+    with pytest.raises(codex_cloud_land.LandError, match="^pr-create-failed$"):
+        codex_cloud_land.land(caller, "task_example", staging_fork=STAGING_FORK)
+    saved = cloud_tracker.load_registry(caller)["entries"][0]
+    shutil.rmtree(saved["landing_workspace"])
+    state.update(failure=None, lose_pr_response=False)
+    calls.clear()
+    result = codex_cloud_land.land(caller, "task_example")
+    final = cloud_tracker.load_registry(caller)["entries"][0]
+    assert result["branch"] == saved["landing_branch"]
+    assert final["landing_commit"] == saved["landing_commit"]
+    assert final["landing_base"] == saved["landing_base"]
+    assert any(argv[:2] == ["git", "fetch"] and STAGING_URL in argv for argv, _ in calls)
+    assert not any(argv[0] == "codex" for argv, _ in calls)
+    assert len(state["pushes"]) == 1
+    assert len(state["pr_creates"]) == (1 if lose_response else 2)
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("headRepository", {"nameWithOwner": "example/other"}),
+        ("headRepository", None),
+        ("headRefOid", "1" * 40),
+        ("baseRefName", "release"),
+        ("baseRefOid", "2" * 40),
+    ],
+)
+def test_staging_fork_refuses_mismatched_prior_pr(fork_landing, field, value):
+    caller, state, _ = fork_landing
+    state["lose_pr_response"] = True
+    with pytest.raises(codex_cloud_land.LandError, match="^pr-create-failed$"):
+        codex_cloud_land.land(caller, "task_example", staging_fork=STAGING_FORK)
+    state["prs"][0][field] = value
+    with pytest.raises(codex_cloud_land.LandError, match="^pr-recovery-conflict$"):
+        codex_cloud_land.land(caller, "task_example")
+    assert "pr_url" not in cloud_tracker.load_registry(caller)["entries"][0]
+    assert len(state["pushes"]) == len(state["pr_creates"]) == 1
+
+
+@pytest.mark.parametrize("recorded", [False, True])
+def test_staging_fork_recovers_after_retargeted_pr_is_closed(fork_landing, recorded):
+    caller, state, _ = fork_landing
+    state["lose_pr_response"] = not recorded
+    if recorded:
+        codex_cloud_land.land(caller, "task_example", staging_fork=STAGING_FORK)
+    else:
+        with pytest.raises(codex_cloud_land.LandError, match="^pr-create-failed$"):
+            codex_cloud_land.land(caller, "task_example", staging_fork=STAGING_FORK)
+    state["prs"][0].update(baseRefName="release")
+    state["created_pr"]["base"]["ref"] = "release"
+    error = "pr-ref-mismatch" if recorded else "pr-recovery-conflict"
+    with pytest.raises(codex_cloud_land.LandError, match=f"^{error}$"):
+        codex_cloud_land.land(caller, "task_example")
+    state["prs"][0].update(state="CLOSED")
+    state["created_pr"].update(state="closed")
+    state["lose_pr_response"] = False
+    result = codex_cloud_land.land(caller, "task_example")
+    assert result["pr_url"] == "https://github.com/example/repo/pull/124"
+    assert len(state["pushes"]) == 1
+    assert len(state["pr_creates"]) == 2
+
+
+def test_staging_fork_recovers_merged_pr_after_branch_deletion(fork_landing):
+    caller, state, calls = fork_landing
+    state["lose_pr_response"] = True
+    with pytest.raises(codex_cloud_land.LandError, match="^pr-create-failed$"):
+        codex_cloud_land.land(caller, "task_example", staging_fork=STAGING_FORK)
+    saved = cloud_tracker.load_registry(caller)["entries"][0]
+    shutil.rmtree(saved["landing_workspace"])
+    git(state["staging_remote"], "update-ref", "-d", f"refs/heads/{saved['landing_branch']}")
+    git(state["remote"], "commit", "--allow-empty", "-m", "test: advance base")
+    with pytest.raises(codex_cloud_land.LandError, match="^landing-ref-missing"):
+        codex_cloud_land.land(caller, "task_example")
+    state["prs"][0]["state"] = "MERGED"
+    state["created_pr"].update(state="closed", merged=True)
+    state["created_pr"]["head"]["repo"]["id"] = 21
+    with pytest.raises(codex_cloud_land.LandError, match="^pr-ref-mismatch$"):
+        codex_cloud_land.land(caller, "task_example")
+    state["created_pr"]["head"]["repo"]["id"] = 20
+    calls.clear()
+    result = codex_cloud_land.land(caller, "task_example")
+    assert result["pr_url"] == state["created_pr"]["html_url"]
+    assert len(state["pushes"]) == len(state["pr_creates"]) == 1
+    assert not any(argv[0] == "codex" or argv[:2] == ["git", "fetch"] for argv, _ in calls)
+    assert codex_cloud_land.land(caller, "task_example") == result
+
+
+def test_staging_fork_checks_live_base_before_reusing_open_pr(fork_landing):
+    caller, state, _ = fork_landing
+    codex_cloud_land.land(caller, "task_example", staging_fork=STAGING_FORK)
+    git(state["remote"], "commit", "--allow-empty", "-m", "test: advance base")
+    with pytest.raises(codex_cloud_land.LandError, match="^landing-base-mismatch$"):
+        codex_cloud_land.land(caller, "task_example")
+    assert len(state["pushes"]) == len(state["pr_creates"]) == 1
+
+
+@pytest.mark.parametrize(
+    "fork", ["", "example/repo", "example/REPO", "example/..", "https://github.com/example/staging"]
+)
+def test_invalid_staging_fork_refuses_before_publication(fork_landing, fork):
+    caller, state, calls = fork_landing
+    with pytest.raises(codex_cloud_land.LandError, match="^invalid-staging-fork$"):
+        codex_cloud_land.land(caller, "task_example", staging_fork=fork)
+    assert not any(argv[0] == "codex" for argv, _ in calls)
+    assert not state["pushes"] and not state["pr_creates"]
+
+
+@pytest.mark.parametrize(
+    "metadata",
+    [
+        {"full_name": "Example/staging"},
+        {"fork": False},
+        {"parent": {"full_name": "example/sibling", "id": 10}},
+        {"parent": {"full_name": "Example/repo", "id": 10}},
+        {"parent": {}},
+    ],
+)
+def test_staging_fork_requires_exact_github_identity_and_parent(fork_landing, metadata):
+    caller, state, calls = fork_landing
+    state["fork_metadata"].update(metadata)
+    with pytest.raises(codex_cloud_land.LandError, match="^staging-fork-identity-mismatch$"):
+        codex_cloud_land.land(caller, "task_example", staging_fork=STAGING_FORK)
+    assert not any(argv[0] == "codex" for argv, _ in calls)
+    assert not state["pushes"] and not state["pr_creates"]
+
+
+def test_staging_fork_retry_rejects_changed_base(fork_landing):
+    caller, state, _ = fork_landing
+    state["failure"] = "pr"
+    with pytest.raises(codex_cloud_land.LandError, match="^pr-create-failed$"):
+        codex_cloud_land.land(caller, "task_example", staging_fork=STAGING_FORK)
+    remote = state["remote"]
+    git(remote, "commit", "--allow-empty", "-m", "test: advance base")
+    with pytest.raises(codex_cloud_land.LandError, match="^landing-base-mismatch$"):
+        codex_cloud_land.land(caller, "task_example")
+    assert len(state["pushes"]) == len(state["pr_creates"]) == 1
+
+
+def test_staging_fork_retry_rejects_changed_destination(fork_landing):
+    caller, state, _ = fork_landing
+    state["failure"] = "pr"
+    with pytest.raises(codex_cloud_land.LandError, match="^pr-create-failed$"):
+        codex_cloud_land.land(caller, "task_example", staging_fork=STAGING_FORK)
+    with pytest.raises(codex_cloud_land.LandError, match="^staging-fork-mismatch$"):
+        codex_cloud_land.land(caller, "task_example", staging_fork="example/other")
+    state["fork_metadata"]["id"] = 21
+    with pytest.raises(codex_cloud_land.LandError, match="^staging-fork-identity-mismatch$"):
+        codex_cloud_land.land(caller, "task_example")
+    assert len(state["pushes"]) == len(state["pr_creates"]) == 1
+
+
+def test_staging_fork_recovers_push_with_lost_response(fork_landing):
+    caller, state, calls = fork_landing
+    state["lose_push_response"] = True
+    with pytest.raises(codex_cloud_land.LandError, match="^push-failed:network$"):
+        codex_cloud_land.land(caller, "task_example", staging_fork=STAGING_FORK)
+    saved = cloud_tracker.load_registry(caller)["entries"][0]
+    assert saved["landing_state"] == "prepared"
+    assert state["remote_sha"] == saved["landing_commit"]
+    shutil.rmtree(saved["landing_workspace"])
+    calls.clear()
+    result = codex_cloud_land.land(caller, "task_example")
+    assert result["branch"] == saved["landing_branch"]
+    assert state["created_pr"]["base"]["sha"] == saved["landing_base"]
+    assert state["created_pr"]["head"]["sha"] == saved["landing_commit"]
+    assert len(state["pushes"]) == len(state["pr_creates"]) == 1
+    assert not any(argv[0] == "codex" for argv, _ in calls)
+
+
+def test_staging_fork_push_never_advances_a_branch_created_concurrently(fork_landing):
+    caller, state, _ = fork_landing
+    base = git(state["remote"], "rev-parse", "refs/heads/main")
+
+    def create_ref(_):
+        saved = cloud_tracker.load_registry(caller)["entries"][0]
+        git(state["staging_remote"], "update-ref", f"refs/heads/{saved['landing_branch']}", base)
+
+    state["during_push"] = create_ref
+    with pytest.raises(codex_cloud_land.LandError, match="^push-failed:rejected$"):
+        codex_cloud_land.land(caller, "task_example", staging_fork=STAGING_FORK)
+    saved = cloud_tracker.load_registry(caller)["entries"][0]
+    assert git(state["staging_remote"], "rev-parse", f"refs/heads/{saved['landing_branch']}") == base
+    assert not state["pr_creates"]
+
+
+def test_staging_fork_rechecks_identity_after_preparation(fork_landing):
+    caller, state, _ = fork_landing
+    state["during_diff"] = lambda _: state["fork_metadata"].update(id=21)
+    with pytest.raises(codex_cloud_land.LandError, match="^staging-fork-identity-mismatch$"):
+        codex_cloud_land.land(caller, "task_example", staging_fork=STAGING_FORK)
+    assert not state["pushes"] and not state["pr_creates"]
+
+
+def test_staging_fork_refuses_pr_response_with_drifted_base(fork_landing):
+    caller, state, _ = fork_landing
+    state["during_pr_create"] = lambda: git(state["remote"], "commit", "--allow-empty", "-m", "test: advance base")
+    with pytest.raises(
+        codex_cloud_land.LandError, match=r"^pr-ref-mismatch: https://github\.com/example/repo/pull/123$"
+    ):
+        codex_cloud_land.land(caller, "task_example", staging_fork=STAGING_FORK)
+    saved = cloud_tracker.load_registry(caller)["entries"][0]
+    assert saved["landing_state"] == "branch-pushed"
+    assert "pr_url" not in saved
+    with pytest.raises(codex_cloud_land.LandError, match="^pr-recovery-conflict$"):
+        codex_cloud_land.land(caller, "task_example")
+    assert len(state["pushes"]) == len(state["pr_creates"]) == 1
+
+
+def test_staging_fork_never_reports_an_unvalidated_pr_url(fork_landing):
+    caller, state, _ = fork_landing
+    state["pr_response_url"] = "https://github.com/example/other/pull/123?private=provider-data"
+    with pytest.raises(codex_cloud_land.LandError, match="^invalid-pr-url$"):
+        codex_cloud_land.land(caller, "task_example", staging_fork=STAGING_FORK)
+    assert "pr_url" not in cloud_tracker.load_registry(caller)["entries"][0]
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "error"),
+    [
+        ("landing_staging_fork", None, "invalid-staging-fork"),
+        ("landing_base", None, "invalid-landing-base"),
+        ("landing_commit", None, "invalid-landing-commit"),
+        ("landing_branch", None, "invalid-landing-branch"),
+    ],
+)
+def test_staging_fork_refuses_missing_retry_pins(fork_landing, field, value, error):
+    caller, state, _ = fork_landing
+    state["failure"] = "push"
+    with pytest.raises(codex_cloud_land.LandError, match="^push-failed:network$"):
+        codex_cloud_land.land(caller, "task_example", staging_fork=STAGING_FORK)
+    registry = cloud_tracker.load_registry(caller)
+    registry["entries"][0][field] = value
+    cloud_tracker.save_registry(caller, registry)
+    with pytest.raises(codex_cloud_land.LandError, match=f"^{error}$"):
+        codex_cloud_land.land(caller, "task_example")
+    assert len(state["pushes"]) == 1
+    assert not state["pr_creates"]
+
+
+def test_staging_fork_refuses_ambiguous_origin(fork_landing):
+    caller, state, calls = fork_landing
+    git(caller, "config", "--add", "remote.origin.url", "https://github.com/example/other.git")
+    with pytest.raises(codex_cloud_land.LandError, match="^github-origin-required$"):
+        codex_cloud_land.land(caller, "task_example", staging_fork=STAGING_FORK)
+    assert not calls
+    assert not state["pushes"] and not state["pr_creates"]
+
+
+def test_fresh_landing_reports_retired_cli_before_fetching_artifacts(landing, monkeypatch, capsys):
+    caller, _, calls = landing
+    before = cloud_tracker.load_registry(caller)
+
+    def unavailable(**kwargs):
+        assert Path(kwargs["executable"]).name == "codex"
+        assert kwargs["cwd"].name == "repository"
+        return codex_cloud_capability.UNAVAILABLE
+
+    monkeypatch.setattr(codex_cloud_capability, "probe", unavailable)
+    assert (
+        cli.main(
+            [
+                "run",
+                "cloud",
+                "land",
+                "--provider",
+                "codex-cloud",
+                "--target",
+                str(caller),
+                "--task-id",
+                "task_example",
+                "--json",
+            ]
+        )
+        == 2
+    )
+    assert json.loads(capsys.readouterr().out) == {
+        "ok": False,
+        "reason": "codex-cloud-unavailable",
+        "detail": "Codex Cloud lane unavailable",
+    }
+    assert not any(argv[0] == "codex" or argv[:2] == ["git", "fetch"] for argv, _ in calls)
+    assert cloud_tracker.load_registry(caller) == before
+
+
+def test_recorded_landing_commit_can_resume_without_codex(interrupted_publication, monkeypatch):
+    caller, state, calls, entry, _ = interrupted_publication
+    real_which = shutil.which
+    monkeypatch.setattr(shutil, "which", lambda name, **kwargs: None if name == "codex" else real_which(name, **kwargs))
+
+    def unexpected(**kwargs):
+        pytest.fail("resuming a recorded commit should not probe the Codex CLI")
+
+    monkeypatch.setattr(codex_cloud_capability, "probe", unexpected)
+    before = len(calls)
+    result = codex_cloud_land.land(caller, "task_example", 2473)
+    assert result["pr_url"].endswith("/123")
+    assert state["remote_sha"] == entry["landing_commit"]
+    assert not any(argv[0] == "codex" for argv, _ in calls[before:])
+
+
+def test_missing_prepared_commit_requires_available_cli_to_rebuild(interrupted_publication, monkeypatch):
+    caller, _, calls, entry, publication = interrupted_publication
+    repository = publication.parent / "repository"
+    git(repository, "worktree", "remove", "--force", str(publication))
+    git(repository, "update-ref", "-d", f"refs/heads/{entry['landing_branch']}")
+    monkeypatch.setattr(codex_cloud_capability, "probe", lambda **kwargs: codex_cloud_capability.UNAVAILABLE)
+
+    before = len(calls)
+    with pytest.raises(codex_cloud_land.LandError, match="Codex Cloud lane unavailable") as refusal:
+        codex_cloud_land.land(caller, "task_example", 2473)
+    assert refusal.value.reason == "codex-cloud-unavailable"
+    assert cloud_tracker.load_registry(caller)["entries"][0]["landing_commit"] == entry["landing_commit"]
+    assert not any(argv[0] == "codex" for argv, _ in calls[before:])
+
+
+def test_probe_refusal_preserves_saved_workspace_without_commit(landing, monkeypatch):
+    caller, state, _ = landing
+    root = state["runtime"] / "brigade-cloud-land-retry"
+    root.mkdir(mode=0o700)
+    saved_artifact = root / "saved.txt"
+    saved_artifact.write_text("existing landing evidence\n", encoding="utf-8")
+    (entry,) = cloud_tracker.load_registry(caller)["entries"]
+    codex_cloud_land._update(caller, entry, landing_workspace=str(root))
+    monkeypatch.setattr(codex_cloud_capability, "probe", lambda **kwargs: codex_cloud_capability.UNAVAILABLE)
+
+    with pytest.raises(codex_cloud_land.LandError, match="Codex Cloud lane unavailable"):
+        codex_cloud_land.land(caller, "task_example", 2473)
+
+    assert root.is_dir()
+    assert saved_artifact.read_text(encoding="utf-8") == "existing landing evidence\n"
+    assert cloud_tracker.load_registry(caller)["entries"][0]["landing_workspace"] == str(root)

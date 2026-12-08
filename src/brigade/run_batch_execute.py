@@ -108,7 +108,8 @@ class BatchExecution:
         # them was cancelled. Those stay queued and do not abort later waves.
         self.depends_on = {t["task_id"]: tuple(t.get("depends_on") or ()) for t in plan["tasks"]}
         self.prerequisite_cancelled: set[str] = set()
-        # Per-task worktrees created and validated before any launch, by task ID.
+        self.workspace_paths: dict[str, Path] = {}
+        # Created and locked checkouts, by task ID.
         self.workspaces: dict[str, run_batch_workspace.Binding] = {}
         # Per-task launch refusals, as (code, reason), including every workspace
         # refusal. They are raised at the existing build_prompt fence, so nothing
@@ -158,40 +159,45 @@ class BatchExecution:
             self.refusal = ("source-changed", message)
             raise BatchError(*self.refusal)
 
-    def _reuse_or_create(
-        self, task_id: str, state: run_tasks.TaskResult | None, others: list[Path]
-    ) -> run_batch_workspace.Binding:
-        """Return the validated binding for one task, replaying a recorded one without repair."""
-        base_sha = str(self.plan["base_sha"])
-        run_id = self.run_dir.name
-        path = run_batch_workspace.expected_path(self.workspace, run_id, task_id)
-        branch = run_batch_workspace.branch_name(run_id, task_id)
-        if state is not None and state.workspace is not None:
-            # Crash replay: the path is recomputed from identities, never read back.
-            try:
-                info = path.lstat()
-            except OSError as exc:
-                raise run_batch_workspace.WorkspaceError(run_batch_workspace.WORKSPACE_INVALID, "missing") from exc
-            binding = run_batch_workspace.Binding(
-                task_id=task_id,
-                run_id=run_id,
-                base_sha=base_sha,
-                branch=branch,
-                path=path,
-                dev=info.st_dev,
-                ino=info.st_ino,
-            )
-            fact = run_batch_workspace.binding_fact(binding)
-            recorded = run_tasks.TaskWorkspaceBinding(
+    def _replay_binding(self, task_id: str, recorded: run_tasks.TaskWorkspaceBinding) -> run_batch_workspace.Binding:
+        # Crash replay: the path is recomputed from identities, never read back.
+        path = run_batch_workspace.expected_path(self.workspace, self.run_dir.name, task_id)
+        try:
+            info = path.lstat()
+        except OSError as exc:
+            raise run_batch_workspace.WorkspaceError(run_batch_workspace.WORKSPACE_INVALID, "missing") from exc
+        binding = run_batch_workspace.Binding(
+            task_id=task_id,
+            run_id=self.run_dir.name,
+            base_sha=str(self.plan["base_sha"]),
+            branch=run_batch_workspace.branch_name(self.run_dir.name, task_id),
+            path=path,
+            dev=info.st_dev,
+            ino=info.st_ino,
+        )
+        fact = run_batch_workspace.binding_fact(binding)
+        if (
+            run_tasks.TaskWorkspaceBinding(
                 base_sha=fact["base_sha"],
                 branch_digest=fact["branch_digest"],
                 path_digest=fact["path_digest"],
                 dev_ino_digest=fact["dev_ino_digest"],
             )
-            if recorded != state.workspace:
-                raise run_batch_workspace.WorkspaceError(run_batch_workspace.WORKSPACE_INVALID, "binding-digest")
-            run_batch_workspace.validate(binding, self.workspace, pristine=True)
-            return binding
+            != recorded
+        ):
+            raise run_batch_workspace.WorkspaceError(run_batch_workspace.WORKSPACE_INVALID, "binding-digest")
+        run_batch_workspace.validate(binding, self.workspace, pristine=True)
+        return binding
+
+    def _reuse_or_create(self, task_id: str, state: run_tasks.TaskResult) -> run_batch_workspace.Binding:
+        """Return a validated binding, replaying a recorded one without repair."""
+        if state.workspace is not None:
+            return self._replay_binding(task_id, state.workspace)
+        base_sha = str(self.plan["base_sha"])
+        run_id = self.run_dir.name
+        path = self.workspace_paths[task_id]
+        branch = run_batch_workspace.branch_name(run_id, task_id)
+        others = (other for member, other in self.workspace_paths.items() if member != task_id)
         run_batch_workspace.check_disjoint(path, self.workspace, others)
         reservation = run_batch_workspace.reserve(path)
         binding = run_batch_workspace.create(
@@ -217,51 +223,65 @@ class BatchExecution:
         return binding
 
     def prepare_workspaces(self, stack: contextlib.ExitStack) -> None:
-        """Reserve, create, validate and bind every isolated task before any launch.
-
-        The base is checked once for the whole batch and refuses it outright. A
-        single task's workspace refusal is retained and refuses only that task at
-        the launch fence. Each checkout holds its run lock from creation through
-        worker exit, so ``brigade runs prune-worktrees`` skips a live task
-        worktree. Nothing is ever deleted, here or later.
-        """
+        """Preflight the whole layout, then create only prerequisite-free checkouts."""
         isolated = self._isolated()
         if not isolated:
             return
         self.check_pinned_base()
         states = {r.handle.spec.task_id: r for r in run_tasks.read_tasks(self.run_dir)}
-        paths = [run_batch_workspace.expected_path(self.workspace, self.run_dir.name, task_id) for task_id in isolated]
-        for index, task_id in enumerate(isolated):
-            state = states.get(task_id)
-            if state is not None and (
-                state.cancel_requested or state.handle.attempt_id is not None or state.status != "queued"
-            ):
-                # The existing relaunch fence owns this task. Never prepare a
-                # checkout for it, including one cancelled before launch.
-                continue
-            others = [path for position, path in enumerate(paths) if position != index]
+        self.workspace_paths = {
+            task_id: run_batch_workspace.expected_path(self.workspace, self.run_dir.name, task_id)
+            for task_id in isolated
+        }
+        registered_roots: list[Path] | None = None
+        for task_id, path in self.workspace_paths.items():
+            state = states[task_id]
+            others = (other for member, other in self.workspace_paths.items() if member != task_id)
             try:
-                binding = self._reuse_or_create(task_id, state, others)
+                if registered_roots is None:
+                    registered_roots = run_batch_workspace.registered_worktree_roots(self.workspace)
+                run_batch_workspace.check_disjoint(
+                    path,
+                    self.workspace,
+                    others,
+                    recorded=state.workspace is not None,
+                    registered_roots=registered_roots,
+                )
+                if state.workspace is None:
+                    run_batch_workspace.check_available(path)
+                elif self.depends_on[task_id] and state.status == "queued" and not state.cancel_requested:
+                    self._replay_binding(task_id, state.workspace)
             except run_batch_workspace.WorkspaceError as exc:
-                self.workspace_refusals[task_id] = (exc.code, exc.reason)
-                continue
-            except run_tasks.TaskJournalError:
-                self.workspace_refusals[task_id] = (run_batch_workspace.WORKSPACE_INVALID, "binding")
-                continue
-            try:
-                # Claim mode takes over a dead owner's lock only when that owner's
-                # recorded run_dir is this batch run, re-verified inside the atomic
-                # claim (run_lock_state(path, self.run_dir) == "stale"). A live
-                # owner, or a dead owner from a different run, still refuses. It
-                # writes no stale-lock-recovery receipt and never terminalizes the
-                # batch run.json, so a SIGKILLed dispatch replays instead of
-                # refusing the task forever.
-                stack.enter_context(runguard.run_lock(binding.path, run_dir=self.run_dir, stale_action="claim"))
-            except (runguard.RunLockError, OSError):
-                # A checkout another process already owns is refused, never adopted.
-                self.workspace_refusals[task_id] = (run_batch_workspace.WORKSPACE_UNAVAILABLE, "run-lock")
-                continue
-            self.workspaces[task_id] = binding
+                if self.depends_on[task_id]:
+                    # Reject an invalid downstream path before its prerequisites launch.
+                    self.refusal = (exc.code, f"task {task_id} workspace {exc.code}: {exc.reason}")
+                    raise BatchError(*self.refusal) from exc
+                if not state.cancel_requested:
+                    self.workspace_refusals[task_id] = (exc.code, exc.reason)
+        for task_id in isolated:
+            if not self.depends_on[task_id] and task_id not in self.workspace_refusals:
+                self._prepare_workspace(stack, task_id, states[task_id])
+
+    def _prepare_workspace(self, stack: contextlib.ExitStack, task_id: str, state: run_tasks.TaskResult) -> None:
+        # The existing relaunch and cancellation fences own these tasks.
+        if state.cancel_requested or state.handle.attempt_id is not None or state.status != "queued":
+            return
+        try:
+            binding = self._reuse_or_create(task_id, state)
+        except run_batch_workspace.WorkspaceError as exc:
+            self.workspace_refusals[task_id] = (exc.code, exc.reason)
+            return
+        except run_tasks.TaskJournalError:
+            self.workspace_refusals[task_id] = (run_batch_workspace.WORKSPACE_INVALID, "binding")
+            return
+        try:
+            # Claim mode only takes over a dead lock owned by this run.
+            # Every acquired lock stays held through worker exit and collection.
+            stack.enter_context(runguard.run_lock(binding.path, run_dir=self.run_dir, stale_action="claim"))
+        except (runguard.RunLockError, OSError):
+            self.workspace_refusals[task_id] = (run_batch_workspace.WORKSPACE_UNAVAILABLE, "run-lock")
+            return
+        self.workspaces[task_id] = binding
 
     def _validate_at_launch(self, task_id: str) -> None:
         """Re-validate the task checkout once more immediately before its launch."""
@@ -662,9 +682,6 @@ class BatchExecution:
                 refusal = self.workspace_refusals.get(task_id)
                 if refusal is not None:
                     raise BatchError(refusal[0], f"task {task_id} workspace {refusal[0]}: {refusal[1]}")
-                # An isolated task's checkout is re-validated immediately before
-                # its launch, so a file added since creation refuses that task.
-                self._validate_at_launch(task_id)
                 blocked = sorted(
                     dep
                     for dep in self.depends_on.get(task_id, ())
@@ -683,6 +700,9 @@ class BatchExecution:
                     raise BatchError(
                         "launch-refused", f"task {task_id} already has a recorded attempt; refusing relaunch"
                     )
+                if task_id in self.workspace_paths and task_id not in self.workspaces:
+                    raise BatchError("launch-refused", f"task {task_id} has no ready checkout")
+                self._validate_at_launch(task_id)
                 # Only the attempt is prepared here. The launch claim that follows in the budget
                 # reservation needs this as the last task event and moves the task to unknown.
                 handle = run_tasks.prepare_attempt(self.run_dir, workspace=self.workspace, task_id=task_id)
@@ -722,6 +742,28 @@ class BatchExecution:
             # the task is recorded as cancelled before any checkout or launch.
             self._drain_inbox()
             self.prepare_workspaces(stack)
+            downstream: dict[int, list[str]] = {}
+            for assignment in waves:
+                task_id = str(assignment.task_id)
+                if task_id in self.workspace_paths and self.depends_on[task_id]:
+                    downstream.setdefault(assignment.stage, []).append(task_id)
+            original_stage_start = kwargs.get("on_stage_start")
+
+            def stage_start(stage: int, seats: tuple[str, ...]) -> None:
+                if original_stage_start is not None:
+                    original_stage_start(stage, seats)
+                if stage not in downstream:
+                    return
+                self._drain_inbox()
+                states = {r.handle.spec.task_id: r for r in run_tasks.read_tasks(self.run_dir)}
+                for task_id in downstream[stage]:
+                    if all(states[dep].status == "completed" for dep in self.depends_on[task_id]):
+                        self._prepare_workspace(stack, task_id, states[task_id])
+                # A task may have received a cancel while Git was checking out files.
+                self._drain_inbox()
+
+            if downstream:
+                kwargs["on_stage_start"] = stage_start
             stopped = threading.Event()
             # Fleet remote dispatch routes per seat and cannot cancel one exact
             # remote request. Each task's routing decision is recorded: the

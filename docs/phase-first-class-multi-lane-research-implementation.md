@@ -2254,7 +2254,7 @@ accepted citation audit through registry verified artifacts when a ref exists;
 do not trust a tampered direct audit file as a fallback. Standard runs use
 `trust: "mixed-provenance"`. Legacy runs retain `trust: "untrusted-web"` and
 `legacy: true`, and may accept `done` or `completed`. Reject failed, active,
-cancelled, or unresolved standard runs.
+canceled, or unresolved standard runs.
 
 - [x] Run focused tests and capture:
 

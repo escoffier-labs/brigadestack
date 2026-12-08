@@ -30,6 +30,8 @@ def _get(reader: GitHubReader, suffix: str, **params: str | int) -> Any:
         raise Unavailable(
             "truncated" if response.truncated else response.state if response.state != "ok" else "http-unavailable"
         )
+    if "per_page" in params and response.headers.get("link") == "":
+        raise Unavailable("incomplete-pagination")
     try:
         return json.loads(response.body), response.headers
     except (ValueError, TypeError):

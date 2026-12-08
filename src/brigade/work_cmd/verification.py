@@ -28,7 +28,7 @@ from .. import (
     receipt_schema,
     receipt_signing,
 )
-from .. import verification_contract, verify_manifest, verify_manifest_git, verify_trial
+from .. import install_provenance, verification_contract, verify_manifest, verify_manifest_git, verify_trial
 from ..agent_identity import stamp_verify_identity as _stamp_harness_session
 from ..claude_hooks import producer_session as hook_producer
 from ..verify_command import split_verify_command
@@ -1024,9 +1024,16 @@ def _prune_verify_runs(target: Path, keep: int | None = None, archive_root: Path
         key=lambda p: p.name,
         reverse=True,
     )
+    if len(run_dirs) <= keep:
+        return 0
+    from .owned_verification import retained_pending_runs
+
+    retained = retained_pending_runs(target, run_dirs)
     removed = 0
     # Oldest first so the append-only archive index grows in chronological order.
     for stale in reversed(run_dirs[keep:]):
+        if stale in retained:
+            continue
         if resolved_archive is not None:
             try:
                 _archive_verify_run(stale, resolved_archive)
@@ -1058,7 +1065,7 @@ def _planned_commands_identity(commands: list[str | list[str]]) -> list[str]:
     return [_normalize_command_identity(command) for command in commands]
 
 
-def _receipt_planned_commands_identity(receipt: dict[str, Any]) -> list[str] | None:
+def _receipt_planned_commands_identity(receipt: dict[str, Any], *, require_complete: bool = False) -> list[str] | None:
     """Return normalized command identity from a verify receipt."""
     planned = receipt.get("planned_commands")
     if isinstance(planned, list) and all(isinstance(item, str) for item in planned):
@@ -1068,10 +1075,11 @@ def _receipt_planned_commands_identity(receipt: dict[str, Any]) -> list[str] | N
         return None
     display: list[str] = []
     for command in commands:
-        if isinstance(command, dict):
-            command_text = command.get("command")
-            if isinstance(command_text, str):
-                display.append(_normalize_command_identity(command_text))
+        command_text = command.get("command") if isinstance(command, dict) else None
+        if isinstance(command_text, str) and (not require_complete or command_text.strip()):
+            display.append(_normalize_command_identity(command_text))
+        elif require_complete:
+            return None
     return display or None
 
 
@@ -1158,7 +1166,8 @@ def _receipt_capture_artifact_id(receipt: dict[str, Any] | None) -> str | None:
     return None
 
 
-def _stamp_verify_causal_receipt(receipt: dict[str, Any]) -> None:
+def _stamp_verify_provenance(receipt: dict[str, Any], reused_from: dict[str, Any] | None = None) -> None:
+    install_provenance.stamp(receipt, reused_from)
     verify_id = receipt.get("run_id")
     if not isinstance(verify_id, str) or not verify_id:
         return
@@ -1258,12 +1267,12 @@ def _verify_receipts(target: Path) -> list[dict[str, Any]]:
 
 
 def _resolve_verify_receipt(target: Path, run_id: str) -> tuple[dict[str, Any] | None, str | None]:
-    receipts = _verify_receipts(target)
+    receipts = _verify_receipts(target) if run_id else []
     if run_id == "latest":
         return (receipts[0], None) if receipts else (None, "verification run not found: latest")
     matches = [run for run in receipts if str(run.get("run_id") or "").startswith(run_id)]
     if not matches:
-        return None, f"verification run not found: {run_id}"
+        return None, f"verification run not found: {run_id}" if run_id else "verification run id cannot be empty"
     if len(matches) > 1:
         return None, f"verification run id is ambiguous: {run_id}"
     return matches[0], None
@@ -1449,25 +1458,6 @@ def _write_verify_markdown(run_dir: Path, receipt: dict[str, Any]) -> None:
     (run_dir / "summary.md").write_text("\n".join(lines) + "\n")
 
 
-def _git_with_index(target: Path, index_file: Path, *args: str) -> subprocess.CompletedProcess[str]:
-    env = {**os.environ, "GIT_INDEX_FILE": str(index_file)}
-    try:
-        return subprocess.run(
-            ["git", "-C", str(target), *args],
-            check=False,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            stdin=subprocess.DEVNULL,
-            timeout=30,
-            env=env,
-        )
-    except subprocess.TimeoutExpired as exc:
-        return subprocess.CompletedProcess(exc.cmd, 124, stdout="", stderr=f"git timed out after {exc.timeout:g}s")
-    except OSError:
-        return subprocess.CompletedProcess(["git"], 127, stdout="", stderr="git unavailable")
-
-
 def _run_verify_commands(
     target: Path,
     commands: list[str | list[str]],
@@ -1482,6 +1472,7 @@ def _run_verify_commands(
     reuse_skipped: str | None = None,
     after_command: Callable[[], verify_manifest_git.VerifyGitFacts] | None = None,
     batch_receipt: verify_runtime.BatchReceipt | None = None,
+    owned_publication: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any], int]:
     started = helpers._now()
     graph_capture_timeout = code_graph_timeout if code_graph_capture_timeout is None else code_graph_capture_timeout
@@ -1490,6 +1481,7 @@ def _run_verify_commands(
     command_env = batch_receipt.command_env if batch_receipt else None
     receipt: dict[str, Any] | None = None
     graph_delta_before: dict[str, Any] | None = None
+    facts: verify_manifest_git.VerifyGitFacts | None = None
     rc = 0
     canceled = False
     try:
@@ -1526,7 +1518,7 @@ def _run_verify_commands(
             receipt["producer_work_session_id"] = _active_work_session_id(target)
         else:
             receipt.update(producer_run_id=batch_receipt.root.parent.name, producer_attempt_id=batch_receipt.attempt_id)
-        _stamp_verify_causal_receipt(receipt)
+        _stamp_verify_provenance(receipt)
         _stamp_outcome_capture(receipt, capture, capture_kind, capture_meta)
         try:
             if batch_receipt is None:
@@ -1537,6 +1529,7 @@ def _run_verify_commands(
                     snapshot_timeout=graph_capture_timeout,
                     defer_sync=True,
                     digest_shortcut=True,
+                    tree_shortcut=True,
                 )
         except KeyboardInterrupt:
             canceled = True
@@ -1631,8 +1624,19 @@ def _run_verify_commands(
             rc = verify_runtime._VERIFY_CANCELED_RC
             _cancel_verify_graph(receipt, run_dir)
         elif batch_receipt is None:
+            facts = after_command() if after_command is not None else verify_manifest_git.VerifyGitFacts(target)
+            tree_unchanged = False
+            if graph_delta_before and graph_delta_before.get("stale_graph_used") is False:
+                before_tree = receipt.get("tree_fingerprint")
+                with suppress(OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+                    tree_unchanged = before_tree is not None and facts.tree[0] == before_tree
             receipt["code_graph_delta"] = code_graph_delta.capture_after_and_diff(
-                target, run_dir, graph_delta_before, timeout=graph_capture_timeout, sync_timeout=code_graph_timeout
+                target,
+                run_dir,
+                graph_delta_before,
+                timeout=graph_capture_timeout,
+                sync_timeout=code_graph_timeout,
+                tree_unchanged=tree_unchanged,
             )
     except KeyboardInterrupt:
         if receipt is None:
@@ -1650,6 +1654,8 @@ def _run_verify_commands(
         rc = rc or 1
     finally:
         if receipt is not None:
+            if owned_publication is not None and not canceled and rc == 0:
+                receipt["owned_publication"] = owned_publication
             receipt, rc = _commit_verify_receipt(
                 target,
                 run_dir,
@@ -1658,7 +1664,7 @@ def _run_verify_commands(
                 rc=rc,
                 canceled=canceled,
                 manifest=manifest,
-                facts=after_command() if batch_receipt is None and after_command is not None else None,
+                facts=facts if facts is not None else after_command() if after_command is not None else None,
             )
     assert receipt is not None
     return receipt, rc
@@ -1708,7 +1714,7 @@ def _write_reused_receipt(
     if state is not None:
         state.owned_receipt = (target, run_dir, receipt, started)
     receipt_schema.stamp_optional_producer_run_id(receipt)
-    _stamp_verify_causal_receipt(receipt)
+    _stamp_verify_provenance(receipt, latest)
     _stamp_harness_session(receipt, target)
     receipt["producer_work_session_id"] = _active_work_session_id(target)
     _stamp_outcome_capture(receipt, capture, capture_kind, capture_meta)
@@ -1930,6 +1936,8 @@ def verify_run(
     capture: str | None = None,
     capture_kind: str = "skill",
     reuse: bool = True,
+    on_receipt: Callable[[dict[str, Any], int, bool], None] | None = None,
+    owned_publication: dict[str, Any] | None = None,
 ) -> int:
     target = target.expanduser().resolve()
     if not target.is_dir():
@@ -1982,6 +1990,7 @@ def verify_run(
     if blocked_rc is not None:
         return blocked_rc
     receipt = None
+    executed = False
     reuse_skipped = None
     before = (
         verify_manifest_git.VerifyGitFacts(target, capture_registry=bool(capture))
@@ -2001,13 +2010,11 @@ def verify_run(
         try:
             if before is not None:
                 fingerprint = before.tree[0]
-                latest = _latest_verify_receipt(target)
-                reusable, reuse_skipped = verify_argv_files.reusable_receipt(
-                    target, planned, planned_display, fingerprint, latest
+                latest, reuse_skipped = verify_argv_files.select_reuse_receipt(
+                    target, planned, planned_display, planned_identity, fingerprint
                 )
                 if (
-                    reusable
-                    and latest is not None
+                    latest is not None
                     and (gating := verify_gate.reuse_gating(target, latest, current_tree=fingerprint, facts=before))
                     is not None
                 ):
@@ -2029,6 +2036,7 @@ def verify_run(
                     verify_runtime._print_verify_console(
                         f"verification reuse skipped: {reuse_skipped}", file=sys.stderr
                     )
+                executed = True
                 receipt, rc = _run_verify_commands(
                     target,
                     planned,
@@ -2041,6 +2049,7 @@ def verify_run(
                     capture_meta=capture_meta,
                     reuse_skipped=reuse_skipped,
                     after_command=after_command,
+                    owned_publication=owned_publication,
                 )
         except KeyboardInterrupt:
             cancellation.raised = True
@@ -2126,7 +2135,10 @@ def verify_run(
                     with verify_runtime._verify_console_output():
                         _print_scoreability_notice(scoreability)
     # A signal latched during disposition restoration still determines rc.
-    return verify_runtime._VERIFY_CANCELED_RC if cancellation.received is not None else rc
+    result = verify_runtime._VERIFY_CANCELED_RC if cancellation.received is not None else rc
+    if on_receipt is not None:
+        on_receipt(receipt, result, executed)
+    return result
 
 
 def verify_runs(*, target: Path, json_output: bool = False, limit: int = 20) -> int:

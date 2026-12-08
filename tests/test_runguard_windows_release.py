@@ -995,3 +995,32 @@ def test_release_succeeds_while_waiters_poll_the_lock(tmp_path: Path) -> None:
     assert lock_path.is_dir()
     runguard._release_lock(lock_path, held_lock)
     assert not lock_path.exists()
+
+
+# Native-only: the lease directory is the case the plain-path test above does not cover. A
+# live share-delete reader holds pid and owner.json while the release runs, and the sibling
+# ``.<name>.<token>.release`` rename target must not outlive it. Off Windows this skips; it
+# is not evidence for the native path.
+@pytest.mark.skipif(os.name != "nt", reason="needs NTFS POSIX-semantics delete and real share-delete readers")
+def test_release_under_a_live_reader_leaves_no_release_directory_in_the_lease(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from brigade.worktree_lease import brigade_worktree_root
+    from tests._home import set_home
+
+    set_home(monkeypatch, tmp_path)
+    lease = brigade_worktree_root().resolve() / ".run-locks" / "repo-run"
+    lease.mkdir(parents=True)
+    lock_path = lease / "run.lock"
+    ownership = runguard._publish_lock(lock_path, run_dir=None)
+    held = [nt_process.open_shared_delete(lock_path / name) for name in ("pid", "owner.json")]
+    try:
+        assert [len(os.read(reader, 1)) for reader in held] == [1, 1]
+        runguard._release_lock(lock_path, ownership)
+    finally:
+        for reader in held:
+            os.close(reader)
+
+    assert not lock_path.exists()
+    assert sorted(entry.name for entry in lease.iterdir()) == []
+    assert not [p for p in lease.parent.iterdir() if p.name.endswith(".release")], "no .release directory may remain"

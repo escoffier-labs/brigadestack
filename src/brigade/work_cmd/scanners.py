@@ -2005,6 +2005,10 @@ def _scanner_read_import_jsonl(target: Path, scanner: dict[str, Any]) -> tuple[l
             os.close(anchor)
 
 
+def _scanner_containment_required(scanner: dict[str, Any], *, isolated: bool) -> bool:
+    return isolated or not _trusted_builtin_scanner(scanner)
+
+
 def _scanner_run_one(
     target: Path,
     scanner: dict[str, Any],
@@ -2070,9 +2074,18 @@ def _scanner_run_one(
         "import_format": scanner.get("import_format", "jsonl") if import_path is not None else None,
         "forced": force,
     }
+    containment_required = _scanner_containment_required(scanner, isolated=isolated)
+    receipt.update(
+        containment_required=containment_required,
+        containment_method="pid-namespace" if containment_required else None,
+        containment_empty=False,
+        descendants_reaped=False,
+    )
     _SCANNER_RUN_DIRECTORY_AUTHORITIES[id(receipt)] = authority
     try:
         _write_scanner_run_receipt(receipt)
+        if blocker is None and not cwd.is_dir():
+            blocker = f"scanner cwd does not exist: {cwd}"
         if blocker is not None:
             completed = helpers._now()
             receipt.update(
@@ -2092,37 +2105,8 @@ def _scanner_run_one(
             _write_scanner_run_file(authority, "stderr.log", (blocker + "\n").encode("utf-8"))
             _write_scanner_run_receipt(receipt)
             return receipt
-        if not cwd.is_dir():
-            completed = helpers._now()
-            error = f"scanner cwd does not exist: {cwd}"
-            receipt.update(
-                {
-                    "status": "failed",
-                    "completed_at": completed.isoformat(),
-                    "duration_seconds": (completed - started).total_seconds(),
-                    "exit_code": None,
-                    "timed_out": False,
-                    "error": error,
-                    "stdout_summary": "",
-                    "stderr_summary": error,
-                    "output_after": _scanner_output_snapshot(output_path),
-                }
-            )
-            _write_scanner_run_file(authority, "stdout.log", b"")
-            _write_scanner_run_file(authority, "stderr.log", (error + "\n").encode("utf-8"))
-            _write_scanner_run_receipt(receipt)
-            return receipt
         _prebind_child_visible_directories(target)
         with _scanner_child_environment_sandbox(target) as child_env:
-            if isolated:
-                from .. import scanner_isolation
-
-                status = scanner_isolation.probe_isolation()
-                if not status.available:
-                    raise OSError(f"isolated scanners unavailable: {status.reason}")
-                sandbox = Path(child_env["HOME"])
-                covers = scanner_isolation.prepare_isolation_covers(sandbox)
-                argv = scanner_isolation.isolated_argv(argv, covers)
             timeout_seconds = float(scanner.get("timeout") or 300)
             # Mark the child as inside-a-run so a self-importing scanner takes
             # only the per-write writer lock (which it opens itself) instead of
@@ -2131,26 +2115,30 @@ def _scanner_run_one(
             # stripping it makes the child wait like an outsider, so exclusion
             # holds either way, and no descriptor of ours is ever inherited.
             child_env[inbox_lock.SCANNER_RUN_ENV] = run_id
-            # Bounded streaming capture in its own process group: output is
-            # capped, and overflow or timeout reaps the whole group so a
-            # descendant holding the pipes cannot outlive the run. The run is
-            # also supervised: once the direct child exits, the owned group is
-            # reaped even when a descendant closed every capture pipe, so no
-            # descendant can outlive the run while holding workspace locks.
-            result = proc_mod.run(
-                argv,
-                timeout=timeout_seconds,
-                env=child_env,
-                cwd=cwd,
-                supervise_group=True,
-                group_drain_seconds=proc_mod.GROUP_DRAIN_SECONDS,
-            )
+            containment_empty = False
+            if containment_required:
+                from .. import scanner_isolation
+
+                result, containment_empty = scanner_isolation.run_contained(
+                    argv, timeout=timeout_seconds, env=child_env, cwd=cwd, sandbox=Path(child_env["HOME"])
+                )
+            else:
+                result = proc_mod.run(
+                    argv,
+                    timeout=timeout_seconds,
+                    env=child_env,
+                    cwd=cwd,
+                    supervise_group=True,
+                    group_drain_seconds=proc_mod.GROUP_DRAIN_SECONDS,
+                )
         stdout = result.stdout
         stderr = result.stderr
         _write_scanner_run_file(authority, "stdout.log", stdout.encode("utf-8"))
         _write_scanner_run_file(authority, "stderr.log", stderr.encode("utf-8"))
         completed = helpers._now()
-        timed_out = not result.output_limit_exceeded and result.code == 124
+        timed_out = not result.output_limit_exceeded and (
+            result.timed_out if containment_required else result.code == 124
+        )
         error = None
         if result.output_limit_exceeded:
             error = (
@@ -2161,18 +2149,27 @@ def _scanner_run_one(
             error = f"scanner timed out after {scanner.get('timeout')} seconds"
         elif result.incomplete_process_group:
             error = scanner_errors.group_incomplete_error()
+        elif containment_required and not containment_empty:
+            detail = _scanner_run_summary(stderr)
+            error = (
+                f"scanner process containment could not be verified: {detail}"
+                if detail
+                else ("scanner process containment could not be verified")
+            )
+        elif containment_required and result.code != 0:
+            error = _scanner_run_summary(stderr) or f"scanner exited with code {result.code}"
         receipt.update(
             {
-                "status": "completed"
-                if (result.code == 0 and not result.output_limit_exceeded and not result.incomplete_process_group)
-                else "failed",
+                "status": "completed" if (result.code == 0 and error is None) else "failed",
                 "completed_at": completed.isoformat(),
                 "duration_seconds": (completed - started).total_seconds(),
                 "exit_code": None if result.output_limit_exceeded else result.code,
                 "timed_out": timed_out,
                 "output_limit_exceeded": result.output_limit_exceeded,
                 "incomplete_process_group": result.incomplete_process_group,
-                "descendants_reaped": result.descendants_reaped,
+                "process_group_cleanup_reported": not containment_required and result.descendants_reaped,
+                "containment_empty": containment_empty,
+                "descendants_reaped": containment_empty,
                 "error": error,
                 "stdout_summary": _scanner_run_summary(stdout),
                 "stderr_summary": _scanner_run_summary(stderr),

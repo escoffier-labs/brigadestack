@@ -1,13 +1,13 @@
 {
   "covers": {
-    "cutoff_at": "2026-11-30T19:08:57Z",
-    "main_sha": "f2f48ac155794cbb14a9d99289bb5341a7990435"
+    "cutoff_at": "2026-12-02T02:23:54Z",
+    "main_sha": "4f8da6a6699d9abf7702ffa17161e8dca6048e5b"
   },
   "policy": {
     "config_sha256": "0123f241efc5e833980aab81e71f8bea6d64fe8902f8b16c3bc4ea8b2fcc2bb2",
     "scorecard_policy": "scorecard.v1"
   },
-  "prev_ledger_sha256": "64a8996d146cbedc5c33eeb5d91fae25ed252566378314159a618f9560c304e4",
+  "prev_ledger_sha256": "be4d75e682daaee9a7c6642ab34d99106853ed5fd512bf6437e6bb950ce4a1cd",
   "schema": "brigade.outcome_ledger.v1",
   "subjects": {
     "skill:note": {
@@ -21,14 +21,14 @@
       ],
       "band": "candidate",
       "current": {
-        "commit": "f2f48ac155794cbb14a9d99289bb5341a7990435",
+        "commit": "4f8da6a6699d9abf7702ffa17161e8dca6048e5b",
         "fingerprint": "394ee1b104916188c8706b6ba719c4b5deafce05b690f87a731096698a30a120"
       },
       "decision": {
         "action": "hold",
         "code": "no_approved_target",
-        "decided_at": "2026-11-30T19:08:57Z",
-        "reason": "verified regression measured; no approved text to restore"
+        "decided_at": "2026-12-02T02:23:54Z",
+        "reason": "demoted text is still current; no approved text to restore"
       },
       "demoted": [
         "394ee1b104916188c8706b6ba719c4b5deafce05b690f87a731096698a30a120"

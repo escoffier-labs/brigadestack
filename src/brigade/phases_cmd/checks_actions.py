@@ -1603,6 +1603,9 @@ def report_build(*, target: Path, phase_range: str | None = None, json_output: b
 
 
 def report_list(*, target: Path, limit: int = 20, json_output: bool = False) -> int:
+    if limit < 0:
+        print("error: --limit must be non-negative", file=sys.stderr)
+        return 2
     target = target.expanduser().resolve()
     reports: list[dict[str, Any]] = []
     for path in sorted(constants._reports_root(target).glob("*/PHASE_EVIDENCE.json"), reverse=True):

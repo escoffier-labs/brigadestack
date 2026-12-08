@@ -4,14 +4,10 @@ Every consumer of a managed engine (code graph, evidence, sessionfind) goes
 through :func:`resolve` so one resolution order applies everywhere:
 
 1. an explicit env override (``BRIGADE_CODE_GRAPH_BIN``, ``BRIGADE_EVIDENCE_BIN``,
-   ...; the legacy variable names are read too and conflicting values refused);
+   ...);
 2. the managed install recorded in ``installed.json`` under the user data root;
-3. ``PATH``, where each directory is searched for the canonical executable name
-   before the legacy one (docs/phase-engine-rename.md, R4);
-4. a legacy standalone location kept for machines mid-migration.
-
-Legacy environment overrides print one stderr deprecation notice per spelling
-per process. Canonical resolution stays silent.
+3. the canonical executable on ``PATH`` (or the unchanged tool name for other tools);
+4. the standalone location for agent-notify and sessionfind.
 
 Config generators use the same resolver so emitted configs (Cursor MCP
 servers, station wiring) carry the managed absolute path instead of a bare
@@ -27,32 +23,23 @@ from collections.abc import Mapping
 from functools import lru_cache
 from pathlib import Path
 
-from . import component_manifest, component_paths, component_state, engine_deprecation, localio
+from . import component_manifest, component_paths, component_state, localio
 
 # Engine name -> env var override honored before any other resolution step.
 ENV_OVERRIDES = {
     "agent-notify": "AGENT_NOTIFY_BIN",
-    "graphtrail": "GRAPHTRAIL_BIN",
-    "graphtrail-mcp": "GRAPHTRAIL_MCP_BIN",
-    "miseledger": "MISELEDGER_BIN",
+    "brigade-code-graph": "BRIGADE_CODE_GRAPH_BIN",
+    "brigade-code-graph-mcp": "BRIGADE_CODE_GRAPH_MCP_BIN",
+    "brigade-evidence": "BRIGADE_EVIDENCE_BIN",
     "sessionfind": "SESSIONFIND_BIN",
 }
 
-ENV_OVERRIDES.update(
-    {
-        "brigade-code-graph": "BRIGADE_CODE_GRAPH_BIN",
-        "brigade-code-graph-mcp": "BRIGADE_CODE_GRAPH_MCP_BIN",
-        "brigade-evidence": "BRIGADE_EVIDENCE_BIN",
-    }
-)
+_ENGINE_COMMANDS = frozenset({"brigade-code-graph", "brigade-code-graph-mcp", "brigade-evidence"})
 
-# Pre-consolidation install locations still honored as a last resort.
-_LEGACY_RELATIVE = {
-    "agent-notify": (Path("go") / "bin" / "agent-notify",),
-    "graphtrail": (Path(".cargo") / "bin" / "graphtrail",),
-    "graphtrail-mcp": (Path(".cargo") / "bin" / "graphtrail-mcp",),
-    "miseledger": (Path(".local") / "bin" / "miseledger",),
-    "sessionfind": (Path(".local") / "bin" / "sessionfind",),
+# Pre-consolidation install locations for components whose names stayed the same.
+_STANDALONE_RELATIVE = {
+    "agent-notify": Path("go") / "bin" / "agent-notify",
+    "sessionfind": Path(".local") / "bin" / "sessionfind",
 }
 
 
@@ -74,11 +61,12 @@ def _expand_home(value: str, environment: Mapping[str, str]) -> Path:
 def _managed_record(
     name: str, state_path: Path
 ) -> tuple[component_state.InstalledState, component_state.InstalledComponentRecord] | None:
+    if name not in component_manifest.KNOWN_COMPONENT_IDS:
+        return None
     state = component_state.load_installed_state(state_path)
     if state is None:
         return None
-    key = component_manifest.wire_id(state.components, name)
-    record = state.components.get(key) if key is not None else None
+    record = state.components.get(name)
     return (state, record) if record is not None else None
 
 
@@ -96,19 +84,16 @@ def managed_path(name: str, *, env: Mapping[str, str] | None = None) -> str | No
     return str(executable) if _is_executable(executable) else None
 
 
-def _override_values(names: tuple[str, ...], environment: Mapping[str, str]) -> list[str]:
-    return [
-        environment[key]
-        for alias in names
-        if (key := ENV_OVERRIDES.get(alias)) is not None
-        and key in environment
-        and (len(names) > 1 or bool(environment[key]))
-    ]
+def _override(name: str, environment: Mapping[str, str]) -> str | None:
+    key = ENV_OVERRIDES.get(name)
+    value = environment.get(key) if key is not None else None
+    # These engines treat an explicitly empty override as invalid.
+    return value if value or name in _ENGINE_COMMANDS else None
 
 
 def has_explicit_override(name: str, *, env: Mapping[str, str] | None = None) -> bool:
     environment = os.environ if env is None else env
-    return any(value.strip() for value in _override_values(component_manifest.family_names(name), environment))
+    return bool((_override(name, environment) or "").strip())
 
 
 def _installed_state_path(env: Mapping[str, str] | None) -> Path:
@@ -169,14 +154,10 @@ def resolve(name: str, *, env: Mapping[str, str] | None = None) -> str | None:
     """Resolve ``name`` to an executable path, or None when nowhere to be found."""
     environment = env if env is not None else os.environ
     search_path = environment.get("PATH")
-    names = component_manifest.family_names(name)
-    for alias in names[1:]:
-        engine_deprecation.environment(ENV_OVERRIDES[alias], ENV_OVERRIDES[names[0]], environment)
-    overrides = _override_values(names, environment)
-    if overrides:
-        if len(set(overrides)) != 1 or not overrides[0].strip():
+    override = _override(name, environment)
+    if override is not None:
+        if not override.strip():
             return None
-        override = overrides[0]
         candidate = _expand_home(override, environment)
         if _is_executable(candidate):
             return str(candidate)
@@ -184,27 +165,17 @@ def resolve(name: str, *, env: Mapping[str, str] | None = None) -> str | None:
     managed = managed_path(name, env=env)
     if managed:
         return managed
-    if len(names) == 1:
-        found = shutil.which(name, path=search_path)
-        if found:
-            return found
-    else:
-        # ``family_names`` lists the canonical name first, so a directory that
-        # holds both executables yields the canonical one whatever was requested.
-        path_value = search_path if search_path is not None else os.environ.get("PATH", os.defpath)
-        for directory in path_value.split(os.pathsep) if path_value else ():
-            for alias in names:
-                found = shutil.which(alias, path=directory or os.curdir)
-                if found:
-                    return found
-    home = environment.get("HOME")
-    home_path = Path(home) if home else Path.home()
-    for relative in (path for alias in names for path in _LEGACY_RELATIVE.get(alias, ())):
-        legacy = home_path / relative
-        if os.name == "nt" and legacy.suffix.lower() != ".exe":
-            legacy = legacy.with_suffix(".exe")
-        if _is_executable(legacy):
-            return str(legacy)
+    found = shutil.which(name, path=search_path)
+    if found:
+        return found
+    relative = _STANDALONE_RELATIVE.get(name)
+    if relative is not None:
+        home = environment.get("HOME")
+        candidate = (Path(home) if home else Path.home()) / relative
+        if os.name == "nt":
+            candidate = candidate.with_suffix(".exe")
+        if _is_executable(candidate):
+            return str(candidate)
     return None
 
 
@@ -221,8 +192,8 @@ def resolve_argv(argv: tuple[str, ...] | list[str]) -> list[str]:
         resolved = resolve(head)
         if resolved:
             return [resolved, *argv[1:]]
-        if _override_values(component_manifest.family_names(head), os.environ):
-            raise ValueError(f"invalid or conflicting explicit executable override for {head!r}")
+        if _override(head, os.environ) is not None:
+            raise ValueError(f"invalid explicit executable override for {head!r}")
     return list(argv)
 
 
@@ -233,12 +204,6 @@ def canonical_command(command: str | None) -> str | None:
     server may find it through its own PATH, and a bare canonical name could
     point at nothing there.
     """
-    if command not in component_manifest.ACCEPTED_COMPONENT_IDS:
-        return command
-    assert command is not None
-    canonical = component_manifest.family_id(command)
-    if canonical not in component_manifest.COMPONENT_FAMILIES.values():
-        return command
-    # resolve_argv keeps the explicit-override validation; an unresolved engine keeps the original command.
-    resolved = resolve_argv([canonical])[0]
-    return resolved if resolved != canonical else command
+    if command is not None and command in _ENGINE_COMMANDS:
+        return resolve_argv([command])[0]
+    return command

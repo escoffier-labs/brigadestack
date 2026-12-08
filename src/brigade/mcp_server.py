@@ -12,13 +12,15 @@ Two transports share one protocol function, ``handle_message``:
   (``POST /mcp`` plus ``GET /healthz``), guarded by a bearer token read from
   ``BRIGADE_MCP_HTTP_TOKEN``. It has no sessions and no SSE stream.
 
-Protocol version ``2026-07-28`` is stateless: there is no handshake, clients may
-probe with ``server/discover``, and HTTP requests carry ``Mcp-Method`` and
+Protocol version ``2026-07-28`` is stateless: there is no handshake, HTTP clients
+may probe with ``server/discover``, and HTTP requests carry ``Mcp-Method`` and
 ``Mcp-Name`` headers that must match the body. Older versions keep working and
-need none of that. A station can add capabilities and JSON-RPC methods (for
+need none of that. The stdio transport answers ``server/discover`` with
+``-32601`` (method not found): stdio clients such as Codex send it first and
+reject the stateless reply, but fall back to ``initialize`` on that error. A station can add capabilities and JSON-RPC methods (for
 example MCP Events) through ``McpExtension`` without touching this module.
 
-Both transports honour ``notifications/cancelled``: a running call is signalled
+Both transports honor ``notifications/cancelled``: a running call is signaled
 through ``current_cancellation()`` and answered with error ``-32800`` instead of
 a result, so a station's long wait can stop opening new work for a caller that
 has gone away.
@@ -254,6 +256,7 @@ def handle_message(
     protocol_version: str | None = None,
     registry: CancellationRegistry | None = None,
     cancellation: RequestCancellation | None = None,
+    answer_discover: bool = True,
 ) -> dict[str, Any] | None:
     """Handle one decoded JSON-RPC message and return its response.
 
@@ -272,6 +275,9 @@ def handle_message(
     cancellation received while the request waited is kept. A cancelled request
     is answered with error ``-32800`` (request cancelled) instead of its result;
     a cancellation for an unknown or finished id is ignored.
+
+    ``answer_discover=False`` answers ``server/discover`` with ``-32601``, which
+    is what the stdio transport uses so clients take the ``initialize`` path.
     """
     if registry is not None and isinstance(message, dict):
         if "id" not in message and message.get("method") == CANCELLED_NOTIFICATION:
@@ -288,6 +294,7 @@ def handle_message(
             call_tool=call_tool,
             extension=extension,
             cancellation=cancellation,
+            answer_discover=answer_discover,
         )
     finally:
         if registry is not None and isinstance(message, dict):
@@ -320,6 +327,7 @@ def _dispatch_message(
     call_tool: ToolCaller,
     extension: McpExtension | None = None,
     cancellation: RequestCancellation | None = None,
+    answer_discover: bool = True,
 ) -> dict[str, Any] | None:
     if not isinstance(message, dict):
         return response(None, error={"code": -32600, "message": "invalid request"})
@@ -351,7 +359,7 @@ def _dispatch_message(
                 "serverInfo": {"name": server_name, "version": __version__},
             },
         )
-    if method == "server/discover":
+    if method == "server/discover" and answer_discover:
         # The stateless protocol has no handshake; this is the optional capability probe.
         return response(
             request_id,
@@ -416,7 +424,7 @@ class _StdioItem:
 
 
 def _read_stdio(stream: Any, pending: queue.Queue[_StdioItem], registry: CancellationRegistry) -> None:
-    """Read stdin for ``serve_stdio``, signalling cancellations as they arrive.
+    """Read stdin for ``serve_stdio``, signaling cancellations as they arrive.
 
     The loop thread cannot read stdin while it runs a tool call, so this thread
     reads ahead and hands messages over. Only an id-less
@@ -499,6 +507,9 @@ def serve_stdio(
             protocol_version=negotiated,
             registry=registry,
             cancellation=item.cancellation,
+            # Codex rejects the stateless discover reply over stdio but falls
+            # back to ``initialize`` when it gets method-not-found.
+            answer_discover=False,
         )
         if isinstance(request, dict) and request.get("method") == "initialize" and reply is not None:
             version = (reply.get("result") or {}).get("protocolVersion")

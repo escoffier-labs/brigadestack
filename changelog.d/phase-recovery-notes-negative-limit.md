@@ -1,0 +1,1 @@
+- Reject negative `--limit` values when listing phase session recovery notes with exit code 2 and an error on stderr before reading recovery notes.

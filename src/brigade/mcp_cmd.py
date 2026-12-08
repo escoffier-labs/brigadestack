@@ -28,6 +28,7 @@ from . import (
     localio,
     mcp_adapters,
     mcp_apply_snapshot,
+    mcp_engine_migration,
     mcp_fidelity,
     mcp_native_auth,
     mcp_runtime,
@@ -35,6 +36,7 @@ from . import (
 )
 from .component_bins import canonical_command
 from .mcp_adapters import ADAPTERS, MCP_TARGETS, CanonicalServer
+from .mcp_engine_migration import LEGACY_SERVER_KEYS as LEGACY_SERVER_KEYS
 from .mcp_import import import_servers  # noqa: F401  (re-export; split out for the size ceiling)
 from .render import emit as _emit
 
@@ -207,46 +209,11 @@ def _is_code_graph_server(server: CanonicalServer) -> bool:
     return server.name.lower() in _CODE_GRAPH_NAMES or command in _CODE_GRAPH_NAMES
 
 
-# Legacy engine server keys and their canonical keys. Sync keeps a legacy key and
-# prints a rename hint; --rename-legacy-servers renames the catalog key and removes
-# the pristine projections Brigade owns under the old key. v0.33 renames by default
-# (docs/phase-engine-rename.md, R4). Provider entries Brigade does not own are never
-# touched.
-LEGACY_SERVER_KEYS = {
-    legacy: canonical
-    for legacy, canonical in component_manifest.COMPONENT_FAMILIES.items()
-    if not canonical.endswith("-mcp")
-}
-
-
-def _legacy_server_renames(servers: dict[str, CanonicalServer]) -> dict[str, str]:
-    return {old: new for old, new in LEGACY_SERVER_KEYS.items() if old in servers and new not in servers}
-
-
-def _legacy_key_collisions(servers: dict[str, CanonicalServer]) -> dict[str, str]:
-    """Legacy keys whose canonical key is also a catalog entry, so neither can be renamed."""
-    return {old: new for old, new in LEGACY_SERVER_KEYS.items() if old in servers and new in servers}
-
-
 def _legacy_collision_note(old: str, new: str) -> str:
     return (
         f"note: the catalog has both '{old}' and its canonical key '{new}', so '{old}' cannot be renamed. "
         f"Remove one of them from {CANONICAL_REL}, then sync again"
     )
-
-
-def _legacy_leftovers(servers: dict[str, CanonicalServer]) -> dict[str, str]:
-    """Legacy keys whose canonical key is already in the catalog.
-
-    A provider entry Brigade still owns under one of these keys is what a rename left
-    behind in a harness the rename did not cover. Cleanup is derived from the catalog
-    and ownership state, so each harness can be renamed in its own run.
-    """
-    return {old: new for old, new in LEGACY_SERVER_KEYS.items() if new in servers and old not in servers}
-
-
-def _renamed_servers(servers: dict[str, CanonicalServer], renames: dict[str, str]) -> dict[str, CanonicalServer]:
-    return {renames.get(key, key): replace(server, name=renames.get(key, key)) for key, server in servers.items()}
 
 
 def _blocked_legacy_cleanup(
@@ -268,12 +235,6 @@ def _legacy_server_note(old: str, new: str) -> str:
         f"`brigade mcp sync --rename-legacy-servers --write`, then update tool permissions from "
         f"mcp__{old}__* to mcp__{new}__*"
     )
-
-
-def _renamed_catalog_bytes(path: Path, renames: dict[str, str]) -> bytes:
-    doc = json.loads(path.read_text())
-    doc["servers"] = {renames.get(key, key): value for key, value in doc["servers"].items()}
-    return (json.dumps(doc, indent=2, sort_keys=True) + "\n").encode("utf-8")
 
 
 def _without_repo_code_graph_db_pin(target: Path, args: tuple[str, ...]) -> tuple[str, ...]:
@@ -311,7 +272,12 @@ NativeAuthConflict = mcp_native_auth.NativeAuthConflict  # moved; kept importabl
 def _project_server(
     target: Path, harness: str, server: CanonicalServer, context: ProjectionContext | None = None
 ) -> dict[str, Any]:
-    server = replace(server, command=canonical_command(server.command))
+    command = (
+        canonical_command(server.command)
+        if context is None
+        else mcp_engine_migration.projection_command(harness, server, context.live, context.record)
+    )
+    server = replace(server, command=command)
     adapter = ADAPTERS[harness]
     if harness in ("codex", "codex-user"):
         if context is None:
@@ -424,7 +390,7 @@ def _native_record(
     harness: str, live: dict[str, Any], record: dict[str, Any] | None, server: CanonicalServer
 ) -> dict[str, Any]:
     # The planner fingerprints the projected command, so the recorded fingerprint must match it.
-    server = replace(server, command=canonical_command(server.command))
+    server = replace(server, command=mcp_engine_migration.projection_command(harness, server, live, record))
     if harness in ("codex", "codex-user"):
         return _codex_auth_record(live, record, server)
     if harness in ("opencode", "opencode-user"):
@@ -649,11 +615,14 @@ def _plan_from_inputs(
     assessments: dict[str, dict[str, Any]] = {}
     sources = _rename_sources(prune_names, desired, live, owned)
 
-    desired = {name: replace(server, command=canonical_command(server.command)) for name, server in desired.items()}
     for name, server in sorted(desired.items()):
         if name_filter is not None and name != name_filter:
             continue
         source = sources.get(name, name)
+        effective_server = replace(
+            server,
+            command=mcp_engine_migration.projection_command(harness, server, live.get(source, {}), owned.get(source)),
+        )
         context = {"scope": scope, "live": live.get(source, {}), "native_keys": {}}
         try:
             location = _opencode_location(harness, text, name)
@@ -668,7 +637,7 @@ def _plan_from_inputs(
                 server,
                 ProjectionContext(live.get(source, {}), owned.get(source), location),
             )
-            assessments[name] = mcp_fidelity.evaluate(server, harness, projected=provider_dict, **context)
+            assessments[name] = mcp_fidelity.evaluate(effective_server, harness, projected=provider_dict, **context)
             blocking = sorted({f["reason"] for f in assessments[name]["fields"] if f["blocking"]})
             if blocking:
                 items.append(
@@ -706,7 +675,7 @@ def _plan_from_inputs(
             )
             continue
         desired_fp = mcp_native_auth.entry_fingerprint(harness, provider_dict)
-        canon_fp = localio.stable_hash(mcp_adapters.server_to_dict(server))
+        canon_fp = localio.stable_hash(mcp_adapters.server_to_dict(effective_server))
         record = owned.get(name)
         if name not in live:
             items.append(_item(harness, rel, name, "missing", "create", canon_fp, desired_fp))
@@ -1355,7 +1324,7 @@ def build_sync_plan(
     target = target.expanduser().resolve()
     servers, errors, _ = load_canonical(target)
     notes: list[str] = []
-    renames = _legacy_server_renames(servers) if not errors else {}
+    renames = mcp_engine_migration.legacy_server_renames(servers) if not errors else {}
     if rename_legacy_servers and name is not None:
         errors = ["--rename-legacy-servers cannot be combined with --name"]
     if errors:
@@ -1375,17 +1344,29 @@ def build_sync_plan(
         )
     harnesses, notes = active_targets(target, harness=harness, user_scope=user_scope)
     state = copy.deepcopy(_load_state(target))
-    collisions = _legacy_key_collisions(servers)
+    collisions = mcp_engine_migration.legacy_key_collisions(servers)
     notes.extend(_legacy_collision_note(old, new) for old, new in collisions.items())
-    if not rename_legacy_servers:
+    command_renames = {
+        key: key
+        for key in mcp_engine_migration.legacy_leftovers(servers).values()
+        if mcp_engine_migration.renamed_engine_command(servers[key].command, key) != servers[key].command
+    }
+    if rename_legacy_servers:
+        renames.update(command_renames)
+    else:
+        notes.extend(_legacy_server_note(old, new) for old, new in renames.items())
         renames = {}
-        notes.extend(_legacy_server_note(old, new) for old, new in _legacy_server_renames(servers).items())
+        notes.extend(
+            f"note: server '{key}' uses a retired command. Migrate it with "
+            "`brigade mcp sync --rename-legacy-servers --write`"
+            for key in command_renames
+        )
 
     def _plan_all(
         catalog_renames: dict[str, str], blocked: dict[str, set[str]]
     ) -> tuple[dict[str, CanonicalServer], dict[str, str], list[tuple[str, list[dict[str, Any]]]]]:
-        planning = _renamed_servers(servers, catalog_renames)
-        leftovers = _legacy_leftovers(planning) if rename_legacy_servers else {}
+        planning = mcp_engine_migration.renamed_servers(servers, catalog_renames)
+        leftovers = mcp_engine_migration.legacy_leftovers(planning) if rename_legacy_servers else {}
         return (
             planning,
             leftovers,
@@ -1414,9 +1395,11 @@ def build_sync_plan(
     # working legacy entry and, for a catalog rename, keeps the catalog key too.
     blocked = _blocked_legacy_cleanup(planned, leftovers)
     if blocked:
-        held = {old for names in blocked.values() for old in names if old in renames}
+        blocked_keys = set().union(*blocked.values())
+        held = {old for old in blocked_keys if old in renames}
+        held_commands = {LEGACY_SERVER_KEYS[old] for old in blocked_keys} & command_renames.keys()
         first_pass = dict(planned)
-        renames = {old: new for old, new in renames.items() if old not in held}
+        renames = {old: new for old, new in renames.items() if old not in held | held_commands}
         planning_servers, leftovers, planned = _plan_all(renames, blocked)
         for h, items in planned:
             for old in sorted(blocked.get(h, set())):
@@ -1426,7 +1409,13 @@ def build_sync_plan(
                     for item in first_pass[h]
                     if item["server"] == new and item["action"] == "conflict"
                 )
-                if old in held:
+                if new in held_commands:
+                    items[:] = [item for item in items if item["server"] != new]
+                    items.extend(item for item in first_pass[h] if item["server"] == new)
+                    notes.append(
+                        f"note: kept server '{new}': its canonical command cannot be installed in {h} ({reasons})"
+                    )
+                elif old in held:
                     # The canonical key is not in the catalog after the hold, so the
                     # replanned items no longer mention it; carry its conflict forward.
                     items.extend(
@@ -1445,7 +1434,7 @@ def build_sync_plan(
                     )
     servers = planning_servers
     if not rename_legacy_servers:
-        leftover_keys = _legacy_leftovers(servers)
+        leftover_keys = mcp_engine_migration.legacy_leftovers(servers)
         notes.extend(
             f"note: {h} still has Brigade's '{item['server']}' entry; the catalog key is now "
             f"'{leftover_keys[item['server']]}'. Replace it with "
@@ -1484,7 +1473,9 @@ def build_sync_plan(
         # A refused stdio write installs no replacement, so the rename cannot complete:
         # keep the catalog key and every legacy projection, and plan a plain sync.
         notes.extend(
-            f"kept server '{old}': rename to '{new}' needs the user-scoped stdio write, which was not acknowledged"
+            f"kept server '{old}': "
+            + (f"rename to '{new}'" if old != new else "command migration")
+            + " needs the user-scoped stdio write, which was not acknowledged"
             for old, new in sorted(renames.items())
         )
         renames = {}
@@ -1656,7 +1647,7 @@ def build_sync_plan(
             dest=canon,
             display_path=CANONICAL_REL,
             before=_file_bytes(canon),
-            after=_renamed_catalog_bytes(canon, renames),
+            after=mcp_engine_migration.renamed_catalog_bytes(canon, renames),
         )
         if catalog_mutation is not None:
             mutations.append(catalog_mutation)

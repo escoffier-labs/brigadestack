@@ -269,18 +269,29 @@ Placement reuses the routing candidate evaluator and adds three checks:
   carries `project_choices`, and that candidate gets the informational reason
   `multiple-projects` (it never changes `eligible`).
 - Effective load is the maximum of the node's CPU `load`, the live session
-  count divided by the machine's policy `concurrency` (with any configured
-  session weighting), and the available memory inputs. The Linux telemetry
+  count divided by the machine's policy `concurrency`, and the available
+  memory inputs. Unlinked T3 threads and exactly linked provider/T3 pairs
+  each count once at full weight. Standalone agent reports contribute zero
+  by default. Set `routing.agent_session_weight` to a positive value to
+  include a weighted share, or to `1` to restore the full live-session floor.
+  The Linux telemetry
   publisher measures CPU utilization over about one second, counting I/O wait
   as idle. When CPU sampling is unavailable, `load` falls back to one-minute
-  load average divided by CPU count, capped at 1. The publisher can also report
+  load average divided by CPU count, capped at 1, and to 0 if even that cannot
+  be read. The Hub stores one number and cannot tell which source produced it,
+  so the Deck labels it "Reported CPU load", never CPU utilization. On the Deck,
+  a placement session load is a share of the machine's policy `concurrency`, not
+  of the Deck's configured slots, and the machine row names both. A session
+  count read while the machine's T3 observer is not current shows as unknown
+  with the observer's last success time. The publisher can also report
   `memory_pressure` (the fraction of RAM unavailable) and `swap_pressure`
   (the fraction of swap used). Swap pressure enters the maximum only when the
   publisher reports memory pressure of at least 0.80.
 - Missing or stale telemetry, or a null `load`, excludes the machine
   (`machine-unknown-telemetry`, `machine-stale-telemetry`,
   `machine-load-unknown`). If the Hub cannot read its live session counts, no
-  machine is eligible (`sessions-unknown`).
+  machine is eligible (`sessions-unknown`). This includes a failed read of
+  the standalone count.
 - A machine at or over the threshold (default 0.70, range 0 to 1) is shed
   (`machine-load-shed`).
 

@@ -9,15 +9,6 @@
     }
   },
   {
-    "path": ".github/workflows/ci.yml",
-    "kind": "shim",
-    "reason": "Keep CI coverage until the Cargo adapter deprecation window and crate identity are resolved.",
-    "literals": {
-      "miseledger": 2
-    },
-    "remove_in": "0.34.0"
-  },
-  {
     "path": ".gitignore",
     "kind": "frozen",
     "reason": "Exclude the retired per-repository index from Git status while leaving the original index in place.",
@@ -79,14 +70,6 @@
     }
   },
   {
-    "path": "docs/design/evidence-eligibility-sanitizer.md",
-    "kind": "history",
-    "reason": "Historical plan, changelog or captured research; original identities remain unchanged.",
-    "literals": {
-      "miseledger": 1
-    }
-  },
-  {
     "path": "docs/memory-care.md",
     "kind": "frozen",
     "reason": "Frozen source filename in the canonical wiring guide.",
@@ -101,18 +84,6 @@
     "literals": {
       "graphtrail": 2,
       "miseledger": 1
-    }
-  },
-  {
-    "path": "docs/phase-355-pinned-component-setup.md",
-    "kind": "history",
-    "reason": "Historical plan, changelog or captured research; original identities remain unchanged.",
-    "literals": {
-      "GRAPHTRAIL": 3,
-      "GraphTrail": 4,
-      "MiseLedger": 2,
-      "graphtrail": 52,
-      "miseledger": 19
     }
   },
   {
@@ -239,37 +210,11 @@
     }
   },
   {
-    "path": "engines/code-graph/.github/workflows/ci.yml",
-    "kind": "shim",
-    "reason": "Move the embedded workflow feature and MSRV contracts to root CI.",
-    "literals": {
-      "miseledger": 2
-    },
-    "remove_in": "0.34.0"
-  },
-  {
-    "path": "engines/code-graph/.github/workflows/publish.yml",
-    "kind": "shim",
-    "reason": "Move embedded registry publication contract checks to the supported release workflow.",
-    "literals": {
-      "graphtrail": 1
-    },
-    "remove_in": "0.34.0"
-  },
-  {
     "path": "engines/code-graph/.gitignore",
     "kind": "frozen",
     "reason": "Exclude the retired index when working in the standalone Code Graph tree.",
     "literals": {
       "graphtrail": 1
-    }
-  },
-  {
-    "path": "engines/code-graph/AGENTS.md",
-    "kind": "frozen",
-    "reason": "Persisted identifiers, archived URLs or source and asset paths in documentation.",
-    "literals": {
-      "miseledger": 2
     }
   },
   {
@@ -288,38 +233,17 @@
     "kind": "frozen",
     "reason": "Persisted identifiers, archived URLs or source and asset paths in documentation.",
     "literals": {
-      "GraphTrail": 2,
-      "graphtrail": 6,
-      "miseledger": 1
+      "GraphTrail": 2
     }
-  },
-  {
-    "path": "engines/code-graph/Cargo.lock",
-    "kind": "frozen",
-    "reason": "Internal crate, module or adapter identity retained by the rename contract.",
-    "literals": {
-      "graphtrail": 1
-    }
-  },
-  {
-    "path": "engines/code-graph/Cargo.toml",
-    "kind": "shim",
-    "reason": "Resolve the Cargo adapter deprecation window and published crate identity.",
-    "literals": {
-      "graphtrail": 3,
-      "miseledger": 1
-    },
-    "remove_in": "0.34.0"
   },
   {
     "path": "engines/code-graph/README.md",
     "kind": "frozen",
     "reason": "Persisted identifiers, archived URLs or source and asset paths in documentation.",
     "literals": {
-      "GraphTrail": 5,
-      "MISELEDGER": 1,
-      "graphtrail": 11,
-      "miseledger": 6
+      "GraphTrail": 1,
+      "graphtrail": 6,
+      "miseledger": 1
     }
   },
   {
@@ -452,17 +376,6 @@
     }
   },
   {
-    "path": "engines/code-graph/build.rs",
-    "kind": "shim",
-    "reason": "Keep the warning until the Cargo adapter deprecation window closes.",
-    "literals": {
-      "GraphTrail": 3,
-      "MISELEDGER": 2,
-      "MiseLedger": 1
-    },
-    "remove_in": "0.34.0"
-  },
-  {
     "path": "engines/code-graph/content/announcements/v0.2.0-drafts.md",
     "kind": "history",
     "reason": "Captured benchmark, release history or historical design records.",
@@ -571,35 +484,6 @@
     }
   },
   {
-    "path": "engines/code-graph/src/adapters/miseledger.rs",
-    "kind": "frozen",
-    "reason": "Internal crate, module or adapter identity retained by the rename contract.",
-    "literals": {
-      "GraphTrail": 4,
-      "MISELEDGER": 2,
-      "MiseLedger": 5,
-      "miseledger": 7
-    }
-  },
-  {
-    "path": "engines/code-graph/src/adapters/mod.rs",
-    "kind": "frozen",
-    "reason": "Internal crate, module or adapter identity retained by the rename contract.",
-    "literals": {
-      "miseledger": 2
-    }
-  },
-  {
-    "path": "engines/code-graph/src/cli.rs",
-    "kind": "shim",
-    "reason": "Keep the adapter CLI until the Cargo deprecation window closes.",
-    "literals": {
-      "MiseLedger": 2,
-      "miseledger": 17
-    },
-    "remove_in": "0.34.0"
-  },
-  {
     "path": "engines/code-graph/src/query/graph.rs",
     "kind": "frozen",
     "reason": "Keep all three machine-matched graph truncation sentinel IDs stable in query output.",
@@ -645,11 +529,8 @@
     "reason": "Compatibility or persisted-identity fixture and regression coverage.",
     "literals": {
       "GRAPHTRAIL": 6,
-      "GraphTrail": 4,
-      "MISELEDGER": 8,
-      "MiseLedger": 2,
-      "graphtrail": 6,
-      "miseledger": 16
+      "GraphTrail": 1,
+      "graphtrail": 4
     }
   },
   {
@@ -731,11 +612,8 @@
     "kind": "fixture",
     "reason": "Compatibility or persisted-identity fixture and regression coverage.",
     "literals": {
-      "GraphTrail": 11,
-      "MISELEDGER": 2,
-      "MiseLedger": 13,
-      "graphtrail": 10,
-      "miseledger": 11
+      "GraphTrail": 3,
+      "graphtrail": 6
     }
   },
   {
@@ -2028,12 +1906,11 @@
   },
   {
     "path": "src/brigade/code_cmd.py",
-    "kind": "shim",
-    "reason": "Coordinate legacy help handling with component alias retirement and historical verification.",
+    "kind": "frozen",
+    "reason": "Internal resolver helper name; executable and help lookup use canonical identity.",
     "literals": {
-      "graphtrail": 3
-    },
-    "remove_in": "0.34.0"
+      "graphtrail": 1
+    }
   },
   {
     "path": "src/brigade/code_export.py",
@@ -2061,26 +1938,13 @@
     }
   },
   {
-    "path": "src/brigade/component_bins.py",
-    "kind": "shim",
-    "reason": "Coordinate live resolver cutover with component alias retirement and historical verification.",
-    "literals": {
-      "GRAPHTRAIL": 2,
-      "MISELEDGER": 1,
-      "graphtrail": 6,
-      "miseledger": 3
-    },
-    "remove_in": "0.34.0"
-  },
-  {
     "path": "src/brigade/component_manifest.py",
-    "kind": "shim",
-    "reason": "Separate historical release verification from live component alias resolution.",
+    "kind": "frozen",
+    "reason": "Historical manifest and installed-state wire IDs preserved for verification, setup, and rollback cleanup.",
     "literals": {
       "graphtrail": 2,
       "miseledger": 1
-    },
-    "remove_in": "0.34.0"
+    }
   },
   {
     "path": "src/brigade/config.py",
@@ -2095,9 +1959,8 @@
     "kind": "frozen",
     "reason": "Persisted schema, receipt or import identity and internal reader names.",
     "literals": {
-      "GRAPHTRAIL": 1,
       "GraphTrail": 1,
-      "graphtrail": 3
+      "graphtrail": 2
     }
   },
   {
@@ -2530,7 +2393,7 @@
     "kind": "fixture",
     "reason": "Compatibility or persisted-identity fixture and regression coverage.",
     "literals": {
-      "graphtrail": 21
+      "graphtrail": 18
     }
   },
   {
@@ -2546,9 +2409,8 @@
     "kind": "fixture",
     "reason": "Compatibility or persisted-identity fixture and regression coverage.",
     "literals": {
-      "GRAPHTRAIL": 5,
-      "graphtrail": 33,
-      "miseledger": 8
+      "graphtrail": 2,
+      "miseledger": 1
     }
   },
   {
@@ -2725,7 +2587,7 @@
     "literals": {
       "GraphTrail": 1,
       "MiseLedger": 1,
-      "graphtrail": 30,
+      "graphtrail": 28,
       "miseledger": 21
     }
   },

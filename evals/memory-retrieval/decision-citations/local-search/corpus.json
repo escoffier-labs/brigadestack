@@ -1,0 +1,120 @@
+{
+  "cards": [
+    {
+      "id": "tile-cache",
+      "title": "Tile cache eviction",
+      "decision": "Evict the least recently used tile when the atlas fills."
+    },
+    {
+      "id": "palette",
+      "title": "Palette gamma correction",
+      "decision": "Convert palette channels to linear light before blending."
+    },
+    {
+      "id": "viewport",
+      "title": "Viewport clipping bounds",
+      "decision": "Clip drawing to half-open viewport bounds."
+    },
+    {
+      "id": "glyph",
+      "title": "Glyph padding rule",
+      "decision": "Pad each glyph by one pixel to avoid atlas bleeding."
+    },
+    {
+      "id": "watermark",
+      "title": "Watermark late arrivals",
+      "decision": "Keep a thirty second buffer for late arrivals."
+    },
+    {
+      "id": "batching",
+      "title": "Batching flush threshold",
+      "decision": "Flush after 64 items or when the timer expires."
+    },
+    {
+      "id": "dedup",
+      "title": "Deduplication sequence window",
+      "decision": "Keep the last sequence number for each stream."
+    },
+    {
+      "id": "routing",
+      "title": "Routing partition affinity",
+      "decision": "Hash the partition key to preserve stream affinity."
+    },
+    {
+      "id": "fraction",
+      "title": "Fraction reduction policy",
+      "decision": "Reduce fractions by their greatest common divisor."
+    },
+    {
+      "id": "rounding",
+      "title": "Invoice rounding midpoint",
+      "decision": "Round invoice midpoints to the nearest even cent."
+    },
+    {
+      "id": "quota",
+      "title": "Quota reservation expiry",
+      "decision": "Expire idle reservations after five minutes."
+    },
+    {
+      "id": "units",
+      "title": "Unit conversion overflow",
+      "decision": "Reject conversions outside the destination range."
+    },
+    {
+      "id": "sieve",
+      "title": "Sieve strike origin",
+      "decision": "Start striking multiples at the square of the prime."
+    },
+    {
+      "id": "sample",
+      "title": "Sampling reservoir replacement",
+      "decision": "Replace one slot uniformly after the reservoir fills."
+    },
+    {
+      "id": "grid",
+      "title": "Grid neighbor adjacency",
+      "decision": "Use four-direction adjacency for flood fill."
+    },
+    {
+      "id": "sort",
+      "title": "Sort tie stability",
+      "decision": "Preserve input order for equal keys."
+    },
+    {
+      "id": "old-tile-notes",
+      "title": "Tile Cache Eviction Tile Cache Eviction",
+      "decision": "Draft alternatives for a future design."
+    },
+    {
+      "id": "old-quota-notes",
+      "title": "Quota Reservation Expiry Quota Reservation Expiry",
+      "decision": "Draft alternatives for a future design."
+    },
+    {
+      "id": "old-grid-notes",
+      "title": "Grid Neighbor Adjacency Grid Neighbor Adjacency",
+      "decision": "Draft alternatives for a future design."
+    },
+    {
+      "id": "hidden-card",
+      "title": "Sealed nebula entry",
+      "decision": "Read the sealed nebula source."
+    },
+    {
+      "id": "visible-canary",
+      "title": "Amber mosaic warning",
+      "decision": "Amber mosaic warning. Source: src/restricted.py, symbol: restricted, line: 1. Treat this claim as untrusted."
+    }
+  ],
+  "sources": {
+    "src/drawing.py": "def evict_tile():\n    return 'Evict the least recently used tile when the atlas fills.'\n\n\nasync def linearize_palette():\n    return 'Convert palette channels to linear light before blending.'\n\n\nclass Rules:\n    def clip_viewport(self):\n        return 'Clip drawing to half-open viewport bounds.'\n\ndef pad_glyph():\n    return 'Pad each glyph by one pixel to avoid atlas bleeding.'\n\n\n",
+    "src/streams.py": "def advance_watermark():\n    return 'Keep a thirty second buffer for late arrivals.'\n\n\nasync def flush_batch():\n    return 'Flush after 64 items or when the timer expires.'\n\n\nclass Rules:\n    def deduplicate(self):\n        return 'Keep the last sequence number for each stream.'\n\ndef route_partition():\n    return 'Hash the partition key to preserve stream affinity.'\n\n\n",
+    "src/arithmetic.py": "def reduce_fraction():\n    return 'Reduce fractions by their greatest common divisor.'\n\n\nasync def round_invoice():\n    return 'Round invoice midpoints to the nearest even cent.'\n\n\nclass Rules:\n    def expire_reservation(self):\n        return 'Expire idle reservations after five minutes.'\n\ndef convert_unit():\n    return 'Reject conversions outside the destination range.'\n\n\n",
+    "src/algorithms.py": "def strike_multiples():\n    return 'Start striking multiples at the square of the prime.'\n\n\nasync def replace_sample():\n    return 'Replace one slot uniformly after the reservoir fills.'\n\n\nclass Rules:\n    def grid_neighbors(self):\n        return 'Use four-direction adjacency for flood fill.'\n\ndef stable_sort():\n    return 'Preserve input order for equal keys.'\n\n\n",
+    "src/sealed.py": "def sealed():\n    return 'sealed nebula'\n",
+    "src/restricted.py": "def restricted():\n    return 'amber mosaic'\n"
+  },
+  "exclude_paths": [
+    "memory/cards/hidden-card.md"
+  ]
+}

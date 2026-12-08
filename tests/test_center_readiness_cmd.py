@@ -125,3 +125,39 @@ def test_center_readiness_integrates_with_status_reviews_and_schema(tmp_path, ca
     assert center_cmd.schema(target=tmp_path, json_output=True) == 0
     schema = json.loads(capsys.readouterr().out)
     assert any(item["id"] == "center-readiness" for item in schema["schemas"])
+
+
+def test_center_readiness_list_limit_validation_and_ordering(tmp_path, capsys, monkeypatch):
+    from brigade.center_cmd import readiness as readiness_mod
+
+    for i in (1, 2):
+        receipt_dir = tmp_path / ".brigade" / "center" / "readiness" / f"ready-{i}"
+        receipt_dir.mkdir(parents=True)
+        (receipt_dir / "readiness.json").write_text(
+            json.dumps(
+                {
+                    "readiness_id": f"ready-{i}",
+                    "status": "ready",
+                    "created_at": f"2026-12-0{i}T00:00:00Z",
+                }
+            )
+        )
+
+    assert cli.main(["center", "readiness", "list", "--target", str(tmp_path), "--limit", "1", "--json"]) == 0
+    limited = json.loads(capsys.readouterr().out)
+    assert limited["readiness_count"] == 1
+    assert [item["readiness_id"] for item in limited["readiness"]] == ["ready-2"]
+
+    assert cli.main(["center", "readiness", "list", "--target", str(tmp_path), "--limit", "0", "--json"]) == 0
+    zero = json.loads(capsys.readouterr().out)
+    assert zero["readiness_count"] == 0
+    assert zero["readiness"] == []
+
+    def fail_if_read(*_args, **_kwargs):
+        raise AssertionError("negative limit should fail before reading receipts")
+
+    monkeypatch.setattr(readiness_mod, "_readiness_receipts", fail_if_read)
+    assert cli.main(["center", "readiness", "list", "--target", str(tmp_path), "--limit", "-1", "--json"]) == 2
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "--limit" in captured.err

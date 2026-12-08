@@ -213,14 +213,14 @@ the requested wait deadline. An initial failed read returns a sanitized error.
 A later poll failure can return the last good page, so an empty page is not
 evidence of current connectivity. Directory reads and ack require the hub.
 
-Cancellation: the station honours MCP `notifications/cancelled` for a running
+Cancellation: the station honors MCP `notifications/cancelled` for a running
 tool call over both the stdio and loopback HTTP transports. Over stdio a
 cancellation is also kept for a request that is still queued behind another
-call, so it is honoured when that request starts. A cancelled
+call, so it is honored when that request starts. A canceled
 `fleet_inbox` call stops opening new hub waits, so its hub waiter slot is free
 within one wait chunk (at most 20 seconds) and the next wait from the same
 principal is admitted instead of failing with `message_wait_capped`. The
-cancelled request is answered with error `-32800` (request cancelled) and the
+canceled request is answered with error `-32800` (request cancelled) and the
 session keeps serving. Release is bounded rather than immediate: the wait that
 is already open when the notification arrives still runs to the end of its
 chunk, because the client cannot abort that hub socket from another thread. An

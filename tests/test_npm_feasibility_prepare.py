@@ -10,9 +10,11 @@ import subprocess
 import sys
 import tarfile
 import zipfile
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 import pytest
+
+from brigade import component_paths
 
 SOURCE = Path(__file__).resolve().parents[1] / "npm/feasibility/prepare.py"
 spec = importlib.util.spec_from_file_location("npm_prepare", SOURCE)
@@ -21,7 +23,7 @@ prepare = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(prepare)
 
 
-def test_npm_version_check_acceptance_offline(tmp_path):
+def test_npm_version_check_acceptance_offline(tmp_path, monkeypatch):
     import json
     import os
     import shutil
@@ -45,7 +47,14 @@ def test_npm_version_check_acceptance_offline(tmp_path):
         f"import sys; sys.path.insert(0, {source!r}); import brigade.distribution as d; d._name = 'npm'\n"
     )
     out = tmp_path / "receipt"
-    env = {**os.environ, "HOME": str(tmp_path), "USERPROFILE": str(tmp_path)}
+    localappdata = tmp_path / "localappdata"
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "inherited-localappdata"))
+    env = {
+        **os.environ,
+        "HOME": str(tmp_path),
+        "USERPROFILE": str(tmp_path),
+        "LOCALAPPDATA": str(localappdata),
+    }
     result = subprocess.run(
         [
             node,
@@ -67,6 +76,9 @@ def test_npm_version_check_acceptance_offline(tmp_path):
     assert receipt["status"] == "passed"
     assert len(receipt["checks"]) == 2  # normal and isolated respawns
     assert all(check["exit"] == 0 for check in receipt["checks"])
+    assert component_paths.cache_root(env=env, system="windows") == str(PureWindowsPath(localappdata))
+    if sys.platform == "win32":
+        assert (localappdata / "brigade" / "update-notify.json").is_file()
 
 
 def wheel(tmp_path, *, metadata="", extra=None, version="0.31.0.dev1", distribution="brigade-cli"):
@@ -303,6 +315,11 @@ def test_stable_payload_audit_binds_tag_inventory_and_only_release_manifest(tmp_
         "deadline-after-read",
         "slow-pre-publish-read",
         "latest-mismatch",
+        "newer-latest",
+        "unknown-latest",
+        "no-latest",
+        "empty-latest-response",
+        "empty-tag-map",
         "latest-after-deadline",
         "unavailable",
         "no-attestation",
@@ -358,8 +375,9 @@ def test_registry_publisher_reconciles_immutable_archives_before_launcher(tmp_pa
             artifact["platform"] = f"test-{i}"
         packages.append(artifact)
     metadata = {
-        "runtime": {"version": "0.33.0", "payloadVersion": "0.33.0"},
+        "runtime": {"version": "12.0.34", "payloadVersion": "12.0.34"},
         "sourceCommit": "a" * 40,
+        "sourceRef": "refs/tags/v12.0.34",
         "artifacts": packages,
     }
     (tmp_path / "artifacts.json").write_text(json.dumps(metadata))
@@ -375,12 +393,16 @@ args=sys.argv[1:]
 with (root/'calls.jsonl').open('a') as f: f.write(json.dumps(args)+'\\n')
 metadata=json.loads((root/'artifacts.json').read_text())
 if args[0]=='view':
-    name=args[1] if args[2]=='versions' else args[1].rsplit('@',1)[0]
+    name=args[1] if args[2] in ('versions','dist-tags') else args[1].rsplit('@',1)[0]
+    if args[2]=='dist-tags':
+        if mode=='unknown-latest': print('{'); sys.exit(0)
+        if mode in ('no-latest','empty-latest-response'): sys.exit(0)
+        print(json.dumps({'latest':'12.0.35' if mode=='newer-latest' else '12.0.33'}));sys.exit(0)
     a=next(a for a in metadata['artifacts'] if a['name']==name)
     published=(root/(a['filename']+'.published')).exists()
     if args[2]=='versions':
         values={'string':'0.0.0-bootstrap','array':['0.0.0-bootstrap','0.28.0'],
-                'present':['0.0.0-bootstrap','0.33.0'],'null':None,'empty-array':[],
+                'present':['0.0.0-bootstrap','12.0.34'],'null':None,'empty-array':[],
                 'mixed-array':['0.0.0-bootstrap',None],'invalid-string':'unknown',
                 'invalid-semver':'0.0.0-01'}
         kind=mode.removeprefix('blank-versions-')
@@ -405,11 +427,11 @@ if args[0]=='view':
         import time; time.sleep(10.5)
     if mode=='malformed-integrity': print('{');sys.exit(0)
     if mode=='unavailable': print(json.dumps({'error':{'code':'E503'}}));sys.exit(1)
-    if mode in ['absent','uncertain','no-attestation','deadline-after-read','slow-pre-publish-read'] and not published:
+    if mode in ['absent','uncertain','no-attestation','deadline-after-read','slow-pre-publish-read','newer-latest','unknown-latest','no-latest','empty-latest-response','empty-tag-map'] and not published:
         print(json.dumps({'error':{'code':'E404'}}));sys.exit(1)
     if args[2]=='dist.integrity': print(json.dumps('sha512-wrong' if mode=='mismatch' else a['integrity']))
-    elif args[2]=='dist.attestations': print(json.dumps(None if mode=='no-attestation' else {'url':'https://registry.npmjs.org/-/npm/v1/attestations/'+name+'@0.33.0'}))
-    elif args[2]=='dist-tags.latest': print(json.dumps('0.29.0' if mode=='latest-mismatch' else '0.33.0'))
+    elif args[2]=='dist.attestations': print(json.dumps(None if mode=='no-attestation' else {'url':'https://registry.npmjs.org/-/npm/v1/attestations/'+name+'@12.0.34'}))
+    elif args[2]=='dist-tags.latest': print(json.dumps('0.29.0' if mode=='latest-mismatch' else '12.0.34'))
 else:
     assert args[0]=='publish' and '--provenance' in args and '--access' in args and 'public' in args
     archive=Path(args[1])
@@ -431,7 +453,18 @@ else:
 
     started = time.monotonic() if state == "lagging-deadline" else None
     result = subprocess.run(
-        ["node", str(SOURCE.parent / "publish.cjs"), "--artifacts", str(tmp_path)]
+        [
+            "node",
+            "--require",
+            str(SOURCE.parent / "fixtures/publisher-provenance-preload.cjs"),
+            "--require",
+            str(SOURCE.parent / "fixtures/dist-tags-preload.cjs"),
+            str(SOURCE.parent / "publish.cjs"),
+            "--version",
+            "12.0.34",
+            "--artifacts",
+            str(tmp_path),
+        ]
         + (
             ["--readback-delays-ms", "[0,10000]", "--readback-budget-ms", "3000"]
             if state == "lagging-deadline"
@@ -449,7 +482,16 @@ else:
             "PUBLISH_FIXTURE": str(tmp_path),
             "PUBLISH_STATE": state,
             "npm_execpath": str(cli),
-            "NODE_OPTIONS": "--require=" + str(SOURCE.parent / "fixtures/publisher-provenance-preload.cjs"),
+            "NODE_OPTIONS": "",
+            "FIXTURE_DIST_TAG_PACKAGES": json.dumps([a["name"] for a in packages]),
+            "FIXTURE_DIST_TAG_BODY": {
+                "no-latest": '{"bootstrap":"0.0.0-bootstrap"}',
+                "newer-latest": '{"latest":"12.0.35"}',
+                "empty-latest-response": "",
+                "empty-tag-map": "{}",
+                "unknown-latest": "{",
+            }.get(state, '{"latest":"12.0.33"}'),
+            "GITHUB_REF": "refs/tags/v12.0.34",
             "GITHUB_SHA": "" if state == "missing-sha" else "b" * 40 if state == "sha-mismatch" else "a" * 40,
             # A reused repository name carries another ID, and only the two Brigade names are accepted.
             "GITHUB_REPOSITORY": "someone-else/brigade" if state == "unaccepted-name" else "escoffier-labs/brigade",
@@ -462,6 +504,7 @@ else:
     elapsed = time.monotonic() - started if started is not None else None
     successful = {
         "absent",
+        "no-latest",
         "equal",
         "uncertain",
         "lagging",
@@ -495,12 +538,20 @@ else:
     if state == "slow-pre-publish-read":
         assert "Registry reconciliation incomplete" in result.stderr
         assert [Path(call[1]).name for call in publications] == [packages[0]["filename"]]
+    if state in {"newer-latest", "unknown-latest", "empty-latest-response", "empty-tag-map"}:
+        assert not publications
+        assert calls[-1] == ["dist-tags", packages[0]["name"]]
+        assert (
+            "latest is already 12.0.35" if state == "newer-latest" else "Cannot establish current latest"
+        ) in result.stderr
     if state == "latest-mismatch":
         assert "Registry reconciliation incomplete" in result.stderr
     if state == "latest-after-deadline":
         assert result.returncode == 0, result.stderr
-    if state in {"absent", "uncertain", "lagging", "blank-versions-string", "blank-versions-array"}:
+    if state in {"absent", "no-latest", "uncertain", "lagging", "blank-versions-string", "blank-versions-array"}:
         assert [Path(call[1]).name for call in publications] == [a["filename"] for a in packages]
+        for call, package in zip(publications, packages, strict=True):
+            assert calls[calls.index(call) - 1] == ["dist-tags", package["name"]]
         assert len([call for call in calls if call[0] == "view" and call[2] == "dist.attestations"]) >= 6
     if state == "no-attestation":
         assert all(Path(call[1]).name != packages[-1]["filename"] for call in publications)
@@ -790,6 +841,7 @@ def test_artifact_verification_binds_six_original_archives_to_reviewed_source(
     (source / "runtime.json").write_text(json.dumps(runtime))
     runtime["payload"] = {
         "distribution": distribution,
+        "version": "0.31.0",
         "wheel": prepare.wheel_filename(distribution, "0.31.0"),
         "sha256": runtime["payloadWheel"]["sha256"],
         "componentManifestSha256": runtime["payloadWheel"]["componentManifest"]["sha256"],
@@ -1082,7 +1134,10 @@ def test_source_provenance_crypto_gate_cannot_be_skipped_or_env_configured():
         assert "NODE_OPTIONS" not in text
     import re
 
-    for filename, allowed in (("publish.cjs", {"GITHUB_SHA"}), ("provenance.cjs", {"npm_execpath", "PATH"})):
+    for filename, allowed in (
+        ("publish.cjs", {"GITHUB_SHA", "GITHUB_REF"}),
+        ("provenance.cjs", {"npm_execpath", "PATH"}),
+    ):
         text = (SOURCE.parent / filename).read_text()
         assert set(re.findall(r"process\.env\.([A-Za-z_][A-Za-z_0-9]*)", text)) <= allowed
 
@@ -1133,11 +1188,21 @@ def candidate_source(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("repository", ["escoffier-labs/brigade", "escoffier-labs/brigadestack"])
-def test_stable_archives_stamp_the_publishing_repository(tmp_path, monkeypatch, candidate_source, repository):
-    _, runtime, _, _ = candidate_source
+@pytest.mark.parametrize("tagged", [False, True])
+def test_stable_archives_stamp_the_publishing_repository(tmp_path, monkeypatch, candidate_source, repository, tagged):
+    _, runtime, identity, _ = candidate_source
+    version = "12.0.34" if tagged else runtime["version"]
+    pin = {
+        "releaseTag": f"v{version}",
+        "sourceCommit": identity["sourceCommit"],
+        "distribution": "brigadestack",
+        "sha256": "a" * 64,
+        "componentManifest": {"sha256": "b" * 64},
+    }
     source_manifest = prepare.SOURCE / "package.json"
     original_manifest = source_manifest.read_bytes()
-    payload = wheel(tmp_path)
+    payload = wheel(tmp_path, version=version, distribution="brigadestack")
+    pin["sha256"] = prepare.digest(payload.read_bytes())
     licenses = b"fixture uv license"
     binaries = {pin["asset"]: platform.encode() for platform, pin in runtime["platforms"].items()}
 
@@ -1148,11 +1213,31 @@ def test_stable_archives_stamp_the_publishing_repository(tmp_path, monkeypatch, 
 
     monkeypatch.setattr(prepare, "download", download)
     monkeypatch.setattr(prepare, "executable_from_archive", lambda archive, _executable: archive.read_bytes())
-    monkeypatch.setattr(prepare, "build_payload", lambda *_: (payload, {}))
+
+    def build_payload(_output, runtime, *_):
+        if tagged:
+            assert runtime["payloadVersion"] == version
+            assert runtime["payloadWheel"] == pin
+            runtime["payload"] = {
+                "version": version,
+                "distribution": "brigadestack",
+                "wheel": payload.name,
+                "bytes": payload.stat().st_size,
+                "sourceCommit": pin["sourceCommit"],
+                "releaseTag": pin["releaseTag"],
+                "sha256": pin["sha256"],
+                "componentManifestSha256": pin["componentManifest"]["sha256"],
+            }
+        return payload, {}
+
+    monkeypatch.setattr(prepare, "build_payload", build_payload)
     monkeypatch.setenv("GITHUB_REPOSITORY", repository)
     monkeypatch.setenv("GITHUB_REPOSITORY_ID", "1238165856")
     output = tmp_path / "output"
-    monkeypatch.setattr(sys, "argv", ["prepare", "--stamp-publishing-repository", "--out", str(output)])
+    args = ["prepare", "--stamp-publishing-repository", "--out", str(output)]
+    if tagged:
+        args += ["--release-pin", json.dumps(pin)]
+    monkeypatch.setattr(sys, "argv", args)
 
     prepare.main()
 
@@ -1161,6 +1246,13 @@ def test_stable_archives_stamp_the_publishing_repository(tmp_path, monkeypatch, 
     for archive in archives:
         with tarfile.open(archive) as tar:
             manifest = json.loads(tar.extractfile("package/package.json").read())
+            if manifest["name"] == "brigadestack":
+                packed = json.loads(tar.extractfile("package/runtime.json").read())
+                assert packed["version"] == packed["payloadVersion"] == version
+                assert manifest["optionalDependencies"] == {p["package"]: version for p in packed["platforms"].values()}
+            else:
+                assert json.loads(tar.extractfile("package/manifest.json").read())["version"] == version
+        assert manifest["version"] == version
         assert manifest["repository"] == {
             "type": "git",
             "url": f"git+https://github.com/{repository}.git",
@@ -1169,6 +1261,30 @@ def test_stable_archives_stamp_the_publishing_repository(tmp_path, monkeypatch, 
         assert manifest["bugs"] == {"url": f"https://github.com/{repository}/issues"}
         assert manifest["homepage"] == "https://brigadestack.com"
     assert source_manifest.read_bytes() == original_manifest
+    if tagged:
+        receipt = output / "artifacts.json"
+        build_digest = prepare.digest(receipt.read_bytes())
+        metadata = prepare.verify_artifacts(output, release_pin=pin, metadata_sha256=build_digest)
+        with pytest.raises(ValueError, match="archive metadata differs from the build digest"):
+            prepare.verify_artifacts(output, release_pin=pin, metadata_sha256="0" * 64)
+        assert metadata["sourceRef"] == "refs/tags/v12.0.34"
+        with pytest.raises(ValueError, match="exact stable packaging commit"):
+            prepare.verify_artifacts(output, release_pin={**pin, "sourceCommit": "f" * 40})
+        with pytest.raises(ValueError, match="packaging source ref mismatch"):
+            prepare.verify_artifacts(output, release_pin={**pin, "releaseTag": "v12.0.35"})
+
+        launcher = next(a for a in metadata["artifacts"] if a["name"] == "brigadestack")
+        with tarfile.open(output / launcher["filename"]) as archive:
+            files = {member.name: archive.extractfile(member).read() for member in archive}
+        for member, substitute, error in (
+            ("package/package.json", b'{"name":"brigadestack","version":"12.0.35"}', "stable package identity"),
+            ("package/runtime.json", b"{}", "stable packed runtime"),
+            (f"package/wheel/{payload.name}", b"unqualified wheel", "stable packed wheel identity"),
+        ):
+            write_candidate_archive(output, launcher, {**files, member: substitute})
+            prepare.write_json(receipt, metadata)
+            with pytest.raises(ValueError, match=error):
+                prepare.verify_artifacts(output, release_pin=pin)
 
 
 def candidate_wheel(directory, runtime, root, *, mutation=None):
@@ -1221,7 +1337,7 @@ def candidate_artifacts(tmp_path, candidate_source):
             "publishConfig": {"access": "public"},
             "repository": {
                 "type": "git",
-                "url": "git+https://github.com/escoffier-labs/brigade.git",
+                "url": "git+https://github.com/escoffier-labs/brigadestack.git",
                 "directory": "npm/feasibility",
             },
             "homepage": "https://brigadestack.com",

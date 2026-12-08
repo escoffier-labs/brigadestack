@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import sqlite3
 import threading
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -123,6 +124,61 @@ def _state(conn: sqlite3.Connection, job_id: str = JOB_ID) -> str:
     row = conn.execute("SELECT state FROM grokbot_jobs WHERE job_id=?", (job_id,)).fetchone()
     assert row is not None
     return str(row[0])
+
+
+def test_deck_projection_partitions_one_snapshot_during_state_transition(conn, tmp_path):
+    ids = {key: f"grokbot-{index:024x}" for index, key in enumerate("abcdefghi", 1)}
+    earlier = "2026-01-01T00:00:00Z"
+    later = "2026-01-02T00:00:00Z"
+    for key in reversed(ids):
+        _enqueue(conn, ids[key], digest=key.encode().hex() * 32)
+    for key, state, queued_at in (
+        ("i", "unknown", earlier),
+        ("h", "rejected", earlier),
+        ("g", "canceled", earlier),
+        ("f", "expired", later),
+        ("e", "failed", later),
+        ("d", "completed", earlier),
+        ("c", "running", earlier),
+        ("b", "claimed", later),
+        ("a", "queued", later),
+    ):
+        conn.execute("UPDATE grokbot_jobs SET state=?, queued_at=? WHERE job_id=?", (state, queued_at, ids[key]))
+    conn.commit()
+
+    statements = []
+    transitioned = False
+    with closing(sqlite3.connect(tmp_path / "fleet.db")) as writer:
+
+        def commit_during_read(_cursor, row):
+            nonlocal transitioned
+            # SQLite has established the reader's snapshot by the first row.
+            # WAL lets a separate connection commit before the reader finishes.
+            if not transitioned:
+                with writer:
+                    writer.execute("UPDATE grokbot_jobs SET state='canceled' WHERE job_id=?", (ids["a"],))
+                transitioned = True
+            return row
+
+        conn.row_factory = commit_during_read
+        conn.set_trace_callback(statements.append)
+        try:
+            projection = fleet_hub_grokbot.deck_projection(conn)
+        finally:
+            conn.set_trace_callback(None)
+            conn.row_factory = None
+
+    assert transitioned
+    assert _state(conn, ids["a"]) == "canceled"
+    select_count = sum(sql.lstrip().upper().startswith("SELECT") for sql in statements)
+    buckets = {bucket: [(job["job_id"], job["state"]) for job in jobs] for bucket, jobs in projection.items()}
+    assert (select_count, buckets) == (
+        1,
+        {
+            "active": [(ids["c"], "running"), (ids["a"], "queued"), (ids["b"], "claimed")],
+            "history": [(ids["d"], "completed"), (ids["g"], "canceled"), (ids["e"], "failed"), (ids["f"], "expired")],
+        },
+    )
 
 
 def test_status_expires_a_queued_job_past_its_deadline(conn):

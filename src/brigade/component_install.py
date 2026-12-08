@@ -150,7 +150,18 @@ def engine_repair_hint(roots: SetupRoots | None = None) -> str:
         or re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", brigade.__version__) is None
         or (not distribution.is_npm() and _is_direct_install())
     ):
-        return f"Use {_EXPLICIT_ENGINE_REPAIR} with a verified compatible stable release. {docs}"
+        if roots is not None:
+            installed_path = Path(component_paths.installed_state_path(roots.data_root))
+            installed = component_state.load_installed_state(installed_path)
+            if installed is None and installed_path.exists():
+                return f"The installed engine state is invalid. Inspect `{installed_path}` before running setup. {docs}"
+            if command := _cached_engine_repair_command(roots, installed):
+                return f"Use the cached manifest with `{command}`. {docs}"
+        return (
+            "A compatible manifest is not cached. See docs/update-channels.md#saved-beta-pins-and-unreleased-builds "
+            "for instructions to obtain a verified compatible stable manifest. Use `brigade setup` with "
+            "`--manifest` for the manifest path and `--allow-compatible-stable-manifest` for its release version."
+        )
     return f"Run `brigade setup` on this released stable CLI to match the managed engines. {docs}"
 
 
@@ -1331,14 +1342,12 @@ def _installed_engine_version(installed: component_state.InstalledState) -> str:
     return tag if tag.startswith("v") else installed.brigade_version
 
 
-def _beta_pin_repair_hint(roots: SetupRoots, installed: component_state.InstalledState | None) -> str:
+def _cached_engine_repair_command(roots: SetupRoots, installed: component_state.InstalledState | None) -> str | None:
     minimum = _evidence_ack_floor()
     if installed is not None:
         recorded = release_version_tuple(_installed_engine_version(installed))
         if recorded is not None:
             minimum = max(minimum, recorded)
-    npm = distribution.is_npm()
-    online = "With network access, run `brigade update --channel beta`."
     for candidate, path in cached_release_manifests(roots.cache_root):
         version = release_version_tuple(candidate.brigade_version)
         if version is None or version < minimum:
@@ -1357,7 +1366,14 @@ def _beta_pin_repair_hint(roots: SetupRoots, installed: component_state.Installe
             "--allow-compatible-stable-manifest",
             candidate.brigade_version,
         ]
-        command = format_command(argv)
+        return format_command(argv)
+    return None
+
+
+def _beta_pin_repair_hint(roots: SetupRoots, installed: component_state.InstalledState | None) -> str:
+    npm = distribution.is_npm()
+    online = "With network access, run `brigade update --channel beta`."
+    if command := _cached_engine_repair_command(roots, installed):
         cached = f"Use the cached manifest with `{command}`."
         return cached if npm else f"{cached} {online}"
     if npm:
@@ -1602,7 +1618,10 @@ def setup_native_components(
         assets = [entry for entry in plan if entry.action == "verify-cache"]
 
         for entry in assets:
-            asset = component_manifest.resolve_asset(manifest, entry.component_id, platform)
+            # The plan uses canonical install IDs even for an older manifest.
+            wire_id = component_manifest.wire_id(manifest.components, entry.component_id)
+            assert wire_id is not None
+            asset = component_manifest.resolve_asset(manifest, wire_id, platform)
             fetch_asset_to_cache(
                 asset,
                 cache_path=Path(entry.cache_path),

@@ -5,6 +5,7 @@ import re
 import sqlite3
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
+from html import escape
 from html.parser import HTMLParser
 
 import http.client
@@ -24,6 +25,7 @@ from brigade import fleet_t3_health
 from brigade import fleet_repo_policy_page as repos_page
 from brigade import fleet_hub
 from brigade import fleet_hub_policy
+from brigade import fleet_hub_routing
 from brigade import fleet_hub_status
 from brigade import fleet_hub_sessions
 from brigade import fleet_policy_migration
@@ -2170,6 +2172,55 @@ def test_deck_http_joins_stations_to_telemetry_by_node_id(tmp_path):
         )
         alerts_page = _request(hub, "GET", "/deck/alerts", headers=_bearer())[2]
         assert "stale telemetry" in alerts_page
+
+
+def test_deck_http_links_to_center_for_a_machine_without_activity(tmp_path):
+    now = datetime.now(timezone.utc)
+    url = 'https://center.example.invalid/ui/&"'
+    link = f'<a href="{escape(url, quote=True)}">Open Center</a>'
+    with _start_hub(tmp_path, CONFIG) as (hub, db):
+        conn = fleet_hub.open_db(db)
+        try:
+            fleet_hub.add_node(conn, NODE_A, "Alpha")
+            fleet_hub.add_node(conn, NODE_B, "Beta")
+            fleet_hub_policy.save_policy(
+                conn, _policy_machines(), expected_version=1, actor="fixture", reason="test machine telemetry"
+            )
+            report = {
+                "node_id": NODE_A,
+                "observed_at": now.isoformat(),
+                "status": "available",
+                "credential_state": "ok",
+                "usable_seats": [],
+            }
+            fleet_hub_routing.observe_machine(conn, report | {"center_url": url}, NODE_A)
+
+            browser_headers = {"Cookie": _login_cookie(hub, "/deck"), "X-Fleet-Soft-Refresh": "1"}
+            for path in ("/deck", "/deck/capacity"):
+                status, _, page = _request(hub, "GET", path, headers=_bearer())
+                assert status == 200, page
+                assert page.count(link) == 1
+                status, _, refreshed = _request(hub, "GET", path, headers=browser_headers)
+                assert status == 200 and refreshed.count(link) == 1
+                if path == "/deck":
+                    rows = page.split('<div class="overview-machine-row">')[1:]
+                    alpha = next(row for row in rows if ">Alpha</a>" in row)
+                else:
+                    rows = page.split(' data-record-detail tabindex="-1">')[1:]
+                    alpha = next(row.split("</article>", 1)[0] for row in rows if "<h2>Alpha</h2>" in row)
+                assert link in alpha
+
+            fleet_hub_routing.observe_machine(
+                conn,
+                report | {"observed_at": (now + timedelta(seconds=1)).isoformat(), "center_url": "javascript:unsafe"},
+                NODE_A,
+            )
+            for path in ("/deck", "/deck/capacity"):
+                status, _, page = _request(hub, "GET", path, headers=_bearer())
+                assert status == 200, page
+                assert "Open Center" not in page
+        finally:
+            conn.close()
 
 
 def test_octopool_prefers_canonical_cache_and_uncached_counters():

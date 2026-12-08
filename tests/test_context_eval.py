@@ -4,6 +4,7 @@ import json
 import sqlite3
 from contextlib import closing
 from pathlib import Path
+from types import SimpleNamespace
 
 from brigade import aboyeur, code_graph_delta, context_eval, engine_paths
 
@@ -18,35 +19,51 @@ def _diff_node(file_path: str, name: str) -> dict:
     }
 
 
-def _write_real_sidecar(monkeypatch, tmp_path: Path, diff_payload: dict, *, windows: bool = False) -> dict:
-    """Run the real sidecar writer with graphtrail's diff output stubbed."""
-    run_dir = tmp_path / "run"
-    run_dir.mkdir()
-    snapshot = run_dir / code_graph_delta.SNAPSHOT_NAME
-    snapshot.write_text("before")
-    db = tmp_path / engine_paths.CODE_GRAPH_DB
+def _ready_index(target: Path) -> Path:
+    db = target / engine_paths.CODE_GRAPH_DB
     db.parent.mkdir(parents=True)
     with closing(sqlite3.connect(db)) as connection, connection:
         connection.execute("CREATE TABLE meta (key TEXT, value TEXT)")
         connection.execute("INSERT INTO meta VALUES ('synced_at', '1')")
-    before = {
+    return db
+
+
+def _capture_state(run_dir: Path, db: Path) -> dict:
+    run_dir.mkdir()
+    snapshot = run_dir / code_graph_delta.SNAPSHOT_NAME
+    snapshot.write_text("before")
+    return {
         "ok": True,
         "binary": "graphtrail",
         "db_path": str(db),
         "before_snapshot_path": str(snapshot),
     }
 
-    if windows:
-        before["windows_foreground_sync"] = "deferred_engine_unknown"
 
-    def fake_run(binary, db_path, command, *extra, timeout, json_output=False, stage=None, cwd=None, **kwargs):
+def _stub_engine(monkeypatch, diff_payload: dict) -> list[str]:
+    commands = []
+
+    def fake_run(binary, db_path, command, *args, **kwargs):
+        commands.append(command)
         stdout = json.dumps(diff_payload) if command == "diff" else ""
         return {"argv": [command], "returncode": 0, "stdout": stdout, "stderr": "", "timed_out": False}
+
+    monkeypatch.setattr(code_graph_delta, "_run_graphtrail", fake_run)
+    return commands
+
+
+def _write_real_sidecar(monkeypatch, tmp_path: Path, diff_payload: dict, *, windows: bool = False) -> dict:
+    """Run the real sidecar writer with graphtrail's diff output stubbed."""
+    run_dir = tmp_path / "run"
+    before = _capture_state(run_dir, _ready_index(tmp_path))
+
+    if windows:
+        before["windows_foreground_sync"] = "deferred_engine_unknown"
 
     def fake_backup(source, destination, *, timeout=None):
         Path(destination).write_text("after")
 
-    monkeypatch.setattr(code_graph_delta, "_run_graphtrail", fake_run)
+    _stub_engine(monkeypatch, diff_payload)
     monkeypatch.setattr(code_graph_delta, "_backup_sqlite", fake_backup)
     delta = code_graph_delta.capture_after_and_diff(tmp_path, run_dir, before)
     assert delta["ok"] is True
@@ -101,6 +118,48 @@ def test_windows_writes_stale_sidecar_without_context_eval_score(monkeypatch, tm
     assert delta["commands"]["after_sync"] is None
     assert context_eval.extract_delta_files(delta["sidecar_path"]) == ["a.py"]
     assert aboyeur._context_eval_for_run(brief, delta) is None
+
+
+def test_context_eval_skips_busy_background_refresh_and_scores_later_capture(monkeypatch, tmp_path):
+    target = tmp_path.resolve()
+    db = _ready_index(target)
+    diff_payload = {"changed_nodes": [_diff_node("a.py", "f"), _diff_node("b.py", "g")]}
+    brief_text = "- `a.py:1`\n"
+    brief = aboyeur.CodeGraphBrief(attached=True, text=brief_text, bytes=len(brief_text.encode()))
+    commands = _stub_engine(monkeypatch, diff_payload)
+    busy_refresh = {"status": "busy", "reason": "background sync lock held"}
+    refresh_statuses = iter([busy_refresh, None])
+
+    def observe_refresh(refresh_target, db_path):
+        # Accept only observation calls. Passing a binary would request a worker.
+        assert (refresh_target, db_path) == (target, db)
+        return next(refresh_statuses)
+
+    monkeypatch.setattr(code_graph_delta.code_graph_background, "status_or_start", observe_refresh)
+    monkeypatch.setattr(code_graph_delta, "time", SimpleNamespace(monotonic=lambda: 1.0))
+
+    busy_dir = target / "busy"
+    busy = code_graph_delta.capture_after_and_diff(target, busy_dir, _capture_state(busy_dir, db), sync_timeout=0.5)
+    assert commands == ["diff"]
+    assert busy["ok"] is True
+    busy_sidecar = json.loads(Path(busy["sidecar_path"]).read_text())
+    assert busy_sidecar["background_refresh"] == {**busy_refresh, "in_progress": True}
+    assert busy_sidecar["stale_after"] is True
+    assert busy_sidecar["stale_graph_used"] is True
+    assert busy_sidecar["commands"]["after_sync"] is None
+    assert context_eval.extract_delta_files(busy["sidecar_path"]) == ["a.py", "b.py"]
+    assert aboyeur._context_eval_for_run(brief, busy) is None
+
+    ready_dir = target / "ready"
+    ready = code_graph_delta.capture_after_and_diff(target, ready_dir, _capture_state(ready_dir, db), sync_timeout=0.5)
+    assert commands == ["diff", "sync", "diff"]
+    assert ready["ok"] is True
+    assert ready["stale_graph_used"] is False
+    result = aboyeur._context_eval_for_run(brief, ready)
+    assert result is not None
+    assert result["counts"]["delta_files"] == 2
+    assert result["brief_hit_rate"] == 0.5
+    assert result["brief_precision"] == 1.0
 
 
 def test_context_eval_for_run_flags_truncated_delta_and_withholds_rate(monkeypatch, tmp_path):

@@ -24,19 +24,23 @@ ever rendered.
 from __future__ import annotations
 
 import html
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any
 from urllib.parse import parse_qs, urlencode
 
 from . import fleet_command_deck
+from .fleet_center_links import render_center_link
 from .fleet_command_deck import is_terminal_state
+from .fleet_machine_runners import RunnerDisplay, render_runners
 
 REFRESH_SECONDS = 10
 MACHINE_CARD_LIMIT = 200
 # A non-terminal run whose latest event is older than this has no heartbeat
 # reaching the hub; it needs a human look.
 STALE_AFTER_SECONDS = 30 * 60
+MACHINE_EVENT_FRESHNESS_MINUTES = 30
 
 VIEWS = ("machines", "repos")
 DEFAULT_VIEW = "machines"
@@ -74,7 +78,7 @@ _IDLE_RANK = len(BUCKET_RANK)
 
 @dataclass(frozen=True)
 class DashboardQuery:
-    """Sanitised view of the dashboard's query string."""
+    """Sanitized view of the dashboard's query string."""
 
     view: str = DEFAULT_VIEW
     sort: str = DEFAULT_SORT
@@ -536,21 +540,33 @@ def _machine_glyph() -> str:
     )
 
 
+def _machine_event_freshness(stamp: str | None, *, now: datetime) -> tuple[bool, str]:
+    last_event = _parse_stamp(stamp)
+    if last_event is None:
+        return False, "Brigade event freshness unknown"
+    age = (now - last_event).total_seconds()
+    if age < 0:
+        return False, "Brigade event freshness unknown"
+    quiet = age > MACHINE_EVENT_FRESHNESS_MINUTES * 60
+    label = f"no Brigade events for over {MACHINE_EVENT_FRESHNESS_MINUTES}m" if quiet else "recent Brigade events"
+    return quiet, f"{label} (last event {format_age(age)})"
+
+
 def _machine_card(
     node_id: str,
     rows: list[RunRow],
     node_info: dict[str, Any] | None,
     held: list[ClaimRow],
     *,
-    now: datetime,
+    event_freshness: str,
     sort: str,
     unread_count: int = 0,
     truncated_history: bool = False,
+    center_url: str | None = None,
+    runners: list[RunnerDisplay] | None = None,
 ) -> str:
-    last_seen = _parse_stamp((node_info or {}).get("last_received_at"))
-    last_age = (now - last_seen).total_seconds() if last_seen is not None else None
     live_count = sum(1 for row in rows if row.active)
-    meta = [f"{live_count} live", f"last event {format_age(last_age)}"]
+    meta = [f"{live_count} live", event_freshness]
     events = (node_info or {}).get("events")
     if isinstance(events, int):
         meta.append(f"{events} events")
@@ -566,14 +582,16 @@ def _machine_card(
         else ""
     )
     table = _run_table(sort_rows(rows, sort), f"node-{short_node(node_id)}", with_node=False)
+    center_link = render_center_link(center_url)
+    center_html = f" · {center_link}" if center_link else ""
     return (
         f'<article class="machine-card" data-node="{esc(node_id)}">'
         f'<header class="machine-card-header">{_machine_glyph()}'
         f'<div class="machine-card-meta">'
         f'<h2 class="machine-card-title" title="{esc(node_id)}">{esc(short_node(node_id))}</h2>'
-        f'<div class="machine-card-line">{esc(" · ".join(meta))}</div>'
+        f'<div class="machine-card-line">{esc(" · ".join(meta))}{center_html}</div>'
         f"{_count_strip(rows)}</div></header>"
-        f"{holds}{history_note}{table}</article>"
+        f"{render_runners(runners or [])}{holds}{history_note}{table}</article>"
     )
 
 
@@ -651,6 +669,9 @@ def _machine_board(
     unread_only_page: bool = False,
     complete_base_node_ids: set[str] | None = None,
     truncated_node_ids: set[str] | None = None,
+    center_urls: dict[str, str] | None = None,
+    load_last_heard: Callable[[list[str]], dict[str, str]] | None = None,
+    runners: dict[str, list[RunnerDisplay]] | None = None,
 ) -> str:
     info = {str(node.get("node_id") or ""): node for node in nodes}
     by_node: dict[str, list[RunRow]] = {}
@@ -668,8 +689,15 @@ def _machine_board(
     def card_key(node_id: str) -> tuple[Any, ...]:
         return machine_sort_key(node_id, by_node.get(node_id, []), query)
 
+    shown_ids = sorted(node_ids, key=card_key)[:MACHINE_CARD_LIMIT]
+    if not shown_ids:
+        return '<p class="machine-empty">No machines match.</p>'
+    last_heard = load_last_heard(shown_ids) if load_last_heard is not None else {}
     cards = []
-    for node_id in sorted(node_ids, key=card_key)[:MACHINE_CARD_LIMIT]:
+    quiet_count = 0
+    for node_id in shown_ids:
+        quiet, freshness = _machine_event_freshness(last_heard.get(node_id), now=now)
+        quiet_count += quiet
         held = [claim for claim in claims if claim.owner_node == node_id and not claim.expired]
         cards.append(
             _machine_card(
@@ -677,15 +705,19 @@ def _machine_board(
                 by_node.get(node_id, []),
                 info.get(node_id),
                 held,
-                now=now,
+                event_freshness=freshness,
                 sort=query.sort,
                 unread_count=unread_counts.get(node_id, 0),
                 truncated_history=node_id in (truncated_node_ids or set()),
+                center_url=(center_urls or {}).get(node_id),
+                runners=(runners or {}).get(node_id),
             )
         )
-    if not cards:
-        return f'<p class="machine-empty">{esc("No machines match.")}</p>'
-    return f'<section class="machine-board" aria-label="Machines">{"".join(cards)}</section>'
+    filters_note = " (filters active)" if query.filters() or query.attention_only else ""
+    summary = (
+        f'<p class="page-summary">Brigade event freshness · {quiet_count} quiet among machines shown{filters_note}</p>'
+    )
+    return summary + f'<section class="machine-board" aria-label="Machines">{"".join(cards)}</section>'
 
 
 @dataclass
@@ -836,11 +868,14 @@ def render_page(
     unread_only_page: bool = False,
     complete_base_node_ids: set[str] | None = None,
     truncated_node_ids: set[str] | None = None,
+    center_urls: dict[str, str] | None = None,
+    load_last_heard: Callable[[list[str]], dict[str, str]] | None = None,
+    runners: dict[str, list[RunnerDisplay]] | None = None,
 ) -> str:
     """Render the full dashboard document for one board.
 
     ``more_href`` is supplied by the hub when the bounded latest-state page
-    has another LIMIT page. The renderer does not query the journal.
+    has another LIMIT page. The optional loader receives only rendered machine IDs.
     """
     current = now or datetime.now(timezone.utc)
     query = parse_query(query_string, view=view)
@@ -869,6 +904,9 @@ def render_page(
             unread_only_page=unread_only_page,
             complete_base_node_ids=complete_base_node_ids,
             truncated_node_ids=truncated_node_ids,
+            center_urls=center_urls,
+            load_last_heard=load_last_heard,
+            runners=runners,
         )
         board += _agent_board(agent_unread_counts or {}, agent_unread_more)
         title = "Fleet: Machines"

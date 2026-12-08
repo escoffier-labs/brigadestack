@@ -144,6 +144,23 @@ def test_gh_etag_revalidation_keeps_body_and_counts_304(tmp_path):
     assert client.observation()["github_reads"]["etag_hits"] == 1
 
 
+def test_gh_unconditional_page_does_not_reuse_cached_body_or_headers(tmp_path):
+    runner = FakeRunner(
+        gh(body=b"[1]", etag='"first"', link='<https://api.github.test/items?page=2>; rel="next"'),
+        gh(304),
+        gh(body=b"[2]", link='<https://api.github.test/items?page=2>; rel="next"'),
+    )
+    client = reader(tmp_path, runner, visibility="private")
+    client.get(PATH, params={"page": 1}, max_bytes=100)
+    refused = client.get(PATH, params={"page": 1}, max_bytes=100, revalidate_etag=False)
+    assert refused.state == "inconclusive"
+    assert not refused.body
+    assert not any("If-None-Match" in value for value in runner.calls[1][0])
+    fresh = client.get(PATH, params={"page": 1}, max_bytes=100, revalidate_etag=False)
+    assert fresh.body == b"[2]"
+    assert fresh.headers["link"].endswith('rel="next"')
+
+
 def test_304_polls_do_not_exhaust_the_primary_cap(tmp_path):
     runner = FakeRunner(gh(etag='"v1"'), *[gh(304) for _ in range(5)], gh())
     client = reader(tmp_path, runner, visibility="private", hourly_caps={"user": 2})

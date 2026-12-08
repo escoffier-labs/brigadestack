@@ -1,0 +1,46 @@
+{
+  "revision":"5a070107858300428ded679d0a237c20c1b67daa",
+  "questions":{
+    "inbox-cutover":{
+      "decision":"Durably republish the shard cursor, including directory synchronization, before unlinking the flat copy even when their bytes match.",
+      "requires":["even if the bytes match","sync","before unlinking"],
+      "path":"src/brigade/fleet_inbox_delivery.py","symbol":"_migrate_under_flat_lock"
+    },
+    "handoff-hardlink":{
+      "decision":"Treat an untracked hardlink to an indexed regular file as a protected alias. Skip ingestion and archival.",
+      "requires":["hardlink","indexed regular file","skip"],
+      "path":"src/brigade/ingest.py","symbol":"_is_tracked"
+    },
+    "route-observation":{
+      "decision":"Record risk and supporting signals in the receipt as an observation. Do not use the risk band to alter seat selection.",
+      "requires":["risk band","receipt","does not change seat selection"],
+      "path":"src/brigade/route_receipts.py","symbol":"route_decision_payload"
+    },
+    "new-scope-replay":{
+      "decision":"Start a newly readable scope at the beginning when it has no prior coverage. Resume the combined scan at the minimum scope watermark and skip already applied events per scope.",
+      "requires":["newly readable","from the beginning","minimum","already applied"],
+      "path":"src/brigade/memory_hub_sync.py","symbol":"_follow"
+    },
+    "windows-release":{
+      "decision":"Take the stale recovery gate and recheck file identity and the owner token before touching release metadata. Leave a replacement lock alone.",
+      "requires":["recovery gate","identity","owner token","leave its metadata alone"],
+      "path":"src/brigade/runguard_release.py","symbol":"_release_once"
+    },
+    "page-token":{
+      "decision":"Reject a continuation whose authenticated endpoint or visibility flag differs. Resume only a page of the same listing policy.",
+      "requires":["reject","endpoint","visibility","authenticated"],
+      "path":"src/brigade/fleet_hub_read_paging.py","symbol":"decode_cursor"
+    },
+    "connector-retry":{
+      "decision":"Classify a malformed response as a protocol error with an unknown side effect. Establish the outcome before any replay.",
+      "requires":["protocol error","unknown","before retrying"],
+      "path":"src/brigade/dot/fleet_runner.py","symbol":"FleetRunner.call"
+    },
+    "receipt-timeout":{
+      "decision":"Pause automatic retries for a bounded cooldown, increase it on recent repeated timeouts, and halve the batch with a minimum of one.",
+      "requires":["cooldown","repeated","halve","minimum of one"],
+      "path":"src/brigade/receipt_replay.py","symbol":"record_replay"
+    },
+    "denied-only":null
+  }
+}

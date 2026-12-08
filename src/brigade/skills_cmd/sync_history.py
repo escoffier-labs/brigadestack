@@ -1078,6 +1078,9 @@ def rollback(
 def history(
     *, target: Path, skill: str | None = None, harness: str | None = None, json_output: bool = False, limit: int = 20
 ) -> int:
+    if limit < 0:
+        print("error: --limit must be a non-negative integer", file=sys.stderr)
+        return 2
     target = target.expanduser().resolve()
     rows = _install_mod._install_history(target, skill_id=skill, harness=harness)[:limit]
     payload = {

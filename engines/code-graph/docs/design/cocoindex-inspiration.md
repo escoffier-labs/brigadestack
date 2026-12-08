@@ -94,7 +94,7 @@ identity, migrated in place from stored rows with zero re-parsing:
 
 1. **`evaluate` dry run.** `cocoindex evaluate` materializes what a flow WOULD
    produce into a diffable directory without touching targets. GraphTrail
-   analogue: extract a file or tree to stdout/JSON or a dump dir with zero DB
+   analog: extract a file or tree to stdout/JSON or a dump dir with zero DB
    writes. Pairs with fingerprints: bump an extractor, evaluate before/after,
    diff. Small build; the extractors are already pure functions of file
    content.

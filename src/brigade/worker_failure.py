@@ -173,12 +173,15 @@ FAILURE_CLASS_SPECS: dict[FailureClass, FailureClassSpec] = {
 # Every value emitted by a worker adapter is mapped here. New adapter kinds must
 # be added deliberately; unrecognized values map to ``unclassified`` below.
 LEGACY_FAILURE_KIND_MAP: dict[str, FailureClass] = {
+    "auth-failure": FailureClass.AUTH_REQUIRED,
     "authentication-error": FailureClass.AUTH_REQUIRED,
     "auth-status-unavailable": FailureClass.UNCLASSIFIED,
     "auth-status-unrecognized": FailureClass.UNCLASSIFIED,
     "browser-auth": FailureClass.AUTH_REQUIRED,
+    "codex-cloud-unavailable": FailureClass.EXECUTABLE_UNAVAILABLE,
     "command-not-found": FailureClass.EXECUTABLE_UNAVAILABLE,
     "decode-failure": FailureClass.TRANSPORT_UNAVAILABLE,
+    "diff-failed": FailureClass.UNCLASSIFIED,
     "output-limit": FailureClass.OUTPUT_CONTRACT_VIOLATION,
     "empty-output": FailureClass.OUTPUT_CONTRACT_VIOLATION,
     "env-ref-missing": FailureClass.CONFIGURATION_INVALID,
@@ -200,6 +203,7 @@ LEGACY_FAILURE_KIND_MAP: dict[str, FailureClass] = {
     "provider-error": FailureClass.PROVIDER_REJECTED,
     "provider-setting-error": FailureClass.MODEL_UNAVAILABLE,
     "provider-startup": FailureClass.TRANSPORT_UNAVAILABLE,
+    "provider-timeout": FailureClass.TIMEOUT,
     "rate-limit-error": FailureClass.CAPACITY_EXHAUSTED,
     "timeout": FailureClass.TIMEOUT,
     "tool-only-output": FailureClass.OUTPUT_CONTRACT_VIOLATION,

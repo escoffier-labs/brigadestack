@@ -33,6 +33,10 @@ class CassetteError(RuntimeError):
     """A bounded diagnostic with no worker content or filesystem paths."""
 
 
+class _ActiveRunOwnerError(CassetteError):
+    """The publication fence found a live owner in another process."""
+
+
 def encode(value: Any) -> bytes:
     return (json.dumps(value, ensure_ascii=True, sort_keys=True, separators=(",", ":")) + "\n").encode()
 
@@ -288,7 +292,7 @@ def purge_inactive(run_dir: Path, *, workspace: Path, private_only: bool = False
         # CLI maintenance owns this run's lock itself. A different live process
         # must never lose its stop marker, publication temp, or private bodies.
         if runguard.has_active_run_owner(workspace, run_dir) and not runguard.is_active_run_owner(workspace, run_dir):
-            raise CassetteError("cassette purge requires an inactive run")
+            raise _ActiveRunOwnerError("cassette purge requires an inactive run")
         return _purge_locked(run_dir, private_only=private_only)
 
 
@@ -413,8 +417,12 @@ def retain_private(workspace: Path, runs_root: Path, *, current: Path) -> int:
                     lock_workspace = runguard.resolve_run_lock_workspace(summary, path) or workspace
                 except (OSError, RuntimeError, ValueError):
                     continue
-            if not runguard.has_active_run_owner(lock_workspace, path):
+            if runguard.has_active_run_owner(lock_workspace, path):
+                continue
+            try:
                 removed += purge_inactive(path, workspace=lock_workspace, private_only=True)
+            except _ActiveRunOwnerError:
+                continue
     return removed
 
 

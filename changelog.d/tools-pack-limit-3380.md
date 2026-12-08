@@ -1,0 +1,1 @@
+- Reject negative `brigade tools pack list --limit` values with a command-line error.

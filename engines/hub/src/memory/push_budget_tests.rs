@@ -204,6 +204,8 @@ async fn push_card_budget_overflow_requires_scope_and_preserves_ambiguity() {
 
 #[path = "push_latency_measure.rs"]
 mod latency;
+#[path = "search_cost_measure.rs"]
+mod search_cost_measure;
 
 #[tokio::test]
 async fn push_card_discovery_survives_missing_index() {

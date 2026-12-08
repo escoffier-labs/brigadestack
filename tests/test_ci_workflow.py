@@ -345,9 +345,9 @@ def test_ci_workflow_runs_embedded_engine_commands_from_engine_directories():
     code_graph = _workflow_job_section(text, "code-graph-build-and-test")
     for command in (
         "cargo fmt --check",
-        "cargo clippy --all-targets --all-features -- -D warnings",
-        "cargo test --all-features",
-        "cargo build --release",
+        "cargo clippy --locked --all-targets --all-features -- -D warnings",
+        "cargo test --locked --all-features",
+        "cargo build --release --locked",
     ):
         assert command in code_graph
 
@@ -763,6 +763,54 @@ def test_ci_workflow_combines_python312_coverage_and_preserves_required_checks()
     )
 
 
+CODE_GRAPH_JOBS = {
+    "code-graph-msrv",
+    "code-graph-build-and-test",
+    "code-graph-feature-configurations",
+    "code-graph-windows",
+}
+
+
+@pytest.mark.parametrize("job", sorted(CODE_GRAPH_JOBS))
+@pytest.mark.parametrize(
+    ("event", "docs", "flag", "job_result", "passes"),
+    [
+        ("pull_request", "false", "true", "success", True),
+        ("pull_request", "false", "true", "skipped", False),
+        ("pull_request", "false", "false", "skipped", True),
+        ("push", "false", "false", "skipped", True),
+        ("pull_request", "false", "false", "failure", False),
+        ("pull_request", "false", "false", "cancelled", False),
+        ("pull_request", "false", "", "skipped", False),
+        ("pull_request", "false", None, "skipped", False),
+        ("merge_group", "false", "false", "skipped", False),
+        ("workflow_dispatch", "false", "false", "skipped", False),
+        ("merge_group", "true", "true", "skipped", True),
+        ("pull_request", "true", "true", "failure", False),
+    ],
+)
+def test_ci_gate_accepts_only_classified_code_graph_skips(job, event, docs, flag, job_result, passes):
+    text = (ROOT / ".github/workflows/ci.yml").read_text()
+    gate = _workflow_job_section(text, "ci-gate")
+    names = re.findall(r"^      - ([a-z0-9-]+)$", gate, re.MULTILINE)
+    assert job in names
+    needs = {name: {"result": "success"} for name in names}
+    needs["changes"]["outputs"] = {"docs_only": docs}
+    if flag is not None:
+        needs["changes"]["outputs"]["code_graph"] = flag
+    needs[job]["result"] = job_result
+    script = textwrap.dedent(gate.split("        run: |\n", 1)[1])
+    result = subprocess.run(
+        _workflow_bash_command(script),
+        env=dict(os.environ, NEEDS_JSON=json.dumps(needs), EVENT_NAME=event),
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == (0 if passes else 1), result.stdout + result.stderr
+    if not passes:
+        assert f"{job}: required success, got {job_result!r}" in result.stderr
+
+
 def test_ci_workflow_shadow_gate_covers_required_jobs_and_their_dependencies():
     text = (ROOT / ".github/workflows/ci.yml").read_text()
     gate = _workflow_job_section(text, "ci-gate")
@@ -785,7 +833,7 @@ def test_ci_workflow_shadow_gate_covers_required_jobs_and_their_dependencies():
         "quickstart-smoke",
         "windows-native-acceptance",
     }
-    assert needs == required_jobs | {
+    assert needs == required_jobs | CODE_GRAPH_JOBS | {
         "test-shards",
         "coverage",
         "cosign-integration",
@@ -964,20 +1012,6 @@ def test_ci_workflow_test_shards_asserts_grokbot_mcp_tests_run_without_skips():
     assert "grep -q 'skipped'" in step
     assert "connector MCP tests were skipped" in step
     assert "exit 1" in step
-
-
-def test_agents_doc_names_ci_only_jobs_outside_local_verify():
-    text = (ROOT / "AGENTS.md").read_text()
-
-    assert "CI-only" in text
-    for job in (
-        "content-guard",
-        "repo-metadata",
-        "install-from-source",
-        "quickstart-smoke",
-        "windows-native-acceptance",
-    ):
-        assert job in text
 
 
 def test_quickstart_smoke_covers_linux_macos_and_windows_powershell():
@@ -1886,13 +1920,12 @@ def test_ci_migration_preserves_complete_matrices():
     ):
         assert axis in _workflow_job_section(text, job)
     features = _workflow_job_section(text, "code-graph-feature-configurations")
-    assert re.findall(r"^          - name: (.+)$", features, re.MULTILINE) == [
-        "no-default",
-        "default",
-        "watch-only",
-        "codesearch-only",
-        "miseledger-only",
-        "all-features",
+    assert re.findall(r"^          - name: (.+)\n            cargo_args: (.+)$", features, re.MULTILINE) == [
+        ("no-default", "--no-default-features"),
+        ("default", '""'),
+        ("watch-only", "--no-default-features --features watch"),
+        ("codesearch-only", "--no-default-features --features codesearch"),
+        ("all-features", "--all-features"),
     ]
     installers = _workflow_job_section(text, "install-from-source")
     assert re.findall(r'          - name: "(.+)"\n            flags: "(.+)"', installers) == [

@@ -5,7 +5,7 @@ Use `--target` to select a different checkout, `--check` to look at a check
 other than `ci-gate`, and `--json` for machine-readable output. Authenticate the GitHub CLI (`gh`) for the checkout's
 GitHub origin before running the command.
 
-Brigade records the newest run of `ci-gate` that was not cancelled, for the exact commit, in
+Brigade records the newest run of `ci-gate` that was not canceled, for the exact commit, in
 `.brigade/work/verify-ci/<head-sha>.json`. A run with `--check` is recorded in
 its own file next to it. The record includes the commit and
 tree IDs, the check run ID, and the time Brigade fetched the result. A dirty
@@ -18,10 +18,10 @@ checkout is refused before contacting GitHub or writing a record.
 | `pending` | 2 | The check is queued or in progress. |
 | `unknown` | 2 | Brigade could not obtain a matching check result. |
 
-A cancelled run is ignored, because it says nothing about the commit. Brigade
-takes the newest run that was not cancelled, so a passed merge-queue run still
-counts after a later run for the same commit is cancelled, and a failed run is
-not hidden by a cancelled retry. When every run was cancelled the state is
+A canceled run is ignored, because it says nothing about the commit. Brigade
+takes the newest run that was not canceled, so a passed merge-queue run still
+counts after a later run for the same commit is canceled, and a failed run is
+not hidden by a canceled retry. When every run was canceled the state is
 `unknown`.
 
 A checkout or record-writing error also returns 2 and reports the error on
@@ -44,3 +44,5 @@ Limits:
   `gh api --slurp`. An older version is reported as `unknown`.
 - The check is read from the `origin` remote. In a fork checkout, where the
   required check ran on the upstream repository, the result is `unknown`.
+
+For how this record relates to local receipts, see [How a check counts](verify-gate.md#how-a-check-counts).

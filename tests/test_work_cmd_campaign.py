@@ -404,6 +404,7 @@ def test_campaign_dangling_edge_endpoint_fails_closed(tmp_path, monkeypatch, cap
     payload = json.loads(capsys.readouterr().out)
     assert payload["reason"] == campaign_mod.REASON_DANGLING_EDGE
     assert payload["dangling_endpoints"]
+    assert payload["dangling_endpoints"][0]["index"] == 0
     # Local orphan-blocker silence must not apply to campaign edges.
     assert work_cmd.ready(target=app, json_output=True) == 0
     local = json.loads(capsys.readouterr().out)

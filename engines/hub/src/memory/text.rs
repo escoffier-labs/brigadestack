@@ -16,6 +16,13 @@ fn in_ranges(table: &[u32], c: char) -> bool {
 }
 /// Python's `\w` for one character.
 pub fn is_word(c: char) -> bool {
+    if c.is_ascii() {
+        c.is_ascii_alphanumeric() || c == '_'
+    } else {
+        is_word_table(c)
+    }
+}
+fn is_word_table(c: char) -> bool {
     in_ranges(t::WORD, c)
 }
 /// Python's `str.isprintable()` for one character.
@@ -23,6 +30,13 @@ pub fn is_printable(c: char) -> bool {
     in_ranges(t::PRINTABLE, c)
 }
 fn lower_char(c: char, out: &mut String) {
+    if c.is_ascii() {
+        out.push(c.to_ascii_lowercase());
+    } else {
+        lower_char_table(c, out);
+    }
+}
+fn lower_char_table(c: char, out: &mut String) {
     let cp = c as u32;
     let pairs = t::LOWER.len() / 2;
     let (mut lo, mut hi) = (0, pairs);
@@ -44,11 +58,24 @@ fn lower_char(c: char, out: &mut String) {
 }
 /// Python's `str.lower()`, final sigma included (CPython `handle_capital_sigma`).
 pub fn py_lower(s: &str) -> String {
+    if s.is_ascii() {
+        return s.to_ascii_lowercase();
+    }
+    if s.contains('\u{3a3}') {
+        return py_lower_table(s);
+    }
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        lower_char(c, &mut out);
+    }
+    out
+}
+fn py_lower_table(s: &str) -> String {
     let chars: Vec<char> = s.chars().collect();
     let mut out = String::with_capacity(s.len());
     for (i, &c) in chars.iter().enumerate() {
         if c != '\u{3a3}' {
-            lower_char(c, &mut out);
+            lower_char_table(c, &mut out);
             continue;
         }
         let ignorable = |c: char| in_ranges(t::CASE_IGNORABLE, c);
@@ -774,3 +801,7 @@ pub fn card_text(fields: &Fields, body: &str) -> String {
 pub fn round4(x: f64) -> f64 {
     format!("{x:.4}").parse().unwrap_or(x)
 }
+
+#[cfg(test)]
+#[path = "text_tests.rs"]
+mod tests;

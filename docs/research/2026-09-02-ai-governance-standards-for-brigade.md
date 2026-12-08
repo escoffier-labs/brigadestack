@@ -10,7 +10,7 @@ Brigade already produces most of the raw evidence these standards ask for:
 append-only run journals, hash-chained verify receipts with exit codes and tree
 fingerprints, a provenance envelope on every evidence item, per-run roster
 snapshots, redaction-at-ingest, and an offline coordinator audit. What it lacks
-is the packaging downstream verifiers and cross-company auditors recognise:
+is the packaging downstream verifiers and cross-company auditors recognize:
 public-key signatures, in-toto/DSSE envelopes, an explicit human-approval
 record with a distinct signer, and a control crosswalk that names the clause
 each receipt satisfies. Unsigned system records are still evidence once an
@@ -33,7 +33,7 @@ agent. Status confirmed 2026-09-02 unless flagged.
 | 4 | EU AI Act (Reg. 2024/1689) | In force. Digital Omnibus, Regulation (EU) 2026/1744 (OJ 24 Jul 2026, in force 27 Jul 2026), moved Annex III high-risk duties to 2 Dec 2027 and embedded-product duties to 2 Aug 2028 | Art. 12 automatic logging. Art. 14 human oversight (interrupt, override, reverse). Art. 26(6) deployers of high-risk systems keep the logs under their control six months minimum. Art. 17 QMS. Annex IV technical documentation | Event logs, oversight and override records, risk-management file |
 | 5 | ISO/IEC 23894:2023 (AI risk) + ISO/IEC 42005:2025 (impact assessment) | Published | Risk register with change-triggered reassessment. Impact assessment tied to agent version | Versioned risk register and impact assessment (GRC-tool territory, not Brigade's) |
 | 6 | OWASP Top 10 for Agentic Applications 2026 (ASI01-ASI10, released 9 Dec 2025) + LLM Top 10 2025 | Community. The OWASP LLM Top 10 2026 edition was published 3 Aug 2026. An "Agent Control Standard" was announced 1-2 Sep 2026 (text not yet confirmed) | ASI01 goal hijack, ASI02 tool misuse, ASI03 identity and privilege abuse, ASI04 agentic supply chain, ASI05 unexpected code execution, insufficient observability | Threat model keyed by ASI id, tool allow/deny/hold log, agent identity policy, rollback test |
-| 7 | SOC 2 (CC6/CC7/CC8) and ISO/IEC 27001:2022 (A.8.15 logging, A.8.28 secure coding, A.8.32 change management) | Procurement already asks | CC8.1 authorised, tested, documented changes. Segregation of duties. Log protection | Ticket to commit to approval to deploy chain, tamper-evident logs |
+| 7 | SOC 2 (CC6/CC7/CC8) and ISO/IEC 27001:2022 (A.8.15 logging, A.8.28 secure coding, A.8.32 change management) | Procurement already asks | CC8.1 authorized, tested, documented changes. Segregation of duties. Log protection | Ticket to commit to approval to deploy chain, tamper-evident logs |
 | 8 | CSA AI Controls Matrix v1.1 (mid-2026, 247 objectives, 18 domains. JSON/YAML/OSCAL bundles. Mapped to ISO 42001, NIST AI RMF, EU AI Act) | Voluntary. STAR for AI on-ramp | Model security, logging, change management, supply chain | AI-CAIQ answers with links to evidence. OSCAL implementation statement |
 
 Lower on the list but worth knowing: NIST COSAIS (SP 800-53 overlays for AI,
@@ -201,7 +201,7 @@ Where both reviewers agree:
   company's full AI inventory. Add owner, purpose, environment, lifecycle
   status, privilege scope, and dated provenance for any provider retention
   claim. Add `--since` and `--until`. A document cannot carry its own digest
-  without canonicalisation rules, so use a detached manifest. In CycloneDX,
+  without canonicalization rules, so use a detached manifest. In CycloneDX,
   local tools are components and remote MCP endpoints are services, and
   `modelCard` is only valid on `machine-learning-model` components.
 
@@ -231,7 +231,7 @@ references, and the field set from `draft-munoz-wimse-authorization-evidence-01`
 (individual draft, 18 Jul 2026: subject, delegated subject, resource, action,
 decision, request hash, correlation) for the authorization block. ISO/IEC
 24970 (AI system logging) reached FDIS in May 2026 and will define log content
-expectations. OWASP's Agent Control Standard (1 Sep 2026) standardises runtime
+expectations. OWASP's Agent Control Standard (1 Sep 2026) standardizes runtime
 hooks and policy enforcement, not an attestation format.
 
 Attestation design guidance from the GPT-5.6 pass, adopted for #1404:

@@ -2367,8 +2367,7 @@ def test_windows_verify_reaps_a_managed_graph_writer(tmp_path, monkeypatch, caps
         assert binary.is_file()
         monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "data"))
         name = "brigade-code-graph"
-        for alias in component_bins.component_manifest.family_names(name):
-            monkeypatch.delenv(component_bins.ENV_OVERRIDES[alias], raising=False)
+        monkeypatch.delenv(component_bins.ENV_OVERRIDES[name], raising=False)
         record = component_state.InstalledComponentRecord(
             "0" * 40,
             binary.name,

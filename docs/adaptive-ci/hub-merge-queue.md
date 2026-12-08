@@ -119,8 +119,8 @@ commits that passed the queue, since the ruleset has no bypass actors.
    sources listed above.
 7. **Nightly.** `.github/workflows/hub-nightly.yml` calls `hub.yml` at 04:30 UTC
    daily and on `workflow_dispatch`, on `main` only. On failure (or a timed-out
-   or cancelled hub job in a run that was not itself cancelled) a separate
-   `report-failure` job opens a `hub nightly failing` issue labelled
+   or canceled hub job in a run that was not itself canceled) a separate
+   `report-failure` job opens a `hub nightly failing` issue labeled
    `hub-nightly`, or comments on the open one. A later passing nightly runs
    `report-recovery`, which comments "hub-nightly recovered" with the run link
    on every open `hub-nightly` issue and closes each one. Only those two jobs have `issues: write`. `hub.yml` now sets `timeout-minutes` on both jobs (45 for
@@ -170,7 +170,7 @@ Measured after, merged 2026-11-14 00:15Z
 1.85.0 compile)` took 70 and 107 seconds on the pull request's two runs
 (43529599524, 43528927970) and 144 and 134 seconds on the first two merge
 groups that ran the hub (43531431336, 43532725642). Run 43528927970 shows as
-cancelled because a later push replaced it; its compile job had already
+canceled because a later push replaced it; its compile job had already
 finished. All durations here are job start to job end from the Actions jobs
 API.
 
@@ -211,7 +211,7 @@ run on `main` is the backstop for that, and for new toolchain releases.
 | Range touches a workflow or a selection source | `'true'` | suite runs and must pass |
 | `hub_merge_group` step skipped or errored in a merge group | `'true'` | suite runs and must pass |
 | `hub_filter` fails on a pull request or push | `'true'` | suite runs and must pass |
-| `changes` fails or is cancelled | not trusted | `ci-gate` fails (`changes` is mandatory) |
+| `changes` fails or is canceled | not trusted | `ci-gate` fails (`changes` is mandatory) |
 | Docs-only entry | unchanged | existing docs-only skip rule |
 
 `tests/test_ci_hub_selection.py` runs the literal bootstrap from `ci.yml`

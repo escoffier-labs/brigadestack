@@ -42,6 +42,24 @@ def test_memory_search_cli_json(tmp_path: Path, capsys):
     assert payload["match_count"] == 1
 
 
+def test_memory_search_rejects_negative_limit(tmp_path: Path, capsys):
+    """Issue #3172: a negative limit must not become a Python slice."""
+    _card(tmp_path, "alpha.md", "alpha lint", "Synthetic lint notes.")
+    _card(tmp_path, "beta.md", "beta lint", "Synthetic lint notes.")
+    rc = memory_cmd.search(target=tmp_path, query="lint", limit=-1, json_output=True)
+    captured = capsys.readouterr()
+    assert rc == 2
+    assert captured.out == ""
+    assert "--limit" in captured.err
+    assert not (tmp_path / ".brigade" / "memory" / "search-log.jsonl").exists()
+
+    rc = memory_cmd.search(target=tmp_path, query="lint", limit=2, json_output=True)
+    payload = json.loads(capsys.readouterr().out)
+    assert rc == 0
+    assert payload["match_count"] == 2
+    assert len(payload["matches"]) == 2
+
+
 def test_followup_rate_disjoint_within_window_counts_as_miss():
     entries = [
         {"ts": "2026-08-09T12:00:00Z", "query": "oauth refresh", "card_ids": ["alpha", "beta"]},

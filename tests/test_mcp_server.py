@@ -105,6 +105,40 @@ def test_stateless_results_carry_result_type_complete_via_meta():
         assert reply["result"]["resultType"] == "complete", method
 
 
+def test_stdio_rejects_server_discover_so_clients_fall_back_to_initialize(monkeypatch, capsys):
+    meta = {"_meta": {_META_KEY: "2026-07-28"}}
+    requests = (
+        "\n".join(
+            [
+                json.dumps({"jsonrpc": "2.0", "id": 1, "method": "server/discover", "params": meta}),
+                json.dumps({"jsonrpc": "2.0", "id": 2, "method": "initialize", "params": {}}),
+                json.dumps({"jsonrpc": "2.0", "id": 3, "method": "tools/list"}),
+            ]
+        )
+        + "\n"
+    )
+    monkeypatch.setattr("sys.stdin", io.StringIO(requests))
+    rc = mcp_server.serve_stdio(
+        server_name="test-server",
+        list_resources=lambda: [],
+        read_resource=lambda uri: (None, None),
+        list_tools=lambda: [{"name": "echo"}],
+        call_tool=lambda name, arguments: (arguments, False),
+    )
+    by_id = {r["id"]: r for r in (json.loads(line) for line in capsys.readouterr().out.strip().splitlines())}
+    assert rc == 0
+    assert by_id[1]["error"]["code"] == -32601
+    assert "result" not in by_id[1]
+    assert by_id[2]["result"]["serverInfo"]["name"] == "test-server"
+    assert by_id[3]["result"]["tools"][0]["name"] == "echo"
+
+
+def test_http_dispatch_still_answers_server_discover():
+    reply = _handle("server/discover", {"_meta": {_META_KEY: "2026-07-28"}})
+    assert reply["result"]["resultType"] == "complete"
+    assert "2026-07-28" in reply["result"]["supportedVersions"]
+
+
 def test_stateless_results_carry_result_type_via_transport_version():
     for method, params in _CALLS:
         reply = _handle(method, params, protocol_version="2026-07-28", extension=_extension())

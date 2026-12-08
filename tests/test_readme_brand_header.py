@@ -1,3 +1,5 @@
+import re
+import struct
 from pathlib import Path
 from xml.etree import ElementTree
 
@@ -57,3 +59,45 @@ def test_readme_header_matches_brigade_tools_brand() -> None:
     assert readme.count("https://shieldcn.dev/") == len(shield_urls)
     for shield_url in shield_urls:
         assert readme.count(shield_url) == 1
+
+
+def test_readme_hero_uses_themed_full_width_website_captures() -> None:
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    asset_url = "https://raw.githubusercontent.com/escoffier-labs/brigadestack/main/docs/assets/"
+    hero = re.search(
+        r'<p align="center">\s*<picture>\s*'
+        rf'<source media="\(prefers-color-scheme: dark\)" srcset="{re.escape(asset_url)}readme-hero-dark\.png">\s*'
+        rf'<img src="{re.escape(asset_url)}readme-hero\.png" alt="([^"]+)" width="100%">\s*'
+        r"</picture>\s*</p>",
+        readme,
+    )
+    assert hero is not None
+    for label in (
+        "Claude Code",
+        "Codex",
+        "Cursor",
+        "OpenCode",
+        "OpenClaw",
+        "Hermes",
+        "ChatGPT dots",
+        "Claude Duet",
+        "Any MCP agent",
+        "BrigadeStack",
+        "Memory cards",
+        "Handoffs",
+        "MCP servers",
+        "Skills",
+        "Rex terminal",
+        "Worker dispatch",
+        "T3 Code",
+        "Orca",
+    ):
+        assert label in hero.group(1), label
+
+    dimensions = []
+    for name in ("readme-hero.png", "readme-hero-dark.png"):
+        header = (ROOT / "docs" / "assets" / name).read_bytes()[:24]
+        assert header[:16] == b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR"
+        dimensions.append(struct.unpack(">II", header[16:24]))
+    assert dimensions[0] == dimensions[1]
+    assert dimensions[0][0] >= 2000

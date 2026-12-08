@@ -34,12 +34,15 @@ EXPECTED_PUBLIC_CLASSES = {
     "unclassified",
 }
 EXPECTED_LEGACY_CLASSIFICATIONS = {
+    "auth-failure": FailureClass.AUTH_REQUIRED,
     "authentication-error": FailureClass.AUTH_REQUIRED,
     "auth-status-unavailable": FailureClass.UNCLASSIFIED,
     "auth-status-unrecognized": FailureClass.UNCLASSIFIED,
     "browser-auth": FailureClass.AUTH_REQUIRED,
+    "codex-cloud-unavailable": FailureClass.EXECUTABLE_UNAVAILABLE,
     "command-not-found": FailureClass.EXECUTABLE_UNAVAILABLE,
     "decode-failure": FailureClass.TRANSPORT_UNAVAILABLE,
+    "diff-failed": FailureClass.UNCLASSIFIED,
     # #1144: a truncated capture is a Brigade-side output artifact, not a sick
     # seat. Classifying it as transport-unavailable made recovery and resume
     # re-probe a healthy seat and report it dead.
@@ -64,6 +67,7 @@ EXPECTED_LEGACY_CLASSIFICATIONS = {
     "provider-error": FailureClass.PROVIDER_REJECTED,
     "provider-setting-error": FailureClass.MODEL_UNAVAILABLE,
     "provider-startup": FailureClass.TRANSPORT_UNAVAILABLE,
+    "provider-timeout": FailureClass.TIMEOUT,
     "rate-limit-error": FailureClass.CAPACITY_EXHAUSTED,
     "timeout": FailureClass.TIMEOUT,
     "tool-only-output": FailureClass.OUTPUT_CONTRACT_VIOLATION,

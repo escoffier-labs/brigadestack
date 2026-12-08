@@ -33,7 +33,7 @@ func helpCommandFamilies() [][]string {
 		[]string{"import", "adapter"}, []string{"import", "discovered"},
 		[]string{"import", "stationtrail"}, []string{"import", "sourceharvest"},
 	)
-	for _, harness := range []string{"codex", "openclaw", "claude", "pi", "hermes", "opencode", "cursor", "grok"} {
+	for _, harness := range []string{"codex", "openclaw", "claude", "pi", "hermes", "opencode", "cursor", "grok", "antigravity"} {
 		families = append(families, []string{"adapter", harness}, []string{"import", harness})
 	}
 	for _, route := range []string{"sessions", "memory", "docs", "files", "repo", "markdown", "html", "gitlog", "json", "jsonl", "adapter", "cursor", "discord", "github", "slack", "granola", "notion", "gmail", "telegram", "chatgpt-export", "claude-export"} {
@@ -84,6 +84,7 @@ func TestHelpFlagNamesTheSubcommandUsage(t *testing.T) {
 		{[]string{"prune", "policy", "-h"}, CanonicalProgram + " prune policy [--policy default|FILE]"},
 		{[]string{"import", "codex", "--help"}, CanonicalProgram + " import codex <path-or-dir>"},
 		{[]string{"adapter", "grok", "-h"}, CanonicalProgram + " adapter grok <path-or-dir> --out <file|->"},
+		{[]string{"adapter", "antigravity", "-h"}, CanonicalProgram + " adapter antigravity <path-or-dir> --out <file|->"},
 		{[]string{"crawl", "docs", "--help"}, CanonicalProgram + " crawl docs <path>"},
 		{[]string{"doctor", "--help"}, "[--mcp] [--archive]"},
 		{[]string{"migrate", "--help"}, "full-table LIKE scan"},

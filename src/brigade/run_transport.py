@@ -860,6 +860,9 @@ def dispatch(
         # invoke() and finish() share remote routing facts only for the current attempt.
         remote_disposition: list[dict[str, Any] | None] = [None]
         recording.agent, recording.prompt = agent, prompt
+        recording.prompt_read_only = worker_read_only
+        recording.read_only = effective_read_only
+        recording.sandbox = sandbox if sandbox is not None else ("read-only" if effective_read_only else None)
 
         def _invoke_external(
             selected_agent: Agent,
@@ -1451,8 +1454,6 @@ def dispatch(
         workspace=policy_workspace or cwd,
         policy_workspace=recording_policy_workspace,
         codex_transport=codex_transport or roster.codex_transport,
-        read_only=read_only,
-        sandbox=sandbox or ("read-only" if (read_only if sandbox_read_only is None else sandbox_read_only) else None),
         transport=lambda agent: _receipt_transport(agent, appserver=appserver),
         coordinator_prompt_sha256=coordinator_prompt_sha256,
     )

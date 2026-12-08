@@ -3,6 +3,10 @@
 from __future__ import annotations
 
 import importlib
+import json
+import os
+import subprocess
+import sys
 from pathlib import Path
 from types import ModuleType
 
@@ -902,3 +906,74 @@ def test_phase257_production_family_files_stay_under_2000_lines():
         if path.is_file() and len(path.read_text(encoding="utf-8").splitlines()) > 2000
     }
     assert oversized == {}
+
+
+def _fresh_process_env(tmp_path):
+    """Hermetic child env; Windows needs USERPROFILE and a few system vars."""
+    env = {
+        "PATH": os.environ.get("PATH", ""),
+        "BRIGADE_EXTRAS": "1",
+        "HOME": str(tmp_path / "home"),
+        "USERPROFILE": str(tmp_path / "home"),
+        "XDG_DATA_HOME": str(tmp_path / "data"),
+        "XDG_CACHE_HOME": str(tmp_path / "cache"),
+        "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "src"),
+    }
+    for key in ("SYSTEMROOT", "WINDIR", "TEMP", "TMP", "PATHEXT", "COMSPEC"):
+        if key in os.environ:
+            env[key] = os.environ[key]
+    for key in ("HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME"):
+        Path(env[key]).mkdir()
+    return env
+
+
+@pytest.mark.parametrize("json_flag", [True, False])
+def test_center_schema_runs_in_a_fresh_cli_process(tmp_path, json_flag):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+    env = _fresh_process_env(tmp_path)
+    cmd = [sys.executable, "-m", "brigade", "center", "schema"]
+    if json_flag:
+        cmd.append("--json")
+    result = subprocess.run(
+        cmd,
+        cwd=repo,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=120,
+        stdin=subprocess.DEVNULL,
+    )
+    assert result.returncode == 0, result.stderr
+    if json_flag:
+        assert json.loads(result.stdout)["schemas"]
+    else:
+        assert "center schema manifest" in result.stdout
+
+
+@pytest.mark.parametrize("json_flag", [True, False])
+def test_release_schema_runs_in_a_fresh_cli_process(tmp_path, json_flag):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+    env = _fresh_process_env(tmp_path)
+    cmd = [sys.executable, "-m", "brigade", "release", "schema"]
+    if json_flag:
+        cmd.append("--json")
+    result = subprocess.run(
+        cmd,
+        cwd=repo,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=120,
+        stdin=subprocess.DEVNULL,
+    )
+    assert result.returncode == 0, result.stderr
+    if json_flag:
+        assert "manifest_version" in json.loads(result.stdout)
+    else:
+        assert "release schema manifest" in result.stdout

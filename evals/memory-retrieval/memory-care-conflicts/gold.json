@@ -1,0 +1,42 @@
+{
+  "direct-result": {
+    "conflict": true,
+    "reason": "Same equipment and trial conditions, opposite result."
+  },
+  "direct-policy": {
+    "conflict": true,
+    "reason": "The same handling step is mandatory in one decision and forbidden in the other."
+  },
+  "numeric-reversal": {
+    "conflict": true,
+    "reason": "The single duration setting changes from three to seven minutes."
+  },
+  "paraphrased-reversal": {
+    "conflict": true,
+    "reason": "The same class of unreleased specimens is excluded from and directed into the rinse."
+  },
+  "compatible-paraphrase": {
+    "conflict": false,
+    "reason": "Both call for the same gauge reading at the same step."
+  },
+  "exact-support": {
+    "conflict": false,
+    "reason": "The incoming trial supports the existing storage decision verbatim."
+  },
+  "incidental-negation": {
+    "conflict": false,
+    "reason": "The negation is a separate rule about empty trays."
+  },
+  "different-conditions": {
+    "conflict": false,
+    "reason": "Dry and damp stock are disjoint test conditions."
+  },
+  "owned-reversal": {
+    "conflict": true,
+    "reason": "The editable claim reverses while the person-owned calibration block is identical."
+  },
+  "owned-support": {
+    "conflict": false,
+    "reason": "Both support retaining the same readings and sequence with the same person-owned block."
+  }
+}

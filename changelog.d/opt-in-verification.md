@@ -1,2 +1,0 @@
-- New workspaces start in Off mode after `brigade init` or `brigade operator quickstart`. Existing workspaces keep their configured mode, with Strict retained when the mode is missing.
-- Off mode stops passive Claude Code and Codex check observations, including unclassified observations. Manual signed receipts remain available in every mode.

@@ -13,6 +13,17 @@ brigade roadmap commands --write
 Commands marked `(extras)` register only when the extras surface is
 enabled: run `brigade extras on` once, or set `BRIGADE_EXTRAS=1`.
 
+## Help groups
+
+These groups follow the order in `brigade --help`.
+
+- **Start**: `version`, `init`, `doctor`, `status`, `work`, `handoff`, `ingest`, `memory`
+- **Memory and receipts**: `handoff-template`, `receipts`
+- **Daily operator loop**: `operator`, `daily`, `care`, `friction`, `workflow`, `center`, `runbook`, `budgets`, `notifications`
+- **Components and tools**: `add`, `setup`, `update`, `profiles`, `components`, `skills`, `harness`, `tools`, `mcp`, `projection`, `evidence`, `code`, `search`, `tokens`, `pantry`
+- **Review, security, and research**: `bug`, `security`, `guard`, `scrub`, `untrusted`, `research`, `learn`, `chat`, `context`, `projects`
+- **Advanced**: `fleet`, `node`, `hub`, `roster`, `run`, `route`, `runs`, `t3`, `orca`, `model`, `governance`, `outcome`, `dogfood`, `release`, `roadmap`, `repos`, `reconfigure`, `completions`, `extras`
+
 ## Command Groups
 
 - `brigade add`: 1 command path(s)
@@ -30,7 +41,7 @@ enabled: run `brigade extras on` once, or set `BRIGADE_EXTRAS=1`.
 - `brigade dogfood` (extras): 1 command path(s)
 - `brigade evidence`: 12 command path(s)
 - `brigade extras`: 3 command path(s)
-- `brigade fleet`: 106 command path(s)
+- `brigade fleet`: 110 command path(s)
 - `brigade friction` (extras): 3 command path(s)
 - `brigade governance`: 1 command path(s)
 - `brigade guard`: 1 command path(s)
@@ -42,7 +53,7 @@ enabled: run `brigade extras on` once, or set `BRIGADE_EXTRAS=1`.
 - `brigade init`: 1 command path(s)
 - `brigade learn` (extras): 13 command path(s)
 - `brigade mcp`: 14 command path(s)
-- `brigade memory`: 70 command path(s)
+- `brigade memory`: 71 command path(s)
 - `brigade model`: 13 command path(s)
 - `brigade node`: 1 command path(s)
 - `brigade notifications` (extras): 4 command path(s)
@@ -283,6 +294,9 @@ enabled: run `brigade extras on` once, or set `BRIGADE_EXTRAS=1`.
 - `brigade fleet preference set`
 - `brigade fleet projects sync`
 - `brigade fleet restore`
+- `brigade fleet roster fetch`
+- `brigade fleet roster preview`
+- `brigade fleet roster publish`
 - `brigade fleet roster validate`
 - `brigade fleet serve`
 - `brigade fleet sessions`
@@ -300,6 +314,7 @@ enabled: run `brigade extras on` once, or set `BRIGADE_EXTRAS=1`.
 - `brigade fleet work list`
 - `brigade fleet work next`
 - `brigade fleet work ownership show`
+- `brigade fleet work ownership verify`
 - `brigade fleet work patch`
 - `brigade fleet work ready`
 - `brigade fleet work show`
@@ -384,6 +399,7 @@ enabled: run `brigade extras on` once, or set `BRIGADE_EXTRAS=1`.
 - `brigade memory care install`
 - `brigade memory care plan-fixes`
 - `brigade memory care recover`
+- `brigade memory care rollback-preview`
 - `brigade memory care scan`
 - `brigade memory care status`
 - `brigade memory care tend`

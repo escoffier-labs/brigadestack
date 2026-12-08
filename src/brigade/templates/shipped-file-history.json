@@ -103,6 +103,10 @@
         "tag": "v0.33.0"
       },
       {
+        "sha256": "92ca4e045ef92a7ec1cbae396f9698e151b6035d29541e609a427303a18cfe49",
+        "tag": "v0.34.0"
+      },
+      {
         "sha256": "8714a7470bcb1f7ef8a85f0879559fdeb30e45855666c4784334a7c92579bbf0",
         "tag": null
       },
@@ -112,10 +116,6 @@
       },
       {
         "sha256": "c16d74d1b8c5d0cf9faef3857c44f611046f548541dea5ba2abd4eadf580c10c",
-        "tag": null
-      },
-      {
-        "sha256": "92ca4e045ef92a7ec1cbae396f9698e151b6035d29541e609a427303a18cfe49",
         "tag": null
       }
     ],
@@ -140,7 +140,7 @@
       },
       {
         "sha256": "2542726e463cc5c1575e3ac6ac51ad3c28efb2a609d14634fc651550bed0b440",
-        "tag": null
+        "tag": "v0.34.0"
       }
     ]
   }

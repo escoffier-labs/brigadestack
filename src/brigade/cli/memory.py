@@ -116,6 +116,12 @@ def register(sub: argparse._SubParsersAction) -> None:
         else:
             command.add_argument("--from-file", type=Path, required=True)
             command.add_argument("--limit", type=int)
+    p_rollback_preview = memory_care_sub.add_parser(
+        "rollback-preview", help="Inspect local writes attributable to a causal receipt."
+    )
+    p_rollback_preview.add_argument("subject", metavar="KIND:ID")
+    p_rollback_preview.add_argument("--target", "-t", type=Path, default=Path("."))
+    p_rollback_preview.add_argument("--json", action="store_true")
     p_memory_care_plan_fixes = memory_care_sub.add_parser(
         "plan-fixes", help="Plan safe memory-care metadata fixes without writing files."
     )
@@ -379,6 +385,12 @@ def register(sub: argparse._SubParsersAction) -> None:
     p_memory_search.add_argument("--target", "-t", type=Path, default=Path("."), help="Repo or workspace to search.")
     p_memory_search.add_argument("--limit", type=int, default=20, help="Maximum matches to show.")
     p_memory_search.add_argument("--include-archived", action="store_true", help="Search retained local archives too.")
+    p_memory_search.add_argument(
+        "--repair-citations",
+        type=Path,
+        metavar="MANIFEST",
+        help="Attach pinned Python source citations using an explicit JSON manifest (local search only).",
+    )
     p_memory_search.add_argument("--json", action="store_true", help="Print machine-readable JSON.")
     p_memory_recall = memory_sub.add_parser(
         "recall",
@@ -647,6 +659,10 @@ def dispatch(args) -> int:
             from .. import memory_care_tend
 
             return memory_care_tend.dispatch(args)
+        if args.memory_care_command == "rollback-preview":
+            from .. import memory_rollback_preview
+
+            return memory_rollback_preview.command(target=args.target, subject=args.subject, json_output=args.json)
         if args.memory_care_command == "scan":
             return memory_cmd.scan(target=args.target, json_output=args.json)
         if args.memory_care_command == "backfill":
@@ -690,6 +706,8 @@ def dispatch(args) -> int:
 
         # In `off` mode, the default, search takes the unchanged local path.
         if memory_hub_search.enabled(args.target) and not args.include_archived:
+            if args.repair_citations is not None:
+                print("memory search: --repair-citations applies to local search only", file=sys.stderr)
             return memory_hub_search.search(
                 target=args.target, query=args.query, limit=args.limit, json_output=args.json
             )
@@ -699,6 +717,7 @@ def dispatch(args) -> int:
             limit=args.limit,
             json_output=args.json,
             include_archived=args.include_archived,
+            repair_citations=args.repair_citations,
         )
     if args.memory_command == "recall":
         return memory_cmd.recall(

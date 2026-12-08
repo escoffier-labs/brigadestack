@@ -456,7 +456,7 @@ async fn a_link_added_after_tiering_is_caught_by_the_gate() {
     );
 }
 
-/// `Links::parse` decodes values with `literal_eval`, so a neighbour can name
+/// `Links::parse` decodes values with `literal_eval`, so a neighbor can name
 /// the target in ways its raw bytes never spell.
 const SPELLED_OUT: [(&str, &str); 3] = [
     (
@@ -487,7 +487,7 @@ fn the_spelled_out_neighbours_really_name_the_target() {
 #[tokio::test]
 async fn a_neighbour_that_spells_the_id_out_still_sends_the_target_to_review() {
     for (name, neighbour) in SPELLED_OUT {
-        // Tiering sees the neighbour already in the store.
+        // Tiering sees the neighbor already in the store.
         let r = Real::new(&[("ab", "Claim a. ^c-abcdef\n"), ("n", neighbour)]).await;
         let opened = r.evidence("ab", &["ns/one/two"]).await;
         assert_eq!(opened.body["tier"], 2, "{name}: {opened:?}");
@@ -499,7 +499,7 @@ async fn a_neighbour_that_spells_the_id_out_still_sends_the_target_to_review() {
             )
             .await;
         assert_eq!(automatic.body["state"], "pending", "{name}: {automatic:?}");
-        // The backstop sees a neighbour added after tiering.
+        // The backstop sees a neighbor added after tiering.
         let r = Real::new(&[("ab", "Claim a. ^c-abcdef\n")]).await;
         let opened = r.evidence("ab", &["ns/one/two"]).await;
         let body = r.body(&opened);

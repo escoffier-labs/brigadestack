@@ -130,7 +130,7 @@ branch, after the compatible `merge_group` workflow landed. Live settings:
 The original plan was build concurrency 1, groups of at most 3, and only
 non-failing pull requests. In the first 2.5 days 72 pull requests entered the
 queue and 71 merged, across 83 merge-group runs (72 success, 10 failure, 1
-cancelled), with a 27-minute median successful run. All 83 runs, failures
+canceled), with a 27-minute median successful run. All 83 runs, failures
 included, took 2,404 minutes of wall clock, or 33.8 minutes per landing. A
 single build slot would therefore manage roughly 42 landings a day, and every
 failure would stall the whole queue. Wall clock includes waiting for hosted

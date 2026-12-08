@@ -258,15 +258,22 @@ def test_cursor_keeps_snapshot_order_during_inserts_from_another_connection(dire
     assert seen == {key: original[key] for key in keys}
 
 
-@pytest.mark.parametrize("action", ["who", "claims"])
-def test_agent_pages_filter_before_cuts_and_recheck_remaining_grants(directory, monkeypatch, action):
+@pytest.mark.parametrize(
+    ("action", "tied_sessions"),
+    [
+        pytest.param("who", False, id="who"),
+        pytest.param("who", True, id="who-tied"),
+        pytest.param("claims", False, id="claims"),
+    ],
+)
+def test_agent_pages_filter_before_cuts_and_recheck_remaining_grants(directory, monkeypatch, action, tied_sessions):
     from brigade import fleet_hub_message_grants as grants
 
     roster(directory, 6)
     allowed_nodes = ["node-0001", "node-0003", "node-0005"]
     allowed_peers = ["agent:peer-0001", "agent:peer-0003", "agent:peer-0005"]
     messages.add_principal(directory, {"name": "limited", "may_send_to": allowed_nodes + allowed_peers})
-    for index in range(6):
+    for index in reversed(range(6)) if tied_sessions else range(6):
         node = f"node-{index:04d}"
         session(directory, node, f"session-{index}")
         status, _ = fleet_hub.handle_claim(
@@ -275,6 +282,14 @@ def test_agent_pages_filter_before_cuts_and_recheck_remaining_grants(directory, 
             caller_node=node,
         )
         assert status == 200
+    if action == "who":
+        baseline = "2026-01-01T00:00:00+00:00"
+        directory.execute("UPDATE interactive_sessions SET heartbeat_at=?, started_at=?", (baseline, baseline))
+        if not tied_sessions:
+            directory.execute(
+                "UPDATE interactive_sessions SET heartbeat_at=? WHERE node_id=?",
+                ("2026-01-02T00:00:00+00:00", allowed_nodes[-1]),
+            )
     # Newer forbidden sessions must not consume the one-row session budget.
     monkeypatch.setattr(fleet_hub_sessions, "LIST_ACTIVE_LIMIT", 1)
     directory.execute("UPDATE interactive_sessions SET heartbeat_at=? WHERE node_id=?", ("9999", "node-0004"))
@@ -284,7 +299,8 @@ def test_agent_pages_filter_before_cuts_and_recheck_remaining_grants(directory, 
     if action == "who":
         assert [row["node_id"] for row in first["nodes"]] == [allowed_nodes[0]]
         assert [row["principal_id"] for row in first["principals"]] == [allowed_peers[0]]
-        assert [row["node_id"] for row in first["sessions"]] == [allowed_nodes[-1]]
+        expected_session_node = allowed_nodes[0] if tied_sessions else allowed_nodes[-1]
+        assert [row["node_id"] for row in first["sessions"]] == [expected_session_node]
     else:
         assert [row["target"] for row in first["claims"]] == ["target-1"]
     # Remove the middle permitted rows after the cursor is issued. The next
@@ -300,7 +316,8 @@ def test_agent_pages_filter_before_cuts_and_recheck_remaining_grants(directory, 
         assert [row["principal_id"] for row in last["principals"]] == [allowed_peers[-1]]
         assert last["sessions"] == []
         assert first["total"] == {"nodes": 3, "principals": 3, "sessions": 1}
-        assert last["total"] == {"nodes": 1, "principals": 1, "sessions": 1}
+        # Only the newest-session case retains the snapshotted session's grant.
+        assert last["total"] == {"nodes": 1, "principals": 1, "sessions": 0 if tied_sessions else 1}
     else:
         assert [row["target"] for row in last["claims"]] == ["target-5"]
         assert first["total"] == 3 and last["total"] == 1

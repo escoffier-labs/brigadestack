@@ -60,6 +60,15 @@ jobs:
         env:
           TAG: ${{ github.ref_name }}
         run: python3 scripts/retired_engine_names.py --release-version "${TAG#v}"
+      - name: Verify Code Graph package stays private
+        run: |
+          python - <<'EOF'
+          import pathlib, tomllib
+
+          manifest = tomllib.loads(pathlib.Path("engines/code-graph/Cargo.toml").read_text())
+          if manifest["package"]["name"] != "brigade-code-graph" or manifest["package"].get("publish") is not False:
+              raise SystemExit("Code Graph must use the private brigade-code-graph Cargo package")
+          EOF
 
   build-rust-native:
     name: Rust native (${{ matrix.platform }})

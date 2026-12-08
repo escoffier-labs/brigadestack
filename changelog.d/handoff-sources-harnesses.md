@@ -1,0 +1,1 @@
+- `brigade handoff sources init --harnesses claude,codex` chooses which harness inboxes to cover. It adds to an existing source file unless `--force` is passed, and skips harnesses without an inbox.

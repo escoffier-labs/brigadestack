@@ -1,0 +1,1 @@
+- `brigade run batch` validates all worktree paths and the pinned source before startup, then creates dependent checkouts only when their prerequisites have succeeded.

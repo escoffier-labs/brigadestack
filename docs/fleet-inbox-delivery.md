@@ -14,7 +14,7 @@ Connector tools depend on runtime settings and grants. For a ChatGPT dot, `hoste
 | `local-codex` | `node` | - | `fleet_send` | `fleet_inbox` | `fleet_ack` | `fleet_reply` | `fleet_sent` | `PostToolUse`, `UserPromptSubmit` | `next-event` | Tool-event polls are at least 20 seconds apart. | [Observed](https://github.com/escoffier-labs/brigadestack/issues/1887#issuecomment-7179839383) |
 | `duet` | `agent:duet` | `duet` | `message_send` | `inbox_list` | `inbox_ack` | `inbox_reply` | `message_status` | - | `next-start` | `messaging_enabled` required for send and reply. Send and reply share 20 messages per hour. | [Observed](https://github.com/escoffier-labs/brigadestack/issues/2592#issuecomment-7180093019) |
 | `dot` | `agent:miller` | `dot` | `message_send` | `inbox_list` | `inbox_ack` | `inbox_reply` | `message_status` | - | `hosted-subscription` | Send follows `messaging_enabled`, or `dispatch_enabled` when unset. Subscription requires `events_enabled`. | - |
-| `cloud-agent` | `agent:cloud-agent` | `cloud-agent` | `message_send` | `inbox_list` | `inbox_ack` | `inbox_reply` | - | - | `next-start` | `messaging_enabled: true` required for all messaging tools. All cloud workers share one principal, so the Hub cannot tell one cloud run from another. Credentials reach a task as Codex Cloud HTTP network secrets, which the environment proxy substitutes only in HTTPS requests on port 443 to allowed hosts, such as the connector. Tasks start by hand from the Codex app's cloud environment, because `brigade run cloud launch` reads only the legacy environment store (#2995). The deployed `tool_grants` deny `handoff_write`. Send and reply share 20 messages per hour. | [Observed](https://github.com/escoffier-labs/brigadestack/issues/2592#issuecomment-7203762111) |
+| `cloud-agent` | `agent:cloud-agent` | `cloud-agent` | `message_send` | `inbox_list` | `inbox_ack` | `inbox_reply` | - | - | `next-start` | `messaging_enabled: true` required for all messaging tools. All cloud workers share one principal, so the Hub cannot tell one cloud run from another. Credentials reach a task as Codex Cloud HTTP network secrets, which the environment proxy substitutes only in HTTPS requests on port 443 to allowed hosts, such as the connector. Tasks start by hand from the Codex app's cloud environment. OpenAI is retiring the legacy CLI lane, which used a separate environment store (#2995). The deployed `tool_grants` deny `handoff_write`. Send and reply share 20 messages per hour. | [Observed](https://github.com/escoffier-labs/brigadestack/issues/2592#issuecomment-7203762111) |
 
 ### Memory and work visibility
 
@@ -77,8 +77,8 @@ The connector columns list tools the profile can expose. The status and limits c
   on port 443 to allowed hosts, here `cloud-agent-mcp.brigade.tools`. A client in the task must trust the proxy CA
   in `CODEX_PROXY_CERT` and send its own `User-Agent`, because Cloudflare blocks
   Python urllib's default one (error 1010). Tasks start by hand from the Codex
-  app's cloud environment for now. `brigade run cloud launch` reads only the
-  legacy Codex Cloud environment store, which cannot hold network secrets
+  app's cloud environment. OpenAI is retiring the legacy CLI lane, which
+  used a separate environment store without network secrets
   ([#2995](https://github.com/escoffier-labs/brigadestack/issues/2995)).
   [Observed round trip](https://github.com/escoffier-labs/brigadestack/issues/2592#issuecomment-7203762111).
 

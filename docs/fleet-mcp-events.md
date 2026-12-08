@@ -16,7 +16,7 @@ Three methods on the fleet station, next to the existing tools:
 | `events/subscribe` | Creates or refreshes a subscription. The hub verifies the callback with a signed challenge before it stores anything. |
 | `events/unsubscribe` | Removes a subscription by `id`, or by the original name, arguments and callback URL. Idempotent. |
 
-The station also answers `server/discover`, and the shared transport in
+Over HTTP the station also answers `server/discover` (stdio answers it with `-32601`), and the shared transport in
 `mcp_server.py` accepts protocol version `2026-07-28` next to `2024-11-05`,
 `2025-03-26` and `2025-06-18`. A client that sends an unknown version is still
 told `2025-06-18`. Over HTTP, a `2026-07-28` request must carry an `Mcp-Method`

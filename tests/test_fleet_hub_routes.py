@@ -57,7 +57,7 @@ def test_a_second_claim_on_one_route_is_refused(first, second):
     routes.add("POST", _handler("other-method"), **first)
 
 
-def test_hub_route_inventory_is_unchanged():
+def test_hub_route_inventory():
     table = fleet_hub_http.make_handler("fixture-token", Path("unused.db")).route_table
     get = [
         "/",
@@ -84,6 +84,7 @@ def test_hub_route_inventory_is_unchanged():
         "/deck/work",
         "/enroll",
         "/health",
+        "/master-roster",
         "/mesh/identity",
         "/models",
         "/models/usage",
@@ -118,6 +119,7 @@ def test_hub_route_inventory_is_unchanged():
         "/findings",
         "/grokbot",
         "/mcp/report",
+        "/master-roster",
         "/mesh/identity",
         "/mesh/statements",
         "/message-principals",

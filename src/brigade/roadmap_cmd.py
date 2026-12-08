@@ -1070,6 +1070,8 @@ def _deprecation_marker(command: str) -> str:
 
 
 def _command_inventory_markdown(*, groups: list[dict[str, Any]], cli_commands: list[str]) -> str:
+    from .cli._common import COMMAND_GROUPS
+
     lines = [
         "# Brigade Command Inventory",
         "",
@@ -1086,9 +1088,15 @@ def _command_inventory_markdown(*, groups: list[dict[str, Any]], cli_commands: l
         "Commands marked `(extras)` register only when the extras surface is",
         "enabled: run `brigade extras on` once, or set `BRIGADE_EXTRAS=1`.",
         "",
-        "## Command Groups",
+        "## Help groups",
+        "",
+        "These groups follow the order in `brigade --help`.",
         "",
     ]
+    for title, names in COMMAND_GROUPS:
+        commands = ", ".join(f"`{name}`" for name in names)
+        lines.append(f"- **{title}**: {commands}")
+    lines.extend(["", "## Command Groups", ""])
     for group in groups:
         command = str(group["command"])
         marker = _extras_marker(command) + _deprecation_marker(command)

@@ -657,22 +657,28 @@ release:
     default and prints the tool-permission hint. User-authored entries are
     still left alone.
 11. Done for v0.33. Removed the stub at `docs/wiring-graphtrail-miseledger.md`.
-12. In progress. Evidence standalone release tooling was retired. The Code
-    Graph repository contract tests still verify the embedded CI and registry
-    publication workflows. Move the applicable checks before deleting them.
+12. Evidence standalone release tooling was retired in v0.33. The Code Graph
+    workflow checks move to the root workflows in v0.34.
 13. Done for v0.33. Removed expired rows, pinned required literals at their
     current counts, and assigned the nine approved exceptions a v0.34.0 expiry.
 
 ### v0.34 follow-up
 
-1. Verify that the Cargo adapter's separate deprecation window has elapsed.
-   Decide the disposition of the published crate identity and registry
-   metadata before retiring the feature, its CLI options, and its CI entry.
-2. Move the embedded Code Graph workflow contract checks to root CI and the
-   supported release workflow, preserving MSRV and registry publication checks.
-3. Remove live legacy component aliases, resolver fallbacks, and help-banner
-   handling in one cutover. Keep historical release verification and safe
-   cleanup of aliases from existing installs.
+1. Brigade v0.25 through v0.33 carried the direct adapter warning in bundled
+   source. Those releases count toward the adapter's separate in-tree deprecation
+   promise. v0.34 removes the direct adapter, its build warning, and the
+   `context --evidence` and `links` commands. The published crate stays frozen
+   at 0.4.0. The in-tree Cargo package is `brigade-code-graph` with
+   `publish = false` and library `brigade_code_graph`.
+2. Root CI covers Rust 1.85.0, default features on Windows, and the supported
+   feature configurations. The root release workflow builds the canonical
+   CLI and MCP assets and checks that the in-tree Cargo package stays private.
+3. Live executable resolution uses canonical component names and overrides.
+   Historical manifest and installed-state readers keep their original wire keys.
+   Setup and rollback still check ownership before removing legacy files.
+   Existing indexes and evidence archives stay on disk. Run
+   `brigade mcp sync --rename-legacy-servers --write` to update old catalog keys
+   and their matching bare commands.
 
 ## Installer acceptance
 

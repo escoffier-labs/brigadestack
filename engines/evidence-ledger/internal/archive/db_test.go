@@ -1,6 +1,7 @@
 package archive
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
 	"os"
@@ -135,7 +136,7 @@ func TestMigrateCreatesProvenanceEventsOnExistingArchive(t *testing.T) {
 	if _, err := db.Exec(schemaSQL); err != nil {
 		t.Fatalf("baseline schema: %v", err)
 	}
-	if err := ensureSchemaV2(db); err != nil {
+	if err := ensureSchemaV2(context.Background(), db); err != nil {
 		t.Fatalf("ensureSchemaV2: %v", err)
 	}
 	if _, err := db.Exec("PRAGMA user_version = 2"); err != nil {
@@ -178,10 +179,10 @@ func TestMigrateV3ToV4AddsProvenanceEventsPreservingIngestSeq(t *testing.T) {
 	if _, err := db.Exec(schemaSQL); err != nil {
 		t.Fatal(err)
 	}
-	if err := ensureSchemaV2(db); err != nil {
+	if err := ensureSchemaV2(context.Background(), db); err != nil {
 		t.Fatal(err)
 	}
-	if err := ensureSchemaV3(db); err != nil {
+	if err := ensureSchemaV3(context.Background(), db); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := db.Exec("PRAGMA user_version = 3"); err != nil {
@@ -495,7 +496,7 @@ func seedPreV3MultiVersionArchive(db *sql.DB) error {
 			return err
 		}
 	}
-	if err := ensureSchemaV2(db); err != nil {
+	if err := ensureSchemaV2(context.Background(), db); err != nil {
 		return err
 	}
 	if _, err := db.Exec(`PRAGMA user_version = 2`); err != nil {

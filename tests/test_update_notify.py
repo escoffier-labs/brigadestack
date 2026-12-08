@@ -436,6 +436,10 @@ def test_notice_and_refresh_keep_both_updates(tmp_path, monkeypatch):
 
     monkeypatch.setattr(update_notify.localio, "write_json", pause_notice_write)
     monkeypatch.setattr(update_notify, "_open_version_request", fetch)
+    # The refresh waits on the lock the paused notice holds. Give it the same
+    # budget as this test's other waits, so a slow runner cannot time it out
+    # and silently drop its update.
+    monkeypatch.setattr(update_notify, "_STATE_LOCK_TIMEOUT", 3.0)
     with ThreadPoolExecutor(max_workers=2) as pool:
         notice = pool.submit(update_notify.maybe_notify, ["work"], 0, env=env, now=42.0, stderr=_Tty(), spawn=_no_spawn)
         try:

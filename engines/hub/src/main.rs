@@ -83,7 +83,7 @@ const RESTART_FAMILIES: [&str; 5] = ["registration", "heartbeat", "claims", "mes
 /// thread's mask, and the runtime's worker threads keep these two blocked for
 /// good, so the managed upstream clears its mask itself (`upstream_child`).
 fn stop_signals(how: libc::c_int) -> std::io::Result<()> {
-    // SAFETY: the set is a local initialised by sigemptyset, and
+    // SAFETY: the set is a local initialized by sigemptyset, and
     // pthread_sigmask is async-signal-safe, so this is sound in pre_exec too.
     let code = unsafe {
         let mut set = std::mem::MaybeUninit::<libc::sigset_t>::uninit();
@@ -556,7 +556,7 @@ fn effective_uri(uri: &axum::http::Uri) -> Result<Option<axum::http::Uri>, ()> {
     axum::http::Uri::from_parts(parts).map(Some).map_err(|_| ())
 }
 
-/// The normalised target could not be rebuilt. `handle_inner` refuses it with
+/// The normalized target could not be rebuilt. `handle_inner` refuses it with
 /// the same 400 as any other invalid request target.
 #[derive(Clone, Copy)]
 struct InvalidTarget;
@@ -586,7 +586,7 @@ async fn handle(State(app): State<App>, mut req: Request<Body>) -> Response<Body
         .get::<StageSlot>()
         .cloned()
         .unwrap_or_default();
-    // Create the log first so a request cancelled during the lookup is still counted.
+    // Create the log first so a request canceled during the lookup is still counted.
     let log = RequestLog {
         telemetry: app.telemetry.clone(),
         id: app.telemetry.id(),

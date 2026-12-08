@@ -2204,15 +2204,16 @@ class TestClaimLossAborts:
         assert seen == [] and interrupts == []
         assert sum("continuing on the local run lock" in r.message for r in caplog.records) == 1
 
-    def test_explicit_policy_parameter_wins_over_environment(self, tmp_path, monkeypatch):
+    def test_explicit_policy_parameter_wins_over_environment(self, monkeypatch):
         self._superseding_hub(monkeypatch)
         monkeypatch.setenv("BRIGADE_FLEET_CLAIM_LOSS", "continue")
-        with pytest.raises(KeyboardInterrupt):
-            with fleet_client.repo_claim("repo-a", ttl_seconds=60, claim_loss_policy="abort"):
-                deadline = time.monotonic() + 5
-                while time.monotonic() < deadline:
-                    time.sleep(0.02)
-                pytest.fail("explicit abort policy was overridden by the environment")
+        # Observe the cancellation committed at claim loss. The default-abort
+        # test above covers delivery of the main-thread interrupt.
+        monkeypatch.setattr(fleet_client._thread, "interrupt_main", lambda: None)
+        with fleet_client.repo_claim("repo-a", ttl_seconds=60, claim_loss_policy="abort") as decision:
+            assert decision.granted is True
+            assert decision.cancel_event is not None
+            assert decision.cancel_event.wait(5), "explicit abort policy did not cancel the claim"
 
 
 class TestExitOrphanReleaseHardening:

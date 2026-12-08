@@ -149,7 +149,7 @@ def _discover(target: Path, home: Path | None, environ: Mapping[str, str] | None
         config = load_instructions_config(target)
     except ValueError:
         config, invalid = InstructionsConfig(), True
-    # decision 14: the report honours these two keys, routing does not.
+    # decision 14: the report honors these two keys, routing does not.
     config = replace(config, enabled=True, exclude=())
     return discover(target, config, home=home, environ=environ, include_missing=True), invalid
 

@@ -1,0 +1,7 @@
+# <lang>	<EXTRACTOR_FINGERPRINT>	<sha256 of fixture extraction output>
+# Regenerate: UPDATE_FINGERPRINT_DIGESTS=1 cargo test --test extractor_fingerprint
+astro	astro-extractor-v2	475958da26a3cc189aba7ce2f11e163d63db96f3a604bd91827d5e1a2ac22211
+go	go-extractor-v3	aab2823fb5167d8a1aa0ec2e1acc7431793a22f0de81612342d11a3dd3ee4b2d
+python	python-extractor-v7	aac86d4c335e312b4d0f6b2b5a721857b30bb0e0c166d2c198fbb4fb50881cd8
+rust	rust-extractor-v3	33d14447c03bab50cbc8be4df1de9138895a235fe331b0470a358802f6c7b205
+typescript	typescript-extractor-v3	90f7df49002f442a45f58a1a0ff3d282abbce23a92bc6bfbc25befeb9ec6f75d

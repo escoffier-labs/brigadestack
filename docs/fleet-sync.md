@@ -81,6 +81,30 @@ The override has no reset command. Set it explicitly to the desired value to
 change it again. Explicit null limits are rejected. For direct policy API writes,
 omitted reason and subscription fields remain even when enabling a provider.
 
+### Manually submitted Codex Cloud web jobs
+
+OpenAI is retiring the legacy Codex Cloud CLI lane. When the CLI lacks the
+legacy command, BrigadeStack reports `codex-cloud-unavailable` and lease-only
+sync exits with an error. An unavailable or incomplete inventory cannot confirm
+that a task is absent.
+
+For #1794, an operator on the Standard account observed that jobs submitted
+from the web composer in Cloud > brigade returned stable
+`chatgpt.com/local/<uuid>` URLs, while `codex cloud list` showed only legacy
+`task_e_*` runs. Record the web URL and observation time in the conductor's
+notes as **observed, untracked**. Keep the job's current state unknown unless
+there is a fresh observation, and describe any observed state as operator-reported.
+The URL is a reference to the observation. Keep it out of the provider task ID
+and lease fields. `brigade run cloud register` can acquire a lease when a hub
+is configured, so use the conductor's notes for this record.
+
+A hub-managed Brigade launch requests admission before submission and binds the
+lease when it has a recognized provider task ID. Fleet's Provider leases view
+counts unexpired, unreleased leases, including admissions awaiting a bind.
+Center's Cloud card reflects registry activity and can display pending rows as
+running. Read Fleet usage as Brigade lease occupancy. An empty lease list or
+absence from CLI inventory leaves web-job activity and account headroom unknown.
+
 ## Native launch model bindings
 
 A hub seat's canonical `model` can differ from the exact model ID accepted by
@@ -376,10 +400,13 @@ Hub-served Fleet dashboard (`src/brigade/fleet_dashboard.py`, routed by
 `fleet_hub.py`), so the fleet view is a page you leave open or check from a
 phone over Tailscale:
 
-- `GET /` and `GET /view/machines` — one card per observed `node_id` (never a
-  hardcoded host list): live run count, when the hub last heard from it, the
-  claims it holds, and a table of its runs (run, repo, seat/harness, state,
-  elapsed, last event).
+- `GET /view/machines` shows each machine's live run count, held claims, run
+  history, GitHub Actions runners, and Brigade event freshness. An indexed lookup finds the latest
+  receipt for each displayed machine, including events outside its displayed
+  run history. An event received at most 30 minutes ago is recent. A receipt
+  at the board time displays an age of zero. Receipts more than 30 minutes
+  old are quiet. Missing, invalid, and future timestamps are unknown.
+  The quiet count appears when machines match and marks when filters are active.
 - `GET /view/repos` — one row per observed repo: where it is running (node,
   seat/harness, state, elapsed), its claim (owner node, conductor, TTL
   remaining), its last outcome, and neutral `parallel activity` details when
@@ -411,6 +438,49 @@ phone over Tailscale:
   never authorizes a JSON API or an HTML mutation, even with valid CSRF and
   Origin headers. CLI edits remain available through `fleet models set`,
   `fleet preference set` and `fleet policy` commands.
+
+### GitHub Actions runner telemetry
+
+The Machines board shows cards for machines with runs, claims, or unread
+messages. Runners on machines that only run CI do not appear on the board yet.
+The node-side collector will follow in a separate change. Until it ships, cards
+show **No runner reported**. The collector will sample runners every 60 seconds
+using an operator-approved list of install paths and service units.
+
+The Hub accepts samples through authenticated `brigade fleet policy observe`
+telemetry and attributes them to the configured node bound to the bearer
+credential. Shared readers see numbered rows such as **Runner 1**. Operators
+see runner names, with numbered rows for names containing `/`.
+
+- **Online, idle** means the runner reports a connection and no active job.
+- **Online, busy** means the runner reports an active job and no disconnection.
+  The board shows the repository, workflow, job name, run ID, and run link
+  only while the CI board confirms that the repository is public. The Hub
+  keeps these details out of the policy JSON responses.
+- **Offline** requires an inactive or failed service or an explicit
+  disconnected reading.
+- **Stale** means the sample is more than five minutes old.
+- **Unknown** means the state or timestamp could not be determined, including
+  a sample more than five seconds ahead of the Hub clock.
+- **No runner reported** means the node supplied no runner samples. Silence
+  and failed telemetry never establish that a runner is offline.
+
+The optional `github_runners` field accepts up to eight runner records per
+snapshot. Each record has a `name`, a positive integer or null `agent_id`,
+a `service_state` (`active`, `inactive`, `failed` or `unknown`), booleans or
+nulls for `connected` and `busy`, and a UTC ISO 8601 `sampled_at`. The name
+uses up to 128 ASCII letters, digits, spaces, and the characters `.`, `_`,
+`/` and `-` and begins with a letter or digit. An optional `job` has a GitHub
+`repository` in `owner/name` form, `workflow` and `name` strings up to 128
+characters without control characters, a positive integer `run_id`, and a
+`run_url` of the form `https://github.com/owner/name/actions/runs/<run_id>`.
+The URL must match the repository and run ID. Unknown fields are ignored.
+The Hub stores job details only when the CI board confirms public visibility
+at ingest. A report still records whether the runner is busy. If the
+repository becomes public later, a fresh sample can supply job details.
+The Hub discards invalid runner records and oversized lists and accepts the
+machine snapshot. At the same observation time, an omitted or invalid field
+leaves the stored runner samples in place. A newer observation can clear them.
 
 ### Browser enrollment and lost-device revocation
 
@@ -955,7 +1025,7 @@ Worker error and public download counts are event counts and may be zero.
 Weekly counts mean active sources, not people or installs. Retention is activity
 on 2+ or 3+ distinct days in the same ISO week. Possible upgrades pair versions
 observed in time order within a week, restricted to increasing numeric releases.
-The current week and the oldest week truncated by the 90-day query are labelled partial.
+The current week and the oldest week truncated by the 90-day query are labeled partial.
 Source identities rotate weekly. Worker counts cover 30 completed UTC days.
 Each malformed version or upgrade cell is omitted individually, preserving valid cells
 subject to weekly suppression. Histograms over 100 versions or 200 upgrade

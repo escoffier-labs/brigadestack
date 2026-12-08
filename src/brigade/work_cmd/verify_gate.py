@@ -23,6 +23,8 @@ from . import verify_required
 _DECLARATION_PATH = verify_manifest_git.REQUIRED_CHECK_PATH
 _DECLARATION_SCHEMA = "brigade.verify_required_check.v1"
 STOP_POLICY_BUDGET_SECONDS = 2.0
+NO_DECLARATION_COMMAND = "<your test command>"
+REQUIRED_TEST_FILES_PLACEHOLDER = "<test files from brigade work verify required --worktree --json>"
 _CLOSEOUT_POLICY_BUDGET_SECONDS = 60.0
 _HEAD_FALLBACK_BUDGET_SECONDS = 1.0
 # The operator chose this limit on 2026-11-22 to avoid long local runs.
@@ -501,9 +503,7 @@ def evaluate_receipt(
 
 
 def _suggested_argv(policy: _GatePolicy) -> list[str]:
-    if policy.mode != "required_check":
-        return ["pytest", "tests/test_example.py"]
-    return [*policy.argv_prefix, *(["tests/test_example.py"] if policy.needs_arguments else [])]
+    return [*policy.argv_prefix, *([REQUIRED_TEST_FILES_PLACEHOLDER] if policy.needs_arguments else [])]
 
 
 def _policy_error(policy: _GatePolicy) -> str:
@@ -650,12 +650,14 @@ class StopGate:
             if (completed := self.completion_in_window(receipt, started, fingerprint)) is not None:
                 yield receipt, completed
 
-    def command(self) -> list[str]:
+    def command(self) -> list[str] | str:
         if self._last_ineligible:
             _, _, reason, receipt = self._last_ineligible
             _, argv = _plan_guidance(receipt, reason)
             if argv:
                 return argv
+        if self._policy.mode != "required_check":
+            return NO_DECLARATION_COMMAND
         return _suggested_argv(self._policy)
 
     def notice(self) -> str | None:

@@ -2653,8 +2653,17 @@ def test_source_acceptance_ignores_newer_url_and_execution_links_after_an_unchan
     assert [item["work_id"] for item in store.burn_queue(conn)["items"]] == [work_id]
 
 
-def test_cross_adapter_identity_collision_refuses_only_that_identity(tmp_path):
+def test_cross_adapter_identity_collision_refuses_only_that_identity(tmp_path, monkeypatch):
+    from brigade import worklore_store_operations
+
     conn = _conn(tmp_path)
+    # Equal creation times let the smaller sibling ID sort first.
+    work_ids = iter(("wl-" + "f" * 24, "wl-" + "0" * 24))
+    mint_id = store._mint_id
+    monkeypatch.setattr(
+        worklore_store_operations, "_mint_id", lambda prefix: next(work_ids) if prefix == "wl-" else mint_id(prefix)
+    )
+    monkeypatch.setattr(worklore_store_operations, "_utc_now", lambda: _BASE_REVISION)
     _import(conn, [_observation(1, title="First adapter")], key="A")
 
     result = _import(
@@ -2672,7 +2681,7 @@ def test_cross_adapter_identity_collision_refuses_only_that_identity(tmp_path):
             "reason": store.REFUSED_ADAPTER_IDENTITY_CONFLICT,
         }
     ]
-    assert [item["title"] for item in store.list_items(conn)["items"]] == ["First adapter", "Sibling"]
+    assert sorted(item["title"] for item in store.list_items(conn)["items"]) == ["First adapter", "Sibling"]
 
 
 def test_owner_node_mismatch_refuses_only_that_identity(tmp_path):

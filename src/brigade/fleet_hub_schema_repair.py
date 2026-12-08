@@ -7,6 +7,17 @@ import sqlite3
 from . import fleet_ci_schema, fleet_hub_events, fleet_hub_messages
 
 
+MASTER_ROSTER_DDL = """
+CREATE TABLE IF NOT EXISTS fleet_master_roster_revisions (
+    revision INTEGER PRIMARY KEY CHECK (revision BETWEEN 1 AND 9007199254740991),
+    document TEXT NOT NULL,
+    digest TEXT NOT NULL,
+    published_by TEXT NOT NULL,
+    published_at TEXT NOT NULL
+);
+"""
+
+
 def missing_column_ddl(
     conn: sqlite3.Connection, columns: tuple[tuple[str, str, str], ...], *, created: set[str] | None = None
 ) -> list[str]:
@@ -31,6 +42,7 @@ def missing_additive_schema(
     schema_objects = (
         *fleet_hub_events.SCHEMA_OBJECTS,
         *fleet_ci_schema.LOCAL_GATE_SCHEMA_OBJECTS,
+        ("table", "fleet_master_roster_revisions", MASTER_ROSTER_DDL),
     )
     absent = [(kind, name, ddl) for kind, name, ddl in schema_objects if (kind, name) not in existing]
     missing = [ddl for kind, _, ddl in absent if kind == "table"]

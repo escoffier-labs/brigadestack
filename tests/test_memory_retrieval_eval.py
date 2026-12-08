@@ -13,6 +13,7 @@ from brigade.memory_retrieval_eval import DEFAULT_FIXTURE_ROOT, run_eval
 from brigade.memory_retrieval_eval import __main__ as eval_main
 from brigade.memory_retrieval_eval.adapters import bm25_adapter, grep_adapter, substring_adapter, tokenize
 from brigade.memory_retrieval_eval.corpus import CardDoc, load_cards, load_queries, validate_gold
+from brigade.memory_retrieval_eval.harness import DEFAULT_ADAPTERS, KNOWN_ADAPTERS
 from brigade.memory_retrieval_eval.metrics import (
     ceiling_for_queries,
     first_gold_rank,
@@ -86,6 +87,32 @@ def test_explicit_card_id_resolves_legacy_fixture_gold_alias(tmp_path: Path):
     report = run_eval(fixture_root=tmp_path, adapters=["current", "grep"])
     assert report["adapters"]["current"]["overall"]["hit_rate"] == 1.0
     assert report["adapters"]["grep"]["overall"]["hit_rate"] == 1.0
+
+
+def test_bm25_split_is_opt_in():
+    assert "bm25-split" in KNOWN_ADAPTERS
+    assert "bm25-split" not in DEFAULT_ADAPTERS
+
+
+def test_bm25_split_ranks_identifier_parts_and_keeps_literal_fallback(tmp_path: Path):
+    cards = tmp_path / "memory" / "cards"
+    cards.mkdir(parents=True)
+    cards.joinpath("retry.md").write_text("---\ntitle: Limits\n---\nretry_budget: maxBackoff\n")
+    (tmp_path / "queries.json").write_text(
+        json.dumps(
+            {
+                "k": 1,
+                "queries": [
+                    {"id": "parts", "query": "retry budget max backoff", "gold": ["retry"]},
+                    {"id": "literal", "query": ":", "gold": ["retry"]},
+                ],
+            }
+        )
+    )
+
+    report = run_eval(fixture_root=tmp_path, adapters=["bm25", "bm25-split"])
+    assert report["adapters"]["bm25"]["overall"]["hit_rate"] == 0.5
+    assert report["adapters"]["bm25-split"]["overall"]["hit_rate"] == 1.0
 
 
 def test_paraphrase_slice_is_harder_than_exact_for_baselines():
@@ -657,3 +684,9 @@ def test_reviewed_proposal_actual_current_retrieval(tmp_path, workflow):
             api.apply_payload(target=tmp_path, proposal_id=proposal["id"], digest=proposal["digest"])
     assert search("juniper maple cedar", 10) == before
     assert {p: (tmp_path / p).read_bytes() for p in raw_before} == raw_before
+
+
+def test_bm25f_adapters_are_opt_in():
+    names = {"bm25f", "bm25f-split"}
+    assert names <= KNOWN_ADAPTERS
+    assert names.isdisjoint(DEFAULT_ADAPTERS)

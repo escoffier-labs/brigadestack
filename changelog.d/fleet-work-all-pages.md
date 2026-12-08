@@ -1,1 +1,0 @@
-- Add bounded `brigade fleet work list --all-pages` pagination with truncation reporting and a cursor to resume.

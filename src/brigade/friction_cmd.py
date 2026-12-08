@@ -385,6 +385,44 @@ def _scan_file(path: Path, *, max_line_length: int = 5000) -> list[Match]:
     return matches
 
 
+LEARNING_ENTRY_RE = re.compile(r"^## \[[A-Za-z0-9][^\]\n]*\]")
+LEARNING_SUBSECTION_RE = re.compile(r"^#{3,6} ")
+LEARNING_STATUS_RE = re.compile(r"^\*\*Status\*\*:[ \t]*([A-Za-z_]+)[ \t]*$")
+
+
+def _skipped_learning_lines(path: Path) -> set[int]:
+    """Return line numbers of resolved entries in a `.learnings/*.md` file."""
+    if path.parent.name != ".learnings" or path.suffix != ".md":
+        return set()
+    try:
+        with path.open("r", encoding="utf-8", errors="ignore") as handle:
+            lines = [raw.rstrip("\r\n") for raw in handle]
+    except OSError:
+        return set()
+    starts = [i for i, line in enumerate(lines) if LEARNING_ENTRY_RE.match(line)]
+    if not starts:
+        return set()
+    skipped: set[int] = set()
+    for start in starts:
+        # An entry ends at the next entry header or any other top-level heading,
+        # so text under a plain `# ` or `## ` heading is never hidden.
+        end = len(lines)
+        for index in range(start + 1, len(lines)):
+            line = lines[index]
+            if LEARNING_ENTRY_RE.match(line) or line.startswith(("# ", "## ")):
+                end = index
+                break
+        status = None
+        for line in lines[start + 1 : end]:
+            if LEARNING_SUBSECTION_RE.match(line):
+                break
+            if status is None and (found := LEARNING_STATUS_RE.match(line)):
+                status = found.group(1).lower()
+        if status == "resolved":
+            skipped.update(range(start + 1, end + 1))
+    return skipped
+
+
 def _is_verify_receipt(path: Path) -> bool:
     return path.name == "receipt.json" and "verify-runs" in path.parts
 
@@ -863,8 +901,9 @@ def scan_payload(
         reject_as_historical = resolved_path in successful_verify_logs
         damp_prose = _should_damp_prose(path)
         matches = _scan_file(path)
+        skipped_lines = _skipped_learning_lines(path)
         for match in matches:
-            if reject_as_historical:
+            if reject_as_historical or match.line_number in skipped_lines:
                 dispositions["regex"]["rejected"] += 1
                 rejected_noise += 1
                 continue

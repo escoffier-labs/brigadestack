@@ -1,0 +1,11 @@
+[
+  {"id":"inbox-cutover","query":"After moving notification delivery bookmarks into buckets, can we discard the old copy as soon as both files agree?"},
+  {"id":"handoff-hardlink","query":"Should collecting handoffs consume a second filename when it points to the same regular file that Git protects?"},
+  {"id":"route-observation","query":"Can a higher hazard score in the route receipt change the seat that actually takes the request?"},
+  {"id":"new-scope-replay","query":"When a replica gains access to an older collection, where should replay pick up if other collections are already caught up?"},
+  {"id":"windows-release","query":"If a Windows job finishes after another process has taken its place, how do we keep it from cleaning up the replacement job's record?"},
+  {"id":"page-token","query":"Can I resume a list using a continuation issued for a different listing or visibility setting?"},
+  {"id":"connector-retry","query":"If the connector gets gibberish back after asking the worker service to start a job, can it assume nothing ran and resend?"},
+  {"id":"receipt-timeout","query":"What should the next unattended evidence import do after the ledger repeatedly takes too long?"},
+  {"id":"denied-only","query":"What color label does the sealed orchestra use for its midnight exception?"}
+]

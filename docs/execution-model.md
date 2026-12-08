@@ -58,6 +58,27 @@ for later use.
 The Grok Bot `t3-dispatch` pack, an earlier front end for `t3-fleet`, is retired
 in 0.32.0 (retirement notice (historical `grokbot-t3-dispatch.md` in git history)).
 
+## How `brigade run` proceeds
+
+A standard `brigade run` records Git state, builds a deterministic route brief from task text and changed paths, and lets the orchestrator plan and synthesize worker stages. Brigade checks for drift between steps, and any isolation breach of the parent worktree fails the run. Run artifacts and the final `run.json` receipt live under `.brigade/runs/`.
+
+```mermaid
+flowchart TD
+    A["Operator or agent runs brigade run"] --> B["Preflight: record Git state"]
+    B --> C["Route brief names the stages<br/>the plan must cover, no model call"]
+    C --> S["Probe seat health and route<br/>unhealthy seats to fallbacks"]
+    S --> D["Orchestrator plans worker<br/>assignments by stage"]
+    D --> E["Worker seats run stage by stage<br/>within any declared run budget"]
+    E --> F{"Branch, HEAD and<br/>isolation unchanged?"}
+    F -->|no| G["Run fails and records<br/>the failure phase"]
+    F -->|yes| H["Orchestrator synthesizes<br/>the worker results"]
+    H --> I["Final run receipt<br/>written to run.json"]
+```
+
+A worker-pinned run (`--worker`) skips planning. Every seat is still probed and recorded, but only the pinned worker and its declared fallbacks are health-gated. A batch run (`brigade run batch`) makes no planner call.
+
+See [route brief](route-brief.md) and [explicit task batches](run-batch.md).
+
 ## Scheduled memory application
 
 Two optional memory jobs can run on a schedule. Both need a care install to
@@ -229,8 +250,8 @@ separate Brigade stop subcommand for the foreground servers.
 | Run View | `brigade runs serve` | Ctrl+C in the serving terminal. | Reads existing run artifacts and streams events. It does not write a view receipt. |
 | Center | `BRIGADE_EXTRAS=1 brigade center serve` | Ctrl+C in the serving terminal. | Reads local status and activity records. It does not write a view receipt. |
 | Managed local tool runtime | `brigade tools runtime start <runtime-id>` | `brigade tools runtime stop <runtime-id>` | PID and runtime metadata under `.brigade/tools/runtime/`, with stdout and stderr logs. Configured paths can override the PID and log locations. Stop updates metadata. |
-| Memory MCP over stdio | `brigade memory serve-mcp --stdio` | The MCP host closes stdin or terminates its child. Ctrl+C also stops an interactive process. | Read-only card responses over stdout. No per-read verification receipt. |
-| Memory MCP over HTTP | `brigade memory serve-mcp --http` | Ctrl+C, or stop the owning service. | Read-only card responses over loopback HTTP. No per-read verification receipt. |
+| Memory MCP over stdio | `brigade memory serve-mcp --stdio` | The MCP host closes stdin or terminates its child. Ctrl+C also stops an interactive process. | Card responses over stdout. `write_handoff` drafts a Memory Handoff and leaves canonical cards unchanged. No per-read verification receipt. |
+| Memory MCP over HTTP | `brigade memory serve-mcp --http` | Ctrl+C, or stop the owning service. | Card responses over loopback HTTP. `write_handoff` drafts a Memory Handoff and leaves canonical cards unchanged. No per-read verification receipt. |
 | Skills MCP over stdio | `brigade skills serve-mcp --stdio` | The MCP host closes stdin or terminates its child. Ctrl+C also stops an interactive process. | Read-only registry responses over stdout. No per-read verification receipt. |
 | Skills MCP over HTTP | `brigade skills serve-mcp --http` | Ctrl+C, or stop the owning service. | Read-only registry responses over loopback HTTP. No per-read verification receipt. |
 | Grok Bot MCP listener | `brigade run cloud grokbot serve --pack dot` or `--pack duet` | Ctrl+C, or stop the owning service. | Each pack records calls in its own state. Role instances and other pack ids were removed in 0.32.0 and exit 2. |
@@ -241,7 +262,7 @@ The shipped hub command is `brigade fleet serve`. The listener requires its
 configured credentials. Grok Bot listeners also require pack setup and
 Cloudflare Access configuration. They take no bearer. The HTTP memory and skills servers require
 `BRIGADE_MCP_HTTP_TOKEN`. See the Grok Bot operating guide (historical `grokbot-operating-guide.md` in git history)
-and [MCP transport guide](technical-guide.md#streamable-http-for-the-read-only-mcp-servers)
+and [MCP transport guide](technical-guide.md#streamable-http-for-the-mcp-servers)
 for setup. These commands do not enable every service during installation.
 
 Run dispatch watch under a service manager when it should survive terminal

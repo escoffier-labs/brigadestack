@@ -787,6 +787,16 @@ def _latest_run(snapshot: dict[str, Any], runs: list[dict[str, Any]]) -> dict[st
     return None
 
 
+def _confirmed_public(visibility: object) -> bool:
+    return visibility == "public"
+
+
+def repository_is_public(conn: sqlite3.Connection, repo: str) -> bool:
+    """Use the canonical CI repository state, regardless of the viewer's role."""
+    row = conn.execute("SELECT visibility FROM ci_repo_state WHERE repo=?", (repo_name(repo),)).fetchone()
+    return row is not None and _confirmed_public(row[0])
+
+
 def load_view(conn: sqlite3.Connection, *, operator: bool = False, now: str | None = None) -> dict[str, Any]:
     now = stamp(now)
     rows = []
@@ -795,7 +805,7 @@ def load_view(conn: sqlite3.Connection, *, operator: bool = False, now: str | No
         "WHERE (? OR visibility='public') ORDER BY repo LIMIT ?",
         (operator, MAX_REPOSITORIES),
     ):
-        if not operator and visibility != "public":
+        if not operator and not _confirmed_public(visibility):
             continue
         snapshot = json.loads(raw) if raw else {}
         runs = [
@@ -931,7 +941,7 @@ def work_plan(conn: sqlite3.Connection, *, operator: bool) -> dict[str, Any]:
         if _repository(name):
             name = repo_name(name)
             visibility = states.get(name, "unknown")
-            if operator or visibility == "public":
+            if operator or _confirmed_public(visibility):
                 rows[name] = {"repo": name, "visibility": visibility}
     requests = {
         refresh_key(r[0]): r[1]

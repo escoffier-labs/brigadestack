@@ -21,6 +21,7 @@ from brigade.fleet_deck_brands import (
     provider_brand,
 )
 
+from .fleet_center_links import validate_center_url
 from .fleet_event_freshness import observation_state
 from .fleet_t3_unknown import t3_session_gaps, unused_label
 from . import fleet_deck_shell, ui_theme, fleet_live_routing
@@ -307,7 +308,7 @@ class AuthorityState:
 
 @dataclass(frozen=True)
 class MachineState:
-    """One machine's observed capacity. Every field defaults to ``unknown``."""
+    """One machine's observed capacity and optional Center URL."""
 
     id: str
     os: str = UNKNOWN
@@ -320,6 +321,7 @@ class MachineState:
     eligible_queued_work: str = UNKNOWN
     unused_reason: str = UNKNOWN
     node_id: str = UNKNOWN
+    center_url: str | None = None
 
 
 @dataclass(frozen=True)
@@ -483,6 +485,8 @@ class DeckView:
     octopool_observation: OctopoolObservation | Mapping[str, object] | None = None
     session_breakdown: Mapping[str, tuple[tuple[str, int, int, int], ...]] = field(default_factory=dict)
     machine_pressure: Mapping[str, tuple[float | None, float | None]] = field(default_factory=dict)
+    # node id -> (T3 observer last success stamp, reason its session count is not trusted or None).
+    session_observers: Mapping[str, tuple[str | None, str | None]] = field(default_factory=dict)
 
 
 def resolve_config_path(flag_value: str | Path | None, environ: Mapping[str, str]) -> Path | None:
@@ -1052,15 +1056,17 @@ def octopool_observation_from_snapshot(raw: object) -> OctopoolObservation | Non
 
 
 def fetch_last_heard(conn: sqlite3.Connection, node_ids: Sequence[str]) -> dict[str, str]:
-    ids = sorted(set(node_ids))
-    if not ids:
-        return {}
-    placeholders = ",".join("?" for _ in ids)
-    rows = conn.execute(
-        f"SELECT node_id, MAX(received_at) FROM events WHERE node_id IN ({placeholders}) GROUP BY node_id",
-        ids,
-    ).fetchall()
-    return {row[0]: row[1] for row in rows}
+    # Seek the end of each node's receipt range in events_node_received.
+    # A run's highest sequence can have arrived before an older event.
+    last_heard = {}
+    for node_id in sorted(set(node_ids)):
+        row = conn.execute(
+            "SELECT received_at FROM events WHERE node_id = ? ORDER BY received_at DESC LIMIT 1",
+            (node_id,),
+        ).fetchone()
+        if row is not None:
+            last_heard[node_id] = row[0]
+    return last_heard
 
 
 def fetch_interactive_sessions(conn: sqlite3.Connection, *, now: datetime) -> list[dict[str, object]]:
@@ -1453,6 +1459,7 @@ def control_plane_from_snapshot(raw: Mapping[str, object] | None) -> ControlPlan
                 eligible_queued_work=_cp_text(item.get("eligible_queued_work")),
                 unused_reason=_cp_text(item.get("unused_reason")),
                 node_id=_cp_text(item.get("node_id")),
+                center_url=validate_center_url(item.get("center_url")),
             )
         )
 

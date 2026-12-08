@@ -338,7 +338,7 @@ func TestApplySearchIntegrityBatchesMultipleResults(t *testing.T) {
 	// #1202 contract change: eligible snippets are rebuilt from the verified
 	// item text, so the caller-supplied placeholder snippet is replaced for
 	// eligible hits and dropped for ineligible ones.
-	if err := applySearchIntegrityWithVerifiedSnippets(db, results, ""); err != nil {
+	if err := applySearchIntegrityWithVerifiedSnippets(db, results, "", false); err != nil {
 		t.Fatal(err)
 	}
 	if results[0].IntegrityMismatch || results[0].Snippet != "UNIQUE_BATCH_APPLY ok body" {

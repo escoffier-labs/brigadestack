@@ -532,7 +532,7 @@ def build_scorecards(target: Path) -> list[SubjectScorecard]:
     target = target.expanduser().resolve()
     grouped: dict[tuple[str, str, str], list[ReceiptAudit]] = defaultdict(list)
     receipts_by_path: dict[str, dict[str, Any]] = {}
-    # One observer per build: it memoises the API answers, so many receipts for one merged
+    # One observer per build: it memoizes the API answers, so many receipts for one merged
     # commit cost one lookup, and it fails quiet to "not observed". Display only (#2779).
     ci_observer = ci_attestation.CiObserver(target)
 

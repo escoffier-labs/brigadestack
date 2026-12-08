@@ -67,7 +67,7 @@ def tone(text: str) -> str:
 
 
 def pill(text: str, kind: str = "") -> str:
-    """A small status pill. Colour follows the status word unless *kind* (warn/ok/muted) is given."""
+    """A small status pill. Color follows the status word unless *kind* (warn/ok/muted) is given."""
     return (
         f'<span class="pill pill--{kind if kind in {"warn", "ok", "muted"} else tone(text)}">{html.escape(text)}</span>'
     )
@@ -316,10 +316,12 @@ dl.fields dd { margin:0; min-width:0; text-align:right; font-size:13px; white-sp
 .resource-bars { margin-top:6px; }
 .resource-bars span { font-size:11px; }
 .resource-bars progress { display:block; width:100%; height:4px; margin:2px 0 6px; border:0; accent-color:var(--working); }
-.resource-bars progress.capacity-bar { accent-color:var(--idle); }
+.resource-bars .resource-note { display:block; }
+.resource-bars progress.load-bar--high { accent-color:var(--signal); }
 .resource-bars progress::-webkit-progress-bar { background:var(--bar-track); }
 .resource-bars progress::-webkit-progress-value { background:var(--working); }
-.resource-bars progress.capacity-bar::-webkit-progress-value { background:var(--idle); }
+.resource-bars progress.load-bar--high::-webkit-progress-value { background:var(--signal); }
+.resource-bars progress.load-bar--high::-moz-progress-bar { background:var(--signal); }
 .overview-machines { min-width:0; border:1px solid var(--line); border-radius:8px; padding:0 16px 4px; }
 .overview-machines > header { display:flex; align-items:center; justify-content:space-between; gap:12px; padding:12px 0; }
 .overview-machines h2 { margin:0; font-size:14px; }

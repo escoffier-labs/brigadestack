@@ -390,7 +390,7 @@ async function main() {
     assert.equal(metadata.sourceCommit,expectedPackagingSha,'artifact packaging commit must equal expected packaging SHA (default GITHUB_SHA)');
     const verifier=createVerifier(npmCli,path.join(root,'provenance-tuf'));
     for(const artifact of metadata.artifacts) {
-      const expected=archiveIdentity(archiveRepositoryUrl,metadata.sourceCommit,artifact.name,runtime.version,verifier);
+      const expected=archiveIdentity(archiveRepositoryUrl,metadata.sourceCommit,artifact.name,runtime.version,verifier,metadata.sourceRef);
       let visible=false;
       for(const delay of [0,1000,2000,4000,8000]) {
         if(delay) await new Promise(resolve=>setTimeout(resolve,delay));

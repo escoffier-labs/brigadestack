@@ -2,7 +2,17 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping
+
+_MAX_DIAGNOSTIC_LENGTH = 128
+_IDENTIFIER = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")
+_MODEL_LABEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9_. -]*")
+_DIAGNOSTIC_STATES = {
+    "login_status": frozenset({"authenticated", "unauthenticated", "verification-required", "quota-exhausted"}),
+    "mode": frozenset({"deep-research", "standard", "chat"}),
+    "collector_status": frozenset({"available", "missing"}),
+}
 
 
 def project(raw: object, *, lane: str, requested_model: str | None = None) -> dict[str, object]:
@@ -47,7 +57,21 @@ def project(raw: object, *, lane: str, requested_model: str | None = None) -> di
     status = "resumable" if evidence.get("status") == "resumable" else "ready"
     if blocker is not None:
         status = "unverified" if blocker == "missing-readiness-evidence" else "blocked"
-    return {**evidence, "status": status, "blocker": blocker}
+
+    # Readiness uses the original evidence. Diagnostics use configured labels,
+    # fixed probe states and presence flags for opaque resume values.
+    diagnostics: dict[str, object] = {"status": status, "blocker": blocker}
+    for key, allowed in _DIAGNOSTIC_STATES.items():
+        value = evidence.get(key)
+        if isinstance(value, str) and len(value) <= _MAX_DIAGNOSTIC_LENGTH and value in allowed:
+            diagnostics[key] = value
+    for key, value, pattern in (("lane", lane, _IDENTIFIER), ("model", requested_model, _MODEL_LABEL)):
+        if isinstance(value, str) and len(value) <= _MAX_DIAGNOSTIC_LENGTH and pattern.fullmatch(value):
+            diagnostics[key] = value
+    if evidence.get("status") == "resumable":
+        diagnostics["session_ref_present"] = _nonempty_string(evidence.get("session_ref"))
+        diagnostics["output_receipt_present"] = _nonempty_string(evidence.get("output_receipt"))
+    return diagnostics
 
 
 def _nonempty_string(value: object) -> bool:

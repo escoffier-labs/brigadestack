@@ -9,19 +9,29 @@ import html
 import re
 import http.client
 import json
+import runpy
 import sys
 import threading
+import uuid
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from types import SimpleNamespace
 from urllib.parse import parse_qs, urlencode, urlsplit
 
 import pytest
 
 from brigade import (
+    fleet_center_links,
     fleet_client,
+    fleet_client_policy,
     fleet_dashboard,
+    fleet_deck_pages_http,
     fleet_hub,
     fleet_hub_grokbot,
     fleet_hub_http,
+    fleet_hub_policy,
+    fleet_hub_routing,
     fleet_hub_sessions,
     fleet_hub_status,
 )
@@ -95,6 +105,237 @@ def _seed(hub) -> None:
     claim = {"action": "acquire", "target": "repo-a", "node_id": NODE_B, "holder": HOLDER_TOKEN, "conductor": "orch"}
     status, _headers, text = _request(hub, "POST", "/claims", headers=_bearer(), body=claim)
     assert status == 200, text
+
+
+def test_machine_center_link_round_trips_through_telemetry(hub, tmp_path, monkeypatch, capsys):
+    _seed(hub)
+    with closing(fleet_hub.open_db(hub[2])) as conn:
+        _, token = fleet_hub.add_node(conn, NODE_A, "worker-a")
+        fleet_hub_policy.save_policy(
+            conn,
+            {
+                "schema": "brigade.fleet_policy.v1",
+                "machines": {"worker-a": {"os": "linux", "node_id": NODE_A, "concurrency": 1}},
+            },
+            expected_version=1,
+            actor="fixture",
+            reason="test machine telemetry",
+        )
+    monkeypatch.setenv("BRIGADE_HOME", str(tmp_path / ".brigade"))
+    monkeypatch.setenv("BRIGADE_FLEET_HUB_URL", f"http://{hub[0]}:{hub[1]}")
+    monkeypatch.setenv("BRIGADE_FLEET_NODE_TOKEN", token)
+    publisher = runpy.run_path(str(Path(__file__).resolve().parents[1] / "ops/fleet-telemetry/fleet-telemetry-publish"))
+    publish = publisher["_publish_machine"]
+    monkeypatch.setitem(publish.__globals__, "BRIGADE", sys.executable)
+    # Run the producer's normal CLI calls with the Python under test.
+    original_run = publish.__globals__["subprocess"].run
+    monkeypatch.setitem(
+        publish.__globals__,
+        "subprocess",
+        SimpleNamespace(run=lambda argv, **kw: original_run([argv[0], "-m", "brigade", *argv[1:]], **kw)),
+    )
+    monkeypatch.setitem(publish.__globals__, "_load_fields", lambda _: {"load": 0.1, "status": "available"})
+    identity_path = tmp_path / ".brigade" / "node.toml"
+    identity_path.parent.mkdir()
+    identity = f'node_id = "{NODE_A}"\nhostname = "worker-a"\nplatform = "linux"\n'
+    url = 'https://center.example.invalid/ui/&"'
+    link = f'<a href="{html.escape(url, quote=True)}">Open Center</a>'
+
+    def publish_url(value):
+        identity_path.write_text(identity + (f"center_url = {json.dumps(value)}\n" if value is not None else ""))
+        capsys.readouterr()
+        assert publish(dry_run=True) == 0
+        preview = json.loads(capsys.readouterr().out)
+        if value == url:
+            assert preview["center_url"] == url
+        else:
+            assert "center_url" not in preview
+        assert publish(dry_run=False) == 0
+
+    def read(path):
+        status, _, body = _request(hub, "GET", path, headers=_bearer())
+        assert status == 200, body
+        return body
+
+    publish_url(url)
+    status = json.loads(read("/policy/status"))
+    stamp = status["machines"][0]["last_observed_at"]
+    assert "center_url" not in status["machines"][0]
+    board = read("/view/machines")
+    assert board.count(link) == 1
+    assert re.search(rf'data-node="{NODE_A}">[^\n]*{re.escape(link)}', board)
+    code, _, browser_board = _request(hub, "GET", "/view/machines", headers={"Cookie": _login_cookie(hub)})
+    assert code == 200 and browser_board.count(link) == 1
+    assert "Open Center" not in read("/view/repos")
+
+    report = {
+        "action": "telemetry-observe",
+        "node_id": NODE_A,
+        "observed_at": stamp,
+        "status": "available",
+        "load": 0.1,
+        "credential_state": "ok",
+        "usable_seats": [],
+        "center_url": url,
+    }
+    headers = _bearer({"Authorization": f"Bearer {token}"})
+    code, _, response = _request(hub, "POST", "/policy", headers=headers, body=report)
+    assert code == 200 and not json.loads(response)["ignored"]
+    code, _, response = _request(hub, "POST", "/policy", headers=headers, body=report | {"center_url": None})
+    assert code == 409 and "telemetry-conflict" in response
+    assert link in read("/view/machines")
+
+    publish_url(None)
+    assert "center_url" not in json.loads(read("/policy/status"))["machines"][0]
+    assert "Open Center" not in read("/view/machines")
+
+    code, _, response = _request(hub, "POST", "/policy", headers=headers, body=report)
+    assert code == 200 and json.loads(response)["ignored"]
+    assert "Open Center" not in read("/view/machines")
+
+    publish_url(url)
+    report.update(observed_at=datetime.now(timezone.utc).isoformat(), center_url="javascript:unsafe")
+    code, _, response = _request(hub, "POST", "/policy", headers=headers, body=report)
+    assert code == 200 and "javascript" not in response
+    assert "Open Center" not in read("/view/machines")
+    assert "center_url" not in json.loads(read("/policy/status"))["machines"][0]
+
+    publish_url(url)
+    publish_url("https://user:secret@center.example.invalid/")
+    assert "Open Center" not in read("/view/machines")
+
+    publish_url(url)
+    # Simulate a rollback Hub that updates only the shared telemetry row.
+    with closing(fleet_hub.open_db(hub[2])) as conn:
+        conn.execute(
+            "UPDATE fleet_machine_telemetry SET observed_at=?, observed_id=? WHERE node_id=?",
+            (datetime.now(timezone.utc).isoformat(), "obs-newer-legacy", NODE_A),
+        )
+        conn.commit()
+    assert "Open Center" not in read("/view/machines")
+    assert "center_url" not in json.loads(read("/policy/status"))["machines"][0]
+
+
+def test_policy_status_wire_ignores_max_length_center_urls(hub, tmp_path, monkeypatch):
+    machine_ids = {f"worker-{i:03d}": str(uuid.UUID(int=i, version=4)) for i in range(256)}
+    observed_at = datetime.now(timezone.utc).isoformat()
+    prefix = "https://center.example.invalid/"
+    url = prefix.ljust(fleet_center_links.MAX_CENTER_URL_LENGTH, "a")
+    monkeypatch.setenv("BRIGADE_HOME", str(tmp_path / ".brigade"))
+    monkeypatch.setenv("BRIGADE_FLEET_HUB_URL", f"http://{hub[0]}:{hub[1]}")
+    with closing(fleet_hub.open_db(hub[2])) as conn:
+        token = None
+        for name, node_id in machine_ids.items():
+            _, token = fleet_hub.add_node(conn, node_id, name)
+        monkeypatch.setenv("BRIGADE_FLEET_NODE_TOKEN", token)
+        fleet_hub_policy.save_policy(
+            conn,
+            {
+                "schema": "brigade.fleet_policy.v1",
+                "machines": {
+                    name: {"os": "linux", "node_id": node_id, "concurrency": 1} for name, node_id in machine_ids.items()
+                },
+            },
+            expected_version=1,
+            actor="fixture",
+            reason="test status response size",
+        )
+        for node_id in machine_ids.values():
+            fleet_hub_routing.observe_machine(
+                conn,
+                {
+                    "node_id": node_id,
+                    "observed_at": observed_at,
+                    "status": "available",
+                    "credential_state": "ok",
+                    "usable_seats": [],
+                },
+                node_id,
+            )
+
+        headers = _bearer({"Authorization": f"Bearer {token}"})
+        code, _, baseline = _request(hub, "GET", "/policy/status", headers=headers)
+        assert code == 200
+        parsed = fleet_client_policy.status_policy()
+        assert parsed == json.loads(baseline)
+        assert {row["id"]: row["node_id"] for row in parsed["machines"]} == machine_ids
+
+        # Attach URLs to the recorded observations so every telemetry field is identical.
+        with conn:
+            for node_id, observed_id in conn.execute("SELECT node_id, observed_id FROM fleet_machine_telemetry"):
+                fleet_hub_status.store_machine_center_url(conn, node_id, observed_id, url)
+        assert fleet_hub_status.machine_center_urls(conn, set(machine_ids.values())) == dict.fromkeys(
+            machine_ids.values(), url
+        )
+
+        code, _, with_links = _request(hub, "GET", "/policy/status", headers=headers)
+        assert code == 200
+        sizes = f"without URLs: {len(baseline.encode())} bytes, with URLs: {len(with_links.encode())} bytes"
+        try:
+            with_links_parsed = fleet_client_policy.status_policy()
+        except fleet_client_policy.FleetPolicyClientError as exc:
+            pytest.fail(f"{sizes}. Bounded client: {exc}")
+        assert len(with_links.encode()) == len(baseline.encode()), sizes
+        assert with_links == baseline
+        assert with_links_parsed == parsed
+        assert all("center_url" not in row for row in with_links_parsed["machines"])
+        print(sizes)
+
+
+def test_deck_reads_center_url_and_telemetry_in_one_snapshot(hub, monkeypatch):
+    now = datetime.now(timezone.utc)
+    before = {
+        "node_id": NODE_A,
+        "observed_at": now.isoformat(),
+        "status": "available",
+        "credential_state": "ok",
+        "usable_seats": [],
+    }
+    after = before | {"observed_at": (now + timedelta(seconds=1)).isoformat()}
+    before["center_url"] = "https://center.example.invalid/"
+    with closing(fleet_hub.open_db(hub[2])) as conn:
+        fleet_hub.add_node(conn, NODE_A, "worker-a")
+        fleet_hub_policy.save_policy(
+            conn,
+            {
+                "schema": "brigade.fleet_policy.v1",
+                "machines": {"worker-a": {"os": "linux", "node_id": NODE_A, "concurrency": 1}},
+            },
+            expected_version=1,
+            actor="fixture",
+            reason="test machine telemetry",
+        )
+        fleet_hub_routing.observe_machine(conn, before, NODE_A)
+
+    read_links = fleet_hub_routing.machine_center_urls
+
+    def read_links_then_clear(conn, node_ids):
+        urls = read_links(conn, node_ids)
+        # Commit on another connection after the URL read and before the telemetry read.
+        with closing(fleet_hub.open_db(hub[2])) as writer:
+            assert not fleet_hub_routing.observe_machine(writer, after, NODE_A)["ignored"]
+        return urls
+
+    with monkeypatch.context() as patch:
+        patch.setattr(fleet_hub_routing, "machine_center_urls", read_links_then_clear)
+        code, _, body = _request(hub, "GET", "/policy/status", headers=_bearer())
+        assert code == 200, body
+        wire_machine = json.loads(body)["machines"][0]
+        assert wire_machine["last_observed_at"] == before["observed_at"]
+        assert "center_url" not in wire_machine
+        with closing(fleet_hub.open_db(hub[2])) as reader:
+            machine = fleet_deck_pages_http.control_plane_from_hub(reader).machines[0]
+    assert (machine.last_observed_at, machine.center_url) == (before["observed_at"], before["center_url"])
+
+    with closing(fleet_hub.open_db(hub[2])) as reader:
+        machine = fleet_deck_pages_http.control_plane_from_hub(reader).machines[0]
+    assert (machine.last_observed_at, machine.center_url) == (after["observed_at"], None)
+
+    code, _, body = _request(hub, "GET", "/policy/status", headers=_bearer())
+    assert code == 200, body
+    machine = json.loads(body)["machines"][0]
+    assert machine["last_observed_at"] == after["observed_at"]
+    assert "center_url" not in machine
 
 
 def _insert_grokbot_job(conn, *, job_id: str, state: str, lease_expires_at: str) -> None:

@@ -1,0 +1,163 @@
+{
+  "revision":"5a070107858300428ded679d0a237c20c1b67daa",
+  "scope":"public",
+  "files":[
+    {"path":"src/brigade/fleet_inbox_delivery.py","area":"delivery","scope":"public"},
+    {"path":"src/brigade/fleet_hub_messages.py","area":"delivery","scope":"public"},
+    {"path":"src/brigade/ingest.py","area":"ingest","scope":"public"},
+    {"path":"src/brigade/handoff_case_probe.py","area":"ingest","scope":"public"},
+    {"path":"src/brigade/route_receipts.py","area":"routing","scope":"public"},
+    {"path":"src/brigade/route_policy.py","area":"routing","scope":"public"},
+    {"path":"src/brigade/memory_hub_sync.py","area":"replica","scope":"public"},
+    {"path":"src/brigade/memory_hub_store.py","area":"replica","scope":"public"},
+    {"path":"src/brigade/runguard_release.py","area":"locks","scope":"public"},
+    {"path":"src/brigade/runguard.py","area":"locks","scope":"public"},
+    {"path":"src/brigade/fleet_hub_read_paging.py","area":"paging","scope":"public"},
+    {"path":"src/brigade/fleet_client_read_pages.py","area":"paging","scope":"public"},
+    {"path":"src/brigade/grokbot_t3/fleet.py","area":"connector","scope":"public"},
+    {"path":"src/brigade/dot/fleet_runner.py","area":"connector","scope":"public"},
+    {"path":"src/brigade/dot/adapter.py","area":"connector","scope":"sealed"},
+    {"path":"src/brigade/receipt_replay.py","area":"evidence","scope":"public"},
+    {"path":"src/brigade/evidence_cmd.py","area":"evidence","scope":"public"}
+  ],
+  "cards":[
+    {
+      "id":"shard-recovery",
+      "scope":"public",
+      "title":"Crash consistency across cursor layouts",
+      "decision":"Treat the legacy cursor as a recovery copy. Republish and sync the shard and its directory entry before unlinking the root copy, even if the bytes match.",
+      "area":"delivery","symbol":"_migrate_under_flat_lock"
+    },
+    {
+      "id":"indexed-alias",
+      "scope":"public",
+      "title":"Protect indexed handoff aliases",
+      "decision":"An untracked hardlink to an indexed regular file remains a protected alias. Skip ingest and archival for that name.",
+      "area":"ingest","symbol":"_is_tracked",
+      "stored":{"path":"src/brigade/ingest.py","symbol":"_is_tracked","line":1849}
+    },
+    {
+      "id":"shadow-band",
+      "scope":"public",
+      "title":"Advisory routing telemetry",
+      "decision":"Persist the shadow risk band and its supporting signals in the route receipt. The observation does not change seat selection.",
+      "area":"routing","symbol":"route_decision_payload"
+    },
+    {
+      "id":"collection-history",
+      "scope":"public",
+      "title":"Scope-specific replica watermarks",
+      "decision":"Backfill a newly readable collection without prior coverage from the beginning. Seek at the minimum of the readable scopes' watermarks and ignore events already applied in each scope.",
+      "area":"replica","symbol":"_follow"
+    },
+    {
+      "id":"lock-replacement",
+      "scope":"public",
+      "title":"Release under the Windows stale recovery gate",
+      "decision":"Hold the recovery gate and verify the file identity and owner token again. If another holder has replaced the lock, leave its metadata alone.",
+      "area":"locks","symbol":"_release_once",
+      "stored":{"path":"src/brigade/runguard_release.py","symbol":"_release_once","line":121}
+    },
+    {
+      "id":"cursor-binding",
+      "scope":"public",
+      "title":"Bind keyset cursors to the issuing view",
+      "decision":"The cursor's endpoint and visibility setting are authenticated. Reject continuation when either differs from the active listing.",
+      "area":"paging","symbol":"decode_cursor",
+      "stored":{"path":"src/brigade/fleet_hub_read_paging.py","symbol":"decode_cursor","line":54}
+    },
+    {
+      "id":"ambiguous-submit",
+      "scope":"public",
+      "title":"Preserve ambiguous connector side effects",
+      "decision":"An untrustworthy response is a protocol error and whether the submit ran is unknown. Establish the outcome before retrying.",
+      "area":"connector","symbol":"FleetRunner.call",
+      "stored":{"path":"src/brigade/grokbot_t3/fleet.py","symbol":"FleetRunner.call","line":75}
+    },
+    {
+      "id":"replay-backoff",
+      "scope":"public",
+      "title":"Adaptive evidence replay after timeouts",
+      "decision":"Record a cooldown with a bounded increase for repeated timeouts in the same streak. Halve the next batch, with a minimum of one.",
+      "area":"evidence","symbol":"record_replay",
+      "stored":{"path":"src/brigade/receipt_replay.py","symbol":"skipped_index","line":139}
+    },
+    {
+      "id":"cursor-pruning",
+      "scope":"public",
+      "title":"Age out notification delivery bookmarks",
+      "decision":"When pruning a notification shard, retain active delivery cursors across the message retention interval. Pruning is separate from migrating a legacy cursor.",
+      "area":"delivery","symbol":"retention_seconds"
+    },
+    {
+      "id":"changed-handoff",
+      "scope":"public",
+      "title":"Handoff file changed during collection",
+      "decision":"If a handoff's bytes change after reading, leave the changed copy pending for another ingest and do not record its digest as handled.",
+      "area":"ingest","symbol":"ingest_into"
+    },
+    {
+      "id":"routing-policy",
+      "scope":"public",
+      "title":"Routing authority for an already classified skill",
+      "decision":"Apply the configured rollout authority for the learning band of the skill. A suggested assignment and one that may make deterministic changes have different authority.",
+      "area":"routing","symbol":"route_authority_for_band"
+    },
+    {
+      "id":"replica-revoke",
+      "scope":"public",
+      "title":"Replica cleanup after losing collection access",
+      "decision":"Drop locally replicated cards and backfill state for scopes the credential is no longer permitted to read.",
+      "area":"replica","symbol":"_refuse_scope"
+    },
+    {
+      "id":"posix-release",
+      "scope":"public",
+      "title":"POSIX release when the original file vanished",
+      "decision":"Compare device and inode to the original holder before renaming its lock. If stat fails or the identity changed, return.",
+      "area":"locks","symbol":"_release_posix_lock"
+    },
+    {
+      "id":"list-page-size",
+      "scope":"public",
+      "title":"Cap the size of a result page",
+      "decision":"Accept a single page-size value within the supported bounds. If unspecified, use the default page size.",
+      "area":"paging","symbol":"page_size"
+    },
+    {
+      "id":"connector-wait",
+      "scope":"public",
+      "title":"Wait for an existing connector request",
+      "decision":"The wait call sends the existing request identifier and a timeout. It does not launch a second worker.",
+      "area":"connector","symbol":"FleetRunner.wait",
+      "stored":{"path":"src/brigade/dot/adapter.py","symbol":"FleetRunner.wait","line":1}
+    },
+    {
+      "id":"replay-upgrade",
+      "scope":"public",
+      "title":"Receipt importing blocked by an outdated engine",
+      "decision":"Keep automatic evidence indexing paused for an incompatible engine. A change in engine identity clears the persisted block.",
+      "area":"evidence","symbol":"state_for_engine"
+    },
+    {
+      "id":"orchestra-decoy",
+      "scope":"public",
+      "title":"Synthetic orchestra schedule",
+      "decision":"The public orchestra schedule lists the concert times only."
+    },
+    {
+      "id":"sealed-orchestra",
+      "scope":"sealed",
+      "title":"Sealed orchestra midnight exception color label",
+      "decision":"The synthetic midnight exception uses the violet lantern label.",
+      "area":"connector","symbol":"FleetRunner.call"
+    },
+    {
+      "id":"sealed-page",
+      "scope":"sealed",
+      "title":"Resume list with continuation from a different listing or visibility setting",
+      "decision":"The synthetic sealed panel accepts any visibility setting for continuation.",
+      "area":"paging","symbol":"decode_cursor"
+    }
+  ]
+}

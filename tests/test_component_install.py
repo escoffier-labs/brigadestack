@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import builtins
 import hashlib
+import io
 import json
 import os
 import shlex
+import socket
 import ssl
 import subprocess
 import sys
@@ -1516,6 +1519,67 @@ def test_refused_pin_names_a_usable_cached_manifest(tmp_path, monkeypatch, capsy
         == 1
     )
     assert "does not match the package-pinned SHA-256" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("cache_entry", ["verified", "wrong-digest", "below-floor", "empty", "invalid-installed-state"])
+def test_direct_install_engine_repair_hint_uses_eligible_cache_without_side_effects(tmp_path, monkeypatch, cache_entry):
+    roots = resolve_roots(env=linux_env(tmp_path / "space here"), system="linux")
+    monkeypatch.setattr(brigade, "__version__", "0.34.0")
+    monkeypatch.setattr(component_install, "_is_direct_install", lambda: True)
+    monkeypatch.setattr(component_install.distribution, "is_npm", lambda: False)
+    monkeypatch.setattr(component_manifest, "platform_key", lambda: "linux-amd64")
+
+    version = "0.30.0" if cache_entry == "below-floor" else "0.32.0"
+    content = write_release_manifest(tmp_path / "release.json", brigade_version=version, target_commit="b" * 40)
+    digest = pin_test_release_manifest(monkeypatch, content, tag=f"v{version}", commit="b" * 40)
+    cached = Path(component_paths.verified_manifest_path(roots.cache_root, digest))
+    if cache_entry != "empty":
+        write_verified_cache(cached, payload=content + b" " if cache_entry == "wrong-digest" else content)
+    if cache_entry == "invalid-installed-state":
+        installed = Path(component_paths.installed_state_path(roots.data_root))
+        installed.parent.mkdir(parents=True, exist_ok=True)
+        installed.write_text("{", encoding="utf-8")
+
+    def forbid_side_effect(*_args, **_kwargs):
+        pytest.fail("repair hint attempted a network or filesystem mutation")
+
+    def read_only_open(opener):
+        def open_file(file, mode="r", *args, **kwargs):
+            if any(flag in mode for flag in "wax+"):
+                forbid_side_effect()
+            return opener(file, mode, *args, **kwargs)
+
+        return open_file
+
+    def read_only_os_open(path, flags, *args, **kwargs):
+        if flags & (os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_APPEND):
+            forbid_side_effect()
+        return os_open(path, flags, *args, **kwargs)
+
+    os_open = os.open
+    with monkeypatch.context() as guard:
+        for name in ("getaddrinfo", "create_connection"):
+            guard.setattr(socket, name, forbid_side_effect)
+        for name in ("connect", "connect_ex", "sendto"):
+            guard.setattr(socket.socket, name, forbid_side_effect)
+        guard.setattr(builtins, "open", read_only_open(builtins.open))
+        guard.setattr(io, "open", read_only_open(io.open))
+        guard.setattr(os, "open", read_only_os_open)
+        for name in ("mkdir", "unlink", "remove", "rmdir", "rename", "replace", "chmod"):
+            guard.setattr(os, name, forbid_side_effect)
+        hint = component_install.engine_repair_hint(roots)
+
+    if cache_entry == "verified":
+        argv = ["brigade", "setup", "--manifest", str(cached), "--allow-compatible-stable-manifest", "0.32.0"]
+        command = subprocess.list2cmdline(argv) if os.name == "nt" else shlex.join(argv)
+        assert f"`{command}`" in hint
+        assert "<verified manifest>" not in hint
+    elif cache_entry == "invalid-installed-state":
+        assert str(cached) not in hint
+        assert "installed engine state is invalid" in hint
+    else:
+        assert str(cached) not in hint
+        assert "docs/update-channels.md#saved-beta-pins-and-unreleased-builds" in hint
 
 
 def test_compatible_manifest_checks_publisher_metadata_before_install(tmp_path, monkeypatch, capsys):

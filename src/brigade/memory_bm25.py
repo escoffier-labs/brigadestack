@@ -10,6 +10,7 @@ lines and anchor suffixes, which are stored and shown but never searched
 (``ranking_text``).
 Query terms are deduplicated. Scores are rounded to ``SCORE_DIGITS`` decimals
 so near-identical cards still tie and callers can break ties by path.
+The opt-in eval tokenizer keeps whole tokens and also emits identifier parts.
 """
 
 from __future__ import annotations
@@ -18,7 +19,7 @@ import json
 import math
 import re
 from collections import Counter
-from collections.abc import Collection, Sequence
+from collections.abc import Callable, Collection, Iterator, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -34,6 +35,41 @@ _TOKEN_RE = re.compile(r"\w+")
 def tokenize(text: str) -> list[str]:
     """Lowercase word tokens; punctuation, hyphens, and slashes split words."""
     return _TOKEN_RE.findall(text.lower())
+
+
+def _case_parts(piece: str) -> Iterator[str]:
+    start = 0
+    for i in range(1, len(piece)):
+        previous, current = piece[i - 1], piece[i]
+        # A plural acronym (``APIs``, ``IDs``) keeps its final ``s``.
+        acronym_end = previous.isupper() and piece[i + 1 : i + 2].islower() and piece[i + 1 :] != "s"
+        if current.isupper() and (previous.islower() or acronym_end):
+            yield piece[start:i]
+            start = i
+    yield piece[start:]
+
+
+def tokenize_identifiers(text: str) -> list[str]:
+    """Keep baseline tokens and add underscore and case parts from original-case words.
+
+    Digits stay attached to neighboring letters and do not create a boundary.
+    """
+    lowered = text.lower()
+    offset = 0
+    tokens: list[str] = []
+    for match in _TOKEN_RE.finditer(text):
+        word = match[0]
+        start = match.start() + offset
+        # Map the original span into the fully lowercased text. A letter like İ
+        # can expand into multiple code points, and Greek sigma needs surrounding context.
+        offset += len(word.lower()) - len(word)
+        whole = lowered[start : match.end() + offset]
+        tokens.extend(_TOKEN_RE.findall(whole))
+        for piece in word.split("_"):
+            for part in _case_parts(piece):
+                if part and part != word and part.lower() != whole:
+                    tokens.extend(tokenize(part))
+    return tokens
 
 
 def _writer_lines(meta: str) -> list[str]:
@@ -137,7 +173,13 @@ class Bm25Index:
     postings: dict[str, tuple[list[int], list[int]]]
 
     @classmethod
-    def build(cls, texts: Sequence[str], vocabulary: Collection[str] | None = None) -> Bm25Index:
+    def build(
+        cls,
+        texts: Sequence[str],
+        vocabulary: Collection[str] | None = None,
+        *,
+        tokenizer: Callable[[str], list[str]] = tokenize,
+    ) -> Bm25Index:
         """Index ``texts``; with ``vocabulary``, keep postings for those terms only.
 
         Document lengths always cover every token, so scores for the kept terms
@@ -145,10 +187,11 @@ class Bm25Index:
         """
         postings: dict[str, tuple[list[int], list[int]]] = {}
         lengths: list[int] = []
+        terms = set(vocabulary) if vocabulary is not None else None
         for doc, text in enumerate(texts):
-            tokens = tokenize(text)
+            tokens = tokenizer(text)
             lengths.append(len(tokens))
-            counts = Counter(tokens)
+            counts = Counter(tokens if terms is None else filter(terms.__contains__, tokens))
             items = counts.items() if vocabulary is None else ((t, counts[t]) for t in vocabulary if t in counts)
             for term, freq in items:
                 entry = postings.get(term)
@@ -160,12 +203,12 @@ class Bm25Index:
         avg = total / len(lengths) if lengths else 0.0
         return cls(doc_count=len(lengths), doc_lengths=tuple(lengths), avg_length=avg, postings=postings)
 
-    def scores(self, query: str) -> dict[int, float]:
+    def scores(self, query: str, *, tokenizer: Callable[[str], list[str]] = tokenize) -> dict[int, float]:
         """Raw BM25 score per matching document index (unrounded, all > 0)."""
         n = self.doc_count
         avg = self.avg_length or 1.0
         out: dict[int, float] = {}
-        for term in dict.fromkeys(tokenize(query)):
+        for term in dict.fromkeys(tokenizer(query)):
             entry = self.postings.get(term)
             if entry is None:
                 continue

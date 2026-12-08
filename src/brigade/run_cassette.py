@@ -21,7 +21,7 @@ from uuid import uuid4
 
 from . import agents, config, dirfd, run_audit, run_events, run_journal, runguard, worker_events
 from . import run_cassette_store as store
-from .roster import Agent
+from .roster import SANDBOX_CHOICES, Agent
 from .run_checkpoint import MAX_JOURNAL_BYTES, MAX_JOURNAL_EVENTS
 
 if TYPE_CHECKING:
@@ -287,6 +287,8 @@ def record_result(
     projection_window: _ProjectionWindow | None = None,
     coordinator_prompt_sha256: str | None = None,
     policy_workspace: Path | None = None,
+    prompt_read_only: bool | None = None,
+    task_id: str | None = None,
 ) -> dict[str, Any] | None:
     """Best-effort recording. Failure stops recording, never the worker run."""
     policy_workspace = policy_workspace or workspace
@@ -313,6 +315,8 @@ def record_result(
             codex_transport=codex_transport,
             projection_window=projection_window or _ProjectionWindow(),
             coordinator_prompt_sha256=coordinator_prompt_sha256,
+            prompt_read_only=read_only if prompt_read_only is None else prompt_read_only,
+            task_id=task_id,
         )
     except Exception:
         _stop(run_dir, workspace)
@@ -337,6 +341,8 @@ def _record_result(
     codex_transport: str,
     projection_window: _ProjectionWindow,
     coordinator_prompt_sha256: str | None,
+    prompt_read_only: bool,
+    task_id: str | None,
 ) -> dict[str, Any] | None:
     from . import run_receipts
 
@@ -352,7 +358,7 @@ def _record_result(
         worker=agent.name,
         role=agent.role,
         task=task,
-        read_only=read_only,
+        read_only=prompt_read_only,
         skill_policy=run_meta.get("skill_route_policy"),
     )
     transport = result.transport or agent.transport
@@ -364,6 +370,8 @@ def _record_result(
             "model": agent.model,
             "reasoning": agent.reasoning,
             "sandbox": sandbox,
+            # The prompt fingerprint already covers read_only when no invocation override changes it.
+            **({"read_only": int(read_only)} if read_only != prompt_read_only else {}),
             "transport": agent.transport,
             **({"codex_transport": codex_transport} if agent.cli == "codex" else {}),
         },
@@ -443,6 +451,7 @@ def _record_result(
     if appserver:
         metadata["projection_status"] = projection_status
     blobs.append(("scrubbed", store.encode(metadata)))
+    requested_sandbox = sandbox if sandbox in SANDBOX_CHOICES else None
     manifest: dict[str, Any] = {
         "schema": SCHEMA,
         "schema_version": SCHEMA_VERSION,
@@ -450,10 +459,25 @@ def _record_result(
         "key": key,
         "coordinator_prompt_fingerprint": fingerprint,
         "full_prompt_sha256": hashlib.sha256(prompt.encode("utf-8")).hexdigest(),
+        "requested_read_only": read_only,
+        "requested_sandbox": requested_sandbox,
+        **({"task_id_sha256": hashlib.sha256(task_id.encode("utf-8")).hexdigest()} if task_id is not None else {}),
         **({"coordinator_prompt_sha256": coordinator_prompt_sha256} if coordinator_prompt_sha256 is not None else {}),
         "status": metadata["status"],
         "artifacts": [_reference(data, cls) for cls, data in blobs],
     }
+    # The standard Codex CLI applies an explicit sandbox option. Other adapters,
+    # custom commands, and the CLI's own default leave the applied mode unknown.
+    if (
+        observed
+        and result.ok
+        and transport in {"cli", "direct"}
+        and agent.cli == "codex"
+        and agent.command is None
+        and requested_sandbox is not None
+    ):
+        manifest["effective_sandbox"] = requested_sandbox
+        manifest["effective_read_only"] = requested_sandbox == "read-only"
     data = store.encode(manifest)
     blobs.append(("public-metadata", data))
     if sum(len(raw) for _, raw in blobs) > store.MAX_ENTRY_BYTES:
@@ -534,6 +558,9 @@ def dispatch_failure(
 class DispatchRecording:
     agent: Agent
     prompt: str | None = None
+    prompt_read_only: bool = False
+    read_only: bool = False
+    sandbox: str | None = None
 
 
 def dispatch_recorder(
@@ -542,8 +569,6 @@ def dispatch_recorder(
     roster: Roster,
     run_dir: Path | None,
     workspace: Path | None,
-    read_only: bool,
-    sandbox: str | None,
     transport: Callable[[Agent], str],
     codex_transport: str,
     coordinator_prompt_sha256: str | None,
@@ -557,12 +582,10 @@ def dispatch_recorder(
             lambda: resolve(assignment, prior_results, recording),
             run_dir=run_dir,
             workspace=workspace,
-            agent=lambda: recording.agent,
-            prompt=lambda: recording.prompt,
+            recording=recording,
             task=assignment.task,
-            transport=lambda: transport(recording.agent),
-            read_only=read_only,
-            sandbox=sandbox,
+            task_id=assignment.task_id,
+            transport=transport,
             codex_transport=codex_transport,
             coordinator_prompt_sha256=coordinator_prompt_sha256,
             policy_workspace=policy_workspace,
@@ -576,12 +599,10 @@ def record_dispatch_result(
     *,
     run_dir: Path | None,
     workspace: Path | None,
-    agent: Callable[[], Agent],
-    prompt: Callable[[], str | None],
+    recording: DispatchRecording,
     task: str,
-    transport: Callable[[], str],
-    read_only: bool,
-    sandbox: str | None,
+    task_id: str | None,
+    transport: Callable[[Agent], str],
     codex_transport: str = "exec",
     coordinator_prompt_sha256: str | None = None,
     policy_workspace: Path | None = None,
@@ -589,8 +610,8 @@ def record_dispatch_result(
     from .run_receipts import agent_result_from_worker
 
     def record(result: WorkerResult, window: _ProjectionWindow) -> None:
-        if run_dir is not None and (sent_prompt := prompt()) is not None:
-            recording_agent = agent()
+        if run_dir is not None and (sent_prompt := recording.prompt) is not None:
+            recording_agent = recording.agent
             if recording_agent.name != assigned_agent.name:
                 window.unavailable = True
             record_result(
@@ -600,16 +621,18 @@ def record_dispatch_result(
                 task=result.task,
                 prompt=sent_prompt,
                 result=agent_result_from_worker(result),
-                read_only=read_only,
-                sandbox=sandbox,
+                read_only=recording.read_only,
+                sandbox=recording.sandbox,
                 remote=result.remote is not None,
                 codex_transport=codex_transport,
                 projection_window=window,
                 coordinator_prompt_sha256=coordinator_prompt_sha256,
                 policy_workspace=policy_workspace,
+                prompt_read_only=recording.prompt_read_only,
+                task_id=task_id,
             )
 
-    assigned_agent = agent()
+    assigned_agent = recording.agent
     with _projection_window(run_dir, assigned_agent) as window:
         try:
             result = resolve()
@@ -617,7 +640,11 @@ def record_dispatch_result(
             try:
                 record(
                     dispatch_failure(
-                        exc, worker=assigned_agent.name, task=task, transport=transport(), requested_model=agent().model
+                        exc,
+                        worker=assigned_agent.name,
+                        task=task,
+                        transport=transport(recording.agent),
+                        requested_model=recording.agent.model,
                     ),
                     window,
                 )
@@ -671,7 +698,7 @@ def strip_for_export(run_dir: Path) -> None:
 
 
 def assert_export_safe(root: Path) -> None:
-    """Archive/evidence builders refuse bodies, even falsely labelled metadata."""
+    """Archive/evidence builders refuse bodies, even falsely labeled metadata."""
     try:
         with store.directory(root) as parent:
             if dirfd.child_names(parent, 1):

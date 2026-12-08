@@ -11,3 +11,8 @@
 
 # The ledger is compared byte for byte with a recomputed ledger, so no checkout may rewrite its line endings.
 /outcome-ledger/*.json text eol=lf
+
+# Extractor fingerprint digests hash fixture bytes, so Windows checkouts must keep LF.
+/engines/code-graph/tests/fixtures/fingerprint/** text eol=lf
+/engines/code-graph/tests/fixtures/python_recall/** text eol=lf
+/engines/code-graph/tests/fixtures/python_ast_recall.py text eol=lf

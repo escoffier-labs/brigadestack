@@ -14,9 +14,10 @@ the node is not reporting). The table is optional: it is created on the first re
 from __future__ import annotations
 
 import math
+import re
 import sqlite3
 from datetime import datetime, timedelta, timezone
-from typing import Any, Mapping
+from typing import Any, Iterable, Mapping, NamedTuple
 
 from . import fleet_hub_policy
 from .fleet_hub import FleetHubError, FleetHubForbidden
@@ -29,6 +30,10 @@ STALE_AFTER_SECONDS = 300
 SESSIONS_UNKNOWN = "sessions-unknown"
 T3_HEALTH_MISSING = "t3-health-missing"
 _FIELDS = frozenset({"node_id", "ok", "memory_used"})
+_PRESENCE_RECEIPT_STAMP = re.compile(
+    r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}"
+    r"(?:\.[0-9]+)?(?:Z|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])"
+)
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS fleet_t3_observations (
@@ -129,8 +134,33 @@ def _is_fresh(last_success: Any, moment: datetime, ttl: int) -> bool:
         success = _parse_stamp(last_success) if last_success is not None else None
     except (ValueError, TypeError, AttributeError):
         return False  # An unparseable or non-text stamp is as unknown as a missing one.
-    # Session rows are published before the health post, so at exactly ``ttl`` they have expired.
-    return success is not None and moment - success < timedelta(seconds=ttl)
+    return success is not None and _within_ttl(success, moment, ttl)
+
+
+def _within_ttl(stamp: datetime, moment: datetime, ttl: int) -> bool:
+    # At exactly the TTL, presence has expired.
+    return moment - stamp < timedelta(seconds=ttl)
+
+
+def presence_diagnostic(observed_at: object, *, now: datetime) -> dict[str, str]:
+    """Report freshness for one correlated presence fixture using the session TTL.
+
+    The fixture supplies a receipt timestamp with seconds and a Z or numeric
+    UTC offset. The caller supplies the evaluation time.
+    """
+    if now.utcoffset() is None:
+        raise ValueError("presence evaluation time must be timezone-aware")
+    stamp = None
+    if type(observed_at) is str and len(observed_at) <= 64 and _PRESENCE_RECEIPT_STAMP.fullmatch(observed_at):
+        try:
+            stamp = datetime.fromisoformat(observed_at)
+        except ValueError:
+            pass
+    if stamp is None or stamp > now:
+        return {"state": "unknown", "reason": "presence-time-unknown"}
+    if _within_ttl(stamp, now, STALE_AFTER_SECONDS):
+        return {"state": "fresh", "reason": "presence-observed"}
+    return {"state": "expired", "reason": "presence-expired"}
 
 
 def classify_nodes(
@@ -167,6 +197,78 @@ def sessions_unknown_reason(health: tuple[set[str], set[str]] | None, node_id: s
     if node_id not in health[0]:
         return T3_HEALTH_MISSING
     return None
+
+
+class ObserverReport(NamedTuple):
+    """One node's T3 observer evidence for the Deck: the last success stamp, trust, and memory reading."""
+
+    last_success_at: str | None
+    unknown_reason: str | None  # Why its session count is not trusted, or None when the observer is current.
+    memory: float | None  # Only for a current observer, so a reading never outlives the count beside it.
+
+
+def observer_reports(
+    conn: sqlite3.Connection, node_ids: Iterable[str], now: datetime | None = None, ttl: int = STALE_AFTER_SECONDS
+) -> dict[str, ObserverReport]:
+    """Pure read: observer evidence for exactly ``node_ids``, from one query on the caller's snapshot.
+
+    Trust uses the ``classify_nodes`` freshness rule and the ``sessions_unknown_reason`` mapping, so the
+    Deck and placement agree on whether a count is trusted. Reads only the named rows, never the whole
+    table. An unreadable table leaves every node ``sessions-unknown``. Never writes.
+    """
+    moment = now or _now()
+    nodes = sorted(set(node_ids))
+    rows: dict[str, tuple[Any, Any]] = {}
+    readable = True
+    if nodes:
+        marks = ",".join("?" * len(nodes))
+        for columns in ("node_id, last_success_at, memory_used", "node_id, last_success_at, NULL"):
+            try:
+                rows = {
+                    str(node): (success, memory)
+                    for node, success, memory in conn.execute(
+                        f"SELECT {columns} FROM fleet_t3_observations WHERE node_id IN ({marks})", nodes
+                    )
+                }
+                break
+            except sqlite3.OperationalError as exc:
+                if "no such table" in str(exc):
+                    break  # No node ever reported.
+                if "no such column" in str(exc):
+                    continue  # A table from before memory reporting.
+                readable = False
+                break
+            except sqlite3.Error:
+                readable = False
+                break
+    reports: dict[str, ObserverReport] = {}
+    for node in nodes:
+        if not readable:
+            reports[node] = ObserverReport(None, SESSIONS_UNKNOWN, None)
+            continue
+        if node not in rows:
+            reports[node] = ObserverReport(None, T3_HEALTH_MISSING, None)
+            continue
+        success, memory = rows[node]
+        stamp = success if isinstance(success, str) else None
+        if not _is_fresh(success, moment, ttl):
+            reports[node] = ObserverReport(stamp, SESSIONS_UNKNOWN, None)
+            continue
+        reading = float(memory) if type(memory) in (int, float) and math.isfinite(float(memory)) else None
+        reports[node] = ObserverReport(stamp, None, reading if reading is not None and 0.0 <= reading <= 1.0 else None)
+    return reports
+
+
+def health_from_reports(reports: Mapping[str, ObserverReport]) -> tuple[set[str], set[str]]:
+    """The ``classify_nodes`` shape (fresh, stale) for nodes ``observer_reports`` already read.
+
+    A node absent from ``reports`` is in neither set, which ``sessions_unknown_reason`` reads as
+    ``t3-health-missing``, exactly as it does for a node with no row. A caller that read only some nodes
+    must not present that reason for the others; the Deck relabels the machines it does not show.
+    """
+    fresh = {node for node, report in reports.items() if report.unknown_reason is None}
+    stale = {node for node, report in reports.items() if report.unknown_reason == SESSIONS_UNKNOWN}
+    return fresh, stale
 
 
 def memory_by_node(

@@ -29,7 +29,7 @@ class _ModuleAlias(ModuleType):
         super().__init__(alias_name, target.__doc__)
         object.__setattr__(self, "_target_module", target)
         object.__setattr__(self, "_call_name", call_name)
-        object.__setattr__(self, "_call_target", getattr(target, call_name) if call_name else None)
+        object.__setattr__(self, "_call_target", getattr(target, call_name, None) if call_name else None)
         self.__dict__.update(vars(target))
         self.__dict__["__name__"] = alias_name
         self.__dict__["__package__"] = __name__
@@ -48,9 +48,11 @@ class _ModuleAlias(ModuleType):
         call_name = self.__dict__.get("_call_name")
         if call_name is None:
             raise TypeError(f"module {self.__name__!r} is not callable")
-        call_target = getattr(self.__dict__["_target_module"], call_name)
-        if call_target is self:
+        call_target = getattr(self.__dict__["_target_module"], call_name, None)
+        if call_target is self or call_target is None:
             call_target = self.__dict__["_call_target"]
+        if call_target is None:
+            raise TypeError(f"module {self.__name__!r} is not callable")
         return call_target(*args, **kwargs)
 
 
@@ -59,7 +61,9 @@ def _facade_module(name: str) -> ModuleType:
     target = importlib.import_module(f"{__name__}.{target_name}")
     if target_name == name:
         return target
-    call_name = name if callable(getattr(target, name, None)) else None
+    # The callable may only land on the target after the facade syncs sibling
+    # modules (for example schema lives in candidate), so resolve it at call time.
+    call_name = name
     module = _ModuleAlias(f"{__name__}.{name}", target, call_name)
     sys.modules[f"{__name__}.{name}"] = module
     globals()[name] = module

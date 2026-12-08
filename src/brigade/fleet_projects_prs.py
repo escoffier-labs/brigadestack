@@ -79,7 +79,7 @@ def group_of(check: str, *, draft: bool, bot: bool) -> str:
 
 
 def collect(ci_view: Mapping[str, Any] | None, now: datetime) -> dict[str, Any]:
-    """Normalise the CI projection into display rows. Invalid repo names or numbers are skipped."""
+    """Normalize the CI projection into display rows. Invalid repo names or numbers are skipped."""
     rows: list[dict[str, Any]] = []
     incomplete: list[str] = []
     observed: list[datetime] = []
@@ -237,7 +237,7 @@ def _row(item: Mapping[str, Any], now: datetime) -> str:
 
 
 def label_css(rows: list[Mapping[str, Any]]) -> str:
-    """One class per validated colour. Inline styles are blocked by the page CSP."""
+    """One class per validated color. Inline styles are blocked by the page CSP."""
     colors = sorted({label["color"] for row in rows for label in row["labels"] if label["color"]})
     return "".join(f".pr-label.lc-{c}{{--lc:#{c}}}" for c in colors if _COLOR.fullmatch(c))
 

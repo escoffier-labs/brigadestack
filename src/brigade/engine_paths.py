@@ -11,7 +11,7 @@ set, then the canonical location for a new install.
 from __future__ import annotations
 
 import os
-from collections.abc import Iterator, Mapping
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -33,7 +33,6 @@ LEGACY_EVIDENCE_DB_NAME = "miseledger.db"
 EVIDENCE_MAC_KEY_NAME = "evidence-bundle-mac.key"
 EVIDENCE_CONFIG_NAME = "config.toml"
 CODE_GRAPH_ALLOW_UNSAFE_ROOT_ENV = "BRIGADE_CODE_GRAPH_ALLOW_UNSAFE_ROOT"
-LEGACY_REMOVAL_RELEASE = "v0.33.0"
 
 # A doctor row: (status, name, detail, scope). Status and scope use the doctor
 # module's string values; this module does not import doctor.
@@ -176,14 +175,6 @@ def _modified(path: Path) -> str:
     return f"modified {stamp.strftime('%Y-%m-%dT%H:%M:%SZ')}"
 
 
-def _legacy_variables() -> Iterator[tuple[str, str]]:
-    """Yield the legacy and canonical executable override pairs."""
-    from . import component_bins, component_manifest
-
-    for legacy, canonical in component_manifest.COMPONENT_FAMILIES.items():
-        yield component_bins.ENV_OVERRIDES[legacy], component_bins.ENV_OVERRIDES[canonical]
-
-
 def legacy_findings(target: Path, *, env: Mapping[str, str] | None = None) -> list[Finding]:
     """Report the ignored Code Graph index and remaining engine compatibility."""
     environment = os.environ if env is None else env
@@ -206,29 +197,6 @@ def legacy_findings(target: Path, *, env: Mapping[str, str] | None = None) -> li
                     "evidence directory layout",
                     f"canonical and legacy evidence directories both exist: {listed}; "
                     "the canonical set is used and nothing is merged or deleted",
-                    "operator",
-                )
-            )
-    for old, new in _legacy_variables():
-        old_value = environment.get(old)
-        if old_value is None:
-            continue
-        new_value = environment.get(new)
-        if new_value is not None and new_value != old_value:
-            findings.append(
-                (
-                    "WARN",
-                    "legacy environment variable",
-                    f"{old} and {new} differ and are refused; unset {old}",
-                    "operator",
-                )
-            )
-        else:
-            findings.append(
-                (
-                    "INFO",
-                    "legacy environment variable",
-                    f"{old} is set; use {new} ({old} is removed in {LEGACY_REMOVAL_RELEASE})",
                     "operator",
                 )
             )

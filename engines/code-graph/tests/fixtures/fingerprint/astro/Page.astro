@@ -1,0 +1,17 @@
+---
+import Layout from "../layouts/Layout.astro";
+import { formatTitle } from "../lib/title";
+
+export function pageTitle(raw: string): string {
+  return formatTitle(raw);
+}
+
+const heading = pageTitle("home");
+---
+<Layout title={heading}>
+  <h1>{heading}</h1>
+</Layout>
+<script>
+  import { track } from "../lib/track";
+  track("view");
+</script>

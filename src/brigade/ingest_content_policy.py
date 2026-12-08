@@ -134,6 +134,8 @@ def file_card(
     sections: dict[str, str],
     origin: handoff_origin.VerifiedOrigin,
     *,
+    source: Path,
+    handoff: Path,
     claim_origin: Callable[[], bool],
     card_ids: ingest.CardIdIndex,
     dry_run: bool,
@@ -183,6 +185,7 @@ def file_card(
                     def write_card(_path: Path, data: bytes, publish: Callable[[bytes, bool], None] = publish) -> None:
                         publish(data, before is not None)
 
+                    receipt = handoff_origin.checked_causal_receipt(source, handoff, origin)
                     journal.commit(
                         owner,
                         kind="inbox",
@@ -191,8 +194,11 @@ def file_card(
                         changes=[journal.Change(relative, before, after)],
                         writer=write_card,
                         rollback=rollback,
+                        # This is the sole capture writer. Keep admission and publication inside proposal.lock.
+                        capture_before_state=receipt is not None,
                         metadata={
                             "decision": "content-policy",
+                            **({"handoff_receipt": receipt} if receipt is not None else {}),
                             "unstamped": origin.unstamped,
                             "origin": {
                                 field: getattr(origin, field) for field in handoff_origin.Origin.__dataclass_fields__
@@ -203,6 +209,9 @@ def file_card(
         card_ids.register(relative, built)
     except InboxLockTimeout:
         return "card-publication-busy"
+    except journal.BeforeStateCapacity as exc:
+        print(f"warning: {exc}. Review the handoff manually. Existing captures are retained.", file=sys.stderr)
+        return "content-policy-error"
     except Exception:
         if not committed:
             return "content-policy-error"

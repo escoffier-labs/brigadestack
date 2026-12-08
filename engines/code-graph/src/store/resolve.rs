@@ -37,67 +37,190 @@ enum ImportResolution {
     Fallback,
 }
 
-/// Derive the `edges` table from every stored pending call.
-///
-/// Rebuilding from scratch keeps resolution a pure function of the current
-/// symbols, imports, and pending calls: a definition added in one file gains
-/// edges from callers in unchanged files, and resolutions that a change made
-/// stale (a fallback superseded by a strict match, a deleted target) disappear
-/// instead of lingering.
-pub(super) fn rebuild_edges(tx: &Connection) -> Result<()> {
-    tx.execute("DELETE FROM edges", [])?;
+/// The old candidate names must be captured before purging the file. Even
+/// unchanged candidates lose their incoming edges through foreign-key cascades.
+pub(super) struct EdgeEdit<'a> {
+    path: &'a str,
+    family: &'static str,
+    names: HashSet<String>,
+}
+
+impl<'a> EdgeEdit<'a> {
+    pub(super) fn capture(tx: &Connection, path: &'a str) -> Result<Option<Self>> {
+        let Some(family) = language_family(path) else {
+            return Ok(None);
+        };
+        if !tx.pragma_query_value(None, "foreign_keys", |row| row.get::<_, bool>(0))? {
+            return Ok(None);
+        }
+        let mut edit = Self {
+            path,
+            family,
+            names: HashSet::new(),
+        };
+        edit.collect_names(tx)?;
+        Ok(Some(edit))
+    }
+
+    fn collect_names(&mut self, tx: &Connection) -> Result<()> {
+        let mut select = tx.prepare("SELECT DISTINCT name FROM symbols WHERE file_path = ?1")?;
+        for name in select.query_map([self.path], |row| row.get::<_, String>(0))? {
+            self.names.insert(name?);
+        }
+        Ok(())
+    }
+
+    fn affected_files(
+        &self,
+        tx: &Connection,
+        imports: &HashMap<String, Vec<Import>>,
+        files: &FileIndex,
+    ) -> Result<HashSet<String>> {
+        let mut affected = HashSet::from([self.path.to_owned()]);
+        if !self.names.is_empty() {
+            // Pending calls include unresolved sites. Existing edges alone cannot
+            // identify callers that gain matches or change confidence.
+            let placeholders = vec!["?"; self.names.len()].join(", ");
+            let mut select = tx.prepare(&format!(
+                "SELECT DISTINCT file_path FROM pending_calls WHERE target_name IN ({placeholders})"
+            ))?;
+            for path in select.query_map(rusqlite::params_from_iter(&self.names), |row| {
+                row.get::<_, String>(0)
+            })? {
+                let path = path?;
+                if language_family(&path) == Some(self.family) {
+                    affected.insert(path);
+                }
+            }
+        }
+        if self.family == "python" {
+            // Only this file's bindings have changed directly, and paths are
+            // stable. Walk the reverse closure of possible import reads,
+            // including re-exports and stars whose call names can differ from
+            // every symbol in the edited file. Bare also covers binding reads,
+            // and Member covers the path formed by a qualified call.
+            let mut importers: HashMap<String, HashSet<&str>> = HashMap::new();
+            for (path, entries) in imports.iter().filter(|(path, _)| path.ends_with(".py")) {
+                for import in entries {
+                    for kind in [CallKind::Bare, CallKind::Member] {
+                        for target in module_targets(path, import, kind, files).indexed_files(files)
+                        {
+                            importers.entry(target).or_default().insert(path);
+                        }
+                    }
+                }
+            }
+            let mut pending = VecDeque::from([self.path]);
+            let mut seen = HashSet::from([self.path]);
+            while let Some(target) = pending.pop_front() {
+                for &importer in importers.get(target).into_iter().flatten() {
+                    if seen.insert(importer) {
+                        affected.insert(importer.to_owned());
+                        pending.push_back(importer);
+                    }
+                }
+            }
+        } else {
+            // A bare import alias looks up the original imported name.
+            for (path, entries) in imports {
+                if language_family(path) == Some(self.family)
+                    && entries.iter().any(|import| {
+                        import
+                            .imported_name
+                            .as_ref()
+                            .is_some_and(|name| self.names.contains(name))
+                            && module_targets(path, import, CallKind::Bare, files)
+                                .matches(self.path)
+                    })
+                {
+                    affected.insert(path.clone());
+                }
+            }
+        }
+        Ok(affected)
+    }
+}
+
+/// Derive persisted call edges with the same resolver for a full or scoped
+/// rebuild. The scoped path requires an unchanged set of indexed file paths:
+/// adding or removing a module can change import routing beyond that module.
+pub(super) fn rebuild_edges(tx: &Connection, edit: Option<EdgeEdit<'_>>) -> Result<()> {
     let name_index = load_name_index(tx)?;
     let import_index = load_import_index(tx)?;
     let source_index = load_symbol_id_index(tx)?;
     let file_index = load_file_index(tx)?;
+    let affected = match edit {
+        Some(mut edit) if file_index.files.contains(edit.path) => {
+            edit.collect_names(tx)?;
+            // Keep the candidate query below SQLite's bind limit and avoid
+            // planning a scoped rebuild for unusually large batches of names.
+            if edit.names.len() <= 256 {
+                Some(edit.affected_files(tx, &import_index, &file_index)?)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    };
 
-    let mut select = tx.prepare(
-        "SELECT source_id, file_path, target_name, kind, qualifier, line FROM pending_calls",
-    )?;
     let mut insert = tx.prepare(
         "INSERT OR IGNORE INTO edges(source, target, kind, line, confidence)
          VALUES (?1, ?2, 'calls', ?3, ?4)",
     )?;
-    let rows = select.query_map([], |row| {
-        Ok((
-            row.get::<_, String>(0)?,
-            row.get::<_, String>(1)?,
-            row.get::<_, String>(2)?,
-            row.get::<_, String>(3)?,
-            row.get::<_, Option<String>>(4)?,
-            row.get::<_, i64>(5)?,
-        ))
-    })?;
-    for row in rows {
-        let (source_id, source_file, target_name, kind, qualifier, line) = row?;
-        let Some(kind) = CallKind::parse(&kind) else {
-            continue;
-        };
-        let call = PendingCall {
-            source_id,
-            target_name,
-            qualifier,
-            kind,
-            line: line.max(0) as usize,
-            source_file,
-        };
-        for target in resolve_call(
-            &call,
-            &name_index,
-            &import_index,
-            &source_index,
-            &file_index,
-        ) {
-            if target.candidate.id == call.source_id {
+    let mut resolve_rows = |mut rows: rusqlite::Rows<'_>| -> Result<()> {
+        while let Some(row) = rows.next()? {
+            let Some(kind) = CallKind::parse(row.get_ref(3)?.as_str()?) else {
                 continue;
+            };
+            let call = PendingCall {
+                source_id: row.get(0)?,
+                source_file: row.get(1)?,
+                target_name: row.get(2)?,
+                kind,
+                qualifier: row.get(4)?,
+                line: row.get::<_, i64>(5)?.max(0) as usize,
+            };
+            for target in resolve_call(
+                &call,
+                &name_index,
+                &import_index,
+                &source_index,
+                &file_index,
+            ) {
+                if target.candidate.id == call.source_id {
+                    continue;
+                }
+                insert.execute(params![
+                    call.source_id,
+                    target.candidate.id,
+                    call.line as i64,
+                    target.confidence
+                ])?;
             }
-            insert.execute(params![
-                call.source_id,
-                target.candidate.id,
-                call.line as i64,
-                target.confidence
-            ])?;
         }
+        Ok(())
+    };
+    // Resolve every call in a selected file in pending-call id order. Several
+    // calls on one source line can compete for the same edge primary key.
+    if let Some(affected) = affected {
+        let mut delete = tx.prepare(
+            "DELETE FROM edges WHERE source IN (SELECT id FROM symbols WHERE file_path = ?1)",
+        )?;
+        let mut select = tx.prepare(
+            "SELECT source_id, file_path, target_name, kind, qualifier, line FROM pending_calls
+             WHERE file_path = ?1 ORDER BY id",
+        )?;
+        for path in affected {
+            delete.execute([&path])?;
+            resolve_rows(select.query([&path])?)?;
+        }
+    } else {
+        tx.execute("DELETE FROM edges", [])?;
+        let mut select = tx.prepare(
+            "SELECT source_id, file_path, target_name, kind, qualifier, line FROM pending_calls
+             ORDER BY id",
+        )?;
+        resolve_rows(select.query([])?)?;
     }
     super::meta::upsert(tx, "resolver_version", RESOLVER_VERSION)?;
     Ok(())

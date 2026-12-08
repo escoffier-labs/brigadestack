@@ -40,7 +40,7 @@ answer, and the answer is exact because it is a content-hash set-diff.
   no need to replay an event stream to rebuild it. ActiveGraph replays events
   because its state is a projection of the log. miseledger's state is already the
   durable, immutable truth, so a consistent file-level snapshot (`VACUUM INTO`) is
-  the honest analogue of fork here. It also gives us no-clobber semantics for free
+  the honest analog of fork here. It also gives us no-clobber semantics for free
   (VACUUM INTO refuses to overwrite).
 - **Diff is over content-hash sets, not an event longest-common-prefix.** Because
   items are immutable and accumulate, an edit appears as a new hash under the same

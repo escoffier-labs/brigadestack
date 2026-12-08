@@ -339,7 +339,7 @@ pub struct RequestLog {
     pub route: &'static str,
     pub status: u16,
     pub credential_kind: &'static str,
-    /// The phase the request had reached. A cancelled request keeps the phase
+    /// The phase the request had reached. A canceled request keeps the phase
     /// that stalled, which its status and credential label alone cannot show.
     pub stage: StageSlot,
     pub request_bytes: std::sync::Arc<AtomicU64>,
@@ -494,7 +494,7 @@ mod tests {
         }
     }
 
-    /// One labelled series, e.g. `reader_jobs_total{pool="handler"}`.
+    /// One labeled series, e.g. `reader_jobs_total{pool="handler"}`.
     fn series(text: &str, name: &str, labels: &str) -> String {
         let prefix = format!("brigade_hub_{name}{{{labels}}} ");
         text.lines()
@@ -503,7 +503,7 @@ mod tests {
             .to_owned()
     }
 
-    /// The request line names the phase, and a cancelled request keeps the
+    /// The request line names the phase, and a canceled request keeps the
     /// phase that stalled rather than the label it started with.
     #[test]
     fn request_line_names_the_stage_it_reached() {

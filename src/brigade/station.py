@@ -4,10 +4,12 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable, List, Optional, Tuple
+from typing import Callable, List, Literal, Optional, Tuple
 
+CheckStatus = Literal["OK", "INFO", "WARN", "FAIL", "MANUAL"]
+CheckScope = Literal["target", "operator"]
 # (status, name, detail), reusing the doctor vocabulary.
-CheckResult = Tuple[str, str, str]
+CheckResult = Tuple[CheckStatus, str, str]
 
 
 @dataclass

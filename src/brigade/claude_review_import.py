@@ -22,6 +22,17 @@ _REPO = re.compile(r"[A-Za-z0-9_.-]{1,100}")
 _SLUG = re.compile(r"[a-z0-9][a-z0-9-]{0,99}")
 _PATH = re.compile(r"[A-Za-z0-9_. /-]{1,512}")
 _STATES = {"APPROVED", "CHANGES_REQUESTED", "COMMENTED", "DISMISSED", "PENDING"}
+_READ_FAILURES = {
+    "access-denied",
+    "budget-exhausted",
+    "deferred",
+    "http-unavailable",
+    "inconclusive",
+    "queue-busy",
+    "rate-limited",
+    "transport-unavailable",
+    "unavailable",
+}
 
 
 @dataclass(frozen=True)
@@ -72,6 +83,11 @@ def _constant(value: str) -> Any:
     raise ValueError("non-JSON constant")
 
 
+def decode_evidence_json(raw: bytes) -> Any:
+    """Decode bounded provider JSON without collapsing duplicate object keys."""
+    return json.loads(raw, object_pairs_hook=_pairs, parse_constant=_constant)
+
+
 def _count(value: object) -> int | None:
     return value if type(value) is int and 0 <= value <= 2**63 - 1 else None
 
@@ -90,6 +106,8 @@ class _Reader:
         self.sources: list[dict[str, Any]] = []
 
     def read(self, path: str, resource: str, *, checks: bool = False) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+        from brigade.github_reader import ReadResult
+
         source: dict[str, Any] = {
             "resource": resource,
             "endpoint": path,
@@ -139,11 +157,18 @@ class _Reader:
             ):
                 _reason(source, "malformed-response")
                 return rows, source
+            failure = None
             source["http_status"] = response.status
+            if isinstance(response, ReadResult):
+                source["http_status"] = response.upstream_status
+                if response.state not in {"ok", "not-modified"}:
+                    failure = response.state if response.state in _READ_FAILURES else "transport-unavailable"
             consumed = min(len(response.body), cap)
             self.usage["bytes"] += consumed
             source["bytes"] += consumed
-            if response.status != 200:
+            if failure is not None:
+                _reason(source, failure)
+            elif response.status != 200:
                 _reason(
                     source,
                     {403: "access-denied", 404: "unavailable", 429: "rate-limited"}.get(
@@ -156,7 +181,7 @@ class _Reader:
             if not source["complete"]:
                 return rows, source
             try:
-                payload = json.loads(response.body, object_pairs_hook=_pairs, parse_constant=_constant)
+                payload = decode_evidence_json(response.body)
                 if checks and not isinstance(payload, dict):
                     raise ValueError("not a check envelope")
                 items = payload.get("check_runs") if checks else payload
@@ -299,9 +324,15 @@ def collect_managed_review(
     """Return a sanitized JSON-compatible observation, never a merge decision.
 
     Inputs are independently trusted canonical repository, PR, head and app.
+    A configured GitHubReader must be bound to that repository with public
+    fallback disabled for public reads. It retains its configured budget and
+    route. Source HTTP statuses reflect the upstream response when available,
+    and incomplete sources retain the reader's admission or failure reason.
     Unattributed review/inline records are quarantined with explicit identity
     disposition, never promoted using a login or an unsupported app field.
     """
+    from brigade.github_reader import GitHubReader
+
     current = _head(current_head)
     observed = _timestamp(observed_at)
     if (
@@ -319,8 +350,14 @@ def collect_managed_review(
         or expected_app_slug == "github-actions"
     ):
         raise ValueError("canonical repository, positive PR, full head, trusted app and observation time are required")
+    repository = f"{owner}/{repo}"
+    if isinstance(transport, GitHubReader):
+        if transport.repository != repository:
+            raise ValueError("GitHubReader must be bound to the requested repository")
+        if transport.visibility == "public" and transport.allow_public_fallback:
+            raise ValueError("GitHubReader must have public fallback disabled for public managed review reads")
     reader = _Reader(transport, limits or Limits())
-    base = f"/repos/{owner}/{repo}"
+    base = f"/repos/{repository}"
     checks: list[dict[str, Any]] = []
     annotations: list[dict[str, Any]] = []
     rows, source = reader.read(f"{base}/commits/{current}/check-runs", "check-runs", checks=True)
@@ -512,7 +549,7 @@ def collect_managed_review(
     reasons = [f"{s['resource']}:{reason}" for s in reader.sources for reason in s["reasons"]]
     return {
         "provider": "github",
-        "repository": f"{owner}/{repo}",
+        "repository": repository,
         "pr_number": pr_number,
         "app_id": expected_app_id,
         "app_slug": expected_app_slug,

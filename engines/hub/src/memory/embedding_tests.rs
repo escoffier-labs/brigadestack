@@ -908,6 +908,7 @@ fn dense_segments_preserve_retained_snapshots_and_score_with_scope_mask() {
     let next = index.refresh(&db, "id", 2).unwrap();
     assert_eq!(next.hashes().len(), 1);
     assert_eq!(retained.rows, 2);
+    assert!(retained.hashes().contains("one"));
     assert_eq!(
         retained
             .segments

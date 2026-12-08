@@ -73,7 +73,7 @@ def _parse_iso_datetime(value: object) -> datetime | None:
 
 def _short(text: object, limit: int = 160) -> str:
     value = " ".join(str(text or "").split())
-    return value if len(value) <= limit else value[: limit - 1].rstrip() + "..."
+    return value if len(value) <= limit else value[: limit - 3].rstrip() + "..."
 
 
 def _doc_summary(target: Path) -> list[dict[str, Any]]:
@@ -180,8 +180,7 @@ def _freshness_snapshot(
 
 
 def _graphtrail_bin() -> str | None:
-    """Resolve the graphtrail binary: $GRAPHTRAIL_BIN, then the managed install
-    from ``brigade setup``, then PATH, then the legacy ~/.cargo/bin location."""
+    """Resolve the Code Graph binary via override, managed install, or PATH."""
     return component_bins.resolve("brigade-code-graph")
 
 
@@ -386,6 +385,9 @@ def _packs(target: Path) -> list[dict[str, Any]]:
 
 
 def list_packs(*, target: Path, json_output: bool = False, limit: int = 20) -> int:
+    if limit < 0:
+        print("error: --limit must be a non-negative integer", file=sys.stderr)
+        return 2
     target = target.expanduser().resolve()
     packs = _packs(target)[:limit]
     payload = {"target": str(target), "packs": packs, "pack_count": len(packs)}

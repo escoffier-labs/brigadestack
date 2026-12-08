@@ -1,0 +1,1 @@
+- Retry the release script's draft listing briefly after a successful draft create, so a draft that is not yet visible no longer fails the release.

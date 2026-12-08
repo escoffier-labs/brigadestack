@@ -49,13 +49,14 @@ Replace this with your actual agent roster. Example shape:
 
 ## Daily Rhythm
 
-| When | What | Card |
-|------|------|------|
-| Night (~21:00) | Pipeline standup | [pipeline-standups](memory/cards/pipeline-standups.md) |
-| Night (~22:00) | Memory sweep / session review | [memory-scanner](memory/cards/memory-scanner.md) |
-| Continuous | Handoff ingester | [handoff-flow](memory/cards/handoff-flow.md) |
-| Quiet hours | Memory-care staleness scan | [memory-care-staleness](memory/cards/memory-care-staleness.md) |
-| Morning (~08:00) | Morning report | [pipeline-standups](memory/cards/pipeline-standups.md) |
+The workspace scheduler decides which of these jobs run and when. Check it instead of assuming fixed times.
+
+| Job | Card |
+|-----|------|
+| Pipeline standup and morning report | [pipeline-standups](memory/cards/pipeline-standups.md) |
+| Memory sweep / session review | [memory-scanner](memory/cards/memory-scanner.md) |
+| Handoff ingester | [handoff-flow](memory/cards/handoff-flow.md) |
+| Memory-care staleness scan | [memory-care-staleness](memory/cards/memory-care-staleness.md) |
 
 ## Card Categories
 

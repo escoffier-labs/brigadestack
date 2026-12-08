@@ -1,9 +1,11 @@
 """Pure lifecycle correlation cannot grant launch or establish result consumption."""
 
 from dataclasses import FrozenInstanceError, replace
+from datetime import datetime, timezone
 
 import pytest
 
+from brigade import native_t3_observations
 from brigade.native_t3_observations import (
     NativeObservation,
     NativeTaskReference,
@@ -364,3 +366,162 @@ def test_diagnostic_cannot_echo_caller_chosen_tokens(reference, snapshot):
         replace(result, family="example-private-family")
     with pytest.raises(ValueError, match="^invalid containment$"):
         classify(reference, snapshot, containment="example-private-containment")
+
+
+@pytest.fixture
+def exact_request(reference, snapshot):
+    scope = {"origin_environment_id": "example-origin", "native_client_request_key": "example-request"}
+    target = {**scope, "target_node_id": "example-target"}
+    fixtures = {
+        "admission": {**scope, "state": "admitted"},
+        "reservation": {**target, "state": "reserved", "reservation_id": "example-reservation"},
+        "presence": {**target, "observed_at": "2026-09-05T11:55:00Z"},
+        "execution": {**scope, "snapshot": snapshot},
+    }
+
+    def read(*sources, expected=reference, target_node_id="example-target"):
+        return native_t3_observations.exact_request_diagnostic(
+            expected,
+            target_node_id=target_node_id,
+            now=datetime(2026, 9, 5, 12, tzinfo=timezone.utc),
+            **{name: fixtures[name] for name in sources},
+        )
+
+    return fixtures, read
+
+
+def test_exact_admission_without_reservation(exact_request):
+    _, read = exact_request
+    assert read("admission") == {
+        "admission": {"state": "admitted", "reason": "admission-observed"},
+        "reservation": {"state": "missing", "reason": "observation-missing"},
+        "presence": {"state": "missing", "reason": "observation-missing"},
+        "execution": {"state": "missing", "reason": "observation-missing"},
+    }
+
+
+def test_exact_reservation_without_admission(exact_request):
+    _, read = exact_request
+    result = read("reservation")
+    assert result["reservation"] == {"state": "reserved", "reason": "reservation-observed"}
+    assert result["admission"]["state"] == "missing"
+
+
+@pytest.mark.parametrize("state", ["released", "expired"])
+def test_exact_reservation_preserves_observed_state(exact_request, state):
+    fixtures, read = exact_request
+    fixtures["reservation"]["state"] = state
+    assert read("reservation")["reservation"] == {"state": state, "reason": "reservation-observed"}
+
+
+@pytest.mark.parametrize("terminal", [False, True])
+def test_expired_presence_is_independent_of_execution(exact_request, terminal):
+    fixtures, read = exact_request
+    snapshot = fixtures["execution"]["snapshot"]
+    del snapshot["resultContextTransferId"]
+    del snapshot["latestTerminalResultContextTransferId"]
+    if not terminal:
+        del snapshot["latestTerminalRunId"]
+    result = read("presence", "execution")
+    assert result["presence"] == {"state": "expired", "reason": "presence-expired"}
+    assert result["execution"] == (
+        {"state": "completed", "reason": "terminal-evidence-complete"}
+        if terminal
+        else {"state": "unknown", "reason": "terminal-run-missing"}
+    )
+    assert result["reservation"]["state"] == "missing"
+
+
+def test_exact_execution_does_not_supply_presence(exact_request):
+    _, read = exact_request
+    result = read("execution")
+    assert result["execution"]["state"] == "completed"
+    assert result["presence"]["state"] == "missing"
+
+
+@pytest.mark.parametrize("source", ["admission", "reservation", "presence", "execution"])
+@pytest.mark.parametrize("field", ["origin_environment_id", "native_client_request_key"])
+def test_exact_request_mismatch_is_local(exact_request, source, field):
+    fixtures, read = exact_request
+    fixtures[source][field] = "example-other"
+    result = read(*fixtures)
+    assert result[source] == {"state": "unmatched", "reason": "request-mismatch"}
+    without_source = read(*(name for name in fixtures if name != source))
+    assert {name: result[name] for name in fixtures if name != source} == {
+        name: without_source[name] for name in fixtures if name != source
+    }
+
+
+@pytest.mark.parametrize("source", ["reservation", "presence"])
+def test_exact_target_mismatch(exact_request, source):
+    fixtures, read = exact_request
+    fixtures[source]["target_node_id"] = "example-other-target"
+    assert read(source)[source] == {"state": "unmatched", "reason": "target-mismatch"}
+
+
+def test_exact_task_mismatch(exact_request):
+    fixtures, read = exact_request
+    fixtures["execution"]["snapshot"]["taskId"] = "example-other-task"
+    assert read("execution")["execution"] == {"state": "unmatched", "reason": "task-mismatch"}
+
+
+def test_exact_execution_cannot_adopt_a_task(exact_request, reference):
+    _, read = exact_request
+    assert read("execution", expected=replace(reference, task_id=None))["execution"] == {
+        "state": "unknown",
+        "reason": "acceptance-uncertain",
+    }
+
+
+def test_exact_remote_thread_mismatch(exact_request, reference):
+    fixtures, read = exact_request
+    retained = replace(reference, remote_environment_id="example-remote", remote_thread_id="example-thread")
+    fixtures["execution"]["snapshot"]["remoteChild"] = {
+        "environmentId": "example-remote",
+        "threadId": "example-other-thread",
+        "label": "Example",
+    }
+    assert read("execution", expected=retained)["execution"] == {"state": "unmatched", "reason": "remote-mismatch"}
+
+
+@pytest.mark.parametrize("remote", [False, True])
+def test_exact_execution_missing_remote_child_is_unknown(exact_request, reference, remote):
+    fixtures, read = exact_request
+    snapshot = fixtures["execution"]["snapshot"]
+    del snapshot["remoteChild"]
+    if remote:
+        reference = replace(reference, remote_environment_id="example-remote", remote_thread_id="example-thread")
+    assert read("execution", expected=reference)["execution"] == {"state": "unknown", "reason": "missing-evidence"}
+    assert classify(reference, snapshot).family == ("refused" if remote else "terminal-candidate")
+
+
+@pytest.mark.parametrize("source", ["reservation", "presence"])
+def test_exact_evidence_cannot_adopt_a_target(exact_request, source):
+    _, read = exact_request
+    assert read(source, target_node_id=None)[source] == {"state": "unknown", "reason": "target-incomplete"}
+
+
+@pytest.mark.parametrize(
+    "source,field,reason",
+    [
+        ("admission", "native_client_request_key", "request-incomplete"),
+        ("admission", "state", "admission-unknown"),
+        ("reservation", "reservation_id", "reservation-incomplete"),
+        ("presence", "observed_at", "presence-time-unknown"),
+        ("execution", "snapshot", "snapshot-unavailable"),
+    ],
+)
+def test_incomplete_exact_evidence_is_unknown(exact_request, source, field, reason):
+    fixtures, read = exact_request
+    del fixtures[source][field]
+    assert read(source)[source] == {"state": "unknown", "reason": reason}
+
+
+def test_exact_diagnostic_does_not_echo_supplied_values(exact_request):
+    fixtures, read = exact_request
+    fixtures["admission"]["state"] = "x" * 513
+    fixtures["reservation"]["reservation_id"] = "invalid\nreference"
+    result = read(*fixtures)
+    assert result["admission"] == {"state": "unknown", "reason": "admission-unknown"}
+    assert result["reservation"] == {"state": "unknown", "reason": "reservation-incomplete"}
+    assert "example-" not in repr(result)

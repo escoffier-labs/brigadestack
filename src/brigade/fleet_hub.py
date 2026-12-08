@@ -294,6 +294,11 @@ _ADDITIVE_COLUMNS = (
         "ALTER TABLE interactive_sessions ADD COLUMN provider_link_json TEXT",
     ),
     (
+        "interactive_sessions",
+        "rex_metadata_json",
+        "ALTER TABLE interactive_sessions ADD COLUMN rex_metadata_json TEXT",
+    ),
+    (
         "fleet_message_principals",
         "role",
         "ALTER TABLE fleet_message_principals ADD COLUMN role TEXT NOT NULL DEFAULT 'agent'",
@@ -308,6 +313,7 @@ _ADDITIVE_COLUMNS = (
 )
 _ADDITIVE_INDEXES = (
     ("claims_owner_expiry", "CREATE INDEX IF NOT EXISTS claims_owner_expiry ON claims (owner_node, expires_at)"),
+    ("events_node_received", "CREATE INDEX IF NOT EXISTS events_node_received ON events (node_id, received_at)"),
     *SESSION_INDEXES,
 )
 
@@ -609,6 +615,7 @@ def _apply_schema(
     # tables only, and v9 canonicalizes provider aliases. Existing event,
     # claim, node, and active lease rows survive.
     conn.execute(_NODES_SCHEMA)
+    conn.execute(fleet_hub_schema_repair.MASTER_ROSTER_DDL)
     conn.execute(_CLOUD_LEASES_SCHEMA)
     conn.execute(_CLOUD_PROVIDER_STATE_SCHEMA)
     # v24 -> v25: an optional durable global limit override. An empty table

@@ -1,4 +1,4 @@
-"""Bind verification reuse to files named by argv, including ignored/external files.
+"""Select verification reuse candidates and bind them to files named by argv.
 
 Hash all existing file arguments, even when Git also covers them. This avoids
 assuming that containment means coverage (ignored paths and symlink targets do
@@ -12,14 +12,95 @@ This covers direct argv paths, not files loaded transitively by a script.
 from __future__ import annotations
 
 import hashlib
+import os
 import re
 import stat
+from collections.abc import Iterator
+from heapq import nlargest
+from itertools import groupby
 from pathlib import Path
 from typing import Any
 
 from ..localio import check_git_ignored
 
 MAX_ARGV_FILE_BYTES = 16 * 1024 * 1024
+MAX_REUSE_RECEIPTS = 64
+_RUN_NAME = re.compile(r"[0-9]{8}-[0-9]{6}-work-verify-[0-9a-f]{6}")
+
+
+def _recent_receipts(target: Path) -> Iterator[dict[str, Any]]:
+    from . import helpers, verification
+
+    root = helpers._verify_runs_root(target)
+    try:
+        with os.scandir(root) as entries:
+            names = nlargest(
+                MAX_REUSE_RECEIPTS + 1,
+                (entry.name for entry in entries if entry.is_dir()),
+                key=lambda name: (_RUN_NAME.fullmatch(name) is None, name),
+            )
+    except OSError:
+        return
+    if not names:
+        return
+
+    # Writer names sort by start second. Legacy names have no such ordering,
+    # so compare their recorded start times only if the whole store fits.
+    legacy = _RUN_NAME.fullmatch(names[0]) is None
+    if len(names) > MAX_REUSE_RECEIPTS:
+        if legacy:
+            return
+        boundary_second = names.pop()[:15]
+        # Random suffixes cannot order runs started within the cutoff second.
+        # Omit that whole group so an unread failure cannot hide behind a pass.
+        names = [name for name in names if name[:15] != boundary_second]
+    for _, group in groupby(names, key=lambda name: "" if legacy else name[:15]):
+        receipts = []
+        for name in group:
+            receipt = verification._verify_read_receipt(root / name)
+            if receipt is None or not verification._receipt_planned_commands_identity(receipt, require_complete=True):
+                # An unreadable receipt or unknown command makes this group ambiguous.
+                return
+            receipts.append(receipt)
+        yield from sorted(
+            receipts,
+            key=lambda receipt: str(receipt.get("started_at") or receipt.get("run_id") or ""),
+            reverse=True,
+        )
+
+
+def select_reuse_receipt(
+    target: Path,
+    commands: list[str | list[str]],
+    planned_display: list[str],
+    planned_identity: list[str],
+    fingerprint: str | None,
+) -> tuple[dict[str, Any] | None, str | None]:
+    """Consider the newest relevant execution within the bounded local history."""
+    from . import verification
+
+    if fingerprint is None:
+        return None, None
+    for index, receipt in enumerate(_recent_receipts(target)):
+        if receipt.get("tree_fingerprint") != fingerprint:
+            continue
+        if verification._receipt_planned_commands_identity(receipt) != planned_identity:
+            continue
+        if index and receipt.get("status") == "completed" and "reused_from" in receipt:
+            continue
+        # A matching newer failure or refusal blocks an older pass. Likewise,
+        # any input or command mismatch here requires a fresh execution.
+        for command in commands:
+            argv, _, _ = (
+                verification._verify_parse_argv(command, target)
+                if isinstance(command, list)
+                else verification._verify_parse_command(command, target)
+            )
+            if argv is None:
+                return None, None
+        reusable, reason = reusable_receipt(target, commands, planned_display, fingerprint, receipt)
+        return (receipt if reusable else None), reason
+    return None, None
 
 
 def argv_file_hashes(target: Path, commands: list[str | list[str]]) -> tuple[dict[str, str] | None, str | None]:

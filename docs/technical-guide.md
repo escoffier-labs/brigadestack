@@ -111,6 +111,8 @@ The operator can inspect or stop work and place gates where approval is needed. 
 
 ### Agent activity
 
+Both `brigade center activity` and `brigade center reviews` accept non-negative `--limit` values (default 50). Zero returns no rows; negative values fail with exit code 2 before center data is read, in text and JSON modes.
+
 `brigade center activity --json` keeps its existing receipt list and adds a version 2 `agent_activity` section. BrigadeStack run records are local authoritative observations. Codex and Cursor session files are best-effort observations: Center reads only a short head of each session file to derive a truncated task label (dated cwd folder name preferred, otherwise the first user prompt line) and an optional model id. Absolute paths, full transcripts, and environment values stay out of the payload. A missing source is shown as stale, never as completed. Missing task text renders as `Unknown task`.
 
 The Agent Activity dashboard is visual-first: machine cards (one per configured host, plus cloud) group agent tiles, with the spreadsheet table retained as a secondary section. Completed items older than `completed_window_seconds` (configurable in the sources file, default 3600) collapse behind a per-card expander. The Cloud card is fed by the local cloud dispatch registry (`brigade run cloud status`); when empty it shows the #890 placeholder, and when the registry has entries it renders real cloud rows.
@@ -680,7 +682,7 @@ The defaults are `--older-than 2h`, `--idle-after 15m`, `--stall-after 30m`,
 when either state appears. Runs are scanned newest first by directory mtime,
 with up to 1,000 run snapshots and 1,000 linked worktrees per patrol. `--limit`
 bounds returned lanes and active claimed ledger tasks after the whole byte-capped
-ledger is read. Finished and cancelled tasks with retained claims are excluded.
+ledger is read. Finished and canceled tasks with retained claims are excluded.
 `--limit` does not bound run inspection cost. Lock and owner observations are
 reused within each workspace. Evidence observation times identify collection
 start, which is also the freshness reference for that scan. Classification uses
@@ -884,7 +886,9 @@ The `cli` values are adapters for installed command-line tools:
 `codex`, `claude`, `opencode`, `antigravity`, `pi`, `cursor`, `aider`, `goose`,
 `continue`, `copilot`, `qwen`, `kimi`, `adal`, `openhands`, `grok`, `amp`, `crush`,
 `oracle`, and `ollama:<model>`. BrigadeStack shells out to those tools and keeps no provider keys.
-A `codex-cloud:<env-id>` seat is different: it submits the task to Codex Cloud with `codex cloud exec`, polls `codex cloud status` until the task reaches a terminal state (bounded by the seat timeout), and returns the final status plus the unified diff as the worker text. The diff is never applied to the local tree. When a fleet hub is configured, BrigadeStack admits the task before `exec`, using the hub's `codex` provider policy and a prompt-hash lease label; uncertain submits or provider state retain the lease for later inspection. Local tracking remains `codex-cloud`, and its bounded `codex cloud list --json` observation stores only task id, state, and environment id. `codex cloud list --json` omits environment ids; copy the id from the Codex Cloud workspace UI, not from task JSON. Prefer a local setup surface over putting that id in a roster:
+OpenAI is retiring the legacy Codex Cloud CLI lane ([upstream change](https://github.com/openai/codex/pull/65173)). BrigadeStack checks the installed CLI's help before launch. A missing CLI or one without the legacy command reports `Codex Cloud lane unavailable` with reason `codex-cloud-unavailable`. Other providers remain visible in status, sync, and Work Brief. Supported Codex Cloud dispatches still register automatically.
+
+For existing installations that still expose the legacy commands, a `codex-cloud:<env-id>` seat submits the task to Codex Cloud with `codex cloud exec`, polls `codex cloud status` until the task reaches a terminal state (bounded by the seat timeout), and returns the final status plus the unified diff as the worker text. The diff is never applied to the local tree. When a fleet hub is configured, BrigadeStack admits the task before `exec`, using the hub's `codex` provider policy and a prompt-hash lease label. An uncertain submit or provider state leaves the lease in place for later inspection. Local tracking remains `codex-cloud`, and its bounded `codex cloud list --json` observation stores only task id, state, and environment id. `codex cloud list --json` omits environment ids. Copy the id from the Codex Cloud workspace UI, not from task JSON. Prefer a local setup surface over putting that id in a roster:
 
 ```bash
 export CODEX_CLOUD_ENV='<env-id>'
@@ -909,6 +913,31 @@ branch and keeps the issue reference or close-on-merge request. Regular `cloud s
 collection. In JSON it is the row's `next_command`, under `entries` for
 status and `ready_landings` for sync.
 
+Use `--staging-fork OWNER/REPO` to send the landing branch to an existing
+GitHub fork and open the pull request against the upstream `main` branch.
+Use the exact owner and repository spelling shown on GitHub. BrigadeStack
+checks that the fork's direct parent is the repository configured as
+`origin`. The authenticated GitHub account needs access to both repositories
+and permission to push branches to the fork and open pull requests upstream.
+BrigadeStack checks both repository identities again just before pushing.
+GitHub still resolves the destination by name when it receives the push.
+
+Configure both the staging fork and upstream pull request CI so proposal code
+has no access to secrets, a write token, trusted caches, or protected
+environments. Review the workflows that run on pushes to the staging fork
+and on pull requests upstream before using the flag.
+
+Retries use the recorded fork and upstream. Creating a pull request or
+resuming an open one requires both live refs to match the recorded commits.
+A merged pull request whose repository identities and refs match the recorded
+values can be recovered after the fork branch is deleted.
+
+GitHub can create a pull request if either branch moves during the request.
+If the response has different pins, BrigadeStack refuses to record it and
+reports the verified upstream pull request URL. Inspect the pull request. If
+it conflicts with the landing, close it, restore the recorded refs, and rerun
+the landing command.
+
 For detached Codex Cloud tasks, install the opt-in Care entry on the launching
 host, with `--target` set to the workspace that stores the task registry:
 
@@ -918,15 +947,16 @@ brigade care status --target . --entry codex-cloud-sync
 ```
 
 The scheduler runs `brigade run cloud sync --codex-leases-only` every two
-minutes. It needs the host's fleet credentials and an authenticated `codex` on
-the scheduler's PATH. The command checks bound leases owned by that host and
+minutes. It exits with `codex-cloud-unavailable` when the legacy command is
+absent, even with no lease holders. When the command is available, the sync
+needs fleet credentials and an authenticated `codex` on the scheduler's PATH. The command checks bound leases owned by that host and
 tracked in that workspace. A confirmed active task resets its lease to six
 hours, and a terminal state releases it. Failed or inconclusive status probes
 leave the expiry as it was. If the host stops syncing, the lease expires by its
 last deadline. An expired lease cannot be renewed. Attached workers also renew
 and release their own leases while polling. See [scheduler support](scheduled-care.md).
 
-`--env-var` stores only the variable name in `.brigade/cloud/codex.json`. `--env-id` stores the id locally (mode 0600) and is the fallback when an env var is not available. Seat the worker as `cli = "codex-cloud:configured"` or `cli = "codex-cloud:$CODEX_CLOUD_ENV"`. Literal `codex-cloud:<env-id>` still works. Allow the seat with a `"codex-cloud:*"` entry in `limits.allow_models`. Model pins are rejected because the cloud environment decides the model. `brigade run cloud doctor` and `brigade run cloud canary` accept `--selector` (`configured`, `$VAR`, or a literal id) and fail closed with a safe `reason` when the `codex` CLI is missing, unauthenticated, or returns unsupported list JSON; an empty inventory may pass. When the inventory is non-empty, canary reports `environment_seen` as `true`, `false`, or `unknown` by comparing sanitized task `environment_id` values against the resolved selector; an empty inventory leaves `environment_seen` at `unknown` and does not prove the execution selector is valid. Resolved environments are recorded on tracker rows and worker results as `environment_id` for literal seats or `environment_fingerprint` for configured/`$VAR` selectors. Read-only `brigade run` dispatch blocks `codex-cloud` unless the seat sets `cloud_safe_mode = true` after explicit review. `brigade run cloud canary` lists tasks only; it never calls `codex cloud exec` or `codex cloud apply`. Cloud config discovery stops at the git repo root or the operator home directory, whichever comes first while walking parents.
+`--env-var` stores only the variable name in `.brigade/cloud/codex.json`. `--env-id` stores the id locally (mode 0600) and is the fallback when an env var is not available. Seat the worker as `cli = "codex-cloud:configured"` or `cli = "codex-cloud:$CODEX_CLOUD_ENV"`. Literal `codex-cloud:<env-id>` still works. Allow the seat with a `"codex-cloud:*"` entry in `limits.allow_models`. Model pins are rejected because the cloud environment decides the model. `brigade run cloud doctor` and `brigade run cloud canary` accept `--selector` (`configured`, `$VAR`, or a literal id) and report the same unavailable reason if the CLI is missing or omits the legacy command. Canary also checks authentication and inventory, and it can pass with an empty inventory. When the inventory is non-empty, canary reports `environment_seen` as `true`, `false`, or `unknown` by comparing sanitized task `environment_id` values against the resolved selector. An empty inventory leaves `environment_seen` at `unknown` and does not prove the execution selector is valid. Resolved environments are recorded on tracker rows and worker results as `environment_id` for literal seats or `environment_fingerprint` for configured/`$VAR` selectors. Read-only `brigade run` dispatch blocks `codex-cloud` unless the seat sets `cloud_safe_mode = true` after explicit review. `brigade run cloud canary` reads task inventory. Cloud config discovery stops at the git repo root or the operator home directory, whichever comes first while walking parents.
 
 Before either the roster or `brigade run cloud launch --provider codex-cloud`
 submits a task, BrigadeStack writes a `needs-reconcile` intent to the workspace
@@ -1307,14 +1337,33 @@ Task ledger commands:
   Successful children become completed intents with branch and diff summaries. Their claims stay held and tasks stay `in_progress` until the operator lands the changes and marks tasks done. The completed-intent exclusion applies only to the same claim and claimed item revision. Released or reopened work can be dispatched again. `--commit` creates a local commit after successful child exit. HEAD drift is retained for review. Failed, timed-out, or orphaned children release only their own claim generation and preserve their worktree and branch. Workspace errors fail that intent and allow siblings to continue. Git errors while summarizing or committing successful work retain the completed intent and claim with `commit_error` and `needs_review` recorded. They do not relaunch the worker. An unreadable child journal marks its intent `unknown` and keeps its claim for inspection while other lanes continue. Live unknown children remain supervised for cancellation and deadlines. Reconciliation reads the journal again on the next apply invocation. Three consecutive non-infrastructure worker failures trip a task breaker. Deadlines, cancellations, and orphans do not advance it. Infrastructure launch failures allow two additional launches per session without advancing the breaker. Watch keeps exhausted infrastructure tasks excluded across ticks within one process. Restarting watch clears these infrastructure exclusions and permits another initial launch plus two retries per affected task. Non-infrastructure task breakers persist across restarts. Non-race claim refusals use `claim-refused` and do not count as infrastructure. When a lost race promotes a candidate initially skipped for capacity or batch size, a `work.dispatch.backfill` event records the promotion. Hub attempt mirroring and dispatch summary publication are deferred.
 
 - `brigade work dispatches [--target .] [--json]` lists dispatch sessions, intents, events, and tripped task breakers.
-- `brigade work dispatch-show <dispatch-id> [--target .] [--json]` shows one session, its saved plan, intents, and chained event receipts. Event reads enforce byte, record, and line bounds. Readers ignore an incomplete final line, and lease holders repair it before append. Complete corrupt records fail closed. Intent events include task, claim, run, branch, and terminal taxonomy. An id prefix or `latest` is accepted.
+- `brigade work dispatch-show <dispatch-id> [--target .] [--json]` shows one session, its plan, intents, and digest-chained events. When snapshots are missing, keep `events.jsonl` and `plan.receipt.json` in the session directory to recover the exact plan and available session and intent evidence. Apply, watch parents, and watch ticks publish this file atomically before writing a planned event. A watch parent's existing two-field event binds the canonical plan bytes through `plan_digest`. Apply and tick sessions also bind their session metadata through `receipt_digest`. The parent journal preserves tick references and watch start and close evidence.
+  The journal enforces byte, record, and line bounds. The separate plan receipt can exceed those bounds. Readers verify its bytes incrementally before parsing and check the plan's canonical digest and shape. Legacy digest-only events and missing receipt files show the digest with `plan_receipt_status` set to `missing-or-legacy`. An interrupted publication without a complete planned event leaves any receipt `unreferenced`. Readers ignore a truncated final event line and reject corrupt referenced evidence when reconstructing. Resume, launch, and retry still use the separate `plan.json`, `session.json`, and intent snapshots. An id prefix or `latest` is accepted. Receipt reconstruction is local and read-only.
 - `brigade work dispatch-reset <task-id> --reason TEXT [--release-unknown] [--target .] [--json]` writes an explicit reset receipt. An exact task id takes precedence over prefix matches. The breaker and completed-intent exclusions ignore intents before the most recent reset. Active and unknown lanes remain excluded by default. After inspecting saved work, use `--release-unknown` to cancel unknown intents and release their claims by claim id. The command refuses this recovery while any affected child is alive. Each recovered intent records the reset receipt and reason.
 - `brigade work claim <task-id> --actor <name> [--claim-id]` atomically claims a ready task (`pending` → `in_progress` with assignee) under the tasks.json lock. Same `--claim-id` retries are idempotent; a different claim id loses with exit 13 naming the holder (no release/steal suggestion). Claims against blocked or wrong-status tasks fail closed. `work claim --next` selects the highest-priority ready task in the same lock.
 - `brigade work release --task|--actor|--claim-id` releases matching claims; empty or whitespace-only filter values match nothing (fail closed). Release compares claim identity so a late reaper cannot clear a newer claim. `work status` lists stale claims (default 24h).
 - `brigade work task edge remove --id <edge-id>` removes one edge by id, or pass `--type`, `--source`, and `--target` to match endpoints.
 - Direct and transitive cycles on readiness-affecting edges (`blocks` and `parent-child`) are rejected at edge-add and graph-apply time with machine-readable `dependency_cycle` reason and cycle node lists. Mixed edge-type cycles (for example `parent-child` plus `blocks`) use the same detection. `discovered-from` never participates in cycle detection.
 - `brigade work task plan <task-id>` shows the task metadata, acceptance checklist, template guidance, and suggested run command. Add `--write` to persist a plan artifact (plan.md plus a JSON receipt under `.brigade/work/plans/`) capturing assumptions, acceptance, risks, steps, optional decision checkpoints, and the next safe command; `--meta` writes a plan-for-the-plan that stops before the deliverable; `--step` captures steps; and `--from-research <run-id>` attaches a research run report as quarantined untrusted-web evidence. Optional decision checkpoints use `--decision <id> --decision-prompt "..." --option ...` to declare choices and `--resolve-decision <id> --selected ... --rationale ... --evidence-ref ...` to record the selected option, rationale, and receipt/evidence reference. `--evidence-ref` is an opaque receipt path or external evidence id (stored as written; BrigadeStack does not require a local file). Absent `decisions` on legacy receipts remains valid; a present non-list `decisions` value or malformed entry fails closed (exit 2) instead of being dropped. Unresolved checkpoints block plan `--accept`, `work claim`, and `work task done` so dependent work cannot begin without an evidence-backed choice.
-- `brigade work plans` lists persisted plan artifacts.
+- `brigade work plans [--target .] [--limit N] [--json]` lists persisted plan artifacts sorted newest first by `(updated_at, task_id)`. An empty workspace (or `--limit 0`) returns `[]` under `--json` and prints `no plan artifacts` in text mode. To fetch only the most recently updated plan:
+
+  ```bash
+  brigade work plans --target ./example-repo --limit 1 --json
+  ```
+
+  For example, if `.brigade/work/plans/` holds `plan-alpha` (`updated_at: "2026-01-01T00:00:00Z"`) and `plan-beta` (`updated_at: "2026-01-02T00:00:00Z"`), `--limit 1` returns only `plan-beta`:
+
+  ```json
+  [
+    {
+      "kind": "plan",
+      "path": ".brigade/work/plans/plan-beta.md",
+      "status": "draft",
+      "task_id": "plan-beta",
+      "updated_at": "2026-01-02T00:00:00Z"
+    }
+  ]
+  ```
 - `brigade work plan-promote <task-id> --as template|rule|skill` writes a local DRAFT proposal under `.brigade/work/plan-proposals/` from an accepted plan, and never installs templates, rules, or skills; `brigade work plan-proposals` lists them.
 - `brigade learn skill-candidates --source security-scan` detects repeated local learning evidence that may deserve a reusable skill, and `brigade learn propose-skill <candidate-id> --dry-run` previews the generated source before writing. Without `--dry-run`, `propose-skill` writes an unreviewed generated skill source plus a normal `.brigade/skills/inbox/` proposal. It does not import, accept, install, or publish the skill.
 - `brigade work task done <task-id>` closes queued work and reconciles the task footprint by joining the latest verify receipt's `code_graph_delta` / `graphtrail_delta`.
@@ -1392,7 +1441,7 @@ Scanner registry commands:
 - `brigade work scanners run <scanner-id> --ingest-output` validates and ingests the scanner's configured JSONL `import_path` after a successful run. Without the flag, BrigadeStack records the receipt and leaves output ingestion explicit.
 - `brigade work scanners runs` and `run-show <run-id>` inspect receipts under `.brigade/scanners/runs/`, including exit code, timeout state, stdout/stderr summaries, log paths, output snapshots, and pending import counts after the run.
 - `brigade work sweep` is the daily operator action for scanner review. It runs due scanners by default, or `--all` / `--scanner <id>` when selected, ingests configured JSONL outputs unless `--no-ingest` is present, and writes one report under `.brigade/scanners/sweeps/`.
-- `brigade work sweeps` and `brigade work sweep-show <sweep-id>` review sweep reports, including scanner run receipt paths, import counts, inbox hygiene, and suggested next commands.
+- `brigade work sweeps` and `brigade work sweep-show <sweep-id>` review sweep reports, including scanner run receipt paths, import counts, inbox hygiene, and suggested next commands. A limit of zero lists no sweeps. A negative limit writes an error to stderr and exits with code 2 before reading reports.
 - `brigade work sweep-review <sweep-id>` and `sweep-review latest` triage one sweep by grouping created imports by source, kind, priority, acceptance coverage, provenance completeness, and status. Pending imports show exact plan, promote, dismiss, promote-run, plan-handoff, or promote-handoff commands as appropriate.
 - `brigade work sweep closeout <sweep-id|latest>` marks a sweep reviewed only after all actionable imports are no longer pending, or after the operator records explicit deferrals with `--defer <import-id>` or `--defer-all`.
 - `brigade work scanners doctor --import-issues` reports missing config, disabled required producers, bad commands, missing or stale output paths, schedule conflicts, failed or timed-out runs, malformed receipts, missing logs, and due scanners, then can import those health issues as local task imports.
@@ -1436,7 +1485,7 @@ Code review producer commands:
 - `brigade work review init` writes gitignored `.brigade/reviews.toml` with disabled starter entries for Codex review, Claude Opus review, and custom local reviewers.
 - `brigade work review plan` shows configured reviewer commands, cwd, timeout, target paths, base ref, output path, findings path, and command blockers without executing anything.
 - `brigade work review run <reviewer-id>` and `run --all` execute configured reviewers explicitly, never through a shell, and write receipts under `.brigade/reviews/runs/`.
-- `brigade work review runs` and `brigade work review show <run-id>` inspect review receipts, including exit code, timeout state, stdout/stderr summaries, log paths, findings path, and reviewed completed task ids when available.
+- `brigade work review runs` accepts a non-negative `--limit` (default 20); zero lists no receipts and negative values return exit code 2 with stderr only, including in JSON mode. It and `brigade work review show <run-id>` inspect review receipts, including exit code, timeout state, stdout/stderr summaries, log paths, findings path, and reviewed completed task ids when available.
 - `brigade work review import-findings <run-id>` reads the run's normalized findings JSON, redacts unsafe values, and routes findings into the existing work inbox with source `code-review`.
 - `brigade work review findings` and `finding-show <finding-id-or-import-id>` inspect imported review findings by reviewer, run, severity, category, path, inbox status, and resolution state.
 - `brigade work review closeout <run-id>` or `closeout latest` writes a local closeout record that connects review findings to pending imports, dismissals, promoted tasks, completed tasks, and source-fingerprint changes requiring re-review.
@@ -1669,7 +1718,7 @@ Manual session commands:
 
 Work verification and closeout commands:
 
-- `brigade work verify plan` previews the local verification commands and current evidence snapshot without running anything. When brigade-code-graph is available it also ranks affected-test candidates (`graph_impact` / `ranked_candidates`) from changed files (`--file` or `git diff --name-only HEAD`) with hop-distance confidence and via-symbol evidence; the worker still chooses the command. Missing brigade-code-graph degrades to an empty advisory ranking. Manifest plans also surface VerificationContract completeness when the tracked manifest declares one (#500).
+- `brigade work verify plan` previews the local verification commands and current evidence snapshot without running anything. When brigade-code-graph is available it also ranks affected-test candidates (`graph_impact` / `ranked_candidates`) with hop-distance confidence and via-symbol evidence. Pass `--file` to select paths, or omit it to use staged and unstaged changes plus nonignored untracked files. The worker still chooses the command. Missing brigade-code-graph degrades to an empty advisory ranking. Manifest plans also surface VerificationContract completeness when the tracked manifest declares one (#500).
 - `brigade work verify run` executes explicit local verification commands without a shell and writes receipts under `.brigade/work/verify-runs/`. `brigade work verify run --help` and `-h` print argparse usage, including `--capture` and `--argv-json`, and exit 0; printing usage is not a verification run and is not subject to capture policy.
 - `brigade work verify runs` and `brigade work verify show <run-id>` inspect local verification receipts, command exit codes, summaries, and log paths.
 - `brigade receipts keygen` creates the optional local HMAC key used to sign new receipt digests. Pass `--force` to rotate the key.
@@ -1794,6 +1843,41 @@ Inspect local work sessions with:
 - `brigade work recap`
 - `brigade work recap --since YYYY-MM-DD`
 
+To see only your most recent session since a date, add `--limit 1`. This example uses a throwaway directory with two made-up sessions:
+
+```bash
+demo=$(mktemp -d)
+mkdir -p "$demo/.brigade/work/older" "$demo/.brigade/work/newer"
+echo '{"title": "Draft the parser", "status": "ended", "started_at": "2026-05-25T12:00:00+00:00", "ended_at": "2026-05-25T13:00:00+00:00"}' > "$demo/.brigade/work/older/session.json"
+echo '{"title": "Test the parser", "status": "ended", "started_at": "2026-05-26T12:00:00+00:00", "ended_at": "2026-05-26T13:00:00+00:00"}' > "$demo/.brigade/work/newer/session.json"
+
+brigade work recap --target "$demo" --since 2026-05-25 --limit 1
+```
+
+Both sessions are on or after that date, and the limit keeps the newer one. Relevant lines of the output:
+
+```text
+since: 2026-05-25
+sessions: 1
+- Test the parser
+  status: ended
+  ended: 2026-05-26T13:00:00+00:00
+```
+
+A date after both sessions excludes them:
+
+```bash
+brigade work recap --target "$demo" --since 2026-05-27 --limit 1
+```
+
+```text
+since: 2026-05-27
+sessions: 0
+no work sessions found in <demo>/.brigade/work
+```
+
+The command exits 0 in both cases. The date means midnight UTC and is compared with each session's end time, or its start time if it has not ended.
+
 Inspect a completed run without opening each JSON file:
 
 ```bash
@@ -1830,7 +1914,9 @@ When `.brigade/code-graph/code-graph.db` is present, `brigade run` can attach bo
 
 ### Code-graph delta receipts
 
-Work verification and non-read-only agent runs can also record a brigade-code-graph delta receipt. Brigade syncs the graph, takes a SQLite backup of `.brigade/code-graph/code-graph.db`, runs the work, syncs again, then normally takes an after snapshot and diffs the two snapshots. It writes `graph-delta.json` and stores a compact `code_graph_delta` in the receipt or run artifacts.
+Work verification and non-read-only agent runs can also record a brigade-code-graph delta receipt. Brigade syncs the graph, takes a SQLite backup of `.brigade/code-graph/code-graph.db`, and runs the work. The usual after-state capture syncs the graph, takes an after snapshot, and diffs the two snapshots. Brigade writes `graph-delta.json` and stores a compact `code_graph_delta` in the receipt or run artifacts.
+
+When `brigade work verify run` has a fresh baseline, matching Git tree fingerprints, and unchanged external ignore rules, it records `delta_source: "tree_unchanged"` with zero graph counts. It skips the second sync, digest probe, snapshot, and diff. The receipt still hashes the sidecar. The baseline snapshot preserves the pre-command graph when the tree or ignore rules change or either observation is unavailable.
 
 On Windows, `windows_foreground_sync` in the receipt and sidecar records the foreground sync decision. `enabled` means the selected managed engine has the writer lock fix. `deferred_engine_older` means the recorded release predates the fix. `deferred_engine_unknown` means Brigade could not verify the executable and release, and `deferred_override` means an executable override is configured. The doctor report shows the same decision. A timed-out foreground sync can request a background refresh so a later verify can use the updated index.
 
@@ -2223,6 +2309,7 @@ The current managed tools:
 `brigade doctor` folds installed tools into its report and surfaces each tool's own health.
 `brigade components list --json` reports the managed machine surfaces each tool exposes, including doctor JSON, bounded markdown briefs, summary JSON, and verify commands where available.
 `brigade components discover` finds local `station.json` catalogs (`brigade.station.v1`) under cwd and common repo roots.
+`--max-depth` must be non-negative. Use `0` for the root only, `1` to include children, and `2` (the default) to include grandchildren.
 A missing optional tool is not a failure.
 It shows up as a non-failing `[todo]` hint telling you to run `brigade add <component>`.
 
@@ -2531,7 +2618,7 @@ Worker error and public download counts are event counts and may be zero.
 Weekly counts mean active sources, not people or installs. Retention is activity
 on 2+ or 3+ distinct days in the same ISO week. Possible upgrades pair versions
 observed in time order within a week, restricted to increasing numeric releases.
-The current week and the oldest week truncated by the 90-day query are labelled partial. Source identities rotate weekly.
+The current week and the oldest week truncated by the 90-day query are labeled partial. Source identities rotate weekly.
 `source_set` contains only `d1`, `worker` and `downloads` for successful reads.
 `digest` is SHA-256 of canonical JSON without `digest` or `snapshot_id`, with
 sorted keys and compact separators. `snapshot_id` equals that digest.

@@ -12,7 +12,7 @@ So on Windows the release removes those two names first with POSIX-semantics
 delete (see :func:`brigade.nt_process.delete_file_sharing_readers`), which
 unlinks a name a reader holds open, and only then renames the now-empty
 directory. If the volume cannot do that, the release falls back to rename-only
-retries, the behaviour every platform had before. A release that gives up puts
+retries, the behavior every platform had before. A release that gives up puts
 back the metadata it removed, so a lock that is still published still describes
 its live owner.
 

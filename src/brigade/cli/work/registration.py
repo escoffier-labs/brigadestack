@@ -11,7 +11,7 @@ from pathlib import Path
 from ... import extras as _extras_mod
 from ...claude_hooks.package import MANAGED_EVENTS as _CLAUDE_HOOK_EVENTS
 from ...dogfood_cmd import DEFAULT_TIMEOUT_SECONDS
-from ...work_cmd import TASK_PRIORITIES, TASK_SEAT_CLASSES, TASK_TYPES
+from ...work_cmd import IMPORT_KINDS, TASK_PRIORITIES, TASK_SEAT_CLASSES, TASK_TYPES
 from ...work_cmd.verify_ci import DEFAULT_CHECK_NAME
 from .. import extras as _extras_cli
 from .dispatching import dispatch
@@ -165,7 +165,8 @@ def register(sub: argparse._SubParsersAction) -> None:
         default=None,
         help="Pin hook work to this wired workspace. Sessions outside it no-op.",
     )
-    p_work_presence_hook = work_sub.add_parser("presence-hook", help=argparse.SUPPRESS)
+    # Leave help unset so argparse omits the hook from the parent help.
+    p_work_presence_hook = work_sub.add_parser("presence-hook")
     p_work_presence_hook.add_argument("--target", "-t", type=Path, default=None)
     p_work_presence_hook.add_argument("--harness", required=True)
     p_work_presence_hook.add_argument("--session", default=None)
@@ -194,14 +195,14 @@ def register(sub: argparse._SubParsersAction) -> None:
     p_work_sweep.add_argument(
         "--isolated-scanners",
         action="store_true",
-        help="Run scanner children in a user/mount namespace so they cannot read the parent authority key. POSIX only.",
+        help="Require unprivileged Linux PID and mount namespaces for built-in scanner profiles too.",
     )
     p_work_sweep.add_argument(
         "sweep_args", nargs="*", help="Use `closeout <sweep-id|latest>` to mark a sweep reviewed."
     )
     p_work_sweeps = work_sub.add_parser("sweeps", help="List scanner sweep reports.")
     p_work_sweeps.add_argument("--target", "-t", type=Path, default=Path("."), help="Repo or workspace to inspect.")
-    p_work_sweeps.add_argument("--limit", type=int, default=20, help="Maximum sweeps to list.")
+    p_work_sweeps.add_argument("--limit", type=int, default=20, help="Maximum sweeps to list (zero or greater).")
     p_work_sweeps.add_argument("--json", action="store_true", help="Print machine-readable JSON.")
     p_work_plans = work_sub.add_parser("plans", help="List task plan artifacts.")
     p_work_plans.add_argument("--target", "-t", type=Path, default=Path("."), help="Repo or workspace to inspect.")
@@ -277,7 +278,8 @@ def register(sub: argparse._SubParsersAction) -> None:
         default=None,
         help=(
             "Repo-relative changed file for GraphTrail affected-test ranking (repeatable). "
-            "When omitted, uses `git diff --name-only HEAD`. With no --command or --manifest, "
+            "When omitted, uses staged and unstaged changes plus nonignored untracked files. "
+            "With no --command or --manifest, "
             "the ranked suggestion becomes the planned command."
         ),
     )
@@ -465,7 +467,7 @@ def register(sub: argparse._SubParsersAction) -> None:
     p_work_scanners_run.add_argument(
         "--isolated-scanners",
         action="store_true",
-        help="Run scanner children in a user/mount namespace so they cannot read the parent authority key. POSIX only; unavailable platforms stay on the crypto tier and fail this flag.",
+        help="Require unprivileged Linux PID and mount namespaces for built-in scanner profiles too.",
     )
     p_work_scanners_runs = scanners_sub.add_parser("runs", help="List local scanner run receipts.")
     p_work_scanners_runs.add_argument(
@@ -926,7 +928,7 @@ def register(sub: argparse._SubParsersAction) -> None:
     p_work_import_list.add_argument("--source", default=None, help="Filter by import source.")
     p_work_import_list.add_argument(
         "--kind",
-        choices=["task", "finding", "decision", "preference", "incident", "link", "command"],
+        choices=IMPORT_KINDS,
         default=None,
         help="Filter by import kind.",
     )
@@ -1027,7 +1029,7 @@ def register(sub: argparse._SubParsersAction) -> None:
     p_work_import_triage.add_argument("--source", default=None, help="Filter by import source.")
     p_work_import_triage.add_argument(
         "--kind",
-        choices=["task", "finding", "decision", "preference", "incident", "link", "command"],
+        choices=IMPORT_KINDS,
         default=None,
         help="Filter by import kind.",
     )

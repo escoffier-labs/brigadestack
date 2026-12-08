@@ -140,9 +140,11 @@ quiescence, and capacity release still require their own lifecycle evidence.
 
 ## Per-task worktrees
 
-An explicit batch task may declare `isolation: "worktree"`. Before any worker
-in that batch is submitted, and in plan order, execution reserves, creates,
-validates and records one checkout for the task, then runs that worker in it.
+An explicit batch task may declare `isolation: "worktree"`. Before any worker starts,
+Brigade checks the pinned source and the planned checkout paths for the whole
+batch. It prepares prerequisite-free checkouts first. A dependent task gets its
+checkout when its stage starts and all its prerequisites have completed
+successfully. Each worker runs in its validated checkout.
 Shared tasks, and everything the run itself writes, keep the caller workspace:
 cassettes, receipts, the task journal, the run budget, retained-error notes and
 caller run-lock resolution.
@@ -156,8 +158,11 @@ reused. A crash after the attempt is refused by the existing fence, and no
 second checkout is prepared.
 
 Immediately before each launch the checkout is validated again with a pristine
-status, so a file added after creation refuses that task. A workspace refusal
-never deletes anything and refuses only its own task. A batch whose caller
+status, so a file added after creation refuses that task. A failed preflight
+path check for a dependent task stops the batch before launch. A failed path
+check for a prerequisite-free task is reported on that task unless cancellation
+was already journaled. A checkout creation or validation refusal after
+preflight is reported on the affected task. A batch whose caller
 workspace no longer matches the pinned base is refused whole with
 `source-changed`, and one that would route through Fleet Hub is refused with
 `isolation-remote-unsupported`, both before any launch. Each task checkout holds

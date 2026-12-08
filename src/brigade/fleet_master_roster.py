@@ -11,6 +11,8 @@ from collections.abc import Mapping
 from typing import Any
 
 SCHEMA = "brigade.fleet_master_roster.v1"
+HUB_PATH = "/master-roster"
+NODE_HEADER = "X-Brigade-Node-Id"
 MAX_DOCUMENT_BYTES = 262144
 MAX_SEATS = 128
 MAX_TEXT = 160
@@ -92,6 +94,16 @@ def _unknown_fields(value: Mapping[str, Any], allowed: frozenset[str], where: st
     unknown = set(value).difference(allowed)
     if unknown:
         raise MasterRosterError(f"unknown {where} field(s)")
+
+
+def canonical_document(document: Mapping[str, Any]) -> str:
+    """Encode the v1 document fields, excluding derived metadata."""
+    return json.dumps(
+        {field: document[field] for field in _TOP_FIELDS},
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+    )
 
 
 def parse(raw: Mapping[str, Any] | bytes | str) -> dict[str, Any]:
@@ -179,7 +191,7 @@ def parse(raw: Mapping[str, Any] | bytes | str) -> dict[str, Any]:
 
     document = {"schema": SCHEMA, "revision": revision, "seats": clean_seats}
     try:
-        canonical = json.dumps(document, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        canonical = canonical_document(document).encode("utf-8")
     except (ValueError, RecursionError) as exc:
         raise MasterRosterError("document cannot be represented as bounded JSON") from exc
     if len(canonical) > MAX_DOCUMENT_BYTES:

@@ -318,6 +318,53 @@ def test_retention_does_not_purge_live_old_run(tmp_path, separate_lease):
         assert _documents(run) == before
 
 
+def test_retention_continues_when_foreign_owner_appears_at_purge(tmp_path, monkeypatch):
+    runs_root = tmp_path / ".brigade" / "runs"
+    raced, later, pinned, current = (runs_root / name for name in ("raced", "later", "pinned", "current"))
+    runs = (later, raced, pinned, current)
+    for run in runs:
+        _record(run)
+
+    before = {}
+    summaries = {}
+    for day, run in enumerate(runs, start=1):
+        summary = run / "run.json"
+        summaries[run] = json.dumps({"run_id": run.name, "started_at": f"2000-01-{day:02d}T00:00:00Z"})
+        summary.write_text(summaries[run])
+        before[run] = {doc["privacy_class"]: doc for doc in _documents(run)}
+        assert set(before[run]) == {"private", "scrubbed", "public-metadata"}
+
+    ledger = tmp_path / "memory" / "outcome" / "records.jsonl"
+    ledger.parent.mkdir(parents=True, exist_ok=True)
+    ledger.write_text(json.dumps({"evidence_ref": str(pinned / "run.json")}) + "\n")
+
+    purge_inactive = store.purge_inactive
+    pid_is_active = runguard._pid_is_active
+    foreign_pid = os.getpid() + 1
+    attempts = []
+
+    def acquire_owner_then_purge(run_dir, **kwargs):
+        attempts.append(run_dir)
+        if run_dir == raced:
+            lock = runguard.lock_path(tmp_path)
+            lock.mkdir()
+            (lock / "pid").write_text(str(foreign_pid))
+            (lock / "owner.json").write_text(json.dumps({"pid": foreign_pid, "run_dir": str(raced)}))
+        return purge_inactive(run_dir, **kwargs)
+
+    monkeypatch.setattr(runguard, "_pid_is_active", lambda pid: pid == foreign_pid or pid_is_active(pid))
+    monkeypatch.setattr(store, "purge_inactive", acquire_owner_then_purge)
+
+    assert store.retain_private(tmp_path, runs_root, current=current) == 1
+    assert attempts == [raced, later]
+    for run in (raced, pinned, current):
+        assert {doc["privacy_class"]: doc for doc in _documents(run)} == before[run]
+    del before[later]["private"]
+    assert {doc["privacy_class"]: doc for doc in _documents(later)} == before[later]
+    for run, summary in summaries.items():
+        assert (run / "run.json").read_text() == summary
+
+
 def test_purge_recovers_dead_owner_without_restarting_recording(tmp_path, monkeypatch):
     run = tmp_path / ".brigade" / "runs" / "20261020-120000-cassette"
     _record(run)

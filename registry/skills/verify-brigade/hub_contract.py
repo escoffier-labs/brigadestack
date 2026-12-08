@@ -536,7 +536,14 @@ def launch_on_free_port(
         raise exited(returncode, tail)
 
 
-def launch_hub(template: str, *, brigade: list[str], state_dir: Path, startup_timeout: float) -> Hub:
+def launch_hub(
+    template: str,
+    *,
+    brigade: list[str],
+    state_dir: Path,
+    startup_timeout: float,
+    env_overrides: dict[str, str] | None = None,
+) -> Hub:
     admin_token = "contract-admin-" + secrets.token_urlsafe(18)
     operator = new_operator()
     token_file = state_dir / "admin-token"
@@ -566,7 +573,7 @@ def launch_hub(template: str, *, brigade: list[str], state_dir: Path, startup_ti
                 stdin=subprocess.DEVNULL,
                 stdout=handle,
                 stderr=subprocess.STDOUT,
-                env=hub_env(state_dir, admin_token, operator),
+                env={**hub_env(state_dir, admin_token, operator), **(env_overrides or {})},
                 cwd=str(state_dir),
                 **popen_kwargs,
             )
@@ -614,7 +621,7 @@ def stop_hub(hub: Hub) -> None:
     """Stop the hub's whole process group, even when a `--hub-cmd` launcher already exited.
 
     A launcher can start the real server and return, or the server can ignore
-    SIGTERM; either way the group is signalled, then killed if members remain.
+    SIGTERM; either way the group is signaled, then killed if members remain.
     """
     process = hub.process
     if process is not None:

@@ -55,6 +55,11 @@ __all__ = [
     "get_item",
     "get_ownership",
     "get_prepared_handoff",
+    "get_required_checks",
+    "record_required_checks",
+    "compare_required_checks",
+    "get_merge_completion",
+    "record_merge_completion",
     "ownership_action",
     "new_ownership_nonce",
     "import_batch",
@@ -361,6 +366,52 @@ def get_ownership(work_id: str, *, holder_nonce: str | None = None) -> dict[str,
 def get_prepared_handoff(work_id: str) -> dict[str, Any]:
     """Read prepared context with the existing node-first credential preference."""
     return _request("GET", _item_path(work_id, "prepared-handoff"), token=_token())
+
+
+def get_required_checks(work_id: str) -> dict[str, Any]:
+    """Read observer bindings and current evidence with existing Worklore authentication."""
+    return _request("GET", _item_path(work_id, "required-checks"), token=_token())
+
+
+def record_required_checks(
+    work_id: str, observation: Mapping[str, Any], *, idempotency_key: str, admin: bool = False
+) -> dict[str, Any]:
+    """Submit a collector observation using a configured operator or explicitly selected admin."""
+    return _request(
+        "POST",
+        _item_path(work_id, "required-checks"),
+        token=_token(admin=admin),
+        body=observation,
+        idempotency_key=idempotency_key,
+    )
+
+
+def compare_required_checks(work_id: str, comparison: Mapping[str, Any], *, admin: bool = False) -> dict[str, Any]:
+    """Ask the Hub for a call-local verdict after trusted fresh GitHub reads."""
+    return _request(
+        "POST",
+        _item_path(work_id, "required-checks", "compare"),
+        token=_token(admin=admin),
+        body=comparison,
+    )
+
+
+def get_merge_completion(work_id: str) -> dict[str, Any]:
+    """Read the current revision-fenced actual-merge observation binding."""
+    return _request("GET", _item_path(work_id, "merge-completion"), token=_token())
+
+
+def record_merge_completion(
+    work_id: str, observation: Mapping[str, Any], *, idempotency_key: str, admin: bool = False
+) -> dict[str, Any]:
+    """Submit actual-merge evidence through the existing operator authority."""
+    return _request(
+        "POST",
+        _item_path(work_id, "merge-completion"),
+        token=_token(admin=admin),
+        body=observation,
+        idempotency_key=idempotency_key,
+    )
 
 
 def ownership_action(

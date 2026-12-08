@@ -89,17 +89,9 @@ def test_both_evidence_layouts_warn_and_the_canonical_set_wins(tmp_path, legacy_
         ("MISELEDGER_BIN", "BRIGADE_EVIDENCE_BIN"),
     ],
 )
-def test_legacy_variables_are_info_and_conflicts_warn_without_stderr(tmp_path, capsys, legacy, canonical):
-    env = {**_evidence_env(tmp_path), legacy: "/opt/engine"}
-    [(status, _name, detail, _scope)] = engine_paths.legacy_findings(tmp_path, env=env)
-    assert status == "INFO" and legacy in detail and canonical in detail and "v0.33.0" in detail
-
-    env[canonical] = "/opt/engine"
-    assert engine_paths.legacy_findings(tmp_path, env=env)[0][0] == "INFO"
-
-    env[canonical] = "/opt/other"
-    [(status, _name, detail, _scope)] = engine_paths.legacy_findings(tmp_path, env=env)
-    assert status == "WARN" and "refused" in detail
+def test_doctor_ignores_retired_executable_overrides(tmp_path, capsys, legacy, canonical):
+    env = {**_evidence_env(tmp_path), legacy: "/opt/engine", canonical: "/opt/other"}
+    assert engine_paths.legacy_findings(tmp_path, env=env) == []
     assert capsys.readouterr().err == ""
 
 
@@ -369,10 +361,86 @@ def test_mcp_sync_rename_flag_moves_catalog_key_and_owned_projection(tmp_path, c
     assert rc == 0
     servers, _, _ = mcp_cmd.load_canonical(tmp_path)
     assert set(servers) == {"brigade-code-graph"}
-    assert servers["brigade-code-graph"].command == "graphtrail-mcp"
+    assert servers["brigade-code-graph"].command == "brigade-code-graph-mcp"
     live = json.loads(native.read_text())["mcpServers"]
-    assert "brigade-code-graph" in live and LEGACY_GRAPH not in live
+    assert LEGACY_GRAPH not in live
+    assert live["brigade-code-graph"]["command"] == "brigade-code-graph-mcp"
     assert live[LEGACY_EVIDENCE] == {"command": "user-authored"}
+
+
+@pytest.mark.parametrize("projection", ["legacy", "canonical", "versioned"])
+def test_mcp_sync_migrates_a_retired_command_under_an_already_renamed_key(tmp_path, monkeypatch, capsys, projection):
+    key = "brigade-code-graph"
+    command = "brigade-code-graph-mcp"
+    legacy_command = f"{LEGACY_GRAPH}-mcp"
+    executable = tmp_path / (f"{command}-0.34" if projection == "versioned" else command)
+    if projection != "legacy":
+        executable.touch()
+        executable.chmod(0o755)
+        monkeypatch.setenv("BRIGADE_CODE_GRAPH_MCP_BIN", str(executable))
+    assert mcp_cmd.init(target=tmp_path, json_output=True) == 0
+    assert (
+        mcp_cmd.add(
+            target=tmp_path,
+            name=key,
+            command=legacy_command if projection == "legacy" else command,
+            json_output=True,
+        )
+        == 0
+    )
+    assert mcp_cmd.sync(target=tmp_path, harness="claude", write=True, json_output=True) == 0
+    if projection == "versioned":
+        monkeypatch.delenv("BRIGADE_CODE_GRAPH_MCP_BIN")
+    catalog = tmp_path / mcp_cmd.CANONICAL_REL
+    doc = json.loads(catalog.read_text())
+    doc["servers"][key]["command"] = legacy_command
+    catalog.write_text(json.dumps(doc))
+    native = tmp_path / ".mcp.json"
+    paths = (catalog, native, mcp_cmd.state_path(tmp_path))
+    before = [path.read_bytes() for path in paths]
+    capsys.readouterr()
+
+    assert mcp_cmd.sync(target=tmp_path, harness="claude", write=True, json_output=True) == 0
+    assert [path.read_bytes() for path in paths] == before
+    assert any(
+        "brigade mcp sync --rename-legacy-servers --write" in note
+        for note in json.loads(capsys.readouterr().out)["notes"]
+    )
+
+    assert mcp_cmd.sync(target=tmp_path, harness="claude", rename_legacy_servers=True, json_output=True) == 0
+    assert [path.read_bytes() for path in paths] == before
+
+    assert (
+        mcp_cmd.sync(target=tmp_path, harness="claude", write=True, rename_legacy_servers=True, json_output=True) == 0
+    )
+    assert mcp_cmd.load_canonical(tmp_path)[0][key].command == command
+    assert json.loads(native.read_text())["mcpServers"][key]["command"] == (
+        str(executable) if projection == "canonical" else command
+    )
+
+
+@pytest.mark.parametrize("owned", [False, True])
+def test_mcp_command_migration_keeps_foreign_or_edited_projections(tmp_path, capsys, owned):
+    key = "brigade-code-graph"
+    legacy_command = f"{LEGACY_GRAPH}-mcp"
+    assert mcp_cmd.init(target=tmp_path, json_output=True) == 0
+    assert mcp_cmd.add(target=tmp_path, name=key, command=legacy_command, json_output=True) == 0
+    if owned:
+        assert mcp_cmd.sync(target=tmp_path, harness="claude", write=True, json_output=True) == 0
+    native = tmp_path / ".mcp.json"
+    # An unowned entry matching the catalog would reconcile in plain sync.
+    # During explicit migration it must remain a conflict, without adoption.
+    native.write_text(json.dumps({"mcpServers": {key: {"command": "custom" if owned else legacy_command}}}))
+    paths = (tmp_path / mcp_cmd.CANONICAL_REL, native, mcp_cmd.state_path(tmp_path))
+    before = [path.read_bytes() if path.exists() else None for path in paths]
+    capsys.readouterr()
+
+    assert (
+        mcp_cmd.sync(target=tmp_path, harness="claude", write=True, rename_legacy_servers=True, json_output=True) == 1
+    )
+    assert [path.read_bytes() if path.exists() else None for path in paths] == before
+    [item] = json.loads(capsys.readouterr().out)["items"]
+    assert item["status"] == ("conflicted" if owned else "foreign")
 
 
 def test_mcp_sync_rename_flag_refuses_name_filter(tmp_path, capsys):
@@ -406,11 +474,13 @@ def test_mcp_sync_rename_keeps_working_legacy_entry_when_canonical_key_is_foreig
     assert any(f"kept server '{LEGACY_GRAPH}'" in note and "claude" in note for note in payload["notes"])
 
 
-def test_mcp_sync_rename_is_held_when_the_user_scoped_stdio_write_is_refused(tmp_path, monkeypatch, capsys):
+@pytest.mark.parametrize("key", [LEGACY_GRAPH, "brigade-code-graph"])
+def test_mcp_sync_rename_is_held_when_the_user_scoped_stdio_write_is_refused(tmp_path, monkeypatch, capsys, key):
     set_home(monkeypatch, tmp_path / "home")
     repo = tmp_path / "repo"
     repo.mkdir()
-    _catalog_with_legacy_graph(repo)
+    assert mcp_cmd.init(target=repo, json_output=True) == 0
+    assert mcp_cmd.add(target=repo, name=key, command=f"{LEGACY_GRAPH}-mcp", json_output=True) == 0
     catalog = (repo / mcp_cmd.CANONICAL_REL).read_text()
     capsys.readouterr()
 
@@ -427,9 +497,9 @@ def test_mcp_sync_rename_is_held_when_the_user_scoped_stdio_write_is_refused(tmp
     # Non-interactive and unacknowledged: nothing is written, and the catalog keeps its key.
     assert rc == 2
     assert (repo / mcp_cmd.CANONICAL_REL).read_text() == catalog
-    assert set(mcp_cmd.load_canonical(repo)[0]) == {LEGACY_GRAPH}
+    assert set(mcp_cmd.load_canonical(repo)[0]) == {key}
     assert not (tmp_path / "home" / ".cursor" / "mcp.json").exists()
-    assert any(f"kept server '{LEGACY_GRAPH}'" in note and "not acknowledged" in note for note in payload["notes"])
+    assert any(f"kept server '{key}'" in note and "not acknowledged" in note for note in payload["notes"])
 
 
 def test_mcp_sync_rename_one_harness_at_a_time_ends_with_canonical_only(tmp_path, capsys):

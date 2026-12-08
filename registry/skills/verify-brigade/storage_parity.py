@@ -1049,7 +1049,7 @@ def paging_bindings(tables: dict[str, dict], rules: dict, requests: list[PagingR
 
     The hash is derived, not random, so it is checked here and only then
     mapped to a placeholder like every other `query-binding` value. A cursor
-    the hub issues is honoured only when the stored hash equals the caller's
+    the hub issues is honored only when the stored hash equals the caller's
     binding, so a hub that binds differently would reject every cursor the
     other engine issued. The binding is the wire contract, restated here
     because the drive never imports `brigade.*`:

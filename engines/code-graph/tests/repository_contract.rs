@@ -1,10 +1,11 @@
-use std::{collections::HashSet, fs, path::Path, process::Command};
+use std::{collections::HashSet, fs, path::Path};
 
 use serde_json::Value;
 
 fn repository_file(path: impl AsRef<Path>) -> String {
     fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join(path))
         .expect("repository contract file should be readable")
+        .replace("\r\n", "\n")
 }
 
 fn assert_supported_read_only_command(command: &Value, context: &str) {
@@ -40,7 +41,6 @@ fn assert_supported_read_only_command(command: &Value, context: &str) {
                 | "doctor"
                 | "diff"
                 | "blend"
-                | "links"
         ),
         ["brigade-code-graph-mcp" | "graphtrail-mcp"]
         | [
@@ -120,33 +120,29 @@ fn docker_context_excludes_private_state() {
 
 #[test]
 fn supported_toolchain_and_agent_workflow_are_documented() {
-    let ci = repository_file(".github/workflows/ci.yml");
-    assert!(
-        ci.contains("uses: dtolnay/rust-toolchain@1.85.0"),
-        "CI must install the exact Rust 1.85.0 toolchain"
-    );
-    assert!(
-        !ci.lines().any(|line| line.trim().starts_with("toolchain:")),
-        "the MSRV action ref must not be overridden by a toolchain input"
-    );
-    assert!(
-        !ci.lines().any(|line| {
-            line.trim()
-                .strip_prefix("- ")
-                .map(|pattern| pattern.trim_matches(['\'', '"']))
-                .is_some_and(|pattern| matches!(pattern, "*.md" | "**/*.md"))
-        }),
-        "CI must run when root Markdown contracts change"
-    );
-    assert!(
-        ci.contains("cargo check --locked --all-features"),
-        "the Rust 1.85 CI job must check the locked all-features build"
-    );
+    let ci = repository_file("../../.github/workflows/ci.yml");
+    let msrv = ci
+        .split_once("  code-graph-msrv:")
+        .unwrap()
+        .1
+        .split_once("  code-graph-build-and-test:")
+        .unwrap()
+        .0;
+    for required in [
+        "working-directory: engines/code-graph",
+        "toolchain: 1.85.0",
+        "cargo check --locked --all-features",
+    ] {
+        assert!(
+            msrv.contains(required),
+            "Code Graph MSRV job must include {required}"
+        );
+    }
 
     let readme = repository_file("README.md");
     assert!(
         readme.contains(
-            "Install GraphTrail and `graphtrail-mcp` through Brigade's verified managed manifest"
+            "Install `brigade-code-graph` and `brigade-code-graph-mcp` through Brigade's verified managed manifest"
         ),
         "README must direct installation through Brigade's managed manifest"
     );
@@ -202,153 +198,50 @@ fn supported_toolchain_and_agent_workflow_are_documented() {
 }
 
 #[test]
-fn miseledger_deprecation_contract_is_build_time_and_documented() {
-    let build_script = repository_file("build.rs");
-    for required in [
-        "CARGO_FEATURE_MISELEDGER",
-        "cargo:rerun-if-env-changed=CARGO_FEATURE_MISELEDGER",
-        "cargo:warning=GraphTrail's direct MiseLedger adapter is deprecated.",
-        "brigade code sync",
-        "brigade code context",
-        "brigade code impact",
-        "brigade evidence crawl",
-        "brigade evidence search",
-        "brigade evidence doctor",
-        "two minor GraphTrail releases or 90 days",
-        "will not be removed before that compatibility policy is satisfied",
-    ] {
-        assert!(
-            build_script.contains(required),
-            "build.rs must preserve the MiseLedger deprecation warning contract: {required}"
-        );
-    }
-
-    let adapter = repository_file("src/adapters/miseledger.rs");
-    for required in [
-        "pub const DEPRECATION_WARNING",
-        "pub fn emit_deprecation_warning()",
-        "eprintln!(\"{DEPRECATION_WARNING}\")",
-        "SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX",
-    ] {
-        assert!(
-            adapter.contains(required),
-            "MiseLedger adapter must preserve: {required}"
-        );
-    }
-
-    for path in ["README.md", "CHANGELOG.md"] {
-        let document = repository_file(path);
-        for required in [
-            "`miseledger` Cargo feature",
-            "`graphtrail context --evidence`",
-            "`graphtrail links`",
-            "brigade code sync",
-            "brigade code context",
-            "brigade code impact",
-            "brigade evidence crawl",
-            "brigade evidence search",
-            "brigade evidence doctor",
-            "--code-reference",
-            "brigade.code-reference.v1",
-            "An exact code reference is matched before lexical fallback.",
-            "two minor GraphTrail releases or 90 days",
-            "Removal cannot occur before",
-        ] {
-            assert!(
-                document.contains(required),
-                "{path} must document the MiseLedger deprecation contract: {required}"
-            );
-        }
-    }
-
-    let manifest = repository_file("Cargo.toml");
-    assert!(
-        manifest.contains("miseledger = []"),
-        "the MiseLedger feature must remain available during the compatibility window"
-    );
-}
-
-#[test]
-fn miseledger_deprecation_warning_requires_the_miseledger_feature() {
-    let target_dir = tempfile::tempdir().unwrap();
-    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
-
-    let without_feature = Command::new(&cargo)
-        .current_dir(manifest_dir)
-        .env(
-            "CARGO_TARGET_DIR",
-            target_dir.path().join("without-feature"),
-        )
-        .args(["check", "--locked", "--no-default-features"])
-        .output()
-        .expect("cargo check without the MiseLedger feature must run");
-    assert!(
-        without_feature.status.success(),
-        "cargo check without the MiseLedger feature failed:\n{}",
-        String::from_utf8_lossy(&without_feature.stderr)
-    );
-    assert!(
-        !String::from_utf8_lossy(&without_feature.stderr)
-            .contains("GraphTrail's direct MiseLedger adapter is deprecated."),
-        "cargo check without the MiseLedger feature emitted the deprecation warning:\n{}",
-        String::from_utf8_lossy(&without_feature.stderr)
-    );
-
-    let with_feature = Command::new(&cargo)
-        .current_dir(manifest_dir)
-        .env(
-            "CARGO_TARGET_DIR",
-            target_dir.path().join("with-miseledger"),
-        )
-        .args([
-            "check",
-            "--locked",
-            "--no-default-features",
-            "--features",
-            "miseledger",
-        ])
-        .output()
-        .expect("cargo check with the MiseLedger feature must run");
-    assert!(
-        with_feature.status.success(),
-        "cargo check with the MiseLedger feature failed:\n{}",
-        String::from_utf8_lossy(&with_feature.stderr)
-    );
-    assert!(
-        String::from_utf8_lossy(&with_feature.stderr)
-            .contains("GraphTrail's direct MiseLedger adapter is deprecated."),
-        "cargo check with the MiseLedger feature did not emit the deprecation warning:\n{}",
-        String::from_utf8_lossy(&with_feature.stderr)
-    );
-}
-
-#[test]
 fn ci_covers_supported_platform_and_feature_configurations() {
-    let ci = repository_file(".github/workflows/ci.yml");
-    for required in [
-        "name: build-and-test",
-        "name: Windows (stable, default features)",
-        "runs-on: windows-latest",
-        "cargo test --locked",
-        "name: Feature configuration (${{ matrix.name }})",
-        "cargo check --locked ${{ matrix.cargo_args }}",
-        "name: no-default",
-        "cargo_args: --no-default-features",
-        "name: default",
-        "name: watch-only",
-        "cargo_args: --no-default-features --features watch",
-        "name: codesearch-only",
-        "cargo_args: --no-default-features --features codesearch",
-        "name: miseledger-only",
-        "cargo_args: --no-default-features --features miseledger",
-        "name: all-features",
-        "cargo_args: --all-features",
+    let ci = repository_file("../../.github/workflows/ci.yml");
+    for (job, next_job, required) in [
+        (
+            "code-graph-build-and-test",
+            "code-graph-feature-configurations",
+            &[
+                "working-directory: engines/code-graph",
+                "runs-on: ubuntu-latest",
+                "cargo fmt --check",
+                "cargo clippy --locked --all-targets --all-features -- -D warnings",
+                "cargo test --locked --all-features",
+                "cargo build --release --locked",
+            ][..],
+        ),
+        (
+            "code-graph-feature-configurations",
+            "code-graph-windows",
+            &[
+                "working-directory: engines/code-graph",
+                "cargo check --locked ${{ matrix.cargo_args }}",
+                "name: no-default\n            cargo_args: --no-default-features\n",
+                "name: default\n            cargo_args: \"\"\n",
+                "name: watch-only\n            cargo_args: --no-default-features --features watch\n",
+                "name: codesearch-only\n            cargo_args: --no-default-features --features codesearch\n",
+                "name: all-features\n            cargo_args: --all-features\n",
+            ][..],
+        ),
+        (
+            "code-graph-windows",
+            "engine-rename-installer",
+            &[
+                "working-directory: engines/code-graph",
+                "runs-on: windows-latest",
+                "toolchain: stable",
+                "cargo test --locked\n",
+            ][..],
+        ),
     ] {
-        assert!(
-            ci.contains(required),
-            "CI must preserve the supported platform and feature check: {required}"
-        );
+        let (_, jobs) = ci.split_once(&format!("  {job}:")).unwrap();
+        let (section, _) = jobs.split_once(&format!("  {next_job}:")).unwrap();
+        for expected in required {
+            assert!(section.contains(expected), "{job} must include {expected}");
+        }
     }
 
     let readme = repository_file("README.md");
@@ -358,7 +251,6 @@ fn ci_covers_supported_platform_and_feature_configurations() {
         "`--no-default-features`",
         "`--no-default-features --features watch`",
         "`--no-default-features --features codesearch`",
-        "`--no-default-features --features miseledger`",
         "`--all-features`",
     ] {
         assert!(
@@ -369,117 +261,61 @@ fn ci_covers_supported_platform_and_feature_configurations() {
 }
 
 #[test]
-fn release_publication_is_preflighted_protected_and_recoverable() {
-    for path in [
-        ".github/workflows/publish.yml",
-        "scripts/release-preflight.sh",
-        "scripts/verify-crates-version.sh",
-        "docs/releasing.md",
-    ] {
+fn release_builds_canonical_binaries_and_keeps_the_registry_frozen() {
+    for path in [".github/workflows/ci.yml", ".github/workflows/publish.yml"] {
         assert!(
-            Path::new(env!("CARGO_MANIFEST_DIR")).join(path).is_file(),
-            "release publication contract must include {path}"
+            !Path::new(env!("CARGO_MANIFEST_DIR")).join(path).exists(),
+            "{path} is retired"
         );
     }
 
-    let workflow = repository_file(".github/workflows/publish.yml");
+    let manifest = repository_file("Cargo.toml");
+    assert!(manifest.contains("name = \"brigade-code-graph\""));
+    assert!(manifest.contains("publish = false"));
+    assert!(manifest.contains("[lib]\nname = \"brigade_code_graph\""));
+
+    let workflow = repository_file("../../.github/workflows/publish.yml");
     for required in [
-        "workflow_dispatch:",
-        "environment: release",
-        "if: github.ref == 'refs/heads/master'",
-        "id-token: write",
-        "ref: ${{ inputs.tag }}",
-        "TAG: ${{ inputs.tag }}",
-        "fetch-depth: 0",
-        "scripts/release-preflight.sh",
-        "cargo package --locked",
-        "rust-lang/crates-io-auth-action@v1",
-        "cargo publish --locked",
-        "scripts/verify-crates-version.sh",
+        "tags:",
+        "Verify tag matches every declared version",
+        "Enforce shim expiry at the stable release cut",
+        "Verify Code Graph package stays private",
+        "needs: validate-release",
+        "working-directory: engines/code-graph",
+        "cargo build --release --locked --bin brigade-code-graph --bin brigade-code-graph-mcp",
+        "release-assets/brigade-code-graph-${{ matrix.platform }}",
+        "release-assets/brigade-code-graph-mcp-${{ matrix.platform }}",
     ] {
         assert!(
             workflow.contains(required),
-            "publish workflow must preserve the protected release step: {required}"
+            "root publish workflow must include {required}"
         );
     }
-    assert!(
-        !workflow.contains("pull_request:"),
-        "publish workflow must never expose publication on pull requests"
-    );
-    assert!(
-        !workflow.contains("\"${{ inputs.tag }}\""),
-        "workflow-dispatch input must reach shell steps through an environment variable"
-    );
-    assert_eq!(
-        workflow.matches("${{ inputs.tag }}").count(),
-        3,
-        "tag input must appear only as the checkout ref and two environment values"
-    );
-    let package = workflow.find("cargo package --locked").unwrap();
-    let authenticate = workflow.find("rust-lang/crates-io-auth-action@v1").unwrap();
-    let publish = workflow.find("cargo publish --locked").unwrap();
-    let registry = workflow.find("scripts/verify-crates-version.sh").unwrap();
-    assert!(
-        package < authenticate && authenticate < publish && publish < registry,
-        "publish workflow must package, authenticate, publish, then verify the registry"
-    );
-
-    let preflight = repository_file("scripts/release-preflight.sh");
-    for required in [
-        "Cargo.toml",
-        "CHANGELOG.md",
-        "git -C",
-        "rev-parse",
-        "refs/tags/${tag}^{commit}",
-        "merge-base --is-ancestor",
-        "origin/master",
-        "tag and manifest version differ",
-        "release tag does not point to checked-out source",
-    ] {
+    for retired in ["pull_request:", "crates-io-auth-action", "cargo publish"] {
         assert!(
-            preflight.contains(required),
-            "release preflight must verify version identity: {required}"
-        );
-    }
-
-    let registry = repository_file("scripts/verify-crates-version.sh");
-    for required in [
-        "https://crates.io/api/v1/crates/",
-        "User-Agent:",
-        "registry did not expose",
-    ] {
-        assert!(
-            registry.contains(required),
-            "registry verification must preserve exact-version polling: {required}"
+            !workflow.contains(retired),
+            "root publish workflow contains {retired}"
         );
     }
 
     let readme = repository_file("README.md");
-    assert!(
-        readme.contains("https://img.shields.io/crates/v/graphtrail.svg"),
-        "README crate badge must reflect the registry dynamically"
-    );
-    assert!(
-        readme.contains("The standalone GraphTrail repository was archived on 2026-07-21"),
-        "README must state that the standalone GraphTrail repository is archived"
-    );
+    assert!(readme.contains("crates.io at 0.4.0"));
     assert!(
         !readme
             .lines()
-            .any(|line| line.trim().starts_with("cargo install")),
-        "README must not restore executable standalone Cargo install guidance"
+            .any(|line| line.trim().starts_with("cargo install"))
     );
-
-    let recovery = repository_file("docs/releasing.md");
+    let guide = repository_file("docs/releasing.md");
     for required in [
+        "crates.io is frozen at 0.4.0",
         "Trusted Publishing",
         "do not move or recreate the tag",
         "If the exact version is absent",
         "If the exact version is present",
     ] {
         assert!(
-            recovery.contains(required),
-            "release recovery guide must preserve: {required}"
+            guide.contains(required),
+            "release guide must preserve {required}"
         );
     }
 }

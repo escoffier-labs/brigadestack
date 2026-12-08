@@ -31,7 +31,7 @@ LEARNING_IMPORT_SOURCES = {
 
 # Importer for the structured `.learnings/` markdown log format that some
 # operator workflows already keep on disk. Each entry is a level-two heading
-# carrying a typed id (ERR/LRN/FEAT), followed by labelled fields and prose
+# carrying a typed id (ERR/LRN/FEAT), followed by labeled fields and prose
 # sections. The importer reads those entries and proposes one local work-import
 # per entry so historical logs are not stranded. It never edits the log files
 # and never writes canonical memory.
@@ -1040,6 +1040,10 @@ def closeouts(*, target: Path, json_output: bool = False) -> int:
 
 
 def closeout_show(*, target: Path, closeout_id: str, json_output: bool = False) -> int:
+    # An empty string is a prefix of every ID, so it would pick a receipt nobody named.
+    if not closeout_id:
+        print("error: learning closeout id must not be empty", file=sys.stderr)
+        return 1
     target = target.expanduser().resolve()
     receipts = _read_closeouts(target)
     if closeout_id == "latest":
@@ -1110,6 +1114,9 @@ def _read_replay_compares(target: Path) -> list[dict[str, Any]]:
 
 
 def _find_replay(target: Path, replay_id: str) -> tuple[dict[str, Any] | None, str | None]:
+    # An empty string is a prefix of every ID, so it would pick a replay nobody named.
+    if not replay_id:
+        return None, "learning replay id must not be empty"
     replays = _read_replays(target)
     if replay_id == "latest":
         if not replays:
@@ -1177,6 +1184,11 @@ def replay_export(
     after_count: int | None = None,
     json_output: bool = False,
 ) -> int:
+    for flag, count in (("--before-count", before_count), ("--after-count", after_count)):
+        if count is not None and count < 0:
+            print(f"error: {flag} must be zero or a positive integer", file=sys.stderr)
+            return 2
+
     before: dict[str, Any] = {"summary": before_summary}
     after: dict[str, Any] = {"summary": after_summary}
     if before_count is not None:

@@ -1,7 +1,9 @@
 import json
 from datetime import datetime, timedelta, timezone
 
-from brigade import center_cmd
+import pytest
+
+from brigade import center_cmd, cli
 from brigade.center_cmd import agent_activity as activity_records
 from brigade.center_cmd.dashboard.views import agent_activity
 from tests._home import set_home
@@ -682,3 +684,38 @@ def test_agent_activity_view_dedupes_cloud_when_in_default_hosts():
     )
 
     assert fragment.count('data-host="cloud"') == 1
+
+
+@pytest.mark.parametrize("command", ["activity", "reviews"])
+@pytest.mark.parametrize("flags", [[], ["--json"]])
+def test_center_rejects_negative_limit_before_reading(tmp_path, monkeypatch, capsys, command, flags):
+    monkeypatch.setenv("BRIGADE_EXTRAS", "1")
+
+    def unexpected_read(*args, **kwargs):
+        pytest.fail("negative limits must be rejected before reading center data")
+
+    monkeypatch.setattr(center_cmd, "_activity", unexpected_read)
+    monkeypatch.setattr(center_cmd, "_reviews", unexpected_read)
+    monkeypatch.setattr(activity_records, "collect", unexpected_read)
+    assert cli.main(["center", command, "--target", str(tmp_path), "--limit", "-1", *flags]) == 2
+    captured = capsys.readouterr()
+    assert captured.err == "error: --limit must be a non-negative integer\n"
+    assert captured.out == ""
+
+
+@pytest.mark.parametrize("command", ["activity", "reviews"])
+def test_center_zero_limit_remains_valid(tmp_path, monkeypatch, capsys, command):
+    monkeypatch.setenv("BRIGADE_EXTRAS", "1")
+    monkeypatch.setattr(center_cmd, "_activity", lambda target: [{}])
+    monkeypatch.setattr(center_cmd, "_reviews", lambda target: [{}])
+    monkeypatch.setattr(activity_records, "collect", lambda target: [{}])
+    assert cli.main(["center", command, "--target", str(tmp_path), "--limit", "0", "--json"]) == 0
+    captured = capsys.readouterr()
+    payload = json.loads(captured.out)
+    assert payload[command] == []
+    count_key = "review_count" if command == "reviews" else "activity_count"
+    assert payload[count_key] == 0
+    if command == "activity":
+        assert payload["agent_activity"] == []
+        assert payload["agent_activity_count"] == 0
+    assert captured.err == ""

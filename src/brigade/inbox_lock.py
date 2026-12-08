@@ -49,10 +49,10 @@ one acquisition cannot self-deadlock; other threads in the same process
 wait on a per-entry ``RLock`` until that owner fully releases, then take
 their own cross-process acquisition.
 
-Residuals tracked in escoffier-labs/brigadestack#1215: a descendant that calls
-``setsid()`` or double-forks escapes process-group reaping (``descendants_reaped``
-records that the group was reaped, not that no descendant survives); and the
-Windows ``LK_NBLCK`` deadline path has no native contention test yet.
+Untrusted scanner runs require verified PID-namespace containment (#1215).
+Trusted profiles still use bounded process-group cleanup by default, which
+cannot prove that detached descendants exited. Same-uid rewrites remain
+within the threat model documented in #1093.
 """
 
 from __future__ import annotations

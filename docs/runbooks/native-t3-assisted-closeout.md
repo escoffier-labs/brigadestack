@@ -55,7 +55,7 @@ settlement remain held pending accepted enforcement and concurrency contracts.
    gates, use `t3_thread_organize(action="settle")` with both exact child thread
    and environment using the attached tool's current schema. Read that target
    back. Record **settlement observed at the readback time** only if it is
-   settled and relevant work remains quiescent. Keep a failed or cancelled task's
+   settled and relevant work remains quiescent. Keep a failed or canceled task's
    actual outcome. A lost settle response is unknown until supported readback,
    with no permission to create or relaunch work.
 7. **Retain races and unresolved outcomes.** A fresh read cannot eliminate new

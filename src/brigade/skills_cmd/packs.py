@@ -386,6 +386,10 @@ def _find_skill_pack(target: Path, pack_id: str) -> tuple[dict[str, Any] | None,
 
 
 def pack_list(*, target: Path, json_output: bool = False, limit: int = 20) -> int:
+    if limit < 0:
+        print("error: --limit must be a non-negative integer", file=sys.stderr)
+        return 2
+
     target = target.expanduser().resolve()
     packs = _skill_packs(target)[:limit]
     payload = {"target": str(target), "pack_count": len(packs), "packs": packs}
@@ -442,7 +446,7 @@ def pack_archive(*, target: Path, pack_id: str, json_output: bool = False) -> in
                 raise _registry_mod._fallback_mutation_refusal("moves", archive_root)
             # The archived entry is always a validated plain directory
             # directly under the anchored packs root; a manifest-supplied
-            # physical path is never honoured as the move source.
+            # physical path is never honored as the move source.
             try:
                 names = _registry_mod._plain_subdirs_under_anchor(state_anchor, "skills", "packs") or []
             except _registry_mod.SkillsStatePathError:

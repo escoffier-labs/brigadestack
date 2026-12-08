@@ -1016,7 +1016,7 @@ def _collect_process_output(
 ) -> Result:
     collector = _BoundedCollector()
     # Drain mode keeps the leader's pid and group id reserved until the whole
-    # group is gone, so a recycled id can never be probed or signalled (#2286).
+    # group is gone, so a recycled id can never be probed or signaled (#2286).
     drain_seconds = group_drain_seconds if drain_supported() else 0.0
     leader_exited = threading.Event() if drain_seconds > 0 else None
 

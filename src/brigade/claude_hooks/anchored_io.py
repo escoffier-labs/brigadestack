@@ -240,8 +240,10 @@ class SessionDirectory:
         if not _single_link_regular(info):
             raise SessionIntegrityError("Claude hook publish target is not a single-link regular file") from contention
 
-    def write_json(self, name: str, payload: dict[str, Any]) -> None:
-        data = (json.dumps(payload, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    def write_json(self, name: str, payload: dict[str, Any], *, ensure_ascii: bool = True) -> None:
+        serialized = json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=ensure_ascii)
+        # Escape lone surrogates, which can occur in local POSIX paths.
+        data = (serialized + "\n").encode("utf-8", errors="backslashreplace")
         temporary = f".{dirfd.validate_component(name)}.{uuid.uuid4().hex}.tmp"
         created = False
         published = False

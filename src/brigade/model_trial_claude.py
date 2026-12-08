@@ -14,6 +14,7 @@ from __future__ import annotations
 import functools
 import hashlib
 import json
+import math
 import os
 import queue
 import select
@@ -28,17 +29,20 @@ import time
 import uuid
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, BinaryIO, Callable, Iterator, Mapping, NamedTuple, Sequence, cast
+from typing import IO, Any, BinaryIO, Callable, Iterator, Mapping, NamedTuple, Sequence, cast
 from urllib.parse import unquote
 
 from . import dirfd, proc, proc_windows_job
 from .proc_group import (
+    CellCgroup,
     PipeHolder,
     ProcessGroupUnreadable,
     drain_supported,
     group_has_live_members,
     kill_group_members,
     kill_strays,
+    pipe_inodes as _pipe_inodes,
+    poll_arm,
     process_start_time,
     stray_processes,
 )
@@ -84,6 +88,10 @@ STRAY_DRAIN_SECONDS = 2.0
 # covers a cleanup that could not be verified, such as an unreadable process table or a leader that
 # outlived the final bounded wait.
 DRAIN_FAILURE = "process_group_drain_failed"
+CONTAINMENT_UNAVAILABLE = "cell_containment_unavailable"
+CONTAINMENT_UNVERIFIED = "cell_containment_unverified"
+# Reserve part of the existing budget for the kernel kill, pipe close and reap.
+LINUX_TEARDOWN_RESERVE = 0.2
 # An arm pipe did not reach EOF before the read stopped.
 DESCENDANT_PIPES_FAILURE = "descendant_held_pipes"
 UNTRACKED_PIPE_HOLDER_FAILURE = "untracked_pipe_holder"
@@ -140,8 +148,7 @@ ENV_PASSTHROUGH = (
 PROXY_ENV = tuple(key for key in ENV_PASSTHROUGH if key.lower().endswith("_proxy") and key.lower() != "no_proxy")
 TOKEN_ENV = "CLAUDE_CODE_OAUTH_TOKEN"
 # A random per-cell marker inherited by the arm's children. The leftover scan requires it for
-# signalling. Pipe matching is a best-effort detection signal and provides neither containment
-# nor proof of ancestry. Full containment with cgroup v2 remains open in #2847.
+# signaling on the legacy process-group path. Linux live arms use a cgroup instead.
 CELL_TOKEN_ENV = "BRIGADE_PAIRED_CELL"
 FIXED_ENV = {
     "BRIGADE_NO_UPDATE_CHECK": "1",  # A cell has no network need and must not spawn a refresh under its home.
@@ -167,6 +174,7 @@ LIVE_MODULES = (
     "memory_verify_seat.py",
     "dirfd.py",
     "proc.py",
+    "proc_group.py",
     "run_dirfd.py",
     "skills_cmd/registry.py",
 )
@@ -599,7 +607,7 @@ def _drain_arm_group(process: subprocess.Popen[bytes]) -> None:
 
     Called only while the leader is still unreaped, so its pid remains the group and session id and
     cannot be recycled. A descendant that moved to its own group with ``setpgid`` keeps that session
-    id, so a group kill alone misses it. Every live member is signalled through its pinned pidfd on
+    id, so a group kill alone misses it. Every live member is signaled through its pinned pidfd on
     every poll, because a survivor can fork while the scan runs. Raises when a member survives
     SIGKILL or the process table cannot be read: the arm directory must never be removed while
     something it started can still write in it.
@@ -705,7 +713,8 @@ class _StderrCapture:
     Only the last ``STDERR_TAIL`` redacted bytes survive. Total output past ``MAX_STDERR_BYTES`` is
     an overflow the caller turns into a failed cell. On POSIX, ``deadline`` bounds the drain with
     a monotonic timestamp; ``expired`` records when that deadline ended it. ``failed`` records an
-    I/O or wait failure. ``stopping`` interrupts the polling wait during teardown; ``eof`` records
+    I/O or wait failure. ``teardown_deadline`` optionally caps the buffered teardown drain.
+    ``stopping`` interrupts the polling wait during teardown; ``eof`` records
     that the stream really ended, so a reader stopped while the pipe was still open is not mistaken
     for a clean finish.
     """
@@ -720,6 +729,7 @@ class _StderrCapture:
         self.failed = False
         self.eof = False
         self.deadline: float | None = None
+        self.teardown_deadline: float | None = None
         self.stopping = threading.Event()
 
     def _keep(self, data: bytes) -> None:
@@ -727,7 +737,7 @@ class _StderrCapture:
         if len(self.tail) > STDERR_TAIL:
             del self.tail[:-STDERR_TAIL]
 
-    def drain(self, pipe: BinaryIO, on_overflow: Any) -> None:
+    def drain(self, pipe: IO[bytes], on_overflow: Any) -> None:
         carry = b""  # The last bytes of the previous read, in case the token straddles two reads.
         try:
             poller = None
@@ -742,6 +752,8 @@ class _StderrCapture:
                         # drain is bounded, so a descendant that keeps writing cannot hold teardown.
                         if stop_by is None:
                             stop_by = time.monotonic() + STDERR_TEARDOWN_DRAIN_SECONDS
+                            if self.teardown_deadline is not None:
+                                stop_by = min(stop_by, self.teardown_deadline)
                         if time.monotonic() >= stop_by or not poller.poll(0):
                             break
                     else:
@@ -753,7 +765,10 @@ class _StderrCapture:
                             continue
                 elif self.stopping.is_set():
                     break
-                chunk = pipe.read1(65536)  # type: ignore[attr-defined]
+                read = getattr(pipe, "read1", None) or pipe.read
+                chunk = read(65536)
+                if chunk is None:  # A nonblocking raw pipe lost readiness.
+                    continue
                 if not chunk:
                     self.eof = True
                     break
@@ -785,10 +800,19 @@ class _StdoutLines:
     without buffering the whole line.
     """
 
-    def __init__(self, pipe: Any, deadline: float) -> None:
+    def __init__(
+        self,
+        pipe: Any,
+        deadline: float,
+        *,
+        stop: Callable[[], bool] | None = None,
+        drain_until: float | None = None,
+    ) -> None:
         self.pipe = pipe
         self.deadline = deadline
-        self.expired = False
+        self.stop = stop
+        self.drain_until = drain_until
+        self.expired = self.eof = False
 
     def __iter__(self) -> Iterator[bytes]:
         return self._polled()
@@ -799,28 +823,39 @@ class _StdoutLines:
         poller.register(descriptor, select.POLLIN | select.POLLHUP | select.POLLERR)
         pending = bytearray()
         while True:
-            while (cut := pending.find(b"\n")) >= 0:
-                yield bytes(pending[: cut + 1])
-                del pending[: cut + 1]
-            if len(pending) > MAX_LINE_BYTES:
-                raise _StreamLineTooLarge
-            remaining = self.deadline - time.monotonic()
-            if remaining <= 0:
+            now = time.monotonic()
+            if self.drain_until is not None and now >= self.drain_until:
                 self.expired = True
                 return
-            if not poller.poll(max(1, int(remaining * 1000) + 1)):
+            if self.stop is not None and self.stop():
+                return
+            if (cut := pending.find(b"\n")) >= 0:
+                yield bytes(pending[: cut + 1])
+                del pending[: cut + 1]
+                continue
+            if len(pending) > MAX_LINE_BYTES:
+                raise _StreamLineTooLarge
+            remaining = self.deadline - now
+            if remaining <= 0:
+                self.expired = True
+                if self.drain_until is None:
+                    return
+            if self.stop is not None:
+                remaining = min(remaining, 0.02)
+            if not poller.poll(0 if self.expired else max(1, int(remaining * 1000) + 1)):
+                if self.expired:
+                    break
                 continue
             try:
                 chunk = os.read(descriptor, 65536)
             except BlockingIOError:
                 continue
-            if not chunk:  # EOF: a final line without a newline still belongs to the arm.
-                if len(pending) > MAX_LINE_BYTES:
-                    raise _StreamLineTooLarge
-                if pending:
-                    yield bytes(pending)
-                return
+            if not chunk:
+                self.eof = True
+                break
             pending += chunk
+        if pending:
+            yield bytes(pending)
 
 
 class _ArmRun(NamedTuple):
@@ -834,24 +869,7 @@ class _ArmRun(NamedTuple):
     held_pipes: bool
     stray: tuple[int, ...]
     pipe_holders: tuple[PipeHolder, ...] = ()
-
-
-def _pipe_inodes(child: subprocess.Popen[bytes]) -> frozenset[int]:
-    """The inodes of the pipes the arm inherited, read from our own ends while they are still open."""
-    inodes = set()
-    for pipe in (child.stdout, child.stderr):
-        if pipe is None:
-            continue
-        try:
-            target = os.readlink(f"/proc/self/fd/{pipe.fileno()}")
-        except (OSError, ValueError):
-            continue
-        if target.startswith("pipe:[") and target.endswith("]"):
-            try:
-                inodes.add(int(target[6:-1]))
-            except ValueError:
-                continue
-    return frozenset(inodes)
+    containment_error: str | None = None
 
 
 def _stop_strays(
@@ -859,7 +877,7 @@ def _stop_strays(
 ) -> tuple[list[int], bool]:
     """Stop token carriers within a bounded wait, and collect other pipe holders for reporting.
 
-    The scan repeats after signalling because a survivor can fork while it runs.
+    The scan repeats after signaling because a survivor can fork while it runs.
     The second element is False when cleanup cannot be confirmed.
     """
     deadline = time.monotonic() + STRAY_DRAIN_SECONDS
@@ -1093,6 +1111,122 @@ def _run_windows_process(
     return b"".join(raw), bytes(capture.tail), code, timed_out, cleanup_failed
 
 
+def _linux_arm_containment() -> bool:
+    return sys.platform.startswith("linux")
+
+
+def _run_linux_arm(
+    command: list[str],
+    env: dict[str, str],
+    cwd: Path,
+    message: str,
+    timeout: float,
+    observer: _Observer,
+    token: str,
+    pass_fds: tuple[int, ...],
+) -> _ArmRun:
+    if not math.isfinite(timeout):
+        raise ValueError("the Linux cell timeout must be finite")
+    budget = max(timeout, 0.0)
+    deadline = time.monotonic() + budget
+    run_until = deadline - min(LINUX_TEARDOWN_RESERVE, budget / 5)
+    capture = _StderrCapture(token)
+    capture.deadline = capture.teardown_deadline = deadline
+    try:
+        group = CellCgroup.create()
+    except OSError as exc:
+        observer.process_diagnostics.append(f"{CONTAINMENT_UNAVAILABLE}:create:{exc.errno}")
+        return _ArmRun(b"", b"", None, False, False, False, (), containment_error=CONTAINMENT_UNAVAILABLE)
+
+    child: subprocess.Popen[bytes] | None = None
+    drainer: threading.Thread | None = None
+    joined = False
+    timed_out = held_pipes = False
+    raw: list[bytes] = []
+    primary: BaseException | None = None
+    try:
+        if time.monotonic() < run_until:
+            try:
+                child, ready = group.launch(command, pass_fds, cwd=cwd, env=env)
+                joined = group.joined(ready, run_until)
+            except (OSError, ValueError):
+                pass
+        if joined:
+            assert (
+                child is not None and child.stdin is not None and child.stdout is not None and child.stderr is not None
+            )
+            stderr = child.stderr
+
+            def capture_stderr() -> None:
+                with stderr:
+                    capture.drain(stderr, capture.stopping.set)
+
+            os.set_blocking(stderr.fileno(), False)
+            worker = threading.Thread(target=capture_stderr, daemon=True)
+            worker.start()
+            drainer = worker
+            group.send_input(child.stdin, message, run_until)
+
+            def stderr_fault() -> bool:
+                return capture.overflow or capture.failed
+
+            lines = _StdoutLines(
+                child.stdout,
+                run_until,
+                stop=stderr_fault,
+                drain_until=run_until + min(0.01, (deadline - run_until) / 2),
+            )
+            try:
+                raw = _capture_stdout(iter(lines), observer, token)
+            except _StreamLineTooLarge:
+                observer.failure = observer.failure or "stream_line_too_large"
+            if observer.failure is None and not stderr_fault():
+                code_at_cutoff = poll_arm(child, run_until, lambda: capture.eof, stderr_fault)
+                timed_out = code_at_cutoff is None and not stderr_fault()
+            open_streams = [name for name, eof in (("stdout", lines.eof), ("stderr", capture.eof)) if not eof]
+            if open_streams:
+                observer.process_diagnostics.append(f"arm_pipes_open:{','.join(open_streams)}")
+                held_pipes = not (timed_out or stderr_fault() or observer.failure)
+    except BaseException as exc:
+        primary = exc
+        raise
+    finally:
+        errors, code = group.finish(child, joined=joined, deadline=deadline)
+        containment_errors = tuple(errors)
+        if drainer is not None:
+            # The worker owns the raw descriptor until it exits. An open external
+            # writer can leave the reader idle, but cannot block close or join here.
+            drainer.join(timeout=max(0, min(0.05, deadline - time.monotonic())))
+            capture.stopping.set()
+            drainer.join(timeout=max(0, min(0.25, deadline - time.monotonic())))
+            if drainer.is_alive() or capture.failed:
+                errors.append("stderr")
+        elif child is not None and child.stderr is not None:
+            try:
+                child.stderr.close()
+            except OSError:
+                errors.append("stderr_close")
+        if primary is not None and errors:
+            primary.arm_cleanup_failed = True  # type: ignore[attr-defined]
+            primary.add_note(f"cell process cleanup also failed: {', '.join(errors)}")
+    if capture.overflow:
+        observer.failure = observer.failure or "stderr_too_large"
+    containment_error = CONTAINMENT_UNVERIFIED if not joined or containment_errors else None
+    if containment_error is not None:
+        stages = containment_errors if joined else ("join", *containment_errors)
+        observer.process_diagnostics.append(f"{containment_error}:{','.join(stages)}")
+    return _ArmRun(
+        b"".join(raw),
+        bytes(capture.tail),
+        code,
+        timed_out,
+        bool(errors),
+        held_pipes,
+        (),
+        containment_error=containment_error,
+    )
+
+
 def _run_process(
     command: list[str],
     env: dict[str, str],
@@ -1119,6 +1253,8 @@ def _run_process(
             command, env, cwd, message, timeout, observer, token
         )
         return _ArmRun(windows_stream, windows_stderr, windows_code, windows_timed_out, windows_failed, False, ())
+    if cell_token and _linux_arm_containment():
+        return _run_linux_arm(command, env, cwd, message, timeout, observer, token, pass_fds)
 
     capture = _StderrCapture(token)
     extra: dict[str, Any] = {"pass_fds": pass_fds} if pass_fds else {}
@@ -1416,7 +1552,9 @@ def run_cell(
     if server_failure is not None:
         diagnostics.append(server_failure)
     failure = failure or server_failure
-    if run.pipe_holders:
+    if run.containment_error is not None:
+        failure = run.containment_error
+    elif run.pipe_holders:
         failure = UNTRACKED_PIPE_HOLDER_FAILURE
         for pid, started, comm in run.pipe_holders:
             name = redact(comm, token).decode("utf-8", errors="replace")

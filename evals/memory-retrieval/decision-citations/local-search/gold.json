@@ -1,0 +1,170 @@
+{
+  "q01": {
+    "card_id": "tile-cache",
+    "decision": "Evict the least recently used tile when the atlas fills.",
+    "citation": {
+      "path": "src/drawing.py",
+      "symbol": "evict_tile",
+      "line": 1,
+      "revision": "2c61e546c63122a35a6e941757893decb427e345"
+    }
+  },
+  "q02": {
+    "card_id": "palette",
+    "decision": "Convert palette channels to linear light before blending.",
+    "citation": {
+      "path": "src/drawing.py",
+      "symbol": "linearize_palette",
+      "line": 5,
+      "revision": "2c61e546c63122a35a6e941757893decb427e345"
+    }
+  },
+  "q03": {
+    "card_id": "viewport",
+    "decision": "Clip drawing to half-open viewport bounds.",
+    "citation": {
+      "path": "src/drawing.py",
+      "symbol": "Rules.clip_viewport",
+      "line": 10,
+      "revision": "2c61e546c63122a35a6e941757893decb427e345"
+    }
+  },
+  "q04": {
+    "card_id": "glyph",
+    "decision": "Pad each glyph by one pixel to avoid atlas bleeding.",
+    "citation": {
+      "path": "src/drawing.py",
+      "symbol": "pad_glyph",
+      "line": 13,
+      "revision": "2c61e546c63122a35a6e941757893decb427e345"
+    }
+  },
+  "q05": {
+    "card_id": "watermark",
+    "decision": "Keep a thirty second buffer for late arrivals.",
+    "citation": {
+      "path": "src/streams.py",
+      "symbol": "advance_watermark",
+      "line": 1,
+      "revision": "2c61e546c63122a35a6e941757893decb427e345"
+    }
+  },
+  "q06": {
+    "card_id": "batching",
+    "decision": "Flush after 64 items or when the timer expires.",
+    "citation": {
+      "path": "src/streams.py",
+      "symbol": "flush_batch",
+      "line": 5,
+      "revision": "2c61e546c63122a35a6e941757893decb427e345"
+    }
+  },
+  "q07": {
+    "card_id": "dedup",
+    "decision": "Keep the last sequence number for each stream.",
+    "citation": {
+      "path": "src/streams.py",
+      "symbol": "Rules.deduplicate",
+      "line": 10,
+      "revision": "2c61e546c63122a35a6e941757893decb427e345"
+    }
+  },
+  "q08": {
+    "card_id": "routing",
+    "decision": "Hash the partition key to preserve stream affinity.",
+    "citation": {
+      "path": "src/streams.py",
+      "symbol": "route_partition",
+      "line": 13,
+      "revision": "2c61e546c63122a35a6e941757893decb427e345"
+    }
+  },
+  "q09": {
+    "card_id": "fraction",
+    "decision": "Reduce fractions by their greatest common divisor.",
+    "citation": {
+      "path": "src/arithmetic.py",
+      "symbol": "reduce_fraction",
+      "line": 1,
+      "revision": "2c61e546c63122a35a6e941757893decb427e345"
+    }
+  },
+  "q10": {
+    "card_id": "rounding",
+    "decision": "Round invoice midpoints to the nearest even cent.",
+    "citation": {
+      "path": "src/arithmetic.py",
+      "symbol": "round_invoice",
+      "line": 5,
+      "revision": "2c61e546c63122a35a6e941757893decb427e345"
+    }
+  },
+  "q11": {
+    "card_id": "quota",
+    "decision": "Expire idle reservations after five minutes.",
+    "citation": {
+      "path": "src/arithmetic.py",
+      "symbol": "Rules.expire_reservation",
+      "line": 10,
+      "revision": "2c61e546c63122a35a6e941757893decb427e345"
+    }
+  },
+  "q12": {
+    "card_id": "units",
+    "decision": "Reject conversions outside the destination range.",
+    "citation": {
+      "path": "src/arithmetic.py",
+      "symbol": "convert_unit",
+      "line": 13,
+      "revision": "2c61e546c63122a35a6e941757893decb427e345"
+    }
+  },
+  "q13": {
+    "card_id": "sieve",
+    "decision": "Start striking multiples at the square of the prime.",
+    "citation": {
+      "path": "src/algorithms.py",
+      "symbol": "strike_multiples",
+      "line": 1,
+      "revision": "2c61e546c63122a35a6e941757893decb427e345"
+    }
+  },
+  "q14": {
+    "card_id": "sample",
+    "decision": "Replace one slot uniformly after the reservoir fills.",
+    "citation": {
+      "path": "src/algorithms.py",
+      "symbol": "replace_sample",
+      "line": 5,
+      "revision": "2c61e546c63122a35a6e941757893decb427e345"
+    }
+  },
+  "q15": {
+    "card_id": "grid",
+    "decision": "Use four-direction adjacency for flood fill.",
+    "citation": {
+      "path": "src/algorithms.py",
+      "symbol": "Rules.grid_neighbors",
+      "line": 10,
+      "revision": "2c61e546c63122a35a6e941757893decb427e345"
+    }
+  },
+  "q16": {
+    "card_id": "sort",
+    "decision": "Preserve input order for equal keys.",
+    "citation": {
+      "path": "src/algorithms.py",
+      "symbol": "stable_sort",
+      "line": 13,
+      "revision": "2c61e546c63122a35a6e941757893decb427e345"
+    }
+  },
+  "denied-card": {
+    "denied_card": "hidden-card",
+    "denied_path": "src/sealed.py"
+  },
+  "denied-source": {
+    "eligible_card": "visible-canary",
+    "denied_path": "src/restricted.py"
+  }
+}

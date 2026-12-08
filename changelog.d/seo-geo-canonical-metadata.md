@@ -1,0 +1,1 @@
+- Update PyPI, npm, MCP Registry, citation, and README metadata to point at `brigadestack.com` and `escoffier-labs/brigadestack`, add npm discovery keywords and Python 3.13 classifier, and link the comparison and disambiguation guides from the README.

@@ -134,11 +134,14 @@ def shorten(text: str, *, home: Path | None = None, target: Path | None = None) 
 
 _FIXED_CONFIG_ERROR = re.compile(
     r"invalid instructions"
-    r"(\.(enabled|act_at_percent|trim_to_percent|default_limit_bytes|exclude|files))?"
+    r"(\.(enabled|act_at_percent|trim_to_percent|default_limit_bytes|exclude|files|mode|"
+    r"max_moves_per_file|min_hours_between_rewrites|quiet_minutes|undo_pin_days))?"
     r"|invalid instructions: \.brigade/memory-care\.toml (is over 1 MiB|is not a regular file"
     r"|could not be read|is not UTF-8|is not valid TOML)"
 )
-_FILES_CONFIG_ERROR = re.compile(r"(invalid instructions\.files\.)(.*?)(\.class|\.limit_bytes)?", re.DOTALL)
+_FILES_CONFIG_ERROR = re.compile(
+    r"(invalid instructions\.files\.)(.*?)(\.class|\.limit_bytes|\.pin_headings)?", re.DOTALL
+)
 
 
 def config_error_detail(exc: ValueError, *, home: Path | None = None, target: Path | None = None) -> str:
@@ -529,7 +532,7 @@ def config_change_line(inventory: Inventory, *, pin_change_pending: bool = False
 QUIET_LOADER_REASONS = frozenset({"config-missing", "config-workspace-unmatched"})
 
 
-def file_alert_lines(inventory: Inventory) -> list[str]:
+def file_alert_lines(inventory: Inventory, *, reasons: Mapping[str, str] | None = None) -> list[str]:
     """One line per tended file over its limit or of unknown size, then one per loader total over its cap.
 
     Rows marked excluded are skipped: they are never tended. Their bytes still count in the totals.
@@ -540,6 +543,8 @@ def file_alert_lines(inventory: Inventory) -> list[str]:
             continue
         state, reason = state_of(item)
         if state == "could-not-trim":
+            if reasons is not None:
+                reason = reasons.get(item.display, reason or "report-only")
             lines.append(
                 f"instruction_budget: could-not-trim {field('path', text_name(item))} {item.size}/{item.limit} "
                 f"reason={code(reason or '')} {_NEXT}"
@@ -557,11 +562,11 @@ def file_alert_lines(inventory: Inventory) -> list[str]:
     return lines
 
 
-def alert_lines(inventory: Inventory) -> list[str]:
+def alert_lines(inventory: Inventory, *, reasons: Mapping[str, str] | None = None) -> list[str]:
     """Every alert line for an enabled report: file and total alerts, then the config-changed line."""
     change = config_change_line(inventory)
     loader = loader_config_line(inventory)
-    return [*file_alert_lines(inventory), *([loader] if loader else []), *([change] if change else [])]
+    return [*file_alert_lines(inventory, reasons=reasons), *([loader] if loader else []), *([change] if change else [])]
 
 
 def total_row(total: Any, loader_reason: str | None) -> dict[str, Any]:
@@ -581,25 +586,28 @@ def apply(
     *,
     today: date,
     dry_run: bool,
+    explicit: bool = False,
     home: Path | None = None,
     environ: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
-    """The `instructions` tend stage. It writes nothing in slice 1, so `dry_run` changes nothing.
-
-    `today` is read by the move planner in a later release. The parameter is here now
-    so the stage signature does not change then.
-    """
+    """Measure the inventory and plan writes only for an explicitly selected stage."""
     if not config.enabled:
         return {"enabled": False}
-    inventory = discover(target, config, home=home, environ=environ)
-    from .instruction_moved_cards import scan as scan_moved_cards
+    from . import instruction_moves
+    from .instruction_moved_cards import FolderScan, scan as scan_moved_cards
+    from .instruction_trim import CAP_REASON, MAX_MOVED_CARDS_PER_FILE
 
-    sources = {source for item in inventory.files if (source := _moved_card_source(item, target)) is not None}
-    scan = scan_moved_cards(
-        target,
-        sources,
-        overflow_keys=(item.key for item in inventory.files),
-    )
+    def scan_inventory(inventory: Inventory) -> FolderScan:
+        if explicit:
+            try:
+                instruction_moves.card_folder(target)
+            except (ValueError, OSError):
+                return FolderScan({}, {})
+        sources = {source for item in inventory.files if (source := _moved_card_source(item, target)) is not None}
+        return scan_moved_cards(target, sources, overflow_keys=(item.key for item in inventory.files))
+
+    inventory = discover(target, config, home=home, environ=environ)
+    scan = scan_inventory(inventory)
     previous_rows, state_error = _last_instruction_rows(target)
     rows: list[dict[str, Any]] = []
     for item in inventory.files:
@@ -614,9 +622,39 @@ def apply(
         elif previous_count is not None and current_count < previous_count:
             row["action"] = "skipped"
             row["reason"] = "pins-changed"
+        elif explicit and item.file_class == "append":
+            row.update(
+                instruction_moves.tend_file(
+                    target, item, config, repository_depth=inventory.repository_depth, today=today, dry_run=dry_run
+                )
+            )
         rows.append(row)
+    if any(row.get("decision_id") for row in rows):
+        inventory = discover(target, config, home=home, environ=environ)
+        scan = scan_inventory(inventory)
+        measured = {
+            item.display: file_row(
+                item, target=target, moved_counts=scan.moved_counts, pending_cards=scan.overflow_cards
+            )
+            for item in inventory.files
+        }
+        for row in rows:
+            if row.get("decision_id") and (live := measured.get(row["path"])) is not None:
+                row.update({key: live[key] for key in ("bytes_after", "state", "pending_pointers") if key in live})
+    if explicit:
+        reported_counts = {row["path"]: row["moved_cards"] for row in rows if "moved_cards" in row}
+        for item in inventory.files:
+            source = _moved_card_source(item, target)
+            if source is not None and item.display in reported_counts:
+                scan.moved_counts[source] = reported_counts[item.display]
+        for row in rows:
+            if row.get("moved_cards", 0) >= MAX_MOVED_CARDS_PER_FILE:
+                row["move_reason"] = CAP_REASON
+            else:
+                row.pop("move_reason", None)
+    reasons = {row["path"]: row["reason"] for row in rows if row.get("reason")}
     alerts = [
-        *alert_lines(inventory),
+        *alert_lines(inventory, reasons=reasons if explicit else None),
         *moved_card_alert_lines(inventory, target=target, moved_counts=scan.moved_counts),
     ]
     if state_error is not None:
@@ -649,10 +687,10 @@ def inventory_failed_line(error: BaseException) -> str:
 _STAGE_ERRORS = (OSError, ValueError, RuntimeError, RecursionError)
 
 
-def run_stage(target: Path, *, today: date, dry_run: bool, fail_fast: bool) -> dict[str, Any]:
+def run_stage(target: Path, *, today: date, dry_run: bool, explicit: bool = False) -> dict[str, Any]:
     """The `instructions` stage of `memory care tend`, as that command calls it.
 
-    `fail_fast` is a run that named this stage: a bad `[instructions]` table or an inventory
+    `explicit` is a run that named this stage: a bad `[instructions]` table or an inventory
     that cannot be built raises, like a bad `[tend]` table. A default run records the failure
     as a stage error with a fixed code (`config-invalid` or `inventory-failed`) and an alert
     line, so the other stages finish and the run is saved. The caller marks the run failed.
@@ -660,7 +698,7 @@ def run_stage(target: Path, *, today: date, dry_run: bool, fail_fast: bool) -> d
     try:
         config = load_instructions_config(target)
     except ValueError as exc:
-        if fail_fast:
+        if explicit:
             raise
         return {
             "enabled": True,
@@ -669,9 +707,9 @@ def run_stage(target: Path, *, today: date, dry_run: bool, fail_fast: bool) -> d
             "alerts": [invalid_config_line(exc, target=target)],
         }
     try:
-        return apply(target, config, today=today, dry_run=dry_run)
+        return apply(target, config, today=today, dry_run=dry_run, explicit=explicit)
     except _STAGE_ERRORS as exc:
-        if fail_fast:
+        if explicit:
             raise
         return {
             "enabled": True,

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 
 import pytest
 
@@ -52,6 +53,15 @@ def test_discover_reports_invalid_manifest(tmp_path):
     assert any("schema" in err["error"] for err in payload["errors"])
 
 
+@pytest.mark.parametrize("output_flags", [[], ["--json"]], ids=["text", "json"])
+def test_discover_cli_rejects_negative_depth(tmp_path, capsys, output_flags):
+    args = ["components", "discover", "--root", str(tmp_path), "--max-depth", "-1", *output_flags]
+    assert cli.main(args) == 2
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err == "error: --max-depth must be a non-negative integer\n"
+
+
 def _write_lifecycle_manifest(root, name, lifecycle, *, tools=None):
     side = root / name
     side.mkdir()
@@ -70,6 +80,25 @@ def _write_lifecycle_manifest(root, name, lifecycle, *, tools=None):
             }
         )
     )
+
+
+@pytest.mark.parametrize(
+    ("depth", "expected"),
+    [(0, {"root"}), (1, {"root", "child"}), (2, {"root", "child", "grandchild"})],
+)
+def test_discover_cli_respects_non_negative_depths(tmp_path, capsys, depth, expected):
+    parent = tmp_path
+    for name in ("root", "child", "grandchild", "deeper"):
+        _write_lifecycle_manifest(parent, name, "embedded")
+        parent /= name
+
+    args = ["components", "discover", "--root", str(tmp_path / "root"), "--max-depth", str(depth), "--json"]
+    assert cli.main(args) == 0
+    captured = capsys.readouterr()
+    payload = json.loads(captured.out)
+    assert captured.err == ""
+    assert payload["max_depth"] == depth
+    assert {manifest["name"] for manifest in payload["manifests"]} == expected
 
 
 def test_discover_preserves_legacy_keys_and_adds_contract_fields(tmp_path):
@@ -147,3 +176,21 @@ def test_catalog_discover_cli_preserves_legacy_contract(command, tmp_path, capsy
     assert payload["docs"]["list"] == "brigade stations list"
     assert cli.main([command, "discover", "--root", str(tmp_path)]) == 0
     assert "brigade components discover:" in capsys.readouterr().out
+
+
+def test_discover_cli_reports_valid_component_beside_broken_manifest(tmp_path, capsys):
+    _write_lifecycle_manifest(tmp_path, "valid-component", "embedded")
+    bad_dir = tmp_path / "broken"
+    bad_dir.mkdir()
+    bad_manifest = bad_dir / "station.json"
+    bad_manifest.write_text(json.dumps({"schema": "unknown.schema.v0"}))
+
+    assert cli.main(["components", "discover", "--root", str(tmp_path), "--json"]) == 0
+    captured = capsys.readouterr()
+    assert captured.err == ""
+    payload = json.loads(captured.out)
+    assert payload["count"] == 1
+    assert [manifest["name"] for manifest in payload["manifests"]] == ["valid-component"]
+    assert len(payload["errors"]) == 1
+    assert "schema" in payload["errors"][0]["error"]
+    assert Path(payload["errors"][0]["path"]).resolve() == bad_manifest.resolve()

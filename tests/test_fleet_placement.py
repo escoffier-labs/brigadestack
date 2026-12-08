@@ -54,8 +54,10 @@ def _save(
     repo_machines: list[str] | None = None,
     repo_record: dict | None = None,
     agent_session_weight: float | None = None,
+    peer_capacity: int = 1,
 ) -> None:
     document = _document()
+    document["machines"]["worker-linux-2"]["concurrency"] = peer_capacity
     for machine, environment_id in (BOUND if bindings is None else bindings).items():
         document["machines"][machine]["t3_environment_id"] = environment_id
     if repo_machines is not None:
@@ -202,25 +204,64 @@ def test_load_at_the_threshold_is_shed(fleet):
 
 
 def test_session_floor_alone_can_push_a_machine_over_the_threshold(fleet):
-    _session(fleet, NODE_LINUX, "live-session-one")
+    _session(fleet, NODE_LINUX, "live-session-one", harness="t3")
     result = _place(fleet)
     assert "machine-load-shed" in _reasons(result, "worker-linux-1")
     assert result["recommended"]["machine"] == "worker-linux-2"
     shed = next(row for row in result["candidates"] if row["machine"] == "worker-linux-1")
     assert shed["effective_load"] == 1.0
     # The cloud machine has concurrency 2, so one live session is a 0.5 floor, under the threshold.
-    _session(fleet, NODE_CLOUD, "live-session-two")
+    _session(fleet, NODE_CLOUD, "live-session-two", harness="t3")
     cloud = next(row for row in _place(fleet)["candidates"] if row["machine"] == "worker-cloud-1")
     assert cloud["effective_load"] == 0.5 and cloud["eligible"] is True
 
 
-def test_omitted_agent_session_weight_preserves_legacy_load(fleet):
-    _session(fleet, NODE_LINUX, "standalone")
-    omitted = _place(fleet)
-    busy = next(row for row in omitted["candidates"] if row["machine"] == "worker-linux-1")
-    assert busy["effective_load"] == 1.0
-    assert busy["load_inputs"]["agent_sessions"] == 1
-    assert omitted["recommended"]["machine"] == "worker-linux-2"
+@pytest.mark.parametrize(("weight", "expected"), [(None, 0.25), (0.0, 0.25), (0.5, 0.5625), (1.0, 0.875)])
+def test_peer_session_floor_weights_only_live_standalone_rows(fleet, weight, expected):
+    _save(fleet, agent_session_weight=weight, peer_capacity=8)
+    stamp = _iso(_now() + timedelta(seconds=1))
+    _observe(fleet, NODE_LINUX, load=0.80, observed_at=stamp)
+    _observe(fleet, NODE_LINUX_2, load=0.009, observed_at=stamp)
+    for index in range(5):
+        _session(fleet, NODE_LINUX_2, f"standalone-{index}")
+    _session(fleet, NODE_LINUX_2, "unlinked", harness="t3")
+    _session(fleet, NODE_LINUX_2, "provider")
+    _session(
+        fleet,
+        NODE_LINUX_2,
+        "linked",
+        harness="t3",
+        provider_link={"harness": "claude", "session_id": "provider"},
+    )
+    _session(fleet, NODE_LINUX_2, "expired")
+    _session(fleet, NODE_LINUX_2, "ended", harness="t3")
+    _session(fleet, NODE_LINUX_2, "completed")
+    fleet.execute("UPDATE interactive_sessions SET expires_at = ? WHERE session_id = 'expired'", (_now().timestamp(),))
+    fleet.execute("UPDATE interactive_sessions SET state = 'ended' WHERE session_id = 'ended'")
+    fleet.execute(
+        "UPDATE interactive_sessions SET cloud_context_json = ? WHERE session_id = 'completed'",
+        (json.dumps({"version": 2, "reported_state": "completed"}),),
+    )
+    fleet.commit()
+
+    result = _place(fleet)
+    peer = next(row for row in result["candidates"] if row["machine"] == "worker-linux-2")
+    assert peer["effective_load"] == expected
+    assert peer["load_inputs"] == {"agent_sessions": 5, "agent_session_weight": weight or 0.0}
+    assert "machine-load-shed" in _reasons(result, "worker-linux-1")
+    if weight == 1:
+        assert peer["eligible"] is False
+        assert "machine-load-shed" in peer["reasons"]
+    else:
+        assert peer["eligible"] is True
+        chosen = result["recommended"]
+        assert chosen["machine"] == "worker-linux-2"
+        assert chosen["load_inputs"]["cpu"] == 0.009
+        assert chosen["load_inputs"]["sessions"] == 7
+
+    config = fleet_command_deck.DeckConfig(stations=(fleet_command_deck.StationConfig(NODE_LINUX_2, "Example", 10),))
+    view, _, _ = fleet_deck_pages_http.build_view(fleet, config, _now())
+    assert view.machine_pressure[NODE_LINUX_2] == (None, expected)
 
 
 def test_explicit_zero_agent_session_weight_matches_omitted_weight(fleet, monkeypatch):
@@ -317,7 +358,7 @@ def test_linked_provider_report_counts_once_at_full_weight(fleet):
 
 def test_effective_load_is_the_max_of_cpu_and_session_ratio(fleet):
     _observe(fleet, NODE_CLOUD, load=0.60, observed_at=_iso(_now() + timedelta(seconds=1)))
-    _session(fleet, NODE_CLOUD, "live-session-one")
+    _session(fleet, NODE_CLOUD, "live-session-one", harness="t3")
     cloud = next(row for row in _place(fleet)["candidates"] if row["machine"] == "worker-cloud-1")
     assert cloud["effective_load"] == 0.6
 
@@ -674,8 +715,9 @@ def test_unreadable_sessions_fail_closed_with_a_named_reason(fleet, monkeypatch,
         assert "sessions-unknown" in row["reasons"] and row["eligible"] is False and row["effective_load"] is None
 
 
-def test_unreadable_standalone_count_fails_closed_at_positive_weight(fleet, monkeypatch):
-    _save(fleet, agent_session_weight=0.5)
+@pytest.mark.parametrize("weight", [0.0, 0.5])
+def test_unreadable_standalone_count_makes_sessions_unknown(fleet, monkeypatch, weight):
+    _save(fleet, agent_session_weight=weight)
 
     def broken(*_args, **_kwargs):
         raise RuntimeError("session count failed")
@@ -685,6 +727,12 @@ def test_unreadable_standalone_count_fails_closed_at_positive_weight(fleet, monk
     assert result["status"] == "none"
     assert result["candidates"]
     assert all("sessions-unknown" in row["reasons"] and not row["eligible"] for row in result["candidates"])
+
+    monkeypatch.setattr(fleet_hub_sessions, "count_standalone_by_node", broken)
+    _health(fleet, NODE_LINUX, 5, memory=0.33)
+    config = fleet_command_deck.DeckConfig(stations=(fleet_command_deck.StationConfig(NODE_LINUX, "Example", 10),))
+    view, _, _ = fleet_deck_pages_http.build_view(fleet, config, _now())
+    assert view.machine_pressure[NODE_LINUX] == (0.33, None)
 
 
 def test_several_projects_for_one_repo_choose_deterministically_and_say_so(fleet):
@@ -942,9 +990,9 @@ def test_other_nodes_and_unconfigured_nodes_health_rows_change_nothing(fleet):
 
 
 def test_a_healthy_busy_node_keeps_its_real_session_floor(fleet):
-    # The cloud machine has concurrency 2, so one live session is a 0.5 floor.
+    # The cloud machine has concurrency 2, so one live T3 thread is a 0.5 floor.
     _health(fleet, NODE_CLOUD, 5)
-    _session(fleet, NODE_CLOUD, "live-session")
+    _session(fleet, NODE_CLOUD, "live-session", harness="t3")
     cloud = next(row for row in _place(fleet)["candidates"] if row["machine"] == "worker-cloud-1")
     assert cloud["effective_load"] == 0.5 and cloud["eligible"] is True
 
@@ -997,7 +1045,7 @@ def _row(result: dict, machine: str) -> dict:
 
 def test_effective_load_is_the_max_of_cpu_sessions_and_memory(fleet):
     _observe(fleet, NODE_CLOUD, load=0.10, observed_at=_iso(_now() + timedelta(seconds=1)))
-    _session(fleet, NODE_CLOUD, "live-session-one")  # 1 of 2 slots: 0.5
+    _session(fleet, NODE_CLOUD, "live-session-one", harness="t3")  # 1 of 2 slots: 0.5
     _health(fleet, NODE_CLOUD, 5, memory=0.62)
     assert _row(_place(fleet), "worker-cloud-1")["effective_load"] == 0.62
     _health(fleet, NODE_CLOUD, 5, memory=0.30)  # lower memory never lowers the other floors

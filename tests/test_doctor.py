@@ -8,6 +8,7 @@ import json
 import os
 
 import shutil
+import typing
 
 import pytest
 
@@ -22,6 +23,7 @@ from brigade import doctor as doctor_mod
 from brigade.install import install_selection
 from brigade.memory_cmd import MemoryCareConfig
 from brigade.selection import Selection
+from brigade.station import CheckScope, CheckStatus
 from tests._home import set_home
 
 
@@ -131,6 +133,19 @@ def test_doctor_workspace_profile_wires_memory_care_decay_dir(tmp_target: Path, 
     doctor_mod.run(target=tmp_target, harness="generic", full=True)
     out = capsys.readouterr().out
     assert "staleness scanner not wired" not in out
+
+
+def test_doctor_check_statuses_and_scopes_are_in_the_allowed_sets(tmp_target: Path):
+    install_selection(
+        tmp_target,
+        Selection(depth="workspace", harnesses=["claude"], owner="claude", includes=[]),
+    )
+    checks = doctor_mod._gather_checks(doctor_mod.build_context(tmp_target, "generic"))
+    assert checks
+    allowed_statuses = set(typing.get_args(CheckStatus))
+    allowed_scopes = set(typing.get_args(CheckScope))
+    assert {check[0] for check in checks} <= allowed_statuses
+    assert {check[3] for check in checks} <= allowed_scopes
 
 
 def test_doctor_json_output_is_structured(tmp_target: Path, capsys):

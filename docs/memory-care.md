@@ -2,6 +2,25 @@
 
 Brigade memory care scans durable memory cards and tends them. The scan is local and never edits cards. It detects cards that need review, writes findings and a refresh queue, and routes review tasks into the existing work inbox. Tending then retries pending hub operations, applies an allowlist of derived fixes, evaluates retirement eligibility, drains the review inbox and reports instruction budgets. Every automatic card change is recorded with undo. Tending runs when you call `memory care tend`, and a successful CLI ingest runs its inbox stage. It is not on a schedule unless you add one. See [Safe Fix Planning](#safe-fix-planning), [Boundary](#boundary) and [Tending](#tending).
 
+## The memory loop
+
+Agent sessions write handoffs, and ingest files a handoff automatically only when its flags and the handoff's origin allow it. Handoffs it does not file usually go to the review inbox. After a successful ingest, tending drains that inbox: it resolves drafts that are already applied, retries transient failures and keeps the rest with a recorded reason, marking trust or security problems for a person to check. The care scan reports cards that need refresh and never edits them.
+
+```mermaid
+flowchart TD
+    A["Session start: work brief<br/>plus recalled memory"] --> B["Agent works"]
+    B --> C["brigade handoff draft lints<br/>and writes to an inbox"]
+    C --> D{"brigade ingest:<br/>can it file this handoff?"}
+    D -->|"card action with<br/>--promote-cards"| E["Memory card"]
+    D -->|"no-card action with<br/>--route-documents"| F["Document such as<br/>rules or learnings"]
+    D -->|"otherwise"| G["Review inbox"]
+    G --> T["Tending resolves applied drafts,<br/>retries failures, keeps<br/>the rest with a reason"]
+    E -->|"recalled in a later session"| A
+    E --> H["memory care scan reports cards<br/>that need refresh"]
+```
+
+[Reviewed handoff promotion](handoff-promotion.md) covers how reviewed imports become handoff drafts, and its origin gate section covers which handoffs may file automatically.
+
 ## Commands
 
 ```bash
@@ -335,8 +354,9 @@ The local config supports:
 
 - `card_roots`: directories containing memory card Markdown files.
 - `index_paths`: memory indexes such as `MEMORY.md`.
-- `stale_after_days`: review age threshold.
-- `expiry_warning_days`: days before `fresh_until` or `expires_at` counts as expired.
+- `stale_after_days`: review age threshold and the freshness window for cards with a review date.
+- `created_only_fresh_days`: freshness window for cards with a valid `created` date and no usable review date. Defaults to 30 and must be a positive integer.
+- `expiry_warning_days`: days before the freshness date counts as expired. Memory care reads `fresh_until`, `expires_at`, `expires` and `freshness_until` as freshness keys, in that order, and the first one with a value wins.
 - `minimum_confidence`: `unknown`, `low`, `medium`, or `high`.
 - `require_evidence`: whether cards without evidence metadata are flagged.
 - `include_paths` and `exclude_paths`: relative path prefixes.
@@ -389,31 +409,70 @@ Each match's `score` is a non-negative float rounded to 4 decimals. Higher ranks
 
 In `brigade memory search --json`, each local match includes `card_id`, `path`, `title`, `summary`, `tags`, `score`, and `card_aliases`. With hub memory enabled, readable local matches also include `publication_id`, the id used for hub publication and search fusion. It can equal the local `card_id` or differ when publication derives an id from the relative path. A fused scoped match uses the remote `card_id` while retaining the local name in `card_aliases`.
 
+### Pinned source citations
+
+Use `brigade memory search TERMS --target REPO --repair-citations MANIFEST --json`
+to attach Python declaration locations to local search results. Give the command
+a JSON file you prepared and reviewed. Relative manifest filenames resolve from
+the current directory. Source paths are exact paths relative to the Git root
+passed as `--target`.
+
+```json
+{
+  "revision": "0123456789abcdef0123456789abcdef01234567",
+  "paths": ["src/tiles.py"],
+  "hints": [
+    {"card_id": "tile-cache", "path": "src/tiles.py", "symbol": "Tiles.evict"}
+  ]
+}
+```
+
+Use a full lowercase commit object ID already present locally and the exact
+`card_id` returned by search. A symbol names a top-level Python declaration or
+a class-qualified declaration such as `Tiles.evict`. The path must also appear
+in `paths`. Card text and aliases confer no source access. The command accepts
+up to 32 hints and 32 paths in a 32 KiB manifest. Source paths use ASCII letters,
+digits, underscores, periods, hyphens and slash separators, and end in `.py`.
+Each Git blob is capped at 256 KiB and Git commands share a three-second budget.
+
+A resolved result has a `citation` object with `revision`, `path`, `symbol` and
+one-based declaration `line`. Human-readable output shows the citation under
+its result. Unavailable or ambiguous citations leave the result intact. Search
+ranks and scores stay fixed. Git reads the specified commit even if the live
+files have moved, and the resolver uses no model or remote fetch. An AST match
+locates a declaration. Verifying the card's claim requires separate evidence.
+
+The flag defaults off. When search takes the configured Hub route, it prints a
+local-only notice and proceeds with its normal Hub search. A search already
+using the local route through `--include-archived` can use the flag.
+
 ## Search recall signal
 
 `brigade memory search` appends a local-only event to `.brigade/memory/search-log.jsonl` on each real query (timestamp, normalized query, top-K card ids, no card body). The log is capped and drops oldest entries. `memory care status` prints search counts and the follow-up rate. `memory care status --json` surfaces a rolling `search_recall` object: `searches`, `followup_rate`, plus the window and K constants. It also reports `compared_pairs`, `repeat_queries`, `repeat_results`, and `repeat_query_results` over adjacent valid log events within the same window. Repeated queries ignore case and whitespace. Repeated results require equal nonempty card-id sets, regardless of order. The combined count requires both. Empty results, malformed events, backwards timestamps, and pairs outside the window do not count as repeated results. Card aliases are not resolved for these equality counts. Status reads the existing log without running searches or adding events. A follow-up within the window whose top-K ids share nothing with the prior search counts as a miss. Overlap or no follow-up counts as satisfied. Prompt-driven recall (see below) adds events to the same log without the query text: it records `query_hmac`, an HMAC-SHA256 of the normalized query keyed by a per-host secret in `.brigade/memory/search-log-key` (created on first use, mode 0600, never synced), plus `query_source` and the returned card ids. A plain hash of a short prompt could be reversed by guessing, so the key matters. Only explicit `memory search` calls log raw query text. This is second-class evidence (like `brief_hit_rate`): it informs whether the ranker is good enough and feeds failed queries into the offline retrieval eval harness, but it never flips doctor/`valid`. The dashboard list-all query (`:`) is not logged.
 
 ## Safe Fix Planning
 
-`brigade memory care backfill` handles the bulk version of the same repair for setups whose cards predate the freshness convention. It finds cards with frontmatter but no reviewed or freshness dates, derives `last_reviewed` from each card file's last git commit date (the last time anyone touched the fact, or file mtime outside git, labeled as the lower-confidence source), and proposes `fresh_until` as the reviewed date plus the configured stale window. It also backfills a missing content `fingerprint` (stable hash of normalized card body) so ingest reinforcement can match known facts, and mints a missing stable ID even when care dates and fingerprint are already present. It is dry-run by default and prints the full plan. `--apply` writes the derived values into card frontmatter, never overwrites an existing value, and records a receipt under `.brigade/memory-care/backfills/`. Backfilled dates are honest rather than flattering: an old card lands as stale immediately, which is the point, since the scan then ranks the refresh queue by real age instead of reporting unknowable gaps.
+`brigade memory care backfill` handles the bulk version of the same repair for setups whose cards predate the freshness convention. It finds cards with frontmatter but no reviewed or freshness dates, derives `last_reviewed` from each card file's last git commit date (the last time anyone touched the fact, or file mtime outside git, labeled as the lower-confidence source), and uses the recorded or backfilled review date plus `stale_after_days` to propose `fresh_until`. It also backfills a missing content `fingerprint` (stable hash of normalized card body) so ingest reinforcement can match known facts, and mints a missing stable ID even when care dates and fingerprint are already present. It is dry-run by default and prints the full plan. `--apply` writes the derived values into card frontmatter and never overwrites a valid existing value. A key that is present but empty is filled on its own line instead of getting a second line, and an empty review key counts as absent. A non-empty freshness value that is not a date, such as `expires: never` or `fresh_until: soon`, is the operator's own text. The card is left byte-identical, no second freshness line is added, and it is counted as `skipped_unsafe_frontmatter`. Only an empty `id` or `fingerprint` line is filled. A non-empty `id` that is not a canonical card id, such as a legacy name or an anchored or aliased value, is never replaced by a minted one and is left for the operator. A card that already holds a duplicate key, or whose key line for a field it would write is nested, continued onto later lines or spelled in another case, is left byte-identical too. Both kinds are counted as `skipped_unsafe_frontmatter` in the printed output, the JSON payload and the receipt under `.brigade/memory-care/backfills/`. An apply that skips every card as unsafe still records the counts in a receipt. Backfill also keeps every byte of a card that it does not change. It reads the card as bytes and writes it back as bytes, so each card keeps its own newline style. An LF card stays LF on Windows too, and a new line takes the ending of the line it follows. A card whose every line ends in CRLF is handled per platform. On Linux the scan does not see its frontmatter, so backfill leaves it untouched. On Windows it is backfilled and keeps its CRLF endings. A card that is not valid UTF-8 is now refused when backfill would otherwise write it, and left as it is, instead of being rewritten with replacement characters. A card with an unusual line break in its frontmatter is skipped as unsafe when backfill would otherwise write it. That means a bare carriage return, U+2028, U+2029, or a vertical tab, form feed, file, group, record or next-line separator, anywhere up to the closing fence. Other readers split lines on those characters and could place the closing fence somewhere else. Two kinds of card fall under this rule even though they look normal: a frontmatter value that contains one of those characters, often from pasted web text, and a closing fence that ends in a bare carriage return at the end of the file. Backfill leaves such a card untouched and counts it as `skipped_unsafe_frontmatter`. To have it backfilled, remove the character from the value or give the card LF line endings, then run backfill again. On Linux a card whose every line ends in CRLF is not backfilled at all, as described above. A card that would otherwise be written and is refused for either reason is left byte-identical and counted as `skipped_unsafe_frontmatter` as well, and a dry run reports the same cards as `--apply`. Apply re-reads each card before it writes and leaves any field that became valid since the plan. A card that changed since the plan and was not written is left out of the receipt's `identity_mapping` and `mappings` and counted as `refused_count` in the JSON payload, the receipt and a `refused: N` line in the printed output. Care scan, plan, backfill and repair read an inline comment on a date key the same way: a `#` at the start of a value or after whitespace ends the value, so `last_reviewed: 2026-01-01 # ok` is a valid date. This rule applies only to those four commands and only to the review, freshness and `created` keys. Retirement, search, recall and every other reader of card frontmatter parse a value as they always did, so `expires_at: 2026-01-01 # n` is still not a date to them. It records a receipt under `.brigade/memory-care/backfills/`. Backfilled dates are honest rather than flattering: an old card lands as stale immediately, which is the point, since the scan then ranks the refresh queue by real age instead of reporting unknowable gaps.
 
-`brigade memory care plan-fixes` reads the latest scan and reports proposed repairs without changing cards. Add `--apply` to apply the automatic allowlist. The `fixes` tend stage runs before retirement. It runs only through `memory care tend` or `plan-fixes --apply`. `[tend] enabled = false` disables automatic fixes and retains the reviewed-date evidence-review blocker.
+When backfill or repair fills a comment-only freshness line such as `fresh_until: # todo`, it moves the comment to its own line immediately above the key. Inventory and retirement can then read the date.
+
+`brigade memory care plan-fixes` reads the latest scan and reports proposed repairs without changing cards. Add `--apply` to apply the automatic allowlist. The `fixes` tend stage runs before retirement. It runs only through `memory care tend` or `plan-fixes --apply`. `[tend] enabled = false` disables automatic fixes and retains the reviewed-date evidence-review blocker. A card whose freshness key holds text that is not a date, such as `fresh_until: never`, shows the `requires-operator-freshness-date` blocker and no derived `fresh_until` with tend disabled, the same blocker repair gives.
 
 | Fix kind | Disposition | Reason |
 |---|---|---|
-| `missing-freshness` | Applied | Derives `fresh_until` from the recorded review date plus `stale_after_days`. |
+| `missing-freshness` | Applied | Adds `stale_after_days` to the recorded review date or the one being written. When neither is available, it adds `created_only_fresh_days` to `created`. |
 | `missing-reviewed` | Applied | Uses only the card's last commit date, or modification time outside Git. |
 | `orphaned-card` | Reported | Indexes are curated bootstrap documents and must not grow with every card. |
 | `missing-index-link` | Reported | A dead link needs a separate removal decision. |
 | Other kinds | Reported | Evidence, content, ownership and retirement judgments are outside the fix stage. |
 
-A missing, unreadable or future review-date source leaves the card unchanged. The journal reason records `git-last-commit` or `file-mtime`. It never claims a review happened today. Missing freshness remains blocked if there is no usable review date. A later scan can derive freshness after a reviewed-date repair.
+A missing, unreadable or future review-date source leaves the card unchanged. The journal reason records `git-last-commit` or `file-mtime`. It never claims a review happened today. Memory care accepts `last_reviewed`, `last_reviewed_at`, `reviewed_at`, and `last_verified` as review keys. Scans use the first usable review date in that order and fall back to `created` when none is usable. Plans and repairs treat empty review values as absent and leave malformed non-empty values for the operator. When a review or freshness key is present but empty, repair fills that line in place instead of refusing with `already-present`, and the journal before-image still restores the original bytes on undo. A freshness key that holds a value that is not a date is refused with `requires-operator-freshness-date`. Its line is never changed and no second freshness line is added, but a missing review date on the same card is still written. A card that holds a duplicate key is left unchanged. A key spelled in another case blocks only the write of the key it spells, so the other date can still be repaired. Plans and repair journal reasons record which derivation was used.
 
 Each changed card has one journal decision with its reason and before-bytes. `brigade memory care undo <decision-id>` restores it only if the card still has the expected bytes. Apply compares the card digest with its plan and refuses protected paths, archive pins, malformed frontmatter and unsafe input. The one-line apply summary gives counts and fixed reason words without card text or absolute paths. Hub publication continues through the existing push path.
 
 ## Refresh Queue
 
-`brigade memory care scan` writes:
+`brigade memory care scan` lists recorded and derived freshness dates that are already past. It lists past-due dates derived from `created` under one heading with a count. The scan writes:
 
 ```text
 .brigade/memory-care/decay/scan-latest.json
@@ -575,17 +634,25 @@ reported.
 
 ### Instruction budgets
 
-Always-loaded instruction files (`AGENTS.md`, `USER.md`, `TOOLS.md`, `MEMORY.md` and the other names an agent harness reads at startup, plus the user-level files Codex and the other harnesses load) are measured against one limit each. This release measures and reports. It moves nothing.
+Always-loaded instruction files (`AGENTS.md`, `USER.md`, `TOOLS.md`, `MEMORY.md` and the other names an agent harness reads at startup, plus the user-level files Codex and the other harnesses load) are measured against one limit each. Reports are available from the default tend run, doctor, budgets check and the work brief.
 
 **How the limit is chosen.** The limit is the smallest of Brigade's target budget for the file and every cap a loader enforces on it. The target is the per-name budget, else `default_limit_bytes` (20,000). OpenClaw caps come from its own configuration, per agent, with `USER.md` fixed at 4,000. The Codex cap is `project_doc_max_bytes` (32,768 by default) and applies to the project file Codex selects. A character cap is used as the same number of bytes, so a limit is never looser than the harness. When two caps tie, the loader is named. Paths that reach the same file through a symlink or hard link are one row, named by the real file.
 
-**Thresholds and states.** Act-at is 85% of the limit and trim-to is 70%. A file at or under act-at is `within`. Between act-at and the limit it is `over-act-at`: nothing is cut yet and no alert is raised. Over the limit it is `could-not-trim` with reason `report-only`, because no file can be moved yet. A loader total over its cap is `total-over-cap`.
+**Thresholds and states.** Act-at is 85% of the limit and trim-to is 70%. A file at or under act-at is `within`. A file between act-at and the limit is `over-act-at`. A file over the limit is `could-not-trim`, and an explicit instructions pass reports its outcome alongside the measured state. A loader total over its cap is `total-over-cap`.
 
-**Moved cards are capped per file.** A moved section becomes one private card under `memory/cards/instructions/` and carries `archive: never`, so the retire stage never removes it. The move planner enforces `MAX_MOVED_CARDS_PER_FILE` (50) moved cards per source file. The move stage from slice 2 PR A3 must pass `instruction_moved_cards.count()` as `moved_cards`, so the cap takes effect when that stage lands. The count covers only cards that still exist and still carry that file's `source_file` in POSIX form without a leading `./`, so a card that an undo removes frees its place again. A file at the cap is left byte for byte as it is, a pending overflow pointer waits, and the pass reports `moved_card_cap_reached` instead of failing. A pass that starts below the cap can still add up to its move quota, so the folder can reach 57 before it stops. The count fails closed: a scan error, a symlinked card folder, a folder that is not a directory, or a matching card that is unreadable, oversized, not a regular file or not UTF-8 counts as reaching the cap. The cap never merges, compacts or deletes an existing card, so every move the journal still records can still be undone exactly.
+**Move sections explicitly.** Run `brigade memory care tend --stage instructions --dry-run --json` to preview the pass, then run `brigade memory care tend --stage instructions --json` to apply it. Only eligible workspace-local append files can move. Above act-at the planner tries to reach trim-to, moving link-heavy sections first and then working up from the bottom. It can also add pointers to committed overflow cards if they fit. Each moved run becomes a private card under `memory/cards/instructions/`, with `archive: never`. The instruction file keeps a pointer to the card. Tend without a named stage reports the inventory. Ingest continues to run its inbox stage.
+
+**Pin sections before a first apply.** Put `<!-- brigade:keep -->` on its own line in a section that should stay, or add its heading to `[instructions.files."<path>"].pin_headings`. A missing configured heading stops moves on that file. Report-class and policy-class files, repository-depth targets, user-level files, and paths protected by `read_only_paths` keep their contents. The stage defers a rewrite for 10 minutes after a file edit and waits 20 hours between planned rewrites. The `[instructions]` table accepts `quiet_minutes`, `min_hours_between_rewrites`, `max_moves_per_file` (default 8 sections), and `undo_pin_days` (default 30 days). Set `mode = "observe"` to simulate an explicit pass and report its plan.
+
+**Undo a move by decision ID.** Run `brigade memory care undo <decision-id>` using the ID from the stage output. Undo replaces the move's live pointers with the original section bytes, removes the corresponding moved cards, and keeps later unrelated edits. It refuses ambiguous pointers and changed card bodies. Restored sections are held for `undo_pin_days` so a later pass can move other sections first. On an explicit pass, reconciliation can put a section back from the journal if its card disappeared, or remove a redundant moved card when the section is already back in the file. An interrupted document decision may require `brigade memory care recover <decision-id>`. Tend prints a named recovery command when automatic recovery requires an operator.
+
+**Moved cards are capped per file.** An explicit pass counts the live moved cards for the source while holding the document lock. A file that starts the pass at 50 moved cards reports `moved_card_cap_reached` when a move or overflow pointer is due, and the pass leaves the file, cards, and decision journal as they are. With the default move quota, a pass starting below 50 can take the count as high as 57. Undo frees the slots for the cards it removes. The count uses the card's `source_file` in workspace-relative POSIX form and fails closed when the card folder or a matching entry cannot be inspected.
+
+An undo that would exceed the 1 MiB inspection limit leaves the document and cards in place. Shorten unrelated content before retrying that undo.
 
 **Where it shows.**
 
-- `brigade memory care tend --stage instructions --dry-run --json` prints one row per file (display path, loaders, class, bytes, limit and its source, act-at, trim-to, state, and any overflow cards the file does not name yet) and the loader totals. It also runs as part of a full `memory care tend`.
+- `brigade memory care tend --stage instructions --dry-run --json` prints one row per file (display path, loaders, class, bytes, limit and its source, act-at, trim-to, state, and any overflow cards the file does not name yet), the planned action, and the loader totals.
 - `brigade doctor` has a `bootstrap-budget: <file>` row per file. A workspace file over its limit fails. A user-level file warns and is an operator row. A link that leaves the workspace also warns, as a plain row. A loader total over its cap has an `instructions: loader-total <loader>` warning row, because the harness cuts at the total.
 - `brigade budgets check` prints the same rows with `ok`, `warn`, `fail` or `missing`, a `[warn]` line for each loader total over its cap, and returns 1 only on `fail`. Doctor and `budgets check` take their rows from one inventory and one set of rules, so they agree, including on a per-name path that exists and is not a regular file (a directory, say), which fails in both. A link to nothing is a missing file in both.
 - `brigade work brief` prints one line while a file is over its limit, for example `instruction_budget: could-not-trim path="USER.md" 8241/4000 reason=report-only next="brigade memory care tend --stage instructions --dry-run --json"`. The line shows on every brief while the state holds in this release. A later release keeps the previous state and prints only new alerts.
@@ -598,7 +665,7 @@ Always-loaded instruction files (`AGENTS.md`, `USER.md`, `TOOLS.md`, `MEMORY.md`
 
 **Invalid configuration.** A bad `[instructions]` table never stops a reader. Doctor and `budgets check` fail one `instructions: config` row and still measure with the defaults, and the brief prints one `config-invalid` line. A `tend --stage instructions` run exits with the error like a bad `[tend]` table, and so does an inventory error. In a plain `brigade memory care tend` the stage records the error (`config-invalid` or `inventory-failed`), the other stages finish and the state file is saved, and the run exits 1 with `failed` and `failed_stages` in the payload. If the brief cannot read the inventory it prints one `instruction_budget: inventory-failed` line.
 
-`enabled = false` turns off the report and the alerts only, and `exclude` only removes a file from them. Neither turns off overflow routing. They do not turn off doctor: an excluded or disabled over-limit workspace file keeps `brigade doctor` failing, by design, because the loader cuts the file either way. Moving sections of a full file comes in a later release.
+`enabled = false` skips the instructions stage, and `exclude` removes a file from moving and alerts. Overflow routing remains available. Doctor still measures excluded and disabled files because the loader applies its caps to them.
 
 
 ## Session-start and prompt recall (#466 Slice 1, #2196)
@@ -762,6 +829,38 @@ Use `memory reflect rollback <proposal-id>` to open a compensating proposal.
 After a separate review and acceptance, it restores the exact prior bytes.
 Non-clean cards remain skipped until a separate scan updates their receipts.
 
+## Local rollback preview
+
+```sh
+brigade memory care rollback-preview run:20260817-120000-example-aaaaaa --target . --json
+```
+
+Use any causal receipt `KIND:ID` as the subject. Omit `--json` for a text
+report. Preview reads the local journal and live revisions without creating
+workspace state. It reports only committed writes. Each affected path uses
+the SHA-256 of its workspace-relative name, and each write shows its decision
+ID, the saved before-image hash, and the journaled after hash. JSON `null`
+denotes an absent file.
+A missing before-image is reported separately from absence.
+
+`attributable` means the subject is the handoff retained by the decision or is
+reachable through recorded, digest-checked parents. `shared_derivation` marks
+a relationship established through the recorded branch point and lifecycle
+journals of an explicit run child. Shared derivation does not establish that
+a write occurred in the prefix shared by the runs. The report lists repeated
+writes and later same-path journal decisions, including those outside causal
+coverage. A live digest mismatch reports drift with the latest recorded
+after-image.
+
+Coverage is always partial. It starts with [bound card drafts](handoff-promotion.md#causal-parent-for-card-drafts)
+filed through ingest's content policy. Legacy rows and missing, compacted,
+unreadable, or truncated evidence leave gaps. Parent links require a recorded
+digest. Run children with only a copied causal receipt can show shared
+derivation through the verified branch relationship. A source workspace's
+parents may be unavailable when previewing the memory owner's journal. Hub
+history is outside the report. Preview neither changes files nor determines
+who made an unjournaled edit.
+
 ## Unused agent cards (#2603)
 
 The daily scheduled care runbook runs `memory care tend --stage lifecycle`.
@@ -804,6 +903,7 @@ defaults are in `templates/memory/lifecycle-policy.json`:
 [lifecycle]
 enabled = true
 stale_after_days = 30
+created_only_fresh_days = 30
 archive_after_days = 90
 max_transitions_per_run = 20
 ```

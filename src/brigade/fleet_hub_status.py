@@ -14,6 +14,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
 
 from . import fleet_command_deck, fleet_hub_status_projection
+from .fleet_center_links import validate_center_url
 from .fleet_event_freshness import observation_state
 
 ACTIVE_EVENT_TTL_SECONDS = 30 * 60
@@ -22,7 +23,7 @@ BOARD_LIMIT = 200
 BOARD_OFFSET_MAX = 1_000_000
 MACHINE_RUN_LIMIT = 100
 MACHINE_PAGE_RUN_LIMIT = 2_000
-
+_CENTER_URL_KEY_PREFIX = "fleet-center-url:"
 _LATEST_COLUMNS = (
     "node_id, run_id, repo, seat, harness, state, ts, sequence, digest, "
     "exit_status, capability_fingerprint, repo_identity, received_at, context"
@@ -61,6 +62,36 @@ class BoardStatus:
     more: bool
     offset: int
     limit: int
+
+
+def store_machine_center_url(conn: sqlite3.Connection, node_id: str, observed_id: str, center_url: str | None) -> None:
+    """Store validated metadata in the same transaction as its telemetry row."""
+    key = _CENTER_URL_KEY_PREFIX + node_id
+    if center_url is None:
+        conn.execute("DELETE FROM hub_meta WHERE key=?", (key,))
+    else:
+        conn.execute(
+            "INSERT INTO hub_meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            (key, json.dumps([observed_id, center_url])),
+        )
+
+
+def machine_center_urls(conn: sqlite3.Connection, node_ids: set[str]) -> dict[str, str]:
+    """Read configured links for the requested nodes using indexed point lookups."""
+    if not node_ids:
+        return {}
+    # The metadata belongs to one observation. Older Hubs can update the
+    # telemetry row without changing its metadata in the shared schema.
+    rows = conn.execute(
+        "SELECT telemetry.node_id, CASE WHEN json_valid(meta.value) THEN "
+        "CASE WHEN json_extract(meta.value, '$[0]') = telemetry.observed_id "
+        "THEN json_extract(meta.value, '$[1]') END END "
+        "FROM json_each(?) AS ids "
+        "CROSS JOIN fleet_machine_telemetry AS telemetry ON telemetry.node_id=ids.value "
+        "CROSS JOIN hub_meta AS meta ON meta.key=? || telemetry.node_id",
+        (json.dumps(sorted(node_ids)), _CENTER_URL_KEY_PREFIX),
+    )
+    return {node_id: url for node_id, value in rows if (url := validate_center_url(value)) is not None}
 
 
 def _received_at_is_active(value: object, *, now: datetime, ttl_seconds: int) -> bool:
@@ -208,10 +239,7 @@ def latest_status(
     if has_projection:
         source = "fleet_latest_status AS latest"
         if not include_all:
-            receipt_index = (
-                fleet_hub_status_projection.RECEIPT_INDEX if limit is None else fleet_hub_status_projection.ACTIVE_INDEX
-            )
-            source += f" INDEXED BY {receipt_index}"
+            source += f" INDEXED BY {fleet_hub_status_projection.RECEIPT_INDEX}"
         source_sql = (
             f"SELECT {_LATEST_COLUMNS.replace('received_at', 'latest.received_at')}, scope_key "
             f"FROM {source} JOIN events USING (node_id, run_id, sequence, digest)"
@@ -222,9 +250,15 @@ def latest_status(
                 source_sql += " WHERE latest.received_at >= ?"
                 source_params = (bound,)
             else:
-                expression = fleet_hub_status_projection.ACTIVE_RECEIPT.replace("received_at", "latest.received_at")
-                source_sql += f" WHERE ({expression}) >= julianday(?)"
-                source_params = (active_after.isoformat(),)
+                # Hub receipts use UTC ISO timestamps. A legacy whole-second Z
+                # receipt can sort after a fractional cutoff in the same second.
+                cutoff = active_after.isoformat()
+                source_sql += (
+                    " WHERE latest.received_at >= ? AND "
+                    "(CASE WHEN lower(trim(latest.received_at)) NOT IN ('now', 'subsec', 'subsecond') "
+                    "THEN julianday(latest.received_at) END) >= julianday(?)"
+                )
+                source_params = (cutoff, cutoff)
     else:
         # Direct callers may open pre-projection databases without schema repair.
         page_key = "node_id, run_id, CASE WHEN harness = 'grokbot' THEN 'grokbot' ELSE 'node' END, digest"

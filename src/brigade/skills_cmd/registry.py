@@ -1581,7 +1581,7 @@ def _write_collected_tree_into_anchor(
     Destination components are created and opened with ``O_NOFOLLOW`` relative
     to the held descriptor, so a planted symlink anywhere below the state root
     refuses the write instead of redirecting it.     An existing destination is
-    removed first, matching the previous copytree-over behaviour.
+    removed first, matching the previous copytree-over behavior.
     """
     display = (anchor.workspace / ".brigade").joinpath(*relative)
     if not _HAS_DESCRIPTOR_ANCHOR:
@@ -1693,9 +1693,9 @@ def _anchored_registry_text(target: Path, skill_id: str, *relative_tail: str) ->
 def _anchored_entry_changelog_text(
     anchor: _StateRootAnchor, *entry_relative: str, metadata: dict[str, Any]
 ) -> str | None:
-    """Read an entry's changelog through the anchor, honouring only contained paths.
+    """Read an entry's changelog through the anchor, honoring only contained paths.
 
-    A configured ``changelog_path`` is honoured when it is a relative path
+    A configured ``changelog_path`` is honored when it is a relative path
     staying inside the entry; absolute or escaping locations are ignored so a
     state-root entry can never cause a read of outside content.
     """

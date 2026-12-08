@@ -1,4 +1,4 @@
-"""Plan and run fresh verification for a locked batch task checkout."""
+"""Plan and run fresh verification for batch task and integration trees."""
 
 from __future__ import annotations
 
@@ -59,6 +59,8 @@ def _run_snapshot(
     imports: list[str],
     binary: str,
     env: dict[str, str],
+    *,
+    committed: bool,
 ) -> dict[str, object]:
     tree, head = identity
     run_batch_verify_tree.materialize(source, target, env, base, head, tree)
@@ -66,7 +68,7 @@ def _run_snapshot(
         return _skip(Skip.CANDIDATE_SYMLINK_ESCAPE)
     if _fingerprint(target, env) != identity:
         return _skip(Skip.TREE_UNAVAILABLE)
-    if _fingerprint(source, env) != identity:
+    if not committed and _fingerprint(source, env) != identity:
         return _skip(Skip.TREE_CHANGED)
     command = run_batch_verify_tree.command(source, target, base, argv, runner, env)
     sandbox = run_batch_verify_sandbox.prepare(binary, target, env)
@@ -86,7 +88,10 @@ def _run_snapshot(
             batch_receipt=verify_runtime.BatchReceipt(run_dir / "batch-verification", attempt_id, env),
         )
     after_tree, after_head = _fingerprint(target, env)
-    summary = {"attempt_id": attempt_id, "status": "failed"}
+    summary: dict[str, object] = {"attempt_id": attempt_id, "status": "failed"}
+    result: dict[str, object] = {"verification": summary}
+    if committed:
+        summary["exit_code"] = rc
     if after_tree is not None and (
         receipt.get("producer_attempt_id") == attempt_id
         and receipt.get("producer_run_id") == run_dir.name
@@ -100,11 +105,13 @@ def _run_snapshot(
             rc == 0
             and receipt.get("status") == "completed"
             and (after_tree, after_head) == identity
-            and _fingerprint(source, env) == identity
+            and (committed or _fingerprint(source, env) == identity)
         ):
             summary["status"] = "completed"
             summary["trust"] = _PASS_TRUST
-    return {"verification": summary}
+            if committed:
+                result["receipt"] = receipt
+    return result
 
 
 def verify(binding: run_batch_workspace.Binding, workspace: Path, run_dir: Path, attempt_id: str) -> dict[str, object]:
@@ -119,6 +126,34 @@ def verify(binding: run_batch_workspace.Binding, workspace: Path, run_dir: Path,
     tree, head = _fingerprint(source, git_env)
     if tree is None or head is None:
         return _skip(Skip.TREE_UNAVAILABLE)
+    return _verify_tree(source, base, (tree, head), run_dir, attempt_id, git_env, committed=False)
+
+
+def verify_commit(source: Path, base: str, commit: str, tree: str, run_id: str, attempt_id: str) -> dict[str, object]:
+    """Verify an immutable commit in the coordinator's disposable bare repository."""
+    git_env = run_batch_verify_tree.git_environment()
+    try:
+        actual_tree = run_batch_verify_tree.git(source, git_env, "rev-parse", "--verify", f"{commit}^{{tree}}")
+        if verify_required._commit_id(actual_tree) != tree:
+            return _skip(Skip.TREE_CHANGED)
+        run_dir = source / run_id
+        run_dir.mkdir()
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return _skip(Skip.TREE_UNAVAILABLE)
+    return _verify_tree(source, base, (tree, commit), run_dir, attempt_id, git_env, committed=True)
+
+
+def _verify_tree(
+    source: Path,
+    base: str,
+    identity: tuple[str, str],
+    run_dir: Path,
+    attempt_id: str,
+    git_env: dict[str, str],
+    *,
+    committed: bool,
+) -> dict[str, object]:
+    tree, _ = identity
     try:
         deadline = monotonic() + verify_required.PLANNER_TIMEOUT_SECONDS
         config = verify_required._config_at(source, base, deadline)
@@ -141,7 +176,7 @@ def verify(binding: run_batch_workspace.Binding, workspace: Path, run_dir: Path,
         return _skip(Skip.CI_REQUIRED)
     if plan["mode"] != "selective":
         return _skip(Skip.PLAN_UNAVAILABLE)
-    if _fingerprint(source, git_env) != (tree, head):
+    if not committed and _fingerprint(source, git_env) != identity:
         return _skip(Skip.TREE_CHANGED)
     try:
         # Nothing from the worker filesystem is copied into this directory.
@@ -153,12 +188,13 @@ def verify(binding: run_batch_workspace.Binding, workspace: Path, run_dir: Path,
                 run_dir,
                 attempt_id,
                 base,
-                (tree, head),
+                identity,
                 plan["run_argv"],
                 runner,
                 imports,
                 binary,
                 env,
+                committed=committed,
             )
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
         return _skip(Skip.VERIFIER_UNAVAILABLE)

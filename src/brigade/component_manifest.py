@@ -39,7 +39,7 @@ COMPONENT_PLATFORMS: dict[str, tuple[str, ...]] = {"brigade-hub": ("linux-amd64"
 OPT_IN_COMPONENT_IDS: frozenset[str] = frozenset({"brigade-hub"})
 # What a plain `brigade setup` installs, in KNOWN_COMPONENT_IDS order.
 DEFAULT_COMPONENT_IDS: tuple[str, ...] = tuple(cid for cid in KNOWN_COMPONENT_IDS if cid not in OPT_IN_COMPONENT_IDS)
-# Legacy wire keys remain readable through v0.32.
+# Historical manifest and installed-state wire IDs, also used for upgrade cleanup.
 COMPONENT_FAMILIES = {
     "graphtrail": "brigade-code-graph",
     "graphtrail-mcp": "brigade-code-graph-mcp",
@@ -254,8 +254,8 @@ def _load_raw(
 
 
 def resolve_asset(manifest: ComponentManifest, component_id: str, platform: str) -> ComponentAsset:
-    key = wire_id(manifest.components, component_id)
-    component = manifest.components.get(key) if key is not None else None
+    """Resolve an asset by its exact manifest key."""
+    component = manifest.components.get(component_id)
     if component is None:
         known = ", ".join(KNOWN_COMPONENT_IDS)
         raise ValueError(f"unknown component {component_id!r}; known components: {known}")

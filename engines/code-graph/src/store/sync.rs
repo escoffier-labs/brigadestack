@@ -6,12 +6,14 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
+use std::sync::mpsc::sync_channel;
+use std::thread;
 
 use anyhow::Result;
 use rusqlite::Connection;
 
-use crate::extractors::index_file;
-use crate::model::{IgnoredSummary, PendingChanges};
+use crate::extractors::{IndexFailure, index_file};
+use crate::model::{FileGraph, IgnoredSummary, PendingChanges};
 use crate::store::db::{checkpoint_on_close, lock_connection, now_ts};
 use crate::store::persist::{
     EntryFreshness, entry_freshness, load_db_files, purge_file_graph, stale_plan, table_counts,
@@ -20,7 +22,7 @@ use crate::store::persist::{
 use crate::store::repo_policy::{
     ensure_index_ignored, guard_unsafe_root, has_git_marker, write_branch_meta,
 };
-use crate::store::resolve::rebuild_edges;
+use crate::store::resolve::{EdgeEdit, rebuild_edges};
 use crate::store::schema::{SchemaUpgrade, clear_parse_census_pending};
 use crate::store::skipped::{clear_skipped, load_skipped, record_skipped, skipped_reason_counts};
 use crate::store::walk::{Entry, collect_sync_walk};
@@ -119,6 +121,17 @@ pub fn sync_repo_force(conn: &Connection, root: &Path, force: bool) -> Result<Sy
         .map(|entry| entry.rel.as_str())
         .collect();
     purge.extend(deleted.iter().map(String::as_str));
+    let edit = match purge.as_slice() {
+        [path]
+            if !force
+                && upgrade == SchemaUpgrade::None
+                && deleted.is_empty()
+                && db_files.contains_key(*path) =>
+        {
+            EdgeEdit::capture(&tx, path)?
+        }
+        _ => None,
+    };
     for path in &purge {
         purge_file_graph(&tx, path)?;
     }
@@ -126,20 +139,9 @@ pub fn sync_repo_force(conn: &Connection, root: &Path, force: bool) -> Result<Sy
         clear_skipped(&tx, path)?;
     }
 
-    // A file that cannot be read or parsed is skipped and recorded (its old
-    // rows were purged above). Only database errors abort the transaction.
-    let now = now_ts();
-    for entry in files_to_index {
-        match index_file(&root, &entry.path, entry.lang) {
-            Ok(graph) => {
-                write_file_graph(&tx, &graph, now)?;
-                clear_skipped(&tx, &entry.rel)?;
-            }
-            Err(failure) => record_skipped(&tx, entry, &failure, now)?,
-        }
-    }
+    index_entries(&tx, &root, &files_to_index, now_ts())?;
 
-    rebuild_edges(&tx)?;
+    rebuild_edges(&tx, edit)?;
     if force_full_reindex {
         clear_parse_census_pending(&tx)?;
     }
@@ -149,6 +151,71 @@ pub fn sync_repo_force(conn: &Connection, root: &Path, force: bool) -> Result<Sy
     checkpoint_on_close(conn, true)?;
 
     summarize(conn, false, deleted.len())
+}
+
+fn index_entries(conn: &Connection, root: &Path, entries: &[&Entry], now: i64) -> Result<()> {
+    const MAX_PARSERS: usize = 4;
+    // Extractors walk syntax trees recursively. Give workers the headroom of
+    // a typical Linux CLI main stack so deeply nested source still indexes.
+    const PARSER_STACK_BYTES: usize = 8 * 1024 * 1024;
+    let parse = |entry: &Entry| index_file(root, &entry.path, entry.lang);
+    // An unreadable or unparseable file is skipped after its old rows were
+    // purged. Only database errors abort writes.
+    let persist = |entry: &Entry, result: Result<FileGraph, IndexFailure>| match result {
+        Ok(graph) => {
+            write_file_graph(conn, &graph, now)?;
+            clear_skipped(conn, &entry.rel)
+        }
+        Err(failure) => record_skipped(conn, entry, &failure, now),
+    };
+
+    let workers = if entries.len() < 2 {
+        1
+    } else {
+        thread::available_parallelism()
+            .map_or(1, |n| n.get())
+            .min(MAX_PARSERS)
+            .min(entries.len())
+    };
+    if workers == 1 {
+        for entry in entries {
+            persist(entry, parse(entry))?;
+        }
+        return Ok(());
+    }
+
+    thread::scope(|scope| {
+        // Each worker parses one lane and holds at most one result until
+        // the writer receives it. The writer walks the lanes in input order.
+        let receivers: Vec<_> = (0..workers)
+            .map(|lane| {
+                let (sender, receiver) = sync_channel(0);
+                thread::Builder::new()
+                    .stack_size(PARSER_STACK_BYTES)
+                    .spawn_scoped(scope, move || {
+                        for entry in entries[lane..].iter().step_by(workers) {
+                            if sender.send(parse(entry)).is_err() {
+                                break;
+                            }
+                        }
+                    })
+                    .ok()
+                    .map(|_| receiver)
+            })
+            .collect();
+
+        // Dropping the receivers on any DB error releases waiting workers
+        // before the scope joins them and the transaction can roll back.
+        for (entry, receiver) in entries.iter().zip(receivers.iter().cycle()) {
+            let result = match receiver {
+                Some(receiver) => receiver.recv()?,
+                // If the OS cannot spawn a worker, parse its lane here.
+                None => parse(entry),
+            };
+            persist(entry, result)?;
+        }
+        Ok(())
+    })
 }
 
 fn summarize(conn: &Connection, unchanged: bool, deleted: usize) -> Result<SyncSummary> {

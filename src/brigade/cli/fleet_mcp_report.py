@@ -16,7 +16,7 @@ def register(parser: argparse.ArgumentParser) -> None:
         "report",
         help="Post which MCP servers each harness has here. No env values, headers, arguments, URLs, or paths are sent.",
     )
-    report.add_argument("--target", type=Path, default=Path.cwd(), help="Workspace whose MCP catalog is summarised.")
+    report.add_argument("--target", type=Path, default=Path.cwd(), help="Workspace whose MCP catalog is summarized.")
     report.add_argument("--dry-run", action="store_true", dest="dry_run", help="Build the payload without sending it.")
     report.add_argument(
         "--include-account-connectors",

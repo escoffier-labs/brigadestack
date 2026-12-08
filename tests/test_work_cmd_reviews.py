@@ -891,3 +891,52 @@ def test_review_array_command_blocks_windows_batch_files(tmp_path, capsys):
     planned = json.loads(capsys.readouterr().out)["planned"][0]
     assert planned["blocker"] == "review array command cannot launch a Windows batch file"
     assert planned["argv"] == []
+
+
+@pytest.mark.parametrize("json_output", [False, True])
+def test_review_runs_rejects_negative_limit_before_read(tmp_path, monkeypatch, capsys, json_output):
+    (tmp_path / ".brigade" / "reviews" / "runs" / "r1").mkdir(parents=True)
+    _write_json(
+        tmp_path / ".brigade" / "reviews" / "runs" / "r1" / "receipt.json",
+        {"run_id": "r1", "reviewer_id": "demo", "status": "completed", "exit_code": 0},
+    )
+
+    def unexpected_read(target):
+        raise AssertionError("negative limits must be rejected before reading receipts")
+
+    monkeypatch.setattr(work_cmd.reviews, "_review_receipts", unexpected_read)
+    args = ["work", "review", "runs", "--target", str(tmp_path), "--limit", "-1"]
+    if json_output:
+        args.append("--json")
+    assert cli.main(args) == 2
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err == "error: --limit must be a non-negative integer\n"
+
+
+@pytest.mark.parametrize("limit", [0, 1, 2])
+@pytest.mark.parametrize("json_output", [False, True])
+def test_review_runs_non_negative_limits(tmp_path, capsys, limit, json_output):
+    for index in range(2):
+        (tmp_path / ".brigade" / "reviews" / "runs" / f"r{index}").mkdir(parents=True)
+        _write_json(
+            tmp_path / ".brigade" / "reviews" / "runs" / f"r{index}" / "receipt.json",
+            {
+                "run_id": f"r{index}",
+                "reviewer_id": "demo",
+                "status": "completed",
+                "exit_code": 0,
+                "started_at": f"2026-12-07T00:00:0{index}Z",
+            },
+        )
+    args = ["work", "review", "runs", "--target", str(tmp_path), "--limit", str(limit)]
+    if json_output:
+        args.append("--json")
+    assert cli.main(args) == 0
+    captured = capsys.readouterr()
+    assert captured.err == ""
+    if json_output:
+        assert len(json.loads(captured.out)["runs"]) == limit
+    else:
+        assert sum(line.startswith("- ") for line in captured.out.splitlines()) == limit
+        assert ("runs: none" in captured.out) == (limit == 0)

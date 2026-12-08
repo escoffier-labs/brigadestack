@@ -5,6 +5,8 @@ import os
 import time
 from pathlib import Path
 
+import pytest
+
 from brigade import cli
 from brigade import handoff_cmd
 from brigade import work_cmd
@@ -573,30 +575,60 @@ def test_hermes_handoff_smoke_receipt_show_and_archive(tmp_path, capsys):
     assert (tmp_path / record["archive_path"]).exists()
 
 
-def test_handoff_draft_cli_dispatch(tmp_path, capsys):
-    assert (
-        cli.main(
-            [
-                "handoff",
-                "draft",
-                "--target",
-                str(tmp_path),
-                "--title",
-                "CLI handoff",
-                "--summary",
-                "CLI writes a valid draft.",
-                "--content",
-                "### CLI handoff\n\nUse the command instead of hand-writing boilerplate.",
-                "--fact",
-                "The writer lints its output.",
-                "--json",
-            ]
-        )
-        == 0
+def test_handoff_draft_cli_dispatch(tmp_path, capsys, monkeypatch):
+    from brigade.config import Config, write_config
+    from brigade.selection import Selection
+
+    cwd = tmp_path / "current"
+    other = tmp_path / "other"
+    write_config(
+        cwd,
+        Config(version=1, selection=Selection(depth="workspace", harnesses=["openclaw"], owner="openclaw")),
     )
-    payload = json.loads(capsys.readouterr().out)
-    assert payload["valid"] is True
-    assert (tmp_path / payload["path"]).is_file()
+    write_config(
+        other,
+        Config(version=1, selection=Selection(depth="workspace", harnesses=["hermes"], owner="hermes")),
+    )
+    monkeypatch.chdir(cwd)
+    monkeypatch.setenv("BRIGADE_CONTEXT_HARNESS", "openclaw")
+
+    cases = (
+        ([], cwd, ".codex/memory-handoffs"),
+        (["--target", str(other)], other, ".codex/memory-handoffs"),
+        (["--target", str(other), "--inbox", "hermes"], other, ".hermes/memory-handoffs"),
+    )
+    written = set()
+    for overrides, target, inbox in cases:
+        assert (
+            cli.main(
+                [
+                    "handoff",
+                    "draft",
+                    *overrides,
+                    "--title",
+                    "CLI handoff",
+                    "--summary",
+                    "CLI writes a valid draft.",
+                    "--content",
+                    "### CLI handoff\n\nUse the command instead of hand-writing boilerplate.",
+                    "--fact",
+                    "The writer lints its output.",
+                    "--json",
+                ]
+            )
+            == 0
+        )
+        payload = json.loads(capsys.readouterr().out)
+        path = Path(payload["path"])
+        assert payload["valid"] is True
+        assert Path(payload["target"]) == target.resolve()
+        assert payload["inbox"] == inbox
+        assert payload["action"] == "no-card"
+        assert payload["target_document"] == ".learnings/LEARNINGS.md"
+        assert path.parent == (target / inbox).resolve()
+        assert path.is_file()
+        written.add(path)
+        assert set(tmp_path.glob("*/*/memory-handoffs/*.md")) == written
 
 
 def test_handoff_draft_rejects_card_without_target_card(tmp_path, capsys):
@@ -683,6 +715,45 @@ def test_handoff_runs_list_show_and_draft_ingestion_status(tmp_path, capsys):
     out = capsys.readouterr().out
     assert "ingestion_status: ingested" in out
     assert "ingest_run_id: run-one" in out
+
+
+def test_handoff_runs_show_rejects_empty_run_id(tmp_path, capsys):
+    runs_root = tmp_path / ".brigade" / "handoffs" / "ingest-runs"
+    runs_root.mkdir(parents=True)
+    receipt = {
+        "run_id": "run-one",
+        "started_at": "2026-05-28T10:00:00+00:00",
+        "completed_at": "2026-05-28T10:01:00+00:00",
+        "source_root": str(tmp_path),
+        "inbox_paths": [],
+        "processed_handoff_paths": [],
+        "promoted_card_targets": [],
+        "routed_document_targets": [],
+        "skipped_handoff_paths": [],
+        "failed_handoff_paths": [],
+        "warning_count": 0,
+        "safe_summary": "processed=0",
+        "log_path": str(tmp_path / ".brigade" / "handoff-ingest" / "latest.log"),
+    }
+    (runs_root / "run-one.json").write_text(json.dumps(receipt))
+
+    args = ["handoff", "run-show"]
+    target_args = ["--target", str(tmp_path)]
+    for flags in ([], ["--json"]):
+        assert cli.main([*args, "", *target_args, *flags]) == 2
+        captured = capsys.readouterr()
+        assert captured.out == ""
+        assert "must not be empty" in captured.err
+
+    for selector in ("run-one", "run-o"):
+        assert cli.main([*args, selector, *target_args, "--json"]) == 0
+        assert json.loads(capsys.readouterr().out)["run"]["run_id"] == "run-one"
+
+    (runs_root / "run-two.json").write_text(json.dumps({**receipt, "run_id": "run-two"}))
+    assert cli.main([*args, "run-", *target_args, "--json"]) == 2
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "ambiguous" in captured.err
 
 
 def test_handoff_receipt_plan_and_record_external_ingest(tmp_path, capsys):
@@ -1749,6 +1820,195 @@ def test_handoff_sources_init_writes_all_writer_inboxes(tmp_path, capsys):
     assert ".cursor/memory-handoffs" in data["sources"][0]["inboxes"]
     assert ".grok/memory-handoffs" in data["sources"][0]["inboxes"]
     assert ".hermes/memory-handoffs" in data["sources"][0]["inboxes"]
+
+
+def test_handoff_sources_init_harnesses_limits_inboxes_in_order(tmp_path, capsys):
+    assert handoff_cmd.sources_init(target=tmp_path, harnesses=["claude,codex"], json_output=True) == 0
+
+    payload = json.loads(capsys.readouterr().out)
+    data = json.loads((tmp_path / ".brigade" / "handoff-sources.json").read_text())
+    expected = [".claude/memory-handoffs", ".codex/memory-handoffs"]
+    assert payload["inboxes"] == expected
+    assert data["sources"][0]["inboxes"] == expected
+
+
+def test_handoff_sources_init_harnesses_collapses_duplicates(tmp_path, capsys):
+    assert handoff_cmd.sources_init(target=tmp_path, harnesses=["codex, claude,codex,,claude"], json_output=True) == 0
+
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["inboxes"] == [".codex/memory-handoffs", ".claude/memory-handoffs"]
+
+
+def test_handoff_sources_init_harnesses_unknown_id_writes_nothing(tmp_path, capsys):
+    assert handoff_cmd.sources_init(target=tmp_path, harnesses=["claude,nope"]) == 2
+
+    captured = capsys.readouterr()
+    assert "unknown harness id(s) for --harnesses: nope" in captured.err
+    assert "Valid ids:" in captured.err
+    assert not (tmp_path / ".brigade" / "handoff-sources.json").exists()
+
+
+def test_handoff_sources_init_harnesses_skips_ids_without_an_inbox(tmp_path, capsys):
+    assert handoff_cmd.sources_init(target=tmp_path, harnesses=["openclaw,claude"], json_output=True) == 0
+
+    payload = json.loads(capsys.readouterr().out)
+    data = json.loads((tmp_path / ".brigade" / "handoff-sources.json").read_text())
+    assert payload["inboxes"] == [".claude/memory-handoffs"]
+    assert data["sources"][0]["inboxes"] == [".claude/memory-handoffs"]
+
+
+def test_handoff_sources_init_harnesses_without_any_inbox_writes_nothing(tmp_path, capsys):
+    assert handoff_cmd.sources_init(target=tmp_path, harnesses=["openclaw"]) == 2
+
+    captured = capsys.readouterr()
+    assert "error: --harnesses names no harness with a memory-handoff inbox: openclaw" in captured.err
+    assert not (tmp_path / ".brigade" / "handoff-sources.json").exists()
+
+
+def test_handoff_sources_init_harnesses_list_and_comma_forms_are_equivalent(tmp_path, capsys):
+    first = tmp_path / "first"
+    second = tmp_path / "second"
+    first.mkdir()
+    second.mkdir()
+    assert handoff_cmd.sources_init(target=first, harnesses=["claude", "codex"], json_output=True) == 0
+    list_form = json.loads(capsys.readouterr().out)["inboxes"]
+    assert handoff_cmd.sources_init(target=second, harnesses=["claude,codex"], json_output=True) == 0
+    comma_form = json.loads(capsys.readouterr().out)["inboxes"]
+    assert list_form == comma_form == [".claude/memory-handoffs", ".codex/memory-handoffs"]
+
+
+def test_handoff_sources_init_harnesses_empty_value_is_an_error(tmp_path, capsys):
+    for raw in ("", ",", " , "):
+        assert handoff_cmd.sources_init(target=tmp_path, harnesses=[raw]) == 2
+        assert "--harnesses needs at least one harness id" in capsys.readouterr().err
+    assert not (tmp_path / ".brigade" / "handoff-sources.json").exists()
+
+
+def test_handoff_sources_init_harnesses_overrides_config_selection(tmp_path, capsys):
+    from brigade.install import install_selection
+    from brigade.selection import Selection
+
+    install_selection(tmp_path, Selection(depth="repo", harnesses=["codex"], owner="codex", includes=[]))
+    capsys.readouterr()
+    assert handoff_cmd.sources_init(target=tmp_path, force=True, harnesses=["claude"], json_output=True) == 0
+    assert json.loads(capsys.readouterr().out)["inboxes"] == [".claude/memory-handoffs"]
+
+
+def test_handoff_sources_init_harnesses_merges_without_force_and_replaces_with_force(tmp_path, capsys):
+    path = tmp_path / ".brigade" / "handoff-sources.json"
+    assert handoff_cmd.sources_init(target=tmp_path, harnesses=["claude"], json_output=True) == 0
+    capsys.readouterr()
+
+    assert handoff_cmd.sources_init(target=tmp_path, harnesses=["codex"], json_output=True) == 0
+    capsys.readouterr()
+    assert json.loads(path.read_text())["sources"][0]["inboxes"] == [
+        ".claude/memory-handoffs",
+        ".codex/memory-handoffs",
+    ]
+
+    assert handoff_cmd.sources_init(target=tmp_path, force=True, harnesses=["codex"], json_output=True) == 0
+    capsys.readouterr()
+    assert json.loads(path.read_text())["sources"][0]["inboxes"] == [".codex/memory-handoffs"]
+
+
+_HARNESSES_NOTE_PREFIX = "note: the existing source file also covers "
+_HARNESSES_NOTE_SUFFIX = ". --harnesses adds inboxes and does not remove any."
+
+
+def _write_sources(tmp_path, payload):
+    path = tmp_path / ".brigade" / "handoff-sources.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(payload, indent=2) + "\n")
+    return path
+
+
+def test_handoff_sources_init_harnesses_notes_extra_inboxes_on_existing_file(tmp_path, capsys):
+    assert handoff_cmd.sources_init(target=tmp_path, json_output=True) == 0
+    capsys.readouterr()
+    path = tmp_path / ".brigade" / "handoff-sources.json"
+    before = path.read_text()
+    extras = [inbox for inbox in json.loads(before)["sources"][0]["inboxes"] if inbox != ".claude/memory-handoffs"]
+
+    assert handoff_cmd.sources_init(target=tmp_path, harnesses=["claude"], json_output=True) == 0
+
+    captured = capsys.readouterr()
+    assert path.read_text() == before
+    assert json.loads(captured.out)["written"] is False
+    assert f"{_HARNESSES_NOTE_PREFIX}{', '.join(extras)}{_HARNESSES_NOTE_SUFFIX}" in captured.err
+
+
+def test_handoff_sources_init_harnesses_notes_extra_inboxes_in_text_mode(tmp_path, capsys):
+    assert handoff_cmd.sources_init(target=tmp_path) == 0
+    capsys.readouterr()
+
+    assert handoff_cmd.sources_init(target=tmp_path, harnesses=["claude"]) == 0
+
+    captured = capsys.readouterr()
+    assert _HARNESSES_NOTE_PREFIX in captured.err
+    assert _HARNESSES_NOTE_PREFIX not in captured.out
+
+
+@pytest.mark.parametrize("legacy", [{"sources": ["."]}, {"sources": [{"root": "."}]}])
+def test_handoff_sources_init_harnesses_notes_legacy_forms(tmp_path, capsys, legacy):
+    path = _write_sources(tmp_path, legacy)
+    before = path.read_text()
+
+    assert handoff_cmd.sources_init(target=tmp_path, harnesses=["claude"], json_output=True) == 0
+
+    captured = capsys.readouterr()
+    assert path.read_text() == before
+    assert json.loads(captured.out)["written"] is False
+    assert _HARNESSES_NOTE_PREFIX in captured.err
+    assert ".codex/memory-handoffs" in captured.err
+    assert ".claude/memory-handoffs" not in captured.err.split("also covers ", 1)[1]
+
+
+def test_handoff_sources_init_harnesses_force_has_no_note(tmp_path, capsys):
+    assert handoff_cmd.sources_init(target=tmp_path, json_output=True) == 0
+    capsys.readouterr()
+
+    assert handoff_cmd.sources_init(target=tmp_path, force=True, harnesses=["claude"], json_output=True) == 0
+
+    captured = capsys.readouterr()
+    assert _HARNESSES_NOTE_PREFIX not in captured.err
+    path = tmp_path / ".brigade" / "handoff-sources.json"
+    assert json.loads(path.read_text())["sources"][0]["inboxes"] == [".claude/memory-handoffs"]
+
+
+def test_handoff_sources_init_harnesses_fresh_target_has_no_note(tmp_path, capsys):
+    assert handoff_cmd.sources_init(target=tmp_path, harnesses=["claude"], json_output=True) == 0
+
+    assert _HARNESSES_NOTE_PREFIX not in capsys.readouterr().err
+
+
+def test_handoff_sources_init_without_harnesses_has_no_note(tmp_path, capsys):
+    assert handoff_cmd.sources_init(target=tmp_path, json_output=True) == 0
+    capsys.readouterr()
+
+    assert handoff_cmd.sources_init(target=tmp_path, json_output=True) == 0
+
+    assert _HARNESSES_NOTE_PREFIX not in capsys.readouterr().err
+
+
+def test_handoff_sources_init_rejects_inboxes_with_harnesses(tmp_path, capsys):
+    rc = handoff_cmd.sources_init(target=tmp_path, inboxes=[".codex/memory-handoffs"], harnesses=["claude"])
+
+    assert rc == 2
+    assert "--harnesses" in capsys.readouterr().err
+    assert not (tmp_path / ".brigade" / "handoff-sources.json").exists()
+
+
+def test_cli_handoff_sources_init_harnesses_flag_is_wired(tmp_path, capsys):
+    assert (
+        cli.main(["handoff", "sources", "init", "--target", str(tmp_path), "--harnesses", "claude,codex", "--json"])
+        == 0
+    )
+
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["inboxes"] == [".claude/memory-handoffs", ".codex/memory-handoffs"]
+
+    assert cli.main(["handoff", "sources", "init", "--target", str(tmp_path), "--harnesses", "claude,nope"]) == 2
+    assert "nope" in capsys.readouterr().err
 
 
 def test_handoff_sources_init_makes_installed_grok_ready(tmp_path, capsys):

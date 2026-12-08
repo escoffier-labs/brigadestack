@@ -1135,6 +1135,115 @@ def test_memory_topology_manual_backfill_receipt_is_evidence_not_enablement(tmp_
     assert enabled_card_writers == []
 
 
+def _write_backfill_receipts(tmp_path, receipts):
+    backfills = tmp_path / ".brigade" / "memory-care" / "backfills"
+    backfills.mkdir(parents=True)
+    for name, body in receipts.items():
+        text = body if isinstance(body, str) else json.dumps(body)
+        (backfills / name).write_text(text)
+
+
+def _manual_cards_receipt(tmp_path, capsys, monkeypatch, receipts):
+    _stub_evidence(monkeypatch)
+    _write_config(tmp_path, harnesses=["claude"])
+    (tmp_path / ".claude" / "memory-handoffs").mkdir(parents=True)
+    _write_backfill_receipts(tmp_path, receipts)
+    payload = _run_topology(tmp_path, capsys)
+    edge = next(e for e in payload["edges"] if e["id"] == "edge:manual_refresh:cards")
+    return edge["latest_receipt"]
+
+
+def test_memory_topology_backfill_receipt_ignores_newer_sorting_dry_run_file(tmp_path, capsys, monkeypatch):
+    receipt = _manual_cards_receipt(
+        tmp_path,
+        capsys,
+        monkeypatch,
+        {
+            "20260811T120000.json": {"dry_run": False, "generated_at": "2026-08-11T12:00:00Z", "written_count": 1},
+            "dry-run-mapping.json": {"dry_run": True, "generated_at": "2026-08-10T12:00:00Z", "written_count": 0},
+        },
+    )
+    assert receipt["evidence_state"] == "present"
+    assert receipt["completed_at"] == "2026-08-11T12:00:00Z"
+
+
+def test_memory_topology_backfill_receipt_dry_run_only_is_missing(tmp_path, capsys, monkeypatch):
+    receipt = _manual_cards_receipt(
+        tmp_path,
+        capsys,
+        monkeypatch,
+        {"dry-run-mapping.json": {"dry_run": True, "generated_at": "2026-08-10T12:00:00Z", "written_count": 0}},
+    )
+    assert receipt["evidence_state"] == "missing"
+
+
+def test_memory_topology_backfill_receipt_skips_stamped_dry_run_payload(tmp_path, capsys, monkeypatch):
+    receipt = _manual_cards_receipt(
+        tmp_path,
+        capsys,
+        monkeypatch,
+        {
+            "20260810T120000.json": {"dry_run": False, "generated_at": "2026-08-10T12:00:00Z", "written_count": 1},
+            "20260811T120000.json": {"dry_run": True, "generated_at": "2026-08-11T12:00:00Z", "written_count": 0},
+        },
+    )
+    assert receipt["completed_at"] == "2026-08-10T12:00:00Z"
+
+
+def test_memory_topology_backfill_receipt_later_stamp_wins(tmp_path, capsys, monkeypatch):
+    receipt = _manual_cards_receipt(
+        tmp_path,
+        capsys,
+        monkeypatch,
+        {
+            "20260810T120000.json": {"dry_run": False, "generated_at": "2026-08-10T12:00:00Z", "written_count": 1},
+            "20260811T120000.json": {"dry_run": False, "generated_at": "2026-08-11T12:00:00Z", "written_count": 1},
+        },
+    )
+    assert receipt["completed_at"] == "2026-08-11T12:00:00Z"
+
+
+def test_memory_topology_backfill_receipt_unreadable_newest_stamp_is_missing(tmp_path, capsys, monkeypatch):
+    receipt = _manual_cards_receipt(
+        tmp_path,
+        capsys,
+        monkeypatch,
+        {
+            "20260810T120000.json": {"dry_run": False, "generated_at": "2026-08-10T12:00:00Z", "written_count": 1},
+            "20260811T120000.json": "{not json",
+        },
+    )
+    assert receipt["evidence_state"] == "missing"
+
+
+def test_memory_topology_backfill_receipt_ignores_non_stamped_json_file(tmp_path, capsys, monkeypatch):
+    receipt = _manual_cards_receipt(
+        tmp_path,
+        capsys,
+        monkeypatch,
+        {
+            "20260811T120000.json": {"dry_run": False, "completed_at": "2026-08-11T12:00:00Z", "written_count": 1},
+            "recovered.json": {"dry_run": False, "generated_at": "1999-01-01T00:00:00Z", "written_count": 1},
+        },
+    )
+    assert receipt["completed_at"] == "2026-08-11T12:00:00Z"
+
+
+def test_memory_topology_backfill_receipt_invalid_utf8_newest_stamp_is_missing(tmp_path, capsys, monkeypatch):
+    _stub_evidence(monkeypatch)
+    _write_config(tmp_path, harnesses=["claude"])
+    (tmp_path / ".claude" / "memory-handoffs").mkdir(parents=True)
+    _write_backfill_receipts(
+        tmp_path,
+        {"20260810T120000.json": {"dry_run": False, "generated_at": "2026-08-10T12:00:00Z", "written_count": 1}},
+    )
+    backfills = tmp_path / ".brigade" / "memory-care" / "backfills"
+    (backfills / "20260811T120000.json").write_bytes(b'{"x": "\xff"}')
+    payload = _run_topology(tmp_path, capsys)
+    edge = next(e for e in payload["edges"] if e["id"] == "edge:manual_refresh:cards")
+    assert edge["latest_receipt"]["evidence_state"] == "missing"
+
+
 def test_memory_topology_flags_duplicate_queue_producers_without_fan_in_false_positive():
     from brigade import memory_operations
 

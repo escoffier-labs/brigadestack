@@ -1,6 +1,7 @@
 package archive
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
 	"os"
@@ -89,22 +90,27 @@ func CheckpointTruncate(db *sql.DB, path string) error {
 }
 
 func Migrate(db *sql.DB) error {
-	if _, err := db.Exec(schemaSQL); err != nil {
+	return MigrateContext(context.Background(), db)
+}
+
+// MigrateContext runs the existing idempotent migrations within the caller's deadline.
+func MigrateContext(ctx context.Context, db *sql.DB) error {
+	if _, err := db.ExecContext(ctx, schemaSQL); err != nil {
 		return err
 	}
-	if err := ensureSchemaV2(db); err != nil {
+	if err := ensureSchemaV2(ctx, db); err != nil {
 		return err
 	}
-	if err := ensureSchemaV3(db); err != nil {
+	if err := ensureSchemaV3(ctx, db); err != nil {
 		return err
 	}
-	if err := ensureSchemaV4(db); err != nil {
+	if err := ensureSchemaV4(ctx, db); err != nil {
 		return err
 	}
-	if err := ensureSchemaV5(db); err != nil {
+	if err := ensureSchemaV5(ctx, db); err != nil {
 		return err
 	}
-	if _, err := db.Exec("PRAGMA user_version = " + fmt.Sprint(SchemaVersion)); err != nil {
+	if _, err := db.ExecContext(ctx, "PRAGMA user_version = "+fmt.Sprint(SchemaVersion)); err != nil {
 		return err
 	}
 	return nil
@@ -112,21 +118,21 @@ func Migrate(db *sql.DB) error {
 
 // ensureSchemaV2 adds memory-projection columns and tables on top of the v1
 // create-if-not-exists baseline. Safe to re-run.
-func ensureSchemaV2(db *sql.DB) error {
+func ensureSchemaV2(ctx context.Context, db *sql.DB) error {
 	alters := []string{
 		`alter table items add column tombstoned_at text`,
 		`alter table relations add column target_source_kind text`,
 		`alter table relations add column target_collection_external_id text`,
 	}
 	for _, stmt := range alters {
-		if _, err := db.Exec(stmt); err != nil {
+		if _, err := db.ExecContext(ctx, stmt); err != nil {
 			// SQLite returns a duplicate-column error when the column already exists.
 			if !strings.Contains(strings.ToLower(err.Error()), "duplicate column") {
 				return err
 			}
 		}
 	}
-	_, err := db.Exec(`
+	_, err := db.ExecContext(ctx, `
 create table if not exists source_scan_runs(
   id text primary key,
   source_kind text not null,
@@ -164,16 +170,16 @@ create table if not exists source_scan_observed(
 // selection that does not depend on wall-clock updated_at. Pre-existing rows
 // are deterministically backfilled from prior updated_at order (id fallback)
 // so multi-version memory cards keep the previously live winner across upgrade.
-func ensureSchemaV3(db *sql.DB) error {
-	if _, err := db.Exec(`alter table items add column ingest_seq integer not null default 0`); err != nil {
+func ensureSchemaV3(ctx context.Context, db *sql.DB) error {
+	if _, err := db.ExecContext(ctx, `alter table items add column ingest_seq integer not null default 0`); err != nil {
 		if !strings.Contains(strings.ToLower(err.Error()), "duplicate column") {
 			return err
 		}
 	}
-	if _, err := db.Exec(`create index if not exists idx_items_ingest_seq on items(ingest_seq)`); err != nil {
+	if _, err := db.ExecContext(ctx, `create index if not exists idx_items_ingest_seq on items(ingest_seq)`); err != nil {
 		return err
 	}
-	return backfillIngestSeqIfNeeded(db)
+	return backfillIngestSeqIfNeeded(ctx, db)
 }
 
 // backfillIngestSeqIfNeeded assigns ingest_seq for archives that still carry the
@@ -181,15 +187,15 @@ func ensureSchemaV3(db *sql.DB) error {
 // updated_at ascending then id ascending, so ORDER BY ingest_seq DESC, id DESC
 // preserves the same winner. Safe to re-run: once any row has a non-zero seq,
 // existing assignments are left untouched.
-func backfillIngestSeqIfNeeded(db *sql.DB) error {
+func backfillIngestSeqIfNeeded(ctx context.Context, db *sql.DB) error {
 	var maxSeq, n int64
-	if err := db.QueryRow(`select coalesce(max(ingest_seq), 0), count(*) from items`).Scan(&maxSeq, &n); err != nil {
+	if err := db.QueryRowContext(ctx, `select coalesce(max(ingest_seq), 0), count(*) from items`).Scan(&maxSeq, &n); err != nil {
 		return err
 	}
 	if n == 0 || maxSeq > 0 {
 		return nil
 	}
-	_, err := db.Exec(`
+	_, err := db.ExecContext(ctx, `
 with ranked as (
   select id,
          row_number() over (
@@ -205,8 +211,8 @@ set ingest_seq = (select seq from ranked where ranked.id = items.id)
 
 // ensureSchemaV4 adds append-only provenance_events for trust transitions.
 // Safe to re-run. Kept after #850 ingest_seq (v3).
-func ensureSchemaV4(db *sql.DB) error {
-	_, err := db.Exec(`
+func ensureSchemaV4(ctx context.Context, db *sql.DB) error {
+	_, err := db.ExecContext(ctx, `
 create table if not exists provenance_events(
   id text primary key,
   item_id text not null references items(id) on delete cascade,
@@ -226,8 +232,8 @@ create index if not exists idx_provenance_events_item_at on provenance_events(it
 
 // ensureSchemaV5 records spent trust-review capability nonces so a stolen
 // token cannot be replayed inside its expiry window.
-func ensureSchemaV5(db *sql.DB) error {
-	_, err := db.Exec(`
+func ensureSchemaV5(ctx context.Context, db *sql.DB) error {
+	_, err := db.ExecContext(ctx, `
 create table if not exists used_capabilities(
   nonce text primary key,
   seen_at text not null,

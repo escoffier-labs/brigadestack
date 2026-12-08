@@ -133,6 +133,29 @@ PIPX_HOME=/opt/pipx PIPX_BIN_DIR=/usr/local/bin \
 
 Keep `<BRIGADE_GIT_REF>` identical on the hub and clients while rolling out a Phase 2 build. The service uses `/usr/local/bin/brigade`, the pipx entry point created above.
 
+### Check the SQLite runtime before starting the Hub
+
+The Hub uses SQLite in WAL mode. Use SQLite 3.51.3 or later, an upstream
+backport release (3.50.7 or 3.44.6), or a distribution package whose changelog
+confirms the WAL-reset fix. Check again after changing the interpreter,
+SQLite package, or container image, including on rollback.
+[SQLite WAL-reset guidance](https://sqlite.org/wal.html#the_wal_reset_bug)
+
+Run this with the Python interpreter from the Hub's pipx environment. For a
+different install method, use the interpreter that runs that Hub service.
+
+```bash
+/opt/pipx/venvs/brigadestack/bin/python -c 'import sqlite3; db = sqlite3.connect(":memory:"); print(db.execute("SELECT sqlite_version(), sqlite_source_id()").fetchone())'
+dpkg-query -W libsqlite3-0
+```
+
+The first command reports the SQLite library Python loaded. Use the Debian
+package revision from the second command to check the vendor changelog for a
+backport. The `sqlite3 --version` command reports the library loaded by the
+SQLite shell. The Debian package `3.46.1-7+deb13u2` from the
+[disposable Hub rehearsal](https://github.com/escoffier-labs/brigadestack/issues/1632)
+lacks the fix. Choose a fixed runtime before serving persistent data.
+
 ## 4. Create the hub admin token environment file
 
 The 1Password item is named `brigade-fleet-hub`. The command below expects `op` to be authenticated for the vault containing that item and for the item field to be `password`. Run it in the CT as root, or populate the file through an approved root-only provisioning session.
@@ -554,7 +577,7 @@ systemctl start brigade-fleet-backup.timer
 
 ## 9. Compact the event journal (optional)
 
-The classic boards (`/view/machines`, `/view/repos`) refresh about every 10s and now read a latest-state-per-run page: terminal history is windowed to 24h unless `all=1`, and each page is LIMITed. That keeps render cost flat as the journal grows. The events table itself is still an append-only log. Dashboard GET handlers never delete rows.
+The classic boards (`/view/machines`, `/view/repos`) refresh about every 10s and read a bounded page of the latest state per run. The default history window is 24 hours, and `all=1` includes older runs. The Machines board uses an indexed per-machine lookup to find the latest receipt in the event journal. With the same runs on the page, adding older runs outside the history window keeps render cost flat. The events table is an append-only log. Dashboard GET handlers never delete rows.
 
 If the SQLite file is still larger than you want, prune events older than N days as a planned maintenance step after a backup (section 8). Stop or briefly idle writers if you can; WAL mode allows a live delete, but take the backup first.
 
@@ -571,6 +594,37 @@ Fourteen days is a starting horizon, not a required policy. Keep at least the de
 
 ## Upgrade and rollback
 
+### Deploying the v51 machine receipt index
+
+For a Rust-front installation, update every Rust Hub binary that opens the
+database before starting the updated Python Hub. The updated Rust gate
+accepts both v51 layouts. Python creates `events_node_received` at startup
+and builds it from the existing event journal. Later startups reuse the index.
+
+To roll back to a Rust binary that predates index support, stop the hub and
+every process that opens its database, then take an offline backup of the
+current database. Drop the index with `DROP INDEX IF EXISTS events_node_received;`
+before starting the previous Rust and Python components. Follow the roster
+compatibility floor and any other rollback steps below.
+
+### Staging roster schema compatibility
+
+The signed compatibility-only Rust Hub build ships first. Install it and
+restart every Rust Hub process that opens the database before installing a
+Python upgrade that creates `fleet_master_roster_revisions`. Keep the existing
+Python package during the Rust upgrade and check `/health`, `/ready`, and
+`/status` before upgrading Python. Both layouts use schema 51.
+
+Once the roster table exists, the oldest supported rollback pair is the
+first signed released roster-aware Rust Hub binary and the Python package
+from that same release. That release is v0.34.1, published on 2026-12-04 (tag
+commit `690b5c4b`). The SHA-256 for `brigade-hub-linux-amd64` is
+`97cb87800ddff0cb7f084176e4af659dad2259a2626715dd3c9c4af473f4b727`.
+The SHA-256 for `brigade-hub-linux-arm64` is
+`662448d4e6df70cdbb9ee34018b6cff1d75f794d6ad646f8cc5c802e7ad8200e`.
+Take an offline backup of the current database before rolling
+back and keep the roster table and its rows in place.
+
 ### Deploying the v51 latest-status projection
 
 For an installation with a Rust front, upgrade the Rust hub binary first
@@ -583,16 +637,18 @@ opens the shared database on the updated binary before starting updated Python.
 To roll back both components, stop the hub, its managed Python upstream, and
 any other processes using the database. Take an offline backup of the **current**
 database. Run the rollback script from the upgraded source checkout against
-the hub database, then start the previous Rust and Python versions. Keep updated
-Python stopped until you are ready to roll forward, since it recreates the
-projection on startup.
+the hub database, then start the previous Rust and Python versions. If the
+roster table exists, use a rollback pair at or above the roster compatibility
+floor described above. Keep updated Python stopped until you are ready to roll
+forward, since it recreates the projection on startup.
 
 ```bash
 sqlite3 -bail /var/lib/brigade/fleet-hub.db < engines/hub/schema/drop-status-projection.sql
 ```
 
-The script runs in one transaction and removes only derived schema objects.
-The journal and all writes committed since the upgrade stay in the database.
+The script runs in one transaction and removes the projection and its indexes
+as well as `events_node_received`. The journal and all writes committed since
+the upgrade stay in the database.
 Verify `/health` and `/status` after restarting. To roll forward again, use the
 same Rust-first order.
 
@@ -975,7 +1031,7 @@ installed `zenity` entry dialog or `kdialog` input box. Text is displayed as dat
 under a fixed title with the authenticated caller and question ID on the first
 line. The preview is limited to 512 characters and eight lines. The dialog
 points to the full question in the operator's hub inbox. Missing,
-failed, cancelled, or timed-out dialogs fall back to the operator inbox. An
+failed, canceled, or timed-out dialogs fall back to the operator inbox. An
 installed `notify-send` can announce that inbox question. No desktop dependency
 is installed. The operator answers by replying to the question message with
 `fleet_reply` or the existing message CLI.

@@ -12,6 +12,7 @@ import os
 import stat
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime, timezone
@@ -1051,44 +1052,50 @@ def test_the_refused_scope_memory_is_bounded_and_private(tmp_path):
 
 
 def test_concurrent_refused_scope_writers_keep_both_scopes(tmp_path, monkeypatch):
-    barrier = threading.Barrier(2)
+    first_writing = threading.Event()
+    release_first = threading.Event()
+    contender = threading.current_thread()
+    original_lock = store.locked
     original_write = store.write_json
 
-    def slow_write(path, value):
-        time.sleep(0.05)
+    def coordinated_write(path, value):
+        if threading.current_thread() is not contender:
+            first_writing.set()
+            assert release_first.wait(5), "the contender never released the first writer"
         original_write(path, value)
 
-    monkeypatch.setattr(store, "write_json", slow_write)
-    errors = []
+    @contextmanager
+    def coordinated_lock(target, *, deadline_seconds):
+        if threading.current_thread() is contender:
+            # Probe the real lock while the first writer is between read and
+            # write, then let it finish before starting the search lock budget.
+            with pytest.raises(InboxLockTimeout), original_lock(target, deadline_seconds=0):
+                pass
+            release_first.set()
+            first.result(timeout=5)
+        with original_lock(target, deadline_seconds=deadline_seconds):
+            yield
 
-    def remember(scope):
+    monkeypatch.setattr(store, "write_json", coordinated_write)
+    monkeypatch.setattr(store, "locked", coordinated_lock)
+    with ThreadPoolExecutor(max_workers=1) as writers:
+        first = writers.submit(hub_search._remember_refused, tmp_path, ("repo:a",), now=1_000.0)
         try:
-            barrier.wait()
-            hub_search._remember_refused(tmp_path, (scope,), now=1_000.0)
-        except BaseException as exc:
-            errors.append(exc)
+            assert first_writing.wait(5), "the first writer never reached the cache write"
+            hub_search._remember_refused(tmp_path, ("repo:b",), now=1_000.0)
+        finally:
+            release_first.set()
+        first.result(timeout=5)
 
-    writers = [threading.Thread(target=remember, args=(scope,)) for scope in ("repo:a", "repo:b")]
-    for writer in writers:
-        writer.start()
-    for writer in writers:
-        writer.join()
-
-    assert errors == []
     assert set(store.refused_scopes(tmp_path, now=1_000.0)) == {"repo:a", "repo:b"}
 
 
-def test_refused_scope_lock_timeout_skips_write(tmp_path, monkeypatch, caplog):
-    @contextmanager
-    def timed_out(target, **kwargs):
-        raise InboxLockTimeout("busy")
-        yield
+def test_refused_scope_lock_timeout_skips_write(tmp_path, caplog):
+    hub_search._remember_refused(tmp_path, ("repo:a",), now=1_000.0)
+    with store.locked(tmp_path), caplog.at_level("DEBUG", logger=hub_search.__name__):
+        hub_search._remember_refused(tmp_path, ("repo:b",), now=1_000.0)
 
-    monkeypatch.setattr(hub_search, "_refused_state_lock", timed_out)
-    with caplog.at_level("DEBUG", logger=hub_search.__name__):
-        hub_search._remember_refused(tmp_path, ("repo:a",), now=1_000.0)
-
-    assert store.refused_scopes(tmp_path, now=1_000.0) == {}
+    assert set(store.refused_scopes(tmp_path, now=1_000.0)) == {"repo:a"}
     assert "skipped recording refused scopes" in caplog.text
 
 

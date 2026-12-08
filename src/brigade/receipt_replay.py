@@ -19,6 +19,7 @@ AUTO_BATCH_SIZE = 32
 AUTO_HEALTHY_IMPORT_TIMEOUT = 20
 AUTO_PROBE_IMPORT_TIMEOUT = 5
 _MANUAL_RETRY = "To retry now, run `brigade receipts export evidence --new-only --import`."
+MANUAL_RETRY = _MANUAL_RETRY
 _BACKOFF_SECONDS = (15, 30, 60, 120)
 _TIMEOUT_STREAK_SECONDS = 600
 _CHECK_ENGINE_DIGEST = sys.platform == "win32"

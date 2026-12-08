@@ -44,6 +44,8 @@ brigade projects closeout-show latest
 brigade projects import-issues
 ```
 
+`brigade projects closeout-show` rejects an empty closeout ID.
+
 `brigade projects readiness plan` calculates decision-specific readiness for docs, license, security, release, ownership, and migration blockers. `record` writes a local receipt under `.brigade/projects/readiness/`, while `list` and `show` inspect those receipts. Release readiness and the operator center can reference the latest receipt, but Brigade does not run any migration command.
 
 `brigade projects closeout` writes reviewed project migration closeouts under `.brigade/projects/closeouts/`. `reviewed`, `deferred`, and `archived` closeouts quiet unchanged readiness issues, while changed source fingerprints resurface in doctor, brief, and import routing. `superseded` records that a prior closeout is no longer valid and does not quiet the active issue.
@@ -74,6 +76,8 @@ brigade learn replay show latest
 brigade learn replay compare latest
 ```
 
+`brigade learn closeout-show` rejects an empty closeout ID.
+
 `brigade learn import-learnings` reads structured `.learnings/` markdown logs that some operator workflows already keep on disk and proposes one local work-import per logged entry. Each entry is a level-two heading carrying a typed id such as `ERR-20260311-001`, `LRN-20260311-001`, or `FEAT-20260311-001`, with optional `**Priority**`, `**Status**`, and `**Area**` fields and free-form prose. `ERR` entries become `incident` imports, `LRN` entries become `finding` imports, and `FEAT` entries become `feature` task imports. By default the importer scans `.learnings/ERRORS.md`, `.learnings/LEARNINGS.md`, and `.learnings/FEATURE_REQUESTS.md`; pass `--file` to override. Entry text, fields, and prose are redacted and prompt-injection-guarded before they become imports, and the importer never edits the log files or canonical memory. Imported entries flow through `learn plan`, `learn doctor`, and `learn skill-candidates`, so repeated entries that share a logged area surface as one reviewed promote-candidate.
 
 Every candidate should end in one reviewed path:
@@ -87,6 +91,22 @@ Learning closeouts support `accepted-risk`, `dismissed`, `archived`, and `deferr
 
 `brigade learn skill-candidates` groups repeated learning evidence into reviewed skill candidates. Use `--source security-scan` to focus on repeated security findings such as exposed credentials in session transcripts. Candidates explain why evidence was grouped, carry review risk, preserve redacted response options, and stay manual-only. `brigade learn propose-skill <candidate-id> --dry-run` previews generated source and planned inbox writes. Without `--dry-run`, it writes source under `.brigade/learn/skill-workshop/` and submits it to `.brigade/skills/inbox/` using the normal skill proposal flow. The proposal is never installed automatically; review it with `brigade skills inbox show`, `diff`, `accept`, or `reject`.
 
-Learning replay receipts store safe before/after summaries under `.brigade/learn/replays/`. `brigade learn replay compare` writes a compare receipt under `.brigade/learn/replay-compares/`, reports improved, unchanged, regressed, or unknown outcomes, and surfaces regressions in release evidence and operator-center reviews.
+Learning replay receipts store safe before/after summaries under `.brigade/learn/replays/`. The optional `--before-count` and `--after-count` values must be zero or positive; zero records an explicit count of no candidates, while an omitted count stays unset. Negative values are rejected before a receipt is written. `brigade learn replay compare` writes a compare receipt under `.brigade/learn/replay-compares/`, reports improved, unchanged, regressed, or unknown outcomes, and surfaces regressions in release evidence and operator-center reviews. `show` and `compare` reject an empty replay ID.
+
+Compare a measured zero with an omitted count in a disposable directory. Capture each replay ID from the export output so each comparison uses the intended replay.
+
+```bash
+demo=$(mktemp -d)
+zero_id=$(brigade learn replay export zero-after --target "$demo" --before-summary "before" --after-summary "after" --before-count 1 --after-count 0 --json | python -c 'import json, sys; print(json.load(sys.stdin)["replay_id"])')
+brigade learn replay compare "$zero_id" --target "$demo" --json
+
+omitted_id=$(brigade learn replay export omitted-after --target "$demo" --before-summary "before" --after-summary "after" --before-count 1 --json | python -c 'import json, sys; print(json.load(sys.stdin)["replay_id"])')
+brigade learn replay compare "$omitted_id" --target "$demo" --json
+```
+
+| Export | `before_count` | `after_count` | `candidate_delta` | `outcome` |
+|---|---:|---:|---:|---|
+| Measured zero | 1 | 0 | -1 | `improved` |
+| Omitted | 1 | null | null | `unknown` |
 
 Learning receipts store safe summaries only. Brigade does not edit canonical memory, source files, tool configs, or policies automatically.

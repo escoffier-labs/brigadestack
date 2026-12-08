@@ -18,13 +18,13 @@ import re
 import sqlite3
 import time
 from collections import OrderedDict
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from email.utils import parsedate_to_datetime
 from typing import Any, Literal, Protocol
 from urllib.parse import quote, unquote, urlencode
 
-from brigade.claude_review_import import GetResponse
+from brigade.claude_review_import import GetResponse, decode_evidence_json
 from brigade.github_read_ledger import BudgetLedger
 
 _REPO = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9_.-]{1,100}")
@@ -66,6 +66,7 @@ _STATS = {
 }
 _CACHE_STATS = {"total_entries", "fresh_entries", "expired_entries", "body_bytes"}
 _ENVELOPE_OVERHEAD = 65536
+_MAX_HEADER_VALUE = 8192
 _CACHE_MAX_ENTRIES = 128
 _CACHE_MAX_BYTES = 16 * 1024 * 1024
 
@@ -141,18 +142,26 @@ def _integer(value: object) -> int | None:
     return None
 
 
-def _headers(value: object) -> dict[str, str]:
-    if not isinstance(value, dict):
-        return {}
-    return {
-        key.lower(): item
-        for key, item in value.items()
-        if isinstance(key, str)
-        and key.lower() in _HEADERS
-        and isinstance(item, str)
-        and len(item) <= 8192
-        and not any(c in item for c in "\r\n\x00")
-    }
+def _headers(fields: Iterable[tuple[object, object]]) -> dict[str, str]:
+    headers: dict[str, str] = {}
+    for name, value in fields:
+        if not isinstance(name, str) or (key := name.lower()) not in _HEADERS:
+            continue
+        valid = isinstance(value, str) and len(value) <= _MAX_HEADER_VALUE and not any(c in value for c in "\r\n\x00")
+        if key == "link":
+            # An empty Link is the invalid-field marker. Keep it distinct
+            # from an absent field so callers cannot infer a last page.
+            previous = headers.get(key)
+            if not valid or not isinstance(value, str) or not value.strip() or previous == "":
+                headers[key] = ""
+                continue
+            combined = value if previous is None else f"{previous}, {value}"
+            headers[key] = combined if len(combined) <= _MAX_HEADER_VALUE else ""
+        elif valid and isinstance(value, str):
+            headers[key] = value
+        else:
+            headers.pop(key, None)
+    return headers
 
 
 def _stats_summary(value: object) -> dict[str, Any]:
@@ -184,18 +193,18 @@ def _http(output: bytes) -> tuple[int, dict[str, str], bytes]:
     match = re.fullmatch(r"HTTP/[0-9.]+ ([1-5][0-9]{2})(?: .*)?", lines[0])
     if match is None:
         raise ValueError("missing HTTP status")
-    headers = {}
+    headers = []
     for line in lines[1:]:
         key, colon, value = line.partition(":")
         if not colon:
             raise ValueError("malformed HTTP headers")
-        headers[key.lower()] = value.strip()
+        headers.append((key, value.strip()))
     return int(match[1]), _headers(headers), body
 
 
 def _octopool(output: bytes) -> tuple[int, dict[str, str], bytes, bool]:
     # Response envelope and encodings: https://docs.octopool.dev/relay.html#response-envelope
-    envelope = json.loads(output)
+    envelope = decode_evidence_json(output)
     status = envelope.get("status")
     if type(status) is not int or not 100 <= status <= 599:
         raise ValueError("missing relay status")
@@ -213,7 +222,8 @@ def _octopool(output: bytes) -> tuple[int, dict[str, str], bytes, bool]:
     if not isinstance(relay, dict):
         raise ValueError("invalid relay metadata")
     inconclusive = bool(relay.get("stale_ok") or relay.get("fallback_local") or envelope.get("fallback_local"))
-    return status, _headers(envelope.get("headers")), data, inconclusive
+    headers = envelope.get("headers")
+    return status, _headers(headers.items() if isinstance(headers, dict) else ()), data, inconclusive
 
 
 class GitHubReader:
@@ -293,11 +303,13 @@ class GitHubReader:
         max_bytes: int,
         max_age: int = 120,
         merge_gating_reason: str | None = None,
+        revalidate_etag: bool = True,
     ) -> ReadResult:
         """Read one page. Pagination and its completion budgets stay with callers.
 
         Rejected, deferred and exhausted calls do not issue an API request. No
         hidden retries or sleeps are performed. Inspect state and retry_at.
+        Set revalidate_etag=False when completeness depends on response headers.
         """
         fresh = merge_gating_reason is not None
         if fresh and (
@@ -366,7 +378,18 @@ class GitHubReader:
                 )
                 credential = "octopool" if route == "octopool" else self.credential_class
                 if self.ledger.admission(conn, credential, route, endpoint_key, now, self.caps[credential]):
-                    return self._read(conn, path, query, endpoint, endpoint_key, route, max_bytes, max_age, fresh)
+                    return self._read(
+                        conn,
+                        path,
+                        query,
+                        endpoint,
+                        endpoint_key,
+                        route,
+                        max_bytes,
+                        max_age,
+                        fresh,
+                        revalidate_etag=revalidate_etag,
+                    )
                 route = "octopool" if self.visibility == "public" and self._healthy(now) else "gh"
                 fallback = self.visibility == "public" and route == "gh"
                 if fallback and not self.allow_public_fallback:
@@ -381,11 +404,31 @@ class GitHubReader:
                     )
                     return ReadResult(502, b"", state="inconclusive", route="octopool")
                 result = self._read(
-                    conn, path, query, endpoint, endpoint_key, route, max_bytes, max_age, fresh, fallback=fallback
+                    conn,
+                    path,
+                    query,
+                    endpoint,
+                    endpoint_key,
+                    route,
+                    max_bytes,
+                    max_age,
+                    fresh,
+                    fallback=fallback,
+                    revalidate_etag=revalidate_etag,
                 )
                 if route == "octopool" and result.state == "inconclusive" and self.allow_public_fallback:
                     return self._read(
-                        conn, path, query, endpoint, endpoint_key, "gh", max_bytes, max_age, fresh, fallback=True
+                        conn,
+                        path,
+                        query,
+                        endpoint,
+                        endpoint_key,
+                        "gh",
+                        max_bytes,
+                        max_age,
+                        fresh,
+                        fallback=True,
+                        revalidate_etag=revalidate_etag,
                     )
                 return result
         except sqlite3.OperationalError as exc:
@@ -409,6 +452,7 @@ class GitHubReader:
         fresh: bool,
         *,
         fallback: bool = False,
+        revalidate_etag: bool = True,
     ) -> ReadResult:
         credential = "octopool" if route == "octopool" else self.credential_class
         now = self.clock()
@@ -450,7 +494,7 @@ class GitHubReader:
                 "--header",
                 f"Cache-Control: max-age={age}",
             ]
-            if endpoint in self._cache:
+            if revalidate_etag and endpoint in self._cache:
                 argv += ["--header", f"If-None-Match: {self._cache[endpoint][0]}"]
         status: int | None = None
         headers: dict[str, str] = {}
@@ -480,7 +524,7 @@ class GitHubReader:
             if route == "octopool":
                 self._health = self.clock(), False
             state = "inconclusive" if route == "octopool" else "transport-unavailable"
-        etag_hit = status == 304 and route == "gh" and endpoint in self._cache
+        etag_hit = revalidate_etag and status == 304 and route == "gh" and endpoint in self._cache
         if status == 304:
             if etag_hit:
                 data = self._cache[endpoint][1]

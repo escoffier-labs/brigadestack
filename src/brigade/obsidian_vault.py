@@ -327,7 +327,7 @@ def _assign_link_paths(records: list[dict[str, Any]], *, root: Path, prior_files
 def _relationships(
     records: list[dict[str, Any]], *, max_related: int = DEFAULT_MAX_RELATED
 ) -> dict[str, list[dict[str, Any]]]:
-    """Rank each note's neighbours and keep the strongest few.
+    """Rank each note's neighbors and keep the strongest few.
 
     Every pair sharing a category used to become related, so one 221-card category
     alone contributed ~24,000 edges. Ranking keeps the useful links and bounds the graph.

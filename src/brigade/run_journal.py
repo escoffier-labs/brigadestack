@@ -1343,7 +1343,7 @@ def read_journal(journal_path: Path) -> JournalReport:
     return report
 
 
-def read_journal_bounded(journal_path: Path) -> JournalReport:
+def read_journal_bounded(journal_path: Path, *, no_follow_chain: bool = False) -> JournalReport:
     """Read the journal with byte and event-count bounds (issue #568 slice 5).
 
     Mirrors ``read_journal`` semantics but refuses journals above
@@ -1353,7 +1353,12 @@ def read_journal_bounded(journal_path: Path) -> JournalReport:
     A bound excess is reported as ``bound exceeded`` and not parsed further.
     The existing ``read_journal`` stays compatible.
     """
-    from brigade.run_checkpoint import MAX_JOURNAL_BYTES, MAX_JOURNAL_EVENTS
+    from brigade.run_checkpoint import MAX_JOURNAL_BYTES
+
+    if no_follow_chain:
+        from .handoff_origin import read_handoff
+
+        return _parse_bounded_journal(read_handoff(journal_path, max_bytes=MAX_JOURNAL_BYTES))
 
     journal_path = Path(journal_path)
     report = JournalReport()
@@ -1383,6 +1388,13 @@ def read_journal_bounded(journal_path: Path) -> JournalReport:
     finally:
         os.close(fd)
 
+    return _parse_bounded_journal(raw_bytes)
+
+
+def _parse_bounded_journal(raw_bytes: bytes) -> JournalReport:
+    from brigade.run_checkpoint import MAX_JOURNAL_EVENTS
+
+    report = JournalReport()
     expected_sequence = 1
     expected_previous: str | None = None
     complete_count = 0

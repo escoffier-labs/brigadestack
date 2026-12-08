@@ -633,3 +633,24 @@ def test_a_memory_read_failure_is_none(conn):
 
     assert fleet_t3_health.memory_by_node(Broken(), MOMENT) is None  # type: ignore[arg-type]
     assert fleet_t3_health.memory_by_node(Locked(), MOMENT) is None  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    "stamp,state,reason",
+    [
+        ("2026-09-05T11:55:01Z", "fresh", "presence-observed"),
+        ("2026-09-05T11:55:00Z", "expired", "presence-expired"),
+        ("2026-09-05T12:00:01Z", "unknown", "presence-time-unknown"),
+        ("2026-09-05T11:59:59", "unknown", "presence-time-unknown"),
+        ("2026-09-05T12:59:59+00:60", "unknown", "presence-time-unknown"),
+        ("2026-09-05T12:59:59.125+01:00", "fresh", "presence-observed"),
+        ("2026-09-05T12:59:59.123456789+01:00", "fresh", "presence-observed"),
+        ("2026-09-05T12:59:59." + "1" * 38 + "+01:00", "fresh", "presence-observed"),
+        ("2026-09-05T12:59:59." + "1" * 39 + "+01:00", "unknown", "presence-time-unknown"),
+        ("invalid", "unknown", "presence-time-unknown"),
+        (None, "unknown", "presence-time-unknown"),
+        ("9" * 513, "unknown", "presence-time-unknown"),
+    ],
+)
+def test_exact_presence_freshness(stamp, state, reason):
+    assert fleet_t3_health.presence_diagnostic(stamp, now=MOMENT) == {"state": state, "reason": reason}

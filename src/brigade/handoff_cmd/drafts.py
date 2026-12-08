@@ -744,6 +744,9 @@ def _render_bullets(items: list[str]) -> str:
     return "\n".join(f"- {item.strip()}" for item in items if item.strip())
 
 
+CARD_SHAPE_LINE = "card content needs YAML frontmatter with `title` (or `topic`), `category` and `tags`"
+
+
 class HandoffDraftRefused(ValueError):
     """The draft would fail ingest. Nothing was written; `problems` holds one line per cause."""
 
@@ -851,6 +854,7 @@ def build_draft(
     workspace: Path | None = None,
     expected_sha: str | None = None,
     superseded_preference: str | None = None,
+    causal_parent: str | None = None,
 ) -> dict[str, Any]:
     """Write one handoff draft and return its payload. Raises ValueError on bad input.
 
@@ -860,19 +864,43 @@ def build_draft(
     update-card fills `Expected card SHA256` from the live card there.
     """
     action = action.strip().casefold()
-    if action not in HANDOFF_ACTIONS:
-        raise ValueError("--action must be one of: " + ", ".join(HANDOFF_ACTIONS))
+    problems: list[str] = []
+    valid_action = action in HANDOFF_ACTIONS
+    if not valid_action:
+        problems.append("--action must be one of: " + ", ".join(HANDOFF_ACTIONS))
     if not title.strip():
-        raise ValueError("--title is required")
+        problems.append("--title is required")
     if not summary.strip():
-        raise ValueError("--summary is required")
+        problems.append("--summary is required")
+    if valid_action:
+        if action in CARD_ACTIONS:
+            if not target_card:
+                problems.append("--target-card is required for card handoffs")
+        elif not target_document:
+            problems.append("--target-document is required for no-card handoffs")
+    parent = None
+    if valid_action and causal_parent is not None:
+        from ..receipts_lineage import local_subject
+
+        try:
+            parent = local_subject(causal_parent)
+        except ValueError as exc:
+            problems.append(str(exc))
+        else:
+            if action not in CARD_ACTIONS or parent[0] == "handoff":
+                problems.append("--causal-parent requires a card action and a local non-handoff artifact")
+    # Presence only: the file is read once every argument problem is known.
+    if content and content_file:
+        problems.append("pass --content or --content-file, not both")
+    elif content is None and content_file is None:
+        problems.append("--content or --content-file is required")
+        if valid_action and action in CARD_ACTIONS:
+            problems.append(CARD_SHAPE_LINE)
+    if problems:
+        raise ValueError("; ".join(problems))
     if action in CARD_ACTIONS:
-        if not target_card:
-            raise ValueError("--target-card is required for card handoffs")
         target_document = None
     else:
-        if not target_document:
-            raise ValueError("--target-document is required for no-card handoffs")
         target_card = None
     suggested_content = _read_suggested_content(
         content, content_file, preserve_whitespace=superseded_preference is not None
@@ -901,7 +929,14 @@ def build_draft(
     )
     preflight = _linting_mod.lint_text(text, path=path, workspace=workspace_root)
     if not preflight.valid:
-        raise HandoffDraftRefused(list(preflight.errors))
+        errors = list(preflight.errors)
+        if any(
+            err == "Suggested card content must start with YAML frontmatter"
+            or err.startswith("card content missing YAML frontmatter")
+            for err in errors
+        ):
+            errors.append(CARD_SHAPE_LINE)
+        raise HandoffDraftRefused(errors)
     inbox_path.mkdir(parents=True, exist_ok=True)
     if force and path.is_symlink():
         raise ValueError(f"handoff draft path is a symlink: {path}")
@@ -933,7 +968,9 @@ def build_draft(
     # unknown, even when a signing key is available. The placeholder published
     # above keeps this draft in review whenever no stamp can be made.
     try:
-        handoff_origin.stamp_handoff(target, path, text.encode("utf-8"), handoff_origin.draft_origin())
+        handoff_origin.stamp_handoff(
+            target, path, text.encode("utf-8"), handoff_origin.draft_origin(), causal_parent=parent
+        )
     except OSError:
         pass  # The placeholder sidecar already routes this draft to review.
     lint_result = _linting_mod.lint_file(path, workspace=workspace_root)
@@ -976,6 +1013,7 @@ def draft(
     workspace: Path | None = None,
     expected_sha: str | None = None,
     superseded_preference: str | None = None,
+    causal_parent: str | None = None,
 ) -> int:
     target = target.expanduser().resolve()
     if not target.is_dir():
@@ -1002,6 +1040,7 @@ def draft(
             workspace=workspace,
             expected_sha=expected_sha,
             superseded_preference=superseded_preference,
+            causal_parent=causal_parent,
         )
     except HandoffDraftRefused as exc:
         if json_output:

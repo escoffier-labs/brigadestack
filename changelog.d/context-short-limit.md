@@ -1,0 +1,1 @@
+- `brigade context build --kind task` now keeps a shortened task text within its 160-character limit, ellipsis included. A long task text used to come back at 162 characters.

@@ -219,6 +219,10 @@ def read_hub_table(target: Path) -> dict[str, Any]:
         data = tomllib.loads(raw)
     except tomllib.TOMLDecodeError as exc:
         raise HubConfigError(f"invalid memory-care config: {exc}") from exc
+    return _hub_table(data)
+
+
+def _hub_table(data: dict[str, Any]) -> dict[str, Any]:
     table = data.get("hub", {})
     if not isinstance(table, dict):
         raise HubConfigError("[hub] must be a table")
@@ -227,7 +231,11 @@ def read_hub_table(target: Path) -> dict[str, Any]:
 
 def hub_mode(target: Path) -> str:
     """The configured mode, without touching fleet settings: `off` when unset."""
-    mode = read_hub_table(target).get("mode", "off")
+    return _hub_mode(read_hub_table(target))
+
+
+def _hub_mode(table: dict[str, Any]) -> str:
+    mode = table.get("mode", "off")
     if mode not in MODES:
         raise HubConfigError(f"[hub] mode must be one of: {', '.join(MODES)}")
     return str(mode)
@@ -505,8 +513,15 @@ def load_settings(
 
 
 def _hub_table_settings(target: Path) -> HubSettings:
-    """The workspace `[hub]` table as settings, validated, with no hub URL or credential."""
-    table = read_hub_table(target)
+    return _hub_settings(read_hub_table(target))
+
+
+def hub_settings_from_config(config: dict[str, Any]) -> HubSettings:
+    """Validate workspace Hub settings from a parsed snapshot without resolving credentials."""
+    return _hub_settings(_hub_table(config))
+
+
+def _hub_settings(table: dict[str, Any]) -> HubSettings:
     moved = [key for key in _OVERRIDE_KEYS if key in table]
     if moved:
         raise HubConfigError(
@@ -516,7 +531,7 @@ def _hub_table_settings(target: Path) -> HubSettings:
     unknown = sorted(set(table) - {"mode", "scope", "read_scopes", "replica_max_mb"})
     if unknown:
         raise HubConfigError(f"[hub] has unknown keys: {', '.join(unknown)}")
-    mode = hub_mode(target)
+    mode = _hub_mode(table)
     scope = table.get("scope")
     if scope is not None and not valid_scope(scope):
         raise HubConfigError("[hub] scope must be fleet, repo:<identity>, collection:<name> or principal:<id>")

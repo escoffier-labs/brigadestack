@@ -188,8 +188,13 @@ Goals:
    `POST /events` requests per second with one TCP connection per request on
    the reference machine, up from about 460. That target is unverified until
    S6 measures it.
-3. Long-poll capacity in the thousands: 3,072 waiters in the default profile
-   and 10,000 in a high-capacity profile, up from 8 across the whole fleet.
+3. Long-poll capacity in the thousands, up from 8 across the whole fleet.
+   When messages run natively, the Rust hub caps total waiters at 3,072
+   ([`engines/hub/src/messages/wake.rs`](../engines/hub/src/messages/wake.rs)),
+   and the default `--max-connections` of 4,096 reaches that cap. Messages run
+   in proxy mode unless the hub is started with native messages, and proxy mode
+   keeps the Python hub's limit. The 10,000 waiters of the high-capacity
+   profile are a proposed target, not shipped.
 4. Shared memory on the hub that any enrolled principal can read and write,
    curated by a policy that names who may promote what.
 5. Ranked retrieval that beats the current BM25 on
@@ -1968,7 +1973,7 @@ hub copies its semantics from `src/brigade/memory_bm25.py` and
    newest non-flagged head event seq, and flagged cards never replace another
    head. Push collapse uses only eligible heads, members and assertion owners,
    preserving an eligible predecessor when its successor is withheld.
-   Resolved forward and reverse neighbours live on immutable index snapshots.
+   Resolved forward and reverse neighbors live on immutable index snapshots.
    A query walks only components reached from its top hits, probing at most
    512 nodes including its initial candidates. Overflow returns the eligible
    input hits uncollapsed and reports the overflow and uncollapsed-hit count.

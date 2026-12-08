@@ -25,6 +25,11 @@ from tests.work_cmd_test_helpers import (
     _init_git_repo,
 )
 
+from tests.work_cmd_test_helpers import trusted_test_scanner_launches as trusted_test_scanner_launches
+
+
+pytestmark = pytest.mark.usefixtures("trusted_test_scanner_launches")
+
 
 def _builtin_scanner(scanner_id: str) -> dict[str, object]:
     from brigade.work_cmd import constants
@@ -4972,7 +4977,8 @@ def test_scanner_run_reaps_silent_descendant_holding_writer_lock(tmp_path):
     assert receipt["status"] == "failed", receipt
     assert receipt.get("incomplete_process_group") is True, receipt
     assert "scanner descendants still running" in str(receipt.get("error")), receipt
-    assert receipt.get("descendants_reaped") is True, receipt
+    assert receipt.get("process_group_cleanup_reported") is True, receipt
+    assert receipt.get("descendants_reaped") is False, receipt
 
     published = wait_for_text(descendant_pid_path, timeout=5)
     assert published is not None, "scanner descendant did not publish its PID"

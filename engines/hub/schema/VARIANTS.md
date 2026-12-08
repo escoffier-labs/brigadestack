@@ -41,7 +41,7 @@ produce the same accepted variants.
 | grokbot_jobs | `fleet_hub_grokbot.ensure_schema`: additive job columns change order and DDL. |
 | grokbot_operations | additive operation columns. No residual difference in captured layouts. |
 | run_preference | v19 research/security/scout append, v48 chef rename. Order and quoted rename DDL differ. |
-| interactive_sessions | cloud context and provider link append. DDL and order differ for independent repairs. |
+| interactive_sessions | Cloud context and provider link append. DDL and order differ for independent repairs. Python appends the nullable Rex metadata column during v51 startup repair. Rust accepts both complete layouts from before the Rex repair. Ordinary presence writes still work on those layouts. Writes with Rex metadata require the Python repair. |
 | fleet_messages | legacy client_id/payload_hash/received_at additions are nullable, legacy reply_to lacks a foreign key. Metadata and sealed fields append in migration order. DDL and order differ. |
 | fleet_message_principals | enrollment, roles, authorization and grant epoch additions. DDL and order differ. |
 | nodes | v14/v4 test builders permit nullable original fields. DDL and nullability differ. |
@@ -55,11 +55,17 @@ produce the same accepted variants.
 | fleet_questions | late-answer and desktop reply columns append. Order and DDL differ. Reply trigger is replaced by Python with current DDL. |
 | agent_actions | destination_thread addition. No residual difference in captured layouts. |
 
-All startup indexes and triggers are included in each real-run snapshot. Their
+All startup indexes and triggers are included in the repaired snapshots. Their
 presence and DDL converge across the captured upgrades. This includes event,
 claim expiry, lease, routing, message, question, paging, audit, policy and
 Worklore indexes/triggers. CHECK constraints also converge, including the
-retired-holder rebuild. No independent optional index exemption is added.
+retired-holder rebuild.
+
+Python startup creates `events_node_received` on fresh and existing v51
+databases. Rust accepts the layout before that additive repair and validates
+the full definition whenever the index is present. The
+[`events_node_received` deployment and rollback steps](../../../docs/runbooks/fleet-hub-proxmox.md#deploying-the-v51-machine-receipt-index)
+cover older Rust binaries.
 
 Schema v49 adds `fleet_findings` and `fleet_finding_grants` as required startup
 tables, including their complete indexes and constraints. Rust proxies findings

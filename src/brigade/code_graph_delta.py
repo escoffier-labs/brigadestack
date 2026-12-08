@@ -7,6 +7,7 @@ import json
 import os
 import re
 import sqlite3
+import stat
 import subprocess
 import sys
 import tempfile
@@ -16,13 +17,15 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from . import code_graph_background, code_references, component_bins, engine_paths, proc
+from . import code_graph_background, code_references, component_bins, engine_paths, handoff_worktrees, proc
 
 SNAPSHOT_NAME = "code-graph-before.db"
 SNAPSHOT_AFTER_NAME = "code-graph-after.db"
 SIDECAR_NAME = "graph-delta.json"
 CHANGED_SYMBOL_LIMIT = 20
 CODE_REFERENCE_NODE_LIMIT = 20
+_INLINE_COMMAND_STREAM_CHARS = 16 * 1024
+SYNC_TIMEOUT_NEXT_STEP = "The next verify run retries the sync. To refresh now, run `brigade code sync --target .`."
 _DIGEST_TIMEOUT_SECONDS = 0.75
 # engines/code-graph/src/query/digest.rs::FORMAT_VERSION
 _DIGEST_FORMAT_VERSION = 2
@@ -64,6 +67,7 @@ def capture_before(
     snapshot_timeout: float | None = None,
     defer_sync: bool = False,
     digest_shortcut: bool = False,
+    tree_shortcut: bool = False,
 ) -> dict[str, Any]:
     """Sync and snapshot the index, retaining a stale baseline when possible."""
     details: dict[str, Any] = {}
@@ -87,6 +91,8 @@ def capture_before(
             }
         )
         defer_windows = policy not in (None, "enabled")
+        if tree_shortcut and not defer_windows:
+            details["_ignore_policy"] = _ignore_policy_signature(target)
         sync_budget = timeout
         if defer_windows:
             refresh = code_graph_background.status_or_start(target, db_path, binary, initial_wait=backup_budget)
@@ -147,7 +153,11 @@ def capture_before(
         if stale and not ready:
             if busy:
                 return _status("sync_deferred", "code graph delta deferred to background sync", **details)
-            return _status("sync_timed_out", f"code graph sync timed out after {sync_budget:g}s", **details)
+            return _status(
+                "sync_timed_out",
+                f"code graph sync timed out after {sync_budget:g}s. {SYNC_TIMEOUT_NEXT_STEP}",
+                **details,
+            )
         if not db_path.is_file():
             return _status("no_database", "code graph sync did not create a database", **details)
 
@@ -160,7 +170,7 @@ def capture_before(
                     details["background_refresh"] = refresh
                 return _status(
                     "sync_timed_out",
-                    f"code graph sync timed out after {sync_budget:g}s",
+                    f"code graph sync timed out after {sync_budget:g}s. {SYNC_TIMEOUT_NEXT_STEP}",
                     stale_graph_used=True,
                     **details,
                 )
@@ -194,6 +204,28 @@ def capture_before(
         }
     except Exception as exc:
         return _status("capture_failed", f"code graph delta unavailable: {type(exc).__name__}: {exc}", **details)
+
+
+def _ignore_policy_signature(target: Path) -> tuple[Path, tuple[tuple[int, ...] | None, ...]] | None:
+    """Observe ignore rules outside the verification tree, without reading their contents."""
+    try:
+        git_dir = handoff_worktrees.git_common_dir(target)
+        if git_dir is None:
+            return None
+        paths = (git_dir / "info" / "exclude", *(root / ".gitignore" for root in (target, *target.parents)))
+        signatures: list[tuple[int, ...] | None] = []
+        for path in paths:
+            try:
+                info = path.stat()
+            except FileNotFoundError:
+                signatures.append(None)
+                continue
+            if not stat.S_ISREG(info.st_mode):
+                return None
+            signatures.append((info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns))
+        return git_dir, tuple(signatures)
+    except (OSError, UnicodeError, ValueError):
+        return None
 
 
 def _snapshot_signature(path: Path) -> tuple[int, ...] | None:
@@ -286,6 +318,7 @@ def capture_after_and_diff(
     *,
     timeout: float = 10.0,
     sync_timeout: float | None = None,
+    tree_unchanged: bool = False,
 ) -> dict[str, Any]:
     """Sync after verification, diff against the snapshot, write sidecar when available."""
     try:
@@ -320,6 +353,15 @@ def capture_after_and_diff(
 
         db_path = Path(str(before.get("db_path") or engine_paths.code_graph_db(target).path))
         snapshot_path = Path(str(before.get("before_snapshot_path") or run_dir / SNAPSHOT_NAME))
+        if (
+            tree_unchanged
+            and not defer_windows
+            and before.get("stale_graph_used") is False
+            and (ignore_policy := before.get("_ignore_policy")) is not None
+            and ignore_policy == _ignore_policy_signature(target)
+        ):
+            payload = _success_payload(target, db_path, snapshot_path, before, None, timeout, {}, tree_unchanged=True)
+            return _write_and_compact(run_dir, payload, snapshot_path=snapshot_path)
         # A live refresh owns the write path. Read the last committed index instead.
         refresh = (
             code_graph_background.status_or_start(target, db_path)
@@ -370,11 +412,12 @@ def capture_after_and_diff(
         if not stale_after and sync is not None and sync["returncode"] != 0:
             timed_out = sync.get("timed_out")
             reason = f"timed out after {sync_budget:g}s" if timed_out else f"failed ({sync['returncode']})"
+            next_step = f". {SYNC_TIMEOUT_NEXT_STEP}" if timed_out else ""
             payload = _failure_payload(
                 target,
                 before,
                 "sync_timed_out" if timed_out else "sync_failed",
-                summary=f"code graph delta unavailable: incremental sync {reason}",
+                summary=f"code graph delta unavailable: incremental sync {reason}{next_step}",
                 after_sync=sync,
             )
             return _write_and_compact(run_dir, payload, snapshot_path=snapshot_path)
@@ -418,7 +461,7 @@ def capture_after_and_diff(
                     target,
                     before,
                     "sync_timed_out",
-                    summary="code graph snapshot unavailable after sync timed out",
+                    summary=f"code graph snapshot unavailable after sync timed out. {SYNC_TIMEOUT_NEXT_STEP}",
                     after_sync=sync,
                 )
             elif isinstance(exc, TimeoutError):
@@ -694,13 +737,14 @@ def _success_payload(
     after_snapshot_sha256: str | None = None,
     stale_after: bool = False,
     digest: dict[str, Any] | None = None,
+    tree_unchanged: bool = False,
 ) -> dict[str, Any]:
     changed_symbols = _changed_symbols(diff_payload)
     # graphtrail names its counts block "summary" (locked by the diff golden fixture).
     counts_value = diff_payload.get("summary")
     raw_counts = counts_value if isinstance(counts_value, dict) else {}
-    digest_metadata = {}
-    if digest is not None:
+    shortcut_metadata: dict[str, Any] = {}
+    if digest is not None or tree_unchanged:
         raw_counts = dict.fromkeys(
             (
                 "added_nodes",
@@ -713,7 +757,9 @@ def _success_payload(
             ),
             0,
         )
-        digest_metadata = {"delta_source": "digest_equal", "digest": digest}
+        shortcut_metadata["delta_source"] = "tree_unchanged" if tree_unchanged else "digest_equal"
+    if digest is not None:
+        shortcut_metadata["digest"] = digest
     edge_churn = _edge_churn(diff_payload)
     return {
         "ok": True,
@@ -740,7 +786,7 @@ def _success_payload(
         },
         "stale_graph_used": before.get("stale_graph_used") is True,
         **_capture_metadata(before),
-        **digest_metadata,
+        **shortcut_metadata,
     }
 
 
@@ -797,9 +843,27 @@ def _write_and_compact(
     sidecar = run_dir / SIDECAR_NAME
     _write_json(sidecar, payload)
     compact = _compact(payload)
+    commands = compact.get("commands")
+    if isinstance(commands, dict):
+        # Retain small diagnostics inline. The full large streams are in the
+        # hashed sidecar, so they need not inflate the signed verify receipt.
+        compact["commands"] = {
+            name: _sidecar_command(command) if isinstance(command, dict) else command
+            for name, command in commands.items()
+        }
     compact["sidecar_path"] = str(sidecar)
     compact["sidecar_sha256"] = _file_sha256(sidecar)
     return compact
+
+
+def _sidecar_command(command: dict[str, Any]) -> dict[str, Any]:
+    inline = command.copy()
+    for name in ("stdout", "stderr"):
+        stream = inline.get(name)
+        if isinstance(stream, str) and len(stream) > _INLINE_COMMAND_STREAM_CHARS:
+            del inline[name]
+            inline[f"{name}_in_sidecar"] = True
+    return inline
 
 
 def _capture_metadata(payload: dict[str, Any]) -> dict[str, Any]:

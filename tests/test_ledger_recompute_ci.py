@@ -37,14 +37,23 @@ def run_text(step: str) -> str:
 
 def test_ledger_recompute_is_a_mandatory_never_skipped_member_of_the_gate():
     gate = _workflow_job_section(CI, "ci-gate")
-    needs = gate.split("    needs:\n", 1)[1].split("    runs-on:", 1)[0]
-    assert "      - ledger-recompute\n" in needs
-    mandatory = re.search(r"mandatory = \{(.*?)\n          \}", gate, re.DOTALL)
-    docs_skips = re.search(r"docs_skips = \{(.*?)\n          \}", gate, re.DOTALL)
-    assert mandatory and '"ledger-recompute"' in mandatory[1]
-    assert docs_skips and "ledger-recompute" not in docs_skips[1]
+    needs_block = gate.split("    needs:\n", 1)[1].split("    runs-on:", 1)[0]
+    job_names = re.findall(r"^      - ([a-z0-9-]+)$", needs_block, re.MULTILINE)
+    assert "ledger-recompute" in job_names
     job = _workflow_job_section(CI, "ledger-recompute")
     assert "\n    if:" not in job and "\n    needs:" not in job
+    needs = {name: {"result": "success"} for name in job_names}
+    needs["ledger-recompute"] = {"result": "skipped"}
+    for docs_only in ("false", "true"):
+        needs["changes"] = {"result": "success", "outputs": {"docs_only": docs_only}}
+        result = subprocess.run(
+            _workflow_bash_command(run_text(gate)),
+            env=dict(os.environ, NEEDS_JSON=json.dumps(needs), EVENT_NAME="pull_request"),
+            capture_output=True,
+            text=True,
+        )
+        assert result.returncode == 1, result.stdout + result.stderr
+        assert "ledger-recompute: required success, got 'skipped'" in result.stderr
 
 
 def test_ledger_recompute_asks_for_read_only_permissions():

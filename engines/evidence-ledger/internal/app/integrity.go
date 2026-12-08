@@ -46,7 +46,10 @@ type digestRef struct {
 }
 
 func inspectItemIntegrity(text, rawJSON, metadataJSON string, artifacts []map[string]any, verifyArtifactBodies bool) integrityView {
-	metadata := decodeMetadata(metadataJSON)
+	return inspectDecodedItemIntegrity(text, rawJSON, decodeMetadata(metadataJSON), artifacts, verifyArtifactBodies)
+}
+
+func inspectDecodedItemIntegrity(text, rawJSON string, metadata map[string]any, artifacts []map[string]any, verifyArtifactBodies bool) integrityView {
 	view := resolveReadEnvelope(metadata)
 	view.Mismatches = verifyMaterializedHashes(text, rawJSON, view.Envelope, artifacts, verifyArtifactBodies)
 	view.IntegrityMismatch = len(view.Mismatches) > 0
@@ -365,17 +368,17 @@ func loadItemsForSearchIntegrity(db itemQuerier, ids []string) (map[string]searc
 // for eligible hits (used by paths whose snippets never come from the FTS row,
 // such as exact code-reference lookup).
 func applySearchIntegrity(db *sql.DB, results []SearchResult) error {
-	return applySearchIntegrityDetail(db, results, "", false)
+	return applySearchIntegrityDetail(db, results, "", false, false)
 }
 
 // applySearchIntegrityWithVerifiedSnippets also rebuilds eligible snippets
 // from the verified in-memory item text so a modified or stale FTS row cannot
 // inject snippet wording (#1202). The FTS-derived snippet is discarded either way.
-func applySearchIntegrityWithVerifiedSnippets(db *sql.DB, results []SearchResult, query string) error {
-	return applySearchIntegrityDetail(db, results, query, true)
+func applySearchIntegrityWithVerifiedSnippets(db *sql.DB, results []SearchResult, query string, rankedDiscovery bool) error {
+	return applySearchIntegrityDetail(db, results, query, true, rankedDiscovery)
 }
 
-func applySearchIntegrityDetail(db *sql.DB, results []SearchResult, query string, rebuildSnippets bool) error {
+func applySearchIntegrityDetail(db *sql.DB, results []SearchResult, query string, rebuildSnippets, rankedDiscovery bool) error {
 	items, err := loadItemsForSearchIntegrity(db, searchResultIDs(results))
 	if err != nil {
 		return err
@@ -385,10 +388,15 @@ func applySearchIntegrityDetail(db *sql.DB, results []SearchResult, query string
 		if !ok {
 			continue
 		}
-		view := inspectItemIntegrity(item.Text, item.RawJSON, item.MetadataJSON, nil, false)
+		metadata := decodeMetadata(item.MetadataJSON)
+		view := inspectDecodedItemIntegrity(item.Text, item.RawJSON, metadata, nil, false)
 		results[i].Origin = view.Origin
 		results[i].Modality = view.Modality
 		results[i].TrustLabel = view.TrustLabel
+		if rankedDiscovery && results[i].SourceKind == "codex" &&
+			view.TrustLabel == "unknown" && !view.ParseError && !view.IntegrityMismatch {
+			results[i].UntrustedHint = codexSearchHint(metadata)
+		}
 		if !contentEligible(view) {
 			results[i].Snippet = ""
 		} else if rebuildSnippets {

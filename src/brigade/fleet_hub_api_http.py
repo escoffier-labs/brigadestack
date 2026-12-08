@@ -17,7 +17,7 @@ from urllib.parse import parse_qs
 
 from . import fleet_claim_display, fleet_hub as _hub, fleet_hub_grokbot, fleet_hub_identity, fleet_hub_messages
 from . import fleet_hub_model_roster, fleet_hub_policy_api, fleet_hub_sessions, fleet_model_inventory, fleet_owners
-from . import fleet_hub_read_paging, fleet_t3_health
+from . import fleet_hub_master_roster, fleet_hub_read_paging, fleet_t3_health
 from .fleet_hub import FleetHubError, FleetHubUnsupportedSchema
 from .fleet_hub_claims import ClaimFenceError, status as claim_fencing_status
 from .fleet_hub_routes import HubContext, RouteTable
@@ -51,9 +51,11 @@ POST_PATHS = (
     "/message-principals",
     "/mesh/identity",
     "/mesh/statements",
+    fleet_hub_master_roster.PATH,
 )
 _POLICY_PATHS = frozenset({"/policy", "/policy/status", "/policy/inventory"})
 _ADMIN_POST_REFUSALS = {
+    fleet_hub_master_roster.PATH: "the admin token is required to publish the master roster",
     "/mesh/identity": "the admin token is required for mesh uploads",
     "/mesh/statements": "the admin token is required for mesh uploads",
     "/nodes": "the admin token is required to manage nodes",
@@ -70,6 +72,7 @@ def register_routes(routes: RouteTable, hub: HubContext) -> None:
     """Add the JSON reads and ``PUT /preference``; ``fleet_hub_http`` adds ``POST``."""
     routes.add("GET", lambda request, path, query: serve_get(request, hub, path, query), paths=GET_PATHS)
     routes.add("PUT", lambda request, _path, _query: put_preference(request, hub), paths=("/preference",))
+    fleet_hub_master_roster.register_routes(routes, hub)
 
 
 def refuse_missing_bearer(request: Any, path: str) -> bool:
@@ -369,6 +372,8 @@ def post(
     caller_node: str | None,
 ) -> tuple[int, dict[str, Any]] | None:
     """Dispatch an admitted ``POST``; ``None`` once a refusal has been sent."""
+    if path == fleet_hub_master_roster.PATH:
+        return fleet_hub_master_roster.publish(conn, parsed, db_path=hub.db_path)
     if path == "/mesh/identity":
         return 200, fleet_hub_identity.upload_identity(conn, parsed, storage_policy=hub.storage_policy)
     if path == "/mesh/statements":

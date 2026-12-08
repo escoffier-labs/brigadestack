@@ -1,0 +1,1 @@
+- Reject negative `--limit` values for `brigade center activity` and `brigade center reviews` with exit code 2 instead of silently hiding the last row. Zero remains valid.

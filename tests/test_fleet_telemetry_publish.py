@@ -99,7 +99,9 @@ def test_dry_run_prints_publish_body_without_hooks(publisher, monkeypatch, capsy
     def unexpected_hook():
         pytest.fail("dry-run executed the observer hook")
 
-    monkeypatch.setitem(publisher, "_node_id", lambda: "node-fixture")
+    monkeypatch.setitem(
+        publisher, "_machine_identity", lambda: SimpleNamespace(node_id="node-fixture", center_url=None)
+    )
     monkeypatch.setitem(publisher, "_run", read_policy)
     for hook in ("_observe_t3", "_observe_native_t3", "_observe_openclaw", "_action_tick"):
         monkeypatch.setitem(publisher, hook, unexpected_hook)

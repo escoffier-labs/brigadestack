@@ -1,7 +1,9 @@
 package app
 
 import (
+	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"io"
 	"strings"
@@ -51,32 +53,52 @@ func cmdSessions(args []string, out, errw io.Writer) int {
 }
 
 func cmdSessionsList(args []string, out, errw io.Writer) int {
-	values, bools, rest, err := splitFlags(args, map[string]bool{"source": true, "project": true, "model": true, "limit": true}, map[string]bool{"json": true})
+	values, bools, rest, err := splitFlags(args, map[string]bool{"source": true, "project": true, "model": true, "limit": true, "budget": true}, map[string]bool{"json": true})
 	if err != nil {
 		return fatalf(errw, "sessions list: %s", err)
 	}
 	if len(rest) != 0 {
-		return fatalf(errw, "usage: brigade-evidence sessions list [--source KIND] [--project NAME] [--model NAME] [--limit N] [--json]")
+		return fatalf(errw, "usage: brigade-evidence sessions list [--source KIND] [--project NAME] [--model NAME] [--limit N] [--json] [--budget 25s]")
 	}
 	limit, err := parseLimit(values["limit"], 50)
 	if err != nil {
 		return fatalf(errw, "sessions list: %s", err)
 	}
-	db, _, err := openMigrated()
+	ctx, cancel, err := startReadBudget(values["budget"])
 	if err != nil {
 		return fatalf(errw, "sessions list: %s", err)
 	}
-	defer db.Close()
+	defer cancel()
 	filters := SessionFilters{
 		Source:  strings.TrimSpace(values["source"]),
 		Project: strings.TrimSpace(values["project"]),
 		Model:   strings.TrimSpace(values["model"]),
 	}
-	rows, err := listSessions(db, filters, limit)
-	if err != nil {
+	rows := []SessionResult{}
+	db, err := openMigratedForRead(ctx, ResolvePaths())
+	if err == nil {
+		defer db.Close()
+		rows, err = listSessionsContext(ctx, db, filters, limit)
+		if err == nil {
+			err = ctx.Err()
+		}
+	}
+	timedOut := errors.Is(err, context.DeadlineExceeded)
+	if err != nil && !timedOut {
 		return fatalf(errw, "sessions list: %s", err)
 	}
-	writeSessions(rows, bools["json"], out)
+	if bools["json"] {
+		// A complete listing has historically reported null for no matches.
+		if !timedOut && len(rows) == 0 {
+			rows = nil
+		}
+		writeJSON(out, map[string]any{"sessions": rows, "timed_out": timedOut})
+	} else {
+		if timedOut {
+			fmt.Fprintln(out, "partial results (deadline exceeded)")
+		}
+		writeSessions(rows, out)
+	}
 	return 0
 }
 
@@ -109,16 +131,12 @@ func cmdSessionsSearch(args []string, out, errw io.Writer) int {
 	if bools["json"] {
 		writeJSON(out, map[string]any{"query": strings.Join(rest, " "), "sessions": rows})
 	} else {
-		writeSessions(rows, false, out)
+		writeSessions(rows, out)
 	}
 	return 0
 }
 
-func writeSessions(rows []SessionResult, asJSON bool, out io.Writer) {
-	if asJSON {
-		writeJSON(out, map[string]any{"sessions": rows})
-		return
-	}
+func writeSessions(rows []SessionResult, out io.Writer) {
 	for _, row := range rows {
 		fmt.Fprintf(out, "%s %s items=%d matches=%d last=%s path=%s\n", row.SourceKind, row.CollectionExternalID, row.ItemCount, row.MatchCount, row.LastSeen, row.RawPath)
 		if row.Snippet != "" {
@@ -158,8 +176,8 @@ where fi.collection_id = c.id
 	return where, params
 }
 
-func addSessionMetadata(db *sql.DB, result *SessionResult, collectionID string, filters SessionFilters) error {
-	return db.QueryRow(`select
+func addSessionMetadata(ctx context.Context, db *sql.DB, result *SessionResult, collectionID string, filters SessionFilters) error {
+	return db.QueryRowContext(ctx, `select
 coalesce(
   min(case when im.key = 'project' and (?2 = '' or im.value = ?2 or im.value like ?3) then im.value end),
   ''
@@ -193,6 +211,14 @@ where i.collection_id = ?1
 }
 
 func listSessions(db *sql.DB, filters SessionFilters, limit int) ([]SessionResult, error) {
+	rows, err := listSessionsContext(context.Background(), db, filters, limit)
+	if len(rows) == 0 || err != nil {
+		return nil, err
+	}
+	return rows, nil
+}
+
+func listSessionsContext(ctx context.Context, db *sql.DB, filters SessionFilters, limit int) ([]SessionResult, error) {
 	if limit <= 0 || limit > 200 {
 		limit = 50
 	}
@@ -201,7 +227,7 @@ func listSessions(db *sql.DB, filters SessionFilters, limit int) ([]SessionResul
 	params := []any{}
 	where, params = appendSessionFilters(where, params, filters)
 	params = append(params, limit)
-	sqlText := `select s.kind, coalesce(s.name,''), c.id, c.external_id, c.name, c.kind, count(i.id), coalesce(min(i.created_at),'') as first_seen, coalesce(max(i.created_at),'') as last_seen,
+	sqlText := `select s.kind, coalesce(s.name,''), c.id, c.external_id, c.name as collection_name, c.kind, count(i.id), coalesce(min(i.created_at),'') as first_seen, coalesce(max(i.created_at),'') as last_seen,
 coalesce((select ii.id from items ii where ii.collection_id = c.id and (` + liveII + `) order by coalesce(ii.created_at,'') desc, ii.id desc limit 1),''),
 coalesce((select ii.raw_path from items ii where ii.collection_id = c.id and (` + liveII + `) and coalesce(ii.raw_path,'') != '' order by coalesce(ii.created_at,'') desc, ii.id desc limit 1),''),
 coalesce((select ii.raw_ordinal from items ii where ii.collection_id = c.id and (` + liveII + `) and ii.raw_ordinal is not null order by coalesce(ii.created_at,'') desc, ii.id desc limit 1),0)
@@ -212,22 +238,33 @@ where ` + strings.Join(where, " and ") + `
 group by c.id, s.kind, s.name, c.external_id, c.name, c.kind
 order by last_seen desc, c.name
 limit ?`
-	rows, err := db.Query(sqlText, params...)
+	if ctx.Done() != nil {
+		// Evaluate the sorted, limited rows (including locator subqueries)
+		// in QueryContext's interruptible first step.
+		sqlText = "with listed as materialized (" + sqlText + ") select * from listed order by last_seen desc, collection_name"
+	}
+	out := []SessionResult{}
+	rows, err := db.QueryContext(ctx, sqlText, params...)
 	if err != nil {
-		return nil, err
+		return out, err
 	}
 	defer rows.Close()
-	var out []SessionResult
 	for rows.Next() {
 		var row SessionResult
 		var collectionID string
 		if err := rows.Scan(&row.SourceKind, &row.SourceName, &collectionID, &row.CollectionExternalID, &row.CollectionName, &row.CollectionKind, &row.ItemCount, &row.FirstSeen, &row.LastSeen, &row.SampleItemID, &row.RawPath, &row.RawOrdinal); err != nil {
-			return nil, err
+			return out, err
 		}
-		if err := addSessionMetadata(db, &row, collectionID, filters); err != nil {
-			return nil, err
+		if err := addSessionMetadata(ctx, db, &row, collectionID, filters); err != nil {
+			return out, err
 		}
-		row.Preview = sessionPreview(db, collectionID)
+		row.Preview, err = sessionPreview(ctx, db, collectionID)
+		if ctx.Done() != nil && err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return out, err
+		}
+		if err := ctx.Err(); err != nil {
+			return out, err
+		}
 		out = append(out, row)
 	}
 	return out, rows.Err()
@@ -235,10 +272,10 @@ limit ?`
 
 // sessionPreview returns a short excerpt of a session's opening human message,
 // falling back to its first item, so callers can show what a session contains
-// without opening it. It returns "" on any error.
-func sessionPreview(db *sql.DB, collectionID string) string {
+// without opening it.
+func sessionPreview(ctx context.Context, db *sql.DB, collectionID string) (string, error) {
 	var text, metadataJSON, rawJSON string
-	err := db.QueryRow(`select coalesce(i.text,''), i.metadata_json, coalesce(i.raw_json,'')
+	err := db.QueryRowContext(ctx, `select coalesce(i.text,''), i.metadata_json, coalesce(i.raw_json,'')
 from items i
 left join actors a on a.id = i.actor_id
 where i.collection_id = ?
@@ -246,17 +283,20 @@ where i.collection_id = ?
 order by (case when a.type = 'human' then 0 else 1 end), coalesce(i.created_at,''), i.id
 limit 1`, collectionID).Scan(&text, &metadataJSON, &rawJSON)
 	if err != nil {
-		return ""
+		return "", err
+	}
+	if err := ctx.Err(); err != nil {
+		return "", err
 	}
 	view := inspectItemIntegrity(text, rawJSON, metadataJSON, nil, false)
 	if !contentEligible(view) {
-		return ""
+		return "", nil
 	}
 	text = strings.Join(strings.Fields(text), " ")
 	if len(text) > 200 {
 		text = text[:200] + "…"
 	}
-	return text
+	return text, nil
 }
 
 // sessionItems returns the ordered items of one session collection so the UI
@@ -359,10 +399,10 @@ limit ?`
 				RawOrdinal:           h.rawOrdinal,
 				Snippet:              snippet,
 			}
-			if err := addSessionMetadata(db, row, h.collectionID, filters); err != nil {
+			if err := addSessionMetadata(context.Background(), db, row, h.collectionID, filters); err != nil {
 				return nil, err
 			}
-			row.Preview = sessionPreview(db, h.collectionID)
+			row.Preview, _ = sessionPreview(context.Background(), db, h.collectionID)
 			grouped[h.collectionID] = row
 			order = append(order, h.collectionID)
 		} else if row.Snippet == "" && snippet != "" {

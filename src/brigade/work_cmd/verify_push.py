@@ -21,7 +21,7 @@ from pathlib import Path
 from queue import Empty, Queue
 from threading import Thread
 from time import monotonic
-from typing import Any, Literal
+from typing import Any, BinaryIO, Literal
 
 from .. import config, localio, verify_manifest_git
 from ..verify_command import split_verify_command
@@ -31,6 +31,12 @@ from .verify_push_input import INPUT_BYTES, branch_updates
 _BUDGET_SECONDS = 2.0
 _RECEIPT_LIMIT = 128
 _RECEIPT_BYTES = 4 * 1024 * 1024
+# Legacy writers duplicated the code graph engine's output in the receipt. Bound
+# the exceptional read, its decoded object count, and its scan-wide I/O.
+_LEGACY_RECEIPT_BYTES = 32 * 1024 * 1024
+_LEGACY_SCAN_BYTES = 128 * 1024 * 1024
+_LEGACY_JSON_ITEMS = 1024 * 1024
+_LEGACY_READ_CHUNK = 1024 * 1024
 _TIMEOUT = "The push check reached its two-second time limit."
 _RUN_NAME = re.compile(r"[0-9]{8}-[0-9]{6}-work-verify-[0-9a-f]{6}")
 _OBJECT_ID = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
@@ -213,6 +219,13 @@ def _valid_receipt(data: object) -> bool:
     )
 
 
+def _unique_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("duplicate JSON field in legacy receipt")
+    return fields
+
+
 def _name_second(name: str) -> datetime | None:
     if _RUN_NAME.fullmatch(name) is not None:
         try:
@@ -236,28 +249,30 @@ class _Receipts:
         self.root = target / ".brigade" / "work" / "verify-runs"
         self.deadline = deadline
         self._cap_error: _Indeterminate | None = None
+        self._legacy_bytes_left = _LEGACY_SCAN_BYTES
 
     def _names(self) -> Iterator[str]:
         try:
-            if not stat.S_ISDIR(self.root.lstat().st_mode):
-                raise _Indeterminate(
-                    f"Verification receipt store {str(self.root)!r} must be a directory. "
-                    "Move the symbolic link or other file and restore a real receipt directory.",
-                    remedy=_move_out_command(self.root),
-                )
-            with os.scandir(self.root) as dirs:
-                for entry in dirs:
-                    _remaining(self.deadline)
-                    if entry.is_symlink():
-                        raise self._entry_problem(entry.name, "is a symbolic link")
-                    if entry.is_dir(follow_symlinks=False):
-                        try:
-                            (self.root / entry.name / "receipt.json").lstat()
-                        except FileNotFoundError:
-                            continue  # A run that never wrote a receipt contributes no evidence.
-                        yield entry.name
+            mode = self.root.lstat().st_mode
         except FileNotFoundError:
             return
+        if not stat.S_ISDIR(mode):
+            raise _Indeterminate(
+                f"Verification receipt store {str(self.root)!r} must be a directory. "
+                "Move the symbolic link or other file and restore a real receipt directory.",
+                remedy=_move_out_command(self.root),
+            )
+        with os.scandir(self.root) as dirs:
+            for entry in dirs:
+                _remaining(self.deadline)
+                if entry.is_symlink():
+                    raise self._entry_problem(entry.name, "is a symbolic link")
+                if entry.is_dir(follow_symlinks=False):
+                    try:
+                        (self.root / entry.name / "receipt.json").lstat()
+                    except FileNotFoundError:
+                        continue  # A run that never wrote a receipt contributes no evidence.
+                    yield entry.name
 
     def _entry_problem(self, name: str, description: str, *, receipt: bool = False) -> _Indeterminate:
         directory = self.root / name
@@ -332,15 +347,24 @@ class _Receipts:
         try:
             if not stat.S_ISREG(path.lstat().st_mode):
                 return self._entry_problem(name, "is not a regular file", receipt=True)
-            with path.open("rb") as stream:
+            with path.open("rb", buffering=0) as stream:
+                info = os.fstat(stream.fileno())
+                if not stat.S_ISREG(info.st_mode):
+                    return self._entry_problem(name, "is not a regular file", receipt=True)
                 _remaining(self.deadline)
-                raw = stream.read(_RECEIPT_BYTES + 1)
-            _remaining(self.deadline)
-            if len(raw) > _RECEIPT_BYTES:
-                return self._entry_problem(name, "exceeds the size limit", receipt=True)
-            data = json.loads(raw)
-        except FileNotFoundError:
-            return None
+                if info.st_size > _RECEIPT_BYTES:
+                    data = self._load_legacy(name, stream, info.st_size)
+                    if isinstance(data, _Indeterminate):
+                        return data
+                else:
+                    raw = stream.read(info.st_size)
+                    _remaining(self.deadline)
+                    if len(raw) != info.st_size:
+                        return self._entry_problem(name, "changed during the read", receipt=True)
+                    data = json.loads(raw)
+                after = os.fstat(stream.fileno())
+                if (after.st_size, after.st_mtime_ns) != (info.st_size, info.st_mtime_ns):
+                    return self._entry_problem(name, "changed during the read", receipt=True)
         except (ValueError, RecursionError):
             _remaining(self.deadline)
             return self._entry_problem(name, "is malformed", receipt=True)
@@ -391,6 +415,36 @@ class _Receipts:
                 for record in commands
             ],
         }
+
+    def _load_legacy(self, name: str, stream: BinaryIO, size: int) -> Any:
+        # Reserve known bytes before any read, including when a later read fails.
+        limit = min(_LEGACY_RECEIPT_BYTES, self._legacy_bytes_left)
+        if size > limit:
+            return self._entry_problem(name, "exceeds the size limit for legacy receipts", receipt=True)
+        self._legacy_bytes_left -= size
+        raw = bytearray()
+        while len(raw) < size:
+            _remaining(self.deadline)
+            chunk = stream.read(min(_LEGACY_READ_CHUNK, size - len(raw)))
+            if not chunk:
+                return self._entry_problem(name, "changed during the read", receipt=True)
+            raw.extend(chunk)
+        _remaining(self.deadline)
+        # The writer emits ASCII JSON. Counting structural bytes (even inside
+        # strings) conservatively caps allocations when decoding a large file.
+        if not raw.isascii() or sum(raw.count(token) for token in (b",", b"{", b"[")) > _LEGACY_JSON_ITEMS:
+            return self._entry_problem(name, "exceeds the decoding limits for legacy receipts", receipt=True)
+        _remaining(self.deadline)
+        data = json.loads(raw.decode("ascii"), object_pairs_hook=_unique_fields)
+        _remaining(self.deadline)
+        if not isinstance(data, dict) or not isinstance(data.get("code_graph_delta"), dict):
+            return self._entry_problem(name, "exceeds the size limit without a graph delta", receipt=True)
+        # The legacy allowance is only for graph data. Keep the same bound on
+        # the evidence that can be retained for classification across the scan.
+        del data["code_graph_delta"]
+        if len(json.dumps(data, separators=(",", ":"))) > _RECEIPT_BYTES:
+            return self._entry_problem(name, "exceeds the size limit outside the graph delta", receipt=True)
+        return data
 
     def matching(self, tree: str) -> Iterator[Iterator[dict[str, Any]]]:
         entries = self.entries
@@ -447,7 +501,13 @@ def _remedy(
         prefix = policy.argv_prefix
         if len(argv) > len(prefix) and tuple(argv[: len(prefix)]) == prefix:
             return render(argv) + (" --no-reuse" if fresh else "")
-    command = render(verify_gate._suggested_argv(policy))
+    if policy.mode != "required_check":
+        command = (
+            f"brigade work verify run --target {push_gate_display.shell_arg(str(target))} "
+            f"--command {push_gate_display.shell_arg(verify_gate.NO_DECLARATION_COMMAND)}"
+        )
+    else:
+        command = render(verify_gate._suggested_argv(policy))
     if fresh:
         command += " --no-reuse"
     if policy.needs_arguments:

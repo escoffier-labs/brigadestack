@@ -235,7 +235,7 @@ func mcpSearch(args map[string]any) (map[string]any, error) {
 	if err != nil {
 		return nil, err
 	}
-	results, err := search(db, SearchOpts{Query: query, Source: argString(args, "source"), Project: argString(args, "project"), Limit: argInt(args, "limit"), CodeReference: codeReference})
+	results, err := search(db, SearchOpts{Query: query, Source: argString(args, "source"), Project: argString(args, "project"), Limit: argInt(args, "limit"), CodeReference: codeReference, rankedDiscovery: true})
 	if err != nil {
 		return nil, err
 	}

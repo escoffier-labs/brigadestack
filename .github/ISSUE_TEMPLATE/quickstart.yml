@@ -6,9 +6,8 @@ body:
     id: what-happened
     attributes:
       label: What happened
-      description: What did you run, and what did you expect versus what happened?
+      description: What command did you run (with its original flags), and what did you expect versus what happened?
       placeholder: |
-        I ran `brigade operator quickstart --target ./my-repo --harnesses codex`.
         I expected the Codex handoff inbox and portable skills to be created, but ...
     validations:
       required: true
@@ -16,14 +15,17 @@ body:
     id: commands
     attributes:
       label: Exact commands
-      description: Paste the exact commands you ran. Prefer a temporary test repo if possible.
+      description: >-
+        Paste the exact commands you ran. For a care or scheduler issue, paste the original command verbatim, including all flags.
+        Reproduce scheduler-enabled commands only on an isolated host or with a mocked scheduler.
+        A temporary Git directory does not isolate scheduling.
       render: shell
       placeholder: |
         python3 -m pipx install brigadestack
         target="$(mktemp -d)"
         git init -q -b main "$target"
-        brigade operator quickstart --target "$target" --harnesses codex --json
-        brigade operator doctor --target "$target" --profile local-operator
+        brigadestack operator quickstart --target "$target" --harnesses codex --no-care --json
+        brigadestack operator doctor --target "$target" --profile local-operator
     validations:
       required: true
   - type: textarea
@@ -38,8 +40,8 @@ body:
     id: version
     attributes:
       label: Brigade version
-      description: Output of `brigade --version`.
-      placeholder: brigade 0.8.1
+      description: Output of `brigadestack --version`.
+      placeholder: brigadestack 0.8.1
     validations:
       required: true
   - type: input

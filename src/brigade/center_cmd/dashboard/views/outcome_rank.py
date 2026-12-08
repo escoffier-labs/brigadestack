@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+import re
 from datetime import datetime, timezone
 from pathlib import Path
 
 from brigade import ci_attestation, instruction_staleness, outcome_ledger, outcome_ratchet_report
 from brigade.center_cmd.dashboard import data
 from brigade.center_cmd.dashboard import render as html
-from brigade.outcome_ledger_git import GitError, Repo
+from brigade.outcome_ledger_actions import parse_time
+from brigade.outcome_ledger_git import GitError, Repo, is_sha
 
 NAME = "outcomes"
 TITLE = "Outcomes"
@@ -24,29 +26,52 @@ _RATCHET_EMPTY_MESSAGE = (
 )
 _RATCHET_STALE_DAYS = 7
 _LEDGER_MAX_BYTES = 1024 * 1024
+_LEDGER_HISTORY_MAX_SNAPSHOTS = 64
+_HISTORY_ACTIONS = {"install": "Promotion", "rollback": "Rollback", "hold": "Hold"}
+_LEDGER_ACTIONS = _HISTORY_ACTIONS.keys() | {"bump"}
 
 
 def fetch(target: Path) -> dict:
     payload = data.run_json(target, ["outcome", "rank"])
     payload["ratchet"] = data.run_json(target, ["outcome", "ratchet"])
+    repo = Repo(target)
     try:
-        raw = _read_committed_ledger(Repo(target))
+        commit = _ledger_head(repo)
+    except GitError:
+        payload["ledger_error"] = True
+        return payload
+    if commit is None:
+        return payload
+
+    payload["ledger_repo_slug"] = ci_attestation.repo_slug(target)
+    try:
+        raw = _read_committed_ledger(repo, commit)
         if raw is not None:
             payload["ledger"] = outcome_ledger.parse_ledger(raw, allow_empty=True)
-            payload["ledger_repo_slug"] = ci_attestation.repo_slug(target)
     except (GitError, outcome_ledger.LedgerError):
         payload["ledger_error"] = True
+    try:
+        shallow = repo._run("rev-parse", "--is-shallow-repository").stdout.strip() == b"true"
+        payload["ledger_history_shallow"] = shallow
+        rows, incomplete, limited = _read_ledger_history(repo, commit, shallow=shallow)
+        payload["ledger_history"] = rows
+        payload["ledger_history_incomplete"] = incomplete
+        payload["ledger_history_limited"] = limited
+    except GitError:
+        payload["ledger_history_incomplete"] = True
     return payload
 
 
-def _read_committed_ledger(repo: Repo) -> bytes | None:
-    # Resolve HEAD once so all checks and the read use the same commit.
+def _ledger_head(repo: Repo) -> str | None:
     head = repo._run("rev-parse", "--verify", "--quiet", "HEAD^{commit}", check=False)
     if head.returncode == 1:
         return None
     if head.returncode != 0:
         raise GitError("cannot resolve HEAD")
-    commit = head.stdout.decode("ascii").strip()
+    return head.stdout.decode("ascii").strip()
+
+
+def _read_committed_ledger(repo: Repo, commit: str) -> bytes | None:
     path = outcome_ledger.LEDGER_PATH
     entry = repo._run("ls-tree", "--full-tree", commit, "--", path).stdout
     if not entry:
@@ -64,12 +89,150 @@ def _read_committed_ledger(repo: Repo) -> bytes | None:
     return repo.show(commit, path, strict=True)
 
 
+def _valid_fingerprint(value: object) -> bool:
+    return value is None or (isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value) is not None)
+
+
+def _decision_identity(subject: dict) -> tuple:
+    decision = subject["decision"]
+    restore = subject["restore"]
+    fingerprint = subject.get("current", {}).get("fingerprint")
+    if (
+        not isinstance(decision["action"], str)
+        or decision["action"] not in _LEDGER_ACTIONS
+        or (decision["code"] is not None and not isinstance(decision["code"], str))
+        or not isinstance(decision["reason"], str)
+        or parse_time(decision["decided_at"]) is None
+        or subject["status"] not in outcome_ledger.STATUSES
+        or not isinstance(subject["band"], str)
+        or not _valid_fingerprint(fingerprint)
+        or (
+            restore is not None
+            and not (
+                is_sha(restore["from_commit"])
+                and is_sha(restore["to_commit"])
+                and _valid_fingerprint(restore.get("from_fingerprint"))
+                and _valid_fingerprint(restore.get("to_fingerprint"))
+            )
+        )
+    ):
+        raise ValueError("invalid historical decision")
+    # Coverage advances the decision timestamp, current commit and restore source commit.
+    # Compare the decision and the skill content it applies to across adjacent snapshots.
+    return (
+        decision["action"],
+        decision["code"],
+        decision["reason"],
+        subject["status"],
+        fingerprint,
+        None
+        if restore is None
+        else (
+            restore.get("from_fingerprint") or restore["from_commit"],
+            restore["to_commit"],
+            restore.get("to_fingerprint"),
+        ),
+    )
+
+
+def _is_shallow_boundary(repo: Repo, commit: str) -> bool:
+    parents = repo._run("rev-list", "--parents", "-n", "1", commit).stdout.split()
+    if len(parents) != 1:
+        return False
+    # Git hides shallow parents during traversal, but the commit headers still name them.
+    headers = repo._run("cat-file", "commit", commit).stdout.partition(b"\n\n")[0]
+    return any(line.startswith(b"parent ") for line in headers.splitlines())
+
+
+def _read_ledger_history(repo: Repo, head: str, *, shallow: bool) -> tuple[list[tuple[str, str, dict]], bool, bool]:
+    # Compare merges to parent one so a ledger landed by a merge is seen at that
+    # merge, even when its tree matches the proposal branch's tree.
+    commits = (
+        repo._run(
+            "log",
+            "--first-parent",
+            "--diff-merges=first-parent",
+            "--no-patch",
+            f"--max-count={_LEDGER_HISTORY_MAX_SNAPSHOTS + 1}",
+            "--format=%H",
+            head,
+            "--",
+            f":(top,literal){outcome_ledger.LEDGER_PATH}",
+        )
+        .stdout.decode("ascii")
+        .splitlines()
+    )
+    limited = len(commits) > _LEDGER_HISTORY_MAX_SNAPSHOTS
+    # Use the boundary snapshot as context without claiming its inherited decisions.
+    baseline = commits[-1] if commits and (limited or (shallow and _is_shallow_boundary(repo, commits[-1]))) else None
+    previous: dict[str, tuple] = {}
+    rows: list[tuple[str, str, dict]] = []
+    incomplete = False
+    for commit in reversed(commits):
+        try:
+            raw = _read_committed_ledger(repo, commit)
+            subjects = {} if raw is None else outcome_ledger.parse_ledger(raw, allow_empty=True)["subjects"]
+        except (GitError, outcome_ledger.LedgerError):
+            incomplete = True
+            continue
+
+        decisions = {}
+        for key, subject in sorted(subjects.items()):
+            try:
+                identity = _decision_identity(subject)
+                changed = identity != previous.get(key) and identity[0] in _HISTORY_ACTIONS
+                if changed:
+                    _ledger_subject_details(subject, None)
+            except (AttributeError, KeyError, TypeError, ValueError):
+                incomplete = True
+                if key in previous:
+                    decisions[key] = previous[key]
+                continue
+            decisions[key] = identity
+            if changed and commit != baseline:
+                rows.append((commit, key.removeprefix("skill:"), subject))
+        previous = decisions
+    return rows[::-1], incomplete, limited
+
+
 def render(payload: dict, nonce: str) -> str:
     del nonce
     if payload.get("error"):
         return html.error_panel(TITLE, str(payload["error"]))
 
-    return _ranking_panel(payload) + _ratchet_panel(payload.get("ratchet")) + _ledger_panel(payload)
+    return (
+        _ranking_panel(payload)
+        + _ratchet_panel(payload.get("ratchet"))
+        + _ledger_history_panel(payload)
+        + _ledger_panel(payload)
+    )
+
+
+def _ledger_history_panel(payload: dict) -> str:
+    body = []
+    incomplete = payload.get("ledger_history_incomplete")
+    slug = payload.get("ledger_repo_slug")
+    for commit, skill_id, subject in payload.get("ledger_history", ()):
+        try:
+            action = _HISTORY_ACTIONS[subject["decision"]["action"]]
+            details = _ledger_subject_details(subject, slug)
+        except (KeyError, TypeError):
+            incomplete = True
+            continue
+        body.append(
+            f"<li><details><summary><strong>{action}</strong> · {html.esc(skill_id)} · "
+            f'<code title="{html.esc(commit)}">{html.esc(commit[:12])}</code></summary>{details}</details></li>'
+        )
+    notes = []
+    if payload.get("ledger_history_shallow"):
+        notes.append("<p>History is limited to this shallow checkout.</p>")
+    if payload.get("ledger_history_limited"):
+        notes.append(f"<p>History is limited to the latest {_LEDGER_HISTORY_MAX_SNAPSHOTS} ledger snapshots.</p>")
+    if incomplete:
+        notes.append("<p>Some ledger snapshots could not be read.</p>")
+    if not (body or notes):
+        return ""
+    return html.panel("CI decision history", "".join(notes) + ("<ul>" + "".join(body) + "</ul>" if body else ""))
 
 
 def _ledger_panel(payload: dict) -> str:
@@ -90,18 +253,18 @@ def _ledger_panel(payload: dict) -> str:
         if not subjects:
             body.append("<p>No skill decisions in the CI outcome ledger</p>")
         for key, subject in sorted(subjects.items()):
-            body.append(_ledger_subject(key.removeprefix("skill:"), subject, payload.get("ledger_repo_slug")))
+            body.append(f"<h3>{html.esc(key.removeprefix('skill:'))}</h3>")
+            body.append(_ledger_subject_details(subject, payload.get("ledger_repo_slug")))
     except (KeyError, TypeError):
         return html.error_panel(title, unreadable)
     return html.panel(title, "".join(body))
 
 
-def _ledger_subject(skill_id: str, subject: dict, slug: str | None) -> str:
+def _ledger_subject_details(subject: dict, slug: str | None) -> str:
     decision = subject["decision"]
     code = decision["code"]
     code_html = f" (<code>{html.esc(code)}</code>)" if code is not None else ""
     parts = [
-        f"<h3>{html.esc(skill_id)}</h3>",
         f"<p>Status {html.esc(subject['status'])} · Band {html.esc(subject['band'])}</p>",
         f"<p>Decision <strong>{html.esc(decision['action'])}</strong>{code_html}"
         f" · {html.esc(decision['decided_at'])}</p>",

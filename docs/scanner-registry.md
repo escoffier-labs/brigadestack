@@ -70,7 +70,7 @@ Sweep reports are gitignored under:
 .brigade/scanners/sweeps/
 ```
 
-Each report includes the sweep id, started and completed timestamps, scanner run ids, scanner receipt paths, created import ids, skipped source fingerprints, dismissed source fingerprints, import counts, an inbox hygiene summary, and suggested next commands. Use `brigade work sweeps` and `brigade work sweep-show <sweep-id>` to inspect reports.
+Each report includes the sweep id, started and completed timestamps, scanner run ids, scanner receipt paths, created import ids, skipped source fingerprints, dismissed source fingerprints, import counts, an inbox hygiene summary, and suggested next commands. Use `brigade work sweeps` and `brigade work sweep-show <sweep-id>` to inspect reports. A limit of zero lists no sweeps. A negative limit writes an error to stderr and exits with code 2 before reading reports.
 
 Use `brigade work sweep-review <sweep-id>` or `brigade work sweep-review latest` to triage what a sweep produced. Review output groups created imports by source, kind, priority, acceptance coverage, provenance completeness, and pending/promoted/dismissed state. Pending imports include exact next commands for `import plan`, `import promote`, `import dismiss`, `import promote --run`, `import plan-handoff`, and `import promote-handoff` as appropriate.
 

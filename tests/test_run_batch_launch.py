@@ -20,7 +20,10 @@ __all__ = ["setup"]
 
 
 def _events(run_dir):
-    return run_journal.read_journal(run_dir / "events" / "lifecycle.jsonl").events
+    report = run_journal.read_journal(run_dir / "events" / "lifecycle.jsonl")
+    assert not report.chain_errors, report.chain_errors
+    assert report.partial_tail is None
+    return report.events
 
 
 def _recorder(task_run, *, version=None, record_requested=None, refused=None):
@@ -230,6 +233,10 @@ def test_claim_journal_error_refuses_with_a_receipt_and_no_provider_call(setup, 
     assert result["tasks"]["a"]["status"] == "queued" and result["tasks"]["a"]["result_ref"] is None
     receipt = json.loads((_batch_run_dir(setup[0]) / "worker-results.json").read_text())
     assert "launch refused" in json.dumps(receipt) and "launch-refused" in json.dumps(receipt)
+    types = {e.event_type for e in _lifecycle(setup, result)}
+    assert types
+    assert "run.dispatch.requested" not in types
+    assert "task.launch-claimed" not in types
 
 
 @pytest.mark.parametrize("stage", ["after-launch", "before-launch", "unreadable"])

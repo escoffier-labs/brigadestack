@@ -13,7 +13,9 @@ require.cache[target].exports={...real,createVerifier:(cli)=>{
     assert.ok(artifact);
     assert.equal(sha512,crypto.createHash('sha512').update(fs.readFileSync(path.join(root,artifact.filename))).digest('hex'));
     const repository='https://github.com/'+(process.env.ATTESTED_REPOSITORY || 'escoffier-labs/brigade');
-    assert.deepEqual(expected,{purl:purl(artifact.name,version),sourceCommit:metadata.sourceCommit,repository,repositoryId:'1238165856',workflow:'.github/workflows/npm-publish.yml',ref:'refs/heads/main',san:`${repository}/.github/workflows/npm-publish.yml@refs/heads/main`,issuer:'https://token.actions.githubusercontent.com',builder:'https://github.com/actions/runner/github-hosted'});
+    // The registry acceptance fixture replays a historical main-dispatch archive.
+    const ref=version==='0.31.0'?'refs/heads/main':'refs/tags/v12.0.34';
+    assert.deepEqual(expected,{purl:purl(artifact.name,version),sourceCommit:metadata.sourceCommit,repository,repositoryId:'1238165856',workflow:'.github/workflows/npm-publish.yml',ref,san:`${repository}/.github/workflows/npm-publish.yml@${ref}`,issuer:'https://token.actions.githubusercontent.com',builder:'https://github.com/actions/runner/github-hosted'});
     assert.equal(url,'https://registry.npmjs.org/-/npm/v1/attestations/'+artifact.name+'@'+version);
     fs.appendFileSync(path.join(root,'calls.jsonl'),JSON.stringify(['verify',artifact.name,sha512,expected])+'\n');
     const state=process.env.PUBLISH_STATE;

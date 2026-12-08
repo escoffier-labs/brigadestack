@@ -1,4 +1,4 @@
-"""Bounded read-only Worklore ownership view; no combined atomic revision."""
+"""Bounded Worklore ownership view and explicit holder verification."""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ import argparse
 import json
 import sys
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, Mapping
 
 from .. import fleet_dot, worklore_client, worklore_liveness as liveness, worklore_ownership as ownership
@@ -43,12 +44,29 @@ _REFUSALS = {
 
 
 def register(work_sub: argparse._SubParsersAction) -> None:
-    parser = work_sub.add_parser("ownership", help="Read existing Worklore ownership metadata.")
+    parser = work_sub.add_parser("ownership", help="Read ownership or run holder-bound verification.")
     sub = parser.add_subparsers(dest="ownership_command", required=True)
     show = sub.add_parser("show", help="Show bounded item and ownership projections from separate GETs.")
     show.add_argument("work_id", help="Existing Worklore item identifier.")
     show.add_argument("--json", action="store_true", help="Emit JSON; refusals are JSON on stderr.")
     show.set_defaults(func=_show)
+    verify = sub.add_parser("verify", help="Run ./scripts/verify and report a holder-bound verification wait.")
+    verify.add_argument("work_id", help="Existing Worklore item identifier.")
+    verify.add_argument(
+        "--holder-file", type=Path, required=True, help="Absolute path to the existing protected nonce file."
+    )
+    verify.add_argument(
+        "--target", type=Path, default=Path("."), help="Candidate repository root (default: current directory)."
+    )
+    verify.add_argument("--timeout", type=int, default=900, help="Verification timeout in seconds.")
+    verify.add_argument("--json", action="store_true", help="Emit the local verification receipt as JSON.")
+    verify.set_defaults(func=_verify)
+
+
+def _verify(args: argparse.Namespace) -> int:
+    from ..work_cmd.owned_verification import run
+
+    return run(args.work_id, args.holder_file, args.target, timeout=args.timeout, json_output=args.json)
 
 
 def _object(raw: object) -> Mapping[str, Any]:

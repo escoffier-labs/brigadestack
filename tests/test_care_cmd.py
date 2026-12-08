@@ -1442,6 +1442,103 @@ def test_care_cli_does_not_expose_internal_crontab_backend(command, tmp_path):
     assert exc_info.value.code == 2
 
 
+@pytest.mark.parametrize(
+    ("reflect_config", "scope_args", "expected"),
+    [
+        ('[reflect]\nscopes = ["collection:example"]\n', ["--scope", "fleet"], 2),
+        ('[reflect]\nscopes = ["fleet"]\n', ["--scope", "fleet"], 0),
+        ("", ["--scope", "fleet"], 0),
+        ('[reflect]\nscopes = ["collection:example"]\n', [], 0),
+    ],
+    ids=["hub-only", "listed", "legacy-default", "scope-omitted"],
+)
+def test_care_install_reflect_scope(tmp_path, monkeypatch, capsys, reflect_config, scope_args, expected):
+    target = tmp_path / "workspace"
+    config = target / ".brigade" / "memory-care.toml"
+    config.parent.mkdir(parents=True)
+    config.write_text(
+        '[hub]\nmode = "read"\nread_scopes = ["fleet", "collection:example"]\n' + reflect_config,
+        encoding="utf-8",
+    )
+    unit_dir = tmp_path / "units"
+    monkeypatch.setattr(care_cmd, "_systemd_user_dir", lambda home=None: unit_dir)
+    monkeypatch.setattr(care_cmd, "_install_shipped_specs", lambda: ([], 0))
+    monkeypatch.setattr(care_cmd.care_enable, "run_systemctl", lambda *_: pytest.fail("unexpected systemctl call"))
+    if expected == 2:
+        monkeypatch.setattr(managed_block, "install_block", lambda *a, **kw: pytest.fail("unexpected unit write"))
+
+    rc = cli.main(
+        [
+            "care",
+            "install",
+            "--target",
+            str(target),
+            "--backend",
+            "systemd",
+            "--entry",
+            "memory-reflect",
+            "--no-enable",
+            *scope_args,
+        ]
+    )
+
+    assert rc == expected
+    if expected == 2:
+        assert "--scope must be listed in [reflect] scopes" in capsys.readouterr().err
+        assert not unit_dir.exists()
+    else:
+        (service,) = unit_dir.glob("*.service")
+        (timer,) = unit_dir.glob("*.timer")
+        assert timer.stem == service.stem
+        command = next(
+            line for line in service.read_text(encoding="utf-8").splitlines() if line.startswith("ExecStart=")
+        )
+        assert ("--scope fleet" in command) == bool(scope_args)
+
+
+@pytest.mark.parametrize("hub_fields", ['mode = "read"\nscope = "invalid"\n', 'mode = "off"\n', ""])
+def test_care_rejects_explicit_scope_for_invalid_or_disabled_hub(tmp_path, hub_fields):
+    from brigade.care_launchers import scoped_entries
+
+    config = tmp_path / ".brigade" / "memory-care.toml"
+    config.parent.mkdir()
+    config.write_text(f'[hub]\n{hub_fields}read_scopes = ["fleet"]\n[reflect]\nscopes = ["fleet"]\n', encoding="utf-8")
+    reflect = tuple(entry for entry in care_cmd.CARE_ENTRIES if entry.kind == "reflect")
+
+    with pytest.raises(ValueError, match="configured hub read scope"):
+        scoped_entries(tmp_path, reflect, "fleet")
+
+
+def test_care_scope_uses_one_config_snapshot(tmp_path, monkeypatch):
+    from brigade import memory_hub_client, memory_reflect_near
+    from brigade.care_launchers import scoped_entries
+
+    config = tmp_path / ".brigade" / "memory-care.toml"
+    config.parent.mkdir()
+    config.write_text(
+        '[hub]\nmode = "read"\nread_scopes = ["fleet", "collection:example"]\n'
+        '[reflect]\nscopes = ["collection:example"]\n',
+        encoding="utf-8",
+    )
+    read_hub = memory_hub_client.read_config_text
+    read_reflect = memory_reflect_near._read_config
+    reads = []
+
+    def replace_after_read(contents):
+        reads.append(contents)
+        if len(reads) == 1:
+            config.write_text('[hub]\nmode = "read"\nread_scopes = ["collection:example"]\n', encoding="utf-8")
+        return contents
+
+    monkeypatch.setattr(memory_hub_client, "read_config_text", lambda target: replace_after_read(read_hub(target)))
+    monkeypatch.setattr(memory_reflect_near, "_read_config", lambda path: replace_after_read(read_reflect(path)))
+    reflect = tuple(entry for entry in care_cmd.CARE_ENTRIES if entry.kind == "reflect")
+
+    with pytest.raises(ValueError, match="--scope must be listed in \\[reflect\\] scopes"):
+        scoped_entries(tmp_path, reflect, "fleet")
+    assert len(reads) == 1
+
+
 def test_care_systemd_custom_schedule_is_installed(tmp_path, monkeypatch):
     home = tmp_path / "home"
     target = tmp_path / "ws"

@@ -213,19 +213,39 @@ def _split(text: str) -> tuple[dict[str, Any], str]:
     return meta, body
 
 
+def _lineage_ids(value: object, scope: str) -> list[str]:
+    values = value if isinstance(value, list) else [value]
+    ids: list[str] = []
+    for name in values:
+        if not isinstance(name, str):
+            continue
+        path = next((name[len(prefix) :] for prefix in ("memory/cards/", "cards/") if name.startswith(prefix)), None)
+        if path is not None:
+            if "/" in path:
+                continue
+            card_id = path.rsplit(".", 1)[0]
+        else:
+            card_id = name.removeprefix(f"{scope}/")
+        if hubc.valid_card_id(card_id):
+            ids.append(card_id)
+    return ids
+
+
 def _select(heads: list[dict], exclude_scopes: tuple[str, ...] = ()) -> tuple[list[tuple[dict, dict]], dict[str, int]]:
     skipped: Counter[str] = Counter()
     rows = [(head, _split(str(head.get("text", "")))[0]) for head in heads]
-    # Supersession is scoped. Chains name predecessors with supersedes, or a
-    # successor with superseded_by. Never revive a predecessor if its head is withheld.
-    # Keep all rows here: exclusions must not change scoped supersession semantics.
+    # Scope exclusions filter output, so build the live edges before applying them.
+    live = {(head["scope"], head["card_id"]) for head, _ in rows if head.get("state") != "retired"}
     superseded: set[tuple[str, str]] = set()
     for head, meta in rows:
-        previous = meta.get("supersedes", [])
-        if isinstance(previous, str):
-            previous = [previous]
-        if isinstance(previous, list):
-            superseded.update((head["scope"], str(card)) for card in previous)
+        scope = head["scope"]
+        key = (scope, head["card_id"])
+        if key not in live:
+            continue
+        superseded.update((scope, card_id) for card_id in _lineage_ids(meta.get("supersedes"), scope))
+        successors = _lineage_ids(meta.get("superseded_by"), scope)
+        if successors and (scope, successors[-1]) in live:
+            superseded.add(key)
     selected = []
     for head, meta in rows:
         reason = None
@@ -245,7 +265,7 @@ def _select(heads: list[dict], exclude_scopes: tuple[str, ...] = ()) -> tuple[li
             # Private scans name the operator's own machines and contacts. The
             # mirror writes to a local folder, so they are exported (S18).
             reason = "scan-unknown"
-        elif (head["scope"], head["card_id"]) in superseded or meta.get("superseded_by"):
+        elif (head["scope"], head["card_id"]) in superseded:
             reason = "superseded"
         if reason:
             skipped[reason] += 1

@@ -772,20 +772,18 @@ def test_runtime_verification_probes_the_projected_engine_command(tmp_path, monk
     engine.chmod(0o755)
     monkeypatch.setenv("BRIGADE_CODE_GRAPH_MCP_BIN", str(engine))
     _init(tmp_path)
-    from brigade import component_manifest
-
-    legacy = next(k for k, v in component_manifest.COMPONENT_FAMILIES.items() if v == "brigade-code-graph-mcp")
-    assert mcp_cmd.add(target=tmp_path, name="code-graph", command=legacy, json_output=True) == 0
+    assert mcp_cmd.add(target=tmp_path, name="code-graph", command="brigade-code-graph-mcp", json_output=True) == 0
     servers, errors, _ = mcp_cmd.load_canonical(tmp_path)
     assert errors == []
     selected = mcp_cmd._servers_for_verification(servers, ["claude"])
     assert selected["code-graph"].command == str(engine)
 
 
-def test_unresolved_legacy_engine_command_is_kept_for_the_server_path(tmp_path, capsys):
-    # With no managed engine and no override, Brigade cannot resolve the engine, so the
-    # projected command must stay the catalog's own name, which the server may find on
-    # its own PATH, rather than a bare canonical name that may not exist there.
+def test_explicit_legacy_engine_command_is_kept_even_with_canonical_override(tmp_path, monkeypatch):
+    engine = tmp_path / "brigade-code-graph-mcp"
+    engine.write_text("#!/bin/sh\n")
+    engine.chmod(0o755)
+    monkeypatch.setenv("BRIGADE_CODE_GRAPH_MCP_BIN", str(engine))
     from brigade import component_manifest
 
     legacy = next(k for k, v in component_manifest.COMPONENT_FAMILIES.items() if v == "brigade-code-graph-mcp")

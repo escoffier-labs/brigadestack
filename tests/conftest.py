@@ -14,6 +14,10 @@ SRC = Path(__file__).resolve().parents[1] / "src"
 if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
+# scanner_isolation binds ``from shutil import which`` at first import. Import it
+# here, before any test can patch shutil.which, so a stub never sticks (#3279).
+import brigade.scanner_isolation  # noqa: E402,F401
+
 
 @pytest.fixture(autouse=True)
 def _drain_orphan_claim_releases(monkeypatch, request):
@@ -56,19 +60,6 @@ def systemctl_calls(monkeypatch):
 
     monkeypatch.setattr(care_enable, "run_systemctl", fake)
     return calls
-
-
-@pytest.fixture(autouse=True)
-def _reset_engine_deprecation_notices(monkeypatch):
-    """Give every test a fresh once-per-process deprecation notice state.
-
-    ``engine_deprecation.notice`` prints each legacy spelling once per process, so
-    whether a test sees the line on stderr would otherwise depend on which test ran
-    first in the same worker. Tests that use a legacy spelling assert the line.
-    """
-    from brigade import engine_deprecation
-
-    monkeypatch.setattr(engine_deprecation, "_seen", set())
 
 
 @pytest.fixture(autouse=True)
@@ -383,7 +374,7 @@ def _no_managed_tools_on_path(monkeypatch, request, _isolation_temp_root):
     import os
     import shutil
 
-    from brigade import component_bins, component_manifest, managed
+    from brigade import component_bins, managed
 
     # Point the managed-component data root at a temp dir so nothing in the
     # suite (component_bins.managed_path, doctor's components check) reads the
@@ -405,11 +396,7 @@ def _no_managed_tools_on_path(monkeypatch, request, _isolation_temp_root):
 
     def bare_host_resolve(name, *, env=None):
         environment = env if env is not None else os.environ
-        # Callers ask for canonical names; a test may still seed the legacy
-        # override or a legacy-named binary, so match the whole family the
-        # way the real resolver does (canonical name first).
-        names = component_manifest.family_names(name)
-        if any(environment.get(component_bins.ENV_OVERRIDES.get(alias, "")) for alias in names):
+        if environment.get(component_bins.ENV_OVERRIDES.get(name, "")):
             return real_resolve(name, env=env)
         current_path = os.environ.get("PATH", "")
         if current_path != baseline_path:
@@ -419,10 +406,8 @@ def _no_managed_tools_on_path(monkeypatch, request, _isolation_temp_root):
             test_path = os.pathsep.join(
                 entry for entry in current_path.split(os.pathsep) if entry and entry not in baseline_entries
             )
-            for alias in names if test_path else ():
-                found = shutil.which(alias, path=test_path)
-                if found:
-                    return found
+            if test_path:
+                return shutil.which(name, path=test_path)
         return None
 
     monkeypatch.setattr(component_bins, "resolve", bare_host_resolve)

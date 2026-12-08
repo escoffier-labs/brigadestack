@@ -92,7 +92,9 @@ PROTECTED_PATTERNS = (
     "verify/*",
 )
 APPROVAL_LABEL = "workflow-change-approved"
+# The approval digest still lists merges into this one release branch only.
 RELEASE_BRANCH = "release/0.32"
+RELEASE_BRANCH_PATTERN = re.compile(r"release/(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)")
 APPROVAL_DESCRIPTION = re.compile(
     r"pull request ([1-9][0-9]*) (approved|approval removed)(?: \[([0-9a-f]{64}):([1-9][0-9]*)\])?"
 )
@@ -119,6 +121,10 @@ def object_field(value: object, field: str) -> object:
     return value.get(field) if isinstance(value, dict) else None
 
 
+def is_allowed_base(base_ref: str, default_branch: str) -> bool:
+    return base_ref == default_branch or RELEASE_BRANCH_PATTERN.fullmatch(base_ref) is not None
+
+
 def read_event(repo: str, number: int) -> PullEvent:
     event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text(encoding="utf-8"))
     repository = object_field(event, "repository")
@@ -138,7 +144,7 @@ def read_event(repo: str, number: int) -> PullEvent:
         or not isinstance(default_branch, str)
         or not default_branch
         or not isinstance(base_ref, str)
-        or base_ref not in (default_branch, RELEASE_BRANCH)
+        or not is_allowed_base(base_ref, default_branch)
         or not isinstance(action, str)
         or action not in ("opened", "synchronize", "reopened", "edited", "labeled", "unlabeled", "ready_for_review")
     ):
@@ -483,7 +489,8 @@ def main(argv: list[str] | None = None) -> int:
         event = read_event(args.repo, args.pr)
     except (KeyError, OSError, ValueError):
         print(
-            "Invalid pull request event. Expected this repository and its default branch or release/0.32.",
+            "Invalid pull request event. Expected this repository and its default branch or release/x.y "
+            "(decimal components without leading zeros).",
             file=sys.stderr,
         )
         return 2

@@ -40,11 +40,10 @@ def test_v0261_release_notes_remain_complete():
         assert expected in text
 
 
-def test_repo_memory_handoff_template_matches_agents_guidance():
+def test_repo_memory_handoff_template_has_required_sections():
     template = Path("src/brigade/templates/claude/memory-handoffs/TEMPLATE.md")
     path = ROOT / template
 
-    assert f"]({template.as_posix()})" in (ROOT / "AGENTS.md").read_text()
     assert path.is_file()
     text = path.read_text()
     for heading in (

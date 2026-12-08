@@ -74,5 +74,3 @@ The receipt is local evidence only. It lets `handoff list`, `handoff show`, and 
 ## Boundaries
 
 This is repo-local writer wiring. Brigade does not start Hermes, install a Hermes container, call a live Hermes API, or ingest handoffs into canonical memory automatically. The live Hermes runtime still needs a separate smoke test once a Hermes environment is available.
-
-For a shorter copyable recipe, see [Hermes handoff smoke example](examples/hermes-handoff-smoke.md).

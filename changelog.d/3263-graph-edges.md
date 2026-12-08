@@ -1,0 +1,1 @@
+- Speed up code graph sync after editing one indexed file by rebuilding call edges only for callers whose resolution inputs can change.

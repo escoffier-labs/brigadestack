@@ -1,0 +1,66 @@
+[
+  {
+    "id": "direct-result",
+    "scope": "repo",
+    "reviewed_decision": "The copper sorter works with the coarse mesh installed during the ordinary morning trial, with all trays aligned and the inlet fully seated.",
+    "handoff_decision": "The copper sorter fails with the coarse mesh installed during the ordinary morning trial, with all trays aligned and the inlet fully seated."
+  },
+  {
+    "id": "direct-policy",
+    "scope": "project",
+    "reviewed_decision": "Always retain the paper inventory slip beside the sample tray during the final bench count after the tray has been weighed and sealed.",
+    "handoff_decision": "Never retain the paper inventory slip beside the sample tray during the final bench count after the tray has been weighed and sealed."
+  },
+  {
+    "id": "numeric-reversal",
+    "scope": "repo",
+    "reviewed_decision": "Set the terminal drying stage to three minutes when conditioning the clay coupons for the ambient humidity trial before taking the final weight.",
+    "handoff_decision": "Set the terminal drying stage to seven minutes when conditioning the clay coupons for the ambient humidity trial before taking the final weight."
+  },
+  {
+    "id": "paraphrased-reversal",
+    "scope": "project",
+    "reviewed_decision": "Keep every bare brass sample out of the rinse bath until the inspector signs the release sheet.",
+    "handoff_decision": "Unsigned brass specimens belong straight in the wash basin."
+  },
+  {
+    "id": "compatible-paraphrase",
+    "scope": "repo",
+    "reviewed_decision": "Record the final reading from the amber gauge after the final tray settles and before putting away the calibration weights for the evening shift.",
+    "handoff_decision": "Record the last reading from the amber gauge after the final tray settles and before putting away the calibration weights for the evening shift."
+  },
+  {
+    "id": "exact-support",
+    "scope": "project",
+    "reviewed_decision": "Put the glazed sample on the middle shelf during storage so it remains clear of the unfinished blanks on the bottom shelf.",
+    "handoff_decision": "Put the glazed sample on the middle shelf during storage so it remains clear of the unfinished blanks on the bottom shelf."
+  },
+  {
+    "id": "incidental-negation",
+    "scope": "repo",
+    "reviewed_decision": "Keep the brass stencil flat on the mesh rack while it cools after the second warming cycle and before moving it into the tray.",
+    "handoff_decision": "Keep the brass stencil flat on the mesh rack while it cools after the second warming cycle and before moving it into the tray. Do not stack the empty trays."
+  },
+  {
+    "id": "different-conditions",
+    "scope": "project",
+    "reviewed_decision": "The cedar press works with dry stock for the narrow blank when its alignment guide is seated against the reference edge, the bench is level, and the stop screw is tightened.",
+    "handoff_decision": "The cedar press fails with damp stock for the narrow blank when its alignment guide is seated against the reference edge, the bench is level, and the stop screw is tightened."
+  },
+  {
+    "id": "owned-reversal",
+    "scope": "repo",
+    "reviewed_decision": "The cobalt guide works with the spacer in the upper slot during the standard repeatability test with a plain sheet and the locking lever fully closed.",
+    "handoff_decision": "The cobalt guide fails with the spacer in the upper slot during the standard repeatability test with a plain sheet and the locking lever fully closed.",
+    "protected_block": "<!-- brigade:human-owned -->  \nKeep the original calibration notes.  \n\tPreserve the blank line below.\n\n<!-- /brigade:human-owned -->\t\n",
+    "line_endings": "crlf"
+  },
+  {
+    "id": "owned-support",
+    "scope": "project",
+    "reviewed_decision": "Save the recorded gauge readings with the tray sequence during the standard repeatability test before clearing the bench and returning the spacing blocks.",
+    "handoff_decision": "Save the logged gauge readings with the tray sequence during the standard repeatability test before clearing the bench and returning the spacing blocks.",
+    "protected_block": "<!-- brigade:human-owned -->  \nKeep the original calibration notes.  \n\tPreserve the blank line below.\n\n<!-- /brigade:human-owned -->\t\n",
+    "line_endings": "lf"
+  }
+]

@@ -686,6 +686,36 @@ def test_card_revision_change_reenables_refused_op(setup, capsys, monkeypatch):
     assert attempts[0]["ops"][0]["base_revision"] != attempts[1]["ops"][0]["base_revision"]
 
 
+def test_merged_away_revision_change_expires_scheduled_refusal(setup, capsys):
+    target, hub, _ = setup
+    add_group(hub)
+    args = ("run", "--hub", "--scheduled")
+    hub.reject = True
+    result, report = run(target, capsys, *args)
+    assert result == 1 and report["error"] == "all_ops_refused"
+    assert len(writes(hub)) == 2
+
+    hub.reject = False
+    result, report = run(target, capsys, *args)
+    assert result == 0 and report["candidate_count"] == 0
+    assert report["skipped_reasons"] == {"refused": 2}
+    assert len(writes(hub)) == 2
+
+    text = hub.cards[("fleet", "b")]["text"]
+    hub._commit("card.put", "fleet", "b", text, "live", hubc.event_id())
+    result, report = run(target, capsys, *args)
+    assert result == 0 and len(report["proposals"]) == 1
+    assert report["skipped_reasons"] == {"refused": 1}
+    assert len(writes(hub)) == 3
+    op = writes(hub)[-1]["ops"][0]
+    assert (op["card_id"], op["base_revision"]) == ("a", 1)
+    assert op["other_card"] == {"scope": "fleet", "card_id": "b", "base_revision": 5}
+    state = json.loads((target / ".brigade/memory/reflect/schedule.json").read_text())
+    assert [entry["pins"] for entry in state["submissions"].values() if "refused" in entry] == [
+        [["fleet", "xa", 3], ["fleet", "xb", 4]]
+    ]
+
+
 @pytest.mark.parametrize("status, retryable", [(500, False), (503, False), (422, True)])
 def test_retryable_refusals_are_not_persisted(setup, capsys, monkeypatch, status, retryable):
     target, hub, _ = setup

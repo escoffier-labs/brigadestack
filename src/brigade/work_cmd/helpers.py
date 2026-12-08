@@ -6,6 +6,7 @@ import json
 import re
 import shutil
 import subprocess
+import time as time_mod
 from datetime import datetime, time, timezone
 from pathlib import Path
 from typing import Any
@@ -154,6 +155,65 @@ def _git_snapshot(target: Path) -> dict[str, Any]:
     }
 
 
+CHECKOUT_HINT_BEHIND_COMMITS = 100
+CHECKOUT_HINT_FETCH_DAYS = 7
+_CHECKOUT_HINT_BUDGET_SECONDS = 2.0
+
+
+def _hint_git(target: Path, deadline: float, *args: str) -> str | None:
+    """Run one local git read for the checkout hint, or None on any failure, timeout or spent budget."""
+    remaining = deadline - time_mod.monotonic()
+    if remaining <= 0:
+        return None
+    try:
+        result = subprocess.run(
+            ["git", "-C", str(target), *args],
+            check=False,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            stdin=subprocess.DEVNULL,
+            timeout=remaining,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return (result.stdout.strip() or None) if result.returncode == 0 else None
+
+
+def _checkout_hint(target: Path) -> str | None:
+    """One line saying the checkout is far behind its remote, from local git reads only (no fetch)."""
+    deadline = time_mod.monotonic() + _CHECKOUT_HINT_BUDGET_SECONDS
+    # A detached HEAD (bisect, old tag) has no branch to update, so stay quiet.
+    if _hint_git(target, deadline, "symbolic-ref", "-q", "HEAD") is None:
+        return None
+    ref = _hint_git(target, deadline, "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}")
+    if ref is None:
+        ref = _hint_git(target, deadline, "symbolic-ref", "--short", "refs/remotes/origin/HEAD")
+    if ref is None:
+        return None
+    count = _hint_git(target, deadline, "rev-list", "--count", f"HEAD..{ref}")
+    if count is None or not count.isdigit():
+        return None
+    behind = int(count)
+    days: int | None = None
+    # FETCH_HEAD is per worktree, so ask git where this worktree keeps it.
+    fetch_head = _hint_git(target, deadline, "rev-parse", "--git-path", "FETCH_HEAD")
+    if fetch_head is not None:
+        try:
+            fetched = (target / fetch_head).stat().st_mtime
+            days = max(0, int((time_mod.time() - fetched) // 86400))
+        except OSError:
+            days = None
+    if behind >= CHECKOUT_HINT_BEHIND_COMMITS:
+        age = f" (last fetch {days} days ago)" if days is not None else ""
+        return (
+            f"checkout_hint: {behind} commits behind {ref}{age}. Fetch and update this checkout before starting work."
+        )
+    if days is not None and days >= CHECKOUT_HINT_FETCH_DAYS:
+        return f"checkout_hint: last fetch {days} days ago, so {ref} may be stale. Fetch before starting work."
+    return None
+
+
 def _dogfood_snapshot(target: Path) -> dict[str, Any]:
     try:
         effective_target, artifacts_dir, cfg = dogfood_cmd._load_effective_paths(target)
@@ -198,7 +258,7 @@ def _session_snapshot(target: Path) -> dict[str, Any]:
 def _read_session(path: Path) -> dict[str, Any] | None:
     try:
         payload = json.loads((path / "session.json").read_text())
-    except (OSError, json.JSONDecodeError):
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
         return None
     return payload if isinstance(payload, dict) else None
 
@@ -228,7 +288,7 @@ def _collect_sessions(root: Path) -> tuple[list[tuple[Path, dict[str, Any]]], in
     if not root.is_dir():
         return sessions, skipped
     for child in root.iterdir():
-        if not child.is_dir():
+        if not child.is_dir() or child.name == "plans":
             continue
         payload = _read_session(child)
         if payload is None:

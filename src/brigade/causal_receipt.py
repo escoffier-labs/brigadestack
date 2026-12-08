@@ -535,6 +535,7 @@ def walk_ancestors(
     resolve: Callable[[str, str], Mapping[str, Any] | None],
     *,
     digest_of: Callable[[Mapping[str, Any]], str | None] | None = None,
+    require_recorded_digest: bool = False,
 ) -> list[dict[str, Any]]:
     """Walk typed parents. Missing parents stay visible; they are not dropped."""
 
@@ -588,9 +589,15 @@ def walk_ancestors(
                 continue
             kind = str(parent.get("kind") or "")
             parent_id = str(parent.get("id") or "")
-            resolved = resolve(kind, parent_id)
-            actual = digest_of(resolved) if digest_of is not None and resolved is not None else None
-            diagnostic = diagnose_parent(parent, resolved=resolved, actual_digest=actual)
+            resolved = None
+            if require_recorded_digest and (
+                parent.get("link") != "recorded" or not _valid_digest(parent.get("digest"))
+            ):
+                diagnostic = "parent has no recorded digest"
+            else:
+                resolved = resolve(kind, parent_id)
+                actual = digest_of(resolved) if digest_of is not None and resolved is not None else None
+                diagnostic = diagnose_parent(parent, resolved=resolved, actual_digest=actual)
             hop = {
                 "from": artifact_key(subject_kind, subject_id),
                 "relation": parent.get("relation"),

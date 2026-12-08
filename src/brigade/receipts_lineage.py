@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import json
+import re
 from itertools import islice
 import sys
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
-from . import causal_receipt, dogfood_cmd, provenance, runs_cmd
+from . import causal_receipt, dogfood_cmd, handoff_origin, provenance, runs_cmd
 from .selection import WRITER_INBOXES
 
 SCHEMA = "brigade.receipts_lineage.v1"
@@ -30,6 +31,30 @@ def _read(path: Path, *, max_bytes: int = MAX_ARTIFACT_BYTES) -> dict[str, Any] 
     except (OSError, UnicodeError, json.JSONDecodeError):
         return None
     return value if isinstance(value, dict) else None
+
+
+def read_local_json(path: Path, *, max_bytes: int = MAX_ARTIFACT_BYTES) -> dict[str, Any] | None:
+    """Read local evidence without following links or exposing parse diagnostics."""
+    try:
+        value = json.loads(handoff_origin.read_handoff(path, max_bytes=max_bytes))
+    except (OSError, ValueError, RecursionError):
+        return None
+    return value if isinstance(value, dict) else None
+
+
+def safe_local_id(artifact_id: object) -> bool:
+    return isinstance(artifact_id, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,199}", artifact_id) is not None
+
+
+def local_subject(subject: str) -> tuple[str, str]:
+    kind, _, artifact_id = subject.partition(":")
+    if (
+        kind not in causal_receipt.ARTIFACT_KINDS
+        or not safe_local_id(artifact_id)
+        or (kind != "worker-result" and ":" in artifact_id)
+    ):
+        raise ValueError("subject must use a known artifact kind and safe id")
+    return kind, artifact_id
 
 
 def _files(root: Path, pattern: str) -> list[Path]:
@@ -64,11 +89,17 @@ def _handoff_roots(target: Path) -> list[Path]:
     return sorted(roots)
 
 
-def _outcome_record(target: Path, artifact_id: str) -> dict[str, Any] | None:
+def _outcome_record(target: Path, artifact_id: str, *, bounded: bool = False) -> dict[str, Any] | None:
     """Stream the ledger with bounded line reads, retaining only the last match."""
+    import io
+    from contextlib import closing
+
     match = None
+    path = target / "memory" / "outcome" / "records.jsonl"
     try:
-        with (target / "memory" / "outcome" / "records.jsonl").open("rb") as stream:
+        with closing(
+            io.BytesIO(handoff_origin.read_handoff(path, max_bytes=MAX_ARTIFACT_BYTES)) if bounded else path.open("rb")
+        ) as stream:
             while line := stream.readline(MAX_ARTIFACT_BYTES + 1):
                 if len(line) > MAX_ARTIFACT_BYTES:
                     while line and not line.endswith(b"\n"):
@@ -76,10 +107,12 @@ def _outcome_record(target: Path, artifact_id: str) -> dict[str, Any] | None:
                     continue
                 try:
                     row = json.loads(line)
-                except (UnicodeError, json.JSONDecodeError):
+                except (UnicodeError, json.JSONDecodeError, RecursionError):
                     continue
                 if not isinstance(row, dict):
                     continue
+                if bounded and not line.endswith(b"\n"):
+                    return None
                 receipt = _receipt(row)
                 subject = receipt.get("subject") if receipt else None
                 row_id = subject.get("id") if isinstance(subject, Mapping) else row.get("id")
@@ -95,7 +128,8 @@ def _outcome_record(target: Path, artifact_id: str) -> dict[str, Any] | None:
     return match
 
 
-def _resolver(target: Path, *, report: dict[str, Any]):
+def _resolver(target: Path, *, report: dict[str, Any], bounded: bool = False):
+    read = read_local_json if bounded else _read
     runs_root = target / ".brigade" / "runs"
     verify_root = target / ".brigade" / "work" / "verify-runs"
     handoff_roots: list[Path] | None = None
@@ -109,13 +143,17 @@ def _resolver(target: Path, *, report: dict[str, Any]):
             if not artifact_id.endswith(suffix):
                 return None
             run_id = artifact_id.removesuffix(suffix)
-            manifest = _read(causal_receipt.parent_manifest_path(runs_root / run_id, artifact_id))
+            if bounded and not safe_local_id(run_id):
+                return None
+            manifest = read(causal_receipt.parent_manifest_path(runs_root / run_id, artifact_id))
             return manifest if manifest is not None and manifest.get("id") == artifact_id else None
         if kind in {"plan", "run", "worker-result", "synthesis"}:
             directory = runs_root / artifact_id.split(":", 1)[0]
             if kind != "worker-result":
-                return _receipt(_read(directory / f"{kind}.json"))
-            value = _read(directory / "worker-results.json", max_bytes=MAX_WORKER_RESULTS_BYTES)
+                return _receipt(read(directory / f"{kind}.json"))
+            value = read(
+                directory / "worker-results.json", max_bytes=MAX_ARTIFACT_BYTES if bounded else MAX_WORKER_RESULTS_BYTES
+            )
             results = value.get("results") if value else None
             if not isinstance(results, list):
                 return None
@@ -129,22 +167,50 @@ def _resolver(target: Path, *, report: dict[str, Any]):
                 if not isinstance(worker, str):
                     continue
                 if causal_receipt.worker_result_id(run_id, worker, ordinal) == artifact_id:
-                    return _receipt(result) or causal_receipt.build_receipt(
-                        subject_kind="worker-result", subject_id=artifact_id
-                    )
+                    receipt = _receipt(result)
+                    if receipt is not None or bounded:
+                        return receipt
+                    return causal_receipt.build_receipt(subject_kind="worker-result", subject_id=artifact_id)
             return None
         if kind == "verify":
-            return _receipt(_read(verify_root / artifact_id / "receipt.json"))
+            return _receipt(read(verify_root / artifact_id / "receipt.json"))
         if kind == "outcome":
-            return _receipt(_outcome_record(target, artifact_id))
-        if kind == "handoff":
+            return _receipt(_outcome_record(target, artifact_id, bounded=bounded))
+        if kind == "handoff" and not bounded:
             if handoff_roots is None:
                 handoff_roots = _handoff_roots(target)
             for root in handoff_roots:
-                value = _read(causal_receipt.handoff_sidecar_path(root / f"{artifact_id}.md"))
+                value = read(causal_receipt.handoff_sidecar_path(root / f"{artifact_id}.md"))
                 subject = value.get("subject") if value else None
                 if isinstance(subject, Mapping) and subject.get("id") == artifact_id:
                     return value
+        return None
+
+    return resolve
+
+
+def local_resolver(
+    target: Path, *, report: dict[str, Any] | None = None
+) -> Callable[[str, str], Mapping[str, Any] | None]:
+    """Resolve checked receipt identities for local attribution, with bounded no-follow reads."""
+    raw_resolve = _resolver(target, report=report if report is not None else {}, bounded=True)
+
+    def resolve(kind: str, artifact_id: str) -> Mapping[str, Any] | None:
+        if not safe_local_id(artifact_id) or (kind != "worker-result" and ":" in artifact_id):
+            return None
+        try:
+            receipt = raw_resolve(kind, artifact_id)
+            if receipt is None:
+                return None
+            if kind == causal_receipt.PARENT_MANIFEST_KIND:
+                if not causal_receipt.validate_parent_manifest(receipt):
+                    return receipt
+            elif receipt.get("subject") == {"kind": kind, "id": artifact_id} and not causal_receipt.validate_receipt(
+                receipt
+            ):
+                return receipt
+        except (OSError, ValueError, TypeError, RecursionError):
+            pass
         return None
 
     return resolve

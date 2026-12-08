@@ -4,11 +4,11 @@ brigade-code-graph ships as an engine in Brigade's unified release. The root `.g
 
 ## One-time setup
 
-Use Brigade's root release configuration. The standalone brigade-code-graph repository is archived, and crates.io is frozen at 0.4.0 with no further releases, per the [compatibility policy](../../../docs/phase-4a-compatibility-and-archive.md#brigade-code-graph-cratesio-policy).
+Use Brigade's root release configuration. The standalone brigade-code-graph repository is archived, and crates.io is frozen at 0.4.0 for the published standalone crate, per the [compatibility policy](../../../docs/phase-4a-compatibility-and-archive.md#brigade-code-graph-cratesio-policy).
 
 ## Publish a tag
 
-Run the root full verification gate and required CI, keep Brigade version fields synchronized, and tag the approved release commit as `vX.Y.Z`. The root [publish workflow](../../../.github/workflows/publish.yml) starts on exact stable tags and validates the version fields before building the engines. Use the [release-readiness guide](../../../docs/release-readiness.md) for the local evidence gate. Do not dispatch the archived repository's standalone crates.io publisher.
+Run the root full verification gate and required CI, keep Brigade version fields synchronized, and tag the approved release commit as `vX.Y.Z`. The root [publish workflow](../../../.github/workflows/publish.yml) starts on exact stable tags and validates the version fields before building the engines. Use the [release-readiness guide](../../../docs/release-readiness.md) for the local evidence gate. The in-tree `brigade-code-graph` Cargo package sets `publish = false`. The root workflow verifies the package identity and builds the canonical CLI and MCP release binaries.
 
 ## Recovery after a partial release
 

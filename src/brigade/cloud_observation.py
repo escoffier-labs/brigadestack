@@ -28,6 +28,7 @@ class ProviderObservation:
     reason: str | None
     tasks: dict[str, dict[str, Any]]
     complete: bool = False
+    capability_failed: bool = False
 
 
 def provider_failure(reason: str, progress: ProviderObservation | None, configured: bool) -> ProviderObservation:

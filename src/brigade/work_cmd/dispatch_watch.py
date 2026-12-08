@@ -253,15 +253,19 @@ class Watch:
             self.reason = self.reason or "error"
             raise
         finally:
+            finished_at = None
             try:
                 try:
                     self.record_tick()
+                    finished_at = localio.utc_now_iso()
                     store.event(
                         self.directory,
                         "work.dispatch.closed",
                         {
                             "reason": self.reason or "stopped",
                             "drain_wait": self.drain_wait,
+                            "finished_at": finished_at,
+                            "launched": self.launched(),
                             "live_children": store.live_children(self.engine.target),
                             "claimed_prelaunch_intents": self.claimed_prelaunch_intents(),
                         },
@@ -278,7 +282,7 @@ class Watch:
                     # The session receipt is independent of event-log space,
                     # including a pre-existing full log or closing I/O error.
                     self.session.update(
-                        finished_at=localio.utc_now_iso(),
+                        finished_at=finished_at or localio.utc_now_iso(),
                         close_reason=self.reason or "stopped",
                         launched=self.launched(),
                     )

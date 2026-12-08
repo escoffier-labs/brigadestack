@@ -136,6 +136,75 @@ def _watch(target, capsys, *options):
 
 
 @requires_dispatch_apply
+def test_watch_replays_large_initial_plan_from_reference(apply_target, fake_watch, capsys, monkeypatch):
+    tasks = _tasks(apply_target, [[f"file-{i}.py"] for i in range(20)])
+    for index, task in enumerate(tasks):
+        task["id"] += '-"\\-é-漢-' + "x" * 400
+        task["metadata"]["seat_class"] = ("mechanical", "judgment", "review")[index % 3]
+    work_cmd._write_task_ledger(apply_target, {"version": 2, "tasks": tasks, "edges": []})
+    monkeypatch.setattr(store, "MAX_EVENT_LINE_BYTES", 1024)
+    monkeypatch.setattr(store, "MAX_EVENT_BYTES", 9000)
+    monkeypatch.setattr(store, "MAX_EVENTS", 12)
+    largest_checked_int = int(float.fromhex("0x1.fffffffffffffp+1023"))
+    assert (
+        cli.main(
+            [
+                "work",
+                "dispatch",
+                "--watch",
+                "--target",
+                str(apply_target),
+                "--json",
+                "--seat-map",
+                "mechanical=coder",
+                "--seat-map",
+                "judgment=chef",
+                "--seat-map",
+                "review=coder",
+                "--max",
+                str(largest_checked_int),
+                "--batch-size",
+                str(largest_checked_int),
+                "--max-total",
+                "0",
+            ]
+        )
+        == 0
+    )
+    result = json.loads(capsys.readouterr().out)
+    directory = store.root(apply_target) / result["dispatch_id"]
+    plan = store.read(directory / "plan.json")
+    assert len(plan["candidates"]) == len(tasks)
+    assert plan["candidates"][0]["task_id"] == tasks[0]["id"]
+    assert plan["cap"] == plan["batch_size"] == largest_checked_int
+    assert plan["seat_map"] == {"mechanical": "coder", "judgment": "chef", "review": "coder"}
+    log = (directory / "events.jsonl").read_bytes()
+    first_line = log.splitlines(keepends=True)[0]
+    first = json.loads(first_line)
+    assert first["payload"] == {"dispatch_id": directory.name, "plan_digest": plan["plan_digest"]}
+    assert len(first_line) == len(
+        store._event_line(1, None, first["recorded_at"], "work.dispatch.planned", first["payload"])[0]
+    )
+    assert [r["event_type"] for r in store.events(directory)] == [
+        "work.dispatch.planned",
+        "work.dispatch.opened",
+        "run_budget.reservation_denied",
+        "work.dispatch.closed",
+    ]
+    (directory / "plan.json").unlink()
+    (directory / "session.json").unlink()
+    assert cli.main(["work", "dispatch-show", directory.name, "--target", str(apply_target), "--json"]) == 0
+    (shown,) = json.loads(capsys.readouterr().out)["sessions"]
+    assert shown["plan"] == plan
+    assert shown["missing_snapshots"] == ["session", "plan"]
+    assert shown["session"]["close_reason"] == "max-total"
+    assert shown["session"]["tick_sessions"] == []
+    assert shown["intents"] == []
+    assert (directory / "events.jsonl").read_bytes() == log
+    assert (directory / "plan.receipt.json").stat().st_size > store.MAX_EVENT_BYTES
+
+
+@requires_dispatch_apply
 def test_watch_refills_capacity_records_ticks_and_drains(apply_target, fake_watch, capsys):
     _tasks(apply_target, [["a.py"], ["b.py"], ["c.py"]])
     directory = _watch(apply_target, capsys, "--max", "1", "--interval", "0.2", "--max-total", "3", "--drain-wait")
@@ -815,6 +884,32 @@ def test_watch_closes_before_parent_event_capacity_is_exhausted(apply_target, fa
     assert sum(len(row["launched"]) for row in ticks) == len(fake_watch.launches)
     assert sum(len(row["finalized"]) for row in ticks) == len(fake_watch.launches)
     assert all(row["state"] == "completed" for _, row in store.intents(apply_target))
+    expected_plan = store.read(directory / "plan.json")
+    references = [row["payload"] for row in rows if row["event_type"] == "work.dispatch.planned"]
+    assert references[0] == {"dispatch_id": directory.name, "plan_digest": expected_plan["plan_digest"]}
+    assert references[1:] == [
+        {"dispatch_id": tick_id, "plan_digest": store.read(directory.parent / tick_id / "plan.json")["plan_digest"]}
+        for tick_id in session["tick_sessions"]
+    ]
+    (directory / "session.json").unlink()
+    (directory / "plan.json").unlink()
+    shown = store._show(directory)
+    assert shown["plan"] == expected_plan
+    assert shown["session"]["tick_sessions"] == session["tick_sessions"]
+    assert shown["session"]["finished_at"] == session["finished_at"]
+    assert shown["session"]["launched"] == session["launched"]
+    assert shown["events"] == rows
+
+    tick = directory.parent / session["tick_sessions"][0]
+    tick_plan = store.read(tick / "plan.json")
+    (tick / "session.json").unlink()
+    (tick / "plan.json").unlink()
+    for path in (tick / "intents").glob("*.json"):
+        path.unlink()
+    replayed_tick = store._show(tick)
+    assert replayed_tick["plan"] == tick_plan
+    assert replayed_tick["session"]["parent_watch"] == directory.name
+    assert [row["state"] for row in replayed_tick["intents"]] == ["completed"]
 
 
 @requires_dispatch_apply

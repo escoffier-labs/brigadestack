@@ -222,28 +222,6 @@
         ],
         "foreign_keys": [],
         "indexes": {
-          "fleet_latest_status_active": {
-            "columns": [
-              [
-                0,
-                null,
-                0,
-                "BINARY",
-                1
-              ],
-              [
-                1,
-                null,
-                0,
-                "BINARY",
-                0
-              ]
-            ],
-            "origin": "c",
-            "partial": 0,
-            "sql": "CREATE INDEX fleet_latest_status_active ON fleet_latest_status (CASE WHEN lower(trim(received_at)) NOT IN ('now', 'subsec', 'subsecond') THEN julianday(received_at) END)",
-            "unique": 0
-          },
           "fleet_latest_status_page": {
             "columns": [
               [
@@ -340,6 +318,64 @@
           }
         },
         "sql": "CREATE TABLE fleet_latest_status (scope_key TEXT NOT NULL, node_id TEXT NOT NULL, run_id TEXT NOT NULL, sequence INTEGER NOT NULL, digest TEXT NOT NULL, received_at TEXT, PRIMARY KEY (scope_key, run_id))"
+      },
+      "fleet_master_roster_revisions": {
+        "autoincrement": false,
+        "checks": [
+          "revision BETWEEN 1 AND 9007199254740991"
+        ],
+        "column_order": [
+          "revision",
+          "document",
+          "digest",
+          "published_by",
+          "published_at"
+        ],
+        "columns": [
+          [
+            "digest",
+            "TEXT",
+            1,
+            null,
+            0,
+            0
+          ],
+          [
+            "document",
+            "TEXT",
+            1,
+            null,
+            0,
+            0
+          ],
+          [
+            "published_at",
+            "TEXT",
+            1,
+            null,
+            0,
+            0
+          ],
+          [
+            "published_by",
+            "TEXT",
+            1,
+            null,
+            0,
+            0
+          ],
+          [
+            "revision",
+            "INTEGER",
+            0,
+            null,
+            1,
+            0
+          ]
+        ],
+        "foreign_keys": [],
+        "indexes": {},
+        "sql": "CREATE TABLE fleet_master_roster_revisions (revision INTEGER PRIMARY KEY CHECK (revision BETWEEN 1 AND 9007199254740991), document TEXT NOT NULL, digest TEXT NOT NULL, published_by TEXT NOT NULL, published_at TEXT NOT NULL)"
       },
       "fleet_mcp_reports": {
         "autoincrement": false,
@@ -4172,6 +4208,35 @@
           "origin": "c",
           "partial": 1,
           "sql": "CREATE INDEX events_grokbot_run_seq ON events (run_id, sequence, received_at, digest) WHERE harness = 'grokbot'",
+          "unique": 0
+        },
+        "events_node_received": {
+          "columns": [
+            [
+              0,
+              "node_id",
+              0,
+              "BINARY",
+              1
+            ],
+            [
+              1,
+              "received_at",
+              0,
+              "BINARY",
+              1
+            ],
+            [
+              2,
+              null,
+              0,
+              "BINARY",
+              0
+            ]
+          ],
+          "origin": "c",
+          "partial": 0,
+          "sql": "CREATE INDEX events_node_received ON events (node_id, received_at)",
           "unique": 0
         },
         "events_received_at": {
@@ -9849,7 +9914,8 @@
         "ttl_seconds",
         "expires_at",
         "cloud_context_json",
-        "provider_link_json"
+        "provider_link_json",
+        "rex_metadata_json"
       ],
       "columns": [
         [
@@ -9960,6 +10026,14 @@
           "repo_label",
           "TEXT",
           1,
+          null,
+          0,
+          0
+        ],
+        [
+          "rex_metadata_json",
+          "TEXT",
+          0,
           null,
           0,
           0
@@ -10172,7 +10246,7 @@
           "unique": 1
         }
       },
-      "sql": "CREATE TABLE interactive_sessions (node_id TEXT NOT NULL, harness TEXT NOT NULL, session_id TEXT NOT NULL, repo_identity TEXT NOT NULL, identity_scope TEXT NOT NULL, repo_label TEXT NOT NULL, checkout_path TEXT NOT NULL, branch TEXT, dirty_paths_json TEXT NOT NULL, dirty_truncated INTEGER NOT NULL, state TEXT NOT NULL, started_at TEXT NOT NULL, heartbeat_at TEXT NOT NULL, ended_at TEXT, ttl_seconds INTEGER NOT NULL, expires_at REAL NOT NULL, cloud_context_json TEXT, provider_link_json TEXT, PRIMARY KEY (node_id, harness, session_id, repo_identity))"
+      "sql": "CREATE TABLE interactive_sessions (node_id TEXT NOT NULL, harness TEXT NOT NULL, session_id TEXT NOT NULL, repo_identity TEXT NOT NULL, identity_scope TEXT NOT NULL, repo_label TEXT NOT NULL, checkout_path TEXT NOT NULL, branch TEXT, dirty_paths_json TEXT NOT NULL, dirty_truncated INTEGER NOT NULL, state TEXT NOT NULL, started_at TEXT NOT NULL, heartbeat_at TEXT NOT NULL, ended_at TEXT, ttl_seconds INTEGER NOT NULL, expires_at REAL NOT NULL, cloud_context_json TEXT, provider_link_json TEXT, rex_metadata_json TEXT, PRIMARY KEY (node_id, harness, session_id, repo_identity))"
     },
     "model_admission_audit": {
       "autoincrement": false,
@@ -16639,6 +16713,35 @@
             "sql": "CREATE INDEX events_grokbot_run_seq ON events (run_id, sequence, received_at, digest) WHERE harness = 'grokbot'",
             "unique": 0
           },
+          "events_node_received": {
+            "columns": [
+              [
+                0,
+                "node_id",
+                0,
+                "BINARY",
+                1
+              ],
+              [
+                1,
+                "received_at",
+                0,
+                "BINARY",
+                1
+              ],
+              [
+                2,
+                null,
+                0,
+                "BINARY",
+                0
+              ]
+            ],
+            "origin": "c",
+            "partial": 0,
+            "sql": "CREATE INDEX events_node_received ON events (node_id, received_at)",
+            "unique": 0
+          },
           "events_received_at": {
             "columns": [
               [
@@ -16969,6 +17072,35 @@
             "origin": "c",
             "partial": 1,
             "sql": "CREATE INDEX events_grokbot_run_seq ON events (run_id, sequence, received_at, digest) WHERE harness = 'grokbot'",
+            "unique": 0
+          },
+          "events_node_received": {
+            "columns": [
+              [
+                0,
+                "node_id",
+                0,
+                "BINARY",
+                1
+              ],
+              [
+                1,
+                "received_at",
+                0,
+                "BINARY",
+                1
+              ],
+              [
+                2,
+                null,
+                0,
+                "BINARY",
+                0
+              ]
+            ],
+            "origin": "c",
+            "partial": 0,
+            "sql": "CREATE INDEX events_node_received ON events (node_id, received_at)",
             "unique": 0
           },
           "events_received_at": {
@@ -17303,6 +17435,35 @@
             "sql": "CREATE INDEX events_grokbot_run_seq ON events (run_id, sequence, received_at, digest) WHERE harness = 'grokbot'",
             "unique": 0
           },
+          "events_node_received": {
+            "columns": [
+              [
+                0,
+                "node_id",
+                0,
+                "BINARY",
+                1
+              ],
+              [
+                1,
+                "received_at",
+                0,
+                "BINARY",
+                1
+              ],
+              [
+                2,
+                null,
+                0,
+                "BINARY",
+                0
+              ]
+            ],
+            "origin": "c",
+            "partial": 0,
+            "sql": "CREATE INDEX events_node_received ON events (node_id, received_at)",
+            "unique": 0
+          },
           "events_received_at": {
             "columns": [
               [
@@ -17635,6 +17796,35 @@
             "sql": "CREATE INDEX events_grokbot_run_seq ON events (run_id, sequence, received_at, digest) WHERE harness = 'grokbot'",
             "unique": 0
           },
+          "events_node_received": {
+            "columns": [
+              [
+                0,
+                "node_id",
+                0,
+                "BINARY",
+                1
+              ],
+              [
+                1,
+                "received_at",
+                0,
+                "BINARY",
+                1
+              ],
+              [
+                2,
+                null,
+                0,
+                "BINARY",
+                0
+              ]
+            ],
+            "origin": "c",
+            "partial": 0,
+            "sql": "CREATE INDEX events_node_received ON events (node_id, received_at)",
+            "unique": 0
+          },
           "events_received_at": {
             "columns": [
               [
@@ -17788,6 +17978,338 @@
           }
         },
         "sql": "CREATE TABLE events (node_id TEXT NOT NULL, run_id TEXT NOT NULL, sequence INTEGER NOT NULL, digest TEXT NOT NULL, repo TEXT, seat TEXT, harness TEXT, state TEXT NOT NULL, ts TEXT NOT NULL, exit_status INTEGER, capability_fingerprint TEXT, received_at TEXT NOT NULL, repo_identity TEXT, context TEXT, PRIMARY KEY (node_id, run_id, sequence, digest))"
+      },
+      {
+        "autoincrement": false,
+        "checks": [],
+        "column_order": [
+          "node_id",
+          "run_id",
+          "sequence",
+          "digest",
+          "repo",
+          "seat",
+          "harness",
+          "state",
+          "ts",
+          "exit_status",
+          "capability_fingerprint",
+          "repo_identity",
+          "context",
+          "received_at"
+        ],
+        "columns": [
+          [
+            "capability_fingerprint",
+            "TEXT",
+            0,
+            null,
+            0,
+            0
+          ],
+          [
+            "context",
+            "TEXT",
+            0,
+            null,
+            0,
+            0
+          ],
+          [
+            "digest",
+            "TEXT",
+            1,
+            null,
+            4,
+            0
+          ],
+          [
+            "exit_status",
+            "INTEGER",
+            0,
+            null,
+            0,
+            0
+          ],
+          [
+            "harness",
+            "TEXT",
+            0,
+            null,
+            0,
+            0
+          ],
+          [
+            "node_id",
+            "TEXT",
+            1,
+            null,
+            1,
+            0
+          ],
+          [
+            "received_at",
+            "TEXT",
+            1,
+            null,
+            0,
+            0
+          ],
+          [
+            "repo",
+            "TEXT",
+            0,
+            null,
+            0,
+            0
+          ],
+          [
+            "repo_identity",
+            "TEXT",
+            0,
+            null,
+            0,
+            0
+          ],
+          [
+            "run_id",
+            "TEXT",
+            1,
+            null,
+            2,
+            0
+          ],
+          [
+            "seat",
+            "TEXT",
+            0,
+            null,
+            0,
+            0
+          ],
+          [
+            "sequence",
+            "INTEGER",
+            1,
+            null,
+            3,
+            0
+          ],
+          [
+            "state",
+            "TEXT",
+            1,
+            null,
+            0,
+            0
+          ],
+          [
+            "ts",
+            "TEXT",
+            1,
+            null,
+            0,
+            0
+          ]
+        ],
+        "foreign_keys": [],
+        "indexes": {
+          "events_grokbot_run_seq": {
+            "columns": [
+              [
+                0,
+                "run_id",
+                0,
+                "BINARY",
+                1
+              ],
+              [
+                1,
+                "sequence",
+                0,
+                "BINARY",
+                1
+              ],
+              [
+                2,
+                "received_at",
+                0,
+                "BINARY",
+                1
+              ],
+              [
+                3,
+                "digest",
+                0,
+                "BINARY",
+                1
+              ],
+              [
+                4,
+                null,
+                0,
+                "BINARY",
+                0
+              ]
+            ],
+            "origin": "c",
+            "partial": 1,
+            "sql": "CREATE INDEX events_grokbot_run_seq ON events (run_id, sequence, received_at, digest) WHERE harness = 'grokbot'",
+            "unique": 0
+          },
+          "events_received_at": {
+            "columns": [
+              [
+                0,
+                "received_at",
+                0,
+                "BINARY",
+                1
+              ],
+              [
+                1,
+                null,
+                0,
+                "BINARY",
+                0
+              ]
+            ],
+            "origin": "c",
+            "partial": 0,
+            "sql": "CREATE INDEX events_received_at ON events (received_at)",
+            "unique": 0
+          },
+          "events_run_seq": {
+            "columns": [
+              [
+                0,
+                "node_id",
+                0,
+                "BINARY",
+                1
+              ],
+              [
+                1,
+                "run_id",
+                0,
+                "BINARY",
+                1
+              ],
+              [
+                2,
+                "sequence",
+                0,
+                "BINARY",
+                1
+              ],
+              [
+                3,
+                null,
+                0,
+                "BINARY",
+                0
+              ]
+            ],
+            "origin": "c",
+            "partial": 0,
+            "sql": "CREATE INDEX events_run_seq ON events (node_id, run_id, sequence)",
+            "unique": 0
+          },
+          "events_status_winner": {
+            "columns": [
+              [
+                0,
+                null,
+                0,
+                "BINARY",
+                1
+              ],
+              [
+                1,
+                "run_id",
+                0,
+                "BINARY",
+                1
+              ],
+              [
+                2,
+                "sequence",
+                1,
+                "BINARY",
+                1
+              ],
+              [
+                3,
+                "received_at",
+                1,
+                "BINARY",
+                1
+              ],
+              [
+                4,
+                "digest",
+                1,
+                "BINARY",
+                1
+              ],
+              [
+                5,
+                null,
+                0,
+                "BINARY",
+                0
+              ]
+            ],
+            "origin": "c",
+            "partial": 0,
+            "sql": "CREATE INDEX events_status_winner ON events (CASE WHEN harness = 'grokbot' THEN 'grokbot' ELSE 'node:' || node_id END, run_id, sequence DESC, received_at DESC, digest DESC)",
+            "unique": 0
+          },
+          "sqlite_autoindex_events_1": {
+            "columns": [
+              [
+                0,
+                "node_id",
+                0,
+                "BINARY",
+                1
+              ],
+              [
+                1,
+                "run_id",
+                0,
+                "BINARY",
+                1
+              ],
+              [
+                2,
+                "sequence",
+                0,
+                "BINARY",
+                1
+              ],
+              [
+                3,
+                "digest",
+                0,
+                "BINARY",
+                1
+              ],
+              [
+                4,
+                null,
+                0,
+                "BINARY",
+                0
+              ]
+            ],
+            "origin": "pk",
+            "partial": 0,
+            "sql": "",
+            "unique": 1
+          }
+        },
+        "sql": "CREATE TABLE events (node_id TEXT NOT NULL, run_id TEXT NOT NULL, sequence INTEGER NOT NULL, digest TEXT NOT NULL, repo TEXT, seat TEXT, harness TEXT, state TEXT NOT NULL, ts TEXT NOT NULL, exit_status INTEGER, capability_fingerprint TEXT, repo_identity TEXT, context TEXT, received_at TEXT NOT NULL, PRIMARY KEY (node_id, run_id, sequence, digest))"
       },
       {
         "autoincrement": false,
@@ -17965,6 +18487,35 @@
             "origin": "c",
             "partial": 1,
             "sql": "CREATE INDEX events_grokbot_run_seq ON events (run_id, sequence, received_at, digest) WHERE harness = 'grokbot'",
+            "unique": 0
+          },
+          "events_node_received": {
+            "columns": [
+              [
+                0,
+                "node_id",
+                0,
+                "BINARY",
+                1
+              ],
+              [
+                1,
+                "received_at",
+                0,
+                "BINARY",
+                1
+              ],
+              [
+                2,
+                null,
+                0,
+                "BINARY",
+                0
+              ]
+            ],
+            "origin": "c",
+            "partial": 0,
+            "sql": "CREATE INDEX events_node_received ON events (node_id, received_at)",
             "unique": 0
           },
           "events_received_at": {
@@ -18297,6 +18848,35 @@
             "origin": "c",
             "partial": 1,
             "sql": "CREATE INDEX events_grokbot_run_seq ON events (run_id, sequence, received_at, digest) WHERE harness = 'grokbot'",
+            "unique": 0
+          },
+          "events_node_received": {
+            "columns": [
+              [
+                0,
+                "node_id",
+                0,
+                "BINARY",
+                1
+              ],
+              [
+                1,
+                "received_at",
+                0,
+                "BINARY",
+                1
+              ],
+              [
+                2,
+                null,
+                0,
+                "BINARY",
+                0
+              ]
+            ],
+            "origin": "c",
+            "partial": 0,
+            "sql": "CREATE INDEX events_node_received ON events (node_id, received_at)",
             "unique": 0
           },
           "events_received_at": {
@@ -20012,6 +20592,166 @@
         ],
         "foreign_keys": [],
         "indexes": {
+          "fleet_latest_status_page": {
+            "columns": [
+              [
+                0,
+                "node_id",
+                0,
+                "BINARY",
+                1
+              ],
+              [
+                1,
+                "run_id",
+                0,
+                "BINARY",
+                1
+              ],
+              [
+                2,
+                null,
+                0,
+                "BINARY",
+                1
+              ],
+              [
+                3,
+                "digest",
+                0,
+                "BINARY",
+                1
+              ],
+              [
+                4,
+                null,
+                0,
+                "BINARY",
+                0
+              ]
+            ],
+            "origin": "c",
+            "partial": 0,
+            "sql": "CREATE INDEX fleet_latest_status_page ON fleet_latest_status (node_id, run_id, CASE WHEN scope_key = 'grokbot' THEN 'grokbot' ELSE 'node' END, digest)",
+            "unique": 0
+          },
+          "fleet_latest_status_received": {
+            "columns": [
+              [
+                0,
+                "received_at",
+                1,
+                "BINARY",
+                1
+              ],
+              [
+                1,
+                null,
+                0,
+                "BINARY",
+                0
+              ]
+            ],
+            "origin": "c",
+            "partial": 0,
+            "sql": "CREATE INDEX fleet_latest_status_received ON fleet_latest_status (received_at DESC)",
+            "unique": 0
+          },
+          "sqlite_autoindex_fleet_latest_status_1": {
+            "columns": [
+              [
+                0,
+                "scope_key",
+                0,
+                "BINARY",
+                1
+              ],
+              [
+                1,
+                "run_id",
+                0,
+                "BINARY",
+                1
+              ],
+              [
+                2,
+                null,
+                0,
+                "BINARY",
+                0
+              ]
+            ],
+            "origin": "pk",
+            "partial": 0,
+            "sql": "",
+            "unique": 1
+          }
+        },
+        "sql": "CREATE TABLE fleet_latest_status (scope_key TEXT NOT NULL, node_id TEXT NOT NULL, run_id TEXT NOT NULL, sequence INTEGER NOT NULL, digest TEXT NOT NULL, received_at TEXT, PRIMARY KEY (scope_key, run_id))"
+      },
+      {
+        "autoincrement": false,
+        "checks": [],
+        "column_order": [
+          "scope_key",
+          "node_id",
+          "run_id",
+          "sequence",
+          "digest",
+          "received_at"
+        ],
+        "columns": [
+          [
+            "digest",
+            "TEXT",
+            1,
+            null,
+            0,
+            0
+          ],
+          [
+            "node_id",
+            "TEXT",
+            1,
+            null,
+            0,
+            0
+          ],
+          [
+            "received_at",
+            "TEXT",
+            0,
+            null,
+            0,
+            0
+          ],
+          [
+            "run_id",
+            "TEXT",
+            1,
+            null,
+            2,
+            0
+          ],
+          [
+            "scope_key",
+            "TEXT",
+            1,
+            null,
+            1,
+            0
+          ],
+          [
+            "sequence",
+            "INTEGER",
+            1,
+            null,
+            0,
+            0
+          ]
+        ],
+        "foreign_keys": [],
+        "indexes": {
           "fleet_latest_status_active": {
             "columns": [
               [
@@ -20434,6 +21174,66 @@
           }
         },
         "sql": "CREATE TABLE fleet_machine_telemetry (node_id TEXT NOT NULL PRIMARY KEY, machine TEXT, observed_at TEXT NOT NULL, ttl_seconds INTEGER NOT NULL, status TEXT NOT NULL, load REAL, running TEXT NOT NULL, active_claims TEXT NOT NULL, usable_seats TEXT NOT NULL, credential_state TEXT NOT NULL, observed_id TEXT NOT NULL, updated_at TEXT NOT NULL)"
+      }
+    ],
+    "fleet_master_roster_revisions": [
+      {
+        "autoincrement": false,
+        "checks": [
+          "revision BETWEEN 1 AND 9007199254740991"
+        ],
+        "column_order": [
+          "revision",
+          "document",
+          "digest",
+          "published_by",
+          "published_at"
+        ],
+        "columns": [
+          [
+            "digest",
+            "TEXT",
+            1,
+            null,
+            0,
+            0
+          ],
+          [
+            "document",
+            "TEXT",
+            1,
+            null,
+            0,
+            0
+          ],
+          [
+            "published_at",
+            "TEXT",
+            1,
+            null,
+            0,
+            0
+          ],
+          [
+            "published_by",
+            "TEXT",
+            1,
+            null,
+            0,
+            0
+          ],
+          [
+            "revision",
+            "INTEGER",
+            0,
+            null,
+            1,
+            0
+          ]
+        ],
+        "foreign_keys": [],
+        "indexes": {},
+        "sql": "CREATE TABLE fleet_master_roster_revisions (revision INTEGER PRIMARY KEY CHECK (revision BETWEEN 1 AND 9007199254740991), document TEXT NOT NULL, digest TEXT NOT NULL, published_by TEXT NOT NULL, published_at TEXT NOT NULL)"
       }
     ],
     "fleet_mcp_reports": [
@@ -28467,6 +29267,361 @@
           "ttl_seconds",
           "expires_at",
           "cloud_context_json",
+          "provider_link_json",
+          "rex_metadata_json"
+        ],
+        "columns": [
+          [
+            "branch",
+            "TEXT",
+            0,
+            null,
+            0,
+            0
+          ],
+          [
+            "checkout_path",
+            "TEXT",
+            1,
+            null,
+            0,
+            0
+          ],
+          [
+            "cloud_context_json",
+            "TEXT",
+            0,
+            null,
+            0,
+            0
+          ],
+          [
+            "dirty_paths_json",
+            "TEXT",
+            1,
+            null,
+            0,
+            0
+          ],
+          [
+            "dirty_truncated",
+            "INTEGER",
+            1,
+            null,
+            0,
+            0
+          ],
+          [
+            "ended_at",
+            "TEXT",
+            0,
+            null,
+            0,
+            0
+          ],
+          [
+            "expires_at",
+            "REAL",
+            1,
+            null,
+            0,
+            0
+          ],
+          [
+            "harness",
+            "TEXT",
+            1,
+            null,
+            2,
+            0
+          ],
+          [
+            "heartbeat_at",
+            "TEXT",
+            1,
+            null,
+            0,
+            0
+          ],
+          [
+            "identity_scope",
+            "TEXT",
+            1,
+            null,
+            0,
+            0
+          ],
+          [
+            "node_id",
+            "TEXT",
+            1,
+            null,
+            1,
+            0
+          ],
+          [
+            "provider_link_json",
+            "TEXT",
+            0,
+            null,
+            0,
+            0
+          ],
+          [
+            "repo_identity",
+            "TEXT",
+            1,
+            null,
+            4,
+            0
+          ],
+          [
+            "repo_label",
+            "TEXT",
+            1,
+            null,
+            0,
+            0
+          ],
+          [
+            "rex_metadata_json",
+            "TEXT",
+            0,
+            null,
+            0,
+            0
+          ],
+          [
+            "session_id",
+            "TEXT",
+            1,
+            null,
+            3,
+            0
+          ],
+          [
+            "started_at",
+            "TEXT",
+            1,
+            null,
+            0,
+            0
+          ],
+          [
+            "state",
+            "TEXT",
+            1,
+            null,
+            0,
+            0
+          ],
+          [
+            "ttl_seconds",
+            "INTEGER",
+            1,
+            null,
+            0,
+            0
+          ]
+        ],
+        "foreign_keys": [],
+        "indexes": {
+          "interactive_sessions_active_expiry": {
+            "columns": [
+              [
+                0,
+                "expires_at",
+                0,
+                "BINARY",
+                1
+              ],
+              [
+                1,
+                null,
+                0,
+                "BINARY",
+                0
+              ]
+            ],
+            "origin": "c",
+            "partial": 1,
+            "sql": "CREATE INDEX interactive_sessions_active_expiry ON interactive_sessions (expires_at) WHERE state = 'active'",
+            "unique": 0
+          },
+          "interactive_sessions_active_observer": {
+            "columns": [
+              [
+                0,
+                "node_id",
+                0,
+                "BINARY",
+                1
+              ],
+              [
+                1,
+                "harness",
+                0,
+                "BINARY",
+                1
+              ],
+              [
+                2,
+                null,
+                0,
+                "BINARY",
+                1
+              ],
+              [
+                3,
+                null,
+                0,
+                "BINARY",
+                1
+              ],
+              [
+                4,
+                "checkout_path",
+                0,
+                "BINARY",
+                1
+              ],
+              [
+                5,
+                "expires_at",
+                0,
+                "BINARY",
+                1
+              ],
+              [
+                6,
+                null,
+                0,
+                "BINARY",
+                0
+              ]
+            ],
+            "origin": "c",
+            "partial": 1,
+            "sql": "CREATE INDEX interactive_sessions_active_observer ON interactive_sessions (node_id, harness, CAST(json_extract(provider_link_json, '$.harness') AS TEXT), CAST(json_extract(provider_link_json, '$.session_id') AS TEXT), checkout_path, expires_at) WHERE state = 'active' AND provider_link_json IS NOT NULL",
+            "unique": 0
+          },
+          "interactive_sessions_active_provider": {
+            "columns": [
+              [
+                0,
+                "node_id",
+                0,
+                "BINARY",
+                1
+              ],
+              [
+                1,
+                "harness",
+                0,
+                "BINARY",
+                1
+              ],
+              [
+                2,
+                "session_id",
+                0,
+                "BINARY",
+                1
+              ],
+              [
+                3,
+                "checkout_path",
+                0,
+                "BINARY",
+                1
+              ],
+              [
+                4,
+                "expires_at",
+                0,
+                "BINARY",
+                1
+              ],
+              [
+                5,
+                null,
+                0,
+                "BINARY",
+                0
+              ]
+            ],
+            "origin": "c",
+            "partial": 1,
+            "sql": "CREATE INDEX interactive_sessions_active_provider ON interactive_sessions (node_id, harness, session_id, checkout_path, expires_at) WHERE state = 'active'",
+            "unique": 0
+          },
+          "sqlite_autoindex_interactive_sessions_1": {
+            "columns": [
+              [
+                0,
+                "node_id",
+                0,
+                "BINARY",
+                1
+              ],
+              [
+                1,
+                "harness",
+                0,
+                "BINARY",
+                1
+              ],
+              [
+                2,
+                "session_id",
+                0,
+                "BINARY",
+                1
+              ],
+              [
+                3,
+                "repo_identity",
+                0,
+                "BINARY",
+                1
+              ],
+              [
+                4,
+                null,
+                0,
+                "BINARY",
+                0
+              ]
+            ],
+            "origin": "pk",
+            "partial": 0,
+            "sql": "",
+            "unique": 1
+          }
+        },
+        "sql": "CREATE TABLE interactive_sessions (node_id TEXT NOT NULL, harness TEXT NOT NULL, session_id TEXT NOT NULL, repo_identity TEXT NOT NULL, identity_scope TEXT NOT NULL, repo_label TEXT NOT NULL, checkout_path TEXT NOT NULL, branch TEXT, dirty_paths_json TEXT NOT NULL, dirty_truncated INTEGER NOT NULL, state TEXT NOT NULL, started_at TEXT NOT NULL, heartbeat_at TEXT NOT NULL, ended_at TEXT, ttl_seconds INTEGER NOT NULL, expires_at REAL NOT NULL, cloud_context_json TEXT, provider_link_json TEXT, rex_metadata_json TEXT, PRIMARY KEY (node_id, harness, session_id, repo_identity))"
+      },
+      {
+        "autoincrement": false,
+        "checks": [],
+        "column_order": [
+          "node_id",
+          "harness",
+          "session_id",
+          "repo_identity",
+          "identity_scope",
+          "repo_label",
+          "checkout_path",
+          "branch",
+          "dirty_paths_json",
+          "dirty_truncated",
+          "state",
+          "started_at",
+          "heartbeat_at",
+          "ended_at",
+          "ttl_seconds",
+          "expires_at",
+          "cloud_context_json",
           "provider_link_json"
         ],
         "columns": [
@@ -29137,6 +30292,361 @@
           }
         },
         "sql": "CREATE TABLE interactive_sessions (node_id TEXT NOT NULL, harness TEXT NOT NULL, session_id TEXT NOT NULL, repo_identity TEXT NOT NULL, identity_scope TEXT NOT NULL, repo_label TEXT NOT NULL, checkout_path TEXT NOT NULL, branch TEXT, dirty_paths_json TEXT NOT NULL, dirty_truncated INTEGER NOT NULL, state TEXT NOT NULL, started_at TEXT NOT NULL, heartbeat_at TEXT NOT NULL, ended_at TEXT, ttl_seconds INTEGER NOT NULL, expires_at REAL NOT NULL, provider_link_json TEXT, cloud_context_json TEXT, PRIMARY KEY (node_id, harness, session_id, repo_identity))"
+      },
+      {
+        "autoincrement": false,
+        "checks": [],
+        "column_order": [
+          "node_id",
+          "harness",
+          "session_id",
+          "repo_identity",
+          "identity_scope",
+          "repo_label",
+          "checkout_path",
+          "branch",
+          "dirty_paths_json",
+          "dirty_truncated",
+          "state",
+          "started_at",
+          "heartbeat_at",
+          "ended_at",
+          "ttl_seconds",
+          "expires_at",
+          "provider_link_json",
+          "cloud_context_json",
+          "rex_metadata_json"
+        ],
+        "columns": [
+          [
+            "branch",
+            "TEXT",
+            0,
+            null,
+            0,
+            0
+          ],
+          [
+            "checkout_path",
+            "TEXT",
+            1,
+            null,
+            0,
+            0
+          ],
+          [
+            "cloud_context_json",
+            "TEXT",
+            0,
+            null,
+            0,
+            0
+          ],
+          [
+            "dirty_paths_json",
+            "TEXT",
+            1,
+            null,
+            0,
+            0
+          ],
+          [
+            "dirty_truncated",
+            "INTEGER",
+            1,
+            null,
+            0,
+            0
+          ],
+          [
+            "ended_at",
+            "TEXT",
+            0,
+            null,
+            0,
+            0
+          ],
+          [
+            "expires_at",
+            "REAL",
+            1,
+            null,
+            0,
+            0
+          ],
+          [
+            "harness",
+            "TEXT",
+            1,
+            null,
+            2,
+            0
+          ],
+          [
+            "heartbeat_at",
+            "TEXT",
+            1,
+            null,
+            0,
+            0
+          ],
+          [
+            "identity_scope",
+            "TEXT",
+            1,
+            null,
+            0,
+            0
+          ],
+          [
+            "node_id",
+            "TEXT",
+            1,
+            null,
+            1,
+            0
+          ],
+          [
+            "provider_link_json",
+            "TEXT",
+            0,
+            null,
+            0,
+            0
+          ],
+          [
+            "repo_identity",
+            "TEXT",
+            1,
+            null,
+            4,
+            0
+          ],
+          [
+            "repo_label",
+            "TEXT",
+            1,
+            null,
+            0,
+            0
+          ],
+          [
+            "rex_metadata_json",
+            "TEXT",
+            0,
+            null,
+            0,
+            0
+          ],
+          [
+            "session_id",
+            "TEXT",
+            1,
+            null,
+            3,
+            0
+          ],
+          [
+            "started_at",
+            "TEXT",
+            1,
+            null,
+            0,
+            0
+          ],
+          [
+            "state",
+            "TEXT",
+            1,
+            null,
+            0,
+            0
+          ],
+          [
+            "ttl_seconds",
+            "INTEGER",
+            1,
+            null,
+            0,
+            0
+          ]
+        ],
+        "foreign_keys": [],
+        "indexes": {
+          "interactive_sessions_active_expiry": {
+            "columns": [
+              [
+                0,
+                "expires_at",
+                0,
+                "BINARY",
+                1
+              ],
+              [
+                1,
+                null,
+                0,
+                "BINARY",
+                0
+              ]
+            ],
+            "origin": "c",
+            "partial": 1,
+            "sql": "CREATE INDEX interactive_sessions_active_expiry ON interactive_sessions (expires_at) WHERE state = 'active'",
+            "unique": 0
+          },
+          "interactive_sessions_active_observer": {
+            "columns": [
+              [
+                0,
+                "node_id",
+                0,
+                "BINARY",
+                1
+              ],
+              [
+                1,
+                "harness",
+                0,
+                "BINARY",
+                1
+              ],
+              [
+                2,
+                null,
+                0,
+                "BINARY",
+                1
+              ],
+              [
+                3,
+                null,
+                0,
+                "BINARY",
+                1
+              ],
+              [
+                4,
+                "checkout_path",
+                0,
+                "BINARY",
+                1
+              ],
+              [
+                5,
+                "expires_at",
+                0,
+                "BINARY",
+                1
+              ],
+              [
+                6,
+                null,
+                0,
+                "BINARY",
+                0
+              ]
+            ],
+            "origin": "c",
+            "partial": 1,
+            "sql": "CREATE INDEX interactive_sessions_active_observer ON interactive_sessions (node_id, harness, CAST(json_extract(provider_link_json, '$.harness') AS TEXT), CAST(json_extract(provider_link_json, '$.session_id') AS TEXT), checkout_path, expires_at) WHERE state = 'active' AND provider_link_json IS NOT NULL",
+            "unique": 0
+          },
+          "interactive_sessions_active_provider": {
+            "columns": [
+              [
+                0,
+                "node_id",
+                0,
+                "BINARY",
+                1
+              ],
+              [
+                1,
+                "harness",
+                0,
+                "BINARY",
+                1
+              ],
+              [
+                2,
+                "session_id",
+                0,
+                "BINARY",
+                1
+              ],
+              [
+                3,
+                "checkout_path",
+                0,
+                "BINARY",
+                1
+              ],
+              [
+                4,
+                "expires_at",
+                0,
+                "BINARY",
+                1
+              ],
+              [
+                5,
+                null,
+                0,
+                "BINARY",
+                0
+              ]
+            ],
+            "origin": "c",
+            "partial": 1,
+            "sql": "CREATE INDEX interactive_sessions_active_provider ON interactive_sessions (node_id, harness, session_id, checkout_path, expires_at) WHERE state = 'active'",
+            "unique": 0
+          },
+          "sqlite_autoindex_interactive_sessions_1": {
+            "columns": [
+              [
+                0,
+                "node_id",
+                0,
+                "BINARY",
+                1
+              ],
+              [
+                1,
+                "harness",
+                0,
+                "BINARY",
+                1
+              ],
+              [
+                2,
+                "session_id",
+                0,
+                "BINARY",
+                1
+              ],
+              [
+                3,
+                "repo_identity",
+                0,
+                "BINARY",
+                1
+              ],
+              [
+                4,
+                null,
+                0,
+                "BINARY",
+                0
+              ]
+            ],
+            "origin": "pk",
+            "partial": 0,
+            "sql": "",
+            "unique": 1
+          }
+        },
+        "sql": "CREATE TABLE interactive_sessions (node_id TEXT NOT NULL, harness TEXT NOT NULL, session_id TEXT NOT NULL, repo_identity TEXT NOT NULL, identity_scope TEXT NOT NULL, repo_label TEXT NOT NULL, checkout_path TEXT NOT NULL, branch TEXT, dirty_paths_json TEXT NOT NULL, dirty_truncated INTEGER NOT NULL, state TEXT NOT NULL, started_at TEXT NOT NULL, heartbeat_at TEXT NOT NULL, ended_at TEXT, ttl_seconds INTEGER NOT NULL, expires_at REAL NOT NULL, provider_link_json TEXT, cloud_context_json TEXT, rex_metadata_json TEXT, PRIMARY KEY (node_id, harness, session_id, repo_identity))"
       }
     ],
     "model_admission_audit": [

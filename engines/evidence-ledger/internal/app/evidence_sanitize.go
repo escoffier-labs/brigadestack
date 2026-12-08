@@ -68,7 +68,7 @@ var (
 
 var allowedSourceKinds = map[string]struct{}{
 	"synthetic": {}, "codex": {}, "claude": {}, "openclaw": {}, "hermes": {},
-	"cursor": {}, "grok": {}, "opencode": {}, "pi": {}, "brigade": {},
+	"cursor": {}, "grok": {}, "antigravity": {}, "opencode": {}, "pi": {}, "brigade": {},
 	"brigade-memory": {}, "discrawl": {}, "native-scan": {}, "native-uncommitted": {},
 	"adapter": {}, "gmail": {},
 }

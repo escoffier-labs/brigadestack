@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
-from .. import context_eval, engine_paths, code_graph_delta, localio
+from .. import localio
 
 MAX_SEEN_FILES = 2048
 MAX_CHECKS = 32
@@ -133,6 +133,8 @@ def injected_brief_files(text: str) -> list[str]:
     starts = [i for i, line in enumerate(lines) if line.startswith("_schema v") and " entry points - " in line]
     if not starts:
         return []
+    from .. import context_eval
+
     graph_lines = []
     for line in lines[starts[-1] + 1 :]:
         if line.startswith("## ") and line.lower() not in {
@@ -167,6 +169,7 @@ def _content_matches_index(target: Path, db: Path, stopped: threading.Event) -> 
 
 
 def _dependents(target: Path, path: str) -> tuple[list[str] | None, str | None]:
+    from .. import engine_paths
     from . import runtime
 
     try:
@@ -175,6 +178,8 @@ def _dependents(target: Path, path: str) -> tuple[list[str] | None, str | None]:
         return None, "graph_unavailable"
     if not db.is_file():
         return None, "no_index"
+    from .. import code_graph_delta
+
     binary = code_graph_delta._graphtrail_bin()
     if binary is None:
         return None, "graph_unavailable"

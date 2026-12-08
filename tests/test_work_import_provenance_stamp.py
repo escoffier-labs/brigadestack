@@ -18,6 +18,8 @@ from brigade.work_cmd import constants, helpers, ledger
 from tests._posix import requires_dirfd
 from tests.support import PRIVATE_FILE_MODE
 
+from tests.work_cmd_test_helpers import trusted_test_scanner_launches as trusted_test_scanner_launches
+
 
 def _enable_external_key_isolation(target: Path) -> None:
     """Require a verifier-signed authority store before any bindings are written."""
@@ -531,6 +533,7 @@ def test_file_authority_restore_none_does_not_wipe_existing_files(tmp_path: Path
     assert ledger._has_persisted_import_proof(item, target=tmp_path) is True
 
 
+@pytest.mark.usefixtures("trusted_test_scanner_launches")
 def test_scanner_child_cannot_rewrite_authority_store_via_inherited_env(tmp_path: Path) -> None:
     from brigade import component_paths
     from brigade.work_cmd import scanners as scanners_mod

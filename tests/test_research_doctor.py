@@ -577,12 +577,125 @@ def test_doctor_projects_named_browser_preflight_states(monkeypatch, tmp_path: P
         if blocker is not None:
             assert f"browser preflight blocker: {blocker}" in lane["detail"]
         if evidence.get("status") == "resumable":
-            assert lane["browser_preflight"]["session_ref"] == "conversation-42"
-            if "output_receipt" in evidence:
-                assert lane["browser_preflight"]["output_receipt"] == evidence["output_receipt"]
+            assert lane["browser_preflight"]["session_ref_present"] is True
+            assert lane["browser_preflight"]["output_receipt_present"] is ("output_receipt" in evidence)
 
 
-def test_doctor_surfaces_blocker_from_oracle_fallback(monkeypatch, tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("state", "overrides", "expected_states", "blocker"),
+    [
+        (
+            "ready",
+            {
+                "browser_identity": "x" * 129,
+                "owner": "sk-" + "test-" + "synthetic123",
+                "expected_owner": "sk-" + "test-" + "synthetic123",
+                "session_ref": {"ref": "nested"},
+                "output_receipt": True,
+            },
+            {"login_status": "authenticated", "mode": "deep-research", "collector_status": "available"},
+            None,
+        ),
+        (
+            "resumable",
+            {
+                "browser_identity": "opaque-example-identity",
+                "owner": "opaque-example-owner",
+                "expected_owner": "opaque-example-owner",
+                "session_ref": "conversation-42",
+                "output_receipt": "export-authorization-summary-42",
+            },
+            {"login_status": "authenticated", "mode": "deep-research", "collector_status": "available"},
+            None,
+        ),
+        (
+            "resumable",
+            {"session_ref": "wss://browser.example/devtools", "output_receipt": "cookie=synthetic"},
+            {"login_status": "authenticated", "mode": "deep-research", "collector_status": "available"},
+            None,
+        ),
+        (
+            "blocked",
+            {
+                "browser_identity": "/tmp/private-browser",
+                "login_status": "verification-required",
+                "mode": ["deep-research"],
+                "model": "Bearer synthetic",
+                "collector_status": "arbitrary-collector-output",
+            },
+            {"login_status": "verification-required"},
+            "human-verification-required",
+        ),
+    ],
+    ids=["ready", "resumable", "unsafe-resume-diagnostics", "blocked"],
+)
+def test_doctor_json_bounds_browser_preflight_diagnostics(
+    monkeypatch,
+    tmp_path: Path,
+    capsys,
+    state: str,
+    overrides: dict[str, object],
+    expected_states: dict[str, str],
+    blocker: str | None,
+) -> None:
+    from functools import partial
+
+    from brigade.cli import main
+
+    monkeypatch.setattr("brigade.research.doctor.shutil.which", lambda name: f"/usr/bin/{name}")
+    base = {
+        "browser_identity": "research-browser",
+        "lane": "gemini_browser",
+        "owner": "research-runner",
+        "expected_owner": "research-runner",
+        "login_status": "authenticated",
+        "mode": "deep-research",
+        "model": "gemini-3.1-pro",
+        "collector_status": "available",
+    }
+    evidence = {
+        **base,
+        **overrides,
+        "status": state,
+        "blocker": "probe-supplied-blocker",
+        "cdp_url": "http://browser.example/devtools",
+        "ws_endpoint": "wss://browser.example/devtools",
+        "debug_details": {"raw": ["unsolicited-probe-output"]},
+    }
+
+    def probe(agent: Agent) -> dict[str, object]:
+        return {
+            "auth_status": "authenticated",
+            "executable": f"/usr/bin/{agent.cli}",
+            **({"browser_preflight": evidence} if agent.cli == "oracle" else {}),
+        }
+
+    monkeypatch.setattr(
+        "brigade.research.doctor.doctor_payload", partial(doctor_payload, roster=doctor_roster(), probe=probe)
+    )
+    exit_code = main(["research", "doctor", "--target", str(tmp_path), "--profile", "grounded", "--json"])
+    payload = json.loads(capsys.readouterr().out)
+    expected: dict[str, object] = {
+        **expected_states,
+        "lane": "gemini_browser",
+        "model": "gemini-3.1-pro",
+        "status": state,
+        "blocker": blocker,
+    }
+    if state == "resumable":
+        expected.update(session_ref_present=True, output_receipt_present=True)
+    assert exit_code == 0
+    assert payload["status"] == ("warn" if blocker else "ok")
+    for capability in ("research.synthesize", "research.browser-discover"):
+        lane = next(lane for lane in payload["lanes"] if lane["capability"] == capability)
+        assert lane["status"] == ("warn" if blocker else "ok")
+        assert lane["browser_preflight"] == expected
+
+
+@pytest.mark.parametrize("fallback_cli", ["oracle", "codex"])
+def test_doctor_surfaces_only_its_own_browser_fallback_projection(
+    monkeypatch, tmp_path: Path, fallback_cli: str
+) -> None:
     monkeypatch.setattr("brigade.research.doctor.shutil.which", lambda name: f"/usr/bin/{name}")
     monkeypatch.setattr("brigade.research.llm.shutil.which", lambda name: f"/usr/bin/{name}")
     roster = Roster(
@@ -603,7 +716,7 @@ def test_doctor_surfaces_blocker_from_oracle_fallback(monkeypatch, tmp_path: Pat
             ),
             "gemini_browser": Agent(
                 name="gemini_browser",
-                cli="oracle",
+                cli=fallback_cli,
                 role="browser researcher",
                 model="gemini-3.1-pro",
                 capabilities=("research.synthesize",),
@@ -618,6 +731,11 @@ def test_doctor_surfaces_blocker_from_oracle_fallback(monkeypatch, tmp_path: Pat
     )
 
     def probe(agent: Agent) -> dict[str, object]:
+        if agent.name == "gemini_browser" and fallback_cli != "oracle":
+            return {
+                "auth_status": "unauthenticated",
+                "_browser_preflight_projection": {"status": "blocked", "details": "synthetic"},
+            }
         evidence = {
             "browser_identity": "research-browser",
             "lane": "gemini_browser",
@@ -627,6 +745,7 @@ def test_doctor_surfaces_blocker_from_oracle_fallback(monkeypatch, tmp_path: Pat
             "mode": "deep-research",
             "model": "gemini-3.1-pro",
             "collector_status": "available",
+            "ws_endpoint": "wss://browser.example/devtools",
         }
         return {
             "auth_status": "authenticated",
@@ -638,8 +757,73 @@ def test_doctor_surfaces_blocker_from_oracle_fallback(monkeypatch, tmp_path: Pat
     payload = doctor_payload(tmp_path, roster=roster, profile_name="grounded", probe=probe)
     synth = next(lane for lane in payload["lanes"] if lane["capability"] == "research.synthesize")
     assert synth["status"] == "warn"
-    assert synth["fallback_browser_preflight"]["blocker"] == "ownership-conflict"
+    if fallback_cli != "oracle":
+        assert "fallback_browser_preflight" not in synth
+        return
+    fallback = synth["fallback_browser_preflight"]
+    assert fallback["blocker"] == "ownership-conflict"
+    assert fallback["status"] == "blocked"
+    assert "ws_endpoint" not in fallback
     assert "fallback browser preflight blocker: ownership-conflict" in synth["detail"]
+
+
+@pytest.mark.parametrize("fallback_cli", ["oracle", "codex"])
+def test_doctor_reports_selected_healthy_fallback_preflight(monkeypatch, tmp_path: Path, fallback_cli: str) -> None:
+    from dataclasses import replace
+
+    monkeypatch.setattr("brigade.research.doctor.shutil.which", lambda name: name)
+    roster = doctor_roster()
+    candidate = roster.agents["gemini_browser" if fallback_cli == "oracle" else "luna"]
+    roster.agents["selected"] = replace(candidate, name="selected", capabilities=("research.synthesize",))
+    (tmp_path / ".brigade").mkdir()
+    (tmp_path / ".brigade" / "research.toml").write_text(
+        '[profiles.grounded]\nsynthesizer = ["luna", "gemini_browser", "selected"]\n',
+        encoding="utf-8",
+    )
+
+    def probe(agent: Agent) -> dict[str, object]:
+        if agent.name == "luna":
+            return {"auth_status": "unauthenticated", "executable": "codex"}
+        return {
+            "auth_status": "authenticated",
+            "executable": agent.cli,
+            "browser_preflight": {
+                "browser_identity": "synthetic-browser",
+                "lane": agent.name,
+                "owner": "synthetic-owner",
+                "expected_owner": "other-owner" if agent.name == "gemini_browser" else "synthetic-owner",
+                "login_status": "authenticated",
+                "mode": "deep-research",
+                "model": agent.model,
+                "collector_status": "available",
+                "status": "resumable",
+                "session_ref": "synthetic-session",
+                "output_receipt": "synthetic-receipt",
+                "ws_endpoint": "synthetic-endpoint",
+            },
+        }
+
+    payload = doctor_payload(tmp_path, roster=roster, profile_name="grounded", probe=probe)
+    synth = next(lane for lane in payload["lanes"] if lane["capability"] == "research.synthesize")
+    assert synth["seat"] == "luna"
+    assert synth["status"] == "warn"
+    assert synth["fallback_seat"] == "selected"
+    assert synth["fallback_status"] == "ok"
+    assert "ownership-conflict" not in synth["detail"]
+    if fallback_cli == "oracle":
+        assert synth.get("fallback_browser_preflight") == {
+            "status": "resumable",
+            "blocker": None,
+            "login_status": "authenticated",
+            "mode": "deep-research",
+            "collector_status": "available",
+            "lane": "selected",
+            "model": candidate.model,
+            "session_ref_present": True,
+            "output_receipt_present": True,
+        }
+    else:
+        assert "fallback_browser_preflight" not in synth
 
 
 def test_doctor_redacts_secret_keys_recursively(monkeypatch, tmp_path: Path) -> None:

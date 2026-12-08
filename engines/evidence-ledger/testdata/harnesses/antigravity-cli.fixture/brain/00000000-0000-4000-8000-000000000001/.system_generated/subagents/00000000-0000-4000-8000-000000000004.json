@@ -1,0 +1,1 @@
+{"conversationId": "../../escape", "subagentDescriptor": {"typeName": "reviewer", "role": "sample review"}, "state": "DONE", "spawnStepIndex": 1, "workspaceUris": ["file:///workspaces/demo-project"]}

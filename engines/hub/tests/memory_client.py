@@ -5,6 +5,7 @@ Run from engines/hub with Brigade importable (CI installs it with `pip install -
     BRIGADE_HUB_BINARY=/path/to/brigade-hub python tests/memory_client.py
 """
 
+import hashlib
 import json
 import os
 import secrets
@@ -26,6 +27,7 @@ import hub_contract as hc  # noqa: E402 - repository-local drive helper
 
 from brigade import memory_hub_client as hubc  # noqa: E402
 from brigade import memory_hub_import as importer  # noqa: E402
+from brigade import memory_hub_mirror as mirror  # noqa: E402
 from brigade import memory_hub_search as hub_search  # noqa: E402
 from brigade import memory_hub_store as store  # noqa: E402
 from brigade import memory_hub_sync as sync  # noqa: E402
@@ -275,6 +277,70 @@ class Client(unittest.TestCase):
         self.assertFalse(found["retrieval"]["degraded"], found)
         self.assertFalse(found["retrieval"]["stale"], found)
         self.assertEqual([(m["card_id"], m["source"], m["scope"]) for m in found["matches"]], [("kiwi", "hub", SCOPE)])
+
+    def test_retiring_a_successor_agrees_across_search_and_mirror(self):
+        admin = hubc.MemoryHubClient(self.hub.url, self.hub.admin_token)
+        reader = self.client()
+        epoch = admin.call("status")["log_epoch"]
+        keyword = "aquamarine"
+        predecessor = f"{keyword} old guidance. ^c-abcdef"
+
+        def write(action, **fields):
+            return admin.call(action, client_event_id=hubc.event_id(), base_epoch=epoch, **fields)
+
+        for case in ("legacy", "reviewed", "private-predecessor", "close-topic"):
+            with self.subTest(case=case):
+                scope = f"repo:lineage/{case}"
+                target = self.workspace(case, "read")
+                vault = target / "vault"
+                settings = hubc.HubSettings(mode="read", read_scopes=(scope,), hub_url=self.hub.url, token=self.node_token)
+                a = write("import", scope=scope, card_id="a", text=predecessor)
+                successor = f"{keyword} new guidance."
+                if case == "legacy":
+                    successor = "---\nsupersedes: a\n---\n" + successor
+                b = write("import", scope=scope, card_id="b", text=successor)
+                previous = a["event"]["revision"]
+                if case != "legacy":
+                    opened = write("propose", ops=[{
+                        "type": "supersede_card", "scope": scope, "card_id": "a", "base_revision": previous,
+                        "block_id": "c-abcdef",
+                        "expected_block_hash": hashlib.sha256(predecessor.encode()).hexdigest(),
+                        "other_card": {"scope": scope, "card_id": "b", "base_revision": b["event"]["revision"]},
+                    }])
+                    applied = write("decide", proposal_id=opened["proposal_id"], decision="accept")
+                    self.assertEqual(applied["state"], "applied")
+                    previous = admin.call("card", scope=scope, card_id="a")["card"]["revision"]
+
+                def visible(query_source, minimum):
+                    reply = reader.call("search", query=keyword, scopes=[scope],
+                                        min_seq=minimum, query_source=query_source)
+                    return [hit["card_id"] for hit in reply["matches"]]
+
+                def exported():
+                    mirror.mirror(target, reader, settings, vault)
+                    return sorted(
+                        json.loads(line.partition(":")[2])
+                        for path in vault.glob("*.md") if path.name != mirror.INDEX
+                        for line in path.read_text(encoding="utf-8").splitlines()
+                        if line.startswith("card_id:")
+                    )
+
+                self.assertEqual(visible("explicit", max(previous, b["event"]["revision"])), ["b"])
+                self.assertEqual(exported(), ["b"])
+                if case == "private-predecessor":
+                    current = admin.call("card", scope=scope, card_id="a")["card"]["text"]
+                    private = current.replace("---\n", "---\nvisibility: private\n", 1)
+                    write("put", scope=scope, card_id="a", base_revision=previous, text=private)
+                if case == "close-topic":
+                    write("retire", scope=scope, card_id="a", base_revision=previous)
+                retired = write("retire", scope=scope, card_id="b", base_revision=b["event"]["revision"])
+                expected = [] if case in ("close-topic", "private-predecessor") else ["a"]
+                minimum = retired["event"]["revision"]
+                if case != "private-predecessor":
+                    self.assertEqual(visible("explicit", minimum), expected)
+                self.assertEqual(visible("push", minimum), expected)
+                self.assertEqual(exported(), expected)
+
 
     def test_spool_replays_after_an_outage_without_duplicates(self):
         target = self.workspace("spool", "sync", fig="# Fig\nfirst\n")

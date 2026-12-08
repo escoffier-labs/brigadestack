@@ -3,6 +3,7 @@
 import json
 import http.client
 import os
+import shlex
 import sqlite3
 import sys
 import tempfile
@@ -11,6 +12,7 @@ import itertools
 import threading
 import time
 import unittest
+from contextlib import closing
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -350,6 +352,105 @@ class ReviewRegressions(unittest.TestCase):
                 answers.append((None, b"disconnected"))
         self.assertEqual(*answers)
         return answers[0]
+
+    def native_commit_count(self, hub):
+        metrics = send(hub, "GET", "/metrics", hub.admin_token)
+        self.assertEqual(metrics.status, 200)
+        prefix = "brigade_hub_writer_commit_duration_seconds_count "
+        return next(int(line[len(prefix):]) for line in metrics.body.decode().splitlines() if line.startswith(prefix))
+
+    def test_rex_presence_wire_and_storage(self):
+        session = dict(action="upsert", harness="t3", session_id="rex",
+                       repo_identity="example/repo", identity_scope="fleet",
+                       repo_label="repo", checkout_path="/workspace/repo", dirty_paths=[], dirty_truncated=False,
+                       provider_link={"harness": "codex", "session_id": "linked-session"})
+        native = self.hubs[1]
+        before = self.native_commit_count(native)
+        rex = {"rex_session": " session ", "rex_block": "🧪" * 256, "rex_server": "unix:rex.sock"}
+        for metadata in (rex, {"rex_block": "next"}, {}):
+            status, body = self.compare("POST", "/sessions", {**session, **metadata})
+            self.assertEqual(status, 200)
+            result = json.loads(body)["session"]
+            self.assertEqual({k: result[k] for k in rex if k in result}, metadata)
+            for hub in self.hubs:
+                with sqlite3.connect(hub.db) as db:
+                    (stored,) = db.execute("SELECT rex_metadata_json FROM interactive_sessions").fetchone()
+                    self.assertEqual(stored, json.dumps(metadata) if metadata else None)
+            self.compare("GET", "/sessions?all=1")
+        self.assertEqual(self.native_commit_count(native) - before, 3)
+
+        for value, expected in (
+            (None, 400), (False, 400), ("\u2003", 400), ("🧪" * 257, 400),
+            ("\tblock", 422), ("block\x85", 422), ("block\x7f", 422),
+        ):
+            with self.subTest(value=value):
+                self.assertEqual(self.compare("POST", "/sessions", dict(session, rex_block=value))[0], expected)
+        end = {k: session[k] for k in ("harness", "session_id", "repo_identity")}
+        self.assertEqual(self.compare("POST", "/sessions", dict(end, action="end", rex_block="block"))[0], 400)
+        self.assertEqual(self.compare("POST", "/sessions", dict(end, action="end"))[0], 200)
+
+    def test_rex_legacy_native_writes_until_python_repairs(self):
+        from brigade import fleet_hub
+
+        work = Path(self.directory.name)
+        state = work / "legacy"
+        state.mkdir()
+        clock = work / "clock"
+        # Model a separately managed Python upstream. Rust's own startup
+        # validation runs Python's repair, so install the v51 fixture after
+        # startup with no requests in flight. No managed schema watcher races
+        # either fixture installation or repair.
+        template = (
+            f"{shlex.quote(str(BINARY))} --host {{host}} --port {{port}} --db {{db}} "
+            f"--token-file {{token_file}} --test-clock-file {shlex.quote(str(clock))} "
+            f"--upstream {self.hubs[0].url} --route-mode registration=native "
+            "--route-mode heartbeat=native"
+        )
+        native = hc.launch_hub(template, brigade=[sys.executable, "-m", "brigade"],
+                               state_dir=state, startup_timeout=30)
+        self.addCleanup(hc.stop_hub, native)
+        native.db = state / "hub.db"
+        native.tokens = {}
+        fixture = Path(__file__).resolve().parents[1] / "schema/upgrade-fixtures/schema-51-before-rex.sql"
+        with closing(sqlite3.connect(":memory:")) as legacy, closing(sqlite3.connect(native.db)) as db:
+            legacy.executescript(fixture.read_text(encoding="utf-8"))
+            legacy.backup(db)
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone(), (51,))
+
+        enroll(native, "node-a")
+        token = native.tokens["node-a"]
+        session = dict(action="upsert", harness="t3", session_id="legacy-rex",
+                       repo_identity="example/repo", identity_scope="fleet",
+                       repo_label="repo", checkout_path="/workspace/repo", dirty_paths=[], dirty_truncated=False)
+        link = {"harness": "codex", "session_id": "linked-session"}
+        before = self.native_commit_count(native)
+        plain = send(native, "POST", "/sessions", token, dict(session, provider_link=link))
+        self.assertEqual(plain.status, 200, plain.body)
+        plain_session = json.loads(plain.body)["session"]
+        self.assertNotIn("rex_block", plain_session)
+        self.assertEqual(plain_session["provider_link"], link)
+        self.assertEqual(self.native_commit_count(native) - before, 1)
+        with closing(sqlite3.connect(native.db)) as db:
+            (legacy_row,) = db.execute("SELECT rowid, * FROM interactive_sessions").fetchall()
+
+        rex = dict(session, rex_block="block-a")
+        refused = send(native, "POST", "/sessions", token, rex)
+        self.assertEqual(refused.status, 503, refused.body)
+        self.assertEqual(json.loads(refused.body)["error"], "session Rex metadata requires the Python hub schema repair")
+        with closing(sqlite3.connect(native.db)) as db:
+            self.assertEqual(db.execute("SELECT rowid, * FROM interactive_sessions").fetchall(), [legacy_row])
+        with closing(fleet_hub.init_db(native.db)) as db:
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone(), (51,))
+            self.assertEqual(db.execute("SELECT rowid, * FROM interactive_sessions").fetchall(), [(*legacy_row, None)])
+
+        before = self.native_commit_count(native)
+        repaired = send(native, "POST", "/sessions", token, rex)
+        self.assertEqual(repaired.status, 200, repaired.body)
+        self.assertEqual(json.loads(repaired.body)["session"], {**plain_session, "rex_block": "block-a"})
+        self.assertEqual(self.native_commit_count(native) - before, 1)
+        with closing(sqlite3.connect(native.db)) as db:
+            self.assertEqual(db.execute("SELECT rowid, * FROM interactive_sessions").fetchall(),
+                             [(*legacy_row, json.dumps({"rex_block": "block-a"}))])
 
     def test_event_array_limit(self):
         for count in (1001, 5000):

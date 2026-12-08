@@ -1,0 +1,74 @@
+[
+  {
+    "id": "q01",
+    "query": "How does tile cache eviction choose a tile?"
+  },
+  {
+    "id": "q02",
+    "query": "Where does palette gamma correction happen?"
+  },
+  {
+    "id": "q03",
+    "query": "Which viewport clipping bounds apply to drawing?"
+  },
+  {
+    "id": "q04",
+    "query": "What glyph padding rule prevents atlas bleeding?"
+  },
+  {
+    "id": "q05",
+    "query": "How does the watermark handle late arrivals?"
+  },
+  {
+    "id": "q06",
+    "query": "When does the batching flush threshold trigger?"
+  },
+  {
+    "id": "q07",
+    "query": "What does the deduplication sequence window retain?"
+  },
+  {
+    "id": "q08",
+    "query": "How does routing preserve partition affinity?"
+  },
+  {
+    "id": "q09",
+    "query": "Which fraction reduction policy is used?"
+  },
+  {
+    "id": "q10",
+    "query": "What happens at an invoice rounding midpoint?"
+  },
+  {
+    "id": "q11",
+    "query": "When does quota reservation expiry take effect?"
+  },
+  {
+    "id": "q12",
+    "query": "How is unit conversion overflow treated?"
+  },
+  {
+    "id": "q13",
+    "query": "Where is the sieve strike origin?"
+  },
+  {
+    "id": "q14",
+    "query": "How does sampling reservoir replacement work?"
+  },
+  {
+    "id": "q15",
+    "query": "Which grid neighbor adjacency drives flood fill?"
+  },
+  {
+    "id": "q16",
+    "query": "Does sort tie stability preserve input order?"
+  },
+  {
+    "id": "denied-card",
+    "query": "sealed nebula"
+  },
+  {
+    "id": "denied-source",
+    "query": "amber mosaic"
+  }
+]

@@ -205,13 +205,40 @@ def test_rpc_five_cases_and_independent_claim_checks(tmp_path):
     assert boundary.trace[-1]["response"]["exit_code"] == 0
     result = model_trials.paired_execute(FIXTURE, tmp_path / "all", protocol)
     assert len(result["pairs"]) == 5
-    assert all(a["grade"]["passed"] for a in result["attempts"])
+    assert all(a["grade"]["passed"] for a in result["attempts"]), [
+        (a["cell"]["case"], a["cell"]["arm"], a["grade"]["reasons"])
+        for a in result["attempts"]
+        if not a["grade"]["passed"]
+    ]
     assert len({a["receipt"]["path"] for a in result["attempts"]}) == 10
     payload = json.loads((tmp_path / "all/evidence.json").read_text())
     payload["attempts"][0]["final"]["eligible"] = True
     (tmp_path / "all/evidence.json").write_text(json.dumps(payload))
     with pytest.raises(ValueError, match="trace grade"):
         model_trials.paired_validate(tmp_path / "all", digest(payload))
+
+
+def test_passing_fixture_tolerates_slow_command_start(tmp_path, monkeypatch):
+    from brigade.model_trial_paired import Boundary
+
+    run_cli = Boundary._cli
+
+    def delayed_verify(self, args):
+        if args[:3] == ["work", "verify", "run"]:
+            args = args.copy()
+            argv_index = args.index("--argv-json") + 1
+            command = json.loads(args[argv_index])
+            # Simulate the fixture process being slow to start. The CLI still
+            # runs the child, enforces its deadline, and writes the real receipt.
+            command[-1] = f"import time; time.sleep(1.25); {command[-1]}"
+            args[argv_index] = json.dumps(command)
+        return run_cli(self, args)
+
+    monkeypatch.setattr(Boundary, "_cli", delayed_verify)
+    boundary = Boundary(tmp_path, "passing-verify", {("SKILL.md",): b"# fake skill"})
+    response = boundary.call("verify", {})
+    command_receipt = boundary.call("receipt", {})["receipt"]["commands"][0]
+    assert (response["exit_code"], command_receipt["status"], command_receipt["exit_code"]) == (0, "completed", 0)
 
 
 def test_resume_rejects_package_mutation_and_input_tampering(tmp_path):

@@ -1,7 +1,7 @@
 # brigade-cli
 
 `brigade-cli` is the old PyPI name of [`brigadestack`](https://pypi.org/project/brigadestack/),
-the Brigade CLI. Through 0.33 it is a full build of the same source under the old name: the same
+the Brigade CLI. Through 0.36.1 it is a full build of the same source under the old name: the same
 `brigade` command, Python imports, dependencies, extras, workspace files and storage formats as
 `brigadestack` at the same version. `pipx upgrade brigade-cli` stays an ordinary in-place upgrade,
 and `brigade update` moves an install to `brigadestack`.
@@ -21,6 +21,6 @@ globally, because both link a `brigade` command.
 Requires Python 3.11 or newer.
 
 [Homepage](https://brigadestack.com) |
-[Documentation](https://brigade.tools/docs) |
+[Documentation](https://brigadestack.com/docs) |
 [Source](https://github.com/escoffier-labs/brigadestack) |
 [Issues](https://github.com/escoffier-labs/brigadestack/issues)

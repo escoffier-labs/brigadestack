@@ -15,6 +15,7 @@ from tests.test_run_batch_integrate import (
     snapshot,
     write_files,
 )
+from tests.test_run_batch_integrate import passing_integration_verifier as passing_integration_verifier
 from tests.test_run_batch_worktrees import Site, _git, invoke
 from tests.test_run_batch_worktrees import site as worktree_site  # noqa: F401  (fixture for getfixturevalue)
 
@@ -37,7 +38,7 @@ def _quarantine_root(tmp_path, monkeypatch):
 
 
 @pytest.fixture
-def site(request):
+def site(request, passing_integration_verifier):
     """The per-task worktree site from the worktree suite, unchanged."""
     return request.getfixturevalue("worktree_site")
 

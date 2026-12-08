@@ -132,10 +132,6 @@ enum Command {
         #[cfg(feature = "codesearch")]
         #[arg(long, default_value_t = 0.4)]
         graph_weight: f64,
-        /// Append read-only MiseLedger evidence links for the task and entry points.
-        #[cfg(feature = "miseledger")]
-        #[arg(long)]
-        evidence: bool,
     },
     /// Callables with no incoming call edges (a candidate list, not proof of dead code).
     DeadCode {
@@ -224,15 +220,6 @@ enum Command {
         embed_weight: f64,
         #[arg(long, default_value_t = 0.4)]
         graph_weight: f64,
-        #[arg(long)]
-        json: bool,
-    },
-    /// Surface MiseLedger evidence items mentioning a symbol/term (feature: miseledger).
-    #[cfg(feature = "miseledger")]
-    Links {
-        term: String,
-        #[arg(long, default_value_t = 10)]
-        limit: usize,
         #[arg(long)]
         json: bool,
     },
@@ -398,14 +385,8 @@ pub fn run(cli: Cli) -> Result<()> {
             embed_weight,
             #[cfg(feature = "codesearch")]
             graph_weight,
-            #[cfg(feature = "miseledger")]
-            evidence,
         } => {
-            #[cfg(feature = "miseledger")]
-            if evidence {
-                crate::adapters::miseledger::emit_deprecation_warning();
-            }
-            let db_path = default_query_db_path(cli.db.clone())?;
+            let db_path = default_query_db_path(cli.db)?;
             let conn = open_read_only(&db_path)?;
             #[cfg(feature = "codesearch")]
             let pack = if blend_code_search {
@@ -416,17 +397,17 @@ pub fn run(cli: Cli) -> Result<()> {
                 let hits = client.search(&task, limit.max(20))?;
                 let rows = crate::query::blend(&conn, &hits, embed_weight, graph_weight, limit)?;
                 let entry_points = rows.into_iter().map(|row| row.symbol).collect();
-                build_context_pack_from_entry_points(&conn, task.clone(), entry_points)?
+                build_context_pack_from_entry_points(&conn, task, entry_points)?
             } else if relevance_floor {
-                crate::query::context::build_floored_context_pack(&conn, task.clone(), limit)?
+                crate::query::context::build_floored_context_pack(&conn, task, limit)?
             } else {
-                build_context_pack(&conn, task.clone(), limit)?
+                build_context_pack(&conn, task, limit)?
             };
             #[cfg(not(feature = "codesearch"))]
             let pack = if relevance_floor {
-                crate::query::context::build_floored_context_pack(&conn, task.clone(), limit)?
+                crate::query::context::build_floored_context_pack(&conn, task, limit)?
             } else {
-                build_context_pack(&conn, task.clone(), limit)?
+                build_context_pack(&conn, task, limit)?
             };
             let mut pack = pack;
             if personalized {
@@ -440,24 +421,9 @@ pub fn run(cli: Cli) -> Result<()> {
                 } else {
                     render_markdown(&pack)
                 };
-                #[cfg(feature = "miseledger")]
-                let mut output = output;
-                #[cfg(feature = "miseledger")]
-                if evidence {
-                    let evidence = render_evidence_links(&task, &pack, limit)?;
-                    if personalized {
-                        append_markdown_with_budget(&mut output, &evidence, max_chars);
-                    } else {
-                        output.push_str(&evidence);
-                    }
-                }
                 print!("{output}");
             } else {
                 print!("{}", render_context(&pack));
-                #[cfg(feature = "miseledger")]
-                if evidence {
-                    print!("{}", render_evidence_links(&task, &pack, limit)?);
-                }
             }
         }
         Command::DeadCode { limit, json } => {
@@ -690,19 +656,6 @@ pub fn run(cli: Cli) -> Result<()> {
                         row.embedding_score,
                         row.graph_score
                     );
-                }
-            }
-        }
-        #[cfg(feature = "miseledger")]
-        Command::Links { term, limit, json } => {
-            crate::adapters::miseledger::emit_deprecation_warning();
-            let db = crate::adapters::miseledger::default_db_path();
-            let hits = crate::adapters::miseledger::search_evidence(&db, &term, limit)?;
-            if json {
-                println!("{}", serde_json::to_string_pretty(&hits)?);
-            } else {
-                for hit in &hits {
-                    println!("[{}] {} — {}", hit.source_kind, hit.item_id, hit.snippet);
                 }
             }
         }
@@ -1025,64 +978,6 @@ fn render_diff(diff: &GraphDiff) -> String {
     text
 }
 
-#[cfg(any(feature = "miseledger", test))]
-fn append_markdown_with_budget(output: &mut String, addition: &str, max_chars: usize) {
-    let mut used_chars = output.chars().count();
-    for line in addition.lines() {
-        let candidate = format!("{line}\n");
-        let candidate_chars = candidate.chars().count();
-        if used_chars + candidate_chars > max_chars {
-            break;
-        }
-        output.push_str(&candidate);
-        used_chars += candidate_chars;
-    }
-}
-
-#[cfg(feature = "miseledger")]
-fn render_evidence_links(task: &str, pack: &ContextPack, limit: usize) -> Result<String> {
-    use std::collections::BTreeSet;
-    use std::fmt::Write;
-
-    let db = crate::adapters::miseledger::default_db_path();
-    let mut terms = BTreeSet::new();
-    terms.insert(task.to_string());
-    for row in &pack.entry_points {
-        terms.insert(row.qualified_name.clone());
-        terms.insert(row.name.clone());
-    }
-
-    let mut md = String::new();
-    let _ = writeln!(md, "\n## Evidence links\n");
-    let mut written = 0usize;
-    for term in terms {
-        if written >= limit {
-            break;
-        }
-        let hits = crate::adapters::miseledger::search_evidence(&db, &term, 3)?;
-        if hits.is_empty() {
-            continue;
-        }
-        let _ = writeln!(md, "### `{term}`\n");
-        for hit in hits {
-            if written >= limit {
-                break;
-            }
-            let _ = writeln!(
-                md,
-                "- [{}] `{}` - {}",
-                hit.source_kind, hit.item_id, hit.snippet
-            );
-            written += 1;
-        }
-        md.push('\n');
-    }
-    if written == 0 {
-        let _ = writeln!(md, "_none_\n");
-    }
-    Ok(md)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1144,20 +1039,5 @@ mod tests {
         assert!(text.contains("- function `run` at app.py:5-7"));
         assert!(text.contains("- `main` calls `run` at cli.py:12 -> app.py"));
         assert!(text.contains("- `run` calls `helper` at app.py:6 -> lib.py"));
-    }
-
-    #[test]
-    fn appended_markdown_respects_the_total_character_budget() {
-        let mut output = "# Context\n\n- src/app.rs\n".to_string();
-
-        append_markdown_with_budget(
-            &mut output,
-            "\n## Evidence links\n\n- first\n- second\n",
-            45,
-        );
-
-        assert!(output.chars().count() <= 45);
-        assert!(output.ends_with('\n'));
-        assert!(!output.contains("- second"));
     }
 }

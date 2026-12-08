@@ -373,7 +373,7 @@ def ledger_repo(tmp_path, monkeypatch):
 
     def commit_ledger(raw, *, with_slug=False):
         ledger_file = tmp_path / outcome_ledger.LEDGER_PATH
-        ledger_file.parent.mkdir()
+        ledger_file.parent.mkdir(exist_ok=True)
         ledger_file.write_bytes(raw)
         git("add", outcome_ledger.LEDGER_PATH)
         git("commit", "-qm", "ledger")
@@ -576,3 +576,155 @@ def test_ci_ledger_with_malformed_trial_preserves_other_panels(ledger_repo):
 
     assert "CI outcome ledger is unreadable" in fragment
     assert "Outcome ratchet report" in fragment
+
+
+def test_ci_ledger_history_uses_first_parent_decision_transitions(ledger_repo, monkeypatch):
+    target, commit_ledger = ledger_repo
+
+    def git(*args):
+        return (
+            subprocess.run(["git", "-C", str(target), *args], check=True, capture_output=True).stdout.decode().strip()
+        )
+
+    def record(subject):
+        commit_ledger(_ledger_bytes({"skill:alpha": subject}))
+        return git("rev-parse", "--short=12", "HEAD")
+
+    rollback = _subject(
+        "rollback",
+        "regression_restore",
+        "candidate",
+        "unseen",
+        "hurt",
+        {"from_commit": _MAIN, "to_commit": _RESTORE},
+    )
+    rollback["current"] = {"fingerprint": "a" * 64, "commit": _MAIN}
+    rollback["restore"]["from_fingerprint"] = "a" * 64
+    commit_ledger(_ledger_bytes({"skill:alpha": rollback}), with_slug=True)
+    first_rollback = git("rev-parse", "--short=12", "HEAD")
+    rollback["decision"]["decided_at"] = "2026-11-18T07:30:00Z"
+    rollback["trials"][0]["jobs"][0]["run_id"] = 102
+    rollback["current"]["commit"] = "c" * 40
+    rollback["restore"]["from_commit"] = "c" * 40
+    trial_only = record(rollback)
+
+    main_branch = git("branch", "--show-current")
+    git("checkout", "-qb", "proposal")
+    install = _subject("install", None, "promoted", "candidate", "helped", None)
+    install["trials"][0]["jobs"][0]["run_id"] = 103
+    install["decision"]["reason"] = "vérifié"
+    record(_subject("hold", "proposal", "candidate", "unseen", "hurt", None))
+    proposal = record(install)
+    git("checkout", "-q", main_branch)
+    git("merge", "--no-ff", "-qm", "land decision", "proposal")
+    merged_install = git("rev-parse", "--short=12", "HEAD")
+    assert not outcome_rank.fetch(target)["ledger_history_incomplete"]
+
+    rollback["trials"][0]["jobs"][0]["run_id"] = 104
+    later_rollback = record(rollback)
+    commit_ledger(b"malformed history")
+    malformed = git("rev-parse", "--short=12", "HEAD")
+    latest = record(_subject("hold", "no_approved_target", "demoted", "candidate", "hurt", None))
+    (target / outcome_ledger.LEDGER_PATH).write_bytes(b"dirty working tree")
+
+    # Advance the ref after the view resolves HEAD; both panels must still use the pinned commit.
+    read_ledger = outcome_rank._read_committed_ledger
+
+    def move_head(repo, commit):
+        git("update-ref", "HEAD", malformed)
+        return read_ledger(repo, commit)
+
+    monkeypatch.setattr(outcome_rank, "_read_committed_ledger", move_head)
+    nested = target / "nested"
+    nested.mkdir()
+    fragment = outcome_rank.render(outcome_rank.fetch(nested), "unused")
+    history = fragment.split("CI decision history", 1)[1].split("</section>", 1)[0]
+
+    expected = [latest, later_rollback, merged_install, first_rollback]
+    assert [history.index(commit) for commit in expected] == sorted(history.index(commit) for commit in expected)
+    for commit in (trial_only, proposal, malformed):
+        assert commit not in history
+    for action, commit, run in (
+        ("Hold", latest, 101),
+        ("Rollback", later_rollback, 104),
+        ("Promotion", merged_install, 103),
+        ("Rollback", first_rollback, 101),
+    ):
+        row = next(row for row in history.split("</details>") if commit in row)
+        assert action in row
+        assert f"https://github.com/example/project/actions/runs/{run}/job/202" in row
+        assert ("Restore from" in row) == (action == "Rollback")
+        assert (_RESTORE[:12] in row) == (action == "Rollback")
+        assert "/runs/102/" not in row
+        if action == "Rollback":
+            source = _MAIN if commit == first_rollback else "c" * 40
+            assert f"Restore from <code>{source[:12]}</code>" in row
+    assert "Some ledger snapshots could not be read" in history
+    assert "<strong>hold</strong>" in fragment.split("CI outcome ledger", 1)[1]
+
+
+def test_ci_ledger_history_reports_shallow_boundary(ledger_repo, tmp_path):
+    target, commit_ledger = ledger_repo
+    commit_ledger(_ledger_bytes({"skill:alpha": _subject("install", None, "promoted", "promoted", "helped", None)}))
+    clone = tmp_path / "shallow"
+    subprocess.run(["git", "clone", "--quiet", "--depth=2", target.as_uri(), str(clone)], check=True)
+
+    fragment = outcome_rank.render(outcome_rank.fetch(clone), "unused")
+
+    assert "History is limited to this shallow checkout" in fragment
+    assert "Promotion" in fragment
+
+
+def test_ci_ledger_history_does_not_credit_shallow_tip_for_inherited_decision(ledger_repo, tmp_path):
+    target, commit_ledger = ledger_repo
+    commit_ledger(_ledger_bytes({"skill:alpha": _subject("install", None, "promoted", "promoted", "helped", None)}))
+    subprocess.run(["git", "-C", str(target), "commit", "--allow-empty", "-qm", "unrelated"], check=True)
+    clone = tmp_path / "shallow"
+    subprocess.run(["git", "clone", "--quiet", "--depth=1", target.as_uri(), str(clone)], check=True)
+
+    fragment = outcome_rank.render(outcome_rank.fetch(clone), "unused")
+
+    assert "History is limited to this shallow checkout" in fragment
+    assert "Promotion" not in fragment
+    assert "Decision <strong>install</strong>" in fragment
+
+
+@pytest.mark.parametrize("fault", ["reason", "action", "fingerprint", "restore_fingerprint"])
+def test_ci_ledger_history_preserves_baseline_across_malformed_decisions(ledger_repo, fault):
+    target, commit_ledger = ledger_repo
+    install = _subject("install", None, "promoted", "promoted", "helped", None)
+    commit_ledger(_ledger_bytes({"skill:alpha": install}))
+    malformed = _subject("hold", None, "candidate", "candidate", "hurt", None)
+    if fault == "reason":
+        malformed["decision"].update(reason=["bad reason"], decided_at=None)
+    elif fault == "action":
+        malformed["decision"]["action"] = "h0ld"
+    elif fault == "fingerprint":
+        malformed["current"] = {"fingerprint": [], "commit": _MAIN}
+    else:
+        malformed["restore"] = {"from_commit": _MAIN, "to_commit": _RESTORE, "to_fingerprint": "bad"}
+    commit_ledger(_ledger_bytes({"skill:alpha": malformed}))
+    install["decision"]["decided_at"] = "2026-11-18T07:30:00Z"
+    commit_ledger(_ledger_bytes({"skill:alpha": install}))
+
+    fragment = outcome_rank.render(outcome_rank.fetch(target), "unused")
+
+    assert fragment.count("<strong>Promotion</strong>") == 1
+    assert "<strong>Hold</strong>" not in fragment
+    assert "Some ledger snapshots could not be read" in fragment
+
+
+def test_ci_ledger_history_limits_scan_and_uses_older_snapshot_as_baseline(ledger_repo, monkeypatch):
+    target, commit_ledger = ledger_repo
+    monkeypatch.setattr(outcome_rank, "_LEDGER_HISTORY_MAX_SNAPSHOTS", 2, raising=False)
+    for index, action in enumerate(("rollback", "install", "install", "hold")):
+        subject = _subject(action, None, "promoted", "candidate", "helped", None)
+        subject["trials"][0]["jobs"][0]["run_id"] += index
+        commit_ledger(_ledger_bytes({"skill:alpha": subject}))
+
+    payload = outcome_rank.fetch(target)
+    fragment = outcome_rank.render(payload, "unused")
+
+    assert len(payload["ledger_history"]) == 1
+    assert "<strong>Hold</strong>" in fragment
+    assert "History is limited to the latest 2 ledger snapshots" in fragment

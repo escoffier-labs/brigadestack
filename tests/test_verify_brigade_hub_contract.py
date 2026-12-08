@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import re
 import shlex
+import shutil
 import sys
 from pathlib import Path
 
@@ -153,6 +154,13 @@ def test_hub_contract_holds_on_the_in_repo_hub(tmp_path):
     assert payload["cases_failed"] == 0
     assert payload["cases_total"] == len(payload["cases"]) >= 290
     assert all(case["ok"] for case in payload["cases"])
+    assert payload["worklore"] == {
+        "enabled": False,
+        "argv": None,
+        "state_dir": None,
+        "cases_total": 0,
+        "covered_routes": [],
+    }
 
     # S1b: the lifecycle cases ran on their own clocked hub, and every refusal and
     # tombstone matched the checked-in golden.
@@ -191,6 +199,74 @@ def test_hub_contract_holds_on_the_in_repo_hub(tmp_path):
     code, removed = control("cleanup", root=root)
     assert code == 0, removed
     assert not state_dir.exists()
+
+
+def test_worklore_fixture_keeps_placeholders_in_checkout_path_literal(tmp_path):
+    checkout = tmp_path / "checkout-{port}"
+    skill = checkout / "registry" / "skills" / "verify-brigade"
+    shutil.copytree(SKILL_DIR, skill)
+    source = checkout / "src"
+    (source / "brigade").mkdir(parents=True)
+    (source / "brigade" / "__main__.py").touch()
+
+    code, plan = control(
+        "hub-contract",
+        "--worklore-fixture",
+        "--dry-run",
+        root=tmp_path / "state",
+        script=skill / "control-brigade.py",
+    )
+
+    assert code == 0, plan
+    assert str(source.resolve()) in plan["would_launch"]
+    assert str(source.resolve()) in plan["lifecycle"]["would_launch"]
+
+
+def test_hub_contract_worklore_fixture_is_explicit_isolated_and_enabled(tmp_path):
+    root = tmp_path / "state"
+    code, payload = control(
+        "hub-contract",
+        "--worklore-fixture",
+        root=root,
+        brigade="must-not-launch-explicit-override",
+        env_extra={"BRIGADE_BIN": "must-not-launch-environment-override"},
+    )
+    assert code == 0, payload
+    assert payload["ok"] is True
+    worklore = payload["worklore"]
+    assert worklore["enabled"] is True
+    assert worklore["cases_total"] == 10
+    assert worklore["covered_routes"] == [
+        "GET /work/queue/ready",
+        "POST /work/edges",
+        "POST /work/items",
+        "POST /work/items/{work_id}/completions",
+        "POST /work/items/{work_id}/transitions",
+    ]
+    assert Path(worklore["state_dir"]).parent == Path(payload["hub"]["state_dir"])
+    assert Path(worklore["state_dir"], "hub.db").is_file()
+    by_case = {case["case"]: case for case in payload["cases"]}
+    assert by_case["worklore dependent excluded while blocked"]["observed_status"] == 200
+    assert by_case["worklore open prerequisite blocks take"]["observed_status"] == 409
+    assert by_case["worklore cycle refused"]["observed_status"] == 409
+    assert by_case["worklore dependent becomes ready"]["observed_status"] == 200
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        ("--hub-url", "http://local.invalid"),
+        ("--hub-cmd", "hub {port}"),
+        ("--clock-hub-cmd", "hub {port} {clock_file}"),
+        ("--profile", "prod-readonly", "--hub-url", "http://local.invalid"),
+        ("--profile", "findings"),
+        ("--profile", "memory"),
+    ],
+)
+def test_hub_contract_worklore_fixture_refuses_non_fixture_targets(tmp_path, options):
+    code, payload = control("hub-contract", "--worklore-fixture", *options, root=tmp_path / "state")
+    assert code == 1
+    assert "only launches a disposable in-repo Hub" in payload["error"]
 
 
 def test_hub_contract_reports_a_drifting_hub(tmp_path):

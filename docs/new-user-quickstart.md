@@ -9,6 +9,19 @@ For the shortest path, see [`first-10-minutes.md`](first-10-minutes.md). This pa
 Running interactive agents in Rex on Linux? See [Running Brigade with Rex](brigade-in-rex.md).
 For Herdr and Agent Deck, see [Shared memory tested](shared-memory-hosts.md).
 
+## The steps at a glance
+
+The flow below shows the main steps on this page, from install to committing the repo-shareable files.
+
+```mermaid
+flowchart LR
+    A["Install"] --> B["Preview:<br/>brigade operator quickstart<br/>--dry-run"]
+    B --> C["Apply:<br/>brigade operator quickstart"]
+    C --> D["Check:<br/>brigade operator doctor"]
+    D --> E["Commit the<br/>repo-shareable files"]
+    C -.->|"if it fails"| F["Collect the report:<br/>brigade operator quickstart<br/>--json"]
+```
+
 ## Install
 
 Brigade supports Linux, macOS, and Windows with Python 3.11 or newer. Follow the [per-OS install steps](../QUICKSTART.md#1-install) if `pipx` is not already available.
@@ -40,6 +53,38 @@ Use a comma-separated harness list if you use more than one agent surface:
 ```bash
 brigade operator quickstart --target ./my-repo --harnesses codex,claude,opencode,antigravity,pi,cursor,aider,goose,continue,copilot,qwen,kimi,adal,openhands,grok,amp,crush --dry-run
 ```
+
+On Windows PowerShell with a development install (`python -m venv .venv`, `.\.venv\Scripts\Activate.ps1`, `pip install -e ".[dev]"`), you can preview against a disposable Git repo whose path contains a space by quoting the target:
+
+```powershell
+$target = Join-Path $env:TEMP ("brigade quickstart " + [guid]::NewGuid().ToString("N"))
+New-Item -ItemType Directory -Path $target -ErrorAction Stop | Out-Null
+try {
+    git init "$target" | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "git init failed" }
+    $report = brigade operator quickstart --target "$target" --harnesses codex --dry-run --json
+    if ($LASTEXITCODE -ne 0) { throw "quickstart preview failed" }
+    $report = $report | ConvertFrom-Json -ErrorAction Stop
+    [PSCustomObject]@{
+      dry_run     = $report.dry_run
+      status      = $report.status
+      has_brigade = Test-Path (Join-Path "$target" ".brigade")
+      has_codex   = Test-Path (Join-Path "$target" ".codex")
+    }
+} finally {
+    Remove-Item -LiteralPath $target -Recurse -Force
+}
+```
+
+Expected preview summary (`dry_run: true`, `status: ok`, and neither directory created):
+
+```text
+dry_run status has_brigade has_codex
+------- ------ ----------- ---------
+   True ok           False     False
+```
+
+In raw JSON (`--json`), `"dry_run": true` and `"status": "ok"` appear at the top level and no `.brigade` or `.codex` folder is written to disk.
 
 If the target already has a homegrown operator setup with scripts, handoff folders, crons, or process managers, inspect it first:
 
@@ -119,7 +164,7 @@ Usually safe to commit after review:
 - `rules/`
 - `tools/`
 - public docs
-- the managed handoff template for each selected writer harness — for Claude Code, `.claude/memory-handoffs/TEMPLATE.md` (required for Claude onboarding; `verify-harness` fails readiness when a global exclude hides it); for other writers, the matching `<inbox>/TEMPLATE.md`
+- the managed handoff template for each selected writer harness. Claude Code requires `.claude/memory-handoffs/TEMPLATE.md`, and `verify-harness` fails readiness when a global exclude hides it. Other writers use the matching `<inbox>/TEMPLATE.md`.
 
 Handoff inboxes stay local except each inbox's managed `TEMPLATE.md`, which Brigade deliberately un-ignores so the handoff format travels with the repository. Session handoff files in those folders stay ignored. A `?? .claude/` or `?? .codex/` in `git status` is usually just that template file.
 
@@ -136,6 +181,42 @@ Usually local-only:
 - `.openclaw/`
 - `.mcp/`
 - generated `scripts/` projections
+
+To run a local Hub, see [Try the Fleet Hub on Linux](fleet-hub-linux-quickstart.md).
+
+## Try A Disposable Memory Search
+
+You can test `brigade memory search --target` locally with a single synthetic card—no Hub, network access, or model credentials needed:
+
+```bash
+tmp_dir="$(mktemp -d)"
+mkdir -p "$tmp_dir/memory/cards"
+cat <<'EOF' > "$tmp_dir/memory/cards/networking.md"
+---
+title: Networking
+tags: ['vlan']
+---
+Check vlan trunking notes before changing switch ports.
+EOF
+brigade memory search vlan --target "$tmp_dir" --json
+rm -rf "$tmp_dir"
+```
+
+Expected fields in the JSON output (`match_count: 1`, `title: "Networking"`):
+
+```json
+{
+  "match_count": 1,
+  "matches": [
+    {
+      "card_id": "networking",
+      "path": "memory/cards/networking.md",
+      "title": "Networking"
+    }
+  ],
+  "query": "vlan"
+}
+```
 
 ## If Quickstart Fails
 

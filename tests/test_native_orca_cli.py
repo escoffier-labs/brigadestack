@@ -17,88 +17,16 @@ from brigade import cli, native_child_custody, native_child_journal, native_orca
 from brigade import native_t3_capacity, runguard
 
 from tests.test_native_orca import DISPATCH, RUN, TASK, _fixture
-from tests.test_native_t3_claim import TASK_TEXT, _batch, _events, _git, _run_dir, _workspace
+from tests.test_native_t3_claim import TASK_TEXT, _batch, _events, _git, _run_dir
+from tests.native_orca_cli_helpers import _recovery_fixture
+
+pytest_plugins = ("tests.native_orca_cli_fixtures",)
 
 VERSION = "1.4.269"
 SECOND_TASK = "task_000000000005"
 pytestmark = pytest.mark.skipif(
     not native_child_custody.supported_platform(), reason="Native enrollment requires private custody"
 )
-
-
-class Coordinator:
-    def __init__(self, tmp_path, capsys):
-        self.home = tmp_path
-        self.workspace = _workspace(tmp_path, targets=())
-        self.capsys = capsys
-        self.batch = _batch(tmp_path)
-        roster = self.workspace / ".brigade" / "roster.toml"
-        with roster.open("a") as stream:
-            stream.write(
-                f'\n[orca_targets.coder]\nagent = "codex"\nworktree = "new-child"\norca_version = "{VERSION}"\n'
-            )
-        self.run_id = ""
-
-    def invoke(self, *args, error=None):
-        rc = cli.main(["orca", *map(str, args), "--target", str(self.workspace)])
-        out, err = self.capsys.readouterr()
-        if error is not None:
-            assert rc == 2 and not out, err
-            assert f"[{error}]" in err
-            assert TASK_TEXT not in err
-            return err
-        assert rc == 0 and not err, err
-        return json.loads(out)
-
-    def payload(self, name, data):
-        path = self.home / f"{name}.json"
-        path.write_text(json.dumps(data))
-        return path
-
-    def open(self):
-        self.run_id = self.invoke("open", self.batch)["run_id"]
-        return self.run_id
-
-    def claim(self, task="one", orca_task=TASK, **kwargs):
-        return self.invoke("claim", self.run_id, task, "--orca-run", RUN, "--orca-task", orca_task, **kwargs)
-
-    def accept(self, payload, exit_code=0, **kwargs):
-        return self.invoke(
-            "accepted",
-            self.run_id,
-            "one",
-            "--native-json",
-            self.payload("start", payload),
-            "--exit-code",
-            exit_code,
-            **kwargs,
-        )
-
-    def observe(self, show, *args, **kwargs):
-        return self.invoke("observe", self.run_id, "one", "--native-json", self.payload("show", show), *args, **kwargs)
-
-    def limit_one_worker(self):
-        roster = self.workspace / ".brigade" / "roster.toml"
-        roster.write_text(roster.read_text() + "\n[limits]\nmax_workers = 1\n")
-
-    def status(self):
-        return self.invoke("status", self.run_id, "--json")
-
-    def start(self):
-        grant = self.claim()
-        argv = grant["argv"]
-        assert argv[:5] == ["orca-ide", "orchestration", "worker-start", "--environment", "local"]
-        assert argv[5:11] == ["--retry-request", grant["retry_request"], "--run", RUN, "--task", TASK]
-        assert argv[-2:] == ["--json", "--full"]
-        assert TASK_TEXT not in json.dumps(grant)
-        receipt = _fixture("worker-start")
-        receipt["result"]["mutation"]["requestId"] = grant["retry_request"]
-        return receipt
-
-
-@pytest.fixture
-def coordinator(tmp_path, capsys):
-    return Coordinator(tmp_path, capsys)
 
 
 def test_unenrolled_orca_claim_omits_absent_policy_digest(coordinator):
@@ -152,91 +80,6 @@ def test_orca_1_4_269_recovers_only_the_original_worker_after_a_restart(coordina
     assert recovered["mode"] == "operator-asserted" and recovered["dispatch_id"] == DISPATCH
     assert coordinator.invoke(*args)["replayed"]
     assert coordinator.claim(error="already-claimed")
-
-
-@pytest.mark.parametrize("verb", ["accepted", "hold-resolve"])
-@pytest.mark.parametrize(
-    ("row", "field", "value", "error"),
-    [
-        (None, None, None, None),
-        ("terminalResource", "releaseState", "retained", "start-unknown"),
-        ("terminalResource", "ownershipState", None, "start-unknown"),
-        ("dispatch", "id", "ctx_000000000009", "native-mismatch"),
-        ("worker", "dispatchId", "ctx_000000000009", "native-mismatch"),
-        ("projection", "liveness", {"verdict": "unknown"}, "start-unknown"),
-        ("projection", "liveness", None, "start-unknown"),
-        ("observation", "status", "live", "start-unknown"),
-        ("dispatch", "status", "circuit_broken", "circuit-broken"),
-        ("dispatch", "hostScope", {"kind": "remote"}, "remote-mismatch"),
-        ("terminalResource", "terminalHandle", "term_other", "start-unknown"),
-        ("terminalResource", "terminalHandle", None, "start-unknown"),
-        ("terminalResource", "worktreeId", "worktree_other", "start-unknown"),
-        ("terminalResource", "worktreeId", None, "start-unknown"),
-        ("result", "terminalResource", None, "start-unknown"),
-        ("residual", None, {"kind": "terminal", "id": "term_other"}, "start-unknown"),
-        ("residual", None, {"kind": "helper", "id": "term_example"}, "start-unknown"),
-        ("residual", None, {"kind": "terminal"}, "start-unknown"),
-        ("residual", None, {"kind": "worktree", "id": 42}, "start-unknown"),
-        ("residual", None, "term_example", "start-unknown"),
-        ("exit_code", None, 0, "start-unknown"),
-    ],
-)
-def test_orca_1_4_271_recovers_failed_start_only_after_release_and_exit(coordinator, verb, row, field, value, error):
-    coordinator.limit_one_worker()
-    roster = coordinator.workspace / ".brigade" / "roster.toml"
-    roster.write_text(roster.read_text().replace(VERSION, "1.4.271"))
-    run_id = coordinator.open()
-    receipt = _recovery_fixture("start-failed-residual")
-    receipt["result"]["mutation"]["requestId"] = coordinator.claim()["retry_request"]
-    coordinator.accept(receipt, 1, error="start-unknown")
-    coordinator.invoke("finalize", run_id, error="finalize-live")
-
-    show = _recovery_fixture("worker-show-released-exited")
-    exit_code = 1
-    if row == "exit_code":
-        exit_code = value
-    elif row == "residual":
-        receipt["result"]["residualResources"].append(value)
-    elif row is not None:
-        target = show["result"] if row == "result" else show["result"][row]
-        if value is None:
-            del target[field]
-        else:
-            target[field] = value
-    if error in ("circuit-broken", "remote-mismatch"):
-        show["result"]["dispatch"]["id"] = "ctx_000000000009"
-    args = (
-        verb,
-        run_id,
-        "one",
-        "--native-json",
-        coordinator.payload("start", receipt),
-        "--exit-code",
-        exit_code,
-        "--show-json",
-        coordinator.payload("show", show),
-    )
-    result = coordinator.invoke(*args, error=error)
-    if error is not None:
-        assert coordinator.status()["capacity"]["live"] == 1
-        coordinator.invoke("finalize", run_id, error="finalize-live")
-        return
-
-    assert (result["mode"], result["reason"], result["status"]) == ("start-refusal", "start-failed", "failed")
-    assert result["worktree_retained"] is True
-    assert not coordinator.status()["tasks"][0]["correlated"]
-    replay = coordinator.invoke(*args)
-    assert replay["replayed"] and replay["result_id"] == result["result_id"]
-    assert replay["worktree_retained"] is True
-    coordinator.invoke("ack", run_id, "one", "--result-id", result["result_id"])
-    assert coordinator.status()["capacity"]["live"] == 0
-    final = coordinator.invoke("finalize", run_id)
-    assert (final["status"], final["terminals"], final["acknowledged"]) == ("failed", 1, 1)
-
-
-def _recovery_fixture(name):
-    path = Path(__file__).parent / "fixtures" / "native_orca" / f"{name}-1.4.271.json"
-    return json.loads(path.read_text())["payload"]
 
 
 @pytest.mark.parametrize("kind", ["worktree", "terminal", "empty", "empty-with-recovery"])

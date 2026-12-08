@@ -1,0 +1,1 @@
+- Reject negative `brigade components discover --max-depth` values before scanning for component catalogs.

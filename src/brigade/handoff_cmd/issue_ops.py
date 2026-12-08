@@ -27,6 +27,7 @@ from ..handoff_ingest_rules import (
     safe_document_target,
 )
 from ..localio import write_json as _write_json
+from ..selection import KNOWN_HARNESSES
 from ..selection import WRITER_INBOXES as _WRITER_INBOX_MAP
 
 from . import drafts as _drafts_mod
@@ -254,15 +255,52 @@ def _merge_local_source_inboxes(
     return payload, True, None, merged
 
 
+def _harness_inboxes(harnesses: list[str]) -> tuple[list[str], str | None]:
+    """Map --harnesses values to inbox paths, or return an error message."""
+    ids = list(dict.fromkeys(h.strip() for raw in harnesses for h in raw.split(",") if h.strip()))
+    if not ids:
+        return [], "--harnesses needs at least one harness id"
+    unknown = [h for h in ids if h not in _WRITER_INBOX_MAP and h not in KNOWN_HARNESSES]
+    if unknown:
+        return [], (
+            f"unknown harness id(s) for --harnesses: {', '.join(unknown)}. "
+            f"Valid ids: {', '.join(sorted(KNOWN_HARNESSES))}"
+        )
+    # Known harnesses without a writer inbox (for example openclaw) are skipped.
+    inboxes = [_WRITER_INBOX_MAP[h] for h in ids if h in _WRITER_INBOX_MAP]
+    if not inboxes:
+        return [], f"--harnesses names no harness with a memory-handoff inbox: {', '.join(ids)}"
+    return inboxes, None
+
+
 def sources_init(
-    *, target: Path, force: bool = False, inboxes: list[str] | None = None, json_output: bool = False
+    *,
+    target: Path,
+    force: bool = False,
+    inboxes: list[str] | None = None,
+    harnesses: list[str] | None = None,
+    json_output: bool = False,
 ) -> int:
+    """Write or merge the local handoff source config.
+
+    ``harnesses`` is a list of comma-separated id strings, so ``["claude", "codex"]``
+    and ``["claude,codex"]`` are equivalent. ``inboxes`` and ``harnesses`` are
+    mutually exclusive.
+    """
     target = target.expanduser().resolve()
     if not target.is_dir():
         print(f"error: --target is not a directory: {target}", file=sys.stderr)
         return 2
     path = default_sources_path(target)
-    if inboxes is not None:
+    if harnesses is not None and inboxes is not None:
+        print("error: pass either inboxes or --harnesses, not both", file=sys.stderr)
+        return 2
+    if harnesses is not None:
+        inbox_values, harness_error = _harness_inboxes(harnesses)
+        if harness_error:
+            print(f"error: {harness_error}", file=sys.stderr)
+            return 2
+    elif inboxes is not None:
         inbox_values = list(inboxes)
     else:
         inbox_values = list(WRITER_INBOXES)
@@ -305,6 +343,14 @@ def sources_init(
     path.parent.mkdir(parents=True, exist_ok=True)
     if written:
         path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n")
+    if harnesses is not None and not force:
+        extra_inboxes = [inbox for inbox in effective_inboxes if inbox not in inbox_values]
+        if extra_inboxes:
+            print(
+                f"note: the existing source file also covers {', '.join(extra_inboxes)}. "
+                "--harnesses adds inboxes and does not remove any.",
+                file=sys.stderr,
+            )
     output = {
         "target": str(target),
         "path": str(path),

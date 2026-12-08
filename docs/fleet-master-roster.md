@@ -80,10 +80,83 @@ is SHA-256 over compact JSON with sorted object keys, encoded as UTF-8 without
 ASCII escaping. It does not publish the document or change the local execution
 roster.
 
-## Remaining work
+## Preview missing seats
 
-This contract is the first independently useful slice. The follow-up must add
-admin-only publication to the Hub, enrolled-node retrieval and a private
-last-known-good cache, local seat availability checks, runtime overlay rules,
-and hub-down behavior. The existing local roster remains the source for
-machine-specific executable and authentication availability.
+```bash
+brigade fleet roster preview --file master-roster.json --target .
+```
+
+Preview validates the master file and resolves the local roster in the usual
+order: workspace, linked worktree's parent checkout, then the user roster.
+`--target` defaults to the current directory. A missing or invalid local
+roster stops the preview.
+
+Each exact local name takes precedence for the entire seat, even if that seat
+is disabled or cannot run on this machine. The preview lists only enabled
+master seats whose names are absent locally. A candidate needs local execution
+setup if Brigade has no adapter for its CLI, local policy disallows the
+adapter, or its executable is unavailable. The preview checks executable
+availability without launching a CLI or checking sign-in.
+
+Use `--json` to get a `fills` list of seat names and
+`needs_local_setup` booleans. Both output formats omit local paths, commands,
+environment values, and authentication references. The preview runs offline
+and writes no roster or other state.
+
+## Publish and fetch
+
+An administrator can publish a validated file to the configured Fleet Hub.
+
+```bash
+brigade fleet roster publish --file master-roster.json --expect-revision 0 --json
+```
+
+Use expected revision zero before the first publication. Each update declares
+the current Hub revision in `--expect-revision` and carries a higher
+revision in the file. An exact replay returns the original publication
+metadata, including its UTC timestamp. A competing write or a changed
+document at a committed revision returns HTTP 409. Publication metadata
+includes the revision, canonical SHA-256, time, and authenticated principal
+label `admin`.
+
+To find the current revision, run `brigade fleet roster fetch --json` on an
+enrolled machine and read `roster.revision`. A conflict also reports it: the
+HTTP 409 error names the Hub's current revision, which is the value to pass to
+`--expect-revision` with a document revision above it. Publish refuses a
+negative `--expect-revision` before contacting the Hub. An empty Hub URL, or a
+plain `http://` URL for a Hub that is not on loopback, stops publication with a
+"not sent" error before any request. "Could not be confirmed" means a request
+was attempted but the client could not confirm its result.
+
+A machine with a current node enrollment can fetch the published roster.
+
+```bash
+brigade fleet roster fetch --json
+```
+
+A successful fetch reports `source: hub` and the revision currently served by
+the authenticated Hub. After a Hub restore, that revision can be lower than one
+returned before the restore. The client keeps the result in memory and
+persists neither the revision nor its digest. If the request fails, fetch
+reports `source: local`, returns no master document, and exits with status 1.
+Preview remains available offline. Fetch reads the node credential and node
+ID from the existing fleet enrollment configuration.
+
+The Hub exposes a bearer-authenticated `POST /master-roster` for the admin.
+Its JSON body contains integer `expected_revision` and `document`, a string
+containing the v1 JSON document. This preserves validation of duplicate
+document keys. An enrolled node reads `GET /master-roster` with its bearer
+and its ID in the `X-Brigade-Node-Id` header. The response includes the
+publication metadata, the authenticated `node_id`, and the `document` as a
+JSON object. The Rust Hub front end forwards both methods to the Python
+handler.
+
+The roster client refuses HTTP redirects, bypasses environment proxies, and
+checks the response size, document, digest, publisher metadata, and node ID.
+The digest check confirms that the response is internally consistent: the
+document matches the SHA-256 and revision the Hub reported. It does not prove
+who sent the document. Authenticity comes from the TLS connection to the
+enrolled Hub, so use an `https://` Hub URL for any Hub that is not on
+loopback.
+Publication and fetch are explicit operations. Each machine continues to use
+its local roster for execution and sign-in.

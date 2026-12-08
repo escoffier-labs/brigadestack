@@ -145,7 +145,7 @@ def _stamp(value: Any, name: str) -> str:
 
 
 def validate_snapshot(raw: Any) -> dict[str, Any]:
-    """Return the normalised snapshot, or raise ``BoardError``."""
+    """Return the normalized snapshot, or raise ``BoardError``."""
     top = _closed(raw, _TOP, "snapshot", _TOP_OPTIONAL)
     if type(top["schema_version"]) is not int or top["schema_version"] != SCHEMA_VERSION:
         raise BoardError(f"schema_version must be {SCHEMA_VERSION}")

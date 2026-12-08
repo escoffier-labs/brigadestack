@@ -293,6 +293,53 @@ def _item_route(
     tail: list[str],
     query: Mapping[str, str],
 ) -> tuple[int, dict[str, Any]]:
+    if tail == ["merge-completion"] and method in {"GET", "POST"}:
+        from . import worklore_merge_completion
+
+        _validate_query(query, set())
+        if method == "GET":
+            return 200, worklore_merge_completion.read(conn, work_id)
+        _require_operator(request)
+        return 200, {
+            "item": worklore_merge_completion.accept(
+                conn,
+                work_id,
+                request.body,
+                idempotency_key=_idempotency_key(request),
+                actor_id=_actor_id(request),
+                is_admin=request.is_admin,
+                is_operator=_is_operator(request),
+            )
+        }
+    if tail == ["required-checks", "compare"] and method == "POST":
+        from . import worklore_required_checks
+
+        _validate_query(query, set())
+        _require_operator(request)
+        return 200, worklore_required_checks.compare(
+            conn,
+            work_id,
+            request.body,
+            actor_id=_actor_id(request),
+            is_admin=request.is_admin,
+            is_operator=_is_operator(request),
+        )
+    if tail == ["required-checks"] and method in {"GET", "POST"}:
+        from . import worklore_required_checks
+
+        _validate_query(query, set())
+        if method == "GET":
+            return 200, worklore_required_checks.read(conn, work_id)
+        _require_operator(request)
+        return 200, worklore_required_checks.accept(
+            conn,
+            work_id,
+            request.body,
+            idempotency_key=_idempotency_key(request),
+            actor_id=_actor_id(request),
+            is_admin=request.is_admin,
+            is_operator=_is_operator(request),
+        )
     if tail == ["prepared-handoff"] and method == "GET":
         from .worklore_prepared_handoff import get_prepared_handoff
 

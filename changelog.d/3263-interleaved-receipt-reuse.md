@@ -1,0 +1,1 @@
+- Reuse a passing verification result after interleaved checks when the command and tree are unchanged and no newer matching failure blocks it.

@@ -401,11 +401,28 @@ def test_record_approval_uses_maintainer_for_current_label_event(fake_gh, pull_r
     assert all("POST" not in call for call in calls)
 
 
-@pytest.mark.parametrize("base", ["release/0.32", "release/0.32-extra", "Release/0.32", "refs/heads/release/0.32"])
-def test_release_base_is_admitted_exactly(fake_gh, pull_request_event, base):
+@pytest.mark.parametrize(
+    ("base", "exit_code"),
+    [
+        ("release/0.32", 0),
+        ("release/0.34", 0),
+        ("release/1.0", 0),
+        ("release/0.32-extra", 2),
+        ("Release/0.32", 2),
+        ("refs/heads/release/0.32", 2),
+        ("release/0.34-x", 2),
+        ("Release/0.34", 2),
+        ("refs/heads/release/0.34", 2),
+        ("release/0.034", 2),
+        ("release/0", 2),
+        ("release/x.y", 2),
+        ("release/0.34\n", 2),
+    ],
+)
+def test_release_base_is_admitted_exactly(fake_gh, pull_request_event, base, exit_code):
     pull_request_event(base=base)
     fake_gh([[{"filename": "docs/guide.md"}]], bases=(base,) * 3)
-    assert workflow_guard.main(CLI_ARGS) == (0 if base == "release/0.32" else 2)
+    assert workflow_guard.main(CLI_ARGS) == exit_code
 
 
 @pytest.mark.parametrize("field", ["head", "event_repo", "base_repo"])
@@ -446,14 +463,20 @@ def test_lifecycle_event_rejects_prior_label_before_history_catches_up(fake_gh, 
 
 
 @pytest.mark.parametrize(
+    ("base", "release_scope"),
+    [
+        ("release/0.32", RELEASE_SCOPE),
+        ("release/0.34", "889618e7e9d27f9af7e5635d6cbcb154ed38b16dd244015c8b57daeb8be74674"),
+    ],
+)
+@pytest.mark.parametrize(
     ("label_id", "include_release_scope", "exit_code"), [(102, True, 0), (100, True, 1), (102, False, 1)]
 )
 def test_new_status_requires_current_base_and_label_transition(
-    fake_gh, pull_request_event, label_id, include_release_scope, exit_code
+    fake_gh, pull_request_event, base, release_scope, label_id, include_release_scope, exit_code
 ):
-    base = "release/0.32"
     pull_request_event(base=base, action="edited", changes={"base": {"ref": {"from": "main"}}})
-    scope = RELEASE_SCOPE if include_release_scope else workflow_guard.base_scope("main")
+    scope = release_scope if include_release_scope else workflow_guard.base_scope("main")
     status = dict(approval_status(), description=f"pull request 42 approved [{scope}:{label_id}]")
     fake_gh(
         [[{"filename": ".github/workflows/ci.yml"}]],
@@ -710,6 +733,12 @@ def test_workflow_job_contract(guard_workflow):
     assert guard["steps"][-1]["if"] == "github.event_name == 'merge_group'"
 
 
+def test_required_workflow_guard_runs_independently_for_overlapping_events(guard_workflow):
+    # Workflow-level and job-level groups can both evict pending checks.
+    assert "concurrency" not in guard_workflow
+    assert "concurrency" not in guard_workflow["jobs"]["workflow-guard"]
+
+
 def test_write_jobs_only_run_the_expected_scripts(guard_workflow):
     jobs = guard_workflow["jobs"]
     assert {name for name, job in jobs.items() if "write" in job.get("permissions", {}).values()} == {
@@ -951,6 +980,7 @@ TRANSITIVE_INPUTS = {
     ),
     "npm/feasibility/publish-compat.cjs": ("npm/feasibility/provenance.cjs", "npm/feasibility/readback.cjs"),
     "npm/feasibility/publish.cjs": ("npm/feasibility/provenance.cjs", "npm/feasibility/readback.cjs"),
+    "npm/feasibility/stable_release.py": ("scripts/verify_component_manifest_provenance.py", "pyproject.toml"),
     "scripts/check_size_ratchet_baseline.py": ("tests/test_module_size_ratchet.py",),
     "scripts/ci_hub_select.py": ("scripts/ci_hub_paths.yml",),
     "scripts/ci_shadow_report.py": ("scripts/ci_selection_core.py", "scripts/ci_test_selection.py"),

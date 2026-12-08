@@ -2,8 +2,23 @@ import json
 import subprocess
 import sys
 
+import pytest
+
 from brigade import tools_cmd
 from brigade import work_cmd
+
+
+@pytest.fixture
+def trusted_test_scanner_launches(monkeypatch):
+    """Exercise portable scanner behavior with test-owned commands.
+
+    Only the launch policy treats these disposable commands as trusted.
+    Built-in profile matching and import proof checks still see the original
+    profiles. The separate containment tests use the production launch policy.
+    """
+    from brigade.work_cmd import scanners
+
+    monkeypatch.setattr(scanners, "_scanner_containment_required", lambda _scanner, *, isolated: isolated)
 
 
 def _write_json(path, payload):

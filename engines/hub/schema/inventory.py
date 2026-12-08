@@ -35,6 +35,9 @@ for source, snap in snapshots.items():
 # Record convergence for the required findings family as well as differences.
 for name in ("fleet_findings", "fleet_finding_grants"):
     inventory.setdefault(name, [{"sources": ["fresh", *snapshots], "differences": {}}])
+inventory.setdefault(
+    "fleet_master_roster_revisions", [{"sources": ["fresh", "master-roster-after"], "differences": {}}]
+)
 (root / "engines/hub/schema/variant-inventory.json").write_text(
     json.dumps(inventory, indent=2, sort_keys=True) + "\n", encoding="utf-8"
 )

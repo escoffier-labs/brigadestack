@@ -15,6 +15,7 @@ import (
 
 	"github.com/escoffier-labs/brigade/engines/evidence-ledger/internal/archive"
 	"github.com/escoffier-labs/brigade/engines/evidence-ledger/internal/sources"
+	"github.com/escoffier-labs/brigade/engines/evidence-ledger/internal/sources/antigravity"
 	"github.com/escoffier-labs/brigade/engines/evidence-ledger/internal/sources/claude"
 	"github.com/escoffier-labs/brigade/engines/evidence-ledger/internal/sources/codex"
 	"github.com/escoffier-labs/brigade/engines/evidence-ledger/internal/sources/cursor"
@@ -394,5 +395,6 @@ func discoveredRoots() []discoveredRoot {
 		{Kind: "opencode", Root: opencode.DefaultRoot(), Generator: opencode.Generate},
 		{Kind: "cursor", Root: cursor.DefaultRoot(), Generator: cursor.Generate},
 		{Kind: "grok", Root: grok.DefaultRoot(), Generator: grok.Generate},
+		{Kind: "antigravity", Root: antigravity.DefaultRoot(), Generator: antigravity.Generate},
 	}
 }

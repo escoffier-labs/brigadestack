@@ -87,6 +87,21 @@ text is written as lowercase `\uXXXX` escapes and characters outside the Basic
 Multilingual Plane as surrogate pairs. A golden vector in
 `tests/test_run_batch.py` pins the bytes and digest for other implementations.
 
+## At a glance
+
+| Step | Section |
+| --- | --- |
+| A task may name an admitted capability instead of a seat, resolved once at acceptance before any worker launches. | [Capability selection](#capability-selection) |
+| Each task is shared (the default) or worktree isolated, and multiple shared writable tasks in the same dependency layer are refused. | [Isolation and concurrency](#isolation-and-concurrency) |
+| When any task requests worktree isolation, the request pins a clean 40-character Git HEAD revision at acceptance. | [Base revision pin](#base-revision-pin) |
+| Batch execution checks all isolated paths up front and prepares dependent checkouts after their prerequisites succeed. | [Per-task worktrees](#per-task-worktrees) |
+| Setting `verify` to true runs the repository's required tests after local workers exit and their isolated worktrees settle. | [Coordinator verification](#coordinator-verification) |
+| An explicit integrate command merges retained candidate commits in order onto a new integration branch without touching the caller checkout. | [Integration](#integration) |
+| Removing a per-task worktree is an explicit final step that refuses to delete a checkout holding the only copy of work. | [Disposal](#disposal) |
+| The adapter builds assignments by topological layer and permits at most one worker invocation per task. | [Execution and retries](#execution-and-retries) |
+| Optional synthesis runs one call on its declared seat after tasks settle and never changes a task outcome. | [Synthesis](#synthesis) |
+| An explicit cancel command requests cancellation for selected tasks and records cancel intent separately from the worker outcome. | [Cancellation](#cancellation) |
+
 ## Capability selection
 
 A task may name an admitted capability instead of a seat:
@@ -213,22 +228,27 @@ the request marker never dirties the base.
 
 ## Per-task worktrees
 
-`brigade.run_batch_workspace` reserves, creates and validates one checkout per
-isolated task, and batch execution uses it before any worker is submitted:
+Before creating any checkout, Brigade checks the batch's pinned source, every
+isolated task's planned path, and whether each unbound path is available. A
+source refusal or a failed path check for a dependent task stops the batch
+before the first worker starts. A failed path check for a prerequisite-free
+task is reported on that task unless cancellation was already journaled.
+Eligible workers in its wave can still run.
 
-- Before any worker is submitted, and in plan order, each isolated task is
-  prepared. A task whose journal already records a binding replays it: the path
-  is recomputed, the binding is rebuilt, the digests must match, and the
-  checkout is validated before reuse. A task without one is checked for overlap,
-  reserved, created at the pinned base, validated, and recorded as a
-  `task.workspace-bound` fact. A task whose journal already shows an attempt is
-  left to the existing relaunch fence and gets no checkout at all.
+- Brigade prepares prerequisite-free checkouts before submitting workers. At the
+  start of each later stage it prepares a dependent task's checkout only after
+  all of that task's prerequisites have completed successfully.
+- For a new binding, Brigade reserves the path, creates the checkout at the
+  pinned base, validates it and records a `task.workspace-bound` fact. For a
+  recorded binding it recomputes the path and validates the checkout and
+  recorded digests before reuse. The existing relaunch fence handles tasks
+  that already have an attempt.
 - Immediately before each launch the checkout is validated again, including a
   pristine status. A file that appeared between creation and launch refuses that
   task.
-- A workspace refusal refuses only its own task: the closed code is reported at
-  the launch fence, its journal state is untouched, and nothing launches for it.
-  No refusal deletes or repairs anything.
+- A task-level checkout refusal reports its code and reason at the launch
+  fence. Without a cancellation request, the task stays queued and
+  attempt-free. Brigade leaves existing checkouts and files in place.
 - Each task checkout holds its own run lock from creation through worker exit,
   so `brigade runs prune-worktrees` skips a live task worktree. A `brigade` run
   started inside a task checkout while the batch holds that lock waits or
@@ -515,11 +535,10 @@ never touched or checked out, and Brigade never merges the new ref into another
 branch, pushes it, or publishes it. Inspect it with `git log <ref>` and take it
 yourself with `git merge <ref>`; the human output names both commands.
 
-`--check` runs every precondition and every quarantined merge, then stops: it
-writes no ref, no record and no journal fact. The merges it runs still leave
-unreachable objects in the object store, which a normal `git gc` removes. The
-command holds the caller workspace's run lock for its whole duration in either
-mode, so a live batch refuses it with `target-busy`.
+`--check` runs the preconditions, quarantined merges and merged-tree verification
+in disposable state. It leaves the caller's object store, refs, record and
+journal unchanged. The command holds the caller workspace's run lock for its
+whole duration in either mode, so a live batch refuses it with `target-busy`.
 
 Preconditions are checked before anything is written. Every named task must be
 terminal, unique, and accepted by the run. Its artifact sidecar must exist, be a
@@ -535,7 +554,7 @@ that base.
 
 A repository can define a merge driver in its config, and a tracked
 `.gitattributes` can name one. A worker can write either, so every merge runs in
-a temporary bare repository created under the batch run directory, with its own
+a temporary bare repository with its own
 empty config. With no driver definition to resolve, any attribute naming one
 falls back to Git's builtin text merge, and with no hook path no hook can run.
 `merge-tree --write-tree --name-only -z` (Git 2.38 or newer) merges each
@@ -544,13 +563,11 @@ whole integration and names the tasks merged so far and at most 50 conflicted
 paths, decoded leniently, so a path that is not valid UTF-8 still reports as a
 conflict. Nothing is partially integrated.
 
-Merges read and write the caller repository's object store directly through
-`GIT_OBJECT_DIRECTORY`, so the final commit is already in place when the merge
-finishes. Object transfer from quarantine uses no Git transport at all: no
-remote, no URL, and no transport or credential helper is resolved, so
-`url.*.insteadOf` rewrites, `core.sshCommand` and `core.fsmonitor` in the
-caller's config cannot run, and hooks stay pinned to the null device. The
-caller's branch is then created with an absent-ref compare-and-swap
+Check mode uses a private object store with the caller's as a Git alternate.
+Write mode puts new objects directly in the caller's store through
+`GIT_OBJECT_DIRECTORY`. This uses no Git transport, remote, URL, or helper.
+Hooks stay pinned to the null device. After verification passes, Brigade
+creates the integration branch with an absent-ref compare-and-swap
 (`git update-ref <ref> <commit> <zero>`), so an existing ref is never moved or
 replaced. The quarantine directory is removed afterwards; unreachable objects
 from a refused or superseded integration stay in the object store and are
@@ -560,18 +577,35 @@ Every commit Brigade writes here is stamped with the pinned base commit's
 timestamp rather than the current time, so the same selection over the same base
 always produces the same commit. That is what makes a crash repairable.
 
+### Merged-tree verification
+
+Both modes require a fresh passing coordinator receipt for the exact merged
+Git tree. Brigade takes the verification planner and runner configuration from
+the batch's pinned base and runs the selected checks on a disposable checkout
+using the batch verification sandbox. Each mode refuses if the receipt is
+missing, mismatches the tree or commit, or records a failure. A missing sandbox,
+missing planner, or plan requiring full CI also refuses. Component receipts
+cover their individual task trees. Brigade rechecks the selected tips and the
+result ref after verification. The absent-ref compare-and-swap protects branch
+creation. Other Git processes can still change refs.
+
 ### Recording and recovery
 
-The run directory gets one exclusive
-`batch-integration-<integration_id>.json` record, written *before* the ref is
-created, then the ref, then one `task.integrated` fact per task, in order.
-Rerunning the same command is the repair path for either crash window: a record
-whose ref is missing creates the ref, a ref that already holds the expected
-deterministic commit is recognized as this integration's own ref and gets its
-record and facts, and an already complete integration reports
-`already-integrated` and writes nothing. A record that does not match the
-selection, or a ref that later holds another commit, refuses with
-`ref-conflict` instead of rewriting anything.
+Brigade saves the coordinator receipt as a private file under the run directory,
+then writes `batch-integration-<integration_id>.json` with the receipt's filename
+and canonical SHA-256 digest. It creates the ref after both files are durable,
+then writes one `task.integrated` fact per task in order. The saved receipt
+contains the verifier results and summaries. Scratch checkout and log files
+are removed.
+Rerunning the same command recomputes and verifies the deterministic merge
+before reporting success or repairing anything. A record with a missing ref
+restores it, a matching ref with no record gets its record and facts, and a
+complete integration reports `already-integrated`. A write-mode rerun upgrades
+a legacy record with a receipt binding after passing verification. A record
+with a receipt binding requires that evidence to remain readable and match
+the binding. A mismatched record or bound receipt refuses with
+`record-conflict`. A recorded ref that holds another commit refuses with
+`ref-conflict`.
 
 ### Refusal codes
 
@@ -595,12 +629,16 @@ selection, or a ref that later holds another commit, refuses with
 | `ref-conflict` | A recorded or expected ref now holds another commit |
 | `record-conflict` | An existing integration record does not match this selection |
 | `git-failed` | A Git read or write, or the quarantine cleanup, failed |
+| `verification-failed` | The verifier failed, or its receipt does not match the merged tree and commit |
+| `verification-unavailable` | The coordinator could not obtain a receipt |
 
 JSON output uses `brigade.runs_tasks_integrate.v1`, with `run_id`,
 `request_id`, `check`, `status` (`created`, `checked`, `already-integrated`),
-`base_sha`, `integration_id`, `ref`, `integration_commit`, `task_ids`,
-`candidate_commits`, and `refusal` (`null` on success). Human refusals print
-`error: <code>: <detail>` to stderr and exit 2.
+`base_sha`, `integration_id`, `ref`, `integration_commit`, `integration_tree`,
+`task_ids`, `candidate_commits`, and `refusal` (`null` on success). Write-mode
+success also includes `verification_receipt_sha256` for the saved receipt.
+Check mode discards its fresh receipt. Verification refusals include
+`integration_tree` and exit 2.
 
 
 ## Disposal
@@ -1026,7 +1064,7 @@ intent then appears as `cancel.too_late: true` in `runs tasks show` and
 registered to that task and attempt, or requests interruption of that exact
 app-server turn. On Windows it uses each subprocess's existing Job Object to
 terminate the owned process tree. A worker or turn registering after the
-watcher wins is also cancelled.
+watcher wins is also canceled.
 
 Once the worker returns, Brigade collects partial worktree changes through
 the usual artifact collection path and records one `cancelled` observation.
@@ -1056,7 +1094,7 @@ a decided outcome for fail-fast, so unrelated tasks in later waves still run.
 Only a cancellation the batch's own watcher performed counts. A worker that
 reports `cancelled` on its own, with no cancel request, is a failure and still
 stops later waves.
-A task that `depends_on` a cancelled task never launches. The batch reports
+A task that `depends_on` a canceled task never launches. The batch reports
 it as `prerequisite-cancelled` and leaves it `queued` in the journal.
 
 An unknown task reports `unknown-task`, and a task that is already terminal

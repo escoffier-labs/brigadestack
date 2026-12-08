@@ -2,7 +2,7 @@
 
 This module is workspace plumbing only. It never launches a worker, appends a
 journal fact, or removes a directory. The batch executor calls it to prepare one
-checkout per isolated task before any launch (issue #2050).
+checkout per isolated task before that task launches.
 
 A per-task worktree promises separation between cooperative workers. It is not
 a security boundary: a worker with full filesystem access can still reach the
@@ -236,15 +236,28 @@ def registered_worktree_roots(repo_root: Path) -> list[Path]:
     return roots
 
 
-def check_disjoint(candidate: Path, repo_root: Path, other_paths: Iterable[Path] = ()) -> None:
+def check_disjoint(
+    candidate: Path,
+    repo_root: Path,
+    other_paths: Iterable[Path] = (),
+    *,
+    recorded: bool = False,
+    registered_roots: Iterable[Path] | None = None,
+) -> None:
     """Refuse a candidate that is not an isolated direct child of the cache root.
 
     Refuses when the candidate equals or sits below the caller repository, a
     registered worktree root, or another task's path, when the caller
     repository sits below the candidate, and when the candidate's parent is not
-    exactly the canonical cache root.
+    exactly the canonical cache root. A recorded checkout may match its own
+    registration; its binding must still be independently validated.
+    Layout preflight can share one registration snapshot. Checks during
+    reservation and creation use the current registrations.
     """
-    target = Path(candidate).expanduser().resolve()
+    try:
+        target = candidate.expanduser().resolve()
+    except (OSError, RuntimeError) as exc:
+        raise WorkspaceError(WORKSPACE_INVALID, "resolve") from exc
     repo = Path(repo_root).expanduser().resolve()
     root = cache_root()
     if target.parent != root:
@@ -253,13 +266,31 @@ def check_disjoint(candidate: Path, repo_root: Path, other_paths: Iterable[Path]
         raise WorkspaceError(WORKSPACE_OVERLAP, "repo-root")
     if _contains(target, repo):
         raise WorkspaceError(WORKSPACE_OVERLAP, "repo-root")
-    for worktree in registered_worktree_roots(repo):
+    roots = registered_worktree_roots(repo) if registered_roots is None else registered_roots
+    for worktree in roots:
+        if recorded and worktree == candidate == target:
+            continue
         if _contains(worktree, target) or _contains(target, worktree):
             raise WorkspaceError(WORKSPACE_OVERLAP, "registered-worktree")
     for other in other_paths:
-        resolved_other = Path(other).expanduser().resolve()
+        try:
+            resolved_other = other.expanduser().resolve()
+        except (OSError, RuntimeError) as exc:
+            raise WorkspaceError(WORKSPACE_INVALID, "resolve") from exc
         if _contains(resolved_other, target) or _contains(target, resolved_other):
             raise WorkspaceError(WORKSPACE_OVERLAP, "other-task")
+
+
+def check_available(path: Path) -> None:
+    """Check a prospective reservation without creating a directory or lock."""
+    for candidate, reason in ((path, "path"), (runguard.worktree_lock_dir(path), "reservation")):
+        try:
+            candidate.lstat()
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            raise WorkspaceError(WORKSPACE_UNAVAILABLE, reason) from exc
+        raise WorkspaceError(WORKSPACE_EXISTS, reason)
 
 
 def reserve(path: Path) -> Reservation:

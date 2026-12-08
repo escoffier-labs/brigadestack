@@ -12,13 +12,15 @@ working without the engine.
 from __future__ import annotations
 
 import configparser
+import os
 from pathlib import Path
 import re
+import shlex
+import subprocess
 import tomllib
-from typing import Any, Sequence
+from typing import Any, Iterable, Sequence
 
-from .. import component_bins, engine_paths, proc
-from . import helpers
+from .. import bounded_read, component_bins, engine_paths, proc
 
 DEFAULT_AFFECTED_DEPTH = 3
 # Soft cap on how many single-file candidate commands we surface.
@@ -35,7 +37,7 @@ def degraded_ranking(*, reason: str, changed_files: Sequence[str] | None = None)
     return {
         "degraded": True,
         "degraded_reason": reason,
-        "changed_files": _unique_strings(changed_files),
+        "changed_files": _unique_paths(changed_files),
         "missing_files": [],
         "depth": DEFAULT_AFFECTED_DEPTH,
         "attribution": _ATTRIBUTION,
@@ -45,14 +47,28 @@ def degraded_ranking(*, reason: str, changed_files: Sequence[str] | None = None)
 
 
 def collect_changed_files(target: Path, files: Sequence[str] | None = None) -> list[str]:
-    """Return repo-relative changed paths: explicit ``files`` or ``git diff --name-only HEAD``."""
+    """Return explicit paths or Git's staged, unstaged and nonignored untracked paths."""
     if files is not None:
-        return _unique_strings(files)
+        return _unique_paths(files)
     target = target.expanduser().resolve()
-    result = helpers._git(target, "diff", "--name-only", "HEAD")
-    if result.returncode != 0:
+    try:
+        result = subprocess.run(
+            ["git", "--no-optional-locks", "status", "--porcelain=v1", "-z", "--untracked-files=all", "--no-renames"],
+            cwd=target,
+            capture_output=True,
+            stdin=subprocess.DEVNULL,
+            timeout=30,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
         return []
-    return _unique_strings(result.stdout.splitlines())
+    if result.returncode != 0 or not result.stdout.endswith(b"\0"):
+        return []
+    # Disabling rename detection emits both paths as separate add/delete entries.
+    entries = result.stdout[:-1].split(b"\0")
+    if any(len(entry) < 4 or entry[2:3] != b" " for entry in entries):
+        return []
+    return _unique_paths([entry[3:].decode("utf-8", errors="surrogateescape") for entry in entries])
 
 
 def confidence_for_hops(min_hops: int) -> dict[str, Any]:
@@ -118,8 +134,8 @@ def rank_verification_candidates(
 
 
 def _ranking_from_affected_report(target: Path, report: dict[str, Any], *, depth: int) -> dict[str, Any]:
-    changed_files = _unique_strings(report.get("changed_files"))
-    missing_files = _unique_strings(report.get("missing_files"))
+    changed_files = _unique_paths(report.get("changed_files"))
+    missing_files = _unique_paths(report.get("missing_files"))
     attribution = report.get("attribution")
     if not isinstance(attribution, str) or not attribution.strip():
         attribution = _ATTRIBUTION
@@ -137,10 +153,9 @@ def _ranking_from_affected_report(target: Path, report: dict[str, Any], *, depth
     for row in affected_tests:
         if not isinstance(row, dict):
             continue
-        file_path = row.get("file_path") or row.get("path")
-        if not isinstance(file_path, str) or not file_path.strip():
+        path = row.get("file_path") or row.get("path")
+        if not isinstance(path, str) or not path or "\0" in path:
             continue
-        path = file_path.strip().replace("\\", "/")
         min_hops_raw = row.get("min_hops")
         try:
             min_hops = int(min_hops_raw) if min_hops_raw is not None else 0
@@ -148,7 +163,7 @@ def _ranking_from_affected_report(target: Path, report: dict[str, Any], *, depth
             min_hops = 0
         via = _unique_strings(row.get("via"))
         confidence = confidence_for_hops(min_hops)
-        command = f"{candidate_prefix} {path}".strip() if candidate_prefix else path
+        command = f"{candidate_prefix} {_quote_test_path(path)}" if candidate_prefix else path
         candidate = {
             "command": command,
             "test_path": path,
@@ -168,12 +183,20 @@ def _ranking_from_affected_report(target: Path, report: dict[str, Any], *, depth
     if len(candidates) > CANDIDATE_FILE_CAP:
         candidates = candidates[:CANDIDATE_FILE_CAP]
 
+    if candidates and candidate_prefix is None:
+        # Keep Go commands on individual candidates. A combined suggestion would
+        # also become a default planned command.
+        go_commands = _go_package_commands(target, (item["test_path"] for item in candidates))
+        for candidate in candidates:
+            path = candidate["test_path"]
+            if path in go_commands:
+                candidate["command"] = go_commands[path]
+
     suggested_command = None
     if candidates and combined_prefix:
         # Prefer a single combined command covering the highest-confidence tests.
-        limited = [str(item["test_path"]) for item in candidates]
-        joined = " ".join(limited)
-        suggested_command = f"{combined_prefix} {joined}".strip()
+        joined = " ".join(_quote_test_path(item["test_path"]) for item in candidates)
+        suggested_command = f"{combined_prefix} {joined}"
 
     return {
         "degraded": False,
@@ -194,6 +217,72 @@ def _candidate_rank_key(item: dict[str, Any]) -> tuple[float, int, str]:
         int(confidence.get("min_hops", 0)),
         str(item.get("test_path") or ""),
     )
+
+
+def _quote_test_path(path: str) -> str:
+    if path.startswith("-"):
+        path = f"./{path}"
+    quoted = shlex.quote(path)
+    if os.name == "nt" and quoted != path:
+        # Windows verify parsing removes one outer quote pair without POSIX escapes.
+        return f'"{path}"'
+    return quoted
+
+
+# Filename constraints recognized by Go's go/build package (knownOS and knownArch).
+_GO_PLATFORM_SUFFIXES = frozenset(
+    "aix android darwin dragonfly freebsd hurd illumos ios js linux nacl netbsd openbsd plan9 solaris wasip1 windows zos "
+    "386 amd64 amd64p32 arm armbe arm64 arm64be loong64 mips mipsle mips64 mips64le mips64p32 mips64p32le "
+    "ppc ppc64 ppc64le riscv riscv64 s390 s390x sparc sparc64 wasm".split()
+)
+
+
+def _go_test_has_unconditional_header(file: Path) -> bool:
+    stem = file.name.partition(".")[0].removesuffix("_test")
+    if "_" in stem and stem.rsplit("_", 1)[1] in _GO_PLATFORM_SUFFIXES:
+        return False
+    # Conservatively decline any build marker, even in a comment or string. Go
+    # trims Unicode whitespace before "+build", so match the literal anywhere.
+    # Files over the inspection budget keep their original path suggestion.
+    source = bounded_read.read_regular_file(file, max_bytes=64 * 1024, no_follow=True, require_stable=True).data
+    return source is not None and re.search(rb"//go:build|\+build", source) is None
+
+
+def _go_package_commands(target: Path, candidates: Iterable[str]) -> dict[str, str]:
+    """Return package selectors only for test paths in the target's root module."""
+    commands: dict[str, str] = {}
+    try:
+        module = target / "go.mod"
+        if not module.is_file() or module.is_symlink():
+            return {}
+        for directory in (target, *target.parents):
+            workspace = directory / "go.work"
+            if workspace.exists() or workspace.is_symlink():
+                return {}
+        for path in candidates:
+            parts = path.split("/")
+            if not path.endswith("_test.go") or any(
+                not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", part) or part.endswith(".") or "..." in part
+                for part in parts
+            ):
+                return {}
+            if {"vendor", "testdata"}.intersection(parts[:-1]):
+                return {}
+            file = target.joinpath(*parts)
+            if file.resolve(strict=True) != file or not file.is_file() or not _go_test_has_unconditional_header(file):
+                return {}
+            for directory in file.relative_to(target).parents:
+                if directory == Path("."):
+                    break
+                nested_module = target / directory / "go.mod"
+                if nested_module.exists() or nested_module.is_symlink():
+                    return {}
+            package = f"./{'/'.join(parts[:-1])}" if len(parts) > 1 else "."
+            commands[path] = f"go test {_quote_test_path(package)}"
+    except (OSError, RuntimeError):
+        # A stale index or unreadable path cannot establish module membership.
+        return {}
+    return commands
 
 
 def _verification_command_prefix(target: Path) -> str | None:
@@ -300,7 +389,7 @@ def _run_graphtrail_affected(
     files: Sequence[str],
     depth: int,
 ) -> dict[str, Any] | None:
-    argv = [binary, "--db", str(db_path), "affected", *files, "--depth", str(depth), "--json"]
+    argv = [binary, "--db", str(db_path), "affected", "--depth", str(depth), "--json", "--", *files]
     result = proc.run(argv, timeout=15.0, cwd=target)
     if result.code != 0:
         return None
@@ -308,6 +397,19 @@ def _run_graphtrail_affected(
     if isinstance(data, dict):
         return data
     return None
+
+
+def _unique_paths(value: object) -> list[str]:
+    paths = [value] if isinstance(value, str) else value
+    if not isinstance(paths, Sequence):
+        return []
+    return list(
+        dict.fromkeys(
+            path.replace("\\", "/") if os.name == "nt" else path
+            for path in paths
+            if isinstance(path, str) and path and "\0" not in path
+        )
+    )
 
 
 def _unique_strings(value: object) -> list[str]:

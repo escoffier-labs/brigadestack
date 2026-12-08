@@ -449,3 +449,23 @@ def test_apply_surfaces_a_hold_written_by_automatic_recovery(tmp_path, monkeypat
     assert result["recovery"][0]["phase"] == "operator_required"
     assert result["operator_recovery"] == [f"brigade memory care recover {saved[0]} --target ."]
     assert "operator_required=1" in fixes.summary(result)
+
+
+def test_rewrite_refuses_a_closing_fence_after_a_bare_carriage_return():
+    from brigade import memory_care_fixes as fixes
+
+    text = "---\nname: x\r---\nbody\n"
+    assert fixes.rewrite(text, {"fresh_until": "2027-01-30"}) is None
+
+
+def test_bare_carriage_return_before_the_closing_fence_is_refused_by_both_callers(tmp_path):
+    from brigade import memory_care_fixes as fixes
+
+    path = card(tmp_path, "missing-freshness")
+    before = path.read_bytes().replace(b"\n---\n", b"\r---\n", 1)
+    assert before != path.read_bytes()
+    path.write_bytes(before)
+    result = fixes.apply_fixes(tmp_path, care._config_or_default(tmp_path), today=TODAY)
+    assert result["applied"] == 0
+    assert path.read_bytes() == before
+    assert result["reasons"] == {"blocked": 1}

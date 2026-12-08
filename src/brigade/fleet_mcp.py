@@ -278,7 +278,7 @@ def _frame_directory(value: Any, key: str | None = None) -> Any:
 
 
 def _pause(seconds: float, cancel: mcp_server.RequestCancellation | None) -> bool:
-    """Wait out a backoff, ending early on cancellation; True means cancelled."""
+    """Wait out a backoff, ending early on cancellation; True means canceled."""
     if cancel is None:
         sleep(seconds)
         return False

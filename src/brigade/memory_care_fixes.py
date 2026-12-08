@@ -10,9 +10,21 @@ from typing import Any
 
 from . import memory_archive, memory_cmd as care, memory_care_journal as journal
 
+from .memory_care_frontmatter import is_comment_start, write_fields
+from .memory_care_dates import (
+    FRESHNESS_KEYS,
+    LEGACY_REVIEW_DATE_KEYS,
+    _frontmatter_value,
+    _parse_date,
+    derive_freshness,
+    first_review_date,
+    freshness_blocker,
+    has_malformed_review_date,
+)
+
 # Every scanner kind has an explicit disposition; unknown kinds also fail closed.
 FIX_POLICY = {
-    "missing-freshness": (True, "Derived from the recorded review date and configured interval."),
+    "missing-freshness": (True, "Derived from the recorded review or creation date and configured interval."),
     "missing-reviewed": (True, "Records only the last commit date or modification time outside Git."),
     "missing-index-link": (False, "A dead link needs a separate removal decision."),
     "stale": (False, "Requires retirement or evidence judgment."),
@@ -85,8 +97,8 @@ def plain_frontmatter(text: str) -> dict[str, str]:
     meta: dict[str, str] = {}
     seen: set[str] = set()
     aliases = (
-        {"last_reviewed", "last_reviewed_at", "reviewed_at"},
-        {"fresh_until", "freshness_until", "expires", "expires_at"},
+        set(LEGACY_REVIEW_DATE_KEYS),
+        set(FRESHNESS_KEYS),
     )
     for line in lines[1 : lines.index("---", 1)]:
         # Other readers split on every line boundary character, not only on a newline.
@@ -116,7 +128,7 @@ def plain_frontmatter(text: str) -> dict[str, str]:
                         index += 2
                         continue
                     quote = ""
-            elif char == "#" and (index == 0 or value[index - 1].isspace()):
+            elif char == "#" and is_comment_start(value, index):
                 value = value[:index].rstrip()
                 break
             elif char in "\"'" and (index == 0 or (stack and value[:index].rstrip()[-1:] in "[,{:")):
@@ -137,6 +149,21 @@ def plain_frontmatter(text: str) -> dict[str, str]:
             raise FixRefused("frontmatter-refused")
         meta[lowered] = value.strip().strip("'\"")
     return meta
+
+
+def rewrite(text: str, fields: dict[str, str]) -> str | None:
+    """The card text with ``fields`` written, keeping its BOM and newline style.
+
+    An existing empty or malformed key line is replaced in place and a new key is
+    inserted before the closing fence. None means the card cannot take the write
+    without a second line for a key it already has.
+    """
+    newline = "\r\n" if "\r\n" in text else "\n"
+    lines = text.split(newline)
+    # A closing fence that still carries a carriage return is not a fence line here.
+    closing = lines.index("---", 1) if "---" in lines[1:] else None
+    updated = write_fields(lines, closing, fields)
+    return None if updated is None else newline.join(updated)
 
 
 def plan_context(target: Path, config: care.MemoryCareConfig) -> tuple[set[str], bool | None]:
@@ -189,8 +216,6 @@ def prepare(
     context: tuple[set[str], bool | None] | None = None,
     undone_index: UndoneFixIndex | None = None,
 ) -> dict[str, Any]:
-    from .memory_care_plan import derived_fresh_until
-
     rel = str(item["card_file"])
     kind = str(item["issue_type"])
     if kind not in AUTO_FIXES:
@@ -222,18 +247,27 @@ def prepare(
         raise FixRefused("frontmatter-refused")
     result: dict[str, Any] = {"content_digest": digest, "candidate_fields": {}, "source": "derived", "before": before}
     if kind == "missing-reviewed":
-        if any(key in meta for key in ("last_reviewed", "last_reviewed_at", "reviewed_at")):
+        if has_malformed_review_date(meta):
+            raise FixRefused("requires-operator-freshness-date")
+        if first_review_date(meta) is not None:
             raise FixRefused("already-present")
         value, result["source"] = review_date(target, rel, today, inside_git=inside_git)
         result["candidate_fields"] = {"last_reviewed": value}
     elif kind == "missing-freshness":
-        if any(key in meta for key in ("fresh_until", "freshness_until", "expires", "expires_at")):
-            raise FixRefused("already-present")
-        reviewed = care._parse_date(care._frontmatter_value(meta, "last_reviewed", "last_reviewed_at", "reviewed_at"))
-        fresh = derived_fresh_until(reviewed, config.stale_after_days) if reviewed else None
+        present = _frontmatter_value(meta, *FRESHNESS_KEYS)
+        if present is not None:
+            # A date is already there. Anything else is the operator's own text, so it is never replaced.
+            raise FixRefused(
+                "already-present" if _parse_date(present) is not None else "requires-operator-freshness-date"
+            )
+        fresh, source = derive_freshness(meta, config, strict=True)
         if fresh is None:
-            raise FixRefused("freshness-date-not-representable" if reviewed else "requires-operator-freshness-date")
+            raise FixRefused(freshness_blocker(fresh, source))
         result["candidate_fields"] = {"fresh_until": fresh}
+        result["source"] = source
+    # An empty key is filled in place. A key spelled in another case cannot be.
+    if rewrite(text, result["candidate_fields"]) is None:
+        raise FixRefused("already-present")
     return result
 
 
@@ -297,12 +331,20 @@ def apply_fixes(
                 )
             before = prepared[0][1]["before"]
             fields = {k: v for _, p in prepared for k, v in p["candidate_fields"].items()}
-            # Insert only: preserve the BOM, every existing byte, and the physical newline style.
-            newline = b"\r\n" if b"\r\n" in before else b"\n"
-            lines = before.split(newline)
-            closing = lines.index(b"---", 1)
-            additions = [f"{key}: {value}".encode("utf-8") for key, value in fields.items()]
-            after = newline.join(lines[:closing] + additions + lines[closing:])
+            if "last_reviewed" in fields and "fresh_until" in fields:
+                fresh, source = derive_freshness({"last_reviewed": fields["last_reviewed"]}, config)
+                if fresh is None:
+                    raise FixRefused(freshness_blocker(fresh, source))
+                fields["fresh_until"] = fresh
+                for item, repair in prepared:
+                    if item["issue_type"] == "missing-freshness":
+                        repair["source"] = source
+            # Replace an empty or malformed key line in place, or insert a new key before the closing
+            # fence. Keep the BOM, every other byte, and the physical newline style.
+            rewritten = rewrite(before.decode("utf-8"), fields)
+            if rewritten is None:
+                raise FixRefused("already-present")
+            after = rewritten.encode("utf-8")
             changes = [journal.Change(rel, before, after)]
             reason = ",".join(i["issue_type"] + ":" + p["source"] for i, p in prepared)
             if not dry_run:

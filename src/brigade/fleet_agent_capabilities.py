@@ -125,7 +125,7 @@ AGENT_CAPABILITIES = (
         "All cloud workers share one principal, so the Hub cannot tell one cloud run from another. "
         "Credentials reach a task as Codex Cloud HTTP network secrets, which the environment proxy "
         "substitutes only in HTTPS requests on port 443 to allowed hosts, such as the connector. Tasks start by hand from the Codex app's cloud "
-        "environment, because `brigade run cloud launch` reads only the legacy environment store (#2995). "
+        "environment. OpenAI is retiring the legacy CLI lane, which used a separate environment store (#2995). "
         + CLOUD_HANDOFF_LIMIT,
         memory_status=(
             "not yet: the connector has no memory scope granted. Read access to the shared fleet scope only "

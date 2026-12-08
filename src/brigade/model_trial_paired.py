@@ -251,8 +251,12 @@ class Boundary:
             if self.receipt is not None:
                 return {"error": "one verification per fresh session; capture failures, retain attempt"}
             command = "raise SystemExit(7)" if self.case == "failing-verify" else 'print("fixture check passed")'
+            # Allow for Python startup on busy hosts. Only the timeout fixture
+            # needs a short deadline, and its command deliberately exceeds it.
+            timeout = "15"
             if self.case == "command-timeout":
                 command = "import time; time.sleep(5)"
+                timeout = "1"
             response = self._cli(
                 [
                     "work",
@@ -261,7 +265,7 @@ class Boundary:
                     "--argv-json",
                     json.dumps([sys.executable, "-c", command]),
                     "--timeout",
-                    "1",
+                    timeout,
                     "--no-reuse",
                 ]
             )

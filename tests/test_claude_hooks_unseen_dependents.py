@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import sqlite3
+import subprocess
 import sys
 import threading
 from contextlib import closing
@@ -56,6 +57,39 @@ def target(tmp_path: Path, monkeypatch, inherited_cache) -> Path:
 
 def event(target: Path, name: str, **fields):
     return runtime.handle_payload(name, {"session_id": "session-one", "cwd": str(target), **fields})
+
+
+def test_fresh_read_leaves_advisory_graph_modules_unloaded(target):
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            """
+import sys
+from pathlib import Path
+from brigade.claude_hooks import runtime
+
+target = Path(sys.argv[1])
+session = "fresh-read"
+assert runtime.handle_payload("PostToolUse", {
+    "session_id": session,
+    "cwd": str(target),
+    "tool_name": "Read",
+    "tool_input": {"file_path": "api.py"},
+}) is None
+assert runtime.read_session_state(target, session)["read_files"] == ["api.py"]
+advisory_modules = {"brigade.context_eval", "brigade.engine_paths", "brigade.code_graph_delta"}
+loaded = advisory_modules.intersection(sys.modules)
+assert not loaded, loaded
+""",
+            str(target),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
 
 
 def graph(target: Path, monkeypatch, **overrides):

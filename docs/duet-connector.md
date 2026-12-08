@@ -115,7 +115,7 @@ and were not tested, except the lines marked "Observed".
   any web page, has no check interval, and ends with the session. Duet says
   watching a real page therefore takes a scheduled routine that fetches it.
 - Approval: Duet reports that it reads, searches and drafts without asking, and
-  that sending or replying as the user, paying, booking, deleting, cancelling,
+  that sending or replying as the user, paying, booking, deleting, canceling,
   sharing files, inviting people, sign-in codes and accepting terms always need
   the user's OK. It reports that trades, moving money at a bank and typing
   passwords or card numbers are off limits even with an OK.

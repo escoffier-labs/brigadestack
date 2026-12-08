@@ -26,7 +26,7 @@ from typing import Any, NotRequired, TypedDict
 from urllib.parse import quote
 from uuid import uuid4
 
-from . import bug_io, cloud_tracker, dirfd, fleet_client, localio, proc
+from . import bug_io, cloud_tracker, codex_cloud_capability, dirfd, fleet_client, localio, proc
 from .cloud_observation import PageReport
 from .inbox_lock import InboxLockTimeout, held_file_lock
 from .isolated_exec import trusted_cwd
@@ -53,10 +53,6 @@ MAX_CONSECUTIVE_HUB_UNAVAILABLE_RENEWS = 3
 # Live canary: first status after submit/bind can be unknown nonzero
 # propagation; two retries at POLL_INTERVAL covers the observed ~30s recovery.
 MAX_TRANSIENT_STATUS_RETRIES = 2
-_AUTH_FAILURE_RE = re.compile(
-    r"(?:\bnot (?:logged|signed) in\b|\bsign[- ]?in\b|\bauthentication\b|\bunauthorized\b|\b401\b)",
-    re.IGNORECASE,
-)
 
 
 @dataclass(frozen=True)
@@ -67,6 +63,7 @@ class ListTasksResult:
     ok: bool = True
     reason: str | None = None
     complete: bool = True
+    capability_failed: bool = False
 
 
 class CodexCloudConfigError(ValueError):
@@ -654,8 +651,8 @@ def reconcile_launches(target: Path, *, now: datetime | None = None) -> list[dic
 
 def launch_task(prompt: str, *, target: Path, repo: str, label: str, branch: str | None = None) -> dict[str, Any]:
     """Submit one task from stdin and bind its Codex provider lease."""
-    from . import cloud_tracker
-
+    if reason := codex_cloud_capability.probe(cwd=target):
+        return {"ok": False, "reason": reason, "detail": codex_cloud_capability.failure_detail(reason)}
     try:
         hub_configured = require_hub_lease_storage()
     except OSError:
@@ -757,6 +754,8 @@ def recover_registered_launch(
     if not tagged and check_title and any(not row.get("launch_candidate_id") for row in pending):
         if parse_task_id(task_id) != task_id:
             raise ValueError("invalid Codex Cloud task ID")
+        if reason := codex_cloud_capability.probe(cwd=target):
+            raise RuntimeError(codex_cloud_capability.failure_detail(reason))
         result = proc.run(["codex", "cloud", "status", task_id], cwd=target, timeout=DEFAULT_LIST_TIMEOUT)
         first_line = result.stdout.partition("\n")[0]
         if result.code not in (0, 1) or _verified_status(first_line) is None:
@@ -890,11 +889,15 @@ class LeaseSyncResult(TypedDict):
     errors: int
     skipped: int
     reason: NotRequired[str]
+    detail: NotRequired[str]
 
 
 def sync_leases(target: Path) -> LeaseSyncResult:
     """Renew or release live Codex leases held by this workspace."""
     counts: LeaseSyncResult = {"renewed": 0, "released": 0, "errors": 0, "skipped": 0}
+    deadline = time.monotonic() + LEASE_SYNC_BUDGET_SECONDS
+    if reason := codex_cloud_capability.probe(cwd=trusted_cwd()):
+        return {**counts, "errors": 1, "reason": reason, "detail": codex_cloud_capability.failure_detail(reason)}
     holders = {
         entry["task_id"]: entry["lease_holder"]
         for entry in cloud_tracker.load_registry(target)["entries"]
@@ -908,7 +911,7 @@ def sync_leases(target: Path) -> LeaseSyncResult:
     lock_path = cloud_tracker.registry_path(target).with_name("codex-sync.lock")
     try:
         with held_file_lock(lock_path, deadline_seconds=0):
-            return _sync_locked_leases(holders, counts)
+            return _sync_locked_leases(holders, counts, deadline)
     except InboxLockTimeout:
         counts["skipped"] = 1
         counts["reason"] = "already-running"
@@ -924,13 +927,12 @@ def _sync_budget_exceeded(counts: LeaseSyncResult) -> LeaseSyncResult:
     return counts
 
 
-def _sync_locked_leases(holders: dict[str, str], counts: LeaseSyncResult) -> LeaseSyncResult:
+def _sync_locked_leases(holders: dict[str, str], counts: LeaseSyncResult, deadline: float) -> LeaseSyncResult:
     node_id = fleet_client.resolve_node_id()
     if not fleet_client._node_id_is_claimable(node_id):  # noqa: SLF001 - use the same identity rule as cloud mutations
         counts["errors"] += 1
         counts["reason"] = "no-identity"
         return counts
-    deadline = time.monotonic() + LEASE_SYNC_BUDGET_SECONDS
     try:
         codex_leases = [lease for lease in fleet_client.fetch_cloud()["leases"] if lease.get("provider") == "codex"]
     except fleet_client.FleetClientError:
@@ -971,9 +973,8 @@ def _sync_locked_leases(holders: dict[str, str], counts: LeaseSyncResult) -> Lea
             return _sync_budget_exceeded(counts)
         if (
             result is None
-            or result.code != 0
-            or result.timed_out
-            or _AUTH_FAILURE_RE.search(result.stdout + "\n" + result.stderr)
+            or codex_cloud_capability.failed_output(result)
+            or codex_cloud_capability.auth_failure(result.stdout + "\n" + result.stderr)
         ):
             counts["errors"] += 1
             continue
@@ -1203,9 +1204,17 @@ def doctor(
     except CodexCloudConfigError:
         configured = False
         audit = None
+    reason = codex_cloud_capability.probe(cwd=target)
     return {
-        "ok": configured,
+        "ok": configured and reason is None,
         "environment_configured": configured,
+        **(
+            {"reason": reason, "detail": codex_cloud_capability.failure_detail(reason)}
+            if reason
+            else {}
+            if configured
+            else {"reason": "environment-unconfigured"}
+        ),
         "provider": "codex-cloud",
         "selector": selector,
         **(audit or {}),
@@ -1223,13 +1232,15 @@ def canary(
     try:
         env_id = resolve_environment_id(selector, target=target, environ=mapping)
     except CodexCloudConfigError:
+        reason = codex_cloud_capability.probe(cwd=target)
         return {
             "ok": False,
             "environment_configured": False,
             "task_count": 0,
             "apply": False,
             "selector": selector,
-            "reason": "environment-unconfigured",
+            "reason": reason or "environment-unconfigured",
+            **({"detail": codex_cloud_capability.failure_detail(reason)} if reason else {}),
         }
     inventory = list_tasks(cwd=target)
     audit = environment_audit_ref(selector, env_id)
@@ -1238,11 +1249,16 @@ def canary(
         return {
             "ok": False,
             "environment_configured": True,
-            "task_count": 0,
+            "task_count": len(inventory.tasks),
             "apply": False,
             "selector": selector,
             "environment_seen": environment_seen,
             "reason": inventory.reason,
+            **(
+                {"detail": codex_cloud_capability.UNAVAILABLE_DETAIL}
+                if inventory.reason == codex_cloud_capability.UNAVAILABLE
+                else {}
+            ),
             **audit,
         }
     report: dict[str, Any] = {
@@ -1274,19 +1290,6 @@ def _environment_id(task: dict[str, Any]) -> str | None:
     return None
 
 
-def _classify_list_failure(result: proc.Result) -> str:
-    if result.code == 127:
-        return "provider-missing"
-    if result.code == 126:
-        return "provider-unavailable"
-    if result.code == 124:
-        return "provider-timeout"
-    combined = "\n".join(part for part in (result.stderr, result.stdout) if part).strip()
-    if result.code != 0 and _AUTH_FAILURE_RE.search(combined):
-        return "auth-failure"
-    return "provider-error"
-
-
 def list_tasks(
     *,
     max_items: int | None = DEFAULT_MAX_ITEMS,
@@ -1312,6 +1315,11 @@ def list_tasks(
     item_cap = max(0, min(max_items, DEFAULT_MAX_ITEMS)) if max_items is not None else None
     page_cap = max(1, min(max_pages, MAX_LIST_PAGES)) if max_pages is not None else None
     sanitized: list[dict[str, Any]] = []
+    if item_cap == 0:
+        return ListTasksResult(sanitized, complete=False)
+    probe_timeout = command_timeout if deadline is None else min(command_timeout, deadline - time.monotonic())
+    if reason := codex_cloud_capability.probe(cwd=cwd, timeout=probe_timeout, process_registry=process_registry):
+        return ListTasksResult(sanitized, ok=False, reason=reason, complete=False, capability_failed=True)
     cursor: str | None = None
     seen_cursors: set[str] = set()
     seen_task_ids: set[str] = set()
@@ -1329,14 +1337,20 @@ def list_tasks(
         argv = ["codex", "cloud", "list", "--json", "--limit", str(limit)]
         if cursor is not None:
             argv += ["--cursor", cursor]
-        if process_registry is None:
-            result = proc.run(argv, timeout=timeout, cwd=cwd)
-        else:
-            result = proc.run(argv, timeout=timeout, cwd=cwd, process_registry=process_registry)
+        try:
+            if process_registry is None:
+                result = proc.run(argv, timeout=timeout, cwd=cwd)
+            else:
+                result = proc.run(argv, timeout=timeout, cwd=cwd, process_registry=process_registry)
+        except TimeoutError:
+            return ListTasksResult(sanitized, ok=False, reason="provider-timeout", complete=False)
+        except OSError:
+            return ListTasksResult(sanitized, ok=False, reason="provider-error", complete=False)
         if deadline is not None and time.monotonic() >= deadline:
             return ListTasksResult(sanitized, ok=False, reason="provider-timeout", complete=False)
-        if result.code != 0:
-            return ListTasksResult(sanitized, ok=False, reason=_classify_list_failure(result), complete=False)
+        if codex_cloud_capability.failed_output(result):
+            reason = codex_cloud_capability.failure_reason(result)
+            return ListTasksResult(sanitized, ok=False, reason=reason, complete=False)
         try:
             data = json.loads((result.stdout or "").strip())
         except json.JSONDecodeError:
@@ -1434,6 +1448,18 @@ def run_cloud_task(
             cloud_environment=environment_audit,
         )
 
+    help_started = clock()
+    reason = codex_cloud_capability.probe(cwd=cwd, timeout=timeout, process_registry=process_registry)
+    # Help shares the submission and polling budget.
+    timeout -= clock() - help_started
+    if timeout <= 0:
+        reason = "provider-timeout"
+    if reason:
+        return fail_result(
+            codex_cloud_capability.failure_detail(reason),
+            failure_kind=reason,
+            timed_out=reason == "provider-timeout",
+        )
     try:
         hub_configured = _hub_configured()
     except Exception:  # noqa: BLE001 - configuration uncertainty must fail closed
@@ -1594,7 +1620,7 @@ def run_cloud_task(
                 task_id=task_id,
                 text="",
             )
-        if st.code != 0 and _AUTH_FAILURE_RE.search(status_text):
+        if st.code != 0 and codex_cloud_capability.auth_failure(status_text):
             if hub_configured:
                 return AgentResult(
                     text="",
@@ -1707,20 +1733,28 @@ def run_cloud_task(
             cloud_environment=environment_audit,
         )
 
-    diff = run_command(
-        ["codex", "cloud", "diff", task_id],
-        command_timeout=min(DIFF_TIMEOUT, remaining(floor=30.0)),
-    )
-    parts = [f"codex cloud task {task_id} [{status_word}]", status_text]
-    if diff.code == 124:
-        return timeout_result(
-            "cloud diff timed out",
-            task_id=task_id,
-            text="",
+    try:
+        diff = run_command(
+            ["codex", "cloud", "diff", task_id],
+            command_timeout=min(DIFF_TIMEOUT, remaining(floor=30.0)),
         )
-    if diff.code != 0:
-        parts.append("WARNING: cloud diff failed")
-    elif diff.stdout.strip():
+    except (OSError, RuntimeError):
+        diff = None
+    if diff is None or codex_cloud_capability.failed_output(diff):
+        timed_out = diff is not None and (diff.timed_out or diff.code == 124)
+        return AgentResult(
+            text="",
+            ok=False,
+            detail="cloud diff timed out" if timed_out else "cloud diff failed",
+            thread_id=task_id,
+            status=status_word or "",
+            failure_phase="postflight",
+            failure_kind="timeout" if timed_out else "diff-failed",
+            timed_out=timed_out,
+            cloud_environment=environment_audit,
+        )
+    parts = [f"codex cloud task {task_id} [{status_word}]", status_text]
+    if diff.stdout.strip():
         parts += [
             f"Unified diff (NOT applied locally; apply with `codex cloud apply {task_id}`):",
             diff.stdout.strip()[:DIFF_CAP],

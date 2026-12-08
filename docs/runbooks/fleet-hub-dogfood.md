@@ -374,6 +374,7 @@ backfill covers every live card, then `hybrid`. BM25 answers in the meantime.
   proxied to an upstream that is already shutting down. `mixed` signals the
   main process first and the rest of the cgroup after its `TimeoutStopSec`
   grace period, leaving room for the 25 s drain and 10 s upstream stop above.
+  This also applies to units whose main process is `brigade fleet serve --engine rust`.
   The units this recipe ships run Docker Compose, the watchdog script or the
   backup job, so none of them needs this setting.
 - Fence the hub with `touch hub.fenced && docker compose stop hub front` in

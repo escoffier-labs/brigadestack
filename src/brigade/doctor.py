@@ -20,18 +20,17 @@ from .budgets import (
 from . import config, engine_paths, localio, memory_read_recorder_doctor, publish_doctor
 from . import doctor_instruction_chain as codex_chain
 from .selection import WRITER_INBOXES
-from .station import DoctorContext
+from .station import CheckResult, CheckScope, CheckStatus, DoctorContext
 
-CheckResult = Tuple[str, str, str]  # (status, name, detail)
-ScopedCheckResult = Tuple[str, str, str, str]  # (status, name, detail, scope)
-OK = "OK"
-WARN = "WARN"
-FAIL = "FAIL"
-MANUAL = "MANUAL"
-INFO = "INFO"
-SCOPE_TARGET = "target"
-SCOPE_OPERATOR = "operator"
-ACTIONABLE_STATUSES = frozenset({FAIL, WARN, MANUAL})
+ScopedCheckResult = Tuple[CheckStatus, str, str, CheckScope]  # (status, name, detail, scope)
+OK: CheckStatus = "OK"
+WARN: CheckStatus = "WARN"
+FAIL: CheckStatus = "FAIL"
+MANUAL: CheckStatus = "MANUAL"
+INFO: CheckStatus = "INFO"
+SCOPE_TARGET: CheckScope = "target"
+SCOPE_OPERATOR: CheckScope = "operator"
+ACTIONABLE_STATUSES: frozenset[CheckStatus] = frozenset({FAIL, WARN, MANUAL})
 WINDOWS_FOREGROUND_SYNC_CHECK = "Windows foreground graph sync"
 ADAPTER_CHECK_PREFIX = "adapter: "
 # Wired workspaces with no ledger append for this many days are dormant (#734).
@@ -43,18 +42,18 @@ def _adapter_check_name(name: str) -> str:
     return f"{ADAPTER_CHECK_PREFIX}{name}"
 
 
-def _scoped_check(status: str, name: str, detail: str, scope: str = SCOPE_TARGET) -> ScopedCheckResult:
+def _scoped_check(status: CheckStatus, name: str, detail: str, scope: CheckScope = SCOPE_TARGET) -> ScopedCheckResult:
     return (status, name, detail, scope)
 
 
-def _operator_check(status: str, name: str, detail: str) -> ScopedCheckResult:
+def _operator_check(status: CheckStatus, name: str, detail: str) -> ScopedCheckResult:
     return _scoped_check(status, name, detail, SCOPE_OPERATOR)
 
 
 def _normalize_scoped_check(
     check: CheckResult | ScopedCheckResult,
     *,
-    default_scope: str = SCOPE_TARGET,
+    default_scope: CheckScope = SCOPE_TARGET,
 ) -> ScopedCheckResult:
     if len(check) == 4:
         return check  # type: ignore[return-value]
@@ -62,7 +61,7 @@ def _normalize_scoped_check(
     return _scoped_check(status, name, detail, default_scope)
 
 
-def _check_scope(check: CheckResult | ScopedCheckResult) -> str:
+def _check_scope(check: CheckResult | ScopedCheckResult) -> CheckScope:
     return check[3] if len(check) == 4 else SCOPE_TARGET
 
 

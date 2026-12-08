@@ -1,0 +1,1 @@
+- Stop `brigade work list` from treating `.brigade/work/plans/` as an invalid work session.

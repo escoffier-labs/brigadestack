@@ -5,7 +5,7 @@ builds it, and it contains the whole CLI. On npm [`npm/feasibility`](../../npm/f
 builds it: a launcher that bundles the same wheel and a managed Python runtime.
 
 `brigade-cli` (PyPI) is the same code under the old name, and `@escoffier-labs/brigade` (npm)
-is a compatibility package. Through 0.33 the release build publishes `brigade-cli` as a full
+is a compatibility package. Through 0.36.1 the release build publishes `brigade-cli` as a full
 copy of the `brigadestack` build with only the distribution name and console scripts changed,
 so `pipx upgrade brigade-cli` stays an ordinary in-place upgrade. The npm package depends on
 exactly `brigadestack` at the same version and declares its own `brigade` command, so
@@ -23,7 +23,7 @@ exactly `brigadestack` at the same version and declares its own `brigade` comman
 Both PyPI distributions use the existing CLI behavior, Python imports, workspace
 files, and storage formats. Install only one package per ecosystem globally: the real package
 and its old-name or compatibility package both link a `brigade` command. Documentation lives at
-[brigade.tools](https://brigade.tools/docs). The source repository is
+[brigadestack.com](https://brigadestack.com/docs). The source repository is
 [escoffier-labs/brigadestack](https://github.com/escoffier-labs/brigadestack/tree/main/distribution/brigadestack).
 
 ## Publishing the Python distributions
@@ -57,7 +57,7 @@ fields on `brigadestack` and on `brigade-cli`:
 | PyPI publisher field | Value |
 | --- | --- |
 | Owner | `escoffier-labs` |
-| Repository name | `brigade` |
+| Repository name | `brigadestack` |
 | Workflow name | `publish.yml` |
 | Environment name | `pypi` |
 

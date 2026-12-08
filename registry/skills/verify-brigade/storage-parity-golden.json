@@ -2,7 +2,7 @@
  "parity_version": 1,
  "profiles": {
   "defaults": {
-   "digest": "1dbe0984badf2226d369d850670f0c3bb5526b6d504766db9a89e0e0bd49fd54",
+   "digest": "457d7af7fc87c48aeb6e8d003584d5c339836cc803b34313abf8a331238e364e",
    "tables": {
     "action_broker_grants": {
      "columns": [
@@ -541,6 +541,16 @@
       "ttl_seconds",
       "updated_at",
       "usable_seats"
+     ],
+     "rows": []
+    },
+    "fleet_master_roster_revisions": {
+     "columns": [
+      "digest",
+      "document",
+      "published_at",
+      "published_by",
+      "revision"
      ],
      "rows": []
     },
@@ -1480,6 +1490,7 @@
       "provider_link_json",
       "repo_identity",
       "repo_label",
+      "rex_metadata_json",
       "session_id",
       "started_at",
       "state",
@@ -1501,6 +1512,7 @@
        null,
        "t:github.com/example-org/example-repo",
        "t:example-repo",
+       null,
        "t:parity-session-1",
        "t:<T+172807.5|YYYY-MM-DDTHH:MM:SS.ffffff+00:00>",
        "t:active",
@@ -1848,7 +1860,7 @@
    }
   },
   "migrated-v22": {
-   "digest": "d8cfc05e44c33684bd59d474c74e3e409db1fdc957083a4d2f886442e19dd097",
+   "digest": "b0acbd71daa3857814b800f2b5f979df344fd07b60266639bad1aa90365b714f",
    "tables": {
     "action_broker_grants": {
      "columns": [
@@ -2387,6 +2399,16 @@
       "ttl_seconds",
       "updated_at",
       "usable_seats"
+     ],
+     "rows": []
+    },
+    "fleet_master_roster_revisions": {
+     "columns": [
+      "digest",
+      "document",
+      "published_at",
+      "published_by",
+      "revision"
      ],
      "rows": []
     },
@@ -3326,6 +3348,7 @@
       "provider_link_json",
       "repo_identity",
       "repo_label",
+      "rex_metadata_json",
       "session_id",
       "started_at",
       "state",
@@ -3347,6 +3370,7 @@
        null,
        "t:github.com/example-org/example-repo",
        "t:example-repo",
+       null,
        "t:parity-session-1",
        "t:<T+172807.5|YYYY-MM-DDTHH:MM:SS.ffffff+00:00>",
        "t:active",
@@ -3694,7 +3718,7 @@
    }
   },
   "migrated-v34": {
-   "digest": "d8cfc05e44c33684bd59d474c74e3e409db1fdc957083a4d2f886442e19dd097",
+   "digest": "b0acbd71daa3857814b800f2b5f979df344fd07b60266639bad1aa90365b714f",
    "tables": {
     "action_broker_grants": {
      "columns": [
@@ -4233,6 +4257,16 @@
       "ttl_seconds",
       "updated_at",
       "usable_seats"
+     ],
+     "rows": []
+    },
+    "fleet_master_roster_revisions": {
+     "columns": [
+      "digest",
+      "document",
+      "published_at",
+      "published_by",
+      "revision"
      ],
      "rows": []
     },
@@ -5172,6 +5206,7 @@
       "provider_link_json",
       "repo_identity",
       "repo_label",
+      "rex_metadata_json",
       "session_id",
       "started_at",
       "state",
@@ -5193,6 +5228,7 @@
        null,
        "t:github.com/example-org/example-repo",
        "t:example-repo",
+       null,
        "t:parity-session-1",
        "t:<T+172807.5|YYYY-MM-DDTHH:MM:SS.ffffff+00:00>",
        "t:active",
@@ -5540,7 +5576,7 @@
    }
   },
   "outbox": {
-   "digest": "f254d14957eca3ba23bebe9446df5a283cf39ddc5e9175d202e269eca0001d1e",
+   "digest": "fbd0a1d1f1d0d7b8e394b0705c9544c2a152956337646e792eeb2aedf694bdf5",
    "tables": {
     "action_broker_grants": {
      "columns": [
@@ -6134,6 +6170,16 @@
       "ttl_seconds",
       "updated_at",
       "usable_seats"
+     ],
+     "rows": []
+    },
+    "fleet_master_roster_revisions": {
+     "columns": [
+      "digest",
+      "document",
+      "published_at",
+      "published_by",
+      "revision"
      ],
      "rows": []
     },
@@ -7073,6 +7119,7 @@
       "provider_link_json",
       "repo_identity",
       "repo_label",
+      "rex_metadata_json",
       "session_id",
       "started_at",
       "state",
@@ -7094,6 +7141,7 @@
        null,
        "t:github.com/example-org/example-repo",
        "t:example-repo",
+       null,
        "t:parity-session-1",
        "t:<T+172807.5|YYYY-MM-DDTHH:MM:SS.ffffff+00:00>",
        "t:active",

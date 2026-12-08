@@ -20,13 +20,16 @@ body:
     id: command
     attributes:
       label: Exact commands you ran
-      description: We want to reproduce the failure verbatim.
+      description: >-
+        Paste the exact commands you ran. For a care or scheduler issue, paste the original command verbatim, including all flags.
+        Reproduce scheduler-enabled commands only on an isolated host or with a mocked scheduler.
+        A temporary Git directory does not isolate scheduling.
       render: shell
       placeholder: |
         target="$(mktemp -d)"
         git init -q -b main "$target"
-        brigade operator quickstart --target "$target" --harnesses codex
-        brigade operator doctor --target "$target" --profile local-operator
+        brigadestack operator quickstart --target "$target" --harnesses codex --no-care
+        brigadestack operator doctor --target "$target" --profile local-operator
     validations:
       required: true
   - type: textarea
@@ -41,7 +44,7 @@ body:
     id: version
     attributes:
       label: Brigade version
-      placeholder: brigade 0.8.1
+      placeholder: brigadestack 0.8.1
     validations:
       required: true
   - type: textarea

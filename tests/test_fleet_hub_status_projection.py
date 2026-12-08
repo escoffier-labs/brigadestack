@@ -61,6 +61,79 @@ def test_projection_matches_ranked_event_histories(tmp_path, seed):
         _assert_projection(conn)
 
 
+def test_status_projection_indexes_do_not_compute_dates(tmp_path):
+    import json
+    import re
+    from pathlib import Path
+
+    required_path = Path(__file__).resolve().parents[1] / "engines/hub/schema/required.json"
+    required = json.loads(required_path.read_text(encoding="utf-8"))
+    # The legacy rollout variant describes an existing index, not one we create.
+    declared = required["optional"]["tables"]["fleet_latest_status"]["indexes"]
+    ddl = {f"required.json: {name}": index["sql"] for name, index in declared.items()}
+    ddl["required.json: events_status_winner"] = required["tables"]["events"]["indexes"]["events_status_winner"]["sql"]
+    with closing(fleet_hub.init_db(tmp_path / "hub.db")) as conn:
+        ddl.update(
+            conn.execute(
+                "SELECT name, sql FROM sqlite_schema WHERE type = 'index' AND sql IS NOT NULL "
+                "AND (tbl_name = 'fleet_latest_status' OR name = 'events_status_winner')"
+            )
+        )
+    date_function = re.compile(r"\b(?:date|time|datetime|julianday|unixepoch|strftime|timediff)\s*\(", re.IGNORECASE)
+    assert [name for name, sql in ddl.items() if date_function.search(sql)] == []
+
+
+@pytest.mark.parametrize(
+    ("cutoff", "expected"),
+    [
+        ("47.500000", {"late-offset", "at-cutoff-z", "next-second-z"}),
+        ("47", {"late-offset", "whole-offset", "early-offset", "early-z", "whole-z", "at-cutoff-z", "next-second-z"}),
+    ],
+)
+def test_limited_active_status_preserves_receipt_cutoff(tmp_path, cutoff, expected):
+    from datetime import datetime
+
+    receipts = {
+        "late-offset": "10:53:47.999563+00:00",
+        "whole-offset": "10:53:47+00:00",
+        "early-offset": "10:53:47.000001+00:00",
+        "old-z": "10:52:00.000000Z",
+        "early-z": "10:53:47.000001Z",
+        "whole-z": "10:53:47Z",
+        "at-cutoff-z": "10:53:47.500000Z",
+        "next-second-z": "10:53:48Z",
+    }
+    rows = [(run, f"2026-12-04T{stamp}") for run, stamp in receipts.items()]
+    rows.append(("special", "now"))
+    with closing(fleet_hub.init_db(tmp_path / "hub.db")) as conn:
+        conn.executemany(
+            "INSERT INTO events (node_id, run_id, sequence, digest, state, ts, received_at) "
+            "VALUES ('node-a', ?, 1, 'digest', 'run.started', '2026-12-04T10:53:47Z', ?)",
+            rows,
+        )
+        now = datetime.fromisoformat(f"2026-12-04T10:53:{cutoff}+00:00")
+        result = fleet_hub_status.latest_status(conn, limit=20, now=now, active_ttl_seconds=0)
+        assert {row["run_id"] for row in result} == expected
+
+
+def test_init_drops_legacy_active_index_without_changing_version(tmp_path):
+    path = tmp_path / "hub.db"
+    with closing(fleet_hub.init_db(path)) as conn:
+        fleet_hub.store_events(conn, _event("node-a", "run-a", 1, "digest-a"))
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS fleet_latest_status_active ON fleet_latest_status "
+            "(CASE WHEN lower(trim(received_at)) NOT IN ('now', 'subsec', 'subsecond') THEN julianday(received_at) END)"
+        )
+        version = conn.execute("PRAGMA user_version").fetchone()
+    for _ in range(2):
+        with closing(fleet_hub.init_db(path)) as conn:
+            assert (
+                conn.execute("SELECT 1 FROM sqlite_schema WHERE name = 'fleet_latest_status_active'").fetchone() is None
+            )
+            assert conn.execute("PRAGMA user_version").fetchone() == version
+            _assert_projection(conn)
+
+
 def test_current_schema_database_backfills_projection(tmp_path):
     path = tmp_path / "hub.db"
     conn = fleet_hub.init_db(path)
@@ -158,22 +231,30 @@ def test_rust_first_upgrade_and_rollback_preserve_the_previous_contract(tmp_path
     import hashlib
     import json
     import runpy
+    import sqlite3
     from pathlib import Path
 
     schema = Path(__file__).resolve().parents[1] / "engines/hub/schema"
-    lockstep = runpy.run_path(str(schema / "lockstep.py"))
+    snapshot = runpy.run_path(str(schema / "lockstep.py"))["snapshot"]
     drop = (schema / "drop-status-projection.sql").read_text(encoding="utf-8")
+    pre_rex = (schema / "upgrade-fixtures/schema-51-before-rex.sql").read_text(encoding="utf-8")
     # Fresh v51 snapshot from c41ddb361, checked against its Rust required.json.
     previous = "8a787ca7102244b2f6a406f2f8912f777aa2950143b2435800c577c99c573159"
 
-    def assert_previous_contract(conn):
-        encoded = json.dumps(lockstep["snapshot"](conn), sort_keys=True, separators=(",", ":")).encode()
+    with closing(sqlite3.connect(":memory:")) as reference:
+        reference.executescript(pre_rex)
+        reference.executescript(drop)
+        encoded = json.dumps(snapshot(reference), sort_keys=True, separators=(",", ":")).encode()
         assert hashlib.sha256(encoded).hexdigest() == previous
+        # Rolling back the projection preserves the Rex column and the roster table.
+        reference.execute("ALTER TABLE interactive_sessions ADD COLUMN rex_metadata_json TEXT")
+        reference.executescript((schema / "roster-compat-v51.sql").read_text(encoding="utf-8"))
+        expected_without_projection = snapshot(reference)
 
     path = tmp_path / "hub.db"
     with closing(fleet_hub.init_db(path)) as conn:
         conn.executescript(drop)
-        assert_previous_contract(conn)
+        assert snapshot(conn) == expected_without_projection
         fleet_hub.store_events(conn, _event("node-a", "run-a", 1, "before-upgrade"))
 
     with closing(fleet_hub.init_db(path)) as conn:
@@ -181,7 +262,7 @@ def test_rust_first_upgrade_and_rollback_preserve_the_previous_contract(tmp_path
         fleet_hub.store_events(conn, _event("node-a", "run-a", 2, "after-upgrade"))
         conn.executescript(drop)
         conn.executescript(drop)
-        assert_previous_contract(conn)
+        assert snapshot(conn) == expected_without_projection
         assert conn.execute("SELECT digest FROM events ORDER BY sequence").fetchall() == [
             ("before-upgrade",),
             ("after-upgrade",),

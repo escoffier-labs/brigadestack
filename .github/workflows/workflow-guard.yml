@@ -64,10 +64,8 @@ jobs:
       contents: read
       pull-requests: read
       statuses: read
-    # Keep concurrency on the read-only job so approval writes are not cancelled here.
-    concurrency:
-      group: workflow-guard-${{ github.event.pull_request.number || github.ref }}
-      cancel-in-progress: true
+    # Run each required check independently. A shared concurrency group can
+    # cancel pending checks when several events arrive for the same PR head.
     runs-on: ubuntu-latest
     steps:
       - name: Check out the default branch

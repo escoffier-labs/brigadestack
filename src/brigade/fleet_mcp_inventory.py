@@ -149,7 +149,7 @@ def _closed(row: Any, keys: set[str], field_name: str, *, optional: set[str] | N
 
 
 def validate_report(raw: Any) -> dict[str, Any]:
-    """Return the normalised report, or raise ``McpReportError``."""
+    """Return the normalized report, or raise ``McpReportError``."""
     top = _closed(raw, _TOP_KEYS, "report", optional={"truncated"})
     if top["schema_version"] != SCHEMA_VERSION or isinstance(top["schema_version"], bool):
         raise McpReportError(f"schema_version must be {SCHEMA_VERSION}")

@@ -256,6 +256,32 @@ def test_required_cache_daily_and_incomplete_pagination_stays_unknown(tmp_path):
     conn.close()
 
 
+@pytest.mark.parametrize(
+    ("suffix", "complete"), [("/pulls", "pulls_complete"), ("/rules/branches/main", "required_complete")]
+)
+def test_reconcile_rejects_invalid_repeated_link(tmp_path, suffix, complete):
+    from brigade import fleet_ci_reconcile as node
+
+    class InvalidLinkProvider(Provider):
+        def __call__(self, argv, *, env, max_bytes, timeout):
+            response = super().__call__(argv, env=env, max_bytes=max_bytes, timeout=timeout)
+            path = urlsplit(argv[7]).path
+            if not path.endswith(suffix):
+                return response
+            status, _, rest = response.stdout.partition(b"\n")
+            next_link = f'<https://api.github.com{path}?page=2>; rel="next"'.encode()
+            return CommandResult(
+                response.returncode, status + b"\nLink: " + b"a" * 8193 + b"\nlink: " + next_link + b"\n" + rest
+            )
+
+    provider = InvalidLinkProvider()
+    result = node.reconcile_repo(reader(tmp_path, provider, visibility="private"), now=NOW)["repositories"][0]
+    assert not result[complete]
+    assert not result["complete"]
+    assert result["reason"] == "incomplete-pagination"
+    assert sum(urlsplit(call[7]).path.endswith(suffix) for call in provider.calls) == 1
+
+
 def test_budget_exhaustion_prevents_requests_including_forced_refresh(tmp_path):
     from brigade import fleet_ci_reconcile as node
 

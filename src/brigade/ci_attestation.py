@@ -138,7 +138,7 @@ def _check_passed(gh: GhApi, slug: str, commit: str, manifest_id: str) -> bool:
 
 
 class CiObserver:
-    """Look up the CI result for receipts in one workspace, memoised for the life of the instance."""
+    """Look up the CI result for receipts in one workspace, memoized for the life of the instance."""
 
     def __init__(
         self,

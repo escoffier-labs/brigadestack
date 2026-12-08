@@ -622,7 +622,7 @@ def _isolated_from_dot(target: Path, runtime: Runtime) -> bool:
         try:
             _, other_runtime = _load_config(target, profile=other)
         except (c.DotError, grokbot_packs.PackError, OSError, ValueError):
-            # An unreadable neighbour cannot be shown to be isolated.
+            # An unreadable neighbor cannot be shown to be isolated.
             raise c.DotError("not_isolated_from_dot", reason=f"cannot load the {other.pack_id} instance") from None
         if (
             runtime.hub.principal == other_runtime.hub.principal

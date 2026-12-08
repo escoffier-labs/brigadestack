@@ -190,9 +190,12 @@ authority a rerun verifies against.
 | `candidate_commits` | array of object | `{task_id, candidate_commit}` rows in the same order |
 | `integration_commit` | string | The 40-hex squash commit, parented on `base_sha` |
 | `ref` | string | `refs/heads/brigade/integrate/<integration id>` |
+| `verification_receipt_ref` | string | Private sibling file `batch-integration-<integration id>-receipt.json` |
+| `verification_receipt_sha256` | string | Canonical digest of the saved passing coordinator receipt |
 
-The ref is a new branch in the caller repository; nothing is checked out,
-merged, pushed or published. Integration is described in
+Original records omit both receipt fields. A write-mode rerun adds them after
+passing verification of the exact merged commit and tree. The ref is a new
+branch in the caller repository. Integration is described in
 [explicit task batches](run-batch.md#integration).
 
 ---
@@ -283,6 +286,7 @@ Synthesis is described in [explicit task batches](run-batch.md#synthesis).
 | `tree_fingerprint` | string \| null | yes | Verified Git tree hash, or `null` with the unavailable identity tuple |
 | `tree_fingerprint_after` | string \| null | no (additive) | Git tree fingerprint captured after a non-canceled run |
 | `tree_stable` | boolean \| null | no (additive) | Whether the fingerprints match or the Git trees differ only under `.brigade/`. `false` if different fingerprints cannot be compared. `null` when either fingerprint is unavailable or the receipt was reused |
+| `brigade_install` | object | no (additive) | Informational installed build metadata with `version`, `source` (`vcs`, `editable`, `archive`, `index`, or `unknown`), and `source_commit` (a valid commit ID for `vcs`, otherwise `null`). [The lookup](verify-gate.md#install-the-push-gate) classifies metadata beside the imported `brigade` package. If the metadata lives elsewhere, the lookup returns `unknown` and `null`. A reused receipt carries the three keys recorded on the receipt it reuses, and no field when that receipt has none. Closeout receipts do not carry it |
 | `gating` | object | no (additive) | Eligibility to satisfy the local Stop gate. Included in the receipt digest |
 | `tree_fingerprint_head` | string \| null | yes | Fingerprint-time HEAD commit used to reset excluded evidence paths, or `null` with the unavailable identity tuple |
 | `changes_patch_sha256` | string \| null | yes | SHA-256 of `changes.patch`, or `null` with the unavailable identity tuple |

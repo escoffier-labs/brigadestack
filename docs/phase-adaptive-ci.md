@@ -61,21 +61,21 @@ source if the two ever disagree.
 - **Successful view.** Runs whose first attempt concluded `success`. This is the
   headline view. A run that failed first and passed on a re-run is therefore in
   the all view only. **All view.** Every completed run, including `failure` and
-  `cancelled`. Cancelled runs are common here because a newer push cancels the
+  `cancelled`. Canceled runs are common here because a newer push cancels the
   older run.
 - **Wall minutes.** `run_started_at` to `updated_at` of the first attempt. It
   excludes time queued before the run started.
 - **Runner minutes.** Sum of `completed_at - started_at` over the first
-  attempt's jobs that were not skipped and that held a runner. Cancelled jobs
+  attempt's jobs that were not skipped and that held a runner. Canceled jobs
   count when they ran, because they held a runner, and each matrix job counts.
   A job held a runner when the jobs API gives it a non-zero `runner_id` or a
-  non-empty `runner_name`. A job cancelled while queued can carry both
+  non-empty `runner_name`. A job canceled while queued can carry both
   timestamps with `runner_id` 0 and an empty `runner_name`, so its span is queue
   wait. Those jobs are excluded from every runner metric (runner
   minutes, Windows runner minutes, all-attempt cost and the job families) and
   counted per run as `unassigned_jobs`. The runner name itself is never stored.
   Zero-second jobs whose name still holds an unexpanded `${{` expression
-  (cancelled before the matrix expanded) are dropped. Wall minutes are not
+  (canceled before the matrix expanded) are dropped. Wall minutes are not
   affected. The sum measures cost and wall minutes measure latency. Re-run cost
   is not in this number.
 - **Runner minutes, all attempts.** The same sum over every attempt of the run,
@@ -167,10 +167,10 @@ minutes, first attempt of each run.
 | pull_request | all | 74 | 10.4 | 14.6 | 18.0 | 33.9 | 55.1 | 78.9 | 10.8 | 22.3 |
 | push | all | 20 | 11.0 | 32.3 | 134.3 | 509.5 | 79.5 | 110.8 | 7.7 | 8.9 |
 
-All 20 `push` runs in the window were cancelled, so there is no `push`
-baseline. Each holds a `trusted-runner-canary` job that was cancelled in the
+All 20 `push` runs in the window were canceled, so there is no `push`
+baseline. Each holds a `trusted-runner-canary` job that was canceled in the
 queue (no runner assigned), which the report counts as `unassigned_jobs` and
-leaves out of runner minutes. The `all` rows include cancelled runs, which end early, so they read
+leaves out of runner minutes. The `all` rows include canceled runs, which end early, so they read
 lower than the `successful` rows. Compare successful runs. The `successful`
 view holds runs whose first attempt passed, so a run that failed first and
 passed on a re-run is in the `all` rows only (see the re-run caveat).
@@ -294,10 +294,10 @@ days, so recapturing an old window later can change that one field and
   instead of appearing as a slow successful run. In the
   extended window 12 of 342 pull request runs were re-run.
 - `trusted-runner-canary` runs on a self-hosted runner and waits hours for one.
-  A run cancelled in that queue has the job's timestamps set but no runner
+  A run canceled in that queue has the job's timestamps set but no runner
   assigned, so the report counts it in `unassigned_jobs` and leaves its span out
   of runner minutes. Across the strict window 194 jobs in 54 runs were
-  unassigned (all cancelled): 128 in 34 pull request runs, almost all with a
+  unassigned (all canceled): 128 in 34 pull request runs, almost all with a
   near-zero span, and 66 in the 20 `push` runs, 20 of them the canary and
   together about 1,061 queue minutes that an earlier capture had counted as
   runner time. It does not appear in successful `pull_request` or `merge_group`
@@ -572,7 +572,7 @@ limit that no CI check can close:
   and [`docs-classifier-trust.md`](adaptive-ci/docs-classifier-trust.md#trust-and-its-limit)).
   Workflow edits are covered only by review before they are queued;
 - `tests/test_ci_workflow.py` checks that no runtime job is admitted when the
-  run is cancelled and that the `ci-gate` job covers every required job and
+  run is canceled and that the `ci-gate` job covers every required job and
   its dependencies;
 - the nightly `hub-nightly.yml` runs the full hub suite on `main` and opens
   or updates one tracking issue on failure, so a wrongly skipped hub change

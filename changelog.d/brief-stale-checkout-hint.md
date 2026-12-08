@@ -1,0 +1,2 @@
+- `brigade work brief` text output now prints a `checkout_hint:` line when the checkout is 100 or more commits behind its upstream (or `origin/HEAD`), or the last fetch is 7 or more days old.
+- The hint reads local git state only: the brief still does no fetch, and the `--json` payload is unchanged.

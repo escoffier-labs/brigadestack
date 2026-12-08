@@ -171,7 +171,7 @@ def _loopback(address: str) -> bool:
     return parsed.is_loopback
 
 
-# A stalled resolver cannot be cancelled, only abandoned, so abandoned lookups are capped: a callback that cannot
+# A stalled resolver cannot be canceled, only abandoned, so abandoned lookups are capped: a callback that cannot
 # get a slot fails at once instead of piling up blocked threads.
 _RESOLVER_SLOTS = threading.BoundedSemaphore(8)
 

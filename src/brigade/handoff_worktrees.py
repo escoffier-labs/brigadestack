@@ -256,6 +256,8 @@ def _bounded_git_output(
     max_bytes: int,
     timeout: float = _GIT_TIMEOUT_SECONDS,
     pass_fds: tuple[int, ...] = (),
+    *,
+    env: dict[str, str] | None = None,
 ) -> bytes | None:
     """Stdout of a git command, or None on failure, timeout or overflow."""
     try:
@@ -263,7 +265,7 @@ def _bounded_git_output(
             ["git", "-C", str(cwd), *args],
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
-            env=_git_env(),
+            env=_git_env() if env is None else env,
             pass_fds=pass_fds,
         )
     except OSError:

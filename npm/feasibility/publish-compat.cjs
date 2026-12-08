@@ -3,7 +3,7 @@
 // Same registry reconciliation as publish.cjs, for one package: a 404 permits the publish,
 // equal dist.integrity skips it, different integrity stops, and every publish response
 // (including an error or timeout) is followed by bounded read-back of integrity, signed
-// provenance and the latest tag. Run with: node publish-compat.cjs --tarball F --name N --version V
+// provenance and the latest tag. Run with: node publish-compat.cjs --tarball F --name N --version V --sha256 SHA
 const fs=require('node:fs');
 const os=require('node:os');
 const path=require('node:path');
@@ -11,7 +11,7 @@ const crypto=require('node:crypto');
 const assert=require('node:assert/strict');
 const {spawnSync}=require('node:child_process');
 const {resolveNpmCli,createVerifier,publishingIdentity,publishingPackageRepositoryUrl,assertPublishingArchiveRepository}=require('./provenance.cjs');
-const {readbackDelays}=require('./readback.cjs');
+const {readbackDelays,requireLatestAdvance}=require('./readback.cjs');
 function option(name) {
   const index=process.argv.indexOf(name);
   assert.ok(index>=0 && process.argv[index+1],`${name} required`);
@@ -25,9 +25,15 @@ assert.ok(Array.isArray(delays) && delays.length>0 && delays.every(ms=>Number.is
 assert.match(version,/^\d+\.\d+\.\d+$/);
 assert.ok(fs.lstatSync(tarball).isFile() && !fs.lstatSync(tarball).isSymbolicLink(),'tarball must be a regular file');
 const bytes=fs.readFileSync(tarball);
+assert.equal(crypto.createHash('sha256').update(bytes).digest('hex'),option('--sha256'),'compatibility tarball digest mismatch');
 const sha512=crypto.createHash('sha512').update(bytes).digest();
 const integrity='sha512-'+sha512.toString('base64');
-assertPublishingArchiveRepository(tarball,publishingPackageRepositoryUrl(process.env));
+const manifest=assertPublishingArchiveRepository(tarball,publishingPackageRepositoryUrl(process.env));
+assert.equal(manifest.name,'@escoffier-labs/brigade');
+assert.equal(manifest.name,name);
+assert.equal(manifest.version,version);
+assert.deepEqual(manifest.dependencies,{brigadestack:version});
+assert.deepEqual(manifest.bin,{brigade:'launcher.cjs'});
 const npmCli=resolveNpmCli();
 const tufCache=fs.mkdtempSync(path.join(os.tmpdir(),'brigade-compat-tuf-'));
 const verifier=createVerifier(npmCli,tufCache);
@@ -75,6 +81,7 @@ async function main() {
   const before=state();
   if(before==='unknown') throw new Error(`Cannot establish registry state before publish: ${name}@${version}`);
   if(before==='absent') {
+    await requireLatestAdvance(name,version);
     const r=npm(['publish',tarball,'--provenance','--access','public','--tag','latest','--ignore-scripts']);
     // Even a timeout or E403 may follow a successful registry write.
     console.log(JSON.stringify({name,publishExit:r.status,uncertain:!!r.error || r.status!==0}));

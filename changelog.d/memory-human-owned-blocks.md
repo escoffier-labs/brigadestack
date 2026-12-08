@@ -1,1 +1,0 @@
-- Hub memory consolidation and verification preserve person-owned sections marked with HTML comment fences. Protected edits require a manual card edit or proposal review.

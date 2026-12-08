@@ -1409,6 +1409,63 @@ def test_1967_stale_expiry_does_not_starve_a_later_one(stations, receiver, hub, 
     assert delivery["payload"]["data"]["target_ref"] == fresh
 
 
+@pytest.mark.parametrize(
+    ("room", "expected_limits"),
+    [(1, [[1, 1, 1], [1, 1, 1], [1, 1], []]), (4, [[3], [3], [3], []])],
+    ids=["one-delivery-slot", "short-final-batch"],
+)
+def test_expiry_materialization_bounds_scans_and_resumes(
+    stations, receiver, hub, monkeypatch, room, expected_limits
+) -> None:
+    _base, _ta, _tb, db = hub
+    state = _new_clock()
+    _inject_time(monkeypatch, state)
+    monkeypatch.setattr(fleet_hub_events_dispatch, "MATERIALIZE_SCAN_BUDGET", 3)
+    monkeypatch.setattr(fleet_hub_events_dispatch, "MAX_PENDING_PER_PRINCIPAL", room)
+    monkeypatch.setattr(fleet_hub_events_dispatch, "RESERVED_PENDING_PER_PRINCIPAL", room)
+    sid = subscribe(stations[1], receiver.url, name="claim.expired")["result"]["id"]
+    open_db = fleet_hub.open_db
+    conn = open_db(db)
+    try:
+        with conn:
+            for index in range(7):
+                fleet_hub_events.record_claim_expired(conn, f"stale-{index}", NODE_A, "holder", state["insert"] - 1)
+            fleet_hub_events.record_claim_expired(conn, "eligible", NODE_A, "holder", state["insert"] + 1)
+        event_rows = conn.execute("SELECT seq, event_id FROM fleet_events ORDER BY seq").fetchall()
+    finally:
+        conn.close()
+    assert len(event_rows) == 8
+
+    limits: list[int] = []
+
+    def trace(sql: str) -> None:
+        if sql.startswith("SELECT seq, data FROM fleet_events"):
+            limits.append(int(sql.rsplit(" LIMIT ", 1)[1]))
+
+    def traced_open_db(path: Path) -> sqlite3.Connection:
+        conn = open_db(path)
+        conn.set_trace_callback(trace)
+        return conn
+
+    monkeypatch.setattr(fleet_hub, "open_db", traced_open_db)
+    observations = []
+    for offset in range(4):
+        limits.clear()
+        delivered = tick(db, clock=lambda offset=offset: state["dispatch"] + offset)
+        [(cursor,)] = rows(db, "SELECT cursor_seq FROM fleet_event_subscriptions WHERE id=?", sid)
+        observations.append((limits.copy(), cursor, delivered))
+
+    newest, eligible_id = event_rows[-1]
+    assert observations == [
+        (expected_limits[0], event_rows[2][0], 0),
+        (expected_limits[1], event_rows[5][0], 0),
+        (expected_limits[2], newest, 1),
+        (expected_limits[3], newest, 0),
+    ]
+    assert [delivery["payload"]["eventId"] for delivery in receiver.events] == [eligible_id]
+    assert rows(db, "SELECT seq FROM fleet_event_deliveries WHERE subscription_id=?", sid) == [(newest,)]
+
+
 def test_1967_late_record_past_retention_delivered(stations, receiver, hub, monkeypatch) -> None:
     """Acceptance B: the expiry happened beyond the retention window but is recorded now."""
     _base, _ta, _tb, db = hub

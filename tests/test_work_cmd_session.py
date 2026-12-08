@@ -500,6 +500,30 @@ def test_work_list_prints_recent_sessions(tmp_path, monkeypatch, capsys):
     assert "dirty=" in out
 
 
+def test_work_list_ignores_plans_directory(tmp_path, capsys):
+    (tmp_path / ".brigade" / "work" / "plans").mkdir(parents=True)
+
+    assert cli.main(["work", "list", "--target", str(tmp_path)]) == 0
+    captured = capsys.readouterr()
+    assert captured.err == ""
+    assert "no work sessions" in captured.out
+
+
+def test_work_list_skips_a_session_file_that_cannot_be_decoded(tmp_path, capsys):
+    work = tmp_path / ".brigade" / "work"
+    files = {"healthy": b'{"title": "Healthy Session"}', "bad": b"\xff"}
+    for name, content in files.items():
+        (work / name).mkdir(parents=True)
+        (work / name / "session.json").write_bytes(content)
+
+    assert cli.main(["work", "list", "--target", str(tmp_path)]) == 0
+    captured = capsys.readouterr()
+    assert "Healthy Session" in captured.out
+    assert "skipped 1 invalid work session\n" in captured.err
+    for name, content in files.items():
+        assert (work / name / "session.json").read_bytes() == content
+
+
 def test_work_latest_shows_latest_session(tmp_path, monkeypatch, capsys):
     _init_git_repo(tmp_path)
     times = iter(
@@ -644,6 +668,25 @@ def test_work_recap_rejects_bad_since(tmp_path, capsys):
 
     assert work_cmd.recap(target=tmp_path, since="05-26-2026") == 2
     assert "--since must use YYYY-MM-DD" in capsys.readouterr().err
+
+
+def test_work_recap_since_includes_sessions_at_midnight_utc(tmp_path, capsys):
+    midnight = "2026-05-26T00:00:00+00:00"
+    before = "2026-05-25T23:59:59+00:00"
+    sessions = {
+        "active": {"title": "Active At Midnight", "started_at": midnight},
+        "ended": {"title": "Ended At Midnight", "started_at": before, "ended_at": midnight},
+        "early": {"title": "Active Before Midnight", "started_at": before},
+    }
+    for name, payload in sessions.items():
+        path = tmp_path / ".brigade" / "work" / name
+        path.mkdir(parents=True)
+        _write_json(path / "session.json", payload)
+
+    assert cli.main(["work", "recap", "--target", str(tmp_path), "--since", "2026-05-26"]) == 0
+    lines = capsys.readouterr().out.splitlines()
+    assert "sessions: 2" in lines
+    assert {line for line in lines if line.startswith("- ")} == {"- Active At Midnight", "- Ended At Midnight"}
 
 
 def test_work_resume_reports_active_session(tmp_path, monkeypatch, capsys):
@@ -1092,6 +1135,36 @@ def test_work_plans_lists_newest_first_and_empty(tmp_path, capsys):
     assert first in text_out
 
 
+def _write_plan_receipts(target, updated_at_by_id):
+    plans_dir = target / ".brigade" / "work" / "plans"
+    plans_dir.mkdir(parents=True)
+    for task_id, updated_at in updated_at_by_id.items():
+        (plans_dir / f"{task_id}.json").write_text(json.dumps({"task_id": task_id, "updated_at": updated_at}))
+
+
+@pytest.mark.parametrize("json_output", [False, True])
+def test_work_plans_rejects_negative_limit(tmp_path, capsys, json_output):
+    _write_plan_receipts(tmp_path, {"one": "2026-01-01T00:00:00Z", "two": "2026-01-02T00:00:00Z"})
+
+    assert work_cmd.plans(target=tmp_path, json_output=json_output, limit=-1) == 2
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err == "error: --limit must be zero or a positive integer\n"
+
+
+def test_work_plans_zero_and_positive_limits(tmp_path, capsys):
+    _write_plan_receipts(
+        tmp_path,
+        {"one": "2026-01-01T00:00:00Z", "two": "2026-01-02T00:00:00Z", "three": "2026-01-03T00:00:00Z"},
+    )
+
+    assert work_cmd.plans(target=tmp_path, json_output=True, limit=0) == 0
+    assert json.loads(capsys.readouterr().out) == []
+
+    assert work_cmd.plans(target=tmp_path, json_output=True, limit=2) == 0
+    assert [entry["task_id"] for entry in json.loads(capsys.readouterr().out)] == ["three", "two"]
+
+
 def test_work_plans_unreadable_json_does_not_crash(tmp_path, capsys):
     _init_git_repo(tmp_path)
     task_id = _plan_task_id(tmp_path, capsys)
@@ -1104,6 +1177,25 @@ def test_work_plans_unreadable_json_does_not_crash(tmp_path, capsys):
     entries = json.loads(capsys.readouterr().out)
     assert len(entries) == 1
     assert entries[0]["status"] == "unreadable"
+
+
+def test_work_plans_undecodable_json_keeps_healthy_sibling(tmp_path, capsys):
+    _init_git_repo(tmp_path)
+    task_id = _plan_task_id(tmp_path, capsys, text="Healthy plan")
+    assert work_cmd.task_plan(target=tmp_path, task_id=task_id[:12], write=True) == 0
+    capsys.readouterr()
+    valid_json, _ = work_cmd._plan_paths(tmp_path, task_id)
+    broken_json = valid_json.parent / "broken.json"
+    broken_json.write_bytes(b"\xff")
+
+    assert cli.main(["work", "plans", "--target", str(tmp_path), "--json"]) == 0
+    entries = json.loads(capsys.readouterr().out)
+    by_id = {entry["task_id"]: entry for entry in entries}
+    assert set(by_id) == {task_id, "broken"}
+    assert by_id[task_id]["status"] == "draft"
+    assert by_id["broken"]["status"] == "unreadable"
+    assert valid_json.exists()
+    assert broken_json.read_bytes() == b"\xff"
 
 
 def test_work_plans_lists_both_kinds(tmp_path, capsys):
@@ -1126,6 +1218,41 @@ def test_work_plans_lists_both_kinds(tmp_path, capsys):
     text_out = capsys.readouterr().out
     assert "[plan]" in text_out
     assert "[meta]" in text_out
+
+
+def test_work_plans_keeps_malformed_meta_plan_with_ordinary_plan(tmp_path, capsys):
+    plans_dir = tmp_path / ".brigade" / "work" / "plans"
+    plans_dir.mkdir(parents=True)
+
+    (plans_dir / "demo.json").write_text(
+        json.dumps(
+            {
+                "task_id": "demo",
+                "kind": "plan",
+                "status": "draft",
+            }
+        ),
+        encoding="utf-8",
+    )
+    (plans_dir / "demo.meta.json").write_text(
+        "{ this is not valid JSON",
+        encoding="utf-8",
+    )
+
+    assert cli.main(["work", "plans", "--target", str(tmp_path), "--json"]) == 0
+    entries = json.loads(capsys.readouterr().out)
+
+    by_kind = {entry["kind"]: entry for entry in entries}
+
+    assert set(by_kind) == {"plan", "meta"}
+
+    assert by_kind["plan"]["task_id"] == "demo"
+    assert by_kind["plan"]["status"] == "draft"
+    assert by_kind["plan"]["path"].endswith("demo.plan.md")
+
+    assert by_kind["meta"]["task_id"] == "demo"
+    assert by_kind["meta"]["status"] == "unreadable"
+    assert by_kind["meta"]["path"].endswith("demo.meta.plan.md")
 
 
 def test_work_doctor_warns_on_unclosed_review_run(tmp_path, monkeypatch, capsys):

@@ -3786,6 +3786,58 @@ def test_registry_read_commands_never_echo_symlinked_entry_content(tmp_path, cap
     _assert_no_marker(json.dumps(issues), "health issues")
 
 
+@pytest.mark.parametrize("output_flags", [[], ["--json"]], ids=["text", "json"])
+def test_pack_list_rejects_negative_limit(tmp_path, capsys, output_flags):
+    assert cli.main(["skills", "pack", "list", "--target", str(tmp_path), "--limit", "-1", *output_flags]) == 2
+    captured = capsys.readouterr()
+    assert captured.err == "error: --limit must be a non-negative integer\n"
+    assert captured.out == ""
+
+
+@pytest.mark.parametrize("output_flags", [[], ["--json"]], ids=["text", "json"])
+def test_history_rejects_negative_limit(tmp_path, capsys, output_flags):
+    installs = tmp_path / ".brigade" / "skills" / "installs"
+    installs.mkdir(parents=True)
+    (installs / "history.jsonl").write_text('{"skill_id":"one"}\n{"skill_id":"two"}\n')
+    assert cli.main(["skills", "history", "--target", str(tmp_path), "--limit", "-1", *output_flags]) == 2
+    captured = capsys.readouterr()
+    assert captured.err == "error: --limit must be a non-negative integer\n"
+    assert captured.out == ""
+    assert cli.main(["skills", "history", "--target", str(tmp_path), "--limit", "0", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["count"] == 0
+    assert cli.main(["skills", "history", "--target", str(tmp_path), "--limit", "2", "--json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert [row["skill_id"] for row in payload["history"]] == ["one", "two"]
+
+
+def test_history_limit_returns_newest_install_first(tmp_path, capsys):
+    installs = tmp_path / ".brigade" / "skills" / "installs"
+    installs.mkdir(parents=True)
+    (installs / "history.jsonl").write_text(
+        '{"skill_id":"older","installed_at":"2026-01-01T00:00:00Z"}\n'
+        '{"skill_id":"newer","installed_at":"2026-01-02T00:00:00Z"}\n',
+        encoding="utf-8",
+    )
+    assert cli.main(["skills", "history", "--target", str(tmp_path), "--limit", "1", "--json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["count"] == 1
+    assert [row["skill_id"] for row in payload["history"]] == ["newer"]
+
+
+def test_history_applies_harness_filter_before_limit(tmp_path, capsys):
+    installs = tmp_path / ".brigade" / "skills" / "installs"
+    installs.mkdir(parents=True)
+    codex = {"skill_id": "demo", "target": "codex", "installed_at": "2026-01-01T00:00:00Z"}
+    claude = {"skill_id": "demo", "target": "claude", "installed_at": "2026-01-02T00:00:00Z"}
+    (installs / "history.jsonl").write_text(f"{json.dumps(codex)}\n{json.dumps(claude)}\n", encoding="utf-8")
+
+    args = ["skills", "history", "demo", "--harness", "codex", "--limit", "1", "--json"]
+    assert cli.main([*args, "--target", str(tmp_path)]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["count"] == 1
+    assert payload["history"] == [codex]
+
+
 @pytest.mark.skipif(not hasattr(os, "symlink"), reason="platform cannot create symlinks")
 def test_pack_list_and_show_refuse_symlinked_pack_dir_and_manifest(tmp_path, capsys):
     workspace = _import_sync_skill(tmp_path)

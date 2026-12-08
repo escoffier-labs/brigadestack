@@ -1967,3 +1967,1009 @@ def test_ready_route_reports_graph_bound(tmp_path, monkeypatch):
 
     status, refusal = http.handle(conn, _req("GET", "/work/queue/ready?limit=1", admin=True))
     assert (status, refusal["code"]) == (409, "ready-graph-too-large")
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="full gate uses a POSIX slot")
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        "handoff",
+        "newer-busy",
+        "newer-success",
+        "manual-aba",
+        "copied-wait-reset",
+        "dirty",
+        "mismatched-head",
+        "unrelated-action",
+        "staged",
+        "pre-admission-error",
+        "reuse",
+        "legacy-reuse",
+        "github-identity",
+        "drop-before-commit",
+        "drop-after-commit",
+        "invalid-post-response",
+        "interrupt-before-callback",
+        "plan-error",
+        "confirmed-policy-change",
+        "newer-failure-pending",
+        "newer-failure-confirmed",
+        "newer-failure-before-callback",
+        "prune-archive",
+        "prune-no-archive",
+        "retry-manual-copy",
+        "retry-scope-change",
+        "retry-source-change",
+        "retry-new-holder",
+        "retry-other-item",
+        "retry-tampered-receipt",
+        "retry-dirty-tree",
+    ],
+)
+def test_owned_full_gate_checkpoint(tmp_path, monkeypatch, capsys, scenario):
+    import fcntl
+    import shutil
+
+    from brigade import cli, localio, worklore_client
+    from brigade.work_cmd import helpers, owned_verification, verification, verify_gate, verify_runtime
+
+    monkeypatch.setenv("BRIGADE_WORKLORE_ENABLED", "1")
+    repo = tmp_path / "candidate"
+    repo.mkdir()
+    (repo / "scripts").mkdir()
+    for name in ("verify", "verify_lock.py", "verify_parallel.py"):
+        shutil.copy2(Path(__file__).resolve().parents[1] / "scripts" / name, repo / "scripts")
+    (repo / ".gitignore").write_text(".brigade/\n__pycache__/\n")
+    for command in (
+        ("init", "-q"),
+        ("remote", "add", "origin", "https://github.com/example/project.git"),
+        ("add", "."),
+        ("-c", "user.name=Fixture", "-c", "user.email=fixture@example.com", "commit", "-qm", "Candidate"),
+    ):
+        subprocess.run(["git", *command], cwd=repo, check=True)
+    commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+    slot = tmp_path / "slot"
+    slot.touch(mode=0o600)
+    monkeypatch.setenv("BRIGADE_VERIFY_LOCK_PATH", str(slot))
+    monkeypatch.setenv("BRIGADE_VERIFY_LOCK_PYTHON", sys.executable)
+    monkeypatch.setenv("BRIGADE_VERIFY_SLOTS", "1")
+    monkeypatch.setenv("BRIGADE_VERIFY_WAIT", "0")
+    monkeypatch.delenv("BRIGADE_VERIFY_LOCK_HELD", raising=False)
+    monkeypatch.setattr(verification, "_report_fleet_completion", lambda *args: None)
+
+    fault = scenario if scenario.startswith(("drop-", "invalid-")) else None
+    if scenario.startswith("retry-"):
+        fault = "drop-after-commit" if scenario == "retry-manual-copy" else "drop-before-commit"
+    if scenario in {"confirmed-policy-change", "newer-failure-pending"}:
+        fault = "drop-after-commit" if scenario == "confirmed-policy-change" else "drop-before-commit"
+    disconnected = False
+    workload = tmp_path / "workload"
+    if fault:
+        # Run the production gate and slot wrapper, with a bounded gate workload.
+        tools = tmp_path / "gate-tools"
+        tools.mkdir()
+        (tools / "python").symlink_to(sys.executable)
+        for name in ("ruff", "mypy"):
+            tool = tools / name
+            tool.write_text("#!/bin/sh\nexit 0\n")
+            tool.chmod(0o755)
+        monkeypatch.setenv("PY", str(tools))
+        for name in (
+            "verify_env.py",
+            "version_sync.py",
+            "managed_snapshot.py",
+            "template_profile_snapshot.py",
+            "shipped_file_history.py",
+        ):
+            (repo / "scripts" / name).touch()
+        parallel = repo / "scripts" / "verify_parallel.py"
+        parallel.rename(parallel.with_name("fixture_parallel.py"))
+        parallel.write_text(
+            "import os\nfrom pathlib import Path\n"
+            "from fixture_parallel import positive_setting, shard_count\n"
+            "if __name__ == '__main__':\n"
+            "    assert int(os.environ['BRIGADE_VERIFY_LOCK_HELD']) == os.getpid()\n"
+            f"    with Path({str(workload)!r}).open('a') as log:\n        log.write('run\\n')\n"
+        )
+        subprocess.run(["git", "add", "."], cwd=repo, check=True)
+        subprocess.run(
+            [
+                "git",
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.com",
+                "commit",
+                "-qm",
+                "Gate workload",
+            ],
+            cwd=repo,
+            check=True,
+        )
+        commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+        make_handler = fleet_hub_http.make_handler
+
+        def faulted_handler(*args, **kwargs):
+            handler = make_handler(*args, **kwargs)
+            handle = handler._handle_worklore
+            send = handler._send_json
+
+            def handle_worklore(request):
+                nonlocal disconnected
+                publication = request.headers.get("Idempotency-Key", "").startswith("verify-full.")
+                holder_read = request.command == "GET" and request.headers.get("X-Worklore-Holder")
+                if fault and publication:
+                    disconnected = True
+                    if fault == "drop-before-commit":
+                        request.close_connection = True
+                        return True
+                if fault and disconnected and holder_read:
+                    request.close_connection = True
+                    return True
+                return handle(request)
+
+            def send_json(request, status, payload):
+                publication = request.headers.get("Idempotency-Key", "").startswith("verify-full.")
+                if fault and publication:
+                    assert status == 200
+                    if fault == "drop-after-commit":
+                        request.close_connection = True
+                        return
+                    if fault == "invalid-post-response":
+                        payload = {"ownership": payload["ownership"] | {"evidence_refs": []}}
+                send(request, status, payload)
+
+            handler._handle_worklore = handle_worklore
+            handler._send_json = send_json
+            return handler
+
+        monkeypatch.setattr(fleet_hub_http, "make_handler", faulted_handler)
+
+    with _hub(tmp_path) as hub:
+        with closing(fleet_hub.open_db(hub[2])) as conn:
+            item = store.create_item(
+                conn, {"title": "Fixture", "kind": "repo"}, actor_id="admin", actor_type="operator"
+            )
+            tokens = {node: fleet_hub.add_node(conn, node, node)[1] for node in ("node-a", "node-b")}
+        nonces = {node: worklore_client.new_ownership_nonce() for node in tokens}
+        holder_file = tmp_path / "holder"
+        holder_file.touch(mode=0o600)
+        holder_file.write_text(nonces["node-a"])
+        work_id = item["work_id"]
+        path = f"/work/items/{work_id}/ownership"
+        current_node = "node-a"
+        monkeypatch.setattr(
+            worklore_client,
+            "load_fleet_settings",
+            lambda: {"hub_url": f"http://{hub[0]}:{hub[1]}", "node_token": tokens[current_node]},
+        )
+
+        def action(revision, name, node=None, **fields):
+            headers = {"If-Match": str(revision), "Idempotency-Key": f"fixture-{revision}-{name}"}
+            if node:
+                headers["X-Worklore-Holder"] = nonces[node]
+            status, result = _request(
+                hub,
+                "POST",
+                path,
+                body={"action": name, **fields},
+                token=tokens[node] if node else ADMIN_TOKEN,
+                extra_headers=headers,
+            )
+            assert status == 200, result
+            return result["ownership"]
+
+        action(
+            0,
+            "offer",
+            target_node="node-a",
+            exclusions=[],
+            authorization_ref="fixture-grant",
+            attempt_budget={"cap": 2, "source_ref": "fixture-budget"},
+        )
+        action(1, "accept", "node-a", generation=0)
+        existing = {"kind": "github-pr", "ref": "pr-1", "source_revision": commit}
+        foreign = {"kind": "receipt", "ref": "verify-focused.v1.fixture", "source_revision": commit}
+        old_source = {
+            "kind": "receipt",
+            "ref": "verify-full.v1.2.20990101000000000000.busy.20990101-000000-work-verify-fedcba",
+            "source_revision": "1" * 40,
+        }
+        unrelated = [existing, foreign, old_source]
+        identity = "GitHub.com/Example/Project" if scenario == "github-identity" else "example/project"
+        scope = {"repo_identity": identity, "source_revision": commit, "write_scope": ["scripts"]}
+        ready = {"kind": "verify", "resume_condition": ""}
+        deferred = []
+        publish = owned_verification.OwnedVerification.publish
+
+        def capture_receipt(bound, *args, **kwargs):
+            deferred.append(lambda: publish(bound, *args, **kwargs))
+
+        def snapshot():
+            return worklore_client.get_ownership(work_id)["ownership"]
+
+        action(
+            2,
+            "checkpoint",
+            "node-a",
+            generation=1,
+            evidence_refs=unrelated,
+            next_action=ready,
+            **scope,
+        )
+        verify = [
+            "fleet",
+            "work",
+            "ownership",
+            "verify",
+            work_id,
+            "--holder-file",
+            str(holder_file),
+            "--target",
+            str(repo),
+            "--json",
+        ]
+
+        if fault:
+            expected_revision = 3 if fault == "drop-before-commit" else 4
+            first_rc = cli.main(verify)
+            first = capsys.readouterr()
+            original = json.loads(first.out)
+            assert original["status"] == "completed", original["commands"][0]["stderr_summary"]
+            assert workload.read_text() == "run\n"
+            assert disconnected
+            assert snapshot()["revision"] == expected_revision
+            assert first_rc == 2
+            assert "could not be confirmed" in first.err
+            assert cli.main(verify) == 2
+            assert "checkpoint not published" in capsys.readouterr().err
+            if fault == "drop-before-commit":
+                # Allow a holder read, then drop a second write before commit.
+                disconnected = False
+                assert cli.main(verify) == 2
+                assert "could not be confirmed" in capsys.readouterr().err
+                assert disconnected and snapshot()["revision"] == expected_revision
+            fault = None
+            if scenario == "confirmed-policy-change":
+                # A current policy miss must not prevent exact Hub read-back.
+                monkeypatch.setattr(verify_gate, "reuse_gating", lambda *args, **kwargs: None)
+            if scenario == "newer-failure-pending":
+                with monkeypatch.context() as patch:
+                    patch.setattr(verify_runtime, "_run_verify_child_process", lambda *a, **k: ("failed", 1, "", ""))
+                    assert verification.verify_run(target=repo, commands=["./scripts/verify"], reuse=False) == 1
+                    capsys.readouterr()
+                    assert cli.main(verify) == 1
+                failed = json.loads(capsys.readouterr().out)
+                assert failed["run_id"] != original["run_id"]
+                assert snapshot()["revision"] == 3
+                assert workload.read_text() == "run\n"
+                return
+            if scenario.startswith("retry-"):
+                if scenario in {"retry-manual-copy", "retry-scope-change"}:
+                    latest = snapshot()
+                    changed = scope | {"write_scope": ["docs"]} if scenario == "retry-scope-change" else scope
+                    action(
+                        latest["revision"],
+                        "checkpoint",
+                        "node-a",
+                        generation=1,
+                        next_action=ready,
+                        evidence_refs=latest["evidence_refs"],
+                        **changed,
+                    )
+                elif scenario == "retry-source-change":
+                    subprocess.run(
+                        [
+                            "git",
+                            "-c",
+                            "user.name=Fixture",
+                            "-c",
+                            "user.email=fixture@example.com",
+                            "commit",
+                            "--allow-empty",
+                            "-qm",
+                            "New source",
+                        ],
+                        cwd=repo,
+                        check=True,
+                    )
+                    changed = scope | {
+                        "source_revision": subprocess.check_output(
+                            ["git", "rev-parse", "HEAD"], cwd=repo, text=True
+                        ).strip()
+                    }
+                    action(
+                        3, "checkpoint", "node-a", generation=1, next_action=ready, evidence_refs=unrelated, **changed
+                    )
+                elif scenario == "retry-new-holder":
+                    action(3, "handoff", "node-a", generation=1, target_node="node-b")
+                    action(4, "accept", "node-b", generation=1)
+                    current_node = "node-b"
+                    holder_file.write_text(nonces["node-b"])
+                elif scenario == "retry-other-item":
+                    # Release the original item's overlapping path reservation.
+                    action(3, "release", "node-a", generation=1)
+                    with closing(fleet_hub.open_db(hub[2])) as conn:
+                        other = store.create_item(
+                            conn, {"title": "Other fixture", "kind": "repo"}, actor_id="admin", actor_type="operator"
+                        )
+                    work_id = other["work_id"]
+                    path = f"/work/items/{work_id}/ownership"
+                    verify[4] = work_id
+                    action(
+                        0,
+                        "offer",
+                        target_node="node-a",
+                        exclusions=[],
+                        authorization_ref="fixture-grant",
+                        attempt_budget={"cap": 2, "source_ref": "fixture-budget"},
+                    )
+                    action(1, "accept", "node-a", generation=0)
+                    action(2, "checkpoint", "node-a", generation=1, next_action=ready, evidence_refs=unrelated, **scope)
+                elif scenario == "retry-tampered-receipt":
+                    receipt_path = Path(original["path"]) / "receipt.json"
+                    with receipt_path.open() as f:
+                        changed_receipt = json.load(f)
+                    changed_receipt["duration_seconds"] += 1
+                    changed_receipt["digests"]["receipt_sha256"] = localio.canonical_json_digest(
+                        changed_receipt, exclude_keys={"digests"}
+                    )
+                    receipt_path.write_text(json.dumps(changed_receipt))
+                elif scenario == "retry-dirty-tree":
+                    (repo / ".gitignore").write_text("changed\n")
+                fenced = snapshot()
+                if scenario in {"retry-dirty-tree", "retry-tampered-receipt"}:
+                    assert cli.main(verify) == 2
+                    assert "checkpoint not published" in capsys.readouterr().err
+                else:
+                    # The old binding cannot publish under the new checkpoint.
+                    # A newly admitted gate must execute under that checkpoint.
+                    with monkeypatch.context() as patch:
+                        patch.setattr(
+                            verify_runtime, "_run_verify_child_process", lambda *a, **k: ("failed", 1, "", "")
+                        )
+                        assert cli.main(verify) == 1
+                    failed = json.loads(capsys.readouterr().out)
+                    assert failed["run_id"] != original["run_id"]
+                assert snapshot() == fenced
+                assert workload.read_text() == "run\n"
+                return
+
+            from datetime import timedelta
+
+            now = helpers._now
+            with monkeypatch.context() as patch:
+                patch.setattr(helpers, "_now", lambda: now() - timedelta(days=1))
+                assert cli.main(verify) == 0
+            recovered = json.loads(capsys.readouterr().out)
+            assert recovered == original
+            visible = snapshot()
+            assert visible["revision"] == 4
+            refs = [entry for entry in visible["evidence_refs"] if entry not in unrelated]
+            assert len(refs) == 1
+            assert original["run_id"] in refs[0]["ref"]
+            assert cli.main(["fleet", "work", "handoff", "show", work_id, "--json"]) == 0
+            handoff = json.loads(capsys.readouterr().out)
+            assert handoff["checkpoint"]["evidence_refs"] == visible["evidence_refs"]
+            for _ in range(3):
+                assert cli.main(verify) == 0
+                assert json.loads(capsys.readouterr().out) == original
+            assert len(list((repo / ".brigade/work/verify-runs").iterdir())) == 1
+            with closing(fleet_hub.open_db(hub[2])) as conn:
+                count = conn.execute(
+                    "SELECT COUNT(*) FROM work_events WHERE work_id=? AND event_type='ownership-checkpoint'",
+                    (work_id,),
+                ).fetchone()[0]
+            assert count == 2  # Original checkpoint plus exactly one publication.
+            assert workload.read_text() == "run\n"
+            return
+
+        def local_result(code, *, delay=False, missing_marker=False):
+            with monkeypatch.context() as patch:
+                # Ordering scenarios require a new execution for each synthetic result.
+                patch.setattr(owned_verification.OwnedVerification, "recover", lambda *args, **kwargs: False)
+                if code != 75 or missing_marker:
+                    command_rc = 75 if missing_marker else code
+                    status = "completed" if command_rc == 0 else "failed"
+                    patch.setattr(
+                        verify_runtime,
+                        "_run_verify_child_process",
+                        lambda *args, **kwargs: (status, command_rc, "", ""),
+                    )
+                if delay:
+                    patch.setattr(owned_verification.OwnedVerification, "publish", capture_receipt)
+                assert cli.main(verify) == code
+                output = capsys.readouterr()
+            return json.loads(output.out), output.err
+
+        if scenario in {"dirty", "staged", "mismatched-head", "unrelated-action"}:
+            if scenario in {"dirty", "staged"}:
+                (repo / ".gitignore").write_text("changed\n")
+            if scenario in {"mismatched-head", "unrelated-action"}:
+                wrong_scope = scope | {"source_revision": "1" * 40} if scenario == "mismatched-head" else scope
+                wrong_action = {"kind": "blocked", "resume_condition": "Wait for independent approval."}
+                action(
+                    3,
+                    "checkpoint",
+                    "node-a",
+                    generation=1,
+                    evidence_refs=unrelated,
+                    next_action=wrong_action if scenario == "unrelated-action" else ready,
+                    **wrong_scope,
+                )
+            if scenario == "staged":
+                subprocess.run(["git", "add", ".gitignore"], cwd=repo, check=True)
+                # The working file matches HEAD, so the temporary fingerprint
+                # index alone cannot identify the staged edit.
+                (repo / ".gitignore").write_text(".brigade/\n__pycache__/\n")
+            before = snapshot()
+            with monkeypatch.context() as patch:
+                patch.setattr(verification, "verify_run", lambda **kwargs: pytest.fail("entered the gate"))
+                assert cli.main(verify) == 2
+            assert "checkpoint not published" in capsys.readouterr().err
+            assert snapshot() == before
+            return
+
+        if scenario == "github-identity":
+            local_result(0)
+            assert snapshot()["revision"] == 4
+            assert snapshot()["repo_identity"] == identity
+            return
+
+        if scenario in {"reuse", "legacy-reuse"}:
+            monkeypatch.setattr(
+                verify_runtime, "_run_verify_child_process", lambda *args, **kwargs: ("completed", 0, "", "")
+            )
+            assert verification.verify_run(target=repo, commands=["./scripts/verify"], json_output=True) == 0
+            original = json.loads(capsys.readouterr().out)
+            if scenario == "legacy-reuse":
+                # A legacy receipt can still serve ordinary local reuse.
+                original.pop("run_id")
+                original.pop("gating")
+                localio.write_json(Path(original["path"]) / "receipt.json", original)
+            assert verification.verify_run(target=repo, commands=["./scripts/verify"], json_output=True) == 0
+            reused = json.loads(capsys.readouterr().out)
+            assert reused["commands"] == original["commands"]
+            assert cli.main(verify) == 0
+            fresh = json.loads(capsys.readouterr().out)
+            assert fresh["commands"] != original["commands"]
+            assert not fresh.get("reused_from")
+            assert any(fresh["run_id"] in entry["ref"] for entry in snapshot()["evidence_refs"])
+            return
+
+        if scenario == "plan-error":
+            stamp_gating = verify_gate.stamp_gating
+
+            def plan_error(*args, **kwargs):
+                stamp_gating(*args, **kwargs)
+                args[1]["gating"].update(eligible=False, reason="plan_error")
+
+            monkeypatch.setattr(
+                verify_runtime, "_run_verify_child_process", lambda *args, **kwargs: ("completed", 0, "", "")
+            )
+            with monkeypatch.context() as patch:
+                patch.setattr(verify_gate, "stamp_gating", plan_error)
+                assert cli.main(verify) == 2
+                ineligible = json.loads(capsys.readouterr().out)
+                assert snapshot()["revision"] == 3
+            assert cli.main(verify) == 0
+            fresh = json.loads(capsys.readouterr().out)
+            assert not fresh.get("reused_from")
+            assert fresh["run_id"] != ineligible["run_id"]
+            assert any(fresh["run_id"] in entry["ref"] for entry in snapshot()["evidence_refs"])
+            return
+
+        if scenario == "newer-failure-before-callback":
+            local_result(0, delay=True)
+            with monkeypatch.context() as patch:
+                patch.setattr(verify_runtime, "_run_verify_child_process", lambda *a, **k: ("failed", 1, "", ""))
+                assert verification.verify_run(target=repo, commands=["./scripts/verify"], reuse=False) == 1
+            capsys.readouterr()
+            deferred.pop()()
+            assert "checkpoint not published" in capsys.readouterr().err
+            assert snapshot()["revision"] == 3
+            return
+
+        if scenario in {"interrupt-before-callback", "newer-failure-confirmed", "prune-archive", "prune-no-archive"}:
+            root = helpers._verify_runs_root(repo)
+            monkeypatch.setattr(
+                verify_runtime, "_run_verify_child_process", lambda *args, **kwargs: ("completed", 0, "", "")
+            )
+            if scenario == "newer-failure-confirmed":
+                assert cli.main(verify) == 0
+                original = json.loads(capsys.readouterr().out)
+            else:
+
+                class Interrupted(BaseException):
+                    pass
+
+                def interrupt(*args):
+                    raise Interrupted
+
+                with monkeypatch.context() as patch:
+                    patch.setattr(verification, "_report_fleet_completion", interrupt)
+                    with pytest.raises(Interrupted):
+                        cli.main(verify)
+                assert not capsys.readouterr().out
+                assert snapshot()["revision"] == 3
+                (receipt_path,) = root.glob("*/receipt.json")
+                original = json.loads(receipt_path.read_text())
+                assert original["status"] == "completed"
+                assert "owned_publication" in original
+                assert original["digests"]["receipt_sha256"] == localio.canonical_json_digest(
+                    original, exclude_keys={"digests"}
+                )
+                assert nonces["node-a"] not in receipt_path.read_text()
+
+            if scenario == "newer-failure-confirmed":
+                monkeypatch.setattr(
+                    verify_runtime, "_run_verify_child_process", lambda *args, **kwargs: ("failed", 1, "", "")
+                )
+                assert verification.verify_run(target=repo, commands=["./scripts/verify"], reuse=False) == 1
+                capsys.readouterr()
+                before = snapshot()
+                assert cli.main(verify) == 1
+                failed = json.loads(capsys.readouterr().out)
+                assert failed["run_id"] != original["run_id"]
+                assert snapshot() == before
+                return
+
+            if scenario.startswith("prune-"):
+                archive = scenario == "prune-archive"
+                localio.write_json(
+                    repo / ".brigade/config.json",
+                    {
+                        "version": 1,
+                        "depth": "repo",
+                        "harnesses": ["codex"],
+                        "verify_runs_keep": 1,
+                        "verify_archive_enabled": archive,
+                    },
+                )
+                from datetime import timedelta
+
+                now = helpers._now
+                for offset in (1, 2):
+                    with monkeypatch.context() as patch:
+                        patch.setattr(helpers, "_now", lambda offset=offset: now() + timedelta(seconds=offset))
+                        assert (
+                            verification.verify_run(target=repo, commands=["git status --porcelain"], reuse=False) == 0
+                        )
+                    capsys.readouterr()
+                assert len(list(root.iterdir())) == 2
+            before = snapshot()
+            monkeypatch.setattr(
+                verify_runtime, "_run_verify_child_process", lambda *args, **kwargs: pytest.fail("executed gate")
+            )
+            assert cli.main(verify) == 0
+            assert json.loads(capsys.readouterr().out) == original
+            assert snapshot()["revision"] == before["revision"] + 1
+            if scenario.startswith("prune-"):
+                assert verification._prune_verify_runs(repo) == 1
+                assert not (root / original["run_id"]).exists()
+                archive_root = verification._verify_archive_root(repo)
+                if archive:
+                    assert (archive_root / original["run_id"] / "receipt.json").is_file()
+            return
+
+        with slot.open("rb") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            if scenario in {"newer-busy", "newer-success"}:
+                older, newer = (0, 75) if scenario == "newer-busy" else (75, 0)
+                local_result(older, delay=True)
+                result, _ = local_result(newer, delay=True)
+                post = worklore_client.ownership_action
+                raced = False
+
+                def publish_with_competitor(*args, **kwargs):
+                    nonlocal raced
+                    if not raced:
+                        raced = True
+                        deferred[0]()
+                    return post(*args, **kwargs)
+
+                with monkeypatch.context() as patch:
+                    patch.setattr(worklore_client, "ownership_action", publish_with_competitor)
+                    deferred[1]()
+                after = snapshot()
+                assert after["revision"] == 5
+                assert after["next_action"]["kind"] == ("blocked" if newer == 75 else "verify")
+                assert any(result["run_id"] in entry["ref"] for entry in after["evidence_refs"])
+                return
+
+            if scenario in {"manual-aba", "copied-wait-reset", "pre-admission-error"}:
+                local_result(75)
+                wait = snapshot()
+                if scenario == "pre-admission-error":
+                    monkeypatch.setenv("BRIGADE_VERIFY_SLOTS", "invalid")
+                    assert cli.main(verify) == 2
+                    receipt = json.loads(capsys.readouterr().out)
+                    assert receipt["status"] == "failed"
+                    assert receipt["commands"][0]["exit_code"] == 2
+                    assert snapshot() == wait
+                    return
+
+                if scenario == "copied-wait-reset":
+                    from datetime import timedelta
+
+                    now = helpers._now
+                    with monkeypatch.context() as patch:
+                        patch.setattr(helpers, "_now", lambda: now() + timedelta(seconds=10))
+                        local_result(0, delay=True)
+                else:
+                    local_result(0, delay=True)
+                action(4, "checkpoint", "node-a", generation=1, next_action=ready, evidence_refs=unrelated, **scope)
+                action(
+                    5,
+                    "checkpoint",
+                    "node-a",
+                    generation=1,
+                    next_action=wait["next_action"],
+                    evidence_refs=wait["evidence_refs"],
+                    **scope,
+                )
+                if scenario == "copied-wait-reset":
+                    local_result(75)
+                    assert snapshot()["revision"] == 7
+                restored = snapshot()
+                deferred.pop()()
+                assert snapshot() == restored
+                return
+
+            assert cli.main(verify) == 75
+            output = capsys.readouterr()
+            receipt = json.loads(output.out)
+            assert receipt["status"] == "busy"
+            assert "brigade-verify: busy" in Path(receipt["commands"][0]["stderr_log_path"]).read_text()
+            assert nonces["node-a"] not in output.out + output.err
+
+            local_result(75, delay=True)
+            action(4, "handoff", "node-a", generation=1, target_node="node-b")
+            action(5, "accept", "node-b", generation=1)
+            current_node = "node-b"
+            assert cli.main(["fleet", "work", "handoff", "show", work_id, "--json"]) == 0
+            handoff = json.loads(capsys.readouterr().out)
+            assert handoff["ownership"]["generation"] == 2
+            checkpoint = handoff["checkpoint"]
+            assert checkpoint["next_action"]["kind"] == "blocked"
+            assert checkpoint["evidence_verification"] == "reported-unverified"
+            assert checkpoint["write_scope"] == ["scripts"]
+            assert existing in checkpoint["evidence_refs"]
+            assert any(receipt["run_id"] in record["ref"] for record in checkpoint["evidence_refs"])
+
+            # A nonce from the old holder cannot submit a new busy observation.
+            current_node = "node-a"
+            assert cli.main(verify) == 2
+            assert "checkpoint not published" in capsys.readouterr().err
+            deferred.pop()()
+            assert "checkpoint not published" in capsys.readouterr().err
+            assert snapshot()["revision"] == 6
+
+            current_node = "node-b"
+            # A valid node paired with the old nonce is refused too.
+            assert cli.main(verify) == 2
+            assert "checkpoint not published" in capsys.readouterr().err
+            assert snapshot()["revision"] == 6
+            holder_file.write_text(nonces["node-b"])
+
+            missing_marker, stderr = local_result(1, missing_marker=True)
+            assert missing_marker["status"] == "failed"
+            assert missing_marker["commands"][0]["exit_code"] == 75
+            assert "checkpoint not published" in stderr
+            assert snapshot()["revision"] == 6
+
+            local_result(0)
+            assert snapshot()["next_action"] == ready
+            assert snapshot()["revision"] == 7
+
+            # Success records an ordering watermark even when it sees no wait.
+            local_result(75, delay=True)
+            local_result(0)
+            clear = snapshot()
+            assert clear["revision"] == 8
+            deferred.pop()()
+            assert snapshot() == clear
+
+            local_result(0, delay=True)
+            busy, stderr = local_result(75, delay=True)
+            assert not stderr
+            repeated = deferred.pop()
+            repeated()
+            newer_wait = snapshot()
+            assert newer_wait["revision"] == 9
+            assert newer_wait["next_action"]["kind"] == "blocked"
+            assert any(busy["run_id"] in entry["ref"] for entry in newer_wait["evidence_refs"])
+            assert newer_wait["evidence_refs"][:-1] == unrelated
+            repeated()
+            assert snapshot() == newer_wait
+            deferred.pop()()
+            assert snapshot() == newer_wait
+
+            # Even a newer observation cannot overwrite a manual blocker installed
+            # after its final read. The existing Hub CAS rejects the stale write.
+            local_result(0, delay=True)
+            post = worklore_client.ownership_action
+            blocker = {"kind": "blocked", "resume_condition": "Wait for independent approval."}
+
+            def race(*args, **kwargs):
+                action(
+                    9,
+                    "checkpoint",
+                    "node-b",
+                    generation=2,
+                    next_action=blocker,
+                    evidence_refs=newer_wait["evidence_refs"],
+                    **scope,
+                )
+                return post(*args, **kwargs)
+
+            with monkeypatch.context() as patch:
+                patch.setattr(worklore_client, "ownership_action", race)
+                replay = deferred.pop()
+                replay()
+            assert "checkpoint not published" in capsys.readouterr().err
+            blocked = snapshot()
+            assert blocked["revision"] == 10
+            assert blocked["next_action"] == blocker
+            replay()
+            assert snapshot() == blocked
+
+            changed = action(
+                10,
+                "checkpoint",
+                "node-b",
+                generation=2,
+                next_action=ready,
+                evidence_refs=unrelated,
+                **(scope | {"source_revision": old_source["source_revision"]}),
+            )
+            replay()
+            assert "checkpoint not published" in capsys.readouterr().err
+            assert snapshot()["revision"] == changed["revision"]
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="full gate uses a POSIX slot")
+def test_owned_full_gate_timeout_handoff_same_slot(tmp_path, monkeypatch, request):
+    """A handoff does not transfer the host slot held by the old verifier."""
+    import socket
+    import shutil
+
+    from brigade import worklore_client
+
+    monkeypatch.setenv("BRIGADE_WORKLORE_ENABLED", "1")
+    repo = tmp_path / "candidate"
+    repo.mkdir()
+    scripts = repo / "scripts"
+    scripts.mkdir()
+    source_scripts = Path(__file__).resolve().parents[1] / "scripts"
+    for name in ("verify", "verify_lock.py", "verify_parallel.py"):
+        shutil.copy2(source_scripts / name, scripts / name)
+    (scripts / "verify_parallel.py").rename(scripts / "fixture_parallel.py")
+
+    entered = socket.socket()
+    request.addfinalizer(entered.close)
+    entered.bind(("127.0.0.1", 0))
+    entered.listen(3)
+    entered.settimeout(10)
+    port = entered.getsockname()[1]
+    success = tmp_path / "allow-success"
+    workload = tmp_path / "workload"
+    (scripts / "verify_parallel.py").write_text(
+        "import os, socket\n"
+        "from pathlib import Path\n"
+        "from fixture_parallel import positive_setting, shard_count\n"
+        "if __name__ == '__main__':\n"
+        "    assert int(os.environ['BRIGADE_VERIFY_LOCK_HELD']) == os.getpid()\n"
+        f"    with Path({str(workload)!r}).open('a') as log: log.write('run\\n')\n"
+        f"    sock = socket.create_connection(('127.0.0.1', {port}), timeout=5)\n"
+        "    sock.settimeout(None)\n"
+        "    sock.sendall(b'e')\n"
+        f"    if not Path({str(success)!r}).exists(): sock.recv(1)\n"
+    )
+    tools = tmp_path / "gate-tools"
+    tools.mkdir()
+    (tools / "python").symlink_to(sys.executable)
+    for name in ("ruff", "mypy"):
+        tool = tools / name
+        tool.write_text("#!/bin/sh\nexit 0\n")
+        tool.chmod(0o755)
+    for name in (
+        "verify_env.py",
+        "version_sync.py",
+        "managed_snapshot.py",
+        "template_profile_snapshot.py",
+        "shipped_file_history.py",
+    ):
+        (scripts / name).write_text("")
+    (repo / ".gitignore").write_text(".brigade/\n__pycache__/\n")
+    for command in (
+        ("init", "-q"),
+        ("remote", "add", "origin", "https://github.com/example/project.git"),
+        ("add", "."),
+        ("-c", "user.name=Fixture", "-c", "user.email=fixture@example.com", "commit", "-qm", "Candidate"),
+    ):
+        subprocess.run(["git", *command], cwd=repo, check=True)
+    commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+
+    slot = tmp_path / "same-seat-slot"
+    slot.touch(mode=0o600)
+    base_env = {
+        "PATH": os.environ.get("PATH", os.defpath),
+        "BRIGADE_NO_UPDATE_CHECK": "1",
+        "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "src"),
+        "PY": str(tools),
+        "BRIGADE_WORKLORE_ENABLED": "1",
+        "BRIGADE_VERIFY_LOCK_PATH": str(slot),
+        "BRIGADE_VERIFY_LOCK_PYTHON": sys.executable,
+        "BRIGADE_VERIFY_SLOTS": "1",
+        "BRIGADE_VERIFY_WAIT": "0",
+    }
+
+    with _hub(tmp_path) as hub:
+        with closing(fleet_hub.open_db(hub[2])) as conn:
+            item = store.create_item(conn, {"title": "Same-seat timeout", "kind": "repo"}, actor_id="admin")
+            tokens = {node: fleet_hub.add_node(conn, node, node)[1] for node in ("node-a", "node-b")}
+        nonces = {node: worklore_client.new_ownership_nonce() for node in tokens}
+        holders = {}
+        for node, nonce in nonces.items():
+            (tmp_path / node / ".brigade").mkdir(parents=True)
+            holders[node] = tmp_path / f"{node}.holder"
+            holders[node].write_text(nonce)
+            holders[node].chmod(0o600)
+        work_id = item["work_id"]
+        ownership_path = f"/work/items/{work_id}/ownership"
+
+        def action(revision, name, node=None, **fields):
+            headers = {"If-Match": str(revision), "Idempotency-Key": f"same-seat-{revision}-{name}"}
+            if node:
+                headers["X-Worklore-Holder"] = nonces[node]
+            status, result = _request(
+                hub,
+                "POST",
+                ownership_path,
+                body={"action": name, **fields},
+                token=tokens[node] if node else ADMIN_TOKEN,
+                extra_headers=headers,
+            )
+            assert status == 200, result
+            return result["ownership"]
+
+        action(
+            0,
+            "offer",
+            target_node="node-a",
+            exclusions=[],
+            authorization_ref="fixture-grant",
+            attempt_budget={"cap": 2, "source_ref": "fixture-budget"},
+        )
+        action(1, "accept", "node-a", generation=0)
+        scope = {"repo_identity": "example/project", "source_revision": commit, "write_scope": ["scripts"]}
+        action(
+            2,
+            "checkpoint",
+            "node-a",
+            generation=1,
+            next_action={"kind": "verify", "resume_condition": ""},
+            evidence_refs=[],
+            **scope,
+        )
+
+        argv = [
+            sys.executable,
+            "-m",
+            "brigade",
+            "fleet",
+            "work",
+            "ownership",
+            "verify",
+            work_id,
+            "--target",
+            str(repo),
+            "--timeout",
+            "15",
+            "--json",
+        ]
+
+        def node_env(node):
+            home = tmp_path / node
+            return base_env | {
+                "HOME": str(home),
+                "BRIGADE_HOME": str(home / ".brigade"),
+                "BRIGADE_FLEET_HUB_URL": f"http://{hub[0]}:{hub[1]}",
+                "BRIGADE_FLEET_NODE_TOKEN": tokens[node],
+            }
+
+        original = subprocess.Popen(
+            [*argv, "--holder-file", str(holders["node-a"])],
+            cwd=repo,
+            env=node_env("node-a"),
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+
+        def reap_original():
+            if original.poll() is None:
+                original.terminate()
+            try:
+                original.communicate(timeout=5)
+            except subprocess.TimeoutExpired:
+                original.kill()
+                original.communicate(timeout=5)
+
+        request.addfinalizer(reap_original)
+        connection, _ = entered.accept()
+        request.addfinalizer(connection.close)
+        connection.settimeout(3)
+        assert connection.recv(1) == b"e"
+        assert workload.read_text() == "run\n"
+
+        busy_a = subprocess.run(
+            [*argv, "--holder-file", str(holders["node-a"])],
+            cwd=repo,
+            env=node_env("node-a"),
+            text=True,
+            capture_output=True,
+            timeout=10,
+        )
+        assert busy_a.returncode == 75, busy_a.stderr
+        busy_receipt = json.loads(busy_a.stdout)
+        assert busy_receipt["status"] == "busy"
+        assert workload.read_text() == "run\n"
+
+        action(4, "handoff", "node-a", generation=1, target_node="node-b")
+        action(5, "accept", "node-b", generation=1)
+
+        def prepared_handoff():
+            status, prepared = _request(hub, "GET", f"/work/items/{work_id}/prepared-handoff", token=tokens["node-b"])
+            assert status == 200
+            return prepared["prepared_handoff"]
+
+        checkpoint = prepared_handoff()["checkpoint"]
+        assert checkpoint["next_action"]["kind"] == "blocked"
+        assert any(busy_receipt["run_id"] in ref["ref"] for ref in checkpoint["evidence_refs"])
+
+        busy_b = subprocess.run(
+            [*argv, "--holder-file", str(holders["node-b"])],
+            cwd=repo,
+            env=node_env("node-b"),
+            text=True,
+            capture_output=True,
+            timeout=10,
+        )
+        assert original.poll() is None
+        assert busy_b.returncode == 75, busy_b.stderr
+        assert json.loads(busy_b.stdout)["status"] == "busy"
+        assert workload.read_text() == "run\n"
+
+        before_timeout = prepared_handoff()
+        assert before_timeout["checkpoint"]["next_action"]["kind"] == "blocked"
+        stdout, stderr = original.communicate(timeout=20)
+        connection.close()
+        assert original.returncode == 124, stderr
+        timed_out = json.loads(stdout)
+        assert timed_out["status"] == "failed"
+        assert timed_out["commands"][0]["status"] == "timed_out"
+        assert timed_out["commands"][0]["failure_kind"] == "timeout"
+
+        after_timeout = prepared_handoff()
+        assert after_timeout["ownership"]["revision"] == before_timeout["ownership"]["revision"]
+        for field in ("next_action", "evidence_refs"):
+            assert after_timeout["checkpoint"][field] == before_timeout["checkpoint"][field]
+
+        success.touch()
+        fresh = subprocess.run(
+            [*argv, "--holder-file", str(holders["node-b"])],
+            cwd=repo,
+            env=node_env("node-b"),
+            text=True,
+            capture_output=True,
+            timeout=10,
+        )
+        assert fresh.returncode == 0, fresh.stderr
+        with closing(entered.accept()[0]) as final_connection:
+            final_connection.settimeout(3)
+            assert final_connection.recv(1) == b"e"
+        assert json.loads(fresh.stdout)["status"] == "completed"
+        assert workload.read_text() == "run\nrun\n"
+        assert prepared_handoff()["checkpoint"]["next_action"] == {"kind": "verify", "resume_condition": ""}

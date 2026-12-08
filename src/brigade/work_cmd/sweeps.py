@@ -195,6 +195,9 @@ def sweep(
 
 
 def sweeps(*, target: Path, json_output: bool = False, limit: int = 20) -> int:
+    if limit < 0:
+        print("error: --limit must be zero or a positive integer", file=sys.stderr)
+        return 2
     target = target.expanduser().resolve()
     if not target.is_dir():
         print(f"error: --target is not a directory: {target}", file=sys.stderr)
@@ -217,6 +220,9 @@ def sweeps(*, target: Path, json_output: bool = False, limit: int = 20) -> int:
 
 
 def plans(*, target: Path, json_output: bool = False, limit: int = 20) -> int:
+    if limit < 0:
+        print("error: --limit must be zero or a positive integer", file=sys.stderr)
+        return 2
     target = target.expanduser().resolve()
     if not target.is_dir():
         print(f"error: --target is not a directory: {target}", file=sys.stderr)
@@ -234,8 +240,8 @@ def plans(*, target: Path, json_output: bool = False, limit: int = 20) -> int:
                 task_id = name[: -len(".json")]
             _, md_path = helpers._plan_paths(target, task_id, kind)
             try:
-                data = json.loads(json_path.read_text())
-            except (json.JSONDecodeError, OSError):
+                data = json.loads(json_path.read_text(encoding="utf-8"))
+            except (json.JSONDecodeError, OSError, UnicodeDecodeError):
                 data = None
             if not isinstance(data, dict):
                 entries.append(

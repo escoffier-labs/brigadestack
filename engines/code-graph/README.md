@@ -31,7 +31,7 @@
 
 ## Install
 
-Install brigade-code-graph and `brigade-code-graph-mcp` through Brigade's verified managed manifest.
+Install `brigade-code-graph` and `brigade-code-graph-mcp` through Brigade's verified managed manifest.
 `brigade setup` is the distribution replacement for every standalone install path
 per [`docs/phase-4a-compatibility-and-archive.md`](../../docs/phase-4a-compatibility-and-archive.md):
 
@@ -50,9 +50,11 @@ cargo build --release
 
 ## Release support
 
+The published `graphtrail` crate stays frozen on crates.io at 0.4.0. Brigade builds the private `brigade-code-graph` package and ships its CLI and MCP binaries through Brigade releases.
+
 Release-supported platforms are Linux, macOS, and Windows. Required CI exercises Linux and Windows; macOS shares the same Unix locking path exercised on Linux.
 
-The supported Cargo configurations are the minimal `--no-default-features` build, default features, each feature in isolation (`--no-default-features --features watch`, `--no-default-features --features codesearch`, and `--no-default-features --features miseledger`), and `--all-features`. CI uses locked compile checks for that bounded feature matrix, runs the full all-features suite on Linux, and runs default-feature tests on Windows.
+The supported Cargo configurations are the minimal `--no-default-features` build, default features, each feature in isolation (`--no-default-features --features watch` and `--no-default-features --features codesearch`), and `--all-features`. CI uses locked compile checks for that bounded feature matrix, runs the full all-features suite on Linux, and runs default-feature tests on Windows.
 
 ## Quickstart
 
@@ -80,7 +82,7 @@ Real output against brigade-code-graph's own source:
 
 ```text
 $ brigade-code-graph --db .brigade/code-graph/code-graph.db callers serve
-main --calls@19 hops=1--> serve  (src/bin/graphtrail-mcp.rs -> src/mcp.rs)
+main --calls@19 hops=1--> serve  (src/bin/brigade-code-graph-mcp.rs -> src/mcp.rs)
 ```
 
 ## What it does
@@ -152,7 +154,7 @@ Register it with an MCP client. For Claude Code, add to `.mcp.json` (project sco
 ```json
 {
   "mcpServers": {
-    "graphtrail": {
+    "brigade-code-graph": {
       "command": "/abs/path/to/brigade-code-graph-mcp",
       "args": ["--db", "/abs/path/to/repo/.brigade/code-graph/code-graph.db"]
     }
@@ -162,7 +164,7 @@ Register it with an MCP client. For Claude Code, add to `.mcp.json` (project sco
 
 ### Tools
 
-The server exposes fifteen tools. This list is verified against the live `tools/list` response from `graphtrail-mcp`:
+The server exposes fifteen tools. This list is verified against the live `tools/list` response from `brigade-code-graph-mcp`:
 
 | Tool | Required args | What it returns |
 |---|---|---|
@@ -235,12 +237,12 @@ The versioned [cross-tool corpus](benchmarks/cross-tool/README.md) measures cont
 
 brigade-code-graph's Brigade adapter is built in: `brigade-code-graph context "<task>" --markdown` renders a context pack as a Brigade-friendly markdown document you can drop into a handoff's evidence section.
 
-Two more adapters are gated behind optional cargo features, so the default binary stays free of network and cross-tool dependencies:
+The Code Search adapter requires the optional `codesearch` Cargo feature. The default build stays network-free.
 
 ```bash
-# Build one context brief from graph context, Code Search semantic hits, and brigade-evidence evidence.
-cargo run --features codesearch,miseledger -- \
-  --db <db> context "rate limiting" --markdown --blend-code-search --evidence
+# Build a context brief with Code Search semantic hits.
+cargo run --features codesearch -- \
+  --db <db> context "rate limiting" --markdown --blend-code-search
 
 # Blend Code Search embedding hits with graph centrality.
 # Honors CODE_SEARCH_URL, CODE_SEARCH_API_KEY, and the shared code-index manifest.
@@ -248,15 +250,11 @@ cargo run --features codesearch -- --db <db> blend "rate limiting" --json
 
 # Expose Code Search over MCP too.
 cargo build --features codesearch --bin brigade-code-graph-mcp
-
-# Surface brigade-evidence evidence items (read-only FTS) mentioning a symbol or term.
-# Honors MISELEDGER_DB (defaults to ~/.local/share/miseledger/miseledger.db).
-cargo run --features miseledger -- links "dispatch" --json
 ```
 
-### brigade-evidence adapter deprecation
+### Evidence composition
 
-The direct `miseledger` Cargo feature, `graphtrail context --evidence`, and `graphtrail links` are deprecated but remain functional. Use Brigade for structured composition instead:
+Brigade v0.25 through v0.33 carried the direct adapter warning in bundled source and count toward the in-tree deprecation window. Brigade v0.34 retires the `miseledger` feature, `context --evidence`, and `links`. Use Brigade for structured composition:
 
 ```bash
 brigade code sync .
@@ -268,7 +266,7 @@ brigade evidence search "dispatch" --code-reference '{"schema":"brigade.code-ref
 brigade evidence doctor --target .
 ```
 
-An exact code reference is matched before lexical fallback. GraphTrail will keep the direct adapter functional through at least two minor GraphTrail releases or 90 days after the first GraphTrail release containing this deprecation, whichever is longer. Removal cannot occur before that compatibility policy is satisfied. The direct adapter keeps its existing default database resolution and read-only FTS behavior during the compatibility window.
+An exact code reference is matched before lexical fallback.
 
 When `codesearch` is enabled, brigade-code-graph also reads the shared Code Search index
 manifest from `CODE_INDEX_MANIFEST`, `XDG_DATA_HOME/code-index/manifest.json`, or
@@ -313,7 +311,3 @@ It indexes source into a graph and answers structural questions. That is the who
 ## Contributing
 
 Issues and pull requests are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md) for local dev setup and what lands easily, [SECURITY.md](SECURITY.md) for reporting vulnerabilities privately, and [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md). brigade-code-graph is MIT licensed; see [LICENSE](LICENSE).
-
-### Legacy install wording
-
-Earlier instructions said: "Install GraphTrail and `graphtrail-mcp` through Brigade's verified managed manifest". Those names now refer to deprecated compatibility entry points. New installs use the canonical binaries above. Legacy entry points are removed in v0.33.0.

@@ -1,0 +1,102 @@
+{
+  "revision": "2c61e546c63122a35a6e941757893decb427e345",
+  "paths": [
+    "src/drawing.py",
+    "src/streams.py",
+    "src/arithmetic.py",
+    "src/algorithms.py",
+    "src/sealed.py"
+  ],
+  "hints": [
+    {
+      "card_id": "tile-cache",
+      "path": "src/drawing.py",
+      "symbol": "evict_tile"
+    },
+    {
+      "card_id": "palette",
+      "path": "src/drawing.py",
+      "symbol": "linearize_palette"
+    },
+    {
+      "card_id": "viewport",
+      "path": "src/drawing.py",
+      "symbol": "Rules.clip_viewport"
+    },
+    {
+      "card_id": "glyph",
+      "path": "src/drawing.py",
+      "symbol": "pad_glyph"
+    },
+    {
+      "card_id": "watermark",
+      "path": "src/streams.py",
+      "symbol": "advance_watermark"
+    },
+    {
+      "card_id": "batching",
+      "path": "src/streams.py",
+      "symbol": "flush_batch"
+    },
+    {
+      "card_id": "dedup",
+      "path": "src/streams.py",
+      "symbol": "Rules.deduplicate"
+    },
+    {
+      "card_id": "routing",
+      "path": "src/streams.py",
+      "symbol": "route_partition"
+    },
+    {
+      "card_id": "fraction",
+      "path": "src/arithmetic.py",
+      "symbol": "reduce_fraction"
+    },
+    {
+      "card_id": "rounding",
+      "path": "src/arithmetic.py",
+      "symbol": "round_invoice"
+    },
+    {
+      "card_id": "quota",
+      "path": "src/arithmetic.py",
+      "symbol": "Rules.expire_reservation"
+    },
+    {
+      "card_id": "units",
+      "path": "src/arithmetic.py",
+      "symbol": "convert_unit"
+    },
+    {
+      "card_id": "sieve",
+      "path": "src/algorithms.py",
+      "symbol": "strike_multiples"
+    },
+    {
+      "card_id": "sample",
+      "path": "src/algorithms.py",
+      "symbol": "replace_sample"
+    },
+    {
+      "card_id": "grid",
+      "path": "src/algorithms.py",
+      "symbol": "Rules.grid_neighbors"
+    },
+    {
+      "card_id": "sort",
+      "path": "src/algorithms.py",
+      "symbol": "stable_sort"
+    },
+    {
+      "card_id": "hidden-card",
+      "path": "src/sealed.py",
+      "symbol": "sealed"
+    },
+    {
+      "card_id": "visible-canary",
+      "path": "src/restricted.py",
+      "symbol": "restricted"
+    }
+  ]
+}

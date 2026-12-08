@@ -8,11 +8,16 @@ authors:
     given-names: Solomon
     website: "https://solomonneas.dev"
     affiliation: "Escoffier Labs"
-repository-code: "https://github.com/escoffier-labs/brigade"
+repository-code: "https://github.com/escoffier-labs/brigadestack"
 url: "https://brigadestack.com"
 license: MIT
 keywords:
+  - brigadestack
   - ai-agents
   - coding-agents
   - mcp
   - agent-memory
+  - agent-handoffs
+  - claude-code
+  - codex
+  - multi-agent

@@ -56,6 +56,9 @@ def runs(*, target: Path, json_output: bool = False, limit: int = 20) -> int:
 
 
 def run_show(*, target: Path, run_id: str, json_output: bool = False) -> int:
+    if not run_id:
+        print("error: handoff ingest run id must not be empty", file=sys.stderr)
+        return 2
     target = target.expanduser().resolve()
     if not target.is_dir():
         print(f"error: --target is not a directory: {target}", file=sys.stderr)

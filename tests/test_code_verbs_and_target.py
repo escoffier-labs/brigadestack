@@ -288,19 +288,19 @@ def test_search_alias_accepts_target_too(monkeypatch, tmp_path):
 
 
 def test_engine_usage_lines_are_rebranded_on_stderr(monkeypatch, capsys):
-    stderr = "error: unexpected argument '--bogus' found\n\nUsage: graphtrail sync [OPTIONS] [ROOT]\n\nFor more information, try '--help'.\n"
+    stderr = "error: unexpected argument '--bogus' found\n\nUsage: brigade-code-graph sync [OPTIONS] [ROOT]\n\nFor more information, try '--help'.\n"
     _patch_engine(monkeypatch, stderr=stderr)
 
     cli.main(["code", "sync", "--bogus"])
 
     err = capsys.readouterr().err
     assert "Usage: brigade code sync [OPTIONS] [ROOT]" in err
-    assert "Usage: graphtrail" not in err
+    assert "Usage: brigade-code-graph" not in err
 
 
 def test_engine_usage_lines_are_rebranded_on_stdout(monkeypatch, capsys):
     def fake_run(args, timeout=30.0, **kwargs):
-        return proc.Result(0, "Usage: graphtrail callers [OPTIONS] <SYMBOL>\n", "")
+        return proc.Result(0, "Usage: brigade-code-graph callers [OPTIONS] <SYMBOL>\n", "")
 
     monkeypatch.setattr(context_cmd, "_graphtrail_bin", lambda: "/fake/graphtrail")
     monkeypatch.setattr(proc, "run", fake_run)
@@ -319,8 +319,7 @@ def test_canonical_engine_usage_lines_are_rebranded(monkeypatch, capsys):
     assert capsys.readouterr().err == "Usage: brigade code sync [OPTIONS] [ROOT]\nUsage: brigade-code-graph-mcp\n"
 
 
-def test_legacy_entry_point_notice_is_dropped_but_variable_warnings_stay(monkeypatch, capsys):
-    # The first line is the exact notice the engine prints (engines/code-graph/src/cli.rs).
+def test_legacy_engine_text_is_relayed_verbatim(monkeypatch, capsys):
     stderr = (
         "graphtrail is deprecated; use brigade-code-graph; removed in v0.33.0\n"
         "BRIGADE_X is deprecated; use BRIGADE_Y; removed in v0.33.0\n"
@@ -330,7 +329,7 @@ def test_legacy_entry_point_notice_is_dropped_but_variable_warnings_stay(monkeyp
 
     cli.main(["code", "sync"])
 
-    assert capsys.readouterr().err == "BRIGADE_X is deprecated; use BRIGADE_Y; removed in v0.33.0\nerror: boom\n"
+    assert capsys.readouterr().err == stderr
 
 
 def test_non_usage_engine_output_passes_through_verbatim(monkeypatch, capsys):

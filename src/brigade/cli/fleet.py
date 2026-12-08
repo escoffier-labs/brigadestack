@@ -761,6 +761,7 @@ def _dispatch_sessions(args: argparse.Namespace) -> int:
     import json as _json
 
     from .. import fleet_client
+    from ..fleet_session_presence import REX_PRESENCE_FIELDS
 
     try:
         unknown: dict[str, object] = {}
@@ -805,8 +806,14 @@ def _dispatch_sessions(args: argparse.Namespace) -> int:
         for index, header in enumerate(headers)
     ]
     print("  ".join(header.ljust(width) for header, width in zip(headers, widths, strict=True)))
-    for row in rows:
-        print("  ".join(cell.ljust(width) for cell, width in zip(row, widths, strict=True)))
+    for row, session in zip(rows, sessions, strict=True):
+        cells = [cell.ljust(width) for cell, width in zip(row, widths, strict=True)]
+        cells.extend(
+            f"{field}={_safe_table_cell(value)}"
+            for field in REX_PRESENCE_FIELDS
+            if isinstance(value := session.get(field), str) and value
+        )
+        print("  ".join(cells))
     if not rows:
         print("(no active fleet sessions)")
     if unknown_note:

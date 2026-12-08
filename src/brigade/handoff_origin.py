@@ -19,7 +19,7 @@ from contextlib import ExitStack
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
-from . import dirfd, handoff_publish, receipt_signing
+from . import causal_receipt, dirfd, handoff_publish, receipt_signing
 
 SCHEMA = "brigade.handoff-origin.v1"
 SESSION_KINDS = frozenset({"interactive", "worker", "cron", "subagent", "unknown"})
@@ -62,7 +62,7 @@ class HandoffTooLargeError(OSError):
 
 def read_handoff(path: Path, *, max_bytes: int, private_key: bool = False) -> bytes:
     """Read one stable, single-link regular file through a no-follow descriptor."""
-    parent = dirfd.open_directory_chain(path.absolute().parent)
+    parent = dirfd.open_directory_chain(path.absolute().parent, writable=False)
     try:
         flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NONBLOCK", 0)
         info = dirfd.stat_child(parent, path.name, allow_reparse=True)
@@ -422,6 +422,7 @@ class VerifiedOrigin(Origin):
     stamp: VerifiedStamp
     # No signed record of the writer survived, only its location in the target's own inbox.
     unstamped: bool = False
+    causal_receipt_digest: str | None = None
 
 
 def selection_writer_inbox_rels(target: Path) -> tuple[str, ...]:
@@ -509,16 +510,23 @@ def _mac(payload: dict, key: bytes) -> str:
     return hmac.new(key, (SCHEMA + "\n" + encoded).encode("ascii"), hashlib.sha256).hexdigest()
 
 
-def _stamp(target: Path, handoff: Path, snapshot: bytes, claims: dict) -> bool:
+def _stamp(
+    target: Path, handoff: Path, snapshot: bytes, claims: dict, *, causal_parent: tuple[str, str] | None = None
+) -> bool:
     key = _key(target)
     if key is None:
         return False
+    publication = _publication(handoff)
+    if causal_parent is not None:
+        digest = _publish_causal_receipt(target, handoff, causal_parent)
+        if digest is not None:
+            claims = {**claims, "causal_receipt_digest": digest}
     payload = {
         "schema": SCHEMA,
         "nonce": secrets.token_hex(16),
         "handoff_name": handoff.name,
         "path_digest": stamp_path(target, handoff).stem,
-        "publication": _publication(handoff),
+        "publication": publication,
         "sha256": hashlib.sha256(snapshot).hexdigest(),
         **claims,
         "key_id": receipt_signing.key_id(key),
@@ -583,11 +591,38 @@ def publish_unverified_stamp(target: Path, handoff: Path) -> None:
     handoff_publish.publish_handoff(sidecar.parent, sidecar.name, json.dumps(payload) + "\n", replace=True)
 
 
-def stamp_handoff(target: Path, handoff: Path, snapshot: bytes, origin: Origin) -> bool:
+def _publish_causal_receipt(target: Path, handoff: Path, parent: tuple[str, str]) -> str | None:
+    from .receipts_lineage import local_resolver, safe_local_id
+
+    kind, artifact_id = parent
+    if kind not in causal_receipt.ARTIFACT_KINDS - {"handoff"} or not safe_local_id(handoff.stem):
+        return None
+    found = local_resolver(target)(kind, artifact_id)
+    if found is None:
+        return None
+    try:
+        receipt = causal_receipt.recorded_handoff(
+            handoff_id=handoff.stem,
+            parent_kind=kind,
+            parent_id=artifact_id,
+            parent_digest=causal_receipt.receipt_digest(found),
+        )
+        sidecar = causal_receipt.handoff_sidecar_path(handoff)
+        handoff_publish.publish_handoff(
+            sidecar.parent, sidecar.name, causal_receipt.compact_bytes(receipt).decode("utf-8") + "\n", replace=True
+        )
+    except (OSError, ValueError):
+        return None
+    return causal_receipt.receipt_digest(receipt)
+
+
+def stamp_handoff(
+    target: Path, handoff: Path, snapshot: bytes, origin: Origin, *, causal_parent: tuple[str, str] | None = None
+) -> bool:
     """For trusted tooling only. Publish first and never create a signing key."""
     if not _valid(origin):
         raise ValueError("invalid handoff origin")
-    return _stamp(target, handoff, snapshot, {"origin": asdict(origin)})
+    return _stamp(target, handoff, snapshot, {"origin": asdict(origin)}, causal_parent=causal_parent)
 
 
 def verify_handoff(target: Path, handoff: Path, snapshot: bytes) -> VerifiedOrigin | None:
@@ -598,9 +633,56 @@ def verify_handoff(target: Path, handoff: Path, snapshot: bytes) -> VerifiedOrig
             return None
         payload, stamp = verified
         origin = Origin(**payload["origin"])
-        return VerifiedOrigin(**asdict(origin), stamp=stamp) if _valid(origin) else None
+        digest = payload.get("causal_receipt_digest")
+        return (
+            VerifiedOrigin(
+                **asdict(origin),
+                stamp=stamp,
+                causal_receipt_digest=digest
+                if isinstance(digest, str) and re.fullmatch(r"[0-9a-f]{64}", digest)
+                else None,
+            )
+            if _valid(origin)
+            else None
+        )
     except (ValueError, TypeError, KeyError):
         return None
+
+
+def checked_causal_receipt(target: Path, handoff: Path, origin: VerifiedOrigin) -> dict | None:
+    """Check the pinned sidecar and its direct parent for the journaled card consumer."""
+    from .receipts_lineage import local_resolver, read_local_json, safe_local_id
+
+    if origin.causal_receipt_digest is None or not safe_local_id(handoff.stem):
+        return None
+    receipt = read_local_json(
+        causal_receipt.handoff_sidecar_path(handoff), max_bytes=causal_receipt.MAX_COMPACT_BYTES * 2
+    )
+    try:
+        if receipt is None or not hmac.compare_digest(
+            causal_receipt.receipt_digest(receipt), origin.causal_receipt_digest
+        ):
+            return None
+    except (ValueError, RecursionError):
+        return None
+    # Only the writer's canonical one-parent receipt is eligible for this journal.
+    parents = receipt.get("parents")
+    if not isinstance(parents, list) or len(parents) != 1 or not isinstance(parents[0], dict):
+        return None
+    parent = parents[0]
+    kind, artifact_id = parent.get("kind"), parent.get("id")
+    if not isinstance(kind, str) or kind not in causal_receipt.ARTIFACT_KINDS or not isinstance(artifact_id, str):
+        return None
+    resolved = local_resolver(target)(kind, artifact_id)
+    if resolved is None:
+        return None
+    expected = causal_receipt.recorded_handoff(
+        handoff_id=handoff.stem,
+        parent_kind=kind,
+        parent_id=artifact_id,
+        parent_digest=causal_receipt.receipt_digest(resolved),
+    )
+    return expected if receipt == expected else None
 
 
 @dataclass(frozen=True)

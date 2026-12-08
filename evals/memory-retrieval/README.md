@@ -5,6 +5,9 @@ fixture corpus. This is the gate named by ROADMAP "Retrieval honesty": optional
 on-device semantic retrieval lands only if it beats the grep baseline on the
 hard query categories, not merely by tying on easy exact-match queries.
 
+The [decision and code citation evaluation](decision-citations/README.md)
+measures decision recall and revision-resolvable citations on held-out questions.
+
 ## Run
 
 From a Brigade checkout with the package installed editable:
@@ -17,6 +20,34 @@ python -m brigade.memory_retrieval_eval --adapters current,grep
 
 No public `brigade` subcommand is registered; this stays dev tooling so the
 zero-dependency CLI surface does not grow a retrieval dependency.
+
+## Identifier queries
+
+The [identifier fixture](identifiers/README.md) measures split and joined
+identifier queries and title or tag matches against body mentions. It gates nothing.
+
+```bash
+python -m brigade.memory_retrieval_eval \
+  --fixture-root evals/memory-retrieval/identifiers --adapters current,bm25,substring,grep
+```
+
+Add `bm25-split` to `--adapters` to compare BM25 with and without identifier
+parts. This opt-in eval adapter keeps whole tokens and adds parts split at
+`_` and at case transitions. Production search uses the baseline tokenizer.
+
+Treat the adapter as a measuring tool. On the default
+32-query set it lowers cross_tag MRR from 0.857 to 0.786: a card that names a
+tool in identifier form gains part matches and passes the gold card. On the
+identifier set it wins mostly by construction, because those split words appear
+only inside the joined identifiers.
+
+Add `bm25f` or `bm25f-split` to `--adapters` to test field weighting with
+the baseline tokenizer or with identifier parts, respectively. Both opt-in
+eval adapters weight title 3.0, tags 2.0, summary 1.5, and body 1.0, and
+they also normalize length within each field instead of over the joined card.
+With all weights set to 1.0, cross_tag MRR matches `bm25` on both corpora, so
+the cross_tag gain comes from the weights. Production search does not use these
+adapters.
 
 ## Corpus
 
@@ -171,7 +202,7 @@ the eligible predecessor remains a result.
 A collapsed head's `revision` and `content_hash` describe that head. Its `score`
 and `ranks` belong to the matched chain member that supplied the hit.
 
-Lineage neighbours are resolved when the index publishes a snapshot. Queries
+Lineage neighbors are resolved when the index publishes a snapshot. Queries
 walk only hit components, and an empty hit list does no lineage work. Ordinary
 searches skip the policy lookup and corpus digest. Eval adapters explicitly
 request `eval: true` to obtain both bindings. `lineage_visited` reports the

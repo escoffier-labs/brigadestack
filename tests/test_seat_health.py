@@ -367,7 +367,14 @@ def test_codex_cloud_model_reachability_skips_provider_smoke(monkeypatch):
         return agents.AgentResult("should-not-run", True)
 
     monkeypatch.setattr(seat_health.agents, "run_agent", fake_run_agent)
-    result = SeatHealthProbe().probe(seat, roster_value)
+
+    def fake_cli(argv, **kwargs):
+        assert argv == ["codex", "--help"]
+        return proc.Result(0, "Commands:\n  exec  Run Codex\n  cloud  Browse tasks\n  login  Manage login\n", "")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(proc, "run", fake_cli)
+        result = SeatHealthProbe().probe(seat, roster_value)
     check = next(item for item in result.checks if item.name == "model-reachability")
     assert check.status == "degraded"
     assert "brigade run cloud canary" in check.detail
@@ -785,3 +792,15 @@ def test_model_listing_failure_detail_redacts_seat_ref_value(monkeypatch, tmp_pa
     assert check.status == "degraded"
     assert "listing unavailable: [LISTING_TOKEN]; source=synthetic-source" in check.detail
     assert synthetic_value not in check.detail
+
+
+def test_codex_cloud_provider_config_failure_requires_remediation(monkeypatch):
+    seat = roster.Agent("cloud", "codex-cloud:configured", "worker")
+    roster_value = roster.Roster("primary", {"primary": _roster().agents["primary"], "cloud": seat})
+    monkeypatch.setattr(seat_health.codex_cloud_capability, "probe", lambda **kwargs: "provider-config")
+    result = SeatHealthProbe().probe(seat, roster_value)
+    assert result.status == "unhealthy"
+    assert result.failure is not None
+    assert result.failure.cause_code == "provider-config"
+    assert result.failure.failure_class.value == "configuration-invalid"
+    assert result.failure.retry.value == "after-remediation"

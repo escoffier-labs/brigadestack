@@ -15,14 +15,14 @@ Model availability exists across three distinct layers that must not be conflate
 1. **CLI Local Access (`cli_local`)**: Requires evidence that an installed tool
    can execute locally. A successful model-list probe alone does not prove login
    or dispatch capability.
-2. **Cloud Model Catalogue (`cloud_catalog`)**: Represents models listed in a
-   remote vendor API or documentation catalogue. A catalogue listing does not
+2. **Cloud Model Catalog (`cloud_catalog`)**: Represents models listed in a
+   remote vendor API or documentation catalog. A catalog listing does not
    guarantee local CLI execution.
 3. **Subscription Access (`subscription`)**: Represents accounts or quotas
    entitled to run a specific model tier. A public model list does not prove
    active subscription entitlement.
 
-The inventory store tracks evidence origin explicitly so that public catalogues
+The inventory store tracks evidence origin explicitly so that public catalogs
 or remote rosters cannot masquerade as verified local execution paths.
 
 ### Freshness and Expiry

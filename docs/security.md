@@ -46,9 +46,25 @@ Supported fields:
 
 Keep tokens, private URLs, hostnames, mount paths, repo paths, and credentials out of this config. Use labels or local paths only when they are safe to expose in local command output.
 
+### Scanner process containment
+
+A scanner profile that differs from the normalized shipped configuration requires
+Linux with unprivileged Bubblewrap, user namespaces, and PID and mount namespaces.
+The launcher checks the actual namespace and dropped capabilities before starting
+the scanner. A failed check refuses the run, including with `--force`.
+`brigade work scanners doctor` reports whether the host can launch a disposable
+probe. `--isolated-scanners` requires the same boundary for shipped profiles.
+
+A run reports `containment_empty` and `descendants_reaped` only after the
+launcher observes the namespace's PID 1 exit. Detached and double-forked
+processes remain in that namespace. On timeout or interruption, cleanup
+without a verified exit leaves both fields false. Shipped profiles keep bounded
+process-group supervision by default. `process_group_cleanup_reported` records
+the group supervisor's result for those runs.
+
 ### Authority store isolation
 
-Same-uid scanner children can write the directory-authority binding store by path. File mode is not a boundary against a process that shares the operator uid. That residual class stays inside the default trust boundary.
+Same-uid scanner children can write the directory-authority binding store by path. File mode is not a boundary against a process that shares the operator uid. The same-user authority-store residual remains in scope for operators ([#1093](https://github.com/escoffier-labs/brigadestack/issues/1093)). PID containment governs process lifetime. Mount covers hide known authority directories from isolated scanners, while same-user processes can still reach an authority store through other accessible paths.
 
 Set `authority_store.isolation = "external-key"` under `[authority_store]` to HMAC-sign **new** bindings with an operator-provisioned key that lives **outside** the workspace and the scanner-reachable `.brigade` tree. An existing HMAC envelope is always verified; the flag never skips a MAC check. The first signed write also records a user-level sticky marker at `~/.brigade/authority-signed/<target-fingerprint>` (override: `BRIGADE_USER_DIR`), and observing the enabled flag itself records the isolation posture marker at `~/.brigade/authority-isolation/<target-fingerprint>`, bound to the workspace's stable root identity (device/inode — the same identity the signed record carries). Observation is fail-closed: if the posture marker cannot be persisted, observing `external-key` refuses to proceed instead of warning. A raw unsigned record for a marked target fails closed even if the repo flag is off. Downgrade is `brigade security authority downgrade --target <workspace> --confirm` only: it writes the inner unsigned record, removes both sticky markers, and sets isolation off so the next read cannot recreate the marker. `brigade doctor` WARNs when the flag is off.
 

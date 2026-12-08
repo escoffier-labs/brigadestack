@@ -38,10 +38,13 @@ def _run(args: list[str], timeout: float = 15.0) -> str:
     return result.stdout
 
 
-def _node_id() -> str:
-    from brigade import fleet_client  # provided by the venv running this script
+def _machine_identity():
+    from brigade import fleet_client, node  # provided by the venv running this script
 
-    return str(fleet_client.resolve_node_id())
+    try:
+        return node.load_identity(fleet_client.home_identity_target())
+    except (OSError, ValueError, fleet_client.FleetClientError):
+        return None
 
 
 def _executable_for(cli_ref: str) -> str:
@@ -241,7 +244,8 @@ def _action_tick() -> None:
 
 
 def _publish_machine(*, dry_run: bool) -> int:
-    node_id = _node_id()
+    identity = _machine_identity()
+    node_id = identity.node_id if identity is not None else "unknown"
     document = json.loads(_run(["fleet", "policy", "show", "--json"]))
     document = document.get("document", document)
 
@@ -275,11 +279,14 @@ def _publish_machine(*, dry_run: bool) -> int:
         "usable_seats": usable,
         "credential_state": "ok",
     }
+    if identity is not None and identity.center_url is not None:
+        body["center_url"] = identity.center_url
 
     if dry_run:
         print(json.dumps(body))
         return 0
 
+    body["node_id"] = node_id
     handle = tempfile.NamedTemporaryFile("w", suffix=".json", delete=False, encoding="utf-8")
     try:
         json.dump(body, handle)

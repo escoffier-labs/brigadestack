@@ -237,11 +237,17 @@ def test_upgrade_legacy_data_downgrade_and_rollback(acceptance, monkeypatch):
     assert receipts_cmd.verify(target=repo, json_output=True) == 0
     assert cli.main(["receipts", "export", "evidence", "--target", str(repo), "--out", str(export), "--new-only"]) == 0
     assert export.read_bytes() == b""
-    assert mcp_cmd.sync(target=repo, harness="claude", write=True, json_output=True) == 0
+    assert mcp_cmd.sync(target=repo, harness="claude", write=True, rename_legacy_servers=True, json_output=True) == 0
     projected = json.loads((repo / ".mcp.json").read_text())["mcpServers"]
-    for legacy, canonical in FAMILIES.items():
-        if canonical.endswith("-mcp") or canonical == "brigade-evidence":
-            assert projected[legacy.removesuffix("-mcp")]["command"] == str(paths[canonical])
+    servers, errors, _ = mcp_cmd.load_canonical(repo)
+    assert not errors
+    assert set(projected) == set(servers) == {"brigade-code-graph", "brigade-evidence"}
+    for server, executable in (
+        ("brigade-code-graph", "brigade-code-graph-mcp"),
+        ("brigade-evidence", "brigade-evidence"),
+    ):
+        assert servers[server].command == executable
+        assert projected[server]["command"] == str(paths[executable])
     assert (
         json.loads(
             run(

@@ -98,6 +98,71 @@ characters and are never fetched. A rejected details URL falls back to a
 validated `html_url`. A valid link survives unknown severity output. This
 conservative URL allowlist may omit other legitimate provider links.
 
+## Observed thread disposition
+
+`brigade.claude_review_threads.project_review_threads` takes a normalized
+`collect_managed_review` result and one already parsed observation batch.
+The caller supplies the batch subject independently from the collector result.
+Use only bindings proven to belong to that batch's repository, pull request
+and endpoint.
+
+```python
+from brigade.claude_review_threads import THREAD_ENDPOINT, project_review_threads
+
+projection = project_review_threads(
+    collected_review,
+    {
+        "endpoint": THREAD_ENDPOINT,
+        "repository": thread_repository,
+        "pr_number": thread_pr_number,
+        "coverage": "partial",
+        "bindings": [
+            {
+                "thread_id": thread_node_id,
+                "full_database_id": comment_full_database_id,
+                "original_commit_oid": comment_original_commit_oid,
+                "is_resolved": thread_is_resolved,
+            },
+        ],
+    },
+)
+```
+
+Each binding describes one comment in a thread. Use the
+[GitHub pull request schema](https://docs.github.com/en/graphql/reference/pulls#pullrequestreviewcomment)
+fields `PullRequestReviewThread.id`, `isResolved`, and the comment's
+`fullDatabaseId` and `originalCommit.oid`. The
+[GitHub BigInt scalar](https://docs.github.com/en/graphql/reference/other#bigint)
+is encoded as a string. The projector accepts canonical positive decimal
+strings through `2**63 - 1` and compares the exact integer to the collector's
+inline REST comment ID. It emits `provider_id` as a decimal string so JSON
+readers can distinguish adjacent 64-bit IDs. A missing full-width ID leaves
+that association unknown. Repository names compare case-insensitively. The PR number and
+original comment commit must agree, and the commit must be a full SHA.
+
+Coverage takes `complete`, `partial`, `truncated`, `missing`, `access-denied`,
+or `malformed`. Pass `None` for an absent batch. Mark coverage `complete`
+only after the caller has accounted for all thread and thread-comment pages.
+The projector inspects at most 1,000 entries from each input list in order and
+emits at most 1,000 inline dispositions. Incomplete reads and local truncation
+preserve valid associations in the inspected prefix. An unmatched comment
+has unknown disposition even after a complete read. Repeated equivalent
+bindings are idempotent. Conflicting bindings for a comment or conflicting
+resolution states for the same thread leave affected associations unknown.
+The projector also checks thread state on rows with missing comment IDs.
+A collector-wide inline conflict leaves all dispositions unknown because the
+collector reports the affected source without identifying the conflicting ID.
+The projection exposes a closed set of reasons for incomplete or invalid
+coverage. Its completeness refers to thread projection only.
+
+`provider_resolved` is the observed GitHub boolean, or `None` for an unknown
+disposition. A resolved thread attached to an older commit keeps its original
+`reviewed_head` and has `head_coverage="stale"`. The projection carries through
+the comment's existing author verification status. Callers continue to use
+their existing review and finding evidence for authorship, finding matches,
+finding counts, approval and merge policy. The output contains no raw
+bodies, diff text or links. The API performs no collection or provider actions.
+
 ## Remaining issue coverage
 
 Issue #1601 remains open. The bounded collector and SQLite history module now

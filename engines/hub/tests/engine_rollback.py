@@ -31,6 +31,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / "registry/skills/verify-brigade"))
 import hub_contract as hc  # noqa: E402 - repository-local drive helper
+from roster_compat import RosterCompatibility as RosterCompatibility  # noqa: E402
 
 BINARY = Path(os.environ.get("BRIGADE_HUB_BINARY", ROOT / "engines/hub/target/debug/brigade-hub"))
 NATIVE = "--route-mode registration=native --route-mode claims=native --route-mode messages=native"

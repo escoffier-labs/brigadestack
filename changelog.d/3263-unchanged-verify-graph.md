@@ -1,0 +1,1 @@
+- Skip the second code graph sync during verification when the Git tree and external ignore rules match a fresh baseline. The graph delta records zero changes.

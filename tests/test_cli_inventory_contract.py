@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import ast
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -131,6 +132,16 @@ def test_parser_inventory_and_missing_cli_agree_after_alias_normalization(monkey
     missing = next(item for item in payload["checks"] if item["name"] == "roadmap_documented_command_missing_cli")
     assert missing["status"] == "ok"
     assert payload["missing_cli_commands"] == []
+
+
+def test_inventory_help_groups_match_cli():
+    text = COMMAND_INVENTORY.read_text(encoding="utf-8")
+    section = text.split("## Help groups\n", 1)[1].split("## Command Groups\n", 1)[0]
+    groups = [
+        (title, re.findall(r"`([a-z][a-z0-9-]*)`", commands))
+        for title, commands in re.findall(r"^- \*\*(.+)\*\*: (.+)$", section, re.MULTILINE)
+    ]
+    assert groups == cli.COMMAND_GROUPS
 
 
 def test_untested_parser_paths_report_is_well_formed_and_non_failing():

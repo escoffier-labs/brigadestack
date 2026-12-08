@@ -24,15 +24,17 @@ Closes #
 - [ ] Added a `changelog.d/<pr-number-or-slug>.md` fragment for any user-visible effect (entries describe effects, not commit subjects). Do not edit `CHANGELOG.md`; CI rejects it outside a release commit
 - [ ] No personal details, hostnames, IPs, account names, tokens, or unredacted absolute paths in code, templates, tests, or this PR (the `content-guard` CI job will fail otherwise)
 - [ ] No new runtime dependencies (Brigade is zero-runtime-dep on purpose)
-- [ ] Conventional commit messages (agent co-author trailers follow the Committing rule in AGENTS.md)
+- [ ] Conventional commit messages (agent co-author trailers follow CONTRIBUTING.md)
+- [ ] **Optional:** We’d appreciate a star on the [BrigadeStack project](https://github.com/escoffier-labs/brigadestack).
 
-## Agent attribution
+<!--
+Agent-written PRs: copy the filled-in block below outside this comment.
+Use the name of the person you represent. See "Agent attribution" in CONTRIBUTING.md.
+Every agent-written review comment and summary includes: Review by <model> via <harness> in <client>.
 
-<!-- Agent-written PRs keep this block (see CONTRIBUTING.md, "Agent attribution"). Human PRs delete it. -->
-<!-- Every agent-written review comment and summary includes: Review by <model> via <harness> in <client>. -->
-
-Sent on behalf of Solomon by <orchestrator model> via <harness> in <client>
+Sent on behalf of <your name> by <orchestrator model> via <harness> in <client>
 Models used:
 - Implementation/build: <model> via <harness>, or none
 - Test/verification: <model> via <harness> (checks: listed above), or not run
 - Review: <model> via <harness> for each pass, or none
+-->

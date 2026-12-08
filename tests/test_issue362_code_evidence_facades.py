@@ -219,14 +219,14 @@ def test_code_impact_propagates_child_exit_code(monkeypatch):
     assert calls[0]["args"][:3] == ["/fake/graphtrail", "impact", "brigade.cli.main"]
 
 
-def test_code_sync_missing_graphtrail_exits_127_with_diagnostic(monkeypatch, tmp_path, capsys):
+def test_code_sync_missing_engine_exits_127_with_diagnostic(monkeypatch, tmp_path, capsys):
     monkeypatch.setattr(context_cmd, "_graphtrail_bin", lambda: None)
 
     rc = cli.main(["code", "sync", str(tmp_path)])
 
     assert rc == 127
     err = capsys.readouterr().err
-    assert "graphtrail" in err.lower()
+    assert "brigade-code-graph" in err.lower()
     assert "add" in err.lower() or "install" in err.lower()
 
 

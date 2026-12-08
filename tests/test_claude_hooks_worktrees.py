@@ -15,6 +15,7 @@ from brigade import cli
 from brigade.claude_hooks import runtime
 from brigade.install import install_selection
 from brigade.selection import Selection
+from brigade.work_cmd import verify_gate
 
 SESSION = "linked-worktree-session"
 
@@ -59,7 +60,7 @@ def worktrees(tmp_path: Path, monkeypatch) -> tuple[Path, Path]:
 
 def replacement(target: Path) -> str:
     return runtime._verify_replacement(
-        target, ["pytest", "tests/test_example.py"], runtime._session_fingerprint(SESSION)
+        target, verify_gate.NO_DECLARATION_COMMAND, runtime._session_fingerprint(SESSION)
     )
 
 

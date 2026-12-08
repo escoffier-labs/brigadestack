@@ -853,6 +853,24 @@ def test_two_overrides_for_one_file_give_the_strictest_class_and_smallest_limit(
     assert seen == {("policy", 1_000, 1_000)}
 
 
+@pytest.mark.skipif(os.name == "nt", reason="POSIX symlinks")
+@pytest.mark.parametrize("reverse", [False, True])
+def test_overrides_on_symlink_aliases_keep_report_class_and_all_pins(tmp_path, reverse):
+    ws, home, env = field_workspace(tmp_path)
+    document = ws / "notes" / "original.md"
+    sized(document, 3_000)
+    document.with_name("alias.md").symlink_to(document)
+    files = (
+        ("notes/original.md", FileOverride("report", 1_000, ("## Original",))),
+        ("notes/alias.md", FileOverride("append", 5_000, ("## Alias",))),
+    )
+    inv = discover(ws, InstructionsConfig(files=files[::-1] if reverse else files), home=home, environ=env)
+    row = find(inv, "notes/original.md")
+    assert row.file_class == "report"
+    assert row.limit == 1_000
+    assert row.pin_headings == ("## Alias", "## Original")
+
+
 def test_a_byte_order_mark_does_not_hide_repository_depth(tmp_path):
     # As config.load_config reads it: a leading UTF-8 byte-order mark is dropped.
     ws, home, env = field_workspace(tmp_path)

@@ -419,14 +419,14 @@ def _validate_campaign_edge_endpoints(
         for task in synthetic.get("tasks") or []
         if isinstance(task, dict) and isinstance(task.get("id"), str) and task["id"].strip()
     }
-    dangling: list[dict[str, str]] = []
+    dangling: list[dict[str, str | int]] = []
     for index, edge in enumerate(config.get("edges") or []):
         for endpoint_name in ("source", "target"):
             endpoint = str(edge.get(endpoint_name) or "")
             if endpoint not in task_ids:
                 dangling.append(
                     {
-                        "index": str(index),
+                        "index": index,
                         "endpoint": endpoint_name,
                         "id": endpoint,
                         "type": str(edge.get("type") or "blocks"),

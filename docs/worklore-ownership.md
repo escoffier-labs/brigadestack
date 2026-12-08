@@ -42,7 +42,146 @@ truncation and prints the cursor. Truncation exits successfully. An invalid
 page response or repeated cursor exits with an error. Each request reads the
 current Hub state, so a multi-page listing does not provide snapshot isolation.
 
+## Local ledger and Hub authority
+
+The repository ledger owns local planning and local task claims. For shared
+campaign work, the Hub owns the current item, dependency graph, ownership
+revision and generation. It evaluates dependencies again when it admits a
+claim. A ready view is a snapshot. Another owner or a dependency change can
+make an item ineligible before the claim arrives.
+
+When the two records disagree, use the Hub's current item and grant for shared
+actions. A local pending task, claim or result carries no shared authority.
+The campaign consumer takes the Hub item first, then creates or reuses the
+local task linked to that work ID. Its local task is execution state for that
+checkout. A peer can list, read and take the Hub item without copying the
+repository ledger.
+
+### Importing local tasks
+
+Run `brigade fleet work sync-brigade --json` with the configured ledger targets.
+It reads each target through `brigade work tasks --all --json` and imports
+bounded observations keyed by repository identity and local task ID. The
+Hub records source state and applies its import policy to eligible updates.
+Source observations do not carry a local claim, a holder capability, or a
+verification grant.
+
+The sync adds `blocks` and `parent-child` edges whose two items resolved to
+eligible Hub records. The edge batch is atomic. Item observations can commit
+in earlier batches, so check the sync result for refused or missing endpoints.
+Removing a local edge does not remove the Hub edge. An operator can remove a
+stale Hub edge with `brigade fleet work edge remove <edge-id>`. This import
+moves observations and edges from the ledger to the Hub. It does not copy
+the Hub's state or ownership events into the local ledger.
+
+### Working during a disconnect
+
+An unavailable Hub prevents a new shared take. A local claim made while
+disconnected remains local. There is no queued shared claim to promote on
+reconnect. A process may continue running after its Hub lease or authority
+ends. Local process and filesystem locks still control physical exclusion.
+
+On reconnect, read the Hub item and ownership again. Use the current revision
+and generation for the next authorized action. The Hub refuses writes under
+an obsolete revision, generation or holder. Treat an exact replay as a
+historical response and read the current grant before acting on it. Revoked
+nodes lose access immediately. A recorded reservation can remain until the
+supported expiry or recovery path applies. See [capacity and recovery](#capacity-and-recovery).
+
 ## Authority and lifecycle
+
+### Required-check observations
+
+`GET /work/items/<id>/required-checks` always returns `waiting`. Its `subject`
+and `checks` describe the last recorded evidence. It also
+returns a `binding` for the next observation and, for a complete fresh record,
+an `evidence_binding` for a point-of-use comparison. It uses the existing
+Worklore read authority. The observer uses one canonical GitHub PR link and an active ownership
+generation. Each subject records the repository, PR number, target branch and
+base SHA, full head, PR-head tree SHA, and predecessor merge SHAs. Direct and
+inherited blockers each need a linked, merged PR in the same repository and
+target branch. The observer
+checks that each merge SHA is an ancestor of the candidate head.
+
+Use the existing trusted operator node to collect an observation through a
+repository-bound `GitHubReader` with the shared read budget. Supply the
+required contexts and expected GitHub Actions app ID, workflow ID, path and
+workflow blob SHA from trusted repository policy. The observer reads the
+target branch rules, the candidate commit and its checks, and corroborates each
+successful check with the corresponding Actions run, current attempt and job.
+It checks the workflow blob at the observed head and base. Unavailable reads,
+unknown rules, missing predecessors, incomplete listings and ambiguous check
+sources yield `waiting`. This slice supports GitHub Actions PR runs with a
+complete PR association and a nonempty set of required status checks.
+
+The check proof records `actions_commit_sha` and `actions_tree_sha` from
+the GitHub Actions association. For a distinct PR merge commit, the observer
+requires the merge workflow ref and exact base and head parents. Those SHAs
+describe the run's associated commit and tree. They provide no attestation of
+the files the job checked out or tested. The named candidate still points to
+`pr_head_tree_sha`.
+
+At the point of use, the trusted observer first obtains the current
+`evidence_binding`, then freshly re-reads the PR target branch, base, head, PR-head tree, and
+every predecessor merge identity. `POST /work/items/<id>/required-checks/compare`
+compares that full subject with the recorded immutable subject while fencing the
+same Worklore item version, owner generation, links, and evidence revision. Only
+that response can be `green`. A push, retarget, changed predecessor merge,
+expired evidence, revoked holder, ambiguous read, or Worklore race returns
+`waiting`. The Hub neither receives GitHub credentials nor performs GitHub I/O.
+The comparison is not atomic with later GitHub changes and does not complete or
+otherwise transition the item.
+
+An operator integration can use the existing Worklore Python client.
+
+```python
+from brigade.worklore_client import compare_required_checks, get_required_checks, record_required_checks
+from brigade.worklore_check_observer import current_comparison, observe
+
+binding = get_required_checks(work_id)["binding"]
+observation = observe(reader, binding, expected_checks)
+recorded = record_required_checks(work_id, observation, idempotency_key=delivery_id)
+evidence = get_required_checks(work_id)
+verdict = compare_required_checks(work_id, current_comparison(reader, evidence))
+```
+
+`record_required_checks` posts the collector payload with `Idempotency-Key`.
+The Hub accepts this assertion from a configured Worklore operator or Hub
+admin. It checks the item version, ownership revision and generation, PR
+link, predecessor bindings, and latest observation in one write transaction.
+If the binding changed, read again and collect a new observation. Reuse the
+key and payload together on transport retry. A replay returns the current
+advisory evidence without extending freshness or appending an event.
+Run a fresh comparison each time you use a verdict.
+
+After GitHub closes the linked PR as merged, the actual-merge observer can
+reconcile the result through `GET` and `POST` on
+`/work/items/<id>/merge-completion`. The landed commit must have the recorded
+target base as its first parent and the recorded PR head tree as its tree.
+The observer verifies that base is an ancestor of the PR head. For a
+two-parent merge, the second parent must be the PR head. For a squash, checked
+predecessor integrations must remain in the squash parent's history.
+
+The observer verifies reachability from the named target branch and rereads
+the PR's merge timestamp, head, target and final merge SHA. A moved base
+without exact provenance, a queue result alone, or a synthetic Actions commit
+leaves the item waiting. Actions check associations describe GitHub's check
+records and do not attest to what the workflow checked out.
+
+The Hub rechecks freshness of both observations, the required-check subject,
+the item and ownership revisions, PR links, predecessor bindings, and
+terminal blockers in the transaction that records completion. A dependent
+whose binding changed after its predecessor completed needs current
+required-check evidence. An idempotency-key replay returns the committed
+item without adding another completion event.
+
+The collector allows up to 64 GETs, 12 required checks, 12 predecessors and
+one page per listing. It requests full listing responses to check their
+pagination headers. The Hub exposes matching evidence for up to five
+minutes from collection start and keeps up to 200 observation events per
+item. Collect again before relying on evidence for a new candidate or
+integration revision. `green` describes only the recorded subject and
+required PR checks. Existing holder evidence stays reported and unverified.
 
 ### Prepared handoff context
 
@@ -81,6 +220,66 @@ Included prose remains untrusted reported context.
 
 The existing `fleet work ownership show` command retains its separate reads.
 
+### Holder-bound local verification
+
+```sh
+brigade fleet work ownership verify <work-id> --target . --holder-file /path/to/protected-holder-file
+```
+
+Use this opt-in command with the enrolled holder node and the existing
+owner-private nonce file. The file must be absolute, regular, and accessible
+only to its owner. The nonce travels only in the holder header. Use an
+existing checkpoint for a clean GitHub candidate checkout with a matching
+origin repository, exact HEAD revision, and an unconditional `verify` next
+action or a wait recorded by this command. The target is the repository root
+and the gate is exactly `./scripts/verify` with no arguments. If the holder or
+checkpoint does not match, the command returns exit 2 before entering the gate.
+The ownership command recovers an applicable owned receipt or runs the
+gate. Ordinary `brigade work verify run` keeps its own local reuse rules.
+
+When the committed receipt records exit 75 and the full gate's exact
+`brigade-verify: busy` stderr marker, the command records a blocked checkpoint
+with a retry condition and a bounded receipt reference. The local slot
+remains authoritative. Prepared handoff shows the reference as reported and
+unverified. A replacement holder reviews the wait and can try its own local
+gate. The checkpoint conveys neither readiness nor any claim about who
+holds a slot.
+
+A newer, freshly executed gate with exit 0 can restore the unconditional
+`verify` action. A passing owned verification returns exit 0 only after the
+Hub confirms the exact receipt on the current checkpoint. If publication
+cannot be confirmed, the command keeps the local receipt, writes a diagnostic
+to stderr, and returns exit 2. Gate failures and slot contention retain their
+local exit codes.
+
+Retry the same command from the original checkout. A passing terminal
+receipt includes an ownership binding covered by its digest before the command
+reports the result or attempts to publish the checkpoint. The binding covers
+the work item, holder generation, checkpoint revision, repository, HEAD, and
+path scope.
+The retry submits the original eligible receipt or confirms the exact
+checkpoint the Hub already committed. Both paths keep the original run ID and
+skip the gate, including after an interruption before the publication attempt.
+
+The command uses the newest applicable full-gate result on the checkout.
+A newer failure rules out delivery of an older pass. An unbound receipt or a
+receipt ineligible for publication calls for a fresh owned gate run. Local
+pruning keeps the latest applicable result while an owned receipt is pending,
+even with archival disabled. Once the Hub confirms the receipt, the normal
+retention settings apply.
+
+The command keeps one ordering reference per candidate and gate. It orders
+observations by holder generation, then by command completion time recorded on
+the holder's clock. A retry keeps the original completion time. An equal or
+older observation leaves the checkpoint unchanged. The Hub retains earlier
+references in checkpoint history.
+
+Scope, stored repository spelling, and unrelated evidence carry forward.
+After a revision conflict, the command retries within a fixed bound when the
+current revision proves an uninterrupted chain of automatic observations for
+the same checkpoint subject. Manual checkpoint writes start a new chain,
+including when they restore the old field values.
+
 ### Existing ownership reads and writes
 
 `GET /work/items/{id}/ownership` returns an `ownership` object for an existing
@@ -107,6 +306,24 @@ explicit `Idempotency-Key`. Ownership revisions are separate from item versions.
 | `handoff` | `generation`, `target_node` | Current holder | Owned to handoff-pending |
 | `release` | `generation` | Current holder | Owned or handoff-pending to unowned |
 | `recover` | `generation`, `holder_quiesced: true`, `evidence_ref` | Admin or configured operator node, campaign members only | Owned or handoff-pending to unowned, increments generation |
+
+The same transitions as a diagram:
+
+```mermaid
+stateDiagram-v2
+    state "handoff-pending" as handoff_pending
+    [*] --> unowned
+    unowned --> offered: offer (admin or operator)
+    offered --> unowned: withdraw (admin or operator)
+    offered --> owned: accept (named target node, generation + 1)
+    owned --> owned: checkpoint or report (holder)
+    owned --> handoff_pending: handoff (holder)
+    handoff_pending --> owned: accept (named target node, generation + 1)
+    owned --> unowned: release (holder)
+    handoff_pending --> unowned: release (holder)
+    owned --> unowned: recover (admin or operator, campaign members only, generation + 1)
+    handoff_pending --> unowned: recover (admin or operator, campaign members only, generation + 1)
+```
 
 These per-item offer and handoff rules apply to noncampaign items. Campaign members
 use the bounded campaign offer and `take` described in [fleet campaigns](fleet-campaigns.md).
@@ -358,6 +575,8 @@ authority, checkpoint scope, and report. Old capabilities cannot write or releas
 It retains the existing 201-event ceiling and never deletes history. An exact
 replay returns its original result without clearing a newer holder or incrementing
 again. Conflicting replay is refused. No real fleet recovery is performed by tests.
+
+To read an item's Worklore history page by page, see [Reading Worklore history for recovery](worklore-recovery.md).
 
 Atomic checkpoint path admission is implemented as described in the
 phase document (historical `phase-worklore-path-scope-admission.md` in git history). Dependencies,

@@ -32,18 +32,8 @@ _LONG_OPERATION_TIMEOUT_ENVS = {
     "evaluate": "BRIGADE_CODE_EVALUATE_TIMEOUT_SECONDS",
 }
 
-# The engine's usage text names its own binary (canonical or legacy entry point);
-# the branded surface should point users back at the command they actually typed.
-_ENGINE_USAGE_LINE = re.compile(r"(?m)^(\s*)Usage: (?:brigade-code-graph|graphtrail)(?![\w-])")
-# From R5 on, a legacy entry point announces its own deprecation on stderr. The user
-# typed `brigade code`, not the engine's name, so the notice is not theirs to act on.
-# Match the engine's own notice (`<legacy> is deprecated; use brigade-code-graph; removed
-# in v0.33.0`) and the earlier wording. Environment-variable notices name an uppercase
-# variable after `use`, so they never match and still reach the user.
-_ENGINE_DEPRECATION_LINE = re.compile(
-    r"(?m)^(?:warning: \S+ is deprecated and will be removed in v\S+; use brigade-code-graph"
-    r"|\S+ is deprecated; use brigade-code-graph(?:-mcp)?; removed in v\S+)\n"
-)
+# Rebrand the engine's usage line to match the command the user typed.
+_ENGINE_USAGE_LINE = re.compile(r"(?m)^(\s*)Usage: brigade-code-graph(?![\w-])")
 
 
 def _configured_timeout(environment_variable: str, default: float) -> float | None:
@@ -87,7 +77,7 @@ def _extract_target(arguments: Sequence[str]) -> tuple[Path | None, list[str], s
 
 
 def _rebrand(text: str) -> str:
-    return _ENGINE_USAGE_LINE.sub(r"\1Usage: brigade code", _ENGINE_DEPRECATION_LINE.sub("", text))
+    return _ENGINE_USAGE_LINE.sub(r"\1Usage: brigade code", text)
 
 
 def _warn_engine_lock(cwd: Path | None, forwarded: Sequence[str]) -> None:
@@ -160,7 +150,7 @@ def run(verb: str, arguments: Sequence[str]) -> int:
 
     binary = context_cmd._graphtrail_bin()
     if binary is None:
-        print("error: graphtrail is not installed; run `brigade setup`", file=sys.stderr)
+        print("error: brigade-code-graph is not installed; run `brigade setup`", file=sys.stderr)
         return 127
 
     argv = [binary, verb, *forwarded]

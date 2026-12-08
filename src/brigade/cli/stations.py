@@ -32,7 +32,7 @@ def register(sub: argparse._SubParsersAction) -> None:
         "--max-depth",
         type=int,
         default=2,
-        help="How deep under each root to look for station.json (default 2: root and one level of children).",
+        help="How deep to look for station.json (0: root only, 1: include children, 2 or more: include grandchildren; default 2).",
     )
     p_discover.add_argument("--json", action="store_true", help="Print machine-readable JSON.")
     p_verify = stations_sub.add_parser(

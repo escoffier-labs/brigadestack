@@ -70,6 +70,9 @@ def approvals_payload(target: Path, *, limit: int = 50) -> dict[str, Any]:
 
 
 def approvals_list(*, target: Path, limit: int = 50, json_output: bool = False) -> int:
+    if limit < 0:
+        print("error: --limit must be zero or a positive integer", file=sys.stderr)
+        return 2
     payload = approvals_payload(target, limit=limit)
     lines: list[str] = [f"daily approvals: {payload['target']}"]
     lines.extend(
@@ -285,6 +288,9 @@ def history_payload(target: Path, *, limit: int = 20) -> dict[str, Any]:
 
 
 def history(*, target: Path, limit: int = 20, json_output: bool = False) -> int:
+    if limit < 0:
+        print("error: --limit must be zero or a positive integer", file=sys.stderr)
+        return 2
     payload = history_payload(target, limit=limit)
     lines: list[str] = [
         f"daily history: {payload['target']}",

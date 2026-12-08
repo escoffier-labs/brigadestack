@@ -360,7 +360,7 @@ def test_an_abbreviation_under_the_minimum_never_reaches_git(world, monkeypatch)
     target = world.commit("target")
     calls = []
     monkeypatch.setattr(resolver, "_git", lambda *args: calls.append(args))
-    for value in (short(target, vc.MIN_ABBREVIATION - 1), short(target, 4), "", target.upper()[:12], "zz" * 6):
+    for value in (short(target, vc.MIN_ABBREVIATION - 1), short(target, 4), "", "ABCDEF012345", "zz" * 6):
         assert world.resolve(value) is None
     assert calls == []
 

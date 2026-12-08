@@ -4,10 +4,11 @@ import hashlib
 import json
 import subprocess
 import sys
+from pathlib import Path
 
 import pytest
 
-from brigade import cli, fleet_master_roster
+from brigade import agents, bug_last_error, cli, fleet_master_roster, update_notify
 
 
 def _document() -> dict[str, object]:
@@ -280,6 +281,133 @@ def test_fleet_roster_validate_cli_reports_document_digest(tmp_path, capsys) -> 
     assert output["revision"] == 7
     assert output["seats"] == 2
     assert output["sha256"].startswith("sha256:")
+
+
+@pytest.fixture
+def preview_files(tmp_path, monkeypatch):
+    home = tmp_path / "user"
+    home.mkdir()
+    monkeypatch.setattr(Path, "home", lambda: home)
+
+    def unexpected_side_effect(*args, **kwargs):
+        pytest.fail("preview entered a CLI hook that can write global state")
+
+    monkeypatch.setattr(bug_last_error, "record", unexpected_side_effect)
+    monkeypatch.setattr(update_notify, "maybe_notify", unexpected_side_effect)
+    path = tmp_path / "master.json"
+    path.write_text(json.dumps(_document()), encoding="utf-8")
+    local = tmp_path / ".brigade" / "roster.toml"
+    local.parent.mkdir()
+    local.write_text('orchestrator = "chef"\n[agents.chef]\ncli = "codex"\nrole = "plan"\n', encoding="utf-8")
+    return ["fleet", "roster", "preview", "--file", str(path), "--target", str(tmp_path)], local, path
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_fleet_roster_preview_exact_local_seat_wins(preview_files, capsys, monkeypatch, enabled) -> None:
+    argv, local, master = preview_files
+    contents = local.read_text() + (
+        "\n[agents.implementer]\n"
+        'cli = "claude"\nrole = "implement"\n'
+        'command = ["private-wrapper", "private-argument"]\n'
+        f"enabled = {str(enabled).lower()}\n"
+        '[agents.implementer.env]\nDEMO_SETTING = "private-value"\n'
+    )
+    local.write_text(contents, encoding="utf-8")
+    original_master = master.read_bytes()
+    detected = []
+
+    def detect(cli_ref):
+        detected.append(cli_ref)
+        return False
+
+    monkeypatch.setattr(agents, "detect", detect)
+
+    assert cli.main([*argv, "--json"]) == 0
+
+    output = capsys.readouterr()
+    assert output.err == ""
+    assert json.loads(output.out) == {"fills": [{"name": "reviewer", "needs_local_setup": True}]}
+    assert detected == ["claude"]
+    assert local.read_text() == contents
+    assert master.read_bytes() == original_master
+
+
+def test_fleet_roster_preview_missing_seat_and_disabled_master_entry(preview_files, capsys, monkeypatch) -> None:
+    argv, _, master = preview_files
+    document = json.loads(master.read_bytes())
+    document["seats"][0]["enabled"] = False
+    document["seats"][1]["cli"] = "cursor-agent"
+    monkeypatch.setattr(agents, "detect", lambda cli_ref: cli_ref == "cursor")
+    master.write_text(json.dumps(document), encoding="utf-8")
+
+    assert cli.main(argv) == 0
+
+    assert capsys.readouterr().out == "reviewer: can fill\n"
+
+
+@pytest.mark.parametrize("mapping", ["unknown-adapter", "unavailable-binary", "locally-disallowed"])
+def test_fleet_roster_preview_needs_local_setup(preview_files, capsys, monkeypatch, mapping) -> None:
+    argv, local, master = preview_files
+    document = json.loads(master.read_bytes())
+    document["seats"][1]["enabled"] = False
+    if mapping == "unknown-adapter":
+        document["seats"][0]["cli"] = "unknown-cli"
+    if mapping == "locally-disallowed":
+        local.write_text(
+            'orchestrator = "chef"\n[limits]\nallow_models = ["claude"]\n'
+            '[agents.chef]\ncli = "claude"\nrole = "plan"\n',
+            encoding="utf-8",
+        )
+    master.write_text(json.dumps(document), encoding="utf-8")
+    monkeypatch.setattr(agents, "detect", lambda cli_ref: mapping != "unavailable-binary")
+
+    assert cli.main(argv) == 0
+
+    assert capsys.readouterr().out == "implementer: needs local execution setup\n"
+
+
+def test_fleet_roster_preview_rejects_forbidden_master_input(preview_files, capsys) -> None:
+    argv, _, master = preview_files
+    document = json.loads(master.read_bytes())
+    document["seats"][0]["command"] = ["private-wrapper"]
+    master.write_text(json.dumps(document), encoding="utf-8")
+
+    assert cli.main([*argv, "--json"]) == 1
+
+    output = capsys.readouterr()
+    assert output.out == ""
+    assert "unknown seats[0] field(s)" in output.err
+    assert "private-wrapper" not in output.err
+
+
+@pytest.mark.parametrize("invalid", [True, False], ids=["malformed", "missing"])
+def test_fleet_roster_preview_refuses_unreadable_local_roster(preview_files, capsys, invalid) -> None:
+    argv, local, _ = preview_files
+    if invalid:
+        local.write_text(
+            'orchestrator = "private-profile"\n[agents.chef]\ncli = "private-cli"\nrole = "plan"\n', encoding="utf-8"
+        )
+    else:
+        local.unlink()
+
+    assert cli.main(argv) == 1
+
+    output = capsys.readouterr()
+    assert output.out == ""
+    assert output.err == "error: cannot load the effective local roster\n"
+
+
+@pytest.mark.parametrize("output_args", [[], ["--json"]], ids=["text", "json"])
+def test_fleet_roster_preview_refuses_overflowing_local_timeout(preview_files, capsys, output_args) -> None:
+    argv, local, _ = preview_files
+    with local.open("a", encoding="utf-8") as roster:
+        roster.write(f"\n[limits]\ntimeout_seconds = {10**309}\n")
+
+    assert cli.main([*argv, *output_args]) == 1
+
+    output = capsys.readouterr()
+    assert output.out == ""
+    assert output.err == "error: cannot load the effective local roster\n"
 
 
 def test_cli_parser_defers_roster_validator_import() -> None:
@@ -598,3 +726,186 @@ def test_parse_rejects_string_subclass_keys() -> None:
 
     with pytest.raises(fleet_master_roster.MasterRosterError, match="keys must be strings"):
         fleet_master_roster.parse(document)
+
+
+# --- publish error messages (#1259 follow-ups) ---------------------------------
+
+_HUB = "https://fleet-hub.invalid"
+_REFUSED_409 = "master roster publication refused (HTTP 409)"
+
+
+def _parsed() -> dict[str, object]:
+    return fleet_master_roster.parse(_document())
+
+
+def _forbid_exchange(monkeypatch) -> None:
+    from brigade import fleet_master_roster_client as client
+
+    def exchange(*args, **kwargs):
+        raise AssertionError("publication must not contact the Hub")
+
+    monkeypatch.setattr(client, "_exchange", exchange)
+
+
+def _serve_conflict(monkeypatch, body: bytes) -> tuple[object, list[int]]:
+    import urllib.error
+    from email.message import Message
+    from io import BytesIO
+
+    from brigade import fleet_master_roster_client as client
+
+    reads: list[int] = []
+
+    class ConflictBody(BytesIO):
+        def read(self, size=-1):
+            reads.append(size)
+            return super().read(size)
+
+    stream = ConflictBody(body)
+
+    def open_(req, timeout):
+        raise urllib.error.HTTPError(req.full_url, 409, "fixture conflict", Message(), stream)
+
+    monkeypatch.setattr(client._ROSTER_OPENER, "open", open_)
+    return stream, reads
+
+
+@pytest.mark.parametrize(
+    "hub, message",
+    [
+        ("", "master roster publication not sent: invalid fleet hub URL"),
+        ("https://fleet-hub.invalid/?fixture", "master roster publication not sent: invalid fleet hub URL"),
+        (
+            "http://fleet-hub.invalid",
+            "master roster publication not sent: fleet hub URL must use https (http is allowed only for loopback)",
+        ),
+    ],
+)
+def test_publish_reports_hub_url_problems_before_any_request(monkeypatch, hub: str, message: str) -> None:
+    from brigade import fleet_client, fleet_master_roster_client as client
+
+    _forbid_exchange(monkeypatch)
+    with pytest.raises(fleet_client.FleetClientError) as excinfo:
+        client.publish(hub, "fixture-admin", _parsed(), 0)
+    assert str(excinfo.value) == message
+    assert "could not be confirmed" not in str(excinfo.value)
+
+
+def test_fleet_roster_publish_cli_reports_empty_hub_url(tmp_path, monkeypatch, capsys) -> None:
+    from brigade import fleet_client
+
+    path = tmp_path / "roster.json"
+    path.write_text(json.dumps(_document()), encoding="utf-8")
+    settings = {"hub_url": "", "admin_token": "fixture-admin", "node_token": ""}
+    monkeypatch.setattr(fleet_client, "load_fleet_settings", lambda **kwargs: dict(settings))
+    _forbid_exchange(monkeypatch)
+
+    assert cli.main(["fleet", "roster", "publish", "--file", str(path), "--expect-revision", "6"]) == 1
+
+    assert capsys.readouterr().err == "error: master roster publication not sent: invalid fleet hub URL\n"
+
+
+def test_publish_conflict_reports_current_hub_revision(monkeypatch) -> None:
+    from brigade import fleet_client, fleet_master_roster_client as client
+
+    stream, reads = _serve_conflict(monkeypatch, b'{"error":"master roster revision conflict","current_revision":12}')
+
+    with pytest.raises(fleet_client.FleetClientError) as excinfo:
+        client.publish(_HUB, "fixture-admin", _parsed(), 6)
+
+    assert str(excinfo.value) == (
+        "master roster publication refused (HTTP 409): the Hub is at revision 12; "
+        "publish with --expect-revision 12 and a document revision above 12"
+    )
+    assert reads == [client._CONFLICT_LIMIT + 1]
+    assert stream.closed
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        b'{"current_revision":-1}',
+        b'{"current_revision":true}',
+        b'{"current_revision":"12"}',
+        b'{"current_revision":12.0}',
+        b'{"current_revision":null}',
+        json.dumps({"current_revision": fleet_master_roster.MAX_REVISION + 1}).encode(),
+        b'{"current_revision":3,"current_revision":4}',
+        b'{"error":"fixture conflict"}',
+        b"[12]",
+        b"fixture conflict text",
+        b"\xff\xfe",
+        b"",
+    ],
+)
+def test_publish_conflict_omits_invalid_current_revision(monkeypatch, body: bytes) -> None:
+    from brigade import fleet_client, fleet_master_roster_client as client
+
+    stream, _ = _serve_conflict(monkeypatch, body)
+
+    with pytest.raises(fleet_client.FleetClientError) as excinfo:
+        client.publish(_HUB, "fixture-admin", _parsed(), 6)
+
+    assert str(excinfo.value) == _REFUSED_409
+    assert stream.closed
+
+
+def test_publish_conflict_ignores_oversized_body(monkeypatch) -> None:
+    from brigade import fleet_client, fleet_master_roster_client as client
+
+    padding = b" " * client._CONFLICT_LIMIT
+    stream, reads = _serve_conflict(monkeypatch, b'{"current_revision":12}' + padding)
+
+    with pytest.raises(fleet_client.FleetClientError) as excinfo:
+        client.publish(_HUB, "fixture-admin", _parsed(), 6)
+
+    assert str(excinfo.value) == _REFUSED_409
+    assert reads == [client._CONFLICT_LIMIT + 1]
+    assert stream.closed
+
+
+def test_fleet_roster_publish_cli_shows_conflict_revision(tmp_path, monkeypatch, capsys) -> None:
+    from brigade import fleet_client
+
+    path = tmp_path / "roster.json"
+    path.write_text(json.dumps(_document()), encoding="utf-8")
+    settings = {"hub_url": _HUB, "admin_token": "fixture-admin", "node_token": ""}
+    monkeypatch.setattr(fleet_client, "load_fleet_settings", lambda **kwargs: dict(settings))
+    _serve_conflict(monkeypatch, b'{"current_revision":6}')
+
+    assert cli.main(["fleet", "roster", "publish", "--file", str(path), "--expect-revision", "5"]) == 1
+
+    err = capsys.readouterr().err
+    assert "HTTP 409" in err
+    assert "--expect-revision 6" in err
+
+
+@pytest.mark.parametrize("args", [["--expect-revision", "-1"], ["--expect-revision=-9007199254740991"]])
+def test_fleet_roster_publish_rejects_negative_expected_revision(tmp_path, monkeypatch, capsys, args) -> None:
+    from brigade import fleet_client, fleet_master_roster_client as client
+
+    path = tmp_path / "roster.json"
+    path.write_text(json.dumps(_document()), encoding="utf-8")
+
+    def refuse(*args, **kwargs):
+        raise AssertionError("a negative expected revision must not reach settings or the Hub")
+
+    monkeypatch.setattr(fleet_client, "load_fleet_settings", refuse)
+    monkeypatch.setattr(client, "publish", refuse)
+
+    with pytest.raises(SystemExit) as excinfo:
+        cli.main(["fleet", "roster", "publish", "--file", str(path), *args])
+
+    assert excinfo.value.code == 2
+    assert "--expect-revision: must be zero or a positive integer" in capsys.readouterr().err
+
+
+def test_fleet_roster_publish_rejects_non_integer_expected_revision(tmp_path, capsys) -> None:
+    path = tmp_path / "roster.json"
+    path.write_text(json.dumps(_document()), encoding="utf-8")
+
+    with pytest.raises(SystemExit) as excinfo:
+        cli.main(["fleet", "roster", "publish", "--file", str(path), "--expect-revision", "one"])
+
+    assert excinfo.value.code == 2
+    assert "--expect-revision: must be an integer" in capsys.readouterr().err

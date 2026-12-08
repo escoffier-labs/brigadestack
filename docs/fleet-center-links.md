@@ -6,10 +6,9 @@ A node file may contain an optional top-level `center_url`:
 center_url = "https://center.example.invalid:8443/Center/"
 ```
 
-The example is synthetic. Default initialization leaves the URL unset and writes
-no `center_url` entry. This slice loads existing metadata and renders an optional
-anchor. It adds no reporting, Hub persistence, schema, machine-card wiring, or
-Center provisioning.
+The example is synthetic. Default initialization leaves the URL unset. The
+machine telemetry publisher reports a configured URL to the Hub with its
+observation. The Hub stores the URL alongside that observation.
 
 ## Identity and selection
 
@@ -69,8 +68,9 @@ supported URL, otherwise an empty string. It escapes the attribute value,
 including quotes, ampersands, and markup characters. `center_url_status(value)`
 provides the same offline classification for callers with raw optional metadata.
 
-An ordinary browser link does not supply a bearer header. Endpoint and browser
-authentication choices remain external to this utility. Actual remote
-reachability/authentication and report-to-Hub-to-card acceptance remain open
-under #1495. Future persistence must coordinate additive fields and clear/replay
-ordering after #1576 schema 25. Deck integration must coordinate with its owner.
+Authenticated Deck and Run History machine views render the link for the current
+observation. The Brigade CLI command `brigade fleet policy status` and its Hub
+endpoint `/policy/status` omit the `center_url` field.
+
+The browser opens the configured URL. The Hub does not fetch it, and the link does
+not pass a Hub bearer token to Center. Center handles its own authentication.

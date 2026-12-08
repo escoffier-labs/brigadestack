@@ -16,7 +16,7 @@ were available for the 82 runs that ran at least four minutes.
 | Median, p75, p90, max job duration | 2.7, 4.7, 19.0, 33.1 minutes |
 | Finished jobs at or over 10, 15, 20 minutes | 18, 15, 8 |
 | Share of finished-job minutes spent in jobs at or over 10 minutes | 376 of 593 (63%) |
-| Windows job minutes spent in runs that were later cancelled | 574 of 1,166 (49%) |
+| Windows job minutes spent in runs that were later canceled | 574 of 1,166 (49%) |
 | Artifact runs that selected 250 files or more | 44 of 82 |
 
 The tail is not a flaky runner. It tracks selection size, and it is

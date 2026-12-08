@@ -73,7 +73,8 @@ Then configure, replacing `/ABSOLUTE_ACCOUNT_HOME` with your account's actual ab
 
 `search_evidence`
 
-Search the local archive through brigade-evidence FTS.
+Search the local archive through brigade-evidence FTS. Ranked results follow
+the [same filter and untrusted hint rules as CLI search](#ranked-search-results).
 
 Input:
 
@@ -158,3 +159,30 @@ Evidence responses include:
 New imports are quarantined with pending injection status. Bodies and snippets require validated provenance, matching digests, an eligible trust label, and injection status `clean`. Evidence bundles return ineligible stubs containing only an opaque `id`, `eligibility_status`, and `reason_code`. Outbound bundles omit query text and filters. Operators review archive item ids through `brigade evidence trust review` with `--mark-injection-clean`. MCP and HTTP cannot request the CLI-only forensic body reveal. See [SCHEMA.md](SCHEMA.md#read-verification).
 
 Use `show_item` only after search identifies an archive item id or evidence returns an eligible result. Ineligible bundle ids are opaque stubs and cannot identify an item for `show_item`. Prefer `create_evidence_bundle` when an agent needs citeable context for a plan or handoff, then use `show_evidence_bundle` when a later step needs the same cached bundle.
+
+## Ranked search results
+
+CLI `brigade evidence search --json` and MCP `search_evidence` can return an
+`untrusted_hint` for a Codex hit with unknown trust, parseable metadata, and
+no integrity mismatch. Each supported adapter metadata value maps to a fixed
+enum. If neither field qualifies, the object is omitted.
+
+| Adapter metadata | Exact input | Output |
+| --- | --- | --- |
+| `name` | `exec_command` | `tool_kind: shell` |
+| `name` | `apply_patch` | `tool_kind: file_edit` |
+| `payload_type` | `message` | `payload_kind: message` |
+| `payload_type` | `function_call`, `custom_tool_call` | `payload_kind: tool_call` |
+| `payload_type` | `function_call_output`, `custom_tool_call_output` | `payload_kind: tool_result` |
+| `payload_type` | `file_change` | `payload_kind: file_change` |
+| `payload_type` | `reasoning` | `payload_kind: reasoning` |
+
+Hints carry no authority for retrieval, citation, trust, or action. Existing
+snippet and body eligibility rules still apply.
+
+Ranked search skips Codex records whose adapter metadata gives `event_type`
+the value `response_item`, `payload_type` the value `reasoning`, and
+`encrypted` the JSON boolean `true`. The filter runs before the candidate and
+result limits, so eligible hits can fill the slots. Rows stay in the archive and
+its FTS index. Direct lookup, exact code-reference hits, and bundle creation
+keep their existing scope.

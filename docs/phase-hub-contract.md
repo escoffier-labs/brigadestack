@@ -181,6 +181,12 @@ here. The action table lists 19 actions, and the drive covers 16.
 | POST | /policy | admin (`preview`, `save`, `rollback`) or node (`resolve`, `prepare`, `acknowledge`, `route`, `work-next`, `place`, `reservation-accept`, `reservation-renew`, `reservation-release`, `telemetry-observe`, `projects-observe`, `t3-observe`, `delegation-create`, `delegation-show`), `refresh`, `quota-ingest`, `inventory-ingest` either | `{action, ...}` | action result, errors `{error: {code, message}}` | not yet |
 | POST | /grokbot | node or actor (admin: `list`, `status`, `report-metadata`, `enroll-actor`) | `{action: enqueue\|list\|status\|whoami\|cancel\|expire\|report-metadata\|claim\|start\|renew\|complete\|fail\|ack-cancel\|enroll-actor, ...}` | queue result | not yet |
 
+The node-only `telemetry-observe` action accepts the optional
+[`github_runners` field](fleet-sync.md#github-actions-runner-telemetry)
+for the Machines board. A duplicate at the same observation time preserves
+stored samples when the field is omitted or invalid. A newer observation that
+omits the field clears the samples.
+
 ### Reports and CI
 
 | Method | Path | Auth | Request | Response | Status |

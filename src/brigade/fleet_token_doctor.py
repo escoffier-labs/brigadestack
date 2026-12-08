@@ -5,15 +5,15 @@ from __future__ import annotations
 import os
 
 from .fleet_home_guard import FleetTokenFileError, _open_configured_token, token_path, user_fleet_config
-from .station import DoctorContext
+from .station import CheckResult, DoctorContext
 
 
-def checks(_ctx: DoctorContext) -> list[tuple[str, str, str]]:
+def checks(_ctx: DoctorContext) -> list[CheckResult]:
     """Report each configured token path without reading its contents."""
     config_path, section = user_fleet_config()
     if config_path is None:
         return []
-    checks = []
+    checks: list[CheckResult] = []
     for key, env in (("token_file", "BRIGADE_FLEET_TOKEN"), ("node_token_file", "BRIGADE_FLEET_NODE_TOKEN")):
         raw = section.get(key)
         if not isinstance(raw, str) or not raw.strip():

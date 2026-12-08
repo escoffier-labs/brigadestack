@@ -189,7 +189,7 @@ def validate_binding(value: Any) -> dict[str, Any] | None:
 
 
 def validate_report(raw: Any) -> dict[str, Any]:
-    """Return the normalised report, or raise ``SkillsReportError``."""
+    """Return the normalized report, or raise ``SkillsReportError``."""
     top = _closed(raw, _TOP_KEYS, "report", required=_TOP_KEYS - {"truncated", "registry_revision"})
     if top["schema_version"] not in (1, SCHEMA_VERSION) or isinstance(top["schema_version"], bool):
         raise SkillsReportError(f"schema_version must be {SCHEMA_VERSION}")

@@ -1,0 +1,1 @@
+- The Machines board shows Brigade event freshness for each displayed machine and counts how many have gone more than 30 minutes without an event. An index on machine ID and receipt time lets the board find the latest receipt without scanning the machine's event history.

@@ -92,15 +92,23 @@ def _read_config(path: Path) -> bytes | None:
         os.close(fd)
 
 
-def reflect_table(target: Path) -> dict[str, Any]:
-    """Read the `[reflect]` table from memory-care.toml. Every pass validates its own keys."""
+def read_memory_care_config(target: Path) -> dict[str, Any]:
+    """Safely read and parse one snapshot of memory-care.toml."""
     raw = _read_config(target / CONFIG)
     if raw is None:
         return {}
     try:
-        data = tomllib.loads(raw.decode("utf-8-sig"))
+        return tomllib.loads(raw.decode("utf-8-sig"))
     except (UnicodeDecodeError, tomllib.TOMLDecodeError):
         raise ThresholdError("invalid memory-care config") from None
+
+
+def reflect_table(target: Path) -> dict[str, Any]:
+    """Read the `[reflect]` table from memory-care.toml. Every pass validates its own keys."""
+    return _reflect_table(read_memory_care_config(target))
+
+
+def _reflect_table(data: dict[str, Any]) -> dict[str, Any]:
     table = data.get("reflect", {})
     if not isinstance(table, dict):
         raise ThresholdError("[reflect] must be a table")
@@ -129,7 +137,12 @@ def reflected_scopes(target: Path, read_scopes: tuple[str, ...]) -> tuple[str, .
     Missing means every read scope. A credential needs the hub's reflect right
     in each listed scope. Unlisted read scopes are still read, never changed.
     """
-    value = reflect_table(target).get("scopes")
+    return reflected_scopes_from_config(read_memory_care_config(target), read_scopes)
+
+
+def reflected_scopes_from_config(config: dict[str, Any], read_scopes: tuple[str, ...]) -> tuple[str, ...]:
+    """Validate reflection scopes against read scopes from the same config snapshot."""
+    value = _reflect_table(config).get("scopes")
     if value is None:
         return read_scopes
     if (

@@ -144,12 +144,11 @@ def test_publish_gate_verifies_attestations_under_the_repository_the_workflow_ra
     assert '--check-attestation-json "$RUNNER_TEMP/attestation.json"' in gate
 
 
-def test_npm_publish_attestation_follows_the_repository_the_release_manifest_records():
-    text = (WORKFLOWS / "npm-publish.yml").read_text()
-    assert "--print-repository" in text
-    assert '--repo "$repository" --signer-workflow "$repository/.github/workflows/publish.yml"' in text
-    assert '--format json > "$RUNNER_TEMP/attestation.json"' in text
-    assert '--check-attestation-json "$RUNNER_TEMP/attestation.json"' in text
+def test_npm_publish_attestation_follows_the_validated_event_repository():
+    text = (ROOT / "npm/feasibility/stable_release.py").read_text()
+    assert 'or repository.get("id") != provenance.REPOSITORY_ID' in text
+    assert 'f"{repository}/.github/workflows/publish.yml"' in text
+    assert "provenance.attestation_repository_errors(result)" in text
 
 
 def test_revalidate_workflow_accepts_either_name_but_binds_the_run_to_the_current_repository():

@@ -1,0 +1,1 @@
+- Ignore incomplete trailing lines when reading a capped Claude hook timeout journal so a truncated `detail` line no longer counts as a timeout or latches hooks early.

@@ -3,6 +3,8 @@ import subprocess
 from datetime import datetime, timezone
 from pathlib import Path
 
+import pytest
+
 from brigade import center_cmd
 from brigade import cli
 from brigade import context_cmd
@@ -109,6 +111,31 @@ def test_context_pack_build_list_show_archive_excludes_private_evidence(tmp_path
     assert json.loads(capsys.readouterr().out)["pack"]["pack_id"] == built["pack_id"]
     assert context_cmd.archive(target=tmp_path, pack_id=built["pack_id"], json_output=True) == 0
     assert json.loads(capsys.readouterr().out)["status"] == "archived"
+
+
+def test_context_list_rejects_negative_limit_before_reading(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("BRIGADE_EXTRAS", "1")
+    reads = []
+    monkeypatch.setattr(context_cmd, "_packs", lambda target: reads.append(target) or [])
+    for flags in ([], ["--json"]):
+        assert cli.main(["context", "list", "--target", str(tmp_path), "--limit", "-1", *flags]) == 2
+        captured = capsys.readouterr()
+        assert "error: --limit must be a non-negative integer" in captured.err
+        assert captured.out == ""
+        assert reads == []
+
+
+def test_context_list_positive_limit_preserves_order(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("BRIGADE_EXTRAS", "1")
+    for pack_id, created in (("older", "2026-01-01"), ("newest", "2026-03-01"), ("middle", "2026-02-01")):
+        _write_json(
+            tmp_path / ".brigade" / "context" / "packs" / pack_id / "context.json",
+            {"pack_id": pack_id, "created_at": created},
+        )
+    assert cli.main(["context", "list", "--target", str(tmp_path), "--limit", "2", "--json"]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["pack_count"] == 2
+    assert [pack["pack_id"] for pack in result["packs"]] == ["newest", "middle"]
 
 
 def test_context_sync_plan_receipts_freshness_conflicts_and_release_center_integration(tmp_path, monkeypatch, capsys):
@@ -703,6 +730,147 @@ def test_learning_replay_export_compare_redaction_release_and_center(tmp_path, c
     assert any(item["subsystem"] == "learning" and "regressed" in item["safe_summary"] for item in reviews["reviews"])
 
 
+@pytest.mark.parametrize(
+    ("flag", "error"),
+    [
+        ("--before-count", "error: --before-count must be zero or a positive integer"),
+        ("--after-count", "error: --after-count must be zero or a positive integer"),
+    ],
+)
+def test_learning_replay_export_rejects_negative_counts_before_writing(tmp_path, capsys, flag, error):
+    result = cli.main(
+        [
+            "learn",
+            "replay",
+            "export",
+            "scenario-one",
+            "--target",
+            str(tmp_path),
+            "--before-summary",
+            "before",
+            "--after-summary",
+            "after",
+            flag,
+            "-1",
+            "--json",
+        ]
+    )
+
+    captured = capsys.readouterr()
+    assert result == 2
+    assert captured.out == ""
+    assert error in captured.err
+    assert not (tmp_path / ".brigade" / "learn" / "replays").exists()
+
+
+@pytest.mark.parametrize("command", ["show", "compare"])
+def test_learning_replay_rejects_an_empty_id(tmp_path, capsys, command):
+    assert (
+        learn_cmd.replay_export(
+            target=tmp_path,
+            scenario_id="scenario-one",
+            before_summary="before",
+            after_summary="after",
+            json_output=True,
+        )
+        == 0
+    )
+    replay_id = json.loads(capsys.readouterr().out)["replay_id"]
+
+    result = cli.main(["learn", "replay", command, "", "--target", str(tmp_path), "--json"])
+
+    captured = capsys.readouterr()
+    assert result == 1
+    assert captured.out == ""
+    assert "learning replay id must not be empty" in captured.err
+    assert not (tmp_path / ".brigade" / "learn" / "replay-compares").exists()
+    for selector in (replay_id, replay_id[:8], "latest"):
+        assert cli.main(["learn", "replay", "show", selector, "--target", str(tmp_path), "--json"]) == 0
+        assert json.loads(capsys.readouterr().out)["replay"]["replay_id"] == replay_id
+
+
+def test_learning_replay_compare_ambiguous_prefix_writes_nothing(tmp_path, capsys):
+    learn = tmp_path / ".brigade" / "learn"
+    for replay_id in ("sample-one", "sample-two"):
+        _write_json(learn / "replays" / replay_id / "replay.json", {"replay_id": replay_id})
+    compare = ["learn", "replay", "compare"]
+    options = ["--target", str(tmp_path), "--json"]
+
+    # Control: a unique prefix works and leaves one receipt, so there is history to protect.
+    assert cli.main([*compare, "sample-o", *options]) == 0
+    assert json.loads(capsys.readouterr().out)["replay_id"] == "sample-one"
+    history = {path: path.read_bytes() for path in (learn / "replay-compares").rglob("*") if path.is_file()}
+    assert len(history) == 1
+
+    assert cli.main([*compare, "sample-", *options]) == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "learning replay id is ambiguous: sample-" in captured.err
+    assert {path: path.read_bytes() for path in (learn / "replay-compares").rglob("*") if path.is_file()} == history
+
+
+def test_learning_replay_export_distinguishes_zero_and_omitted_after_count(tmp_path, capsys):
+    assert (
+        cli.main(
+            [
+                "learn",
+                "replay",
+                "export",
+                "scenario-zero-after",
+                "--target",
+                str(tmp_path),
+                "--before-summary",
+                "before run",
+                "--after-summary",
+                "after run with zero candidates",
+                "--before-count",
+                "1",
+                "--after-count",
+                "0",
+                "--json",
+            ]
+        )
+        == 0
+    )
+    zero_export = json.loads(capsys.readouterr().out)
+    assert zero_export["after"]["candidate_count"] == 0
+
+    assert (
+        cli.main(
+            [
+                "learn",
+                "replay",
+                "export",
+                "scenario-omitted-after",
+                "--target",
+                str(tmp_path),
+                "--before-summary",
+                "before run",
+                "--after-summary",
+                "after run without measurement",
+                "--before-count",
+                "1",
+                "--json",
+            ]
+        )
+        == 0
+    )
+    omitted_export = json.loads(capsys.readouterr().out)
+    assert "candidate_count" not in omitted_export["after"]
+
+    assert cli.main(["learn", "replay", "compare", zero_export["replay_id"], "--target", str(tmp_path), "--json"]) == 0
+    zero_compare = json.loads(capsys.readouterr().out)
+    assert zero_compare["outcome"] == "improved"
+    assert zero_compare["candidate_delta"] == -1
+
+    assert (
+        cli.main(["learn", "replay", "compare", omitted_export["replay_id"], "--target", str(tmp_path), "--json"]) == 0
+    )
+    omitted_compare = json.loads(capsys.readouterr().out)
+    assert omitted_compare["outcome"] == "unknown"
+    assert omitted_compare["candidate_delta"] is None
+
+
 def test_tool_pack_and_sync_plan(tmp_path, capsys):
     assert tools_cmd.init(target=tmp_path, update_gitignore=False) == 0
     capsys.readouterr()
@@ -721,6 +889,34 @@ def test_tool_pack_and_sync_plan(tmp_path, capsys):
     assert apply_payload["dry_run"] is True
     assert tools_cmd.pack_archive(target=tmp_path, pack_id=pack["pack_id"], json_output=True) == 0
     assert json.loads(capsys.readouterr().out)["status"] == "archived"
+
+
+@pytest.mark.parametrize("output_flags", [[], ["--json"]], ids=["text", "json"])
+def test_tool_pack_list_rejects_negative_limit(tmp_path, capsys, output_flags):
+    assert tools_cmd.init(target=tmp_path, update_gitignore=False) == 0
+    assert tools_cmd.pack_build(target=tmp_path, json_output=True) == 0
+    capsys.readouterr()
+
+    assert cli.main(["tools", "pack", "list", "--target", str(tmp_path), "--limit", "-1", *output_flags]) == 2
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err == "error: --limit must be a non-negative integer\n"
+
+
+@pytest.mark.parametrize("limit", [0, 1])
+def test_tool_pack_list_accepts_non_negative_limits(tmp_path, capsys, limit):
+    assert tools_cmd.init(target=tmp_path, update_gitignore=False) == 0
+    capsys.readouterr()
+    assert tools_cmd.pack_build(target=tmp_path, json_output=True) == 0
+    pack_id = json.loads(capsys.readouterr().out)["pack_id"]
+
+    args = ["tools", "pack", "list", "--target", str(tmp_path), "--limit", str(limit), "--json"]
+    assert cli.main(args) == 0
+    captured = capsys.readouterr()
+    assert captured.err == ""
+    payload = json.loads(captured.out)
+    assert payload["pack_count"] == limit
+    assert [pack["pack_id"] for pack in payload["packs"]] == ([pack_id] if limit else [])
 
 
 def test_closeout_commands_and_acceptance_summary(tmp_path, capsys):
@@ -1063,3 +1259,61 @@ def test_import_learnings_redacts_secrets_and_urls(tmp_path, capsys):
     assert "sk-secret123" not in detail
     assert "internal.example.com" not in detail
     assert "<redacted>" in detail
+
+
+def test_learning_closeout_show_rejects_an_empty_id(tmp_path, capsys):
+    closeout_id = "20260526-120000-learning-closeout"
+    _write_json(
+        tmp_path / ".brigade" / "learn" / "closeouts" / "only" / "closeout.json",
+        {"closeout_id": closeout_id, "status": "dismissed"},
+    )
+    show = ["learn", "closeout-show"]
+    options = ["--target", str(tmp_path), "--json"]
+
+    assert cli.main([*show, "", *options]) == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "learning closeout id must not be empty" in captured.err
+    for selector in (closeout_id, closeout_id[:8], "latest"):
+        assert cli.main([*show, selector, *options]) == 0
+        assert json.loads(capsys.readouterr().out)["closeout"]["closeout_id"] == closeout_id
+
+
+def test_project_closeout_show_rejects_an_empty_id(tmp_path, capsys):
+    _write_json(tmp_path / ".brigade" / "projects" / "closeouts" / "demo" / "closeout.json", {"closeout_id": "demo"})
+    show = ["projects", "closeout-show"]
+    options = ["--target", str(tmp_path), "--json"]
+
+    assert cli.main([*show, "", *options]) == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "project closeout id must not be empty" in captured.err
+    for selector in ("demo", "de", "latest"):
+        assert cli.main([*show, selector, *options]) == 0
+        assert json.loads(capsys.readouterr().out)["closeout"]["closeout_id"] == "demo"
+
+
+def _learn_closeout_help(capsys, monkeypatch) -> str:
+    # Pin the width: argparse wraps at the terminal width and can split "accepted-risk" at its hyphen.
+    monkeypatch.setenv("COLUMNS", "200")
+    try:
+        cli.main(["learn", "--help"])
+    except SystemExit as exc:
+        assert exc.code == 0
+    # argparse wraps long help lines; join them so the sentence reads as one line.
+    return " ".join(capsys.readouterr().out.split())
+
+
+def test_learn_closeout_help_names_the_statuses_the_command_accepts(capsys, monkeypatch):
+    text = _learn_closeout_help(capsys, monkeypatch)
+    statuses = sorted(learn_cmd.LEARNING_CLOSEOUT_STATUSES)
+    assert f"Close out a learning candidate as {', '.join(statuses)}." in text
+    assert "accepted-risk" in text
+    assert "as accepted," not in text
+
+
+def test_every_status_named_in_learn_closeout_help_parses():
+    for status in sorted(learn_cmd.LEARNING_CLOSEOUT_STATUSES):
+        argv = ["learn", "closeout", "candidate-1", "--status", status, "--reason", "reviewed"]
+        args = cli._build_parser_for(argv).parse_args(argv)
+        assert args.status == status

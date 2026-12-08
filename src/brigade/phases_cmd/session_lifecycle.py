@@ -87,6 +87,9 @@ def session_start(*, target: Path, phase_range: str, source_goal: str | None = N
 
 
 def session_list(*, target: Path, limit: int = 20, json_output: bool = False) -> int:
+    if limit < 0:
+        print("error: --limit must be non-negative", file=sys.stderr)
+        return 2
     target = target.expanduser().resolve()
     sessions = [constants._session_summary(session) for session in reversed(constants._read_sessions(target))][:limit]
     payload = {
@@ -194,6 +197,9 @@ def session_checkpoint(
 def session_checkpoint_list(
     *, target: Path, session_id: str | None = None, limit: int = 20, json_output: bool = False
 ) -> int:
+    if limit < 0:
+        print("error: --limit must be non-negative", file=sys.stderr)
+        return 2
     target = target.expanduser().resolve()
     checkpoints = list(reversed(constants._read_session_checkpoints(target)))
     if session_id:
@@ -554,6 +560,9 @@ def session_recovery_note(
 def session_recovery_note_list(
     *, target: Path, session_id: str | None = None, limit: int = 20, json_output: bool = False
 ) -> int:
+    if limit < 0:
+        print("error: --limit must be non-negative", file=sys.stderr)
+        return 2
     target = target.expanduser().resolve()
     notes = list(reversed(constants._read_session_recovery_notes(target)))
     if session_id:

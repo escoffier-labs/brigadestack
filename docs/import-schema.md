@@ -4,6 +4,11 @@ Brigade work imports are the local handoff contract for scanners, wrappers, and 
 
 Imports are local review items. They do not write canonical memory directly.
 
+Import files must use UTF-8 encoding, including for non-ASCII text. If decoding
+fails, `brigade work import validate` exits with status 1 and reports the encoding
+error without parsing records. With `--json`, the report contains `valid: false`,
+`records: 0`, and an explanation in `errors`; text output also explains the error.
+
 ## Commands
 
 ```bash
@@ -30,6 +35,70 @@ brigade work import promote --all --source memory-care --kind task
 ```
 
 `validate` checks a JSONL file without writing. `ingest` appends valid records into `.brigade/work/imports/inbox.jsonl`, skipping duplicate pending records with the same source, kind, and normalized text. Scanner producers can also provide stable source item keys and fingerprints so repeated ingestion skips equivalent pending or promoted imports, while dismissed imports stay dismissed unless the source item changes materially. `inbox` groups pending imports for daily review. `inbox doctor` reports queue hygiene issues, and `inbox archive` moves old closed imports to `.brigade/work/imports/archive.jsonl` without touching pending imports. `import provenance` audits producer imports for stable source identity, source fingerprints, safe summaries, evidence references, scanner run provenance, and a valid `metadata.provenance` envelope. `--backfill` stamps inferred envelopes on rows missing one without treating them as trusted. `brigade research provenance backfill` does the same for research checkpoint and findings rows. `plan` previews the task or handoff a reviewed import would create. `promote --run` promotes one task import and immediately runs it through the normal work-session loop. `plan-handoff` and `promote-handoff` preview and write reviewed Memory Handoff drafts for durable non-task imports. `memory-care` reads `memory/cards/decay/refresh-queue.json` and converts queued cards into task imports. `memory-refresh` accepts the same queue plus `candidates` or `refresh_candidates` and writes TDD-ready refresh task imports. `chat-sweep` reads `.brigade/chat-memory-sweeps/latest.json` and converts sweep `issues`. Actionable issues become task imports. `brigade chat sweep import-issues <surface-id>` produces that same chat-sweep import shape from configured local chat export fixtures. `workflow scan --import-candidates` mines repeated command sequences from local verify receipts and daily run receipts, then writes reviewed workflow imports. `workflow propose-runbook` writes a workshop `runbook.json` from a chosen sequence candidate using its concrete `example_commands` only. It does not execute the runbook.
+
+### Import triage display limit
+
+Start with two pending tasks in a temporary inbox:
+
+```bash
+target=$(mktemp -d)
+mkdir -p "$target/.brigade/work/imports"
+cat > "$target/.brigade/work/imports/inbox.jsonl" <<'EOF'
+{"id":"task-one","text":"Refresh card one","kind":"task","source":"memory-care","status":"pending"}
+{"id":"task-two","text":"Refresh card two","kind":"task","source":"memory-care","status":"pending"}
+EOF
+brigade work import triage --target "$target" --limit 1
+```
+
+Text excerpt:
+
+
+```text
+pending_imports: 2
+sources:
+- memory-care: 2
+  task: 2
+    - task-one Refresh card one
+    ... 1 more
+```
+The limit applies separately to the rows printed for each group in text mode. It does not limit the JSON output.
+```bash
+brigade work import triage --target "$target" --limit 1 --json
+```
+
+JSON excerpt:
+
+```json
+{
+  "counts": {
+    "total": 2,
+    "by_source": {
+      "memory-care": 2
+    },
+    "by_kind": {
+      "task": 2
+    }
+  },
+  "groups": {
+    "memory-care": {
+      "task": [
+        {
+          "text": "Refresh card one",
+          "kind": "task",
+          "source": "memory-care",
+          "status": "pending"
+        },
+        {
+          "text": "Refresh card two",
+          "kind": "task",
+          "source": "memory-care",
+          "status": "pending"
+        }
+      ]
+    }
+  }
+}
+```
 
 ## Record Shape
 
@@ -361,3 +430,67 @@ not delivered. Legacy run messages synthesize
 ### Legacy banner
 
 When an item carries no provenance, `synthesize_legacy_provenance()` returns a non-null envelope with `origin = unknown`, `modality = unknown`, `attribution = inferred`, `trust.label = unknown`, null `repository`/`session`/`collection_id`/`item_id`/`locator`, and a null content digest. The display string is `UNKNOWN PROVENANCE - legacy item` (`provenance.LEGACY_DISPLAY`). A missing envelope is never treated as trusted. Legacy messages use the same unknown envelope shape with `hashes.content_scope = message.text.utf8.v1` and display `UNKNOWN PROVENANCE - legacy message`.
+
+## Troubleshooting
+
+If `work import ingest` reports invalid UTF-8, it exits with status 2 and leaves the inbox unchanged, even when the first line is valid. Save the whole file as UTF-8, validate it, and retry the import.
+
+To check an import file before ingesting it, run `brigade work import validate <file> --json` against a temporary file.
+
+Write two synthetic records where the second line uses an invalid `kind` (`"unknown"`):
+
+```bash
+tmpdir="$(mktemp -d)"
+cat <<'EOF' > "$tmpdir/input.jsonl"
+{"text":"Verify release notes link","kind":"task"}
+{"text":"Check import validation output","kind":"unknown"}
+EOF
+brigade work import validate "$tmpdir/input.jsonl" --json
+echo "exit status: $?"
+```
+
+Output excerpt (the `path` field is omitted because it contains a machine-specific resolved path):
+
+```json
+{
+  "errors": [
+    "line 2: kind must be one of: task, finding, decision, preference, incident, link, command, context"
+  ],
+  "records": 1,
+  "valid": false
+}
+```
+
+```text
+exit status: 1
+```
+
+Line 1 parsed (`"records": 1`), while line 2 failed with `"valid": false` and exit status `1`, reporting the line number and accepted `kind` values.
+
+Correct `kind` on line 2 to `"task"`, re-run validation, and remove the temporary directory:
+
+```bash
+cat <<'EOF' > "$tmpdir/input.jsonl"
+{"text":"Verify release notes link","kind":"task"}
+{"text":"Check import validation output","kind":"task"}
+EOF
+brigade work import validate "$tmpdir/input.jsonl" --json
+echo "exit status: $?"
+rm -rf "$tmpdir"
+```
+
+Output excerpt (with the `path` field omitted):
+
+```json
+{
+  "errors": [],
+  "records": 2,
+  "valid": true
+}
+```
+
+```text
+exit status: 0
+```
+
+A successful validation reports `"errors": []`, `"records": 2`, `"valid": true`, and exit status `0`.

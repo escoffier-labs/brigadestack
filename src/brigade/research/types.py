@@ -140,7 +140,7 @@ VALID_CLAIM_RESULTS: frozenset[str] = frozenset(get_args(ClaimResult))
 
 @dataclass(frozen=True)
 class ClaimRecord:
-    """One validated reviewer judgement about a factual claim in the final report.
+    """One validated reviewer judgment about a factual claim in the final report.
 
     ``span`` is a ``(start, end)`` character-offset pair into the exact report
     text whose digest is bound into the parent :class:`ClaimAudit`.

@@ -1436,6 +1436,38 @@ func TestCrawlSessionsImportsGrokFromDefaultRoot(t *testing.T) {
 	}
 }
 
+func TestCrawlSessionsImportsAntigravityFromDefaultRoot(t *testing.T) {
+	withTempHome(t)
+	runOK(t, "init")
+	fixtureRoot := repoPath(t, "testdata/harnesses/antigravity-cli.fixture/brain")
+	root := filepath.Join(os.Getenv("HOME"), ".gemini", "antigravity-cli", "brain")
+	if err := os.CopyFS(root, os.DirFS(fixtureRoot)); err != nil {
+		t.Fatal(err)
+	}
+
+	out := runJSON(t, "crawl", "sessions", "--json")
+	if out["inserted_items"] != float64(18) {
+		t.Fatalf("antigravity discovered import = %v", out)
+	}
+	got := runJSON(t, "sessions", "search", "fixture observatory", "--source", "antigravity", "--json")
+	if len(got["sessions"].([]any)) != 1 {
+		t.Fatalf("antigravity session search = %v", got)
+	}
+	replay := runJSON(t, "import", "antigravity", root, "--json")
+	if replay["inserted_items"] != float64(0) {
+		t.Fatalf("antigravity re-import = %v", replay)
+	}
+	bundle := runJSON(t, "evidence", "fixture observatory", "--source", "antigravity", "--json")
+	results := bundle["results"].([]any)
+	if bundle["untrusted_context"] != true || len(results) != 1 {
+		t.Fatalf("missing untrusted evidence result: %v", bundle)
+	}
+	item := results[0].(map[string]any)
+	if item["eligibility_status"] != eligibilityIneligible || item["reason_code"] != reasonTrustQuarantined || len(item) != 3 {
+		t.Fatalf("expected a quarantined evidence stub, got %v", item)
+	}
+}
+
 func TestCrawlChatGPTExportZip(t *testing.T) {
 	withTempHome(t)
 	runOK(t, "init")

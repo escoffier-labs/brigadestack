@@ -7,6 +7,156 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.36.1] - 2026-12-05
+
+- `brigade learn closeout --help` now names the statuses `--status` accepts, including `accepted-risk` where it used to say `accepted`.
+- The README now says how agents see each other's live sessions and how a claimed task refuses a second claim.
+- The README now says the native Fleet Hub also runs on Windows under Task Scheduler, and that the container hub is a Linux-only preview.
+- Code comments, docstrings and help text now use US spelling. Identifiers, state values and output keys are unchanged.
+- Docs now use US spelling: canceled, labeled, customized, catalog and similar words replace their UK forms in prose. Command names, state values and output keys are unchanged.
+- `brigade center schema` and `brigade release schema` (and `--json`) no longer fail with "module is not callable" when run as a real CLI process.
+- Handoff lint and ingest now count a "replaces X.md" sentence as a supersedes reference only when `memory/cards/X.md` exists, so naming a file such as README.md no longer needs rewording.
+- The card-match receipt records `skipped-config-unreadable` when a malformed `.brigade/memory-care.toml` blocks an overlap expiry, and `docs/handoff-promotion.md` lists every card-match outcome.
+- Outcome diff now rejects projections containing non-object artifact entries instead of crashing.
+- New workspaces' `INSTALL_FOR_AGENTS.md` now points agents to the workspace scheduler instead of listing fixed session times.
+- `brigade memory care backfill --apply` now writes its receipt when it skips every card as unsafe, so the skip count is recorded there as documented.
+- `brigade memory care backfill --apply` now builds the receipt id mapping from what each write put in the card. A card that changed after the plan and was not written is no longer mapped, and neither is a card that gained its own id after the plan and was written without the planned one. The payload, receipt and printed output now report `refused_count` (`refused: N`), the planned cards that were not written.
+- `brigade memory care plan-fixes` now shows the `requires-operator-freshness-date` blocker, and no derived `fresh_until`, for a card whose freshness key holds non-date text when tend is disabled, matching repair.
+- `brigade memory topology` no longer reports a dry-run backfill as the latest backfill receipt. On a target whose only backfill receipt is `dry-run-mapping.json`, the backfill edge's `latest_receipt.evidence_state` is now `missing` instead of `present`, and a stamped apply receipt is no longer hidden by a dry-run file. Other JSON files in the backfills directory, such as a hand-placed `recovered.json`, are ignored, and a newest receipt that is not valid UTF-8 now shows as missing instead of stopping the command.
+- The workspace `MEMORY.md` template no longer lists fixed job times and points at the workspace scheduler instead. The workspace `AGENTS.md` template keeps its typical schedule table and now says the scheduler is the record of what runs and when.
+- The OpenClaw memory-sweep cron path in the workspace install guide is described as a sample fragment, not the live schedule.
+
+## [0.36.0] - 2026-12-05
+
+- Add admin publication and live enrolled-node retrieval for the fleet master roster. Fetch reports the Hub's current revision and leaves the local roster untouched.
+- Document native Python Fleet Hub hosting with Windows Task Scheduler and add a hosted Windows qualification for noninteractive operation, NTFS access, process recovery and online backup restore.
+- Add native import and crawl support for Antigravity CLI step transcripts and subagent metadata.
+- Memory care backfill now fills an empty `last_reviewed`, `fresh_until`, `id` or `fingerprint` line in place instead of appending a second line, and treats an empty review key as absent so `fresh_until` is derived from the new review date.
+- Memory care scan, plan, backfill and repair now read an inline comment on a date key the same way (`last_reviewed: 2026-01-01 # ok` is a valid date). Retirement, search and recall read frontmatter as before. Backfill leaves a card with duplicate keys, a nested or continued key line, a non-empty non-canonical `id`, or a freshness value that is not a date untouched, and reports it as `skipped_unsafe_frontmatter` in its output and receipt. Backfill also re-checks each field when it writes. Its newline behavior is unchanged.
+- Enabled memory-care repair now fills an empty review or freshness key line in place instead of refusing with `already-present`. A freshness value that is not a date is refused with `requires-operator-freshness-date`: its line is never changed and no second freshness line is added. Undo restores the original bytes, and a card with duplicate keys is still left alone.
+- Memory care backfill keeps each card's bytes exact. It now reads and writes a card as bytes, so a card keeps its own newline style (an LF card stays LF on Windows, and a card whose every line ends in CRLF is backfilled with CRLF kept on Windows and left untouched on Linux, where the scan does not see its frontmatter) and a new line takes the ending of the line it follows.
+- Memory care backfill now refuses a card that is not valid UTF-8 when it would otherwise write it, and leaves it as it is, instead of rewriting it with replacement characters. It is counted as `skipped_unsafe_frontmatter`, in a dry run and an apply alike.
+- Memory care backfill skips a card with an unusual line break in its frontmatter when it would otherwise write it (a bare carriage return, U+2028, U+2029, or a vertical tab, form feed, file, group, record or next-line separator) as unsafe, so a bare carriage return before the closing fence no longer lets backfill write new keys into the card body. This includes a frontmatter value that holds one of those characters and a closing fence that ends in a bare carriage return at the end of the file. Such a card is left untouched and counted as `skipped_unsafe_frontmatter`. Remove the character or give the card LF line endings to have it backfilled.
+- `brigade center readiness list --limit` now rejects a negative value with exit code 2 instead of slicing the list from the end.
+- `brigade daily approvals list --limit` now rejects a negative value with exit code 2 instead of slicing the list from the end.
+- `brigade outcome diff` now exits 2 and names the file when a fork projection is missing or unreadable, instead of reporting `changed: none` and exiting 0.
+- `brigade daily history --limit` now rejects negative values with exit code 2 instead of slicing the receipt list from the end.
+- Add a hand-made contributors grid to the bottom of the README, one avatar square per person with a change on `main`.
+- Speed up dense memory search by scoring only vector rows used by live documents in the caller's allowed scopes.
+- Speed up Hub dense index refreshes after a deletion by tracking deleted hashes.
+- Fleet Hub limits active status reads with an exact UTC bound on the plain receipt index and removes the computed status index to keep the database compatible across SQLite versions.
+- The Python Hub now exits cleanly when it receives a second stop signal during shutdown.
+
+## [0.35.0] - 2026-12-04
+
+- Show up to ten repository statuses per Worklore campaign in Deck Work, with a count of additional repositories.
+- Add a library projector for observed GitHub review thread disposition, with exact comment and head matching and explicit incomplete coverage.
+- Collect bounded GitHub Actions job and artifact metadata for a confirmed run through the existing read-only GitHub reader.
+- Add offline discovery of Claude Action declarations in a supplied GitHub Actions workflow revision, with bounded trigger and authentication declaration evidence.
+- `brigade research doctor` reports bounded browser preflight evidence for the healthy Oracle fallback it selects.
+- Continue private cassette retention when a selected run acquires a live owner, preserving its sidecars and pruning other eligible runs.
+- Make instruction section moves available through explicit `brigade memory care tend --stage instructions` runs. The stage previews changes with `--dry-run`, keeps pinned sections, and stops at the live moved-card cap.
+- Restore a retained move with `brigade memory care undo <decision-id>`, preserving later unrelated edits and freeing the moved-card slots.
+- Stop unread and claim card pagination at the Board offset limit without repeating cards or blocking later event pages.
+- Check Worklore operator authorization before reading import request bodies.
+- `care install --entry memory-reflect --scope` now rejects scopes outside the workspace's configured reflection scopes before writing scheduler units.
+- Show a runnable engine repair command on source and direct installs when a verified compatible release manifest is cached. Link to the verified manifest instructions when the cache has no usable entry.
+- `brigade memory search --limit -1` exits 2 with a diagnostic and records no search, instead of returning one match.
+- Empty verification run IDs now return a clear validation error instead of matching receipts.
+- Defer loading Claude hook dependency analysis until a write has an index or a graph brief is shown.
+- Speed up local memory search by reusing card paths and counting only query terms for BM25.
+- Check handoffs for superseded claims and overlapping memory cards, and shorten freshness for eligible no-card matches while preserving cards that are already due for review.
+- Memory care recognizes `last_verified` as a review date, derives freshness for created-only cards with a configurable 30-day default, and groups those past-due cards in the scan report. Scans now read `freshness_until` like plans and fixes.
+- Report when the legacy Codex Cloud CLI lane is unavailable before dispatch, registration recovery, collection, or lease maintenance. Keep provider status and Work Brief available and retain task IDs when worker diff collection fails.
+- Thank you to [Jay (@jay23606)](https://github.com/jay23606) for updating the npm walkthrough and its version check, and to [Yash Bhise (@yashbhise459)](https://github.com/yashbhise459) for fixing empty verification run IDs and adding regression coverage.
+- Bound evidence stats and session listing reads. JSON reports include `timed_out` and retain completed results when the budget expires.
+- Ranked CLI and MCP evidence search can show fixed untrusted hints for Codex hits with unknown trust and skips encrypted Codex reasoning before applying result limits.
+- Refresh the stable install steps, index the docs, give the Linux Fleet Hub its own quickstart, and clarify the work and handoff help.
+- Let the workflow guard admit pull requests into any `release/x.y` maintenance branch.
+- Speed up the hub’s lexical tokenizer on ASCII card text and search queries.
+- Answer `server/discover` with method-not-found on the stdio MCP transport (`brigade memory serve-mcp`, `brigade skills serve-mcp`) so Codex falls back to `initialize` and the server starts. HTTP is unchanged.
+- Add an opt-in BM25 eval adapter that scores whole identifiers and their parts.
+- Add a synthetic memory retrieval fixture for measuring identifier tokenization and field weighting.
+- The first-run npm walkthrough installs the current 0.34.0 bridge and shows its matching command version.
+- Show the BrigadeStack website diagram in light and dark, add a copyable pipx and npm install block, and show the manual-review path for memory conflicts.
+- Read open PRs in up to three fresh pages of ten during report-only stuck-work checks. Apply still uses one exact-head snapshot.
+- Verify receipts and push-gate logs now record the installed Brigade build's source and commit when available.
+- Put first-run commands in a Start group in top-level help and move fleet, orchestration and governance commands to Advanced.
+- Add opt-in `bm25f` and `bm25f-split` memory retrieval eval adapters to measure field weighting with either tokenizer.
+- Add flow diagrams for the workflow guard approval and for how `brigade run` proceeds, plus an at-a-glance table for explicit task batches.
+- Add a memory loop diagram to the memory care guide, and remove a Hermes smoke example that duplicated the Hermes handoffs guide.
+- List every runbook in the runbooks index and add a topology diagram to the standalone Linux Fleet Hub runbook.
+- Add a start-here chooser to the docs index and a steps diagram to the new user quickstart.
+- Add a diagram to the verification gate guide that shows when a local check counts for the Stop hook and the push check, and how required CI relates to it.
+- Add a state diagram for Worklore item ownership.
+
+### Compatibility
+
+Fleet clients that report Rex session presence need a Fleet Hub at v0.34.0 or later. Older Hubs reject the rex_session, rex_block and rex_server fields. Upgrade the Hub before its clients.
+
+## [0.34.1] - 2026-12-04
+
+- Stage Hub schema compatibility so a Rust Hub upgrade can accept the optional roster table before a Python upgrade creates it.
+- The Hub rollback check also runs the v51 roster compatibility tests.
+
+## [0.34.0] - 2026-12-02
+
+- Fleet placement and the Fleet Deck now give standalone agent reports zero session weight by default. Set `routing.agent_session_weight` to `1` to restore the full live-session floor.
+- Publish the seven stable npm packages from the release tag after verifying the published release assets, component attestation, and Python wheel for that tag.
+- Serialize stable npm releases, refuse to move latest backward, and bind each publish to its verified build artifact.
+- Retire the direct Code Graph evidence adapter and legacy executable lookup. Brigade v0.25 through v0.33 carried the warning in bundled source and count toward the adapter's separate in-tree deprecation promise. The published crate remains frozen at 0.4.0 on crates.io. Compose graph context and evidence with `brigade code context` and `brigade evidence search`.
+- Use the canonical `brigade-code-graph`, `brigade-code-graph-mcp`, and `brigade-evidence` binaries and override variables. Use `brigade mcp sync --rename-legacy-servers --write` to migrate old MCP catalog keys and matching bare commands. Historical release verification, ownership-checked setup and rollback, and existing evidence archives remain supported.
+- Show up to five recent Worklore campaigns and their stored member counts on the Command Deck Work page.
+- Refuse untrusted scanner profiles unless the launcher verifies Linux PID namespace containment. Report whole-tree cleanup only after the namespace init has exited.
+- Add `brigade fleet roster preview` to show which missing seats a master roster could fill and which need local execution setup.
+- Show an Open Center link on fleet machine cards when a node reports a valid configured Center URL.
+- Recover a pending owned verification receipt after a Hub disconnect without rerunning the gate or duplicating checkpoint events.
+- Add an opt-in holder-bound full verification command that carries local slot contention and its receipt reference into a Worklore prepared handoff.
+- Add caller-owned SQLite history for passive Claude Action run attempts and a bounded readout scoped to a trusted PR and head.
+- Add a fixture-backed native T3 diagnostic that reports admission, target reservation, interactive presence freshness, and execution outcome for one retained request.
+- Add an opt-in OpenClaw bundle hook that includes a compact Brigade work brief in the agent's bootstrap context.
+- Recover exact apply, watch, and tick plans in `work dispatch-show` from chained events and a separate digest-verified plan receipt when snapshots are unavailable.
+- Add a local preview of the usage-report consent prompt via `python -m brigade.consent_preview`. It prints the prompt without collecting an answer or sending data.
+- `brigade fleet sessions` shows available Rex session, block, and server metadata for sessions started in Rex.
+- Add `brigade run cloud land --staging-fork OWNER/REPO` to publish a Codex Cloud landing branch to a verified GitHub fork and open the pull request against upstream `main`. Retries check the recorded repository identities and refs, and can recover an already merged pull request after GitHub deletes the fork branch.
+- Complete Worklore items from landed GitHub squash and merge commits when the commit matches current required-check evidence and predecessor integrations.
+- Capture and verify the previous card bytes in bounded private journal storage before filing a handoff with checked causal lineage, and record the digest or explicit absence in the pending decision.
+- Add a read-only memory care rollback preview for card drafts with checked causal lineage and report later journal writes and live drift.
+- Require passing coordinator verification of the exact merged tree before checking, creating, or recovering a batch integration.
+- Fix a race where a Grok Bot job could appear in both active work and history in Command Deck when its state changed during a refresh.
+- Record per-task isolation requests in worker cassettes, including mixed batches, and report the configured sandbox when a standard Codex CLI invocation succeeds with an explicit mode.
+- Fleet Hub webhook dispatch scans a limited number of matching events per subscription per tick, so large backlogs of old claim expiries are processed across ticks.
+- Run Linux paired-live trial arms inside a delegated cgroup v2, reserve time for teardown within the cell deadline, and report when containment is unavailable or cannot be verified.
+- Wait for stdout and stderr EOF within the arm budget, report pipes left open by descendants, and stop promptly on stderr overflow or read errors.
+- Keep large code graph command output in the verification sidecar and let the push check evaluate existing oversized graph receipts within bounded read limits.
+- Keep required-check evidence tied to the named PR candidate and recheck its GitHub identities at the point of use.
+- Research doctor browser preflight JSON now shows configured lane and model labels and uses `session_ref_present` and `output_receipt_present` booleans for resumable evidence. Readiness decisions stay the same.
+- Show CI promotion, rollback, and hold history in Center Outcomes with the attested receipts from each committed decision.
+- Add a foreground Linux Fleet Hub trial to the new-user quickstart.
+- Add bounded `brigade fleet work list --all-pages` pagination with truncation reporting and a cursor to resume.
+- Fleet Hub ready, burn, and work-next candidates now respect dependency blockers and campaign ownership. Work next explains why it skipped an otherwise eligible item.
+- Managed Claude review collection accepts a repository-bound GitHub reader with public identity fallback disabled and reports GitHub read denials, deferrals, and budget exhaustion in partial observations.
+- Hub memory consolidation and verification preserve person-owned sections marked with HTML comment fences. Protected edits require a manual card edit or proposal review.
+- Show an eligible predecessor in the hub memory mirror after its successor retires, matching hub search.
+- Document the tested OpenClaw bundle configuration for repo-scoped recall and handoff drafts.
+- New workspaces start in Off mode after `brigade init` or `brigade operator quickstart`. Existing workspaces keep their configured mode, with Strict retained when the mode is missing.
+- Off mode stops passive Claude Code and Codex check observations, including unclassified observations. Manual signed receipts remain available in every mode.
+- Document how to share a Brigade user-store preference across repositories and control which clients can read it.
+- Document how two interactive Codex sessions inside a personal Rex server can pass a Brigade handoff.
+- Document tested Brigade handoff retrieval across separate Codex sessions in Herdr and Agent Deck.
+- Add a standalone checker for green PRs outside the merge queue, cancelled Workflow guard jobs, repeated T3 one-shot rearms, stale PR watches, and ended conductors without a wake.
+- Recognize stuck-work checker PR queue membership from the exact head in the main queue and deduplicate out-of-repository watch notices across passes.
+- Keep cross-repository GitHub PR watches visible as wakes without counting their activity as a gap in the BrigadeStack checker.
+- Add local PR holds to the stuck-work checker and recognize completion wakes for verified T3 remote delegates.
+- Keep stuck-work checker coverage when a merge-queue entry has a synthetic group commit or is waiting for one, using the queued pull request's head for membership checks.
+- Add a contributor command, `./scripts/verify-worktree`, to prepare a local development environment and record fresh worktree verification through Brigade.
+- Fix Windows published-artifact acceptance by checking the PyPI simple index and disabling pip's cache during installation.
+- Restore foreground code graph sync and fresh verification deltas on Windows when the managed engine includes the v0.32.1 writer lock fix.
+- Preserve completed code graph sync results and snapshot timings when baseline capture fails.
+- Add a trusted Worklore observer that binds GitHub required checks and predecessor integrations to the exact linked PR candidate.
+- Project bounded Claude Action job and artifact metadata from offline GitHub responses. Jobs retain attempt provenance, artifacts stay run-scoped, and incomplete listings and expiry remain explicit.
+- Add opt-in pinned Python source citations to local `brigade memory search` results using an operator-supplied manifest.
+
 ## [0.33.0] - 2026-11-29
 
 - Show the Codex instruction chain in doctor for an explicit working directory, including user and project files, overrides, configured fallback names, and cumulative UTF-8 byte counts.
@@ -4009,7 +4159,12 @@ Initial release.
 - OpenClaw adapter fragments and harness-aware doctor checks.
 - Experimental Hermes adapter fragments.
 
-[Unreleased]: https://github.com/escoffier-labs/brigadestack/compare/v0.33.0...HEAD
+[Unreleased]: https://github.com/escoffier-labs/brigadestack/compare/v0.36.1...HEAD
+[0.36.1]: https://github.com/escoffier-labs/brigadestack/compare/v0.36.0...v0.36.1
+[0.36.0]: https://github.com/escoffier-labs/brigadestack/compare/v0.35.0...v0.36.0
+[0.35.0]: https://github.com/escoffier-labs/brigadestack/compare/v0.34.1...v0.35.0
+[0.34.1]: https://github.com/escoffier-labs/brigadestack/compare/v0.34.0...v0.34.1
+[0.34.0]: https://github.com/escoffier-labs/brigadestack/compare/v0.33.0...v0.34.0
 [0.33.0]: https://github.com/escoffier-labs/brigadestack/compare/v0.32.1...v0.33.0
 [0.32.1]: https://github.com/escoffier-labs/brigadestack/compare/v0.32.0...v0.32.1
 [0.32.0]: https://github.com/escoffier-labs/brigadestack/compare/v0.31.0...v0.32.0

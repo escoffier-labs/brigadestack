@@ -1,0 +1,2 @@
+- Brigade Code Graph parses changed files concurrently during multi-file syncs, with up to four parser workers and ordered writes in the existing transaction.
+- Parser workers have enough stack space to index deeply nested source that fit on the serial Linux CLI stack.

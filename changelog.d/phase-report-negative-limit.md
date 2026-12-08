@@ -1,0 +1,1 @@
+- Reject negative `--limit` values when listing phase report bundles with exit code 2 and an error on stderr before reading `PHASE_EVIDENCE.json`.

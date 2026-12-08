@@ -83,6 +83,7 @@ Thumbs.db
 !/scripts/ci_hub_select.py
 !/scripts/changelog_fragments.py
 !/scripts/workflow_guard.py
+!/scripts/check_stuck_work.py
 !/scripts/workflow_approval_digest.py
 !/scripts/windows_affected_tests.py
 !/scripts/windows_pytest.py
@@ -101,6 +102,7 @@ Thumbs.db
 !/scripts/smoke-mcp
 !/scripts/verify
 !/scripts/verify-focused
+!/scripts/verify-worktree
 !/scripts/verify_component_manifest_provenance.py
 !/scripts/publish_github_release.py
 !/scripts/verify_env.py

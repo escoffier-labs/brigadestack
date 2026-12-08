@@ -11,6 +11,7 @@ Every refusal's text and the lifecycle tombstones are then compared with
 from __future__ import annotations
 
 import os
+import sys
 import tempfile
 from pathlib import Path
 from typing import Any, Callable
@@ -18,6 +19,7 @@ from typing import Any, Callable
 import hub_contract as hc
 import hub_contract_golden as golden
 import hub_contract_lifecycle as lifecycle
+import hub_contract_worklore as worklore
 
 SKIP_LIFECYCLE = (
     "the hub under test came from --hub-cmd or --hub-url; pass --clock-hub-cmd with a launch template "
@@ -64,6 +66,11 @@ def add_parser(sub: Any, helper: Any, add_dry_run: Callable[[Any, str], None]) -
         "--write-golden", action="store_true", help="Record this run's refusals and tombstones as the golden."
     )
     p.add_argument("--startup-timeout", type=float, default=30.0, help="Seconds to wait for /health.")
+    p.add_argument(
+        "--worklore-fixture",
+        action="store_true",
+        help="Also drive enabled Worklore on a fresh, locally launched in-repo Python Hub.",
+    )
     add_dry_run(p, "Report the hub commands and covered routes without starting anything.")
     p.set_defaults(func=lambda args: command(args, helper))
     try:  # the read-only production profile (S29) lives in its own sibling module
@@ -118,10 +125,40 @@ def _plan(args: Any, helper: Any) -> tuple[bool, str | None, str | None]:
     return external, lifecycle.DEFAULT_CLOCK_HUB_CMD, None
 
 
+def _fixture_commands(helper: Any) -> tuple[list[str], list[str]]:
+    """Pin the opt-in fixture to the checkout and ignore executable overrides."""
+    source = helper.REPO_ROOT / "src"
+    if not (source / "brigade" / "__main__.py").is_file():
+        raise helper.HelperError("--worklore-fixture requires the Brigade source checkout")
+    prefix = "import runpy, sys; sys.path.insert(0, sys.argv.pop(1)); "
+    brigade = [
+        sys.executable,
+        "-I",
+        "-c",
+        prefix + "runpy.run_module('brigade', run_name='__main__', alter_sys=True)",
+        str(source),
+    ]
+    clock_brigade = [
+        sys.executable,
+        "-I",
+        "-c",
+        prefix + "runpy.run_path(sys.argv.pop(1), run_name='__main__')",
+        str(source),
+    ]
+    return brigade, clock_brigade
+
+
 def _dry_run(
-    args: Any, helper: Any, root: Path, external: bool, url: str | None, clocked: str | None, skip: str | None
+    args: Any,
+    helper: Any,
+    root: Path,
+    external: bool,
+    url: str | None,
+    clocked: str | None,
+    skip: str | None,
+    brigade: list[str],
+    clock_brigade: list[str],
 ) -> int:
-    brigade = helper.brigade_args(args)
     work = None if external and not clocked else workdir(args, helper, root, dry_run=True)
     would_launch = None
     template = args.hub_cmd or hc.DEFAULT_HUB_CMD
@@ -136,7 +173,7 @@ def _dry_run(
             }
             would_launch = hc.expand_command(template, brigade=brigade, values=values)
         clock_launch = (
-            lifecycle.would_launch(clocked, brigade=brigade, state_dir=f"{work}/lifecycle") if clocked else None
+            lifecycle.would_launch(clocked, brigade=clock_brigade, state_dir=f"{work}/lifecycle") if clocked else None
         )
     except hc.ContractError as exc:
         raise helper.HelperError(str(exc)) from exc
@@ -153,6 +190,10 @@ def _dry_run(
             "lifecycle": {"would_launch": clock_launch, "skipped": skip},
             "covered_routes": list(hc.COVERED_ROUTES),
             "covered_message_actions": list(hc.COVERED_MESSAGE_ACTIONS),
+            "worklore": {
+                "enabled": bool(args.worklore_fixture),
+                "covered_routes": list(worklore.COVERED_ROUTES) if args.worklore_fixture else [],
+            },
         }
     )
 
@@ -166,20 +207,31 @@ def _fail_cases(cases: list[dict], problems: list[dict]) -> None:
 
 def command(args: Any, helper: Any) -> int:
     """Drive a Fleet Hub over HTTP and compare it to the recorded wire contract and goldens."""
-    if getattr(args, "profile", "contract") == "findings":
+    profile = getattr(args, "profile", "contract")
+    if args.worklore_fixture and (profile != "contract" or args.hub_url or args.hub_cmd or args.clock_hub_cmd):
+        raise helper.HelperError(
+            "--worklore-fixture only launches a disposable in-repo Hub; use the default profile and launch options"
+        )
+    if profile == "findings":
         return helper.load_sibling("hub_findings").command(args, helper)
-    if getattr(args, "profile", "contract") == "prod-readonly":
+    if profile == "prod-readonly":
         return helper.load_sibling("hub_readonly").command(args, helper)
-    if getattr(args, "profile", "contract") == "memory":
+    if profile == "memory":
         return helper.load_sibling("hub_contract_memory").command(args, helper)
-    root = helper.state_root(args)
     external, clocked, skip = _plan(args, helper)
+    if args.worklore_fixture:
+        brigade, clock_brigade = _fixture_commands(helper)
+        clocked = lifecycle.DEFAULT_CLOCK_HUB_CMD.replace("{python}", "{brigade}", 1)
+    else:
+        brigade = helper.brigade_args(args)
+        clock_brigade = brigade
+    root = helper.state_root(args)
     try:
         url = hc.guard_hub_url(args.hub_url) if external else None
     except hc.ContractError as exc:
         raise helper.HelperError(str(exc)) from exc
     if args.dry_run:
-        return _dry_run(args, helper, root, external, url, clocked, skip)
+        return _dry_run(args, helper, root, external, url, clocked, skip, brigade, clock_brigade)
     startup_timeout = float(args.startup_timeout)
     if not (0 < startup_timeout < float("inf")):
         raise helper.HelperError(
@@ -190,7 +242,6 @@ def command(args: Any, helper: Any) -> int:
         raise helper.HelperError("--operator-recipient applies to --hub-url; a launched hub gets a fresh operator")
     if args.claim_floor and not external:
         raise helper.HelperError("--claim-floor applies to --hub-url; a launched hub is fresh, so its floor is 0")
-    brigade = helper.brigade_args(args)
     work = None if external and not clocked else workdir(args, helper, root, dry_run=False)
     try:
         hub, result = hc.drive(
@@ -204,8 +255,17 @@ def command(args: Any, helper: Any) -> int:
             claim_floor=args.claim_floor,
         )
         clocked_run = (
-            lifecycle.run(clocked, brigade=brigade, state_dir=work / "lifecycle", startup_timeout=startup_timeout)
+            lifecycle.run(clocked, brigade=clock_brigade, state_dir=work / "lifecycle", startup_timeout=startup_timeout)
             if clocked and work is not None
+            else None
+        )
+        worklore_run = (
+            worklore.run(
+                brigade=brigade,
+                state_dir=work / "worklore",
+                startup_timeout=startup_timeout,
+            )
+            if args.worklore_fixture and work is not None
             else None
         )
     except hc.ContractError as exc:
@@ -213,6 +273,10 @@ def command(args: Any, helper: Any) -> int:
     cases = list(result["cases"])
     mismatches = list(result["mismatches"])
     exchanges = list(result["exchanges"])
+    if worklore_run is not None:
+        cases += worklore_run["result"]["cases"]
+        mismatches += worklore_run["result"]["mismatches"]
+        exchanges += worklore_run["result"]["exchanges"]
     observed = {"core": golden.refusals(result, result.get("tag"))}
     ran = {"core": {case["case"] for case in result["cases"]}}
     tombstones = None
@@ -270,6 +334,13 @@ def command(args: Any, helper: Any) -> int:
                 "state_dir": str(clocked_run.hub.state_dir) if clocked_run else None,
                 "log": str(clocked_run.hub.log) if clocked_run and clocked_run.hub.log else None,
                 "cases_total": len(clocked_run.result["cases"]) if clocked_run else 0,
+            },
+            "worklore": {
+                "enabled": worklore_run is not None,
+                "argv": worklore_run["hub"].argv if worklore_run else None,
+                "state_dir": str(worklore_run["hub"].state_dir) if worklore_run else None,
+                "cases_total": len(worklore_run["result"]["cases"]) if worklore_run else 0,
+                "covered_routes": worklore_run["result"]["covered_routes"] if worklore_run else [],
             },
             "golden": {
                 "path": str(golden_path),

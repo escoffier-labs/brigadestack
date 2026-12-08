@@ -25,11 +25,34 @@ fn schema_gate_fails_closed_then_recovers_and_mutations_are_detected() {
         "PRAGMA user_version=999",
         "ALTER TABLE events ADD COLUMN unexpected TEXT",
         "DROP INDEX events_received_at",
+        "DROP INDEX events_node_received; CREATE INDEX events_node_received ON events (received_at, node_id)",
+        "ALTER TABLE fleet_master_roster_revisions ADD COLUMN unexpected TEXT",
+        "CREATE TABLE unexpected (value TEXT)",
+        "CREATE INDEX unexpected ON events (digest)",
+        "CREATE TRIGGER unexpected AFTER INSERT ON events BEGIN SELECT 1; END",
     ] {
         c.execute_batch(&format!("BEGIN; {sql}")).unwrap();
         assert!(schema::check(&c).is_err(), "missed {sql}");
         c.execute_batch("ROLLBACK").unwrap();
     }
+    c.execute_batch(include_str!("../schema/roster-compat-v51.sql"))
+        .unwrap();
+    c.execute(
+        "INSERT INTO fleet_master_roster_revisions VALUES (1, '{}', 'probe', 'schema-probe', '2026-01-01')",
+        [],
+    )
+    .unwrap();
+    gate.recheck(&c).unwrap();
+    assert!(gate.ready());
+    assert_eq!(
+        c.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
+            .unwrap(),
+        51
+    );
+    c.execute_batch("ALTER TABLE fleet_master_roster_revisions ADD COLUMN unexpected TEXT")
+        .unwrap();
+    assert!(gate.recheck(&c).is_err());
+    assert!(!gate.ready());
     drop(c);
     std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
 }

@@ -129,6 +129,43 @@ def clean_temp_root():
     _remove_temp_root(root)
 
 
+@pytest.fixture(scope="module")
+def linux_delegation():
+    if not sys.platform.startswith("linux"):
+        return False
+    try:
+        scope = next(line[3:] for line in Path("/proc/self/cgroup").read_text().splitlines() if line.startswith("0::"))
+        parent = Path("/sys/fs/cgroup") / scope.lstrip("/")
+        probe = Path(tempfile.mkdtemp(prefix="brigade-test-cgroup-", dir=parent))
+    except StopIteration:
+        return False
+    except OSError:
+        return False
+    try:
+        return all(
+            os.access(path, os.W_OK)
+            for path in (parent / "cgroup.procs", probe / "cgroup.procs", probe / "cgroup.kill")
+        )
+    finally:
+        probe.rmdir()
+
+
+@pytest.fixture(scope="module", autouse=True)
+def fake_arm_transport(linux_delegation):
+    # Stream, grading and evidence tests still need a fake arm on CI hosts
+    # without delegation. The containment contract tests force the Linux path.
+    with pytest.MonkeyPatch.context() as patch:
+        if sys.platform.startswith("linux") and not linux_delegation:
+            patch.setattr(model_trial_claude, "_linux_arm_containment", lambda: False)
+        yield
+
+
+@pytest.fixture
+def legacy_arm_transport(monkeypatch):
+    """Exercise the old process-group and token-scan contract directly."""
+    monkeypatch.setattr(model_trial_claude, "_linux_arm_containment", lambda: False)
+
+
 def _live(tmp_path, fake_dir="fake", output="evidence", **scenario):
     exe = make_fake(tmp_path / fake_dir, **scenario)
     result = execute_live(LIVE, tmp_path / output, claude_bin=str(exe), environ=ENVIRON, timeout=LIVE_TEST_TIMEOUT)
@@ -1482,6 +1519,40 @@ def test_stderr_keeps_only_a_bounded_redacted_tail_and_flags_overflow(monkeypatc
     assert capture.overflow and flagged == [1] and len(capture.tail) == 100 and capture.tail.endswith(b"b" * 100)
 
 
+@pytest.mark.skipif(os.name != "posix", reason="requires POSIX poll")
+@pytest.mark.parametrize("hard_cutoff", [False, True], ids=["legacy", "cgroup"])
+def test_stdout_buffered_line_at_deadline(monkeypatch, hard_cutoff):
+    now = 0.0
+    monkeypatch.setattr(model_trial_claude, "time", types.SimpleNamespace(monotonic=lambda: now))
+    with tempfile.TemporaryFile() as pipe:
+        pipe.write(b"first\nsecond\n")
+        pipe.seek(0)
+        lines = model_trial_claude._StdoutLines(pipe, 1.0, drain_until=1.1 if hard_cutoff else None)
+        reader = iter(lines)
+        assert next(reader) == b"first\n"
+        now = 1.2
+        assert list(reader) == ([] if hard_cutoff else [b"second\n"])
+        assert lines.expired
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires POSIX poll")
+@pytest.mark.parametrize("hard_cutoff", [False, True], ids=["legacy", "cgroup"])
+def test_stderr_teardown_buffer_at_deadline(monkeypatch, hard_cutoff):
+    monkeypatch.setattr(model_trial_claude, "time", types.SimpleNamespace(monotonic=lambda: 1.0))
+    capture = _StderrCapture("tok")
+    capture.deadline = 1.0
+    if hard_cutoff:
+        capture.teardown_deadline = capture.deadline
+    capture.stopping.set()
+    with tempfile.TemporaryFile() as pipe:
+        pipe.write(b"diagnostic")
+        pipe.seek(0)
+        capture.drain(pipe, lambda: None)
+    assert bytes(capture.tail) == (b"" if hard_cutoff else b"diagnostic")
+    assert capture.eof is not hard_cutoff
+    assert not capture.failed
+
+
 @pytest.mark.skipif(os.name != "posix", reason="requires POSIX poll and descriptor duplication")
 def test_stderr_deadline_supports_descriptors_above_select_limit():
     import fcntl
@@ -1890,6 +1961,7 @@ def test_a_same_user_process_in_the_work_dir_without_the_token_is_not_a_stray(tm
 
 @requires_process_groups
 @pytest.mark.skipif(not drain_supported(), reason="the leftover scan needs /proc")
+@pytest.mark.usefixtures("legacy_arm_transport")
 def test_a_preexisting_pipe_holder_fails_the_cell_without_a_signal(tmp_path, monkeypatch):
     set_home(monkeypatch, tmp_path)
     sent = []
@@ -1971,6 +2043,7 @@ def test_a_descendant_that_leaves_the_session_cannot_stretch_the_cell_deadline(t
 
 @requires_process_groups
 @pytest.mark.skipif(not drain_supported(), reason="the leftover scan needs /proc")
+@pytest.mark.usefixtures("legacy_arm_transport")
 def test_a_descendant_left_in_the_cell_work_dir_fails_the_cell_and_is_stopped(tmp_path, monkeypatch):
     """A quiet setsid survivor holds no pipe, so only the work-dir scan can find it after teardown."""
     pid_file = tmp_path / "orphan.pid"
@@ -2057,6 +2130,7 @@ def test_a_drain_failure_keeps_the_original_error_and_reaps_the_leader(monkeypat
 
 
 @requires_process_groups
+@pytest.mark.usefixtures("legacy_arm_transport")
 def test_a_drain_failure_fails_only_its_cell_and_keeps_its_work_dir(tmp_path, monkeypatch):
     exe = make_fake(tmp_path / "fake", steps=GOOD_STEPS)
     work_dirs = _track_work_dirs(monkeypatch)
@@ -2078,6 +2152,7 @@ def test_a_drain_failure_fails_only_its_cell_and_keeps_its_work_dir(tmp_path, mo
 
 
 @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Linux always exposes a process table")
+@pytest.mark.usefixtures("legacy_arm_transport")
 def test_a_cell_with_no_process_table_fails_and_keeps_its_work_dir(tmp_path, monkeypatch):
     """A Linux cell that cannot scan /proc has no leftover check, so it must not pass silently."""
     exe = make_fake(tmp_path / "fake", steps=GOOD_STEPS)
@@ -2165,6 +2240,7 @@ def test_an_unreadable_process_table_fails_the_drain_at_once(monkeypatch):
 
 
 @requires_process_groups
+@pytest.mark.usefixtures("legacy_arm_transport")
 def test_a_stream_error_with_a_failed_drain_keeps_the_work_dir(tmp_path, monkeypatch):
     exe = make_fake(tmp_path / "fake", steps=GOOD_STEPS)
     work_dirs = _track_work_dirs(monkeypatch)
@@ -2209,9 +2285,8 @@ def test_a_drainer_that_outlives_the_join_keeps_the_work_dir(tmp_path, monkeypat
     monkeypatch.setattr(model_trial_claude, "_StderrCapture", BlockedCapture)
     monkeypatch.setattr(model_trial_claude, "EXIT_GRACE", 0.05)
     try:
-        result = execute_live(
-            LIVE, tmp_path / "output", claude_bin=str(exe), environ=ENVIRON, timeout=LIVE_TEST_TIMEOUT
-        )
+        # The injected reader must remain blocked beyond the cell cutoff and join.
+        result = execute_live(LIVE, tmp_path / "output", claude_bin=str(exe), environ=ENVIRON, timeout=3)
         assert _failures(result) == ["process_group_drain_failed"]
         assert len(work_dirs) == 2 and all(path.is_dir() for path in work_dirs)
     finally:
@@ -2382,3 +2457,270 @@ def test_posix_cleanup_installs_no_error_handler(tmp_path, monkeypatch):
     monkeypatch.setattr(shutil, "rmtree", lambda path, **kwargs: seen.append(kwargs))
     model_trial_claude.remove_work_dir(tmp_path / "arm", windows=False)
     assert seen == [{}]
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="requires Linux cgroup v2")
+@pytest.mark.parametrize("case", ["ordinary", "leader-exit-with-pipes", "stderr-only", "late-stderr-eof", "timeout"])
+def test_linux_cell_contains_and_removes_nested_workload(tmp_path, monkeypatch, case, linux_delegation):
+    if not linux_delegation:
+        pytest.skip("cgroup v2 delegation unavailable")
+    monkeypatch.setattr(model_trial_claude, "_linux_arm_containment", lambda: True)
+    parent = proc_group.linux_cgroup_parent()
+    original_groups = set(parent.glob("brigade-cell-*"))
+    published = tmp_path / "nested.txt"
+    redirects = {
+        "ordinary": "stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, ",
+        "stderr-only": "stdout=subprocess.DEVNULL, ",
+        "late-stderr-eof": "stdout=subprocess.DEVNULL, ",
+    }
+    nested = PUBLISH_SOURCE + (
+        "import os, subprocess, sys, time; from pathlib import Path; "
+        "leaf = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(20)'], "
+        "start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL); "
+        "scope = Path('/proc/self/cgroup').read_text().strip(); "
+        "assert Path(f'/proc/{leaf.pid}/cgroup').read_text().strip() == scope; "
+        "publish(sys.argv[1], f'{os.getpid()} {leaf.pid} {scope}'); "
+        + ("time.sleep(.18); os.write(2, b'late-stderr'); " if case == "late-stderr-eof" else "time.sleep(20)")
+    )
+    arm = (
+        "import os, subprocess, sys, time; from pathlib import Path; "
+        "print(Path('/proc/self/cgroup').read_text().strip(), file=sys.stderr); "
+        "subprocess.Popen([sys.executable, '-c', sys.argv[2], sys.argv[1]], "
+        "start_new_session=True, env={}, " + redirects.get(case, "") + "); "
+        "deadline = time.monotonic() + 3\n"
+        "while not Path(sys.argv[1]).exists():\n"
+        "    if time.monotonic() >= deadline: sys.exit(1)\n"
+        "    time.sleep(.005)\n" + ("time.sleep(20)\n" if case == "timeout" else "")
+    )
+    if case == "leader-exit-with-pipes":
+        arm += "os.write(1, b'   ')\n"  # A buffered partial line when stdout reaches the cutoff.
+    timeout = 1.5
+    env = {model_trial_claude.CELL_TOKEN_ENV: "test-cell"}
+    shell = _elf("sh")
+    with (
+        bind_executable(str(shell)) as bound,
+        subprocess.Popen([sys.executable, "-c", "import time; time.sleep(20)"], env=env) as unrelated,
+    ):
+        try:
+            observer = _Observer(expected_model="m", session_id="s", version="v", cwd=tmp_path)
+            started = time.monotonic()
+            run = _run_process(
+                bound.command(
+                    [bound.argv0, "-c", 'exec "$@"', "sh", sys.executable, "-c", arm, str(published), nested]
+                ),
+                env,
+                tmp_path,
+                "",
+                timeout,
+                observer,
+                "tok",
+                cell_token="test-cell",
+                pass_fds=bound.pass_fds,
+            )
+            elapsed = time.monotonic() - started
+            pid, leaf, scope = published.read_text().split(" ", 2)
+            assert scope.startswith("0::") and "/brigade-cell-" in scope
+            expected_stderr = scope.encode() + b"\n" + (b"late-stderr" if case == "late-stderr-eof" else b"")
+            assert run.stderr == expected_stderr
+            assert run.stream == (b"   " if case == "leader-exit-with-pipes" else b"")
+            open_streams = {
+                "leader-exit-with-pipes": "stdout,stderr",
+                "stderr-only": "stderr",
+                "timeout": "stdout,stderr",
+            }.get(case)
+            assert observer.process_diagnostics == ([f"arm_pipes_open:{open_streams}"] if open_streams else [])
+            living = sum(process_is_running(int(descendant)) for descendant in (pid, leaf))
+            print(
+                f"{case}: open={open_streams}; stdout={len(run.stream)}B; stderr={len(run.stderr)}B; "
+                f"living descendants={living}; budget={timeout:.3f}s; elapsed={elapsed:.6f}s"
+            )
+            assert living == 0
+            assert elapsed <= timeout
+            assert unrelated.poll() is None
+            assert not run.cleanup_failed and run.containment_error is None
+            assert run.timed_out is (case == "timeout")
+            assert run.held_pipes is (case in {"leader-exit-with-pipes", "stderr-only"})
+            assert run.code == (-signal.SIGKILL if case == "timeout" else 0)
+            assert set(parent.glob("brigade-cell-*")) == original_groups
+        finally:
+            unrelated.kill()
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="requires Linux arm runner")
+def test_linux_arm_does_not_launch_without_containment(tmp_path, monkeypatch):
+    def unavailable():
+        raise PermissionError(errno.EACCES, "delegation denied")
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("an arm was launched without containment")
+
+    monkeypatch.setattr(proc_group.CellCgroup, "create", unavailable)
+    monkeypatch.setattr(model_trial_claude, "_linux_arm_containment", lambda: True)
+    monkeypatch.setattr(model_trial_claude, "_probe_version", lambda *args: "v")
+    monkeypatch.setattr(model_trial_claude.subprocess, "Popen", forbidden)
+    exe = make_fake(tmp_path / "fake")
+    result = execute_live(LIVE, tmp_path / "output", claude_bin=str(exe), environ=ENVIRON, timeout=1)
+    assert len(result["attempts"]) == 2
+    assert _failures(result) == [model_trial_claude.CONTAINMENT_UNAVAILABLE]
+    for attempt in result["attempts"]:
+        assert attempt["live"]["exit_code"] is None
+        assert f"{model_trial_claude.CONTAINMENT_UNAVAILABLE}:create:{errno.EACCES}" in attempt["live"]["diagnostics"]
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="requires Linux arm runner")
+def test_linux_joiner_refuses_to_exec_without_verified_membership(tmp_path, monkeypatch):
+    (tmp_path / "cgroup.procs").touch()
+    marker = tmp_path / "arm-started"
+    # A regular file accepts the migration write but cannot attest to kernel membership.
+    with (tmp_path / "cgroup.kill").open("wb") as killer:
+        directory = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
+
+        class Group(proc_group.CellCgroup):
+            def populated(self):
+                return False
+
+            def close(self):
+                os.close(self.directory)
+
+        group = Group(tmp_path, directory, killer.fileno())
+        monkeypatch.setattr(proc_group.CellCgroup, "create", lambda: group)
+        monkeypatch.setattr(model_trial_claude, "_linux_arm_containment", lambda: True)
+        observer = _Observer(expected_model="m", session_id="s", version="v", cwd=tmp_path)
+        command = [sys.executable, "-c", f"from pathlib import Path; Path({str(marker)!r}).touch()"]
+        run = _run_process(command, {}, tmp_path, "", 1, observer, "tok", cell_token="test-cell")
+
+    assert (tmp_path / "cgroup.procs").read_bytes() == b"0"
+    assert not marker.exists()
+    assert run.containment_error == model_trial_claude.CONTAINMENT_UNVERIFIED
+    assert not run.cleanup_failed
+    assert observer.process_diagnostics == [f"{model_trial_claude.CONTAINMENT_UNVERIFIED}:join"]
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="requires Linux arm runner")
+@pytest.mark.parametrize("stage", ["kill", "populated", "close"])
+def test_linux_arm_reports_unverified_cleanup(tmp_path, monkeypatch, stage):
+    def fail_at(name):
+        if stage == name:
+            raise OSError(errno.EIO, f"cannot {name} group")
+
+    class Group(proc_group.CellCgroup):
+        def __init__(self):
+            pass
+
+        def launch(self, command, pass_fds, *, cwd, env):
+            child = subprocess.Popen(
+                command,
+                cwd=cwd,
+                env=env,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                bufsize=0,
+            )
+            return child, None
+
+        def joined(self, ready, deadline):
+            return True
+
+        def kill(self):
+            fail_at("kill")
+
+        def populated(self):
+            fail_at("populated")
+            return False
+
+        def close(self):
+            fail_at("close")
+
+    monkeypatch.setattr(proc_group.CellCgroup, "create", Group)
+    monkeypatch.setattr(model_trial_claude, "_linux_arm_containment", lambda: True)
+    observer = _Observer(expected_model="m", session_id="s", version="v", cwd=tmp_path)
+    started = time.monotonic()
+    run = _run_process(
+        [sys.executable, "-c", "pass"],
+        {},
+        tmp_path,
+        "",
+        1,
+        observer,
+        "tok",
+        cell_token="test-cell",
+    )
+    assert time.monotonic() - started <= 1
+    assert run.cleanup_failed
+    assert run.containment_error == model_trial_claude.CONTAINMENT_UNVERIFIED
+    assert run.code == 0
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="requires Linux arm runner")
+@pytest.mark.parametrize("ordering", ["stdout-eof-first", "stderr-fault-first"])
+@pytest.mark.parametrize("fault", ["overflow", "read-error"])
+def test_linux_stderr_fault_stops_arm_while_leader_is_running(tmp_path, monkeypatch, ordering, fault):
+    class FakeGroup(proc_group.CellCgroup):
+        def __init__(self):
+            pass
+
+        def launch(self, command, pass_fds, *, cwd, env):
+            self.child = subprocess.Popen(
+                command,
+                cwd=cwd,
+                env=env,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                bufsize=0,
+            )
+            return self.child, None
+
+        def joined(self, ready, deadline):
+            return True
+
+        def kill(self):
+            self.child.kill()
+
+        def populated(self):
+            return False
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(proc_group.CellCgroup, "create", FakeGroup)
+    monkeypatch.setattr(model_trial_claude, "_linux_arm_containment", lambda: True)
+    if fault == "overflow":
+        monkeypatch.setattr(model_trial_claude, "MAX_STDERR_BYTES", 1)
+    else:
+        original_read = io.FileIO.read
+
+        def read(self, *args):
+            data = original_read(self, *args)
+            if data == b"boom":
+                raise OSError(errno.EIO, "injected stderr read error")
+            return data
+
+        class FailedCapture(_StderrCapture):
+            def drain(self, pipe, on_overflow):
+                with pytest.MonkeyPatch.context() as patch:
+                    patch.setattr(pipe, "read", lambda *args: read(pipe, *args))
+                    super().drain(pipe, on_overflow)
+
+        monkeypatch.setattr(model_trial_claude, "_StderrCapture", FailedCapture)
+
+    source = "import os, time; "
+    if ordering == "stdout-eof-first":
+        source += "os.close(1); time.sleep(.15); "
+    source += "os.write(2, b'boom'); time.sleep(20)"
+    observer = _Observer(expected_model="m", session_id="s", version="v", cwd=tmp_path)
+    timeout = 1.5
+    started = time.monotonic()
+    run = _run_process([sys.executable, "-c", source], {}, tmp_path, "", timeout, observer, "tok", cell_token="test")
+    elapsed = time.monotonic() - started
+    open_streams = "stderr" if ordering == "stdout-eof-first" else "stdout,stderr"
+    assert observer.process_diagnostics == [f"arm_pipes_open:{open_streams}"]
+    print(
+        f"{ordering}/{fault}: open={open_streams}; stderr={len(run.stderr)}B; elapsed={elapsed:.6f}s; budget={timeout:.3f}s"
+    )
+    assert elapsed < 0.9
+    assert not run.timed_out and run.code == -signal.SIGKILL
+    assert run.cleanup_failed is (fault == "read-error")
+    assert observer.failure == ("stderr_too_large" if fault == "overflow" else None)
+    assert run.stderr == (b"boom" if fault == "overflow" else b"")

@@ -8,7 +8,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
-from . import agents
+from . import agents, codex_cloud_capability
 from . import doctor as doctor_mod
 from . import model_inventory
 from . import roster as roster_mod
@@ -16,6 +16,7 @@ from . import seat_health
 from . import templates
 
 from . import toml_format
+from .station import CheckStatus
 
 DEFAULT_ROSTER_REL = ".brigade/roster.toml"
 
@@ -56,11 +57,9 @@ allow_models = ["codex", "ollama:*"]
 # Pin reasoning with `reasoning = "high"` for codex, grok, opencode, or pi.
 # Cursor workers may opt into reviewed ACP transport with
 # `transport = "acpx"` and `transport_version = "0.12.0"`.
-# A `codex-cloud:configured` seat reads the env id from CODEX_CLOUD_ENV or
-# `brigade run cloud setup --provider codex-cloud`. Literal `codex-cloud:<env-id>`
-# still works. The seat polls to a terminal state and returns the summary plus
-# unified diff (never auto-applied; land it with `codex cloud apply <task-id>`).
-# Allow it with "codex-cloud:*".
+# OpenAI is retiring the legacy Codex Cloud CLI lane. Existing cloud seats
+# require a CLI that still advertises the cloud command. Check with
+# `brigade run cloud doctor --provider codex-cloud`.
 # Fable 5 plans and synthesizes, GPT 5.5 executes, the handoff records the run.
 # Use a model id your CLI account supports (ChatGPT-account codex takes "gpt-5.5").
 #
@@ -340,7 +339,7 @@ def init(
     return 0
 
 
-def _doctor_health_status(result: seat_health.SeatHealthResult) -> str:
+def _doctor_health_status(result: seat_health.SeatHealthResult) -> CheckStatus:
     """Healthy seats stay OK. Expected incomplete probes stay INFO; real failures stay WARN."""
     if result.status == "healthy":
         return doctor_mod.OK
@@ -539,6 +538,8 @@ def doctor(
             "; ".join(f"{check.name}={check.status}" for check in result.checks if check.status != "passed")
             or "all applicable checks passed"
         )
+        if result.failure and result.failure.cause_code == codex_cloud_capability.UNAVAILABLE:
+            detail = codex_cloud_capability.UNAVAILABLE_DETAIL
         checks.append((status, f"agent: {result.seat} health", detail))
 
     for name, agent in loaded.agents.items():

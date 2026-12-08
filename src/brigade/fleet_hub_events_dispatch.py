@@ -45,6 +45,7 @@ CLAIM_SWEEP_LIMIT = 100
 # reach RESERVED_PENDING_PER_PRINCIPAL rows even when the total is spent. The outbox therefore stays within
 # MAX_PENDING_DELIVERIES plus the reserve times the number of principals, and no subscriber can starve another.
 FAN_OUT_PER_SUBSCRIPTION = 50
+MATERIALIZE_SCAN_BUDGET = 100  # Matching rows examined per subscription per tick, including skipped expiries.
 MAX_PENDING_DELIVERIES = 2000
 MAX_PENDING_PER_PRINCIPAL = 400
 RESERVED_PENDING_PER_PRINCIPAL = 10
@@ -153,20 +154,24 @@ def _materialize(conn: sqlite3.Connection, now: float) -> None:
         floor = now - EVENT_RETENTION_SECONDS
         seqs: list[int] = []
         last_seen = cursor
-        while len(seqs) < limit:
+        scan_remaining = MATERIALIZE_SCAN_BUDGET
+        while len(seqs) < limit and scan_remaining > 0:
+            batch_limit = min(limit - len(seqs), scan_remaining)
             batch = conn.execute(
                 "SELECT seq, data FROM fleet_events WHERE name=? AND seq>? AND created_at>=? "
                 "AND (? IS NULL OR subject=?) ORDER BY seq LIMIT ?",
-                (name, last_seen, floor, filter_value, filter_value, limit - len(seqs)),
+                (name, last_seen, floor, filter_value, filter_value, batch_limit),
             ).fetchall()
-            if not batch:
-                last_seen = newest
-                break
+            scan_remaining -= len(batch)
             for seq, data in batch:
                 last_seen = seq
                 if _predates_subscription(name, data, subscribed_at):
                     continue
                 seqs.append(seq)
+            # Only a short batch proves there are no more matching rows before the high-water mark.
+            if len(batch) < batch_limit:
+                last_seen = newest
+                break
         conn.executemany(
             "INSERT OR IGNORE INTO fleet_event_deliveries(seq,subscription_id,state,next_attempt) "
             "VALUES(?,?,'pending',0)",
@@ -175,7 +180,7 @@ def _materialize(conn: sqlite3.Connection, now: float) -> None:
         pending[principal] = held + len(seqs)
         shared -= len(seqs)
         # The cursor advances past every row examined, including skipped ones, so a stale fact cannot starve
-        # the matching events behind it. An empty batch means the subscription has reached the end of the outbox.
+        # the matching events behind it. With a full batch, the next tick resumes from the last row examined.
         conn.execute("UPDATE fleet_event_subscriptions SET cursor_seq=? WHERE id=?", (last_seen, sid))
 
 

@@ -214,22 +214,27 @@ def run(
     )
     previous = _stop_on_sigterm()
     try:
-        server.serve_forever()
-    except KeyboardInterrupt:
-        pass
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            pass
+        finally:
+            held = _hold_stop_signals()
+            sweeper_stop.set()
+            sweeper_thread.join(timeout=5)
+            stats_thread.join(timeout=5)
+            events_thread.join(timeout=5)
+            server.server_close()
+            for signum, handler in held.items():
+                # A normal return or direct KeyboardInterrupt can leave the
+                # temporary stop handler active. Keep ignoring through the print.
+                if handler is signal.SIG_IGN:
+                    signal.signal(signum, handler)
+        # Container recipes check for this line after `docker stop` and a host shutdown.
+        print("brigade fleet hub stopped cleanly", flush=True)
     finally:
-        held = _hold_stop_signals()
-        sweeper_stop.set()
-        sweeper_thread.join(timeout=5)
-        stats_thread.join(timeout=5)
-        events_thread.join(timeout=5)
-        server.server_close()
-        for signum, handler in held.items():
+        for signum, handler in previous.items():
             signal.signal(signum, handler)
-        if previous is not None:
-            signal.signal(signal.SIGTERM, previous)
-    # Container recipes check for this line after `docker stop` and a host shutdown.
-    print("brigade fleet hub stopped cleanly", flush=True)
     return 0
 
 
@@ -246,16 +251,21 @@ def _hold_stop_signals() -> dict[int, Any]:
     return {signum: signal.signal(signum, signal.SIG_IGN) for signum in (signal.SIGTERM, signal.SIGINT)}
 
 
-def _stop_on_sigterm():
-    """Turn SIGTERM (``docker stop``, a unit stop) into the same shutdown as Ctrl-C.
-
-    Without it the default action ends the process at once and the sweepers
-    never stop. Only the main thread may install a handler.
-    """
+def _stop_on_sigterm() -> dict[int, Any]:
+    """Start orderly shutdown on the first SIGTERM or SIGINT on the main thread."""
     if threading.current_thread() is not threading.main_thread():
-        return None
+        return {}
 
-    def stop(signum, frame):
+    stopping = False
+
+    def stop(_signum, _frame):
+        nonlocal stopping
+        if stopping:
+            return
+        # Python may already have queued another callback when we start ignoring signals.
+        stopping = True
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
         raise KeyboardInterrupt
 
-    return signal.signal(signal.SIGTERM, stop)
+    return {signum: signal.signal(signum, stop) for signum in (signal.SIGTERM, signal.SIGINT)}

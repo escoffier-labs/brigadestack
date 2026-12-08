@@ -6,8 +6,8 @@ const os=require('node:os');
 const crypto=require('node:crypto');
 const assert=require('node:assert/strict');
 const {spawnSync}=require('node:child_process');
-const {resolveNpmCli,createVerifier,publishingIdentity,publishingPackageRepositoryUrl,assertPublishingArchiveRepository}=require('./provenance.cjs');
-const {readbackDelays}=require('./readback.cjs');
+const {resolveNpmCli,createVerifier,publishingIdentity,publishingPackageRepositoryUrl,assertPublishingArchiveRepository,stableRef}=require('./provenance.cjs');
+const {readbackDelays,registrySemver,requireLatestAdvance}=require('./readback.cjs');
 const index=process.argv.indexOf('--artifacts');
 assert.ok(index>=0 && process.argv[index+1],'--artifacts required');
 // Tests shorten the wait with --readback-delays-ms '[0,1,1]'. Releases use the default window.
@@ -26,7 +26,13 @@ assert.equal(metadata.sourceCommit,process.env.GITHUB_SHA,'artifact packaging co
 const version=metadata.runtime.version;
 // Fails before any registry read unless the run is in the Brigade repository (by immutable ID) on an accepted name.
 const repositoryUrl=publishingPackageRepositoryUrl(process.env);
-assert.equal(version,'0.33.0');assert.equal(metadata.runtime.payloadVersion,version);
+const versionIndex=process.argv.indexOf('--version');
+assert.ok(versionIndex>=0 && process.argv[versionIndex+1],'--version required');
+assert.equal(version,process.argv[versionIndex+1],'archive version must match the qualified release');
+const ref=stableRef(version);
+assert.equal(metadata.sourceRef,ref,'artifact source ref must match the qualified release');
+assert.equal(process.env.GITHUB_REF,ref,'publishing ref must match the qualified release');
+assert.equal(metadata.runtime.payloadVersion,version);
 const artifacts=metadata.artifacts;
 assert.equal(artifacts.length,6);assert.equal(new Set(artifacts.map(a=>a.name)).size,6);
 const companions=artifacts.filter(a=>a.platform),launchers=artifacts.filter(a=>!a.platform);
@@ -66,8 +72,7 @@ function integrity(a) {
   if(r.status===0 && (r.stdout || '').trim()==='') {
     const lookup=npm(['view',a.name,'versions','--json']);
     const versions=Array.isArray(lookup.json)?lookup.json:typeof lookup.json==='string'?[lookup.json]:[];
-    const semver=/^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)(?:-(?:0|[1-9]\d*|\d*[a-zA-Z-][\da-zA-Z-]*)(?:\.(?:0|[1-9]\d*|\d*[a-zA-Z-][\da-zA-Z-]*))*)?(?:\+[\da-zA-Z-]+(?:\.[\da-zA-Z-]+)*)?$/;
-    if(lookup.status===0 && versions.length && versions.every(v=>typeof v==='string' && semver.test(v)) && !versions.includes(version)) return 'absent';
+    if(lookup.status===0 && versions.length && versions.every(v=>typeof v==='string' && registrySemver.test(v)) && !versions.includes(version)) return 'absent';
   }
   return 'unknown';
 }
@@ -108,6 +113,8 @@ async function main() {
     if(state==='unknown') throw new Error(`Cannot establish registry state before publish: ${a.name}`);
     if(state==='absent') {
       requireBudget(`before publishing ${a.name}@${version}`);
+      await requireLatestAdvance(a.name,version);
+      requireBudget(`after reading latest for ${a.name}@${version}`);
       const r=npm(['publish',path.join(root,a.filename),'--provenance','--access','public','--tag','latest','--ignore-scripts']);
       // Even a timeout or E403 may follow a successful registry write.
       console.log(JSON.stringify({name:a.name,publishExit:r.status,uncertain:!!r.error || r.status!==0}));

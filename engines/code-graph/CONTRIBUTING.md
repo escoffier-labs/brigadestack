@@ -14,7 +14,7 @@ GraphTrail is a local code-graph sidecar: it indexes a repository into a small S
 
 - **A new language.** Open an issue first describing the language and the `LangSpec` shape. New extractors are the main surface area and we want them consistent.
 - **Breaking changes** to the SQLite schema, the JSON output shapes, or the MCP tool contracts. Agents and scripts depend on these being stable.
-- **Anything that adds a default runtime dependency.** The default build is deliberately network-free and small. Network or cross-tool integrations belong behind an optional cargo feature (see `codesearch` and `miseledger`), never in the default binary.
+- **Anything that adds a default runtime dependency.** The default build is deliberately network-free and small. Network or cross-tool integrations belong behind an optional cargo feature (see `codesearch`), never in the default binary.
 
 ## What does not land
 
@@ -46,12 +46,12 @@ To smoke-test the indexer and the MCP server end-to-end:
 ```bash
 cargo run -- init .
 cargo run -- sync .
-cargo run -- --db .graphtrail/graphtrail.db stats --json
+cargo run -- --db .brigade/code-graph/code-graph.db stats --json
 cargo build --release
 printf '%s\n%s\n' \
   '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' \
   '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' \
-  | ./target/release/graphtrail-mcp --db .graphtrail/graphtrail.db
+  | ./target/release/brigade-code-graph-mcp --db .brigade/code-graph/code-graph.db
 ```
 
 ## Adding extractor coverage
@@ -65,7 +65,7 @@ Each language is a provider under `src/extractors/<lang>.rs` behind the `LangSpe
 
 ## Filing issues
 
-Please use the templates under `.github/ISSUE_TEMPLATE/`. The most useful report includes the language and a minimal source snippet that reproduces the wrong symbol, import, or edge, plus the `graphtrail --version` and the output of the failing query with `--json`.
+Please use the templates under `.github/ISSUE_TEMPLATE/`. The most useful report includes the language and a minimal source snippet that reproduces the wrong symbol, import, or edge, plus the `brigade-code-graph --version` and the output of the failing query with `--json`.
 
 Before posting output, remove tokens, private hostnames, private repo names, and unredacted absolute paths.
 

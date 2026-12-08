@@ -334,7 +334,14 @@ def _paging_urlopen(monkeypatch, pages: list[dict[str, object]], urls: list[str]
     monkeypatch.setattr(worklore_client, "_hub_open", fake_open)
 
 
-def test_fleet_work_list_all_pages_resumes_real_hub_cursor(tmp_path, monkeypatch, capsys):
+@pytest.mark.parametrize(
+    ("excluded_index", "resume_page_sizes"),
+    [(0, [1, 1]), (-1, [1, 1, 0])],
+    ids=["exclude-first", "exclude-last"],
+)
+def test_fleet_work_list_all_pages_resumes_real_hub_cursor(
+    tmp_path, monkeypatch, capsys, excluded_index, resume_page_sizes
+):
     monkeypatch.setenv("BRIGADE_WORKLORE_ENABLED", "1")
     db = tmp_path / "work.db"
     server = fleet_hub.make_server(_LOOPBACK, 0, db, "admin-secret")
@@ -348,13 +355,14 @@ def test_fleet_work_list_all_pages_resumes_real_hub_cursor(tmp_path, monkeypatch
                 ]
                 for i in range(23)
             ]
+            expected_ids = sorted(ids)
+            excluded_id = expected_ids.pop(excluded_index)
             worklore_store.add_link(
-                conn, ids[0], {"link_type": "github", "external_key": "example/project#1"}, actor_id="operator"
+                conn, excluded_id, {"link_type": "github", "external_key": "example/project#1"}, actor_id="operator"
             )
             # Force a shared timestamp so page boundaries depend on the work ID tie-break.
             conn.execute("UPDATE work_items SET created_at = ?", ("2026-01-01T00:00:00Z",))
             conn.commit()
-        expected_ids = sorted(ids[1:])
         _settings(monkeypatch, f"http://{_LOOPBACK}:{server.server_address[1]}", node_token="")
         requests = []
         hub_open = worklore_client._hub_open
@@ -395,12 +403,27 @@ def test_fleet_work_list_all_pages_resumes_real_hub_cursor(tmp_path, monkeypatch
         assert requests == [{"source": ["native"], "limit": ["1"], "cursor": [cursor]}]
         requests.clear()
 
+        resume_pages = []
+        list_items = worklore_client.list_items
+
+        def record_page(**kwargs):
+            page = list_items(**kwargs)
+            resume_pages.append(page)
+            return page
+
+        monkeypatch.setattr(worklore_client, "list_items", record_page)
         assert cli.main([*command, "--all-pages", "--cursor", cursor, "--limit", "1", "--json"]) == 0
         rest = json.loads(capsys.readouterr().out)
-        assert rest["truncated"] is False and rest["pages_read"] == 2
+        assert rest["truncated"] is False and rest["pages_read"] == len(resume_page_sizes)
         assert rest["next_cursor"] is None
+        # Exact ordered equality checks completeness and rejects duplicates across both calls.
         assert [item["work_id"] for item in first["items"] + rest["items"]] == expected_ids
-        assert requests[0]["cursor"] == [cursor]
+        assert [len(page["items"]) for page in resume_pages] == resume_page_sizes
+        assert resume_pages[-1]["next_cursor"] is None
+        resume_cursors = [cursor, *(page["next_cursor"] for page in resume_pages[:-1])]
+        assert requests == [
+            {"source": ["native"], "limit": ["1"], "cursor": [resume_cursor]} for resume_cursor in resume_cursors
+        ]
     finally:
         server.shutdown()
         thread.join(timeout=5)
