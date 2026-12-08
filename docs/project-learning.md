@@ -44,6 +44,8 @@ brigade projects closeout-show latest
 brigade projects import-issues
 ```
 
+`brigade projects closeout-show` rejects an empty closeout ID.
+
 `brigade projects readiness plan` calculates decision-specific readiness for docs, license, security, release, ownership, and migration blockers. `record` writes a local receipt under `.brigade/projects/readiness/`, while `list` and `show` inspect those receipts. Release readiness and the operator center can reference the latest receipt, but Brigade does not run any migration command.
 
 `brigade projects closeout` writes reviewed project migration closeouts under `.brigade/projects/closeouts/`. `reviewed`, `deferred`, and `archived` closeouts quiet unchanged readiness issues, while changed source fingerprints resurface in doctor, brief, and import routing. `superseded` records that a prior closeout is no longer valid and does not quiet the active issue.

@@ -558,6 +558,10 @@ def closeouts(*, target: Path, json_output: bool = False) -> int:
 
 
 def closeout_show(*, target: Path, closeout_id: str, json_output: bool = False) -> int:
+    # An empty string is a prefix of every ID, so it would pick a receipt nobody named.
+    if not closeout_id:
+        print("error: project closeout id must not be empty", file=sys.stderr)
+        return 1
     target = target.expanduser().resolve()
     receipts = _project_closeouts(target)
     if closeout_id == "latest":

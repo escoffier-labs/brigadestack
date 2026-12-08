@@ -1259,6 +1259,20 @@ def test_learning_closeout_show_rejects_an_empty_id(tmp_path, capsys):
         assert json.loads(capsys.readouterr().out)["closeout"]["closeout_id"] == closeout_id
 
 
+def test_project_closeout_show_rejects_an_empty_id(tmp_path, capsys):
+    _write_json(tmp_path / ".brigade" / "projects" / "closeouts" / "demo" / "closeout.json", {"closeout_id": "demo"})
+    show = ["projects", "closeout-show"]
+    options = ["--target", str(tmp_path), "--json"]
+
+    assert cli.main([*show, "", *options]) == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "project closeout id must not be empty" in captured.err
+    for selector in ("demo", "de", "latest"):
+        assert cli.main([*show, selector, *options]) == 0
+        assert json.loads(capsys.readouterr().out)["closeout"]["closeout_id"] == "demo"
+
+
 def _learn_closeout_help(capsys, monkeypatch) -> str:
     # Pin the width: argparse wraps at the terminal width and can split "accepted-risk" at its hyphen.
     monkeypatch.setenv("COLUMNS", "200")
