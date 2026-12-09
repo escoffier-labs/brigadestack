@@ -782,6 +782,39 @@ def test_cli_restore_reports_and_refuses(tmp_path, capsys):
     assert "already exists" in capsys.readouterr().err
 
 
+def _attach_hung_child_stack(exc: BaseException, proc, phase: str) -> None:
+    """Failure-only: abort the still-running child so faulthandler dumps its stack.
+
+    Every step is guarded so no diagnostic problem (the child exiting first,
+    a signal race, a slow pipe, decoding) can replace the original exception.
+    """
+    import signal
+    import subprocess
+
+    try:
+        if proc.poll() is not None:
+            exc.add_note(f"phase={phase}: child already exited, returncode={proc.returncode}")
+            return
+        try:
+            proc.send_signal(signal.SIGABRT)
+        except OSError:
+            pass
+        try:
+            dump, _ = proc.communicate(timeout=3)
+            source = "child output after SIGABRT"
+        except subprocess.TimeoutExpired as late:
+            dump = late.output
+            source = "partial child output; still running 3s after SIGABRT"
+        if isinstance(dump, bytes):
+            dump = dump.decode("utf-8", "replace")
+        exc.add_note(f"phase={phase}: {source}, last 3000 chars: {(dump or '')[-3000:]!r}")
+    except Exception as diag_error:
+        try:
+            exc.add_note(f"phase={phase}: hung-child stack unavailable: {type(diag_error).__name__}")
+        except Exception:
+            pass
+
+
 @pytest.mark.skipif(os.name == "nt", reason="POSIX signals")
 def test_sigterm_ends_fleet_serve_with_a_clean_exit(tmp_path):
     import signal
@@ -796,7 +829,7 @@ def test_sigterm_ends_fleet_serve_with_a_clean_exit(tmp_path):
     with socket.socket() as probe:
         probe.bind(("127.0.0.1", 0))
         port = probe.getsockname()[1]
-    env = {**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "src")}
+    env = {**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "src"), "PYTHONFAULTHANDLER": "1"}
     proc = subprocess.Popen(
         [
             sys.executable,
@@ -818,22 +851,36 @@ def test_sigterm_ends_fleet_serve_with_a_clean_exit(tmp_path):
         text=True,
         env=env,
     )
+    phase = "startup/health"
+    attempts = 0
     try:
         deadline = time.monotonic() + 30
         while True:
             try:
+                attempts += 1
                 urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=1).read()
                 break
-            except OSError:
-                assert proc.poll() is None and time.monotonic() < deadline
+            except OSError as exc:
+                # Failure-only detail: which phase died, the last health error and the deadline.
+                assert proc.poll() is None and time.monotonic() < deadline, (
+                    f"fleet serve not healthy: phase={phase} returncode={proc.poll()} "
+                    f"health_attempts={attempts} last_health_error={type(exc).__name__}: {str(exc)[:200]} "
+                    f"deadline_remaining={deadline - time.monotonic():.1f}s"
+                )
                 time.sleep(0.1)
+        phase = "post-SIGTERM shutdown"
         proc.send_signal(signal.SIGTERM)
-        out, _ = proc.communicate(timeout=30)
+        try:
+            out, _ = proc.communicate(timeout=30)
+        except subprocess.TimeoutExpired as exc:
+            exc.add_note(f"phase={phase}: health check passed; shutdown exceeded {exc.timeout}s")
+            _attach_hung_child_stack(exc, proc, phase)
+            raise
     finally:
         if proc.poll() is None:
             proc.kill()
-    assert proc.returncode == 0, out
-    assert "brigade fleet hub stopped cleanly" in out
+    assert proc.returncode == 0, f"phase={phase} returncode={proc.returncode} output={out!r}"
+    assert "brigade fleet hub stopped cleanly" in out, f"phase={phase} output={out!r}"
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX modes")
