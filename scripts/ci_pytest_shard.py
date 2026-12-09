@@ -12,6 +12,7 @@ import string
 import subprocess
 import sys
 import tempfile
+import time
 import unicodedata
 from collections.abc import Sequence
 from typing import Any
@@ -303,8 +304,111 @@ RETRY_ENTRY = (
 )
 
 
+_IS_WINDOWS = os.name == "nt"
+_CANCEL_SIGNALS = ("SIGINT", "SIGTERM", "SIGHUP", "SIGBREAK")
+_POLL_SECONDS = 0.1
+_REAP_SECONDS = 30
+
+
+class _Cancel:
+    """First cancellation signal seen by the launcher. Handlers only record it."""
+
+    def __init__(self) -> None:
+        self.signum: int | None = None
+
+    def __call__(self, signum: int, frame: object) -> None:
+        if self.signum is None:
+            self.signum = signum
+
+
+def _install_cancel_handlers(cancel: _Cancel) -> list[tuple[int, Any]]:
+    """Route cancellation signals to `cancel`; return what to put back afterwards.
+
+    Installed before the child is spawned, so a signal during the spawn is recorded and acted
+    on once the child exists. A signal the caller deliberately ignored stays ignored. Off the
+    main thread (or where a signal does not exist) nothing is installed.
+    """
+    previous: list[tuple[int, Any]] = []
+    for name in _CANCEL_SIGNALS:
+        signum = getattr(signal, name, None)
+        if signum is None:
+            continue
+        try:
+            old = signal.signal(signum, cancel)
+        except (ValueError, OSError):
+            continue
+        if old == signal.SIG_IGN:
+            signal.signal(signum, signal.SIG_IGN)
+            continue
+        previous.append((signum, old))
+    return previous
+
+
+def _restore_handlers(previous: list[tuple[int, Any]]) -> None:
+    for signum, old in previous:
+        try:
+            # None means the old handler was not installed from Python and cannot be restored.
+            signal.signal(signum, signal.SIG_DFL if old is None else old)
+        except (ValueError, OSError):
+            pass
+
+
+def _kill_tree(process: subprocess.Popen[bytes]) -> None:
+    """Kill the retry child and everything it started, then reap the child.
+
+    POSIX: SIGKILL to the child's own process group, which also reaches descendants that
+    outlived it. Windows: `taskkill /T /F`, then a direct kill of the child. Idempotent.
+    """
+    if _IS_WINDOWS:
+        try:
+            subprocess.run(  # noqa: S603
+                ["taskkill", "/PID", str(process.pid), "/T", "/F"],
+                capture_output=True,
+                timeout=_REAP_SECONDS,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            pass
+        try:
+            process.kill()
+        except OSError:
+            pass
+    else:
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except OSError:
+            try:
+                process.kill()
+            except OSError:
+                pass
+    try:
+        process.wait(timeout=_REAP_SECONDS)
+    except subprocess.TimeoutExpired:
+        pass
+
+
+def _wait_for_child(process: subprocess.Popen[bytes], cancel: _Cancel, timeout: float) -> bool:
+    """Wait for the child; return False on timeout or cancellation. Polls so signals are seen."""
+    deadline = time.monotonic() + timeout
+    while cancel.signum is None:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        try:
+            process.wait(timeout=min(_POLL_SECONDS, remaining))
+            return True
+        except subprocess.TimeoutExpired:
+            continue
+    return False
+
+
 def _run_retry(nodeids: list[str], retry_args: list[str], scratch: Path, timeout: float) -> dict[str, str]:
-    """Run exactly `nodeids` in a fresh pytest process; return an outcome for every one."""
+    """Run exactly `nodeids` in a fresh pytest process; return an outcome for every one.
+
+    The child lives in its own session (Windows: process group) and always dies with this
+    call: on completion, timeout, an exception, or SIGINT/SIGTERM/SIGHUP, in which case the
+    launcher exits with 128 + the signal number after cleaning up.
+    """
     results = scratch / "retry-results.json"
     # Each node ID is its own argv item behind `--`; there is no shell and nothing is globbed.
     command = [
@@ -318,19 +422,32 @@ def _run_retry(nodeids: list[str], retry_args: list[str], scratch: Path, timeout
         *nodeids,
     ]
     outcomes = {nodeid: OUTCOME_MISSING for nodeid in nodeids}
-    process = subprocess.Popen(command, env=_retry_env(scratch), start_new_session=True)  # noqa: S603
+    isolation: dict[str, Any] = (
+        {"creationflags": getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)}
+        if _IS_WINDOWS
+        else {"start_new_session": True}
+    )
+    cancel = _Cancel()
+    previous = _install_cancel_handlers(cancel)
+    process: subprocess.Popen[bytes] | None = None
     try:
-        process.wait(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        try:
-            if os.name == "nt":
-                process.kill()
-            else:
-                os.killpg(process.pid, signal.SIGKILL)
-        except OSError:
-            process.kill()
-        process.wait()
-        return {nodeid: OUTCOME_TIMEOUT for nodeid in nodeids}
+        process = subprocess.Popen(command, env=_retry_env(scratch), **isolation)  # noqa: S603
+        if not _wait_for_child(process, cancel, timeout):
+            if cancel.signum is None:
+                return {nodeid: OUTCOME_TIMEOUT for nodeid in nodeids}
+            raise SystemExit(128 + cancel.signum)
+        outcomes = _read_retry_outcomes(results, nodeids, outcomes)
+    finally:
+        # Also kills descendants that outlived the child and still hold the output pipes.
+        if process is not None:
+            _kill_tree(process)
+        _restore_handlers(previous)
+    if cancel.signum is not None:
+        raise SystemExit(128 + cancel.signum)
+    return outcomes
+
+
+def _read_retry_outcomes(results: Path, nodeids: list[str], outcomes: dict[str, str]) -> dict[str, str]:
     try:
         recorded = json.loads(results.read_text(encoding="utf-8"))
         phases = recorded["phases"]

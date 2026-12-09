@@ -1,8 +1,11 @@
 import json
 import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
+import threading
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -618,3 +621,331 @@ def test_timed_out_retry_reaps_the_child_process(tmp_path, monkeypatch):
     [child] = children
     assert child.returncode is not None
     assert child.returncode != 0
+
+
+# --- cancellation, cleanup and pipe release of the retry child ------------------------
+
+posix_only = pytest.mark.skipif(os.name == "nt", reason="process groups and signals are POSIX")
+
+# The retry attempt announces itself, parks a descendant that shares the output pipes, and
+# waits to be cancelled (or, with RETRY_PROBE_LEAVE, exits and leaves the descendant behind).
+HANG_BODY = """
+def test_flaky():
+    import subprocess, sys, time
+    if attempt('flaky') == 1:
+        assert False, 'first run fails'
+    kid = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(300)'])
+    (RUNS / 'descendant').write_text(str(kid.pid))
+    (RUNS / 'child').write_text(f'{os.getpid()} {os.getpgrp()} {os.getsid(0)}')
+    (RUNS / 'ready').touch()
+    if not os.environ.get('RETRY_PROBE_LEAVE'):
+        time.sleep(300)
+"""
+
+
+def _alive(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    try:
+        # A killed orphan can linger as a zombie until its new parent reaps it.
+        return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0] != "Z"
+    except (OSError, IndexError):
+        return True
+
+
+def _wait_until(predicate, what, seconds=60):
+    deadline = time.monotonic() + seconds
+    while not predicate():
+        assert time.monotonic() < deadline, f"timed out waiting for {what}"
+        time.sleep(0.05)
+
+
+def _launch(tmp_path, *, extra_env=None):
+    _probe(tmp_path, HANG_BODY)
+    command = [
+        sys.executable,
+        str(ROOT / "scripts/ci_pytest_shard.py"),
+        "--shard-index",
+        "0",
+        "--shard-count",
+        "1",
+        "--retry-report",
+        str(tmp_path / ci_pytest_shard.REPORT_NAME),
+        "--",
+        "-q",
+        "-s",
+        "-p",
+        "no:cacheprovider",
+        "--rootdir",
+        str(tmp_path),
+        "-c",
+        str(tmp_path / "pytest.ini"),
+        str(tmp_path / "test_probe.py"),
+    ]
+    env = dict(
+        {key: value for key, value in os.environ.items() if key != "GITHUB_EVENT_NAME"},
+        RETRY_PROBE_DIR=str(tmp_path / "runs"),
+        GITHUB_EVENT_NAME="pull_request",
+        **(extra_env or {}),
+    )
+    return subprocess.Popen(command, cwd=tmp_path, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+
+
+def _pids(tmp_path):
+    runs = tmp_path / "runs"
+    child, group, session = (int(value) for value in (runs / "child").read_text().split())
+    return child, group, session, int((runs / "descendant").read_text())
+
+
+@posix_only
+@pytest.mark.parametrize("name", ["SIGTERM", "SIGINT", "SIGHUP"])
+def test_signal_during_retry_kills_the_group_and_fails(tmp_path, name):
+    signum = getattr(signal, name)
+    launcher = _launch(tmp_path)
+    try:
+        _wait_until(lambda: (tmp_path / "runs" / "ready").exists(), "the retry to be running")
+        child, group, session, descendant = _pids(tmp_path)
+        # Its own session and group, apart from the launcher's.
+        assert group == child == session != os.getpgid(launcher.pid)
+        os.kill(launcher.pid, signum)
+        output, _ = launcher.communicate(timeout=30)
+    finally:
+        if launcher.poll() is None:
+            launcher.kill()
+            launcher.communicate()
+    assert launcher.returncode == 128 + signum
+    _wait_until(lambda: not _alive(child) and not _alive(descendant), "the retry group to disappear", seconds=15)
+    assert not (tmp_path / ci_pytest_shard.REPORT_NAME).exists()
+    assert "CI retry: recovered" not in output
+
+
+@posix_only
+def test_repeated_signals_still_finish_the_cleanup(tmp_path):
+    launcher = _launch(tmp_path)
+    try:
+        _wait_until(lambda: (tmp_path / "runs" / "ready").exists(), "the retry to be running")
+        child, _, _, descendant = _pids(tmp_path)
+        for name in ("SIGTERM", "SIGINT", "SIGHUP", "SIGTERM"):
+            os.kill(launcher.pid, getattr(signal, name))
+        launcher.communicate(timeout=30)
+    finally:
+        if launcher.poll() is None:
+            launcher.kill()
+            launcher.communicate()
+    # Python runs the handlers of simultaneously pending signals in signal-number order.
+    assert launcher.returncode in {128 + signal.SIGHUP, 128 + signal.SIGINT, 128 + signal.SIGTERM}
+    _wait_until(lambda: not _alive(child) and not _alive(descendant), "the retry group to disappear", seconds=15)
+
+
+@posix_only
+def test_descendants_left_by_an_exited_retry_cannot_hold_the_output_open(tmp_path):
+    launcher = _launch(tmp_path, extra_env={"RETRY_PROBE_LEAVE": "1"})
+    started = time.monotonic()
+    try:
+        # The leader exits at once; the descendant sleeps 300 s on the inherited pipe. Output
+        # reaches EOF, and the launcher exits, only if the group is killed.
+        output, _ = launcher.communicate(timeout=60)
+    finally:
+        if launcher.poll() is None:
+            launcher.kill()
+            launcher.communicate()
+    assert time.monotonic() - started < 60
+    assert launcher.returncode == 0, output
+    assert not _alive(int((tmp_path / "runs" / "descendant").read_text()))
+
+
+@posix_only
+def test_exception_with_a_live_child_kills_and_reaps_it(tmp_path, monkeypatch):
+    _probe(tmp_path, "def test_flaky():\n    import time\n    time.sleep(60)\n")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("RETRY_PROBE_DIR", str(tmp_path / "runs"))
+    children = []
+    popen = subprocess.Popen
+
+    def record_child(*args, **kwargs):
+        child = popen(*args, **kwargs)
+        children.append(child)
+        original = child.wait
+
+        def explode(timeout=None):
+            if not children_exploded:
+                children_exploded.append(True)
+                raise RuntimeError("boom")
+            return original(timeout=timeout)
+
+        child.wait = explode
+        return child
+
+    children_exploded = []
+    monkeypatch.setattr(subprocess, "Popen", record_child)
+    args = ["-q", "--rootdir", str(tmp_path), "-c", str(tmp_path / "pytest.ini")]
+    with pytest.raises(RuntimeError, match="boom"):
+        ci_pytest_shard._run_retry(["test_probe.py::test_flaky"], args, tmp_path, timeout=30)
+    [child] = children
+    assert child.returncode is not None
+    assert not _alive(child.pid)
+
+
+@posix_only
+def test_signal_during_spawn_is_acted_on_once_the_child_exists(tmp_path, monkeypatch):
+    _probe(tmp_path, "def test_flaky():\n    import time\n    time.sleep(60)\n")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("RETRY_PROBE_DIR", str(tmp_path / "runs"))
+    children = []
+    popen = subprocess.Popen
+
+    def spawn_then_signal(*args, **kwargs):
+        # Handlers are already installed when the child is spawned; the signal lands before
+        # _run_retry has even been handed the process.
+        child = popen(*args, **kwargs)
+        children.append(child)
+        os.kill(os.getpid(), signal.SIGTERM)
+        return child
+
+    before = signal.getsignal(signal.SIGTERM)
+    monkeypatch.setattr(subprocess, "Popen", spawn_then_signal)
+    args = ["-q", "--rootdir", str(tmp_path), "-c", str(tmp_path / "pytest.ini")]
+    with pytest.raises(SystemExit) as exited:
+        ci_pytest_shard._run_retry(["test_probe.py::test_flaky"], args, tmp_path, timeout=30)
+    assert exited.value.code == 128 + signal.SIGTERM
+    [child] = children
+    assert child.returncode is not None
+    assert not _alive(child.pid)
+    assert signal.getsignal(signal.SIGTERM) == before
+
+
+@posix_only
+def test_repeated_signals_during_cleanup_do_not_interrupt_it(tmp_path, monkeypatch):
+    _probe(tmp_path, "def test_flaky():\n    import time\n    time.sleep(60)\n")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("RETRY_PROBE_DIR", str(tmp_path / "runs"))
+    children = []
+    popen = subprocess.Popen
+    killpg = os.killpg
+
+    def spawn(*args, **kwargs):
+        child = popen(*args, **kwargs)
+        children.append(child)
+        os.kill(os.getpid(), signal.SIGTERM)
+        return child
+
+    def noisy_killpg(pgid, sig):
+        os.kill(os.getpid(), signal.SIGINT)
+        os.kill(os.getpid(), signal.SIGTERM)
+        return killpg(pgid, sig)
+
+    monkeypatch.setattr(subprocess, "Popen", spawn)
+    monkeypatch.setattr(os, "killpg", noisy_killpg)
+    args = ["-q", "--rootdir", str(tmp_path), "-c", str(tmp_path / "pytest.ini")]
+    with pytest.raises(SystemExit) as exited:
+        ci_pytest_shard._run_retry(["test_probe.py::test_flaky"], args, tmp_path, timeout=30)
+    assert exited.value.code == 128 + signal.SIGTERM
+    assert not _alive(children[0].pid)
+
+
+@posix_only
+def test_handlers_are_installed_only_while_the_retry_runs_and_then_restored(tmp_path, monkeypatch):
+    _probe(tmp_path, "def test_flaky():\n    pass\n")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("RETRY_PROBE_DIR", str(tmp_path / "runs"))
+    names = ["SIGINT", "SIGTERM", "SIGHUP"]
+    sentinel = lambda signum, frame: None  # noqa: E731
+    before = {name: signal.getsignal(getattr(signal, name)) for name in names}
+    seen = {}
+    popen = subprocess.Popen
+
+    def look(*args, **kwargs):
+        seen.update({name: signal.getsignal(getattr(signal, name)) for name in names})
+        return popen(*args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "Popen", look)
+    signal.signal(signal.SIGHUP, signal.SIG_IGN)
+    signal.signal(signal.SIGINT, sentinel)
+    try:
+        args = ["-q", "--rootdir", str(tmp_path), "-c", str(tmp_path / "pytest.ini")]
+        ci_pytest_shard._run_retry(["test_probe.py::test_flaky"], args, tmp_path, timeout=30)
+        assert seen["SIGTERM"] != before["SIGTERM"] and callable(seen["SIGTERM"])
+        assert seen["SIGINT"] not in (sentinel, signal.SIG_DFL)
+        assert seen["SIGHUP"] == signal.SIG_IGN  # an ignored signal stays ignored
+        assert signal.getsignal(signal.SIGINT) is sentinel
+        assert signal.getsignal(signal.SIGHUP) == signal.SIG_IGN
+        assert signal.getsignal(signal.SIGTERM) == before["SIGTERM"]
+    finally:
+        for name in names:
+            signal.signal(getattr(signal, name), before[name])
+
+
+def test_retry_off_the_main_thread_runs_without_installing_handlers(tmp_path, monkeypatch):
+    _probe(tmp_path, "def test_flaky():\n    pass\n")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("RETRY_PROBE_DIR", str(tmp_path / "runs"))
+    args = ["-q", "--rootdir", str(tmp_path), "-c", str(tmp_path / "pytest.ini")]
+    found = {}
+    thread = threading.Thread(
+        target=lambda: found.update(
+            ci_pytest_shard._run_retry(["test_probe.py::test_flaky"], args, tmp_path, timeout=60)
+        )
+    )
+    thread.start()
+    thread.join(90)
+    assert found == {"test_probe.py::test_flaky": ci_pytest_shard.OUTCOME_PASSED}
+
+
+class _FakeChild:
+    pid = 4242
+
+    def __init__(self, *, kill_error=None):
+        self.calls = []
+        self.kill_error = kill_error
+
+    def kill(self):
+        self.calls.append("kill")
+        if self.kill_error:
+            raise self.kill_error
+
+    def wait(self, timeout=None):
+        self.calls.append("wait")
+
+
+def test_windows_cleanup_kills_the_process_tree_then_the_child(monkeypatch):
+    monkeypatch.setattr(ci_pytest_shard, "_IS_WINDOWS", True)
+    commands = []
+    monkeypatch.setattr(ci_pytest_shard.subprocess, "run", lambda command, **kwargs: commands.append(command))
+    child = _FakeChild()
+    ci_pytest_shard._kill_tree(child)
+    assert commands == [["taskkill", "/PID", "4242", "/T", "/F"]]
+    assert child.calls == ["kill", "wait"]
+
+
+def test_windows_cleanup_falls_back_to_killing_the_child_when_taskkill_is_unavailable(monkeypatch):
+    monkeypatch.setattr(ci_pytest_shard, "_IS_WINDOWS", True)
+
+    def missing(command, **kwargs):
+        raise FileNotFoundError("taskkill")
+
+    monkeypatch.setattr(ci_pytest_shard.subprocess, "run", missing)
+    child = _FakeChild(kill_error=PermissionError("already gone"))
+    ci_pytest_shard._kill_tree(child)
+    assert child.calls == ["kill", "wait"]
+
+
+def test_windows_child_gets_its_own_process_group_and_no_posix_session(monkeypatch, tmp_path):
+    monkeypatch.setattr(ci_pytest_shard, "_IS_WINDOWS", True)
+    monkeypatch.setattr(ci_pytest_shard.subprocess, "CREATE_NEW_PROCESS_GROUP", 512, raising=False)
+    monkeypatch.setattr(ci_pytest_shard, "_kill_tree", lambda process: None)
+    captured = {}
+
+    class Stopped(Exception):
+        pass
+
+    def fake_popen(command, **kwargs):
+        captured.update(kwargs)
+        raise Stopped
+
+    monkeypatch.setattr(ci_pytest_shard.subprocess, "Popen", fake_popen)
+    with pytest.raises(Stopped):
+        ci_pytest_shard._run_retry(["x.py::t"], [], tmp_path, timeout=1)
+    assert captured["creationflags"] == 512
+    assert "start_new_session" not in captured
