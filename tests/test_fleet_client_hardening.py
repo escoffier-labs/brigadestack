@@ -382,6 +382,46 @@ class TestSpoolPrivacy:
         assert fleet_client.report_event({"run_id": "r1", "state": "run.started"}) is False
         assert stat.S_ISFIFO(os.stat(spool).st_mode)
 
+    @pytest.mark.skipif(os.name != "posix", reason="AF_UNIX spool sockets are POSIX-only here")
+    def test_flush_spool_skips_bound_socket_without_lock_or_delivery(self, monkeypatch):
+        """#2720: a real bound socket at the spool path opens with ENXIO
+        (O_NONBLOCK, no listener semantics for open). The public flush must
+        report zero delivery, leave the socket in place and take no lock."""
+        import socket
+
+        af_unix = getattr(socket, "AF_UNIX", None)
+        if af_unix is None:
+            pytest.skip("AF_UNIX is unavailable")
+        # sun_path is ~104 bytes on macOS and 108 on Linux; long CI temp roots
+        # would overflow it, so root a short BRIGADE_HOME directly under /tmp.
+        with tempfile.TemporaryDirectory(prefix="bf", dir="/tmp") as short_home:
+            monkeypatch.setenv("BRIGADE_HOME", short_home)
+            spool = fleet_client.spool_path("n")
+            spool.parent.mkdir(parents=True, mode=0o700)
+            try:
+                sock = socket.socket(af_unix, socket.SOCK_STREAM)
+            except OSError as exc:
+                pytest.skip(f"AF_UNIX socket unavailable: {exc}")
+            with sock:
+                sock.bind(str(spool))
+                flags = os.O_RDONLY | fleet_client._O_NOFOLLOW | fleet_client._O_CLOEXEC | fleet_client._O_NONBLOCK
+                try:
+                    fd = os.open(spool, flags)
+                except OSError as exc:
+                    if exc.errno != errno.ENXIO:
+                        pytest.skip(f"host opens a socket with errno {exc.errno}")
+                else:
+                    os.close(fd)
+                    pytest.skip("host permits opening a bound socket as a file")
+
+                def unexpected_post(*args, **kwargs):
+                    pytest.fail("flush attempted delivery for a socket")
+
+                monkeypatch.setattr(fleet_client, "_post_events", unexpected_post)
+                assert fleet_client.flush_spool("n", hub_url="http://127.0.0.1:9", token="irrelevant") == 0
+                assert spool.is_socket()
+                assert list(spool.parent.iterdir()) == [spool]
+
     def test_atomic_rewrite_uses_exclusive_unpredictable_temp_names(self, home, tmp_path, monkeypatch):
         spool = _spool()
         spool.parent.mkdir(parents=True, exist_ok=True)
