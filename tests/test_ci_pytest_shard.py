@@ -402,7 +402,7 @@ def test_retry_run_writes_neither_coverage_nor_junit_even_when_inherited(tmp_pat
     result, report, _ = _run_retry(
         tmp_path,
         env={
-            "PYTEST_ADDOPTS": f"--cov={tmp_path / 'pkg'} --cov-report= --cov-fail-under=1 --junitxml={junit}",
+            "PYTEST_ADDOPTS": "--cov=pkg --cov-report= --cov-fail-under=1 --junitxml=inherited.xml",
             "COVERAGE_FILE": str(coverage_file),
         },
     )
@@ -596,3 +596,25 @@ def test_machine_readable_report_keeps_the_full_node_id(tmp_path):
     assert result.returncode == 0, result.stdout + result.stderr
     assert report["tests"][0]["nodeid"] == f"test_probe.py::test_flaky[{long_case}]"
     assert long_case not in summary
+
+
+def test_timed_out_retry_reaps_the_child_process(tmp_path, monkeypatch):
+    _probe(tmp_path, "def test_slow():\n    import time\n    time.sleep(60)\n")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("RETRY_PROBE_DIR", str(tmp_path / "runs"))
+    children = []
+    popen = subprocess.Popen
+
+    def record_child(*args, **kwargs):
+        child = popen(*args, **kwargs)
+        children.append(child)
+        return child
+
+    monkeypatch.setattr(subprocess, "Popen", record_child)
+    args = ["-q", "--rootdir", str(tmp_path), "-c", str(tmp_path / "pytest.ini")]
+    outcomes = ci_pytest_shard._run_retry(["test_probe.py::test_slow"], args, tmp_path, timeout=2)
+
+    assert outcomes == {"test_probe.py::test_slow": ci_pytest_shard.OUTCOME_TIMEOUT}
+    [child] = children
+    assert child.returncode is not None
+    assert child.returncode != 0

@@ -323,7 +323,10 @@ def _run_retry(nodeids: list[str], retry_args: list[str], scratch: Path, timeout
         process.wait(timeout=timeout)
     except subprocess.TimeoutExpired:
         try:
-            os.killpg(process.pid, signal.SIGKILL)
+            if os.name == "nt":
+                process.kill()
+            else:
+                os.killpg(process.pid, signal.SIGKILL)
         except OSError:
             process.kill()
         process.wait()
