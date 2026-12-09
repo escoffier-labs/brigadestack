@@ -292,7 +292,8 @@ Synthesis is described in [explicit task batches](run-batch.md#synthesis).
 | `changes_patch_sha256` | string \| null | yes | SHA-256 of `changes.patch`, or `null` with the unavailable identity tuple |
 | `git` | object | no | `{head, branch, dirty_files}` |
 | `code_graph_delta` | object | no | Brigade Code summary |
-| `harness_session` | object | no | `{harness, fingerprint}` |
+| `agent_identity` | object | no (additive) | Declared harness, model, and agent type of the process that ran verify. See [`agent_identity` object](#agent_identity-object). Included in the receipt digest |
+| `harness_session` | object | no | `{harness, fingerprint}`. `harness` is the literal `claude`. Written only after `agent_identity`, and only when one Claude session can be named |
 | `digests` | object | no | `{algorithm, logs, receipt_sha256, signature?, key_id?}` |
 | `reused_from` | string | no | Prior run id when reused |
 | `reuse_skipped` | string | no (additive) | `argv_file_too_large` when an argument file exceeds the 16 MiB hashing cap during a reuse check and verification runs again. Also returned by `verify run --json` |
@@ -323,6 +324,49 @@ A command object's `test_outcomes`
 field is either `null` or an object containing integer `passed`, `failed`,
 `errors`, `skipped`, `xfailed`, `xpassed`, and `deselected` counts plus the
 boolean `no_tests_ran`. The parser uses the full captured standard output.
+
+### `agent_identity` object
+
+Best-effort attribution of who ran verify. The environment or a hook cache
+declares every value, and no provider confirms it, so treat it as a label, not
+proof. Values come from closed sets or a shaped model id, never free text.
+Source: [`agent_identity.py`](../src/brigade/agent_identity.py).
+
+| Field | Type | Allowed values | Meaning |
+| --- | --- | --- | --- |
+| `harness` | string | `claude-code`, `unknown`, or a catalog name: `claude`, `codex`, `opencode`, `antigravity`, `pi`, `cursor`, `aider`, `goose`, `continue`, `copilot`, `qwen`, `kimi`, `adal`, `openhands`, `grok`, `amp`, `crush`, `openclaw`, `hermes` | Detected harness. Any other name maps to `unknown` |
+| `harness_source` | string | `env`, `auto`, `unknown` | `env`: `BRIGADE_CONTEXT_HARNESS` was set. `auto`: a known signal chose the name (`CLAUDECODE` gives `claude-code`, `CURSOR_TRACE_ID` gives `cursor`, `CODEX_SANDBOX` or `CODEX_SANDBOX_NETWORK_DISABLED` gives `codex`, then `AI_AGENT`). `unknown`: nothing matched |
+| `model` | string | A lowercase id of 3 to 48 characters from `a-z`, `0-9`, `.`, `-` that starts with `claude-`, `gpt-`, `gemini-`, `kimi-`, `glm-`, `composer-`, or `muse-`. Otherwise `unknown` | Declared model. A trailing tag in square brackets, such as a context-window tag, is dropped before the check |
+| `model_source` | string | `env`, `hook-session-start`, `hook-model-switch`, `hook-event`, `unknown` | Where the model came from. See the lookup order below |
+| `agent_type` | string | `unknown`, `main`, `subagent`, `claude`, `Explore`, `Plan`, `general-purpose`, `statusline-setup` | Verify receipts always write `unknown`. Hook events can name the others. Custom agent names map to `unknown` |
+
+**Model lookup order.** `BRIGADE_CONTEXT_MODEL` wins and gives `model_source:
+env`. If it is unset, verify reads the 16-character hex session fingerprint in
+`BRIGADE_AGENT_SESSION`, then `BRIGADE_CLAUDE_SESSION`, and looks it up in the
+Claude hook session cache for the target. A hit gives the cached model and its
+recorded source. A miss gives `model: unknown` and `model_source: unknown`.
+
+**Unknown and fallback.** `unknown` means not declared or not recognized. It
+never means the agent has no model. A set but unrecognized model value, such as
+free text in `BRIGADE_CONTEXT_MODEL`, writes `model: unknown` and keeps
+`model_source: env`, so the source records that something was declared. A
+receipt without `agent_identity` predates the field or was written inside a
+batch. Readers must not read the absence as `unknown`.
+
+**Fresh and reused receipts.** A fresh verify run outside a batch stamps
+`agent_identity` before the digest is computed, so `digests.receipt_sha256` and
+any signature cover it. A reused receipt (`reused_from`) stamps the identity of
+the process that asked for the reuse, not the identity on the receipt it
+reuses. A run written inside a batch carries no `agent_identity` or
+`harness_session`.
+
+**Downstream copies.** Outcome capture from a verify receipt revalidates the
+object and copies it to `context.agent_identity` in the outcome record. There,
+`harness_source` may also be `hook-event`, the value
+[`claude_hooks/check_events.py`](../src/brigade/claude_hooks/check_events.py)
+writes for observed-check records. Observed checks are a separate store and
+never appear in verify receipts. The capability fingerprint does not read
+`agent_identity`, so cohorts do not split by it.
 
 **`gating` object**
 
