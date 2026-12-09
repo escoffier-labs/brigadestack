@@ -24,6 +24,13 @@ def _wired_claude(tmp_path: Path, *, mode: str | None = None) -> Path:
     return target
 
 
+def _safe_note(exc: BaseException, text: str) -> None:
+    try:
+        exc.add_note(text)
+    except Exception:
+        pass
+
+
 def _payload(target: Path, event: str, *, session_id: str = "session-1", **extra):
     return {
         "session_id": session_id,
@@ -305,32 +312,48 @@ def test_hook_run_latches_after_repeated_timeouts(tmp_path: Path, monkeypatch, c
     event_payload = _payload(target, "PreToolUse")
     payload = json.dumps(event_payload)
     capsys.readouterr()
+    stage = "before first stage"
+    stage_total = 3
+    stdout_by_stage: dict[str, str] = {}
+
+    def run_hook() -> str:
+        # Read the hook's stdout exactly once per stage so a failure can show
+        # the text that belongs to the stage that failed.
+        assert runtime.hook_run(event="PreToolUse", package=PACKAGE_REF, stdin_text=payload) == 0
+        out = capsys.readouterr().out
+        stdout_by_stage[stage] = out
+        return out
 
     try:
         stage = "first timeout"
-        assert runtime.hook_run(event="PreToolUse", package=PACKAGE_REF, stdin_text=payload) == 0
-        assert json.loads(capsys.readouterr().out) == envelope.degraded_envelope("PreToolUse")
+        assert json.loads(run_hook()) == envelope.degraded_envelope("PreToolUse")
 
         stage = "second timeout"
-        assert runtime.hook_run(event="PreToolUse", package=PACKAGE_REF, stdin_text=payload) == 0
-        assert json.loads(capsys.readouterr().out) == envelope.latched_envelope("PreToolUse")
+        assert json.loads(run_hook()) == envelope.latched_envelope("PreToolUse")
 
         stage = "latched call"
-        assert runtime.hook_run(event="PreToolUse", package=PACKAGE_REF, stdin_text=payload) == 0
-        assert json.loads(capsys.readouterr().out) == envelope.empty_envelope("PreToolUse")
+        assert json.loads(run_hook()) == envelope.empty_envelope("PreToolUse")
         stage = "latch log"
         log = envelope.log_path(target).read_text(encoding="utf-8")
         assert "timed out" in log
         assert "latched after repeated timeouts" in log
         assert log.count("latched after repeated timeouts") == 1
     except Exception as exc:
-        exc.add_note(f"latch check: {stage}")
+        # Failure-only notes. Nothing below may replace the original exception.
+        try:
+            exc.add_note(f"latch check: {stage} (stages with captured stdout: {len(stdout_by_stage)}/{stage_total})")
+            if stage not in stdout_by_stage:
+                # The hook call itself failed before its stdout was read.
+                stdout_by_stage[stage] = capsys.readouterr().out
+            exc.add_note(f"hook stdout for stage {stage!r} (first 400 chars): {stdout_by_stage[stage][:400]!r}")
+        except Exception as diag_error:
+            _safe_note(exc, f"hook stdout unavailable: {type(diag_error).__name__}")
         try:
             state = runtime.read_session_state(target, event_payload["session_id"]) or {}
             keys = ("hook_timeout_count", "hook_latched", "hook_latch_announced")
             exc.add_note("recorded state: " + ", ".join(f"{key}={str(state.get(key))[:40]}" for key in keys))
         except Exception as diag_error:
-            exc.add_note(f"recorded state unavailable: {type(diag_error).__name__}")
+            _safe_note(exc, f"recorded state unavailable: {type(diag_error).__name__}")
         raise
 
 
