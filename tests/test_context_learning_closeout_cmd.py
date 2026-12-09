@@ -158,6 +158,23 @@ def test_context_pack_show_rejects_empty_id(tmp_path, monkeypatch, capsys):
         assert json.loads(capsys.readouterr().out)["pack"]["pack_id"] == "demo"
 
 
+def test_context_archive_rejects_empty_id_and_keeps_the_pack(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("BRIGADE_EXTRAS", "1")
+    _seed_task(tmp_path)
+    assert context_cmd.build(target=tmp_path, kind="task", task_id="task-one", json_output=True) == 0
+    built = json.loads(capsys.readouterr().out)
+    pack_dir = Path(built["path"])
+    assert (pack_dir / "context.json").is_file()
+
+    assert cli.main(["context", "archive", "", "--target", str(tmp_path), "--json"]) == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "context pack id must not be empty" in captured.err
+    assert (pack_dir / "context.json").is_file()
+    assert [pack["pack_id"] for pack in context_cmd._packs(tmp_path)] == [built["pack_id"]]
+    assert not context_cmd._archive_root(tmp_path).exists()
+
+
 def test_context_sync_plan_receipts_freshness_conflicts_and_release_center_integration(tmp_path, monkeypatch, capsys):
     _seed_task(tmp_path)
     (tmp_path / "README.md").write_text("local readme\n")
