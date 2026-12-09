@@ -493,8 +493,8 @@ def _withdrawal_failed(entry: dict[str, Any], code: str) -> dict[str, Any]:
     entry["withdrawal_failures"] = failures
     if failures < WITHDRAWAL_ATTEMPTS:
         return {"state": "failed", "code": code}
-    # A permanently refused withdrawal must not retry on every run. The seven-day
-    # window still admits one later attempt, and the kept count limits it to one.
+    # A permanently refused withdrawal must not retry on every run. After the seven-day
+    # window the whole saved entry is dropped, count included, so a later run starts fresh.
     entry["anchor_review_only"] = _now_ms()
     return {"state": "failed", "code": code, "reason": "anchor_withdrawal_abandoned"}
 
