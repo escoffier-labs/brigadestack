@@ -62,7 +62,8 @@ def _receipt(run_id: str = "run-claim", commands: list[dict[str, Any]] | None = 
         "argv_file_hashes": _hashes("/work/claim"),
         "tree_fingerprint": TREE,
         "tree_stable": True,
-        "inherited_test_env": {"pythonpath_set": False},
+        # Plan coverage is stamped below, so the writer keeps py_set and omits it only when PY was unset.
+        "inherited_test_env": verify_receipt_details.inherited_test_env({}, include_py=True),
         "gating": {
             "mode": "required_check",
             "plan": {
@@ -116,12 +117,14 @@ def test_planned_files_compare_regardless_of_order() -> None:
     assert _compare(observed=observed).matches
 
 
-def test_claim_without_a_plan_matches_without_planned_files() -> None:
+def test_receipts_without_a_plan_stamp_cannot_show_py_was_unset() -> None:
     claim = _receipt()
     del claim["gating"]
     observed = _observed()
     del observed["gating"]
-    assert _compare(claim, observed).matches
+    result = _compare(claim, observed)
+    assert result.blockers == (rc._Blocker(rc._Code.ENV_UNKNOWN),)
+    assert not result.matches
 
 
 @pytest.mark.parametrize(
@@ -150,7 +153,12 @@ def test_equal_counts_with_other_planned_files_do_not_match() -> None:
 def test_claimed_plan_needs_observed_plan() -> None:
     observed = _observed()
     del observed["gating"]
-    assert _codes(_compare(observed=observed)) == {rc._Code.SNAPSHOT_UNKNOWN, rc._Code.PLAN_FILES_UNKNOWN}
+    # Without the plan stamp the omitted py_set is ambiguous too.
+    assert _codes(_compare(observed=observed)) == {
+        rc._Code.SNAPSHOT_UNKNOWN,
+        rc._Code.PLAN_FILES_UNKNOWN,
+        rc._Code.ENV_UNKNOWN,
+    }
 
 
 def test_plan_error_and_malformed_plan_block() -> None:
@@ -236,11 +244,89 @@ def test_incompatible_environment_blocks(claim_env: dict[str, Any], observed_env
     assert _codes(result) == {rc._Code.ENV_INCOMPATIBLE}
 
 
-def test_absent_py_set_equals_false() -> None:
-    assert _compare(
-        _receipt(inherited_test_env={"pythonpath_set": False, "py_set": False}),
-        _observed(inherited_test_env={"pythonpath_set": False}),
-    ).matches
+def test_omitted_py_set_is_clear_only_beside_the_plan_stamp() -> None:
+    # Known clear: the writer's own env helper with PY unset, on receipts carrying the schema 1 plan stamp.
+    assert _compare().matches
+    for hollow in ({}, {"plan": None}, {"plan": {"mode": "not_checked"}}, {"plan": {"schema_version": 2}}):
+        gating = {"mode": "required_check", **hollow}
+        result = _compare(_receipt(gating=gating), _observed(gating=copy.deepcopy(gating)))
+        assert not result.matches and rc._Code.ENV_UNKNOWN in _codes(result), hollow
+
+
+def test_presence_only_pythonpath_set_on_both_sides_is_unknown() -> None:
+    env = verify_receipt_details.inherited_test_env({"PYTHONPATH": "/x"}, include_py=True)
+    assert env == {"pythonpath_set": True}
+    result = _compare(_receipt(inherited_test_env=env), _observed(inherited_test_env=copy.deepcopy(env)))
+    assert result.blockers == (rc._Blocker(rc._Code.ENV_UNKNOWN),)
+    one_sided = _compare(_receipt(inherited_test_env=env))
+    assert one_sided.blockers == (rc._Blocker(rc._Code.ENV_INCOMPATIBLE),)
+
+
+def test_presence_only_py_set_on_both_sides_is_unknown() -> None:
+    env = verify_receipt_details.inherited_test_env({"PY": ".venv/bin"}, include_py=True)
+    assert env == {"pythonpath_set": False, "py_set": True}
+    both = _compare(_receipt(inherited_test_env=env), _observed(inherited_test_env=copy.deepcopy(env)))
+    assert both.blockers == (rc._Blocker(rc._Code.ENV_UNKNOWN),)
+    assert _compare(_receipt(inherited_test_env=env)).blockers == (rc._Blocker(rc._Code.ENV_INCOMPATIBLE),)
+    assert _compare(observed=_observed(inherited_test_env=env)).blockers == (rc._Blocker(rc._Code.ENV_INCOMPATIBLE),)
+
+
+def test_a_difference_outranks_unknown_in_the_environment() -> None:
+    both_py = verify_receipt_details.inherited_test_env({"PY": "a"}, include_py=True)
+    claim = _receipt(inherited_test_env={**both_py, "PYTEST_ADDOPTS": "-x"})
+    observed = _observed(inherited_test_env={**both_py, "PYTEST_ADDOPTS": "-q"})
+    assert _compare(claim, observed).blockers == (rc._Blocker(rc._Code.ENV_INCOMPATIBLE),)
+
+
+def test_explicit_false_py_set_is_not_writer_output() -> None:
+    env = {"pythonpath_set": False, "py_set": False}
+    assert rc._Blocker(rc._Code.MALFORMED, rc._Party.CLAIM) in _compare(_receipt(inherited_test_env=env)).blockers
+
+
+def _stamped(monkeypatch: Any, environ: dict[str, str], *, plan_coverage: bool) -> dict[str, Any]:
+    """A receipt whose env and gating pass through the real helper and the real stamp_gating."""
+    from pathlib import Path
+
+    policy = (
+        verify_gate._GatePolicy("required_check", "declared", needs_plan_coverage=True)
+        if plan_coverage
+        else verify_gate._GatePolicy("audit_only", "audit_only")
+    )
+    monkeypatch.setattr(verify_gate, "_load_policy", lambda *_a, **_k: policy)
+    receipt = _receipt(status="failed", commands=[_command(status="failed", exit_code=1)])
+    receipt["tree_stable"] = True
+    receipt["inherited_test_env"] = verify_receipt_details.inherited_test_env(environ, include_py=True)
+    receipt.pop("gating")
+    verify_gate.stamp_gating(Path("/work/claim"), receipt)
+    return receipt
+
+
+@pytest.mark.parametrize("coverage", [True, False])
+def test_stamping_drops_py_set_only_when_plan_coverage_is_off(monkeypatch: Any, coverage: bool) -> None:
+    receipt = _stamped(monkeypatch, {"PY": "x"}, plan_coverage=coverage)
+    assert ("py_set" in receipt["inherited_test_env"]) is coverage
+    assert ("plan" in receipt["gating"]) is coverage
+
+
+def test_writer_stamped_clear_env_is_known_clear_and_dropped_py_is_ambiguous(monkeypatch: Any) -> None:
+    clear_a = _stamped(monkeypatch, {}, plan_coverage=True)
+    clear_b = _stamped(monkeypatch, {}, plan_coverage=True)
+    assert "py_set" not in clear_a["inherited_test_env"]
+    result = _compare(clear_a, {**clear_b, "run_id": "run-observed", "target": "/work/observed"})
+    assert rc._Code.ENV_UNKNOWN not in _codes(result) and rc._Code.ENV_INCOMPATIBLE not in _codes(result)
+    # PY was set but stamping dropped it with coverage off, so the omission proves nothing.
+    dropped = _stamped(monkeypatch, {"PY": "x"}, plan_coverage=False)
+    assert "py_set" not in dropped["inherited_test_env"]
+    other = {**dropped, "run_id": "run-observed", "target": "/work/observed"}
+    assert rc._Code.ENV_UNKNOWN in _codes(_compare(dropped, other))
+    # Set with coverage on is a presence only fact on both sides.
+    set_a = _stamped(monkeypatch, {"PY": "x"}, plan_coverage=True)
+    set_b = {
+        **_stamped(monkeypatch, {"PY": "y"}, plan_coverage=True),
+        "run_id": "run-observed",
+        "target": "/work/observed",
+    }
+    assert rc._Code.ENV_UNKNOWN in _codes(_compare(set_a, set_b))
 
 
 def test_equal_values_cut_at_the_writer_limit_are_unknown() -> None:
@@ -472,14 +558,14 @@ def test_written_shapes_round_trip_into_a_match() -> None:
     stdout = "collected 13 items\n\n============ 12 passed, 1 skipped in 3.20s ============\n"
     outcomes = verify_receipt_details.pytest_outcomes(stdout)
     assert outcomes is not None and set(outcomes) == {*rc._COUNT_KEYS, "no_tests_ran"}
-    env = verify_receipt_details.inherited_test_env({"PYTEST_ADDOPTS": "-p no:cacheprovider", "PYTHONPATH": "/x"})
+    env = verify_receipt_details.inherited_test_env({"PYTEST_ADDOPTS": "-p no:cacheprovider"}, include_py=True)
     command = _command(test_outcomes=outcomes)
     claim = _receipt(commands=[command], inherited_test_env=env)
     observed = _observed(commands=[copy.deepcopy(command)], inherited_test_env=copy.deepcopy(env))
     assert _compare(claim, observed).matches
     assert _compare(
         claim, _observed(commands=[copy.deepcopy(command)], inherited_test_env={"pythonpath_set": False})
-    ).blockers
+    ).blockers == (rc._Blocker(rc._Code.ENV_INCOMPATIBLE),)
 
 
 def test_writer_outcome_parser_agrees_with_the_no_tests_rule() -> None:
@@ -676,7 +762,7 @@ def test_a_plan_on_one_side_only_is_unknown() -> None:
     assert rc._Code.PLAN_FILES_UNKNOWN in _codes(_compare(observed=observed))
     claim = _receipt()
     del claim["gating"]
-    assert _codes(_compare(claim)) == {rc._Code.PLAN_FILES_UNKNOWN}
+    assert _codes(_compare(claim)) == {rc._Code.PLAN_FILES_UNKNOWN, rc._Code.ENV_UNKNOWN}
 
 
 def test_failed_run_without_parsed_outcomes_differs_on_status_but_equal_status_blocks() -> None:

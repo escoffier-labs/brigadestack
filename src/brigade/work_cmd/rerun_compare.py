@@ -32,6 +32,11 @@ Limits, kept here on purpose:
   look alike.
 * The writer records no interpreter version or operating system. Only the
   ``inherited_test_env`` facts stand in for "the environment".
+* ``pythonpath_set`` and ``py_set`` are presence only. Set on both sides is
+  unknown, never equal. The writer emits ``py_set`` only as true and drops it
+  again when plan coverage is off, so an omitted ``py_set`` counts as clear only
+  beside a ``gating.plan`` stamp (schema 1). Otherwise it is ambiguous, and so is
+  every legacy receipt. Explicit false is not writer output and is malformed.
 * ``PYTEST_ADDOPTS`` and ``PYTEST_PLUGINS`` are cut at 2048 characters by the
   writer. Two equal values at the cut cannot be shown equal, so they are unknown.
 * ``argv_file_hashes`` is required on both sides and must be equal once keys are
@@ -142,7 +147,8 @@ class _Comparison:
 @dataclass(frozen=True)
 class _Env:
     pythonpath_set: bool
-    py_set: bool
+    # "set", "clear" (omitted, with the writer's plan-coverage stamp as evidence) or "ambiguous".
+    py: str
     addopts: str | None
     plugins: str | None
 
@@ -185,18 +191,24 @@ def _str_list(value: object) -> tuple[str, ...] | None:
     return tuple(value)
 
 
-def _read_env(raw: object) -> tuple[_Env | None, bool]:
-    """Return the environment and whether the field was present but malformed."""
+def _read_env(raw: object, py_omission_is_clear: bool) -> tuple[_Env | None, bool]:
+    """Return the environment and whether the field was present but malformed.
+
+    The writer emits ``py_set`` only as true, and stamping drops it again when plan
+    coverage is off. So an omitted ``py_set`` is a clear ``PY`` only when the
+    receipt also carries the plan stamp that proves coverage was on.
+    """
     if raw is None:
         return None, False
     if not isinstance(raw, Mapping) or not isinstance(raw.get("pythonpath_set"), bool):
         return None, True
-    py_set = raw.get("py_set", False)
+    py_set = raw.get("py_set")
     addopts = raw.get("PYTEST_ADDOPTS")
     plugins = raw.get("PYTEST_PLUGINS")
-    if not isinstance(py_set, bool) or not all(value is None or isinstance(value, str) for value in (addopts, plugins)):
+    if py_set not in (None, True) or not all(value is None or isinstance(value, str) for value in (addopts, plugins)):
         return None, True
-    return _Env(raw["pythonpath_set"], py_set, addopts, plugins), False
+    py = "set" if py_set else "clear" if py_omission_is_clear else "ambiguous"
+    return _Env(raw["pythonpath_set"], py, addopts, plugins), False
 
 
 def _read_outcomes(raw: object) -> tuple[_Outcomes | None, bool]:
@@ -356,7 +368,7 @@ def _read_side(receipt: object, index: object) -> tuple[_Side | None, list[_Code
         add(_Code.ARGV_FILES_UNKNOWN)
     side.files = files
 
-    env, env_bad = _read_env(receipt.get("inherited_test_env"))
+    env, env_bad = _read_env(receipt.get("inherited_test_env"), _plan_coverage_stamped(receipt))
     if env_bad:
         add(_Code.MALFORMED)
     elif env is None:
@@ -376,15 +388,30 @@ def _read_side(receipt: object, index: object) -> tuple[_Side | None, list[_Code
     return side, codes
 
 
+def _plan_coverage_stamped(receipt: Mapping[str, Any]) -> bool:
+    gating = receipt.get("gating")
+    plan = gating.get("plan") if isinstance(gating, Mapping) else None
+    return isinstance(plan, Mapping) and plan.get("schema_version") == 1
+
+
 def _compare_env(claim: _Env, observed: _Env) -> _Code | None:
-    if (claim.pythonpath_set, claim.py_set) != (observed.pythonpath_set, observed.py_set):
+    """Compare inherited test environments. A difference outranks unknown.
+
+    ``PYTHONPATH`` and ``PY`` are recorded as presence only, so two receipts that
+    both have one set cannot be shown to hold the same value.
+    """
+    unknown = claim.pythonpath_set and observed.pythonpath_set
+    if claim.pythonpath_set != observed.pythonpath_set:
         return _Code.ENV_INCOMPATIBLE
-    cut = False
+    states = {claim.py, observed.py}
+    if states == {"set", "clear"}:
+        return _Code.ENV_INCOMPATIBLE
+    unknown = unknown or "set" in states or "ambiguous" in states
     for left, right in ((claim.addopts, observed.addopts), (claim.plugins, observed.plugins)):
         if left != right:
             return _Code.ENV_INCOMPATIBLE
-        cut = cut or (left is not None and len(left) >= _ENV_VALUE_LIMIT)
-    return _Code.ENV_UNKNOWN if cut else None
+        unknown = unknown or (left is not None and len(left) >= _ENV_VALUE_LIMIT)
+    return _Code.ENV_UNKNOWN if unknown else None
 
 
 def _shares_argv(receipt: object, index: int) -> bool:
