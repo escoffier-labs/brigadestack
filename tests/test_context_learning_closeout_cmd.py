@@ -138,6 +138,26 @@ def test_context_list_positive_limit_preserves_order(tmp_path, monkeypatch, caps
     assert [pack["pack_id"] for pack in result["packs"]] == ["newest", "middle"]
 
 
+def test_context_pack_show_rejects_empty_id(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("BRIGADE_EXTRAS", "1")
+    _write_json(tmp_path / ".brigade" / "context" / "packs" / "demo" / "context.json", {"pack_id": "demo"})
+    reads: list[Path] = []
+    original_packs = context_cmd._packs
+    monkeypatch.setattr(context_cmd, "_packs", lambda target: (reads.append(target), original_packs(target))[1])
+    show = ["context", "show"]
+    options = ["--target", str(tmp_path), "--json"]
+
+    assert cli.main([*show, "", *options]) == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "context pack id must not be empty" in captured.err
+    assert reads == []
+
+    for selector in ("demo", "dem", "latest"):
+        assert cli.main([*show, selector, *options]) == 0
+        assert json.loads(capsys.readouterr().out)["pack"]["pack_id"] == "demo"
+
+
 def test_context_sync_plan_receipts_freshness_conflicts_and_release_center_integration(tmp_path, monkeypatch, capsys):
     _seed_task(tmp_path)
     (tmp_path / "README.md").write_text("local readme\n")

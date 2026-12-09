@@ -401,6 +401,9 @@ def list_packs(*, target: Path, json_output: bool = False, limit: int = 20) -> i
 
 
 def _find_pack(target: Path, pack_id: str) -> tuple[dict[str, Any] | None, str | None]:
+    # An empty string is a prefix of every ID, so it would pick a pack nobody named.
+    if not pack_id:
+        return None, "context pack id must not be empty"
     packs = _packs(target)
     if pack_id == "latest":
         return (packs[0], None) if packs else (None, "context pack not found: latest")
