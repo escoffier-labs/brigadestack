@@ -382,6 +382,56 @@ class TestSpoolPrivacy:
         assert fleet_client.report_event({"run_id": "r1", "state": "run.started"}) is False
         assert stat.S_ISFIFO(os.stat(spool).st_mode)
 
+    @pytest.mark.skipif(os.name != "posix", reason="AF_UNIX spool sockets are POSIX-only here")
+    def test_flush_spool_skips_bound_socket_without_lock_or_delivery(self, monkeypatch):
+        """#2720: a real bound socket at the spool path opens with ENXIO
+        (O_NONBLOCK, no listener semantics for open). The public flush must
+        report zero delivery, leave the socket in place and take no lock."""
+        import socket
+
+        af_unix = getattr(socket, "AF_UNIX", None)
+        if af_unix is None:
+            pytest.skip("AF_UNIX is unavailable")
+        # sun_path is ~104 bytes on macOS and 108 on Linux; long CI temp roots
+        # would overflow it, so root a short BRIGADE_HOME directly under /tmp.
+        short_home = Path(tempfile.mkdtemp(prefix="bf", dir="/tmp"))
+        try:
+            monkeypatch.setenv("BRIGADE_HOME", str(short_home))
+            node_id = "n"
+            spool = fleet_client.spool_path(node_id)
+            if len(os.fsencode(spool)) >= 100:
+                pytest.skip("spool socket path too long for AF_UNIX")
+            spool.parent.mkdir(parents=True)
+            os.chmod(spool.parent, 0o700)
+            sock = socket.socket(af_unix, socket.SOCK_STREAM)
+            try:
+                try:
+                    sock.bind(str(spool))
+                except OSError as exc:  # pragma: no cover - platform dependent
+                    pytest.skip(f"cannot bind AF_UNIX socket: {exc}")
+                # Prove the precondition: this host fails the flush's own open with ENXIO.
+                flags = os.O_RDONLY | fleet_client._O_NOFOLLOW | fleet_client._O_CLOEXEC | fleet_client._O_NONBLOCK
+                with pytest.raises(OSError) as opened:
+                    os.open(str(spool), flags)
+                if opened.value.errno != errno.ENXIO:
+                    pytest.skip(f"host opens a socket with errno {opened.value.errno}, not ENXIO")
+                assert stat.S_ISSOCK(os.stat(spool).st_mode)
+
+                from brigade.fleet_client_flush import stuck_path
+
+                assert not stuck_path(spool).exists()
+                assert fleet_client.flush_spool(node_id, hub_url="http://127.0.0.1:9", token="irrelevant") == 0
+
+                assert stat.S_ISSOCK(os.stat(spool).st_mode)
+                assert not Path(str(spool) + ".lock").exists()
+                assert sorted(p.name for p in spool.parent.iterdir()) == [spool.name]
+            finally:
+                sock.close()
+        finally:
+            import shutil
+
+            shutil.rmtree(short_home, ignore_errors=True)
+
     def test_atomic_rewrite_uses_exclusive_unpredictable_temp_names(self, home, tmp_path, monkeypatch):
         spool = _spool()
         spool.parent.mkdir(parents=True, exist_ok=True)
