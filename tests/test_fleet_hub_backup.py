@@ -818,22 +818,36 @@ def test_sigterm_ends_fleet_serve_with_a_clean_exit(tmp_path):
         text=True,
         env=env,
     )
+    phase = "startup/health"
+    attempts = 0
     try:
         deadline = time.monotonic() + 30
         while True:
             try:
+                attempts += 1
                 urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=1).read()
                 break
-            except OSError:
-                assert proc.poll() is None and time.monotonic() < deadline
+            except OSError as exc:
+                # Failure-only detail: which phase died, the last health error and the deadline.
+                assert proc.poll() is None and time.monotonic() < deadline, (
+                    f"fleet serve not healthy: phase={phase} returncode={proc.poll()} "
+                    f"health_attempts={attempts} last_health_error={type(exc).__name__}: {exc} "
+                    f"deadline_remaining={deadline - time.monotonic():.1f}s "
+                    f"exited_output_tail={(proc.stdout.read()[-400:] if proc.poll() is not None else '<still running>')!r}"
+                )
                 time.sleep(0.1)
+        phase = "post-SIGTERM shutdown"
         proc.send_signal(signal.SIGTERM)
-        out, _ = proc.communicate(timeout=30)
+        try:
+            out, _ = proc.communicate(timeout=30)
+        except subprocess.TimeoutExpired as exc:
+            # Failure-only context; the original exception stays chained and the finally kills the process.
+            raise AssertionError(f"fleet serve ignored SIGTERM past the 30s deadline: phase={phase}") from exc
     finally:
         if proc.poll() is None:
             proc.kill()
-    assert proc.returncode == 0, out
-    assert "brigade fleet hub stopped cleanly" in out
+    assert proc.returncode == 0, f"phase={phase} returncode={proc.returncode} output_tail={out[-800:]!r}"
+    assert "brigade fleet hub stopped cleanly" in out, f"phase={phase} output_tail={out[-800:]!r}"
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX modes")

@@ -293,6 +293,26 @@ def test_hook_run_returns_when_followup_filesystem_stalls(tmp_path: Path, monkey
         release_stall.set()
 
 
+def _latch_diag(target: Path, stage: str, out: str) -> str:
+    """Failure-only context for the latch test (issue #2720).
+
+    The real worker may run in another process, so call counts come from the
+    state and log the parent can read, not from in-test counters. Evaluated only
+    when an assertion message is rendered; bounded and never raises.
+    """
+    try:
+        state = runtime.read_session_state(target, "session-1")
+        state = state if isinstance(state, dict) else {}
+        recorded = {key: state.get(key) for key in ("hook_timeout_count", "hook_latched", "hook_latch_announced")}
+    except Exception as exc:  # noqa: BLE001 - diagnostics must not mask the assertion
+        recorded = f"unreadable: {type(exc).__name__}"
+    try:
+        log_tail = envelope.log_path(target).read_text(encoding="utf-8")[-400:]
+    except OSError:
+        log_tail = "<no hook.log>"
+    return f"stage={stage} envelope={out[:300]!r} recorded_state={recorded} hook_log_tail={log_tail!r}"
+
+
 def test_hook_run_latches_after_repeated_timeouts(tmp_path: Path, monkeypatch, capsys):
     target = _wired_claude(tmp_path)
 
@@ -306,13 +326,18 @@ def test_hook_run_latches_after_repeated_timeouts(tmp_path: Path, monkeypatch, c
     capsys.readouterr()
 
     assert runtime.hook_run(event="PreToolUse", package=PACKAGE_REF, stdin_text=payload) == 0
-    assert json.loads(capsys.readouterr().out) == envelope.degraded_envelope("PreToolUse")
+    out = capsys.readouterr().out
+    assert json.loads(out) == envelope.degraded_envelope("PreToolUse"), _latch_diag(
+        target, "1st timeout (degraded)", out
+    )
 
     assert runtime.hook_run(event="PreToolUse", package=PACKAGE_REF, stdin_text=payload) == 0
-    assert json.loads(capsys.readouterr().out) == envelope.latched_envelope("PreToolUse")
+    out = capsys.readouterr().out
+    assert json.loads(out) == envelope.latched_envelope("PreToolUse"), _latch_diag(target, "2nd timeout (latched)", out)
 
     assert runtime.hook_run(event="PreToolUse", package=PACKAGE_REF, stdin_text=payload) == 0
-    assert json.loads(capsys.readouterr().out) == envelope.empty_envelope("PreToolUse")
+    out = capsys.readouterr().out
+    assert json.loads(out) == envelope.empty_envelope("PreToolUse"), _latch_diag(target, "3rd call (empty)", out)
     log = envelope.log_path(target).read_text(encoding="utf-8")
     assert "timed out" in log
     assert "latched after repeated timeouts" in log
