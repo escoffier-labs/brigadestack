@@ -3838,6 +3838,21 @@ def test_history_applies_harness_filter_before_limit(tmp_path, capsys):
     assert payload["history"] == [codex]
 
 
+def test_history_skips_malformed_row_between_valid_entries(tmp_path, capsys):
+    installs = tmp_path / ".brigade" / "skills" / "installs"
+    installs.mkdir(parents=True)
+    older = {"receipt_id": "older", "installed_at": "2026-01-01", "skill_id": "demo", "target": "codex"}
+    newer = {"receipt_id": "newer", "installed_at": "2026-01-02", "skill_id": "demo", "target": "codex"}
+    (installs / "history.jsonl").write_text(
+        f"{json.dumps(older)}\n{{broken\n{json.dumps(newer)}\n",
+        encoding="utf-8",
+    )
+    assert cli.main(["skills", "history", "--target", str(tmp_path), "--json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["count"] == 2
+    assert [row["receipt_id"] for row in payload["history"]] == ["newer", "older"]
+
+
 @pytest.mark.skipif(not hasattr(os, "symlink"), reason="platform cannot create symlinks")
 def test_pack_list_and_show_refuse_symlinked_pack_dir_and_manifest(tmp_path, capsys):
     workspace = _import_sync_skill(tmp_path)
