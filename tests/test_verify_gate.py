@@ -435,12 +435,23 @@ def test_stop_policy_git_timeout_is_bounded(repo, monkeypatch, head_available):
     fallback_results = {
         args: real_run(["git", *args], cwd=repo, capture_output=True, check=True) for args in fallback_commands
     }
-    clock = None
+    clock = 1000.0
     timeouts: list[tuple[str, float]] = []
     monkeypatch.setattr(verify_gate, "STOP_POLICY_BUDGET_SECONDS", 0.4)
     monkeypatch.setattr(verify_gate, "_HEAD_FALLBACK_BUDGET_SECONDS", 0.3)
-    # Verify budget sharing independently of Windows Git startup time.
-    monkeypatch.setattr(verify_manifest_git, "monotonic", lambda: time.monotonic() if clock is None else clock)
+    # Verify budget sharing independently of Windows Git startup time. Pin every clock that creates or consumes the
+    # Stop deadline to one controlled value from the outset, scoped to this test's modules.
+    controlled = lambda: clock  # noqa: E731
+
+    class _ControlledTime:
+        monotonic = staticmethod(controlled)
+
+        def __getattr__(self, name):
+            return getattr(time, name)
+
+    monkeypatch.setattr(runtime, "time", _ControlledTime())
+    monkeypatch.setattr(verify_gate, "monotonic", controlled)
+    monkeypatch.setattr(verify_manifest_git, "monotonic", controlled)
 
     def slow_git(args, **kwargs):
         nonlocal clock
@@ -449,7 +460,7 @@ def test_stop_policy_git_timeout_is_bounded(repo, monkeypatch, head_available):
             if command == ("remote",) or (not head_available and command == fallback_commands[0]):
                 timeout = kwargs["timeout"]
                 timeouts.append((command[0], timeout))
-                clock = (time.monotonic() if clock is None else clock) + timeout
+                clock += timeout
                 raise subprocess.TimeoutExpired(args, timeout)
             if command in fallback_results:
                 timeouts.append((command[0], kwargs["timeout"]))

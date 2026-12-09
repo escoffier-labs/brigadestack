@@ -296,7 +296,7 @@ def test_planner_reaps_child_on_timeout_and_normal_exit(repo, capsys, monkeypatc
     def child_is_live(pid):
         try:
             return Path(f"/proc/{pid}/stat").read_bytes().rpartition(b")")[2].split()[0] != b"Z"
-        except FileNotFoundError:
+        except (FileNotFoundError, ProcessLookupError):
             return False
 
     try:
