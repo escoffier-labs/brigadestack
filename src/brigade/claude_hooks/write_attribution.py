@@ -14,7 +14,6 @@ from .command_tokens import (
     MAX_COMMAND_CHARS,
     MAX_OBSERVED_ROOTS,
     RecognitionLimit,
-    UnreadableCommand,
     event_wired_target as resolve_wired_target,
 )
 
@@ -175,6 +174,51 @@ def begin_bash(
     rt._write_session_state_preserving_latch(
         target, session_id, state, log_target=target, pending_bash_update=save_pending
     )
+
+
+def record_unclassified_start(payload: dict[str, Any], pin: Path | None, *, since: datetime) -> None:
+    """Conservatively save a pending Bash start when PreToolUse handling failed.
+
+    Runs with the event budget cleared so an exhausted budget cannot stop the
+    bookkeeping, and restores it afterwards. Off mode and any storage failure
+    leave the hook result unchanged.
+    """
+    rt = _rt()
+    session_id = payload.get("session_id")
+    if not isinstance(session_id, str) or not session_id:
+        return
+    context = EVENT_BUDGET.set(None)
+    try:
+        target = rt._bash_fallback_target(payload, pin)
+        if target is None or rt.work_mode.resolve_mode(target) == "off":
+            return
+        persisted = rt.read_session_state(target, session_id)
+        if isinstance(persisted, dict):
+            tool_id = _tool_use_id(payload)
+            if tool_id is not None:
+                if tool_id in _pending_commands(persisted):
+                    return
+            elif any(
+                (started := localio.parse_iso_datetime(record[1])) is not None and started >= since
+                for record in _pending_commands(persisted).values()
+            ):
+                return
+        state = rt._normalize_state(
+            target,
+            session_id,
+            persisted,
+            task_epoch=rt._current_task_epoch(session_id),
+            fingerprint=lambda _target: rt._UNAVAILABLE_FINGERPRINT,
+        )
+        if persisted is None:
+            producer_session.stamp_start(state, target)
+        begin_bash(target, session_id, state, payload, None)
+    except SessionIntegrityError:
+        raise
+    except Exception:  # noqa: BLE001 - bookkeeping must never replace the hook result
+        pass
+    finally:
+        EVENT_BUDGET.reset(context)
 
 
 def _rt() -> Any:
@@ -410,13 +454,9 @@ def touches_worktree(target: Path, command: object, *, cwd: object = None) -> bo
     return bash_scopes(command, effective).get(target.resolve(), False)
 
 
-def mark_analysis_failure(event: str, exc: Exception) -> None:
+def mark_analysis_failure(exc: Exception) -> None:
     budget = EVENT_BUDGET.get()
-    if (
-        budget is None
-        or isinstance(exc, SessionIntegrityError)
-        or (event == "PreToolUse" and not isinstance(exc, (RecognitionLimit, UnreadableCommand)))
-    ):
+    if budget is None or isinstance(exc, SessionIntegrityError):
         raise exc
     budget.attribution_incomplete = True
     budget.unreadable |= not isinstance(exc, RecognitionLimit)
@@ -458,7 +498,7 @@ def post_bash_write(
         updated_fingerprint = fingerprint(target) if wrote else None
         return wrote, capture, handoff, updated_fingerprint
     except Exception as exc:  # noqa: BLE001 - only attribution, never state updates
-        mark_analysis_failure(event, exc)
+        mark_analysis_failure(exc)
         return True, None, False, None
 
 
@@ -550,7 +590,7 @@ def handle_event(event: str, payload: dict[str, Any], *, pin: Path | None) -> di
         )
         scopes = bash_scopes(command, cwd)
     except Exception as exc:  # noqa: BLE001 - target discovery and attribution only
-        mark_analysis_failure(event, exc)
+        mark_analysis_failure(exc)
         primary = rt._bash_fallback_target(payload, pin)
         if primary is None:
             return None
@@ -573,8 +613,6 @@ def handle_event(event: str, payload: dict[str, Any], *, pin: Path | None) -> di
             current = rt._handle_event(event, payload, pin=pin, target_override=target, bash_starts=bash_starts)
         if current is not None:
             result = current
-            if current.get("hookSpecificOutput", {}).get("permissionDecision") == "deny":
-                return result
     for start in bash_starts:
         start()
     return result
