@@ -44,3 +44,7 @@ For a well-formed claim, the reader captures the exact bytes between the fence l
 - The claim carries no run id, stability flag, command status, inline environment names or argv file hashes. The comparison in `src/brigade/work_cmd/rerun_compare.py` needs those, so a valid claim cannot be compared on its own.
 - A claim cannot show `PY` as clear. An omitted `py_set` stays ambiguous to the comparison.
 - An unknown value never counts as agreement.
+
+## What a Match means
+
+A Match means the Independent re-run workflow ran the claimed check again on the exact head and tree, inside a sandbox with no network, no credentials and a read-only checkout, and saw the same required files, the same exit code and the same seven test counts as the claim on two runs in a row. It says nothing about files the check did not select. The workflow only writes a job summary: it adds no check, comment or required gate, and an unsupported command, an environment it cannot reproduce or an incomplete run is never a Match.

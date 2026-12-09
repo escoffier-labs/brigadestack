@@ -1,0 +1,58 @@
+# Report-only observer for an optional claim in a pull request description.
+# It runs from the default branch, holds only read grants and no secrets, and
+# registers no check, comment, artifact or required gate. The pull request code
+# is checked out as data and runs only inside the Bubblewrap sandbox of
+# scripts/ci_rerun_observe.py, which has no token, network or host mounts.
+name: Independent re-run
+
+on:
+  workflow_run:
+    workflows: [ci]
+    types: [completed]
+
+permissions:
+  contents: read
+  actions: read
+  pull-requests: read
+
+concurrency:
+  group: independent-rerun-${{ github.event.workflow_run.id }}
+  cancel-in-progress: false
+
+jobs:
+  compare:
+    name: Compare claimed check
+    if: ${{ github.event.workflow_run.event == 'pull_request' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Check out the observer from the default branch
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          path: observer
+          persist-credentials: false
+      - name: Check out the pull request head as data
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: ${{ github.event.workflow_run.head_repository.full_name }}
+          ref: ${{ github.event.workflow_run.head_sha }}
+          path: candidate
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7
+        with:
+          python-version: "3.12"
+      - name: Install the trusted test dependencies
+        working-directory: observer
+        run: |
+          python -m venv "$RUNNER_TEMP/observer-venv"
+          "$RUNNER_TEMP/observer-venv/bin/python" -m pip install --upgrade pip
+          "$RUNNER_TEMP/observer-venv/bin/python" -m pip install ".[dev,connector]"
+      - name: Compare the claimed check
+        working-directory: observer
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: >-
+          "$RUNNER_TEMP/observer-venv/bin/python" scripts/ci_rerun_observe.py
+          --candidate "$GITHUB_WORKSPACE/candidate"
+          --venv-python "$RUNNER_TEMP/observer-venv/bin/python"
+          --trusted "$GITHUB_WORKSPACE/observer"
