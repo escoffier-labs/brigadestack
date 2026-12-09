@@ -588,3 +588,78 @@ for (const [version,allowed] of [['0.31.0',true],['0.30.2',true],['0.31.1',false
     }
   });
 }
+
+// atomicWrite is private. These tests evaluate the launcher source with a stand-in platform, rename and wait,
+// so the Windows retry policy is deterministic on every host. Native Windows behavior is covered by acceptance.cjs.
+function loadAtomicWrite(platform,rename) {
+  const waits=[];
+  const fakeFs={...fs,renameSync:rename};
+  const fakeProcess=new Proxy(process,{get:(target,key)=>key==='platform'?platform:Reflect.get(target,key)});
+  const fakeAtomics={wait:(array,index,value,ms)=>{waits.push(ms);return 'timed-out';}};
+  const load=(name)=>name==='node:fs'?fakeFs:require(name);
+  const module_={exports:{}};
+  new Function('require','module','process','Atomics',fs.readFileSync(source,'utf8').replace(/^#!.*\n/,'')+'\nmodule.exports.atomicWrite=atomicWrite;')(load,module_,fakeProcess,fakeAtomics);
+  return {atomicWrite:module_.exports.atomicWrite,waits};
+}
+function renameFixture(t) {
+  const directory=fs.mkdtempSync(path.join(os.tmpdir(),'brigade-rename-'));
+  t.after(() => fs.rmSync(directory,{recursive:true,force:true}));
+  return {directory,target:path.join(directory,'initialized.json')};
+}
+const leftovers=(directory) => fs.readdirSync(directory).filter(name => name.endsWith('.tmp'));
+function failing(code,times) {
+  const calls=[];
+  return {calls,rename(from,to) {
+    calls.push([from,to]);
+    if(calls.length<=times) throw Object.assign(new Error(`${code}: simulated`),{code});
+    return fs.renameSync(from,to);
+  }};
+}
+
+for (const code of ['EPERM','EBUSY','EACCES']) {
+  test(`windows atomicWrite retries a transient ${code} rename with 25/50/100 ms waits`, t => {
+    const f=renameFixture(t),stub=failing(code,3),loaded=loadAtomicWrite('win32',stub.rename);
+    loaded.atomicWrite(f.target,'payload\n');
+    assert.equal(fs.readFileSync(f.target,'utf8'),'payload\n');
+    assert.equal(stub.calls.length,4);
+    assert.deepEqual(loaded.waits,[25,50,100]);
+    assert.ok(stub.calls.every(([from]) => from===stub.calls[0][0]),'every attempt renames the same owned temporary file');
+    assert.deepEqual(leftovers(f.directory),[]);
+  });
+}
+test('windows atomicWrite gives up after five attempts and rethrows the original error', t => {
+  const f=renameFixture(t),stub=failing('EPERM',99),loaded=loadAtomicWrite('win32',stub.rename);
+  fs.writeFileSync(f.target,'old');
+  assert.throws(() => loaded.atomicWrite(f.target,'new'),error => error.code==='EPERM' && /simulated/.test(error.message));
+  assert.equal(stub.calls.length,5);
+  assert.deepEqual(loaded.waits,[25,50,100,200]);
+  assert.equal(fs.readFileSync(f.target,'utf8'),'old','destination is untouched on exhaustion');
+  assert.deepEqual(leftovers(f.directory),[]);
+});
+test('windows atomicWrite does not shortcut when the destination already holds identical content', t => {
+  const f=renameFixture(t),stub=failing('EPERM',99),loaded=loadAtomicWrite('win32',stub.rename);
+  fs.writeFileSync(f.target,'same\n');
+  assert.throws(() => loaded.atomicWrite(f.target,'same\n'),{code:'EPERM'});
+  assert.deepEqual(leftovers(f.directory),[]);
+});
+test('windows atomicWrite never retries other errors', t => {
+  const f=renameFixture(t),stub=failing('ENOENT',99),loaded=loadAtomicWrite('win32',stub.rename);
+  assert.throws(() => loaded.atomicWrite(f.target,'x'),{code:'ENOENT'});
+  assert.equal(stub.calls.length,1);
+  assert.deepEqual(loaded.waits,[]);
+  assert.deepEqual(leftovers(f.directory),[]);
+});
+for (const platform of ['linux','darwin']) {
+  test(`${platform} atomicWrite keeps a single rename attempt and no wait`, t => {
+    const f=renameFixture(t),stub=failing('EPERM',99),loaded=loadAtomicWrite(platform,stub.rename);
+    assert.throws(() => loaded.atomicWrite(f.target,'x'),{code:'EPERM'});
+    assert.equal(stub.calls.length,1);
+    assert.deepEqual(loaded.waits,[]);
+    assert.deepEqual(leftovers(f.directory),[]);
+  });
+}
+test('atomicWrite removes its temporary file when the write itself fails', t => {
+  const f=renameFixture(t),loaded=loadAtomicWrite('win32',fs.renameSync);
+  assert.throws(() => loaded.atomicWrite(path.join(f.directory,'missing','x.json'),'x'),{code:'ENOENT'});
+  assert.deepEqual(leftovers(f.directory),[]);
+});

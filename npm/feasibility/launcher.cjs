@@ -105,9 +105,23 @@ function inside(parent,child) {
   const relative=path.relative(parent,child);
   return relative!=='' && relative!=='..' && !relative.startsWith('..'+path.sep) && !path.isAbsolute(relative);
 }
+// Windows can briefly refuse a rename while another process (a concurrent first run, antivirus or the
+// indexer) holds the destination open. Retry only those codes, on win32, with built-in synchronous waits.
+const renameRetryDelays=[25,50,100,200];
+const renameRetryCodes=new Set(['EPERM','EBUSY','EACCES']);
+function syncWait(milliseconds) {Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,milliseconds);}
+function renameWithRetry(from,to,platform=process.platform) {
+  for(let attempt=0;;attempt++) {
+    try {fs.renameSync(from,to);return;}
+    catch(error) {
+      if(platform!=='win32' || !renameRetryCodes.has(error&&error.code) || attempt>=renameRetryDelays.length) throw error;
+      syncWait(renameRetryDelays[attempt]);
+    }
+  }
+}
 function atomicWrite(file,content) {
   const temporary=file+'.'+process.pid+'.'+crypto.randomBytes(8).toString('hex')+'.tmp';
-  try {fs.writeFileSync(temporary,content,{flag:'wx',mode:0o600});fs.renameSync(temporary,file);}
+  try {fs.writeFileSync(temporary,content,{flag:'wx',mode:0o600});renameWithRetry(temporary,file);}
   finally {fs.rmSync(temporary,{force:true});}
 }
 function markerPath(env) {return path.join(path.dirname(env.UV_TOOL_DIR),'initialized.json');}
