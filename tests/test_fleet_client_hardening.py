@@ -185,7 +185,8 @@ class TestSpoolPrivacy:
     def test_flush_surfaces_spool_parent_errors(self, home, monkeypatch, error_number):
         spool = _spool()
         spool.parent.mkdir(parents=True)
-        spool.touch()
+        spool_bytes = b'{"event": "keep-me"}\n{"event": "and-me"}\n'
+        spool.write_bytes(spool_bytes)
         is_file = Path.is_file
         open_file = os.open
 
@@ -205,6 +206,8 @@ class TestSpoolPrivacy:
             fleet_client.flush_spool(fleet_client.resolve_node_id())
 
         assert error.value.errno == error_number
+        assert spool.read_bytes() == spool_bytes
+        assert not (spool.parent / (spool.name + ".lock")).exists()
 
     @pytest.mark.parametrize("parent_kind", ["missing", "directory", "file"])
     def test_flush_missing_spool_returns_zero(self, home, parent_kind):
