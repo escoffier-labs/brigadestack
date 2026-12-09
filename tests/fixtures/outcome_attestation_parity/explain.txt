@@ -1,0 +1,7 @@
+outcome explain: brigade-work
+score: 0.000 helped=0 hurt=0 neutral=0
+trail: none
+scorecard (receipt-only):
+- effectiveness wilson=0.342 helped=2 hurt=0 trials=2
+- 2026-06-20T00:00:00+00:00 brigade-work eligible=True reason=eligible effectiveness=1
+- 2026-06-20T01:00:00+00:00 brigade-work eligible=True reason=eligible effectiveness=1
