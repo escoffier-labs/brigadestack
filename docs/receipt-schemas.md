@@ -84,7 +84,7 @@ Schema version 3 carries four event types: `task.workspace-bound`,
 `task.integrated`, `task.disposed` and `task.artifact-collected`. Only journals
 from a batch that isolated a task with `isolation: "worktree"`, explicitly
 integrated a selected task result, disposed of a worktree or recovered an
-interrupted collection reach version 3; every other event is still written with
+interrupted collection reach version 3. Every other event is still written with
 the version 2 envelope below, so an older binary refuses those journals and
 keeps reading all others.
 
@@ -147,15 +147,15 @@ ones included.
 | `attempt_id` | string \| null | The task attempt this result belongs to |
 | `execution` | string | `completed` or `failed`, from the worker result |
 | `delivery` | string | `retained`, `no-changes`, `base-diverged`, or `collection-failed` |
-| `reason` | string \| null | A closed reason token; `patch-oversize` or `patch-timeout` marks a retained commit whose patch was not written, and `artifact-conflict` marks a refusal to replace an existing artifact |
+| `reason` | string \| null | A closed reason token. `patch-oversize` or `patch-timeout` marks a retained commit whose patch was not written, and `artifact-conflict` marks a refusal to replace an existing artifact |
 | `base_sha` | string | The pinned 40-hex base revision the checkout was created at |
 | `branch` | string | The bound `brigade/batch/...` branch |
-| `candidate_commit` | string \| null | The 40-hex candidate commit; null when there is no candidate |
+| `candidate_commit` | string \| null | The 40-hex candidate commit, or null when there is no candidate |
 | `patch_ref` | string \| null | The patch file name only, relative to the same run directory |
 | `patch_sha256` | string \| null | SHA-256 of the patch file |
 | `patch_bytes` | integer \| null | Patch size in bytes |
 | `changed_paths` | integer | Paths changed between the base and the candidate |
-| `ignored_left` | integer | Ignored entries left in the checkout; never committed or patched |
+| `ignored_left` | integer | Ignored entries left in the checkout, never committed or patched |
 
 Delivery states: `retained` keeps a candidate commit on the task branch (with a
 patch unless it was oversize), `no-changes` means `HEAD` is the pinned base with
@@ -213,7 +213,7 @@ reserved dispatch before the call, so a sidecar-less retry reports
 Both files are read on a retry as untrusted local state: no-follow, bounded (64
 KiB for the sidecar, 4 KiB for the marker), and validated against the exact key
 set below. A path that exists but is not that regular file is never trusted and
-never overwritten; synthesis reports `indeterminate` with `sidecar-invalid` or
+never overwritten. Synthesis reports `indeterminate` with `sidecar-invalid` or
 `marker-invalid` and makes no call.
 
 | Field | Type | Notes |
@@ -222,12 +222,12 @@ never overwritten; synthesis reports `indeterminate` with `sidecar-invalid` or
 | `request_id` | string | The batch request identity |
 | `seat` | string | The requested synthesis seat, never the orchestrator when they differ |
 | `status` | string | `completed`, `failed`, `refused-budget`, `not-run`, or `indeterminate` |
-| `inputs` | array of object | `{task_id, result_id}` rows in task-ID order; `result_id` is null for a task with no result |
+| `inputs` | array of object | `{task_id, result_id}` rows in task-ID order. `result_id` is null for a task with no result |
 | `output_ref` | string \| null | `final.txt` when the completed text was written, else null |
 | `output_sha256` | string \| null | SHA-256 of the written `final.txt` bytes |
 | `output_bytes` | integer \| null | Byte count of the written `final.txt` |
-| `reason` | string \| null | Closed reason; null only when `status` is `completed` |
-| `error_class` | string \| null | Closed exception class for an unexpected failure; null otherwise |
+| `reason` | string \| null | Closed reason, or null only when `status` is `completed` |
+| `error_class` | string \| null | Closed exception class for an unexpected failure, or null otherwise |
 
 `reason` is one of `sidecar-invalid`, `marker-invalid`, `reservation-held`,
 `budget-unavailable`, `seat-unavailable`, `call-failed`, `output-conflict`,
@@ -240,7 +240,7 @@ carries free text.
 `final.txt` is published once, exclusively and atomically, as exact bytes: the
 recorded digest and byte count describe that file on every platform, and the
 planned-run terminal receipts do not rewrite it afterwards. A `completed`
-record always names `final.txt` with both values; every other status leaves all
+record always names `final.txt` with both values. Every other status leaves all
 three output fields null.
 
 `not-run` with `tasks-unfinished` is the one non-final record: it is written when
@@ -708,10 +708,10 @@ shape, each value within `run_events.MAX_PAYLOAD_STR_LEN`), records
 `task` and `pre_run_snapshot`. The live `run.json` still receives the full
 receipt.
 
-`truncated` and `oversized_paths` are checkpoint-body fields only; they are not
+`truncated` and `oversized_paths` are checkpoint-body fields only. They are not
 part of this `run.json` ownership contract. Recovery strips them on both paths
 -- the authority path before projection and the legacy-full path by re-encoding
-the normalized body -- so a restored `run.json` never carries them and stays
+the normalized body, so a restored `run.json` never carries them and stays
 auditable.
 
 ### Signed human approval (`brigade.run_event.v1` event type)
@@ -754,7 +754,7 @@ projector. The coordinator applies terminal policy via `run.failed` /
 | `run_budget.reservation_denied` | `dimension`, `mode`, `declared`, `used`, `remaining`, `request_id`, `reason_class`, optional pair `task_id` and `attempt_id` | Emitted before new work starts |
 | `run_budget.exhausted` | `dimension`, `mode`, `declared`, `used`, `remaining`, `reason_class`, optional pair `task_id` and `attempt_id` | Enforceable ceiling reached |
 | `run_budget.cancel_requested` | `request_id`, `reason_class`, `transport_capability`, `dimension` | Cancel intent. Does not project a terminal policy or cancel receipt |
-| `run_budget.cancelled` | `request_id`, `reason_class`, `transport_capability`, `transport_result`, `active_remaining`, `active_seats`, `outcomes`, `dimension` | Cancel receipt. This fact projects the receipt and the matching terminal policy; a failed write leaves the run non-terminal |
+| `run_budget.cancelled` | `request_id`, `reason_class`, `transport_capability`, `transport_result`, `active_remaining`, `active_seats`, `outcomes`, `dimension` | Cancel receipt. This fact projects the receipt and the matching terminal policy. A failed write leaves the run non-terminal |
 | `run_budget.usage_reconciled` | `dimension`, `mode`, `usage_source`, `estimated_used`, `provider_used`, `used`, `request_id`, `reason_class`, optional pair `task_id` and `attempt_id` | Estimated and provider values stay distinct |
 
 Enforceable dimensions: `wall_clock_seconds`, `worker_dispatch_count`.
@@ -1154,7 +1154,7 @@ transport env path. See `docs/skill-registry.md`.
 | `route` | object | no | Route manifest |
 | `route_fingerprint` | string | no | |
 | `reused_evidence_ref` | string | no | Reused verify receipt path when `evidence_ref` was canonicalized through `reused_from` (#650) |
-| `attribution_source` | string | no | `caller_typed` (explicit id) or `session_observed` (`--capture auto`). Absent on older rows, which read as `caller_typed`. `session_observed` counts toward hurt only and can only hold; see [attribution sources](outcome-scoring.md#attribution-sources) |
+| `attribution_source` | string | no | `caller_typed` (explicit id) or `session_observed` (`--capture auto`). Absent on older rows, which read as `caller_typed`. `session_observed` counts toward hurt only and can only hold. See [attribution sources](outcome-scoring.md#attribution-sources) |
 
 ---
 
