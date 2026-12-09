@@ -3,10 +3,18 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib.util
 import json
+import os
 from pathlib import Path
+import signal
+import string
+import subprocess
 import sys
+import tempfile
+import unicodedata
 from collections.abc import Sequence
+from typing import Any
 
 import pytest
 
@@ -112,6 +120,321 @@ def pytest_configure(config: pytest.Config) -> None:
     config.pluginmanager.register(plugin, PLUGIN_NAME)
 
 
+# --- Bounded retry of a few failed tests (opt in with --retry-report) -------------------
+
+RETRY_LIMIT = 5
+REASON_LIMIT = 200
+NODEID_LIMIT = 300
+SUMMARY_LIMIT = 20
+RETRY_TIMEOUT_SECONDS = 600
+RETRY_EVENTS = ("pull_request", "merge_group")
+PHASES = ("setup", "call", "teardown")
+
+# Every visible name lives here. The workflow can only repeat the report file name (the
+# upload step's path) and the step and artifact names, which GitHub reads statically.
+SUMMARY_HEADING = "Pytest shard retries"
+REPORT_NAME = "pytest-retries.json"
+STATUS_NO_FAILURES = "no_failures"
+STATUS_RECOVERED = "recovered"
+STATUS_RETRY_FAILED = "retry_failed"
+STATUS_TOO_MANY = "too_many_failures"
+STATUS_NOT_RETRYABLE = "not_retryable"
+STATUS_REPORT_ERROR = "report_error"
+OUTCOME_PASSED = "passed"
+OUTCOME_FAILED = "failed"
+OUTCOME_SKIPPED = "skipped"
+OUTCOME_XFAIL = "xfail"
+OUTCOME_XPASS = "xpass"
+OUTCOME_MISSING = "missing"
+OUTCOME_ERROR = "error"
+OUTCOME_TIMEOUT = "timeout"
+OUTCOME_NOT_RETRIED = "not_retried"
+
+
+def _clean_text(text: object, limit: int) -> str:
+    """Strip control and format characters, collapse whitespace, and bound the length."""
+    chars = [" " if unicodedata.category(ch)[0] in "CZ" else ch for ch in str(text)]
+    collapsed = " ".join("".join(chars).split())
+    return collapsed if len(collapsed) <= limit else collapsed[: limit - 3] + "..."
+
+
+def _first_line(report: Any) -> str:
+    longrepr = getattr(report, "longrepr", None)
+    crash = getattr(longrepr, "reprcrash", None)
+    message = getattr(crash, "message", None)
+    if not message and isinstance(longrepr, tuple) and len(longrepr) == 3:
+        message = longrepr[2]
+    text = str(message or longrepr or "")
+    for line in text.splitlines():
+        if line.strip():
+            return _clean_text(line, REASON_LIMIT)
+    return ""
+
+
+def _markdown_text(text: str) -> str:
+    out = []
+    for ch in text:
+        if ch in "<>&@":
+            out.append(f"&#{ord(ch)};")
+        elif ch in string.punctuation:
+            out.append("\\" + ch)
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
+class OutcomeRecorder:
+    """Records per-test phase outcomes and anything that makes a run untrustworthy.
+
+    Registered by object in the process that owns the reports (the pytest controller, so
+    xdist workers forward their reports here). A recorded problem means the run is not a
+    plain "some tests failed" run and must never be retried into a green.
+    """
+
+    def __init__(self, *, results_path: Path | None = None) -> None:
+        self.results_path = results_path
+        self.phases: dict[str, dict[str, str]] = {}
+        self.reasons: dict[str, str] = {}
+        self.expected: set[str] = set()
+        self.problems: list[str] = []
+        self.stopped = False
+
+    def pytest_collection_finish(self, session: pytest.Session) -> None:
+        self.expected.update(item.nodeid for item in session.items)
+
+    @pytest.hookimpl(optionalhook=True)
+    def pytest_xdist_node_collection_finished(self, node, ids) -> None:
+        self.expected.update(ids)
+
+    @pytest.hookimpl(optionalhook=True)
+    def pytest_testnodedown(self, node, error) -> None:
+        if error is not None:
+            self.problems.append("worker went down with an error")
+
+    def pytest_collectreport(self, report: pytest.CollectReport) -> None:
+        if report.failed:
+            self.problems.append("collection error")
+
+    def pytest_internalerror(self, excrepr, excinfo) -> None:
+        self.problems.append("internal error")
+
+    def pytest_keyboard_interrupt(self, excinfo) -> None:
+        self.problems.append("interrupted")
+
+    def pytest_runtest_logreport(self, report: pytest.TestReport) -> None:
+        if report.when not in PHASES:
+            # xdist reports a crashed worker's test with when="???".
+            self.problems.append("worker or infrastructure report")
+            return
+        if hasattr(report, "wasxfail"):
+            outcome = "xpassed" if report.passed else "xfailed"
+        elif report.outcome == "failed" and "[XPASS(strict)]" in str(report.longrepr):
+            outcome = "xpassed_strict"
+        else:
+            outcome = report.outcome
+        self.phases.setdefault(report.nodeid, {})[report.when] = outcome
+        if outcome in ("failed", "xpassed_strict") and report.nodeid not in self.reasons:
+            self.reasons[report.nodeid] = _first_line(report)
+
+    @pytest.hookimpl(trylast=True)
+    def pytest_sessionfinish(self, session: pytest.Session, exitstatus: int) -> None:
+        if _is_xdist_worker(session.config):
+            return
+        if session.shouldstop or session.shouldfail:
+            self.stopped = True
+        if self.results_path is not None:
+            self.results_path.write_text(
+                json.dumps({"phases": self.phases, "problems": self.problems, "stopped": self.stopped}),
+                encoding="utf-8",
+            )
+
+    def failed_nodeids(self) -> list[str]:
+        return sorted(
+            nodeid
+            for nodeid, phases in self.phases.items()
+            if any(v in ("failed", "xpassed_strict") for v in phases.values())
+        )
+
+    def incomplete(self) -> bool:
+        """True when any selected test never reached teardown, so some tests did not run."""
+        return self.stopped or any("teardown" not in self.phases.get(nodeid, {}) for nodeid in self.expected)
+
+    def retryable(self, first_status: int) -> tuple[bool, str]:
+        failed = self.failed_nodeids()
+        if first_status != int(pytest.ExitCode.TESTS_FAILED) or not failed:
+            return False, STATUS_NOT_RETRYABLE
+        if self.problems or self.incomplete():
+            return False, STATUS_NOT_RETRYABLE
+        if len(failed) > RETRY_LIMIT:
+            return False, STATUS_TOO_MANY
+        return True, STATUS_RECOVERED
+
+
+def _retry_args(pytest_args: Sequence[str], positional: Sequence[str], scratch: Path) -> list[str]:
+    """Rebuild the first run's arguments for a serial run that cannot clobber its artifacts.
+
+    The first run alone supplies coverage, the coverage floor and the shadow JUnit file. Later
+    options win, so these redirect or switch off everything the first run owns, including
+    coverage switches that arrive through PYTEST_ADDOPTS.
+    """
+    args = list(pytest_args)
+    for value in reversed(list(positional)):
+        if value in args:
+            del args[len(args) - 1 - args[::-1].index(value)]
+    args.append(f"--junitxml={scratch / 'retry-junit.xml'}")
+    if importlib.util.find_spec("pytest_cov") is not None:
+        args.append("--no-cov")
+    if importlib.util.find_spec("xdist") is not None:
+        args.extend(["-n", "0"])
+    return args
+
+
+def _retry_env(scratch: Path) -> dict[str, str]:
+    env = {key: value for key, value in os.environ.items() if not key.startswith("COV_CORE_")}
+    env.pop("COVERAGE_PROCESS_START", None)
+    env["COVERAGE_FILE"] = str(scratch / ".coverage.retry")
+    return env
+
+
+# Fresh-process entry for the retry: an internal Python call, not a command line interface.
+RETRY_ENTRY = (
+    "import sys; sys.path.insert(0, sys.argv[1]); import ci_pytest_shard; "
+    "raise SystemExit(ci_pytest_shard.run_retry_child(sys.argv[2], sys.argv[3:]))"
+)
+
+
+def _run_retry(nodeids: list[str], retry_args: list[str], scratch: Path, timeout: float) -> dict[str, str]:
+    """Run exactly `nodeids` in a fresh pytest process; return an outcome for every one."""
+    results = scratch / "retry-results.json"
+    # Each node ID is its own argv item behind `--`; there is no shell and nothing is globbed.
+    command = [
+        sys.executable,
+        "-c",
+        RETRY_ENTRY,
+        str(Path(__file__).resolve().parent),
+        str(results),
+        *retry_args,
+        "--",
+        *nodeids,
+    ]
+    outcomes = {nodeid: OUTCOME_MISSING for nodeid in nodeids}
+    process = subprocess.Popen(command, env=_retry_env(scratch), start_new_session=True)  # noqa: S603
+    try:
+        process.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except OSError:
+            process.kill()
+        process.wait()
+        return {nodeid: OUTCOME_TIMEOUT for nodeid in nodeids}
+    try:
+        recorded = json.loads(results.read_text(encoding="utf-8"))
+        phases = recorded["phases"]
+        clean = not recorded["problems"] and not recorded["stopped"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return outcomes
+    for nodeid in nodeids:
+        seen = phases.get(nodeid)
+        if not isinstance(seen, dict) or not any(phase in seen for phase in PHASES):
+            continue
+        values = [seen.get(phase) for phase in PHASES]
+        if "failed" in values:
+            outcomes[nodeid] = OUTCOME_FAILED
+        elif values == ["passed", "passed", "passed"]:
+            outcomes[nodeid] = OUTCOME_PASSED if clean else OUTCOME_ERROR
+        elif any(value in ("xpassed", "xpassed_strict") for value in values):
+            outcomes[nodeid] = OUTCOME_XPASS
+        elif "xfailed" in values:
+            outcomes[nodeid] = OUTCOME_XFAIL
+        elif "skipped" in values:
+            outcomes[nodeid] = OUTCOME_SKIPPED
+    if set(phases) - set(nodeids):
+        # Something other than the requested tests ran, so the match was not exact.
+        outcomes = {nodeid: (OUTCOME_ERROR if value == OUTCOME_PASSED else value) for nodeid, value in outcomes.items()}
+    return outcomes
+
+
+def _write_report(path: Path, status: str, tests: list[dict[str, str]]) -> None:
+    payload: dict[str, Any] = {"status": status, "tests": tests}
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def _write_summary(status: str, shard: str, rows: list[dict[str, str]], failures: int) -> None:
+    target = os.environ.get("GITHUB_STEP_SUMMARY")
+    if not target:
+        return
+    title = _markdown_text(f"Shard {shard}: {status} ({failures} failed in the first run)")
+    lines = [f"## {SUMMARY_HEADING}", "", title, ""]
+    for row in rows[:SUMMARY_LIMIT]:
+        nodeid = _markdown_text(_clean_text(row["nodeid"], NODEID_LIMIT))
+        outcome = _markdown_text(row["retry_outcome"])
+        reason = _markdown_text(row["first_reason"])
+        lines.append(f"- {nodeid}: retry {outcome}. First failure: {reason}")
+    if len(rows) > SUMMARY_LIMIT:
+        lines.append(f"- and {len(rows) - SUMMARY_LIMIT} more")
+    with open(target, "a", encoding="utf-8") as handle:
+        handle.write("\n".join(lines) + "\n")
+
+
+def run_with_retry(
+    pytest_args: list[str], shard_args: list[str], report_path: Path, shard: str, timeout: float = RETRY_TIMEOUT_SECONDS
+) -> int:
+    recorder = OutcomeRecorder()
+    positional: list[str] = []
+
+    class _Args:
+        def pytest_configure(self, config: pytest.Config) -> None:
+            positional.extend(str(arg) for arg in config.args)
+
+    first_status = int(pytest.main([*shard_args, *pytest_args], plugins=[recorder, _Args()]))
+    if first_status == 0:
+        # A clean run produces no retry evidence at all, so nothing is uploaded.
+        return 0
+    failed = recorder.failed_nodeids()
+    eligible, status = recorder.retryable(first_status)
+    if eligible and any(nodeid.startswith("-") for nodeid in failed):
+        eligible, status = False, STATUS_NOT_RETRYABLE
+    outcomes: dict[str, str] = {}
+    if eligible:
+        print(f"CI retry: re-running {len(failed)} failed test(s) once in a fresh pytest process", flush=True)
+        with tempfile.TemporaryDirectory(prefix="ci-pytest-retry-") as scratch_dir:
+            scratch = Path(scratch_dir)
+            outcomes = _run_retry(failed, _retry_args(pytest_args, positional, scratch), scratch, timeout)
+        passed = all(outcomes[nodeid] == OUTCOME_PASSED for nodeid in failed)
+        status = STATUS_RECOVERED if passed else STATUS_RETRY_FAILED
+    rows = [
+        {
+            "nodeid": nodeid,
+            "first_reason": recorder.reasons.get(nodeid, ""),
+            "retry_outcome": outcomes.get(nodeid, OUTCOME_NOT_RETRIED),
+        }
+        for nodeid in failed
+    ]
+    result = 0 if status == STATUS_RECOVERED else first_status
+    try:
+        # The upload keys on this file: written only when a test was retried (or to carry an error).
+        if eligible:
+            _write_report(report_path, status, rows)
+        _write_summary(status, shard, rows, len(failed))
+    except OSError as exc:
+        print(f"warning: could not produce the retry report: {exc}", file=sys.stderr)
+        result = first_status
+        try:
+            _write_report(report_path, STATUS_REPORT_ERROR, rows if eligible else [])
+        except OSError as inner:
+            print(f"warning: could not write the retry error evidence: {inner}", file=sys.stderr)
+    print(f"CI retry: {status}", flush=True)
+    return result
+
+
+def run_retry_child(results_path: Path | str, pytest_args: list[str]) -> int:
+    recorder = OutcomeRecorder(results_path=Path(results_path))
+    return int(pytest.main(pytest_args, plugins=[recorder]))
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     arguments = list(sys.argv[1:] if argv is None else argv)
     if "--" in arguments:
@@ -125,6 +448,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--shard-index", type=int, required=True)
     parser.add_argument("--shard-count", type=int, required=True)
     parser.add_argument("--result-json", type=Path, help="Write shard selection and pytest outcome counts")
+    parser.add_argument(
+        "--retry-report",
+        nargs="?",
+        const=Path(REPORT_NAME),
+        type=Path,
+        help=f"Re-run 1-{RETRY_LIMIT} failed tests once in a fresh process; writes a JSON report (default {REPORT_NAME})"
+        " only when a test was retried",
+    )
     parsed = parser.parse_args(launcher_args)
     try:
         ShardPlugin(index=parsed.shard_index, count=parsed.shard_count)
@@ -142,6 +473,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     ]
     if parsed.result_json is not None:
         shard_args.append(f"--ci-shard-result-json={parsed.result_json.resolve()}")
+    # The flag alone is not enough: only pull requests and the merge queue retry.
+    if parsed.retry_report is not None and os.environ.get("GITHUB_EVENT_NAME") in RETRY_EVENTS:
+        return run_with_retry(
+            pytest_args,
+            shard_args,
+            parsed.retry_report.resolve(),
+            f"{parsed.shard_index + 1}/{parsed.shard_count}",
+        )
     return int(pytest.main([*shard_args, *pytest_args]))
 
 
