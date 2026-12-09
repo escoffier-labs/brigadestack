@@ -3681,6 +3681,37 @@ def test_work_import_triage_groups_pending_imports(tmp_path, monkeypatch, capsys
     assert payload["groups"]["slack"]["decision"][0]["text"] == "Check chat decision"
 
 
+def test_work_import_triage_limit_applies_per_source_group(tmp_path, capsys):
+    rows = [
+        {"id": "alpha-1", "source": "alpha", "kind": "task", "status": "pending", "text": "Alpha task one"},
+        {"id": "alpha-2", "source": "alpha", "kind": "task", "status": "pending", "text": "Alpha task two"},
+        {"id": "beta-1", "source": "beta", "kind": "task", "status": "pending", "text": "Beta task one"},
+        {"id": "beta-2", "source": "beta", "kind": "task", "status": "pending", "text": "Beta task two"},
+    ]
+    inbox = tmp_path / ".brigade" / "work" / "imports" / "inbox.jsonl"
+    inbox.parent.mkdir(parents=True)
+    inbox.write_text("\n".join(json.dumps(row) for row in rows) + "\n", encoding="utf-8")
+
+    argv = ["work", "import", "triage", "--target", str(tmp_path), "--limit", "1"]
+    assert cli.main(argv) == 0
+    out = capsys.readouterr().out
+    assert "pending_imports: 4" in out
+    assert "- alpha: 2" in out
+    assert "- beta: 2" in out
+    assert "alpha-1" in out
+    assert "alpha-2" not in out
+    assert "beta-1" in out
+    assert "beta-2" not in out
+    assert out.count("... 1 more") == 2
+
+    assert cli.main([*argv, "--json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["counts"]["total"] == 4
+    groups = payload["groups"]
+    assert sorted(item["id"] for item in groups["alpha"]["task"]) == ["alpha-1", "alpha-2"]
+    assert sorted(item["id"] for item in groups["beta"]["task"]) == ["beta-1", "beta-2"]
+
+
 def test_work_import_list_cli_filters_context_records(tmp_path, capsys):
     context = {"id": "context-1", "kind": "context", "status": "pending", "text": "Review imported context"}
     task = {"id": "task-1", "kind": "task", "status": "pending", "text": "Review pending task"}
