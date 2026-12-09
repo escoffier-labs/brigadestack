@@ -832,8 +832,7 @@ def test_sigterm_ends_fleet_serve_with_a_clean_exit(tmp_path):
                 assert proc.poll() is None and time.monotonic() < deadline, (
                     f"fleet serve not healthy: phase={phase} returncode={proc.poll()} "
                     f"health_attempts={attempts} last_health_error={type(exc).__name__}: {exc} "
-                    f"deadline_remaining={deadline - time.monotonic():.1f}s "
-                    f"exited_output_tail={(proc.stdout.read()[-400:] if proc.poll() is not None else '<still running>')!r}"
+                    f"deadline_remaining={deadline - time.monotonic():.1f}s"
                 )
                 time.sleep(0.1)
         phase = "post-SIGTERM shutdown"
@@ -841,8 +840,8 @@ def test_sigterm_ends_fleet_serve_with_a_clean_exit(tmp_path):
         try:
             out, _ = proc.communicate(timeout=30)
         except subprocess.TimeoutExpired as exc:
-            # Failure-only context; the original exception stays chained and the finally kills the process.
-            raise AssertionError(f"fleet serve ignored SIGTERM past the 30s deadline: phase={phase}") from exc
+            exc.add_note(f"phase={phase}: health check passed; shutdown exceeded {exc.timeout}s")
+            raise
     finally:
         if proc.poll() is None:
             proc.kill()

@@ -307,7 +307,9 @@ def _latch_diag(target: Path, stage: str, out: str) -> str:
     except Exception as exc:  # noqa: BLE001 - diagnostics must not mask the assertion
         recorded = f"unreadable: {type(exc).__name__}"
     try:
-        log_tail = envelope.log_path(target).read_text(encoding="utf-8")[-400:]
+        with envelope.log_path(target).open("rb") as log:
+            log.seek(max(0, log.seek(0, 2) - 400))
+            log_tail = log.read(400).decode("utf-8", errors="replace")
     except OSError:
         log_tail = "<no hook.log>"
     return f"stage={stage} envelope={out[:300]!r} recorded_state={recorded} hook_log_tail={log_tail!r}"
