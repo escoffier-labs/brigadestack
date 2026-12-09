@@ -163,19 +163,20 @@ def _fence_marker(line: str) -> tuple[str, int, str] | None:
 
 def _find_body(description: str) -> str | None:
     """Return the body of the one approved fence, None when there is none."""
-    lines = description.replace("\r\n", "\n").replace("\r", "\n").split("\n")
-    found: list[str] | None = None
+    lines = re.finditer(r"([^\r\n]*)(?:\r\n|\r|\n|$)", description)
+    found: str | None = None
     open_char: str | None = None
     open_len = 0
     approved = False
-    current: list[str] = []
-    for line in lines:
+    body_start = 0
+    for match in lines:
+        line = match[1]
         marker = _fence_marker(line)
         if open_char is None:
             if marker is None:
                 continue
             char, length, info = marker
-            if info.split(" ", 1)[0] == _FENCE_NAME or info == _FENCE_NAME:
+            if info.split(maxsplit=1)[:1] == [_FENCE_NAME]:
                 # Only an unindented, exact fence is approved. A lookalike is ambiguous, not a claim.
                 if line != f"```{_FENCE_NAME}" or char != "`" or length != 3:
                     _fail(_Reason.FENCE)
@@ -184,18 +185,18 @@ def _find_body(description: str) -> str | None:
                 approved = True
             else:
                 approved = False
-            open_char, open_len, current = char, length, []
+            open_char, open_len = char, length
+            body_start = match.end()
             continue
         closes = marker is not None and marker[0] == open_char and marker[1] >= open_len and marker[2] == ""
         if closes:
             if approved:
-                found = current
+                found = description[body_start : match.start()]
             open_char = None
             continue
-        current.append(line)
     if open_char is not None and approved:
         _fail(_Reason.UNTERMINATED_FENCE)
-    return None if found is None else "\n".join(found)
+    return found
 
 
 def _no_duplicates(pairs: list[tuple[str, Any]]) -> dict[str, Any]:

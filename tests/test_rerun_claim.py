@@ -74,7 +74,7 @@ def test_valid_claim_is_read_and_bound_to_head() -> None:
     assert claim.required_files == ("tests/test_a.py", "tests/test_b.py")
     assert claim.reused_from is None
     assert claim.test_outcomes == (12, 0, 0, 1, 0, 0, 0)
-    body = json.dumps(CLAIM, indent=2).encode()
+    body = json.dumps(CLAIM, indent=2).encode() + b"\n"
     assert result.snapshot.data == body
     assert (
         result.snapshot.digest
@@ -92,10 +92,15 @@ def test_snapshot_is_deterministic_and_head_bound() -> None:
     assert moved.snapshot.digest != first.snapshot.digest
 
 
-def test_crlf_description_gives_same_snapshot() -> None:
-    plain = cl._parse_description(_desc(), HEAD)
-    crlf = cl._parse_description(_desc().replace("\n", "\r\n"), HEAD)
-    assert crlf.snapshot == plain.snapshot
+def test_snapshot_preserves_original_line_endings() -> None:
+    digests = set()
+    for separator in ("\n", "\r\n", "\r"):
+        result = cl._parse_description(_desc().replace("\n", separator), HEAD)
+        assert result.snapshot is not None
+        expected = (json.dumps(CLAIM, indent=2) + "\n").replace("\n", separator)
+        assert result.snapshot.data == expected.encode()
+        digests.add(result.snapshot.digest)
+    assert len(digests) == 3
 
 
 def test_reused_from_and_py_set_and_env_strings_are_accepted() -> None:
@@ -128,6 +133,7 @@ def test_other_fences_around_the_claim_are_ignored() -> None:
 @pytest.mark.parametrize(
     "text",
     [
+        "```brigade-rerun-claim\textra\n{}\n```",
         "```brigade-rerun-claim extra\n{}\n```",
         " ```brigade-rerun-claim\n{}\n```",
         "~~~brigade-rerun-claim\n{}\n~~~",
@@ -136,6 +142,7 @@ def test_other_fences_around_the_claim_are_ignored() -> None:
 )
 def test_lookalike_fence_is_ambiguous(text: str) -> None:
     _reject(text, cl._Reason.FENCE)
+    _reject(_desc() + text, cl._Reason.FENCE)
 
 
 def test_two_approved_fences_are_ambiguous() -> None:

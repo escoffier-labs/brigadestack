@@ -1,8 +1,8 @@
-# Independent rerun claim
+# Independent re-run claim
 
 A pull request description can carry one claim about a verify run that the author did. This page shows how to write it and what the reader returns. The reader is an internal helper in `scripts/ci_rerun_claim.py`. It has no command line, writes no report and changes no check.
 
-Leaving the claim out is normal. A description with no claim reads as absent.
+Leaving the claim out is normal.
 
 ## Writing a claim
 
@@ -32,16 +32,12 @@ Every key except `reused_from` is required, and no other key is allowed. Each ke
 
 - `head` must equal the head commit the caller supplies.
 - `argv` and `required_files` are forward-slash paths relative to the repository root. Absolute paths, `~`, backslashes, drive letters and `..` are refused.
-- `inherited_test_env` takes `pythonpath_set` (true or false) and may add `py_set` (true only), `PYTEST_ADDOPTS` and `PYTEST_PLUGINS`. `pythonpath_set` is a presence flag only.
+- `inherited_test_env` takes `pythonpath_set` (true or false) and may add `py_set` (true only), `PYTEST_ADDOPTS` and `PYTEST_PLUGINS`. `pythonpath_set` is a presence flag only. The claim accepts printable ASCII for option and plugin values. A receipt containing tabs or Unicode in either value cannot be represented faithfully.
 - `test_outcomes` takes the seven counts and `no_tests_ran`, in the same shape a verify receipt records.
 
-## What the reader returns
+## How the reader handles the claim
 
-| Status | Meaning |
-| --- | --- |
-| absent | No description, or no approved fence. |
-| valid | One claim that fits the contract, with the exact body bytes and a digest of those bytes and the head. |
-| rejected | A closed reason code and, where it applies, the claim key it concerns. The description text is never repeated. |
+For a well-formed claim, the reader captures the exact bytes between the fence lines, including line endings, and binds them to the head commit. For an invalid claim, it records the reason and the affected key when known.
 
 ## Limits
 
