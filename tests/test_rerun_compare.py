@@ -1,0 +1,496 @@
+"""Tests for the private claim-versus-observation comparison in work_cmd.rerun_compare.
+
+Inputs are built in memory to match what verification.py writes. The only
+writer code used is the pure parsers for test outcomes and inherited environment.
+"""
+
+from __future__ import annotations
+
+import copy
+from typing import Any
+
+import pytest
+
+from brigade.work_cmd import rerun_compare as rc
+from brigade.work_cmd import verify_receipt_details
+
+TREE = "a" * 40
+OTHER_TREE = "b" * 40
+SNAPSHOT = "c" * 40
+ARGV = ["python3", "-m", "pytest", "tests/test_a.py", "tests/test_b.py"]
+PASSED = {
+    "passed": 12,
+    "failed": 0,
+    "errors": 0,
+    "skipped": 1,
+    "xfailed": 0,
+    "xpassed": 0,
+    "deselected": 0,
+    "no_tests_ran": False,
+}
+NO_TESTS = {**dict.fromkeys(rc._COUNT_KEYS, 0), "no_tests_ran": True}
+
+
+def _command(base_argv: list[str] | None = None, /, **over: Any) -> dict[str, Any]:
+    command: dict[str, Any] = {
+        "command": " ".join(base_argv or ARGV),
+        "env": [],
+        "status": "completed",
+        "exit_code": 0,
+        "argv": list(base_argv or ARGV),
+        "test_outcomes": dict(PASSED),
+    }
+    command.update(over)
+    return command
+
+
+def _receipt(run_id: str = "run-claim", commands: list[dict[str, Any]] | None = None, **over: Any) -> dict[str, Any]:
+    receipt: dict[str, Any] = {
+        "schema_version": 2,
+        "run_id": run_id,
+        "status": "completed",
+        "commands": commands if commands is not None else [_command()],
+        "tree_fingerprint": TREE,
+        "tree_stable": True,
+        "inherited_test_env": {"pythonpath_set": False},
+        "gating": {
+            "mode": "required_check",
+            "plan": {
+                "schema_version": 1,
+                "mode": "selective",
+                "snapshot_tree": SNAPSHOT,
+                "required_files": ["tests/test_b.py", "tests/test_a.py"],
+                "missing_files": [],
+                "run_argv": ARGV,
+            },
+        },
+    }
+    receipt.update(over)
+    return receipt
+
+
+def _observed(**over: Any) -> dict[str, Any]:
+    return _receipt(run_id="run-observed", **over)
+
+
+def _compare(claim: Any = None, observed: Any = None, *, ci: Any = 0, oi: Any = 0, source: Any = None):
+    claim = _receipt() if claim is None else claim
+    observed = _observed() if observed is None else observed
+    return rc._compare_invocation(claim, ci, observed, oi, claim_source=source)
+
+
+def _codes(result: rc._Comparison) -> set[rc._Code]:
+    return {blocker.code for blocker in result.blockers}
+
+
+def _mutated(base: dict[str, Any], mutate) -> dict[str, Any]:
+    copied = copy.deepcopy(base)
+    mutate(copied)
+    return copied
+
+
+def test_agreeing_pair_is_a_positive_match() -> None:
+    result = _compare()
+    assert result.comparable and result.matches
+    assert result.blockers == () and result.differences == ()
+
+
+def test_planned_files_compare_regardless_of_order() -> None:
+    observed = _mutated(
+        _observed(), lambda r: r["gating"]["plan"].update(required_files=["tests/test_a.py", "tests/test_b.py"])
+    )
+    assert _compare(observed=observed).matches
+
+
+def test_claim_without_a_plan_matches_without_planned_files() -> None:
+    claim = _receipt()
+    del claim["gating"]
+    observed = _observed()
+    del observed["gating"]
+    assert _compare(claim, observed).matches
+
+
+@pytest.mark.parametrize(
+    "observed_argv",
+    [
+        ["python3", "-m", "pytest", "tests/test_b.py", "tests/test_a.py"],
+        ["python3", "-m", "pytest", "tests/test_a.py"],
+        [*ARGV, "-k", "slow"],
+        ["python", "-m", "pytest", "tests/test_a.py", "tests/test_b.py"],
+    ],
+)
+def test_equal_counts_with_other_argv_do_not_match(observed_argv: list[str]) -> None:
+    observed = _observed(commands=[_command(observed_argv)])
+    result = _compare(observed=observed)
+    assert _codes(result) == {rc._Code.ARGV_MISMATCH}
+    assert not result.matches and not result.comparable
+
+
+def test_equal_counts_with_other_planned_files_do_not_match() -> None:
+    observed = _mutated(
+        _observed(), lambda r: r["gating"]["plan"].update(required_files=["tests/test_a.py", "tests/other.py"])
+    )
+    assert _codes(_compare(observed=observed)) == {rc._Code.PLAN_FILES_MISMATCH}
+
+
+def test_claimed_plan_needs_observed_plan() -> None:
+    observed = _observed()
+    del observed["gating"]
+    assert _codes(_compare(observed=observed)) == {rc._Code.SNAPSHOT_UNKNOWN, rc._Code.PLAN_FILES_UNKNOWN}
+
+
+def test_plan_error_and_malformed_plan_block() -> None:
+    errored = _mutated(_receipt(), lambda r: r["gating"]["plan"].update(mode="error"))
+    assert rc._Blocker(rc._Code.PLAN_UNUSABLE, rc._Party.CLAIM) in _compare(errored).blockers
+    malformed = _mutated(_receipt(), lambda r: r["gating"]["plan"].update(required_files="tests/test_a.py"))
+    assert rc._Blocker(rc._Code.MALFORMED, rc._Party.CLAIM) in _compare(malformed).blockers
+
+
+def test_wrong_tree_blocks() -> None:
+    result = _compare(observed=_observed(tree_fingerprint=OTHER_TREE))
+    assert _codes(result) == {rc._Code.TREE_MISMATCH}
+
+
+def test_wrong_snapshot_tree_blocks() -> None:
+    observed = _mutated(_observed(), lambda r: r["gating"]["plan"].update(snapshot_tree=OTHER_TREE))
+    assert _codes(_compare(observed=observed)) == {rc._Code.SNAPSHOT_MISMATCH}
+
+
+def test_observed_plan_without_snapshot_is_unknown_when_claim_has_one() -> None:
+    observed = _mutated(_observed(), lambda r: r["gating"]["plan"].update(snapshot_tree=None))
+    assert _codes(_compare(observed=observed)) == {rc._Code.SNAPSHOT_UNKNOWN}
+
+
+def test_claim_without_snapshot_does_not_require_one() -> None:
+    claim = _mutated(_receipt(), lambda r: r["gating"]["plan"].update(snapshot_tree=None))
+    assert _compare(claim).matches
+
+
+@pytest.mark.parametrize("field", ["tree_fingerprint"])
+def test_missing_or_malformed_tree_blocks(field: str) -> None:
+    missing = _receipt()
+    missing[field] = None
+    assert rc._Blocker(rc._Code.TREE_UNKNOWN, rc._Party.CLAIM) in _compare(missing).blockers
+    assert (
+        rc._Blocker(rc._Code.TREE_UNKNOWN, rc._Party.OBSERVED) in _compare(observed=_observed(**{field: None})).blockers
+    )
+    assert (
+        rc._Blocker(rc._Code.MALFORMED, rc._Party.OBSERVED) in _compare(observed=_observed(**{field: "HEAD"})).blockers
+    )
+    assert not _compare(_receipt(**{field: "A" * 40})).comparable
+
+
+def test_unstable_tree_blocks_either_side() -> None:
+    assert rc._Blocker(rc._Code.UNSTABLE_TREE, rc._Party.CLAIM) in _compare(_receipt(tree_stable=False)).blockers
+    assert (
+        rc._Blocker(rc._Code.UNSTABLE_TREE, rc._Party.OBSERVED)
+        in _compare(observed=_observed(tree_stable=False)).blockers
+    )
+    # A reused receipt records None because nothing ran, which is not instability.
+    assert _compare(_receipt(tree_stable=None)).matches
+
+
+def test_unknown_environment_blocks() -> None:
+    claim = _receipt()
+    del claim["inherited_test_env"]
+    assert _compare(claim).blockers == (rc._Blocker(rc._Code.ENV_UNKNOWN, rc._Party.CLAIM),)
+    observed = _observed()
+    del observed["inherited_test_env"]
+    assert _compare(observed=observed).blockers == (rc._Blocker(rc._Code.ENV_UNKNOWN, rc._Party.OBSERVED),)
+    no_inline = _receipt()
+    del no_inline["commands"][0]["env"]
+    assert _compare(no_inline).blockers == (rc._Blocker(rc._Code.ENV_UNKNOWN, rc._Party.CLAIM),)
+
+
+@pytest.mark.parametrize(
+    "claim_env, observed_env",
+    [
+        ({"pythonpath_set": False}, {"pythonpath_set": True}),
+        ({"pythonpath_set": False}, {"pythonpath_set": False, "py_set": True}),
+        ({"pythonpath_set": False}, {"pythonpath_set": False, "PYTEST_ADDOPTS": "-x"}),
+        ({"pythonpath_set": False, "PYTEST_ADDOPTS": "-x"}, {"pythonpath_set": False, "PYTEST_ADDOPTS": "-q"}),
+        ({"pythonpath_set": False, "PYTEST_PLUGINS": "a"}, {"pythonpath_set": False}),
+    ],
+)
+def test_incompatible_environment_blocks(claim_env: dict[str, Any], observed_env: dict[str, Any]) -> None:
+    result = _compare(_receipt(inherited_test_env=claim_env), _observed(inherited_test_env=observed_env))
+    assert _codes(result) == {rc._Code.ENV_INCOMPATIBLE}
+
+
+def test_absent_py_set_equals_false() -> None:
+    assert _compare(
+        _receipt(inherited_test_env={"pythonpath_set": False, "py_set": False}),
+        _observed(inherited_test_env={"pythonpath_set": False}),
+    ).matches
+
+
+def test_equal_values_cut_at_the_writer_limit_are_unknown() -> None:
+    cut = "x" * rc._ENV_VALUE_LIMIT
+    env = {"pythonpath_set": False, "PYTEST_ADDOPTS": cut}
+    assert _codes(_compare(_receipt(inherited_test_env=env), _observed(inherited_test_env=env))) == {
+        rc._Code.ENV_UNKNOWN
+    }
+    just_under = {"pythonpath_set": False, "PYTEST_ADDOPTS": cut[:-1]}
+    assert _compare(_receipt(inherited_test_env=just_under), _observed(inherited_test_env=just_under)).matches
+
+
+def test_inline_environment_names_must_agree() -> None:
+    claim = _receipt(commands=[_command(env=["A", "B"])])
+    assert _compare(claim, _observed(commands=[_command(env=["B", "A"])])).matches
+    assert _codes(_compare(claim, _observed(commands=[_command(env=["A"])]))) == {rc._Code.ENV_INCOMPATIBLE}
+
+
+@pytest.mark.parametrize(
+    "observed_command, differences",
+    [
+        (
+            _command(status="failed", exit_code=1, test_outcomes={**PASSED, "passed": 11, "failed": 1}),
+            [rc._Difference.STATUS, rc._Difference.EXIT_CODE, rc._Difference.TEST_OUTCOMES],
+        ),
+        (_command(test_outcomes={**PASSED, "passed": 13}), [rc._Difference.TEST_OUTCOMES]),
+        (_command(test_outcomes={**PASSED, "skipped": 0, "deselected": 1}), [rc._Difference.TEST_OUTCOMES]),
+        (_command(status="timed_out", exit_code=None), [rc._Difference.STATUS, rc._Difference.EXIT_CODE]),
+    ],
+)
+def test_differing_results_are_comparable_but_not_a_match(
+    observed_command: dict[str, Any], differences: list[rc._Difference]
+) -> None:
+    result = _compare(observed=_observed(commands=[observed_command]))
+    assert result.comparable and not result.matches
+    assert list(result.differences) == differences
+
+
+def test_a_claimed_failure_can_match_an_observed_failure() -> None:
+    failing = _command(status="failed", exit_code=1, test_outcomes={**PASSED, "passed": 11, "failed": 1})
+    assert _compare(_receipt(commands=[failing]), _observed(commands=[copy.deepcopy(failing)])).matches
+
+
+def test_blocked_pairs_report_no_differences() -> None:
+    observed = _observed(tree_fingerprint=OTHER_TREE, commands=[_command(status="failed", exit_code=1)])
+    result = _compare(observed=observed)
+    assert not result.comparable and result.differences == ()
+
+
+def test_absent_claim_or_observation() -> None:
+    assert _compare(_receipt(commands=[])).blockers == (rc._Blocker(rc._Code.ABSENT, rc._Party.CLAIM),)
+    assert _compare(ci=1).blockers == (rc._Blocker(rc._Code.ABSENT, rc._Party.CLAIM),)
+    assert _compare(ci=-1).blockers == (rc._Blocker(rc._Code.ABSENT, rc._Party.CLAIM),)
+    assert _compare(ci=True).blockers == (rc._Blocker(rc._Code.ABSENT, rc._Party.CLAIM),)
+    assert _compare(oi=3).blockers == (rc._Blocker(rc._Code.ABSENT, rc._Party.OBSERVED),)
+    assert rc._compare_invocation(None, 0, _observed(), 0).blockers == (rc._Blocker(rc._Code.ABSENT, rc._Party.CLAIM),)
+    assert rc._compare_invocation(_receipt(), 0, None, 0).blockers == (
+        rc._Blocker(rc._Code.ABSENT, rc._Party.OBSERVED),
+    )
+
+
+def test_duplicate_argv_in_either_receipt_is_ambiguous() -> None:
+    twice = [_command(), _command()]
+    assert _codes(_compare(_receipt(commands=twice))) == {rc._Code.AMBIGUOUS_PAIR}
+    assert _codes(_compare(observed=_observed(commands=twice))) == {rc._Code.AMBIGUOUS_PAIR}
+    other = _receipt(commands=[_command(["python3", "-m", "pytest", "tests/test_c.py"]), _command()])
+    assert _compare(other, ci=1).matches
+
+
+def test_other_command_in_the_receipt_is_ignored() -> None:
+    claim = _receipt(commands=[_command(["ruff", "check", "."], test_outcomes=None), _command()])
+    assert _compare(claim, ci=1).matches
+
+
+@pytest.mark.parametrize("status", ["rejected", "busy", "interrupted"])
+def test_commands_that_never_ran_block(status: str) -> None:
+    command = {"command": "x", "env": [], "status": status, "exit_code": 2, "test_outcomes": None}
+    assert rc._Blocker(rc._Code.NOT_EXECUTED, rc._Party.CLAIM) in _compare(_receipt(commands=[command])).blockers
+    assert (
+        rc._Blocker(rc._Code.NOT_EXECUTED, rc._Party.OBSERVED)
+        in _compare(observed=_observed(commands=[command])).blockers
+    )
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    [
+        {"status": "weird"},
+        {"status": "completed", "exit_code": 1},
+        {"status": "completed", "exit_code": None},
+        {"status": "completed", "exit_code": True},
+        {"status": "failed", "exit_code": 0},
+        {"status": "timed_out", "exit_code": 1},
+        {"argv": []},
+        {"argv": "pytest"},
+        {"argv": ["pytest", 1]},
+        {"env": "A"},
+        {"test_outcomes": "12 passed"},
+        {"test_outcomes": {**PASSED, "passed": -1}},
+        {"test_outcomes": {**PASSED, "passed": True}},
+        {"test_outcomes": {**PASSED, "no_tests_ran": True}},
+        {"test_outcomes": {**NO_TESTS, "passed": 1}},
+        {"test_outcomes": {k: v for k, v in PASSED.items() if k != "xfailed"}},
+    ],
+)
+def test_malformed_command_evidence_never_matches(mutation: dict[str, Any]) -> None:
+    result = _compare(_receipt(commands=[_command(**mutation)]), _observed(commands=[_command(**mutation)]))
+    assert not result.comparable and not result.matches
+    assert result.blockers
+
+
+def test_missing_test_outcomes_never_matches() -> None:
+    command = _command(test_outcomes=None)
+    result = _compare(_receipt(commands=[command]), _observed(commands=[copy.deepcopy(command)]))
+    assert _codes(result) == {rc._Code.OUTCOMES_MISSING}
+    only_observed = _compare(observed=_observed(commands=[command]))
+    assert only_observed.blockers == (rc._Blocker(rc._Code.OUTCOMES_MISSING, rc._Party.OBSERVED),)
+
+
+def test_two_runs_that_ran_nothing_do_not_match() -> None:
+    command = _command(test_outcomes=dict(NO_TESTS))
+    result = _compare(_receipt(commands=[command]), _observed(commands=[copy.deepcopy(command)]))
+    assert _codes(result) == {rc._Code.NO_MEANINGFUL_OUTCOMES}
+
+
+def test_one_side_running_nothing_is_a_difference_not_a_blocker() -> None:
+    result = _compare(observed=_observed(commands=[_command(test_outcomes=dict(NO_TESTS))]))
+    assert result.comparable and result.differences == (rc._Difference.TEST_OUTCOMES,)
+
+
+def test_bookkeeping_error_blocks() -> None:
+    assert rc._Blocker(rc._Code.MALFORMED, rc._Party.CLAIM) in _compare(_receipt(bookkeeping_error=True)).blockers
+
+
+# Reuse.
+
+
+def _reused(source: dict[str, Any], run_id: str = "run-reuse", **over: Any) -> dict[str, Any]:
+    receipt = copy.deepcopy(source)
+    receipt.update(run_id=run_id, reused_from=source["run_id"], tree_stable=None)
+    receipt.update(over)
+    return receipt
+
+
+def test_reused_claim_without_a_source_is_unresolved() -> None:
+    source = _receipt()
+    reused = _reused(source)
+    assert _compare(reused).blockers == (rc._Blocker(rc._Code.REUSE_UNRESOLVED, rc._Party.CLAIM),)
+    assert _compare(_receipt(reused_from=""), source=source).blockers == (
+        rc._Blocker(rc._Code.REUSE_UNRESOLVED, rc._Party.CLAIM),
+    )
+    assert _compare(_receipt(reused_from=7), source=source).blockers
+
+
+def test_reused_claim_resolves_through_its_source() -> None:
+    source = _receipt()
+    assert _compare(_reused(source), source=source).matches
+
+
+def test_reused_claim_compares_against_the_source_run_result() -> None:
+    source = _receipt(commands=[_command(status="failed", exit_code=1)])
+    result = _compare(_reused(source), source=source)
+    assert result.comparable and rc._Difference.STATUS in result.differences
+
+
+@pytest.mark.parametrize(
+    "mutate",
+    [
+        lambda s: s.update(run_id="run-other"),
+        lambda s: s.update(tree_fingerprint=OTHER_TREE),
+        lambda s: s["commands"][0].update(exit_code=1, status="failed"),
+        lambda s: s.update(reused_from="run-earlier"),
+    ],
+)
+def test_reuse_with_a_source_that_does_not_fit_stays_unresolved(mutate) -> None:
+    source = _receipt()
+    reused = _reused(source)
+    bad_source = _mutated(source, mutate)
+    assert _compare(reused, source=bad_source).blockers == (rc._Blocker(rc._Code.REUSE_UNRESOLVED, rc._Party.CLAIM),)
+
+
+def test_reuse_with_a_non_mapping_source_stays_unresolved() -> None:
+    assert _compare(_reused(_receipt()), source="run-claim").blockers
+
+
+def test_reuse_alone_is_not_an_observation() -> None:
+    source = _receipt()
+    reused_observation = _observed(reused_from="run-claim")
+    assert rc._Blocker(rc._Code.NOT_FRESH, rc._Party.OBSERVED) in _compare(source, reused_observation).blockers
+    # Even a reused receipt whose content agrees perfectly is not a second observation.
+    assert not _compare(source, _reused(source, run_id="run-observed")).matches
+
+
+def test_the_claims_own_run_is_not_an_observation() -> None:
+    source = _receipt()
+    assert rc._Blocker(rc._Code.NOT_FRESH, rc._Party.OBSERVED) in _compare(source, copy.deepcopy(source)).blockers
+    reused = _reused(source)
+    assert (
+        rc._Blocker(rc._Code.NOT_FRESH, rc._Party.OBSERVED)
+        in _compare(reused, copy.deepcopy(source), source=source).blockers
+    )
+    assert (
+        rc._Blocker(rc._Code.NOT_FRESH, rc._Party.OBSERVED)
+        in _compare(reused, copy.deepcopy(reused), source=source).blockers
+    )
+
+
+def test_an_observation_must_name_its_run() -> None:
+    observed = _observed()
+    del observed["run_id"]
+    assert rc._Blocker(rc._Code.NOT_FRESH, rc._Party.OBSERVED) in _compare(observed=observed).blockers
+
+
+# Never raises, and alignment with the writer.
+
+
+@pytest.mark.parametrize(
+    "junk",
+    [None, 0, "x", [], {}, [None], {"commands": None}, {"commands": [1]}, {"commands": [{}]}, {"commands": [[]]}],
+)
+def test_junk_input_never_raises_or_matches(junk: Any) -> None:
+    for claim, observed in ((junk, _observed()), (_receipt(), junk), (junk, junk)):
+        for index in (0, "0", None, -1):
+            result = rc._compare_invocation(claim, index, observed, index, claim_source=junk)
+            assert not result.matches and result.blockers
+
+
+def test_written_shapes_round_trip_into_a_match() -> None:
+    stdout = "collected 13 items\n\n============ 12 passed, 1 skipped in 3.20s ============\n"
+    outcomes = verify_receipt_details.pytest_outcomes(stdout)
+    assert outcomes is not None and set(outcomes) == {*rc._COUNT_KEYS, "no_tests_ran"}
+    env = verify_receipt_details.inherited_test_env({"PYTEST_ADDOPTS": "-p no:cacheprovider", "PYTHONPATH": "/x"})
+    command = _command(test_outcomes=outcomes)
+    claim = _receipt(commands=[command], inherited_test_env=env)
+    observed = _observed(commands=[copy.deepcopy(command)], inherited_test_env=copy.deepcopy(env))
+    assert _compare(claim, observed).matches
+    assert _compare(
+        claim, _observed(commands=[copy.deepcopy(command)], inherited_test_env={"pythonpath_set": False})
+    ).blockers
+
+
+def test_writer_outcome_parser_agrees_with_the_no_tests_rule() -> None:
+    for stdout in (
+        "no tests ran in 0.01s\n",
+        "=== 3 passed in 0.1s ===\n",
+        "=== 1 skipped in 0.1s ===\n",
+        "=== 2 deselected in 0.1s ===\n",
+    ):
+        outcomes = verify_receipt_details.pytest_outcomes(stdout)
+        assert outcomes is not None
+        assert rc._read_outcomes(outcomes)[1] is False, stdout
+
+
+def test_env_limit_matches_the_writer() -> None:
+    assert rc._ENV_VALUE_LIMIT == verify_receipt_details._ENV_VALUE_LIMIT
+    long_value = "y" * (rc._ENV_VALUE_LIMIT + 50)
+    written = verify_receipt_details.inherited_test_env({"PYTEST_ADDOPTS": long_value})
+    assert len(written["PYTEST_ADDOPTS"]) == rc._ENV_VALUE_LIMIT
+    env = _receipt(inherited_test_env=written)
+    assert _codes(_compare(env, _observed(inherited_test_env=copy.deepcopy(written)))) == {rc._Code.ENV_UNKNOWN}
+
+
+def test_status_vocabulary_covers_what_the_writer_can_record() -> None:
+    # verification.py records these command statuses. "interrupted" and "rejected" never ran to completion.
+    assert set(rc._RUN_STATUSES) | set(rc._NOT_RUN_STATUSES) == {
+        "completed",
+        "failed",
+        "timed_out",
+        "busy",
+        "rejected",
+        "interrupted",
+    }
