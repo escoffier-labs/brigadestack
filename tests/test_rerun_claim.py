@@ -16,8 +16,8 @@ from brigade.work_cmd import rerun_compare as rc
 from scripts import ci_rerun_claim as cl
 
 HEAD = "c" * 40
-# Assembled so no literal home path sits in the file.
-HOME_DIR = "/" + "home" + "/someone"
+# A generic absolute path: the claim must refuse absolute paths of any kind.
+ABSOLUTE_FIXTURE_ROOT = "/example-fixture"
 TREE = "a" * 40
 OUTCOMES = {
     "passed": 12,
@@ -280,7 +280,7 @@ def test_zero_tests_flag_must_agree() -> None:
     "path",
     [
         "/etc/passwd",
-        HOME_DIR + "/repo/tests/a.py",
+        ABSOLUTE_FIXTURE_ROOT + "/repo/tests/a.py",
         "~/tests/a.py",
         "C:/work/a.py",
         "c:\\work\\a.py",
@@ -303,7 +303,7 @@ def test_nonportable_or_private_required_files(path: str) -> None:
     [
         "/usr/bin/python3",
         "~/x.py",
-        "--rootdir=" + HOME_DIR,
+        "--rootdir=" + ABSOLUTE_FIXTURE_ROOT,
         "--basetemp=~/t",
         "../tests/a.py",
         "tests/../a.py",
@@ -378,7 +378,7 @@ def test_lone_surrogate_is_rejected() -> None:
 
 
 def test_rejections_never_echo_description_text() -> None:
-    secret = HOME_DIR + "/very-private-checkout"
+    secret = ABSOLUTE_FIXTURE_ROOT + "/very-private-checkout"
     result = cl._parse_description(_desc(_claim(required_files=[secret])), HEAD)
     assert result.status is cl._Status.REJECTED
     assert secret not in repr(result)
