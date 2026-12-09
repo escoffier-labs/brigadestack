@@ -1604,7 +1604,7 @@ def _fake_proc(
 
 
 def _exempted_access(monkeypatch, tmp_path, *, exempt_exe, holder_exe, bindings="{}", euid=0, **proc_kwargs):
-    server = _http_listener(lambda _path, _headers: PAGE)
+    server = _http_listener(lambda _path, _headers: PAGE, avoid_ports={34293, 45045, 34717})
     port = server.server_address[1]
     try:
         result = _access(
@@ -1749,7 +1749,7 @@ def test_access_refuses_an_exemption_when_a_co_holder_fd_table_is_unreadable(mon
     # Another account's process: its whole fd directory is unreadable.
     app = _program(tmp_path)
     proc = None
-    server = _http_listener(lambda _path, _headers: PAGE)
+    server = _http_listener(lambda _path, _headers: PAGE, avoid_ports={34293, 45045, 34717})
     port = server.server_address[1]
     try:
         proc = _fake_proc(tmp_path, port, holder_exe=app, co_holder={"exe": app, **CO_HOLDER})
