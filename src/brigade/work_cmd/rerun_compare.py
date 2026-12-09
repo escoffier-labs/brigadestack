@@ -25,19 +25,39 @@ pair with no differences. Equal test counts never match on their own.
 
 Limits, kept here on purpose:
 
-* The writer records inline environment assignments as names only. Their values
-  cannot be compared, so ``X=1 cmd`` and ``X=2 cmd`` look alike.
+* The writer records inline environment assignments as names only. Values are
+  not comparable, so a pair whose inline names include one that can change test
+  selection (``PYTEST_*``, ``PYTHON*``, ``PY``) is declined as unverifiable.
+  Other inline names still agree by name alone, so ``X=1 cmd`` and ``X=2 cmd``
+  look alike.
 * The writer records no interpreter version or operating system. Only the
   ``inherited_test_env`` facts stand in for "the environment".
 * ``PYTEST_ADDOPTS`` and ``PYTEST_PLUGINS`` are cut at 2048 characters by the
   writer. Two equal values at the cut cannot be shown equal, so they are unknown.
-* ``argv_file_hashes`` is not read. File evidence is the plan's
-  ``required_files`` list, and only when the claim carries a plan.
-* A claim without a plan compares no planned files, and a plan with
-  ``missing_files`` is not treated as a problem with the claim.
+* ``argv_file_hashes`` is required on both sides and must be equal once keys are
+  made relative to each receipt's ``target``. A key outside the target stays
+  absolute. A missing hash map (the writer refused to hash) is unknown. Selectors
+  that name no existing file, such as node ids, are not hashed, so argv equality
+  alone carries them.
+* The writer stamps a failed or incomplete run with a ``not_checked`` plan that
+  names no files. A plan speaks about required files only in ``selective`` or
+  ``ci_required`` mode, so a pass observed against a failure still compares on
+  argv, file hashes and environment. Planned files are compared when both sides
+  have them, and a plan on one side only is unknown.
+* ``missing_files`` in a plan is not treated as a problem with the claim.
+* An executed claim or observation needs a nonblank ``run_id`` and
+  ``tree_stable`` true. A reuse envelope records ``tree_stable`` None, so it is
+  only ever a link in a chain. The executed original must be reached.
+* Reuse chains resolve through caller-supplied receipts, at most 16 hops, by
+  exact ``reused_from`` to ``run_id``. Each hop must share tree, commands,
+  planned commands, argv file hashes and inherited environment. A cycle, a
+  missing or duplicated source run id, or a link that does not fit refuses.
+* A command whose test outcomes were not parsed has none to compare. A
+  differing status or exit code is still reported. Equal status with no outcomes
+  blocks.
 * Test outcomes are pytest summary counts. Equal counts can come from different
-  tests, which is why argv, environment and planned files must also agree.
-* Reuse is resolved one hop only, from a source receipt the caller supplies.
+  tests, which is why argv, file hashes, environment and planned files must also
+  agree.
 """
 
 from __future__ import annotations
@@ -45,6 +65,7 @@ from __future__ import annotations
 import enum
 import re
 from dataclasses import dataclass
+from pathlib import PurePath
 from typing import Any, Mapping, NamedTuple
 
 # Mirrors verify_receipt_details._ENV_VALUE_LIMIT, which the writer applies.
@@ -55,6 +76,10 @@ _RAN_KEYS = ("passed", "failed", "errors", "skipped", "xfailed", "xpassed")
 _RUN_STATUSES = ("completed", "failed", "timed_out")
 _NOT_RUN_STATUSES = ("rejected", "busy", "interrupted")
 _PLAN_MODES = ("selective", "ci_required", "unconfigured", "not_checked")
+# Plan modes that name the files a run was required to cover.
+_PLAN_FILE_MODES = ("selective", "ci_required")
+_SHA256 = re.compile(r"[0-9a-f]{64}")
+_MAX_REUSE_HOPS = 16
 
 
 class _Party(enum.Enum):
@@ -78,6 +103,11 @@ class _Code(enum.Enum):
     PLAN_UNUSABLE = "plan_unusable"
     PLAN_FILES_UNKNOWN = "plan_files_unknown"
     PLAN_FILES_MISMATCH = "plan_files_mismatch"
+    ARGV_FILES_UNKNOWN = "argv_files_unknown"
+    ARGV_FILES_MISMATCH = "argv_files_mismatch"
+    INLINE_ENV_UNVERIFIABLE = "inline_env_unverifiable"
+    RUN_ID_UNKNOWN = "run_id_unknown"
+    STABILITY_UNKNOWN = "stability_unknown"
     REUSE_UNRESOLVED = "reuse_unresolved"
     NOT_FRESH = "not_fresh"
     OUTCOMES_MISSING = "outcomes_missing"
@@ -119,6 +149,7 @@ class _Env:
 
 @dataclass(frozen=True)
 class _Plan:
+    mode: str
     snapshot_tree: str | None
     required_files: tuple[str, ...]
 
@@ -136,6 +167,7 @@ class _Side:
     tree: str | None = None
     argv: tuple[str, ...] | None = None
     inline_env: tuple[str, ...] | None = None
+    files: dict[str, str] | None = None
     env: _Env | None = None
     plan: _Plan | None = None
     status: str | None = None
@@ -197,7 +229,39 @@ def _read_plan(gating: object) -> tuple[_Plan | None, _Code | None]:
     snapshot_ok = snapshot is None or (isinstance(snapshot, str) and _TREE.fullmatch(snapshot) is not None)
     if plan.get("mode") not in _PLAN_MODES or not snapshot_ok or files is None:
         return None, _Code.MALFORMED
-    return _Plan(snapshot, tuple(sorted(files))), None
+    return _Plan(plan["mode"], snapshot, tuple(sorted(files))), None
+
+
+def _selects_tests(name: str) -> bool:
+    """Whether an inline assignment of this name can change which tests pytest runs."""
+    upper = name.upper()
+    return upper == "PY" or upper.startswith(("PYTEST_", "PYTHON"))
+
+
+def _read_files(receipt: Mapping[str, Any]) -> tuple[dict[str, str] | None, bool]:
+    """Return argv file hashes keyed by path relative to the receipt's target, and whether they were malformed.
+
+    The writer stores absolute paths. Paths outside the target stay absolute, so
+    they only agree across machines when the files sit at the same place.
+    """
+    raw = receipt.get("argv_file_hashes")
+    if raw is None:
+        return None, False
+    if not isinstance(raw, Mapping) or not all(
+        isinstance(key, str) and isinstance(value, str) and _SHA256.fullmatch(value) for key, value in raw.items()
+    ):
+        return None, True
+    target = receipt.get("target")
+    files: dict[str, str] = {}
+    for key, value in raw.items():
+        name = key
+        if isinstance(target, str) and target.strip():
+            try:
+                name = PurePath(key).relative_to(PurePath(target)).as_posix()
+            except ValueError:
+                pass
+        files[name] = value
+    return files, False
 
 
 def _read_side(receipt: object, index: object) -> tuple[_Side | None, list[_Code]]:
@@ -219,16 +283,24 @@ def _read_side(receipt: object, index: object) -> tuple[_Side | None, list[_Code
             codes.append(code)
 
     side = _Side()
-    for key in ("run_id", "reused_from"):
-        value = receipt.get(key)
-        if value is not None and not isinstance(value, str):
-            add(_Code.MALFORMED)
-        else:
-            setattr(side, key, value)
+    run_id = receipt.get("run_id")
+    if isinstance(run_id, str) and run_id.strip():
+        side.run_id = run_id.strip()
+    else:
+        add(_Code.RUN_ID_UNKNOWN)
+    reused_from = receipt.get("reused_from")
+    if reused_from is not None and not isinstance(reused_from, str):
+        add(_Code.MALFORMED)
+    else:
+        side.reused_from = reused_from
     if receipt.get("bookkeeping_error"):
         add(_Code.MALFORMED)
-    if receipt.get("tree_stable") is False:
+    # Only a run that executed and saw its tree unchanged supports a claim. A reuse envelope records None.
+    stable = receipt.get("tree_stable")
+    if stable is False:
         add(_Code.UNSTABLE_TREE)
+    elif stable is not True:
+        add(_Code.STABILITY_UNKNOWN)
 
     tree = receipt.get("tree_fingerprint")
     if tree is None:
@@ -273,6 +345,17 @@ def _read_side(receipt: object, index: object) -> tuple[_Side | None, list[_Code
     else:
         side.inline_env = tuple(sorted(names))
 
+    # Inline values are not recorded, so a name that can change which tests run cannot be shown equal.
+    if side.inline_env is not None and any(_selects_tests(name) for name in side.inline_env):
+        add(_Code.INLINE_ENV_UNVERIFIABLE)
+
+    files, files_bad = _read_files(receipt)
+    if files_bad:
+        add(_Code.MALFORMED)
+    elif files is None:
+        add(_Code.ARGV_FILES_UNKNOWN)
+    side.files = files
+
     env, env_bad = _read_env(receipt.get("inherited_test_env"))
     if env_bad:
         add(_Code.MALFORMED)
@@ -314,22 +397,55 @@ def _shares_argv(receipt: object, index: int) -> bool:
     )
 
 
-def _resolve_reuse(receipt: Mapping[str, Any], source: object) -> Mapping[str, Any] | None:
-    """Return the receipt whose run produced the claim, or None when a reused claim has no usable source."""
-    reused = receipt.get("reused_from")
-    if reused is None:
-        return receipt
-    if not isinstance(reused, str) or not reused or not isinstance(source, Mapping):
-        return None
-    # One hop only. A source that was itself reused executed nothing either.
-    if source.get("run_id") != reused or source.get("reused_from") is not None:
-        return None
-    if source.get("tree_fingerprint") != receipt.get("tree_fingerprint"):
-        return None
-    # The writer copies the source's commands verbatim into the reused receipt.
-    if receipt.get("commands") != source.get("commands"):
-        return None
-    return source
+def _resolve_claim(receipt: Mapping[str, Any], sources: object) -> tuple[Mapping[str, Any] | None, set[str]]:
+    """Follow ``reused_from`` through caller-supplied receipts to the run that executed the claim.
+
+    Returns the executed receipt (or None when the chain cannot be proven) and the
+    run ids met on the way. Every hop must name its source exactly, share its
+    tree, commands, planned commands, argv file hashes and inherited environment,
+    and the traversal is bounded. A missing, duplicated or cyclic link refuses.
+    """
+    by_id: dict[str, Mapping[str, Any]] = {}
+    ambiguous: set[str] = set()
+    for item in sources if isinstance(sources, (list, tuple)) else ():
+        run_id = item.get("run_id") if isinstance(item, Mapping) else None
+        if isinstance(run_id, str):
+            if run_id in by_id:
+                ambiguous.add(run_id)
+            by_id[run_id] = item
+    ids: set[str] = set()
+    current = receipt
+    for _ in range(_MAX_REUSE_HOPS + 1):
+        run_id = current.get("run_id")
+        if isinstance(run_id, str) and run_id.strip():
+            if run_id.strip() in ids:
+                return None, ids
+            ids.add(run_id.strip())
+        reused = current.get("reused_from")
+        if reused is None:
+            return current, ids
+        # A reuse envelope executed nothing: its run id is its own and its stability was not observed.
+        if not isinstance(run_id, str) or not run_id.strip():
+            return None, ids
+        if current.get("status") != "completed" or current.get("tree_stable") is not None:
+            return None, ids
+        if not isinstance(reused, str) or not reused.strip() or reused in ambiguous or reused not in by_id:
+            return None, ids
+        source = by_id[reused]
+        tree = current.get("tree_fingerprint")
+        linked = (
+            isinstance(tree, str)
+            and source.get("tree_fingerprint") == tree
+            and source.get("status") == "completed"
+            and current.get("commands") == source.get("commands")
+            and current.get("planned_commands") == source.get("planned_commands")
+            and current.get("inherited_test_env") == source.get("inherited_test_env")
+            and current.get("argv_file_hashes") == source.get("argv_file_hashes", {})
+        )
+        if not linked:
+            return None, ids
+        current = source
+    return None, ids
 
 
 def _compare_invocation(
@@ -338,12 +454,13 @@ def _compare_invocation(
     observed_receipt: object,
     observed_index: object,
     *,
-    claim_source: object = None,
+    claim_sources: object = (),
 ) -> _Comparison:
     """Compare ``claim_receipt["commands"][claim_index]`` with one independent observation.
 
-    ``claim_source`` is the receipt named by ``reused_from`` when the claim was
-    reused, and is read for nothing else. Odd input produces blockers, never an exception.
+    ``claim_sources`` is a sequence of receipts the claim may have been reused
+    from, directly or through earlier reuses. It is read for nothing else. Odd
+    input produces blockers, never an exception.
     """
     blockers: list[_Blocker] = []
 
@@ -358,27 +475,31 @@ def _compare_invocation(
     source_receipt: object = claim_receipt
     own_run_ids: set[str] = set()
     if isinstance(claim_receipt, Mapping):
-        if isinstance(claim_receipt.get("run_id"), str):
-            own_run_ids.add(claim_receipt["run_id"])
-        resolved = _resolve_reuse(claim_receipt, claim_source)
+        resolved, own_run_ids = _resolve_claim(claim_receipt, claim_sources)
         if resolved is None:
             block(_Code.REUSE_UNRESOLVED, _Party.CLAIM)
             return done()
         source_receipt = resolved
-        if isinstance(resolved.get("run_id"), str):
-            own_run_ids.add(resolved["run_id"])
 
     claim, claim_codes = _read_side(source_receipt, claim_index)
     observed, observed_codes = _read_side(observed_receipt, observed_index)
+    # A command with no parsed test outcome can still differ in status. Decide that after the rest.
+    outcomes_missing = [
+        party
+        for party, codes in ((_Party.CLAIM, claim_codes), (_Party.OBSERVED, observed_codes))
+        if _Code.OUTCOMES_MISSING in codes
+    ]
     for code in claim_codes:
-        block(code, _Party.CLAIM)
+        if code is not _Code.OUTCOMES_MISSING:
+            block(code, _Party.CLAIM)
     for code in observed_codes:
-        block(code, _Party.OBSERVED)
+        if code is not _Code.OUTCOMES_MISSING:
+            block(code, _Party.OBSERVED)
     if claim is None or observed is None:
         return done()
 
-    # Reuse is never an observation. The observed run must name itself, have executed, and not be the claim's run.
-    if observed.reused_from is not None or observed.run_id is None or observed.run_id in own_run_ids:
+    # Reuse is never an observation. The observed run must have executed and not be the claim's run or one it reused.
+    if observed.reused_from is not None or (observed.run_id is not None and observed.run_id in own_run_ids):
         block(_Code.NOT_FRESH, _Party.OBSERVED)
 
     if claim.argv is not None and observed.argv is not None:
@@ -387,20 +508,31 @@ def _compare_invocation(
         elif _shares_argv(source_receipt, claim_index) or _shares_argv(observed_receipt, observed_index):  # type: ignore[arg-type]
             block(_Code.AMBIGUOUS_PAIR)
 
-    # A reused receipt's own tree equals its source's (checked while resolving), so one comparison covers both.
+    # The chain was linked on one tree while resolving, so one comparison covers the envelope and the original.
     if claim.tree is not None and observed.tree is not None and claim.tree != observed.tree:
         block(_Code.TREE_MISMATCH)
 
-    if claim.plan is not None:
-        if claim.plan.snapshot_tree is not None:
-            if observed.plan is None or observed.plan.snapshot_tree is None:
-                block(_Code.SNAPSHOT_UNKNOWN)
-            elif observed.plan.snapshot_tree != claim.plan.snapshot_tree:
-                block(_Code.SNAPSHOT_MISMATCH)
-        if observed.plan is None:
-            block(_Code.PLAN_FILES_UNKNOWN)
-        elif observed.plan.required_files != claim.plan.required_files:
-            block(_Code.PLAN_FILES_MISMATCH)
+    # Files named by argv (selectors, -c config) are the selection evidence, hashed by the writer.
+    if claim.files is not None and observed.files is not None and claim.files != observed.files:
+        block(_Code.ARGV_FILES_MISMATCH)
+
+    # A failed run stamps a not_checked plan with no files, so a plan only speaks when it names files.
+    # The argv and its file hashes carry the selection then. One side having no plan at all is not that case.
+    if (claim.plan is None) != (observed.plan is None):
+        block(_Code.PLAN_FILES_UNKNOWN)
+    if claim.plan is not None and claim.plan.snapshot_tree is not None:
+        if observed.plan is None or observed.plan.snapshot_tree is None:
+            block(_Code.SNAPSHOT_UNKNOWN)
+        elif observed.plan.snapshot_tree != claim.plan.snapshot_tree:
+            block(_Code.SNAPSHOT_MISMATCH)
+    if (
+        claim.plan is not None
+        and observed.plan is not None
+        and claim.plan.mode in _PLAN_FILE_MODES
+        and observed.plan.mode in _PLAN_FILE_MODES
+        and claim.plan.required_files != observed.plan.required_files
+    ):
+        block(_Code.PLAN_FILES_MISMATCH)
 
     if claim.inline_env is not None and observed.inline_env is not None and claim.inline_env != observed.inline_env:
         block(_Code.ENV_INCOMPATIBLE)
@@ -421,6 +553,12 @@ def _compare_invocation(
         differences.append(_Difference.STATUS)
     if claim.exit_code != observed.exit_code:
         differences.append(_Difference.EXIT_CODE)
-    if claim.outcomes != observed.outcomes:
+    if outcomes_missing:
+        # Without parsed outcomes on both sides nothing can match. A differing status is still a real difference.
+        if not differences:
+            for party in outcomes_missing:
+                block(_Code.OUTCOMES_MISSING, party)
+            return done()
+    elif claim.outcomes != observed.outcomes:
         differences.append(_Difference.TEST_OUTCOMES)
     return _Comparison((), tuple(differences))
