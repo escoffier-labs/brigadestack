@@ -1,0 +1,1 @@
+- Detect code graph edits that keep a file's size and land in the same second as the indexed version, by storing a sub-second modification time (schema 10). Graph digests change once on upgrade to schema 10, and sync records the new column for existing rows without re-parsing unchanged files.

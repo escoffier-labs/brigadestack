@@ -16,8 +16,8 @@ use crate::extractors::{IndexFailure, index_file};
 use crate::model::{FileGraph, IgnoredSummary, PendingChanges};
 use crate::store::db::{checkpoint_on_close, lock_connection, now_ts};
 use crate::store::persist::{
-    EntryFreshness, entry_freshness, load_db_files, purge_file_graph, stale_plan, table_counts,
-    write_file_graph,
+    EntryFreshness, entry_freshness, load_db_files, purge_file_graph, refresh_file_stat,
+    stale_plan, table_counts, write_file_graph,
 };
 use crate::store::repo_policy::{
     ensure_index_ignored, guard_unsafe_root, has_git_marker, write_branch_meta,
@@ -89,10 +89,11 @@ pub fn sync_repo_force(conn: &Connection, root: &Path, force: bool) -> Result<Sy
         .map(String::as_str)
         .collect();
 
-    let files_to_index: Vec<&Entry> = if force_full_reindex {
-        entries.iter().collect()
+    let (files_to_index, stat_refresh): (Vec<&Entry>, Vec<&Entry>) = if force_full_reindex {
+        (entries.iter().collect(), Vec::new())
     } else {
-        stale_plan(&entries, &db_files, &skipped)?.entries
+        let plan = stale_plan(&entries, &db_files, &skipped)?;
+        (plan.entries, plan.stat_refresh)
     };
 
     let changed =
@@ -101,6 +102,9 @@ pub fn sync_repo_force(conn: &Connection, root: &Path, force: bool) -> Result<Sy
         let tx = conn.unchecked_transaction()?;
         for path in &skipped_gone {
             clear_skipped(&tx, path)?;
+        }
+        for entry in &stat_refresh {
+            refresh_file_stat(&tx, entry)?;
         }
         if force_full_reindex {
             // A full reindex with no entries has nothing to census.
@@ -138,6 +142,9 @@ pub fn sync_repo_force(conn: &Connection, root: &Path, force: bool) -> Result<Sy
     for path in &skipped_gone {
         clear_skipped(&tx, path)?;
     }
+    for entry in &stat_refresh {
+        refresh_file_stat(&tx, entry)?;
+    }
 
     index_entries(&tx, &root, &files_to_index, now_ts())?;
 
@@ -163,7 +170,7 @@ fn index_entries(conn: &Connection, root: &Path, entries: &[&Entry], now: i64) -
     // purged. Only database errors abort writes.
     let persist = |entry: &Entry, result: Result<FileGraph, IndexFailure>| match result {
         Ok(graph) => {
-            write_file_graph(conn, &graph, now)?;
+            write_file_graph(conn, &graph, entry, now)?;
             clear_skipped(conn, &entry.rel)
         }
         Err(failure) => record_skipped(conn, entry, &failure, now),
@@ -251,11 +258,11 @@ pub fn pending_changes(conn: &Connection, root: &Path) -> Result<(PendingChanges
         ..PendingChanges::default()
     };
     for entry in &walk.entries {
-        match entry_freshness(entry, &db_files, &skipped)? {
+        match entry_freshness(entry, &db_files, &skipped, true)? {
             EntryFreshness::New => pending.new_files += 1,
             EntryFreshness::Changed => pending.changed_files += 1,
             EntryFreshness::FingerprintStale => pending.fingerprint_stale += 1,
-            EntryFreshness::Fresh | EntryFreshness::Skipped => {}
+            EntryFreshness::Fresh | EntryFreshness::StatStale | EntryFreshness::Skipped => {}
         }
     }
     Ok((pending, walk.ignored))

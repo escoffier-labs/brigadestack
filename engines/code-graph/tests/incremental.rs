@@ -9,7 +9,9 @@ use std::time::Duration;
 use brigade_code_graph::extractors::common::symbol_id;
 use brigade_code_graph::extractors::{python, rust};
 use brigade_code_graph::query::{doctor, freshness};
-use brigade_code_graph::store::{SCHEMA_VERSION, init_schema, meta, open_db, sync_repo};
+use brigade_code_graph::store::{
+    SCHEMA_VERSION, init_schema, meta, open_db, pending_changes, sync_repo,
+};
 use rusqlite::Connection;
 
 #[test]
@@ -1960,4 +1962,198 @@ fn single_file_edge_rebuild_rolls_back_if_resolving_an_unchanged_caller_fails() 
     conn.execute("DROP TRIGGER fail_edge_insert", []).unwrap();
     sync_repo(&conn, root).unwrap();
     assert_incremental_equals_cold(&conn, root, "retry");
+}
+
+// --- Sub-second mtime freshness --------------------------------------------------
+
+const STAMP_SECS: u64 = 1_700_000_000;
+
+/// Set `path`'s mtime to `STAMP_SECS` plus `millis`, and report whether the
+/// filesystem kept the fraction. A coarse filesystem cannot reproduce these
+/// cases, so callers return early when it did not.
+fn set_stamp(path: &Path, millis: u32) -> bool {
+    let at = std::time::UNIX_EPOCH + Duration::new(STAMP_SECS, millis * 1_000_000);
+    let file = fs::File::options().write(true).open(path).unwrap();
+    file.set_modified(at).unwrap();
+    fs::metadata(path).unwrap().modified().unwrap() == at
+}
+
+fn stored_subsec(conn: &Connection, table: &str, path: &str) -> Option<i64> {
+    conn.query_row(
+        &format!("SELECT modified_subsec_ns FROM {table} WHERE path = ?1"),
+        [path],
+        |row| row.get(0),
+    )
+    .unwrap()
+}
+
+/// Make the database look like a v9 one: no fraction columns, old version.
+fn downgrade_to_v9(conn: &Connection) {
+    for table in ["files", "skipped_files"] {
+        conn.execute(
+            &format!("ALTER TABLE {table} DROP COLUMN modified_subsec_ns"),
+            [],
+        )
+        .unwrap();
+    }
+    conn.execute(
+        "UPDATE meta SET value = '9' WHERE key = 'schema_version'",
+        [],
+    )
+    .unwrap();
+}
+
+#[test]
+fn same_second_same_size_edit_is_seen_and_matches_a_fresh_index() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("repo");
+    fs::create_dir_all(&root).unwrap();
+    let demo = root.join("demo.py");
+    write_file(&demo, "def alpha():\n    return 1\n");
+    if !set_stamp(&demo, 100) {
+        return;
+    }
+    let conn = open_graph(dir.path());
+    sync_repo(&conn, &root).unwrap();
+    assert_eq!(stored_subsec(&conn, "files", "demo.py"), Some(100_000_000));
+
+    write_file(&demo, "def bravo():\n    return 1\n");
+    assert!(set_stamp(&demo, 900));
+
+    let (pending, _) = pending_changes(&conn, &root).unwrap();
+    assert_eq!(pending.changed_files, 1, "read-only freshness must see it");
+    let summary = sync_repo(&conn, &root).unwrap();
+    assert!(!summary.unchanged);
+    assert_eq!(stored_subsec(&conn, "files", "demo.py"), Some(900_000_000));
+    assert_incremental_equals_cold(&conn, &root, "same-second edit");
+    let names: Vec<String> = conn
+        .prepare("SELECT name FROM symbols WHERE kind != 'module' ORDER BY name")
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .map(|row| row.unwrap())
+        .collect();
+    assert_eq!(names, ["bravo"]);
+}
+
+#[test]
+fn touch_with_identical_content_refreshes_stat_once_without_reparsing() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("repo");
+    fs::create_dir_all(&root).unwrap();
+    let demo = root.join("demo.py");
+    write_file(&demo, "def alpha():\n    return 1\n");
+    if !set_stamp(&demo, 100) {
+        return;
+    }
+    let conn = open_graph(dir.path());
+    sync_repo(&conn, &root).unwrap();
+    let indexed = indexed_at(&conn, "demo.py");
+
+    assert!(set_stamp(&demo, 400));
+    let (pending, _) = pending_changes(&conn, &root).unwrap();
+    assert!(pending.is_empty(), "a touch is not a pending change");
+    let refreshed = sync_repo(&conn, &root).unwrap();
+    assert!(refreshed.unchanged, "no parse happens for a touch");
+    assert_eq!(indexed_at(&conn, "demo.py"), indexed);
+    assert_eq!(stored_subsec(&conn, "files", "demo.py"), Some(400_000_000));
+
+    // Same size, whole second and fraction, new bytes: the documented limit.
+    // It also shows the refreshed stat is trusted without hashing again.
+    write_file(&demo, "def bravo():\n    return 1\n");
+    assert!(set_stamp(&demo, 400));
+    assert!(sync_repo(&conn, &root).unwrap().unchanged);
+}
+
+#[test]
+fn v9_database_revalidates_old_rows_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("repo");
+    fs::create_dir_all(&root).unwrap();
+    let same = root.join("same.py");
+    let edited = root.join("edited.py");
+    write_file(&same, "def alpha():\n    return 1\n");
+    write_file(&edited, "def alpha():\n    return 2\n");
+    if !set_stamp(&same, 100) || !set_stamp(&edited, 100) {
+        return;
+    }
+    let conn = open_graph(dir.path());
+    sync_repo(&conn, &root).unwrap();
+    let same_indexed = indexed_at(&conn, "same.py");
+    downgrade_to_v9(&conn);
+    // The edit that a seconds-only stamp could not see.
+    write_file(&edited, "def bravo():\n    return 2\n");
+    assert!(set_stamp(&edited, 900));
+
+    // Read-only freshness works on the old schema and keeps its old rule.
+    let (pending, _) = pending_changes(&conn, &root).unwrap();
+    assert_eq!(pending.changed_files, 0);
+
+    let upgraded = sync_repo(&conn, &root).unwrap();
+    assert!(!upgraded.unchanged, "edited.py must reindex");
+    assert_eq!(
+        meta::read(&conn, "schema_version").unwrap().as_deref(),
+        Some(SCHEMA_VERSION.to_string().as_str())
+    );
+    assert_eq!(indexed_at(&conn, "same.py"), same_indexed, "no reparse");
+    assert_eq!(stored_subsec(&conn, "files", "same.py"), Some(100_000_000));
+    assert_eq!(
+        stored_subsec(&conn, "files", "edited.py"),
+        Some(900_000_000)
+    );
+    assert_incremental_equals_cold(&conn, &root, "v9 upgrade");
+
+    let digest_after = brigade_code_graph::query::digest::graph_digest(&conn).unwrap();
+    assert!(sync_repo(&conn, &root).unwrap().unchanged);
+    assert!(sync_repo(&conn, &root).unwrap().unchanged);
+    assert_eq!(
+        brigade_code_graph::query::digest::graph_digest(&conn).unwrap(),
+        digest_after,
+        "repeated no-op syncs leave the digest alone"
+    );
+}
+
+#[test]
+fn skipped_entries_track_the_fraction_and_retry_old_skips_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("repo");
+    fs::create_dir_all(&root).unwrap();
+    let bad = root.join("bad.py");
+    write_bytes(&bad, b"\xff\n\n\n\n");
+    if !set_stamp(&bad, 100) {
+        return;
+    }
+    let conn = open_graph(dir.path());
+    assert_eq!(sync_repo(&conn, &root).unwrap().skipped, 1);
+    assert_eq!(
+        stored_subsec(&conn, "skipped_files", "bad.py"),
+        Some(100_000_000)
+    );
+    assert!(sync_repo(&conn, &root).unwrap().unchanged);
+
+    // Same size and second, new fraction, now valid: retried and indexed.
+    write_file(&bad, "x=1\n\n");
+    assert_eq!(fs::metadata(&bad).unwrap().len(), 5);
+    assert!(set_stamp(&bad, 900));
+    let (pending, _) = pending_changes(&conn, &root).unwrap();
+    assert_eq!(pending.new_files, 1);
+    let retried = sync_repo(&conn, &root).unwrap();
+    assert!(!retried.unchanged);
+    assert_eq!(retried.skipped, 0);
+
+    // An old skip has no fraction: read-only trusts it, sync retries it once.
+    write_bytes(&bad, b"\xff\n\n\n\n");
+    assert!(set_stamp(&bad, 100));
+    assert_eq!(sync_repo(&conn, &root).unwrap().skipped, 1);
+    downgrade_to_v9(&conn);
+    let (pending, _) = pending_changes(&conn, &root).unwrap();
+    assert!(pending.is_empty());
+    let upgraded = sync_repo(&conn, &root).unwrap();
+    assert!(!upgraded.unchanged);
+    assert_eq!(upgraded.skipped, 1);
+    assert_eq!(
+        stored_subsec(&conn, "skipped_files", "bad.py"),
+        Some(100_000_000)
+    );
+    assert!(sync_repo(&conn, &root).unwrap().unchanged);
 }

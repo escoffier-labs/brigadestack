@@ -17,6 +17,7 @@ use rusqlite::{Connection, params};
 use serde::Serialize;
 
 use crate::extractors::{IndexFailure, SkipReason};
+use crate::store::persist::subsec_from_db;
 use crate::store::schema::{table_exists, table_has_column};
 use crate::store::walk::Entry;
 
@@ -24,6 +25,8 @@ use crate::store::walk::Entry;
 pub(super) struct SkippedStat {
     pub(super) size: u64,
     pub(super) mtime: i64,
+    /// Nanoseconds past `mtime`; `None` for a skip an older writer recorded.
+    pub(super) mtime_subsec_ns: Option<u32>,
     pub(super) reason: String,
 }
 
@@ -37,9 +40,18 @@ impl SkippedStat {
     /// that is still unreadable from turning every sync into a reindex and
     /// edge rebuild, while a file that became readable shows up as new to both
     /// sync and `doctor`.
-    pub(super) fn still_skipped(&self, entry: &Entry) -> bool {
+    ///
+    /// A skip without a stored fraction predates schema v10. Read-only checks
+    /// (`legacy_ok`) compare it by whole seconds; sync retries it once, since
+    /// no content hash was kept to prove the file unchanged.
+    pub(super) fn still_skipped(&self, entry: &Entry, legacy_ok: bool) -> bool {
         if self.size != entry.size || self.mtime != entry.mtime {
             return false;
+        }
+        match self.mtime_subsec_ns {
+            Some(ns) if ns != entry.mtime_subsec_ns => return false,
+            None if !legacy_ok => return false,
+            _ => {}
         }
         if self.reason == SkipReason::IoError.as_str() {
             return !is_readable(&entry.path);
@@ -90,13 +102,21 @@ pub(super) fn load_skipped(conn: &Connection) -> Result<HashMap<String, SkippedS
     if !table_exists(conn, "skipped_files")? {
         return Ok(HashMap::new());
     }
-    let mut stmt = conn.prepare("SELECT path, size, modified_at, reason FROM skipped_files")?;
+    let subsec = if table_has_column(conn, "skipped_files", "modified_subsec_ns")? {
+        "modified_subsec_ns"
+    } else {
+        "NULL"
+    };
+    let mut stmt = conn.prepare(&format!(
+        "SELECT path, size, modified_at, reason, {subsec} FROM skipped_files"
+    ))?;
     let rows = stmt.query_map([], |row| {
         Ok((
             row.get::<_, String>(0)?,
             SkippedStat {
                 size: row.get::<_, i64>(1)? as u64,
                 mtime: row.get::<_, i64>(2)?,
+                mtime_subsec_ns: subsec_from_db(row.get::<_, Option<i64>>(4)?),
                 reason: row.get::<_, String>(3)?,
             },
         ))
@@ -111,15 +131,16 @@ pub(super) fn record_skipped(
     now: i64,
 ) -> Result<()> {
     tx.execute(
-        "INSERT OR REPLACE INTO skipped_files(path, reason, detail, size, modified_at, skipped_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        "INSERT OR REPLACE INTO skipped_files(path, reason, detail, size, modified_at, skipped_at, modified_subsec_ns)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
         params![
             entry.rel,
             failure.reason.as_str(),
             failure.detail,
             entry.size as i64,
             entry.mtime,
-            now
+            now,
+            i64::from(entry.mtime_subsec_ns)
         ],
     )?;
     Ok(())
@@ -194,6 +215,7 @@ mod tests {
         let stat = SkippedStat {
             size,
             mtime: 7,
+            mtime_subsec_ns: Some(0),
             reason: SkipReason::IoError.as_str().to_string(),
         };
         let entry = Entry {
@@ -202,6 +224,7 @@ mod tests {
             lang: Lang::Python,
             size,
             mtime: 7,
+            mtime_subsec_ns: 0,
         };
         (stat, entry)
     }
@@ -218,7 +241,7 @@ mod tests {
 
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
-            let _ = tx.send(stat.still_skipped(&entry));
+            let _ = tx.send(stat.still_skipped(&entry, false));
         });
         let result = rx.recv_timeout(Duration::from_secs(5));
         if result.is_err() {
@@ -242,7 +265,7 @@ mod tests {
         std::os::unix::fs::symlink(&target, &link).unwrap();
         let (stat, entry) = io_error_skip(link, 12);
 
-        assert!(stat.still_skipped(&entry));
+        assert!(stat.still_skipped(&entry, false));
     }
 
     #[test]
@@ -252,6 +275,6 @@ mod tests {
         fs::write(&file, "def ok():\n    pass\n").unwrap();
         let (stat, entry) = io_error_skip(file, 12);
 
-        assert!(!stat.still_skipped(&entry));
+        assert!(!stat.still_skipped(&entry, false));
     }
 }

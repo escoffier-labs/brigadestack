@@ -4,8 +4,11 @@ use anyhow::{Result, ensure};
 use rusqlite::Connection;
 
 /// Bumped when the on-disk schema changes; surfaced in JSON packs from Phase 2 on.
-pub const SCHEMA_VERSION: u32 = 9;
+pub const SCHEMA_VERSION: u32 = 10;
 
+/// v10 adds nullable `modified_subsec_ns` to `files` and `skipped_files`: the
+/// nanoseconds past `modified_at`. NULL marks a row stamped by an older writer.
+///
 /// v9 assignment rows are filled by the Python extractor fingerprint bump.
 const MODULE_ASSIGNMENTS_TABLE: &str = "
     CREATE TABLE IF NOT EXISTS module_assignments (
@@ -39,7 +42,8 @@ const SKIPPED_FILES_TABLE: &str = "
         detail TEXT NOT NULL,
         size INTEGER NOT NULL,
         modified_at INTEGER NOT NULL,
-        skipped_at INTEGER NOT NULL
+        skipped_at INTEGER NOT NULL,
+        modified_subsec_ns INTEGER
     );
 ";
 
@@ -69,7 +73,8 @@ pub fn init_schema(conn: &Connection) -> Result<()> {
             indexed_at INTEGER NOT NULL,
             language TEXT NOT NULL,
             extractor_fingerprint TEXT,
-            parse_errors INTEGER NOT NULL DEFAULT 0
+            parse_errors INTEGER NOT NULL DEFAULT 0,
+            modified_subsec_ns INTEGER
         );
 
         CREATE TABLE IF NOT EXISTS symbols (
@@ -236,6 +241,17 @@ pub fn upgrade_for_sync(conn: &Connection) -> Result<SchemaUpgrade> {
     }
     if table_exists(conn, "meta")? && super::meta::read(conn, PARSE_CENSUS_PENDING)?.is_some() {
         upgrade = upgrade.max(SchemaUpgrade::FullReindex);
+    }
+    // v10 stores the sub-second part of each file's mtime so an edit within the
+    // same second as the indexed version is seen. Old rows keep NULL, which
+    // sync revalidates (hash for files, retry for skips) instead of trusting.
+    for table in ["files", "skipped_files"] {
+        if !table_has_column(conn, table, "modified_subsec_ns")? {
+            conn.execute(
+                &format!("ALTER TABLE {table} ADD COLUMN modified_subsec_ns INTEGER"),
+                [],
+            )?;
+        }
     }
     // Resolver changes and older writers affect derived edges only. Sync writes
     // version and timestamp provenance in the same transaction as the edges.

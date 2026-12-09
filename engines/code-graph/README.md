@@ -103,7 +103,28 @@ Python, TypeScript/JavaScript, Astro, Rust, and Go. One SQLite file per repo. CL
 
 When the sync root is inside a git repository, `sync` follows `.gitignore` and `.git/info/exclude`, while still indexing hidden paths such as `.github` if they are not ignored. Sync also skips any directory below the root that has its own `.git` file or directory (linked worktrees, nested clones, submodules), since those are separate checkouts. `doctor` counts them as `ignored.nested_repo`. Doctor JSON includes `resolver: {stored, current, stale}`: stored and current resolver versions are strings (stored can be null), and stale is a boolean. Missing or mismatched resolver versions or sync provenance yield `STALE`. Sync rebuilds derived edges without reparsing unchanged files. `doctor` exits 0 for `FRESH`, 1 for `STALE`, or 2 for `NEEDS-MIGRATION` or a missing database.
 
-A file that cannot be indexed does not fail the sync. Sync skips it, drops any rows it had, indexes everything else, and prints `skipped files=N <reason>=N` when anything is skipped. Files that are not valid UTF-8 are skipped rather than decoded lossily, so stored line numbers always match the file. Reasons are `unreadable_utf8`, `io_error`, and `parse_error`. A skipped file is retried when its size or mtime changes (or on `sync --force`). An `io_error` skip is also retried once the file becomes readable again, because a permission fix changes neither. Its entry clears once it indexes or is deleted. Doctor JSON includes `skipped: {count, sample: [{path, reason}]}`, `parse_errors: {count, sample: [path]}` for indexed files where tree-sitter had to recover from syntax errors, and a `warnings` array of strings describing both. Samples list at most five paths. Skipped and parse-error files never change the verdict, so a permanently bad vendored file does not pin `doctor` to `STALE`. `evaluate` reports the same skips in a `skipped` list and `totals.skipped`.
+A file that cannot be indexed does not fail the sync. Sync skips it, drops any rows it had, indexes everything else, and prints `skipped files=N <reason>=N` when anything is skipped. Files that are not valid UTF-8 are skipped rather than decoded lossily, so stored line numbers always match the file. Reasons are `unreadable_utf8`, `io_error`, and `parse_error`. A skipped file is retried when its size or mtime (whole seconds or nanoseconds) changes (or on `sync --force`). An `io_error` skip is also retried once the file becomes readable again, because a permission fix changes neither. Its entry clears once it indexes or is deleted. Doctor JSON includes `skipped: {count, sample: [{path, reason}]}`, `parse_errors: {count, sample: [path]}` for indexed files where tree-sitter had to recover from syntax errors, and a `warnings` array of strings describing both. Samples list at most five paths. Skipped and parse-error files never change the verdict, so a permanently bad vendored file does not pin `doctor` to `STALE`. `evaluate` reports the same skips in a `skipped` list and `totals.skipped`.
+
+### Freshness and file times
+
+Sync decides whether a file changed from its size and modification time, and
+only hashes the content when those differ. Schema 10 stores the time as whole
+seconds (`modified_at`) plus a nullable `modified_subsec_ns`, on `files` and
+`skipped_files`, and compares size, seconds, and nanoseconds together in both
+sync and the read-only freshness check behind `doctor`. An edit that keeps the
+size and lands in the same second as the indexed version is now seen when the
+filesystem records sub-second times.
+
+Rows written before schema 10 have a NULL fraction. Read-only checks compare
+those by size and whole seconds, as before. The first sync after the upgrade
+hashes each such file: a matching hash only records the fraction, a different
+hash reindexes the file, and a skipped entry, which keeps no hash, is retried
+once.
+
+Limit: a filesystem that stores only whole seconds (some network, FAT, and
+container layers) reports a zero fraction for every file. An edit there that
+keeps both the size and the timestamp is still not detected until the size or
+time changes, or `sync --force` runs.
 
 ### Compare committed graph content
 
@@ -131,6 +152,13 @@ timestamps such as `files.indexed_at`, `files.modified_at`, and
 
 An unchanged sync leaves the digest unchanged. A forced sync or file reindex
 that refreshes row timestamps changes the digest even when the diff is empty.
+One more case moves it without a content change: when a file's stored size,
+mtime seconds, or `modified_subsec_ns` differs from disk but its content hash
+still matches (a `touch`, or a row an older schema left with a NULL
+`modified_subsec_ns`), sync rewrites that file's stat columns once and parses
+nothing. The next sync finds the stat current, so repeated no-op syncs keep the
+digest stable. Upgrading to schema 10 changes every digest once, because the
+schema version is part of the hash and both tables gain a column.
 
 The command uses an existing database and does not synchronize or take the
 engine's sync lock. It reports an error for unsupported schemas or unreadable
