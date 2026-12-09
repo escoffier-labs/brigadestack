@@ -831,7 +831,7 @@ def test_sigterm_ends_fleet_serve_with_a_clean_exit(tmp_path):
                 # Failure-only detail: which phase died, the last health error and the deadline.
                 assert proc.poll() is None and time.monotonic() < deadline, (
                     f"fleet serve not healthy: phase={phase} returncode={proc.poll()} "
-                    f"health_attempts={attempts} last_health_error={type(exc).__name__}: {exc} "
+                    f"health_attempts={attempts} last_health_error={type(exc).__name__}: {str(exc)[:200]} "
                     f"deadline_remaining={deadline - time.monotonic():.1f}s"
                 )
                 time.sleep(0.1)
