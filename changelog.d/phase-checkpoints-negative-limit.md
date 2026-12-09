@@ -1,1 +1,0 @@
-- Reject negative `--limit` values for `brigade work phases session checkpoints list` with exit code 2 instead of silently dropping checkpoints. Zero remains valid.

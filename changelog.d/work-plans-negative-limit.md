@@ -1,1 +1,0 @@
-- Reject negative `--limit` values for `brigade work plans` with exit code 2 instead of silently hiding the last plan. Zero remains valid.

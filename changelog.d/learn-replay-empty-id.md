@@ -1,1 +1,0 @@
-- `brigade learn replay show` and `brigade learn replay compare` now reject an empty replay ID instead of selecting a saved replay.
