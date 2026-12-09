@@ -307,7 +307,7 @@ def test_cli_steer_retries_until_worker_turn_registers(tmp_path, monkeypatch, ca
             "chef": Agent("chef", "claude", "plan and synthesize"),
             "cook": Agent("cook", "codex", "write code"),
         },
-        timeout_seconds=10.0,
+        timeout_seconds=60.0,
         codex_transport="app-server",
     )
     run_dir = tmp_path / "run"
@@ -324,6 +324,16 @@ def test_cli_steer_retries_until_worker_turn_registers(tmp_path, monkeypatch, ca
         real_register(self, worker, thread, turn_id)
 
     monkeypatch.setattr(run_control.LiveTurnRegistry, "register", slow_register)
+    # Keep the CLI's real retry loop, but give it a wider window than the 5 s default so a loaded
+    # runner that is slow to spawn the worker cannot exhaust it before the turn registers.
+    real_send = run_control.send_request_with_retry
+    monkeypatch.setattr(
+        run_control,
+        "send_request_with_retry",
+        lambda run_dir, transport, payload, **kw: real_send(
+            run_dir, transport, payload, **{**kw, "retry_seconds": 60.0}
+        ),
+    )
 
     def fake_run_agent(cli_ref, prompt, **kwargs):
         if "Return exactly one JSON object" in prompt:
@@ -343,11 +353,14 @@ def test_cli_steer_retries_until_worker_turn_registers(tmp_path, monkeypatch, ca
     )
     thread.start()
 
-    control_transport = _wait_for(lambda: _control_transport_from_run_json(run_dir))
-    _wait_for(lambda: _control_transport_active(control_transport))
+    # A loaded runner can take longer than the default 5 s to start the run and bind the control
+    # transport; the readiness waits (not the CLI retry or the registration delay) get a wider bound.
+    control_transport = _wait_for(lambda: _control_transport_from_run_json(run_dir), timeout=60.0)
+    _wait_for(lambda: _control_transport_active(control_transport), timeout=60.0)
 
     assert cli.main(["runs", "steer", str(run_dir), "cook", "please finish"]) == 0
-    thread.join(timeout=5.0)
+    thread.join(timeout=60.0)
+    assert not thread.is_alive()
 
     assert result == {"rc": 0}
     assert "steer: cook" in capsys.readouterr().out

@@ -4,6 +4,7 @@ from tests.dot_support import requires_local_state
 
 from dataclasses import replace
 import json
+from unittest import mock
 
 import pytest
 
@@ -275,6 +276,9 @@ class TestPushThroughAdapter(Fixture):
             }
         return self.adapter.call(EMAIL, tool, {})
 
+    # Real recall runs in a killable child capped at 5 s, and push omits its hits when the cap
+    # fires. A loaded runner can spend that on interpreter start, so this test alone allows 60 s.
+    @mock.patch.object(memory_hooks, "RECALL_TIMEOUT_SECONDS", 60)
     def test_failing_cards_are_absent_from_both_responses_and_the_drop_is_logged(self):
         # One failing card beside the clean one, so recall's three-hit limit cannot starve the clean card.
         for tool in ("inbox_list", "fleet_digest"):

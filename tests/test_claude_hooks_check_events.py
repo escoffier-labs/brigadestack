@@ -18,6 +18,7 @@ def target(tmp_path, monkeypatch, capsys, request):
         "test_capture_status_identity_and_private_record",
         "test_export_and_managed_event",
         "test_unknown_model_switch_does_not_reuse_previous_identity",
+        "test_record_with_secret_passes_guard",
     }:
         monkeypatch.setattr(observed_checks, "_capture_clock", lambda: 0.0)
     set_home(monkeypatch, tmp_path / "home")
