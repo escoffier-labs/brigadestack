@@ -380,8 +380,8 @@ def _run_bounded(argv: Sequence[str], *, seconds: int = _RUN_SECONDS, limit: int
     Standard input is closed and the child leads its own session. The pipe read
     stops at ``limit`` bytes. End of output is not completion: after it the child
     must still exit normally within what is left of the same deadline. A timeout
-    or oversize output is incomplete and carries no exit code. Every path ends
-    with one signal to the whole session, so no descendant outlives the call.
+    or oversize output is incomplete and carries no exit code. Cleanup signals the child process group.
+    Bubblewrap tears down its PID namespace when its parent dies.
     """
     proc = subprocess.Popen(  # noqa: S603 - fixed argv, no shell
         list(argv), env=dict(_LAUNCH_ENV), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
@@ -529,8 +529,8 @@ def _read_record(output: str, nonce: str) -> tuple[_Record | None, str]:
     """The sandbox record and the text before it, or None when the run did not end with one.
 
     The record must be the last line. The line before it, ignoring blank lines, is
-    the only place a pytest summary is read from, so a line printed earlier by a
-    test is not evidence of anything.
+    the only place a pytest summary is read from. Candidate code shares the
+    recorder process, so the record cannot establish who produced its contents.
     """
     lines = output.rstrip().splitlines()
     if not lines:
@@ -641,7 +641,10 @@ def _observe(
     every observed cell stays blank.
     """
     bwrap = shutil.which("bwrap", path=_LAUNCH_ENV["PATH"])
-    if bwrap is None or sys.platform != "linux":
+    if bwrap is None:
+        print("::warning title=Independent re-run sandbox unavailable::Bubblewrap was not found.", file=sys.stderr)
+        return _Observation(None, None)
+    if sys.platform != "linux":
         return _Observation(None, None)
     python = str(venv_python)
     mounts = list(binds) if binds is not None else _interpreter_binds(venv_python)
@@ -747,6 +750,7 @@ def _associate(event: object, repo: str) -> _Association | None:
         or not _HEX40.fullmatch(head)
         or not isinstance(run_id, int)
         or isinstance(run_id, bool)
+        or _get(run, "head_repository", "full_name") != repo
         or _get(run, "repository", "full_name") != repo
         or str(_get(run, "path") or "").split("@")[0] != ".github/workflows/ci.yml"
     ):
@@ -757,6 +761,7 @@ def _associate(event: object, repo: str) -> _Association | None:
         _get(live, "head_sha") != head
         or _get(live, "event") != "pull_request"
         or _get(live, "status") != "completed"
+        or _get(live, "head_repository", "full_name") != repo
         or _get(live, "repository", "full_name") != repo
         or _get(live, "head_branch") != _get(run, "head_branch")
     ):
@@ -764,7 +769,7 @@ def _associate(event: object, repo: str) -> _Association | None:
     listed = _get(run, "pull_requests")
     numbers = [_get(item, "number") for item in listed] if isinstance(listed, list) else []
     if not numbers:
-        # A fork's run lists no pull request. Ask which pull requests contain the head commit.
+        # A same-repository run can omit its pull request list.
         found = _api(f"/repos/{repo}/commits/{head}/pulls")
         numbers = [_get(item, "number") for item in found] if isinstance(found, list) else []
     if len(numbers) != 1 or not isinstance(numbers[0], int) or isinstance(numbers[0], bool):
@@ -775,6 +780,7 @@ def _associate(event: object, repo: str) -> _Association | None:
         _get(pull, "number") != numbers[0]
         or _get(pull, "state") != "open"
         or _get(pull, "base", "repo", "full_name") != repo
+        or _get(pull, "head", "repo", "full_name") != repo
         or _get(pull, "head", "sha") != head
         or _get(pull, "head", "ref") != _get(run, "head_branch")
         or not (body is None or isinstance(body, str))

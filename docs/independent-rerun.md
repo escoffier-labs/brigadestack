@@ -48,3 +48,7 @@ For a well-formed claim, the reader captures the exact bytes between the fence l
 ## What a Match means
 
 A Match means the Independent re-run workflow ran the claimed check once on the exact head and tree, inside a sandbox with no network, no credentials and a read-only checkout, and the run itself showed the same selected files, the same exit code and the same seven test counts as the claim, with the tree unchanged before and after. Only exit 0 and an ordinary failure exit 1 are compared. It says nothing about files the check did not select. The workflow only writes a job summary: it adds no check, comment or required gate, and an unsupported command, an environment it cannot apply, an interrupted or empty run or an incomplete run is never a Match.
+
+The re-run executes the pull request's own code in the same process that records the result. A Match shows that the tree reproduces its claim under the observer. It is not evidence against a tree written to deceive the observer.
+
+A Mismatch can occur when the observer's environment differs from the environment of the original run.
