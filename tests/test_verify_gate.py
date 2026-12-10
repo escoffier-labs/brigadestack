@@ -159,6 +159,8 @@ def test_branch_cannot_replace_the_base_declaration(repo, monkeypatch, capsys, c
 
 
 def test_missing_declaration_audits_and_explains(repo, monkeypatch, capsys):
+    # Allow real Git probes to finish so this checks the audit notice on a loaded runner.
+    monkeypatch.setattr(verify_gate, "STOP_POLICY_BUDGET_SECONDS", 20.0)
     _commit(repo)
     stop, _ = _start(repo, monkeypatch)
 
@@ -171,6 +173,8 @@ def test_missing_declaration_audits_and_explains(repo, monkeypatch, capsys):
 
 @pytest.mark.parametrize("topology", ["unborn", "upstream", "custom_default", "no_merge_base"])
 def test_unresolved_base_without_declaration_audits(repo, monkeypatch, capsys, topology):
+    # Allow real Git probes to finish so this checks the audit notice on a loaded runner.
+    monkeypatch.setattr(verify_gate, "STOP_POLICY_BUDGET_SECONDS", 20.0)
     if topology != "unborn":
         _commit(repo)
         remote = "upstream" if topology == "upstream" else "origin"
