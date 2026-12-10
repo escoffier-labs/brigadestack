@@ -28,29 +28,44 @@ Trace = tuple[Step, ...]
 Observation = tuple[bool | None, str | None]  # acknowledged result, active owner node
 
 
+@dataclass(frozen=True)
+class Mismatch:
+    index: int
+    step: Step
+    expected: Observation
+    actual: Observation
+
+
 class ClaimModel:
     """One target, one holder per worker, and an expiry on the logical clock."""
 
-    owner: Worker | None = None
-    expires_at = 0
+    def __init__(self) -> None:
+        self.owner: Worker | None = None
+        self.expires_at = 0
+        self.retired: set[Worker] = set()
 
     def release(self, worker: Worker) -> bool:
-        if self.owner != worker:
+        if self.owner not in (None, worker):
             return False
+        released = self.owner is not None
         self.owner = None
-        return True
+        self.retired.add(worker)
+        return released
 
     def observe(self, step: Step) -> Observation:
-        if step.at >= self.expires_at:
-            self.owner = None
         if step.action == "acquire":
-            accepted = self.owner in (None, step.worker)
+            # Acquire prunes expired rows. Release can still remove an expired
+            # row for its holder before any acquire has pruned it.
+            if self.owner is not None and step.at >= self.expires_at:
+                self.release(self.owner)
+            accepted = step.worker not in self.retired and self.owner in (None, step.worker)
             if accepted:
                 self.owner = step.worker
                 self.expires_at = step.at + TTL
         else:
             accepted = self.release(step.worker)
-        return (None if step.drop_ack else accepted, NODES[self.owner] if self.owner else None)
+        active_owner = NODES[self.owner] if self.owner is not None and step.at < self.expires_at else None
+        return (None if step.drop_ack else accepted, active_owner)
 
 
 @pytest.fixture
@@ -85,13 +100,13 @@ def local_claim(hub, clock):
     return observe
 
 
-def _replay(trace: Trace, observe: Callable[[Step], Observation]) -> str | None:
+def _replay(trace: Trace, observe: Callable[[Step], Observation]) -> Mismatch | None:
     model = ClaimModel()
     for index, step in enumerate(trace, start=1):
         expected = model.observe(step)
         actual = observe(step)
         if actual != expected:
-            return f"step {index} ({step}): expected {expected}, got {actual}"
+            return Mismatch(index, step, expected, actual)
     return None
 
 
@@ -125,19 +140,27 @@ LOST_SUCCESSFUL_RELEASE = (
     Step(2, "B"),
     Step(3, "A", "release"),
 )
-SCHEDULES = tuple(dict.fromkeys((*_schedules(), LOST_SUCCESSFUL_RELEASE)))
+EXPIRED_HOLDER_RELEASE = (Step(0, "A"), Step(TTL, "A", "release"), Step(TTL, "B"))
+EXPIRED_ACQUIRE_RETRY = (Step(0, "A", drop_ack=True), Step(TTL, "A"), Step(TTL, "B"), Step(TTL, "A", "release"))
+STALE_ACQUIRE_RETRY = (Step(0, "A", drop_ack=True), Step(TTL, "B"), Step(TTL + 1, "A"), Step(TTL + 1, "A", "release"))
+SCHEDULES = tuple(
+    dict.fromkeys(
+        (*_schedules(), LOST_SUCCESSFUL_RELEASE, EXPIRED_HOLDER_RELEASE, EXPIRED_ACQUIRE_RETRY, STALE_ACQUIRE_RETRY)
+    )
+)
 STALE_RELEASE_REPLAY = (Step(0, "A"), Step(TTL, "B"), Step(TTL, "A", "release"))
 
 
 def test_stale_release_replay(unfenced_claim, local_claim):
-    for trace in sorted(SCHEDULES, key=len):
+    # Prefer shorter traces, then earlier requests on the controlled clock.
+    for trace in sorted(SCHEDULES, key=lambda trace: (len(trace), tuple(step.at for step in trace))):
         if mismatch := _replay(trace, unfenced_claim().observe):
             break
     else:
         pytest.fail("bounded search found no counterexample to unfenced release")
 
     assert trace == STALE_RELEASE_REPLAY
-    assert mismatch == f"step 3 ({trace[-1]}): expected {(False, NODE_B)}, got {(True, None)}"
+    assert mismatch == Mismatch(3, trace[-1], (False, NODE_B), (True, None))
     assert (failure := _replay(trace, local_claim)) is None, failure
     print(f"Unfenced fixture counterexample: {trace}\n{mismatch}\nLocal hub replay: B still owns the claim")
 
