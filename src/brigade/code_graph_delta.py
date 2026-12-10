@@ -30,7 +30,7 @@ _DIGEST_TIMEOUT_SECONDS = 0.75
 # engines/code-graph/src/query/digest.rs::FORMAT_VERSION
 _DIGEST_FORMAT_VERSION = 2
 # engines/code-graph/src/store/schema.rs::SCHEMA_VERSION
-_DIGEST_SCHEMA_VERSION = 9
+_DIGEST_SCHEMA_VERSION = 10
 LINE_KEYS = {
     "line",
     "line_number",

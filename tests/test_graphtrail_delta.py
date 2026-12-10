@@ -141,7 +141,7 @@ def test_capture_before_indexes_a_fresh_repo_at_the_canonical_path(monkeypatch, 
     assert Path(call["cwd"]) == repo
 
 
-_DIGEST = {"format_version": 2, "schema_version": 9, "sha256": "a" * 64}
+_DIGEST = {"format_version": 2, "schema_version": 10, "sha256": "a" * 64}
 _DIGEST_JSON = json.dumps(_DIGEST)
 
 
@@ -264,7 +264,7 @@ def test_equal_digest_skips_after_backup_and_diff(fake_digest_engine):
             assert {key: value for key, value in probe.items() if key != "duration_seconds"} == {
                 "status": "ok",
                 "format_version": 2,
-                "schema_version": 9,
+                "schema_version": 10,
             }
             assert isinstance(probe["duration_seconds"], float)
     assert sidecar["attestations"]["before_snapshot_sha256"]
@@ -284,27 +284,33 @@ def test_equal_digest_skips_after_backup_and_diff(fake_digest_engine):
         pytest.param(("decode", ""), None, "error", id="encoding-error"),
         pytest.param((0, "{"), None, "malformed", id="malformed-json"),
         pytest.param((0, "[]"), None, "malformed", id="non-object"),
-        pytest.param((0, '{"schema_version":9,"sha256":"abc"}'), None, "malformed", id="missing-format"),
+        pytest.param((0, '{"schema_version":10,"sha256":"abc"}'), None, "malformed", id="missing-format"),
         pytest.param((0, '{"format_version":2,"sha256":"abc"}'), None, "malformed", id="missing-schema"),
-        pytest.param((0, '{"format_version":2,"schema_version":9}'), None, "malformed", id="missing-sha"),
+        pytest.param((0, '{"format_version":2,"schema_version":10}'), None, "malformed", id="missing-sha"),
         pytest.param(
             (0, json.dumps({**_DIGEST, "format_version": 3})), None, "format_version_unexpected", id="unknown-format"
         ),
         pytest.param((0, json.dumps({**_DIGEST, "format_version": 2.0})), None, "malformed", id="noninteger-format"),
         pytest.param(
-            (0, json.dumps({**_DIGEST, "schema_version": 10})),
+            (0, json.dumps({**_DIGEST, "schema_version": 9})),
+            None,
+            "schema_version_unexpected",
+            id="older-engine-schema",
+        ),
+        pytest.param(
+            (0, json.dumps({**_DIGEST, "schema_version": 11})),
             None,
             "schema_version_unexpected",
             id="unexpected-baseline-schema",
         ),
-        pytest.param((0, json.dumps({**_DIGEST, "schema_version": "9"})), None, "malformed", id="noninteger-schema"),
+        pytest.param((0, json.dumps({**_DIGEST, "schema_version": "10"})), None, "malformed", id="noninteger-schema"),
         pytest.param((0, json.dumps({**_DIGEST, "sha256": "g" * 64})), None, "malformed", id="nonhex-sha"),
         pytest.param((0, json.dumps({**_DIGEST, "sha256": "a" * 63})), None, "malformed", id="short-sha"),
         pytest.param((0, json.dumps({**_DIGEST, "sha256": 123})), None, "malformed", id="nonstring-sha"),
-        pytest.param((0, _DIGEST_JSON[:-1] + ', "schema_version": 9}'), None, "malformed", id="duplicate-field"),
+        pytest.param((0, _DIGEST_JSON[:-1] + ', "schema_version": 10}'), None, "malformed", id="duplicate-field"),
         pytest.param(
             (0, _DIGEST_JSON),
-            (0, json.dumps({**_DIGEST, "schema_version": 10})),
+            (0, json.dumps({**_DIGEST, "schema_version": 11})),
             "schema_version_unexpected",
             id="schema-changed",
         ),
@@ -334,7 +340,7 @@ def test_digest_fallback_uses_after_backup_and_diff(fake_digest_engine, before, 
     assert probe.keys() <= {"status", "duration_seconds", "format_version", "schema_version"}
     if expected_status.endswith("_unexpected"):
         key = expected_status.removesuffix("_unexpected")
-        assert probe[key] == (3 if key == "format_version" else 10)
+        assert probe[key] == json.loads((after or before)[1])[key]
 
 
 def test_digest_fallback_preserves_diff_failure_when_baseline_disappears(fake_digest_engine):
@@ -479,7 +485,7 @@ def test_baseline_modified_during_after_digest_forces_diff(fake_digest_engine, m
             return read_digest(binary, db, target, probe, timeout=timeout)
         with snapshot.open("ab") as file:
             file.write(b"x")
-        probe.update(status="ok", format_version=2, schema_version=9, duration_seconds=0.0)
+        probe.update(status="ok", format_version=2, schema_version=10, duration_seconds=0.0)
         return _DIGEST
 
     monkeypatch.setattr(code_graph_delta, "_read_graph_digest", digest)

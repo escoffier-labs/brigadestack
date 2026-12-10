@@ -875,7 +875,7 @@ def test_verify_uses_managed_graph_release(tmp_path, monkeypatch, capsys, platfo
         if command == "sync" and timeout:
             raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
         if command == "digest":
-            return json.dumps({"format_version": 2, "schema_version": 9, "sha256": "f" * 64})
+            return json.dumps({"format_version": 2, "schema_version": 10, "sha256": "f" * 64})
         return "{}"
 
     real_subprocess_run, real_proc_run = subprocess.run, proc.run

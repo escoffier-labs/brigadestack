@@ -455,3 +455,56 @@ fn digest_reports_hot_rollback_journal_without_modifying_it() {
     assert_failure(output, "rollback journal requires recovery");
     assert_eq!([file_state(&db), file_state(&journal)], expected);
 }
+
+#[test]
+fn digest_moves_once_when_sync_stamps_old_rows_then_stays_stable() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("graph.db");
+    let conn = index(&db, dir.path());
+    let current = digest(&db, dir.path());
+    assert_eq!(current["schema_version"], json!(SCHEMA_VERSION));
+    assert_eq!(SCHEMA_VERSION, 10);
+
+    // Rows an older writer stamped carry no fraction. Syncing them records it
+    // without parsing, which is the only way a no-content-change sync moves
+    // the digest.
+    conn.execute("UPDATE files SET modified_subsec_ns = NULL", [])
+        .unwrap();
+    let unstamped = digest(&db, dir.path());
+    assert_ne!(unstamped["sha256"], current["sha256"]);
+    assert!(sync_repo(&conn, dir.path()).unwrap().unchanged);
+    let stamped = digest(&db, dir.path());
+    assert_eq!(stamped["sha256"], current["sha256"]);
+
+    for _ in 0..2 {
+        assert!(sync_repo(&conn, dir.path()).unwrap().unchanged);
+        assert_eq!(digest(&db, dir.path()), stamped);
+    }
+}
+
+#[test]
+fn digest_rejects_a_v9_database_until_sync_upgrades_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("graph.db");
+    let conn = index(&db, dir.path());
+    let before = digest(&db, dir.path());
+    for table in ["files", "skipped_files"] {
+        conn.execute(
+            &format!("ALTER TABLE {table} DROP COLUMN modified_subsec_ns"),
+            [],
+        )
+        .unwrap();
+    }
+    meta::upsert(&conn, "schema_version", "9").unwrap();
+    assert_failure(
+        command(&db, dir.path(), &["digest", "--json"])
+            .output()
+            .unwrap(),
+        "graph digest requires a database synced",
+    );
+
+    sync_repo(&conn, dir.path()).unwrap();
+    let after = digest(&db, dir.path());
+    assert_eq!(after["schema_version"], json!(10));
+    assert_eq!(after["format_version"], before["format_version"]);
+}

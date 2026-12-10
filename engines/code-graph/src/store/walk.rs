@@ -21,6 +21,8 @@ pub(super) struct Entry {
     pub(super) lang: Lang,
     pub(super) size: u64,
     pub(super) mtime: i64,
+    /// Nanoseconds past `mtime`; 0 on filesystems with whole-second stamps.
+    pub(super) mtime_subsec_ns: u32,
 }
 
 pub(super) struct SyncWalk {
@@ -120,17 +122,20 @@ fn collect_supported_entries(
             continue;
         }
         let metadata = entry.metadata()?;
-        let mtime = metadata
+        let (mtime, mtime_subsec_ns) = metadata
             .modified()
             .ok()
             .and_then(|modified| modified.duration_since(UNIX_EPOCH).ok())
-            .map_or(0, |duration| duration.as_secs() as i64);
+            .map_or((0, 0), |duration| {
+                (duration.as_secs() as i64, duration.subsec_nanos())
+            });
         entries.push(Entry {
             path: entry.path().to_path_buf(),
             rel: rel_path(root, entry.path()),
             lang,
             size: metadata.len(),
             mtime,
+            mtime_subsec_ns,
         });
     }
     Ok(entries)
