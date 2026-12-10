@@ -722,6 +722,7 @@ def _event(**over: object) -> dict[str, object]:
         "head_sha": RUN_HEAD,
         "head_branch": "topic",
         "repository": {"full_name": REPO},
+        "head_repository": {"full_name": REPO},
         "pull_requests": [{"number": 5}],
     }
     run.update(over)
@@ -734,11 +735,11 @@ class _Api:
         self.answers: dict[str, object] = {
             f"/repos/{REPO}/actions/runs/77": {
                 "head_sha": RUN_HEAD, "event": "pull_request", "status": "completed",
-                "head_branch": "topic", "repository": {"full_name": REPO},
+                "head_branch": "topic", "head_repository": {"full_name": REPO}, "repository": {"full_name": REPO},
             },
             f"/repos/{REPO}/pulls/5": {
                 "number": 5, "state": "open", "body": "text", "base": {"repo": {"full_name": REPO}},
-                "head": {"sha": RUN_HEAD, "ref": "topic"},
+                "head": {"sha": RUN_HEAD, "ref": "topic", "repo": {"full_name": REPO}},
             },
             f"/repos/{REPO}/commits/{RUN_HEAD}/pulls": [{"number": 5}],
         }  # fmt: skip
@@ -761,16 +762,25 @@ def test_association_binds_one_open_pull_request_at_its_current_head(monkeypatch
     assert all(call.startswith(f"/repos/{REPO}/") for call in api.calls)
 
 
-def test_a_fork_run_is_associated_through_the_commit(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_same_repository_run_without_a_listed_pr_is_associated_through_the_commit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     api = _Api()
     assert _associate(monkeypatch, _event(pull_requests=[]), api) is not None
     assert f"/repos/{REPO}/commits/{RUN_HEAD}/pulls" in api.calls
 
 
+def test_fork_run_is_declined_before_api_lookup(monkeypatch: pytest.MonkeyPatch) -> None:
+    api = _Api()
+    event = _event(head_repository={"full_name": "fork/project"})
+    assert _associate(monkeypatch, event, api) is None
+    assert api.calls == []
+
+
 def _pull(**over: object) -> dict[str, object]:
     pull: dict[str, object] = {
         "number": 5, "state": "open", "body": "text", "base": {"repo": {"full_name": REPO}},
-        "head": {"sha": RUN_HEAD, "ref": "topic"},
+        "head": {"sha": RUN_HEAD, "ref": "topic", "repo": {"full_name": REPO}},
     }  # fmt: skip
     pull.update(over)
     return pull
@@ -789,10 +799,16 @@ def _pull(**over: object) -> dict[str, object]:
         (_event(pull_requests=[{"number": 5}, {"number": 6}]), {}),
         (_event(pull_requests=[]), {f"/repos/{REPO}/commits/{RUN_HEAD}/pulls": []}),
         (_event(pull_requests=[]), {f"/repos/{REPO}/commits/{RUN_HEAD}/pulls": [{"number": 5}, {"number": 6}]}),
-        (_event(), {f"/repos/{REPO}/pulls/5": _pull(head={"sha": "d" * 40, "ref": "topic"})}),
+        (
+            _event(),
+            {f"/repos/{REPO}/pulls/5": _pull(head={"sha": "d" * 40, "ref": "topic", "repo": {"full_name": REPO}})},
+        ),
         (_event(), {f"/repos/{REPO}/pulls/5": _pull(state="closed")}),
         (_event(), {f"/repos/{REPO}/pulls/5": _pull(base={"repo": {"full_name": "other/repo"}})}),
-        (_event(), {f"/repos/{REPO}/pulls/5": _pull(head={"sha": RUN_HEAD, "ref": "moved"})}),
+        (
+            _event(),
+            {f"/repos/{REPO}/pulls/5": _pull(head={"sha": RUN_HEAD, "ref": "moved", "repo": {"full_name": REPO}})},
+        ),
         (_event(), {f"/repos/{REPO}/pulls/5": _pull(body=5)}),
         (_event(), {f"/repos/{REPO}/pulls/5": _pull(number=6)}),
         (
@@ -890,8 +906,8 @@ def _run_case(
     description = f"<!--\n```brigade-rerun-claim\n{json.dumps(body)}\n```\n-->\n"
     event = _event(head_sha=head)
     api = _Api(**{
-        f"/repos/{REPO}/actions/runs/77": {"head_sha": head, "event": "pull_request", "status": "completed", "head_branch": "topic", "repository": {"full_name": REPO}},
-        f"/repos/{REPO}/pulls/5": _pull(head={"sha": head, "ref": "topic"}, body=description),
+        f"/repos/{REPO}/actions/runs/77": {"head_sha": head, "event": "pull_request", "status": "completed", "head_branch": "topic", "head_repository": {"full_name": REPO}, "repository": {"full_name": REPO}},
+        f"/repos/{REPO}/pulls/5": _pull(head={"sha": head, "ref": "topic", "repo": {"full_name": REPO}}, body=description),
     })  # fmt: skip
     monkeypatch.setattr(obs, "_api", api)
     return obs.run(event, REPO, root, python or Path(sys.executable), root.parent / "trusted", 4242)
@@ -1189,7 +1205,9 @@ def test_tree_must_be_unchanged_before_and_after(tmp_path: Path, monkeypatch: py
 
 
 @_linux_only
-def test_unobserved_cells_stay_blank_when_nothing_ran(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_unobserved_cells_stay_blank_when_nothing_ran(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
     root = tmp_path / "tree"
     head, tree_id = _repo(root, {"test_a.py": "def test_a():\n    assert True\n"})
     monkeypatch.setattr(obs, "_run_bounded", lambda *a, **k: pytest.fail("the candidate must not run"))
@@ -1219,3 +1237,6 @@ def test_unobserved_cells_stay_blank_when_nothing_ran(tmp_path: Path, monkeypatc
     missing = _run_case(monkeypatch, root, head, tree_id, argv, ["tests/test_a.py"], 0, {"passed": 1})
     assert "- Outcome: Not re-runnable" in missing and "could not complete a comparable check" in missing
     assert "- Observed check:\n" in missing and "- Observed result:\n" in missing
+    assert (
+        "::warning title=Independent re-run sandbox unavailable::Bubblewrap was not found." in capsys.readouterr().err
+    )
