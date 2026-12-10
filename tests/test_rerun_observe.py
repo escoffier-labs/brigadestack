@@ -21,6 +21,8 @@ import shutil
 import socket
 import subprocess
 import sys
+import time
+import venv
 from pathlib import Path
 
 import pytest
@@ -304,7 +306,6 @@ def _parsed(claim: dict[str, object] | None = None, fence: str | None = None) ->
 
 def _observed(**over: object) -> cmp._Observed:
     base: dict[str, object] = {
-        "supported": True,
         "files": ("tests/test_a.py", "tests/test_b.py"),
         "pythonpath_set": False,
         "py_set": False,
@@ -368,7 +369,11 @@ def test_agreeing_observation_matches() -> None:
 
 @pytest.mark.parametrize(
     "over",
-    [{"exit_code": 1}, {"counts": (11, 1, 0, 1, 0, 0, 0)}, {"counts": (12, 0, 0, 1, 0, 0, 1)}],
+    [
+        {"exit_code": 1, "counts": (11, 1, 0, 1, 0, 0, 0)},
+        {"counts": (13, 0, 0, 1, 0, 0, 0)},
+        {"counts": (12, 0, 0, 1, 0, 0, 1)},
+    ],
 )
 def test_comparable_disagreement_is_a_mismatch(over: dict[str, object]) -> None:
     _is(_decide(observed=_observed(**over)), cmp._Outcome.MISMATCH, cmp._Reason.DIFFER)
@@ -395,27 +400,29 @@ def test_reuse_needs_its_original_receipt() -> None:
 
 
 def test_unsupported_invocation_is_never_a_match() -> None:
-    _is(_decide(observed=_observed(supported=False)), cmp._Outcome.NOT_RERUNNABLE, cmp._Reason.UNSUPPORTED)
-    no_observation = obs._decide(_parsed(), head=HEAD, tree=TREE, receipt_available=True, observed=None)
-    _is(no_observation, cmp._Outcome.NOT_RERUNNABLE, cmp._Reason.UNSUPPORTED)
+    _is(_decide(supported=False), cmp._Outcome.NOT_RERUNNABLE, cmp._Reason.UNSUPPORTED)
+    # No observation at all is incomplete, never a match.
+    none = obs._decide(_parsed(), head=HEAD, tree=TREE, receipt_available=True, observed=None)
+    _is(none, cmp._Outcome.NOT_RERUNNABLE, cmp._Reason.INCOMPLETE)
 
 
 def test_environment_that_cannot_be_reproduced_differs() -> None:
     for env in (
         {"pythonpath_set": True},
         {"pythonpath_set": False, "py_set": True},
-        {"pythonpath_set": False, "PYTEST_ADDOPTS": "-x"},
-        {"pythonpath_set": False, "PYTEST_PLUGINS": "pkg.plugin"},
     ):
         _is(
             _decide(_parsed(dict(CLAIM, inherited_test_env=env))),
             cmp._Outcome.ENVIRONMENT_DIFFERS,
             cmp._Reason.ENVIRONMENT,
         )
-    # A setting the observer applied can be reproduced exactly.
+    # An unsupported option string, or an unavailable setting, uses the same outcome.
+    _is(_decide(environment_available=False), cmp._Outcome.ENVIRONMENT_DIFFERS, cmp._Reason.ENVIRONMENT)
+    # A setting the run saw can be reproduced exactly.
     claim = _parsed(dict(CLAIM, inherited_test_env={"pythonpath_set": False, "PYTEST_ADDOPTS": "-x"}))
     _is(_decide(claim, _observed(pytest_addopts="-x")), cmp._Outcome.MATCH, cmp._Reason.AGREE)
     _is(_decide(claim, _observed(pytest_addopts="-q")), cmp._Outcome.ENVIRONMENT_DIFFERS, cmp._Reason.ENVIRONMENT)
+    _is(_decide(claim, _observed(pytest_addopts=None)), cmp._Outcome.ENVIRONMENT_DIFFERS, cmp._Reason.ENVIRONMENT)
     # A value cut at the writer's limit cannot be shown equal.
     cut = "-" + "x" * (cmp._ENV_VALUE_LIMIT - 1)
     cut_claim = _parsed(dict(CLAIM, inherited_test_env={"pythonpath_set": False, "PYTEST_ADDOPTS": cut}))
@@ -445,19 +452,34 @@ def test_different_required_files_are_not_re_runnable() -> None:
         {"counts": None},
         {"no_tests_ran": None},
         {"counts": (1, 2)},
+        # Interrupted collection, internal and usage errors and an empty selection are not results.
+        {"exit_code": 2, "counts": (0, 0, 1, 0, 0, 0, 0)},
+        {"exit_code": 3},
+        {"exit_code": 4},
+        {"exit_code": 5, "counts": (0,) * 7, "no_tests_ran": True},
+        {"exit_code": 0, "counts": (0,) * 7, "no_tests_ran": True},
+        # Counts that cannot belong to the exit code.
+        {"exit_code": 1},
+        {"exit_code": 0, "counts": (11, 1, 0, 1, 0, 0, 0)},
     ],
 )
 def test_unstable_or_incomplete_observation_is_never_a_match(over: dict[str, object]) -> None:
     _is(_decide(observed=_observed(**over)), cmp._Outcome.NOT_RERUNNABLE, cmp._Reason.INCOMPLETE)
 
 
-def test_no_meaningful_counts_on_both_sides_is_not_comparable() -> None:
+def test_no_meaningful_counts_on_either_side_is_not_comparable() -> None:
     zero = {k: 0 for k in ("passed", "failed", "errors", "skipped", "xfailed", "xpassed", "deselected")}
     claim = _parsed(dict(CLAIM, exit_code=5, test_outcomes=dict(zero, no_tests_ran=True)))
     none_ran = _observed(exit_code=5, counts=(0,) * 7, no_tests_ran=True)
     _is(_decide(claim, none_ran), cmp._Outcome.NOT_RERUNNABLE, cmp._Reason.INCOMPLETE)
-    # A claim of no tests against an observation that ran tests is a real disagreement.
-    _is(_decide(claim), cmp._Outcome.MISMATCH, cmp._Reason.DIFFER)
+    # Neither a claim of no tests nor an empty observation becomes a disagreement.
+    _is(_decide(claim), cmp._Outcome.NOT_RERUNNABLE, cmp._Reason.INCOMPLETE)
+    _is(_decide(observed=none_ran), cmp._Outcome.NOT_RERUNNABLE, cmp._Reason.INCOMPLETE)
+
+
+def test_an_unstable_or_incomplete_run_is_reported_before_its_files() -> None:
+    _is(_decide(observed=_observed(complete=False, files=None)), cmp._Outcome.NOT_RERUNNABLE, cmp._Reason.INCOMPLETE)
+    _is(_decide(observed=_observed(stable=False, files=())), cmp._Outcome.NOT_RERUNNABLE, cmp._Reason.INCOMPLETE)
 
 
 def test_summary_uses_only_public_labels_and_parsed_claim_details() -> None:
@@ -629,28 +651,60 @@ def test_option_strings_are_checked_like_arguments(
         HEAD,
     )
     assert parsed.claim is not None
-    assert (obs._plan_command(parsed.claim, tree) is not None) is supported
+    assert obs._environment_supported(parsed.claim) is supported
+    assert obs._plan_command(parsed.claim, tree) is not None
+
+
+NONCE = "0123456789abcdef0123456789abcdef"
+
+
+def _record_line(**over: object) -> str:
+    record = {
+        "exit": 0, "args": ["tests/test_a.py", "-q"], "files": ["tests/test_a.py"],
+        "env": {"pythonpath_set": False, "py_set": False, "addopts": None, "plugins": None},
+    }  # fmt: skip
+    record.update(over)
+    return f"rerun-observe-record {NONCE} {json.dumps(record)}"
 
 
 @pytest.mark.parametrize(
-    ("output", "expected"),
+    ("summary", "expected"),
     [
-        ("12 passed, 1 skipped in 0.30s\n", ((12, 0, 0, 1, 0, 0, 0), False)),
-        ("=== 1 failed, 2 passed, 3 warnings in 1.00s ===\n", ((2, 1, 0, 0, 0, 0, 0), False)),
-        ("== 1 error in 0.1s ==\n", ((0, 0, 1, 0, 0, 0, 0), False)),
-        ("1 passed, 2 deselected in 0.1s\n", ((1, 0, 0, 0, 0, 0, 2), False)),
-        ("1 passed in 62.00s (0:01:02)\n", ((1, 0, 0, 0, 0, 0, 0), False)),
-        ("no tests ran in 0.01s\n", ((0,) * 7, True)),
-        ("2 deselected in 0.01s\n", ((0, 0, 0, 0, 0, 0, 2), True)),
-        ("1 xfailed, 1 xpassed in 0.01s\n", ((0, 0, 0, 0, 1, 1, 0), False)),
-        ("", None),
-        ("collected 3 items\n", None),
-        ("3 gremlins in 0.1s\n", None),
-        ("all good\n", None),
+        ("12 passed, 1 skipped in 0.30s", (12, 0, 0, 1, 0, 0, 0)),
+        # Hosted format, with the rule and a warning count.
+        ("=========== 1 failed, 2 passed, 3 warnings in 1.00s ===========", (2, 1, 0, 0, 0, 0, 0)),
+        ("== 1 error in 0.1s ==", (0, 0, 1, 0, 0, 0, 0)),
+        ("1 passed, 2 deselected in 0.1s", (1, 0, 0, 0, 0, 0, 2)),
+        ("1 passed in 62.00s (0:01:02)", (1, 0, 0, 0, 0, 0, 0)),
+        # Passed subtests are reported once, as the receipt writer does, and a failed one is a failure.
+        ("2 failed, 1 passed, 2 subtests passed in 0.01s", (1, 2, 0, 0, 0, 0, 0)),
+        ("1 passed, 3 subtests passed in 0.01s", (1, 0, 0, 0, 0, 0, 0)),
+        ("1 subtests failed, 1 passed in 0.01s", (1, 1, 0, 0, 0, 0, 0)),
     ],
 )
-def test_summary_line_counts(output: str, expected: object) -> None:
-    assert obs._parse_counts(output) == expected
+def test_summary_counts_follow_the_receipt_writer(summary: str, expected: tuple[int, ...]) -> None:
+    record, before = obs._read_record(f"collected 3 items\n\n{summary}\n\n{_record_line()}\n", NONCE)
+    assert record is not None
+    line = obs._summary_line(before)
+    assert line == summary
+    outcomes = obs.pytest_outcomes(line)
+    assert outcomes is not None
+    assert tuple(int(outcomes[name]) for name in obs._COUNT_NAMES) == expected
+
+
+def test_the_record_and_summary_are_the_only_evidence() -> None:
+    summary = "1 passed in 0.1s"
+    # A line a test printed earlier is not read when the real last line is something else.
+    interrupted = f"{summary}\nInterrupted: 1 error during collection\n{_record_line(exit=2)}\n"
+    record, before = obs._read_record(interrupted, NONCE)
+    assert record is not None and obs.pytest_outcomes(obs._summary_line(before) or "") is None
+    # No record, a wrong nonce, a record that is not last, bad JSON and a bad path are all unread.
+    assert obs._read_record(f"{summary}\n", NONCE)[0] is None
+    assert obs._read_record(f"{summary}\n{_record_line()}\n", "f" * 32)[0] is None
+    assert obs._read_record(f"{_record_line()}\n{summary}\n", NONCE)[0] is None
+    assert obs._read_record(f"{summary}\nrerun-observe-record {NONCE} {{nope}}\n", NONCE)[0] is None
+    assert obs._read_record(f"{summary}\n{_record_line(files=['../x.py'])}\n", NONCE)[0] is None
+    assert obs._read_record("", NONCE)[0] is None
 
 
 # --- association -------------------------------------------------------------
@@ -809,6 +863,7 @@ def _run_case(
     exit_code: int,
     counts: dict[str, int],
     env: dict[str, object] | None = None,
+    python: Path | None = None,
 ) -> str:
     outcomes = {
         "passed": 0,
@@ -839,7 +894,7 @@ def _run_case(
         f"/repos/{REPO}/pulls/5": _pull(head={"sha": head, "ref": "topic"}, body=description),
     })  # fmt: skip
     monkeypatch.setattr(obs, "_api", api)
-    return obs.run(event, REPO, root, Path(sys.executable), root.parent / "trusted", 4242)
+    return obs.run(event, REPO, root, python or Path(sys.executable), root.parent / "trusted", 4242)
 
 
 def _sandbox_ready() -> None:
@@ -909,9 +964,6 @@ def test_observer_does_not_run_when_the_answer_is_already_fixed(
 
     monkeypatch.setattr(obs, "_run_bounded", forbidden)
     argv = [*_PREFIX, "tests/test_a.py", "-q"]
-    # Different required files.
-    text = _run_case(monkeypatch, root, head, tree_id, argv, ["tests/test_b.py"], 0, {"passed": 1})
-    assert "- Outcome: Not re-runnable" in text and "The selected files could not be confirmed." in text
     # An environment value that cannot be reproduced.
     env = _run_case(
         monkeypatch, root, head, tree_id, argv, ["tests/test_a.py"], 0, {"passed": 1}, {"pythonpath_set": True}
@@ -946,3 +998,224 @@ def test_observer_never_runs_when_the_sandbox_is_unavailable(tmp_path: Path, mon
     )
     assert not marker.exists()
     assert "- Outcome: Not re-runnable" in text and "The observer could not complete a comparable check." in text
+    # Nothing was launched or seen, so the observed cells stay blank while the claimed ones are filled.
+    assert "- Observed check:\n" in text and "- Observed result:\n" in text
+    assert "- Claimed check: python3 -m pytest" in text
+
+
+# --- one bounded launch ------------------------------------------------------
+
+
+@_linux_only
+def test_closed_output_is_not_completion_and_the_child_is_awaited() -> None:
+    program = "import os, time; os.close(1); os.close(2); time.sleep(1.2); raise SystemExit(3)"
+    start = time.monotonic()
+    ran = obs._run_bounded([sys.executable, "-c", program], seconds=20)
+    assert ran.complete and ran.code == 3 and time.monotonic() - start >= 1.0
+
+
+@_linux_only
+def test_one_deadline_covers_output_and_exit() -> None:
+    # Output ends at once but the exit comes after the deadline: incomplete, with no exit code.
+    program = "import os, time; os.close(1); os.close(2); time.sleep(30)"
+    start = time.monotonic()
+    ran = obs._run_bounded([sys.executable, "-c", program], seconds=1)
+    assert not ran.complete and ran.code is None and time.monotonic() - start < 10
+    # Output that never ends is cut by the same deadline.
+    ran = obs._run_bounded([sys.executable, "-c", "import time\nwhile True:\n    time.sleep(0.1)"], seconds=1)
+    assert not ran.complete and ran.code is None
+
+
+@_linux_only
+def test_output_limit_is_incomplete() -> None:
+    ran = obs._run_bounded([sys.executable, "-c", "print('x' * 100000)"], seconds=20, limit=1000)
+    assert not ran.complete and ran.code is None and len(ran.output) <= 1000 + 65536
+
+
+@_linux_only
+def test_descendants_do_not_outlive_the_call(tmp_path: Path) -> None:
+    pid_file = tmp_path / "pid"
+    program = (
+        "import subprocess, sys\n"
+        f"child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+        f"open({str(pid_file)!r}, 'w').write(str(child.pid))\n"
+        "raise SystemExit(0)"
+    )
+    ran = obs._run_bounded([sys.executable, "-c", program], seconds=2)
+    assert not ran.complete  # the child still holds the output pipe, so the run never ends cleanly
+    pid = int(pid_file.read_text(encoding="utf-8"))
+    for _ in range(40):
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            break
+        time.sleep(0.1)
+    else:
+        pytest.fail("the descendant is still running")
+
+
+# --- real runs of the observer -------------------------------------------------
+
+
+def _fixture_venv(tmp_path: Path) -> Path:
+    """A trusted interpreter that carries its own copy of a package the candidate also ships."""
+    root = tmp_path / "trusted-venv"
+    venv.create(root, with_pip=False)
+    site = next((root / "lib").glob("python*/site-packages"))
+    (site / "fixturepkg").mkdir()
+    (site / "fixturepkg" / "__init__.py").write_text('VERSION = "trusted"\n', encoding="utf-8")
+    host = Path(pytest.__file__).resolve().parent.parent
+    (site / "host.pth").write_text(f"{host}\n", encoding="utf-8")
+    return root / "bin" / "python"
+
+
+_VERSION_TEST = "import fixturepkg\n\n\ndef test_version():\n    assert fixturepkg.VERSION == 'candidate'\n"
+
+
+@_linux_only
+def test_candidate_source_wins_over_the_trusted_installation_anywhere(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    if sys.platform != "linux" or shutil.which("bwrap") is None:
+        pytest.skip("rerun-observe unavailable: bwrap executable not found on PATH")
+    python = _fixture_venv(tmp_path)
+    shown = subprocess.run(
+        [str(python), "-c", "import fixturepkg; print(fixturepkg.VERSION)"], capture_output=True, text=True, check=True
+    )
+    assert shown.stdout.strip() == "trusted"  # the two versions really differ
+    root = tmp_path / "tree"
+    (root / "src" / "fixturepkg").mkdir(parents=True)
+    (root / "src" / "fixturepkg" / "__init__.py").write_text('VERSION = "candidate"\n', encoding="utf-8")
+    (root / "lib").mkdir()
+    (root / "lib" / "test_outside.py").write_text(_VERSION_TEST, encoding="utf-8")
+    head, tree_id = _repo(root, {"test_top.py": _VERSION_TEST})
+    argv = [*_PREFIX, "tests/test_top.py", "lib/test_outside.py", "-q"]
+    files = ["lib/test_outside.py", "tests/test_top.py"]
+    text = _run_case(monkeypatch, root, head, tree_id, argv, files, 0, {"passed": 2}, python=python)
+    assert "- Outcome: Match" in text, text
+    assert "- Observed check: python3 -m pytest tests/test\\_top.py lib/test\\_outside.py -q" in text
+
+
+@_linux_only
+def test_selected_files_come_from_the_run_not_from_the_argv(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _sandbox_ready()
+    root = tmp_path / "tree"
+    head, tree_id = _repo(
+        root, {"test_a.py": "def test_alpha():\n    assert True\n", "test_b.py": "def test_beta():\n    assert True\n"}
+    )
+    # -k keeps only one of the two named files in the run, so the claimed file set is not what ran.
+    argv = [*_PREFIX, "tests/test_a.py", "tests/test_b.py", "-k", "alpha", "-q"]
+    text = _run_case(monkeypatch, root, head, tree_id, argv, ["tests/test_a.py", "tests/test_b.py"], 0, {"passed": 1})
+    assert "- Outcome: Not re-runnable" in text and "The selected files could not be confirmed." in text
+    # Required files that differ from what ran.
+    other = _run_case(
+        monkeypatch, root, head, tree_id, [*_PREFIX, "tests/test_a.py", "-q"], ["tests/test_b.py"], 0, {"passed": 1}
+    )
+    assert "- Outcome: Not re-runnable" in other and "The selected files could not be confirmed." in other
+    # The same command is a match for the file set it really ran, even though the selectors name another file.
+    ok = _run_case(monkeypatch, root, head, tree_id, argv, ["tests/test_a.py"], 0, {"passed": 1, "deselected": 1})
+    assert "- Outcome: Match" in ok, ok
+
+
+@_linux_only
+def test_collection_error_and_empty_selection_are_never_a_result(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _sandbox_ready()
+    root = tmp_path / "tree"
+    head, tree_id = _repo(
+        root,
+        {
+            "test_bad.py": "import definitely_missing_module_for_fixture\n\n\ndef test_x():\n    assert True\n",
+            "test_a.py": "def test_a():\n    assert True\n",
+        },
+    )
+    broken = _run_case(
+        monkeypatch, root, head, tree_id, [*_PREFIX, "tests/test_bad.py", "-q"], ["tests/test_bad.py"], 1, {"errors": 1}
+    )
+    assert "- Outcome: Not re-runnable" in broken, broken
+    assert "Match" not in broken.split("- Outcome:")[1].splitlines()[0]
+    empty = _run_case(
+        monkeypatch,
+        root,
+        head,
+        tree_id,
+        [*_PREFIX, "tests/test_a.py", "-k", "nomatch", "-q"],
+        ["tests/test_a.py"],
+        0,
+        {"passed": 1},
+    )
+    assert "- Outcome: Not re-runnable" in empty, empty
+
+
+@_linux_only
+def test_failed_assertions_and_subtests_follow_the_receipt_writer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _sandbox_ready()
+    if int(pytest.__version__.split(".")[0]) < 9:
+        pytest.skip("subtests are built in from pytest 9")
+    root = tmp_path / "tree"
+    text_sub = (
+        "def test_sub(subtests):\n    for i in range(3):\n        with subtests.test(i=i):\n            assert i != 1\n\n\n"
+        "def test_plain():\n    assert True\n"
+    )
+    head, tree_id = _repo(root, {"test_s.py": text_sub})
+    argv = [*_PREFIX, "tests/test_s.py"]
+    # No -q: the hosted format with its rule line, a short summary and passed subtests that are not counted again.
+    text = _run_case(monkeypatch, root, head, tree_id, argv, ["tests/test_s.py"], 1, {"passed": 1, "failed": 2})
+    assert "- Outcome: Match" in text, text
+    assert "- Observed result: exit 1; passed 1, failed 2" in text
+
+
+@_linux_only
+def test_tree_must_be_unchanged_before_and_after(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _sandbox_ready()
+    root = tmp_path / "tree"
+    head, tree_id = _repo(root, {"test_a.py": "def test_a():\n    assert True\n"})
+    real = obs._checkout_tree
+    calls: list[int] = []
+
+    def drifting(checkout: Path, wanted: str) -> str | None:
+        calls.append(1)
+        return real(checkout, wanted) if len(calls) < 3 else "f" * 40
+
+    monkeypatch.setattr(obs, "_checkout_tree", drifting)
+    text = _run_case(
+        monkeypatch, root, head, tree_id, [*_PREFIX, "tests/test_a.py", "-q"], ["tests/test_a.py"], 0, {"passed": 1}
+    )
+    assert len(calls) == 3
+    assert "- Outcome: Not re-runnable" in text and "The observer could not complete a comparable check." in text
+
+
+@_linux_only
+def test_unobserved_cells_stay_blank_when_nothing_ran(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    root = tmp_path / "tree"
+    head, tree_id = _repo(root, {"test_a.py": "def test_a():\n    assert True\n"})
+    monkeypatch.setattr(obs, "_run_bounded", lambda *a, **k: pytest.fail("the candidate must not run"))
+    argv = [*_PREFIX, "tests/test_a.py", "-q"]
+    # A required environment setting the observer cannot apply.
+    refused = _run_case(
+        monkeypatch, root, head, tree_id, argv, ["tests/test_a.py"], 0, {"passed": 1}, {"pythonpath_set": True}
+    )
+    assert "- Outcome: Environment differs" in refused and "could not establish the required environment" in refused
+    assert "- Observed check:\n" in refused and "- Observed result:\n" in refused
+    assert "- Claimed check: python3" in refused and "- Claimed result: exit 0" in refused
+    # An option string outside the fixed forms is also an environment refusal.
+    odd = _run_case(
+        monkeypatch,
+        root,
+        head,
+        tree_id,
+        argv,
+        ["tests/test_a.py"],
+        0,
+        {"passed": 1},
+        {"pythonpath_set": False, "PYTEST_ADDOPTS": "-ptests.plugin"},
+    )
+    assert "- Outcome: Environment differs" in odd and "- Observed check:\n" in odd
+    # A tool that is genuinely missing from the trusted lookup path.
+    monkeypatch.setattr(obs.shutil, "which", lambda *a, **k: None)
+    missing = _run_case(monkeypatch, root, head, tree_id, argv, ["tests/test_a.py"], 0, {"passed": 1})
+    assert "- Outcome: Not re-runnable" in missing and "could not complete a comparable check" in missing
+    assert "- Observed check:\n" in missing and "- Observed result:\n" in missing
