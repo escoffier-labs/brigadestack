@@ -24,6 +24,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import secrets
 import selectors
 import shutil
 import signal
@@ -41,9 +42,11 @@ from pathlib import Path
 
 # Tests import this file as a module; direct runs need the repository on the path.
 if __package__ in (None, ""):
-    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    _ROOT = Path(__file__).resolve().parents[1]
+    sys.path[:0] = [str(_ROOT), str(_ROOT / "src")]
 
 from brigade.work_cmd import rerun_claim_compare as _cmp
+from brigade.work_cmd.verify_receipt_details import pytest_outcomes
 from scripts import ci_rerun_claim as _claim
 
 WORKFLOW_NAME = "Independent re-run"
@@ -110,6 +113,8 @@ def _decide(
     head: str,
     tree: str,
     receipt_available: bool,
+    supported: bool = True,
+    environment_available: bool = True,
     observed: _cmp._Observed | None,
 ) -> _cmp._Decision:
     """Map a claim reader result and one observation to the outcome. Never raises on odd input."""
@@ -120,6 +125,8 @@ def _decide(
         bound=claim is not None and _bound(claim, head, tree),
         receipt_available=receipt_available,
         claimed=_claimed(claim) if claim is not None else None,
+        supported=supported,
+        environment_available=environment_available,
         observed=observed,
     )
 
@@ -214,6 +221,15 @@ def _option_string_ok(value: str) -> bool:
     return True
 
 
+def _environment_supported(claim: _claim._Claim) -> bool:
+    """Whether every environment setting the claim names is one the observer can apply exactly."""
+    if claim.pythonpath_set or claim.py_set:
+        return False
+    if claim.pytest_addopts is not None and not _option_string_ok(claim.pytest_addopts):
+        return False
+    return claim.pytest_plugins is None or _PLUGINS.fullmatch(claim.pytest_plugins) is not None
+
+
 def _plan_command(claim: _claim._Claim, root: Path) -> _Plan | None:
     """Rebuild the claimed argv from the supported forms, or None when it is outside them.
 
@@ -253,10 +269,6 @@ def _plan_command(claim: _claim._Claim, root: Path) -> _Plan | None:
                 files.append(path)
         index += 1
     if not files or len(files) > _MAX_SELECTORS:
-        return None
-    if claim.pytest_addopts is not None and not _option_string_ok(claim.pytest_addopts):
-        return None
-    if claim.pytest_plugins is not None and not _PLUGINS.fullmatch(claim.pytest_plugins):
         return None
     return _Plan(tuple(tokens), tuple(sorted(files)))
 
@@ -363,11 +375,13 @@ class _Ran:
 
 
 def _run_bounded(argv: Sequence[str], *, seconds: int = _RUN_SECONDS, limit: int = _OUTPUT_LIMIT) -> _Ran:
-    """Run with a minimal environment, a time bound, an output bound and process limits.
+    """Launch once and finish within one deadline, with a minimal environment and process limits.
 
-    Standard input is closed, the child leads its own session so one signal ends
-    every descendant, and the pipe read stops at ``limit`` bytes. A timeout or an
-    oversize result is incomplete, never a result.
+    Standard input is closed and the child leads its own session. The pipe read
+    stops at ``limit`` bytes. End of output is not completion: after it the child
+    must still exit normally within what is left of the same deadline. A timeout
+    or oversize output is incomplete and carries no exit code. Every path ends
+    with one signal to the whole session, so no descendant outlives the call.
     """
     proc = subprocess.Popen(  # noqa: S603 - fixed argv, no shell
         list(argv), env=dict(_LAUNCH_ENV), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
@@ -375,35 +389,38 @@ def _run_bounded(argv: Sequence[str], *, seconds: int = _RUN_SECONDS, limit: int
     )  # fmt: skip
     chunks: list[bytes] = []
     size = 0
-    complete = True
+    code: int | None = None
     deadline = time.monotonic() + seconds
     assert proc.stdout is not None
-    with selectors.DefaultSelector() as selector:
-        selector.register(proc.stdout, selectors.EVENT_READ)
-        while True:
-            left = deadline - time.monotonic()
-            if left <= 0:
-                complete = False
-                break
-            if not selector.select(min(left, 1.0)):
-                if proc.poll() is not None and not selector.select(0):
-                    break
-                continue
-            data = os.read(proc.stdout.fileno(), 65536)
-            if not data:
-                break
-            chunks.append(data)
-            size += len(data)
-            if size > limit:
-                complete = False
-                break
     try:
-        os.killpg(proc.pid, signal.SIGKILL)
-    except (ProcessLookupError, PermissionError):
-        pass
-    code = proc.wait()
-    proc.stdout.close()
-    return _Ran(code if complete else None, b"".join(chunks).decode("utf-8", "replace"), complete)
+        with selectors.DefaultSelector() as selector:
+            selector.register(proc.stdout, selectors.EVENT_READ)
+            eof = False
+            while not eof:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    raise subprocess.TimeoutExpired(list(argv), seconds)
+                if not selector.select(min(left, 1.0)):
+                    continue
+                data = os.read(proc.stdout.fileno(), 65536)
+                if not data:
+                    eof = True
+                    continue
+                chunks.append(data)
+                size += len(data)
+                if size > limit:
+                    raise subprocess.TimeoutExpired(list(argv), seconds)
+        code = proc.wait(timeout=max(deadline - time.monotonic(), 0.001))
+    except subprocess.TimeoutExpired:
+        code = None
+    finally:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+        proc.wait()
+        proc.stdout.close()
+    return _Ran(code, b"".join(chunks).decode("utf-8", "replace"), code is not None)
 
 
 _PREFLIGHT = r"""
@@ -465,32 +482,94 @@ def _preflight(bwrap: str, checkout: Path, python: str, binds: Sequence[Path], t
 # Observation
 # ---------------------------------------------------------------------------
 
-_KEYS = {"passed": 0, "failed": 1, "error": 2, "errors": 2, "skipped": 3, "xfailed": 4, "xpassed": 5, "deselected": 6}
-_ANY_WORD = re.compile(r"(\d+) ([a-z]+)")
+# Runs inside the sandbox in place of ``python3 -m pytest``. It puts the candidate's own
+# checkout and ``src`` first on the module path, so the candidate's source is what the
+# selected tests import wherever the test file sits. It records what pytest really did:
+# the arguments it received, the files of the tests it selected, and the environment it
+# saw. The record is one line after pytest finishes, tagged with a per-run nonce.
+_BOOTSTRAP = r"""
+import json, os, sys
+nonce, root = sys.argv[1], "/work"
+sys.path[:0] = [root] + ([root + "/src"] if os.path.isdir(root + "/src") else [])
+seen = {
+    "pythonpath_set": "PYTHONPATH" in os.environ,
+    "py_set": "PY" in os.environ,
+    "addopts": os.environ.get("PYTEST_ADDOPTS"),
+    "plugins": os.environ.get("PYTEST_PLUGINS"),
+}
+import pytest
+files = set()
+class Recorder:
+    def pytest_collection_finish(self, session):
+        for item in session.items:
+            files.add(os.path.relpath(str(item.path), root).replace(os.sep, "/"))
+args = sys.argv[2:]
+code = int(pytest.main(args, plugins=[Recorder()]))
+sys.stdout.flush()
+print()
+print("rerun-observe-record " + nonce + " " + json.dumps({"exit": code, "args": args, "files": sorted(files), "env": seen}))
+sys.stdout.flush()
+raise SystemExit(code)
+"""
+_RECORD = re.compile(r"rerun-observe-record ([0-9a-f]{32}) (\{.*\})")
 
 
-def _parse_counts(output: str) -> tuple[tuple[int, ...], bool] | None:
-    """Counts and no_tests_ran from the pytest summary line, None when it cannot be read exactly."""
-    lines = [line.strip() for line in output.splitlines() if line.strip()]
+@dataclass(frozen=True)
+class _Record:
+    exit_code: int
+    args: tuple[str, ...]
+    files: tuple[str, ...]
+    pythonpath_set: bool
+    py_set: bool
+    addopts: str | None
+    plugins: str | None
+
+
+def _read_record(output: str, nonce: str) -> tuple[_Record | None, str]:
+    """The sandbox record and the text before it, or None when the run did not end with one.
+
+    The record must be the last line. The line before it, ignoring blank lines, is
+    the only place a pytest summary is read from, so a line printed earlier by a
+    test is not evidence of anything.
+    """
+    lines = output.rstrip().splitlines()
     if not lines:
-        return None
-    last = re.sub(r"\s+in [0-9.]+s(?: \([0-9:]+\))?\s*=*$", "", lines[-1].strip("= ").strip())
-    if last == "no tests ran":
-        return (0,) * 7, True
-    counts = [0] * 7
-    for part in last.split(", "):
-        found = _ANY_WORD.fullmatch(part)
-        if not found:
-            return None
-        word = found[2]
-        if word in ("warning", "warnings"):
-            continue
-        if word not in _KEYS:
-            return None
-        counts[_KEYS[word]] += int(found[1])
-    if sum(counts) == 0 and "deselected" not in last:
-        return None
-    return tuple(counts), sum(counts[:6]) == 0
+        return None, ""
+    found = _RECORD.fullmatch(lines[-1].strip())
+    if found is None or found[1] != nonce:
+        return None, ""
+    try:
+        raw = json.loads(found[2])
+        env = raw["env"]
+        record = _Record(
+            exit_code=raw["exit"],
+            args=tuple(raw["args"]),
+            files=tuple(raw["files"]),
+            pythonpath_set=env["pythonpath_set"],
+            py_set=env["py_set"],
+            addopts=env["addopts"],
+            plugins=env["plugins"],
+        )
+    except (ValueError, KeyError, TypeError):
+        return None, ""
+    good = (
+        isinstance(record.exit_code, int)
+        and not isinstance(record.exit_code, bool)
+        and all(isinstance(item, str) for item in (*record.args, *record.files))
+        and isinstance(record.pythonpath_set, bool)
+        and isinstance(record.py_set, bool)
+        and all(value is None or isinstance(value, str) for value in (record.addopts, record.plugins))
+        and all(_SELECTOR_PATH.fullmatch(name) for name in record.files)
+    )
+    return (record, "\n".join(lines[:-1])) if good else (None, "")
+
+
+def _summary_line(before: str) -> str | None:
+    """The last non-blank line before the record, which pytest prints last."""
+    for line in reversed(before.splitlines()):
+        if line.strip():
+            return line
+    return None
 
 
 def _git(checkout: Path, *args: str) -> str | None:
@@ -520,45 +599,93 @@ def _checkout_tree(checkout: Path, head: str) -> str | None:
     return _git(checkout, "rev-parse", "HEAD^{tree}")
 
 
+def _interpreter_binds(venv_python: Path) -> list[Path]:
+    """Read-only mounts the trusted interpreter needs: its prefixes and every absolute directory on its path."""
+    binds = [Path(sys.base_prefix), venv_python.parent.parent]
+    try:
+        done = subprocess.run(  # noqa: S603 - fixed argv
+            [str(venv_python), "-c", "import json, sys; print(json.dumps(sys.path))"], env=dict(_LAUNCH_ENV),
+            capture_output=True, text=True, timeout=60, check=False, stdin=subprocess.DEVNULL,
+        )  # fmt: skip
+        listed = json.loads(done.stdout) if done.returncode == 0 else []
+    except (OSError, subprocess.SubprocessError, ValueError):
+        listed = []
+    for entry in listed:
+        if isinstance(entry, str) and entry.startswith("/") and Path(entry).is_dir():
+            binds.append(Path(entry))
+    return binds
+
+
+@dataclass(frozen=True)
+class _Observation:
+    """One launch. ``argv`` is set only when the check was launched, ``observed`` only when it was read."""
+
+    argv: tuple[str, ...] | None
+    observed: _cmp._Observed | None
+
+
 def _observe(
-    claim: _claim._Claim, plan: _Plan, checkout: Path, head: str, tree: str, venv_python: Path, trusted: Path
-) -> _cmp._Observed:
-    """Run the plan twice in the sandbox and report only what was seen. Never copies the claim's results."""
-    blank = _cmp._Observed(
-        supported=True, files=plan.files, pythonpath_set=False, py_set=False,
-        pytest_addopts=claim.pytest_addopts, pytest_plugins=claim.pytest_plugins,
-        complete=False, stable=False, exit_code=None, counts=None, no_tests_ran=None,
-    )  # fmt: skip
+    claim: _claim._Claim,
+    plan: _Plan,
+    checkout: Path,
+    head: str,
+    tree: str,
+    venv_python: Path,
+    trusted: Path,
+    binds: Sequence[Path] | None = None,
+) -> _Observation:
+    """Launch the plan once in the sandbox and report only what that run showed.
+
+    Nothing is copied from the claim or from the plan: the files, environment, exit
+    code and counts all come from the run. Without a ready sandbox nothing runs and
+    every observed cell stays blank.
+    """
     bwrap = shutil.which("bwrap", path=_LAUNCH_ENV["PATH"])
     if bwrap is None or sys.platform != "linux":
-        return blank
+        return _Observation(None, None)
     python = str(venv_python)
-    binds = [Path(sys.base_prefix), venv_python.parent.parent]
+    mounts = list(binds) if binds is not None else _interpreter_binds(venv_python)
     setenv = list(_BASE_SETENV)
     if claim.pytest_addopts is not None:
         setenv.append(("PYTEST_ADDOPTS", claim.pytest_addopts))
     if claim.pytest_plugins is not None:
         setenv.append(("PYTEST_PLUGINS", claim.pytest_plugins))
-    reason = _preflight(bwrap, checkout, python, binds, trusted)
+    reason = _preflight(bwrap, checkout, python, mounts, trusted)
     if reason is not None:
         print(f"::warning title=Independent re-run sandbox unavailable::{reason}", file=sys.stderr)
-        return blank
-    results: list[tuple[int, tuple[int, ...], bool]] = []
-    for _ in range(2):
-        ran = _run_bounded(
-            _sandbox_argv(bwrap, checkout, [python, "-m", "pytest", *plan.tokens], binds=binds, setenv=setenv)
-        )
-        parsed = _parse_counts(ran.output) if ran.complete else None
-        if not ran.complete or ran.code is None or not 0 <= ran.code <= 255 or parsed is None:
-            return blank
-        results.append((ran.code, parsed[0], parsed[1]))
-    stable = results[0] == results[1] and _checkout_tree(checkout, head) == tree
-    code, counts, none_ran = results[0]
-    return _cmp._Observed(
-        supported=True, files=plan.files, pythonpath_set=False, py_set=False,
-        pytest_addopts=claim.pytest_addopts, pytest_plugins=claim.pytest_plugins,
-        complete=True, stable=stable, exit_code=code, counts=counts, no_tests_ran=none_ran,
-    )  # fmt: skip
+        return _Observation(None, None)
+    nonce = secrets.token_hex(16)
+    program = [python, "-I", "-c", _BOOTSTRAP, nonce, *plan.tokens]
+    before = _checkout_tree(checkout, head)
+    ran = _run_bounded(_sandbox_argv(bwrap, checkout, program, binds=mounts, setenv=setenv))
+    after = _checkout_tree(checkout, head)
+    attempted = ("python3", "-m", "pytest", *plan.tokens)
+    incomplete = _Observation(attempted, _cmp._Observed(None, None, None, None, None, False, False, None, None, None))
+    record, text = _read_record(ran.output, nonce) if ran.complete else (None, "")
+    code = ran.code
+    if record is None or code is None or not 0 <= code <= 255 or record.exit_code != code or record.args != plan.tokens:
+        return incomplete
+    # The summary comes from the writer's own parser, applied to the one line pytest prints last.
+    line = _summary_line(text)
+    outcomes = pytest_outcomes(line) if line is not None else None
+    if outcomes is None:
+        return incomplete
+    counts = tuple(int(outcomes[name]) for name in _COUNT_NAMES)
+    return _Observation(
+        ("python3", "-m", "pytest", *record.args),
+        _cmp._Observed(
+            files=record.files,
+            pythonpath_set=record.pythonpath_set,
+            py_set=record.py_set,
+            pytest_addopts=record.addopts,
+            pytest_plugins=record.plugins,
+            complete=True,
+            stable=before == tree and after == tree,
+            exit_code=code,
+            counts=counts,
+            no_tests_ran=bool(outcomes["no_tests_ran"]),
+        ),
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -680,25 +807,33 @@ def run(event: object, repo: str, checkout: Path, venv_python: Path, trusted: Pa
     tree = _checkout_tree(checkout, head) or ""
     parsed = _claim._parse_description(association.body, head)
     claim = parsed.claim
-    observed: _cmp._Observed | None = None
-    argv: tuple[str, ...] | None = None
+    observation = _Observation(None, None)
+    supported = environment_available = True
     if claim is not None and tree and _bound(claim, head, tree) and claim.reused_from is None:
         plan = _plan_command(claim, checkout)
-        if plan is not None:
-            partial = _cmp._Observed(
-                supported=True, files=plan.files, pythonpath_set=False, py_set=False,
-                pytest_addopts=claim.pytest_addopts, pytest_plugins=claim.pytest_plugins,
-                complete=False, stable=False, exit_code=None, counts=None, no_tests_ran=None,
-            )  # fmt: skip
-            observed = partial
-            # Run only when the environment can be reproduced and the files agree. Otherwise the answer is already fixed.
-            if not _cmp._environment_differs(_claimed(claim), partial) and plan.files == tuple(
-                sorted(claim.required_files)
-            ):
-                observed = _observe(claim, plan, checkout, head, tree, venv_python, trusted)
-                argv = claim.argv
-    decision = _decide(parsed, head=head, tree=tree or "x", receipt_available=False, observed=observed)
-    return _summary(decision, parsed, head=head, tree=tree, observed_argv=argv, observed=observed, run_id=run_id)
+        supported = plan is not None
+        environment_available = _environment_supported(claim)
+        # What the run selected is read from the run, never taken from the selectors.
+        if plan is not None and environment_available:
+            observation = _observe(claim, plan, checkout, head, tree, venv_python, trusted)
+    decision = _decide(
+        parsed,
+        head=head,
+        tree=tree or "x",
+        receipt_available=False,
+        supported=supported,
+        environment_available=environment_available,
+        observed=observation.observed,
+    )
+    return _summary(
+        decision,
+        parsed,
+        head=head,
+        tree=tree,
+        observed_argv=observation.argv,
+        observed=observation.observed,
+        run_id=run_id,
+    )
 
 
 def main(argv: list[str] | None = None) -> int:

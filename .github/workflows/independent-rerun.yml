@@ -44,9 +44,19 @@ jobs:
       - name: Install the trusted test dependencies
         working-directory: observer
         run: |
+          # Dependencies only. The project itself is not installed, so the candidate's own
+          # source is the only copy a selected test can import.
           python -m venv "$RUNNER_TEMP/observer-venv"
+          python - > "$RUNNER_TEMP/observer-requirements.txt" <<'PY'
+          import tomllib
+          with open("pyproject.toml", "rb") as handle:
+              project = tomllib.load(handle)["project"]
+          extras = project["optional-dependencies"]
+          for requirement in (*project.get("dependencies", []), *extras["dev"], *extras["connector"]):
+              print(requirement)
+          PY
           "$RUNNER_TEMP/observer-venv/bin/python" -m pip install --upgrade pip
-          "$RUNNER_TEMP/observer-venv/bin/python" -m pip install ".[dev,connector]"
+          "$RUNNER_TEMP/observer-venv/bin/python" -m pip install -r "$RUNNER_TEMP/observer-requirements.txt"
       - name: Compare the claimed check
         working-directory: observer
         env:
