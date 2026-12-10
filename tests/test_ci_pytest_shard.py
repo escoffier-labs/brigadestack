@@ -1228,7 +1228,7 @@ def test_startup_failure_keeps_the_failing_first_pass_and_its_evidence(tmp_path)
     driver = _driver(
         tmp_path,
         "import os\n"
-        "def refuse(command):\n    raise OSError('no supervisor')\n"
+        "def refuse(command, env):\n    raise OSError('no supervisor')\n"
         "shard._spawn_supervisor = refuse\n"
         "os.environ['GITHUB_EVENT_NAME'] = 'pull_request'\n"
         "raise SystemExit(shard.main(['--shard-index', '0', '--shard-count', '1', '--retry-report', "
@@ -1241,3 +1241,24 @@ def test_startup_failure_keeps_the_failing_first_pass_and_its_evidence(tmp_path)
     assert recorded["tests"][0]["nodeid"] == "test_probe.py::test_flaky"
     assert recorded["tests"][0]["retry_outcome"] == ci_pytest_shard.OUTCOME_ERROR
     assert "first attempt fails" in recorded["tests"][0]["first_reason"]
+
+
+def test_retry_child_inherits_tracking_id_and_isolates_first_pass_coverage(tmp_path, monkeypatch):
+    _probe(
+        tmp_path,
+        "def test_environment():\n"
+        "    assert os.environ['RUNNER_TRACKING_ID'] == 'tracking-probe'\n"
+        "    assert 'COV_CORE_SOURCE' not in os.environ\n"
+        "    assert 'COVERAGE_PROCESS_START' not in os.environ\n"
+        "    assert pathlib.Path(os.environ['COVERAGE_FILE']) == RUNS.parent / '.coverage.retry'\n",
+    )
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("RETRY_PROBE_DIR", str(tmp_path / "runs"))
+    monkeypatch.setenv("RUNNER_TRACKING_ID", "tracking-probe")
+    monkeypatch.setenv("COV_CORE_SOURCE", "first-pass-source")
+    (tmp_path / ".coveragerc").write_text("[run]\nparallel = true\n")
+    monkeypatch.setenv("COVERAGE_PROCESS_START", str(tmp_path / ".coveragerc"))
+    monkeypatch.setenv("COVERAGE_FILE", str(tmp_path / ".coverage.first"))
+    nodeid = "test_probe.py::test_environment"
+    outcomes = ci_pytest_shard._run_retry([nodeid], _retry_args(tmp_path), tmp_path, timeout=30)
+    assert outcomes == {nodeid: ci_pytest_shard.OUTCOME_PASSED}

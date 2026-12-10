@@ -523,7 +523,7 @@ def _await_group(supervised: _Supervised, deadline: float, cancel: _Cancel) -> b
     return True
 
 
-def _spawn_supervisor(command: list[str]) -> _Supervised:
+def _spawn_supervisor(command: list[str], env: dict[str, str]) -> _Supervised:
     liveness_r = liveness_w = status_r = status_w = -1
     fds: list[int] = []
     try:
@@ -541,6 +541,7 @@ def _spawn_supervisor(command: list[str]) -> _Supervised:
                 str(status_w),
                 *command,
             ],
+            env=env,
             pass_fds=(liveness_r, status_w),
             start_new_session=True,
         )
@@ -620,7 +621,7 @@ def _run_retry(nodeids: list[str], retry_args: list[str], scratch: Path, timeout
             finished = _wait_for_child(process, cancel, deadline - time.monotonic())
         else:
             try:
-                supervised = _spawn_supervisor(command)
+                supervised = _spawn_supervisor(command, _retry_env(scratch))
                 finished = _await_group(supervised, deadline, cancel)
             except (OSError, _StartupFailed):
                 # Fail closed: no retry ran, so the first failing run stands.
