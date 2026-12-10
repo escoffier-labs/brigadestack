@@ -21,6 +21,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 import venv
 from pathlib import Path
@@ -1073,9 +1074,8 @@ def test_descendants_do_not_outlive_the_call(tmp_path: Path) -> None:
 # --- real runs of the observer -------------------------------------------------
 
 
-def _fixture_venv(tmp_path: Path) -> Path:
+def _fixture_venv(root: Path) -> Path:
     """A trusted interpreter that carries its own copy of a package the candidate also ships."""
-    root = tmp_path / "trusted-venv"
     venv.create(root, with_pip=False)
     site = next((root / "lib").glob("python*/site-packages"))
     (site / "fixturepkg").mkdir()
@@ -1090,11 +1090,14 @@ _VERSION_TEST = "import fixturepkg\n\n\ndef test_version():\n    assert fixturep
 
 @_linux_only
 def test_candidate_source_wins_over_the_trusted_installation_anywhere(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest
 ) -> None:
     if sys.platform != "linux" or shutil.which("bwrap") is None:
         pytest.skip("rerun-observe unavailable: bwrap executable not found on PATH")
-    python = _fixture_venv(tmp_path)
+    # The sandbox overlays /tmp, including any interpreter created under pytest's base directory there.
+    trusted_venv = tempfile.TemporaryDirectory(prefix="rerun-trusted-venv-", dir="/var/tmp")
+    request.addfinalizer(trusted_venv.cleanup)
+    python = _fixture_venv(Path(trusted_venv.name))
     shown = subprocess.run(
         [str(python), "-c", "import fixturepkg; print(fixturepkg.VERSION)"], capture_output=True, text=True, check=True
     )
