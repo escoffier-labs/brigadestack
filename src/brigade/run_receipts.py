@@ -286,8 +286,19 @@ def worker_payload(results: list[WorkerResult]) -> list[dict[str, object]]:
         if result.endpoint_host is not None:
             entry["endpoint_host"] = result.endpoint_host
         if result.attempts:
+            # built_head rides only a selected, successful attempt of the same
+            # seat when the result reports a real effective model.
+            head_allowed = (
+                result.ok and result.status != "cancelled" and safe_metadata_labels["effective_model"] is not None
+            )
             entry["attempts"] = [
-                _attempt_payload(attempt, attempt_number=index)
+                _attempt_payload(
+                    attempt,
+                    attempt_number=index,
+                    built_head=attempt.built_head
+                    if head_allowed and attempt.selected and attempt.ok and attempt.worker == result.worker
+                    else None,
+                )
                 for index, attempt in enumerate(result.attempts, start=1)
             ]
         if result.provenance is not None:
@@ -296,7 +307,12 @@ def worker_payload(results: list[WorkerResult]) -> list[dict[str, object]]:
     return payload
 
 
-def _attempt_payload(attempt: WorkerAttempt, *, attempt_number: int) -> dict[str, object]:
+_BUILT_HEAD_RE = re.compile(r"[0-9a-f]{40}", re.ASCII)
+
+
+def _attempt_payload(
+    attempt: WorkerAttempt, *, attempt_number: int, built_head: str | None = None
+) -> dict[str, object]:
     payload: dict[str, object] = {
         "kind": attempt.kind,
         "worker": attempt.worker,
@@ -316,6 +332,8 @@ def _attempt_payload(attempt: WorkerAttempt, *, attempt_number: int) -> dict[str
         model = _safe_metadata_label("model", attempt.model, strict_model_id=attempt.transport == "acpx")
         if model is not None:
             payload["model"] = model
+    if isinstance(built_head, str) and _BUILT_HEAD_RE.fullmatch(built_head) is not None:
+        payload["built_head"] = built_head
     if attempt.stdout_log is not None:
         payload["stdout_log"] = attempt.stdout_log
     if attempt.stderr_log is not None:

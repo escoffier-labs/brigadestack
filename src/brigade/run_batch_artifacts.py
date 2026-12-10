@@ -335,6 +335,37 @@ def _collect(
     record.update(_write_patch(checkout, binding, candidate, run_dir))
 
 
+def worker_head(binding: run_batch_workspace.Binding, repo_root: Path) -> str | None:
+    """The full commit OID the worker itself left at HEAD, or ``None``.
+
+    Call before ``collect`` while the task's checkout is exclusively held. Any
+    uncommitted change means ``collect`` would add a Brigade checkpoint commit,
+    so the head would not be the worker's own: that is refused. A head equal to
+    the base, off the base's ancestry, or a Brigade checkpoint is refused too.
+    Every uncertainty is ``None``.
+    """
+    try:
+        run_batch_workspace.validate(binding, repo_root, pristine=False, allow_head_moved=True)
+        checkout = binding.path
+        status = _git_line(
+            checkout, "status", "--porcelain", "--ignored", "--untracked-files=normal", reason="status-unreadable"
+        )
+        if _split_status(status)[0]:
+            return None
+        head = _git_line(checkout, "rev-parse", "HEAD", reason="git-head")
+        if _SHA_RE.fullmatch(head) is None or head == binding.base_sha:
+            return None
+        subject = _git_line(checkout, "log", "-1", "--format=%s", head, reason="git-log")
+        if subject.startswith(COMMIT_MESSAGE_PREFIX):
+            return None
+        ancestor = run_batch_workspace.git(
+            ["merge-base", "--is-ancestor", binding.base_sha, head], cwd=checkout, timeout=_COLLECT_TIMEOUT
+        )
+    except (run_batch_workspace.WorkspaceError, OSError):
+        return None
+    return head if ancestor.code == 0 else None
+
+
 def _changed_paths(checkout: Path, base_sha: str, candidate: str) -> int:
     try:
         result = run_batch_workspace.git(

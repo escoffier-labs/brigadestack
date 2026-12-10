@@ -105,6 +105,9 @@ class WorkerAttempt:
     detail: str = ""
     ok: bool = True
     timed_out: bool = False
+    # Full commit OID the orchestrator itself observed in this attempt's
+    # exclusive worktree. Set only by the isolated batch route.
+    built_head: str | None = None
 
 
 def _attempt_timestamp() -> str:

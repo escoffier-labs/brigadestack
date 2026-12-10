@@ -1,0 +1,1 @@
+- Record an optional `built_head` commit OID on the selected attempt row of isolated batch worker results when the worker's own commit is proven.

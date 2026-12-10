@@ -601,3 +601,62 @@ def test_acpx_receipt_details_stay_within_byte_cap(tmp_path: Path):
     payload = worker_payload([recorded])[0]
 
     assert len(payload["detail"].encode("utf-8")) <= proc.MAX_CAPTURE_BYTES
+
+
+_HEAD = "a" * 40
+
+
+def _head_attempt(**overrides: object) -> WorkerAttempt:
+    fields: dict[str, object] = {
+        "kind": "initial",
+        "worker": "coder",
+        "task": "t",
+        "transport": "cli",
+        "model": "requested-model",
+        "reasoning": None,
+        "started_at": "2026-01-01T00:00:00+00:00",
+        "finished_at": "2026-01-01T00:00:01+00:00",
+        "exit_code": 0,
+        "terminal_reason": "completed",
+        "failure_phase": None,
+        "failure_kind": None,
+        "session_id": None,
+        "selected": True,
+        "built_head": _HEAD,
+    }
+    fields.update(overrides)
+    return WorkerAttempt(**fields)  # type: ignore[arg-type]
+
+
+def _head_rows(**result_overrides: object) -> list[dict[str, object]]:
+    attempts = result_overrides.pop("attempts", (_head_attempt(),))
+    fields: dict[str, object] = {
+        "worker": "coder",
+        "task": "t",
+        "text": "x",
+        "ok": True,
+        "effective_model": "observed-model",
+        "requested_model": "requested-model",
+        "attempts": attempts,
+    }
+    fields.update(result_overrides)
+    (entry,) = worker_payload([WorkerResult(**fields)])  # type: ignore[arg-type]
+    return cast(list[dict[str, object]], entry["attempts"])
+
+
+def test_built_head_is_emitted_only_on_the_selected_same_seat_attempt():
+    assert [row.get("built_head") for row in _head_rows()] == [_HEAD]
+
+
+def test_built_head_is_dropped_when_the_receipt_cannot_prove_it():
+    # No observed effective model: the requested model is never a fallback.
+    assert "built_head" not in _head_rows(effective_model=None)[0]
+    assert "built_head" not in _head_rows(ok=False)[0]
+    assert "built_head" not in _head_rows(status="cancelled")[0]
+    # Another seat's attempt or an unselected or failed attempt never carries it.
+    assert "built_head" not in _head_rows(attempts=(_head_attempt(worker="other"),))[0]
+    assert "built_head" not in _head_rows(attempts=(_head_attempt(selected=False),))[0]
+    assert "built_head" not in _head_rows(attempts=(_head_attempt(ok=False),))[0]
+    # Only a full lowercase commit OID is accepted.
+    for bad in ("abc123", "A" * 40, "g" * 40, _HEAD + "0"):
+        assert "built_head" not in _head_rows(attempts=(_head_attempt(built_head=bad),))[0]

@@ -715,3 +715,78 @@ def test_precancelled_root_reports_cancellation_even_with_taken_checkout(site, c
     assert list(taken.iterdir()) == []
     assert seen == {"b": site.path_for("b")}
     assert result["tasks"]["b"]["status"] == "completed"
+
+
+def _built_heads(site: Site) -> list[str | None]:
+    document = json.loads((site.run_dir() / "worker-results.json").read_text())
+    return [attempt.get("built_head") for entry in document["results"] for attempt in entry.get("attempts", [])]
+
+
+def _worker(monkeypatch, *, commit: bool, leftover: bool, effective_model: str | None = "gpt-test") -> dict[str, str]:
+    seen: dict[str, str] = {}
+
+    def model(agent, prompt, **kwargs):
+        cwd = Path(kwargs["cwd"])
+        if commit:
+            (cwd / "src" / "app.py").write_text("print('built')\n")
+            _git(cwd, "commit", "-q", "-am", "worker change")
+            seen["head"] = _git(cwd, "rev-parse", "HEAD")
+        if leftover:
+            (cwd / "leftover.txt").write_text("left\n")
+        return agents.AgentResult(text="done", ok=True, effective_model=effective_model)
+
+    monkeypatch.setattr(agents, "run_agent", model)
+    return seen
+
+
+def test_worker_commit_records_built_head_on_one_selected_attempt(site, capsys, monkeypatch):
+    seen = _worker(monkeypatch, commit=True, leftover=False)
+    rc, result, err = invoke(site, capsys, [site.task("a", isolation="worktree")])
+    assert rc == 0, err
+    document = json.loads((site.run_dir() / "worker-results.json").read_text())
+    (entry,) = document["results"]
+    (attempt,) = entry["attempts"]
+    assert attempt["built_head"] == seen["head"]
+    assert (attempt["kind"], attempt["selected"], attempt["worker"]) == ("initial", True, "coder")
+    assert entry["effective_model"] == "gpt-test"
+    assert result["tasks"]["a"]["artifact"]["candidate_commit"] == seen["head"]
+    # No other receipt names the head under the new key.
+    assert '"built_head"' not in (site.run_dir() / "run.json").read_text()
+    assert all('"built_head"' not in p.read_text() for p in site.run_dir().glob("batch-result-*.json"))
+    assert '"built_head"' not in json.dumps(result)
+
+
+@pytest.mark.parametrize(
+    ("commit", "leftover", "effective_model"),
+    [
+        (False, True, "gpt-test"),  # only a Brigade checkpoint commit would exist
+        (True, True, "gpt-test"),  # worker head plus leftovers: checkpoint becomes HEAD
+        (False, False, "gpt-test"),  # no commit at all
+        (True, False, None),  # no observed effective model: never fall back to requested
+        (True, False, "  "),
+    ],
+)
+def test_built_head_omitted_when_ownership_is_uncertain(site, capsys, monkeypatch, commit, leftover, effective_model):
+    _worker(monkeypatch, commit=commit, leftover=leftover, effective_model=effective_model)
+    rc, _, err = invoke(site, capsys, [site.task("a", isolation="worktree")])
+    assert rc == 0, err
+    assert '"built_head"' not in (site.run_dir() / "worker-results.json").read_text()
+
+
+def test_built_head_omitted_for_shared_checkout(site, capsys, monkeypatch):
+    _worker(monkeypatch, commit=False, leftover=False)
+    rc, _, err = invoke(site, capsys, [site.task("a")])
+    assert rc == 0, err
+    assert '"built_head"' not in (site.run_dir() / "worker-results.json").read_text()
+
+
+def test_built_head_omitted_when_worker_fails(site, capsys, monkeypatch):
+    def model(agent, prompt, **kwargs):
+        cwd = Path(kwargs["cwd"])
+        (cwd / "src" / "app.py").write_text("print('built')\n")
+        _git(cwd, "commit", "-q", "-am", "worker change")
+        return agents.AgentResult(text="", ok=False, detail="boom", effective_model="gpt-test")
+
+    monkeypatch.setattr(agents, "run_agent", model)
+    invoke(site, capsys, [site.task("a", isolation="worktree")])
+    assert '"built_head"' not in (site.run_dir() / "worker-results.json").read_text()

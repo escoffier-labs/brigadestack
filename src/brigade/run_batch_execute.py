@@ -10,6 +10,7 @@ import re
 import sys
 import threading
 from dataclasses import dataclass, field, replace
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -37,7 +38,7 @@ from . import (
 )
 from .run_batch import MARKER_NAME, BatchError, read_request_marker
 from .run_batch_capability import read_only_enforcement_error
-from .run_transport import TASK_CANCELLED_STATUS, Assignment, LaunchRefused, WorkerResult
+from .run_transport import TASK_CANCELLED_STATUS, Assignment, LaunchRefused, WorkerAttempt, WorkerResult
 from .roster import Roster, read_only_cloud_mutation_error
 
 
@@ -507,8 +508,7 @@ class BatchExecution:
                 runtime.containment = self._cancel_containment(task_id, attempt_id, result)
             containment = runtime.containment
             result = replace(result, ok=False, status=TASK_CANCELLED_STATUS)
-        self._publish_result(result, task_id, containment)
-        return result
+        return self._publish_result(result, task_id, containment) or result
 
     def _observe_for_dispatch(self, result: WorkerResult) -> WorkerResult | None:
         # Dispatch invokes this callback inside the checkout locks. Finish may
@@ -527,7 +527,10 @@ class BatchExecution:
         finally:
             _OBSERVING_LOCKED_WORKTREE.reset(locked)
 
-    def _publish_result(self, result: WorkerResult, task_id: str, cancel_containment: str | None) -> None:
+    def _publish_result(
+        self, result: WorkerResult, task_id: str, cancel_containment: str | None
+    ) -> WorkerResult | None:
+        """Record the terminal result; return it with ``built_head`` when proven, else ``None``."""
         if task_id in self.prerequisite_cancelled:
             # Never launched and never journaled: the task stays queued.
             return
@@ -566,6 +569,16 @@ class BatchExecution:
             # The stop was not confirmed, so the worker may still be writing
             # the checkout. Commit nothing and retain the receipt alone.
             binding = None
+        built_head = None
+        if (
+            binding is not None
+            and result.ok
+            and result.status != TASK_CANCELLED_STATUS
+            and cancel_containment is None
+            and _OBSERVING_LOCKED_WORKTREE.get()
+        ):
+            # Observed before collection so a Brigade checkpoint is never mistaken for it.
+            built_head = run_batch_artifacts.worker_head(binding, self.workspace)
         if binding is not None:
             # Collection runs inside the per-task run lock the batch holds from
             # creation through worker exit, so nothing else can be writing the
@@ -588,6 +601,15 @@ class BatchExecution:
                     # A candidate exists: the artifact is the commit, and only
                     # then does the observation name the artifact sidecar.
                     artifact_kind, artifact_digest = "commit", sidecar_digest
+            if not (
+                built_head is not None
+                and artifact.get("delivery") == run_batch_artifacts.DELIVERY_RETAINED
+                and artifact.get("candidate_commit") == built_head
+                and artifact.get("attempt_id") == handle.attempt_id
+                and artifact.get("base_sha") == binding.base_sha
+                and artifact_kind == "commit"
+            ):
+                built_head = None
         # An intent arriving after handoff can still be journaled before
         # publication, including while worktree artifact collection is running.
         self._drain_inbox()
@@ -605,6 +627,7 @@ class BatchExecution:
                 provider_result_id=_reference(result.provider_result_id),
             ),
         )
+        return _with_built_head(result, built_head)
 
     def _verify_result(
         self,
@@ -994,6 +1017,48 @@ class BatchExecution:
                 )
             )
         return results
+
+
+def _with_built_head(result: WorkerResult, head: str | None) -> WorkerResult | None:
+    """Stamp the one selected, successful attempt row; refuse anything ambiguous.
+
+    The batch route never reinvokes a seat, so a first-try success carries no
+    attempt rows. Exactly then, and only for a proven head, one selected
+    ``initial`` row for the same seat is recorded to carry it.
+    """
+    effective = result.effective_model
+    if head is None or not result.ok or not isinstance(effective, str) or not effective.strip():
+        return None
+    if not result.attempts:
+        finished = datetime.now(timezone.utc)
+        started = finished - timedelta(seconds=max(0.0, result.duration_seconds or 0.0))
+        row = WorkerAttempt(
+            kind="initial",
+            worker=result.worker,
+            task=result.task,
+            transport=result.transport,
+            model=result.requested_model,
+            reasoning=result.reasoning,
+            started_at=started.isoformat(),
+            finished_at=finished.isoformat(),
+            exit_code=result.exit_code,
+            terminal_reason=result.stop_reason or "completed",
+            failure_phase=None,
+            failure_kind=None,
+            session_id=result.session_id,
+            selected=True,
+            built_head=head,
+        )
+        return replace(result, attempts=(row,))
+    chosen = [i for i, attempt in enumerate(result.attempts) if attempt.selected]
+    if len(chosen) != 1:
+        return None
+    attempt = result.attempts[chosen[0]]
+    if not attempt.ok or attempt.worker != result.worker:
+        return None
+    attempts = list(result.attempts)
+    attempts[chosen[0]] = replace(attempt, built_head=head)
+    return replace(result, attempts=tuple(attempts))
 
 
 def stored_result(

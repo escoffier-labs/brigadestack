@@ -1082,6 +1082,7 @@ transport env path. See `docs/skill-registry.md`.
 | `failure_kind` | string \| null | Failure kind when applicable |
 | `session_id` | string \| null | Session id when applicable |
 | `selected` | boolean | Whether this attempt was selected |
+| `built_head` | string | Optional full commit OID the orchestrator observed in the task's exclusive worktree before collection. Only the isolated batch route sets it, only on the one selected, successful attempt of the same seat, and only when the result reports an observed `effective_model` and the worker itself (not a Brigade checkpoint commit) made the head. Omitted on any uncertainty |
 | `failure` | object | Optional normalized `brigade.worker_failure.v1` for an unsuccessful or failure-stamped attempt |
 | `stdout_log`, `stderr_log` | string | Optional log paths |
 
