@@ -3,10 +3,20 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib.util
 import json
+import os
 from pathlib import Path
+import select
+import signal
+import string
+import subprocess
 import sys
+import tempfile
+import time
+import unicodedata
 from collections.abc import Sequence
+from typing import Any
 
 import pytest
 
@@ -112,6 +122,638 @@ def pytest_configure(config: pytest.Config) -> None:
     config.pluginmanager.register(plugin, PLUGIN_NAME)
 
 
+# --- Bounded retry of a few failed tests (opt in with --retry-report) -------------------
+
+RETRY_LIMIT = 5
+REASON_LIMIT = 200
+NODEID_LIMIT = 300
+SUMMARY_LIMIT = 20
+RETRY_TIMEOUT_SECONDS = 600
+RETRY_EVENTS = ("pull_request", "merge_group")
+PHASES = ("setup", "call", "teardown")
+
+# Every visible name lives here. The workflow can only repeat the report file name (the
+# upload step's path) and the step and artifact names, which GitHub reads statically.
+SUMMARY_HEADING = "Pytest shard retries"
+REPORT_NAME = "pytest-retries.json"
+STATUS_NO_FAILURES = "no_failures"
+STATUS_RECOVERED = "recovered"
+STATUS_RETRY_FAILED = "retry_failed"
+STATUS_TOO_MANY = "too_many_failures"
+STATUS_NOT_RETRYABLE = "not_retryable"
+STATUS_REPORT_ERROR = "report_error"
+OUTCOME_PASSED = "passed"
+OUTCOME_FAILED = "failed"
+OUTCOME_SKIPPED = "skipped"
+OUTCOME_XFAIL = "xfail"
+OUTCOME_XPASS = "xpass"
+OUTCOME_MISSING = "missing"
+OUTCOME_ERROR = "error"
+OUTCOME_TIMEOUT = "timeout"
+OUTCOME_NOT_RETRIED = "not_retried"
+
+
+def _clean_text(text: object, limit: int) -> str:
+    """Strip control and format characters, collapse whitespace, and bound the length."""
+    chars = [" " if unicodedata.category(ch)[0] in "CZ" else ch for ch in str(text)]
+    collapsed = " ".join("".join(chars).split())
+    return collapsed if len(collapsed) <= limit else collapsed[: limit - 3] + "..."
+
+
+def _first_line(report: Any) -> str:
+    longrepr = getattr(report, "longrepr", None)
+    crash = getattr(longrepr, "reprcrash", None)
+    message = getattr(crash, "message", None)
+    if not message and isinstance(longrepr, tuple) and len(longrepr) == 3:
+        message = longrepr[2]
+    text = str(message or longrepr or "")
+    for line in text.splitlines():
+        if line.strip():
+            return _clean_text(line, REASON_LIMIT)
+    return ""
+
+
+def _markdown_text(text: str) -> str:
+    out = []
+    for ch in text:
+        if ch in "<>&@":
+            out.append(f"&#{ord(ch)};")
+        elif ch in string.punctuation:
+            out.append("\\" + ch)
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
+class OutcomeRecorder:
+    """Records per-test phase outcomes and anything that makes a run untrustworthy.
+
+    Registered by object in the process that owns the reports (the pytest controller, so
+    xdist workers forward their reports here). A recorded problem means the run is not a
+    plain "some tests failed" run and must never be retried into a green.
+    """
+
+    def __init__(self, *, results_path: Path | None = None) -> None:
+        self.results_path = results_path
+        self.phases: dict[str, dict[str, str]] = {}
+        self.reasons: dict[str, str] = {}
+        self.expected: set[str] = set()
+        self.problems: list[str] = []
+        self.stopped = False
+
+    def pytest_collection_finish(self, session: pytest.Session) -> None:
+        self.expected.update(item.nodeid for item in session.items)
+
+    @pytest.hookimpl(optionalhook=True)
+    def pytest_xdist_node_collection_finished(self, node, ids) -> None:
+        self.expected.update(ids)
+
+    @pytest.hookimpl(optionalhook=True)
+    def pytest_testnodedown(self, node, error) -> None:
+        if error is not None:
+            self.problems.append("worker went down with an error")
+
+    def pytest_collectreport(self, report: pytest.CollectReport) -> None:
+        if report.failed:
+            self.problems.append("collection error")
+
+    def pytest_internalerror(self, excrepr, excinfo) -> None:
+        self.problems.append("internal error")
+
+    def pytest_keyboard_interrupt(self, excinfo) -> None:
+        self.problems.append("interrupted")
+
+    def pytest_runtest_logreport(self, report: pytest.TestReport) -> None:
+        if report.when not in PHASES:
+            # xdist reports a crashed worker's test with when="???".
+            self.problems.append("worker or infrastructure report")
+            return
+        if hasattr(report, "wasxfail"):
+            outcome = "xpassed" if report.passed else "xfailed"
+        elif report.outcome == "failed" and "[XPASS(strict)]" in str(report.longrepr):
+            outcome = "xpassed_strict"
+        else:
+            outcome = report.outcome
+        self.phases.setdefault(report.nodeid, {})[report.when] = outcome
+        if outcome in ("failed", "xpassed_strict") and report.nodeid not in self.reasons:
+            self.reasons[report.nodeid] = _first_line(report)
+
+    @pytest.hookimpl(trylast=True)
+    def pytest_sessionfinish(self, session: pytest.Session, exitstatus: int) -> None:
+        if _is_xdist_worker(session.config):
+            return
+        if session.shouldstop or session.shouldfail:
+            self.stopped = True
+        if self.results_path is not None:
+            self.results_path.write_text(
+                json.dumps({"phases": self.phases, "problems": self.problems, "stopped": self.stopped}),
+                encoding="utf-8",
+            )
+
+    def failed_nodeids(self) -> list[str]:
+        return sorted(
+            nodeid
+            for nodeid, phases in self.phases.items()
+            if any(v in ("failed", "xpassed_strict") for v in phases.values())
+        )
+
+    def incomplete(self) -> bool:
+        """True when any selected test never reached teardown, so some tests did not run."""
+        return self.stopped or any("teardown" not in self.phases.get(nodeid, {}) for nodeid in self.expected)
+
+    def retryable(self, first_status: int) -> tuple[bool, str]:
+        failed = self.failed_nodeids()
+        if first_status != int(pytest.ExitCode.TESTS_FAILED) or not failed:
+            return False, STATUS_NOT_RETRYABLE
+        if self.problems or self.incomplete():
+            return False, STATUS_NOT_RETRYABLE
+        if len(failed) > RETRY_LIMIT:
+            return False, STATUS_TOO_MANY
+        return True, STATUS_RECOVERED
+
+
+def _retry_args(pytest_args: Sequence[str], positional: Sequence[str], scratch: Path) -> list[str]:
+    """Rebuild the first run's arguments for a serial run that cannot clobber its artifacts.
+
+    The first run alone supplies coverage, the coverage floor and the shadow JUnit file. Later
+    options win, so these redirect or switch off everything the first run owns, including
+    coverage switches that arrive through PYTEST_ADDOPTS.
+    """
+    args = list(pytest_args)
+    for value in reversed(list(positional)):
+        if value in args:
+            del args[len(args) - 1 - args[::-1].index(value)]
+    args.append(f"--junitxml={scratch / 'retry-junit.xml'}")
+    if importlib.util.find_spec("pytest_cov") is not None:
+        args.append("--no-cov")
+    if importlib.util.find_spec("xdist") is not None:
+        args.extend(["-n", "0"])
+    return args
+
+
+def _retry_env(scratch: Path) -> dict[str, str]:
+    env = {key: value for key, value in os.environ.items() if not key.startswith("COV_CORE_")}
+    env.pop("COVERAGE_PROCESS_START", None)
+    env.pop("COVERAGE_PROCESS_CONFIG", None)
+    env["COVERAGE_FILE"] = str(scratch / ".coverage.retry")
+    return env
+
+
+# Fresh-process entry for the retry: an internal Python call, not a command line interface.
+RETRY_ENTRY = (
+    "import sys; sys.path.insert(0, sys.argv[1]); import ci_pytest_shard; "
+    "raise SystemExit(ci_pytest_shard.run_retry_child(sys.argv[2], sys.argv[3:]))"
+)
+
+
+# Fresh-process entry for the POSIX supervisor that owns the retry process group.
+_SUPERVISOR_ENTRY = (
+    "import sys; sys.path.insert(0, sys.argv[1]); import ci_pytest_shard; "
+    "raise SystemExit(ci_pytest_shard._run_supervisor(int(sys.argv[2]), int(sys.argv[3]), sys.argv[4:]))"
+)
+
+
+_IS_WINDOWS = os.name == "nt"
+_CANCEL_SIGNALS = ("SIGINT", "SIGTERM", "SIGHUP", "SIGBREAK")
+_POLL_SECONDS = 0.1
+_REAP_SECONDS = 30
+_GRACE_SECONDS = 5
+_MAX_STATUS_BYTES = 64
+
+
+class _Cancel:
+    """First cancellation signal seen by the launcher. Handlers only record it."""
+
+    def __init__(self) -> None:
+        self.signum: int | None = None
+
+    def __call__(self, signum: int, frame: object) -> None:
+        if self.signum is None:
+            self.signum = signum
+
+
+def _install_cancel_handlers(cancel: _Cancel) -> list[tuple[int, Any]]:
+    """Route cancellation signals to `cancel`; return what to put back afterwards.
+
+    Installed before the child is spawned, so a signal during the spawn is recorded and acted
+    on once the child exists. A signal the caller deliberately ignored stays ignored. Off the
+    main thread (or where a signal does not exist) nothing is installed.
+    """
+    previous: list[tuple[int, Any]] = []
+    for name in _CANCEL_SIGNALS:
+        signum = getattr(signal, name, None)
+        if signum is None:
+            continue
+        try:
+            old = signal.signal(signum, cancel)
+        except (ValueError, OSError):
+            continue
+        if old == signal.SIG_IGN:
+            signal.signal(signum, signal.SIG_IGN)
+            continue
+        previous.append((signum, old))
+    return previous
+
+
+def _restore_handlers(previous: list[tuple[int, Any]]) -> None:
+    for signum, old in previous:
+        try:
+            # None means the old handler was not installed from Python and cannot be restored.
+            signal.signal(signum, signal.SIG_DFL if old is None else old)
+        except (ValueError, OSError):
+            pass
+
+
+def _kill_tree(process: subprocess.Popen[bytes]) -> None:
+    """Kill the retry child and everything it started, then reap the child.
+
+    POSIX: SIGKILL to the child's own process group, which also reaches descendants that
+    outlived it. Windows: `taskkill /T /F`, then a direct kill of the child. Idempotent.
+    """
+    if _IS_WINDOWS:
+        try:
+            subprocess.run(  # noqa: S603
+                ["taskkill", "/PID", str(process.pid), "/T", "/F"],
+                capture_output=True,
+                timeout=_REAP_SECONDS,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            pass
+        try:
+            process.kill()
+        except OSError:
+            pass
+    else:
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except OSError:
+            try:
+                process.kill()
+            except OSError:
+                pass
+    try:
+        process.wait(timeout=_REAP_SECONDS)
+    except subprocess.TimeoutExpired:
+        pass
+
+
+def _wait_for_child(process: subprocess.Popen[bytes], cancel: _Cancel, timeout: float) -> bool:
+    """Wait for the child; return False on timeout or cancellation. Polls so signals are seen."""
+    deadline = time.monotonic() + timeout
+    while cancel.signum is None:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        try:
+            process.wait(timeout=min(_POLL_SECONDS, remaining))
+            return True
+        except subprocess.TimeoutExpired:
+            continue
+    return False
+
+
+def _launcher_gone(fd: int, wait: float) -> bool:
+    """Wait up to `wait` seconds; True once every write end of the liveness pipe is closed."""
+    while True:
+        try:
+            ready, _, _ = select.select([fd], [], [], wait)
+            if not ready:
+                return False
+            if not os.read(fd, 4096):
+                return True
+        except OSError:
+            return True
+        wait = 0
+
+
+def _run_supervisor(liveness_fd: int, status_fd: int, command: list[str]) -> int:
+    """POSIX supervisor: run `command` in its own group and kill that group if the launcher dies.
+
+    The launcher alone holds the write end of the liveness pipe (it is not inheritable and only
+    the read end is passed here), so EOF means the launcher is gone, however it died. The group
+    is killed on every exit path of this function. Its leader's pid, which is the group id, goes
+    to the launcher on the status pipe once the child exists.
+    """
+    stop: list[int] = []
+    for name in ("SIGTERM", "SIGINT", "SIGHUP"):
+        signal.signal(getattr(signal, name), lambda signum, frame: stop.append(signum))
+    child: subprocess.Popen[bytes] | None = None
+    try:
+        if _launcher_gone(liveness_fd, 0):
+            return 1  # the launcher died during setup: start nothing
+        child = subprocess.Popen(command, start_new_session=True)  # noqa: S603
+        try:
+            os.write(status_fd, f"{child.pid}\n".encode())
+        except OSError:
+            return 1
+        finally:
+            os.close(status_fd)
+        while child.poll() is None and not stop and not _launcher_gone(liveness_fd, _POLL_SECONDS):
+            pass
+        code = child.returncode
+        return 1 if code is None else code if code >= 0 else 128 - code
+    finally:
+        if child is not None:
+            try:
+                os.killpg(child.pid, signal.SIGKILL)
+            except OSError:
+                pass
+            try:
+                child.wait(timeout=_REAP_SECONDS)
+            except subprocess.TimeoutExpired:
+                pass
+
+
+class _StartupFailed(Exception):
+    """The supervisor could not be started, so no retry ran."""
+
+
+class _Supervised:
+    """Launcher-side handles of the POSIX supervisor; `group` is the retry process group."""
+
+    def __init__(self, process: subprocess.Popen[bytes], liveness_fd: int, status_fd: int) -> None:
+        self.process = process
+        self.liveness_fd: int | None = liveness_fd
+        self.status_fd: int | None = status_fd
+        self.group: int | None = None
+        self._status = b""
+
+    def poll_group(self, wait: float) -> None:
+        """Read the status pipe for up to `wait` seconds. Raises _StartupFailed when the
+        supervisor closed it, or wrote something else, without reporting a group id."""
+        if self.group is not None or self.status_fd is None:
+            return
+        try:
+            ready, _, _ = select.select([self.status_fd], [], [], max(wait, 0.0))
+            if not ready:
+                return
+            chunk = os.read(self.status_fd, _MAX_STATUS_BYTES)
+        except OSError as exc:
+            raise _StartupFailed from exc
+        self._status += chunk
+        if chunk and b"\n" not in self._status and len(self._status) <= _MAX_STATUS_BYTES:
+            return
+        try:
+            self.group = int(self._status.split()[0])
+        except (IndexError, ValueError) as exc:
+            raise _StartupFailed from exc
+        if self.group <= 1:
+            raise _StartupFailed
+
+    def close_liveness(self) -> None:
+        """Closing the only write end is what tells a live supervisor to clean up and exit."""
+        fd, self.liveness_fd = self.liveness_fd, None
+        if fd is not None:
+            os.close(fd)
+
+    def close(self) -> None:
+        self.close_liveness()
+        fd, self.status_fd = self.status_fd, None
+        if fd is not None:
+            os.close(fd)
+
+
+def _await_group(supervised: _Supervised, deadline: float, cancel: _Cancel) -> bool:
+    """Wait for the supervisor to report its retry group. False on cancellation or expiry."""
+    while supervised.group is None:
+        remaining = deadline - time.monotonic()
+        if cancel.signum is not None or remaining <= 0:
+            return False
+        supervised.poll_group(min(_POLL_SECONDS, remaining))
+    return True
+
+
+def _spawn_supervisor(command: list[str], env: dict[str, str]) -> _Supervised:
+    liveness_r = liveness_w = status_r = status_w = -1
+    fds: list[int] = []
+    try:
+        liveness_r, liveness_w = os.pipe()
+        fds += [liveness_r, liveness_w]
+        status_r, status_w = os.pipe()
+        fds += [status_r, status_w]
+        process = subprocess.Popen(  # noqa: S603
+            [
+                sys.executable,
+                "-c",
+                _SUPERVISOR_ENTRY,
+                str(Path(__file__).resolve().parent),
+                str(liveness_r),
+                str(status_w),
+                *command,
+            ],
+            env=env,
+            pass_fds=(liveness_r, status_w),
+            start_new_session=True,
+        )
+    except BaseException:
+        for fd in fds:
+            os.close(fd)
+        raise
+    # The launcher keeps only the write end of liveness and the read end of status.
+    os.close(liveness_r)
+    os.close(status_w)
+    return _Supervised(process, liveness_w, status_r)
+
+
+def _stop_supervised(supervised: _Supervised) -> None:
+    """Make sure neither the supervisor nor the retry group outlives the launcher's call."""
+    process = supervised.process
+    killed = False
+
+    def kill_group() -> None:
+        nonlocal killed
+        try:
+            supervised.poll_group(0)
+        except _StartupFailed:
+            pass
+        # A supervisor that exited cleanly already killed its group; anything else may not have.
+        dirty = process.poll() is None or process.returncode < 0
+        if supervised.group is not None and dirty and not killed:
+            killed = True
+            try:
+                os.killpg(supervised.group, signal.SIGKILL)
+            except OSError:
+                pass
+
+    kill_group()
+    supervised.close_liveness()
+    try:
+        process.wait(timeout=_GRACE_SECONDS)
+    except subprocess.TimeoutExpired:
+        _kill_tree(process)
+    # The group id may have arrived only after the first look.
+    kill_group()
+    supervised.close()
+
+
+def _run_retry(nodeids: list[str], retry_args: list[str], scratch: Path, timeout: float) -> dict[str, str]:
+    """Run exactly `nodeids` in a fresh pytest process; return an outcome for every one.
+
+    `timeout` is one absolute cap over starting, supervising and running the retry. POSIX: a
+    supervisor in its own session starts the pytest process in a further session and kills
+    that group if it sees the launcher's liveness pipe close, which includes SIGKILL of the
+    launcher. Windows: the child gets its own process group and `taskkill /T` removes it. The
+    child always dies with this call: on completion, timeout, an exception, or
+    SIGINT/SIGTERM/SIGHUP, in which case the launcher exits with 128 + the signal number.
+    """
+    deadline = time.monotonic() + timeout
+    results = scratch / "retry-results.json"
+    # Each node ID is its own argv item behind `--`; there is no shell and nothing is globbed.
+    command = [
+        sys.executable,
+        "-c",
+        RETRY_ENTRY,
+        str(Path(__file__).resolve().parent),
+        str(results),
+        *retry_args,
+        "--",
+        *nodeids,
+    ]
+    outcomes = {nodeid: OUTCOME_MISSING for nodeid in nodeids}
+    cancel = _Cancel()
+    previous = _install_cancel_handlers(cancel)
+    process: subprocess.Popen[bytes] | None = None
+    supervised: _Supervised | None = None
+    try:
+        if _IS_WINDOWS:
+            isolation = {"creationflags": getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)}
+            process = subprocess.Popen(command, env=_retry_env(scratch), **isolation)  # noqa: S603
+            finished = _wait_for_child(process, cancel, deadline - time.monotonic())
+        else:
+            try:
+                supervised = _spawn_supervisor(command, _retry_env(scratch))
+                finished = _await_group(supervised, deadline, cancel)
+            except (OSError, _StartupFailed):
+                # Fail closed: no retry ran, so the first failing run stands.
+                return {nodeid: OUTCOME_ERROR for nodeid in nodeids}
+            if finished:
+                finished = _wait_for_child(supervised.process, cancel, deadline - time.monotonic())
+        if not finished:
+            if cancel.signum is None:
+                return {nodeid: OUTCOME_TIMEOUT for nodeid in nodeids}
+            raise SystemExit(128 + cancel.signum)
+        outcomes = _read_retry_outcomes(results, nodeids, outcomes)
+    finally:
+        # Also kills descendants that outlived the child and still hold the output pipes.
+        if process is not None:
+            _kill_tree(process)
+        if supervised is not None:
+            _stop_supervised(supervised)
+        _restore_handlers(previous)
+    if cancel.signum is not None:
+        raise SystemExit(128 + cancel.signum)
+    return outcomes
+
+
+def _read_retry_outcomes(results: Path, nodeids: list[str], outcomes: dict[str, str]) -> dict[str, str]:
+    try:
+        recorded = json.loads(results.read_text(encoding="utf-8"))
+        phases = recorded["phases"]
+        clean = not recorded["problems"] and not recorded["stopped"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return outcomes
+    for nodeid in nodeids:
+        seen = phases.get(nodeid)
+        if not isinstance(seen, dict) or not any(phase in seen for phase in PHASES):
+            continue
+        values = [seen.get(phase) for phase in PHASES]
+        if "failed" in values:
+            outcomes[nodeid] = OUTCOME_FAILED
+        elif values == ["passed", "passed", "passed"]:
+            outcomes[nodeid] = OUTCOME_PASSED if clean else OUTCOME_ERROR
+        elif any(value in ("xpassed", "xpassed_strict") for value in values):
+            outcomes[nodeid] = OUTCOME_XPASS
+        elif "xfailed" in values:
+            outcomes[nodeid] = OUTCOME_XFAIL
+        elif "skipped" in values:
+            outcomes[nodeid] = OUTCOME_SKIPPED
+    if set(phases) - set(nodeids):
+        # Something other than the requested tests ran, so the match was not exact.
+        outcomes = {nodeid: (OUTCOME_ERROR if value == OUTCOME_PASSED else value) for nodeid, value in outcomes.items()}
+    return outcomes
+
+
+def _write_report(path: Path, status: str, tests: list[dict[str, str]]) -> None:
+    payload: dict[str, Any] = {"status": status, "tests": tests}
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def _write_summary(status: str, shard: str, rows: list[dict[str, str]], failures: int) -> None:
+    target = os.environ.get("GITHUB_STEP_SUMMARY")
+    if not target:
+        return
+    title = _markdown_text(f"Shard {shard}: {status} ({failures} failed in the first run)")
+    lines = [f"## {SUMMARY_HEADING}", "", title, ""]
+    for row in rows[:SUMMARY_LIMIT]:
+        nodeid = _markdown_text(_clean_text(row["nodeid"], NODEID_LIMIT))
+        outcome = _markdown_text(row["retry_outcome"])
+        reason = _markdown_text(row["first_reason"])
+        lines.append(f"- {nodeid}: retry {outcome}. First failure: {reason}")
+    if len(rows) > SUMMARY_LIMIT:
+        lines.append(f"- and {len(rows) - SUMMARY_LIMIT} more")
+    with open(target, "a", encoding="utf-8") as handle:
+        handle.write("\n".join(lines) + "\n")
+
+
+def run_with_retry(
+    pytest_args: list[str], shard_args: list[str], report_path: Path, shard: str, timeout: float = RETRY_TIMEOUT_SECONDS
+) -> int:
+    recorder = OutcomeRecorder()
+    positional: list[str] = []
+
+    class _Args:
+        def pytest_configure(self, config: pytest.Config) -> None:
+            positional.extend(str(arg) for arg in config.args)
+
+    first_status = int(pytest.main([*shard_args, *pytest_args], plugins=[recorder, _Args()]))
+    if first_status == 0:
+        # A clean run produces no retry evidence at all, so nothing is uploaded.
+        return 0
+    failed = recorder.failed_nodeids()
+    eligible, status = recorder.retryable(first_status)
+    if eligible and any(nodeid.startswith("-") for nodeid in failed):
+        eligible, status = False, STATUS_NOT_RETRYABLE
+    outcomes: dict[str, str] = {}
+    if eligible:
+        print(f"CI retry: re-running {len(failed)} failed test(s) once in a fresh pytest process", flush=True)
+        with tempfile.TemporaryDirectory(prefix="ci-pytest-retry-") as scratch_dir:
+            scratch = Path(scratch_dir)
+            outcomes = _run_retry(failed, _retry_args(pytest_args, positional, scratch), scratch, timeout)
+        passed = all(outcomes[nodeid] == OUTCOME_PASSED for nodeid in failed)
+        status = STATUS_RECOVERED if passed else STATUS_RETRY_FAILED
+    rows = [
+        {
+            "nodeid": nodeid,
+            "first_reason": recorder.reasons.get(nodeid, ""),
+            "retry_outcome": outcomes.get(nodeid, OUTCOME_NOT_RETRIED),
+        }
+        for nodeid in failed
+    ]
+    result = 0 if status == STATUS_RECOVERED else first_status
+    try:
+        # The upload keys on this file: written only when a test was retried (or to carry an error).
+        if eligible:
+            _write_report(report_path, status, rows)
+        _write_summary(status, shard, rows, len(failed))
+    except OSError as exc:
+        print(f"warning: could not produce the retry report: {exc}", file=sys.stderr)
+        result = first_status
+        try:
+            _write_report(report_path, STATUS_REPORT_ERROR, rows if eligible else [])
+        except OSError as inner:
+            print(f"warning: could not write the retry error evidence: {inner}", file=sys.stderr)
+    print(f"CI retry: {status}", flush=True)
+    return result
+
+
+def run_retry_child(results_path: Path | str, pytest_args: list[str]) -> int:
+    recorder = OutcomeRecorder(results_path=Path(results_path))
+    return int(pytest.main(pytest_args, plugins=[recorder]))
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     arguments = list(sys.argv[1:] if argv is None else argv)
     if "--" in arguments:
@@ -125,6 +767,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--shard-index", type=int, required=True)
     parser.add_argument("--shard-count", type=int, required=True)
     parser.add_argument("--result-json", type=Path, help="Write shard selection and pytest outcome counts")
+    parser.add_argument(
+        "--retry-report",
+        nargs="?",
+        const=Path(REPORT_NAME),
+        type=Path,
+        help=f"Re-run 1-{RETRY_LIMIT} failed tests once in a fresh process; writes a JSON report (default {REPORT_NAME})"
+        " only when a test was retried",
+    )
     parsed = parser.parse_args(launcher_args)
     try:
         ShardPlugin(index=parsed.shard_index, count=parsed.shard_count)
@@ -142,6 +792,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     ]
     if parsed.result_json is not None:
         shard_args.append(f"--ci-shard-result-json={parsed.result_json.resolve()}")
+    # The flag alone is not enough: only pull requests and the merge queue retry.
+    if parsed.retry_report is not None and os.environ.get("GITHUB_EVENT_NAME") in RETRY_EVENTS:
+        return run_with_retry(
+            pytest_args,
+            shard_args,
+            parsed.retry_report.resolve(),
+            f"{parsed.shard_index + 1}/{parsed.shard_count}",
+        )
     return int(pytest.main([*shard_args, *pytest_args]))
 
 
