@@ -21,7 +21,7 @@ Execution remains explicit: the operator sets policy and starts commands or serv
 
 ## Where things stand
 
-**v0.36.x on main** is development after stable **v0.36.1**. The [latest stable release](https://github.com/escoffier-labs/brigadestack/releases/tag/v0.36.1) was published on 2026-12-06. “BrigadeStack v2” names the coordinated refresh milestone. It does not promise a v2.0 release or date.
+**v0.37.x on main** is development after stable **v0.36.1**. The [latest stable release](https://github.com/escoffier-labs/brigadestack/releases/tag/v0.36.1) was published on 2026-12-06. “BrigadeStack v2” names the coordinated refresh milestone. It does not promise a v2.0 release or date.
 
 | State | Verified scope | Boundary |
 | --- | --- | --- |

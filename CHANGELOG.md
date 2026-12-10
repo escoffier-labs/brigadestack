@@ -81,6 +81,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A work session file that cannot be decoded is now skipped and counted as invalid, so `brigade work list` and other session readers keep showing healthy sessions instead of failing.
 - Keep `brigade work plans` listing healthy plans and mark undecodable plan JSON files as `unreadable` instead of failing with `UnicodeDecodeError`.
 - Reject negative `--limit` values for `brigade work plans` with exit code 2 instead of silently hiding the last plan. Zero remains valid.
+- On Windows, the npm launcher now retries a file rename that fails with `EPERM`, `EBUSY` or `EACCES` while it writes its first-run files, up to five attempts, instead of failing on the first error.
 
 ## [0.36.1] - 2026-12-05
 
