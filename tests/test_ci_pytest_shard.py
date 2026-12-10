@@ -601,6 +601,14 @@ def test_machine_readable_report_keeps_the_full_node_id(tmp_path):
     assert long_case not in summary
 
 
+def _is_retry_launch(command):
+    """True for the launcher's own spawn of the retry: the retry child (Windows) or its
+    supervisor (POSIX), never a helper such as taskkill."""
+    return isinstance(command, list) and (
+        ci_pytest_shard.RETRY_ENTRY in command or ci_pytest_shard._SUPERVISOR_ENTRY in command
+    )
+
+
 def test_timed_out_retry_reaps_the_child_process(tmp_path, monkeypatch):
     _probe(tmp_path, "def test_slow():\n    import time\n    time.sleep(60)\n")
     monkeypatch.chdir(tmp_path)
@@ -610,7 +618,10 @@ def test_timed_out_retry_reaps_the_child_process(tmp_path, monkeypatch):
 
     def record_child(*args, **kwargs):
         child = popen(*args, **kwargs)
-        children.append(child)
+        # Observe only the launch of the retry: on Windows every subprocess.run, taskkill
+        # included, goes through Popen too.
+        if _is_retry_launch(args[0]):
+            children.append(child)
         return child
 
     monkeypatch.setattr(subprocess, "Popen", record_child)
@@ -634,8 +645,9 @@ def test_flaky():
     import subprocess, sys, time
     if attempt('flaky') == 1:
         assert False, 'first run fails'
-    kid = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(300)'])
+    kid = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(300)', str(RUNS)])
     (RUNS / 'descendant').write_text(str(kid.pid))
+    (RUNS / 'supervisor').write_text(str(os.getppid()))
     (RUNS / 'child').write_text(f'{os.getpid()} {os.getpgrp()} {os.getsid(0)}')
     (RUNS / 'ready').touch()
     if not os.environ.get('RETRY_PROBE_LEAVE'):
@@ -662,7 +674,7 @@ def _wait_until(predicate, what, seconds=60):
         time.sleep(0.05)
 
 
-def _launch(tmp_path, *, extra_env=None):
+def _launch(tmp_path, *, extra_env=None, own_session=False):
     _probe(tmp_path, HANG_BODY)
     command = [
         sys.executable,
@@ -690,7 +702,15 @@ def _launch(tmp_path, *, extra_env=None):
         GITHUB_EVENT_NAME="pull_request",
         **(extra_env or {}),
     )
-    return subprocess.Popen(command, cwd=tmp_path, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    return subprocess.Popen(
+        command,
+        cwd=tmp_path,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        start_new_session=own_session,
+    )
 
 
 def _pids(tmp_path):
@@ -949,3 +969,275 @@ def test_windows_child_gets_its_own_process_group_and_no_posix_session(monkeypat
         ci_pytest_shard._run_retry(["x.py::t"], [], tmp_path, timeout=1)
     assert captured["creationflags"] == 512
     assert "start_new_session" not in captured
+
+
+# --- the POSIX supervisor: the retry group dies with the launcher, however it dies ----------
+
+proc_only = pytest.mark.skipif(
+    os.name == "nt" or not Path("/proc/self/fd").is_dir(), reason="needs POSIX process groups and /proc"
+)
+
+# A retry that parks a descendant (argv tagged with the run directory) and waits to be killed.
+SLEEP_BODY = """
+def test_hang():
+    import subprocess, sys, time
+    kid = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(300)', str(RUNS)])
+    (RUNS / 'descendant').write_text(str(kid.pid))
+    (RUNS / 'ready').touch()
+    time.sleep(300)
+"""
+RETRY_ARGS = ("-q", "-p", "no:cacheprovider")
+
+
+def _members(token, *, signum=None):
+    """Live processes whose command line mentions `token`; optionally send them `signum`."""
+    found = []
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdigit() or int(entry.name) == os.getpid():
+            continue
+        try:
+            if token.encode() in (entry / "cmdline").read_bytes() and _alive(int(entry.name)):
+                found.append(int(entry.name))
+        except OSError:
+            continue
+    for pid in found if signum else []:
+        try:
+            os.kill(pid, signum)
+        except OSError:
+            pass
+    return found
+
+
+def _fd_targets(pid):
+    targets = {}
+    for entry in Path(f"/proc/{pid}/fd").iterdir():
+        try:
+            targets[int(entry.name)] = os.readlink(entry)
+        except OSError:
+            continue
+    return targets
+
+
+def _access_mode(pid, fd):
+    flags = next(
+        line for line in Path(f"/proc/{pid}/fdinfo/{fd}").read_text().splitlines() if line.startswith("flags:")
+    )
+    return int(flags.split()[1], 8) & os.O_ACCMODE
+
+
+def _retry_args(tmp_path):
+    return [*RETRY_ARGS, "--rootdir", str(tmp_path), "-c", str(tmp_path / "pytest.ini")]
+
+
+def _driver(tmp_path, source):
+    """Run `source` in a fresh interpreter, with the script's module imported as `shard`."""
+    path = tmp_path / "driver.py"
+    path.write_text(
+        f"import sys\nsys.path.insert(0, {str(ROOT / 'scripts')!r})\nimport ci_pytest_shard as shard\n{source}"
+    )
+    return subprocess.Popen(
+        [sys.executable, str(path)],
+        cwd=tmp_path,
+        env=dict(os.environ, RETRY_PROBE_DIR=str(tmp_path / "runs")),
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+
+
+@proc_only
+def test_liveness_pipe_write_end_belongs_to_the_launcher_alone(tmp_path):
+    launcher = _launch(tmp_path, own_session=True)
+    try:
+        _wait_until(lambda: (tmp_path / "runs" / "ready").exists(), "the retry to be running", seconds=30)
+        child, group, _, descendant = _pids(tmp_path)
+        supervisor = int((tmp_path / "runs" / "supervisor").read_text())
+        argv = (Path("/proc") / str(supervisor) / "cmdline").read_bytes().split(b"\0")
+        entry = argv.index(ci_pytest_shard._SUPERVISOR_ENTRY.encode())
+        live_fd = int(argv[entry + 2])
+        held = _fd_targets(supervisor)
+        liveness = held[live_fd]
+        assert liveness.startswith("pipe:")
+        # The supervisor holds only the read end; the launcher holds the write end.
+        assert [fd for fd, target in held.items() if target == liveness] == [live_fd]
+        assert _access_mode(supervisor, live_fd) == os.O_RDONLY
+        launcher_fds = [fd for fd, target in _fd_targets(launcher.pid).items() if target == liveness]
+        assert [_access_mode(launcher.pid, fd) for fd in launcher_fds] == [os.O_WRONLY]
+        # Pytest and its descendant inherited neither end, nor the status pipe: the only pipe
+        # they hold is the launcher's own output pipe.
+        output = _fd_targets(launcher.pid)[1]
+        for pid in (child, descendant):
+            pipes = {target for target in _fd_targets(pid).values() if target.startswith("pipe:")}
+            assert liveness not in pipes
+            assert pipes <= {output}
+        # Three sessions: launcher, supervisor, retry group.
+        assert len({os.getpgid(launcher.pid), os.getpgid(supervisor), group}) == 3
+        assert os.getpgid(supervisor) == supervisor
+    finally:
+        _members(str(tmp_path), signum=signal.SIGKILL)
+        launcher.kill()
+        launcher.communicate()
+
+
+@proc_only
+@pytest.mark.parametrize("target", ["pid", "group"])
+def test_hard_killed_launcher_takes_the_whole_retry_group_with_it(tmp_path, target):
+    launcher = _launch(tmp_path, own_session=True)
+    try:
+        _wait_until(lambda: (tmp_path / "runs" / "ready").exists(), "the retry to be running", seconds=30)
+        child, group, _, descendant = _pids(tmp_path)
+        supervisor = int((tmp_path / "runs" / "supervisor").read_text())
+        assert {child, descendant, supervisor} <= set(_members(str(tmp_path)))
+        started = time.monotonic()
+        # Nothing can be caught or cleaned up by the launcher itself.
+        if target == "pid":
+            os.kill(launcher.pid, signal.SIGKILL)
+        else:
+            os.killpg(os.getpgid(launcher.pid), signal.SIGKILL)
+        # The output pipe is held open by every member of the group, so EOF proves they are gone.
+        output, _ = launcher.communicate(timeout=20)
+        assert time.monotonic() - started < 20
+    finally:
+        _members(str(tmp_path), signum=signal.SIGKILL)
+        launcher.kill()
+        launcher.communicate()
+    assert launcher.returncode == -signal.SIGKILL
+    _wait_until(lambda: not _members(str(tmp_path)), "no live supervisor or group member", seconds=10)
+    assert not (tmp_path / ci_pytest_shard.REPORT_NAME).exists()
+    assert "CI retry: recovered" not in output
+
+
+@proc_only
+def test_supervisor_whose_launcher_died_during_setup_starts_nothing(tmp_path):
+    marker = tmp_path / "started"
+    liveness_r, liveness_w = os.pipe()
+    status_r, status_w = os.pipe()
+    os.close(liveness_w)  # the launcher is already gone
+    command = [sys.executable, "-c", f"open({str(marker)!r}, 'w')"]
+    supervisor = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            ci_pytest_shard._SUPERVISOR_ENTRY,
+            str(ROOT / "scripts"),
+            str(liveness_r),
+            str(status_w),
+            *command,
+        ],
+        pass_fds=(liveness_r, status_w),
+    )
+    try:
+        os.close(liveness_r)
+        os.close(status_w)
+        assert supervisor.wait(timeout=20) == 1
+        assert not marker.exists()
+        assert os.read(status_r, 64) == b""  # no group id was ever reported
+    finally:
+        if supervisor.poll() is None:
+            supervisor.kill()
+            supervisor.wait()
+        os.close(status_r)
+
+
+@proc_only
+@pytest.mark.parametrize("moment", ["while_starting", "while_waiting"])
+def test_launcher_killed_during_setup_or_supervision_leaves_nothing_running(tmp_path, moment):
+    _probe(tmp_path, SLEEP_BODY)
+    patch = {
+        # Right after the supervisor was started, before it reported anything.
+        "while_starting": "shard._await_group = lambda *args: die()\n",
+        # Once the retry is running (the pause lets it start), while the launcher waits for it.
+        "while_waiting": "shard._wait_for_child = lambda *args: (time.sleep(1.5), die())\n",
+    }[moment]
+    driver = _driver(
+        tmp_path,
+        "import os, pathlib, signal, time\n"
+        "def die():\n    os.kill(os.getpid(), signal.SIGKILL)\n"
+        f"{patch}"
+        f"shard._run_retry(['test_probe.py::test_hang'], {_retry_args(tmp_path)!r}, pathlib.Path({str(tmp_path)!r}), 60)\n",
+    )
+    try:
+        assert driver.wait(timeout=30) == -signal.SIGKILL
+        _wait_until(lambda: not _members(str(tmp_path)), "no live supervisor or group member", seconds=15)
+    finally:
+        _members(str(tmp_path), signum=signal.SIGKILL)
+        if driver.poll() is None:
+            driver.kill()
+            driver.wait()
+
+
+@proc_only
+@pytest.mark.parametrize("passes", [True, False])
+def test_healthy_launcher_leaves_no_supervisor_or_group_member(tmp_path, passes):
+    body = FLAKY if passes else "def test_always():\n    attempt('always')\n    assert False, 'still broken'\n"
+    _probe(tmp_path, body)
+    result, report, _ = _run_retry(tmp_path)
+    assert result.returncode == (0 if passes else 1), result.stdout + result.stderr
+    assert report["status"] == ("recovered" if passes else "retry_failed")
+    # Checked at once, not after a grace period: the launcher reaps what it started.
+    assert _members(str(tmp_path)) == []
+
+
+@proc_only
+@pytest.mark.parametrize("timeout", [3, 0])
+def test_timeout_covers_startup_and_cleans_up_supervisor_and_group(tmp_path, monkeypatch, timeout):
+    _probe(tmp_path, SLEEP_BODY)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("RETRY_PROBE_DIR", str(tmp_path / "runs"))
+    started = time.monotonic()
+    try:
+        outcomes = ci_pytest_shard._run_retry(
+            ["test_probe.py::test_hang"], _retry_args(tmp_path), tmp_path, timeout=timeout
+        )
+        elapsed = time.monotonic() - started
+        assert outcomes == {"test_probe.py::test_hang": ci_pytest_shard.OUTCOME_TIMEOUT}
+        # One cap over startup, supervision and retry, plus bounded cleanup.
+        assert elapsed < timeout + 15
+        _wait_until(lambda: not _members(str(tmp_path)), "no live supervisor or group member", seconds=10)
+    finally:
+        _members(str(tmp_path), signum=signal.SIGKILL)
+
+
+@proc_only
+@pytest.mark.parametrize("failure", ["pipe", "spawn", "supervisor"])
+def test_supervisor_startup_failure_fails_closed_without_a_retry(tmp_path, monkeypatch, failure):
+    _probe(tmp_path, "def test_hang():\n    attempt('hang')\n")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("RETRY_PROBE_DIR", str(tmp_path / "runs"))
+    fds_before = set(_fd_targets(os.getpid()))
+    if failure == "pipe":
+        monkeypatch.setattr(ci_pytest_shard.os, "pipe", lambda: (_ for _ in ()).throw(OSError("no pipes")))
+    elif failure == "spawn":
+
+        def refuse(*args, **kwargs):
+            raise OSError("cannot spawn")
+
+        monkeypatch.setattr(subprocess, "Popen", refuse)
+    else:
+        # The supervisor starts, then dies before it reports a retry group.
+        monkeypatch.setattr(ci_pytest_shard, "_SUPERVISOR_ENTRY", "raise SystemExit(3)")
+    outcomes = ci_pytest_shard._run_retry(["test_probe.py::test_hang"], _retry_args(tmp_path), tmp_path, timeout=30)
+    assert outcomes == {"test_probe.py::test_hang": ci_pytest_shard.OUTCOME_ERROR}
+    assert _runs(tmp_path, "hang") == 0  # the test never ran
+    assert set(_fd_targets(os.getpid())) <= fds_before  # no leaked pipe ends
+
+
+@proc_only
+def test_startup_failure_keeps_the_failing_first_pass_and_its_evidence(tmp_path):
+    _probe(tmp_path, FLAKY)
+    report = tmp_path / ci_pytest_shard.REPORT_NAME
+    driver = _driver(
+        tmp_path,
+        "import os\n"
+        "def refuse(command):\n    raise OSError('no supervisor')\n"
+        "shard._spawn_supervisor = refuse\n"
+        "os.environ['GITHUB_EVENT_NAME'] = 'pull_request'\n"
+        "raise SystemExit(shard.main(['--shard-index', '0', '--shard-count', '1', '--retry-report', "
+        f"{str(report)!r}, '--', *{_retry_args(tmp_path)!r}, {str(tmp_path / 'test_probe.py')!r}]))\n",
+    )
+    assert driver.wait(timeout=60) == 1  # the first pass's own failing status
+    assert _runs(tmp_path, "flaky") == 1  # never retried
+    recorded = json.loads(report.read_text())
+    assert recorded["status"] == "retry_failed"
+    assert recorded["tests"][0]["nodeid"] == "test_probe.py::test_flaky"
+    assert recorded["tests"][0]["retry_outcome"] == ci_pytest_shard.OUTCOME_ERROR
+    assert "first attempt fails" in recorded["tests"][0]["first_reason"]

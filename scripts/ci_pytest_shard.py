@@ -7,6 +7,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import select
 import signal
 import string
 import subprocess
@@ -304,10 +305,19 @@ RETRY_ENTRY = (
 )
 
 
+# Fresh-process entry for the POSIX supervisor that owns the retry process group.
+_SUPERVISOR_ENTRY = (
+    "import sys; sys.path.insert(0, sys.argv[1]); import ci_pytest_shard; "
+    "raise SystemExit(ci_pytest_shard._run_supervisor(int(sys.argv[2]), int(sys.argv[3]), sys.argv[4:]))"
+)
+
+
 _IS_WINDOWS = os.name == "nt"
 _CANCEL_SIGNALS = ("SIGINT", "SIGTERM", "SIGHUP", "SIGBREAK")
 _POLL_SECONDS = 0.1
 _REAP_SECONDS = 30
+_GRACE_SECONDS = 5
+_MAX_STATUS_BYTES = 64
 
 
 class _Cancel:
@@ -402,13 +412,190 @@ def _wait_for_child(process: subprocess.Popen[bytes], cancel: _Cancel, timeout: 
     return False
 
 
+def _launcher_gone(fd: int, wait: float) -> bool:
+    """Wait up to `wait` seconds; True once every write end of the liveness pipe is closed."""
+    while True:
+        try:
+            ready, _, _ = select.select([fd], [], [], wait)
+            if not ready:
+                return False
+            if not os.read(fd, 4096):
+                return True
+        except OSError:
+            return True
+        wait = 0
+
+
+def _run_supervisor(liveness_fd: int, status_fd: int, command: list[str]) -> int:
+    """POSIX supervisor: run `command` in its own group and kill that group if the launcher dies.
+
+    The launcher alone holds the write end of the liveness pipe (it is not inheritable and only
+    the read end is passed here), so EOF means the launcher is gone, however it died. The group
+    is killed on every exit path of this function. Its leader's pid, which is the group id, goes
+    to the launcher on the status pipe once the child exists.
+    """
+    stop: list[int] = []
+    for name in ("SIGTERM", "SIGINT", "SIGHUP"):
+        signal.signal(getattr(signal, name), lambda signum, frame: stop.append(signum))
+    child: subprocess.Popen[bytes] | None = None
+    try:
+        if _launcher_gone(liveness_fd, 0):
+            return 1  # the launcher died during setup: start nothing
+        child = subprocess.Popen(command, start_new_session=True)  # noqa: S603
+        try:
+            os.write(status_fd, f"{child.pid}\n".encode())
+        except OSError:
+            return 1
+        finally:
+            os.close(status_fd)
+        while child.poll() is None and not stop and not _launcher_gone(liveness_fd, _POLL_SECONDS):
+            pass
+        code = child.returncode
+        return 1 if code is None else code if code >= 0 else 128 - code
+    finally:
+        if child is not None:
+            try:
+                os.killpg(child.pid, signal.SIGKILL)
+            except OSError:
+                pass
+            try:
+                child.wait(timeout=_REAP_SECONDS)
+            except subprocess.TimeoutExpired:
+                pass
+
+
+class _StartupFailed(Exception):
+    """The supervisor could not be started, so no retry ran."""
+
+
+class _Supervised:
+    """Launcher-side handles of the POSIX supervisor; `group` is the retry process group."""
+
+    def __init__(self, process: subprocess.Popen[bytes], liveness_fd: int, status_fd: int) -> None:
+        self.process = process
+        self.liveness_fd: int | None = liveness_fd
+        self.status_fd: int | None = status_fd
+        self.group: int | None = None
+        self._status = b""
+
+    def poll_group(self, wait: float) -> None:
+        """Read the status pipe for up to `wait` seconds. Raises _StartupFailed when the
+        supervisor closed it, or wrote something else, without reporting a group id."""
+        if self.group is not None or self.status_fd is None:
+            return
+        try:
+            ready, _, _ = select.select([self.status_fd], [], [], max(wait, 0.0))
+            if not ready:
+                return
+            chunk = os.read(self.status_fd, _MAX_STATUS_BYTES)
+        except OSError as exc:
+            raise _StartupFailed from exc
+        self._status += chunk
+        if chunk and b"\n" not in self._status and len(self._status) <= _MAX_STATUS_BYTES:
+            return
+        try:
+            self.group = int(self._status.split()[0])
+        except (IndexError, ValueError) as exc:
+            raise _StartupFailed from exc
+        if self.group <= 1:
+            raise _StartupFailed
+
+    def close_liveness(self) -> None:
+        """Closing the only write end is what tells a live supervisor to clean up and exit."""
+        fd, self.liveness_fd = self.liveness_fd, None
+        if fd is not None:
+            os.close(fd)
+
+    def close(self) -> None:
+        self.close_liveness()
+        fd, self.status_fd = self.status_fd, None
+        if fd is not None:
+            os.close(fd)
+
+
+def _await_group(supervised: _Supervised, deadline: float, cancel: _Cancel) -> bool:
+    """Wait for the supervisor to report its retry group. False on cancellation or expiry."""
+    while supervised.group is None:
+        remaining = deadline - time.monotonic()
+        if cancel.signum is not None or remaining <= 0:
+            return False
+        supervised.poll_group(min(_POLL_SECONDS, remaining))
+    return True
+
+
+def _spawn_supervisor(command: list[str]) -> _Supervised:
+    liveness_r = liveness_w = status_r = status_w = -1
+    fds: list[int] = []
+    try:
+        liveness_r, liveness_w = os.pipe()
+        fds += [liveness_r, liveness_w]
+        status_r, status_w = os.pipe()
+        fds += [status_r, status_w]
+        process = subprocess.Popen(  # noqa: S603
+            [
+                sys.executable,
+                "-c",
+                _SUPERVISOR_ENTRY,
+                str(Path(__file__).resolve().parent),
+                str(liveness_r),
+                str(status_w),
+                *command,
+            ],
+            pass_fds=(liveness_r, status_w),
+            start_new_session=True,
+        )
+    except BaseException:
+        for fd in fds:
+            os.close(fd)
+        raise
+    # The launcher keeps only the write end of liveness and the read end of status.
+    os.close(liveness_r)
+    os.close(status_w)
+    return _Supervised(process, liveness_w, status_r)
+
+
+def _stop_supervised(supervised: _Supervised) -> None:
+    """Make sure neither the supervisor nor the retry group outlives the launcher's call."""
+    process = supervised.process
+    killed = False
+
+    def kill_group() -> None:
+        nonlocal killed
+        try:
+            supervised.poll_group(0)
+        except _StartupFailed:
+            pass
+        # A supervisor that exited cleanly already killed its group; anything else may not have.
+        dirty = process.poll() is None or process.returncode < 0
+        if supervised.group is not None and dirty and not killed:
+            killed = True
+            try:
+                os.killpg(supervised.group, signal.SIGKILL)
+            except OSError:
+                pass
+
+    kill_group()
+    supervised.close_liveness()
+    try:
+        process.wait(timeout=_GRACE_SECONDS)
+    except subprocess.TimeoutExpired:
+        _kill_tree(process)
+    # The group id may have arrived only after the first look.
+    kill_group()
+    supervised.close()
+
+
 def _run_retry(nodeids: list[str], retry_args: list[str], scratch: Path, timeout: float) -> dict[str, str]:
     """Run exactly `nodeids` in a fresh pytest process; return an outcome for every one.
 
-    The child lives in its own session (Windows: process group) and always dies with this
-    call: on completion, timeout, an exception, or SIGINT/SIGTERM/SIGHUP, in which case the
-    launcher exits with 128 + the signal number after cleaning up.
+    `timeout` is one absolute cap over starting, supervising and running the retry. POSIX: a
+    supervisor in its own session starts the pytest process in a further session and kills
+    that group if it sees the launcher's liveness pipe close, which includes SIGKILL of the
+    launcher. Windows: the child gets its own process group and `taskkill /T` removes it. The
+    child always dies with this call: on completion, timeout, an exception, or
+    SIGINT/SIGTERM/SIGHUP, in which case the launcher exits with 128 + the signal number.
     """
+    deadline = time.monotonic() + timeout
     results = scratch / "retry-results.json"
     # Each node ID is its own argv item behind `--`; there is no shell and nothing is globbed.
     command = [
@@ -422,17 +609,25 @@ def _run_retry(nodeids: list[str], retry_args: list[str], scratch: Path, timeout
         *nodeids,
     ]
     outcomes = {nodeid: OUTCOME_MISSING for nodeid in nodeids}
-    isolation: dict[str, Any] = (
-        {"creationflags": getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)}
-        if _IS_WINDOWS
-        else {"start_new_session": True}
-    )
     cancel = _Cancel()
     previous = _install_cancel_handlers(cancel)
     process: subprocess.Popen[bytes] | None = None
+    supervised: _Supervised | None = None
     try:
-        process = subprocess.Popen(command, env=_retry_env(scratch), **isolation)  # noqa: S603
-        if not _wait_for_child(process, cancel, timeout):
+        if _IS_WINDOWS:
+            isolation = {"creationflags": getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)}
+            process = subprocess.Popen(command, env=_retry_env(scratch), **isolation)  # noqa: S603
+            finished = _wait_for_child(process, cancel, deadline - time.monotonic())
+        else:
+            try:
+                supervised = _spawn_supervisor(command)
+                finished = _await_group(supervised, deadline, cancel)
+            except (OSError, _StartupFailed):
+                # Fail closed: no retry ran, so the first failing run stands.
+                return {nodeid: OUTCOME_ERROR for nodeid in nodeids}
+            if finished:
+                finished = _wait_for_child(supervised.process, cancel, deadline - time.monotonic())
+        if not finished:
             if cancel.signum is None:
                 return {nodeid: OUTCOME_TIMEOUT for nodeid in nodeids}
             raise SystemExit(128 + cancel.signum)
@@ -441,6 +636,8 @@ def _run_retry(nodeids: list[str], retry_args: list[str], scratch: Path, timeout
         # Also kills descendants that outlived the child and still hold the output pipes.
         if process is not None:
             _kill_tree(process)
+        if supervised is not None:
+            _stop_supervised(supervised)
         _restore_handlers(previous)
     if cancel.signum is not None:
         raise SystemExit(128 + cancel.signum)
