@@ -1,1 +1,0 @@
-- Add a `brigade profiles show default --json` worked example in `docs/station-contract.md` showing the canonical `repo` profile, its `default` alias, and selected/optional component fields.

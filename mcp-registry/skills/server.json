@@ -3,7 +3,7 @@
   "name": "io.github.escoffier-labs/brigade-skills",
   "title": "BrigadeStack Skills",
   "description": "BrigadeStack skills: read-only local SKILL.md registry with search, read, lint, and compatibility.",
-  "version": "0.36.1",
+  "version": "0.37.0",
   "websiteUrl": "https://brigadestack.com",
   "repository": {
     "url": "https://github.com/escoffier-labs/brigadestack",
@@ -14,7 +14,7 @@
       "registryType": "pypi",
       "registryBaseUrl": "https://pypi.org",
       "identifier": "brigadestack",
-      "version": "0.36.1",
+      "version": "0.37.0",
       "runtimeHint": "uvx",
       "transport": {
         "type": "stdio"

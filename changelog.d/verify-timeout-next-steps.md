@@ -1,1 +1,0 @@
-- `brigade work verify` now names the next step when the evidence import or the code graph sync times out: the import message points to `brigade receipts export evidence --new-only --import` and the graph summary points to `brigade code sync --target .`.

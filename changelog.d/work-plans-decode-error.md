@@ -1,1 +1,0 @@
-- Keep `brigade work plans` listing healthy plans and mark undecodable plan JSON files as `unreadable` instead of failing with `UnicodeDecodeError`.

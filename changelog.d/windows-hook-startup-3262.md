@@ -1,1 +1,0 @@
-- Keep graph modules unloaded when a Claude Code `Read` hook records a file on Windows in a repository without a graph index.

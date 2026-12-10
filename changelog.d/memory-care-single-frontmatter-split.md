@@ -1,1 +1,0 @@
-- Reduce card parsing work in memory care scan, plan, and backfill by splitting the card text once.

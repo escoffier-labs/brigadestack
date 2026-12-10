@@ -1,1 +1,0 @@
-- `brigade work import list --kind context` now filters the local inbox to context records.

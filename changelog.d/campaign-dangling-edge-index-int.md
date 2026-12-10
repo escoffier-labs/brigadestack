@@ -1,1 +1,0 @@
-- `brigade work ready --campaign --json` now reports a dangling edge endpoint's `index` as a number, like the other campaign errors, instead of a string.

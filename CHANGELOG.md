@@ -7,6 +7,82 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.37.0] - 2026-12-09
+
+- `brigade fleet roster publish` now says "not sent" for an empty Hub URL or a plain `http://` URL for a remote Hub, instead of "could not be confirmed".
+- A publish conflict (HTTP 409) now names the Hub's current revision, the value to pass to `--expect-revision`.
+- `brigade fleet roster publish` rejects a negative `--expect-revision` before contacting the Hub.
+- Reject negative limits when listing context packs.
+- Show package-scoped `go test` commands alongside affected Go tests when the ranked files belong to the target's root Go module.
+- Speed up code graph sync after editing one indexed file by rebuilding call edges only for callers whose resolution inputs can change.
+- Reuse a passing verification result after interleaved checks when the command and tree are unchanged and no newer matching failure blocks it.
+- Skip the second code graph sync during verification when the Git tree and external ignore rules match a fresh baseline. The graph delta records zero changes.
+- `brigade work verify plan` now considers nonignored untracked files when
+  ranking affected tests and preserves spaces and line breaks in filenames.
+- `brigade run batch` validates all worktree paths and the pinned source before startup, then creates dependent checkouts only when their prerequisites have succeeded.
+- Reject negative `work review runs --limit` values before reading receipts, with exit code 2 and an error on stderr in text and JSON modes; zero remains valid.
+- Skills history now rejects a negative `--limit` with exit 2 instead of silently dropping rows.
+- Reject negative `--limit` values when listing work sweeps, matching `work plans`.
+- `brigade handoff run-show` now rejects an empty run ID with exit code 2 instead of showing an unselected ingest run.
+- `brigade context show`, `brigade context archive` and `brigade context sync plan` now reject an empty pack ID instead of acting on a saved context pack.
+- `brigade work brief` text output now prints a `checkout_hint:` line when the checkout is 100 or more commits behind its upstream (or `origin/HEAD`), or the last fetch is 7 or more days old.
+- The hint reads local git state only: the brief still does no fetch, and the `--json` payload is unchanged.
+- `brigade work ready --campaign --json` now reports a dangling edge endpoint's `index` as a number, like the other campaign errors, instead of a string.
+- Fleet Hub Capacity Machines separates reported CPU load, placement session load (a share of the machine's policy concurrency, which can pass 100%), agent sessions and managed runs against the Deck's configured slots, and drops the always-full green bar that made configured slots look like usage.
+- Stale or offline machines show "not current" for load instead of their last reading, a load with no measurement draws no bar, and a very large session weight renders as ">999%" instead of failing the page.
+- Capacity shows the Overview's "Busy because" reason, and a placement load in it names the policy concurrency it is a share of. An agent session count read while the T3 observer is not current reads as unknown with the observer's last success time on both pages, and no longer counts as evidence of work. The Deck reads session counts, observer evidence and placement pressure in one snapshot, and only for its configured machines.
+- Reject negative `--limit` values for `brigade center activity` and `brigade center reviews` with exit code 2 instead of silently hiding the last row. Zero remains valid.
+- Explain in the work closeout doc that closeout blocks, though it is still recorded, for non-Git targets and repositories before the first commit.
+- Cloud landing reports a rejected Git push correctly when a path, ref, or commit ID contains 401 or 403.
+- Brigade Code Graph parses changed files concurrently during multi-file syncs, with up to four parser workers and ordered writes in the existing transaction.
+- Parser workers have enough stack space to index deeply nested source that fit on the serial Linux CLI stack.
+- Reject negative `brigade components discover --max-depth` values before scanning for component catalogs.
+- `brigade context build --kind task` now keeps a shortened task text within its 160-character limit, ellipsis included. A long task text used to come back at 162 characters.
+- The docs index no longer advertises two retired plan files (Issue #568 Slice 3 and Phase 355), and an offline regression test keeps its local Markdown links resolving.
+- Report invalid UTF-8 import files as validation errors instead of raising a traceback, preserving JSON reports with zero parsed records and supporting valid non-ASCII UTF-8 text.
+- `brigade work phases session report list --limit -1` now fails with exit code 2 and an error on stderr instead of silently dropping the oldest saved session report. Zero and positive limits still list reports newest first.
+- Fleet Hub Capacity Machines shows a resource panel for each machine with reported CPU load, RAM unavailable to allocate, disk and diagnostics cards, plus a count of fresh, stale and unknown machines. The cards read the existing node telemetry snapshot for the listed machines in one query. Stale, missing or not-current readings show "No reading" instead of a number, RAM prints as "N% unavailable", a reported CPU 0 reads "0% · may be idle or unavailable" in the list, the detail row and the card with no meter, and disk reads Unavailable because no node reports it. The list, detail row and cards read one snapshot at the request's time.
+- Keep a freshness note on its own line above the date when memory care fills the field during backfill or repair.
+- The friction scan no longer reports lines from `.learnings/*.md` entries whose own status line reads `resolved`. Open entries are still scanned however old they are, and skipped lines count as rejected noise.
+- `brigade handoff draft` reports its argument problems together instead of one per attempt, and names the card frontmatter shape when card content is missing or has no usable frontmatter.
+- `brigade handoff sources init --harnesses claude,codex` chooses which harness inboxes to cover. It adds to an existing source file unless `--force` is passed, and skips harnesses without an inbox.
+- Ignore incomplete trailing lines when reading a capped Claude hook timeout journal so a truncated `detail` line no longer counts as a timeout or latches hooks early.
+- `brigade work import triage --kind context` now filters pending context records instead of failing with an invalid choice error.
+- `brigade learn closeout-show` now rejects an empty closeout ID instead of showing a saved receipt.
+- `brigade learn replay show` and `brigade learn replay compare` now reject an empty replay ID instead of selecting a saved replay.
+- Add a worked `brigade learn replay compare` example in `docs/project-learning.md` contrasting `--after-count 0` (`outcome: improved`, `candidate_delta: -1`) with an omitted count (`outcome: unknown`, `candidate_delta: null`).
+- The Machines board shows Brigade event freshness for each displayed machine and counts how many have gone more than 30 minutes without an event. An index on machine ID and receipt time lets the board find the latest receipt without scanning the machine's event history.
+- Show GitHub Actions runner status on Machines cards. Shared readers see numbered rows, and operators see runner names without slashes. Busy runners show job details only for repositories confirmed public by the CI board.
+- `memory_care_fixes.rewrite` now returns None for a card whose closing fence follows a bare carriage return, instead of raising `ValueError`.
+- Reduce card parsing work in memory care scan, plan, and backfill by splitting the card text once.
+- Reject negative `--limit` values when listing phase sessions, reporting an error on stderr and returning exit code 2.
+- The first-run npm walkthrough installs the 0.36.1 bridge and shows its matching command version.
+- `outcome explain --json` now shows each receipt trail row's existing `attestation` value. Reporting only; scoring and gates are unchanged.
+- Give paired trial verification commands time to start on busy hosts while retaining the short deadline in the deliberate timeout case.
+- Reject negative `--limit` values for `brigade work phases session checkpoints list` with exit code 2 instead of silently dropping checkpoints. Zero remains valid.
+- Reject negative `--limit` values when listing phase session recovery notes with exit code 2 and an error on stderr before reading recovery notes.
+- Reject negative `--limit` values when listing phase report bundles with exit code 2 and an error on stderr before reading `PHASE_EVIDENCE.json`.
+- Keep unknown-profile diagnostics on stderr with empty stdout for `profiles show --json` and `components list --profile ... --json` (including the `stations` alias), preserving exit code 2 and text-mode behavior.
+- Add a `brigade profiles show default --json` worked example in `docs/station-contract.md` showing the canonical `repo` profile, its `default` alias, and selected/optional component fields.
+- `brigade projects closeout-show` now rejects an empty closeout ID instead of showing a saved receipt.
+- The Claude Code Bash PreToolUse hook records a pending start when it cannot handle a command, so strict sessions still check receipts at Stop.
+- Reject negative candidate counts in `brigade learn replay export` before writing a replay receipt.
+- Retry the release script's draft listing briefly after a successful draft create, so a draft that is not yet visible no longer fails the release.
+- Claude Code's PreToolUse hook lets test commands run directly. Strict sessions still check verification receipts at Stop, and supported hooks record classified and unclassified checks in observe mode.
+- Update PyPI, npm, MCP Registry, citation, and README metadata to point at `brigadestack.com` and `escoffier-labs/brigadestack`, add npm discovery keywords and Python 3.13 classifier, and link the comparison and disambiguation guides from the README.
+- Reject negative limits when listing skill packs.
+- Reject negative `brigade tools pack list --limit` values with a command-line error.
+- Track `doctor`, `verify-push` and `handoff-drafts` verify manifests so edits to those modules have a scoreable `brigade-work` trial.
+- Suggested verify commands in Stop and push-gate messages now show a placeholder for the test files, or a no-declaration hint, instead of a made-up test file name.
+- `brigade work verify` now names the next step when the evidence import or the code graph sync times out: the import message points to `brigade receipts export evidence --new-only --import` and the graph summary points to `brigade code sync --target .`.
+- Keep graph modules unloaded when a Claude Code `Read` hook records a file on Windows in a repository without a graph index.
+- `brigade work import list --kind context` now filters the local inbox to context records.
+- Stop `brigade work list` from treating `.brigade/work/plans/` as an invalid work session.
+- A work session file that cannot be decoded is now skipped and counted as invalid, so `brigade work list` and other session readers keep showing healthy sessions instead of failing.
+- Keep `brigade work plans` listing healthy plans and mark undecodable plan JSON files as `unreadable` instead of failing with `UnicodeDecodeError`.
+- Reject negative `--limit` values for `brigade work plans` with exit code 2 instead of silently hiding the last plan. Zero remains valid.
+- On Windows, the npm launcher now retries a file rename that fails with `EPERM`, `EBUSY` or `EACCES` while it writes its first-run files, up to five attempts, instead of failing on the first error.
+
 ## [0.36.1] - 2026-12-05
 
 - `brigade learn closeout --help` now names the statuses `--status` accepts, including `accepted-risk` where it used to say `accepted`.
@@ -4159,7 +4235,8 @@ Initial release.
 - OpenClaw adapter fragments and harness-aware doctor checks.
 - Experimental Hermes adapter fragments.
 
-[Unreleased]: https://github.com/escoffier-labs/brigadestack/compare/v0.36.1...HEAD
+[Unreleased]: https://github.com/escoffier-labs/brigadestack/compare/v0.37.0...HEAD
+[0.37.0]: https://github.com/escoffier-labs/brigadestack/compare/v0.36.1...v0.37.0
 [0.36.1]: https://github.com/escoffier-labs/brigadestack/compare/v0.36.0...v0.36.1
 [0.36.0]: https://github.com/escoffier-labs/brigadestack/compare/v0.35.0...v0.36.0
 [0.35.0]: https://github.com/escoffier-labs/brigadestack/compare/v0.34.1...v0.35.0

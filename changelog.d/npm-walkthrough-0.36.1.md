@@ -1,1 +1,0 @@
-- The first-run npm walkthrough installs the current 0.36.1 bridge and shows its matching command version.

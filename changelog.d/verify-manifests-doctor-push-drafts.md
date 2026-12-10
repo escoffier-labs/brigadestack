@@ -1,1 +1,0 @@
-- Track `doctor`, `verify-push` and `handoff-drafts` verify manifests so edits to those modules have a scoreable `brigade-work` trial.
