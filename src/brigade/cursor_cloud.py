@@ -439,6 +439,7 @@ def _preflight_registry(register_target: Path | None) -> bool:
 
     descriptor: int | None = None
     created_sidecar: Path | None = None
+    cleanup_ok = True
     try:
         registry_dir = cloud_tracker.registry_path(Path(register_target)).parent
         registry_dir.mkdir(parents=True, exist_ok=True)
@@ -464,13 +465,13 @@ def _preflight_registry(register_target: Path | None) -> bool:
             try:
                 os.close(descriptor)
             except OSError:
-                return False
+                cleanup_ok = False
         if created_sidecar is not None:
             try:
                 created_sidecar.unlink()
             except OSError:
-                return False
-    return True
+                cleanup_ok = False
+    return cleanup_ok
 
 
 def _register_bound_launch(
