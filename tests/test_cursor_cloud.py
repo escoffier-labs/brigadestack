@@ -799,6 +799,46 @@ class TestLaunchGate:
         assert cursor_cloud._preflight_registry(tmp_path)
         assert registry.read_bytes() == concurrent_bytes
 
+    @pytest.mark.parametrize("failure", ["close", "unlink"])
+    @pytest.mark.parametrize("interrupt", [False, True])
+    def test_registry_preflight_cleanup_failure(self, tmp_path: Path, monkeypatch, failure, interrupt):
+        registry = cloud_tracker.registry_path(tmp_path)
+        registry.parent.mkdir(parents=True)
+        registry.write_bytes(b"existing registry")
+        real_close = cursor_cloud.os.close
+        real_unlink = Path.unlink
+        attempted = []
+
+        def close(descriptor):
+            real_close(descriptor)
+            if failure == "close":
+                raise OSError("close failed")
+
+        def unlink(sidecar):
+            attempted.append(sidecar)
+            if failure == "unlink":
+                raise OSError("unlink failed")
+            real_unlink(sidecar)
+
+        def interrupted_sync(descriptor):
+            raise KeyboardInterrupt
+
+        with monkeypatch.context() as patch:
+            patch.setattr(cursor_cloud.os, "close", close)
+            patch.setattr(Path, "unlink", unlink)
+            if interrupt:
+                patch.setattr(cursor_cloud.os, "fsync", interrupted_sync)
+                with pytest.raises(KeyboardInterrupt):
+                    cursor_cloud._preflight_registry(tmp_path)
+            else:
+                assert not cursor_cloud._preflight_registry(tmp_path)
+
+        [sidecar] = attempted
+        assert sidecar.parent == registry.parent
+        assert sidecar.name.startswith(".registry-preflight-")
+        assert sidecar.exists() == (failure == "unlink")
+        assert registry.read_bytes() == b"existing registry"
+
     def test_registry_preflight_does_not_unlink_a_colliding_sidecar(self, tmp_path: Path, monkeypatch):
         registry_dir = cloud_tracker.registry_path(tmp_path).parent
         registry_dir.mkdir(parents=True)
