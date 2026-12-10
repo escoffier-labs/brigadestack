@@ -2782,3 +2782,19 @@ def test_split_outcome_line_keeps_windows_drive_paths():
         None,
     )
     assert handoff_sources._split_outcome_line(r"C:\a.md -> outbox") == (r"C:\a.md", "outbox")
+
+
+def test_handoff_runs_rejects_non_positive_limit(tmp_path, capsys):
+    base_cmd = ["handoff", "runs", "--target", str(tmp_path), "--json"]
+
+    for bad_limit in ("0", "-1"):
+        code = cli.main([*base_cmd, "--limit", bad_limit])
+        out = capsys.readouterr()
+        assert code == 2
+        assert out.out == ""
+        assert "positive integer" in out.err
+
+    code = cli.main([*base_cmd, "--limit", "1"])
+    out = capsys.readouterr()
+    assert code == 0
+    assert json.loads(out.out)["runs"] == []
