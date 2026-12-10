@@ -294,6 +294,7 @@ def _retry_args(pytest_args: Sequence[str], positional: Sequence[str], scratch: 
 def _retry_env(scratch: Path) -> dict[str, str]:
     env = {key: value for key, value in os.environ.items() if not key.startswith("COV_CORE_")}
     env.pop("COVERAGE_PROCESS_START", None)
+    env.pop("COVERAGE_PROCESS_CONFIG", None)
     env["COVERAGE_FILE"] = str(scratch / ".coverage.retry")
     return env
 

@@ -11,6 +11,7 @@ from types import SimpleNamespace
 import pytest
 
 from scripts import ci_pytest_shard
+from tests._posix import requires_process_groups
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -636,7 +637,6 @@ def test_timed_out_retry_reaps_the_child_process(tmp_path, monkeypatch):
 
 # --- cancellation, cleanup and pipe release of the retry child ------------------------
 
-posix_only = pytest.mark.skipif(os.name == "nt", reason="process groups and signals are POSIX")
 
 # The retry attempt announces itself, parks a descendant that shares the output pipes, and
 # waits to be cancelled (or, with RETRY_PROBE_LEAVE, exits and leaves the descendant behind).
@@ -719,7 +719,7 @@ def _pids(tmp_path):
     return child, group, session, int((runs / "descendant").read_text())
 
 
-@posix_only
+@requires_process_groups
 @pytest.mark.parametrize("name", ["SIGTERM", "SIGINT", "SIGHUP"])
 def test_signal_during_retry_kills_the_group_and_fails(tmp_path, name):
     signum = getattr(signal, name)
@@ -741,7 +741,7 @@ def test_signal_during_retry_kills_the_group_and_fails(tmp_path, name):
     assert "CI retry: recovered" not in output
 
 
-@posix_only
+@requires_process_groups
 def test_repeated_signals_still_finish_the_cleanup(tmp_path):
     launcher = _launch(tmp_path)
     try:
@@ -759,7 +759,7 @@ def test_repeated_signals_still_finish_the_cleanup(tmp_path):
     _wait_until(lambda: not _alive(child) and not _alive(descendant), "the retry group to disappear", seconds=15)
 
 
-@posix_only
+@requires_process_groups
 def test_descendants_left_by_an_exited_retry_cannot_hold_the_output_open(tmp_path):
     launcher = _launch(tmp_path, extra_env={"RETRY_PROBE_LEAVE": "1"})
     started = time.monotonic()
@@ -776,7 +776,7 @@ def test_descendants_left_by_an_exited_retry_cannot_hold_the_output_open(tmp_pat
     assert not _alive(int((tmp_path / "runs" / "descendant").read_text()))
 
 
-@posix_only
+@requires_process_groups
 def test_exception_with_a_live_child_kills_and_reaps_it(tmp_path, monkeypatch):
     _probe(tmp_path, "def test_flaky():\n    import time\n    time.sleep(60)\n")
     monkeypatch.chdir(tmp_path)
@@ -808,7 +808,7 @@ def test_exception_with_a_live_child_kills_and_reaps_it(tmp_path, monkeypatch):
     assert not _alive(child.pid)
 
 
-@posix_only
+@requires_process_groups
 def test_signal_during_spawn_is_acted_on_once_the_child_exists(tmp_path, monkeypatch):
     _probe(tmp_path, "def test_flaky():\n    import time\n    time.sleep(60)\n")
     monkeypatch.chdir(tmp_path)
@@ -836,7 +836,7 @@ def test_signal_during_spawn_is_acted_on_once_the_child_exists(tmp_path, monkeyp
     assert signal.getsignal(signal.SIGTERM) == before
 
 
-@posix_only
+@requires_process_groups
 def test_repeated_signals_during_cleanup_do_not_interrupt_it(tmp_path, monkeypatch):
     _probe(tmp_path, "def test_flaky():\n    import time\n    time.sleep(60)\n")
     monkeypatch.chdir(tmp_path)
@@ -865,7 +865,7 @@ def test_repeated_signals_during_cleanup_do_not_interrupt_it(tmp_path, monkeypat
     assert not _alive(children[0].pid)
 
 
-@posix_only
+@requires_process_groups
 def test_handlers_are_installed_only_while_the_retry_runs_and_then_restored(tmp_path, monkeypatch):
     _probe(tmp_path, "def test_flaky():\n    pass\n")
     monkeypatch.chdir(tmp_path)
@@ -1044,6 +1044,7 @@ def _driver(tmp_path, source):
     )
 
 
+@requires_process_groups
 @proc_only
 def test_liveness_pipe_write_end_belongs_to_the_launcher_alone(tmp_path):
     launcher = _launch(tmp_path, own_session=True)
@@ -1078,6 +1079,7 @@ def test_liveness_pipe_write_end_belongs_to_the_launcher_alone(tmp_path):
         launcher.communicate()
 
 
+@requires_process_groups
 @proc_only
 @pytest.mark.parametrize("target", ["pid", "group"])
 def test_hard_killed_launcher_takes_the_whole_retry_group_with_it(tmp_path, target):
@@ -1106,6 +1108,7 @@ def test_hard_killed_launcher_takes_the_whole_retry_group_with_it(tmp_path, targ
     assert "CI retry: recovered" not in output
 
 
+@requires_process_groups
 @proc_only
 def test_supervisor_whose_launcher_died_during_setup_starts_nothing(tmp_path):
     marker = tmp_path / "started"
@@ -1138,6 +1141,7 @@ def test_supervisor_whose_launcher_died_during_setup_starts_nothing(tmp_path):
         os.close(status_r)
 
 
+@requires_process_groups
 @proc_only
 @pytest.mark.parametrize("moment", ["while_starting", "while_waiting"])
 def test_launcher_killed_during_setup_or_supervision_leaves_nothing_running(tmp_path, moment):
@@ -1165,6 +1169,7 @@ def test_launcher_killed_during_setup_or_supervision_leaves_nothing_running(tmp_
             driver.wait()
 
 
+@requires_process_groups
 @proc_only
 @pytest.mark.parametrize("passes", [True, False])
 def test_healthy_launcher_leaves_no_supervisor_or_group_member(tmp_path, passes):
@@ -1177,6 +1182,7 @@ def test_healthy_launcher_leaves_no_supervisor_or_group_member(tmp_path, passes)
     assert _members(str(tmp_path)) == []
 
 
+@requires_process_groups
 @proc_only
 @pytest.mark.parametrize("timeout", [3, 0])
 def test_timeout_covers_startup_and_cleans_up_supervisor_and_group(tmp_path, monkeypatch, timeout):
@@ -1197,6 +1203,7 @@ def test_timeout_covers_startup_and_cleans_up_supervisor_and_group(tmp_path, mon
         _members(str(tmp_path), signum=signal.SIGKILL)
 
 
+@requires_process_groups
 @proc_only
 @pytest.mark.parametrize("failure", ["pipe", "spawn", "supervisor"])
 def test_supervisor_startup_failure_fails_closed_without_a_retry(tmp_path, monkeypatch, failure):
@@ -1221,6 +1228,7 @@ def test_supervisor_startup_failure_fails_closed_without_a_retry(tmp_path, monke
     assert set(_fd_targets(os.getpid())) <= fds_before  # no leaked pipe ends
 
 
+@requires_process_groups
 @proc_only
 def test_startup_failure_keeps_the_failing_first_pass_and_its_evidence(tmp_path):
     _probe(tmp_path, FLAKY)
@@ -1262,3 +1270,37 @@ def test_retry_child_inherits_tracking_id_and_isolates_first_pass_coverage(tmp_p
     nodeid = "test_probe.py::test_environment"
     outcomes = ci_pytest_shard._run_retry([nodeid], _retry_args(tmp_path), tmp_path, timeout=30)
     assert outcomes == {nodeid: ci_pytest_shard.OUTCOME_PASSED}
+
+
+def test_xdist_retry_keeps_subprocess_coverage_out_of_first_run_data(tmp_path, monkeypatch):
+    pytest.importorskip("xdist")
+    pytest.importorskip("pytest_cov")
+    for key in ("COVERAGE_PROCESS_START", "COVERAGE_PROCESS_CONFIG"):
+        monkeypatch.delenv(key, raising=False)
+    _probe(
+        tmp_path,
+        "def test_coverage():\n"
+        "    import measured\n"
+        "    if attempt('coverage') == 1:\n"
+        "        assert os.environ['COVERAGE_PROCESS_CONFIG']\n"
+        "        pytest.fail('first run under subprocess coverage')\n"
+        "    assert 'COVERAGE_PROCESS_CONFIG' not in os.environ\n",
+    )
+    (tmp_path / "measured.py").write_text("VALUE = 1\n")
+    config = tmp_path / "coverage.ini"
+    config.write_text("[run]\npatch = subprocess\n")
+    data = tmp_path / ".cov.first"
+    result, report, _ = _run_retry(
+        tmp_path,
+        "--cov=measured",
+        f"--cov-config={config}",
+        "--cov-report=",
+        workers="2",
+        env={"COVERAGE_FILE": str(data)},
+    )
+    assert data.is_file()
+    assert sorted(tmp_path.glob(".cov.first.*")) == []
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert report["status"] == "recovered"
+    assert "first run under subprocess coverage" in report["tests"][0]["first_reason"]
+    assert _runs(tmp_path, "coverage") == 2
