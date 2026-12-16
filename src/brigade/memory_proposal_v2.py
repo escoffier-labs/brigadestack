@@ -134,7 +134,7 @@ def _refuse_live_blockers(target: Path, sources: list[dict[str, Any]]) -> None:
     for source in sources:
         rows = [
             {**row, "evidence_id": _evidence_id(row["evidence_id"])}
-            for key in (source.get("id"), *source.get("aliases", []))
+            for key in (value for value in (source.get("id"), *source.get("aliases", [])) if isinstance(value, str))
             for row in ledger.by_identity.get(key, [])
         ]
         card = Card(
@@ -174,7 +174,7 @@ def _consolidated_at(target: Path, source: dict[str, Any], refs: list[str]) -> s
         raise legacy.ProposalError("evidence log is incomplete or unreadable")
     rows = [
         {**row, "evidence_id": _evidence_id(row["evidence_id"])}
-        for key in (source.get("id"), *source.get("aliases", []))
+        for key in (value for value in (source.get("id"), *source.get("aliases", [])) if isinstance(value, str))
         for row in ledger.by_identity.get(key, [])
     ]
     card = Card(
