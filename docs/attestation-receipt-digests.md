@@ -182,7 +182,7 @@ synthetic principals (`synthetic-requester`, `synthetic-approver`,
 | `run-sample-01` | Request, exact tree/patch, `test-result` (`PASSED`, `reproduced`, `bound`), `current` allow (`pass`), external review and release record | `COMPLETE-OK` | Accepted for further organizational custody review |
 | `run-sample-02` | Request, exact tree/patch, `test-result` (`PASSED`, `reproduced`, `bound`), `historical` allow (`unevaluated`) followed by `current` deny (`fail`); not released | `POLICY-FAIL` | **Rejected** — clean policy refusal; retained in sample |
 | `run-sample-03` | Request, `current` allow, external review, but `test-result` fails digest re-derivation (`rederivation: failed`) or binds to a prior tree (`binding: conflicted`) | `INVALID` | **Rejected** — integrity/binding failure takes precedence; retained in sample |
-| `run-sample-04` | Interrupted run: request present, partial/failed check, no `human-approval` (`availability: missing`); not released | `INCOMPLETE` | **Rejected** — missing required evidence; retained in sample |
+| `run-sample-04` | Interrupted run: request present, incomplete or unverified check, no `human-approval` reference (`required_set` status `missing`); not released | `INCOMPLETE` | **Rejected** — missing required evidence; retained in sample |
 
 #### Where a packet gets rejected
 
@@ -216,7 +216,7 @@ brevity):
     {
       "kind": "agent-request",
       "binding": "bound",
-      "policy_outcome": "not-applicable"
+      "policy_outcome": "pass"
     },
     {
       "kind": "test-result",
@@ -224,7 +224,7 @@ brevity):
       "trust": "trusted",
       "binding": "conflicted",
       "rederivation": "reproduced",
-      "policy_outcome": "unevaluated"
+      "policy_outcome": "fail"
     },
     {
       "kind": "human-approval",
