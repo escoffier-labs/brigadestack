@@ -181,8 +181,9 @@ fn payload_tool_input_path_wired(payload: &Map<String, Value>) -> Option<PathBuf
 /// scoping.
 pub fn effective_hook_target(payload: &Map<String, Value>, pin: Option<&Path>) -> Option<PathBuf> {
     let raw_cwd = payload.get("cwd").and_then(Value::as_str);
-    let derived = payload_tool_input_path_wired(payload)
-        .or_else(|| raw_cwd.and_then(|cwd| resolve_wired_target(cwd, Some("claude"))));
+    let derived = raw_cwd
+        .and_then(|cwd| resolve_wired_target(cwd, Some("claude")))
+        .or_else(|| payload_tool_input_path_wired(payload));
     let resolved_pin = resolve_pin(pin);
     if let Some(pin_root) = resolved_pin {
         if let Some(d) = derived {
