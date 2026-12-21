@@ -1391,4 +1391,45 @@ fn rust_verify_run_stamps_harness_session_and_covers_stop() {
         &[],
     );
     assert_eq!(parse_single_json_stdout(&stop_out), json!({}));
+
+    // Bare ambient BRIGADE_AGENT_SESSION without BRIGADE_CLAUDE_SESSION or
+    // CLAUDE_CODE_SESSION_ID must leave harness_session unbound (matches Python).
+    let ambient_repo = tmp.path().join("ambient-only-repo");
+    write_workspace_config(&ambient_repo, "repo", &["claude"], "strict");
+    let ambient_out = isolated_cmd(brigade_bin(), &home)
+        .args([
+            "work",
+            "verify",
+            "run",
+            "--target",
+            ambient_repo.to_str().unwrap(),
+            "--command",
+            "true",
+            "--json",
+        ])
+        .env("BRIGADE_AGENT_SESSION", &fp)
+        .env_remove("BRIGADE_CLAUDE_SESSION")
+        .env_remove("BRIGADE_RUN_ID")
+        .env_remove("CLAUDE_CODE_SESSION_ID")
+        .output()
+        .unwrap();
+    assert!(
+        ambient_out.status.success(),
+        "ambient-only verify run failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&ambient_out.stdout),
+        String::from_utf8_lossy(&ambient_out.stderr)
+    );
+    let ambient_runs = ambient_repo.join(".brigade/work/verify-runs");
+    let ambient_receipt_path = fs::read_dir(&ambient_runs)
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|e| e.path().join("receipt.json"))
+        .find(|p| p.is_file())
+        .expect("ambient receipt.json should exist");
+    let ambient_receipt: Value =
+        serde_json::from_str(&fs::read_to_string(&ambient_receipt_path).unwrap()).unwrap();
+    assert!(
+        ambient_receipt.get("harness_session").is_none(),
+        "bare BRIGADE_AGENT_SESSION must not stamp Claude harness_session: {ambient_receipt}"
+    );
 }

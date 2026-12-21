@@ -1440,28 +1440,16 @@ fn claude_session_fingerprint_from_env() -> Option<String> {
     {
         return None;
     }
-    let ambient_raw = std::env::var("BRIGADE_AGENT_SESSION").unwrap_or_default();
-    let ambient = if is_session_fingerprint(&ambient_raw) {
-        ambient_raw
-    } else {
-        String::new()
-    };
     let native_id = std::env::var("CLAUDE_CODE_SESSION_ID").unwrap_or_default();
-    let native = if !native_id.is_empty() && native_id.chars().count() <= 4096 {
-        crate::hooks::state::session_fingerprint(&native_id)
-    } else {
-        String::new()
-    };
-    if !ambient.is_empty() && !native.is_empty() && ambient != native {
+    if native_id.is_empty() || native_id.chars().count() > 4096 {
         return None;
     }
-    if !ambient.is_empty() {
-        Some(ambient)
-    } else if !native.is_empty() {
-        Some(native)
-    } else {
-        None
+    let native = crate::hooks::state::session_fingerprint(&native_id);
+    let ambient_raw = std::env::var("BRIGADE_AGENT_SESSION").unwrap_or_default();
+    if is_session_fingerprint(&ambient_raw) && ambient_raw != native {
+        return None;
     }
+    Some(native)
 }
 
 fn stamp_harness_session(receipt: &mut JsonMap<String, JsonValue>) {
