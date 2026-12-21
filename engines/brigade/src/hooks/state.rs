@@ -212,6 +212,100 @@ pub fn resolve_memory_recall_target(wired_target: &Path) -> Option<PathBuf> {
     None
 }
 
+#[cfg(not(unix))]
+pub(crate) mod non_unix_io {
+    use std::fs;
+    use std::io;
+    use std::path::{Path, PathBuf};
+
+    fn is_safe_component(part: &str) -> bool {
+        !part.is_empty()
+            && part != "."
+            && part != ".."
+            && !part.contains('/')
+            && !part.contains('\\')
+            && !part.contains('\0')
+    }
+
+    /// Walk `components` under `root` without traversing symlinks or directory junctions.
+    /// When `create` is false and a component is missing, returns `Ok(None)`.
+    pub(crate) fn open_or_create_contained_dir(
+        root: &Path,
+        components: &[&str],
+        create: bool,
+    ) -> Result<Option<PathBuf>, String> {
+        let root_meta =
+            fs::symlink_metadata(root).map_err(|e| format!("stat workspace root failed: {e}"))?;
+        if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
+            return Err("workspace root is not a real directory".to_string());
+        }
+        let canon_root = fs::canonicalize(root)
+            .map_err(|e| format!("canonicalize workspace root failed: {e}"))?;
+        let mut cur = canon_root.clone();
+        for &part in components {
+            if !is_safe_component(part) {
+                return Err(format!("invalid path component: {part:?}"));
+            }
+            cur = cur.join(part);
+            match fs::symlink_metadata(&cur) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() || !meta.is_dir() {
+                        return Err(format!(
+                            "refused non-directory or link at {}",
+                            cur.display()
+                        ));
+                    }
+                }
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                    if !create {
+                        return Ok(None);
+                    }
+                    fs::create_dir(&cur)
+                        .map_err(|e| format!("create dir {} failed: {e}", cur.display()))?;
+                    let meta = fs::symlink_metadata(&cur)
+                        .map_err(|e| format!("stat dir {} failed: {e}", cur.display()))?;
+                    if meta.file_type().is_symlink() || !meta.is_dir() {
+                        return Err(format!("refused link after create at {}", cur.display()));
+                    }
+                }
+                Err(err) => return Err(format!("stat {} failed: {err}", cur.display())),
+            }
+            let canon_cur = fs::canonicalize(&cur)
+                .map_err(|e| format!("canonicalize {} failed: {e}", cur.display()))?;
+            if !canon_cur.starts_with(&canon_root) {
+                return Err(format!(
+                    "path {} escapes workspace root {}",
+                    cur.display(),
+                    canon_root.display()
+                ));
+            }
+            cur = canon_cur;
+        }
+        Ok(Some(cur))
+    }
+
+    /// Validate a leaf filename under an already-verified canonical directory.
+    pub(crate) fn contained_leaf(dir: &Path, filename: &str) -> Result<PathBuf, String> {
+        if !is_safe_component(filename) {
+            return Err(format!("invalid leaf filename: {filename:?}"));
+        }
+        let path = dir.join(filename);
+        match fs::symlink_metadata(&path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_file() {
+                    return Err(format!(
+                        "refused symlink or non-regular file {}",
+                        path.display()
+                    ));
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(format!("stat {} failed: {err}", path.display())),
+        }
+        Ok(path)
+    }
+}
+
 /// Read persisted session state using held no-follow I/O on Unix.
 ///
 /// Returns `Ok(None)` when the sessions directory or state file does not exist.
@@ -245,14 +339,22 @@ pub fn read_session_state(
     }
     #[cfg(not(unix))]
     {
-        let path = target
-            .join(".brigade")
-            .join("work")
-            .join("claude-hooks")
-            .join("sessions")
-            .join(name);
+        let Some(dir) =
+            non_unix_io::open_or_create_contained_dir(target, SESSIONS_COMPONENTS, false)
+                .map_err(SessionStateError::Integrity)?
+        else {
+            return Ok(None);
+        };
+        let path =
+            non_unix_io::contained_leaf(&dir, &name).map_err(SessionStateError::Integrity)?;
         if !path.is_file() {
             return Ok(None);
+        }
+        let meta = fs::symlink_metadata(&path).map_err(|e| SessionStateError::Io(e.to_string()))?;
+        if meta.len() > MAX_SESSION_STATE_BYTES as u64 {
+            return Err(SessionStateError::Integrity(
+                "session state exceeds size limit".to_string(),
+            ));
         }
         let raw = fs::read_to_string(&path).map_err(|e| SessionStateError::Io(e.to_string()))?;
         let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&raw) else {
@@ -282,14 +384,17 @@ pub fn write_session_state(
     }
     #[cfg(not(unix))]
     {
-        let root = target
-            .join(".brigade")
-            .join("work")
-            .join("claude-hooks")
-            .join("sessions");
-        fs::create_dir_all(&root).map_err(|e| SessionStateError::Io(e.to_string()))?;
-        fs::write(root.join(name), rendered.as_bytes())
-            .map_err(|e| SessionStateError::Io(e.to_string()))?;
+        let Some(root) =
+            non_unix_io::open_or_create_contained_dir(target, SESSIONS_COMPONENTS, true)
+                .map_err(SessionStateError::Integrity)?
+        else {
+            return Err(SessionStateError::Integrity(
+                "sessions dir unavailable".to_string(),
+            ));
+        };
+        let path =
+            non_unix_io::contained_leaf(&root, &name).map_err(SessionStateError::Integrity)?;
+        fs::write(&path, rendered.as_bytes()).map_err(|e| SessionStateError::Io(e.to_string()))?;
         Ok(())
     }
 }
@@ -309,12 +414,14 @@ pub fn clear_session_state(target: &Path, session_id: &str) -> Result<(), Sessio
     }
     #[cfg(not(unix))]
     {
-        let path = target
-            .join(".brigade")
-            .join("work")
-            .join("claude-hooks")
-            .join("sessions")
-            .join(name);
+        let Some(dir) =
+            non_unix_io::open_or_create_contained_dir(target, SESSIONS_COMPONENTS, false)
+                .map_err(SessionStateError::Integrity)?
+        else {
+            return Ok(());
+        };
+        let path =
+            non_unix_io::contained_leaf(&dir, &name).map_err(SessionStateError::Integrity)?;
         let _ = fs::remove_file(path);
         Ok(())
     }

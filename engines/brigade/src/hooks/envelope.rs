@@ -241,11 +241,14 @@ pub fn append_log(target: &Path, message: &str) {
     }
     #[cfg(not(unix))]
     {
-        let root = target.join(".brigade").join("work").join("claude-hooks");
-        if fs::create_dir_all(&root).is_ok() {
-            let path = root.join(LOG_NAME);
-            if let Ok(mut file) = fs::OpenOptions::new().create(true).append(true).open(&path) {
-                let _ = std::io::Write::write_all(&mut file, line.as_bytes());
+        use crate::hooks::state::non_unix_io;
+        if let Ok(Some(root)) =
+            non_unix_io::open_or_create_contained_dir(target, HOOKS_ROOT_COMPONENTS, true)
+        {
+            if let Ok(path) = non_unix_io::contained_leaf(&root, LOG_NAME) {
+                if let Ok(mut file) = fs::OpenOptions::new().create(true).append(true).open(&path) {
+                    let _ = std::io::Write::write_all(&mut file, line.as_bytes());
+                }
             }
         }
     }
@@ -300,11 +303,12 @@ fn cleanup_stale_injections(target: &Path) {
     }
     #[cfg(not(unix))]
     {
-        let root = target
-            .join(".brigade")
-            .join("work")
-            .join("claude-hooks")
-            .join("injections");
+        use crate::hooks::state::non_unix_io;
+        let Ok(Some(root)) =
+            non_unix_io::open_or_create_contained_dir(target, INJECTIONS_COMPONENTS, false)
+        else {
+            return;
+        };
         let Ok(rd) = fs::read_dir(&root) else {
             return;
         };
@@ -312,7 +316,13 @@ fn cleanup_stale_injections(target: &Path) {
             .filter_map(Result::ok)
             .map(|e| e.path())
             .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("txt"))
-            .filter_map(|p| p.metadata().ok()?.modified().ok().map(|m| (m, p)))
+            .filter_map(|p| {
+                let meta = fs::symlink_metadata(&p).ok()?;
+                if meta.file_type().is_symlink() || !meta.is_file() {
+                    return None;
+                }
+                meta.modified().ok().map(|m| (m, p))
+            })
             .collect();
         entries.sort_by_key(|a| std::cmp::Reverse(a.0));
         for (_, stale) in entries.into_iter().skip(MAX_INJECTION_FILES) {
@@ -338,13 +348,11 @@ fn persist_injection_text(
     }
     #[cfg(not(unix))]
     {
-        let root = target
-            .join(".brigade")
-            .join("work")
-            .join("claude-hooks")
-            .join("injections");
-        fs::create_dir_all(&root).map_err(|err| format!("create injections dir failed: {err}"))?;
-        fs::write(root.join(filename), payload.as_bytes())
+        use crate::hooks::state::non_unix_io;
+        let root = non_unix_io::open_or_create_contained_dir(target, INJECTIONS_COMPONENTS, true)?
+            .ok_or_else(|| "injections dir unavailable".to_string())?;
+        let path = non_unix_io::contained_leaf(&root, filename)?;
+        fs::write(&path, payload.as_bytes())
             .map_err(|err| format!("write injection failed: {err}"))?;
     }
     cleanup_stale_injections(target);
