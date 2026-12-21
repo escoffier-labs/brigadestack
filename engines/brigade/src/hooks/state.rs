@@ -144,6 +144,36 @@ pub fn resolve_wired_target(cwd: &str, harness: Option<&str>) -> Option<PathBuf>
     None
 }
 
+fn payload_tool_input_path_wired(payload: &Map<String, Value>) -> Option<PathBuf> {
+    let tool_input = payload.get("tool_input").and_then(Value::as_object)?;
+    let cwd = payload
+        .get("cwd")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from);
+    for key in ["file_path", "path", "notebook_path"] {
+        let Some(raw) = tool_input
+            .get(key)
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+        else {
+            continue;
+        };
+        let expanded = expand_user(Path::new(raw));
+        let candidate = if expanded.is_absolute() {
+            expanded
+        } else if let Some(base) = &cwd {
+            base.join(expanded)
+        } else {
+            expanded
+        };
+        if let Some(wired) = resolve_wired_target(&candidate.to_string_lossy(), Some("claude")) {
+            return Some(wired);
+        }
+    }
+    None
+}
+
 /// Resolve the Claude-wired workspace a hook may operate on, or `None` to no-op.
 ///
 /// Mirrors `claude_hooks/runtime.py::effective_hook_target`: never treats the
@@ -151,7 +181,8 @@ pub fn resolve_wired_target(cwd: &str, harness: Option<&str>) -> Option<PathBuf>
 /// scoping.
 pub fn effective_hook_target(payload: &Map<String, Value>, pin: Option<&Path>) -> Option<PathBuf> {
     let raw_cwd = payload.get("cwd").and_then(Value::as_str);
-    let derived = raw_cwd.and_then(|cwd| resolve_wired_target(cwd, Some("claude")));
+    let derived = payload_tool_input_path_wired(payload)
+        .or_else(|| raw_cwd.and_then(|cwd| resolve_wired_target(cwd, Some("claude"))));
     let resolved_pin = resolve_pin(pin);
     if let Some(pin_root) = resolved_pin {
         if let Some(d) = derived {
@@ -502,6 +533,34 @@ fn with_session_lock<T>(
     }
 }
 
+pub const PENDING_BASH_FINGERPRINT_KEY: &str = "pending_bash_fingerprint";
+pub const PENDING_BASH_STARTED_KEY: &str = "pending_bash_started_at";
+pub const PENDING_BASH_COMMANDS_KEY: &str = "pending_bash_commands";
+pub const MAX_PENDING_BASH_COMMANDS: usize = 8;
+const UNAVAILABLE_FINGERPRINT: &str = "unavailable";
+
+/// Re-read the current session state under a lock, run `mutate`, and write it
+/// back atomically when changed so concurrent hook writers' fields survive.
+pub fn mutate_session_state<F>(
+    target: &Path,
+    session_id: &str,
+    mutate: F,
+) -> Result<Map<String, Value>, SessionStateError>
+where
+    F: FnOnce(&mut Map<String, Value>),
+{
+    with_session_lock(target, session_id, || {
+        let persisted = read_session_state(target, session_id)?;
+        let mut state = normalize_state(session_id, persisted.clone());
+        mutate(&mut state);
+        if persisted.as_ref() == Some(&state) {
+            return Ok(state);
+        }
+        write_session_state(target, session_id, &state)?;
+        Ok(state)
+    })
+}
+
 /// Re-read the current session state under a lock, apply `fields`, and write it
 /// back atomically so concurrent hook writers' unrelated fields survive.
 pub fn patch_session_state_fields(
@@ -509,18 +568,196 @@ pub fn patch_session_state_fields(
     session_id: &str,
     fields: &[(&str, Value)],
 ) -> Result<Map<String, Value>, SessionStateError> {
-    with_session_lock(target, session_id, || {
-        let persisted = read_session_state(target, session_id)?;
-        let mut state = normalize_state(session_id, persisted.clone());
+    mutate_session_state(target, session_id, |state| {
         for (key, value) in fields {
             state.insert((*key).to_string(), value.clone());
         }
-        if fields.is_empty() && persisted.as_ref() == Some(&state) {
-            return Ok(state);
-        }
-        write_session_state(target, session_id, &state)?;
-        Ok(state)
     })
+}
+
+fn advance_iso_timestamp(state: &mut Map<String, Value>, key: &str, candidate: Timestamp) {
+    let existing = state
+        .get(key)
+        .and_then(Value::as_str)
+        .and_then(Timestamp::parse_iso);
+    let chosen = match existing {
+        Some(prev) if prev > candidate => prev,
+        _ => candidate,
+    };
+    state.insert(key.to_string(), Value::String(chosen.isoformat()));
+}
+
+/// Monotonically record a pending write timestamp.
+pub fn stamp_pending_write(state: &mut Map<String, Value>, now: Timestamp) {
+    advance_iso_timestamp(state, "pending_write_at", now);
+}
+
+/// Monotonically record an observed write across verification and attribution timestamps.
+pub fn stamp_write_observed(state: &mut Map<String, Value>, now: Timestamp) {
+    state.insert("write_observed".to_string(), Value::Bool(true));
+    advance_iso_timestamp(state, "last_write_at", now);
+    advance_iso_timestamp(state, "last_attributed_write_at", now);
+    advance_iso_timestamp(state, "last_verification_write_at", now);
+}
+
+/// Record a pending confident Bash write under the session lock.
+pub fn record_pending_bash(
+    state: &mut Map<String, Value>,
+    tool_use_id: Option<&str>,
+    now: Timestamp,
+) {
+    stamp_pending_write(state, now);
+    let started = now.isoformat();
+    match tool_use_id.filter(|id| !id.is_empty()) {
+        Some(id) => {
+            let mut commands = state
+                .get(PENDING_BASH_COMMANDS_KEY)
+                .and_then(Value::as_object)
+                .cloned()
+                .unwrap_or_default();
+            if commands.contains_key(id) {
+                stamp_write_observed(state, now);
+            } else if commands.len() >= MAX_PENDING_BASH_COMMANDS {
+                let oldest = commands
+                    .iter()
+                    .min_by_key(|(_, entry)| {
+                        entry
+                            .as_array()
+                            .and_then(|arr| arr.get(1))
+                            .and_then(Value::as_str)
+                            .and_then(Timestamp::parse_iso)
+                    })
+                    .map(|(k, _)| k.clone());
+                if let Some(oldest_key) = oldest {
+                    commands.remove(&oldest_key);
+                }
+                stamp_write_observed(state, now);
+            }
+            commands.insert(id.to_string(), json!([UNAVAILABLE_FINGERPRINT, started]));
+            state.insert(
+                PENDING_BASH_COMMANDS_KEY.to_string(),
+                Value::Object(commands),
+            );
+        }
+        None => {
+            if state.contains_key(PENDING_BASH_STARTED_KEY)
+                || state.contains_key(PENDING_BASH_FINGERPRINT_KEY)
+            {
+                stamp_write_observed(state, now);
+            }
+            state.insert(
+                PENDING_BASH_FINGERPRINT_KEY.to_string(),
+                Value::String(UNAVAILABLE_FINGERPRINT.to_string()),
+            );
+            state.insert(PENDING_BASH_STARTED_KEY.to_string(), Value::String(started));
+        }
+    }
+}
+
+/// Remove a matching pending Bash entry and clear `pending_write_at` when none remain.
+///
+/// Returns `true` when a matching pending Bash record was present.
+pub fn clear_pending_bash(state: &mut Map<String, Value>, tool_use_id: Option<&str>) -> bool {
+    let mut matched = false;
+    let id = tool_use_id.filter(|s| !s.is_empty());
+    let mut commands = state
+        .get(PENDING_BASH_COMMANDS_KEY)
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    let legacy_pending = state.contains_key(PENDING_BASH_STARTED_KEY)
+        || state.contains_key(PENDING_BASH_FINGERPRINT_KEY);
+
+    if let Some(key) = id {
+        if commands.remove(key).is_some() {
+            matched = true;
+        } else if legacy_pending && commands.is_empty() {
+            state.remove(PENDING_BASH_FINGERPRINT_KEY);
+            state.remove(PENDING_BASH_STARTED_KEY);
+            matched = true;
+        }
+    } else if legacy_pending {
+        state.remove(PENDING_BASH_FINGERPRINT_KEY);
+        state.remove(PENDING_BASH_STARTED_KEY);
+        matched = true;
+    } else if commands.len() == 1 {
+        commands.clear();
+        matched = true;
+    }
+
+    if commands.is_empty() {
+        state.remove(PENDING_BASH_COMMANDS_KEY);
+    } else {
+        state.insert(
+            PENDING_BASH_COMMANDS_KEY.to_string(),
+            Value::Object(commands),
+        );
+    }
+
+    let still_pending_bash = state.contains_key(PENDING_BASH_COMMANDS_KEY)
+        || state.contains_key(PENDING_BASH_STARTED_KEY);
+    if !still_pending_bash {
+        state.remove("pending_write_at");
+    }
+    matched
+}
+
+/// True when any pending write or pending Bash command is recorded in `state`.
+pub fn has_pending_write(state: &Map<String, Value>) -> bool {
+    if state
+        .get("pending_write_at")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty())
+    {
+        return true;
+    }
+    if state
+        .get(PENDING_BASH_STARTED_KEY)
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty())
+    {
+        return true;
+    }
+    state
+        .get(PENDING_BASH_COMMANDS_KEY)
+        .and_then(Value::as_object)
+        .is_some_and(|map| !map.is_empty())
+}
+
+/// Return the newest valid pending write timestamp in `state`, if any.
+pub fn newest_pending_timestamp(state: &Map<String, Value>) -> Option<Timestamp> {
+    let mut newest: Option<Timestamp> = None;
+    for key in ["pending_write_at", PENDING_BASH_STARTED_KEY] {
+        if let Some(ts) = state
+            .get(key)
+            .and_then(Value::as_str)
+            .and_then(Timestamp::parse_iso)
+        {
+            newest = Some(match newest {
+                Some(prev) if prev > ts => prev,
+                _ => ts,
+            });
+        }
+    }
+    if let Some(commands) = state
+        .get(PENDING_BASH_COMMANDS_KEY)
+        .and_then(Value::as_object)
+    {
+        for entry in commands.values() {
+            if let Some(ts) = entry
+                .as_array()
+                .and_then(|arr| arr.get(1))
+                .and_then(Value::as_str)
+                .and_then(Timestamp::parse_iso)
+            {
+                newest = Some(match newest {
+                    Some(prev) if prev > ts => prev,
+                    _ => ts,
+                });
+            }
+        }
+    }
+    newest
 }
 
 /// Normalize a session state map, ensuring required baseline keys are populated.
@@ -554,6 +791,7 @@ pub fn normalize_state(
         "last_write_at",
         "last_verification_write_at",
         "last_attributed_write_at",
+        PENDING_BASH_STARTED_KEY,
     ] {
         let drop_key = state
             .get(key)
@@ -562,6 +800,48 @@ pub fn normalize_state(
             .is_none_or(|ts| ts > now);
         if drop_key {
             state.remove(key);
+        }
+    }
+    if let Some(raw_commands) = state.remove(PENDING_BASH_COMMANDS_KEY) {
+        if let Value::Object(map) = raw_commands {
+            let mut entries: Vec<(String, String, Timestamp)> = Vec::new();
+            for (k, v) in map {
+                if k.is_empty() {
+                    continue;
+                }
+                let Some(arr) = v.as_array() else {
+                    continue;
+                };
+                if arr.len() != 2 {
+                    continue;
+                }
+                let Some(baseline) = arr[0].as_str().filter(|s| !s.is_empty()) else {
+                    continue;
+                };
+                let ts = arr[1]
+                    .as_str()
+                    .and_then(Timestamp::parse_iso)
+                    .filter(|t| *t <= now)
+                    .unwrap_or(now);
+                entries.push((k, baseline.to_string(), ts));
+            }
+            if entries.len() > MAX_PENDING_BASH_COMMANDS {
+                entries.sort_by_key(|(_, _, ts)| std::cmp::Reverse(*ts));
+                entries.truncate(MAX_PENDING_BASH_COMMANDS);
+                stamp_write_observed(&mut state, now);
+            }
+            if !entries.is_empty() {
+                let mut normalized = Map::new();
+                for (k, baseline, ts) in entries {
+                    normalized.insert(k, json!([baseline, ts.isoformat()]));
+                }
+                state.insert(
+                    PENDING_BASH_COMMANDS_KEY.to_string(),
+                    Value::Object(normalized),
+                );
+            }
+        } else {
+            stamp_write_observed(&mut state, now);
         }
     }
     if !state.get("briefed").is_some_and(Value::is_boolean) {

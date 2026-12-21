@@ -794,6 +794,35 @@ impl AnchoredDir {
         Ok(())
     }
 
+    /// Atomically rename a contained file within the held leaf directory.
+    pub fn rename_file(&self, old_name: &str, new_name: &str) -> Result<bool, String> {
+        validate_child_name(old_name)?;
+        validate_child_name(new_name)?;
+        self.validate()?;
+        let leaf = self.leaf();
+        let cold =
+            CString::new(old_name.as_bytes()).map_err(|_| "NUL in child name".to_string())?;
+        let cnew =
+            CString::new(new_name.as_bytes()).map_err(|_| "NUL in child name".to_string())?;
+        let rc = unsafe {
+            renameat(
+                leaf.as_raw_fd(),
+                cold.as_ptr(),
+                leaf.as_raw_fd(),
+                cnew.as_ptr(),
+            )
+        };
+        if rc != 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::NotFound {
+                return Ok(false);
+            }
+            return Err(format!("rename failed: {err}"));
+        }
+        self.validate()?;
+        Ok(true)
+    }
+
     /// Append one diagnostic line to a bounded private regular file inside the held leaf.
     pub fn append_bounded_log(
         &self,
