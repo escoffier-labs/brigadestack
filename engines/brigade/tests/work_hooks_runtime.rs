@@ -1325,3 +1325,70 @@ fn read_only_sessions_dir_fails_open_on_session_start_and_observe_off_stop() {
 
     let _ = fs::set_permissions(&hooks_root, fs::Permissions::from_mode(0o700));
 }
+
+#[test]
+fn rust_verify_run_stamps_harness_session_and_covers_stop() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    let repo = tmp.path().join("stamp-repo");
+    fs::create_dir_all(&home).unwrap();
+    write_workspace_config(&repo, "repo", &["claude"], "strict");
+    let sid = "sess-verify-stamp";
+    let fp = session_fingerprint(sid);
+    write_session_state_file(
+        &repo,
+        sid,
+        &json!({
+            "session_id": sid,
+            "session_fingerprint": fp,
+            "started_at": "2020-01-01T00:00:00Z",
+            "write_observed": true,
+            "briefed": true,
+            "last_write_at": "2020-01-01T00:01:00Z"
+        }),
+    );
+    let out = isolated_cmd(brigade_bin(), &home)
+        .args([
+            "work",
+            "verify",
+            "run",
+            "--target",
+            repo.to_str().unwrap(),
+            "--command",
+            "true",
+            "--json",
+        ])
+        .env("BRIGADE_CLAUDE_SESSION", &fp)
+        .env_remove("BRIGADE_RUN_ID")
+        .env_remove("CLAUDE_CODE_SESSION_ID")
+        .env_remove("BRIGADE_AGENT_SESSION")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "verify run failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let runs = repo.join(".brigade/work/verify-runs");
+    let receipt_path = fs::read_dir(&runs)
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|e| e.path().join("receipt.json"))
+        .find(|p| p.is_file())
+        .expect("receipt.json should exist");
+    let receipt: Value = serde_json::from_str(&fs::read_to_string(&receipt_path).unwrap()).unwrap();
+    assert_eq!(receipt["harness_session"]["harness"], json!("claude"));
+    assert_eq!(receipt["harness_session"]["fingerprint"], json!(fp));
+
+    let stop_out = run_hook_with_stdin(
+        brigade_hook_bin(),
+        &home,
+        &["--event", "Stop", "--package", PACKAGE_REF],
+        json!({"session_id": sid, "cwd": repo})
+            .to_string()
+            .as_bytes(),
+        &[],
+    );
+    assert_eq!(parse_single_json_stdout(&stop_out), json!({}));
+}
