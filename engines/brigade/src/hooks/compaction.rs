@@ -15,6 +15,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use brigade_memory::pyjson::{self, Style};
 use brigade_work::clock::Timestamp;
@@ -88,8 +89,12 @@ pub fn cache_root() -> Result<PathBuf, CompactionError> {
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
-        if let Some(xdg) = env::var_os("XDG_CACHE_HOME").filter(|v| !v.is_empty()) {
-            return Ok(PathBuf::from(xdg));
+        if let Some(xdg) = env::var_os("XDG_CACHE_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+        {
+            return Ok(xdg);
         }
         let home = env::var_os("HOME")
             .filter(|v| !v.is_empty())
@@ -202,15 +207,53 @@ fn parse_valid_record(bytes: &[u8]) -> Option<Map<String, Value>> {
     Some(map)
 }
 
-fn claim_is_stale(record: &Map<String, Value>, now: Timestamp) -> bool {
-    let Some(claimed_at) = record
+fn system_time_to_timestamp(time: SystemTime) -> Option<Timestamp> {
+    let duration = time.duration_since(UNIX_EPOCH).ok()?;
+    let micros = i64::try_from(duration.as_micros()).ok()?;
+    Some(Timestamp(micros))
+}
+
+fn claim_is_stale(record: &Map<String, Value>, now: Timestamp, mtime: Option<SystemTime>) -> bool {
+    let claimed_at = record
         .get("claimed_at")
         .and_then(Value::as_str)
         .and_then(Timestamp::parse_iso)
-    else {
+        .or_else(|| mtime.and_then(system_time_to_timestamp));
+    let Some(stamp) = claimed_at else {
         return false;
     };
-    now.0.saturating_sub(claimed_at.0) >= STALE_CLAIM_SECONDS * 1_000_000
+    now.0.saturating_sub(stamp.0) >= STALE_CLAIM_SECONDS * 1_000_000
+}
+
+#[cfg(unix)]
+fn pending_exists(dir: &AnchoredDir) -> Result<bool, CompactionError> {
+    match dir.read_regular(PENDING_NAME, 1) {
+        Ok(Some(_)) => Ok(true),
+        Ok(None) => Ok(false),
+        Err(msg) => Err(CompactionError::Integrity(msg)),
+    }
+}
+
+#[cfg(not(unix))]
+fn bounded_read_file(path: &Path) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let meta = fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return None;
+    }
+    let mut file = fs::File::open(path).ok()?;
+    let opened = file.metadata().ok()?;
+    if !opened.is_file() {
+        return None;
+    }
+    let mut out = Vec::new();
+    std::io::Read::take(&mut file, MAX_MARKER_BYTES as u64 + 1)
+        .read_to_end(&mut out)
+        .ok()?;
+    if out.len() > MAX_MARKER_BYTES {
+        return None;
+    }
+    Some(out)
 }
 
 /// Publish or replace `pending.json` for `(session_id, workspace)` under user cache.
@@ -313,12 +356,21 @@ pub fn clear_markers(session_id: &str, workspace: &Path) {
         }
     }
 
-    let key_path = root
-        .join("brigade")
-        .join("claude-hooks")
-        .join(MARKER_DIRNAME)
-        .join(key);
-    let _ = fs::remove_dir(key_path);
+    #[cfg(unix)]
+    if let Ok(Some(parent)) =
+        AnchoredDir::open_chain_typed(&root, &["brigade", "claude-hooks", MARKER_DIRNAME])
+    {
+        let _ = parent.remove_empty_dir(&key);
+    }
+    #[cfg(not(unix))]
+    {
+        let key_path = root
+            .join("brigade")
+            .join("claude-hooks")
+            .join(MARKER_DIRNAME)
+            .join(key);
+        let _ = fs::remove_dir(key_path);
+    }
 }
 
 fn next_claim_filename() -> String {
@@ -340,49 +392,40 @@ pub fn try_claim(
 
     #[cfg(unix)]
     {
-        let dir = match AnchoredDir::open_chain(&root, &components) {
+        let dir = match AnchoredDir::open_chain_typed(&root, &components) {
             Ok(Some(d)) => d,
             Ok(None) => return Ok(None),
-            Err(msg) => return Err(CompactionError::Integrity(msg)),
+            Err(err) => return Err(CompactionError::from(err)),
         };
 
         // Recover stale claims.
         let now = Timestamp::now();
-        if let Ok(names) = dir.child_names(256) {
-            for raw in names {
-                let name = raw.to_string_lossy();
-                if !(name.starts_with("claimed-") && name.ends_with(".json")) {
-                    continue;
-                }
-                let Ok(Some(bytes)) = dir.read_regular(&name, MAX_MARKER_BYTES + 1) else {
-                    continue;
-                };
-                let Some(record) = parse_valid_record(&bytes) else {
-                    let _ = dir.unlink_file(&name);
-                    continue;
-                };
-                if !claim_is_stale(&record, now) {
-                    continue;
-                }
-                let pending_exists = matches!(dir.read_regular(PENDING_NAME, 1), Ok(Some(_)));
-                if pending_exists {
-                    let _ = dir.unlink_file(&name);
-                } else {
-                    let _ = dir.rename_file(&name, PENDING_NAME);
-                }
+        let names = dir
+            .child_names(usize::MAX)
+            .map_err(CompactionError::Integrity)?;
+        for raw in names {
+            let name = raw.to_string_lossy();
+            if !(name.starts_with("claimed-") && name.ends_with(".json")) {
+                continue;
+            }
+            let mtime = dir.candidate_mtime(&name).ok().flatten();
+            let Ok(Some(bytes)) = dir.read_regular(&name, MAX_MARKER_BYTES + 1) else {
+                let _ = dir.unlink_file(&name);
+                continue;
+            };
+            let Some(record) = parse_valid_record(&bytes) else {
+                let _ = dir.unlink_file(&name);
+                continue;
+            };
+            if !claim_is_stale(&record, now, mtime) {
+                continue;
+            }
+            if pending_exists(&dir)? {
+                let _ = dir.unlink_file(&name);
+            } else {
+                let _ = dir.rename_file_noreplace(&name, PENDING_NAME);
             }
         }
-
-        let Some(bytes) = dir
-            .read_regular(PENDING_NAME, MAX_MARKER_BYTES + 1)
-            .map_err(CompactionError::Integrity)?
-        else {
-            return Ok(None);
-        };
-        let Some(mut record) = parse_valid_record(&bytes) else {
-            let _ = dir.unlink_file(PENDING_NAME);
-            return Ok(None);
-        };
 
         let claim_name = next_claim_filename();
         let renamed = dir
@@ -391,6 +434,18 @@ pub fn try_claim(
         if !renamed {
             return Ok(None);
         }
+        let bytes = match dir.read_regular(&claim_name, MAX_MARKER_BYTES + 1) {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => return Ok(None),
+            Err(msg) => {
+                let _ = dir.unlink_file(&claim_name);
+                return Err(CompactionError::Integrity(msg));
+            }
+        };
+        let Some(mut record) = parse_valid_record(&bytes) else {
+            let _ = dir.unlink_file(&claim_name);
+            return Ok(None);
+        };
 
         record.insert(
             "claimed_at".to_string(),
@@ -400,6 +455,8 @@ pub fn try_claim(
             "claimer_pid".to_string(),
             Value::Number(u64::from(std::process::id()).into()),
         );
+        // If this write fails, keep the claim file; stale recovery falls back
+        // to its mtime after the claim window.
         let _ = dir.write_file_atomic_typed(&claim_name, &serialize_record(&record), 0o600);
 
         Ok(Some(CompactionClaim {
@@ -416,12 +473,73 @@ pub fn try_claim(
         else {
             return Ok(None);
         };
+        let now = Timestamp::now();
+        // Stale-claim recovery (bounded, no symlink following).
+        if let Ok(rd) = fs::read_dir(&dir) {
+            for entry in rd.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if !(name.starts_with("claimed-") && name.ends_with(".json")) {
+                    continue;
+                }
+                let path = dir.join(&name);
+                let Ok(meta) = fs::symlink_metadata(&path) else {
+                    continue;
+                };
+                if meta.file_type().is_symlink() || !meta.is_file() {
+                    let _ = fs::remove_file(&path);
+                    continue;
+                }
+                let Some(bytes) = bounded_read_file(&path) else {
+                    let _ = fs::remove_file(&path);
+                    continue;
+                };
+                let Some(record) = parse_valid_record(&bytes) else {
+                    let _ = fs::remove_file(&path);
+                    continue;
+                };
+                if !claim_is_stale(&record, now, meta.modified().ok()) {
+                    continue;
+                }
+                let pending = dir.join(PENDING_NAME);
+                match fs::symlink_metadata(&pending) {
+                    Ok(p) if p.file_type().is_symlink() || !p.is_file() => {
+                        return Err(CompactionError::Integrity(
+                            "compaction pending marker is not a regular file".to_string(),
+                        ));
+                    }
+                    Ok(_) => {
+                        let _ = fs::remove_file(&path);
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                        let _ = fs::rename(&path, &pending);
+                    }
+                    Err(e) => {
+                        return Err(CompactionError::Io(format!(
+                            "stat pending marker failed: {e}"
+                        )));
+                    }
+                }
+            }
+        }
         let pending =
             non_unix_io::contained_leaf(&dir, PENDING_NAME).map_err(CompactionError::Integrity)?;
-        if !pending.is_file() {
-            return Ok(None);
-        }
-        let Ok(bytes) = fs::read(&pending) else {
+        let pending_meta = match fs::symlink_metadata(&pending) {
+            Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
+                return Err(CompactionError::Integrity(
+                    "compaction pending marker is not a regular file".to_string(),
+                ));
+            }
+            Ok(meta) => meta,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => {
+                return Err(CompactionError::Io(format!(
+                    "stat pending marker failed: {e}"
+                )));
+            }
+        };
+        let _ = pending_meta;
+        let Some(bytes) = bounded_read_file(&pending) else {
+            let _ = fs::remove_file(&pending);
             return Ok(None);
         };
         let Some(mut record) = parse_valid_record(&bytes) else {
@@ -460,22 +578,36 @@ pub fn release_claim(claim: &CompactionClaim) {
     ];
     #[cfg(unix)]
     {
-        let Ok(Some(dir)) = AnchoredDir::open_chain(&claim.cache_root, &components) else {
+        let Ok(Some(dir)) = AnchoredDir::open_chain_typed(&claim.cache_root, &components) else {
             return;
         };
         if let Ok(Some(bytes)) = dir.read_regular(&claim.filename, MAX_MARKER_BYTES + 1) {
             if let Some(mut record) = parse_valid_record(&bytes) {
                 record.remove("claimed_at");
                 record.remove("claimer_pid");
-                let _ =
-                    dir.write_file_atomic_typed(&claim.filename, &serialize_record(&record), 0o600);
+                if dir
+                    .write_file_atomic_typed(&claim.filename, &serialize_record(&record), 0o600)
+                    .is_err()
+                {
+                    return;
+                }
             }
-        }
-        let pending_exists = matches!(dir.read_regular(PENDING_NAME, 1), Ok(Some(_)));
-        if pending_exists {
-            let _ = dir.unlink_file(&claim.filename);
         } else {
-            let _ = dir.rename_file(&claim.filename, PENDING_NAME);
+            return;
+        }
+        match pending_exists(&dir) {
+            Ok(true) => {
+                let _ = dir.unlink_file(&claim.filename);
+            }
+            Ok(false) => {
+                if !dir
+                    .rename_file_noreplace(&claim.filename, PENDING_NAME)
+                    .unwrap_or(false)
+                {
+                    let _ = dir.unlink_file(&claim.filename);
+                }
+            }
+            Err(_) => {}
         }
     }
     #[cfg(not(unix))]
@@ -486,12 +618,37 @@ pub fn release_claim(claim: &CompactionClaim) {
         else {
             return;
         };
-        let claimed = dir.join(&claim.filename);
-        let pending = dir.join(PENDING_NAME);
-        if pending.exists() {
-            let _ = fs::remove_file(&claimed);
+        let Ok(claimed) = non_unix_io::contained_leaf(&dir, &claim.filename) else {
+            return;
+        };
+        let Some(bytes) = bounded_read_file(&claimed) else {
+            return;
+        };
+        if let Some(mut record) = parse_valid_record(&bytes) {
+            record.remove("claimed_at");
+            record.remove("claimer_pid");
+            if non_unix_io::write_atomic_contained(
+                &dir,
+                &claim.filename,
+                &serialize_record(&record),
+            )
+            .is_err()
+            {
+                return;
+            }
         } else {
-            let _ = fs::rename(&claimed, &pending);
+            return;
+        }
+        let pending = dir.join(PENDING_NAME);
+        match fs::symlink_metadata(&pending) {
+            Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => return,
+            Ok(_) => {
+                let _ = fs::remove_file(&claimed);
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                let _ = fs::rename(&claimed, &pending);
+            }
+            Err(_) => {}
         }
     }
 }
@@ -521,11 +678,21 @@ pub fn complete_claim(claim: &CompactionClaim) {
             }
         }
     }
-    let key_path = claim
-        .cache_root
-        .join("brigade")
-        .join("claude-hooks")
-        .join(MARKER_DIRNAME)
-        .join(&claim.key);
-    let _ = fs::remove_dir(key_path);
+    #[cfg(unix)]
+    if let Ok(Some(parent)) = AnchoredDir::open_chain_typed(
+        &claim.cache_root,
+        &["brigade", "claude-hooks", MARKER_DIRNAME],
+    ) {
+        let _ = parent.remove_empty_dir(&claim.key);
+    }
+    #[cfg(not(unix))]
+    {
+        let key_path = claim
+            .cache_root
+            .join("brigade")
+            .join("claude-hooks")
+            .join(MARKER_DIRNAME)
+            .join(&claim.key);
+        let _ = fs::remove_dir(key_path);
+    }
 }

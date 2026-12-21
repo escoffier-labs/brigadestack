@@ -502,7 +502,9 @@ fn handle_post_tool_use(
         let now = Timestamp::now();
         mutate_session_state(&target, session_id, |state| {
             stamp_write_observed(state, now);
-            state.remove("pending_write_at");
+            if !has_pending_write(state) {
+                state.remove("pending_write_at");
+            }
         })
         .map_err(|err| {
             HookDegraded::from_state_error(err, "session state write failed", &target)
@@ -596,9 +598,14 @@ fn handle_post_tool_use_failure(
         let existing = read_session_state(&target, session_id).map_err(|err| {
             HookDegraded::from_state_error(err, "session state read failed", &target)
         })?;
-        if existing.as_ref().is_some_and(has_pending_write) {
+        if existing
+            .as_ref()
+            .is_some_and(|state| state.contains_key("pending_write_at"))
+        {
             mutate_session_state(&target, session_id, |state| {
-                state.remove("pending_write_at");
+                if !has_pending_write(state) {
+                    state.remove("pending_write_at");
+                }
             })
             .map_err(|err| {
                 HookDegraded::from_state_error(err, "session state write failed", &target)
@@ -629,6 +636,38 @@ fn handle_pre_compact(
     Ok(None)
 }
 
+fn map_model_identity(raw: &str) -> String {
+    let mut model = raw.to_ascii_lowercase();
+    if let Some(open) = model.rfind('[') {
+        if model.ends_with(']') {
+            let inner = &model[open + 1..model.len() - 1];
+            if !inner.is_empty()
+                && inner.len() <= 8
+                && inner
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+            {
+                model.truncate(open);
+            }
+        }
+    }
+    let families = [
+        "claude-",
+        "gpt-",
+        "gemini-",
+        "kimi-",
+        "glm-",
+        "composer-",
+        "muse-",
+    ];
+    let valid = (3..=48).contains(&model.len())
+        && model
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'.' || b == b'-')
+        && families.iter().any(|prefix| model.starts_with(prefix));
+    if valid { model } else { "unknown".to_string() }
+}
+
 fn handle_post_model_switch(
     payload: &Map<String, Value>,
     pin: Option<&Path>,
@@ -642,17 +681,13 @@ fn handle_post_model_switch(
     if resolve_work_mode(&target) == "off" {
         return Ok(None);
     }
-    if let Some(model) = payload
-        .get("to_model")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
+    if let Some(raw_model) = payload.get("to_model").and_then(Value::as_str) {
+        let model = map_model_identity(raw_model);
         patch_session_state_fields(
             &target,
             session_id,
             &[
-                ("model", Value::String(model.to_string())),
+                ("model", Value::String(model)),
                 (
                     "model_source",
                     Value::String("hook-model-switch".to_string()),
@@ -963,6 +998,13 @@ fn handle_stop(
     }
 
     if report.matched_index.is_some() {
+        mutate_session_state(&target, session_id, |state| {
+            state.remove("stop_blocked_at");
+            state.remove("ended_unverified");
+        })
+        .map_err(|err| {
+            HookDegraded::from_state_error(err, "session state write failed", &target)
+        })?;
         return Ok(None);
     }
 

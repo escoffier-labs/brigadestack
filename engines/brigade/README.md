@@ -189,6 +189,9 @@ back silently.
         loop stop checks, hub recall / fleet inbox / presence / local
         heartbeat files, timeout latch worker process, and handoff close-note
         edge cases.
+      - Cross-workspace `session_repos` linking is not ported; tool events
+        prefer the session `cwd` workspace over `tool_input` paths when `cwd`
+        is wired.
   - `work hooks install|update|status|uninstall` port project and user layouts,
     home/user-settings collision refusal, user-scope target pin validation,
     foreign/legacy/duplicate settings reconciliation, sidecar and user-script

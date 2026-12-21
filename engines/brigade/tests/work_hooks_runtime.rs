@@ -27,12 +27,23 @@ fn brigade_hook_bin() -> &'static str {
     env!("CARGO_BIN_EXE_brigade-hook")
 }
 
+fn test_cache_root(home: &Path) -> std::path::PathBuf {
+    #[cfg(target_os = "macos")]
+    {
+        home.join("Library/Caches")
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        home.join(".cache")
+    }
+}
+
 fn isolated_cmd(bin: &str, home: &Path) -> Command {
     let mut cmd = Command::new(bin);
     cmd.env("HOME", home)
         .env("USERPROFILE", home)
-        .env("XDG_CACHE_HOME", home.join(".cache"))
-        .env("LOCALAPPDATA", home.join(".cache"))
+        .env("XDG_CACHE_HOME", test_cache_root(home))
+        .env("LOCALAPPDATA", test_cache_root(home))
         .env("BRIGADE_HOME", home.join(".brigade"))
         .env("CLAUDE_CONFIG_DIR", home.join(".claude"))
         .env_remove("BRIGADE_RECALL_AUDIENCE")
@@ -1450,7 +1461,8 @@ fn run_event(home: &Path, event: &str, payload: &Value) -> Value {
 }
 
 fn compaction_key_dir(home: &Path, session_id: &str, target: &Path) -> std::path::PathBuf {
-    home.join(".cache/brigade/claude-hooks/compaction")
+    test_cache_root(home)
+        .join("brigade/claude-hooks/compaction")
         .join(marker_key(session_id, target))
 }
 
@@ -1895,7 +1907,7 @@ fn pre_compact_refuses_unwired_operator_home_and_symlinked_cache() {
         ),
         json!({})
     );
-    assert!(!home.join(".cache/brigade").exists());
+    assert!(!test_cache_root(&home).join("brigade").exists());
     fs::remove_dir_all(home.join(".brigade")).unwrap();
 
     // Unwired directory: no marker.
@@ -1909,15 +1921,16 @@ fn pre_compact_refuses_unwired_operator_home_and_symlinked_cache() {
         ),
         json!({})
     );
-    assert!(!home.join(".cache/brigade").exists());
+    assert!(!test_cache_root(&home).join("brigade").exists());
 
     #[cfg(unix)]
     {
         let repo = wired_repo(&tmp, "symlink-cache-repo", "strict");
         let evil = tmp.path().join("evil");
         fs::create_dir_all(&evil).unwrap();
-        fs::create_dir_all(home.join(".cache/brigade")).unwrap();
-        std::os::unix::fs::symlink(&evil, home.join(".cache/brigade/claude-hooks")).unwrap();
+        fs::create_dir_all(test_cache_root(&home).join("brigade")).unwrap();
+        std::os::unix::fs::symlink(&evil, test_cache_root(&home).join("brigade/claude-hooks"))
+            .unwrap();
         let out = run_event(
             &home,
             "PreCompact",
@@ -2215,4 +2228,192 @@ fn review_regression_cross_workspace_rearm_failed_edit_and_bash_edge_cases() {
     assert!(!is_confident_bash_write("echo hi 2>&1", &repo_a, &repo_a));
     assert!(!is_confident_bash_write("echo hi >&2", &repo_a, &repo_a));
     assert!(!is_confident_bash_write("echo hi >&-", &repo_a, &repo_a));
+}
+
+#[test]
+fn turn2_pending_bash_rearms_stop_after_covering_receipt_cleared_markers() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+    let repo = wired_repo(&tmp, "rearm-repo", "strict");
+    let sid = "sess-rearm-stop";
+    let fp = session_fingerprint(sid);
+    write_session_state_file(
+        &repo,
+        sid,
+        &json!({
+            "session_id": sid,
+            "session_fingerprint": fp,
+            "started_at": "2020-01-01T00:00:00Z",
+            "write_observed": true,
+            "last_write_at": "2020-01-01T00:01:00Z",
+            "briefed": true,
+            "stop_blocked_at": "2020-01-01T00:02:00Z",
+            "ended_unverified": "2020-01-01T00:02:00Z"
+        }),
+    );
+    let run_dir = repo.join(".brigade/work/verify-runs/run-turn1");
+    fs::create_dir_all(&run_dir).unwrap();
+    let receipt = json!({
+        "run_id": "run-turn1",
+        "target": repo.to_string_lossy(),
+        "status": "completed",
+        "returncode": 0,
+        "started_at": "2020-01-01T00:03:00Z",
+        "completed_at": "2020-01-01T00:03:05Z",
+        "harness_session": {"harness": "claude", "fingerprint": fp}
+    });
+    fs::write(
+        run_dir.join("receipt.json"),
+        serde_json::to_string_pretty(&receipt).unwrap(),
+    )
+    .unwrap();
+
+    // Turn 1: covering receipt clears block/unverified markers.
+    assert_eq!(
+        run_event(&home, "Stop", &json!({"session_id": sid, "cwd": repo})),
+        json!({})
+    );
+    let after_turn1: Value = read_state(&repo, sid).expect("state after turn1");
+    assert!(after_turn1.get("stop_blocked_at").is_none());
+    assert!(after_turn1.get("ended_unverified").is_none());
+
+    // Turn 2: PreToolUse Bash write with no matching PostToolUse must re-arm Stop.
+    let pre = json!({
+        "session_id": sid,
+        "cwd": repo,
+        "tool_name": "Bash",
+        "tool_use_id": "tool-turn2",
+        "tool_input": {"command": "touch turn2.txt"}
+    });
+    assert_eq!(run_event(&home, "PreToolUse", &pre), json!({}));
+    let blocked = run_event(&home, "Stop", &json!({"session_id": sid, "cwd": repo}));
+    assert_eq!(blocked["decision"], json!("block"), "{blocked}");
+}
+
+#[test]
+fn post_model_switch_sanitizes_model_identity() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+    let repo = wired_repo(&tmp, "model-repo", "strict");
+    let sid = "sess-model-switch";
+
+    assert_eq!(
+        run_event(
+            &home,
+            "PostModelSwitch",
+            &json!({"session_id": sid, "cwd": repo, "to_model": "Claude-Opus-4[1m]"})
+        ),
+        json!({})
+    );
+    let state: Value = read_state(&repo, sid).expect("state after model switch");
+    assert_eq!(state["model"], json!("claude-opus-4"));
+    assert_eq!(state["model_source"], json!("hook-model-switch"));
+
+    let huge = "x".repeat(250_000);
+    assert_eq!(
+        run_event(
+            &home,
+            "PostModelSwitch",
+            &json!({"session_id": sid, "cwd": repo, "to_model": huge})
+        ),
+        json!({})
+    );
+    let state: Value = read_state(&repo, sid).expect("state after model switch");
+    assert_eq!(state["model"], json!("unknown"));
+    let state_path = repo
+        .join(".brigade/work/claude-hooks/sessions")
+        .join(state_filename("sess-model-switch").unwrap());
+    assert!(fs::metadata(state_path).unwrap().len() < 10_000);
+}
+
+#[test]
+fn confident_write_detector_handles_review_cases() {
+    use brigade_cli::hooks::write_detect::is_confident_bash_write;
+
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("detect-repo");
+    let outside = tmp.path().join("detect-outside");
+    fs::create_dir_all(&repo).unwrap();
+    fs::create_dir_all(&outside).unwrap();
+    let repo = fs::canonicalize(&repo).unwrap();
+    let outside = fs::canonicalize(&outside).unwrap();
+    let r = repo.to_string_lossy();
+    let o = outside.to_string_lossy();
+
+    let positives: Vec<(String, String)> = vec![
+        (format!("sed -i 's/a/b/' {r}/file.txt"), r.to_string()),
+        (format!("truncate -s 0 {r}/file.txt"), r.to_string()),
+        (format!("rmdir {r}/dir"), r.to_string()),
+        (format!("mktemp {r}/tmp.XXXX"), r.to_string()),
+        (format!("ruff format {r}"), r.to_string()),
+        (format!("cp -t{r} {o}/src"), r.to_string()),
+        (format!("cp -rt {r} {o}/src"), r.to_string()),
+        (format!("install -dm 0755 {r}/dir"), r.to_string()),
+        (format!("git -C {r} --work-tree=. add ."), o.to_string()),
+        ("git commit -m --dry-run".to_string(), r.to_string()),
+        ("git add -- --help".to_string(), r.to_string()),
+        ("git apply --stat --apply".to_string(), r.to_string()),
+        (format!("env -C {r} touch created.txt"), o.to_string()),
+        (format!("env -S 'touch {r}/via-s'"), o.to_string()),
+        (format!("if true; then touch {r}/kw; fi"), o.to_string()),
+        (format!("! rm {r}/bang"), o.to_string()),
+        (format!("(touch {r}/paren)"), o.to_string()),
+        (format!("cd -- {r} && touch cd-ok"), o.to_string()),
+    ];
+    for (cmd, cwd) in &positives {
+        assert!(
+            is_confident_bash_write(cmd, Path::new(cwd), &repo),
+            "expected confident write: {cmd} (cwd {cwd})"
+        );
+    }
+    let negatives: Vec<(String, String)> = vec![
+        (format!("sed -n p {r}/file.txt"), r.to_string()),
+        ("git commit --dry-run".to_string(), r.to_string()),
+        ("git apply --stat".to_string(), r.to_string()),
+        ("git clean -n".to_string(), r.to_string()),
+        (format!("ruff format --check {r}"), r.to_string()),
+        ("mktemp".to_string(), o.to_string()),
+        (format!("cd -- {o} && touch outside-ok"), r.to_string()),
+        (format!("cd {r} | touch pipe-leak"), o.to_string()),
+    ];
+    for (cmd, cwd) in &negatives {
+        assert!(
+            !is_confident_bash_write(cmd, Path::new(cwd), &repo),
+            "expected non-write: {cmd} (cwd {cwd})"
+        );
+    }
+}
+
+#[test]
+fn compaction_stale_claim_recovers_and_releases_markers() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+    let repo = wired_repo(&tmp, "stale-claim-repo", "strict");
+    let sid = "sess-stale-claim";
+    let key_dir = compaction_key_dir(&home, sid, &repo);
+    fs::create_dir_all(&key_dir).unwrap();
+    let record = json!({
+        "schema": "brigade.claude-hooks.compaction-marker.v1",
+        "schema_version": 1,
+        "session_id": sid,
+        "workspace": repo.to_string_lossy(),
+        "created_at": "2020-01-01T00:00:00Z",
+        "trigger": "PreCompact",
+        "claimed_at": "2020-01-01T00:00:01Z",
+        "claimer_pid": 12345
+    });
+    let stale_claim = key_dir.join("claimed-12345-deadbeef.json");
+    fs::write(&stale_claim, serde_json::to_string_pretty(&record).unwrap()).unwrap();
+
+    let prompt = json!({"session_id": sid, "cwd": repo, "prompt": "continue"});
+    let restored = run_event(&home, "UserPromptSubmit", &prompt);
+    let ctx = restored["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap_or_else(|| panic!("stale claim should restore brief: {restored}"));
+    assert!(ctx.contains("Context was compacted"));
+    assert!(!stale_claim.exists());
+    assert!(!key_dir.join("pending.json").exists());
 }

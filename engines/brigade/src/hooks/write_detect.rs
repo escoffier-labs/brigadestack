@@ -76,6 +76,8 @@ fn operand_within_target(raw: &str, base: &Path, target: &Path) -> bool {
 struct Segment {
     words: Vec<String>,
     output_redirs: Vec<String>,
+    starts_pipeline: bool,
+    followed_by_pipe: bool,
 }
 
 /// Split a POSIX shell command string into sequential/piped segments,
@@ -87,6 +89,7 @@ fn parse_segments(command: &str) -> Vec<Segment> {
     let mut in_word = false;
     let mut expect_redir_target = false;
     let mut quote: Option<char> = None;
+    let mut next_pipeline = false;
 
     let chars: Vec<char> = command.chars().collect();
     let mut i = 0usize;
@@ -154,8 +157,10 @@ fn parse_segments(command: &str) -> Vec<Segment> {
                     );
                     expect_redir_target = false;
                     if !current.words.is_empty() || !current.output_redirs.is_empty() {
+                        current.starts_pipeline = next_pipeline;
                         segments.push(std::mem::take(&mut current));
                     }
+                    next_pipeline = false;
                     i += 1;
                 }
                 '#' if !in_word => {
@@ -172,12 +177,17 @@ fn parse_segments(command: &str) -> Vec<Segment> {
                         &mut current,
                     );
                     expect_redir_target = false;
+                    let is_or = i + 1 < chars.len() && chars[i + 1] == '|';
                     if !current.words.is_empty() || !current.output_redirs.is_empty() {
+                        current.starts_pipeline = next_pipeline;
+                        current.followed_by_pipe = !is_or;
                         segments.push(std::mem::take(&mut current));
                     }
-                    if i + 1 < chars.len() && chars[i + 1] == '|' {
+                    if is_or {
+                        next_pipeline = false;
                         i += 2;
                     } else {
+                        next_pipeline = true;
                         i += 1;
                     }
                 }
@@ -264,6 +274,21 @@ fn parse_segments(command: &str) -> Vec<Segment> {
                         expect_redir_target = true;
                     }
                 }
+                '(' | ')' => {
+                    flush_word(
+                        &mut word,
+                        &mut in_word,
+                        &mut expect_redir_target,
+                        &mut current,
+                    );
+                    expect_redir_target = false;
+                    if !current.words.is_empty() || !current.output_redirs.is_empty() {
+                        current.starts_pipeline = next_pipeline;
+                        segments.push(std::mem::take(&mut current));
+                    }
+                    next_pipeline = false;
+                    i += 1;
+                }
                 '<' if i + 1 < chars.len() && chars[i + 1] == '>' => {
                     flush_word(
                         &mut word,
@@ -300,6 +325,7 @@ fn parse_segments(command: &str) -> Vec<Segment> {
         &mut current,
     );
     if !current.words.is_empty() || !current.output_redirs.is_empty() {
+        current.starts_pipeline = next_pipeline;
         segments.push(current);
     }
     segments
@@ -330,7 +356,13 @@ fn command_basename(word: &str) -> &str {
 fn unwrap_command(words: &[String]) -> Option<&[String]> {
     let mut idx = 0usize;
     loop {
-        while idx < words.len() && is_env_assignment(&words[idx]) {
+        while idx < words.len()
+            && (is_env_assignment(&words[idx])
+                || matches!(
+                    words[idx].as_str(),
+                    "if" | "then" | "else" | "elif" | "do" | "!" | "{" | "}" | "fi" | "done"
+                ))
+        {
             idx += 1;
         }
         if idx >= words.len() {
@@ -345,7 +377,7 @@ fn unwrap_command(words: &[String]) -> Option<&[String]> {
                         idx += 1;
                         break;
                     }
-                    if matches!(w, "-u" | "-C" | "-S") {
+                    if matches!(w, "-u" | "-C") {
                         idx += 2;
                         continue;
                     }
@@ -430,6 +462,74 @@ fn unwrap_command(words: &[String]) -> Option<&[String]> {
     }
 }
 
+fn env_chdir(words: &[String], base: &Path) -> Option<PathBuf> {
+    let mut i = 0usize;
+    while i < words.len() && is_env_assignment(&words[i]) {
+        i += 1;
+    }
+    while i < words.len() && command_basename(&words[i]) == "env" {
+        i += 1;
+        while i < words.len() {
+            let w = words[i].as_str();
+            if w == "--" {
+                break;
+            }
+            if w == "-C" || w == "--chdir" {
+                let dir = words.get(i + 1)?;
+                return resolve_against(dir, base);
+            }
+            if let Some(dir) = w.strip_prefix("--chdir=") {
+                return resolve_against(dir, base);
+            }
+            if let Some(rest) = w.strip_prefix("-C") {
+                if !rest.is_empty() {
+                    return resolve_against(rest, base);
+                }
+            }
+            if w.starts_with('-') || is_env_assignment(w) {
+                if matches!(w, "-u") {
+                    i += 1;
+                }
+                i += 1;
+                continue;
+            }
+            break;
+        }
+    }
+    None
+}
+
+fn env_split_string<'a>(words: &'a [String], base: &Path) -> Option<(&'a str, PathBuf)> {
+    let mut i = 0usize;
+    while i < words.len() && is_env_assignment(&words[i]) {
+        i += 1;
+    }
+    if i >= words.len() || command_basename(&words[i]) != "env" {
+        return None;
+    }
+    let cwd = env_chdir(words, base).unwrap_or_else(|| base.to_path_buf());
+    i += 1;
+    while i < words.len() {
+        let w = words[i].as_str();
+        if w == "--" {
+            break;
+        }
+        if w == "-S" || w == "--split-string" {
+            return words.get(i + 1).map(|s| (s.as_str(), cwd));
+        }
+        if let Some(rest) = w.strip_prefix("--split-string=") {
+            return Some((rest, cwd));
+        }
+        if let Some(rest) = w.strip_prefix("-S") {
+            if !rest.is_empty() {
+                return Some((rest, cwd));
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
 fn collect_operands<'a>(
     args: &'a [String],
     value_flags: &[&str],
@@ -467,6 +567,32 @@ fn collect_operands<'a>(
             continue;
         }
         if arg.starts_with('-') && arg != "-" {
+            if !arg.starts_with("--") && arg.len() > 1 {
+                let letters = &arg[1..];
+                if let Some(pos) = letters.find('t') {
+                    let rest = &letters[pos + 1..];
+                    if !rest.is_empty() {
+                        target_dir = Some(&arg[1 + pos + 1..]);
+                        i += 1;
+                        continue;
+                    }
+                    if let Some(dir) = args.get(i + 1) {
+                        target_dir = Some(dir.as_str());
+                        i += 2;
+                        continue;
+                    }
+                }
+                let last = letters.chars().last();
+                let takes_value = last.is_some_and(|ch| {
+                    value_flags
+                        .iter()
+                        .any(|flag| flag.len() == 2 && flag.ends_with(ch))
+                });
+                if takes_value {
+                    i += 2;
+                    continue;
+                }
+            }
             i += 1;
             continue;
         }
@@ -474,6 +600,44 @@ fn collect_operands<'a>(
         i += 1;
     }
     (operands, target_dir)
+}
+
+fn has_install_directory_flag(args: &[String]) -> bool {
+    for arg in args {
+        let arg = arg.as_str();
+        if arg == "--" {
+            break;
+        }
+        if arg == "--directory" {
+            return true;
+        }
+        if arg.starts_with('-') && !arg.starts_with("--") && arg[1..].contains('d') {
+            return true;
+        }
+    }
+    false
+}
+
+fn git_flag_before_dd(rest: &[String], flags: &[&str]) -> bool {
+    let mut i = 0usize;
+    while i < rest.len() {
+        let arg = rest[i].as_str();
+        if arg == "--" {
+            break;
+        }
+        if matches!(
+            arg,
+            "-m" | "--message" | "-F" | "--file" | "--author" | "--date" | "--pathspec-from-file"
+        ) {
+            i += 2;
+            continue;
+        }
+        if flags.contains(&arg) {
+            return true;
+        }
+        i += 1;
+    }
+    false
 }
 
 fn is_git_write(args: &[String], cwd: &Path, target: &Path) -> bool {
@@ -501,7 +665,7 @@ fn is_git_write(args: &[String], cwd: &Path, target: &Path) -> bool {
         }
         if arg == "--work-tree" {
             if let Some(dir) = args.get(i + 1) {
-                if let Some(resolved) = resolve_against(dir, cwd) {
+                if let Some(resolved) = resolve_against(dir, &git_cwd) {
                     git_cwd = resolved;
                 }
             }
@@ -509,7 +673,7 @@ fn is_git_write(args: &[String], cwd: &Path, target: &Path) -> bool {
             continue;
         }
         if let Some(dir) = arg.strip_prefix("--work-tree=") {
-            if let Some(resolved) = resolve_against(dir, cwd) {
+            if let Some(resolved) = resolve_against(dir, &git_cwd) {
                 git_cwd = resolved;
             }
             i += 1;
@@ -530,10 +694,7 @@ fn is_git_write(args: &[String], cwd: &Path, target: &Path) -> bool {
         return false;
     };
     let rest = &args[i + 1..];
-    if rest
-        .iter()
-        .any(|a| a == "--help" || a == "-h" || a == "--dry-run")
-    {
+    if git_flag_before_dd(rest, &["--help", "-h", "--dry-run"]) {
         return false;
     }
 
@@ -541,10 +702,8 @@ fn is_git_write(args: &[String], cwd: &Path, target: &Path) -> bool {
         "add" | "commit" | "checkout" | "switch" | "merge" | "rebase" | "reset" | "restore"
         | "revert" | "rm" | "mv" | "cherry-pick" | "am" | "pull" => true,
         "apply" => {
-            rest.iter().any(|a| a == "--apply")
-                || !rest
-                    .iter()
-                    .any(|a| matches!(a.as_str(), "--check" | "--stat" | "--numstat" | "--summary"))
+            git_flag_before_dd(rest, &["--apply"])
+                || !git_flag_before_dd(rest, &["--check", "--stat", "--numstat", "--summary"])
         }
         "clean" => !git_clean_is_dry_run(rest),
         "stash" => {
@@ -623,7 +782,11 @@ fn is_patch_write(cmd: &str, args: &[String], cwd: &Path, target: &Path) -> bool
 
 /// Return `true` when `command` contains a confident write targeting `target`.
 pub fn is_confident_bash_write(command: &str, cwd: &Path, target: &Path) -> bool {
-    if command.is_empty() || command.len() > MAX_BASH_COMMAND_BYTES {
+    is_confident_bash_write_depth(command, cwd, target, 0)
+}
+
+fn is_confident_bash_write_depth(command: &str, cwd: &Path, target: &Path, depth: usize) -> bool {
+    if depth > 4 || command.is_empty() || command.len() > MAX_BASH_COMMAND_BYTES {
         return false;
     }
     let Some(resolved_target) = resolved_path(target) else {
@@ -632,10 +795,16 @@ pub fn is_confident_bash_write(command: &str, cwd: &Path, target: &Path) -> bool
     let mut current_cwd = resolved_path(cwd).unwrap_or_else(|| resolved_target.clone());
 
     for seg in parse_segments(command) {
+        let seg_cwd = env_chdir(&seg.words, &current_cwd).unwrap_or_else(|| current_cwd.clone());
+        if let Some((split, split_cwd)) = env_split_string(&seg.words, &current_cwd) {
+            if is_confident_bash_write_depth(split, &split_cwd, &resolved_target, depth + 1) {
+                return true;
+            }
+        }
         if seg
             .output_redirs
             .iter()
-            .any(|dest| operand_within_target(dest, &current_cwd, &resolved_target))
+            .any(|dest| operand_within_target(dest, &seg_cwd, &resolved_target))
         {
             return true;
         }
@@ -646,125 +815,171 @@ pub fn is_confident_bash_write(command: &str, cwd: &Path, target: &Path) -> bool
         let args = &argv[1..];
 
         if cmd == "cd" {
-            let dest = args
-                .iter()
-                .find(|a| !a.starts_with('-') || a.as_str() == "-")
-                .map(String::as_str);
-            match dest {
-                None => {
-                    if let Some(home) = operator_home().and_then(|h| resolved_path(&h)) {
-                        current_cwd = home;
-                    }
+            let mut after_dd = false;
+            let mut dest: Option<&str> = None;
+            for arg in args {
+                let arg = arg.as_str();
+                if !after_dd && arg == "--" {
+                    after_dd = true;
+                    continue;
                 }
-                Some("-") => {}
-                Some(dir) => {
-                    if let Some(resolved) = resolve_against(dir, &current_cwd) {
-                        current_cwd = resolved;
-                    }
+                if !after_dd && arg.starts_with('-') && arg != "-" {
+                    continue;
+                }
+                dest = Some(arg);
+                break;
+            }
+            let resolved = match dest {
+                None => operator_home().and_then(|h| resolved_path(&h)),
+                Some("-") => None,
+                Some(dir) => resolve_against(dir, &seg_cwd),
+            };
+            if let Some(resolved) = resolved {
+                if !seg.starts_pipeline && !seg.followed_by_pipe {
+                    current_cwd = resolved;
                 }
             }
             continue;
         }
 
-        match cmd {
+        let write = match cmd {
             "tee" => {
                 let (operands, _) = collect_operands(args, &[]);
-                if operands
+                operands
                     .into_iter()
                     .filter(|op| *op != "-")
-                    .any(|op| operand_within_target(op, &current_cwd, &resolved_target))
-                {
-                    return true;
-                }
+                    .any(|op| operand_within_target(op, &seg_cwd, &resolved_target))
             }
             "cp" => {
                 let (operands, target_dir) = collect_operands(args, &["-S", "--suffix"]);
                 if let Some(dir) = target_dir {
-                    if operand_within_target(dir, &current_cwd, &resolved_target) {
-                        return true;
-                    }
+                    operand_within_target(dir, &seg_cwd, &resolved_target)
                 } else if let Some(dest) = operands.last() {
-                    if operands.len() >= 2
-                        && operand_within_target(dest, &current_cwd, &resolved_target)
-                    {
-                        return true;
-                    }
+                    operands.len() >= 2 && operand_within_target(dest, &seg_cwd, &resolved_target)
+                } else {
+                    false
                 }
             }
             "install" => {
-                let dir_mode = args.iter().any(|a| a == "-d" || a == "--directory");
+                let dir_mode = has_install_directory_flag(args);
                 let (operands, target_dir) =
                     collect_operands(args, &["-m", "-o", "-g", "-S", "--suffix"]);
                 if let Some(dir) = target_dir {
-                    if operand_within_target(dir, &current_cwd, &resolved_target) {
-                        return true;
-                    }
+                    operand_within_target(dir, &seg_cwd, &resolved_target)
                 } else if dir_mode {
-                    if operands
+                    operands
                         .into_iter()
-                        .any(|op| operand_within_target(op, &current_cwd, &resolved_target))
-                    {
-                        return true;
-                    }
+                        .any(|op| operand_within_target(op, &seg_cwd, &resolved_target))
                 } else if let Some(dest) = operands.last() {
-                    if operands.len() >= 2
-                        && operand_within_target(dest, &current_cwd, &resolved_target)
-                    {
-                        return true;
-                    }
+                    operands.len() >= 2 && operand_within_target(dest, &seg_cwd, &resolved_target)
+                } else {
+                    false
                 }
             }
             "mv" => {
                 let (operands, target_dir) = collect_operands(args, &["-S", "--suffix"]);
-                if let Some(dir) = target_dir {
-                    if operand_within_target(dir, &current_cwd, &resolved_target) {
-                        return true;
-                    }
-                }
-                if operands
-                    .into_iter()
-                    .any(|op| operand_within_target(op, &current_cwd, &resolved_target))
-                {
-                    return true;
-                }
+                let target_dir_match = target_dir
+                    .is_some_and(|dir| operand_within_target(dir, &seg_cwd, &resolved_target));
+                target_dir_match
+                    || operands
+                        .into_iter()
+                        .any(|op| operand_within_target(op, &seg_cwd, &resolved_target))
             }
             "rm" => {
                 let (operands, _) = collect_operands(args, &[]);
-                if operands
+                operands
                     .into_iter()
-                    .any(|op| operand_within_target(op, &current_cwd, &resolved_target))
-                {
-                    return true;
-                }
+                    .any(|op| operand_within_target(op, &seg_cwd, &resolved_target))
+            }
+            "rmdir" => {
+                let (operands, _) = collect_operands(args, &[]);
+                operands
+                    .into_iter()
+                    .any(|op| operand_within_target(op, &seg_cwd, &resolved_target))
+            }
+            "truncate" => {
+                let (operands, _) = collect_operands(args, &["-s", "--size", "-r", "--reference"]);
+                operands
+                    .into_iter()
+                    .any(|op| operand_within_target(op, &seg_cwd, &resolved_target))
             }
             "mkdir" => {
                 let (operands, _) = collect_operands(args, &["-m", "--mode", "-Z"]);
-                if operands
+                operands
                     .into_iter()
-                    .any(|op| operand_within_target(op, &current_cwd, &resolved_target))
+                    .any(|op| operand_within_target(op, &seg_cwd, &resolved_target))
+            }
+            "mktemp" => {
+                let (operands, target_dir) =
+                    collect_operands(args, &["-p", "--tmpdir", "--suffix"]);
+                let has_tmpdir_flag = args
+                    .iter()
+                    .any(|a| a == "-p" || a == "--tmpdir" || a.starts_with("--tmpdir="));
+                if let Some(dir) = target_dir {
+                    operand_within_target(dir, &seg_cwd, &resolved_target)
+                } else if operands
+                    .iter()
+                    .any(|op| operand_within_target(op, &seg_cwd, &resolved_target))
                 {
-                    return true;
+                    true
+                } else if !has_tmpdir_flag {
+                    path_is_within(&seg_cwd, &resolved_target)
+                } else {
+                    false
                 }
             }
             "touch" => {
                 let (operands, _) =
                     collect_operands(args, &["-d", "--date", "-r", "--reference", "-t"]);
-                if operands
+                operands
                     .into_iter()
-                    .any(|op| operand_within_target(op, &current_cwd, &resolved_target))
+                    .any(|op| operand_within_target(op, &seg_cwd, &resolved_target))
+            }
+            "sed" => {
+                let has_inplace = args
+                    .iter()
+                    .any(|a| a == "-i" || (a.starts_with("-i") && a.len() > 2));
+                if !has_inplace {
+                    false
+                } else if args
+                    .iter()
+                    .any(|a| matches!(a.as_str(), "-e" | "-f" | "--expression" | "--file"))
                 {
-                    return true;
+                    path_is_within(&seg_cwd, &resolved_target)
+                } else {
+                    let (operands, _) = collect_operands(args, &[]);
+                    operands
+                        .into_iter()
+                        .skip(1)
+                        .any(|op| operand_within_target(op, &seg_cwd, &resolved_target))
                 }
             }
-            "patch" | "apply_patch" => {
-                if is_patch_write(cmd, args, &current_cwd, &resolved_target) {
-                    return true;
+            "ruff" => {
+                let format = args.first().is_some_and(|a| a == "format");
+                let dry = args.iter().any(|a| a == "--check" || a == "--diff");
+                if !format || dry {
+                    false
+                } else {
+                    let operands: Vec<&str> = args[1..]
+                        .iter()
+                        .map(String::as_str)
+                        .filter(|a| !a.starts_with('-'))
+                        .collect();
+                    if operands.is_empty() {
+                        path_is_within(&seg_cwd, &resolved_target)
+                    } else {
+                        operands
+                            .into_iter()
+                            .any(|op| operand_within_target(op, &seg_cwd, &resolved_target))
+                    }
                 }
             }
-            "git" if is_git_write(args, &current_cwd, &resolved_target) => {
-                return true;
-            }
-            _ => {}
+            "patch" | "apply_patch" => is_patch_write(cmd, args, &seg_cwd, &resolved_target),
+            "git" if is_git_write(args, &seg_cwd, &resolved_target) => true,
+            _ => false,
+        };
+        if write {
+            return true;
         }
     }
 

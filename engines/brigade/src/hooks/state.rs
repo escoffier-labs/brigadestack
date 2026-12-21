@@ -168,7 +168,9 @@ fn payload_tool_input_path_wired(payload: &Map<String, Value>) -> Option<PathBuf
             expanded
         };
         if let Some(wired) = resolve_wired_target(&candidate.to_string_lossy(), Some("claude")) {
-            return Some(wired);
+            if !is_operator_home(&wired) {
+                return Some(wired);
+            }
         }
     }
     None
@@ -612,6 +614,8 @@ pub fn record_pending_bash(
     now: Timestamp,
 ) {
     stamp_pending_write(state, now);
+    state.remove("stop_blocked_at");
+    state.remove("ended_unverified");
     let started = now.isoformat();
     match tool_use_id.filter(|id| !id.is_empty()) {
         Some(id) => {
@@ -789,7 +793,6 @@ pub fn normalize_state(
         "last_write_at",
         "last_verification_write_at",
         "last_attributed_write_at",
-        PENDING_BASH_STARTED_KEY,
     ] {
         let drop_key = state
             .get(key)
@@ -800,9 +803,45 @@ pub fn normalize_state(
             state.remove(key);
         }
     }
-    if let Some(raw_commands) = state.remove(PENDING_BASH_COMMANDS_KEY) {
-        if let Value::Object(map) = raw_commands {
-            let mut entries: Vec<(String, String, Timestamp)> = Vec::new();
+    let legacy_fp = state.remove(PENDING_BASH_FINGERPRINT_KEY);
+    let legacy_started = state.remove(PENDING_BASH_STARTED_KEY);
+    let legacy_present = legacy_fp.is_some() || legacy_started.is_some();
+    let has_baseline = legacy_fp
+        .as_ref()
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.is_empty());
+    let started_is_string = legacy_started.as_ref().is_some_and(Value::is_string);
+    let malformed_legacy = legacy_present && !(has_baseline && started_is_string);
+    let started_str = legacy_started
+        .as_ref()
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty());
+    let clamped_start = started_str
+        .and_then(Timestamp::parse_iso)
+        .filter(|t| *t <= now)
+        .unwrap_or(now);
+    if has_baseline || started_str.is_some() {
+        let fingerprint = legacy_fp
+            .as_ref()
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(UNAVAILABLE_FINGERPRINT)
+            .to_string();
+        state.insert(
+            PENDING_BASH_FINGERPRINT_KEY.to_string(),
+            Value::String(fingerprint),
+        );
+        state.insert(
+            PENDING_BASH_STARTED_KEY.to_string(),
+            Value::String(clamped_start.isoformat()),
+        );
+    }
+    let mut malformed_map = false;
+    let raw_commands = state.remove(PENDING_BASH_COMMANDS_KEY);
+    let mut entries: Vec<(String, String, Timestamp)> = Vec::new();
+    if let Some(raw) = raw_commands {
+        if let Value::Object(map) = raw {
+            let raw_len = map.len();
             for (k, v) in map {
                 if k.is_empty() {
                     continue;
@@ -823,24 +862,30 @@ pub fn normalize_state(
                     .unwrap_or(now);
                 entries.push((k, baseline.to_string(), ts));
             }
-            if entries.len() > MAX_PENDING_BASH_COMMANDS {
-                entries.sort_by_key(|(_, _, ts)| std::cmp::Reverse(*ts));
-                entries.truncate(MAX_PENDING_BASH_COMMANDS);
-                stamp_write_observed(&mut state, now);
-            }
-            if !entries.is_empty() {
-                let mut normalized = Map::new();
-                for (k, baseline, ts) in entries {
-                    normalized.insert(k, json!([baseline, ts.isoformat()]));
-                }
-                state.insert(
-                    PENDING_BASH_COMMANDS_KEY.to_string(),
-                    Value::Object(normalized),
-                );
+            if raw_len != entries.len() {
+                malformed_map = true;
             }
         } else {
-            stamp_write_observed(&mut state, now);
+            malformed_map = true;
         }
+    }
+    let oversized = entries.len() > MAX_PENDING_BASH_COMMANDS;
+    if oversized {
+        entries.sort_by_key(|(_, _, ts)| std::cmp::Reverse(*ts));
+        entries.truncate(MAX_PENDING_BASH_COMMANDS);
+    }
+    if malformed_map || malformed_legacy || oversized {
+        stamp_write_observed(&mut state, now);
+    }
+    if !entries.is_empty() {
+        let mut normalized = Map::new();
+        for (k, baseline, ts) in entries {
+            normalized.insert(k, json!([baseline, ts.isoformat()]));
+        }
+        state.insert(
+            PENDING_BASH_COMMANDS_KEY.to_string(),
+            Value::Object(normalized),
+        );
     }
     if !state.get("briefed").is_some_and(Value::is_boolean) {
         state.insert("briefed".to_string(), Value::Bool(false));
