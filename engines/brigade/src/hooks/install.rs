@@ -1332,6 +1332,7 @@ pub fn remove_codex_observe_hooks(target: &Path) -> Option<String> {
     {
         return Some(CODEX_RECONCILE_ERROR.to_string());
     }
+    drop(file);
     let text = match String::from_utf8(bytes) {
         Ok(text) => text,
         Err(_) => return Some(CODEX_RECONCILE_ERROR.to_string()),
