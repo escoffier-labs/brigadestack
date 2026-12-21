@@ -274,6 +274,34 @@ fn errno_ptr() -> *mut i32 {
     }
 }
 
+/// Distinguishes containment/integrity violations (fail closed) from ordinary
+/// filesystem I/O failures such as read-only workspaces or permission denied
+/// (fail open with degraded envelope).
+#[derive(Debug, Clone)]
+pub enum AnchoredError {
+    Integrity(String),
+    Io(String),
+}
+
+impl std::fmt::Display for AnchoredError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Integrity(msg) | Self::Io(msg) => f.write_str(msg),
+        }
+    }
+}
+
+fn classify_os_error(context: &str, err: io::Error) -> AnchoredError {
+    if matches!(
+        err.raw_os_error(),
+        Some(ELOOP | ENOTDIR | EISDIR | ENXIO | EOPNOTSUPP)
+    ) {
+        AnchoredError::Integrity(format!("{context}: {err}"))
+    } else {
+        AnchoredError::Io(format!("{context}: {err}"))
+    }
+}
+
 /// A held, no-follow chain from an existing root directory down through
 /// fixed components. Missing components are reported as `Ok(None)`, matching
 /// Python's `FileNotFoundError` handling; any other failure is integrity.
@@ -328,13 +356,23 @@ impl AnchoredDir {
         components: &[&str],
         leaf_mode: Option<u32>,
     ) -> Result<Self, String> {
+        Self::ensure_chain_typed(root_path, components, leaf_mode).map_err(|e| e.to_string())
+    }
+
+    /// Typed variant of [`Self::ensure_chain`] distinguishing integrity violations
+    /// from ordinary filesystem I/O errors (e.g. read-only or permission-denied dirs).
+    pub fn ensure_chain_typed(
+        root_path: &Path,
+        components: &[&str],
+        leaf_mode: Option<u32>,
+    ) -> Result<Self, AnchoredError> {
         let root_path = strip_trailing_slashes(root_path);
         let root = open_directory_nofollow(&root_path)
-            .map_err(|err| format!("could not open target directory: {err}"))?;
+            .map_err(|err| classify_os_error("could not open target directory", err))?;
         let mut chain = Vec::with_capacity(components.len());
         let mut parent = &root;
         for (idx, name) in components.iter().enumerate() {
-            validate_child_name(name)?;
+            validate_child_name(name).map_err(AnchoredError::Integrity)?;
             let is_leaf = idx + 1 == components.len();
             let dir_mode = if is_leaf {
                 leaf_mode.unwrap_or(0o755)
@@ -349,13 +387,17 @@ impl AnchoredDir {
             ) {
                 Ok(file) => file,
                 Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                    let cname = CString::new(name.as_bytes())
-                        .map_err(|_| "NUL in directory component".to_string())?;
+                    let cname = CString::new(name.as_bytes()).map_err(|_| {
+                        AnchoredError::Integrity("NUL in directory component".to_string())
+                    })?;
                     let rc = unsafe { mkdirat(parent.as_raw_fd(), cname.as_ptr(), dir_mode) };
                     if rc != 0 {
                         let mkdir_err = io::Error::last_os_error();
                         if mkdir_err.kind() != io::ErrorKind::AlreadyExists {
-                            return Err(format!("could not create {name}: {mkdir_err}"));
+                            return Err(classify_os_error(
+                                &format!("could not create {name}"),
+                                mkdir_err,
+                            ));
                         }
                     }
                     open_child(
@@ -364,9 +406,11 @@ impl AnchoredDir {
                         O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC,
                         0,
                     )
-                    .map_err(|err| format!("could not open {name}: {err}"))?
+                    .map_err(|err| classify_os_error(&format!("could not open {name}"), err))?
                 }
-                Err(err) => return Err(format!("could not open {name}: {err}")),
+                Err(err) => {
+                    return Err(classify_os_error(&format!("could not open {name}"), err));
+                }
             };
             if is_leaf {
                 if let Some(mode) = leaf_mode {
@@ -382,7 +426,7 @@ impl AnchoredDir {
             components: components.iter().map(|name| (*name).to_string()).collect(),
             chain,
         };
-        anchored.validate()?;
+        anchored.validate().map_err(AnchoredError::Integrity)?;
         Ok(anchored)
     }
 
@@ -567,20 +611,27 @@ impl AnchoredDir {
     /// Open (creating if needed) a single-link regular lock file under the held
     /// leaf directory and take an exclusive advisory `flock` within a bounded wait.
     pub fn lock_exclusive(&self, name: &str) -> Result<File, String> {
-        validate_child_name(name)?;
-        self.validate()?;
+        self.lock_exclusive_typed(name).map_err(|e| e.to_string())
+    }
+
+    /// Typed variant of [`Self::lock_exclusive`].
+    pub fn lock_exclusive_typed(&self, name: &str) -> Result<File, AnchoredError> {
+        validate_child_name(name).map_err(AnchoredError::Integrity)?;
+        self.validate().map_err(AnchoredError::Integrity)?;
         let file = open_child(
             self.leaf(),
             name,
             O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK,
             0o600,
         )
-        .map_err(|err| format!("lock open failed: {err}"))?;
+        .map_err(|err| classify_os_error("lock open failed", err))?;
         let meta = file
             .metadata()
-            .map_err(|err| format!("lock fstat failed: {err}"))?;
+            .map_err(|err| classify_os_error("lock fstat failed", err))?;
         if !meta.is_file() || meta.nlink() != 1 {
-            return Err("lock file is not a single-link regular file".to_string());
+            return Err(AnchoredError::Integrity(
+                "lock file is not a single-link regular file".to_string(),
+            ));
         }
         let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
         let deadline = Instant::now() + Duration::from_millis(250);
@@ -597,12 +648,12 @@ impl AnchoredDir {
             }
             if code == Some(EAGAIN) {
                 if Instant::now() >= deadline {
-                    return Err("session state lock busy".to_string());
+                    return Err(AnchoredError::Io("session state lock busy".to_string()));
                 }
                 std::thread::sleep(Duration::from_millis(5));
                 continue;
             }
-            return Err(format!("lock failed: {err}"));
+            return Err(classify_os_error("lock failed", err));
         }
         // Revalidate the locked inode is still the named single-link regular file.
         let named = open_child(
@@ -611,20 +662,22 @@ impl AnchoredDir {
             O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC,
             0,
         )
-        .map_err(|err| format!("lock revalidation failed: {err}"))?;
+        .map_err(|err| classify_os_error("lock revalidation failed", err))?;
         let named_meta = named
             .metadata()
-            .map_err(|err| format!("lock revalidation fstat failed: {err}"))?;
+            .map_err(|err| classify_os_error("lock revalidation fstat failed", err))?;
         let held_meta = file
             .metadata()
-            .map_err(|err| format!("lock held fstat failed: {err}"))?;
+            .map_err(|err| classify_os_error("lock held fstat failed", err))?;
         if !named_meta.is_file()
             || named_meta.nlink() != 1
             || dev_ino(&named_meta) != dev_ino(&held_meta)
         {
-            return Err("lock file changed while acquiring".to_string());
+            return Err(AnchoredError::Integrity(
+                "lock file changed while acquiring".to_string(),
+            ));
         }
-        self.validate()?;
+        self.validate().map_err(AnchoredError::Integrity)?;
         Ok(file)
     }
 
@@ -673,8 +726,19 @@ impl AnchoredDir {
     /// Refuses symlinked, non-regular, or multi-link existing destinations and
     /// revalidates the entire directory chain before and after replacement.
     pub fn write_file_atomic(&self, name: &str, data: &[u8], mode: u32) -> Result<(), String> {
-        validate_child_name(name)?;
-        self.validate()?;
+        self.write_file_atomic_typed(name, data, mode)
+            .map_err(|e| e.to_string())
+    }
+
+    /// Typed variant of [`Self::write_file_atomic`].
+    pub fn write_file_atomic_typed(
+        &self,
+        name: &str,
+        data: &[u8],
+        mode: u32,
+    ) -> Result<(), AnchoredError> {
+        validate_child_name(name).map_err(AnchoredError::Integrity)?;
+        self.validate().map_err(AnchoredError::Integrity)?;
         let leaf = self.leaf();
         match open_child(
             leaf,
@@ -685,17 +749,19 @@ impl AnchoredDir {
             Ok(existing) => {
                 let meta = existing
                     .metadata()
-                    .map_err(|err| format!("fstat failed: {err}"))?;
+                    .map_err(|err| classify_os_error("fstat failed", err))?;
                 if !meta.is_file() || meta.nlink() > 1 {
-                    return Err("destination is not a single-link regular file".to_string());
+                    return Err(AnchoredError::Integrity(
+                        "destination is not a single-link regular file".to_string(),
+                    ));
                 }
             }
             Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-            Err(err) => return Err(format!("destination check failed: {err}")),
+            Err(err) => return Err(classify_os_error("destination check failed", err)),
         }
         replace_file_atomic(leaf, name, data, mode)
-            .map_err(|err| format!("write failed: {err}"))?;
-        self.validate()?;
+            .map_err(|err| classify_os_error("write failed", err))?;
+        self.validate().map_err(AnchoredError::Integrity)?;
         Ok(())
     }
 

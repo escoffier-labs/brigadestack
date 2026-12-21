@@ -16,7 +16,7 @@ use crate::hooks::envelope::{slugify, stable_hash_json, stable_hash_str};
 use crate::hooks::install::{WorkspaceConfig, load_workspace_config};
 use crate::hooks::paths::{is_operator_home, resolved_path};
 #[cfg(unix)]
-use crate::hooks::unix_io::AnchoredDir;
+use crate::hooks::unix_io::{AnchoredDir, AnchoredError};
 
 pub const SESSIONS_COMPONENTS: &[&str] = &[".brigade", "work", "claude-hooks", "sessions"];
 pub const MAX_SESSION_STATE_BYTES: usize = 256 * 1024;
@@ -404,6 +404,16 @@ pub fn read_session_state(
     }
 }
 
+#[cfg(unix)]
+impl From<AnchoredError> for SessionStateError {
+    fn from(err: AnchoredError) -> Self {
+        match err {
+            AnchoredError::Integrity(msg) => Self::Integrity(msg),
+            AnchoredError::Io(msg) => Self::Io(msg),
+        }
+    }
+}
+
 /// Atomically persist session state under `<target>/.brigade/work/claude-hooks/sessions/`.
 pub fn write_session_state(
     target: &Path,
@@ -415,10 +425,8 @@ pub fn write_session_state(
     rendered.push('\n');
     #[cfg(unix)]
     {
-        let dir = AnchoredDir::ensure_chain(target, SESSIONS_COMPONENTS, Some(0o700))
-            .map_err(SessionStateError::Integrity)?;
-        dir.write_file_atomic(&name, rendered.as_bytes(), 0o600)
-            .map_err(SessionStateError::Integrity)?;
+        let dir = AnchoredDir::ensure_chain_typed(target, SESSIONS_COMPONENTS, Some(0o700))?;
+        dir.write_file_atomic_typed(&name, rendered.as_bytes(), 0o600)?;
         Ok(())
     }
     #[cfg(not(unix))]
@@ -477,11 +485,8 @@ fn with_session_lock<T>(
     {
         let name = state_filename(session_id).map_err(SessionStateError::Integrity)?;
         let lock_name = format!("{name}.lock");
-        let dir = AnchoredDir::ensure_chain(target, SESSIONS_COMPONENTS, Some(0o700))
-            .map_err(SessionStateError::Integrity)?;
-        let lock = dir
-            .lock_exclusive(&lock_name)
-            .map_err(SessionStateError::Integrity)?;
+        let dir = AnchoredDir::ensure_chain_typed(target, SESSIONS_COMPONENTS, Some(0o700))?;
+        let lock = dir.lock_exclusive_typed(&lock_name)?;
         let result = action();
         let final_validation = dir.validate().map_err(SessionStateError::Integrity);
         drop(lock);

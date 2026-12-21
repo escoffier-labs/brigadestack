@@ -1229,3 +1229,94 @@ fn hook_env_caps_bound_additional_context() {
         ctx.chars().count()
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn read_only_sessions_dir_fails_open_on_session_start_and_observe_off_stop() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+
+    let repo = tmp.path().join("readonly-repo");
+    write_workspace_config(&repo, "repo", &["claude"], "strict");
+    let hooks_root = repo.join(".brigade/work/claude-hooks");
+    fs::create_dir_all(&hooks_root).unwrap();
+    fs::set_permissions(&hooks_root, fs::Permissions::from_mode(0o500)).unwrap();
+
+    // Verify chmod 0o500 actually prevents creating entries (e.g. non-root user).
+    let probe = hooks_root.join(".write-probe");
+    if fs::write(&probe, b"x").is_ok() {
+        let _ = fs::remove_file(&probe);
+        let _ = fs::set_permissions(&hooks_root, fs::Permissions::from_mode(0o700));
+        return;
+    }
+
+    // SessionStart must fail open with degraded envelope, never abort (`continue: false`).
+    let start_out = run_hook_with_stdin(
+        brigade_hook_bin(),
+        &home,
+        &["--event", "SessionStart", "--package", PACKAGE_REF],
+        json!({"session_id": "ro-start", "cwd": repo, "source": "startup"})
+            .to_string()
+            .as_bytes(),
+        &[],
+    );
+    let parsed_start = parse_single_json_stdout(&start_out);
+    assert!(
+        parsed_start.get("continue").is_none(),
+        "read-only hooks dir must not abort Claude startup: {parsed_start}"
+    );
+    assert_eq!(
+        parsed_start["hookSpecificOutput"]["hookEventName"],
+        "SessionStart"
+    );
+    assert!(
+        parsed_start["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .is_some_and(|s| s.contains("degraded")),
+        "expected fail-open degraded envelope: {parsed_start}"
+    );
+
+    // Strict Stop on read-only hooks dir must fail open, not block.
+    let strict_stop = run_hook_with_stdin(
+        brigade_hook_bin(),
+        &home,
+        &["--event", "Stop", "--package", PACKAGE_REF],
+        json!({"session_id": "ro-stop-strict", "cwd": repo})
+            .to_string()
+            .as_bytes(),
+        &[],
+    );
+    let parsed_strict_stop = parse_single_json_stdout(&strict_stop);
+    assert!(
+        parsed_strict_stop.get("decision").is_none(),
+        "read-only hooks dir must not block Stop: {parsed_strict_stop}"
+    );
+
+    // Restore permissions to switch work_mode and re-lock for observe/off checks.
+    for mode in ["observe", "off"] {
+        fs::set_permissions(&hooks_root, fs::Permissions::from_mode(0o700)).unwrap();
+        write_workspace_config(&repo, "repo", &["claude"], mode);
+        fs::set_permissions(&hooks_root, fs::Permissions::from_mode(0o500)).unwrap();
+
+        let stop_out = run_hook_with_stdin(
+            brigade_hook_bin(),
+            &home,
+            &["--event", "Stop", "--package", PACKAGE_REF],
+            json!({"session_id": format!("ro-stop-{mode}"), "cwd": repo})
+                .to_string()
+                .as_bytes(),
+            &[],
+        );
+        let parsed = parse_single_json_stdout(&stop_out);
+        assert_eq!(
+            parsed,
+            json!({}),
+            "Stop in {mode} mode must return empty envelope on read-only hooks dir: {parsed}"
+        );
+    }
+
+    let _ = fs::set_permissions(&hooks_root, fs::Permissions::from_mode(0o700));
+}

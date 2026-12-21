@@ -595,22 +595,22 @@ fn handle_stop(
         return Ok(None);
     };
 
-    let state = patch_session_state_fields(&target, session_id, &[]).map_err(|err| {
-        HookDegraded::from_state_error(err, "session state normalization failed", &target)
-    })?;
+    let mode = resolve_work_mode(&target);
+    if mode != "strict" {
+        // `observe` and `off` never block closeout at Stop; keep session state untouched.
+        return Ok(None);
+    }
     if payload.get("stop_hook_active") == Some(&Value::Bool(true)) {
         return Ok(None);
     }
 
+    let state = patch_session_state_fields(&target, session_id, &[]).map_err(|err| {
+        HookDegraded::from_state_error(err, "session state normalization failed", &target)
+    })?;
+
     let write_observed = state.get("write_observed") == Some(&Value::Bool(true))
         || has_nonempty_str(&state, "pending_write_at");
     if !write_observed {
-        return Ok(None);
-    }
-
-    let mode = resolve_work_mode(&target);
-    if mode != "strict" {
-        // `observe` and `off` never block closeout at Stop; keep session state.
         return Ok(None);
     }
 
