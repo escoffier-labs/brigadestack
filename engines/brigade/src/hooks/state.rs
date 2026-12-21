@@ -1,0 +1,357 @@
+//! Hook target discovery, unwired git-checkout detection, and anchored session state I/O.
+//!
+//! Mirrors `src/brigade/wiring.py::resolve_wired_target`,
+//! `claude_hooks/runtime.py::effective_hook_target`, and anchored no-follow
+//! session-state persistence under `<target>/.brigade/work/claude-hooks/sessions/`.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use brigade_memory::fsio::expand_user;
+use brigade_work::clock::Timestamp;
+use serde_json::{Map, Value, json};
+
+use crate::hooks::envelope::{slugify, stable_hash_json, stable_hash_str};
+use crate::hooks::install::{WorkspaceConfig, load_workspace_config};
+use crate::hooks::paths::{is_operator_home, resolved_path};
+#[cfg(unix)]
+use crate::hooks::unix_io::AnchoredDir;
+
+pub const SESSIONS_COMPONENTS: &[&str] = &[".brigade", "work", "claude-hooks", "sessions"];
+pub const MAX_SESSION_STATE_BYTES: usize = 256 * 1024;
+const HOOK_PIN_ENV: &str = "BRIGADE_HOOK_PIN_TARGET";
+
+#[derive(Debug, Clone)]
+pub enum SessionStateError {
+    Integrity(String),
+    Io(String),
+}
+
+impl std::fmt::Display for SessionStateError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Integrity(msg) | Self::Io(msg) => f.write_str(msg),
+        }
+    }
+}
+
+/// Extract a non-empty `session_id` string from a hook payload.
+pub fn payload_session_id(payload: &Map<String, Value>) -> Option<&str> {
+    payload
+        .get("session_id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+}
+
+/// Canonical 16-char Claude session fingerprint matching Python `_session_fingerprint`.
+pub fn session_fingerprint(session_id: &str) -> String {
+    stable_hash_json(&json!({"claude_session_id": session_id}))
+}
+
+/// Contained session-state filename: `<slug[:80]>-<stable_hash[:8]>.json`.
+pub fn state_filename(session_id: &str) -> Result<String, String> {
+    let slug: String = slugify(session_id, "session").chars().take(80).collect();
+    let suffix = &stable_hash_str(session_id)[..8];
+    let name = format!("{slug}-{suffix}.json");
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains('\0')
+    {
+        return Err("computed session state filename is not contained".to_string());
+    }
+    Ok(name)
+}
+
+fn path_is_within(path: &Path, root: &Path) -> bool {
+    path == root || path.starts_with(root)
+}
+
+fn resolve_pin(pin: Option<&Path>) -> Option<PathBuf> {
+    let raw = match pin {
+        Some(p) => p.to_path_buf(),
+        None => {
+            let env_val = std::env::var(HOOK_PIN_ENV).ok()?;
+            let trimmed = env_val.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            PathBuf::from(trimmed)
+        }
+    };
+    let resolved = resolved_path(&raw)?;
+    if is_operator_home(&resolved) {
+        return None;
+    }
+    Some(resolved)
+}
+
+/// Walk upward from `cwd` looking for a Brigade-wired project with `harness`.
+///
+/// Matches `src/brigade/wiring.py::resolve_wired_target`: if a directory has
+/// `.brigade/config.json` that is unreadable or does not select `harness`, the
+/// walk stops rather than falling through to a parent workspace.
+pub fn resolve_wired_target(cwd: &str, harness: Option<&str>) -> Option<PathBuf> {
+    let trimmed = cwd.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut current = resolved_path(Path::new(trimmed))?;
+    match fs::metadata(&current) {
+        Ok(meta) if meta.is_dir() => {}
+        Ok(_) => {
+            current = current.parent()?.to_path_buf();
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            current = current.parent()?.to_path_buf();
+        }
+        Err(_) => return None,
+    }
+    let required = harness
+        .map(str::trim)
+        .filter(|h| !h.is_empty())
+        .map(str::to_ascii_lowercase);
+    let mut cursor: Option<&Path> = Some(&current);
+    while let Some(candidate) = cursor {
+        let cfg_path = candidate.join(".brigade").join("config.json");
+        match fs::metadata(&cfg_path) {
+            Ok(meta) if meta.is_file() => {
+                let config = match load_workspace_config(candidate) {
+                    Ok(Some(cfg)) => cfg,
+                    _ => return None,
+                };
+                if let Some(req) = &required {
+                    let selected = config.harnesses.iter().any(|h| h.eq_ignore_ascii_case(req));
+                    if !selected {
+                        return None;
+                    }
+                }
+                return Some(candidate.to_path_buf());
+            }
+            Ok(_) => {}
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) => {}
+            Err(_) => return None,
+        }
+        cursor = candidate.parent();
+    }
+    None
+}
+
+/// Resolve the Claude-wired workspace a hook may operate on, or `None` to no-op.
+///
+/// Mirrors `claude_hooks/runtime.py::effective_hook_target`: never treats the
+/// operator's home directory as a target, and honors `--target` / env pin
+/// scoping.
+pub fn effective_hook_target(payload: &Map<String, Value>, pin: Option<&Path>) -> Option<PathBuf> {
+    let raw_cwd = payload.get("cwd").and_then(Value::as_str);
+    let derived = raw_cwd.and_then(|cwd| resolve_wired_target(cwd, Some("claude")));
+    let resolved_pin = resolve_pin(pin);
+    if let Some(pin_root) = resolved_pin {
+        if let Some(d) = derived {
+            if path_is_within(&d, &pin_root) {
+                return (!is_operator_home(&d)).then_some(d);
+            }
+        }
+        if let Some(cwd_str) = raw_cwd.filter(|s| !s.trim().is_empty()) {
+            if let Some(cwd) = resolved_path(Path::new(cwd_str)) {
+                if path_is_within(&cwd, &pin_root) && !is_operator_home(&pin_root) {
+                    return resolve_wired_target(&pin_root.to_string_lossy(), Some("claude"))
+                        .map(|_| pin_root);
+                }
+            }
+        }
+        return None;
+    }
+    let d = derived?;
+    if is_operator_home(&d) {
+        return None;
+    }
+    Some(d)
+}
+
+/// True only when `cwd` is a standalone git checkout (plain `.git` directory)
+/// and not the operator's home directory.
+///
+/// `.git` files (linked worktrees, submodules, `--separate-git-dir`) and
+/// symlinked `.git` entries return `false`.
+pub fn is_unwired_real_git_checkout(cwd: &Path) -> bool {
+    let Some(resolved) = resolved_path(cwd) else {
+        return false;
+    };
+    if is_operator_home(&resolved) {
+        return false;
+    }
+    let marker = resolved.join(".git");
+    match fs::symlink_metadata(&marker) {
+        Ok(meta) => !meta.file_type().is_symlink() && meta.is_dir(),
+        Err(_) => false,
+    }
+}
+
+/// Resolve the machine-local memory recall target for a wired Brigade workspace.
+///
+/// Mirrors `memory_hooks.py::resolve_memory_recall_target`: uses explicit
+/// `memory_recall_target` when configured, or defaults to `wired_target` for
+/// `workspace`-depth installs. `repo`-depth installs stay unconfigured unless
+/// `memory_recall_target` is set.
+pub fn resolve_memory_recall_target(wired_target: &Path) -> Option<PathBuf> {
+    let cfg: WorkspaceConfig = load_workspace_config(wired_target).ok()??;
+    if let Some(configured) = cfg.memory_recall_target {
+        let candidate = expand_user(Path::new(&configured));
+        return resolved_path(&candidate);
+    }
+    if cfg.depth == "workspace" {
+        return resolved_path(wired_target);
+    }
+    None
+}
+
+/// Read persisted session state using held no-follow I/O on Unix.
+///
+/// Returns `Ok(None)` when the sessions directory or state file does not exist.
+/// Returns `Err(SessionStateError::Integrity(_))` on symlink, hardlink, escape,
+/// or directory-swap violations.
+pub fn read_session_state(
+    target: &Path,
+    session_id: &str,
+) -> Result<Option<Map<String, Value>>, SessionStateError> {
+    let name = state_filename(session_id).map_err(SessionStateError::Integrity)?;
+    #[cfg(unix)]
+    {
+        let dir = AnchoredDir::open_chain(target, SESSIONS_COMPONENTS)
+            .map_err(SessionStateError::Integrity)?;
+        let Some(dir) = dir else {
+            return Ok(None);
+        };
+        let bytes = dir
+            .read_regular(&name, MAX_SESSION_STATE_BYTES)
+            .map_err(SessionStateError::Integrity)?;
+        let Some(bytes) = bytes else {
+            return Ok(None);
+        };
+        let Ok(text) = std::str::from_utf8(&bytes) else {
+            return Ok(None);
+        };
+        let Ok(Value::Object(map)) = serde_json::from_str::<Value>(text) else {
+            return Ok(None);
+        };
+        Ok(Some(map))
+    }
+    #[cfg(not(unix))]
+    {
+        let path = target
+            .join(".brigade")
+            .join("work")
+            .join("claude-hooks")
+            .join("sessions")
+            .join(name);
+        if !path.is_file() {
+            return Ok(None);
+        }
+        let raw = fs::read_to_string(&path).map_err(|e| SessionStateError::Io(e.to_string()))?;
+        let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&raw) else {
+            return Ok(None);
+        };
+        Ok(Some(map))
+    }
+}
+
+/// Atomically persist session state under `<target>/.brigade/work/claude-hooks/sessions/`.
+pub fn write_session_state(
+    target: &Path,
+    session_id: &str,
+    state: &Map<String, Value>,
+) -> Result<(), SessionStateError> {
+    let name = state_filename(session_id).map_err(SessionStateError::Integrity)?;
+    let mut rendered = serde_json::to_string_pretty(&Value::Object(state.clone()))
+        .map_err(|err| SessionStateError::Io(format!("serialize session state failed: {err}")))?;
+    rendered.push('\n');
+    #[cfg(unix)]
+    {
+        let dir = AnchoredDir::ensure_chain(target, SESSIONS_COMPONENTS, Some(0o700))
+            .map_err(SessionStateError::Integrity)?;
+        dir.write_file_atomic(&name, rendered.as_bytes(), 0o600)
+            .map_err(SessionStateError::Integrity)?;
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        let root = target
+            .join(".brigade")
+            .join("work")
+            .join("claude-hooks")
+            .join("sessions");
+        fs::create_dir_all(&root).map_err(|e| SessionStateError::Io(e.to_string()))?;
+        fs::write(root.join(name), rendered.as_bytes())
+            .map_err(|e| SessionStateError::Io(e.to_string()))?;
+        Ok(())
+    }
+}
+
+/// Remove a session state file if present, using held no-follow I/O on Unix.
+pub fn clear_session_state(target: &Path, session_id: &str) -> Result<(), SessionStateError> {
+    let name = state_filename(session_id).map_err(SessionStateError::Integrity)?;
+    #[cfg(unix)]
+    {
+        let dir = AnchoredDir::open_chain(target, SESSIONS_COMPONENTS)
+            .map_err(SessionStateError::Integrity)?;
+        if let Some(dir) = dir {
+            dir.unlink_file(&name)
+                .map_err(SessionStateError::Integrity)?;
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        let path = target
+            .join(".brigade")
+            .join("work")
+            .join("claude-hooks")
+            .join("sessions")
+            .join(name);
+        let _ = fs::remove_file(path);
+        Ok(())
+    }
+}
+
+/// Normalize a session state map, ensuring required baseline keys are populated.
+pub fn normalize_state(
+    session_id: &str,
+    persisted: Option<Map<String, Value>>,
+) -> Map<String, Value> {
+    let mut state = persisted.unwrap_or_default();
+    state.insert(
+        "session_id".to_string(),
+        Value::String(session_id.to_string()),
+    );
+    let fp = state
+        .get("session_fingerprint")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| session_fingerprint(session_id));
+    state.insert("session_fingerprint".to_string(), Value::String(fp));
+    if !state
+        .get("started_at")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.is_empty())
+    {
+        state.insert(
+            "started_at".to_string(),
+            Value::String(Timestamp::now().isoformat()),
+        );
+    }
+    if !state.get("briefed").is_some_and(Value::is_boolean) {
+        state.insert("briefed".to_string(), Value::Bool(false));
+    }
+    if !state.get("write_observed").is_some_and(Value::is_boolean) {
+        state.insert("write_observed".to_string(), Value::Bool(false));
+    }
+    state
+}
