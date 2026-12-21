@@ -78,6 +78,8 @@ struct Segment {
     output_redirs: Vec<String>,
     starts_pipeline: bool,
     followed_by_pipe: bool,
+    subshell_closes_before: usize,
+    subshell_opens_before: usize,
 }
 
 /// Split a POSIX shell command string into sequential/piped segments,
@@ -90,6 +92,8 @@ fn parse_segments(command: &str) -> Vec<Segment> {
     let mut expect_redir_target = false;
     let mut quote: Option<char> = None;
     let mut next_pipeline = false;
+    let mut pending_closes = 0usize;
+    let mut pending_opens = 0usize;
 
     let chars: Vec<char> = command.chars().collect();
     let mut i = 0usize;
@@ -107,6 +111,21 @@ fn parse_segments(command: &str) -> Vec<Segment> {
                 }
             }
         };
+
+    let push_seg = |segments: &mut Vec<Segment>,
+                    current: &mut Segment,
+                    starts_pipeline: bool,
+                    followed_by_pipe: bool,
+                    pending_closes: &mut usize,
+                    pending_opens: &mut usize| {
+        if !current.words.is_empty() || !current.output_redirs.is_empty() {
+            current.starts_pipeline = starts_pipeline;
+            current.followed_by_pipe = followed_by_pipe;
+            current.subshell_closes_before = std::mem::take(pending_closes);
+            current.subshell_opens_before = std::mem::take(pending_opens);
+            segments.push(std::mem::take(current));
+        }
+    };
 
     while i < chars.len() {
         let ch = chars[i];
@@ -156,10 +175,14 @@ fn parse_segments(command: &str) -> Vec<Segment> {
                         &mut current,
                     );
                     expect_redir_target = false;
-                    if !current.words.is_empty() || !current.output_redirs.is_empty() {
-                        current.starts_pipeline = next_pipeline;
-                        segments.push(std::mem::take(&mut current));
-                    }
+                    push_seg(
+                        &mut segments,
+                        &mut current,
+                        next_pipeline,
+                        false,
+                        &mut pending_closes,
+                        &mut pending_opens,
+                    );
                     next_pipeline = false;
                     i += 1;
                 }
@@ -178,11 +201,14 @@ fn parse_segments(command: &str) -> Vec<Segment> {
                     );
                     expect_redir_target = false;
                     let is_or = i + 1 < chars.len() && chars[i + 1] == '|';
-                    if !current.words.is_empty() || !current.output_redirs.is_empty() {
-                        current.starts_pipeline = next_pipeline;
-                        current.followed_by_pipe = !is_or;
-                        segments.push(std::mem::take(&mut current));
-                    }
+                    push_seg(
+                        &mut segments,
+                        &mut current,
+                        next_pipeline,
+                        !is_or,
+                        &mut pending_closes,
+                        &mut pending_opens,
+                    );
                     if is_or {
                         next_pipeline = false;
                         i += 2;
@@ -213,9 +239,15 @@ fn parse_segments(command: &str) -> Vec<Segment> {
                             &mut current,
                         );
                         expect_redir_target = false;
-                        if !current.words.is_empty() || !current.output_redirs.is_empty() {
-                            segments.push(std::mem::take(&mut current));
-                        }
+                        push_seg(
+                            &mut segments,
+                            &mut current,
+                            next_pipeline,
+                            false,
+                            &mut pending_closes,
+                            &mut pending_opens,
+                        );
+                        next_pipeline = false;
                         if i + 1 < chars.len() && chars[i + 1] == '&' {
                             i += 2;
                         } else {
@@ -282,11 +314,22 @@ fn parse_segments(command: &str) -> Vec<Segment> {
                         &mut current,
                     );
                     expect_redir_target = false;
-                    if !current.words.is_empty() || !current.output_redirs.is_empty() {
-                        current.starts_pipeline = next_pipeline;
-                        segments.push(std::mem::take(&mut current));
-                    }
+                    push_seg(
+                        &mut segments,
+                        &mut current,
+                        next_pipeline,
+                        false,
+                        &mut pending_closes,
+                        &mut pending_opens,
+                    );
                     next_pipeline = false;
+                    if ch == '(' {
+                        pending_opens += 1;
+                    } else if pending_opens > 0 {
+                        pending_opens -= 1;
+                    } else {
+                        pending_closes += 1;
+                    }
                     i += 1;
                 }
                 '<' if i + 1 < chars.len() && chars[i + 1] == '>' => {
@@ -324,10 +367,14 @@ fn parse_segments(command: &str) -> Vec<Segment> {
         &mut expect_redir_target,
         &mut current,
     );
-    if !current.words.is_empty() || !current.output_redirs.is_empty() {
-        current.starts_pipeline = next_pipeline;
-        segments.push(current);
-    }
+    push_seg(
+        &mut segments,
+        &mut current,
+        next_pipeline,
+        false,
+        &mut pending_closes,
+        &mut pending_opens,
+    );
     segments
 }
 
@@ -792,9 +839,25 @@ fn is_confident_bash_write_depth(command: &str, cwd: &Path, target: &Path, depth
     let Some(resolved_target) = resolved_path(target) else {
         return false;
     };
-    let mut current_cwd = resolved_path(cwd).unwrap_or_else(|| resolved_target.clone());
+    let mut cwd_stack = vec![resolved_path(cwd).unwrap_or_else(|| resolved_target.clone())];
 
     for seg in parse_segments(command) {
+        for _ in 0..seg.subshell_closes_before {
+            if cwd_stack.len() > 1 {
+                cwd_stack.pop();
+            }
+        }
+        for _ in 0..seg.subshell_opens_before {
+            let parent = cwd_stack
+                .last()
+                .cloned()
+                .unwrap_or_else(|| resolved_target.clone());
+            cwd_stack.push(parent);
+        }
+        let current_cwd = cwd_stack
+            .last()
+            .cloned()
+            .unwrap_or_else(|| resolved_target.clone());
         let seg_cwd = env_chdir(&seg.words, &current_cwd).unwrap_or_else(|| current_cwd.clone());
         if let Some((split, split_cwd)) = env_split_string(&seg.words, &current_cwd) {
             if is_confident_bash_write_depth(split, &split_cwd, &resolved_target, depth + 1) {
@@ -838,7 +901,9 @@ fn is_confident_bash_write_depth(command: &str, cwd: &Path, target: &Path, depth
             };
             if let Some(resolved) = resolved {
                 if !seg.starts_pipeline && !seg.followed_by_pipe {
-                    current_cwd = resolved;
+                    if let Some(top) = cwd_stack.last_mut() {
+                        *top = resolved;
+                    }
                 }
             }
             continue;
