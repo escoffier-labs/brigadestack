@@ -569,11 +569,17 @@ fn stop_strict_block_once_stop_hook_active_observe_off_and_covering_receipt() {
     );
     let parsed_block = parse_single_json_stdout(&first_stop);
     assert_eq!(parsed_block["decision"], "block");
+    let reason = parsed_block["reason"]
+        .as_str()
+        .expect("block reason should be a string");
+    assert!(!reason.trim().is_empty());
     assert!(
-        parsed_block["reason"]
-            .as_str()
-            .is_some_and(|r| !r.trim().is_empty()),
-        "block reason should be non-empty: {parsed_block}"
+        reason.contains("--command ") || reason.contains("--argv-json "),
+        "block guidance must use valid verify run flags: {reason}"
+    );
+    assert!(
+        !reason.contains(" -- <check>"),
+        "block guidance must not use invalid positional `-- <check>` syntax: {reason}"
     );
 
     // Second Stop on the same session must not re-block and records ended_unverified

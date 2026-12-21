@@ -20,7 +20,9 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use brigade_memory::recall::{DEFAULT_RECALL_LIMIT, QuerySource, RecallRequest, RecallStatus};
-use brigade_verify_engine::work_gate::{ReceiptView, StopEvalRequest, evaluate_stop};
+use brigade_verify_engine::work_gate::{
+    ReceiptView, StopEvalRequest, evaluate_stop, inspect_policy_with_display,
+};
 use brigade_work::brief::{BriefArgs, build_brief};
 use brigade_work::clock::Timestamp;
 use brigade_work::json::shlex_quote;
@@ -385,10 +387,20 @@ fn load_verify_receipts(target: &Path) -> Vec<ReceiptView> {
     receipts.into_iter().map(|(_, v)| v).collect()
 }
 
-fn verify_replacement_command(target: &Path, fingerprint: &str) -> String {
+fn verify_replacement_command(target: &Path, default_command: &Value, fingerprint: &str) -> String {
     let target_arg = shlex_quote(&target.to_string_lossy());
+    let fp_arg = shlex_quote(fingerprint);
+    let (option, value) = match default_command {
+        Value::String(cmd) if !cmd.trim().is_empty() => ("--command", cmd.clone()),
+        Value::Array(items) if !items.is_empty() => (
+            "--argv-json",
+            serde_json::to_string(items).unwrap_or_else(|_| "[\"<check>\"]".to_string()),
+        ),
+        _ => ("--command", "<check>".to_string()),
+    };
+    let val_arg = shlex_quote(&value);
     format!(
-        "{CLAUDE_SESSION_ENV}={fingerprint} brigade work verify run --target {target_arg} -- <check>"
+        "{CLAUDE_SESSION_ENV}={fp_arg} brigade work verify run --target {target_arg} {option} {val_arg}"
     )
 }
 
@@ -448,11 +460,18 @@ fn handle_stop(
         .map(str::to_string);
 
     let receipts = load_verify_receipts(&target);
-    let replacement = verify_replacement_command(&target, &fingerprint);
+    let display_target = target.display().to_string();
+    let policy_report =
+        inspect_policy_with_display(&target, Some(STOP_POLICY_BUDGET_MS), Some(&display_target));
+    if policy_report.timed_out {
+        return Ok(None);
+    }
+    let replacement =
+        verify_replacement_command(&target, &policy_report.default_command, &fingerprint);
     let request = StopEvalRequest {
         root: target.clone(),
-        display_target: Some(target.display().to_string()),
-        policy: None,
+        display_target: Some(display_target),
+        policy: Some(policy_report.policy),
         current_tree: None,
         started_at: receipt_threshold.clone(),
         session_fingerprint: Some(fingerprint.clone()),
