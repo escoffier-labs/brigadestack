@@ -1005,9 +1005,7 @@ fn is_confident_bash_write_depth(command: &str, cwd: &Path, target: &Path, depth
                         if !dir.is_empty() {
                             explicit_dir = Some(dir);
                         }
-                    } else if arg == "--tmpdir" {
-                        has_tmpdir_flag = true;
-                    } else if arg == "-t" {
+                    } else if arg == "--tmpdir" || arg == "-t" {
                         has_tmpdir_flag = true;
                     }
                     i += 1;

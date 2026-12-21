@@ -2417,3 +2417,76 @@ fn compaction_stale_claim_recovers_and_releases_markers() {
     assert!(!stale_claim.exists());
     assert!(!key_dir.join("pending.json").exists());
 }
+
+#[test]
+fn review_regression_write_detect_env_subshell_flags_mktemp_sed_ruff() {
+    let tmp = TempDir::new().unwrap();
+    let repo = wired_repo(&tmp, "wd-regress", "strict");
+    let outside = tmp.path().join("outside");
+    fs::create_dir_all(&outside).unwrap();
+    let outside = fs::canonicalize(&outside).unwrap();
+    let o = outside.to_string_lossy();
+
+    // 1. Shell output redirects open in current_cwd before `env -C` changes directories.
+    assert!(is_confident_bash_write(
+        &format!("env -C {o} echo hi > out.txt"),
+        &repo,
+        &repo
+    ));
+    assert!(!is_confident_bash_write(
+        &format!("env -C {o} echo hi > {o}/out.txt"),
+        &repo,
+        &repo
+    ));
+
+    // 2. Subshell `cd` does not leak into subsequent commands.
+    assert!(is_confident_bash_write(
+        &format!("(cd {o}) && touch local.txt"),
+        &repo,
+        &repo
+    ));
+    assert!(!is_confident_bash_write(
+        &format!("(cd {o} && touch external.txt)"),
+        &repo,
+        &repo
+    ));
+
+    // 3. Attached short value option `-S.tmp` is not misread as `-t mp`.
+    assert!(!is_confident_bash_write(
+        &format!("cp -b -S.tmp src.txt {o}/out.txt"),
+        &repo,
+        &repo
+    ));
+    assert!(is_confident_bash_write(
+        &format!("cp -b -S.tmp {o}/src.txt dst.txt"),
+        &repo,
+        &repo
+    ));
+
+    // 4. Bare `mktemp -d` writes to $TMPDIR or /tmp, not the workspace.
+    assert!(!is_confident_bash_write("mktemp -d", &repo, &repo));
+    assert!(!is_confident_bash_write("mktemp", &repo, &repo));
+    assert!(is_confident_bash_write(
+        &format!("mktemp -d -p {}", repo.display()),
+        &repo,
+        &repo
+    ));
+    assert!(is_confident_bash_write("mktemp ./tmp.XXXXXX", &repo, &repo));
+
+    // 5. `sed -i -e` checks input file operands rather than blindly assuming cwd.
+    assert!(!is_confident_bash_write(
+        &format!("sed -i -e 's/a/b/' {o}/file.txt"),
+        &repo,
+        &repo
+    ));
+    assert!(is_confident_bash_write(
+        "sed -i -e 's/a/b/' local.txt",
+        &repo,
+        &repo
+    ));
+
+    // 6. `ruff format -` formats stdin to stdout (non-write).
+    assert!(!is_confident_bash_write("ruff format -", &repo, &repo));
+    assert!(is_confident_bash_write("ruff format", &repo, &repo));
+    assert!(is_confident_bash_write("ruff format src.py", &repo, &repo));
+}
