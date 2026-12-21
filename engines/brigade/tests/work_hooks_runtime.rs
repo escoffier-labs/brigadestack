@@ -2059,3 +2059,145 @@ fn tool_use_events_refuse_symlinked_sessions_dir() {
     assert_eq!(end["continue"], json!(false), "{end}");
     assert_eq!(fs::read_dir(&elsewhere).unwrap().count(), 0);
 }
+
+#[test]
+fn review_regression_cross_workspace_rearm_failed_edit_and_bash_edge_cases() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+    let repo_a = wired_repo(&tmp, "repo-a", "strict");
+    let repo_b = wired_repo(&tmp, "repo-b", "strict");
+
+    // 1. Editing a file in another wired workspace still records against session cwd so Stop blocks.
+    let sid_cross = "sess-cross";
+    let cross_edit = json!({
+        "session_id": sid_cross,
+        "cwd": repo_a,
+        "tool_name": "Edit",
+        "tool_input": {"file_path": repo_b.join("file.rs")}
+    });
+    assert_eq!(run_event(&home, "PostToolUse", &cross_edit), json!({}));
+    let blocked = run_event(
+        &home,
+        "Stop",
+        &json!({"session_id": sid_cross, "cwd": repo_a}),
+    );
+    assert_eq!(blocked["decision"], json!("block"), "{blocked}");
+
+    // 2. After verifying a previously blocked turn, a new write re-arms Stop.
+    let sid_rearm = "sess-rearm";
+    let fp = session_fingerprint(sid_rearm);
+    let edit1 = json!({
+        "session_id": sid_rearm,
+        "cwd": repo_a,
+        "tool_name": "Write",
+        "tool_input": {"file_path": repo_a.join("a.txt")}
+    });
+    assert_eq!(run_event(&home, "PostToolUse", &edit1), json!({}));
+    let block1 = run_event(
+        &home,
+        "Stop",
+        &json!({"session_id": sid_rearm, "cwd": repo_a}),
+    );
+    assert_eq!(block1["decision"], json!("block"), "{block1}");
+    let verify_out = isolated_cmd(brigade_bin(), &home)
+        .args([
+            "work",
+            "verify",
+            "run",
+            "--target",
+            repo_a.to_str().unwrap(),
+            "--command",
+            "true",
+            "--json",
+        ])
+        .env("BRIGADE_CLAUDE_SESSION", &fp)
+        .env_remove("BRIGADE_RUN_ID")
+        .env_remove("CLAUDE_CODE_SESSION_ID")
+        .env_remove("BRIGADE_AGENT_SESSION")
+        .output()
+        .unwrap();
+    assert!(verify_out.status.success());
+    assert_eq!(
+        run_event(
+            &home,
+            "Stop",
+            &json!({"session_id": sid_rearm, "cwd": repo_a})
+        ),
+        json!({})
+    );
+    // Second turn writes again -> must block again!
+    assert_eq!(run_event(&home, "PostToolUse", &edit1), json!({}));
+    let block2 = run_event(
+        &home,
+        "Stop",
+        &json!({"session_id": sid_rearm, "cwd": repo_a}),
+    );
+    assert_eq!(block2["decision"], json!("block"), "{block2}");
+
+    // 3. A failed Edit (PreToolUse without PostToolUse) must NOT block Stop.
+    let sid_failed_edit = "sess-failed-edit";
+    assert_eq!(
+        run_event(
+            &home,
+            "PreToolUse",
+            &json!({
+                "session_id": sid_failed_edit,
+                "cwd": repo_a,
+                "tool_name": "Edit",
+                "tool_input": {"file_path": repo_a.join("missing.rs")}
+            })
+        ),
+        json!({})
+    );
+    assert_eq!(
+        run_event(
+            &home,
+            "Stop",
+            &json!({"session_id": sid_failed_edit, "cwd": repo_a})
+        ),
+        json!({})
+    );
+
+    // 4. git apply --check and git clean -nd are read-only checks.
+    assert!(!is_confident_bash_write(
+        "git apply --check fix.patch",
+        &repo_a,
+        &repo_a
+    ));
+    assert!(!is_confident_bash_write("git clean -nd", &repo_a, &repo_a));
+    assert!(!is_confident_bash_write("git clean -fdn", &repo_a, &repo_a));
+    assert!(is_confident_bash_write(
+        "git apply fix.patch",
+        &repo_a,
+        &repo_a
+    ));
+    assert!(is_confident_bash_write("git clean -fd", &repo_a, &repo_a));
+
+    // 5. Bare --backup in cp / install does not consume the source operand.
+    assert!(is_confident_bash_write(
+        "cp --backup src.txt dst.txt",
+        &repo_a,
+        &repo_a
+    ));
+    assert!(is_confident_bash_write(
+        "install --backup src.txt dst.txt",
+        &repo_a,
+        &repo_a
+    ));
+
+    // 6. Bash combined stdout+stderr redirect (`>&file`) is tracked; fd dups are not.
+    assert!(is_confident_bash_write(
+        "echo hi >&out.txt",
+        &repo_a,
+        &repo_a
+    ));
+    assert!(is_confident_bash_write(
+        "echo hi >& out.txt",
+        &repo_a,
+        &repo_a
+    ));
+    assert!(!is_confident_bash_write("echo hi 2>&1", &repo_a, &repo_a));
+    assert!(!is_confident_bash_write("echo hi >&2", &repo_a, &repo_a));
+    assert!(!is_confident_bash_write("echo hi >&-", &repo_a, &repo_a));
+}
