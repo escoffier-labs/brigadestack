@@ -357,7 +357,11 @@ impl AnchoredDir {
                 }
                 let name_ptr = std::ptr::addr_of!((*entry).d_name).cast::<c_char>();
                 let cname = CStr::from_ptr(name_ptr);
-                names.push(OsStr::from_bytes(cname.to_bytes()).to_os_string());
+                let bytes = cname.to_bytes();
+                if bytes == b"." || bytes == b".." {
+                    continue;
+                }
+                names.push(OsStr::from_bytes(bytes).to_os_string());
             }
             closedir(dirp);
         }
@@ -500,4 +504,30 @@ pub fn fsync_directory(path: &Path) -> io::Result<()> {
         return Err(io::Error::other("atomic-write parent is not a directory"));
     }
     dir.sync_all()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn child_names_excludes_dot_entries_from_limit() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let sub = tmp.path().join("sessions");
+        fs::create_dir(&sub).unwrap();
+        fs::write(sub.join("a.json"), b"{}").unwrap();
+        fs::write(sub.join("b.json"), b"{}").unwrap();
+
+        let held = AnchoredDir::open_chain(tmp.path(), &["sessions"])
+            .unwrap()
+            .expect("sessions dir exists");
+        let mut names: Vec<String> = held
+            .child_names(2)
+            .unwrap()
+            .into_iter()
+            .map(|n| n.to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(names, vec!["a.json", "b.json"]);
+    }
 }
