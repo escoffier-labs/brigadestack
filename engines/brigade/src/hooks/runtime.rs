@@ -20,9 +20,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use brigade_memory::recall::{DEFAULT_RECALL_LIMIT, QuerySource, RecallRequest, RecallStatus};
-use brigade_verify_engine::work_gate::{
-    ReceiptView, StopEvalRequest, evaluate_stop, inspect_policy_with_display,
-};
+use brigade_verify_engine::work_gate::{PolicyMode, ReceiptView, StopEvalRequest, evaluate_stop};
 use brigade_work::brief::{BriefArgs, build_brief};
 use brigade_work::clock::Timestamp;
 use brigade_work::json::shlex_quote;
@@ -461,24 +459,17 @@ fn handle_stop(
 
     let receipts = load_verify_receipts(&target);
     let display_target = target.display().to_string();
-    let policy_report =
-        inspect_policy_with_display(&target, Some(STOP_POLICY_BUDGET_MS), Some(&display_target));
-    if policy_report.timed_out {
-        return Ok(None);
-    }
-    let replacement =
-        verify_replacement_command(&target, &policy_report.default_command, &fingerprint);
     let request = StopEvalRequest {
         root: target.clone(),
-        display_target: Some(display_target),
-        policy: Some(policy_report.policy),
+        display_target: Some(display_target.clone()),
+        policy: None,
         current_tree: None,
         started_at: receipt_threshold.clone(),
         session_fingerprint: Some(fingerprint.clone()),
         receipts,
         timeout_ms: Some(STOP_POLICY_BUDGET_MS),
         prior_last_ineligible: None,
-        replacement: Some(replacement.clone()),
+        replacement: None,
         since: receipt_threshold,
     };
     let report = evaluate_stop(&request);
@@ -525,14 +516,22 @@ fn handle_stop(
         )
     })?;
 
+    let replacement = verify_replacement_command(&target, &report.command, &fingerprint);
     let mut lines = Vec::new();
-    if let Some(guidance) = report.block_guidance {
-        lines.push(guidance);
-    } else {
+    if report.policy.mode == PolicyMode::Unresolved {
         lines.push(format!(
-            "{}: writes were observed in this session without a covering verification receipt. Run `{replacement}` and stop again.",
-            target.display()
+            "{display_target}: {}",
+            report.policy.policy_error()
         ));
+    } else {
+        let mut msg = format!("{display_target}: run `{replacement}` in a POSIX shell.");
+        if report.policy.mode == PolicyMode::AuditOnly {
+            msg.push_str("\n  This repository declares no required check.");
+        }
+        if let Some(inel) = &report.last_ineligible {
+            msg.push_str(&format!("\n  Last receipt ineligible: {}.", inel.reason));
+        }
+        lines.push(msg);
     }
     if let Some(notice) = report.notice {
         lines.push(notice);
