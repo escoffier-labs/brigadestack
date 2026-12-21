@@ -540,9 +540,12 @@ fn is_git_write(args: &[String], cwd: &Path, target: &Path) -> bool {
     let is_mutating = match subcmd {
         "add" | "commit" | "checkout" | "switch" | "merge" | "rebase" | "reset" | "restore"
         | "revert" | "rm" | "mv" | "cherry-pick" | "am" | "pull" => true,
-        "apply" => !rest
-            .iter()
-            .any(|a| matches!(a.as_str(), "--check" | "--stat" | "--numstat" | "--summary")),
+        "apply" => {
+            rest.iter().any(|a| a == "--apply")
+                || !rest
+                    .iter()
+                    .any(|a| matches!(a.as_str(), "--check" | "--stat" | "--numstat" | "--summary"))
+        }
         "clean" => !rest.iter().any(|a| {
             a == "-n" || (a.starts_with('-') && !a.starts_with("--") && a[1..].contains('n'))
         }),
