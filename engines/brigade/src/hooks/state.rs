@@ -707,15 +707,13 @@ pub fn clear_pending_bash(state: &mut Map<String, Value>, tool_use_id: Option<&s
     matched
 }
 
-/// True when any pending write or pending Bash command is recorded in `state`.
+/// True when any pending Bash write command is recorded in `state`.
+///
+/// Mirrors Python `write_attribution.include_pending_at_stop`: only pending
+/// Bash records gate `Stop`. Direct-tool `pending_write_at` is a concurrent-session
+/// heartbeat only, because `PostToolUseFailure` subscribes only to `Bash` and
+/// failed `Edit`/`Write`/`NotebookEdit` calls never clear `pending_write_at`.
 pub fn has_pending_write(state: &Map<String, Value>) -> bool {
-    if state
-        .get("pending_write_at")
-        .and_then(Value::as_str)
-        .is_some_and(|s| !s.trim().is_empty())
-    {
-        return true;
-    }
     if state
         .get(PENDING_BASH_STARTED_KEY)
         .and_then(Value::as_str)
@@ -729,20 +727,15 @@ pub fn has_pending_write(state: &Map<String, Value>) -> bool {
         .is_some_and(|map| !map.is_empty())
 }
 
-/// Return the newest valid pending write timestamp in `state`, if any.
+/// Return the newest valid pending Bash write timestamp in `state`, if any.
 pub fn newest_pending_timestamp(state: &Map<String, Value>) -> Option<Timestamp> {
     let mut newest: Option<Timestamp> = None;
-    for key in ["pending_write_at", PENDING_BASH_STARTED_KEY] {
-        if let Some(ts) = state
-            .get(key)
-            .and_then(Value::as_str)
-            .and_then(Timestamp::parse_iso)
-        {
-            newest = Some(match newest {
-                Some(prev) if prev > ts => prev,
-                _ => ts,
-            });
-        }
+    if let Some(ts) = state
+        .get(PENDING_BASH_STARTED_KEY)
+        .and_then(Value::as_str)
+        .and_then(Timestamp::parse_iso)
+    {
+        newest = Some(ts);
     }
     if let Some(commands) = state
         .get(PENDING_BASH_COMMANDS_KEY)
