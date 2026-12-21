@@ -624,8 +624,7 @@ pub fn is_confident_bash_write(command: &str, cwd: &Path, target: &Path) -> bool
                 }
             }
             "cp" => {
-                let (operands, target_dir) =
-                    collect_operands(args, &["-S", "--suffix", "--backup"]);
+                let (operands, target_dir) = collect_operands(args, &["-S", "--suffix"]);
                 if let Some(dir) = target_dir {
                     if operand_within_target(dir, &current_cwd, &resolved_target) {
                         return true;
@@ -641,7 +640,7 @@ pub fn is_confident_bash_write(command: &str, cwd: &Path, target: &Path) -> bool
             "install" => {
                 let dir_mode = args.iter().any(|a| a == "-d" || a == "--directory");
                 let (operands, target_dir) =
-                    collect_operands(args, &["-m", "-o", "-g", "-S", "--suffix", "--backup"]);
+                    collect_operands(args, &["-m", "-o", "-g", "-S", "--suffix"]);
                 if let Some(dir) = target_dir {
                     if operand_within_target(dir, &current_cwd, &resolved_target) {
                         return true;
