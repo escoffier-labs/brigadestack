@@ -978,20 +978,47 @@ fn is_confident_bash_write_depth(command: &str, cwd: &Path, target: &Path, depth
                     .any(|op| operand_within_target(op, &seg_cwd, &resolved_target))
             }
             "mktemp" => {
-                let (operands, target_dir) =
-                    collect_operands(args, &["-p", "--tmpdir", "--suffix"]);
-                let has_tmpdir_flag = args
-                    .iter()
-                    .any(|a| a == "-p" || a == "--tmpdir" || a.starts_with("--tmpdir="));
-                if let Some(dir) = target_dir {
+                // Extract `-p <dir>` / `--tmpdir=<dir>` / `--tmpdir <dir>` explicitly;
+                // bare `mktemp` / `mktemp -d` without a template uses `$TMPDIR` or `/tmp`.
+                let mut explicit_dir: Option<&str> = None;
+                let mut has_tmpdir_flag = false;
+                let mut i = 0usize;
+                while i < args.len() {
+                    let arg = args[i].as_str();
+                    if arg == "--" {
+                        break;
+                    }
+                    if arg == "-p" {
+                        has_tmpdir_flag = true;
+                        if let Some(dir) = args.get(i + 1) {
+                            explicit_dir = Some(dir.as_str());
+                            i += 2;
+                            continue;
+                        }
+                    } else if let Some(dir) = arg.strip_prefix("-p") {
+                        if !dir.is_empty() {
+                            has_tmpdir_flag = true;
+                            explicit_dir = Some(dir);
+                        }
+                    } else if let Some(dir) = arg.strip_prefix("--tmpdir=") {
+                        has_tmpdir_flag = true;
+                        if !dir.is_empty() {
+                            explicit_dir = Some(dir);
+                        }
+                    } else if arg == "--tmpdir" {
+                        has_tmpdir_flag = true;
+                    } else if arg == "-t" {
+                        has_tmpdir_flag = true;
+                    }
+                    i += 1;
+                }
+                let (operands, _) = collect_operands(args, &["-p", "--suffix"]);
+                if let Some(dir) = explicit_dir {
                     operand_within_target(dir, &seg_cwd, &resolved_target)
-                } else if operands
-                    .iter()
-                    .any(|op| operand_within_target(op, &seg_cwd, &resolved_target))
-                {
-                    true
                 } else if !has_tmpdir_flag {
-                    path_is_within(&seg_cwd, &resolved_target)
+                    operands
+                        .iter()
+                        .any(|op| operand_within_target(op, &seg_cwd, &resolved_target))
                 } else {
                     false
                 }
