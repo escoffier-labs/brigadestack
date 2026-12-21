@@ -978,47 +978,76 @@ fn is_confident_bash_write_depth(command: &str, cwd: &Path, target: &Path, depth
                     .any(|op| operand_within_target(op, &seg_cwd, &resolved_target))
             }
             "mktemp" => {
-                // Extract `-p <dir>` / `--tmpdir=<dir>` / `--tmpdir <dir>` explicitly;
-                // bare `mktemp` / `mktemp -d` without a template uses `$TMPDIR` or `/tmp`.
+                // Extract `-u`/`--dry-run`, `-p <dir>` (including grouped flags like `-dp .`),
+                // `--tmpdir[=<dir>]`, and `-t`. Bare `mktemp`/`mktemp -d` uses `$TMPDIR` or `/tmp`.
                 let mut explicit_dir: Option<&str> = None;
                 let mut has_tmpdir_flag = false;
+                let mut dry_run = false;
                 let mut i = 0usize;
                 while i < args.len() {
                     let arg = args[i].as_str();
                     if arg == "--" {
                         break;
                     }
-                    if arg == "-p" {
-                        has_tmpdir_flag = true;
-                        if let Some(dir) = args.get(i + 1) {
-                            explicit_dir = Some(dir.as_str());
-                            i += 2;
-                            continue;
-                        }
-                    } else if let Some(dir) = arg.strip_prefix("-p") {
-                        if !dir.is_empty() {
-                            has_tmpdir_flag = true;
-                            explicit_dir = Some(dir);
-                        }
+                    if arg == "--dry-run" {
+                        dry_run = true;
+                    } else if arg == "--suffix" {
+                        i += 2;
+                        continue;
                     } else if let Some(dir) = arg.strip_prefix("--tmpdir=") {
                         has_tmpdir_flag = true;
                         if !dir.is_empty() {
                             explicit_dir = Some(dir);
                         }
-                    } else if arg == "--tmpdir" || arg == "-t" {
+                    } else if arg == "--tmpdir" {
                         has_tmpdir_flag = true;
+                    } else if arg.starts_with('-') && !arg.starts_with("--") && arg.len() > 1 {
+                        let letters = &arg[1..];
+                        let mut consumed_next = false;
+                        for (pos, ch) in letters.char_indices() {
+                            let rest = &letters[pos + ch.len_utf8()..];
+                            match ch {
+                                'u' => dry_run = true,
+                                't' => has_tmpdir_flag = true,
+                                'p' => {
+                                    has_tmpdir_flag = true;
+                                    if !rest.is_empty() {
+                                        explicit_dir = Some(rest);
+                                    } else if let Some(dir) = args.get(i + 1) {
+                                        explicit_dir = Some(dir.as_str());
+                                        consumed_next = true;
+                                    }
+                                    break;
+                                }
+                                _ => {}
+                            }
+                        }
+                        i += if consumed_next { 2 } else { 1 };
+                        continue;
                     }
                     i += 1;
                 }
-                let (operands, _) = collect_operands(args, &["-p", "--suffix"]);
-                if let Some(dir) = explicit_dir {
-                    operand_within_target(dir, &seg_cwd, &resolved_target)
-                } else if !has_tmpdir_flag {
-                    operands
-                        .iter()
-                        .any(|op| operand_within_target(op, &seg_cwd, &resolved_target))
-                } else {
+                if dry_run {
                     false
+                } else {
+                    let (operands, _) = collect_operands(args, &["-p", "--suffix"]);
+                    if let Some(dir) = explicit_dir {
+                        if operands.is_empty() {
+                            operand_within_target(dir, &seg_cwd, &resolved_target)
+                        } else if let Some(dir_path) = resolve_against(dir, &seg_cwd) {
+                            operands
+                                .iter()
+                                .any(|op| operand_within_target(op, &dir_path, &resolved_target))
+                        } else {
+                            false
+                        }
+                    } else if !has_tmpdir_flag {
+                        operands
+                            .iter()
+                            .any(|op| operand_within_target(op, &seg_cwd, &resolved_target))
+                    } else {
+                        false
+                    }
                 }
             }
             "touch" => {
