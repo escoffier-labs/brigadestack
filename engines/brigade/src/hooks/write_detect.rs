@@ -546,9 +546,7 @@ fn is_git_write(args: &[String], cwd: &Path, target: &Path) -> bool {
                     .iter()
                     .any(|a| matches!(a.as_str(), "--check" | "--stat" | "--numstat" | "--summary"))
         }
-        "clean" => !rest.iter().any(|a| {
-            a == "-n" || (a.starts_with('-') && !a.starts_with("--") && a[1..].contains('n'))
-        }),
+        "clean" => !git_clean_is_dry_run(rest),
         "stash" => {
             let first_non_flag = rest
                 .iter()
@@ -560,6 +558,35 @@ fn is_git_write(args: &[String], cwd: &Path, target: &Path) -> bool {
     };
 
     is_mutating && path_is_within(&git_cwd, target)
+}
+
+fn git_clean_is_dry_run(args: &[String]) -> bool {
+    let mut i = 0usize;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--" {
+            break;
+        }
+        if arg == "-e" || arg == "--exclude" {
+            i += 2;
+            continue;
+        }
+        if arg == "--dry-run" {
+            return true;
+        }
+        if arg.starts_with('-') && !arg.starts_with("--") {
+            for ch in arg[1..].chars() {
+                if ch == 'e' {
+                    break;
+                }
+                if ch == 'n' {
+                    return true;
+                }
+            }
+        }
+        i += 1;
+    }
+    false
 }
 
 fn is_patch_write(cmd: &str, args: &[String], cwd: &Path, target: &Path) -> bool {
