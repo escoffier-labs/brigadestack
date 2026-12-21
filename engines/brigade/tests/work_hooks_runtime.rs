@@ -2159,7 +2159,7 @@ fn review_regression_cross_workspace_rearm_failed_edit_and_bash_edge_cases() {
         json!({})
     );
 
-    // 4. git apply --check and git clean -nd are read-only checks.
+    // 4. git apply --check and git clean -nd are read-only checks; --apply and -e/-- override.
     assert!(!is_confident_bash_write(
         "git apply --check fix.patch",
         &repo_a,
@@ -2172,7 +2172,22 @@ fn review_regression_cross_workspace_rearm_failed_edit_and_bash_edge_cases() {
         &repo_a,
         &repo_a
     ));
+    assert!(is_confident_bash_write(
+        "git apply --stat --apply fix.patch",
+        &repo_a,
+        &repo_a
+    ));
     assert!(is_confident_bash_write("git clean -fd", &repo_a, &repo_a));
+    assert!(is_confident_bash_write(
+        "git clean -f -enotes.txt",
+        &repo_a,
+        &repo_a
+    ));
+    assert!(is_confident_bash_write(
+        "git clean -f -- -n",
+        &repo_a,
+        &repo_a
+    ));
 
     // 5. Bare --backup in cp / install does not consume the source operand.
     assert!(is_confident_bash_write(
