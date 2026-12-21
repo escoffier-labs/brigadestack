@@ -616,29 +616,30 @@ fn collect_operands<'a>(
         if arg.starts_with('-') && arg != "-" {
             if !arg.starts_with("--") && arg.len() > 1 {
                 let letters = &arg[1..];
-                if let Some(pos) = letters.find('t') {
-                    let rest = &letters[pos + 1..];
-                    if !rest.is_empty() {
-                        target_dir = Some(&arg[1 + pos + 1..]);
-                        i += 1;
-                        continue;
+                let mut consumed_next = false;
+                for (pos, ch) in letters.char_indices() {
+                    let rest = &letters[pos + ch.len_utf8()..];
+                    if ch == 't' {
+                        if !rest.is_empty() {
+                            target_dir = Some(rest);
+                        } else if let Some(dir) = args.get(i + 1) {
+                            target_dir = Some(dir.as_str());
+                            consumed_next = true;
+                        }
+                        break;
                     }
-                    if let Some(dir) = args.get(i + 1) {
-                        target_dir = Some(dir.as_str());
-                        i += 2;
-                        continue;
-                    }
-                }
-                let last = letters.chars().last();
-                let takes_value = last.is_some_and(|ch| {
-                    value_flags
+                    let is_value_flag = value_flags
                         .iter()
-                        .any(|flag| flag.len() == 2 && flag.ends_with(ch))
-                });
-                if takes_value {
-                    i += 2;
-                    continue;
+                        .any(|flag| flag.len() == 2 && flag.ends_with(ch));
+                    if is_value_flag {
+                        if rest.is_empty() {
+                            consumed_next = true;
+                        }
+                        break;
+                    }
                 }
+                i += if consumed_next { 2 } else { 1 };
+                continue;
             }
             i += 1;
             continue;
