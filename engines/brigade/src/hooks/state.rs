@@ -599,6 +599,10 @@ pub fn stamp_write_observed(state: &mut Map<String, Value>, now: Timestamp) {
     advance_iso_timestamp(state, "last_write_at", now);
     advance_iso_timestamp(state, "last_attributed_write_at", now);
     advance_iso_timestamp(state, "last_verification_write_at", now);
+    // A newly observed write starts a new unverified turn; clear any prior
+    // Stop block/unverified marker so closeout gates this turn again.
+    state.remove("stop_blocked_at");
+    state.remove("ended_unverified");
 }
 
 /// Record a pending confident Bash write under the session lock.
