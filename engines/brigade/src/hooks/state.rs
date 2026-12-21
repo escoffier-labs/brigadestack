@@ -8,6 +8,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use brigade_memory::fsio::expand_user;
+use brigade_memory::pyjson::{self, Style};
 use brigade_work::clock::Timestamp;
 use serde_json::{Map, Value, json};
 
@@ -284,6 +285,40 @@ pub(crate) mod non_unix_io {
         Ok(Some(cur))
     }
 
+    /// Atomically replace a contained regular file with a private temp + rename.
+    #[cfg(not(unix))]
+    pub(crate) fn write_atomic_contained(
+        dir: &Path,
+        filename: &str,
+        data: &[u8],
+    ) -> Result<PathBuf, String> {
+        use std::io::Write;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let target = contained_leaf(dir, filename)?;
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = dir.join(format!(".{filename}.{}.{}.tmp", std::process::id(), seq));
+        let result = (|| -> Result<(), String> {
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp)
+                .map_err(|e| format!("open temp {} failed: {e}", tmp.display()))?;
+            file.write_all(data)
+                .map_err(|e| format!("write temp {} failed: {e}", tmp.display()))?;
+            file.sync_all()
+                .map_err(|e| format!("sync temp {} failed: {e}", tmp.display()))?;
+            drop(file);
+            fs::rename(&tmp, &target)
+                .map_err(|e| format!("replace {} failed: {e}", target.display()))
+        })();
+        if let Err(err) = result {
+            let _ = fs::remove_file(&tmp);
+            return Err(err);
+        }
+        Ok(target)
+    }
+
     /// Validate a leaf filename under an already-verified canonical directory.
     pub(crate) fn contained_leaf(dir: &Path, filename: &str) -> Result<PathBuf, String> {
         if !is_safe_component(filename) {
@@ -324,11 +359,16 @@ pub fn read_session_state(
             return Ok(None);
         };
         let bytes = dir
-            .read_regular(&name, MAX_SESSION_STATE_BYTES)
+            .read_regular(&name, MAX_SESSION_STATE_BYTES.saturating_add(1))
             .map_err(SessionStateError::Integrity)?;
         let Some(bytes) = bytes else {
             return Ok(None);
         };
+        if bytes.len() > MAX_SESSION_STATE_BYTES {
+            return Err(SessionStateError::Integrity(
+                "session state exceeds size limit".to_string(),
+            ));
+        }
         let Ok(text) = std::str::from_utf8(&bytes) else {
             return Ok(None);
         };
@@ -371,8 +411,7 @@ pub fn write_session_state(
     state: &Map<String, Value>,
 ) -> Result<(), SessionStateError> {
     let name = state_filename(session_id).map_err(SessionStateError::Integrity)?;
-    let mut rendered = serde_json::to_string_pretty(&Value::Object(state.clone()))
-        .map_err(|err| SessionStateError::Io(format!("serialize session state failed: {err}")))?;
+    let mut rendered = pyjson::dumps(&Value::Object(state.clone()), Style::Indent2);
     rendered.push('\n');
     #[cfg(unix)]
     {
@@ -392,9 +431,8 @@ pub fn write_session_state(
                 "sessions dir unavailable".to_string(),
             ));
         };
-        let path =
-            non_unix_io::contained_leaf(&root, &name).map_err(SessionStateError::Integrity)?;
-        fs::write(&path, rendered.as_bytes()).map_err(|e| SessionStateError::Io(e.to_string()))?;
+        non_unix_io::write_atomic_contained(&root, &name, rendered.as_bytes())
+            .map_err(SessionStateError::Io)?;
         Ok(())
     }
 }
@@ -427,6 +465,59 @@ pub fn clear_session_state(target: &Path, session_id: &str) -> Result<(), Sessio
     }
 }
 
+/// Serialize a read-modify-write window for one session state, using a held
+/// directory lock file on Unix. On non-Unix the closure still re-reads state
+/// before patching so concurrent field updates are preserved.
+fn with_session_lock<T>(
+    target: &Path,
+    session_id: &str,
+    action: impl FnOnce() -> Result<T, SessionStateError>,
+) -> Result<T, SessionStateError> {
+    #[cfg(unix)]
+    {
+        let name = state_filename(session_id).map_err(SessionStateError::Integrity)?;
+        let lock_name = format!("{name}.lock");
+        let dir = AnchoredDir::ensure_chain(target, SESSIONS_COMPONENTS, Some(0o700))
+            .map_err(SessionStateError::Integrity)?;
+        let lock = dir
+            .lock_exclusive(&lock_name)
+            .map_err(SessionStateError::Integrity)?;
+        let result = action();
+        let final_validation = dir.validate().map_err(SessionStateError::Integrity);
+        drop(lock);
+        match (result, final_validation) {
+            (Ok(value), Ok(())) => Ok(value),
+            (Ok(_), Err(err)) | (Err(err), _) => Err(err),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (target, session_id);
+        action()
+    }
+}
+
+/// Re-read the current session state under a lock, apply `fields`, and write it
+/// back atomically so concurrent hook writers' unrelated fields survive.
+pub fn patch_session_state_fields(
+    target: &Path,
+    session_id: &str,
+    fields: &[(&str, Value)],
+) -> Result<Map<String, Value>, SessionStateError> {
+    with_session_lock(target, session_id, || {
+        let persisted = read_session_state(target, session_id)?;
+        let mut state = normalize_state(session_id, persisted.clone());
+        for (key, value) in fields {
+            state.insert((*key).to_string(), value.clone());
+        }
+        if fields.is_empty() && persisted.as_ref() == Some(&state) {
+            return Ok(state);
+        }
+        write_session_state(target, session_id, &state)?;
+        Ok(state)
+    })
+}
+
 /// Normalize a session state map, ensuring required baseline keys are populated.
 pub fn normalize_state(
     session_id: &str,
@@ -444,15 +535,29 @@ pub fn normalize_state(
         .map(str::to_string)
         .unwrap_or_else(|| session_fingerprint(session_id));
     state.insert("session_fingerprint".to_string(), Value::String(fp));
-    if !state
+    let now = Timestamp::now();
+    let started_valid = state
         .get("started_at")
         .and_then(Value::as_str)
-        .is_some_and(|s| !s.is_empty())
-    {
-        state.insert(
-            "started_at".to_string(),
-            Value::String(Timestamp::now().isoformat()),
-        );
+        .and_then(Timestamp::parse_iso)
+        .is_some_and(|ts| ts <= now);
+    if !started_valid {
+        state.insert("started_at".to_string(), Value::String(now.isoformat()));
+    }
+    for key in [
+        "pending_write_at",
+        "last_write_at",
+        "last_verification_write_at",
+        "last_attributed_write_at",
+    ] {
+        let drop_key = state
+            .get(key)
+            .and_then(Value::as_str)
+            .and_then(Timestamp::parse_iso)
+            .is_none_or(|ts| ts > now);
+        if drop_key {
+            state.remove(key);
+        }
     }
     if !state.get("briefed").is_some_and(Value::is_boolean) {
         state.insert("briefed".to_string(), Value::Bool(false));

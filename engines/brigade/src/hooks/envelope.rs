@@ -11,6 +11,7 @@ use std::path::Path;
 #[cfg(not(unix))]
 use std::path::PathBuf;
 
+use brigade_memory::pyjson::{self, Style};
 use brigade_verify_engine::sha256_hex;
 use brigade_work::clock::Timestamp;
 use serde_json::{Map, Value, json};
@@ -52,6 +53,30 @@ pub fn degraded_envelope(event: &str) -> Value {
     })
 }
 
+/// Integrity refusal matching Python `anchored_io.integrity_envelope`.
+pub fn integrity_envelope(event: &str, stop_hook_active: bool) -> Value {
+    let reason = "Brigade session state integrity check failed. Restore the session directory and run brigade doctor.";
+    if event == "Stop" && !stop_hook_active {
+        return json!({
+            "decision": "block",
+            "reason": reason,
+        });
+    }
+    if event == "PreToolUse" {
+        return json!({
+            "hookSpecificOutput": {
+                "hookEventName": event,
+                "permissionDecision": "deny",
+                "permissionDecisionReason": reason,
+            }
+        });
+    }
+    json!({
+        "continue": false,
+        "stopReason": reason,
+    })
+}
+
 /// One-shot notice emitted when the session timeout circuit breaker is latched.
 #[allow(dead_code)]
 pub fn latched_envelope(event: &str) -> Value {
@@ -86,7 +111,7 @@ pub fn additional_context_value(event: &str, text: &str) -> Value {
 /// The CLI runner emits `CommandOutcome.stdout` with `println!`, so no trailing
 /// newline is added here.
 pub fn serialize_envelope(payload: &Value) -> String {
-    serde_json::to_string(payload).unwrap_or_else(|_| "{}".to_string())
+    pyjson::dumps(payload, Style::Compact)
 }
 
 /// Lowercase `value`, collapse runs outside `[a-z0-9._-]` to `-`, trim `-`, or return `fallback`.
@@ -113,7 +138,7 @@ pub fn slugify(value: &str, fallback: &str) -> String {
 
 /// 16-char sha256 fingerprint of a JSON value's canonical compact rendering (`localio.stable_hash`).
 pub fn stable_hash_json(value: &Value) -> String {
-    let rendered = serde_json::to_string(value).unwrap_or_default();
+    let rendered = pyjson::dumps(value, Style::Compact);
     sha256_hex(rendered.as_bytes())[..16].to_string()
 }
 
@@ -246,12 +271,74 @@ pub fn append_log(target: &Path, message: &str) {
             non_unix_io::open_or_create_contained_dir(target, HOOKS_ROOT_COMPONENTS, true)
         {
             if let Ok(path) = non_unix_io::contained_leaf(&root, LOG_NAME) {
-                if let Ok(mut file) = fs::OpenOptions::new().create(true).append(true).open(&path) {
-                    let _ = std::io::Write::write_all(&mut file, line.as_bytes());
+                let line_bytes = if line.len() > MAX_LOG_BYTES {
+                    let mut cut: String = line
+                        .chars()
+                        .take_while({
+                            let mut used = 0usize;
+                            move |ch| {
+                                let next = used + ch.len_utf8();
+                                if next >= MAX_LOG_BYTES {
+                                    false
+                                } else {
+                                    used = next;
+                                    true
+                                }
+                            }
+                        })
+                        .collect();
+                    cut.push('\n');
+                    cut.into_bytes()
+                } else {
+                    line.into_bytes()
+                };
+                let keep_existing = MAX_LOG_BYTES.saturating_sub(line_bytes.len());
+                let old =
+                    non_unix_read_tail(&path, keep_existing.saturating_add(1)).unwrap_or_default();
+                let old_slice = if old.len() > keep_existing {
+                    &old[old.len() - keep_existing..]
+                } else {
+                    &old[..]
+                };
+                let old_trimmed = if old.len() > keep_existing {
+                    match old_slice.iter().position(|&b| b == b'\n') {
+                        Some(pos) => &old_slice[pos + 1..],
+                        None => old_slice,
+                    }
+                } else {
+                    old_slice
+                };
+                let mut combined = old_trimmed.to_vec();
+                combined.extend_from_slice(&line_bytes);
+                if combined.len() > MAX_LOG_BYTES {
+                    combined.drain(..combined.len() - MAX_LOG_BYTES);
                 }
+                let _ = non_unix_io::write_atomic_contained(&root, LOG_NAME, &combined);
             }
         }
     }
+}
+
+#[cfg(not(unix))]
+fn non_unix_read_tail(path: &Path, max_bytes: usize) -> std::io::Result<Vec<u8>> {
+    use std::io::{Seek, SeekFrom};
+    let meta = fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Ok(Vec::new());
+    }
+    let mut file = fs::File::open(path)?;
+    let opened = file.metadata()?;
+    if !opened.is_file() {
+        return Ok(Vec::new());
+    }
+    let len = opened.len();
+    let want = (max_bytes as u64).min(len);
+    if want < len {
+        file.seek(SeekFrom::End(-(want as i64)))?;
+    }
+    let mut out = Vec::new();
+    Read::take(&mut file, want).read_to_end(&mut out)?;
+    Ok(out)
 }
 
 fn anti_truncation_line(rel_path: &str) -> String {
@@ -283,7 +370,7 @@ fn cleanup_stale_injections(target: &Path) {
         let Ok(Some(dir)) = AnchoredDir::open_chain(target, INJECTIONS_COMPONENTS) else {
             return;
         };
-        let Ok(names) = dir.child_names(MAX_INJECTION_FILES * 4) else {
+        let Ok(names) = dir.child_names(4_096) else {
             return;
         };
         let mut entries = Vec::new();
@@ -351,8 +438,7 @@ fn persist_injection_text(
         use crate::hooks::state::non_unix_io;
         let root = non_unix_io::open_or_create_contained_dir(target, INJECTIONS_COMPONENTS, true)?
             .ok_or_else(|| "injections dir unavailable".to_string())?;
-        let path = non_unix_io::contained_leaf(&root, filename)?;
-        fs::write(&path, payload.as_bytes())
+        non_unix_io::write_atomic_contained(&root, filename, payload.as_bytes())
             .map_err(|err| format!("write injection failed: {err}"))?;
     }
     cleanup_stale_injections(target);
@@ -385,6 +471,44 @@ fn select_records<'a>(
     (chosen, fired)
 }
 
+fn env_positive(name: &str, default: usize) -> usize {
+    match std::env::var(name) {
+        Ok(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return default;
+            }
+            match trimmed.parse::<i64>() {
+                Ok(value) => usize::try_from(value)
+                    .ok()
+                    .filter(|&v| v > 0)
+                    .unwrap_or(default),
+                _ => default,
+            }
+        }
+        Err(_) => default,
+    }
+}
+
+fn resolve_caps() -> (usize, usize) {
+    (
+        env_positive("BRIGADE_HOOK_MAX_CHARS", DEFAULT_MAX_CHARS).max(1),
+        env_positive("BRIGADE_HOOK_MAX_ITEMS", DEFAULT_MAX_ITEMS).max(1),
+    )
+}
+
+fn oversized_body(preamble: &str, record: &str, rel_path: &str, max_chars: usize) -> String {
+    let stub = oversized_stub(record.chars().count(), rel_path);
+    let body = format!("{preamble}\n{stub}");
+    if body.chars().count() > max_chars {
+        let mut out: String = body.chars().take(max_chars.saturating_sub(1)).collect();
+        out.push('…');
+        out
+    } else {
+        body
+    }
+}
+
 /// Render bounded whole-record `additionalContext` for a hook event.
 ///
 /// When `target` is `Some`, persists the full copy privately under
@@ -405,58 +529,69 @@ pub fn render_additional_context(
         let rel = persist_injection_text(target, &filename, &full_text)?;
         let preamble = anti_truncation_line(&rel);
         let preamble_chars = preamble.chars().count();
+        let (max_chars, max_items) = resolve_caps();
 
         if normalized.is_empty() {
             return Ok(additional_context_value(event, &preamble));
         }
 
         let total = normalized.len();
-        let item_limited = &normalized[..total.min(DEFAULT_MAX_ITEMS)];
+        let item_limited = &normalized[..total.min(max_items)];
         let item_dropped = total.saturating_sub(item_limited.len());
-        let (selected, first_cap) =
-            select_records(item_limited, preamble_chars, 0, DEFAULT_MAX_CHARS);
+
+        let (mut selected, first_cap) = select_records(item_limited, preamble_chars, 0, max_chars);
         if first_cap == Some("oversized") {
-            let stub = oversized_stub(normalized[0].chars().count(), &rel);
-            let mut body = format!("{preamble}\n{stub}");
-            if body.chars().count() > DEFAULT_MAX_CHARS {
-                body = body
-                    .chars()
-                    .take(DEFAULT_MAX_CHARS.saturating_sub(1))
-                    .collect();
-                body.push('…');
-            }
-            return Ok(additional_context_value(event, &body));
+            return Ok(additional_context_value(
+                event,
+                &oversized_body(&preamble, &normalized[0], &rel, max_chars),
+            ));
         }
 
-        if item_dropped > 0 || first_cap.is_some() {
-            let cap = if first_cap.is_some() {
-                "chars"
-            } else {
-                "items"
-            };
-            let initial_dropped = total.saturating_sub(selected.len());
-            let probe_banner = elision_banner(initial_dropped.max(1), total, cap, &rel);
-            let reserved = probe_banner.chars().count() + 1;
-            let (final_selected, _) =
-                select_records(item_limited, preamble_chars, reserved, DEFAULT_MAX_CHARS);
-            let dropped = total.saturating_sub(final_selected.len());
-            let banner = elision_banner(dropped, total, cap, &rel);
+        if item_dropped == 0 && first_cap.is_none() {
             let mut parts = vec![preamble];
-            parts.extend(final_selected.into_iter().map(str::to_string));
-            parts.push(banner);
+            parts.extend(selected.into_iter().map(str::to_string));
             return Ok(additional_context_value(event, &parts.join("\n")));
         }
 
-        let mut parts = vec![preamble];
-        parts.extend(selected.into_iter().map(str::to_string));
-        Ok(additional_context_value(event, &parts.join("\n")))
+        let mut fired = if item_dropped > 0 && selected.len() == item_limited.len() {
+            "items"
+        } else {
+            "chars"
+        };
+        for _ in 0..5 {
+            let dropped = total.saturating_sub(selected.len());
+            let banner = elision_banner(dropped, total, fired, &rel);
+            let mut parts = vec![preamble.clone(), banner.clone()];
+            parts.extend(selected.iter().map(|s| (*s).to_string()));
+            let body = parts.join("\n");
+            if body.chars().count() <= max_chars {
+                return Ok(additional_context_value(event, &body));
+            }
+            let (next_selected, again) = select_records(
+                item_limited,
+                preamble_chars,
+                banner.chars().count() + 1,
+                max_chars,
+            );
+            if next_selected.is_empty() || again == Some("oversized") {
+                break;
+            }
+            selected = next_selected;
+            fired = if item_dropped > 0 && selected.len() == item_limited.len() {
+                "items"
+            } else {
+                "chars"
+            };
+        }
+        Ok(additional_context_value(
+            event,
+            &oversized_body(&preamble, &normalized[0], &rel, max_chars),
+        ))
     } else {
+        let (max_chars, _) = resolve_caps();
         let mut joined = normalized.join("\n");
-        if joined.chars().count() > DEFAULT_MAX_CHARS {
-            joined = joined
-                .chars()
-                .take(DEFAULT_MAX_CHARS.saturating_sub(1))
-                .collect();
+        if joined.chars().count() > max_chars {
+            joined = joined.chars().take(max_chars.saturating_sub(1)).collect();
             joined.push('…');
         }
         Ok(additional_context_value(event, &joined))

@@ -15,12 +15,21 @@
 //! `PostToolUseFailure`, `PreCompact`, `SessionEnd`) remain explicit `NotPorted`
 //! (exit 3) so valid unported invocations never fake success.
 
-use std::fs;
 use std::io;
+#[cfg(not(unix))]
+use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
-use brigade_memory::recall::{DEFAULT_RECALL_LIMIT, QuerySource, RecallRequest, RecallStatus};
-use brigade_verify_engine::work_gate::{PolicyMode, ReceiptView, StopEvalRequest, evaluate_stop};
+use brigade_memory::fsio::expand_user;
+use brigade_memory::pyjson::{self, Style};
+use brigade_memory::recall::{
+    DEFAULT_RECALL_LIMIT, QuerySource, RecallRequest, RecallStatus, normalize_query,
+};
+use brigade_verify_engine::work_gate::{
+    GatePolicy, PolicyMode, ReceiptView, StopEvalRequest, evaluate_stop,
+};
+use brigade_verify_engine::work_plan::{planner_env, worktree_tree};
 use brigade_work::brief::{BriefArgs, build_brief};
 use brigade_work::clock::Timestamp;
 use brigade_work::json::shlex_quote;
@@ -30,27 +39,33 @@ use serde_json::{Map, Value};
 use crate::CommandOutcome;
 use crate::commands::short_text;
 use crate::hooks::envelope::{
-    append_log, block_envelope, degraded_envelope, empty_envelope, parse_hook_stdin,
-    read_bounded_stdin, render_additional_context, serialize_envelope,
+    append_log, block_envelope, degraded_envelope, empty_envelope, integrity_envelope,
+    parse_hook_stdin, read_bounded_stdin, render_additional_context, serialize_envelope,
 };
 use crate::hooks::install::resolve_work_mode;
 use crate::hooks::package::{PACKAGE_REF, is_managed_event};
 use crate::hooks::paths::{is_operator_home, resolved_path};
 use crate::hooks::recall_audience;
 use crate::hooks::state::{
-    clear_session_state, effective_hook_target, is_unwired_real_git_checkout, normalize_state,
-    payload_session_id, read_session_state, resolve_memory_recall_target, session_fingerprint,
-    write_session_state,
+    SessionStateError, effective_hook_target, is_unwired_real_git_checkout,
+    patch_session_state_fields, payload_session_id, resolve_memory_recall_target,
+    resolve_wired_target, session_fingerprint,
 };
+#[cfg(unix)]
+use crate::hooks::unix_io::AnchoredDir;
 
 const COMPACT_RESTORE_PREFIX: &str =
-    "Context was compacted. Re-read the active work brief below before continuing:";
+    "[Brigade] Context was compacted; the workflow rules below are restored.";
 const STOP_POLICY_BUDGET_MS: u64 = 4_000;
+const MAX_VERIFY_RECEIPT_BYTES: usize = 1_048_576;
+#[cfg(unix)]
+const VERIFY_RUNS_COMPONENTS: &[&str] = &[".brigade", "work", "verify-runs"];
 const CLAUDE_SESSION_ENV: &str = "BRIGADE_CLAUDE_SESSION";
 
 struct HookDegraded {
     message: String,
     log_target: Option<PathBuf>,
+    integrity: bool,
 }
 
 impl HookDegraded {
@@ -58,6 +73,26 @@ impl HookDegraded {
         Self {
             message: message.into(),
             log_target,
+            integrity: false,
+        }
+    }
+
+    fn integrity(message: impl Into<String>, log_target: Option<PathBuf>) -> Self {
+        Self {
+            message: message.into(),
+            log_target,
+            integrity: true,
+        }
+    }
+
+    fn from_state_error(err: SessionStateError, context: &str, target: &Path) -> Self {
+        match err {
+            SessionStateError::Integrity(msg) => {
+                Self::integrity(format!("{context}: {msg}"), Some(target.to_path_buf()))
+            }
+            SessionStateError::Io(msg) => {
+                Self::new(format!("{context}: {msg}"), Some(target.to_path_buf()))
+            }
         }
     }
 }
@@ -90,7 +125,12 @@ pub fn hook_run_with_reader<R: io::Read>(
         return CommandOutcome::not_ported("work hook-run");
     }
     if package != PACKAGE_REF {
-        return emit_ok_envelope(&empty_envelope(event));
+        // Python `hook_run` returns 0 before emitting anything on mismatch.
+        return CommandOutcome {
+            exit_code: 0,
+            stdout: None,
+            stderr: None,
+        };
     }
 
     let pin_log_target = best_effort_log_target(target, None);
@@ -114,6 +154,10 @@ pub fn hook_run_with_reader<R: io::Read>(
         Ok(Some(envelope)) => emit_ok_envelope(&envelope),
         Ok(None) => emit_ok_envelope(&empty_envelope(event)),
         Err(degraded) => {
+            if degraded.integrity {
+                let stop_hook_active = payload.get("stop_hook_active") == Some(&Value::Bool(true));
+                return emit_ok_envelope(&integrity_envelope(event, stop_hook_active));
+            }
             let log_target = degraded
                 .log_target
                 .or_else(|| best_effort_log_target(target, Some(&payload)));
@@ -148,8 +192,10 @@ fn best_effort_log_target(
     }
     if let Some(p) = pin {
         if let Some(resolved) = resolved_path(p) {
-            if resolved.is_dir() && !is_operator_home(&resolved) {
-                return Some(resolved);
+            if let Some(wired) = resolve_wired_target(&resolved.to_string_lossy(), Some("claude")) {
+                if !is_operator_home(&wired) {
+                    return Some(wired);
+                }
             }
         }
     }
@@ -212,11 +258,10 @@ fn run_audience_aware_recall(wired_target: &Path, cwd: &Path, prompt: Option<&st
     }
     let (query, query_source) = match prompt {
         Some(p) => {
-            let trimmed = p.trim();
-            if trimmed.is_empty() {
+            if normalize_query(p).is_empty() {
                 return String::new();
             }
-            (Some(trimmed), QuerySource::Prompt)
+            (Some(p), QuerySource::Prompt)
         }
         None => (None, QuerySource::Cwd),
     };
@@ -278,24 +323,12 @@ fn handle_session_start(
         return Ok(None);
     };
 
-    let persisted = read_session_state(&target, session_id).map_err(|err| {
-        HookDegraded::new(
-            format!("session state read failed: {err}"),
-            Some(target.clone()),
-        )
+    let state = patch_session_state_fields(&target, session_id, &[]).map_err(|err| {
+        HookDegraded::from_state_error(err, "session state normalization failed", &target)
     })?;
-    let mut state = normalize_state(session_id, persisted.clone());
     let source = payload.get("source").and_then(Value::as_str);
 
     if source != Some("compact") && state.get("briefed") == Some(&Value::Bool(true)) {
-        if persisted.as_ref() != Some(&state) {
-            write_session_state(&target, session_id, &state).map_err(|err| {
-                HookDegraded::new(
-                    format!("session state write failed: {err}"),
-                    Some(target.clone()),
-                )
-            })?;
-        }
         return Ok(None);
     }
 
@@ -303,14 +336,6 @@ fn handle_session_start(
         render_work_brief(&target).map_err(|msg| HookDegraded::new(msg, Some(target.clone())))?;
     let cwd = payload_cwd(payload, &target);
     let recall_text = run_audience_aware_recall(&target, &cwd, None);
-
-    state.insert("briefed".to_string(), Value::Bool(true));
-    write_session_state(&target, session_id, &state).map_err(|err| {
-        HookDegraded::new(
-            format!("session state write failed: {err}"),
-            Some(target.clone()),
-        )
-    })?;
 
     let mut records = Vec::new();
     if source == Some("compact") {
@@ -321,8 +346,13 @@ fn handle_session_start(
         records.extend(split_nonempty_lines(&recall_text));
     }
 
+    // Persist the full injection copy before marking the session briefed so a
+    // failed injection write cannot leave later SessionStart calls silent.
     let env = render_additional_context("SessionStart", &records, Some(&target), session_id)
         .map_err(|msg| HookDegraded::new(msg, Some(target.clone())))?;
+    patch_session_state_fields(&target, session_id, &[("briefed", Value::Bool(true))]).map_err(
+        |err| HookDegraded::from_state_error(err, "session state write failed", &target),
+    )?;
     Ok(Some(env))
 }
 
@@ -356,33 +386,137 @@ fn handle_user_prompt_submit(
     Ok(Some(env))
 }
 
+fn receipt_target_matches(value: &Value, target: &Path) -> bool {
+    let Some(raw) = value.get("target").and_then(Value::as_str) else {
+        return false;
+    };
+    let expanded = expand_user(Path::new(raw));
+    resolved_path(&expanded).is_some_and(|path| path == target)
+}
+
+fn push_receipt(receipts: &mut Vec<(Option<Timestamp>, ReceiptView)>, value: Value, target: &Path) {
+    if !receipt_target_matches(&value, target) {
+        return;
+    }
+    let Ok(view) = serde_json::from_value::<ReceiptView>(value) else {
+        return;
+    };
+    let sort_key = view
+        .completed_at
+        .as_deref()
+        .and_then(Timestamp::parse_iso)
+        .or_else(|| view.started_at.as_deref().and_then(Timestamp::parse_iso));
+    receipts.push((sort_key, view));
+}
+
+#[cfg(unix)]
 fn load_verify_receipts(target: &Path) -> Vec<ReceiptView> {
+    let Ok(Some(root)) = AnchoredDir::open_chain(target, VERIFY_RUNS_COMPONENTS) else {
+        return Vec::new();
+    };
+    let Ok(names) = root.child_names(usize::MAX) else {
+        return Vec::new();
+    };
+    let mut receipts: Vec<(Option<Timestamp>, ReceiptView)> = Vec::new();
+    for name_os in names {
+        let Some(name) = name_os.to_str() else {
+            continue;
+        };
+        if name.is_empty() || name == "." || name == ".." {
+            continue;
+        }
+        let mut components: Vec<&str> = VERIFY_RUNS_COMPONENTS.to_vec();
+        components.push(name);
+        let Ok(Some(run_dir)) = AnchoredDir::open_chain(target, &components) else {
+            continue;
+        };
+        let Ok(Some(bytes)) =
+            run_dir.read_regular("receipt.json", MAX_VERIFY_RECEIPT_BYTES.saturating_add(1))
+        else {
+            continue;
+        };
+        if bytes.len() > MAX_VERIFY_RECEIPT_BYTES {
+            continue;
+        }
+        let Ok(raw) = std::str::from_utf8(&bytes) else {
+            continue;
+        };
+        let Ok(value) = serde_json::from_str::<Value>(raw) else {
+            continue;
+        };
+        push_receipt(&mut receipts, value, target);
+    }
+    receipts.sort_by_key(|a| std::cmp::Reverse(a.0));
+    receipts.into_iter().map(|(_, view)| view).collect()
+}
+
+#[cfg(not(unix))]
+fn load_verify_receipts(target: &Path) -> Vec<ReceiptView> {
+    use std::fs;
     let root = target.join(".brigade").join("work").join("verify-runs");
+    let Ok(meta) = fs::symlink_metadata(&root) else {
+        return Vec::new();
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Vec::new();
+    }
     let Ok(entries) = fs::read_dir(&root) else {
         return Vec::new();
     };
-    let mut receipts: Vec<(String, ReceiptView)> = Vec::new();
+    let mut receipts: Vec<(Option<Timestamp>, ReceiptView)> = Vec::new();
     for entry in entries.flatten() {
         let dir = entry.path();
-        if !dir.is_dir() {
+        let Ok(dir_meta) = fs::symlink_metadata(&dir) else {
+            continue;
+        };
+        if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
             continue;
         }
         let receipt_path = dir.join("receipt.json");
-        let Ok(raw) = fs::read_to_string(&receipt_path) else {
+        let Ok(meta) = fs::symlink_metadata(&receipt_path) else {
             continue;
         };
-        let Ok(view) = serde_json::from_str::<ReceiptView>(&raw) else {
+        if meta.file_type().is_symlink()
+            || !meta.is_file()
+            || meta.len() > MAX_VERIFY_RECEIPT_BYTES as u64
+        {
+            continue;
+        }
+        let Ok(mut file) = fs::File::open(&receipt_path) else {
             continue;
         };
-        let sort_key = view
-            .completed_at
-            .clone()
-            .or_else(|| view.started_at.clone())
-            .unwrap_or_default();
-        receipts.push((sort_key, view));
+        let Ok(opened) = file.metadata() else {
+            continue;
+        };
+        if !opened.is_file() || opened.len() > MAX_VERIFY_RECEIPT_BYTES as u64 {
+            continue;
+        }
+        let mut bytes = Vec::new();
+        if std::io::Read::take(&mut file, MAX_VERIFY_RECEIPT_BYTES as u64 + 1)
+            .read_to_end(&mut bytes)
+            .is_err()
+            || bytes.len() > MAX_VERIFY_RECEIPT_BYTES
+        {
+            continue;
+        }
+        let Ok(raw) = std::str::from_utf8(&bytes) else {
+            continue;
+        };
+        let Ok(value) = serde_json::from_str::<Value>(raw) else {
+            continue;
+        };
+        push_receipt(&mut receipts, value, target);
     }
-    receipts.sort_by(|a, b| b.0.cmp(&a.0));
-    receipts.into_iter().map(|(_, v)| v).collect()
+    receipts.sort_by_key(|a| std::cmp::Reverse(a.0));
+    receipts.into_iter().map(|(_, view)| view).collect()
+}
+
+fn live_tree_fingerprint(target: &Path) -> Option<String> {
+    let env = planner_env();
+    let deadline = Some(Instant::now() + Duration::from_millis(1_000));
+    worktree_tree(target, &env, deadline)
+        .ok()
+        .map(|(tree, _head)| tree)
 }
 
 fn verify_replacement_command(target: &Path, default_command: &Value, fingerprint: &str) -> String {
@@ -392,14 +526,55 @@ fn verify_replacement_command(target: &Path, default_command: &Value, fingerprin
         Value::String(cmd) if !cmd.trim().is_empty() => ("--command", cmd.clone()),
         Value::Array(items) if !items.is_empty() => (
             "--argv-json",
-            serde_json::to_string(items).unwrap_or_else(|_| "[\"<check>\"]".to_string()),
+            pyjson::dumps(&Value::Array(items.clone()), Style::Default),
         ),
         _ => ("--command", "<check>".to_string()),
     };
     let val_arg = shlex_quote(&value);
+    // `--capture auto` is intentionally omitted until Rust `work verify run`
+    // supports `--capture`; documented as a residual in engines/brigade/README.md.
     format!(
         "{CLAUDE_SESSION_ENV}={fp_arg} brigade work verify run --target {target_arg} {option} {val_arg}"
     )
+}
+
+fn command_span(command: &str) -> String {
+    let mut longest = 0usize;
+    let mut current = 0usize;
+    for ch in command.chars() {
+        if ch == '`' {
+            current += 1;
+            longest = longest.max(current);
+        } else {
+            current = 0;
+        }
+    }
+    let fence = "`".repeat(longest + 1);
+    if command.starts_with('`')
+        || command.ends_with('`')
+        || (command.starts_with(' ') && command.ends_with(' '))
+    {
+        format!("{fence} {command} {fence}")
+    } else {
+        format!("{fence}{command}{fence}")
+    }
+}
+
+fn fallback_stop_guidance(display_target: &str, policy: &GatePolicy, replacement: &str) -> String {
+    if policy.mode == PolicyMode::Unresolved {
+        return format!("{display_target}: {}", policy.policy_error());
+    }
+    if policy.needs_plan_coverage && policy.fallback_source.is_some() {
+        return format!("{display_target}: The required-test plan needs a resolved Git base.");
+    }
+    let mut msg = format!(
+        "{display_target}: run {} in a POSIX shell.",
+        command_span(replacement)
+    );
+    if policy.mode == PolicyMode::AuditOnly {
+        msg.push_str("\n  This repository declares no required check.");
+    }
+    msg
 }
 
 fn has_nonempty_str(state: &Map<String, Value>, key: &str) -> bool {
@@ -420,14 +595,12 @@ fn handle_stop(
         return Ok(None);
     };
 
-    let stop_hook_active = payload.get("stop_hook_active") == Some(&Value::Bool(true));
-    let persisted = read_session_state(&target, session_id).map_err(|err| {
-        HookDegraded::new(
-            format!("session state read failed: {err}"),
-            Some(target.clone()),
-        )
+    let state = patch_session_state_fields(&target, session_id, &[]).map_err(|err| {
+        HookDegraded::from_state_error(err, "session state normalization failed", &target)
     })?;
-    let mut state = normalize_state(session_id, persisted);
+    if payload.get("stop_hook_active") == Some(&Value::Bool(true)) {
+        return Ok(None);
+    }
 
     let write_observed = state.get("write_observed") == Some(&Value::Bool(true))
         || has_nonempty_str(&state, "pending_write_at");
@@ -437,8 +610,7 @@ fn handle_stop(
 
     let mode = resolve_work_mode(&target);
     if mode != "strict" {
-        // `observe` and `off` never block closeout at Stop.
-        let _ = clear_session_state(&target, session_id);
+        // `observe` and `off` never block closeout at Stop; keep session state.
         return Ok(None);
     }
 
@@ -449,28 +621,36 @@ fn handle_stop(
         .map(str::to_string)
         .unwrap_or_else(|| session_fingerprint(session_id));
 
-    let receipt_threshold = state
-        .get("last_verification_write_at")
-        .or_else(|| state.get("last_write_at"))
-        .or_else(|| state.get("started_at"))
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
+    let receipt_threshold = ["last_verification_write_at", "last_write_at", "started_at"]
+        .iter()
+        .find_map(|key| {
+            state
+                .get(*key)
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty() && Timestamp::parse_iso(s).is_some())
+                .map(str::to_string)
+        });
 
-    let receipts = load_verify_receipts(&target);
+    let audited_tree = live_tree_fingerprint(&target);
+    let mut receipts = load_verify_receipts(&target);
+    if let Some(tree) = audited_tree.as_deref() {
+        receipts.retain(|view| view.tree_fingerprint.as_deref() == Some(tree));
+    }
+
     let display_target = target.display().to_string();
+    let started = Instant::now();
     let request = StopEvalRequest {
         root: target.clone(),
         display_target: Some(display_target.clone()),
         policy: None,
-        current_tree: None,
+        current_tree: Some(audited_tree.clone()),
         started_at: receipt_threshold.clone(),
         session_fingerprint: Some(fingerprint.clone()),
         receipts,
         timeout_ms: Some(STOP_POLICY_BUDGET_MS),
         prior_last_ineligible: None,
         replacement: None,
-        since: receipt_threshold,
+        since: receipt_threshold.clone(),
     };
     let report = evaluate_stop(&request);
 
@@ -479,60 +659,60 @@ fn handle_stop(
     }
 
     if report.matched_index.is_some() {
-        clear_session_state(&target, session_id).map_err(|err| {
-            HookDegraded::new(
-                format!("session state clear failed: {err}"),
-                Some(target.clone()),
-            )
-        })?;
         return Ok(None);
     }
 
     let already_blocked = has_nonempty_str(&state, "stop_blocked_at");
-    if stop_hook_active || already_blocked {
+    if already_blocked {
         if !has_nonempty_str(&state, "ended_unverified") {
-            state.insert(
-                "ended_unverified".to_string(),
-                Value::String(Timestamp::now().isoformat()),
-            );
-            write_session_state(&target, session_id, &state).map_err(|err| {
-                HookDegraded::new(
-                    format!("session state write failed: {err}"),
-                    Some(target.clone()),
-                )
+            patch_session_state_fields(
+                &target,
+                session_id,
+                &[(
+                    "ended_unverified",
+                    Value::String(Timestamp::now().isoformat()),
+                )],
+            )
+            .map_err(|err| {
+                HookDegraded::from_state_error(err, "session state write failed", &target)
             })?;
         }
         return Ok(None);
     }
 
-    state.insert(
-        "stop_blocked_at".to_string(),
-        Value::String(Timestamp::now().isoformat()),
-    );
-    write_session_state(&target, session_id, &state).map_err(|err| {
-        HookDegraded::new(
-            format!("session state write failed: {err}"),
-            Some(target.clone()),
-        )
-    })?;
+    patch_session_state_fields(
+        &target,
+        session_id,
+        &[(
+            "stop_blocked_at",
+            Value::String(Timestamp::now().isoformat()),
+        )],
+    )
+    .map_err(|err| HookDegraded::from_state_error(err, "session state write failed", &target))?;
 
     let replacement = verify_replacement_command(&target, &report.command, &fingerprint);
-    let mut lines = Vec::new();
-    if report.policy.mode == PolicyMode::Unresolved {
-        lines.push(format!(
-            "{display_target}: {}",
-            report.policy.policy_error()
-        ));
-    } else {
-        let mut msg = format!("{display_target}: run `{replacement}` in a POSIX shell.");
-        if report.policy.mode == PolicyMode::AuditOnly {
-            msg.push_str("\n  This repository declares no required check.");
-        }
-        if let Some(inel) = &report.last_ineligible {
-            msg.push_str(&format!("\n  Last receipt ineligible: {}.", inel.reason));
-        }
-        lines.push(msg);
-    }
+    let elapsed_ms = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
+    let remaining_ms = STOP_POLICY_BUDGET_MS.saturating_sub(elapsed_ms);
+    // A cached-policy follow-up with no receipts is cheap; it still computes
+    // block_guidance with prior_last_ineligible and since, even at zero budget.
+    let followup = StopEvalRequest {
+        root: target.clone(),
+        display_target: Some(display_target.clone()),
+        policy: Some(report.policy.clone()),
+        current_tree: Some(audited_tree.clone()),
+        started_at: None,
+        session_fingerprint: None,
+        receipts: Vec::new(),
+        timeout_ms: Some(remaining_ms),
+        prior_last_ineligible: report.last_ineligible.clone(),
+        replacement: Some(replacement.clone()),
+        since: receipt_threshold.clone(),
+    };
+    let followup_report = evaluate_stop(&followup);
+    let guidance = followup_report
+        .block_guidance
+        .unwrap_or_else(|| fallback_stop_guidance(&display_target, &report.policy, &replacement));
+    let mut lines = vec![guidance];
     if let Some(notice) = report.notice {
         lines.push(notice);
     }

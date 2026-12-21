@@ -135,10 +135,11 @@ back silently.
       `observe`/`off` do not block), evaluates covering verify receipts via
       `brigade_verify_engine::work_gate::evaluate_stop`, emits
       `{"decision":"block","reason":...}` at most once when verification is
-      unconfirmed, clears session state when covered, and records
-      `ended_unverified` on unverified second/active stops.
-    - Package mismatch (`--package != brigade-claude-work-loop@1.5.0`) emits
-      `{}` and exits 0 like Python.
+      unconfirmed, leaves session state intact on covering receipts and
+      `observe`/`off`, and records `ended_unverified` on an already-blocked
+      unverified Stop retry (active `stop_hook_active` stops return silently).
+    - Package mismatch (`--package != brigade-claude-work-loop@1.5.0`) exits 0
+      silently (no stdout) like Python.
     - Residual events (`PostModelSwitch`, `PreToolUse`, `PostToolUse`,
       `PostToolUseFailure`, `PreCompact`, `SessionEnd`) remain explicit
       `NotPorted` (exit 3).
@@ -146,7 +147,14 @@ back silently.
       - Full `memory_content_scan` / `brigade-guard` egress scanner is not
         linked into `brigade-cli` under the lockfile rule, so `connector`
         audience (or any environment/marker refusing `local`) fails closed and
-        withholds recall text rather than risking private-class egress.
+        withholds recall text rather than risking private-class egress. Local
+        audience recall also does not run that content scan in this slice.
+      - Stop replacement guidance omits Python's `--capture auto` flag until
+        Rust `work verify run --capture` is ported; the generated guidance uses
+        only flags the Rust CLI accepts today.
+      - Session-state integrity refusals fail closed (`decision: block` for Stop
+        unless `stop_hook_active`, otherwise `continue: false`), and Stop no
+        longer deletes session state files.
       - Advanced Stop/loop features remain unported: full shell
         write-attribution parser (`PreToolUse`/`PostToolUse` Bash tracking),
         concurrent-session foreign-write waiver, manifest loop stop checks,

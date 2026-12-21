@@ -9,7 +9,9 @@ use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
 
-use brigade_cli::hooks::envelope::{DOCTOR_POINTER, MAX_HOOK_STDIN_BYTES};
+use brigade_cli::hooks::envelope::{
+    DOCTOR_POINTER, MAX_HOOK_STDIN_BYTES, render_additional_context,
+};
 use brigade_cli::hooks::package::PACKAGE_REF;
 use brigade_cli::hooks::state::{session_fingerprint, state_filename};
 use serde_json::{Value, json};
@@ -109,6 +111,11 @@ fn write_memory_card(workspace: &Path, slug: &str, title: &str, tags: &[&str], b
 }
 
 fn opt_in_local_recall(home: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(home, fs::Permissions::from_mode(0o700)).unwrap();
+    }
     let output = isolated_cmd(brigade_bin(), home)
         .args([
             "work",
@@ -144,7 +151,7 @@ fn write_session_state_file(target: &Path, session_id: &str, payload: &Value) {
 }
 
 #[test]
-fn package_mismatch_emits_empty_envelope_exit_zero() {
+fn package_mismatch_exits_zero_with_no_stdout() {
     let tmp = TempDir::new().unwrap();
     let home = tmp.path().join("home");
     fs::create_dir_all(&home).unwrap();
@@ -157,8 +164,12 @@ fn package_mismatch_emits_empty_envelope_exit_zero() {
             let mut args = prefix.clone();
             args.extend_from_slice(&["--event", event, "--package", "other-pkg@0.1.0"]);
             let out = run_hook_with_stdin(bin, &home, &args, b"{}", &[]);
-            let parsed = parse_single_json_stdout(&out);
-            assert_eq!(parsed, json!({}));
+            assert_eq!(out.status.code(), Some(0));
+            assert!(
+                out.stdout.is_empty(),
+                "package mismatch must be silent like Python, got {:?}",
+                String::from_utf8_lossy(&out.stdout)
+            );
         }
     }
 }
@@ -442,7 +453,7 @@ fn session_start_brief_injection_and_idempotent_briefed_state() {
     let compact_ctx = parsed_compact["hookSpecificOutput"]["additionalContext"]
         .as_str()
         .unwrap();
-    assert!(compact_ctx.contains("Context was compacted."));
+    assert!(compact_ctx.contains("[Brigade] Context was compacted;"));
     assert!(compact_ctx.contains("work brief:"));
 }
 
@@ -556,7 +567,8 @@ fn stop_strict_block_once_stop_hook_active_observe_off_and_covering_receipt() {
             "started_at": "2026-01-01T00:00:00Z",
             "write_observed": true,
             "last_write_at": "2026-01-01T00:01:00Z",
-            "briefed": true
+            "briefed": true,
+            "custom_keep": "preserve-me"
         }),
     );
     let stop_payload = json!({ "session_id": sid, "cwd": strict_repo });
@@ -601,6 +613,7 @@ fn stop_strict_block_once_stop_hook_active_observe_off_and_covering_receipt() {
         serde_json::from_str(&fs::read_to_string(&state_path).unwrap()).unwrap();
     assert!(after_state["stop_blocked_at"].as_str().is_some());
     assert!(after_state["ended_unverified"].as_str().is_some());
+    assert_eq!(after_state["custom_keep"], json!("preserve-me"));
 
     // 2. stop_hook_active=true never blocks even on fresh unverified write
     let sid_active = "sess-stop-active";
@@ -628,6 +641,18 @@ fn stop_strict_block_once_stop_hook_active_observe_off_and_covering_receipt() {
         &[],
     );
     assert_eq!(parse_single_json_stdout(&out_active), json!({}));
+    let active_state_path = strict_repo
+        .join(".brigade")
+        .join("work")
+        .join("claude-hooks")
+        .join("sessions")
+        .join(state_filename(sid_active).unwrap());
+    let active_state: Value =
+        serde_json::from_str(&fs::read_to_string(&active_state_path).unwrap()).unwrap();
+    assert!(
+        active_state.get("ended_unverified").is_none(),
+        "stop_hook_active must not record ended_unverified"
+    );
 
     // 3. observe and off modes do not block
     for mode in ["observe", "off"] {
@@ -673,6 +698,7 @@ fn stop_strict_block_once_stop_hook_active_observe_off_and_covering_receipt() {
             "session_fingerprint": fp_cov,
             "started_at": "2026-01-01T00:00:00Z",
             "write_observed": true,
+            "briefed": true,
             "last_write_at": "2026-01-01T00:01:00Z"
         }),
     );
@@ -684,6 +710,7 @@ fn stop_strict_block_once_stop_hook_active_observe_off_and_covering_receipt() {
     fs::create_dir_all(&run_dir).unwrap();
     let receipt = json!({
         "run_id": "run-001",
+        "target": covered_repo.canonicalize().unwrap().to_string_lossy(),
         "status": "completed",
         "returncode": 0,
         "started_at": "2026-01-01T00:02:00Z",
@@ -714,10 +741,11 @@ fn stop_strict_block_once_stop_hook_active_observe_off_and_covering_receipt() {
         .join("claude-hooks")
         .join("sessions")
         .join(state_filename(sid_cov).unwrap());
-    assert!(
-        !cov_state.exists(),
-        "covering receipt should clear session state"
-    );
+    assert!(cov_state.is_file(), "Stop must keep session state records");
+    let cov_state_json: Value =
+        serde_json::from_str(&fs::read_to_string(&cov_state).unwrap()).unwrap();
+    assert_eq!(cov_state_json["briefed"], json!(true));
+    assert!(cov_state_json.get("stop_blocked_at").is_none());
 }
 
 #[cfg(unix)]
@@ -750,13 +778,12 @@ fn state_path_symlink_and_escape_refusal() {
         &[],
     );
     let parsed = parse_single_json_stdout(&out);
-    assert_eq!(
-        parsed["hookSpecificOutput"]["hookEventName"],
-        "SessionStart"
-    );
-    assert_eq!(
-        parsed["hookSpecificOutput"]["additionalContext"],
-        DOCTOR_POINTER
+    assert_eq!(parsed["continue"], json!(false));
+    assert!(
+        parsed["stopReason"]
+            .as_str()
+            .unwrap()
+            .contains("integrity check failed")
     );
     assert_eq!(
         fs::read_dir(&outside).unwrap().count(),
@@ -787,9 +814,12 @@ fn state_path_symlink_and_escape_refusal() {
         &[],
     );
     let parsed_file = parse_single_json_stdout(&out_file);
-    assert_eq!(
-        parsed_file["hookSpecificOutput"]["additionalContext"],
-        DOCTOR_POINTER
+    assert_eq!(parsed_file["continue"], json!(false));
+    assert!(
+        parsed_file["stopReason"]
+            .as_str()
+            .unwrap()
+            .contains("integrity check failed")
     );
     assert_eq!(
         fs::read_to_string(&outside_file).unwrap(),
@@ -822,4 +852,380 @@ fn state_path_symlink_and_escape_refusal() {
         .join(state_filename(escape_sid).unwrap());
     assert!(expected.is_file());
     assert!(!expected.to_string_lossy().contains("/../"));
+}
+
+#[test]
+fn non_ascii_session_fingerprint_and_state_filename_match_python() {
+    assert_eq!(session_fingerprint("sess-é-🔥"), "4e5213a6d76c1a58");
+    assert_eq!(state_filename("sess-é-🔥").unwrap(), "sess-067e18c3.json");
+    assert_eq!(session_fingerprint("会话-1"), "b4a61775a3347a50");
+    assert_eq!(state_filename("会话-1").unwrap(), "1-734b6e43.json");
+}
+
+#[test]
+fn user_prompt_submit_control_only_prompt_does_not_fallback_to_cwd_recall() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    let ws = tmp.path().join("postgres-workspace");
+    fs::create_dir_all(&home).unwrap();
+    write_workspace_config(&ws, "workspace", &["claude"], "strict");
+    write_memory_card(
+        &ws,
+        "postgres-runbook",
+        "Postgres Runbook",
+        &["postgres"],
+        "CARD_BODY_SHOULD_NOT_APPEAR",
+    );
+    opt_in_local_recall(&home);
+    let hm = ws.join("memory");
+    assert!(hm.is_dir());
+
+    let payload = json!({
+        "session_id": "sess-control-prompt",
+        "cwd": ws,
+        "prompt": "\u{200c}\u{034f}\u{0007}"
+    });
+    let out = run_hook_with_stdin(
+        brigade_hook_bin(),
+        &home,
+        &["--event", "UserPromptSubmit", "--package", PACKAGE_REF],
+        payload.to_string().as_bytes(),
+        &[],
+    );
+    assert_eq!(parse_single_json_stdout(&out), json!({}));
+}
+
+#[test]
+fn stop_rejects_foreign_target_receipt_and_falls_back_on_null_threshold() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+
+    // A receipt stamped for another repo must not cover this repo.
+    let repo = tmp.path().join("foreign-receipt-repo");
+    write_workspace_config(&repo, "repo", &["claude"], "strict");
+    let other = tmp.path().join("other-repo");
+    fs::create_dir_all(&other).unwrap();
+    let sid = "sess-stop-foreign";
+    let fp = session_fingerprint(sid);
+    write_session_state_file(
+        &repo,
+        sid,
+        &json!({
+            "session_id": sid,
+            "session_fingerprint": fp,
+            "started_at": "2026-01-01T00:00:00Z",
+            "write_observed": true,
+            "last_write_at": "2026-01-01T00:01:00Z"
+        }),
+    );
+    let run_dir = repo.join(".brigade/work/verify-runs/run-foreign");
+    fs::create_dir_all(&run_dir).unwrap();
+    let receipt = json!({
+        "run_id": "run-foreign",
+        "target": other.canonicalize().unwrap().to_string_lossy(),
+        "status": "completed",
+        "returncode": 0,
+        "started_at": "2026-01-01T00:02:00Z",
+        "completed_at": "2026-01-01T00:02:05Z",
+        "harness_session": {"harness": "claude", "fingerprint": fp}
+    });
+    fs::write(
+        run_dir.join("receipt.json"),
+        serde_json::to_string_pretty(&receipt).unwrap(),
+    )
+    .unwrap();
+    let out = run_hook_with_stdin(
+        brigade_hook_bin(),
+        &home,
+        &["--event", "Stop", "--package", PACKAGE_REF],
+        json!({"session_id": sid, "cwd": repo})
+            .to_string()
+            .as_bytes(),
+        &[],
+    );
+    let parsed = parse_single_json_stdout(&out);
+    assert_eq!(parsed["decision"], "block");
+
+    // Null last_verification_write_at must fall back to last_write_at for the covering receipt.
+    let repo2 = tmp.path().join("null-threshold-repo");
+    write_workspace_config(&repo2, "repo", &["claude"], "strict");
+    let sid2 = "sess-stop-null-threshold";
+    let fp2 = session_fingerprint(sid2);
+    write_session_state_file(
+        &repo2,
+        sid2,
+        &json!({
+            "session_id": sid2,
+            "session_fingerprint": fp2,
+            "started_at": "2026-01-01T00:00:00Z",
+            "last_verification_write_at": null,
+            "write_observed": true,
+            "briefed": true,
+            "last_write_at": "2026-01-01T00:01:00Z"
+        }),
+    );
+    let run_dir2 = repo2.join(".brigade/work/verify-runs/run-null");
+    fs::create_dir_all(&run_dir2).unwrap();
+    let receipt2 = json!({
+        "run_id": "run-null",
+        "target": repo2.canonicalize().unwrap().to_string_lossy(),
+        "status": "completed",
+        "returncode": 0,
+        "started_at": "2026-01-01T00:02:00Z",
+        "completed_at": "2026-01-01T00:02:05Z",
+        "harness_session": {"harness": "claude", "fingerprint": fp2}
+    });
+    fs::write(
+        run_dir2.join("receipt.json"),
+        serde_json::to_string_pretty(&receipt2).unwrap(),
+    )
+    .unwrap();
+    let out2 = run_hook_with_stdin(
+        brigade_hook_bin(),
+        &home,
+        &["--event", "Stop", "--package", PACKAGE_REF],
+        json!({"session_id": sid2, "cwd": repo2})
+            .to_string()
+            .as_bytes(),
+        &[],
+    );
+    assert_eq!(parse_single_json_stdout(&out2), json!({}));
+    let state_path = repo2
+        .join(".brigade/work/claude-hooks/sessions")
+        .join(state_filename(sid2).unwrap());
+    let state: Value = serde_json::from_str(&fs::read_to_string(&state_path).unwrap()).unwrap();
+    assert_eq!(state["briefed"], json!(true));
+    assert!(state.get("stop_blocked_at").is_none());
+}
+
+#[cfg(unix)]
+#[test]
+fn stop_and_session_start_integrity_refusals_and_oversized_state() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+
+    // Stop on a symlinked session state file must fail closed with a block.
+    let repo = tmp.path().join("stop-integrity-repo");
+    write_workspace_config(&repo, "repo", &["claude"], "strict");
+    let sessions = repo.join(".brigade/work/claude-hooks/sessions");
+    fs::create_dir_all(&sessions).unwrap();
+    let outside = tmp.path().join("outside-state.json");
+    fs::write(&outside, "{}").unwrap();
+    let sid = "stop-symlink";
+    let name = state_filename(sid).unwrap();
+    symlink(&outside, sessions.join(&name)).unwrap();
+    let out = run_hook_with_stdin(
+        brigade_hook_bin(),
+        &home,
+        &["--event", "Stop", "--package", PACKAGE_REF],
+        json!({"session_id": sid, "cwd": repo})
+            .to_string()
+            .as_bytes(),
+        &[],
+    );
+    let parsed = parse_single_json_stdout(&out);
+    assert_eq!(parsed["decision"], "block");
+    assert!(
+        parsed["reason"]
+            .as_str()
+            .unwrap()
+            .contains("integrity check failed")
+    );
+
+    // Oversized session state returns integrity refusal, not silent absence.
+    let big_repo = tmp.path().join("big-state-repo");
+    write_workspace_config(&big_repo, "repo", &["claude"], "strict");
+    let big_sessions = big_repo.join(".brigade/work/claude-hooks/sessions");
+    fs::create_dir_all(&big_sessions).unwrap();
+    let big_sid = "big-state";
+    let big_name = state_filename(big_sid).unwrap();
+    let big = format!("{{\"pad\":\"{}\"}}", "x".repeat(270_000));
+    fs::write(big_sessions.join(&big_name), big).unwrap();
+    let out_big = run_hook_with_stdin(
+        brigade_hook_bin(),
+        &home,
+        &["--event", "SessionStart", "--package", PACKAGE_REF],
+        json!({"session_id": big_sid, "cwd": big_repo, "source": "startup"})
+            .to_string()
+            .as_bytes(),
+        &[],
+    );
+    let parsed_big = parse_single_json_stdout(&out_big);
+    assert_eq!(parsed_big["continue"], json!(false));
+    assert!(
+        parsed_big["stopReason"]
+            .as_str()
+            .unwrap()
+            .contains("integrity check failed")
+    );
+}
+
+#[test]
+fn work_hook_run_fast_path_executes_ported_event() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+    let out = run_hook_with_stdin(
+        brigade_bin(),
+        &home,
+        &[
+            "work",
+            "hook-run",
+            "--event",
+            "SessionStart",
+            "--package",
+            PACKAGE_REF,
+        ],
+        b"{\"session_id\":\"s1\",\"cwd\":\"/nonexistent-unwired-path\"}",
+        &[],
+    );
+    assert_eq!(parse_single_json_stdout(&out), json!({}));
+}
+
+#[test]
+fn additional_context_caps_keep_banner_order_and_oversized_stub() {
+    let tmp = TempDir::new().unwrap();
+    let target = tmp.path().join("caps-repo");
+    fs::create_dir_all(&target).unwrap();
+
+    let records: Vec<String> = (0..40).map(|i| format!("record-{i:02}")).collect();
+    let env =
+        render_additional_context("SessionStart", &records, Some(&target), "sess-caps").unwrap();
+    let ctx = env["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap();
+    let lines: Vec<&str> = ctx.lines().collect();
+    assert!(lines[0].starts_with("[Brigade] If this context appears truncated"));
+    assert!(
+        lines[1].starts_with("[Brigade] Elided 8 of 40 records (items cap)"),
+        "banner must precede records: {ctx}"
+    );
+    assert!(ctx.chars().count() <= 8_000);
+    let injections = target.join(".brigade/work/claude-hooks/injections");
+    assert!(fs::read_dir(&injections).unwrap().count() >= 1);
+
+    let huge = "x".repeat(9_000);
+    let env_huge =
+        render_additional_context("SessionStart", &[huge], Some(&target), "sess-huge").unwrap();
+    let ctx_huge = env_huge["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap();
+    assert!(ctx_huge.contains("Record exceeds injection budget"));
+    assert!(ctx_huge.chars().count() <= 8_000);
+
+    let long_records: Vec<String> = (0..30)
+        .map(|i| format!("r{i:02}-{}", "y".repeat(500)))
+        .collect();
+    let env_chars =
+        render_additional_context("SessionStart", &long_records, Some(&target), "sess-chars")
+            .unwrap();
+    let ctx_chars = env_chars["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap();
+    assert!(ctx_chars.chars().count() <= 8_000);
+    let lines_chars: Vec<&str> = ctx_chars.lines().collect();
+    assert!(lines_chars[0].starts_with("[Brigade] If"));
+    assert!(
+        lines_chars[1].starts_with("[Brigade] Elided") && lines_chars[1].contains("(chars cap)"),
+        "char cap banner must precede records: {ctx_chars}"
+    );
+    assert!(lines_chars[2].starts_with("r00-"));
+}
+
+#[test]
+fn malformed_stdin_does_not_create_log_in_unwired_target_pin() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    let unwired = tmp.path().join("unwired-pin");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&unwired).unwrap();
+    let out = run_hook_with_stdin(
+        brigade_hook_bin(),
+        &home,
+        &[
+            "--event",
+            "SessionStart",
+            "--package",
+            PACKAGE_REF,
+            "--target",
+            unwired.to_str().unwrap(),
+        ],
+        b"{not json",
+        &[],
+    );
+    let parsed = parse_single_json_stdout(&out);
+    assert_eq!(
+        parsed["hookSpecificOutput"]["additionalContext"],
+        DOCTOR_POINTER
+    );
+    assert!(
+        !unwired.join(".brigade").exists(),
+        "unwired --target pin must not receive hook.log"
+    );
+}
+
+#[test]
+fn malformed_stdin_with_wired_subdir_pin_logs_at_wired_root() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    let repo = tmp.path().join("wired-root");
+    fs::create_dir_all(&home).unwrap();
+    write_workspace_config(&repo, "repo", &["claude"], "strict");
+    let subdir = repo.join("nested").join("sub");
+    fs::create_dir_all(&subdir).unwrap();
+    let out = run_hook_with_stdin(
+        brigade_hook_bin(),
+        &home,
+        &[
+            "--event",
+            "SessionStart",
+            "--package",
+            PACKAGE_REF,
+            "--target",
+            subdir.to_str().unwrap(),
+        ],
+        b"{not json",
+        &[],
+    );
+    let parsed = parse_single_json_stdout(&out);
+    assert_eq!(
+        parsed["hookSpecificOutput"]["additionalContext"],
+        DOCTOR_POINTER
+    );
+    assert!(repo.join(".brigade/work/claude-hooks/hook.log").is_file());
+    assert!(!subdir.join(".brigade").exists());
+}
+
+#[test]
+fn hook_env_caps_bound_additional_context() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    let repo = tmp.path().join("caps-env-repo");
+    fs::create_dir_all(&home).unwrap();
+    write_workspace_config(&repo, "repo", &["claude"], "strict");
+    let payload = json!({"session_id": "sess-caps-env", "cwd": repo, "source": "startup"});
+    let out = run_hook_with_stdin(
+        brigade_hook_bin(),
+        &home,
+        &["--event", "SessionStart", "--package", PACKAGE_REF],
+        payload.to_string().as_bytes(),
+        &[
+            ("BRIGADE_HOOK_MAX_CHARS", "160"),
+            ("BRIGADE_HOOK_MAX_ITEMS", "1"),
+        ],
+    );
+    let parsed = parse_single_json_stdout(&out);
+    let ctx = parsed["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap();
+    assert!(!ctx.is_empty());
+    assert!(
+        ctx.chars().count() <= 160,
+        "BRIGADE_HOOK_MAX_CHARS must bound output: {} chars",
+        ctx.chars().count()
+    );
 }
