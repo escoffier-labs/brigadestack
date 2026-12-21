@@ -215,7 +215,9 @@ fn parse_segments(command: &str) -> Vec<Segment> {
                 }
                 '>' => {
                     // If `word` is pure digits (e.g. `1>` or `2>`), treat it as fd prefix.
-                    if in_word && !word.is_empty() && word.bytes().all(|b| b.is_ascii_digit()) {
+                    let had_fd_prefix =
+                        in_word && !word.is_empty() && word.bytes().all(|b| b.is_ascii_digit());
+                    if had_fd_prefix {
                         word.clear();
                         in_word = false;
                     } else {
@@ -227,10 +229,32 @@ fn parse_segments(command: &str) -> Vec<Segment> {
                         );
                     }
                     if i + 1 < chars.len() && chars[i + 1] == '&' {
-                        // fd duplication like `2>&1` or `>&-`: skip the dup target.
                         i += 2;
-                        while i < chars.len() && (chars[i].is_ascii_digit() || chars[i] == '-') {
-                            i += 1;
+                        let mut j = i;
+                        while j < chars.len() && matches!(chars[j], ' ' | '\t') {
+                            j += 1;
+                        }
+                        let mut end = j;
+                        while end < chars.len()
+                            && !matches!(
+                                chars[end],
+                                ' ' | '\t' | '\n' | '\r' | '|' | '&' | ';' | '<' | '>' | '(' | ')'
+                            )
+                        {
+                            end += 1;
+                        }
+                        let tok = &chars[j..end];
+                        let is_fd_dup = !tok.is_empty()
+                            && (tok == ['-']
+                                || tok.iter().all(|c| c.is_ascii_digit())
+                                || (tok.len() > 1
+                                    && tok[tok.len() - 1] == '-'
+                                    && tok[..tok.len() - 1].iter().all(|c| c.is_ascii_digit())));
+                        if had_fd_prefix || is_fd_dup {
+                            i = end;
+                        } else {
+                            // Bash combined stdout+stderr redirect (`>&file`).
+                            expect_redir_target = true;
                         }
                     } else if i + 1 < chars.len() && matches!(chars[i + 1], '>' | '|') {
                         i += 2;
