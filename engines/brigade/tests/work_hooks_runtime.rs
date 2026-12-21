@@ -1278,6 +1278,11 @@ fn read_only_sessions_dir_fails_open_on_session_start_and_observe_off_stop() {
             .is_some_and(|s| s.contains("degraded")),
         "expected fail-open degraded envelope: {parsed_start}"
     );
+    assert_eq!(
+        fs::metadata(&hooks_root).unwrap().permissions().mode() & 0o777,
+        0o500,
+        "degraded logging must not re-enable write bits on a read-only hooks directory"
+    );
 
     // Strict Stop on read-only hooks dir must fail open, not block.
     let strict_stop = run_hook_with_stdin(

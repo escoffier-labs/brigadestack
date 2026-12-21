@@ -379,19 +379,21 @@ impl AnchoredDir {
             } else {
                 0o755
             };
-            let child = match open_child(
+            let (child, created) = match open_child(
                 parent,
                 name,
                 O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC,
                 0,
             ) {
-                Ok(file) => file,
+                Ok(file) => (file, false),
                 Err(err) if err.kind() == io::ErrorKind::NotFound => {
                     let cname = CString::new(name.as_bytes()).map_err(|_| {
                         AnchoredError::Integrity("NUL in directory component".to_string())
                     })?;
                     let rc = unsafe { mkdirat(parent.as_raw_fd(), cname.as_ptr(), dir_mode) };
-                    if rc != 0 {
+                    let created_here = if rc == 0 {
+                        true
+                    } else {
                         let mkdir_err = io::Error::last_os_error();
                         if mkdir_err.kind() != io::ErrorKind::AlreadyExists {
                             return Err(classify_os_error(
@@ -399,14 +401,16 @@ impl AnchoredDir {
                                 mkdir_err,
                             ));
                         }
-                    }
-                    open_child(
+                        false
+                    };
+                    let opened = open_child(
                         parent,
                         name,
                         O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC,
                         0,
                     )
-                    .map_err(|err| classify_os_error(&format!("could not open {name}"), err))?
+                    .map_err(|err| classify_os_error(&format!("could not open {name}"), err))?;
+                    (opened, created_here)
                 }
                 Err(err) => {
                     return Err(classify_os_error(&format!("could not open {name}"), err));
@@ -414,7 +418,15 @@ impl AnchoredDir {
             };
             if is_leaf {
                 if let Some(mode) = leaf_mode {
-                    let _ = child.set_permissions(fs::Permissions::from_mode(mode));
+                    if created {
+                        let _ = child.set_permissions(fs::Permissions::from_mode(mode));
+                    } else if let Ok(meta) = child.metadata() {
+                        let current = meta.permissions().mode() & 0o7777;
+                        let tightened = current & mode;
+                        if tightened != current {
+                            let _ = child.set_permissions(fs::Permissions::from_mode(tightened));
+                        }
+                    }
                 }
             }
             chain.push(child);
