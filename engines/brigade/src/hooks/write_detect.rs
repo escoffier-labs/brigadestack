@@ -801,10 +801,12 @@ fn is_confident_bash_write_depth(command: &str, cwd: &Path, target: &Path, depth
                 return true;
             }
         }
+        // Shell output redirections are opened by the parent shell before `env -C`
+        // changes directories for the child command.
         if seg
             .output_redirs
             .iter()
-            .any(|dest| operand_within_target(dest, &seg_cwd, &resolved_target))
+            .any(|dest| operand_within_target(dest, &current_cwd, &resolved_target))
         {
             return true;
         }
