@@ -1031,21 +1031,33 @@ fn is_confident_bash_write_depth(command: &str, cwd: &Path, target: &Path, depth
                     .any(|op| operand_within_target(op, &seg_cwd, &resolved_target))
             }
             "sed" => {
-                let has_inplace = args
-                    .iter()
-                    .any(|a| a == "-i" || (a.starts_with("-i") && a.len() > 2));
+                let has_inplace = args.iter().any(|a| {
+                    a == "-i"
+                        || (a.starts_with("-i") && a.len() > 2)
+                        || a == "--in-place"
+                        || a.starts_with("--in-place=")
+                });
                 if !has_inplace {
                     false
-                } else if args
-                    .iter()
-                    .any(|a| matches!(a.as_str(), "-e" | "-f" | "--expression" | "--file"))
-                {
-                    path_is_within(&seg_cwd, &resolved_target)
                 } else {
-                    let (operands, _) = collect_operands(args, &[]);
-                    operands
-                        .into_iter()
-                        .skip(1)
+                    let has_script_flag = args.iter().any(|a| {
+                        matches!(a.as_str(), "-e" | "-f" | "--expression" | "--file")
+                            || (a.starts_with("-e") && a.len() > 2)
+                            || (a.starts_with("-f") && a.len() > 2)
+                            || a.starts_with("--expression=")
+                            || a.starts_with("--file=")
+                    });
+                    let (operands, _) =
+                        collect_operands(args, &["-e", "-f", "--expression", "--file"]);
+                    let files = if has_script_flag {
+                        operands.as_slice()
+                    } else if operands.len() > 1 {
+                        &operands[1..]
+                    } else {
+                        &[]
+                    };
+                    files
+                        .iter()
                         .any(|op| operand_within_target(op, &seg_cwd, &resolved_target))
                 }
             }
