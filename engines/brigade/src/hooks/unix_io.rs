@@ -355,7 +355,7 @@ impl AnchoredDir {
                     }
                     break;
                 }
-                let name_ptr = (*entry).d_name.as_ptr();
+                let name_ptr = std::ptr::addr_of!((*entry).d_name).cast::<c_char>();
                 let cname = CStr::from_ptr(name_ptr);
                 names.push(OsStr::from_bytes(cname.to_bytes()).to_os_string());
             }
