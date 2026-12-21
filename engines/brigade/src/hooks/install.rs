@@ -139,6 +139,103 @@ fn project_scope_home_error(layout: &InstallLayout) -> Option<String> {
     None
 }
 
+const KNOWN_HARNESSES: [&str; 20] = [
+    "claude",
+    "codex",
+    "opencode",
+    "antigravity",
+    "pi",
+    "cursor",
+    "aider",
+    "goose",
+    "continue",
+    "copilot",
+    "qwen",
+    "kimi",
+    "adal",
+    "openhands",
+    "grok",
+    "amp",
+    "crush",
+    "openclaw",
+    "hermes",
+    "devin",
+];
+const KNOWN_INCLUDES: [&str; 2] = ["publisher", "repo-extras"];
+
+fn validate_string_list(obj: &Map<String, Value>, key: &str) -> Result<Vec<String>, String> {
+    match obj.get(key) {
+        None => Ok(Vec::new()),
+        Some(Value::Array(items)) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                let Some(s) = item.as_str() else {
+                    return Err(format!("ValueError: {key} must contain strings"));
+                };
+                out.push(s.to_string());
+            }
+            Ok(out)
+        }
+        Some(_) => Err(format!("ValueError: {key} must be a list")),
+    }
+}
+
+fn validate_config_number(
+    obj: &Map<String, Value>,
+    key: &str,
+    allow_zero: bool,
+) -> Result<(), String> {
+    let Some(value) = obj.get(key) else {
+        return Ok(());
+    };
+    let Some(number) = value.as_f64() else {
+        return Err(format!(
+            "ValueError: {key} must be a {} number",
+            if allow_zero {
+                "non-negative"
+            } else {
+                "positive"
+            }
+        ));
+    };
+    if !number.is_finite() || number < 0.0 || (!allow_zero && number <= 0.0) {
+        return Err(format!(
+            "ValueError: {key} must be a {} number",
+            if allow_zero {
+                "non-negative"
+            } else {
+                "positive"
+            }
+        ));
+    }
+    Ok(())
+}
+
+fn validate_run_record(value: Option<&Value>) -> Result<(), String> {
+    match value {
+        None => Ok(()),
+        Some(Value::String(mode)) if matches!(mode.as_str(), "auto" | "metadata-only" | "off") => {
+            Ok(())
+        }
+        Some(_) => Err("ValueError: run.record must be auto, metadata-only, or off".to_string()),
+    }
+}
+
+fn config_work_mode(obj: &Map<String, Value>) -> String {
+    let raw = obj
+        .get("work")
+        .and_then(Value::as_object)
+        .and_then(|w| w.get("mode"))
+        .and_then(Value::as_str);
+    match raw {
+        None => "strict".to_string(),
+        Some("strict" | "engineer" | "enforced") => "strict".to_string(),
+        Some("observe") => "observe".to_string(),
+        Some("off" | "yolo") => "off".to_string(),
+        Some(_) => "strict".to_string(),
+    }
+}
+
 /// Load `.brigade/config.json` (or legacy `.solo-mise/config.json`) with Python `load_config` parity.
 pub(crate) fn load_workspace_config(target: &Path) -> Result<Option<WorkspaceConfig>, String> {
     let candidates = [
@@ -161,35 +258,114 @@ pub(crate) fn load_workspace_config(target: &Path) -> Result<Option<WorkspaceCon
             obj.get("version")
         ));
     }
-    let depth = obj.get("depth").and_then(Value::as_str).unwrap_or("");
-    if !matches!(depth, "repo" | "workspace") {
-        return Err(format!("ValueError: unknown depth: {depth:?}"));
-    }
-    let harnesses = match obj.get("harnesses") {
-        None => Vec::new(),
-        Some(Value::Array(items)) => {
-            let mut out = Vec::with_capacity(items.len());
-            for item in items {
-                let Some(s) = item.as_str() else {
-                    return Err("ValueError: harnesses must contain strings".to_string());
-                };
-                out.push(s.to_string());
-            }
-            out
+    let depth = match obj.get("depth") {
+        None => "",
+        Some(Value::String(s)) => s.as_str(),
+        Some(other) => {
+            return Err(format!(
+                "ValueError: unknown depth: {other} (valid: ('repo', 'workspace'))"
+            ));
         }
-        Some(_) => return Err("ValueError: harnesses must be a list".to_string()),
     };
-    let work_mode = obj
-        .get("work")
-        .and_then(Value::as_object)
-        .and_then(|w| w.get("mode"))
-        .and_then(Value::as_str)
-        .filter(|m| matches!(*m, "strict" | "observe" | "off"))
-        .unwrap_or("strict")
-        .to_string();
+    if !matches!(depth, "repo" | "workspace") {
+        return Err(format!(
+            "ValueError: unknown depth: {depth:?} (valid: ('repo', 'workspace'))"
+        ));
+    }
+    let harnesses = validate_string_list(obj, "harnesses")?;
+    for harness in &harnesses {
+        if !KNOWN_HARNESSES.contains(&harness.as_str()) {
+            return Err(format!(
+                "ValueError: unknown harness: {harness:?} (valid: {:?})",
+                KNOWN_HARNESSES
+            ));
+        }
+    }
+    let includes = validate_string_list(obj, "includes")?;
+    for include in &includes {
+        if !KNOWN_INCLUDES.contains(&include.as_str()) {
+            return Err(format!(
+                "ValueError: unknown include: {include:?} (valid: {:?})",
+                KNOWN_INCLUDES
+            ));
+        }
+    }
+    match obj.get("owner") {
+        None => {}
+        Some(Value::String(owner)) => {
+            if owner != "this-repo" && !harnesses.contains(owner) {
+                return Err(format!(
+                    "ValueError: owner {owner:?} not in selected harnesses {harnesses:?}"
+                ));
+            }
+        }
+        Some(other) => {
+            return Err(format!(
+                "ValueError: owner {other} not in selected harnesses {harnesses:?}"
+            ));
+        }
+    }
+    let run = match obj.get("run") {
+        None => None,
+        Some(Value::Object(run)) => Some(run),
+        Some(_) => return Err("ValueError: run must be an object".to_string()),
+    };
+    if let Some(run) = run {
+        validate_run_record(run.get("record"))?;
+    }
+    if obj.contains_key("code_graph_delta_timeout_seconds") {
+        validate_config_number(obj, "code_graph_delta_timeout_seconds", false)?;
+    }
+    if let Some(value) = obj.get("capture_before_retry") {
+        let valid = value
+            .as_str()
+            .map(|s| {
+                matches!(
+                    s.trim().to_ascii_lowercase().as_str(),
+                    "warn" | "block" | "off"
+                )
+            })
+            .unwrap_or(false);
+        if !valid {
+            return Err(
+                "ValueError: capture_before_retry must be one of: warn, block, off".to_string(),
+            );
+        }
+    }
+    if let Some(value) = obj.get("verify_runs_keep") {
+        let valid = value.as_i64().is_some_and(|n| n >= 1) && !value.is_boolean();
+        if !valid {
+            return Err("ValueError: verify_runs_keep must be a positive integer".to_string());
+        }
+    }
+    if let Some(value) = obj.get("verify_archive_enabled") {
+        if !value.is_boolean() {
+            return Err("ValueError: verify_archive_enabled must be true or false".to_string());
+        }
+    }
+    if let Some(value) = obj.get("verify_archive_dir") {
+        let valid = value.as_str().is_some_and(|s| !s.trim().is_empty());
+        if !valid {
+            return Err("ValueError: verify_archive_dir must be a non-empty string".to_string());
+        }
+    }
+    if obj.contains_key("run_lock_wait_seconds") {
+        validate_config_number(obj, "run_lock_wait_seconds", true)?;
+    }
+    if let Some(value) = obj.get("memory_recall_target") {
+        if !value.is_null() {
+            let valid = value.as_str().is_some_and(|s| !s.trim().is_empty());
+            if !valid {
+                return Err(
+                    "ValueError: memory_recall_target must be a non-empty string when set"
+                        .to_string(),
+                );
+            }
+        }
+    }
     Ok(Some(WorkspaceConfig {
         harnesses,
-        work_mode,
+        work_mode: config_work_mode(obj),
     }))
 }
 
@@ -391,16 +567,24 @@ fn read_json_dict(path: &Path) -> Option<Map<String, Value>> {
 }
 
 fn write_text_atomic(path: &Path, data: &str) -> io::Result<()> {
+    write_text_atomic_mode(path, data, false)
+}
+
+fn write_text_atomic_mode(path: &Path, data: &str, add_exec: bool) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
     #[cfg(unix)]
-    let existing_mode: Option<u32> = {
+    let desired_mode: u32 = {
         use std::os::unix::fs::PermissionsExt;
-        fs::metadata(path)
+        let existing_mode = fs::metadata(path)
             .ok()
-            .map(|m| m.permissions().mode() & 0o777)
+            .map(|m| m.permissions().mode() & 0o777);
+        let base = existing_mode.unwrap_or(0o600);
+        if add_exec { base | 0o111 } else { base }
     };
+    #[cfg(not(unix))]
+    let _ = add_exec;
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     let file_name = path
         .file_name()
@@ -411,13 +595,12 @@ fn write_text_atomic(path: &Path, data: &str) -> io::Result<()> {
     let write_res = (|| -> io::Result<()> {
         #[cfg(unix)]
         let mut file = {
-            use std::os::unix::fs::OpenOptionsExt;
+            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
             let mut opts = fs::OpenOptions::new();
-            opts.write(true).create_new(true);
-            if let Some(mode) = existing_mode {
-                opts.mode(mode);
-            }
-            opts.open(&tmp_path)?
+            opts.write(true).create_new(true).mode(desired_mode);
+            let file = opts.open(&tmp_path)?;
+            file.set_permissions(fs::Permissions::from_mode(desired_mode))?;
+            file
         };
         #[cfg(not(unix))]
         let mut file = fs::File::create(&tmp_path)?;
@@ -429,18 +612,12 @@ fn write_text_atomic(path: &Path, data: &str) -> io::Result<()> {
         let _ = fs::remove_file(&tmp_path);
         return Err(err);
     }
-    #[cfg(unix)]
-    if let Some(mode) = existing_mode {
-        use std::os::unix::fs::PermissionsExt;
-        if let Err(err) = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(mode)) {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(err);
-        }
-    }
     if let Err(err) = fs::rename(&tmp_path, path) {
         let _ = fs::remove_file(&tmp_path);
         return Err(err);
     }
+    #[cfg(unix)]
+    crate::hooks::unix_io::fsync_directory(parent)?;
     Ok(())
 }
 
@@ -459,15 +636,7 @@ fn file_sha256(path: &Path) -> Option<String> {
 
 fn write_hook_script(path: &Path, pin: Option<&Path>) -> io::Result<String> {
     let text = hook_script_text(pin);
-    write_text_atomic(path, &text)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let meta = fs::metadata(path)?;
-        let mut perms = meta.permissions();
-        perms.set_mode(perms.mode() | 0o111);
-        fs::set_permissions(path, perms)?;
-    }
+    write_text_atomic_mode(path, &text, true)?;
     let bytes = fs::read(path)?;
     Ok(sha256_hex(&bytes))
 }
@@ -985,74 +1154,29 @@ pub fn hooks_status(target: &Path, scope: HooksScope, json_output: bool) -> Comm
     }
 }
 
-/// Remove Brigade-owned Codex observe hooks from `<target>/.codex/hooks.json` if present.
-///
-/// Mirrors `src/brigade/codex_observe_hooks.py:remove_codex_observe_hooks`.
-pub fn remove_codex_observe_hooks(target: &Path) -> Option<String> {
-    let resolved = resolved_path(target).unwrap_or_else(|| expand_user(target));
-    let codex_dir = resolved.join(".codex");
-    let hooks_path = codex_dir.join("hooks.json");
-    let meta = match fs::symlink_metadata(&hooks_path) {
-        Ok(m) => m,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return None,
-        Err(_) => {
-            return Some(
-                "unable to reconcile Codex observe hooks; check .codex/hooks.json".to_string(),
-            );
-        }
-    };
-    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > 1_048_576 {
-        return Some(
-            "unable to reconcile Codex observe hooks; check .codex/hooks.json".to_string(),
-        );
-    }
-    if fs::symlink_metadata(&codex_dir)
-        .map(|m| m.file_type().is_symlink())
-        .unwrap_or(true)
-    {
-        return Some(
-            "unable to reconcile Codex observe hooks; check .codex/hooks.json".to_string(),
-        );
-    }
-    let text = match fs::read_to_string(&hooks_path) {
-        Ok(t) => t,
-        Err(_) => {
-            return Some(
-                "unable to reconcile Codex observe hooks; check .codex/hooks.json".to_string(),
-            );
-        }
-    };
-    let doc: Value = match serde_json::from_str(&text) {
-        Ok(v) => v,
-        Err(_) => {
-            return Some(
-                "unable to reconcile Codex observe hooks; check .codex/hooks.json".to_string(),
-            );
-        }
-    };
+const CODEX_RECONCILE_ERROR: &str =
+    "unable to reconcile Codex observe hooks; check .codex/hooks.json";
+
+fn codex_cleaned_document(
+    text: &str,
+    resolved: &Path,
+) -> Result<Option<Map<String, Value>>, String> {
+    let doc: Value = serde_json::from_str(text).map_err(|_| CODEX_RECONCILE_ERROR.to_string())?;
     let Some(doc_obj) = doc.as_object() else {
-        return Some(
-            "unable to reconcile Codex observe hooks; check .codex/hooks.json".to_string(),
-        );
+        return Err(CODEX_RECONCILE_ERROR.to_string());
     };
     let Some(hooks_obj) = doc_obj.get("hooks").and_then(Value::as_object) else {
         if doc_obj.contains_key("hooks") {
-            return Some(
-                "unable to reconcile Codex observe hooks; check .codex/hooks.json".to_string(),
-            );
+            return Err(CODEX_RECONCILE_ERROR.to_string());
         }
-        return None;
+        return Ok(None);
     };
     for groups in hooks_obj.values() {
         let Some(arr) = groups.as_array() else {
-            return Some(
-                "unable to reconcile Codex observe hooks; check .codex/hooks.json".to_string(),
-            );
+            return Err(CODEX_RECONCILE_ERROR.to_string());
         };
         if arr.iter().any(|entry| !entry.is_object()) {
-            return Some(
-                "unable to reconcile Codex observe hooks; check .codex/hooks.json".to_string(),
-            );
+            return Err(CODEX_RECONCILE_ERROR.to_string());
         }
     }
 
@@ -1095,10 +1219,109 @@ pub fn remove_codex_observe_hooks(target: &Path) -> Option<String> {
         updated_hooks.insert(event.to_string(), Value::Array(cleaned));
     }
     updated_doc.insert("hooks".to_string(), Value::Object(updated_hooks));
-    if updated_doc != *doc_obj && write_json_atomic(&hooks_path, &updated_doc).is_err() {
-        return Some(
-            "unable to reconcile Codex observe hooks; check .codex/hooks.json".to_string(),
-        );
+    if updated_doc != *doc_obj {
+        Ok(Some(updated_doc))
+    } else {
+        Ok(None)
+    }
+}
+
+/// Remove Brigade-owned Codex observe hooks from `<target>/.codex/hooks.json` if present.
+///
+/// Mirrors `src/brigade/codex_observe_hooks.py:remove_codex_observe_hooks`. On Unix the
+/// directory and file are opened through held no-follow descriptors, the read is bounded
+/// to 1 MiB, and the replacement is published atomically through the held directory.
+#[cfg(unix)]
+pub fn remove_codex_observe_hooks(target: &Path) -> Option<String> {
+    use crate::hooks::unix_io::{
+        O_CLOEXEC, O_NOFOLLOW, O_NONBLOCK, O_RDONLY, open_child, open_directory_nofollow,
+        replace_file_atomic,
+    };
+    use std::io::Read;
+    use std::os::unix::fs::PermissionsExt;
+
+    let resolved = resolved_path(target).unwrap_or_else(|| expand_user(target));
+    let codex_dir = match open_directory_nofollow(&resolved.join(".codex")) {
+        Ok(dir) => dir,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return None,
+        Err(_) => return Some(CODEX_RECONCILE_ERROR.to_string()),
+    };
+    let mut file = match open_child(
+        &codex_dir,
+        "hooks.json",
+        O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC,
+        0,
+    ) {
+        Ok(file) => file,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return None,
+        Err(_) => return Some(CODEX_RECONCILE_ERROR.to_string()),
+    };
+    let meta = match file.metadata() {
+        Ok(meta) => meta,
+        Err(_) => return Some(CODEX_RECONCILE_ERROR.to_string()),
+    };
+    if !meta.is_file() || meta.len() > 1_048_576 {
+        return Some(CODEX_RECONCILE_ERROR.to_string());
+    }
+    let mut bytes = Vec::new();
+    if std::io::Read::take(&mut file, 1_048_577)
+        .read_to_end(&mut bytes)
+        .is_err()
+        || bytes.len() > 1_048_576
+    {
+        return Some(CODEX_RECONCILE_ERROR.to_string());
+    }
+    let text = match String::from_utf8(bytes) {
+        Ok(text) => text,
+        Err(_) => return Some(CODEX_RECONCILE_ERROR.to_string()),
+    };
+    let updated = match codex_cleaned_document(&text, &resolved) {
+        Ok(Some(updated)) => updated,
+        Ok(None) => return None,
+        Err(_) => return Some(CODEX_RECONCILE_ERROR.to_string()),
+    };
+    let rendered = format!(
+        "{}\n",
+        pyjson::dumps(&Value::Object(updated), Style::Indent2)
+    );
+    let mode = meta.permissions().mode() & 0o777;
+    if replace_file_atomic(&codex_dir, "hooks.json", rendered.as_bytes(), mode).is_err() {
+        return Some(CODEX_RECONCILE_ERROR.to_string());
+    }
+    None
+}
+
+/// Non-Unix fallback preserving the pathname reconciliation behavior.
+#[cfg(not(unix))]
+pub fn remove_codex_observe_hooks(target: &Path) -> Option<String> {
+    let resolved = resolved_path(target).unwrap_or_else(|| expand_user(target));
+    let codex_dir = resolved.join(".codex");
+    let hooks_path = codex_dir.join("hooks.json");
+    let meta = match fs::symlink_metadata(&hooks_path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return None,
+        Err(_) => return Some(CODEX_RECONCILE_ERROR.to_string()),
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > 1_048_576 {
+        return Some(CODEX_RECONCILE_ERROR.to_string());
+    }
+    if fs::symlink_metadata(&codex_dir)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(true)
+    {
+        return Some(CODEX_RECONCILE_ERROR.to_string());
+    }
+    let text = match fs::read_to_string(&hooks_path) {
+        Ok(t) if t.len() <= 1_048_576 => t,
+        _ => return Some(CODEX_RECONCILE_ERROR.to_string()),
+    };
+    let updated = match codex_cleaned_document(&text, &resolved) {
+        Ok(Some(updated)) => updated,
+        Ok(None) => return None,
+        Err(_) => return Some(CODEX_RECONCILE_ERROR.to_string()),
+    };
+    if write_json_atomic(&hooks_path, &updated).is_err() {
+        return Some(CODEX_RECONCILE_ERROR.to_string());
     }
     None
 }

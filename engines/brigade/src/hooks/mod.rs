@@ -11,3 +11,5 @@ pub mod package;
 pub mod paths;
 pub mod recall_audience;
 pub mod runtime;
+#[cfg(unix)]
+pub mod unix_io;

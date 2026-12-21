@@ -217,12 +217,17 @@ fn project_scope_install_status_update_uninstall_preserves_foreign_and_cleans_co
     }
 
     // Sidecar exists with expected fields
-    let sidecar: Value =
-        serde_json::from_str(&fs::read_to_string(repo.join(".brigade/claude-hooks.json")).unwrap())
-            .unwrap();
+    let sidecar_path = repo.join(".brigade/claude-hooks.json");
+    let sidecar: Value = serde_json::from_str(&fs::read_to_string(&sidecar_path).unwrap()).unwrap();
     assert_eq!(sidecar["package_id"], PACKAGE_ID);
     assert_eq!(sidecar["package_version"], PACKAGE_VERSION);
     assert_eq!(sidecar["managed_events"].as_array().unwrap().len(), 9);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&sidecar_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
 
     // Status JSON
     let st = isolated_cmd(brigade_bin(), &home)
@@ -380,8 +385,12 @@ fn user_scope_pin_validation_install_status_and_uninstall() {
     {
         use std::os::unix::fs::PermissionsExt;
         let mode = fs::metadata(&script_path).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o755);
+        assert_eq!(mode, 0o711);
     }
+
+    let user_sidecar = home.join(".claude/brigade/claude-hooks.json");
+    assert!(user_sidecar.is_file());
+    assert!(!home.join(".claude/brigade-claude-hooks.json").exists());
 
     // Status JSON reports user scope, script_present, script_current, target_pin
     let st = isolated_cmd(brigade_bin(), &home)
@@ -407,6 +416,7 @@ fn user_scope_pin_validation_install_status_and_uninstall() {
         .unwrap();
     assert!(uninst.status.success());
     assert!(!script_path.exists());
+    assert!(!user_sidecar.exists());
     assert!(!home.join(".claude/brigade-claude-hooks.json").exists());
 }
 
@@ -488,6 +498,11 @@ fn recall_audience_local_connector_and_doctor_use_temp_home_only() {
     let home = tmp.path().join("home");
     let bhome = home.join(".brigade");
     fs::create_dir_all(&home).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&home, fs::Permissions::from_mode(0o700)).unwrap();
+    }
     let _env = EnvGuard::set(&[
         ("HOME", Some(&home)),
         ("USERPROFILE", Some(&home)),
@@ -599,7 +614,7 @@ fn latch_doctor_and_hooks_installation_doctor_helpers() {
     assert!(inst.status.success());
     let ok = hooks_installation_doctor_check(&repo).unwrap();
     assert_eq!(ok.status, DoctorStatus::Ok);
-    assert!(ok.detail.contains("state=enforced; current hooks"));
+    assert!(ok.detail.contains("state=hooks-current; current hooks"));
 }
 
 #[test]
@@ -722,4 +737,163 @@ fn brigade_hook_and_work_hook_run_flag_parity_and_explicit_not_ported() {
         .unwrap();
     assert_eq!(doctor.status.code(), Some(3));
     assert!(String::from_utf8_lossy(&doctor.stderr).contains("is not ported yet"));
+}
+
+#[cfg(unix)]
+#[test]
+fn entry_parser_preserves_non_utf8_attached_target_bytes() {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
+
+    use brigade_cli::hooks::entry::parse_args;
+
+    let raw = vec![b'/', b't', b'm', b'p', b'/', 0xff, b'x'];
+    for prefix in [&b"--target="[..], &b"-t"[..]] {
+        let mut arg = prefix.to_vec();
+        arg.extend_from_slice(&raw);
+        let args = vec![
+            OsString::from("--event"),
+            OsString::from("Stop"),
+            OsString::from("--package"),
+            OsString::from(PACKAGE_REF),
+            OsString::from_vec(arg),
+        ];
+        let parsed = parse_args(&args)
+            .expect("parse should succeed")
+            .expect("not help");
+        let target = parsed.target.expect("target parsed");
+        assert_eq!(target.as_os_str().as_bytes(), raw.as_slice());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn latch_doctor_refuses_symlink_and_hardlink_session_files() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    let outside = tmp.path().join("outside.json");
+    fs::create_dir_all(&repo).unwrap();
+    let state = json!({"hook_latched": true, "hook_timeout_count": 2});
+    fs::write(&outside, serde_json::to_string(&state).unwrap()).unwrap();
+
+    // A symlinked state file is not a plain regular file and is skipped, never followed.
+    let sessions = repo.join(".brigade/work/claude-hooks/sessions");
+    fs::create_dir_all(&sessions).unwrap();
+    symlink(&outside, sessions.join("sess-deadbeef.json")).unwrap();
+    assert!(latch_doctor_check(&repo).is_none());
+
+    // Hardlinked state file has nlink > 1 and is refused as an integrity error.
+    fs::remove_file(sessions.join("sess-deadbeef.json")).unwrap();
+    fs::hard_link(&outside, sessions.join("sess-deadbeef.json")).unwrap();
+    let check = latch_doctor_check(&repo).expect("hardlink must warn");
+    assert_eq!(check.status, DoctorStatus::Warn);
+    assert!(
+        check
+            .detail
+            .contains("could not read recent Claude hook session state")
+    );
+
+    // A symlinked sidecar is refused via no-follow open rather than followed.
+    fs::remove_file(sessions.join("sess-deadbeef.json")).unwrap();
+    fs::write(
+        sessions.join("sess-deadbeef.json"),
+        serde_json::to_string(&state).unwrap(),
+    )
+    .unwrap();
+    symlink(&outside, sessions.join("sess-deadbeef.json.timeouts")).unwrap();
+    let check = latch_doctor_check(&repo).expect("symlink sidecar must warn");
+    assert_eq!(check.status, DoctorStatus::Warn);
+    assert!(
+        check
+            .detail
+            .contains("could not read recent Claude hook session state")
+    );
+
+    // A symlinked sessions directory component must be refused without following it.
+    let linked_repo = tmp.path().join("linked-repo");
+    let real_sessions = tmp.path().join("real-sessions");
+    fs::create_dir_all(linked_repo.join(".brigade/work/claude-hooks")).unwrap();
+    fs::create_dir_all(&real_sessions).unwrap();
+    fs::write(
+        real_sessions.join("sess-deadbeef.json"),
+        serde_json::to_string(&state).unwrap(),
+    )
+    .unwrap();
+    symlink(
+        &real_sessions,
+        linked_repo.join(".brigade/work/claude-hooks/sessions"),
+    )
+    .unwrap();
+    let check = latch_doctor_check(&linked_repo).expect("symlinked dir must warn");
+    assert_eq!(check.status, DoctorStatus::Warn);
+}
+
+#[test]
+fn workspace_config_validation_and_legacy_work_mode_aliases() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+
+    // Legacy yolo mode maps to off rather than strict.
+    let yolo = tmp.path().join("yolo");
+    fs::create_dir_all(yolo.join(".brigade")).unwrap();
+    fs::write(
+        yolo.join(".brigade/config.json"),
+        r#"{"version":1,"depth":"repo","harnesses":["claude"],"work":{"mode":"yolo"}}"#,
+    )
+    .unwrap();
+    let inst = isolated_cmd(brigade_bin(), &home)
+        .args(["work", "hooks", "install", "--target"])
+        .arg(&yolo)
+        .output()
+        .unwrap();
+    assert!(
+        inst.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&inst.stderr)
+    );
+    let st = isolated_cmd(brigade_bin(), &home)
+        .args(["work", "hooks", "status", "--target"])
+        .arg(&yolo)
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert!(st.status.success());
+    let payload: Value = serde_json::from_slice(&st.stdout).unwrap();
+    assert_eq!(payload["work_mode"], "off");
+
+    // Invalid fields rejected like Python load_config/Selection.validate.
+    let cases = [
+        (
+            r#"{"version":1,"depth":"repo","harnesses":["claude","bogus"]}"#,
+            "unknown harness",
+        ),
+        (
+            r#"{"version":1,"depth":"repo","harnesses":["claude"],"includes":["bogus"]}"#,
+            "unknown include",
+        ),
+        (
+            r#"{"version":1,"depth":"repo","harnesses":["claude"],"owner":"codex"}"#,
+            "not in selected harnesses",
+        ),
+        (
+            r#"{"version":1,"depth":"repo","harnesses":["claude"],"run":{"record":"bogus"}}"#,
+            "run.record must be",
+        ),
+    ];
+    for (index, (cfg, expected)) in cases.iter().enumerate() {
+        let repo = tmp.path().join(format!("bad-{index}"));
+        fs::create_dir_all(repo.join(".brigade")).unwrap();
+        fs::write(repo.join(".brigade/config.json"), cfg).unwrap();
+        let out = isolated_cmd(brigade_bin(), &home)
+            .args(["work", "hooks", "install", "--scope", "user", "--target"])
+            .arg(&repo)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2), "{cfg}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains(expected), "{cfg}: {stderr}");
+    }
 }

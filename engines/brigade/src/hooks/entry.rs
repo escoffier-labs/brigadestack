@@ -2,7 +2,7 @@
 //!
 //! Mirrors `src/brigade/claude_hooks/entry.py` without building the full clap command tree.
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -40,6 +40,14 @@ fn argparse_err(message: &str) -> CommandOutcome {
         2,
         format!("{USAGE}\nbrigade work hook-run: error: {message}"),
     )
+}
+
+/// Strip an ASCII option prefix from an `OsStr` without lossy UTF-8 conversion.
+fn strip_os_prefix(value: &OsStr, prefix: &[u8]) -> Option<OsString> {
+    let bytes = value.as_encoded_bytes();
+    let rest = bytes.strip_prefix(prefix)?;
+    // SAFETY: `prefix` is ASCII, so `rest` starts at a valid encoded-byte boundary.
+    Some(unsafe { OsString::from_encoded_bytes_unchecked(rest.to_vec()) })
 }
 
 /// Match Python `argparse`'s option-vs-value heuristic for a parser with no numeric flags:
@@ -160,15 +168,17 @@ pub fn parse_args(args: &[OsString]) -> Result<Option<ParsedHookArgs>, CommandOu
             i += 2;
             continue;
         }
-        if let Some(val) = raw.strip_prefix("--target=") {
+        if let Some(val) = strip_os_prefix(&args[i], b"--target=") {
             target = Some(PathBuf::from(val));
             i += 1;
             continue;
         }
-        if raw.starts_with("-t") && raw.len() > 2 {
-            target = Some(PathBuf::from(&raw[2..]));
-            i += 1;
-            continue;
+        if let Some(val) = strip_os_prefix(&args[i], b"-t") {
+            if !val.is_empty() {
+                target = Some(PathBuf::from(val));
+                i += 1;
+                continue;
+            }
         }
         extra.push(raw.into_owned());
         i += 1;

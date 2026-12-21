@@ -126,10 +126,15 @@ back silently.
     foreign/legacy/duplicate settings reconciliation, sidecar and user-script
     generation (`brigade-claude-work-loop@1.5.0`), `--recall-audience local|connector`
     host-bound markers, and Codex observe-hook cleanup on uninstall.
+    On Windows the Rust port keeps local recall explicitly unsupported until the
+    Windows `MachineGuid`/file-index binding is ported; connector opt-out writes
+    and removes its marker atomically.
   - `hooks::doctor` provides library helpers (`latch_doctor_check`,
     `recall_audience_doctor_check`, `hooks_installation_doctor_check`) ready for
     a future `brigade doctor` port; top-level `brigade doctor` remains
-    `NotPorted` (exit 3).
+    `NotPorted` (exit 3). `hooks_installation_doctor_check` reports hook-only
+    state (`hooks-current`) because instruction-import, skill-freshness, and
+    dormancy checks are not ported yet.
 - `work verify plan` and `work closeout` remain `NotPorted` (exit 3) because
   they depend on Python graph/session plumbing.
 - `node` does not read or print `center_url`/`center_url_status`; the fleet

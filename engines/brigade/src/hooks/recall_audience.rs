@@ -25,12 +25,14 @@ pub const OPT_OUT_FAILED: &str =
     "local recall may still be on: could not replace or remove the marker";
 pub const OUTSIDE_PROFILE: &str =
     "the Brigade home is outside the user profile, so local recall is not available on Windows";
+pub const UNSUPPORTED_PLATFORM: &str =
+    "local recall is not supported on this platform yet; recall stays on connector";
 
 const MARKER_MAX_BYTES: u64 = 4096;
 
-#[cfg(target_os = "macos")]
+#[cfg(all(unix, target_os = "macos"))]
 const MACHINE_ID_OPTIONAL: bool = true;
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(unix, not(target_os = "macos")))]
 const MACHINE_ID_OPTIONAL: bool = false;
 
 pub fn marker_path() -> PathBuf {
@@ -54,6 +56,7 @@ pub fn env_narrows() -> bool {
     false
 }
 
+#[cfg(unix)]
 fn current_host() -> String {
     #[cfg(unix)]
     {
@@ -77,6 +80,7 @@ fn current_host() -> String {
     }
 }
 
+#[cfg(unix)]
 fn current_machine_id() -> Option<String> {
     #[cfg(target_os = "macos")]
     {
@@ -104,6 +108,7 @@ fn current_machine_id() -> Option<String> {
     }
 }
 
+#[cfg(unix)]
 fn binding_value(home_identity: Option<[u64; 2]>) -> Value {
     let mid = match current_machine_id() {
         Some(v) => Value::String(v),
@@ -120,6 +125,7 @@ fn binding_value(home_identity: Option<[u64; 2]>) -> Value {
     })
 }
 
+#[cfg(unix)]
 fn validate_marker(raw: &Value, home_identity: Option<[u64; 2]>) -> Option<String> {
     let Some(obj) = raw.as_object() else {
         return Some("marker malformed or from an older Brigade".to_string());
@@ -153,6 +159,7 @@ fn connector_body() -> String {
     format!("{}\n", pyjson::dumps(&val, Style::Default))
 }
 
+#[cfg(unix)]
 fn make_marker_body(audience_value: &str, identity: Option<[u64; 2]>) -> Result<String, String> {
     if audience_value != LOCAL {
         return Ok(connector_body());
@@ -177,6 +184,9 @@ fn make_marker_body(audience_value: &str, identity: Option<[u64; 2]>) -> Result<
 #[cfg(unix)]
 mod unix_impl {
     use super::*;
+    use crate::hooks::unix_io::{
+        O_CLOEXEC, O_CREAT, O_DIRECTORY, O_NOFOLLOW, O_NONBLOCK, O_RDONLY, O_TRUNC, O_WRONLY,
+    };
     use std::ffi::{CString, c_char};
     use std::fs::{File, Permissions};
     use std::io::{self, Read, Write};
@@ -184,127 +194,6 @@ mod unix_impl {
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 
-    #[cfg(all(
-        any(target_os = "linux", target_os = "android"),
-        any(
-            target_arch = "aarch64",
-            target_arch = "arm",
-            target_arch = "powerpc",
-            target_arch = "powerpc64"
-        )
-    ))]
-    const O_NOFOLLOW: i32 = 0o100000;
-    #[cfg(all(
-        any(target_os = "linux", target_os = "android"),
-        any(
-            target_arch = "aarch64",
-            target_arch = "arm",
-            target_arch = "powerpc",
-            target_arch = "powerpc64"
-        )
-    ))]
-    const O_DIRECTORY: i32 = 0o40000;
-
-    #[cfg(all(
-        any(target_os = "linux", target_os = "android"),
-        any(
-            target_arch = "x86",
-            target_arch = "x86_64",
-            target_arch = "riscv64",
-            target_arch = "s390x",
-            target_arch = "loongarch64"
-        )
-    ))]
-    const O_NOFOLLOW: i32 = 0o400000;
-    #[cfg(all(
-        any(target_os = "linux", target_os = "android"),
-        any(
-            target_arch = "x86",
-            target_arch = "x86_64",
-            target_arch = "riscv64",
-            target_arch = "s390x",
-            target_arch = "loongarch64"
-        )
-    ))]
-    const O_DIRECTORY: i32 = 0o200000;
-
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    const O_NONBLOCK: i32 = 0o4000;
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    const O_CLOEXEC: i32 = 0o2000000;
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    const O_WRONLY: i32 = 0o1;
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    const O_CREAT: i32 = 0o100;
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    const O_TRUNC: i32 = 0o1000;
-
-    #[cfg(any(target_os = "macos", target_os = "ios"))]
-    const O_NOFOLLOW: i32 = 0x0100;
-    #[cfg(any(target_os = "macos", target_os = "ios"))]
-    const O_NONBLOCK: i32 = 0x0004;
-    #[cfg(any(target_os = "macos", target_os = "ios"))]
-    const O_DIRECTORY: i32 = 0x100000;
-    #[cfg(any(target_os = "macos", target_os = "ios"))]
-    const O_CLOEXEC: i32 = 0x1000000;
-    #[cfg(any(target_os = "macos", target_os = "ios"))]
-    const O_WRONLY: i32 = 0x0001;
-    #[cfg(any(target_os = "macos", target_os = "ios"))]
-    const O_CREAT: i32 = 0x0200;
-    #[cfg(any(target_os = "macos", target_os = "ios"))]
-    const O_TRUNC: i32 = 0x0400;
-
-    #[cfg(not(any(
-        target_os = "linux",
-        target_os = "android",
-        target_os = "macos",
-        target_os = "ios"
-    )))]
-    const O_NOFOLLOW: i32 = 0;
-    #[cfg(not(any(
-        target_os = "linux",
-        target_os = "android",
-        target_os = "macos",
-        target_os = "ios"
-    )))]
-    const O_NONBLOCK: i32 = 0;
-    #[cfg(not(any(
-        target_os = "linux",
-        target_os = "android",
-        target_os = "macos",
-        target_os = "ios"
-    )))]
-    const O_DIRECTORY: i32 = 0;
-    #[cfg(not(any(
-        target_os = "linux",
-        target_os = "android",
-        target_os = "macos",
-        target_os = "ios"
-    )))]
-    const O_CLOEXEC: i32 = 0;
-    #[cfg(not(any(
-        target_os = "linux",
-        target_os = "android",
-        target_os = "macos",
-        target_os = "ios"
-    )))]
-    const O_WRONLY: i32 = 1;
-    #[cfg(not(any(
-        target_os = "linux",
-        target_os = "android",
-        target_os = "macos",
-        target_os = "ios"
-    )))]
-    const O_CREAT: i32 = 0x40;
-    #[cfg(not(any(
-        target_os = "linux",
-        target_os = "android",
-        target_os = "macos",
-        target_os = "ios"
-    )))]
-    const O_TRUNC: i32 = 0x200;
-
-    const O_RDONLY: i32 = 0;
     const S_ISVTX: u32 = 0o1000;
 
     unsafe extern "C" {
@@ -638,6 +527,10 @@ mod unix_impl {
 mod windows_impl {
     use super::*;
     use crate::hooks::paths::operator_home;
+    use std::io::{self, Write};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static OPT_OUT_SEQ: AtomicU64 = AtomicU64::new(0);
 
     fn home_in_profile() -> bool {
         let Some(profile) = env::var_os("USERPROFILE")
@@ -656,51 +549,72 @@ mod windows_impl {
         home_real.starts_with(profile_real)
     }
 
+    /// Explicit refusal instead of misleading machine-id/wrong-host diagnostics.
+    ///
+    /// This Rust port does not yet implement Windows `MachineGuid` / file-index
+    /// identity binding, so local recall must stay refused rather than pretend a
+    /// marker was validated.
     pub fn read_problem() -> Option<String> {
         if !home_in_profile() {
             return Some(OUTSIDE_PROFILE.to_string());
         }
-        let path = marker_path();
-        let meta = match fs::symlink_metadata(&path) {
-            Ok(m) => m,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                return Some(NOT_ENABLED.to_string());
-            }
-            Err(_) => return Some("marker unreadable".to_string()),
+        Some(UNSUPPORTED_PLATFORM.to_string())
+    }
+
+    fn write_atomic(path: &Path, body: &str) -> io::Result<()> {
+        let parent = path.parent().unwrap_or_else(|| Path::new("."));
+        fs::create_dir_all(parent)?;
+        let seq = OPT_OUT_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = parent.join(format!(
+            ".{}.{}.{}.tmp",
+            path.file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| MARKER_NAME.to_string()),
+            std::process::id(),
+            seq
+        ));
+        let result = (|| -> io::Result<()> {
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp)?;
+            file.write_all(body.as_bytes())?;
+            file.sync_all()?;
+            drop(file);
+            fs::rename(&tmp, path)
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+        result
+    }
+
+    fn is_connector_marker(path: &Path) -> bool {
+        let Ok(meta) = fs::symlink_metadata(path) else {
+            return false;
         };
-        if !meta.is_file() {
-            return Some("marker is not a regular file".to_string());
+        if !meta.is_file() || meta.len() > MARKER_MAX_BYTES {
+            return false;
         }
-        if meta.len() > MARKER_MAX_BYTES {
-            return Some("marker too large".to_string());
-        }
-        let Ok(text) = fs::read_to_string(&path) else {
-            return Some("marker unreadable".to_string());
+        let Ok(text) = fs::read_to_string(path) else {
+            return false;
         };
         let Ok(val) = serde_json::from_str::<Value>(&text) else {
-            return Some("marker unreadable".to_string());
+            return false;
         };
-        validate_marker(&val, None)
+        val.get("v").and_then(Value::as_i64) == Some(MARKER_VERSION)
+            && val.get("audience").and_then(Value::as_str) == Some(CONNECTOR)
     }
 
     pub fn write_audience(audience_value: &str) -> Option<String> {
-        if audience_value == LOCAL && current_machine_id().is_none() && !MACHINE_ID_OPTIONAL {
-            return Some(NO_MACHINE_ID.to_string());
-        }
-        if audience_value == LOCAL && !home_in_profile() {
-            return Some(OUTSIDE_PROFILE.to_string());
+        if audience_value == LOCAL {
+            if !home_in_profile() {
+                return Some(OUTSIDE_PROFILE.to_string());
+            }
+            return Some(UNSUPPORTED_PLATFORM.to_string());
         }
         let path = marker_path();
-        if let Some(parent) = path.parent() {
-            if let Err(err) = fs::create_dir_all(parent) {
-                return Some(format!("cannot write {}: {err}", path.display()));
-            }
-        }
-        let body = match make_marker_body(audience_value, None) {
-            Ok(b) => b,
-            Err(refused) => return Some(refused),
-        };
-        if let Err(err) = fs::write(&path, body) {
+        if let Err(err) = write_atomic(&path, &connector_body()) {
             return Some(format!("cannot write {}: {err}", path.display()));
         }
         None
@@ -708,20 +622,11 @@ mod windows_impl {
 
     pub fn opt_out_host() -> bool {
         let path = marker_path();
-        if let Some(parent) = path.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
-        let _ = fs::write(&path, connector_body());
+        let _ = write_atomic(&path, &connector_body());
         match fs::remove_file(&path) {
             Ok(()) => true,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
-            Err(_) => fs::read_to_string(&path)
-                .ok()
-                .and_then(|t| serde_json::from_str::<Value>(&t).ok())
-                .is_some_and(|v| {
-                    v.get("v").and_then(Value::as_i64) == Some(MARKER_VERSION)
-                        && v.get("audience").and_then(Value::as_str) == Some(CONNECTOR)
-                }),
+            Err(_) => is_connector_marker(&path),
         }
     }
 }

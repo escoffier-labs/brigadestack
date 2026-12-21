@@ -8,9 +8,14 @@
 //! `brigade doctor` remains `NotPorted` (exit 3) in the Rust CLI.
 
 use std::collections::HashMap;
+use std::ffi::OsString;
+#[cfg(not(unix))]
 use std::fs;
+#[cfg(not(unix))]
 use std::io::Read;
 use std::path::Path;
+#[cfg(not(unix))]
+use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
 
 use serde_json::Value;
@@ -110,6 +115,7 @@ fn count_pending_lines(data: &[u8]) -> usize {
         .count()
 }
 
+#[cfg(not(unix))]
 fn read_bounded_regular(path: &Path, max_bytes: usize) -> Result<Option<Vec<u8>>, String> {
     let meta = match fs::symlink_metadata(path) {
         Ok(m) => m,
@@ -120,6 +126,10 @@ fn read_bounded_regular(path: &Path, max_bytes: usize) -> Result<Option<Vec<u8>>
         return Err("not a plain regular file".to_string());
     }
     let file = fs::File::open(path).map_err(|e| format!("open failed: {e}"))?;
+    let opened = file.metadata().map_err(|e| format!("fstat failed: {e}"))?;
+    if !opened.is_file() {
+        return Err("not a plain regular file".to_string());
+    }
     let mut buf = Vec::new();
     file.take(max_bytes as u64)
         .read_to_end(&mut buf)
@@ -133,12 +143,111 @@ fn non_neg_usize(val: Option<&Value>) -> usize {
         .unwrap_or(0)
 }
 
+#[cfg(unix)]
+enum SessionsView {
+    Anchored(crate::hooks::unix_io::AnchoredDir),
+}
+
+#[cfg(not(unix))]
+enum SessionsView {
+    Path(PathBuf),
+}
+
+enum SessionsLookup {
+    Missing,
+    Ready(SessionsView),
+    IntegrityError,
+}
+
+fn open_sessions_view(target: &Path) -> SessionsLookup {
+    #[cfg(unix)]
+    {
+        const COMPONENTS: &[&str] = &[".brigade", "work", "claude-hooks", "sessions"];
+        match crate::hooks::unix_io::AnchoredDir::open_chain(target, COMPONENTS) {
+            Ok(Some(dir)) => SessionsLookup::Ready(SessionsView::Anchored(dir)),
+            Ok(None) => SessionsLookup::Missing,
+            Err(_) => SessionsLookup::IntegrityError,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let mut current = target.to_path_buf();
+        for component in [".brigade", "work", "claude-hooks", "sessions"] {
+            current.push(component);
+            match fs::symlink_metadata(&current) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() || !meta.is_dir() {
+                        return SessionsLookup::IntegrityError;
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    return SessionsLookup::Missing;
+                }
+                Err(_) => return SessionsLookup::IntegrityError,
+            }
+        }
+        SessionsLookup::Ready(SessionsView::Path(current))
+    }
+}
+
+impl SessionsView {
+    fn child_names(&self, limit: usize) -> Result<Vec<OsString>, String> {
+        match self {
+            #[cfg(unix)]
+            Self::Anchored(dir) => dir.child_names(limit),
+            #[cfg(not(unix))]
+            Self::Path(dir) => {
+                let mut names = Vec::new();
+                let read_dir = fs::read_dir(dir).map_err(|e| format!("read_dir failed: {e}"))?;
+                for entry in read_dir {
+                    let entry = entry.map_err(|e| format!("read_dir failed: {e}"))?;
+                    names.push(entry.file_name());
+                    if names.len() >= limit {
+                        break;
+                    }
+                }
+                Ok(names)
+            }
+        }
+    }
+
+    fn candidate_mtime(&self, name: &str) -> Result<Option<SystemTime>, String> {
+        match self {
+            #[cfg(unix)]
+            Self::Anchored(dir) => dir.candidate_mtime(name),
+            #[cfg(not(unix))]
+            Self::Path(dir) => {
+                let path = dir.join(name);
+                let meta = match fs::symlink_metadata(&path) {
+                    Ok(m) => m,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                    Err(e) => return Err(format!("stat failed: {e}")),
+                };
+                if !meta.file_type().is_file() {
+                    return Ok(None);
+                }
+                meta.modified()
+                    .map(Some)
+                    .map_err(|e| format!("mtime failed: {e}"))
+            }
+        }
+    }
+
+    fn read_regular(&self, name: &str, max_bytes: usize) -> Result<Option<Vec<u8>>, String> {
+        match self {
+            #[cfg(unix)]
+            Self::Anchored(dir) => dir.read_regular(name, max_bytes),
+            #[cfg(not(unix))]
+            Self::Path(dir) => read_bounded_regular(&dir.join(name), max_bytes),
+        }
+    }
+}
+
 fn read_latch_summary(
-    sessions_dir: &Path,
+    view: &SessionsView,
     state_name: &str,
 ) -> Result<(bool, bool, Option<String>), String> {
-    let state_path = sessions_dir.join(state_name);
-    let state_obj = match read_bounded_regular(&state_path, STATE_MAX_BYTES)? {
+    let state_obj = match view.read_regular(state_name, STATE_MAX_BYTES)? {
         Some(bytes) => serde_json::from_slice::<Value>(&bytes)
             .ok()
             .and_then(|v| v.as_object().cloned())
@@ -146,13 +255,14 @@ fn read_latch_summary(
         None => serde_json::Map::new(),
     };
 
-    let journal_path = sessions_dir.join(format!("{state_name}.timeouts"));
-    let journal_bytes =
-        read_bounded_regular(&journal_path, TIMEOUT_JOURNAL_MAX_BYTES)?.unwrap_or_default();
+    let journal_bytes = view
+        .read_regular(&format!("{state_name}.timeouts"), TIMEOUT_JOURNAL_MAX_BYTES)?
+        .unwrap_or_default();
     let journal_lines = parse_timeout_journal_count(&journal_bytes);
 
-    let pending_path = sessions_dir.join(format!("{state_name}.timeouts.pending"));
-    let pending_bytes = read_bounded_regular(&pending_path, PENDING_MAX_BYTES)?.unwrap_or_default();
+    let pending_bytes = view
+        .read_regular(&format!("{state_name}.timeouts.pending"), PENDING_MAX_BYTES)?
+        .unwrap_or_default();
     let pending_lines = count_pending_lines(&pending_bytes);
 
     let state_count = non_neg_usize(state_obj.get("hook_timeout_count"));
@@ -182,100 +292,44 @@ fn read_latch_summary(
     Ok((latched, ended, last_step))
 }
 
-enum SessionsDirLookup {
-    Missing,
-    Ready(std::path::PathBuf),
-    IntegrityError,
-}
-
-fn validate_sessions_dir(target: &Path) -> SessionsDirLookup {
-    let mut current = target.to_path_buf();
-    for component in [".brigade", "work", "claude-hooks", "sessions"] {
-        current.push(component);
-        match fs::symlink_metadata(&current) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() || !meta.is_dir() {
-                    return SessionsDirLookup::IntegrityError;
-                }
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                return SessionsDirLookup::Missing;
-            }
-            Err(_) => return SessionsDirLookup::IntegrityError,
-        }
-    }
-    SessionsDirLookup::Ready(current)
+fn latch_warn() -> Option<DoctorCheck> {
+    Some(DoctorCheck {
+        status: DoctorStatus::Warn,
+        name: LATCH_LABEL.to_string(),
+        detail: "could not read recent Claude hook session state".to_string(),
+    })
 }
 
 /// Port of `src/brigade/claude_hooks/latch_doctor.py:check(target)`.
 pub fn latch_doctor_check(target: &Path) -> Option<DoctorCheck> {
-    let sessions_dir = match validate_sessions_dir(target) {
-        SessionsDirLookup::Missing => return None,
-        SessionsDirLookup::IntegrityError => {
-            return Some(DoctorCheck {
-                status: DoctorStatus::Warn,
-                name: LATCH_LABEL.to_string(),
-                detail: "could not read recent Claude hook session state".to_string(),
-            });
-        }
-        SessionsDirLookup::Ready(path) => path,
+    let view = match open_sessions_view(target) {
+        SessionsLookup::Missing => return None,
+        SessionsLookup::IntegrityError => return latch_warn(),
+        SessionsLookup::Ready(view) => view,
     };
 
     let threshold = SystemTime::now()
         .checked_sub(Duration::from_secs(24 * 60 * 60))
         .unwrap_or(SystemTime::UNIX_EPOCH);
 
-    let read_dir = match fs::read_dir(&sessions_dir) {
-        Ok(rd) => rd,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
-        Err(_) => {
-            return Some(DoctorCheck {
-                status: DoctorStatus::Warn,
-                name: LATCH_LABEL.to_string(),
-                detail: "could not read recent Claude hook session state".to_string(),
-            });
-        }
+    let names = match view.child_names(SCAN_LIMIT + 1) {
+        Ok(names) => names,
+        Err(_) => return latch_warn(),
     };
+    let scan_cut_short = names.len() > SCAN_LIMIT;
 
     let mut newest: HashMap<String, SystemTime> = HashMap::new();
-    let mut seen = 0usize;
-    let mut scan_cut_short = false;
-    for entry_res in read_dir {
-        seen += 1;
-        if seen > SCAN_LIMIT {
-            scan_cut_short = true;
-            break;
-        }
-        let Ok(entry) = entry_res else {
-            return Some(DoctorCheck {
-                status: DoctorStatus::Warn,
-                name: LATCH_LABEL.to_string(),
-                detail: "could not read recent Claude hook session state".to_string(),
-            });
-        };
-        let name_os = entry.file_name();
+    for name_os in names.iter().take(SCAN_LIMIT) {
         let Some(name) = name_os.to_str() else {
             continue;
         };
         let Some(state_name) = match_state_filename(name) else {
             continue;
         };
-        let meta = match fs::symlink_metadata(entry.path()) {
-            Ok(m) => m,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(_) => {
-                return Some(DoctorCheck {
-                    status: DoctorStatus::Warn,
-                    name: LATCH_LABEL.to_string(),
-                    detail: "could not read recent Claude hook session state".to_string(),
-                });
-            }
-        };
-        if !meta.file_type().is_file() {
-            continue;
-        }
-        let Ok(mtime) = meta.modified() else {
-            continue;
+        let mtime = match view.candidate_mtime(name) {
+            Ok(Some(mtime)) => mtime,
+            Ok(None) => continue,
+            Err(_) => return latch_warn(),
         };
         if mtime >= threshold {
             let entry_slot = newest.entry(state_name.to_string()).or_insert(threshold);
@@ -292,12 +346,8 @@ pub fn latch_doctor_check(target: &Path) -> Option<DoctorCheck> {
     let mut ended_unverified = 0usize;
     let mut last_step: Option<String> = None;
     for (state_name, _) in candidates.iter().take(RECENT_LIMIT) {
-        let Ok((latched, ended, step)) = read_latch_summary(&sessions_dir, state_name) else {
-            return Some(DoctorCheck {
-                status: DoctorStatus::Warn,
-                name: LATCH_LABEL.to_string(),
-                detail: "could not read recent Claude hook session state".to_string(),
-            });
+        let Ok((latched, ended, step)) = read_latch_summary(&view, state_name) else {
+            return latch_warn();
         };
         if latched {
             count += 1;
@@ -352,7 +402,9 @@ pub fn recall_audience_doctor_check(recall_active: bool) -> DoctorCheck {
 /// Structured hook installation / settings / legacy diagnostics for a Claude-wired workspace.
 ///
 /// Mirrors the hook status, error, and legacy-handler diagnostics in `src/brigade/doctor.py`
-/// (`_check_claude_work_loop`) and `src/brigade/claude_hooks/classify.py`.
+/// (`_check_claude_work_loop`), but only covers hook installation state. Instruction-import,
+/// skill freshness, and dormancy checks from `src/brigade/claude_hooks/classify.py` are not
+/// ported yet, so a current package is reported as `hooks-current` rather than `enforced`.
 pub fn hooks_installation_doctor_check(target: &Path) -> Option<DoctorCheck> {
     let resolved = resolved_path(target)?;
     let cfg = load_workspace_config(&resolved).ok()??;
@@ -402,7 +454,7 @@ pub fn hooks_installation_doctor_check(target: &Path) -> Option<DoctorCheck> {
     } else if mode != "strict" {
         mode.as_str()
     } else if current {
-        "enforced"
+        "hooks-current"
     } else if hooks
         .get("managed_events")
         .and_then(Value::as_array)
@@ -416,7 +468,7 @@ pub fn hooks_installation_doctor_check(target: &Path) -> Option<DoctorCheck> {
     let clean_unenforced = (state == "off" || state == "observe") && issues.is_empty();
     let mut status = if hook_error.is_some() {
         DoctorStatus::Fail
-    } else if state == "enforced" || clean_unenforced {
+    } else if state == "hooks-current" || clean_unenforced {
         DoctorStatus::Ok
     } else {
         DoctorStatus::Warn
