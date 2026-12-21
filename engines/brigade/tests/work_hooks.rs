@@ -897,3 +897,264 @@ fn workspace_config_validation_and_legacy_work_mode_aliases() {
         assert!(stderr.contains(expected), "{cfg}: {stderr}");
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn latch_doctor_refuses_symlinked_root_with_trailing_slash() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = TempDir::new().unwrap();
+    let real = tmp.path().join("real-repo");
+    fs::create_dir_all(real.join(".brigade/work/claude-hooks/sessions")).unwrap();
+    let link = tmp.path().join("repo-link");
+    symlink(&real, &link).unwrap();
+    let with_slash = PathBuf::from(format!("{}/", link.display()));
+    let check =
+        latch_doctor_check(&with_slash).expect("root symlink with trailing slash must warn");
+    assert_eq!(check.status, DoctorStatus::Warn);
+    assert!(
+        check
+            .detail
+            .contains("could not read recent Claude hook session state")
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn codex_cleanup_refuses_symlinks_fifo_oversized_and_preserves_mode() {
+    use std::ffi::{CString, c_char};
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    use brigade_cli::hooks::install::{CODEX_HOOK_COMMAND, remove_codex_observe_hooks};
+
+    unsafe extern "C" {
+        fn mkfifo(pathname: *const c_char, mode: u32) -> i32;
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let owned_doc = json!({
+        "hooks": {
+            "Stop": [{
+                "hooks": [
+                    {"type": "command", "command": CODEX_HOOK_COMMAND, "async": true},
+                    {"type": "command", "command": "echo foreign-codex"}
+                ]
+            }]
+        }
+    });
+
+    // Symlinked .codex directory.
+    let outside_dir = tmp.path().join("outside-codex");
+    fs::create_dir_all(&outside_dir).unwrap();
+    fs::write(outside_dir.join("hooks.json"), "{}").unwrap();
+    let symlink_dir_repo = tmp.path().join("symlink-dir-repo");
+    fs::create_dir_all(&symlink_dir_repo).unwrap();
+    symlink(&outside_dir, symlink_dir_repo.join(".codex")).unwrap();
+    assert!(remove_codex_observe_hooks(&symlink_dir_repo).is_some());
+
+    // Symlinked hooks.json.
+    let outside_file = tmp.path().join("outside-hooks.json");
+    fs::write(&outside_file, "{}").unwrap();
+    let symlink_file_repo = tmp.path().join("symlink-file-repo");
+    fs::create_dir_all(symlink_file_repo.join(".codex")).unwrap();
+    symlink(&outside_file, symlink_file_repo.join(".codex/hooks.json")).unwrap();
+    assert!(remove_codex_observe_hooks(&symlink_file_repo).is_some());
+
+    // FIFO must not block or be accepted as hooks.json.
+    let fifo_repo = tmp.path().join("fifo-repo");
+    fs::create_dir_all(fifo_repo.join(".codex")).unwrap();
+    let fifo_path = fifo_repo.join(".codex/hooks.json");
+    let c_path = CString::new(fifo_path.as_os_str().as_bytes()).unwrap();
+    assert_eq!(unsafe { mkfifo(c_path.as_ptr(), 0o600) }, 0);
+    assert!(remove_codex_observe_hooks(&fifo_repo).is_some());
+
+    // Oversized hooks.json (> 1 MiB) is refused without unbounded read.
+    let big_repo = tmp.path().join("big-repo");
+    fs::create_dir_all(big_repo.join(".codex")).unwrap();
+    let mut big = String::from("{\"hooks\":{},\"pad\":\"");
+    big.push_str(&"x".repeat(1_048_577));
+    big.push_str("\"}");
+    fs::write(big_repo.join(".codex/hooks.json"), big).unwrap();
+    assert!(remove_codex_observe_hooks(&big_repo).is_some());
+
+    // Existing custom mode is preserved on atomic replacement.
+    let mode_repo = tmp.path().join("mode-repo");
+    fs::create_dir_all(mode_repo.join(".codex")).unwrap();
+    let hooks_path = mode_repo.join(".codex/hooks.json");
+    fs::write(
+        &hooks_path,
+        serde_json::to_string_pretty(&owned_doc).unwrap(),
+    )
+    .unwrap();
+    fs::set_permissions(&hooks_path, fs::Permissions::from_mode(0o640)).unwrap();
+    assert_eq!(remove_codex_observe_hooks(&mode_repo), None);
+    assert_eq!(
+        fs::metadata(&hooks_path).unwrap().permissions().mode() & 0o777,
+        0o640
+    );
+    let cleaned: Value = serde_json::from_str(&fs::read_to_string(&hooks_path).unwrap()).unwrap();
+    let handlers = cleaned["hooks"]["Stop"][0]["hooks"].as_array().unwrap();
+    assert_eq!(handlers.len(), 1);
+    assert_eq!(handlers[0]["command"], "echo foreign-codex");
+}
+
+#[test]
+fn workspace_config_scalar_validation_and_strict_mode_aliases() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+
+    let invalid_cases = [
+        (
+            r#"{"version":1,"depth":"repo","harnesses":["claude"],"code_graph_delta_timeout_seconds":0}"#,
+            "code_graph_delta_timeout_seconds must be a positive number",
+        ),
+        (
+            r#"{"version":1,"depth":"repo","harnesses":["claude"],"capture_before_retry":"bogus"}"#,
+            "capture_before_retry must be one of",
+        ),
+        (
+            r#"{"version":1,"depth":"repo","harnesses":["claude"],"verify_runs_keep":0}"#,
+            "verify_runs_keep must be a positive integer",
+        ),
+        (
+            r#"{"version":1,"depth":"repo","harnesses":["claude"],"verify_runs_keep":true}"#,
+            "verify_runs_keep must be a positive integer",
+        ),
+        (
+            r#"{"version":1,"depth":"repo","harnesses":["claude"],"verify_runs_keep":1.0}"#,
+            "verify_runs_keep must be a positive integer",
+        ),
+        (
+            r#"{"version":1,"depth":"repo","harnesses":["claude"],"verify_archive_enabled":"yes"}"#,
+            "verify_archive_enabled must be true or false",
+        ),
+        (
+            r#"{"version":1,"depth":"repo","harnesses":["claude"],"verify_archive_dir":" "}"#,
+            "verify_archive_dir must be a non-empty string",
+        ),
+        (
+            r#"{"version":1,"depth":"repo","harnesses":["claude"],"run_lock_wait_seconds":-1}"#,
+            "run_lock_wait_seconds must be a non-negative number",
+        ),
+        (
+            r#"{"version":1,"depth":"repo","harnesses":["claude"],"memory_recall_target":""}"#,
+            "memory_recall_target must be a non-empty string when set",
+        ),
+        (
+            r#"{"version":1,"depth":"repo","harnesses":["claude"],"run":[]}"#,
+            "run must be an object",
+        ),
+        (
+            r#"{"version":1,"depth":5,"harnesses":["claude"]}"#,
+            "unknown depth",
+        ),
+        (
+            r#"{"version":1,"depth":"repo","harnesses":["claude"],"owner":5}"#,
+            "not in selected harnesses",
+        ),
+        (
+            r#"{"version":1,"depth":"repo","harnesses":["claude"],"includes":"bogus"}"#,
+            "includes must be a list",
+        ),
+    ];
+    for (index, (cfg, expected)) in invalid_cases.iter().enumerate() {
+        let repo = tmp.path().join(format!("scalar-bad-{index}"));
+        fs::create_dir_all(repo.join(".brigade")).unwrap();
+        fs::write(repo.join(".brigade/config.json"), cfg).unwrap();
+        let out = isolated_cmd(brigade_bin(), &home)
+            .args(["work", "hooks", "install", "--scope", "user", "--target"])
+            .arg(&repo)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2), "{cfg}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains(expected), "{cfg}: {stderr}");
+    }
+
+    for (index, mode) in ["engineer", "enforced", "bogus"].iter().enumerate() {
+        let repo = tmp.path().join(format!("strict-alias-{index}"));
+        fs::create_dir_all(repo.join(".brigade")).unwrap();
+        fs::write(
+            repo.join(".brigade/config.json"),
+            format!(
+                r#"{{"version":1,"depth":"repo","harnesses":["claude"],"work":{{"mode":"{mode}"}}}}"#
+            ),
+        )
+        .unwrap();
+        let inst = isolated_cmd(brigade_bin(), &home)
+            .args(["work", "hooks", "install", "--target"])
+            .arg(&repo)
+            .output()
+            .unwrap();
+        assert!(
+            inst.status.success(),
+            "{mode}: {}",
+            String::from_utf8_lossy(&inst.stderr)
+        );
+        let st = isolated_cmd(brigade_bin(), &home)
+            .args(["work", "hooks", "status", "--target"])
+            .arg(&repo)
+            .arg("--json")
+            .output()
+            .unwrap();
+        assert!(st.status.success());
+        let payload: Value = serde_json::from_slice(&st.stdout).unwrap();
+        assert!(
+            payload.get("work_mode").is_none(),
+            "{mode} should resolve strict: {payload}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn atomic_writes_preserve_custom_modes_and_scripts_gain_exec_bits() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(home.join(".claude/hooks")).unwrap();
+    fs::create_dir_all(repo.join(".claude")).unwrap();
+    let settings = repo.join(".claude/settings.json");
+    fs::write(&settings, "{}").unwrap();
+    fs::set_permissions(&settings, fs::Permissions::from_mode(0o640)).unwrap();
+
+    let inst = isolated_cmd(brigade_bin(), &home)
+        .args(["work", "hooks", "install", "--target"])
+        .arg(&repo)
+        .output()
+        .unwrap();
+    assert!(
+        inst.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&inst.stderr)
+    );
+    assert_eq!(
+        fs::metadata(&settings).unwrap().permissions().mode() & 0o777,
+        0o640
+    );
+
+    let wired = tmp.path().join("wired");
+    fs::create_dir_all(&wired).unwrap();
+    write_claude_workspace_config(&wired, &["claude"]);
+    let script = home.join(".claude/hooks").join(HOOK_SCRIPT_NAME);
+    fs::write(&script, "old").unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o640)).unwrap();
+    let user_inst = isolated_cmd(brigade_bin(), &home)
+        .args(["work", "hooks", "install", "--scope", "user", "--target"])
+        .arg(&wired)
+        .output()
+        .unwrap();
+    assert!(
+        user_inst.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&user_inst.stderr)
+    );
+    assert_eq!(
+        fs::metadata(&script).unwrap().permissions().mode() & 0o777,
+        0o751
+    );
+}

@@ -701,6 +701,11 @@ pub fn doctor_check(recall_active: bool) -> (String, String, String) {
                 "{NOT_ENABLED}, so recall withholds private-class text; run `{OPT_IN_COMMAND}`"
             ),
         ),
+        Some(ref problem) if problem == UNSUPPORTED_PLATFORM => (
+            if recall_active { "warn" } else { "info" }.to_string(),
+            name,
+            format!("{problem} ({})", marker_path().display()),
+        ),
         Some(problem) => (
             "warn".to_string(),
             name,

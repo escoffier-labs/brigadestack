@@ -571,21 +571,23 @@ fn write_text_atomic(path: &Path, data: &str) -> io::Result<()> {
 }
 
 fn write_text_atomic_mode(path: &Path, data: &str, add_exec: bool) -> io::Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
     #[cfg(unix)]
     let desired_mode: u32 = {
         use std::os::unix::fs::PermissionsExt;
-        let existing_mode = fs::metadata(path)
+        let existing_mode = fs::symlink_metadata(path)
             .ok()
+            .filter(|m| m.file_type().is_file())
             .map(|m| m.permissions().mode() & 0o777);
         let base = existing_mode.unwrap_or(0o600);
         if add_exec { base | 0o111 } else { base }
     };
     #[cfg(not(unix))]
     let _ = add_exec;
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
     let file_name = path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -1294,6 +1296,8 @@ pub fn remove_codex_observe_hooks(target: &Path) -> Option<String> {
 /// Non-Unix fallback preserving the pathname reconciliation behavior.
 #[cfg(not(unix))]
 pub fn remove_codex_observe_hooks(target: &Path) -> Option<String> {
+    use std::io::Read;
+
     let resolved = resolved_path(target).unwrap_or_else(|| expand_user(target));
     let codex_dir = resolved.join(".codex");
     let hooks_path = codex_dir.join("hooks.json");
@@ -1311,9 +1315,26 @@ pub fn remove_codex_observe_hooks(target: &Path) -> Option<String> {
     {
         return Some(CODEX_RECONCILE_ERROR.to_string());
     }
-    let text = match fs::read_to_string(&hooks_path) {
-        Ok(t) if t.len() <= 1_048_576 => t,
+    let mut file = match fs::File::open(&hooks_path) {
+        Ok(file) => file,
+        Err(_) => return Some(CODEX_RECONCILE_ERROR.to_string()),
+    };
+    let opened = match file.metadata() {
+        Ok(meta) if meta.is_file() && meta.len() <= 1_048_576 => meta,
         _ => return Some(CODEX_RECONCILE_ERROR.to_string()),
+    };
+    let _ = opened;
+    let mut bytes = Vec::new();
+    if std::io::Read::take(&mut file, 1_048_577)
+        .read_to_end(&mut bytes)
+        .is_err()
+        || bytes.len() > 1_048_576
+    {
+        return Some(CODEX_RECONCILE_ERROR.to_string());
+    }
+    let text = match String::from_utf8(bytes) {
+        Ok(text) => text,
+        Err(_) => return Some(CODEX_RECONCILE_ERROR.to_string()),
     };
     let updated = match codex_cleaned_document(&text, &resolved) {
         Ok(Some(updated)) => updated,

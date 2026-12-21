@@ -14,18 +14,16 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::SystemTime;
 
-#[cfg(not(any(
-    target_os = "linux",
+#[cfg(any(
     target_os = "android",
-    target_os = "macos",
-    target_os = "ios"
-)))]
+    not(any(target_os = "linux", target_os = "macos", target_os = "ios"))
+))]
 compile_error!(
-    "hook Unix I/O flags are only verified for Linux, Android, macOS, and iOS; add verified constants before building here"
+    "hook Unix I/O flags are only verified for Linux (supported arches), macOS, and iOS; add verified constants before building on Android or other Unix targets"
 );
 
 #[cfg(all(
-    any(target_os = "linux", target_os = "android"),
+    target_os = "linux",
     not(any(
         target_arch = "x86",
         target_arch = "x86_64",
@@ -43,7 +41,7 @@ compile_error!(
 );
 
 #[cfg(all(
-    any(target_os = "linux", target_os = "android"),
+    target_os = "linux",
     any(
         target_arch = "aarch64",
         target_arch = "arm",
@@ -53,7 +51,7 @@ compile_error!(
 ))]
 pub const O_NOFOLLOW: i32 = 0o100000;
 #[cfg(all(
-    any(target_os = "linux", target_os = "android"),
+    target_os = "linux",
     any(
         target_arch = "aarch64",
         target_arch = "arm",
@@ -64,7 +62,7 @@ pub const O_NOFOLLOW: i32 = 0o100000;
 pub const O_DIRECTORY: i32 = 0o40000;
 
 #[cfg(all(
-    any(target_os = "linux", target_os = "android"),
+    target_os = "linux",
     any(
         target_arch = "x86",
         target_arch = "x86_64",
@@ -75,7 +73,7 @@ pub const O_DIRECTORY: i32 = 0o40000;
 ))]
 pub const O_NOFOLLOW: i32 = 0o400000;
 #[cfg(all(
-    any(target_os = "linux", target_os = "android"),
+    target_os = "linux",
     any(
         target_arch = "x86",
         target_arch = "x86_64",
@@ -86,17 +84,17 @@ pub const O_NOFOLLOW: i32 = 0o400000;
 ))]
 pub const O_DIRECTORY: i32 = 0o200000;
 
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(target_os = "linux")]
 pub const O_NONBLOCK: i32 = 0o4000;
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(target_os = "linux")]
 pub const O_CLOEXEC: i32 = 0o2000000;
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(target_os = "linux")]
 pub const O_WRONLY: i32 = 0o1;
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(target_os = "linux")]
 pub const O_CREAT: i32 = 0o100;
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(target_os = "linux")]
 pub const O_EXCL: i32 = 0o200;
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(target_os = "linux")]
 pub const O_TRUNC: i32 = 0o1000;
 
 #[cfg(any(target_os = "macos", target_os = "ios"))]
@@ -116,15 +114,33 @@ pub const O_EXCL: i32 = 0x0800;
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 pub const O_TRUNC: i32 = 0x0400;
 
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(target_os = "linux")]
 pub const O_RDONLY: i32 = 0;
+#[cfg(target_os = "linux")]
+const O_PATH: i32 = 0o10000000;
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 pub const O_RDONLY: i32 = 0;
 
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(target_os = "linux")]
 const ELOOP: i32 = 40;
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 const ELOOP: i32 = 62;
+#[cfg(target_os = "linux")]
+const ENXIO: i32 = 6;
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+const ENXIO: i32 = 6;
+#[cfg(target_os = "linux")]
+const EOPNOTSUPP: i32 = 95;
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+const EOPNOTSUPP: i32 = 45;
+#[cfg(target_os = "linux")]
+const EISDIR: i32 = 21;
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+const EISDIR: i32 = 21;
+#[cfg(target_os = "linux")]
+const ENOTDIR: i32 = 20;
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+const ENOTDIR: i32 = 20;
 
 static REPLACE_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -142,7 +158,7 @@ unsafe extern "C" {
     fn close(fd: i32) -> i32;
 }
 
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(target_os = "linux")]
 #[repr(C)]
 struct Dirent {
     d_ino: u64,
@@ -163,7 +179,7 @@ struct Dirent {
     d_name: [c_char; 1024],
 }
 
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(target_os = "linux")]
 unsafe extern "C" {
     fn readdir64(dirp: *mut c_void) -> *mut Dirent;
     fn __errno_location() -> *mut i32;
@@ -171,12 +187,16 @@ unsafe extern "C" {
 
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 unsafe extern "C" {
+    #[cfg_attr(
+        all(target_os = "macos", target_arch = "x86_64"),
+        link_name = "readdir$INODE64"
+    )]
     fn readdir(dirp: *mut c_void) -> *mut Dirent;
     fn __error() -> *mut i32;
 }
 
 unsafe fn next_dir_entry(dirp: *mut c_void) -> *mut Dirent {
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[cfg(target_os = "linux")]
     unsafe {
         readdir64(dirp)
     }
@@ -202,12 +222,23 @@ pub fn open_child(dir: &File, name: &str, flags: i32, mode: u32) -> io::Result<F
     unsafe { cvt_fd(fd) }
 }
 
+/// Strip trailing `/` separators so POSIX path resolution cannot force-deref a
+/// symlink via a trailing slash; keep the filesystem root `/`.
+fn strip_trailing_slashes(path: &Path) -> PathBuf {
+    let mut bytes = path.as_os_str().as_bytes().to_vec();
+    while bytes.len() > 1 && bytes.last() == Some(&b'/') {
+        bytes.pop();
+    }
+    PathBuf::from(OsStr::from_bytes(&bytes).to_os_string())
+}
+
 /// Open a directory path without following a final symlink.
 pub fn open_directory_nofollow(path: &Path) -> io::Result<File> {
+    let normalized = strip_trailing_slashes(path);
     let mut opts = fs::OpenOptions::new();
     opts.read(true)
         .custom_flags(O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-    opts.open(path)
+    opts.open(normalized)
 }
 
 fn dev_ino(meta: &fs::Metadata) -> (u64, u64) {
@@ -215,7 +246,7 @@ fn dev_ino(meta: &fs::Metadata) -> (u64, u64) {
 }
 
 fn errno_ptr() -> *mut i32 {
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[cfg(target_os = "linux")]
     unsafe {
         __errno_location()
     }
@@ -240,7 +271,8 @@ impl AnchoredDir {
         root_path: &Path,
         components: &'static [&'static str],
     ) -> Result<Option<Self>, String> {
-        let root = match open_directory_nofollow(root_path) {
+        let root_path = strip_trailing_slashes(root_path);
+        let root = match open_directory_nofollow(&root_path) {
             Ok(file) => file,
             Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(err) => return Err(format!("could not open target directory: {err}")),
@@ -262,7 +294,7 @@ impl AnchoredDir {
             parent = chain.last().expect("just pushed");
         }
         let anchored = Self {
-            root_path: root_path.to_path_buf(),
+            root_path,
             root,
             components,
             chain,
@@ -410,19 +442,29 @@ impl AnchoredDir {
         Ok(Some(buf))
     }
 
-    /// Return a child file's mtime only when its held descriptor is a regular file.
+    /// Return a child file's mtime only when it is a regular file.
+    ///
+    /// Linux uses `O_PATH | O_NOFOLLOW` so special files are never opened for
+    /// read and unreadable regular files still yield fstat metadata. Other
+    /// Unix targets fall back to a non-blocking no-follow open and skip entries
+    /// whose type cannot be opened safely.
     pub fn candidate_mtime(&self, name: &str) -> Result<Option<SystemTime>, String> {
         validate_child_name(name)?;
         let leaf = self.leaf();
-        let file = match open_child(
-            leaf,
-            name,
-            O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC,
-            0,
-        ) {
+        #[cfg(target_os = "linux")]
+        const CANDIDATE_FLAGS: i32 = O_PATH | O_NOFOLLOW | O_CLOEXEC;
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        const CANDIDATE_FLAGS: i32 = O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC;
+        let file = match open_child(leaf, name, CANDIDATE_FLAGS, 0) {
             Ok(file) => file,
             Err(err)
-                if err.kind() == io::ErrorKind::NotFound || err.raw_os_error() == Some(ELOOP) =>
+                if err.kind() == io::ErrorKind::NotFound
+                    || err.raw_os_error() == Some(ELOOP)
+                    || matches!(
+                        err.raw_os_error(),
+                        Some(code)
+                            if code == ENXIO || code == EOPNOTSUPP || code == EISDIR || code == ENOTDIR
+                    ) =>
             {
                 return Ok(None);
             }
@@ -493,6 +535,7 @@ pub fn replace_file_atomic(dir: &File, name: &str, data: &[u8], mode: u32) -> io
         }
         return Err(err);
     }
+    dir.sync_all()?;
     Ok(())
 }
 
