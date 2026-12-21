@@ -1067,16 +1067,25 @@ fn is_confident_bash_write_depth(command: &str, cwd: &Path, target: &Path, depth
                 if !format || dry {
                     false
                 } else {
-                    let operands: Vec<&str> = args[1..]
-                        .iter()
-                        .map(String::as_str)
-                        .filter(|a| !a.starts_with('-'))
-                        .collect();
+                    let (operands, _) = collect_operands(
+                        &args[1..],
+                        &[
+                            "--config",
+                            "--line-length",
+                            "--target-version",
+                            "--stdin-filename",
+                            "--range",
+                            "--cache-dir",
+                            "--exclude",
+                            "--extension",
+                        ],
+                    );
                     if operands.is_empty() {
                         path_is_within(&seg_cwd, &resolved_target)
                     } else {
                         operands
                             .into_iter()
+                            .filter(|op| *op != "-")
                             .any(|op| operand_within_target(op, &seg_cwd, &resolved_target))
                     }
                 }
