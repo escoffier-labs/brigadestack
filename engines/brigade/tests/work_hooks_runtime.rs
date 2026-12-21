@@ -2464,6 +2464,7 @@ fn review_regression_write_detect_env_subshell_flags_mktemp_sed_ruff() {
     ));
 
     // 4. Bare `mktemp -d` writes to $TMPDIR or /tmp, not the workspace.
+    // Grouped `-dp .`, dry-run `-u`/`--dry-run`, and templates escaping `-p .` are handled accurately.
     assert!(!is_confident_bash_write("mktemp -d", &repo, &repo));
     assert!(!is_confident_bash_write("mktemp", &repo, &repo));
     assert!(is_confident_bash_write(
@@ -2471,9 +2472,31 @@ fn review_regression_write_detect_env_subshell_flags_mktemp_sed_ruff() {
         &repo,
         &repo
     ));
+    assert!(is_confident_bash_write("mktemp -dp .", &repo, &repo));
+    assert!(!is_confident_bash_write(
+        "mktemp --dry-run -p .",
+        &repo,
+        &repo
+    ));
+    assert!(!is_confident_bash_write("mktemp -du -p .", &repo, &repo));
+    assert!(!is_confident_bash_write(
+        &format!("mktemp -p . {o}/tmp.XXXXXX"),
+        &repo,
+        &repo
+    ));
+    assert!(!is_confident_bash_write(
+        "mktemp -p . ../outside/tmp.XXXXXX",
+        &repo,
+        &repo
+    ));
+    assert!(is_confident_bash_write(
+        "mktemp -p . sub.XXXXXX",
+        &repo,
+        &repo
+    ));
     assert!(is_confident_bash_write("mktemp ./tmp.XXXXXX", &repo, &repo));
 
-    // 5. `sed -i -e` checks input file operands rather than blindly assuming cwd.
+    // 5. `sed -i -e` and grouped `sed -i -ne` check input file operands rather than blindly assuming cwd.
     assert!(!is_confident_bash_write(
         &format!("sed -i -e 's/a/b/' {o}/file.txt"),
         &repo,
@@ -2481,6 +2504,16 @@ fn review_regression_write_detect_env_subshell_flags_mktemp_sed_ruff() {
     ));
     assert!(is_confident_bash_write(
         "sed -i -e 's/a/b/' local.txt",
+        &repo,
+        &repo
+    ));
+    assert!(is_confident_bash_write(
+        "sed -i -ne 's/a/b/' local.txt",
+        &repo,
+        &repo
+    ));
+    assert!(!is_confident_bash_write(
+        &format!("sed -i -ne 's/a/b/' {o}/file.txt"),
         &repo,
         &repo
     ));
