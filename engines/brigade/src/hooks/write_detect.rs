@@ -1029,22 +1029,50 @@ fn is_confident_bash_write_depth(command: &str, cwd: &Path, target: &Path, depth
                     .any(|op| operand_within_target(op, &seg_cwd, &resolved_target))
             }
             "sed" => {
-                let has_inplace = args.iter().any(|a| {
-                    a == "-i"
-                        || (a.starts_with("-i") && a.len() > 2)
-                        || a == "--in-place"
-                        || a.starts_with("--in-place=")
-                });
+                let mut has_inplace = false;
+                let mut has_script_flag = false;
+                let mut i = 0usize;
+                while i < args.len() {
+                    let arg = args[i].as_str();
+                    if arg == "--" {
+                        break;
+                    }
+                    if arg == "--in-place" || arg.starts_with("--in-place=") {
+                        has_inplace = true;
+                    } else if arg == "--expression" || arg == "--file" {
+                        has_script_flag = true;
+                        i += 2;
+                        continue;
+                    } else if arg.starts_with("--expression=") || arg.starts_with("--file=") {
+                        has_script_flag = true;
+                    } else if arg.starts_with('-') && !arg.starts_with("--") && arg.len() > 1 {
+                        let letters = &arg[1..];
+                        let mut consumed_next = false;
+                        for (pos, ch) in letters.char_indices() {
+                            let rest = &letters[pos + ch.len_utf8()..];
+                            match ch {
+                                'i' => {
+                                    has_inplace = true;
+                                    break;
+                                }
+                                'e' | 'f' => {
+                                    has_script_flag = true;
+                                    if rest.is_empty() {
+                                        consumed_next = true;
+                                    }
+                                    break;
+                                }
+                                _ => {}
+                            }
+                        }
+                        i += if consumed_next { 2 } else { 1 };
+                        continue;
+                    }
+                    i += 1;
+                }
                 if !has_inplace {
                     false
                 } else {
-                    let has_script_flag = args.iter().any(|a| {
-                        matches!(a.as_str(), "-e" | "-f" | "--expression" | "--file")
-                            || (a.starts_with("-e") && a.len() > 2)
-                            || (a.starts_with("-f") && a.len() > 2)
-                            || a.starts_with("--expression=")
-                            || a.starts_with("--file=")
-                    });
                     let (operands, _) =
                         collect_operands(args, &["-e", "-f", "--expression", "--file"]);
                     let files = if has_script_flag {
