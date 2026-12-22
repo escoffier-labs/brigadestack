@@ -1,7 +1,7 @@
 //! `brigade work` CLI wiring over `brigade-work` and `brigade-verify-engine`.
 //!
 //! Implemented subcommands: `tasks`, `ready`, `next`, `claim`, `release`,
-//! `reassign`, `brief`, `mode`, and `verify` (`required`, `runs`, `show`, `push-check`). Every other
+//! `reassign`, `brief`, `status`, `resume`, `mode`, `rails`, `hooks`, and `verify` (`required`, `runs`, `show`, `push-check`). Every other
 //! subcommand stays on the explicit `NotPorted` path (exit 3).
 
 use std::ffi::OsString;
@@ -20,6 +20,9 @@ use clap::{Args, Subcommand};
 use crate::CommandOutcome;
 use crate::commands::work_hooks::{self, WorkHooksArgs};
 use crate::commands::work_mode::{self, WorkModeArgs};
+use crate::commands::work_rails::{self, WorkRailsArgs};
+use crate::commands::work_resume::{self, WorkResumeArgs};
+use crate::commands::work_status::{self, WorkStatusArgs};
 use crate::commands::work_verify::{self, WorkVerifyArgs};
 use crate::commands::{expand_user, not_ported_subcommand, short_text};
 use crate::hooks::entry as hooks_entry;
@@ -52,6 +55,12 @@ pub enum WorkCommand {
     Hooks(WorkHooksArgs),
     /// Show or set the work-loop mode: strict, observe or off.
     Mode(WorkModeArgs),
+    /// Show or switch safety rails (content guard and pre-push scanning); independent of the mode.
+    Rails(WorkRailsArgs),
+    /// Show current repo, task, session and dogfood work state.
+    Status(WorkStatusArgs),
+    /// Show the current work handoff point and next command.
+    Resume(WorkResumeArgs),
     /// Run a managed Claude hook event (SessionStart, UserPromptSubmit, Stop; others NotPorted exit 3).
     #[command(name = "hook-run", disable_help_flag = true)]
     HookRun(WorkHookRunArgs),
@@ -215,6 +224,9 @@ pub fn dispatch(args: &WorkArgs) -> CommandOutcome {
         WorkCommand::Verify(a) => work_verify::dispatch(a),
         WorkCommand::Hooks(a) => work_hooks::dispatch(a),
         WorkCommand::Mode(a) => work_mode::dispatch(a),
+        WorkCommand::Rails(a) => work_rails::dispatch(a),
+        WorkCommand::Status(a) => work_status::dispatch(a),
+        WorkCommand::Resume(a) => work_resume::dispatch(a),
         WorkCommand::HookRun(raw) => hooks_entry::run_argv(&raw.args),
         WorkCommand::Unported(rest) => not_ported_subcommand("work", rest),
     }
@@ -224,7 +236,7 @@ fn open_workspace(target: &Path) -> Result<Workspace, WorkError> {
     Workspace::open(expand_user(target))
 }
 
-fn emit_work_error(err: &WorkError, json_output: bool) -> CommandOutcome {
+pub(super) fn emit_work_error(err: &WorkError, json_output: bool) -> CommandOutcome {
     let code = u8::try_from(err.exit_code).unwrap_or(1);
     if json_output && err.kind != ErrorKind::InvalidTarget {
         return CommandOutcome {

@@ -6,7 +6,7 @@
 //! those keys are not produced here (see the crate README).
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::claims::{ClaimRecord, StaleClaim, claim_record, list_claimed_tasks, list_stale_claims};
 use crate::clock::Timestamp;
@@ -197,7 +197,8 @@ impl Brief {
     }
 }
 
-fn read_session(dir: &Path) -> Option<Value> {
+/// `helpers._read_session`: the `session.json` object in `dir`, when readable.
+pub fn read_session(dir: &Path) -> Option<Value> {
     read_json_object(&dir.join("session.json"))
 }
 
@@ -214,7 +215,7 @@ fn or_null(value: Option<&Value>) -> Value {
 }
 
 /// `helpers._session_info`.
-fn session_info(path: &Path, payload: &Value) -> Value {
+pub fn session_info(path: &Path, payload: &Value) -> Value {
     let snapshot = snapshot(payload);
     let git = snapshot
         .and_then(|snapshot| snapshot.get("git"))
@@ -264,12 +265,13 @@ fn session_info(path: &Path, payload: &Value) -> Value {
 }
 
 /// `helpers._collect_sessions`: readable sessions newest first, and how many
-/// session directories were unreadable.
-fn collect_sessions(workspace: &Workspace) -> (Vec<Value>, usize) {
-    let mut sessions: Vec<(String, Value)> = Vec::new();
+/// session directories were unreadable. A work root that cannot be listed counts as one.
+pub fn collect_sessions(workspace: &Workspace) -> (Vec<(PathBuf, Value)>, usize) {
+    let mut sessions: Vec<(String, PathBuf, Value)> = Vec::new();
     let mut skipped = 0;
-    let Ok(entries) = fs::read_dir(workspace.work_root()) else {
-        return (Vec::new(), 0);
+    let root = workspace.work_root();
+    let Ok(entries) = fs::read_dir(&root) else {
+        return (Vec::new(), usize::from(root.is_dir()));
     };
     for entry in entries.flatten() {
         let path = entry.path();
@@ -286,18 +288,16 @@ fn collect_sessions(workspace: &Workspace) -> (Vec<Value>, usize) {
             .filter_map(|key| payload.get(key))
             .find(|value| value.is_truthy())
             .map_or(name, Value::py_str);
-        sessions.push((key, session_info(&path, &payload)));
+        sessions.push((key, path, payload));
     }
     // Python sorts on the key alone and directory order is arbitrary there; the
     // path tie-break only makes equal keys deterministic.
-    sessions.sort_by(|a, b| {
-        b.0.cmp(&a.0).then_with(|| {
-            let path = |info: &Value| info.get("path").map(Value::py_str).unwrap_or_default();
-            path(&b.1).cmp(&path(&a.1))
-        })
-    });
+    sessions.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
     (
-        sessions.into_iter().map(|(_, info)| info).collect(),
+        sessions
+            .into_iter()
+            .map(|(_, path, payload)| (path, payload))
+            .collect(),
         skipped,
     )
 }
@@ -431,8 +431,14 @@ pub fn build_brief(workspace: &Workspace, args: &BriefArgs) -> Result<Brief> {
     Ok(Brief {
         target,
         active_session,
-        latest_session: sessions.first().cloned(),
-        recent_sessions: sessions.into_iter().take(args.limit).collect(),
+        latest_session: sessions
+            .first()
+            .map(|(path, payload)| session_info(path, payload)),
+        recent_sessions: sessions
+            .iter()
+            .take(args.limit)
+            .map(|(path, payload)| session_info(path, payload))
+            .collect(),
         skipped_sessions,
         tasks_path: workspace.tasks_path().display().to_string(),
         pending_tasks: pending.into_iter().cloned().collect(),

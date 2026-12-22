@@ -1849,7 +1849,7 @@ fn default_search_path() -> OsString {
     }
 }
 
-fn which_executable(name: &str, path_override: Option<&OsStr>) -> Option<PathBuf> {
+pub(crate) fn which_executable(name: &str, path_override: Option<&OsStr>) -> Option<PathBuf> {
     let path_var = match path_override {
         Some(path) => {
             if path.is_empty() {

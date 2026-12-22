@@ -67,7 +67,7 @@ pub fn dispatch(args: &WorkModeArgs) -> CommandOutcome {
     }
 }
 
-fn resolved_target(target: &Path) -> PathBuf {
+pub(super) fn resolved_target(target: &Path) -> PathBuf {
     brigade_memory::fsio::resolve(&expand_user(target))
 }
 
