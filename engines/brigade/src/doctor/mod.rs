@@ -22,7 +22,8 @@ use crate::hooks::install::{WorkspaceConfig, load_workspace_config};
 use crate::hooks::state::resolve_memory_recall_target;
 
 /// Python's target-scoped checks with no Rust port.
-pub const DEFERRED: [&str; 17] = [
+pub const DEFERRED: [&str; 18] = [
+    "legacy code graph index and config key",
     "claude work loop dormancy and session integrity",
     "observed-check recording",
     "codex instruction chain",
@@ -70,7 +71,6 @@ fn check(status: DoctorStatus, name: impl Into<String>, detail: impl Into<String
 fn gather(ctx: &Context) -> Vec<DoctorCheck> {
     let target = ctx.target.as_path();
     let mut checks = vec![workspace::config_check(ctx)];
-    checks.extend(workspace::legacy_checks(target));
     checks.extend(workspace::file_checks(target));
     checks.extend(workspace::agents_quality_check(target));
     checks.extend(workspace::default_skill_checks(target, ctx.harnesses()));

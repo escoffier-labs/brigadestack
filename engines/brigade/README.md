@@ -34,7 +34,7 @@ check fails (warnings do not change the exit code), 1 when any check fails and
 
 | Area | Rows |
 |---|---|
-| Config | `config: .brigade/config.json` (Rust only: validity, depth, harnesses, owner, includes, `work.mode`), legacy code-graph index, legacy config key |
+| Config | `config: .brigade/config.json` (Rust only: validity, depth, harnesses, owner, includes, `work.mode`) |
 | Bootstrap | `bootstrap: *` files, `agents-quality: AGENTS.md`, default wired skills, orphan inboxes |
 | Hooks | `claude work loop` (settings errors, missing or stale package, legacy handlers, `@AGENTS.md` import, `brigade-work` skill), recall audience, timeout latch |
 | Work loop | `work mode`, `work.mode`, `work.rails`, `safety rails`, `outcome loop: dormant`, `outcome loop: ledger stale` |
@@ -47,6 +47,7 @@ These Python target checks are not ported. Every report names them in an
 `INFO` row called `not checked by the Rust CLI`, and `--json` lists them in
 `not_ported`, a key Python does not emit:
 
+- legacy code graph index and config key
 - Claude work-loop dormancy and session integrity, observed-check recording
 - Codex instruction chain, instruction budgets, Hermes adapter
 - run recovery, lock, journal and lineage; `outcome loop: half-fed`

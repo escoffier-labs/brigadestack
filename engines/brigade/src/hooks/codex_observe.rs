@@ -185,13 +185,15 @@ fn read_bounded_text(file: fs::File) -> io::Result<String> {
 
 /// Create `<target>/.codex` when absent. An existing entry is left for the no-follow open to judge.
 fn ensure_codex_dir(resolved: &Path) -> io::Result<()> {
-    let mut builder = fs::DirBuilder::new();
+    let dir = resolved.join(".codex");
     #[cfg(unix)]
-    {
+    let created = {
         use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
-    }
-    match builder.create(resolved.join(".codex")) {
+        fs::DirBuilder::new().mode(0o700).create(dir)
+    };
+    #[cfg(not(unix))]
+    let created = fs::create_dir(dir);
+    match created {
         Err(err) if err.kind() != io::ErrorKind::AlreadyExists => Err(err),
         _ => Ok(()),
     }

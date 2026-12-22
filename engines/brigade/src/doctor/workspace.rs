@@ -13,8 +13,6 @@ use crate::hooks::doctor::DoctorStatus::{Fail, Info, Ok as Pass, Warn};
 use crate::work_mode::{existing_config_path, supported_config};
 
 const DEFAULT_WIRED_SKILLS: [&str; 2] = ["brigade-work", "ultra-work-scout"];
-const LEGACY_TIMEOUT_KEY: &str = "graphtrail_delta_timeout_seconds";
-const TIMEOUT_KEY: &str = "code_graph_delta_timeout_seconds";
 const DEFAULT_VERIFY_RUNS_KEEP: u64 = 50;
 const GIT_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -72,29 +70,6 @@ pub(super) fn config_check(ctx: &Context) -> DoctorCheck {
             )
         }
     }
-}
-
-pub(super) fn legacy_checks(target: &Path) -> Vec<DoctorCheck> {
-    let mut checks = Vec::new();
-    if !target.join(".brigade/code-graph/code-graph.db").is_file()
-        && target.join(".graphtrail/graphtrail.db").is_file()
-    {
-        checks.push(check(
-            Info,
-            "code graph index layout",
-            "legacy index ignored. Run `brigade code sync`",
-        ));
-    }
-    if supported_config(target).is_some_and(|config| config.contains_key(LEGACY_TIMEOUT_KEY)) {
-        checks.push(check(
-            Warn,
-            "unknown config key",
-            format!(
-                "{LEGACY_TIMEOUT_KEY} is ignored. If needed, set {TIMEOUT_KEY} and remove {LEGACY_TIMEOUT_KEY}."
-            ),
-        ));
-    }
-    checks
 }
 
 pub(super) fn file_checks(target: &Path) -> Vec<DoctorCheck> {
