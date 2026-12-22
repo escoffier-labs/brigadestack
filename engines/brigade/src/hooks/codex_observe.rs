@@ -29,6 +29,8 @@ const CODEX_USER_LEVEL_ERROR: &str = "refusing to install project hooks in the C
 struct HooksFile {
     text: String,
     mode: u32,
+    #[cfg(unix)]
+    held_dir: Option<fs::File>,
 }
 
 impl HooksFile {
@@ -36,6 +38,8 @@ impl HooksFile {
         Self {
             text: "{}".to_string(),
             mode: 0o600,
+            #[cfg(unix)]
+            held_dir: None,
         }
     }
 }
@@ -134,37 +138,63 @@ fn read_hooks(resolved: &Path) -> io::Result<HooksFile> {
     };
     use std::os::unix::fs::PermissionsExt;
 
-    let opened = open_directory_nofollow(&resolved.join(".codex")).and_then(|dir| {
-        open_child(
-            &dir,
-            "hooks.json",
-            O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC,
-            0,
-        )
-    });
-    let file = match opened {
-        Ok(file) => file,
+    let dir = match open_directory_nofollow(&resolved.join(".codex")) {
+        Ok(dir) => dir,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(HooksFile::missing()),
+        Err(err) => return Err(err),
+    };
+    let file = match open_child(
+        &dir,
+        "hooks.json",
+        O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC,
+        0,
+    ) {
+        Ok(file) => file,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            return Ok(HooksFile {
+                text: "{}".to_string(),
+                mode: 0o600,
+                held_dir: Some(dir),
+            });
+        }
         Err(err) => return Err(err),
     };
     let mode = file.metadata()?.permissions().mode() & 0o777;
     let text = read_bounded_text(file)?;
-    Ok(HooksFile { text, mode })
+    Ok(HooksFile {
+        text,
+        mode,
+        held_dir: Some(dir),
+    })
 }
 
 #[cfg(not(unix))]
 fn read_hooks(resolved: &Path) -> io::Result<HooksFile> {
     let dir = resolved.join(".codex");
+    match fs::symlink_metadata(&dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(io::Error::other("symlinked or non-directory .codex"));
+            }
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(HooksFile::missing()),
+        Err(err) => return Err(err),
+    }
     let path = dir.join("hooks.json");
     let meta = match fs::symlink_metadata(&path) {
         Ok(meta) => meta,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(HooksFile::missing()),
         Err(err) => return Err(err),
     };
-    if meta.file_type().is_symlink() || fs::symlink_metadata(&dir)?.file_type().is_symlink() {
+    if meta.file_type().is_symlink() || !meta.is_file() {
         return Err(io::Error::other("symlinked hooks"));
     }
-    let text = read_bounded_text(fs::File::open(&path)?)?;
+    let file = fs::File::open(&path)?;
+    let opened = file.metadata()?;
+    if !opened.is_file() {
+        return Err(io::Error::other("not a regular hooks file"));
+    }
+    let text = read_bounded_text(file)?;
     Ok(HooksFile { text, mode: 0o600 })
 }
 
@@ -200,32 +230,67 @@ fn ensure_codex_dir(resolved: &Path) -> io::Result<()> {
 }
 
 #[cfg(unix)]
-fn write_hooks(resolved: &Path, rendered: &str, mode: u32) -> io::Result<()> {
+fn write_hooks(
+    resolved: &Path,
+    held_dir: Option<fs::File>,
+    rendered: &str,
+    mode: u32,
+) -> io::Result<()> {
     use crate::hooks::unix_io::{open_directory_nofollow, replace_file_atomic};
 
-    let dir = open_directory_nofollow(&resolved.join(".codex"))?;
+    let dir = match held_dir {
+        Some(dir) => dir,
+        None => open_directory_nofollow(&resolved.join(".codex"))?,
+    };
     replace_file_atomic(&dir, "hooks.json", rendered.as_bytes(), mode)
 }
 
 #[cfg(not(unix))]
-fn write_hooks(resolved: &Path, rendered: &str, _mode: u32) -> io::Result<()> {
-    let path = resolved.join(".codex").join("hooks.json");
+fn write_hooks(
+    resolved: &Path,
+    _held_dir: Option<fs::File>,
+    rendered: &str,
+    _mode: u32,
+) -> io::Result<()> {
+    let dir = resolved.join(".codex");
+    let dir_meta = fs::symlink_metadata(&dir)?;
+    if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+        return Err(io::Error::other("symlinked or non-directory .codex"));
+    }
+    let path = dir.join("hooks.json");
+    match fs::symlink_metadata(&path) {
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
+            return Err(io::Error::other("symlinked hooks"));
+        }
+        Ok(_) => {}
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err),
+    }
     crate::hooks::install::write_text_atomic(&path, rendered)
 }
 
 fn reconcile(target: &Path, install: bool) -> Option<String> {
     let resolved = resolved_path(target).unwrap_or_else(|| expand_user(target));
     let result = (|| -> io::Result<()> {
-        let current = read_hooks(&resolved)?;
+        #[allow(unused_mut)]
+        let mut current = read_hooks(&resolved)?;
         let doc = parse_document(&current.text).ok_or(io::ErrorKind::InvalidData)?;
         let Some(updated) = reconciled_document(&doc, &resolved, install) else {
             return Ok(());
         };
-        if install {
+        #[cfg(unix)]
+        let need_create = install && current.held_dir.is_none();
+        #[cfg(unix)]
+        let held_dir = current.held_dir.take();
+        #[cfg(not(unix))]
+        let need_create = install;
+        #[cfg(not(unix))]
+        let held_dir: Option<fs::File> = None;
+        if need_create {
             ensure_codex_dir(&resolved)?;
         }
         let rendered = pyjson::dumps(&Value::Object(updated), Style::Indent2) + "\n";
-        write_hooks(&resolved, &rendered, current.mode)
+        write_hooks(&resolved, held_dir, &rendered, current.mode)
     })();
     result.err().map(|_| CODEX_RECONCILE_ERROR.to_string())
 }

@@ -147,6 +147,7 @@ fn push_gate_git_env() -> std::collections::BTreeMap<OsString, OsString> {
                 | "GIT_CONFIG_NOSYSTEM"
                 | "GIT_CONFIG_COUNT"
                 | "GIT_CONFIG_PARAMETERS"
+                | "GIT_CEILING_DIRECTORIES"
                 | "XDG_CONFIG_HOME"
         ) || name.starts_with("GIT_CONFIG_KEY_")
             || name.starts_with("GIT_CONFIG_VALUE_");

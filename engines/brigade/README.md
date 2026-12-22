@@ -50,7 +50,7 @@ These Python target checks are not ported. Every report names them in an
 - legacy code graph index and config key
 - Claude work-loop dormancy and session integrity, observed-check recording
 - Codex instruction chain, instruction budgets, Hermes adapter
-- run recovery, lock, journal and lineage; `outcome loop: half-fed`
+- run recovery, lock, journal and lineage; `outcome loop: half-fed` and the dormant receipt-audit condition
 - directory authority, proof policy and toolchain
 - handoff sources; memory care, its schedule and the read recorder
 - fleet tokens, security scanner, MCP catalog
@@ -242,7 +242,9 @@ back silently.
   - `hooks::doctor` holds the Claude hook checks that `brigade doctor` reports.
 - `work mode set` edits only `work.mode` in the text of `.brigade/config.json`,
   so formatting and unknown keys survive; Python rewrites the file from its
-  known fields. A config that is not a JSON object exits 2, where Python prints
+  known fields. Rust refuses to write the config when its resolved path escapes
+  the selected target (for example a config symlink to another workspace);
+  Python's `write_config` writes through the link. A config that is not a JSON object exits 2, where Python prints
   a traceback. `set` re-merges an existing project-scope Claude hook install and
   adds or removes the Codex observe hooks like Python, but rewrites a changed
   `.codex/hooks.json` as sorted, indented JSON instead of splicing its text. The

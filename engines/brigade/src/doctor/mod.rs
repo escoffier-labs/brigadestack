@@ -30,7 +30,7 @@ pub const DEFERRED: [&str; 18] = [
     "instruction budgets",
     "hermes adapter",
     "run recovery, lock, journal and lineage",
-    "outcome loop half-fed",
+    "outcome loop half-fed and dormant receipt audit",
     "directory authority",
     "proof policy and toolchain",
     "handoff sources",

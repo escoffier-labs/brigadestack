@@ -271,7 +271,19 @@ pub(super) fn runtime_checks(target: &Path) -> Vec<DoctorCheck> {
     let worktree = match git_with_timeout(target, &args, GIT_TIMEOUT) {
         Err(error) => check(Warn, name, error),
         Ok(output) if output.status != 0 => {
-            check(Info, name, "target is not inside a Git work tree")
+            let err = output.stderr.trim();
+            if err.is_empty()
+                || err.contains("not a git repository")
+                || err.contains("must be run in a work tree")
+            {
+                check(Info, name, "target is not inside a Git work tree")
+            } else {
+                check(
+                    Warn,
+                    name,
+                    format!("could not inspect Git work tree: {err}"),
+                )
+            }
         }
         Ok(output) => {
             let lines: Vec<&str> = output.stdout.lines().collect();

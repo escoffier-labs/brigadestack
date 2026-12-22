@@ -142,16 +142,31 @@ fn card_checks(target: &Path) -> Vec<DoctorCheck> {
 
 /// Directories under `dir` that cannot be listed, which card discovery skips silently.
 fn unreadable_dirs(dir: &Path) -> Vec<String> {
-    let entries = std::fs::read_dir(dir).and_then(Iterator::collect::<Result<Vec<_>, _>>);
-    let entries = match entries {
-        Ok(entries) => entries,
-        Err(error) => return vec![format!("{}: {error}", dir.display())],
-    };
-    entries
-        .iter()
-        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
-        .flat_map(|entry| unreadable_dirs(&entry.path()))
-        .collect()
+    let mut out = Vec::new();
+    let mut stack = vec![(dir.to_path_buf(), 0usize)];
+    while let Some((current, depth)) = stack.pop() {
+        let entries = std::fs::read_dir(&current).and_then(Iterator::collect::<Result<Vec<_>, _>>);
+        let entries = match entries {
+            Ok(entries) => entries,
+            Err(error) => {
+                out.push(format!("{}: {error}", current.display()));
+                continue;
+            }
+        };
+        for entry in entries {
+            if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                if depth >= brigade_memory::cards::MAX_WALK_DEPTH {
+                    out.push(format!(
+                        "{}: directory depth limit exceeded",
+                        entry.path().display()
+                    ));
+                } else {
+                    stack.push((entry.path(), depth + 1));
+                }
+            }
+        }
+    }
+    out
 }
 
 fn index_check(target: &Path) -> Option<DoctorCheck> {
@@ -202,7 +217,10 @@ fn linked_cards(text: &str) -> Vec<String> {
     text.match_indices("](memory/cards/")
         .filter(|(at, _)| {
             let before = &text[..*at];
-            !before.ends_with(['[', ']']) && before.contains('[')
+            let Some(open) = before.rfind('[') else {
+                return false;
+            };
+            open + 1 < *at && !before[open + 1..].contains(']')
         })
         .filter_map(|(at, _)| {
             let rest = &text[at + 2..];
@@ -232,5 +250,11 @@ mod tests {
             linked_cards(text),
             ["memory/cards/a.md", "memory/cards/x/b.md"]
         );
+    }
+
+    #[test]
+    fn ignores_stray_close_bracket_after_an_earlier_link() {
+        let text = "- [A](memory/cards/a.md)\nfoo](memory/cards/stray.md)\n";
+        assert_eq!(linked_cards(text), ["memory/cards/a.md"]);
     }
 }

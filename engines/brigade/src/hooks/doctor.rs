@@ -415,7 +415,12 @@ pub fn hooks_installation_doctor_check(target: &Path) -> Option<DoctorCheck> {
 /// The dormancy and session-directory scans are not ported, so a clean strict workspace is
 /// reported as `hooks-current`, never as Python's `enforced`.
 pub fn claude_work_loop_doctor_check(target: &Path) -> Option<DoctorCheck> {
-    let guidance = guidance_issues(&resolved_path(target)?);
+    let resolved = resolved_path(target)?;
+    let cfg = load_workspace_config(&resolved).ok()??;
+    if !cfg.harnesses.iter().any(|h| h == "claude") {
+        return None;
+    }
+    let guidance = guidance_issues(&resolved);
     work_loop_check(
         target,
         guidance,

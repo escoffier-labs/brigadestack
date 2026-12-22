@@ -92,8 +92,22 @@ pub fn set_mode(target: &Path, mode: &str) -> Result<(), String> {
     if source == destination && updated == original {
         return Ok(());
     }
-    // Write through a symlinked config instead of replacing the link.
-    write_text_atomic(&resolve(&destination), &updated)
+    let resolved_target = resolve(target);
+    let resolved_destination = resolve(&destination);
+    if !resolved_destination.starts_with(&resolved_target) {
+        return Err(format!(
+            "refusing to write Brigade config outside target: {}",
+            destination.display()
+        ));
+    }
+    // Re-check the source bytes and resolved destination immediately before the
+    // atomic replace so a concurrent edit or symlink retarget is not clobbered.
+    if resolve(&destination) != resolved_destination
+        || fs::read_to_string(&source).ok().as_deref() != Some(original.as_str())
+    {
+        return Err("Brigade config changed while updating; retry".to_string());
+    }
+    write_text_atomic(&resolved_destination, &updated)
         .map_err(|err| format!("unable to write Brigade config: {err}"))
 }
 

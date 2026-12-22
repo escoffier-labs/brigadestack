@@ -371,3 +371,29 @@ fn set_repairs_an_existing_claude_install_and_never_creates_one() {
         stderr(&output)
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn set_refuses_config_symlink_that_escapes_target() {
+    use std::os::unix::fs::symlink;
+
+    let fixture = Fixture::new(None);
+    let other = fixture._root.path().join("other-workspace");
+    fs::create_dir_all(&other).unwrap();
+    let other_config = other.join("config.json");
+    fs::write(&other_config, REPO).unwrap();
+    symlink(&other_config, fixture.config_path()).unwrap();
+
+    let out = fixture.set("off");
+    assert_eq!(out.status.code(), Some(2), "{}", stdout(&out));
+    assert!(
+        stderr(&out).contains("refusing to write Brigade config outside target"),
+        "{}",
+        stderr(&out)
+    );
+    assert_eq!(
+        fs::read_to_string(&other_config).unwrap(),
+        REPO,
+        "outside workspace config must remain untouched"
+    );
+}
