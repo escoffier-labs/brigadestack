@@ -401,6 +401,32 @@ fn task_ledger_readiness_and_brief_are_reported() {
     assert_eq!(find(&report, "work: task ledger").0, "FAIL");
 }
 
+/// Runs `check` with `dir` unreadable; skipped when permissions do not bind, as for root.
+#[cfg(unix)]
+fn with_unreadable(dir: &Path, check: impl FnOnce()) {
+    use std::os::unix::fs::PermissionsExt;
+    let set = |mode| fs::set_permissions(dir, fs::Permissions::from_mode(mode)).unwrap();
+    set(0o000);
+    if fs::read_dir(dir).is_err() {
+        check();
+    }
+    set(0o700);
+}
+
+#[cfg(unix)]
+#[test]
+fn unreadable_task_directory_is_a_failure() {
+    let fixture = Fixture::wired();
+    fixture.write(".brigade/work/tasks.json", r#"{"version": 1, "tasks": []}"#);
+    with_unreadable(&fixture.target.join(".brigade/work"), || {
+        let (code, report) = fixture.doctor();
+        assert_eq!(code, Some(1));
+        let row = find(&report, "work: task ledger");
+        assert_eq!(row.0, "FAIL");
+        assert!(row.1.contains("unreadable: "), "{}", row.1);
+    });
+}
+
 #[test]
 fn git_worktree_and_push_gate_are_reported() {
     let fixture = Fixture::wired();

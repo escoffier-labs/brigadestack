@@ -141,8 +141,13 @@ pub(super) fn task_checks(target: &Path) -> Vec<DoctorCheck> {
         return vec![check(Fail, ledger_name, "target is not a directory")];
     };
     let path = workspace.tasks_path();
-    if !path.exists() {
-        return vec![check(Info, ledger_name, "no task ledger yet")];
+    match path.try_exists() {
+        Ok(true) => {}
+        Ok(false) => return vec![check(Info, ledger_name, "no task ledger yet")],
+        Err(error) => {
+            let detail = format!("unreadable: {}: {error}", path.display());
+            return vec![check(Fail, ledger_name, detail)];
+        }
     }
     let ledger = match Ledger::read(&workspace) {
         Ok(ledger) => ledger,
