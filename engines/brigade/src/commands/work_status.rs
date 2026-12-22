@@ -7,9 +7,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use brigade_work::brief::{
-    ActiveClaim, Brief, BriefArgs, build_brief, collect_sessions, session_info,
-};
+use brigade_work::brief::{ActiveClaim, Brief, BriefArgs, build_brief};
 use brigade_work::claims::StaleClaim;
 use brigade_work::json::{Value, object, string_array};
 use brigade_work::ledger::Ledger;
@@ -20,11 +18,13 @@ use crate::CommandOutcome;
 use crate::commands::short_text;
 use crate::commands::work::emit_work_error;
 use crate::commands::work_resume::{ActiveSession, SHORT, field, open_target, truthy};
-use crate::commands::work_verify::{collect_verify_receipts, py_field, verify_runs_root};
-use crate::commands::work_verify_push_gate::git_with_timeout;
+use crate::commands::work_verify::{
+    py_field, read_verify_receipt, receipt_sort_key, verify_runs_root,
+};
 use crate::dogfood::{self, Dogfood};
 use crate::work_mode::{
-    ignored_repo_rails_note, rails_enabled, rails_record_path, resolve_mode, supported_config,
+    ignored_repo_rails_note, mode_config_warning, rails_enabled, rails_record_error,
+    rails_record_path, resolve_mode, supported_config,
 };
 
 /// Work state this command does not look at. Python's `work doctor` and `work brief` do.
@@ -74,7 +74,7 @@ impl Git {
             "status",
             "--short",
         ];
-        let status = git_output(target, &args);
+        let status = git_output_read_only(target, &args);
         let dirty = status.map(|text| text.lines().map(str::to_string).collect());
         Some(Git {
             root,
@@ -101,13 +101,18 @@ impl Git {
     }
 }
 
-fn git_output(target: &Path, args: &[&str]) -> Option<String> {
-    let output = git_with_timeout(target, args, Duration::from_secs(30)).ok()?;
+fn git_output_read_only(target: &Path, args: &[&str]) -> Option<String> {
+    let output = crate::commands::work_verify_push_gate::git_read_only_with_timeout(
+        target,
+        args,
+        Duration::from_secs(30),
+    )
+    .ok()?;
     (output.status == 0).then_some(output.stdout)
 }
 
 fn git_value(target: &Path, args: &[&str]) -> Option<String> {
-    let value = git_output(target, args)?.trim().to_string();
+    let value = git_output_read_only(target, args)?.trim().to_string();
     (!value.is_empty()).then_some(value)
 }
 
@@ -142,13 +147,39 @@ struct Receipts {
 impl Receipts {
     fn read(target: &Path) -> Result<Receipts, String> {
         let root = verify_runs_root(target);
-        let receipts = collect_verify_receipts(target)?;
-        let runs = std::fs::read_dir(&root).map_or(0, |entries| {
-            entries
-                .flatten()
-                .filter(|entry| entry.path().is_dir())
-                .count()
-        });
+        match std::fs::symlink_metadata(&root) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(Receipts {
+                    root,
+                    count: 0,
+                    unreadable: 0,
+                    latest: None,
+                });
+            }
+            Err(err) => return Err(format!("failed to read {}: {err}", root.display())),
+            Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
+                return Err(format!("{} is not a directory", root.display()));
+            }
+            Ok(_) => {}
+        }
+        let entries = std::fs::read_dir(&root)
+            .map_err(|err| format!("failed to read {}: {err}", root.display()))?;
+        let mut receipts = Vec::new();
+        let mut runs = 0usize;
+        for entry in entries {
+            let entry = entry.map_err(|err| format!("failed to read {}: {err}", root.display()))?;
+            let kind = entry
+                .file_type()
+                .map_err(|err| format!("failed to read {}: {err}", root.display()))?;
+            if !kind.is_dir() {
+                continue;
+            }
+            runs += 1;
+            if let Some(receipt) = read_verify_receipt(&entry.path()) {
+                receipts.push(receipt);
+            }
+        }
+        receipts.sort_by_cached_key(|receipt| std::cmp::Reverse(receipt_sort_key(receipt)));
         Ok(Receipts {
             root,
             count: receipts.len(),
@@ -223,6 +254,8 @@ pub fn dispatch(args: &WorkStatusArgs) -> CommandOutcome {
         receipts: Receipts::read(&target),
         active: ActiveSession::read(&workspace),
         rails_note: ignored_repo_rails_note(&target),
+        rails_error: rails_record_error(&target),
+        mode_warning: mode_config_warning(&target),
         target,
         workspace,
         git,
@@ -234,11 +267,20 @@ pub fn dispatch(args: &WorkStatusArgs) -> CommandOutcome {
     }
     lines.extend(state.claim_lines(limit));
     lines.extend(state.dogfood_lines());
+    let warnings: Vec<String> = [
+        state.mode_warning.clone(),
+        state.rails_note.clone(),
+        state.rails_error.clone(),
+    ]
+    .into_iter()
+    .flatten()
+    .map(|note| format!("warning: {note}"))
+    .collect();
     lines.extend(state.work_lines());
     CommandOutcome {
         exit_code: 0,
         stdout: Some(lines.join("\n")),
-        stderr: state.rails_note.map(|note| format!("warning: {note}")),
+        stderr: (!warnings.is_empty()).then(|| warnings.join("\n")),
     }
 }
 
@@ -253,6 +295,8 @@ struct State {
     receipts: Result<Receipts, String>,
     active: ActiveSession,
     rails_note: Option<String>,
+    rails_error: Option<String>,
+    mode_warning: Option<String>,
 }
 
 impl State {
@@ -364,9 +408,18 @@ impl State {
                 )
             }
         };
-        let mut lines = vec![
-            format!("work_mode: {}{default}", resolve_mode(&self.target)),
-            format!("safety_rails: {}", self.rails()),
+        let mut lines = vec![format!(
+            "work_mode: {}{default}",
+            resolve_mode(&self.target)
+        )];
+        if let Some(warning) = &self.mode_warning {
+            lines.push(format!("work_mode_warning: {warning}"));
+        }
+        lines.push(format!("safety_rails: {}", self.rails()));
+        if let Some(error) = &self.rails_error {
+            lines.push(format!("safety_rails_error: {error}"));
+        }
+        lines.extend([
             format!(
                 "tasks: {} total, {} pending, {} ready, {} blocked, {} cycles, {} missing dependencies",
                 self.total,
@@ -383,24 +436,20 @@ impl State {
                 brief.next_source.as_str()
             ),
             format!("active_session: {active}"),
-        ];
-        let (sessions, skipped) = collect_sessions(&self.workspace);
-        match sessions.first() {
+        ]);
+        match &brief.latest_session {
             None => lines.push("latest_session: none".to_string()),
-            Some((path, payload)) => {
-                lines.push(format!(
-                    "latest_session: {} [{}]",
-                    path.display(),
-                    field(payload, "status", "unknown")
-                ));
+            Some(info) => {
+                let path = info.get("path").map(Value::py_str).unwrap_or_default();
+                let status = field(info, "status", "unknown");
+                lines.push(format!("latest_session: {path} [{status}]"));
                 lines.extend(
-                    truthy(payload, "handoff")
-                        .map(|path| format!("latest_session_handoff: {path}")),
+                    truthy(info, "handoff").map(|path| format!("latest_session_handoff: {path}")),
                 );
             }
         }
-        if skipped > 0 {
-            lines.push(format!("unreadable_sessions: {skipped}"));
+        if brief.skipped_sessions > 0 {
+            lines.push(format!("unreadable_sessions: {}", brief.skipped_sessions));
         }
         lines.push(format!("suggested_command: {}", brief.suggested_command));
         lines.push(match &self.receipts {
@@ -414,7 +463,6 @@ impl State {
     fn to_json(&self, limit: usize) -> Value {
         let brief = &self.brief;
         let readiness = &brief.readiness;
-        let (sessions, skipped) = collect_sessions(&self.workspace);
         let tasks_path = self.workspace.tasks_path();
         let record = rails_record_path().map(|path| path.display().to_string());
         object([
@@ -428,6 +476,8 @@ impl State {
             ("rails", Value::str(self.rails())),
             ("rails_record", record.into()),
             ("rails_warning", self.rails_note.clone().into()),
+            ("rails_error", self.rails_error.clone().into()),
+            ("work_mode_warning", self.mode_warning.clone().into()),
             (
                 "tasks",
                 object([
@@ -469,14 +519,8 @@ impl State {
                 Value::str(brief.suggested_command.clone()),
             ),
             ("active_session", self.active.to_json()),
-            (
-                "latest_session",
-                sessions
-                    .first()
-                    .map(|(path, payload)| session_info(path, payload))
-                    .into(),
-            ),
-            ("skipped_sessions", skipped.into()),
+            ("latest_session", brief.latest_session.clone().into()),
+            ("skipped_sessions", brief.skipped_sessions.into()),
             (
                 "dogfood",
                 match &self.dogfood {

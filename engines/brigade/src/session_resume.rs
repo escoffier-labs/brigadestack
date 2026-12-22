@@ -94,7 +94,11 @@ fn transcripts(root: &Path) -> Vec<PathBuf> {
 
 /// The newest matching session under the user's home for `target`, a resolved directory.
 pub(crate) fn find_session_resume(target: &Path) -> Option<SessionResume> {
-    find_in_home(target, &resolve(&expand_user(Path::new("~"))))
+    let home = std::env::var_os("HOME")
+        .filter(|value| !value.is_empty())
+        .or_else(|| std::env::var_os("USERPROFILE").filter(|value| !value.is_empty()))?;
+    let home = resolve(&expand_user(Path::new(&home)));
+    find_in_home(target, &home)
 }
 
 fn find_in_home(target: &Path, home: &Path) -> Option<SessionResume> {

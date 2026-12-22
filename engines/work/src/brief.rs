@@ -6,7 +6,7 @@
 //! those keys are not produced here (see the crate README).
 
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use crate::claims::{ClaimRecord, StaleClaim, claim_record, list_claimed_tasks, list_stale_claims};
 use crate::clock::Timestamp;
@@ -268,16 +268,39 @@ pub fn session_info(path: &Path, payload: &Value) -> Value {
 /// session directories were unreadable. A work root that cannot be listed counts as one.
 pub fn collect_sessions(workspace: &Workspace) -> (Vec<(PathBuf, Value)>, usize) {
     let mut sessions: Vec<(String, PathBuf, Value)> = Vec::new();
-    let mut skipped = 0;
     let root = workspace.work_root();
-    let Ok(entries) = fs::read_dir(&root) else {
-        return (Vec::new(), usize::from(root.is_dir()));
+    match fs::symlink_metadata(&root) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return (Vec::new(), 0),
+        Err(_) => return (Vec::new(), 1),
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
+            return (Vec::new(), 1);
+        }
+        Ok(_) => {}
+    }
+    let entries = match fs::read_dir(&root) {
+        Ok(entries) => entries,
+        Err(_) => return (Vec::new(), 1),
     };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if !path.is_dir() || entry.file_name() == "plans" {
+    let mut skipped = 0usize;
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(_) => {
+                skipped += 1;
+                continue;
+            }
+        };
+        let file_type = match entry.file_type() {
+            Ok(kind) => kind,
+            Err(_) => {
+                skipped += 1;
+                continue;
+            }
+        };
+        if !file_type.is_dir() || entry.file_name() == "plans" {
             continue;
         }
+        let path = entry.path();
         let Some(payload) = read_session(&path) else {
             skipped += 1;
             continue;
@@ -302,27 +325,80 @@ pub fn collect_sessions(workspace: &Workspace) -> (Vec<(PathBuf, Value)>, usize)
     )
 }
 
+/// Resolve the `.brigade/work/current` pointer to a contained session directory.
+///
+/// `None` when no pointer exists; `Some(Ok(dir))` when it names one normal
+/// directory directly under `.brigade/work/` that is not a symlink and resolves
+/// inside the work root; `Some(Err(path))` when the pointer is dangling, a
+/// symlink, or escapes the work root.
+pub fn active_session_dir(workspace: &Workspace) -> Option<std::result::Result<PathBuf, PathBuf>> {
+    let current = workspace.current_path();
+    let meta = match fs::symlink_metadata(&current) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(_) => return Some(Err(current)),
+        Ok(meta) => meta,
+    };
+    if !meta.file_type().is_file() || meta.file_type().is_symlink() {
+        return Some(Err(current));
+    }
+    let pointer = match fs::read_to_string(&current) {
+        Ok(pointer) => pointer,
+        Err(_) => return Some(Err(current)),
+    };
+    let name = py_strip(&pointer);
+    let mut parts = Path::new(name).components();
+    let Some(Component::Normal(part)) = parts.next() else {
+        return Some(Err(current));
+    };
+    if parts.next().is_some() {
+        return Some(Err(current));
+    }
+    let dir = workspace.work_root().join(part);
+    let Ok(dir_meta) = fs::symlink_metadata(&dir) else {
+        return Some(Err(dir));
+    };
+    if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+        return Some(Err(dir));
+    }
+    let Ok(root_real) = fs::canonicalize(workspace.work_root()) else {
+        return Some(Err(dir));
+    };
+    let Ok(dir_real) = fs::canonicalize(&dir) else {
+        return Some(Err(dir));
+    };
+    if !dir_real.starts_with(&root_real) || dir_real == root_real {
+        return Some(Err(dir));
+    }
+    Some(Ok(dir))
+}
+
 /// `helpers._active_session_info`.
 fn active_session_info(workspace: &Workspace) -> Option<Value> {
-    let pointer = fs::read_to_string(workspace.current_path()).ok()?;
-    let dir = workspace.work_root().join(py_strip(&pointer));
-    let path = Value::str(dir.display().to_string());
-    Some(match read_session(&dir) {
-        None => object([("path", path), ("valid", Value::Bool(false))]),
-        Some(payload) => object([
-            ("path", path),
-            ("valid", Value::Bool(true)),
-            (
-                "status",
-                payload
-                    .get("status")
-                    .cloned()
-                    .unwrap_or_else(|| Value::str("unknown")),
-            ),
-            ("title", or_null(payload.get("title"))),
-            ("started_at", or_null(payload.get("started_at"))),
-        ]),
-    })
+    match active_session_dir(workspace)? {
+        Err(path) => Some(object([
+            ("path", Value::str(path.display().to_string())),
+            ("valid", Value::Bool(false)),
+        ])),
+        Ok(dir) => {
+            let path = Value::str(dir.display().to_string());
+            Some(match read_session(&dir) {
+                None => object([("path", path), ("valid", Value::Bool(false))]),
+                Some(payload) => object([
+                    ("path", path),
+                    ("valid", Value::Bool(true)),
+                    (
+                        "status",
+                        payload
+                            .get("status")
+                            .cloned()
+                            .unwrap_or_else(|| Value::str("unknown")),
+                    ),
+                    ("title", or_null(payload.get("title"))),
+                    ("started_at", or_null(payload.get("started_at"))),
+                ]),
+            })
+        }
+    }
 }
 
 /// `_pending_tasks`: pending tasks with non-blank text, by `created_at` then id.

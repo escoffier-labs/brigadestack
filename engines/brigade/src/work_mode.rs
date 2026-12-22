@@ -12,7 +12,6 @@ use std::time::Duration;
 
 use brigade_memory::fsio::{is_symlink, resolve};
 use brigade_work::clock::Timestamp;
-use brigade_work::fsio::write_json;
 use brigade_work::json as work_json;
 use serde_json::{Map, Value, json};
 
@@ -312,20 +311,61 @@ fn repository_key(target: &Path) -> Option<String> {
 
 /// True when `record` sits in `target` or in a work tree that encloses it, so a push could carry it.
 ///
-/// Both the file a link points at and the directory that holds the link count.
+/// Both the file a link points at and the directory that holds the link count, and the raw
+/// lexical path is checked too so a symlinked ancestor inside the repository cannot hide it.
+fn lexical_absolute(path: &Path) -> PathBuf {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir().unwrap_or_default().join(path)
+    };
+    let mut out = PathBuf::new();
+    for component in absolute.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn folded_components(path: &Path) -> Vec<String> {
+    path.components()
+        .map(|component| {
+            let text = component.as_os_str().to_string_lossy().into_owned();
+            if cfg!(any(windows, target_os = "macos")) {
+                casefold(&text)
+            } else {
+                text
+            }
+        })
+        .collect()
+}
+
+fn path_within(path: &Path, root: &Path) -> bool {
+    let inner = folded_components(path);
+    let outer = folded_components(root);
+    inner.len() >= outer.len() && inner[..outer.len()] == outer[..]
+}
+
 fn record_in_repository(record: &Path, target: &Path) -> bool {
-    let target = resolve(target);
-    let holder = record.parent().zip(record.file_name());
-    let places = [
-        Some(resolve(record)),
-        holder.map(|(dir, name)| resolve(dir).join(name)),
-    ];
-    places.iter().flatten().any(|record| {
-        record.starts_with(&target)
-            || target
-                .ancestors()
-                .any(|dir| dir.join(".git").exists() && record.starts_with(dir))
-    })
+    let target_real = resolve(target);
+    let mut places = vec![resolve(record), lexical_absolute(record)];
+    if let (Some(dir), Some(name)) = (record.parent(), record.file_name()) {
+        places.push(resolve(dir).join(name));
+    }
+    let mut roots = vec![target_real.clone()];
+    for dir in target_real.ancestors() {
+        if dir.join(".git").exists() && !roots.iter().any(|root| root == dir) {
+            roots.push(dir.to_path_buf());
+        }
+    }
+    places
+        .iter()
+        .any(|place| roots.iter().any(|root| path_within(place, root)))
 }
 
 /// The parsed record: `None` when it does not exist, an error when it is unreadable or invalid.
@@ -388,6 +428,12 @@ pub fn set_rails(target: &Path, on: bool) -> Result<(), String> {
             target.display()
         ));
     }
+    if is_symlink(&record) {
+        return Err(format!(
+            "refusing to replace the per-user rails record {}: it is a symbolic link",
+            record.display()
+        ));
+    }
     if !on {
         require_wired(target)?;
     }
@@ -417,12 +463,6 @@ pub fn set_rails(target: &Path, on: bool) -> Result<(), String> {
     } else if entries.remove(&key).is_none() {
         return Ok(());
     }
-    if is_symlink(&record) {
-        return Err(format!(
-            "refusing to replace the per-user rails record {}: it is a symbolic link",
-            record.display()
-        ));
-    }
     if read_rails_record(&record)
         .ok()
         .map(Option::unwrap_or_default)
@@ -438,12 +478,108 @@ pub fn set_rails(target: &Path, on: bool) -> Result<(), String> {
         work_json::Value::int(RAILS_RECORD_VERSION),
     );
     data.insert("rails_off".to_string(), work_json::Value::Object(entries));
-    write_json(&record, &work_json::Value::Object(data)).map_err(|err| {
+    let rendered = format!("{}\n", work_json::Value::Object(data).to_pretty());
+    write_rails_record(&record, &rendered)
+}
+
+fn write_rails_record(record: &Path, rendered: &str) -> Result<(), String> {
+    let parent = record.parent().ok_or_else(|| {
+        format!(
+            "unable to write the per-user rails record {}: no parent directory",
+            record.display()
+        )
+    })?;
+    fs::create_dir_all(parent).map_err(|err| {
         format!(
             "unable to write the per-user rails record {}: {err}",
             record.display()
         )
-    })
+    })?;
+    #[cfg(unix)]
+    {
+        use crate::hooks::unix_io::{open_directory_nofollow, replace_file_atomic};
+        let name = record
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| {
+                format!(
+                    "unable to write the per-user rails record {}: invalid file name",
+                    record.display()
+                )
+            })?;
+        if fs::symlink_metadata(record).is_ok_and(|meta| meta.file_type().is_symlink()) {
+            return Err(format!(
+                "refusing to replace the per-user rails record {}: it is a symbolic link",
+                record.display()
+            ));
+        }
+        let resolved_parent = resolve(parent);
+        let dir = open_directory_nofollow(&resolved_parent).map_err(|err| {
+            format!(
+                "unable to write the per-user rails record {}: {err}",
+                record.display()
+            )
+        })?;
+        replace_file_atomic(&dir, name, rendered.as_bytes(), 0o600).map_err(|err| {
+            format!(
+                "unable to write the per-user rails record {}: {err}",
+                record.display()
+            )
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        let resolved = resolve(record);
+        if is_symlink(&resolved) {
+            return Err(format!(
+                "refusing to replace the per-user rails record {}: it is a symbolic link",
+                record.display()
+            ));
+        }
+        brigade_work::fsio::write_text_atomic(&resolved, rendered).map_err(|err| {
+            format!(
+                "unable to write the per-user rails record {}: {err}",
+                record.display()
+            )
+        })
+    }
+}
+
+/// Warning when the per-user rails record exists but cannot be parsed, so status can say why
+/// rails fail safe to on. A record inside the repository is ignored and produces no warning.
+pub(crate) fn rails_record_error(target: &Path) -> Option<String> {
+    let record = rails_record_path()?;
+    if record_in_repository(&record, target) {
+        return None;
+    }
+    match fs::symlink_metadata(&record) {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+        Err(err) => Some(format!(
+            "per-user safety-rails record {} is unreadable ({err}); rails stay on",
+            record.display()
+        )),
+        Ok(_) => match read_rails_record(&record) {
+            Ok(_) => None,
+            Err(detail) => Some(format!(
+                "per-user safety-rails record {} is unusable ({detail}); rails stay on",
+                record.display()
+            )),
+        },
+    }
+}
+
+/// Warning when a readable config has an invalid `work.mode` (which resolves to strict).
+pub(crate) fn mode_config_warning(target: &Path) -> Option<String> {
+    let data = supported_config(target)?;
+    match data.get("work") {
+        None => None,
+        Some(Value::Object(work)) => match work.get("mode") {
+            None => None,
+            Some(Value::String(mode)) if canonical_mode(mode).is_some() => None,
+            Some(_) => Some("work.mode is invalid; using strict".to_string()),
+        },
+        Some(_) => Some("work is not an object; using strict".to_string()),
+    }
 }
 
 /// What turning rails off stops checking.

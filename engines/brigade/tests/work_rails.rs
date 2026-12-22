@@ -457,3 +457,27 @@ mod record_location {
         }
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn a_symlinked_ancestor_inside_target_cannot_hide_the_rails_record() {
+    use std::os::unix::fs::symlink;
+
+    let mut fixture = Fixture::new();
+    let outside = fixture.base.join("outside-config");
+    fs::create_dir_all(outside.join("brigade")).unwrap();
+    let entry = json!({"version": 1, "rails_off": {fixture.target.to_str().unwrap(): {}}});
+    let record = outside.join("brigade/work-rails.json");
+    fs::write(&record, entry.to_string()).unwrap();
+    symlink(&outside, fixture.target.join("config-home")).unwrap();
+    fixture.config_root = Some(fixture.target.join("config-home"));
+
+    let off = fixture.run(&["off"]);
+    assert_eq!(off.status.code(), Some(2), "{}", stderr(&off));
+    assert!(
+        stderr(&off).contains("sits inside the repository at or above"),
+        "{}",
+        stderr(&off)
+    );
+    assert_eq!(fs::read_to_string(&record).unwrap(), entry.to_string());
+}

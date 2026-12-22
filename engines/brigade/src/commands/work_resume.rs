@@ -4,11 +4,12 @@
 //! Rust addition; it also carries the task brief and the resumable harness session that Python
 //! prints in `work show`.
 
-use std::fs;
 use std::path::{Path, PathBuf};
 
-use brigade_work::brief::{BriefArgs, build_brief, collect_sessions, read_session, session_info};
-use brigade_work::json::{Value, object, py_strip, shlex_quote};
+use brigade_work::brief::{
+    BriefArgs, active_session_dir, build_brief, collect_sessions, read_session, session_info,
+};
+use brigade_work::json::{Value, object, shlex_quote};
 use brigade_work::workspace::Workspace;
 use clap::Args;
 
@@ -42,17 +43,13 @@ pub(super) enum ActiveSession {
 
 impl ActiveSession {
     pub fn read(workspace: &Workspace) -> Self {
-        let current = workspace.current_path();
-        if !current.exists() {
-            return ActiveSession::None;
-        }
-        let Ok(pointer) = fs::read_to_string(&current) else {
-            return ActiveSession::Invalid(current);
-        };
-        let dir = workspace.work_root().join(py_strip(&pointer));
-        match read_session(&dir) {
-            Some(payload) => ActiveSession::Valid(dir, payload),
-            None => ActiveSession::Invalid(dir),
+        match active_session_dir(workspace) {
+            None => ActiveSession::None,
+            Some(Err(dir)) => ActiveSession::Invalid(dir),
+            Some(Ok(dir)) => match read_session(&dir) {
+                Some(payload) => ActiveSession::Valid(dir, payload),
+                None => ActiveSession::Invalid(dir),
+            },
         }
     }
 

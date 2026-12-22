@@ -51,11 +51,31 @@ impl Fixture {
     }
 
     fn command(&self, args: &[&str]) -> Command {
-        let mut path = vec![self.base.join("bin")];
-        path.extend(
-            std::env::split_paths(&std::env::var_os("PATH").unwrap())
-                .filter(|dir| !dir.join("codex").exists()),
-        );
+        let bin = self.base.join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        #[cfg(unix)]
+        let path = {
+            let git = bin.join("git");
+            if !git.exists() {
+                if let Some(found) =
+                    std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+                        .map(|dir| dir.join("git"))
+                        .find(|candidate| candidate.is_file())
+                {
+                    std::os::unix::fs::symlink(found, &git).unwrap();
+                }
+            }
+            vec![bin.clone()]
+        };
+        #[cfg(not(unix))]
+        let path = {
+            let mut path = vec![bin];
+            path.extend(
+                std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+                    .filter(|dir| !dir.join("codex").exists()),
+            );
+            path
+        };
         let mut command = Command::new(env!("CARGO_BIN_EXE_brigade"));
         command
             .arg("work")
@@ -560,5 +580,71 @@ fn a_dogfood_config_can_point_at_another_workspace() {
     has(
         &fixture.text(&["status"]),
         "dogfood: not ready (agent_cli is unknown: 'nope')",
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn resume_refuses_unconfined_pointer_and_dangling_pointer_symlink() {
+    use std::os::unix::fs::symlink;
+
+    let fixture = Fixture::new();
+    let outside = fixture.base.join("outside-session");
+    write(
+        &outside.join("session.json"),
+        &json!({"id": "secret", "status": "active", "title": "OUTSIDE_SECRET_TITLE"}).to_string(),
+    );
+    fs::create_dir_all(fixture.target.join(".brigade/work")).unwrap();
+
+    for pointer in [
+        "../outside-session".to_string(),
+        outside.display().to_string(),
+        "   ".to_string(),
+        ".".to_string(),
+        "..".to_string(),
+    ] {
+        fixture.write(".brigade/work/current", &pointer);
+        let text = fixture.text(&["resume"]);
+        assert!(
+            text.contains("active_session: invalid"),
+            "pointer {pointer:?} must be invalid:\n{text}"
+        );
+        assert!(
+            !text.contains("OUTSIDE_SECRET_TITLE"),
+            "pointer {pointer:?} leaked outside session:\n{text}"
+        );
+    }
+
+    fs::remove_file(fixture.target.join(".brigade/work/current")).unwrap();
+    symlink(
+        fixture.base.join("missing-target"),
+        fixture.target.join(".brigade/work/current"),
+    )
+    .unwrap();
+    let text = fixture.text(&["resume"]);
+    assert!(
+        text.contains("active_session: invalid"),
+        "dangling pointer symlink must be invalid, not none:\n{text}"
+    );
+}
+
+#[test]
+fn status_surfaces_invalid_work_mode_warning() {
+    let fixture = Fixture::new();
+    fixture.json(
+        ".brigade/config.json",
+        json!({"version": 1, "depth": "repo", "harnesses": [], "work": {"mode": "bogus"}}),
+    );
+    let payload = fixture.payload("status");
+    assert_eq!(payload["work_mode"], "strict");
+    assert!(
+        payload["work_mode_warning"]
+            .as_str()
+            .is_some_and(|warning| warning.contains("work.mode is invalid")),
+        "{payload}"
+    );
+    has(
+        &fixture.text(&["status"]),
+        "work_mode_warning: work.mode is invalid; using strict",
     );
 }
