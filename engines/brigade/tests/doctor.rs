@@ -24,6 +24,12 @@ impl Fixture {
         let (home, target) = (base.join("home"), base.join("repo"));
         fs::create_dir_all(&home).unwrap();
         fs::create_dir_all(&target).unwrap();
+        // The recall-audience check warns about group-writable homes, which umask 0002 creates.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&home, fs::Permissions::from_mode(0o700)).unwrap();
+        }
         Self { root, home, target }
     }
 
