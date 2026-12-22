@@ -12,7 +12,7 @@ use std::ffi::OsString;
 use clap::{Args, Parser, Subcommand};
 
 use crate::commands::{
-    fleet::FleetArgs, handoff::HandoffArgs, memory::MemoryArgs, node::NodeArgs,
+    doctor::DoctorArgs, fleet::FleetArgs, handoff::HandoffArgs, memory::MemoryArgs, node::NodeArgs,
     outcome::OutcomeArgs, work::WorkArgs,
 };
 
@@ -20,7 +20,7 @@ use crate::commands::{
 #[command(
     name = "brigade",
     version,
-    about = "BrigadeStack control plane (Rust CLI; work, outcome, memory, handoff, node, fleet wired)"
+    about = "BrigadeStack control plane (Rust CLI; doctor, work, outcome, memory, handoff, node, fleet wired)"
 )]
 pub struct Cli {
     #[command(subcommand)]
@@ -43,8 +43,8 @@ pub struct Unported {
 pub enum Command {
     /// Set up a workspace (not ported yet).
     Init(Unported),
-    /// Check the installation and workspace health (not ported yet).
-    Doctor(Unported),
+    /// Check workspace health, read-only (core target checks; others are listed as not ported).
+    Doctor(DoctorArgs),
     /// Show workspace status (not ported yet).
     Status(Unported),
     /// Print the version.
@@ -106,9 +106,8 @@ impl Command {
     ];
 
     /// Verbs that remain completely unported (every invocation exits with `EXIT_NOT_PORTED`).
-    pub const UNPORTED_NAMES: [&'static str; 12] = [
+    pub const UNPORTED_NAMES: [&'static str; 11] = [
         "init",
-        "doctor",
         "status",
         "operator",
         "receipts",
@@ -173,7 +172,7 @@ mod tests {
     fn unported_and_standalone_verbs_parse_to_their_own_name() {
         for verb in Command::UNPORTED_NAMES
             .into_iter()
-            .chain(["version", "node"])
+            .chain(["version", "node", "doctor"])
         {
             let cli = Cli::try_parse_from(["brigade", verb]).unwrap();
             assert_eq!(cli.command.name(), verb);
@@ -182,9 +181,9 @@ mod tests {
 
     #[test]
     fn unported_verbs_accept_any_trailing_arguments() {
-        let cli = Cli::try_parse_from(["brigade", "doctor", "--target", ".", "--json"]).unwrap();
-        let Command::Doctor(rest) = cli.command else {
-            panic!("expected doctor");
+        let cli = Cli::try_parse_from(["brigade", "status", "--target", ".", "--json"]).unwrap();
+        let Command::Status(rest) = cli.command else {
+            panic!("expected status");
         };
         assert_eq!(rest.args, ["--target", ".", "--json"]);
     }

@@ -1,13 +1,15 @@
 //! `brigade` Rust CLI: command tree and dispatch for the kept verb set.
 //!
 //! Wires `brigade-work`, `brigade-verify-engine`, `brigade-memory`, and
-//! `brigade-fleet-client` under `work`, `outcome`, `memory`, `handoff`, `node`,
-//! and `fleet`. Unported verbs and unported subcommands fail explicitly with
+//! `brigade-fleet-client` under `doctor`, `work`, `outcome`, `memory`, `handoff`,
+//! `node`, and `fleet`. Unported verbs and unported subcommands fail explicitly with
 //! [`NotPorted`] and exit code [`EXIT_NOT_PORTED`] (3).
 
 pub mod cli;
 pub mod commands;
+pub mod doctor;
 pub mod hooks;
+pub mod work_mode;
 
 use std::borrow::Cow;
 use std::fmt;
@@ -91,6 +93,7 @@ impl CommandOutcome {
 pub fn run(cli: &Cli) -> CommandOutcome {
     match &cli.command {
         Command::Version => CommandOutcome::ok(version_line()),
+        Command::Doctor(args) => commands::doctor::dispatch(args),
         Command::Work(args) => commands::work::dispatch(args),
         Command::Outcome(args) => commands::outcome::dispatch(args),
         Command::Memory(args) => commands::memory::dispatch(args),

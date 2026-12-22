@@ -1,7 +1,7 @@
 //! `brigade work` CLI wiring over `brigade-work` and `brigade-verify-engine`.
 //!
 //! Implemented subcommands: `tasks`, `ready`, `next`, `claim`, `release`,
-//! `reassign`, `brief`, and `verify` (`required`, `runs`, `show`, `push-check`). Every other
+//! `reassign`, `brief`, `mode`, and `verify` (`required`, `runs`, `show`, `push-check`). Every other
 //! subcommand stays on the explicit `NotPorted` path (exit 3).
 
 use std::ffi::OsString;
@@ -19,6 +19,7 @@ use clap::{Args, Subcommand};
 
 use crate::CommandOutcome;
 use crate::commands::work_hooks::{self, WorkHooksArgs};
+use crate::commands::work_mode::{self, WorkModeArgs};
 use crate::commands::work_verify::{self, WorkVerifyArgs};
 use crate::commands::{expand_user, not_ported_subcommand, short_text};
 use crate::hooks::entry as hooks_entry;
@@ -49,6 +50,8 @@ pub enum WorkCommand {
     Verify(WorkVerifyArgs),
     /// Install, update, inspect, or uninstall managed Claude work-loop hooks.
     Hooks(WorkHooksArgs),
+    /// Show or set the work-loop mode: strict, observe or off.
+    Mode(WorkModeArgs),
     /// Run a managed Claude hook event (SessionStart, UserPromptSubmit, Stop; others NotPorted exit 3).
     #[command(name = "hook-run", disable_help_flag = true)]
     HookRun(WorkHookRunArgs),
@@ -211,6 +214,7 @@ pub fn dispatch(args: &WorkArgs) -> CommandOutcome {
         WorkCommand::Brief(a) => run_brief(a),
         WorkCommand::Verify(a) => work_verify::dispatch(a),
         WorkCommand::Hooks(a) => work_hooks::dispatch(a),
+        WorkCommand::Mode(a) => work_mode::dispatch(a),
         WorkCommand::HookRun(raw) => hooks_entry::run_argv(&raw.args),
         WorkCommand::Unported(rest) => not_ported_subcommand("work", rest),
     }

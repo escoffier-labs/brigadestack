@@ -4,8 +4,7 @@
 //! `src/brigade/claude_hooks/session_state.py`, `recall_audience.doctor_check`, and
 //! the hook-installation checks in `src/brigade/doctor.py`.
 //!
-//! These are library helpers ready for a future `brigade doctor` port; top-level
-//! `brigade doctor` remains `NotPorted` (exit 3) in the Rust CLI.
+//! `crate::doctor` turns these into `brigade doctor` rows.
 
 use std::collections::HashMap;
 use std::ffi::OsString;
@@ -31,6 +30,8 @@ pub const HOOK_TIMEOUT_LATCH_AFTER: usize = 2;
 const TIMEOUT_JOURNAL_MAX_BYTES: usize = 4096;
 const PENDING_MAX_BYTES: usize = 65536;
 const STATE_MAX_BYTES: usize = 16 * 1024 * 1024;
+const BUNDLED_SKILL: &str =
+    include_str!("../../../../src/brigade/templates/skills/brigade-work/SKILL.md");
 const LATCH_LABEL: &str = "Claude hook timeout latch";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -402,10 +403,52 @@ pub fn recall_audience_doctor_check(recall_active: bool) -> DoctorCheck {
 /// Structured hook installation / settings / legacy diagnostics for a Claude-wired workspace.
 ///
 /// Mirrors the hook status, error, and legacy-handler diagnostics in `src/brigade/doctor.py`
-/// (`_check_claude_work_loop`), but only covers hook installation state. Instruction-import,
-/// skill freshness, and dormancy checks from `src/brigade/claude_hooks/classify.py` are not
-/// ported yet, so a current package is reported as `hooks-current` rather than `enforced`.
+/// (`_check_claude_work_loop`), but only covers hook installation state. See
+/// [`claude_work_loop_doctor_check`] for the guidance checks.
 pub fn hooks_installation_doctor_check(target: &Path) -> Option<DoctorCheck> {
+    work_loop_check(target, Vec::new(), "current hooks")
+}
+
+/// [`hooks_installation_doctor_check`] plus the `CLAUDE.md` import and `brigade-work` skill checks
+/// of `src/brigade/claude_hooks/classify.py`.
+///
+/// The dormancy and session-directory scans are not ported, so a clean strict workspace is
+/// reported as `hooks-current`, never as Python's `enforced`.
+pub fn claude_work_loop_doctor_check(target: &Path) -> Option<DoctorCheck> {
+    let resolved = resolved_path(target)?;
+    let cfg = load_workspace_config(&resolved).ok()??;
+    if !cfg.harnesses.iter().any(|h| h == "claude") {
+        return None;
+    }
+    let guidance = guidance_issues(&resolved);
+    work_loop_check(
+        target,
+        guidance,
+        "current guidance, skill, and hooks; dormancy not checked",
+    )
+}
+
+fn guidance_issues(target: &Path) -> Vec<String> {
+    let mut issues = Vec::new();
+    let imported = std::fs::read_to_string(target.join("CLAUDE.md"))
+        .is_ok_and(|text| text.lines().any(|line| line.trim() == "@AGENTS.md"));
+    if !imported {
+        issues.push("missing instruction import @AGENTS.md".to_string());
+    }
+    let skill = target.join(".claude/skills/brigade-work/SKILL.md");
+    if !skill.is_file() {
+        issues.push("missing brigade-work skill".to_string());
+    } else {
+        let current = std::fs::read_to_string(&skill)
+            .is_ok_and(|text| text.replace("\r\n", "\n") == BUNDLED_SKILL.replace("\r\n", "\n"));
+        if !current {
+            issues.push("stale skill".to_string());
+        }
+    }
+    issues
+}
+
+fn work_loop_check(target: &Path, guidance: Vec<String>, clean: &str) -> Option<DoctorCheck> {
     let resolved = resolved_path(target)?;
     let cfg = load_workspace_config(&resolved).ok()??;
     if !cfg.harnesses.iter().any(|h| h == "claude") {
@@ -431,7 +474,8 @@ pub fn hooks_installation_doctor_check(target: &Path) -> Option<DoctorCheck> {
         .and_then(Value::as_u64)
         .unwrap_or(0);
 
-    let mut issues: Vec<String> = Vec::new();
+    let guidance_current = guidance.is_empty();
+    let mut issues = guidance;
     if let Some(err) = hook_error {
         issues.push(format!("hook settings error: {err}"));
     } else if !installed {
@@ -453,12 +497,13 @@ pub fn hooks_installation_doctor_check(target: &Path) -> Option<DoctorCheck> {
         "error"
     } else if mode != "strict" {
         mode.as_str()
-    } else if current {
+    } else if current && guidance_current {
         "hooks-current"
-    } else if hooks
-        .get("managed_events")
-        .and_then(Value::as_array)
-        .is_some_and(|a| a.is_empty())
+    } else if guidance_current
+        && hooks
+            .get("managed_events")
+            .and_then(Value::as_array)
+            .is_some_and(|a| a.is_empty())
     {
         "advisory-only"
     } else {
@@ -475,7 +520,7 @@ pub fn hooks_installation_doctor_check(target: &Path) -> Option<DoctorCheck> {
     };
 
     let diagnostics = if issues.is_empty() {
-        "current hooks".to_string()
+        clean.to_string()
     } else {
         issues.join("; ")
     };
