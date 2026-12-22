@@ -18,7 +18,7 @@ Verbs: `init`, `doctor`, `status`, `version`, `operator`, `receipts`,
 |---|---|---|
 | `version` | `version`, `--version`, `-V` | — |
 | `doctor` | Read-only target checks (`--target`/`-t`, `--full`, `--json`, `--harness generic`); see [Doctor checks](#doctor-checks) | `--cwd`, `--operator`, `--agent`, `--harness openclaw\|hermes\|codex` |
-| `work` | `tasks`, `ready` (without `--campaign`/`--parallel-safe`), `next`, `claim`, `release`, `reassign`, `brief`, `mode` (`show`, `set`), `hooks` (`install`, `update`, `status`, `uninstall`), `hook-run` / `brigade-hook` (all 9 managed Claude hook events: `SessionStart`, `PostModelSwitch`, `UserPromptSubmit`, `PreToolUse`, `PostToolUse`, `PostToolUseFailure`, `PreCompact`, `Stop`, `SessionEnd`), `verify required`, `verify run` (direct `--command` / `--argv-json`, `--manifest`, reuse, identity/patch, `summary.md`, `digests`/signing, prune/archive), `verify runs`, `verify show`, `verify ci`, `verify push-check`, `verify push-gate` (`run`, `install`, `status`, `uninstall`, `report`, `prune`) | `work verify run` optional flags (`--code-graph-timeout`, `--capture`, `--capture-kind`), `work verify plan`, `work closeout`, other `work` subcommands (`rails`, `done`, `add`, `edge`, ...), and unported flags |
+| `work` | `tasks`, `ready` (without `--campaign`/`--parallel-safe`), `next`, `claim`, `release`, `reassign`, `brief`, `mode` (`show`, `set`), `rails` (`show`, `on`, `off`, `check`), `status`, `resume`, `hooks` (`install`, `update`, `status`, `uninstall`), `hook-run` / `brigade-hook` (all 9 managed Claude hook events: `SessionStart`, `PostModelSwitch`, `UserPromptSubmit`, `PreToolUse`, `PostToolUse`, `PostToolUseFailure`, `PreCompact`, `Stop`, `SessionEnd`), `verify required`, `verify run` (direct `--command` / `--argv-json`, `--manifest`, reuse, identity/patch, `summary.md`, `digests`/signing, prune/archive), `verify runs`, `verify show`, `verify ci`, `verify push-check`, `verify push-gate` (`run`, `install`, `status`, `uninstall`, `report`, `prune`) | `work verify run` optional flags (`--code-graph-timeout`, `--capture`, `--capture-kind`), `work verify plan`, `work closeout`, other `work` subcommands (`doctor`, `done`, `add`, `edge`, `start`, `end`, ...), and unported flags |
 | `outcome` | `list`, `status` (read-only ledger & hash-chain views) | `doctor` (Python also verifies receipts and status projection) and all other `outcome` subcommands (`score`, `capture`, ...) |
 | `memory` | `search` (local BM25 + search-log when `[hub] mode = "off"`, without `--include-archived`/`--repair-citations`), `recall` | Hub-mode search (`[hub]` mode `read`/`sync`), all other `memory` subcommands, and unported flags |
 | `handoff` | `list`, `show`, `draft` (without `--guard`/`--causal-parent`) | `lint` (Python runs the untrusted prompt-injection scan on every lint; not ported yet), all other `handoff` subcommands, and unported flags |
@@ -100,7 +100,9 @@ back silently.
   Unix `workspace_signature`/`workspace_key_id`), failure taxonomy, and
   best-effort config-driven retention/archival (`verify_runs_keep`,
   `verify_archive_enabled`, `verify_archive_dir`, integrity checks, append-only
-  `index.jsonl`, symlink and overlap safety). Optional run features
+  `index.jsonl`, symlink and overlap safety). `run`, `runs` and `show` refuse
+  a `.brigade/work/verify-runs` that is a symbolic link, which Python follows.
+  Optional run features
   (`--code-graph-timeout`, `--capture`, `--capture-kind`) exit 3 (`NotPorted`).
   Remaining receipt/lifecycle differences from Python:
   - Manifest `verification_contract` declarations are checked only for object
@@ -250,8 +252,56 @@ back silently.
   `.codex/hooks.json` as sorted, indented JSON instead of splicing its text. The
   installed Codex hooks call `brigade work presence-hook`, which only the Python
   CLI implements.
-- `work mode show` and `doctor` read the per-user safety-rails record. Changing
-  or gating on it (`work rails show|on|off|check`) is `NotPorted` (exit 3).
+- `work rails show|on|off|check` has every Python action and flag. `check` exits
+  3 when rails are off, which is also the `NotPorted` code, so nothing under
+  `work rails` may report `NotPorted`; usage errors exit 2. Known differences
+  from Python, which all leave rails on or the record unchanged:
+  - `off` refuses a record that is unreadable, is not JSON, or has another
+    version, where Python replaces it and drops the entries of other
+    repositories. `on` succeeds without writing, as in Python.
+  - `on` and `off` refuse to replace a record that is a symbolic link; Python
+    swaps the link for a regular file. The link is still followed for reading.
+  - A record whose directory is inside the repository is ignored even when the
+    file itself links outside it.
+  - A target path that is not UTF-8 cannot be recorded.
+  - Unknown top-level keys in the record survive a write.
+  - On macOS and Windows the case-folded key covers common characters. A path
+    with a rarer one gets a different key than Python writes, so each CLI
+    may not see or clear the other's entry.
+- `work resume` prints the same text as Python's `work resume`, except for the
+  suggested command and the session pointer below. `--json` is a
+  Rust addition with the same facts plus `brief` (next task from the ledger,
+  or `brief_error`) and `session_resume`, the resumable Claude or Codex session
+  that Python prints only in `work show`. That pointer reads at most the first
+  64 KiB line of each transcript under `~/.claude/projects` and `~/.codex`.
+  - Suggested commands name the inspected `--target`, and `work next` replaces
+    Python's `work run`, which neither CLI has any more. This applies to `work
+    status` and `work brief`. `work next` prints `suggested_command: none`
+    (JSON `null`) when there is no active session or blocked ledger to diagnose,
+    and `work resume` prints `none` when a saved dogfood next step is already
+    shown. `work end` exists only in the Python CLI.
+  - `.brigade/work/current` is reported as invalid when it is a symbolic link or
+    names anything but a real directory directly under `.brigade/work`. Python
+    follows it.
+- `work status` prints Python's lines first, then `work_mode`, `safety_rails`,
+  `tasks`, `active_claims`, `task_next`, the active and latest session,
+  `suggested_command`, `verify_receipts` and `not_checked`. Those rows and
+  `--json` are Rust additions; Python accepts only `--target` and `--limit`.
+  It writes nothing and makes no network calls.
+  - Every line of Python's `work status` is ported. A value that cannot be read
+    is `unknown` in text and `null` or an `error` key in JSON, never 0: for
+    example Python prints `dirty_files: 0` when `git status` fails.
+  - The first `dirty_files` entry keeps the leading space of its status code.
+    Python strips it, so an unstaged change reads as staged.
+  - `verify_receipts` counts saved receipts. It does not check their signatures
+    or whether they cover the current tree.
+  - `not_checked` (text and JSON) lists the state `work status` does not look
+    at: receipt validity, plan coverage and acceptance, scanner imports and
+    inbox hygiene, reviews and phases, GitHub issues, memory, security, backup
+    and tool health, the code graph, and fleet claims and sessions.
+- `work resume` and `work status` read `.brigade/dogfood.toml` with the
+  `toml` crate and the pre-TOML fallback Python keeps. Values that only
+  `ast.literal_eval` accepts beyond scalars, lists and tuples stay text.
 - `work verify plan` and `work closeout` remain `NotPorted` (exit 3) because
   they depend on Python graph/session plumbing.
 - `node` does not read or print `center_url`/`center_url_status`; the fleet
@@ -280,11 +330,13 @@ existing on-disk formats; a single integrator owns
 | `src/bin/brigade-hook.rs` | Direct hook entry binary (`brigade-hook`). Calls `brigade_cli::hooks::entry::main_from_env`. |
 | `src/cli.rs` | The clap command tree, one variant per verb. |
 | `src/lib.rs` | Dispatch, `CommandOutcome`, `NotPorted`, version helpers, fast-path dispatch. |
-| `src/commands/` | Subcommand argument definitions and dispatch (`work`, `work_hooks`, `work_mode`, `work_verify`, `work_verify_ci`, `work_verify_push_gate*`, `doctor`, `outcome`, `memory`, `handoff`, `node`, `fleet`). |
+| `src/commands/` | Subcommand argument definitions and dispatch (`work`, `work_hooks`, `work_mode`, `work_rails`, `work_status`, `work_resume`, `work_verify`, `work_verify_ci`, `work_verify_push_gate*`, `doctor`, `outcome`, `memory`, `handoff`, `node`, `fleet`). |
 | `src/doctor/` | `brigade doctor` checks by area, and the text and JSON report. |
-| `src/work_mode.rs` | Work-mode config reads and writes, and safety-rails reads. |
+| `src/work_mode.rs` | Work-mode config reads and writes, and the per-user safety-rails record. |
+| `src/dogfood.rs` | Dogfood config, latest run and next-step readers. |
+| `src/session_resume.rs` | Pointers to resumable Claude and Codex sessions. |
 | `src/hooks/` | Claude hook package identity, paths, install/status/uninstall, Codex observe hooks, recall audience, hook doctor checks, and `brigade-hook` / `work hook-run` entry/runtime boundary. |
-| `tests/` | Binary integration tests (`cli.rs`, `doctor.rs`, `work_mode.rs`, `work_outcome.rs`, `work_hooks.rs`, `work_hooks_runtime.rs`, `work_verify.rs`, `work_verify_ci.rs`, `work_verify_push_gate.rs`, `memory_handoff.rs`, `node_fleet.rs`). |
+| `tests/` | Binary integration tests (`cli.rs`, `doctor.rs`, `work_mode.rs`, `work_rails.rs`, `work_status_resume.rs`, `work_outcome.rs`, `work_hooks.rs`, `work_hooks_runtime.rs`, `work_verify.rs`, `work_verify_ci.rs`, `work_verify_push_gate.rs`, `memory_handoff.rs`, `node_fleet.rs`). |
 
 ## Workspace
 

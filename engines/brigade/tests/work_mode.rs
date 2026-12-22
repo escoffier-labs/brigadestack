@@ -259,11 +259,8 @@ fn show_reports_rails_off_only_for_the_recorded_path() {
 }
 
 #[test]
-fn rails_commands_and_unknown_mode_subcommands_are_not_ported() {
+fn unknown_mode_subcommands_are_usage_errors() {
     let fixture = Fixture::new(Some(REPO));
-    let rails = fixture.run(&["rails", "off"]);
-    assert_eq!(rails.status.code(), Some(3), "{}", stderr(&rails));
-    assert!(stderr(&rails).contains("is not ported yet"));
     assert_eq!(
         fixture.run(&["mode", "reset"]).status.code(),
         Some(2),

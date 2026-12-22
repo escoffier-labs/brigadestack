@@ -6,7 +6,7 @@
 //! those keys are not produced here (see the crate README).
 
 use std::fs;
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 
 use crate::claims::{ClaimRecord, StaleClaim, claim_record, list_claimed_tasks, list_stale_claims};
 use crate::clock::Timestamp;
@@ -197,7 +197,8 @@ impl Brief {
     }
 }
 
-fn read_session(dir: &Path) -> Option<Value> {
+/// `helpers._read_session`: the `session.json` object in `dir`, when readable.
+pub fn read_session(dir: &Path) -> Option<Value> {
     read_json_object(&dir.join("session.json"))
 }
 
@@ -214,7 +215,7 @@ fn or_null(value: Option<&Value>) -> Value {
 }
 
 /// `helpers._session_info`.
-fn session_info(path: &Path, payload: &Value) -> Value {
+pub fn session_info(path: &Path, payload: &Value) -> Value {
     let snapshot = snapshot(payload);
     let git = snapshot
         .and_then(|snapshot| snapshot.get("git"))
@@ -264,18 +265,42 @@ fn session_info(path: &Path, payload: &Value) -> Value {
 }
 
 /// `helpers._collect_sessions`: readable sessions newest first, and how many
-/// session directories were unreadable.
-fn collect_sessions(workspace: &Workspace) -> (Vec<Value>, usize) {
-    let mut sessions: Vec<(String, Value)> = Vec::new();
-    let mut skipped = 0;
-    let Ok(entries) = fs::read_dir(workspace.work_root()) else {
-        return (Vec::new(), 0);
+/// session directories were unreadable. A work root that cannot be listed counts as one.
+pub fn collect_sessions(workspace: &Workspace) -> (Vec<(PathBuf, Value)>, usize) {
+    let mut sessions: Vec<(String, PathBuf, Value)> = Vec::new();
+    let root = workspace.work_root();
+    match fs::symlink_metadata(&root) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return (Vec::new(), 0),
+        Err(_) => return (Vec::new(), 1),
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
+            return (Vec::new(), 1);
+        }
+        Ok(_) => {}
+    }
+    let entries = match fs::read_dir(&root) {
+        Ok(entries) => entries,
+        Err(_) => return (Vec::new(), 1),
     };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if !path.is_dir() || entry.file_name() == "plans" {
+    let mut skipped = 0usize;
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(_) => {
+                skipped += 1;
+                continue;
+            }
+        };
+        let file_type = match entry.file_type() {
+            Ok(kind) => kind,
+            Err(_) => {
+                skipped += 1;
+                continue;
+            }
+        };
+        if !file_type.is_dir() || entry.file_name() == "plans" {
             continue;
         }
+        let path = entry.path();
         let Some(payload) = read_session(&path) else {
             skipped += 1;
             continue;
@@ -286,43 +311,94 @@ fn collect_sessions(workspace: &Workspace) -> (Vec<Value>, usize) {
             .filter_map(|key| payload.get(key))
             .find(|value| value.is_truthy())
             .map_or(name, Value::py_str);
-        sessions.push((key, session_info(&path, &payload)));
+        sessions.push((key, path, payload));
     }
     // Python sorts on the key alone and directory order is arbitrary there; the
     // path tie-break only makes equal keys deterministic.
-    sessions.sort_by(|a, b| {
-        b.0.cmp(&a.0).then_with(|| {
-            let path = |info: &Value| info.get("path").map(Value::py_str).unwrap_or_default();
-            path(&b.1).cmp(&path(&a.1))
-        })
-    });
+    sessions.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
     (
-        sessions.into_iter().map(|(_, info)| info).collect(),
+        sessions
+            .into_iter()
+            .map(|(_, path, payload)| (path, payload))
+            .collect(),
         skipped,
     )
 }
 
+/// Resolve the `.brigade/work/current` pointer to a contained session directory.
+///
+/// `None` when no pointer exists; `Some(Ok(dir))` when it names one normal
+/// directory directly under `.brigade/work/` that is not a symlink and resolves
+/// inside the work root; `Some(Err(path))` when the pointer is dangling, a
+/// symlink, or escapes the work root.
+pub fn active_session_dir(workspace: &Workspace) -> Option<std::result::Result<PathBuf, PathBuf>> {
+    let current = workspace.current_path();
+    let meta = match fs::symlink_metadata(&current) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(_) => return Some(Err(current)),
+        Ok(meta) => meta,
+    };
+    if !meta.file_type().is_file() || meta.file_type().is_symlink() {
+        return Some(Err(current));
+    }
+    let pointer = match fs::read_to_string(&current) {
+        Ok(pointer) => pointer,
+        Err(_) => return Some(Err(current)),
+    };
+    let name = py_strip(&pointer);
+    let mut parts = Path::new(name).components();
+    let Some(Component::Normal(part)) = parts.next() else {
+        return Some(Err(current));
+    };
+    if parts.next().is_some() {
+        return Some(Err(current));
+    }
+    let dir = workspace.work_root().join(part);
+    let Ok(dir_meta) = fs::symlink_metadata(&dir) else {
+        return Some(Err(dir));
+    };
+    if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+        return Some(Err(dir));
+    }
+    let Ok(root_real) = fs::canonicalize(workspace.work_root()) else {
+        return Some(Err(dir));
+    };
+    let Ok(dir_real) = fs::canonicalize(&dir) else {
+        return Some(Err(dir));
+    };
+    if !dir_real.starts_with(&root_real) || dir_real == root_real {
+        return Some(Err(dir));
+    }
+    Some(Ok(dir))
+}
+
 /// `helpers._active_session_info`.
 fn active_session_info(workspace: &Workspace) -> Option<Value> {
-    let pointer = fs::read_to_string(workspace.current_path()).ok()?;
-    let dir = workspace.work_root().join(py_strip(&pointer));
-    let path = Value::str(dir.display().to_string());
-    Some(match read_session(&dir) {
-        None => object([("path", path), ("valid", Value::Bool(false))]),
-        Some(payload) => object([
-            ("path", path),
-            ("valid", Value::Bool(true)),
-            (
-                "status",
-                payload
-                    .get("status")
-                    .cloned()
-                    .unwrap_or_else(|| Value::str("unknown")),
-            ),
-            ("title", or_null(payload.get("title"))),
-            ("started_at", or_null(payload.get("started_at"))),
-        ]),
-    })
+    match active_session_dir(workspace)? {
+        Err(path) => Some(object([
+            ("path", Value::str(path.display().to_string())),
+            ("valid", Value::Bool(false)),
+        ])),
+        Ok(dir) => {
+            let path = Value::str(dir.display().to_string());
+            Some(match read_session(&dir) {
+                None => object([("path", path), ("valid", Value::Bool(false))]),
+                Some(payload) => object([
+                    ("path", path),
+                    ("valid", Value::Bool(true)),
+                    (
+                        "status",
+                        payload
+                            .get("status")
+                            .cloned()
+                            .unwrap_or_else(|| Value::str("unknown")),
+                    ),
+                    ("title", or_null(payload.get("title"))),
+                    ("started_at", or_null(payload.get("started_at"))),
+                ]),
+            })
+        }
+    }
 }
 
 /// `_pending_tasks`: pending tasks with non-blank text, by `created_at` then id.
@@ -392,6 +468,9 @@ pub fn build_brief(workspace: &Workspace, args: &BriefArgs) -> Result<Brief> {
         .map(|task| (*task).clone())
         .collect();
     let active_session = active_session_info(workspace);
+    let has_active_session = active_session
+        .as_ref()
+        .is_some_and(|session| matches!(session.get("valid"), Some(Value::Bool(true))));
     let (sessions, skipped_sessions) = collect_sessions(workspace);
 
     let startable = startable_tasks(workspace, &ledger);
@@ -408,14 +487,14 @@ pub fn build_brief(workspace: &Workspace, args: &BriefArgs) -> Result<Brief> {
         ),
         (None, None) => (DEFAULT_TASK.to_string(), NextSource::DefaultReview, None),
     };
-    let suggested_command = if active_session.is_some() {
-        "brigade work end --note \"...\" --handoff"
+    let target_arg = shlex_quote(&target);
+    let suggested_command = if has_active_session {
+        format!("brigade work end --target {target_arg} --note \"...\" --handoff")
     } else if next_source == NextSource::TaskLedgerBlocked {
-        "brigade work ready --explain --json"
+        format!("brigade work ready --explain --json --target {target_arg}")
     } else {
-        "brigade work run"
-    }
-    .to_string();
+        format!("brigade work next --target {target_arg}")
+    };
 
     let active_claims = list_claimed_tasks(&ledger)
         .into_iter()
@@ -431,8 +510,14 @@ pub fn build_brief(workspace: &Workspace, args: &BriefArgs) -> Result<Brief> {
     Ok(Brief {
         target,
         active_session,
-        latest_session: sessions.first().cloned(),
-        recent_sessions: sessions.into_iter().take(args.limit).collect(),
+        latest_session: sessions
+            .first()
+            .map(|(path, payload)| session_info(path, payload)),
+        recent_sessions: sessions
+            .iter()
+            .take(args.limit)
+            .map(|(path, payload)| session_info(path, payload))
+            .collect(),
         skipped_sessions,
         tasks_path: workspace.tasks_path().display().to_string(),
         pending_tasks: pending.into_iter().cloned().collect(),

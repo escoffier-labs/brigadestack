@@ -290,7 +290,7 @@ pub(super) fn py_field(map: &JsonMap<String, JsonValue>, key: &str) -> String {
     map.get(key).map_or_else(|| "None".to_string(), py_str)
 }
 
-fn receipt_sort_key(map: &JsonMap<String, JsonValue>) -> String {
+pub(super) fn receipt_sort_key(map: &JsonMap<String, JsonValue>) -> String {
     if let Some(v) = map.get("started_at").filter(|v| py_is_truthy(v)) {
         return py_str(v);
     }
@@ -331,7 +331,7 @@ fn verify_identity_fields(map: &JsonMap<String, JsonValue>) -> Option<(&str, &st
     Some((baseline, fingerprint, patch_hash))
 }
 
-fn read_verify_receipt(run_dir: &Path) -> Option<JsonMap<String, JsonValue>> {
+pub(super) fn read_verify_receipt(run_dir: &Path) -> Option<JsonMap<String, JsonValue>> {
     let receipt_path = run_dir.join("receipt.json");
     if !receipt_path.is_file() {
         return None;
@@ -349,18 +349,26 @@ pub(super) fn collect_verify_receipts(
     target: &Path,
 ) -> Result<Vec<JsonMap<String, JsonValue>>, String> {
     let root = verify_runs_root(target);
-    if !root.is_dir() {
-        return Ok(Vec::new());
+    match fs::symlink_metadata(&root) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => return Err(format!("failed to read {}: {err}", root.display())),
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
+            return Err(format!("{} is not a directory", root.display()));
+        }
+        Ok(_) => {}
     }
     let entries =
         fs::read_dir(&root).map_err(|err| format!("failed to read {}: {err}", root.display()))?;
     let mut valid = Vec::new();
     for entry in entries {
         let entry = entry.map_err(|err| format!("failed to read {}: {err}", root.display()))?;
-        let path = entry.path();
-        if !path.is_dir() {
+        let file_type = entry
+            .file_type()
+            .map_err(|err| format!("failed to read {}: {err}", root.display()))?;
+        if !file_type.is_dir() {
             continue;
         }
+        let path = entry.path();
         if let Some(receipt) = read_verify_receipt(&path) {
             valid.push(receipt);
         }

@@ -850,7 +850,10 @@ def test_rails_off_for_a_subdirectory_warns_about_the_hook_root(tmp_path: Path, 
     selection = Selection(depth="repo", harnesses=["codex"], owner="codex", includes=[])
     config.write_config(sub, config.Config(version=1, selection=selection))
     assert cli.main(["work", "rails", "off", "--target", str(sub)]) == 0
-    assert "the pre-push hook checks the repository root" in capsys.readouterr().err
+    err = capsys.readouterr().err
+    assert "the pre-push hook checks the repository root" in err
+    assert "still active there" in err
+    assert "work rails off --target" not in err
     assert work_mode.rails_enabled(repo) is True
 
 

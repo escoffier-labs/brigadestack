@@ -8,7 +8,9 @@
 pub mod cli;
 pub mod commands;
 pub mod doctor;
+mod dogfood;
 pub mod hooks;
+mod session_resume;
 pub mod work_mode;
 
 use std::borrow::Cow;

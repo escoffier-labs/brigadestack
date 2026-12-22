@@ -15,7 +15,7 @@ working CLI; `engines/brigade` wires this crate in later. There is no binary.
 | `ledger` | `work_cmd/ledger/locking.py` (`_read_task_ledger`, `_write_task_ledger`), `work_cmd/edges.py` | `tasks.json` read/validate/write, edge normalization, readiness, blockers, cycles, orphans, close side effects, `LedgerSession` (locked read-modify-write) |
 | `claims` | `work_cmd/claiming.py`, `locking.py` (`_claim_task`, `_release_tasks`, `_reassign_task`) | `claim_task`, `release_tasks`, `reassign_task`, guards, fencing, stale-claim listing |
 | `plans` | `work_cmd/ledger/tasks_plans.py`, `queries_handoffs.py` (`_unresolved_plan_decisions`) | Read side of the plan-decision start gate and the `plan_receipt` binding check |
-| `brief` | `work_cmd/session/briefing.py`, `session/lifecycle.py` (`_resolve_next_task`), `helpers.py` session readers | `build_brief`: sessions, pending/ready tasks, readiness, next task, claim health, outcome summary |
+| `brief` | `work_cmd/session/briefing.py`, `session/lifecycle.py` (`_resolve_next_task`), `helpers.py` session readers | `build_brief`: sessions, pending/ready tasks, readiness, next task, claim health, outcome summary; `collect_sessions`, `read_session`, `session_info` |
 | `outcome` | `outcome_cmd.py` (`load_records`, `append_records`, validation, tail recovery), `outcome.py` (`OutcomeRecord`), `localio.py` | `records.jsonl` load, validate, locked digest-chained append; `status.json` read |
 | `lock` | `runguard.py`, `runguard_gate.py`, `runguard_release.py`, `locking.py` (`_task_ledger_lock`) | The `tasks.json.lock` directory lock, stale-owner recovery, fenced release |
 | `fsio` | `localio.py` (`write_json_atomic`) | Temp file, fsync, rename, parent-directory fsync |
@@ -73,7 +73,7 @@ Left to the Python CLI or other lanes on purpose:
 - Verification planning and execution (`work verify *`, receipts, verify runs): the verify lane.
 - Writing closeouts and scoring outcomes: `closeout.json`, `outcome record/decide/reconcile/repair/doctor/backfill`, scorecards, ratchet, and writing `status.json`. This crate provides only the ledger read/append primitive those use.
 - Task and edge authoring: `task add/edit/done/dismiss`, `task edge add/remove`, plan and decision writing (`task plan`, `task decide`). Task completion is therefore still Python's; `ledger::close_side_effects` is available for it.
-- Session lifecycle: `work start/end/note/run/resume`, handoff drafting, git snapshots. Sessions are read for the brief only.
+- Session lifecycle: `work start/end/note/run`, handoff drafting, git snapshots. Sessions are read only; `brigade-cli` renders `work resume` and `work status` from them.
 - Brief sections from other subsystems: dogfood, git state, plan coverage, imports and inbox hygiene, scanner health and sweeps, code graph, memory and security health, cloud lanes, and text rendering. `build_brief` returns the work-loop keys plus a `claims` section; with no startable or pending task it falls back to the default review prompt without consulting dogfood runs.
 - `parallel_safe` readiness partitioning.
 - Dispatch, campaign, scanner, and import surfaces, and `bd` sync.

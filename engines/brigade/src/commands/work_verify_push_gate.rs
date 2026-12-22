@@ -131,7 +131,7 @@ pub(crate) struct GitOutput {
     pub stderr: String,
 }
 
-fn push_gate_git_env() -> std::collections::BTreeMap<OsString, OsString> {
+fn push_gate_git_env(read_only: bool) -> std::collections::BTreeMap<OsString, OsString> {
     let mut env_map: std::collections::BTreeMap<OsString, OsString> = planner_env()
         .into_iter()
         .map(|(k, v)| (OsString::from(k), OsString::from(v)))
@@ -145,12 +145,13 @@ fn push_gate_git_env() -> std::collections::BTreeMap<OsString, OsString> {
             "GIT_CONFIG_GLOBAL"
                 | "GIT_CONFIG_SYSTEM"
                 | "GIT_CONFIG_NOSYSTEM"
-                | "GIT_CONFIG_COUNT"
-                | "GIT_CONFIG_PARAMETERS"
                 | "GIT_CEILING_DIRECTORIES"
                 | "XDG_CONFIG_HOME"
-        ) || name.starts_with("GIT_CONFIG_KEY_")
-            || name.starts_with("GIT_CONFIG_VALUE_");
+        ) || (!read_only
+            && (name == "GIT_CONFIG_COUNT"
+                || name == "GIT_CONFIG_PARAMETERS"
+                || name.starts_with("GIT_CONFIG_KEY_")
+                || name.starts_with("GIT_CONFIG_VALUE_")));
         if keep {
             env_map.entry(k).or_insert(v);
         }
@@ -163,6 +164,23 @@ pub(crate) fn git_with_timeout(
     args: &[&str],
     timeout: Duration,
 ) -> Result<GitOutput, String> {
+    git_with_timeout_mode(target, args, timeout, false)
+}
+
+pub(crate) fn git_read_only_with_timeout(
+    target: &Path,
+    args: &[&str],
+    timeout: Duration,
+) -> Result<GitOutput, String> {
+    git_with_timeout_mode(target, args, timeout, true)
+}
+
+fn git_with_timeout_mode(
+    target: &Path,
+    args: &[&str],
+    timeout: Duration,
+    read_only: bool,
+) -> Result<GitOutput, String> {
     const MAX_OUTPUT: usize = 1024 * 1024;
     if timeout.is_zero() {
         return Err("git command timed out".to_string());
@@ -173,7 +191,7 @@ pub(crate) fn git_with_timeout(
         .arg(target)
         .args(args)
         .env_clear()
-        .envs(push_gate_git_env())
+        .envs(push_gate_git_env(read_only))
         // Callers classify failures by Git's untranslated messages.
         .env("LC_ALL", "C")
         .stdin(Stdio::null())
