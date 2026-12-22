@@ -361,6 +361,40 @@ fn work_task_add_deps_graph_dry_run_and_apply() {
         assert_eq!(res.status.code(), Some(2));
     }
     assert_eq!(read_ledger(ws.path())["tasks"].as_array().unwrap().len(), 4);
+
+    // Missing graph plan exits 1 (matching Python task_add), invalid JSON exits 2.
+    let missing_plan = ws.path().join("does-not-exist.json");
+    let missing_res = brigade(
+        home.path(),
+        &[
+            "work",
+            "task",
+            "add",
+            "-t",
+            target,
+            "--graph",
+            missing_plan.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(missing_res.status.code(), Some(1));
+    assert!(stderr(&missing_res).contains("graph plan not found"));
+
+    let invalid_json_plan = ws.path().join("broken.json");
+    fs::write(&invalid_json_plan, "{not json").unwrap();
+    let invalid_json_res = brigade(
+        home.path(),
+        &[
+            "work",
+            "task",
+            "add",
+            "-t",
+            target,
+            "--graph",
+            invalid_json_plan.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(invalid_json_res.status.code(), Some(2));
+    assert!(stderr(&invalid_json_res).contains("could not read graph plan"));
 }
 
 #[test]

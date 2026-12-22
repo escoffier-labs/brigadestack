@@ -294,16 +294,22 @@ fn run_add(args: &WorkTaskAddArgs) -> CommandOutcome {
             );
         }
         let expanded = expand_user(graph_path);
+        if !expanded.is_file() {
+            return CommandOutcome::err(
+                1,
+                format!("error: graph plan not found: {}", expanded.display()),
+            );
+        }
         let raw = match fs::read_to_string(&expanded) {
             Ok(content) => content,
             Err(err) => {
-                return CommandOutcome::err(2, format!("error: invalid graph plan file: {err}"));
+                return CommandOutcome::err(2, format!("error: could not read graph plan: {err}"));
             }
         };
         let plan = match json::parse(&raw) {
             Ok(value) => value,
             Err(err) => {
-                return CommandOutcome::err(2, format!("error: invalid graph plan file: {err}"));
+                return CommandOutcome::err(2, format!("error: could not read graph plan: {err}"));
             }
         };
         let outcome = match apply_graph_plan(&workspace, &plan, args.dry_run) {
