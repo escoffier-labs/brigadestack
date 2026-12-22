@@ -18,7 +18,7 @@ Verbs: `init`, `doctor`, `status`, `version`, `operator`, `receipts`,
 |---|---|---|
 | `version` | `version`, `--version`, `-V` | — |
 | `doctor` | Read-only target checks (`--target`/`-t`, `--full`, `--json`, `--harness generic`); see [Doctor checks](#doctor-checks) | `--cwd`, `--operator`, `--agent`, `--harness openclaw\|hermes\|codex` |
-| `work` | `tasks`, `ready` (without `--campaign`/`--parallel-safe`), `next`, `claim`, `release`, `reassign`, `brief`, `mode` (`show`, `set`), `rails` (`show`, `on`, `off`, `check`), `status`, `resume`, `hooks` (`install`, `update`, `status`, `uninstall`), `hook-run` / `brigade-hook` (all 9 managed Claude hook events: `SessionStart`, `PostModelSwitch`, `UserPromptSubmit`, `PreToolUse`, `PostToolUse`, `PostToolUseFailure`, `PreCompact`, `Stop`, `SessionEnd`), `verify required`, `verify run` (direct `--command` / `--argv-json`, `--manifest`, reuse, identity/patch, `summary.md`, `digests`/signing, prune/archive), `verify runs`, `verify show`, `verify ci`, `verify push-check`, `verify push-gate` (`run`, `install`, `status`, `uninstall`, `report`, `prune`) | `work verify run` optional flags (`--code-graph-timeout`, `--capture`, `--capture-kind`), `work verify plan`, `work closeout`, other `work` subcommands (`doctor`, `done`, `add`, `edge`, `start`, `end`, ...), and unported flags |
+| `work` | `tasks`, `task add` (text, `--from-next`, `--type`, `--priority`, `--acceptance`, `--template`, `--deps`, `--symbol`, `--file`, `--seat-class`, `--spend-by`, `--graph`, `--dry-run`, `--json`), `task done` (`--force`, `--json`), `task edge remove` (`--id`, `--type`, `--source`, `--edge-target`, `--json`), `ready` (without `--campaign`/`--parallel-safe`), `next`, `claim`, `release`, `reassign`, `brief`, `mode` (`show`, `set`), `rails` (`show`, `on`, `off`, `check`), `status`, `resume`, `hooks` (`install`, `update`, `status`, `uninstall`), `hook-run` / `brigade-hook` (all 9 managed Claude hook events: `SessionStart`, `PostModelSwitch`, `UserPromptSubmit`, `PreToolUse`, `PostToolUse`, `PostToolUseFailure`, `PreCompact`, `Stop`, `SessionEnd`), `verify required`, `verify run` (direct `--command` / `--argv-json`, `--manifest`, reuse, identity/patch, `summary.md`, `digests`/signing, prune/archive), `verify runs`, `verify show`, `verify ci`, `verify push-check`, `verify push-gate` (`run`, `install`, `status`, `uninstall`, `report`, `prune`) | `work task add --from-issue`, `work task plan`, other `work task` / `work task edge` subcommands, `work verify run` optional flags (`--code-graph-timeout`, `--capture`, `--capture-kind`), `work verify plan`, `work closeout`, other `work` subcommands (`doctor`, `start`, `end`, ...), and unported flags |
 | `outcome` | `list`, `status` (read-only ledger & hash-chain views) | `doctor` (Python also verifies receipts and status projection) and all other `outcome` subcommands (`score`, `capture`, ...) |
 | `memory` | `search` (local BM25 + search-log when `[hub] mode = "off"`, without `--include-archived`/`--repair-citations`), `recall` | Hub-mode search (`[hub]` mode `read`/`sync`), all other `memory` subcommands, and unported flags |
 | `handoff` | `list`, `show`, `draft` (without `--guard`/`--causal-parent`) | `lint` (Python runs the untrusted prompt-injection scan on every lint; not ported yet), all other `handoff` subcommands, and unported flags |
@@ -81,6 +81,17 @@ back silently.
 - `handoff lint` and `outcome doctor` exit 3: their Python implementations
   include checks not ported to the Rust libraries yet (untrusted
   prompt-injection scanning; receipt verification and status-projection drift).
+- `work task add`, `work task done`, and `work task edge remove` port task-ledger
+  mutations on the existing `.brigade/work/tasks.json` v2 schema using
+  `LedgerSession` locking and atomic writes. Remaining differences from Python:
+  - `work task add --from-issue` exits 3 (`NotPorted`) because GitHub `gh`
+    issue fetching is not ported yet; `work task plan` and other unported
+    `work task` / `work task edge` subcommands also exit 3.
+  - Live `brigade-code-graph` impact prediction on `task add` and
+    `code_graph_delta` receipt extraction on `task done` are not invoked in
+    Rust: `task add` attaches Python's degraded predicted footprint
+    (`degraded: true`, `degraded_reason: "graphtrail unavailable"`), and
+    `task done` reconciles the task's prior footprint to `phase: "reconciled"`.
 - `work next --json` emits the library's work-loop subset (`target`,
   `active_session`, `next`, `next_source`, `task_id`, `suggested_command`,
   `ready`); Python's `dogfood`, `next_task`, and `next_issue` sections are not

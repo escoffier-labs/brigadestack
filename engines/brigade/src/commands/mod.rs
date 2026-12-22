@@ -12,6 +12,7 @@ pub mod work_mode;
 pub mod work_rails;
 pub mod work_resume;
 pub mod work_status;
+pub mod work_task;
 pub mod work_verify;
 pub mod work_verify_ci;
 pub(crate) mod work_verify_lifecycle;
