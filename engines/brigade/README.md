@@ -100,7 +100,9 @@ back silently.
   Unix `workspace_signature`/`workspace_key_id`), failure taxonomy, and
   best-effort config-driven retention/archival (`verify_runs_keep`,
   `verify_archive_enabled`, `verify_archive_dir`, integrity checks, append-only
-  `index.jsonl`, symlink and overlap safety). Optional run features
+  `index.jsonl`, symlink and overlap safety). `run`, `runs` and `show` refuse
+  a `.brigade/work/verify-runs` that is a symbolic link, which Python follows.
+  Optional run features
   (`--code-graph-timeout`, `--capture`, `--capture-kind`) exit 3 (`NotPorted`).
   Remaining receipt/lifecycle differences from Python:
   - Manifest `verification_contract` declarations are checked only for object
@@ -266,13 +268,19 @@ back silently.
   - On macOS and Windows the case-folded key covers common characters. A path
     with a rarer one gets a different key than Python writes, so each CLI
     may not see or clear the other's entry.
-- `work resume` prints the same text as Python's `work resume`. `--json` is a
+- `work resume` prints the same text as Python's `work resume`, except for the
+  suggested command and the session pointer below. `--json` is a
   Rust addition with the same facts plus `brief` (next task from the ledger,
   or `brief_error`) and `session_resume`, the resumable Claude or Codex session
   that Python prints only in `work show`. That pointer reads at most the first
   64 KiB line of each transcript under `~/.claude/projects` and `~/.codex`.
-  The suggested commands are Python's text, unchanged: `work end` exists only
-  in the Python CLI, and `work run` no longer exists in either CLI.
+  - Suggested commands name the inspected `--target`, and `work next` replaces
+    Python's `work run`, which neither CLI has any more. This also applies to
+    `work status`, `work brief` and `work next`. `work end` exists only in the
+    Python CLI.
+  - `.brigade/work/current` is reported as invalid when it is a symbolic link or
+    names anything but a real directory directly under `.brigade/work`. Python
+    follows it.
 - `work status` prints Python's lines first, then `work_mode`, `safety_rails`,
   `tasks`, `active_claims`, `task_next`, the active and latest session,
   `suggested_command`, `verify_receipts` and `not_checked`. Those rows and
