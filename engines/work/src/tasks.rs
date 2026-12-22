@@ -1003,6 +1003,10 @@ pub fn validate_graph_plan(
             .and_then(Value::as_array)
             .map(|arr| arr.iter().map(Value::py_str).collect())
             .unwrap_or_default();
+        let metadata = match obj.get("metadata").and_then(Value::as_object) {
+            Some(meta) => Some(sanitize_dispatch_metadata(meta.clone())?),
+            None => None,
+        };
         nodes.push(GraphPlanNode {
             key: key.to_string(),
             text: text.to_string(),
@@ -1026,7 +1030,7 @@ pub fn validate_graph_plan(
                 .and_then(Value::as_str)
                 .unwrap_or("graph")
                 .to_string(),
-            metadata: obj.get("metadata").and_then(Value::as_object).cloned(),
+            metadata,
         });
     }
 

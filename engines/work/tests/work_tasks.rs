@@ -171,6 +171,15 @@ fn graph_plan_dry_run_apply_and_rejections() {
     );
     assert!(!ws.tasks_path().exists());
 
+    // Dry-run rejects invalid dispatch metadata on graph nodes just like real import.
+    let bad_meta_plan = json::parse(
+        r#"{"nodes":[{"key":"a","text":"A","metadata":{"seat_class":"frontier"}}],"edges":[]}"#,
+    )
+    .unwrap();
+    let bad_meta_err = apply_graph_plan(&ws, &bad_meta_plan, true).unwrap_err();
+    assert_eq!(bad_meta_err.exit_code, 2);
+    assert!(!ws.tasks_path().exists());
+
     // Apply writes tasks and edges atomically.
     let applied = apply_graph_plan(&ws, &plan, false).unwrap();
     assert!(!applied.dry_run);
