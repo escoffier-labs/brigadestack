@@ -56,6 +56,9 @@ These Python target checks are not ported. Every report names them in an
 - fleet tokens, security scanner, MCP catalog
 - receipt verification, bundled skill templates, component versions
 
+`safety rails` says the scans run when Git is configured to use
+`hooks/pre-push`, because installing that file does not activate it; Python
+calls them active. Repair hints that need `--capture` name the Python CLI.
 Because dormancy is not checked, a clean strict workspace reports
 `state=hooks-current`, never Python's `state=enforced`. A missing config is a
 warning and an invalid one is a failure; Python treats both as an unwired

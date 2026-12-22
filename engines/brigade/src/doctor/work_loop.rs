@@ -65,7 +65,7 @@ pub(super) fn mode_checks(target: &Path) -> Vec<DoctorCheck> {
         let detail = if gated.is_none() {
             "on: content guard and pre-push publication checks run only when hooks/pre-push is installed; none was found here"
         } else {
-            "on: content guard and pre-push publication checks are active"
+            "on: content guard and pre-push publication checks run when Git is configured to use hooks/pre-push (not checked here)"
         };
         checks.push(check(Info, "safety rails", detail));
         return checks;

@@ -300,6 +300,11 @@ fn work_mode_rows_report_the_mode_and_bad_values() {
     let rails = find(&report, "safety rails");
     assert_eq!(rails.0, "INFO");
     assert!(rails.1.contains("on: "));
+    assert!(
+        rails
+            .1
+            .contains("when Git is configured to use hooks/pre-push")
+    );
     fixture.config(json!({}));
     assert_eq!(fixture.row("work.mode").0, "INFO");
 }
