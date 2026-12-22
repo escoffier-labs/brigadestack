@@ -174,6 +174,8 @@ pub(crate) fn git_with_timeout(
         .args(args)
         .env_clear()
         .envs(push_gate_git_env())
+        // Callers classify failures by Git's untranslated messages.
+        .env("LC_ALL", "C")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());

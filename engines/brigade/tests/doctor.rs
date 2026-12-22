@@ -466,6 +466,38 @@ fn git_worktree_and_push_gate_are_reported() {
     assert!(gate.1.contains("mode=off"));
 }
 
+/// A stand-in `git` that translates its errors, since CI hosts may lack other locales.
+#[cfg(unix)]
+#[test]
+fn a_translated_git_still_reports_a_missing_repository() {
+    use std::os::unix::fs::PermissionsExt;
+    let fixture = Fixture::wired();
+    let bin = fixture.root.path().join("bin");
+    fs::create_dir(&bin).unwrap();
+    let git = bin.join("git");
+    fs::write(
+        &git,
+        "#!/bin/sh\n\
+         if [ \"$LC_ALL\" = C ]; then echo 'fatal: not a git repository' >&2\n\
+         else echo 'Schwerwiegend: Kein Git-Repository' >&2; fi\n\
+         exit 128\n",
+    )
+    .unwrap();
+    fs::set_permissions(&git, fs::Permissions::from_mode(0o755)).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_brigade"))
+        .args(["doctor", "--json", "--target"])
+        .arg(&fixture.target)
+        .env("HOME", &fixture.home)
+        .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+        .env("LC_ALL", "de_DE.UTF-8")
+        .output()
+        .unwrap();
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let worktree = find(&report, "git: worktree");
+    assert_eq!(worktree.0, "INFO", "{}", worktree.1);
+    assert!(!report.to_string().contains("could not inspect the hook"));
+}
+
 #[test]
 fn unported_flags_exit_3_and_unknown_flags_exit_2() {
     let fixture = Fixture::wired();
