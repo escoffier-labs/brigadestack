@@ -436,6 +436,33 @@ fn status_text_reports_repo_claims_dogfood_and_work_state() {
     assert_eq!((tree(&fixture.target), tree(&fixture.home)), before);
 }
 
+#[cfg(unix)]
+#[test]
+fn status_never_runs_the_configured_fsmonitor() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fixture = Fixture::new();
+    let marker = fixture.base.join("ran");
+    let hook = write(
+        &fixture.base.join("monitor"),
+        &format!("#!/bin/sh\ntouch '{}'\n", marker.display()),
+    );
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+    fixture.git(&["init", "-q"]);
+    fixture.write("a.txt", "");
+    fixture.git(&["add", "a.txt"]);
+    let config = fixture.target.join(".git/config");
+    let text = fs::read_to_string(&config).unwrap();
+    let setting = format!("{text}[core]\n\tfsmonitor = {}\n", hook.display());
+    fs::write(&config, setting).unwrap();
+    fixture.git(&["status", "--short"]);
+    assert!(marker.exists(), "plain git status runs the hook");
+    fs::remove_file(&marker).unwrap();
+
+    has(&fixture.text(&["status"]), "  A  a.txt");
+    assert!(!marker.exists());
+}
+
 #[test]
 fn status_json_marks_unknown_values_as_null_not_zero() {
     let fixture = Fixture::new();

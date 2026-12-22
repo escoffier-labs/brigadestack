@@ -271,8 +271,8 @@ back silently.
   or `brief_error`) and `session_resume`, the resumable Claude or Codex session
   that Python prints only in `work show`. That pointer reads at most the first
   64 KiB line of each transcript under `~/.claude/projects` and `~/.codex`.
-  `work end` and `work run`, which the suggested command can name, are Python
-  only.
+  The suggested commands are Python's text, unchanged: `work end` exists only
+  in the Python CLI, and `work run` no longer exists in either CLI.
 - `work status` prints Python's lines first, then `work_mode`, `safety_rails`,
   `tasks`, `active_claims`, `task_next`, the active and latest session,
   `suggested_command`, `verify_receipts` and `not_checked`. Those rows and

@@ -66,8 +66,15 @@ impl Git {
             let head = git_value(target, &["rev-parse", "--short", "HEAD"]);
             format!("detached:{}", head.as_deref().unwrap_or("unknown"))
         });
-        // Without the flag, `git status` may refresh the index file.
-        let status = git_output(target, &["--no-optional-locks", "status", "--short"]);
+        // Plain `git status` may refresh the index file and run or start `core.fsmonitor`.
+        let args = [
+            "--no-optional-locks",
+            "-c",
+            "core.fsmonitor=false",
+            "status",
+            "--short",
+        ];
+        let status = git_output(target, &args);
         let dirty = status.map(|text| text.lines().map(str::to_string).collect());
         Some(Git {
             root,
