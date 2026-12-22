@@ -247,6 +247,33 @@ fn run_add(args: &WorkTaskAddArgs) -> CommandOutcome {
         Err(out) => return out,
     };
 
+    if !TASK_TYPES.contains(&args.task_type.as_str()) {
+        return CommandOutcome::err(
+            2,
+            format!("error: --type must be one of: {}", TASK_TYPES.join(", ")),
+        );
+    }
+    if !TASK_PRIORITIES.contains(&args.priority.as_str()) {
+        return CommandOutcome::err(
+            2,
+            format!(
+                "error: --priority must be one of: {}",
+                TASK_PRIORITIES.join(", ")
+            ),
+        );
+    }
+    if let Some(tpl) = args.template.as_deref() {
+        if lookup_template(tpl).is_none() {
+            return CommandOutcome::err(
+                2,
+                format!(
+                    "error: --template must be one of: {}",
+                    TASK_TEMPLATE_NAMES.join(", ")
+                ),
+            );
+        }
+    }
+
     let joined_text = if args.text.is_empty() {
         None
     } else {
@@ -312,33 +339,6 @@ fn run_add(args: &WorkTaskAddArgs) -> CommandOutcome {
 
     if args.dry_run {
         return CommandOutcome::err(2, "error: --dry-run requires --graph");
-    }
-
-    if !TASK_TYPES.contains(&args.task_type.as_str()) {
-        return CommandOutcome::err(
-            2,
-            format!("error: --type must be one of: {}", TASK_TYPES.join(", ")),
-        );
-    }
-    if !TASK_PRIORITIES.contains(&args.priority.as_str()) {
-        return CommandOutcome::err(
-            2,
-            format!(
-                "error: --priority must be one of: {}",
-                TASK_PRIORITIES.join(", ")
-            ),
-        );
-    }
-    if let Some(tpl) = args.template.as_deref() {
-        if lookup_template(tpl).is_none() {
-            return CommandOutcome::err(
-                2,
-                format!(
-                    "error: --template must be one of: {}",
-                    TASK_TEMPLATE_NAMES.join(", ")
-                ),
-            );
-        }
     }
 
     let seat_val = args.seat_class.as_deref().map(Value::str);

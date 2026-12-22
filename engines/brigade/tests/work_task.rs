@@ -322,7 +322,7 @@ fn work_task_add_deps_graph_dry_run_and_apply() {
     assert_eq!(bad_json["reason"], "dependency_cycle");
     assert_eq!(read_ledger(ws.path())["tasks"].as_array().unwrap().len(), 4);
 
-    // --graph combined with positional text rejected with exit 2.
+    // --graph combined with positional text or invalid --type/--priority/--template rejected with exit 2.
     let combo = brigade(
         home.path(),
         &[
@@ -330,6 +330,37 @@ fn work_task_add_deps_graph_dry_run_and_apply() {
         ],
     );
     assert_eq!(combo.status.code(), Some(2));
+    for bad_flag in [
+        [
+            "work", "task", "add", "-t", target, "--graph", plan_str, "--type", "bogus",
+        ],
+        [
+            "work",
+            "task",
+            "add",
+            "-t",
+            target,
+            "--graph",
+            plan_str,
+            "--priority",
+            "bogus",
+        ],
+        [
+            "work",
+            "task",
+            "add",
+            "-t",
+            target,
+            "--graph",
+            plan_str,
+            "--template",
+            "bogus",
+        ],
+    ] {
+        let res = brigade(home.path(), &bad_flag);
+        assert_eq!(res.status.code(), Some(2));
+    }
+    assert_eq!(read_ledger(ws.path())["tasks"].as_array().unwrap().len(), 4);
 }
 
 #[test]
