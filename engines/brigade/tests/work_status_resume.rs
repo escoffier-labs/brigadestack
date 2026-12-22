@@ -676,3 +676,27 @@ fn next_with_ready_work_does_not_suggest_itself() {
     assert_eq!(payload["suggested_command"], Value::Null);
     assert_eq!(payload["next_source"], "task_ledger");
 }
+
+#[test]
+fn resume_ignores_inline_placeholder_next_steps() {
+    let fixture = Fixture::new();
+    fixture.add_tasks();
+    fixture.add_run("r1", "2026-05-01", "Done.\n\nNext step: None\n");
+
+    // An inline placeholder is not a real step, so the ledger fallback applies.
+    let payload = fixture.payload("resume");
+    assert_eq!(payload["next"], Value::Null);
+    assert_eq!(
+        payload["suggested_command"],
+        format!("brigade work next --target {}", fixture.target.display())
+    );
+
+    // A real summary step is still preferred, with the ledger command omitted.
+    fixture.write(
+        ".brigade/runs/r1/summary.md",
+        "## Next\n\nShip summary step\n",
+    );
+    let payload = fixture.payload("resume");
+    assert_eq!(payload["next"], "Ship summary step");
+    assert_eq!(payload["suggested_command"], Value::Null);
+}

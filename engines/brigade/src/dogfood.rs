@@ -382,6 +382,13 @@ fn clean_next_candidate(line: &str) -> &str {
     py_trim(py_trim(cleaned).trim_matches('*'))
 }
 
+fn is_placeholder_next(candidate: &str) -> bool {
+    matches!(
+        py_lower(clean_next_candidate(candidate)).as_str(),
+        "(none extracted)" | "none" | "n/a"
+    )
+}
+
 fn collect_next_block(lines: &[&str]) -> Option<String> {
     let mut collected: Vec<&str> = Vec::new();
     for line in lines.iter().map(|line| py_trim(line)) {
@@ -398,11 +405,7 @@ fn collect_next_block(lines: &[&str]) -> Option<String> {
         collected.push(line);
     }
     let rendered = collected.join("\n");
-    let none = matches!(
-        py_lower(clean_next_candidate(&rendered)).as_str(),
-        "(none extracted)" | "none" | "n/a"
-    );
-    (!none && !rendered.is_empty()).then_some(rendered)
+    (!is_placeholder_next(&rendered) && !rendered.is_empty()).then_some(rendered)
 }
 
 fn extract_next_step(text: &str) -> Option<String> {
@@ -418,7 +421,7 @@ fn extract_next_step(text: &str) -> Option<String> {
                 .split_once(':')
                 .map_or("", |(_, after)| py_trim(after));
             if !after.is_empty() {
-                return Some(after.to_string());
+                return (!is_placeholder_next(after)).then(|| after.to_string());
             }
             return collect_next_block(&lines[index + 1..]);
         }
@@ -443,6 +446,11 @@ mod tests {
             ("Next\n- list:\nmore", Some("- list:\nmore")),
             ("* Recommended next slice: port x", Some("port x")),
             ("Next step:\nNone", None),
+            ("Next step: None", None),
+            ("Next step: n/a", None),
+            ("Next step: (none extracted)", None),
+            ("Next step: **None**", None),
+            ("Next step: - n/a", None),
             ("Next step:\n- (none extracted)", None),
             ("Next step:\n", None),
             ("Next steps are unclear", None),
