@@ -468,7 +468,7 @@ fn set_task_footprint(task: &mut Value, footprint: &Value) -> Value {
     normalized_val
 }
 
-/// Reconcile a task's prior footprint at completion time (without live GraphTrail delta).
+/// Reconcile a task's prior footprint at completion time (without live code-graph delta).
 fn reconcile_task_footprint(task: &mut Value) -> Value {
     let prior = task
         .get("metadata")
@@ -794,7 +794,7 @@ pub fn add_task(workspace: &Workspace, args: &AddTaskArgs) -> Result<AddTaskOutc
     )?;
     set_task_footprint(
         &mut task,
-        &empty_predicted_footprint("graphtrail unavailable"),
+        &empty_predicted_footprint("code graph unavailable"),
     );
     let task_id = task.get("id").map(Value::py_str).unwrap_or_default();
 
@@ -1206,7 +1206,7 @@ pub fn apply_graph_plan(
         )?;
         set_task_footprint(
             &mut task,
-            &empty_predicted_footprint("graphtrail unavailable"),
+            &empty_predicted_footprint("code graph unavailable"),
         );
         let id = task.get("id").map(Value::py_str).unwrap_or_default();
         session.ledger.tasks_mut().push(task.clone());

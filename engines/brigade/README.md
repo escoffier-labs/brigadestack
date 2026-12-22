@@ -89,8 +89,8 @@ back silently.
     `work task` / `work task edge` subcommands also exit 3.
   - Live `brigade-code-graph` impact prediction on `task add` and
     `code_graph_delta` receipt extraction on `task done` are not invoked in
-    Rust: `task add` attaches Python's degraded predicted footprint
-    (`degraded: true`, `degraded_reason: "graphtrail unavailable"`), and
+    Rust: `task add` attaches a degraded predicted footprint
+    (`degraded: true`, `degraded_reason: "code graph unavailable"`), and
     `task done` reconciles the task's prior footprint to `phase: "reconciled"`.
 - `work next --json` emits the library's work-loop subset (`target`,
   `active_session`, `next`, `next_source`, `task_id`, `suggested_command`,
