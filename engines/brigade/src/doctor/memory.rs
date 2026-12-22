@@ -54,6 +54,14 @@ fn card_checks(target: &Path) -> Vec<DoctorCheck> {
             ),
         )];
     }
+    let unreadable = unreadable_dirs(&cards);
+    if !unreadable.is_empty() {
+        return vec![check(
+            Fail,
+            "memory: cards/",
+            format!("unreadable: {}", preview(&unreadable)),
+        )];
+    }
     // Python's doctor always walks `memory/cards`, whatever roots the config names.
     let everything = MemoryCareConfig {
         exclude_paths: Vec::new(),
@@ -130,6 +138,20 @@ fn card_checks(target: &Path) -> Vec<DoctorCheck> {
         )
     });
     checks
+}
+
+/// Directories under `dir` that cannot be listed, which card discovery skips silently.
+fn unreadable_dirs(dir: &Path) -> Vec<String> {
+    let entries = std::fs::read_dir(dir).and_then(Iterator::collect::<Result<Vec<_>, _>>);
+    let entries = match entries {
+        Ok(entries) => entries,
+        Err(error) => return vec![format!("{}: {error}", dir.display())],
+    };
+    entries
+        .iter()
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+        .flat_map(|entry| unreadable_dirs(&entry.path()))
+        .collect()
 }
 
 fn index_check(target: &Path) -> Option<DoctorCheck> {

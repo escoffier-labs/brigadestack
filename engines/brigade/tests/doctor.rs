@@ -427,6 +427,23 @@ fn unreadable_task_directory_is_a_failure() {
     });
 }
 
+#[cfg(unix)]
+#[test]
+fn unreadable_card_directories_are_a_failure() {
+    let fixture = Fixture::wired();
+    fixture.write("memory/cards/deep/two.md", "# Two\n");
+    for dir in ["memory/cards", "memory/cards/deep"] {
+        with_unreadable(&fixture.target.join(dir), || {
+            let (code, report) = fixture.doctor();
+            assert_eq!(code, Some(1), "{dir}");
+            let row = find(&report, "memory: cards/");
+            assert_eq!(row.0, "FAIL", "{dir}");
+            assert!(row.1.contains("unreadable: "), "{}", row.1);
+            assert!(!report.to_string().contains("memory-card: budget"));
+        });
+    }
+}
+
 #[test]
 fn git_worktree_and_push_gate_are_reported() {
     let fixture = Fixture::wired();
