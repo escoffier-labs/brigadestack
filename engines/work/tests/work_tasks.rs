@@ -501,7 +501,7 @@ fn reconcile_footprint_preserves_core_fields_filters_paths_and_drops_degrade() {
                             "symbols": ["ignored-fallback"],
                             "snapshot_hash": "abc123",
                             "degraded": true,
-                            "degraded_reason": "graphtrail unavailable"
+                            "degraded_reason": "code graph unavailable"
                         }
                     }
                 }
