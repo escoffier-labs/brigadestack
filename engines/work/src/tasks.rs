@@ -931,7 +931,10 @@ pub fn validate_graph_plan(
         .map(|k| format!("unknown field: {k}"))
         .collect();
 
-    let raw_nodes = root.get("nodes").or_else(|| root.get("tasks"));
+    let raw_nodes = root
+        .get("nodes")
+        .filter(|v| v.is_truthy())
+        .or_else(|| root.get("tasks"));
     let Some(raw_nodes) = raw_nodes
         .and_then(Value::as_array)
         .filter(|items| !items.is_empty())

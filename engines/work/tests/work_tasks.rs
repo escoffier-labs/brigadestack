@@ -180,6 +180,13 @@ fn graph_plan_dry_run_apply_and_rejections() {
     assert_eq!(bad_meta_err.exit_code, 2);
     assert!(!ws.tasks_path().exists());
 
+    // Null `nodes` falls back to `tasks` alias like Python `plan.get("nodes") or plan.get("tasks")`.
+    let alias_plan =
+        json::parse(r#"{"nodes": null, "tasks": [{"key": "t1", "text": "Alias node"}]}"#).unwrap();
+    let alias_dry = apply_graph_plan(&ws, &alias_plan, true).unwrap();
+    assert_eq!(alias_dry.key_map.len(), 1);
+    assert!(alias_dry.key_map.contains_key("t1"));
+
     // Apply writes tasks and edges atomically.
     let applied = apply_graph_plan(&ws, &plan, false).unwrap();
     assert!(!applied.dry_run);
