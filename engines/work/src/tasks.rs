@@ -135,10 +135,34 @@ fn task_error(reason: &str, message: impl Into<String>, exit_code: i32) -> WorkE
     WorkError::new(ErrorKind::Task, reason, message, exit_code)
 }
 
+/// Python's `str.casefold` for lowercase mappings, sharp s, long s, final sigma,
+/// micro sign and Latin ligatures (same scope as the rails path casefold).
+fn casefold(text: &str) -> String {
+    let mut folded = String::with_capacity(text.len());
+    for lower in text.chars().flat_map(char::to_lowercase) {
+        match lower {
+            'ß' => folded.push_str("ss"),
+            'ſ' => folded.push('s'),
+            'ς' => folded.push('σ'),
+            '\u{b5}' => folded.push('\u{3bc}'),
+            '\u{149}' => folded.push_str("\u{2bc}n"),
+            '\u{fb00}' => folded.push_str("ff"),
+            '\u{fb01}' => folded.push_str("fi"),
+            '\u{fb02}' => folded.push_str("fl"),
+            '\u{fb03}' => folded.push_str("ffi"),
+            '\u{fb04}' => folded.push_str("ffl"),
+            '\u{fb05}' | '\u{fb06}' => folded.push_str("st"),
+            _ => folded.push(lower),
+        }
+    }
+    folded
+}
+
 /// `import_model._task_text_key`: `" ".join(text.casefold().split())`.
 pub fn task_text_key(text: &str) -> String {
-    text.to_lowercase()
-        .split_whitespace()
+    casefold(text)
+        .split(crate::json::py_is_space)
+        .filter(|part| !part.is_empty())
         .collect::<Vec<_>>()
         .join(" ")
 }
@@ -408,7 +432,15 @@ fn normalize_footprint(raw: Option<&Value>, phase: Option<&str>) -> Map {
         .into_iter()
         .filter(|p| is_safe_footprint_path(p))
         .collect();
-    let symbols_val = raw.and_then(|v| v.get("symbol_ids").or_else(|| v.get("symbols")));
+    let symbols_val = raw.and_then(|v| {
+        if v.as_object()
+            .is_some_and(|map| map.contains_key("symbol_ids"))
+        {
+            v.get("symbol_ids")
+        } else {
+            v.get("symbols")
+        }
+    });
     let symbol_ids = unique_footprint_strings(symbols_val);
     let snapshot_hash = match raw.and_then(|v| v.get("snapshot_hash")) {
         None | Some(Value::Null) => String::new(),
@@ -758,10 +790,11 @@ pub fn add_task(workspace: &Workspace, args: &AddTaskArgs) -> Result<AddTaskOutc
                 if existing.as_object().is_none() {
                     continue;
                 }
-                let status = existing
-                    .get("status")
-                    .and_then(Value::as_str)
-                    .unwrap_or("pending");
+                let status = match existing.get("status") {
+                    None => "pending",
+                    Some(Value::Str(status)) => status.as_str(),
+                    Some(_) => continue,
+                };
                 if status != "pending" {
                     continue;
                 }

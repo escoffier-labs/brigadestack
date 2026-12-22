@@ -16,11 +16,11 @@ use brigade_work::tasks::{
     combined_acceptance, complete_task, dispatch_annotations, lookup_template,
     normalize_seat_class, normalize_spend_by, parse_deps_spec, remove_edge, task_acceptance,
 };
-use brigade_work::workspace::{TASK_PRIORITIES, TASK_TYPES, Workspace};
+use brigade_work::workspace::{TASK_PRIORITIES, TASK_SEAT_CLASSES, TASK_TYPES, Workspace};
 use clap::{Args, Subcommand};
 
 use crate::CommandOutcome;
-use crate::commands::{expand_user, not_ported_subcommand};
+use crate::commands::{expand_user, not_ported_subcommand, short_text};
 use crate::dogfood::Dogfood;
 
 #[derive(Debug, Args)]
@@ -183,7 +183,7 @@ fn emit_edge_or_ledger_error(err: &WorkError, json_output: bool) -> CommandOutco
         return CommandOutcome {
             exit_code: code,
             stdout: Some(Value::Object(map).to_pretty()),
-            stderr: None,
+            stderr: Some(format!("error: {}", err.message)),
         };
     }
     if json_output
@@ -294,13 +294,14 @@ fn run_add(args: &WorkTaskAddArgs) -> CommandOutcome {
             );
         }
         let expanded = expand_user(graph_path);
-        if !expanded.is_file() {
+        let resolved_graph = brigade_memory::fsio::resolve(&expanded);
+        if !resolved_graph.is_file() {
             return CommandOutcome::err(
                 1,
-                format!("error: graph plan not found: {}", expanded.display()),
+                format!("error: graph plan not found: {}", resolved_graph.display()),
             );
         }
-        let raw = match fs::read_to_string(&expanded) {
+        let raw = match fs::read_to_string(&resolved_graph) {
             Ok(content) => content,
             Err(err) => {
                 return CommandOutcome::err(2, format!("error: could not read graph plan: {err}"));
@@ -320,21 +321,16 @@ fn run_add(args: &WorkTaskAddArgs) -> CommandOutcome {
             return CommandOutcome::ok(outcome.to_json().to_pretty());
         }
         let mut lines = Vec::new();
+        lines.push(format!("graph: {}", resolved_graph.display()));
         lines.push(format!("dry_run: {}", py_bool(outcome.dry_run)));
-        let task_count = outcome
-            .tasks
-            .as_ref()
-            .map(Vec::len)
-            .or_else(|| outcome.nodes.as_ref().map(Vec::len))
-            .unwrap_or(0);
-        lines.push(format!("tasks: {task_count}"));
+        lines.push(format!("nodes: {}", outcome.key_map.len()));
         lines.push(format!("edges: {}", outcome.edges.len()));
-        for (key, maybe_id) in &outcome.key_map {
-            let rendered = maybe_id.as_deref().unwrap_or("(dry-run)");
-            lines.push(format!("key: {key} -> {rendered}"));
-        }
         for warning in &outcome.warnings {
             lines.push(format!("warning: {warning}"));
+        }
+        for (key, maybe_id) in &outcome.key_map {
+            let rendered = maybe_id.as_deref().unwrap_or("None");
+            lines.push(format!("  {key} -> {rendered}"));
         }
         return CommandOutcome::ok(lines.join("\n"));
     }
@@ -347,6 +343,17 @@ fn run_add(args: &WorkTaskAddArgs) -> CommandOutcome {
         return CommandOutcome::err(2, "error: --dry-run requires --graph");
     }
 
+    if let Some(seat) = args.seat_class.as_deref() {
+        if !TASK_SEAT_CLASSES.contains(&seat) {
+            return CommandOutcome::err(
+                2,
+                format!(
+                    "error: --seat-class must be one of: {}",
+                    TASK_SEAT_CLASSES.join(", ")
+                ),
+            );
+        }
+    }
     let seat_val = args.seat_class.as_deref().map(Value::str);
     let normalized_seat = match normalize_seat_class(seat_val.as_ref()) {
         Ok(val) => val,
@@ -382,23 +389,11 @@ fn run_add(args: &WorkTaskAddArgs) -> CommandOutcome {
         return CommandOutcome::err(2, "error: pass task text, --from-next, or --from-issue");
     };
 
-    let cleaned_symbols: Vec<String> = args
-        .symbol
-        .iter()
-        .map(|s| py_strip(s).to_string())
-        .filter(|s| !s.is_empty())
-        .collect();
-    if !cleaned_symbols.is_empty() {
-        metadata.insert("symbols".into(), json::string_array(cleaned_symbols));
+    if !args.symbol.is_empty() {
+        metadata.insert("symbol_ids".into(), json::string_array(args.symbol.clone()));
     }
-    let cleaned_files: Vec<String> = args
-        .file
-        .iter()
-        .map(|f| py_strip(f).to_string())
-        .filter(|f| !f.is_empty())
-        .collect();
-    if !cleaned_files.is_empty() {
-        metadata.insert("files".into(), json::string_array(cleaned_files));
+    if !args.file.is_empty() {
+        metadata.insert("files".into(), json::string_array(args.file.clone()));
     }
     if let Some(seat) = normalized_seat {
         metadata.insert("seat_class".into(), Value::str(seat));
@@ -410,7 +405,9 @@ fn run_add(args: &WorkTaskAddArgs) -> CommandOutcome {
     let proposed_edges = if !args.deps.is_empty() {
         match parse_deps_spec(&args.deps, "self") {
             Ok(edges) => edges,
-            Err(err) => return emit_edge_or_ledger_error(&err, args.json),
+            Err(err) => {
+                return CommandOutcome::err(exit_code_u8(&err), format!("error: {}", err.message));
+            }
         }
     } else {
         Vec::new()
@@ -457,9 +454,7 @@ fn run_add(args: &WorkTaskAddArgs) -> CommandOutcome {
         lines.push(format!("template: {tpl}"));
     }
     let acceptance = task_acceptance(task);
-    if !acceptance.is_empty() {
-        lines.push(format!("acceptance: {}", acceptance.len()));
-    }
+    lines.push(format!("acceptance: {}", acceptance.len()));
     let (seat, spend) = dispatch_annotations(task);
     if let Some(seat) = seat {
         lines.push(format!("seat_class: {seat}"));
@@ -469,6 +464,12 @@ fn run_add(args: &WorkTaskAddArgs) -> CommandOutcome {
     }
     if !outcome.edges.is_empty() {
         lines.push(format!("edges: {}", outcome.edges.len()));
+        for edge in &outcome.edges {
+            lines.push(format!(
+                "  - {}: {} -> {}",
+                edge.edge_type, edge.source, edge.target
+            ));
+        }
     }
     if let Some(fp) = task
         .get("metadata")
@@ -544,23 +545,19 @@ fn run_done(args: &WorkTaskDoneArgs) -> CommandOutcome {
     if outcome.forced {
         lines.push("forced: true".to_string());
     }
-    if !outcome.newly_unblocked.is_empty() {
-        lines.push(format!(
-            "newly_unblocked: {}",
-            outcome.newly_unblocked.len()
-        ));
-        for item in &outcome.newly_unblocked {
-            lines.push(format!("  - {} {}", item.id, item.text));
-        }
+    lines.push(format!(
+        "newly_unblocked: {}",
+        outcome.newly_unblocked.len()
+    ));
+    for item in &outcome.newly_unblocked {
+        lines.push(format!("  - {} {}", item.id, short_text(&item.text, 96)));
     }
-    if !outcome.completable_parents.is_empty() {
-        lines.push(format!(
-            "completable_parents: {}",
-            outcome.completable_parents.len()
-        ));
-        for item in &outcome.completable_parents {
-            lines.push(format!("  - {} {}", item.id, item.title));
-        }
+    lines.push(format!(
+        "completable_parents: {}",
+        outcome.completable_parents.len()
+    ));
+    for item in &outcome.completable_parents {
+        lines.push(format!("  - {} {}", item.id, short_text(&item.title, 96)));
     }
     if let Some(fp) = outcome.footprint.as_ref().and_then(Value::as_object) {
         let phase = fp.get("phase").map(Value::py_str).unwrap_or_default();
@@ -619,10 +616,10 @@ fn run_edge_remove(args: &WorkTaskEdgeRemoveArgs) -> CommandOutcome {
     let mut lines = Vec::new();
     lines.push(format!("removed: {}", removed.len()));
     for edge in &removed {
-        let eid = edge.id.as_deref().unwrap_or("");
+        let eid = edge.id.as_deref().unwrap_or("None");
         lines.push(format!(
-            "  - {} {} --[{}]--> {}",
-            eid, edge.source, edge.edge_type, edge.target
+            "- {} {}: {} -> {}",
+            eid, edge.edge_type, edge.source, edge.target
         ));
     }
     CommandOutcome::ok(lines.join("\n"))

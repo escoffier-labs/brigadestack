@@ -10,9 +10,9 @@ use brigade_work::json::{self, Map, Value};
 use brigade_work::ledger::{Ledger, REASON_DEPENDENCY_CYCLE, REASON_OPEN_CHILDREN};
 use brigade_work::tasks::{
     AddTaskArgs, REASON_DUPLICATE_NODE_KEY, REASON_EDGE_NOT_FOUND, REASON_SELF_EDGE,
-    REASON_TASK_NOT_FOUND, REASON_UNKNOWN_NODE_REF, RemoveEdgeArgs, TASK_TEMPLATE_NAMES, add_task,
-    apply_graph_plan, combined_acceptance, complete_task, lookup_template, parse_deps_spec,
-    remove_edge,
+    REASON_TASK_NOT_FOUND, REASON_UNKNOWN_NODE_REF, REASON_UNKNOWN_SOURCE, REASON_UNKNOWN_TARGET,
+    RemoveEdgeArgs, TASK_TEMPLATE_NAMES, add_task, apply_graph_plan, combined_acceptance,
+    complete_task, lookup_template, parse_deps_spec, remove_edge, task_text_key,
 };
 use brigade_work::workspace::Workspace;
 use tempfile::TempDir;
@@ -415,4 +415,192 @@ fn concurrent_add_task_writes_are_serialized_and_atomic() {
     let ledger = Ledger::read(&ws).unwrap();
     assert_eq!(ledger.tasks().len(), workers);
     assert!(!ws.tasks_lock_path().exists());
+}
+
+#[test]
+fn task_text_key_folds_case_and_python_whitespace() {
+    assert_eq!(task_text_key("  Straße\u{1c}Σ\tSHIP  "), "strasse σ ship");
+}
+
+#[test]
+fn add_task_dedupe_requires_pending_status_key_not_null() {
+    let (_dir, ws) = workspace();
+    write_ledger(
+        &ws,
+        r#"{
+            "version": 2,
+            "tasks": [
+                {"id": "null-status-1", "text": "Ship it", "status": null}
+            ]
+        }"#,
+    );
+    let created = add_task(
+        &ws,
+        &AddTaskArgs {
+            text: "Ship it".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(created.created, "null status must not count as pending");
+    assert_eq!(Ledger::read(&ws).unwrap().tasks().len(), 2);
+
+    // The newly added pending task still dedupes on a repeat.
+    let duplicate = add_task(
+        &ws,
+        &AddTaskArgs {
+            text: " ship  IT ".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(!duplicate.created);
+    assert_eq!(Ledger::read(&ws).unwrap().tasks().len(), 2);
+}
+
+#[test]
+fn graph_plan_nodes_null_falls_back_to_tasks_alias() {
+    let (_dir, ws) = workspace();
+    let plan = json::parse(
+        r#"{
+            "nodes": null,
+            "tasks": [
+                {"key": "t", "text": "Task alias node"}
+            ]
+        }"#,
+    )
+    .unwrap();
+    let dry = apply_graph_plan(&ws, &plan, true).unwrap();
+    assert!(dry.dry_run);
+    assert_eq!(dry.key_map.get("t"), Some(&None));
+    assert!(!ws.tasks_path().exists());
+
+    let applied = apply_graph_plan(&ws, &plan, false).unwrap();
+    assert_eq!(applied.key_map.len(), 1);
+    assert!(Ledger::read(&ws).unwrap().tasks().len() == 1);
+}
+
+#[test]
+fn reconcile_footprint_preserves_core_fields_filters_paths_and_drops_degrade() {
+    let (_dir, ws) = workspace();
+    write_ledger(
+        &ws,
+        r#"{
+            "version": 2,
+            "tasks": [
+                {
+                    "id": "task-1",
+                    "text": "Task with footprint",
+                    "status": "pending",
+                    "metadata": {
+                        "owner": "keep",
+                        "footprint": {
+                            "phase": "predicted",
+                            "files": ["src/a.rs", "/abs/secret", "src/b.rs", "../escape"],
+                            "symbol_ids": ["sym-a", "sym-a"],
+                            "symbols": ["ignored-fallback"],
+                            "snapshot_hash": "abc123",
+                            "degraded": true,
+                            "degraded_reason": "graphtrail unavailable"
+                        }
+                    }
+                }
+            ]
+        }"#,
+    );
+    let done = complete_task(&ws, "task-1", false).unwrap();
+    let fp = done.footprint.as_ref().and_then(Value::as_object).unwrap();
+    assert_eq!(
+        fp.get("files").and_then(Value::as_array).unwrap(),
+        &vec![Value::str("src/a.rs"), Value::str("src/b.rs")]
+    );
+    assert_eq!(
+        fp.get("symbol_ids").and_then(Value::as_array).unwrap(),
+        &vec![Value::str("sym-a")]
+    );
+    assert_eq!(
+        fp.get("snapshot_hash").and_then(Value::as_str),
+        Some("abc123")
+    );
+    assert_eq!(fp.get("phase").and_then(Value::as_str), Some("reconciled"));
+    assert!(fp.get("degraded").is_none());
+    assert!(fp.get("degraded_reason").is_none());
+    let ledger = Ledger::read(&ws).unwrap();
+    let task = ledger.find_task("task-1").unwrap();
+    assert_eq!(
+        task.get("metadata")
+            .and_then(|m| m.get("owner"))
+            .and_then(Value::as_str),
+        Some("keep")
+    );
+}
+
+#[test]
+fn remove_edge_rejects_partial_or_unknown_selectors() {
+    let (_dir, ws) = workspace();
+    write_ledger(
+        &ws,
+        r#"{
+            "version": 2,
+            "tasks": [
+                {"id": "task-a", "text": "A", "status": "pending"},
+                {"id": "task-b", "text": "B", "status": "pending"}
+            ],
+            "edges": [
+                {"id": "edge-ab", "source": "task-a", "target": "task-b", "type": "blocks"},
+                {"id": "edge-unknown", "source": "task-a", "target": "task-b", "type": "other"}
+            ]
+        }"#,
+    );
+    let partial = remove_edge(
+        &ws,
+        &RemoveEdgeArgs {
+            source: Some("task-a".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+    assert_eq!(partial.reason, "missing_selector");
+    assert_eq!(partial.exit_code, 2);
+
+    let unknown_source = remove_edge(
+        &ws,
+        &RemoveEdgeArgs {
+            source: Some("missing".into()),
+            target: Some("task-b".into()),
+            edge_type: Some("blocks".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+    assert_eq!(unknown_source.reason, REASON_UNKNOWN_SOURCE);
+    assert_eq!(unknown_source.exit_code, 1);
+
+    let unknown_target = remove_edge(
+        &ws,
+        &RemoveEdgeArgs {
+            source: Some("task-a".into()),
+            target: Some("missing".into()),
+            edge_type: Some("blocks".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+    assert_eq!(unknown_target.reason, REASON_UNKNOWN_TARGET);
+    assert_eq!(unknown_target.exit_code, 1);
+
+    // Removing by id preserves an unknown-type edge untouched.
+    let removed = remove_edge(
+        &ws,
+        &RemoveEdgeArgs {
+            edge_id: Some("edge-ab".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(removed.len(), 1);
+    let edges = Ledger::read(&ws).unwrap().edges();
+    assert_eq!(edges.len(), 1);
+    assert_eq!(edges[0].id.as_deref(), Some("edge-unknown"));
+    assert_eq!(edges[0].edge_type, "other");
 }

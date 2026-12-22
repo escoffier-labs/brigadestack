@@ -92,6 +92,9 @@ back silently.
     Rust: `task add` attaches a degraded predicted footprint
     (`degraded: true`, `degraded_reason: "code graph unavailable"`), and
     `task done` reconciles the task's prior footprint to `phase: "reconciled"`.
+  - Task and acceptance dedupe casefolds sharp s, long s, final sigma, micro
+    sign and Latin ligatures; a rarer Unicode character that folds differently
+    can produce a different key than Python's `str.casefold`.
 - `work next --json` emits the library's work-loop subset (`target`,
   `active_session`, `next`, `next_source`, `task_id`, `suggested_command`,
   `ready`); Python's `dogfood`, `next_task`, and `next_issue` sections are not

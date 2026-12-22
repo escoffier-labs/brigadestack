@@ -93,7 +93,7 @@ fn work_task_add_text_flags_templates_and_validation() {
     assert_eq!(ledger["tasks"][0]["id"], task_id);
     assert_eq!(ledger["tasks"][0]["metadata"]["seat_class"], "judgment");
     assert_eq!(ledger["tasks"][0]["metadata"]["spend_by"], "2026-12-31");
-    assert_eq!(ledger["tasks"][0]["metadata"]["symbols"][0], "run_add");
+    assert_eq!(ledger["tasks"][0]["metadata"]["symbol_ids"][0], "run_add");
     assert_eq!(
         ledger["tasks"][0]["metadata"]["files"][0],
         "engines/brigade/src/commands/work_task.rs"
@@ -144,6 +144,7 @@ fn work_task_add_text_flags_templates_and_validation() {
             "tomorrow",
             "X",
         ],
+        vec!["work", "task", "add", "-t", target, "--seat-class", "", "X"],
     ] {
         let res = brigade(home.path(), &bad_args);
         assert_eq!(
@@ -320,6 +321,11 @@ fn work_task_add_deps_graph_dry_run_and_apply() {
     assert_eq!(bad.status.code(), Some(2));
     let bad_json: Value = serde_json::from_str(&stdout(&bad)).unwrap();
     assert_eq!(bad_json["reason"], "dependency_cycle");
+    assert!(
+        stderr(&bad).contains("dependency cycle rejected"),
+        "{}",
+        stderr(&bad)
+    );
     assert_eq!(read_ledger(ws.path())["tasks"].as_array().unwrap().len(), 4);
 
     // --graph combined with positional text or invalid --type/--priority/--template rejected with exit 2.
@@ -537,7 +543,11 @@ fn work_task_done_and_edge_remove_end_to_end() {
     );
     assert!(rem_ep.status.success(), "{}", stderr(&rem_ep));
     assert!(stdout(&rem_ep).contains("removed: 1"));
-    assert!(stdout(&rem_ep).contains("--[blocks]-->"));
+    let rem_ep_out = stdout(&rem_ep);
+    assert!(
+        rem_ep_out.contains("blocks: 20260809-140001-child-bbb222 -> 20260809-140002-down-ccc333")
+    );
+    assert!(!rem_ep_out.contains("--["));
     assert_eq!(read_ledger(ws.path())["edges"].as_array().unwrap().len(), 0);
 
     // Unported subcommands under work task / work task edge exit 3.
@@ -587,4 +597,218 @@ fn work_task_add_writes_owner_only_ledger_mode_independent_of_umask() {
         .mode()
         & 0o777;
     assert_eq!(mode, 0o600, "expected 0600, got {:04o}", mode);
+}
+
+#[test]
+fn work_task_add_text_outputs_graph_errors_and_validation_match_python() {
+    let home = TempDir::new().unwrap();
+    let ws = TempDir::new().unwrap();
+    let target = ws.path().to_str().unwrap();
+
+    // Basic add prints acceptance: 0 with no template/criteria.
+    let basic = brigade(
+        home.path(),
+        &["work", "task", "add", "-t", target, "Simple task"],
+    );
+    assert!(basic.status.success(), "{}", stderr(&basic));
+    assert_eq!(extract_field(&stdout(&basic), "acceptance"), "0");
+    assert!(!stdout(&basic).contains("edges:"));
+
+    // Deps print each edge line in Python's type: source -> target format.
+    let up = brigade(
+        home.path(),
+        &["work", "task", "add", "-t", target, "Upstream"],
+    );
+    assert!(up.status.success(), "{}", stderr(&up));
+    let up_id = extract_field(&stdout(&up), "task").to_string();
+    let dep = format!("blocks:{up_id}");
+    let down = brigade(
+        home.path(),
+        &[
+            "work",
+            "task",
+            "add",
+            "-t",
+            target,
+            "--deps",
+            &dep,
+            "Downstream",
+        ],
+    );
+    assert!(down.status.success(), "{}", stderr(&down));
+    let down_out = stdout(&down);
+    let down_id = extract_field(&down_out, "task").to_string();
+    assert!(
+        down_out.contains(&format!("  - blocks: {up_id} -> {down_id}")),
+        "{down_out}"
+    );
+
+    // Invalid --deps with --json writes plain stderr and no stdout JSON.
+    let bad_dep = brigade(
+        home.path(),
+        &[
+            "work", "task", "add", "-t", target, "--deps", "bad-spec", "--json", "X",
+        ],
+    );
+    assert_eq!(bad_dep.status.code(), Some(2));
+    assert!(stdout(&bad_dep).is_empty());
+    assert!(
+        stderr(&bad_dep).contains("invalid --deps entry"),
+        "{}",
+        stderr(&bad_dep)
+    );
+
+    // Graph text output matches Python: warning before keys, nodes count, None for dry-run ids.
+    let plan_path = ws.path().join("plan-output.json");
+    fs::write(
+        &plan_path,
+        r#"{
+            "nodes": [
+                {"key": "one", "text": "Graph one", "extra_ignored": true},
+                {"key": "two", "text": "Graph two"}
+            ],
+            "edges": [{"source": "one", "target": "two", "type": "blocks"}]
+        }"#,
+    )
+    .unwrap();
+    let resolved_plan = fs::canonicalize(&plan_path).unwrap();
+    let dry = brigade(
+        home.path(),
+        &[
+            "work",
+            "task",
+            "add",
+            "-t",
+            target,
+            "--graph",
+            plan_path.to_str().unwrap(),
+            "--dry-run",
+        ],
+    );
+    assert!(dry.status.success(), "{}", stderr(&dry));
+    let dry_text = stdout(&dry);
+    let lines: Vec<&str> = dry_text.lines().collect();
+    assert_eq!(lines[0], format!("graph: {}", resolved_plan.display()));
+    assert_eq!(lines[1], "dry_run: True");
+    assert_eq!(lines[2], "nodes: 2");
+    assert_eq!(lines[3], "edges: 1");
+    assert_eq!(lines[4], "warning: unknown node field: extra_ignored");
+    assert_eq!(lines[5], "  one -> None");
+    assert_eq!(lines[6], "  two -> None");
+    assert!(!dry_text.contains("tasks:"));
+
+    // Missing graph path exits 1 with Python's not-found message.
+    let missing = ws.path().join("missing-plan.json");
+    let missing_out = brigade(
+        home.path(),
+        &[
+            "work",
+            "task",
+            "add",
+            "-t",
+            target,
+            "--graph",
+            missing.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(missing_out.status.code(), Some(1));
+    assert!(
+        stderr(&missing_out).contains("error: graph plan not found: "),
+        "{}",
+        stderr(&missing_out)
+    );
+    let missing_resolved = brigade_memory::fsio::resolve(&missing);
+    assert!(
+        stderr(&missing_out).contains(&missing_resolved.display().to_string()),
+        "{}",
+        stderr(&missing_out)
+    );
+
+    // A directory is not a graph file: exit 1, not 2.
+    let dir_graph = brigade(
+        home.path(),
+        &["work", "task", "add", "-t", target, "--graph", target],
+    );
+    assert_eq!(dir_graph.status.code(), Some(1));
+
+    // Corrupt JSON exits 2 with read error wording.
+    let bad_plan = ws.path().join("corrupt-plan.json");
+    fs::write(&bad_plan, "{not-json").unwrap();
+    let corrupt = brigade(
+        home.path(),
+        &[
+            "work",
+            "task",
+            "add",
+            "-t",
+            target,
+            "--graph",
+            bad_plan.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(corrupt.status.code(), Some(2));
+    assert!(
+        stderr(&corrupt).contains("error: could not read graph plan:"),
+        "{}",
+        stderr(&corrupt)
+    );
+}
+
+#[test]
+fn work_task_done_text_reports_zero_counts_and_shortens_items() {
+    let home = TempDir::new().unwrap();
+    let ws = TempDir::new().unwrap();
+    let target = ws.path().to_str().unwrap();
+    let work_dir = ws.path().join(".brigade/work");
+    fs::create_dir_all(&work_dir).unwrap();
+    let long_text = "A very long downstream task text that should be shortened when task done prints the newly unblocked item and must fit within the short text limit of ninety six characters total";
+    fs::write(
+        work_dir.join("tasks.json"),
+        format!(
+            r#"{{
+                "version": 2,
+                "tasks": [
+                    {{"id": "child-1", "text": "Child", "status": "pending", "source": "manual", "type": "task", "priority": "normal", "acceptance": [], "created_at": "2026-01-01T00:00:00+00:00", "updated_at": "2026-01-01T00:00:00+00:00"}},
+                    {{"id": "down-1", "text": "{long_text}", "status": "pending", "source": "manual", "type": "task", "priority": "normal", "acceptance": [], "created_at": "2026-01-01T00:00:01+00:00", "updated_at": "2026-01-01T00:00:01+00:00"}}
+                ],
+                "edges": [
+                    {{"id": "edge-blocks-1", "source": "child-1", "target": "down-1", "type": "blocks"}}
+                ]
+            }}"#
+        ),
+    )
+    .unwrap();
+
+    let done = brigade(
+        home.path(),
+        &["work", "task", "done", "-t", target, "child-1"],
+    );
+    assert!(done.status.success(), "{}", stderr(&done));
+    let out = stdout(&done);
+    assert!(out.contains("newly_unblocked: 1\n"), "{out}");
+    assert!(out.contains("completable_parents: 0\n"), "{out}");
+    let item = out
+        .lines()
+        .find(|line| line.starts_with("  - down-1 "))
+        .unwrap();
+    let rendered = item.strip_prefix("  - down-1 ").unwrap();
+    assert!(rendered.ends_with("..."), "{rendered}");
+    assert!(rendered.chars().count() <= 96, "{rendered}");
+
+    // Finish the standalone task: both counts print as 0.
+    let second = brigade(
+        home.path(),
+        &["work", "task", "done", "-t", target, "down-1"],
+    );
+    assert!(second.status.success(), "{}", stderr(&second));
+    let second_out = stdout(&second);
+    assert!(second_out.contains("newly_unblocked: 0\n"), "{second_out}");
+    assert!(
+        second_out.contains("completable_parents: 0\n"),
+        "{second_out}"
+    );
+    assert!(
+        second_out.contains("footprint.phase: reconciled\n"),
+        "{second_out}"
+    );
 }
