@@ -1470,7 +1470,28 @@ fn write_receipt_json(run_dir: &Path, receipt: &JsonMap<String, JsonValue>) -> R
 
 fn create_run_dir(target: &Path, started: SystemTime) -> Result<(String, PathBuf), String> {
     let root = verify_runs_root(target);
-    fs::create_dir_all(&root).map_err(|err| format!("creating {}: {err}", root.display()))?;
+    match fs::symlink_metadata(&root) {
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
+            return Err(format!(
+                "refusing verification receipt storage {}: not a plain directory",
+                root.display()
+            ));
+        }
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            fs::create_dir_all(&root)
+                .map_err(|err| format!("creating {}: {err}", root.display()))?;
+            let meta = fs::symlink_metadata(&root)
+                .map_err(|err| format!("checking {}: {err}", root.display()))?;
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(format!(
+                    "refusing verification receipt storage {}: not a plain directory",
+                    root.display()
+                ));
+            }
+        }
+        Err(err) => return Err(format!("checking {}: {err}", root.display())),
+    }
     for _ in 0..8 {
         let run_id = make_run_id(started);
         let run_dir = root.join(&run_id);

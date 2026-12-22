@@ -484,14 +484,14 @@ pub fn build_brief(workspace: &Workspace, args: &BriefArgs) -> Result<Brief> {
         ),
         (None, None) => (DEFAULT_TASK.to_string(), NextSource::DefaultReview, None),
     };
+    let target_arg = shlex_quote(&target);
     let suggested_command = if active_session.is_some() {
-        "brigade work end --note \"...\" --handoff"
+        format!("brigade work end --target {target_arg} --note \"...\" --handoff")
     } else if next_source == NextSource::TaskLedgerBlocked {
-        "brigade work ready --explain --json"
+        format!("brigade work ready --explain --json --target {target_arg}")
     } else {
-        "brigade work run"
-    }
-    .to_string();
+        format!("brigade work next --target {target_arg}")
+    };
 
     let active_claims = list_claimed_tasks(&ledger)
         .into_iter()

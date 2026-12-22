@@ -21,7 +21,6 @@ use crate::session_resume::find_session_resume;
 
 /// `helpers._short`'s default limit.
 pub(super) const SHORT: usize = 96;
-const END_COMMAND: &str = "brigade work end --note \"...\" --handoff";
 
 #[derive(Debug, Args)]
 pub struct WorkResumeArgs {
@@ -138,10 +137,10 @@ pub fn dispatch(args: &WorkResumeArgs) -> CommandOutcome {
     let dogfood = Dogfood::read(&target);
     let run = dogfood.as_ref().ok().and_then(Dogfood::latest_run);
     let next = run.and_then(|run| run.next.as_deref());
+    let target_arg = shlex_quote(&target.to_string_lossy());
     let suggested = match (active.payload(), next) {
-        (Some(_), _) => END_COMMAND.to_string(),
-        (None, Some(next)) => format!("brigade work run {}", shlex_quote(next)),
-        (None, None) => "brigade work run".to_string(),
+        (Some(_), _) => format!("brigade work end --target {target_arg} --note \"...\" --handoff"),
+        (None, _) => format!("brigade work next --target {target_arg}"),
     };
 
     if args.json {

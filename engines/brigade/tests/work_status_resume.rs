@@ -197,7 +197,7 @@ fn resume_reports_an_empty_unwired_target() {
     assert_eq!(
         fixture.text(&["resume"]),
         format!(
-            "work resume: {target}\nactive_session: none\nlatest_session: none ({})\ndogfood_ready: False\ndogfood_target: {target}\ndogfood_artifacts: {}\nlatest_run: none\nnext: none\nsuggested_command: brigade work run\n",
+            "work resume: {target}\nactive_session: none\nlatest_session: none ({})\ndogfood_ready: False\ndogfood_target: {target}\ndogfood_artifacts: {}\nlatest_run: none\nnext: none\nsuggested_command: brigade work next --target {target}\n",
             fixture.path(".brigade/work"),
             fixture.path(".brigade/runs"),
         )
@@ -212,7 +212,10 @@ fn resume_reports_an_empty_unwired_target() {
     ] {
         assert_eq!(payload[key], Value::Null, "{key}");
     }
-    assert_eq!(payload["suggested_command"], "brigade work run");
+    assert_eq!(
+        payload["suggested_command"],
+        format!("brigade work next --target {}", fixture.target.display())
+    );
     assert_eq!(payload["brief"]["next_source"], "default_review");
     assert_eq!(tree(&fixture.target), [], "nothing is created");
 }
@@ -259,7 +262,10 @@ fn resume_reports_the_active_session_and_harness_pointer() {
     has(&text, "next: Build resume.");
     has(
         &text,
-        "suggested_command: brigade work end --note \"...\" --handoff",
+        &format!(
+            "suggested_command: brigade work end --target {} --note \"...\" --handoff",
+            fixture.target.display()
+        ),
     );
     assert!(
         !text.contains("claude"),
@@ -305,7 +311,10 @@ fn resume_suggests_the_latest_next_step_and_carries_the_task_brief() {
     has(&text, "next: Ship it, don't wait");
     has(
         &text,
-        "suggested_command: brigade work run 'Ship it, don'\"'\"'t wait'",
+        &format!(
+            "suggested_command: brigade work next --target {}",
+            fixture.target.display()
+        ),
     );
 
     let payload = fixture.payload("resume");
@@ -333,7 +342,13 @@ fn unreadable_state_is_reported_as_invalid_or_an_error() {
         ),
     );
     has(&text, "dogfood_error: handoff must be true or false");
-    has(&text, "suggested_command: brigade work run");
+    has(
+        &text,
+        &format!(
+            "suggested_command: brigade work next --target {}",
+            fixture.target.display()
+        ),
+    );
     let payload = fixture.payload("resume");
     assert_eq!(payload["active_session"]["valid"], false);
     assert_eq!(payload["brief"], Value::Null);
@@ -552,7 +567,10 @@ fn status_json_reports_claims_sessions_and_rails() {
     assert_eq!(payload["task_id"], "t1");
     assert_eq!(
         payload["suggested_command"],
-        "brigade work end --note \"...\" --handoff"
+        format!(
+            "brigade work end --target {} --note \"...\" --handoff",
+            fixture.target.display()
+        )
     );
     let output = fixture.run(&["status"]);
     has(&stdout(&output), "safety_rails: off");

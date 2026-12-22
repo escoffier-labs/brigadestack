@@ -104,7 +104,7 @@ def rails_command(*, target: Path, action: str, json_output: bool = False) -> in
         if top is not None:
             print(
                 f"warning: rails are off only for {target}; the pre-push hook checks the repository root {top}, "
-                f"so run `brigade work rails off --target {top}` to skip its scans",
+                f"so its scans are still active there",
                 file=sys.stderr,
             )
     payload: dict[str, object] = {"target": str(target), **work_mode.summary(target)}

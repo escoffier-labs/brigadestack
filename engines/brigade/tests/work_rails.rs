@@ -322,11 +322,13 @@ fn off_in_a_subdirectory_warns_about_the_hook_root() {
     fixture.run(&["on"]);
     for _ in 0..2 {
         let off = fixture.run_at(&package, &["off"]);
+        let err = stderr(&off);
         assert!(
-            stderr(&off).contains("the pre-push hook checks the repository root"),
-            "{}",
-            stderr(&off)
+            err.contains("the pre-push hook checks the repository root"),
+            "{err}"
         );
+        assert!(err.contains("still active there"), "{err}");
+        assert!(!err.contains("work rails off --target"), "{err}");
     }
     assert_eq!(fixture.check(), 0);
 }

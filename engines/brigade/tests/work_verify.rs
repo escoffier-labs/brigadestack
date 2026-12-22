@@ -1209,6 +1209,58 @@ fn work_verify_run_command_success_receipt_logs_runs_show_and_reuse() {
     assert_eq!(show_json["status"], "completed");
 }
 
+#[cfg(unix)]
+#[test]
+fn work_verify_run_refuses_symlinked_receipt_storage_before_executing() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = TempDir::new().unwrap();
+    let root = brigade_memory::fsio::resolve(tmp.path());
+    init_repo(&root);
+    let target = root.to_str().unwrap();
+
+    let outside = TempDir::new().unwrap();
+    let work_dir = root.join(".brigade").join("work");
+    fs::create_dir_all(&work_dir).unwrap();
+    symlink(outside.path(), work_dir.join("verify-runs")).unwrap();
+
+    // The writer must refuse before executing commands or writing through the link.
+    let run = brigade(&[
+        "work",
+        "verify",
+        "run",
+        "--target",
+        target,
+        "--argv-json",
+        r#"["touch", "should-not-run"]"#,
+    ]);
+    assert_eq!(run.status.code(), Some(1), "{}", stderr(&run));
+    let err = stderr(&run);
+    assert!(
+        err.contains("refusing verification receipt storage")
+            && err.contains("not a plain directory"),
+        "stderr={err}"
+    );
+    assert!(!root.join("should-not-run").exists());
+    assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 0);
+
+    // Readers use the same policy and surface the symlinked storage as an error.
+    let runs = brigade(&["work", "verify", "runs", "--target", target]);
+    assert_eq!(runs.status.code(), Some(1), "{}", stderr(&runs));
+    assert!(
+        stderr(&runs).contains("is not a directory"),
+        "stderr={}",
+        stderr(&runs)
+    );
+    let show = brigade(&["work", "verify", "show", "latest", "--target", target]);
+    assert_eq!(show.status.code(), Some(1), "{}", stderr(&show));
+    assert!(
+        stderr(&show).contains("is not a directory"),
+        "stderr={}",
+        stderr(&show)
+    );
+}
+
 #[test]
 fn work_verify_run_failure_timeout_rejected_and_argv_json() {
     let tmp = TempDir::new().unwrap();

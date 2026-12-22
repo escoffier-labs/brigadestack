@@ -95,7 +95,7 @@ fn off_warnings(target: &Path, was_on: bool) -> Vec<String> {
     }
     warnings.extend(hook_root_mismatch(target).map(|top| {
         format!(
-            "warning: rails are off only for {}; the pre-push hook checks the repository root {top}, so run `brigade work rails off --target {top}` to skip its scans",
+            "warning: rails are off only for {}; the pre-push hook checks the repository root {top}, so its scans are still active there",
             target.display()
         )
     }));

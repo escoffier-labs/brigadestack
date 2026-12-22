@@ -903,7 +903,10 @@ fn brief_round_trips_sessions_tasks_and_claims() {
     assert_eq!(active.get("title"), Some(&Value::str("Second")));
     assert_eq!(
         brief.suggested_command,
-        "brigade work end --note \"...\" --handoff"
+        format!(
+            "brigade work end --target {} --note \"...\" --handoff",
+            workspace.root().display()
+        )
     );
     assert_eq!(brief.pending_tasks.len(), 1);
     assert!(brief.ready_tasks.is_empty());
