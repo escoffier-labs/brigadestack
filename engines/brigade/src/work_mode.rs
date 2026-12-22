@@ -242,11 +242,34 @@ pub(crate) fn rails_record_path() -> Option<PathBuf> {
     Some(config_root()?.join("brigade").join("work-rails.json"))
 }
 
+/// Python's `str.casefold` for lowercase mappings, sharp s, long s, final sigma, micro sign and
+/// Latin ligatures. A rarer character that folds differently leaves the rails reading as on.
+fn casefold(text: &str) -> String {
+    let mut folded = String::with_capacity(text.len());
+    for lower in text.chars().flat_map(char::to_lowercase) {
+        match lower {
+            'ß' => folded.push_str("ss"),
+            'ſ' => folded.push('s'),
+            'ς' => folded.push('σ'),
+            '\u{b5}' => folded.push('\u{3bc}'),
+            '\u{149}' => folded.push_str("\u{2bc}n"),
+            '\u{fb00}' => folded.push_str("ff"),
+            '\u{fb01}' => folded.push_str("fi"),
+            '\u{fb02}' => folded.push_str("fl"),
+            '\u{fb03}' => folded.push_str("ffi"),
+            '\u{fb04}' => folded.push_str("ffl"),
+            '\u{fb05}' | '\u{fb06}' => folded.push_str("st"),
+            _ => folded.push(lower),
+        }
+    }
+    folded
+}
+
 /// Canonical key for `target` in the rails record, case-folded where filesystems ignore case.
 fn repository_key(target: &Path) -> String {
     let real = resolve(target).to_string_lossy().into_owned();
     if cfg!(any(windows, target_os = "macos")) {
-        real.to_lowercase()
+        casefold(&real)
     } else {
         real
     }
@@ -303,6 +326,14 @@ pub(crate) fn pre_push_hook_gated(target: &Path) -> Option<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn casefold_matches_python() {
+        assert_eq!(
+            casefold("/Straße/ΟΔΟΣ/ẞ/ﬁn/İ"),
+            "/strasse/οδοσ/ss/fin/i\u{307}"
+        );
+    }
 
     #[test]
     fn splice_changes_only_the_mode() {
