@@ -309,15 +309,11 @@ fn resume_suggests_the_latest_next_step_and_carries_the_task_brief() {
     has(&text, "latest_session_note: done");
     has(&text, "latest_session_handoff: /inbox/x.md");
     has(&text, "next: Ship it, don't wait");
-    has(
-        &text,
-        &format!(
-            "suggested_command: brigade work next --target {}",
-            fixture.target.display()
-        ),
-    );
+    has(&text, "suggested_command: none");
+    assert!(!text.contains("brigade work next"));
 
     let payload = fixture.payload("resume");
+    assert_eq!(payload["suggested_command"], Value::Null);
     assert_eq!(payload["dogfood"]["next_source"], "summary");
     assert_eq!(payload["skipped_sessions"], 1);
     assert_eq!(payload["brief"]["task_id"], "t1");
@@ -665,4 +661,18 @@ fn status_surfaces_invalid_work_mode_warning() {
         &fixture.text(&["status"]),
         "work_mode_warning: work.mode is invalid; using strict",
     );
+}
+
+#[test]
+fn next_with_ready_work_does_not_suggest_itself() {
+    let fixture = Fixture::new();
+    fixture.add_tasks();
+    let output = fixture.run(&["next"]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let text = stdout(&output);
+    has(&text, "suggested_command: none");
+    assert!(!text.contains("brigade work next --target"));
+    let payload = fixture.payload("next");
+    assert_eq!(payload["suggested_command"], Value::Null);
+    assert_eq!(payload["next_source"], "task_ledger");
 }

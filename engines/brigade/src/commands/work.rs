@@ -7,7 +7,7 @@
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
-use brigade_work::brief::{BriefArgs, build_brief, pending_tasks};
+use brigade_work::brief::{BriefArgs, NextSource, build_brief, pending_tasks};
 use brigade_work::claims::{
     ClaimArgs, ReassignArgs, ReleaseArgs, claim_task, reassign_task, release_tasks,
 };
@@ -503,6 +503,15 @@ fn run_next(args: &NextArgs) -> CommandOutcome {
         Ok(b) => b,
         Err(err) => return emit_work_error(&err, args.json),
     };
+    let has_active_session = brief
+        .active_session
+        .as_ref()
+        .is_some_and(|session| matches!(session.get("valid"), Some(Value::Bool(true))));
+    let suggested = if has_active_session || brief.next_source == NextSource::TaskLedgerBlocked {
+        Some(brief.suggested_command.clone())
+    } else {
+        None
+    };
     if args.json {
         let mut ready_map = match brief.readiness.to_json(false) {
             Value::Object(m) => m,
@@ -523,10 +532,7 @@ fn run_next(args: &NextArgs) -> CommandOutcome {
             ("next", Value::str(brief.next.clone())),
             ("next_source", Value::str(brief.next_source.as_str())),
             ("task_id", brief.next_task_id.clone().unwrap_or(Value::Null)),
-            (
-                "suggested_command",
-                Value::str(brief.suggested_command.clone()),
-            ),
+            ("suggested_command", suggested.clone().into()),
             ("ready", Value::Object(ready_map)),
         ]);
         return CommandOutcome::ok(payload.to_pretty());
@@ -548,7 +554,10 @@ fn run_next(args: &NextArgs) -> CommandOutcome {
         lines.push(format!("task_id: {}", task_id.py_str()));
     }
     lines.push(format!("next: {}", short_text(&brief.next, 120)));
-    lines.push(format!("suggested_command: {}", brief.suggested_command));
+    lines.push(match &suggested {
+        Some(command) => format!("suggested_command: {command}"),
+        None => "suggested_command: none".to_string(),
+    });
     CommandOutcome::ok(lines.join("\n"))
 }
 

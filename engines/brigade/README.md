@@ -275,9 +275,11 @@ back silently.
   that Python prints only in `work show`. That pointer reads at most the first
   64 KiB line of each transcript under `~/.claude/projects` and `~/.codex`.
   - Suggested commands name the inspected `--target`, and `work next` replaces
-    Python's `work run`, which neither CLI has any more. This also applies to
-    `work status`, `work brief` and `work next`. `work end` exists only in the
-    Python CLI.
+    Python's `work run`, which neither CLI has any more. This applies to `work
+    status` and `work brief`. `work next` prints `suggested_command: none`
+    (JSON `null`) when there is no active session or blocked ledger to diagnose,
+    and `work resume` prints `none` when a saved dogfood next step is already
+    shown. `work end` exists only in the Python CLI.
   - `.brigade/work/current` is reported as invalid when it is a symbolic link or
     names anything but a real directory directly under `.brigade/work`. Python
     follows it.

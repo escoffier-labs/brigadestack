@@ -138,9 +138,12 @@ pub fn dispatch(args: &WorkResumeArgs) -> CommandOutcome {
     let run = dogfood.as_ref().ok().and_then(Dogfood::latest_run);
     let next = run.and_then(|run| run.next.as_deref());
     let target_arg = shlex_quote(&target.to_string_lossy());
-    let suggested = match (active.payload(), next) {
-        (Some(_), _) => format!("brigade work end --target {target_arg} --note \"...\" --handoff"),
-        (None, _) => format!("brigade work next --target {target_arg}"),
+    let suggested: Option<String> = match (active.payload(), next) {
+        (Some(_), _) => Some(format!(
+            "brigade work end --target {target_arg} --note \"...\" --handoff"
+        )),
+        (None, Some(_)) => None,
+        (None, None) => Some(format!("brigade work next --target {target_arg}")),
     };
 
     if args.json {
@@ -181,7 +184,7 @@ pub fn dispatch(args: &WorkResumeArgs) -> CommandOutcome {
                 },
             ),
             ("next", next.map(str::to_string).into()),
-            ("suggested_command", Value::str(suggested)),
+            ("suggested_command", suggested.clone().into()),
             ("session_resume", harness_session.into()),
             ("brief", brief.into()),
             ("brief_error", brief_error.into()),
@@ -215,7 +218,10 @@ pub fn dispatch(args: &WorkResumeArgs) -> CommandOutcome {
         }
     }
     lines.extend(dogfood_lines(&dogfood));
-    lines.push(format!("suggested_command: {suggested}"));
+    lines.push(match &suggested {
+        Some(command) => format!("suggested_command: {command}"),
+        None => "suggested_command: none".to_string(),
+    });
     CommandOutcome {
         exit_code: 0,
         stdout: Some(lines.join("\n")),

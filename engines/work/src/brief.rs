@@ -468,6 +468,9 @@ pub fn build_brief(workspace: &Workspace, args: &BriefArgs) -> Result<Brief> {
         .map(|task| (*task).clone())
         .collect();
     let active_session = active_session_info(workspace);
+    let has_active_session = active_session
+        .as_ref()
+        .is_some_and(|session| matches!(session.get("valid"), Some(Value::Bool(true))));
     let (sessions, skipped_sessions) = collect_sessions(workspace);
 
     let startable = startable_tasks(workspace, &ledger);
@@ -485,7 +488,7 @@ pub fn build_brief(workspace: &Workspace, args: &BriefArgs) -> Result<Brief> {
         (None, None) => (DEFAULT_TASK.to_string(), NextSource::DefaultReview, None),
     };
     let target_arg = shlex_quote(&target);
-    let suggested_command = if active_session.is_some() {
+    let suggested_command = if has_active_session {
         format!("brigade work end --target {target_arg} --note \"...\" --handoff")
     } else if next_source == NextSource::TaskLedgerBlocked {
         format!("brigade work ready --explain --json --target {target_arg}")
