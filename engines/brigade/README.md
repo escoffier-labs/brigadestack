@@ -17,13 +17,48 @@ Verbs: `init`, `doctor`, `status`, `version`, `operator`, `receipts`,
 | Verb | Implemented in Rust | Still NotPorted (exit 3) |
 |---|---|---|
 | `version` | `version`, `--version`, `-V` | — |
-| `work` | `tasks`, `ready` (without `--campaign`/`--parallel-safe`), `next`, `claim`, `release`, `reassign`, `brief`, `hooks` (`install`, `update`, `status`, `uninstall`), `hook-run` / `brigade-hook` (all 9 managed Claude hook events: `SessionStart`, `PostModelSwitch`, `UserPromptSubmit`, `PreToolUse`, `PostToolUse`, `PostToolUseFailure`, `PreCompact`, `Stop`, `SessionEnd`), `verify required`, `verify run` (direct `--command` / `--argv-json`, `--manifest`, reuse, identity/patch, `summary.md`, `digests`/signing, prune/archive), `verify runs`, `verify show`, `verify ci`, `verify push-check`, `verify push-gate` (`run`, `install`, `status`, `uninstall`, `report`, `prune`) | `work verify run` optional flags (`--code-graph-timeout`, `--capture`, `--capture-kind`), `work verify plan`, `work closeout`, other `work` subcommands (`done`, `add`, `edge`, ...), and unported flags |
+| `doctor` | Read-only target checks (`--target`/`-t`, `--full`, `--json`, `--harness generic`); see [Doctor checks](#doctor-checks) | `--cwd`, `--operator`, `--agent`, `--harness openclaw\|hermes\|codex` |
+| `work` | `tasks`, `ready` (without `--campaign`/`--parallel-safe`), `next`, `claim`, `release`, `reassign`, `brief`, `mode` (`show`, `set`), `hooks` (`install`, `update`, `status`, `uninstall`), `hook-run` / `brigade-hook` (all 9 managed Claude hook events: `SessionStart`, `PostModelSwitch`, `UserPromptSubmit`, `PreToolUse`, `PostToolUse`, `PostToolUseFailure`, `PreCompact`, `Stop`, `SessionEnd`), `verify required`, `verify run` (direct `--command` / `--argv-json`, `--manifest`, reuse, identity/patch, `summary.md`, `digests`/signing, prune/archive), `verify runs`, `verify show`, `verify ci`, `verify push-check`, `verify push-gate` (`run`, `install`, `status`, `uninstall`, `report`, `prune`) | `work verify run` optional flags (`--code-graph-timeout`, `--capture`, `--capture-kind`), `work verify plan`, `work closeout`, other `work` subcommands (`rails`, `done`, `add`, `edge`, ...), and unported flags |
 | `outcome` | `list`, `status` (read-only ledger & hash-chain views) | `doctor` (Python also verifies receipts and status projection) and all other `outcome` subcommands (`score`, `capture`, ...) |
 | `memory` | `search` (local BM25 + search-log when `[hub] mode = "off"`, without `--include-archived`/`--repair-citations`), `recall` | Hub-mode search (`[hub]` mode `read`/`sync`), all other `memory` subcommands, and unported flags |
 | `handoff` | `list`, `show`, `draft` (without `--guard`/`--causal-parent`) | `lint` (Python runs the untrusted prompt-injection scan on every lint; not ported yet), all other `handoff` subcommands, and unported flags |
 | `node` | `node` (`--target`, `--machine`, `--json`) | — |
 | `fleet` | Read-only `status`, `claims` (list only), `sessions`, `nodes list` | `fleet claims --acquire/--heartbeat/--release` (and their write-mode flags), other `fleet nodes` subcommands, and all other `fleet` subcommands |
-| All other verbs | — | `init`, `doctor`, `status`, `operator`, `receipts`, `ingest`, `code`, `evidence`, `hub`, `guard`, `security`, `completions` |
+| All other verbs | — | `init`, `status`, `operator`, `receipts`, `ingest`, `code`, `evidence`, `hub`, `guard`, `security`, `completions` |
+
+## Doctor checks
+
+`brigade doctor` writes nothing and makes no network calls. It exits 0 when no
+check fails (warnings do not change the exit code), 1 when any check fails and
+2 on a usage error. Ported rows keep Python's names, text and order.
+
+| Area | Rows |
+|---|---|
+| Config | `config: .brigade/config.json` (Rust only: validity, depth, harnesses, owner, includes, `work.mode`), legacy code-graph index, legacy config key |
+| Bootstrap | `bootstrap: *` files, `agents-quality: AGENTS.md`, default wired skills, orphan inboxes |
+| Hooks | `claude work loop` (settings errors, missing or stale package, legacy handlers, `@AGENTS.md` import, `brigade-work` skill), recall audience, timeout latch |
+| Work loop | `work mode`, `work.mode`, `work.rails`, `safety rails`, `outcome loop: dormant`, `outcome loop: ledger stale` |
+| Tasks | `work: task ledger`, `work: readiness`, `work: brief` (Rust only) |
+| Memory | handoff inboxes, `memory: cards/`, card size budget and empty cards, `MEMORY.md` card links |
+| Git | `verify push gate`, `verify run retention`, `publish: hooks/pre-push`, `git: worktree` (Rust only) |
+| Version | `cli: version` (Rust only) |
+
+These Python target checks are not ported. Every report names them in an
+`INFO` row called `not checked by the Rust CLI`, and `--json` lists them in
+`not_ported`, a key Python does not emit:
+
+- Claude work-loop dormancy and session integrity, observed-check recording
+- Codex instruction chain, instruction budgets, Hermes adapter
+- run recovery, lock, journal and lineage; `outcome loop: half-fed`
+- directory authority, proof policy and toolchain
+- handoff sources; memory care, its schedule and the read recorder
+- fleet tokens, security scanner, MCP catalog
+- receipt verification, bundled skill templates, component versions
+
+Because dormancy is not checked, a clean strict workspace reports
+`state=hooks-current`, never Python's `state=enforced`. A missing config is a
+warning and an invalid one is a failure; Python treats both as an unwired
+target. JSON parser error text comes from `serde_json`.
 
 ## Known differences from Python in this slice
 
@@ -200,12 +235,17 @@ back silently.
     On Windows the Rust port keeps local recall explicitly unsupported until the
     Windows `MachineGuid`/file-index binding is ported; connector opt-out writes
     and removes its marker atomically.
-  - `hooks::doctor` provides library helpers (`latch_doctor_check`,
-    `recall_audience_doctor_check`, `hooks_installation_doctor_check`) ready for
-    a future `brigade doctor` port; top-level `brigade doctor` remains
-    `NotPorted` (exit 3). `hooks_installation_doctor_check` reports hook-only
-    state (`hooks-current`) because instruction-import, skill-freshness, and
-    dormancy checks are not ported yet.
+  - `hooks::doctor` holds the Claude hook checks that `brigade doctor` reports.
+- `work mode set` edits only `work.mode` in the text of `.brigade/config.json`,
+  so formatting and unknown keys survive; Python rewrites the file from its
+  known fields. A config that is not a JSON object exits 2, where Python prints
+  a traceback. `set` re-merges an existing project-scope Claude hook install and
+  adds or removes the Codex observe hooks like Python, but rewrites a changed
+  `.codex/hooks.json` as sorted, indented JSON instead of splicing its text. The
+  installed Codex hooks call `brigade work presence-hook`, which only the Python
+  CLI implements.
+- `work mode show` and `doctor` read the per-user safety-rails record. Changing
+  or gating on it (`work rails show|on|off|check`) is `NotPorted` (exit 3).
 - `work verify plan` and `work closeout` remain `NotPorted` (exit 3) because
   they depend on Python graph/session plumbing.
 - `node` does not read or print `center_url`/`center_url_status`; the fleet
@@ -234,9 +274,11 @@ existing on-disk formats; a single integrator owns
 | `src/bin/brigade-hook.rs` | Direct hook entry binary (`brigade-hook`). Calls `brigade_cli::hooks::entry::main_from_env`. |
 | `src/cli.rs` | The clap command tree, one variant per verb. |
 | `src/lib.rs` | Dispatch, `CommandOutcome`, `NotPorted`, version helpers, fast-path dispatch. |
-| `src/commands/` | Subcommand argument definitions and dispatch (`work`, `work_hooks`, `work_verify`, `work_verify_ci`, `work_verify_push_gate*`, `outcome`, `memory`, `handoff`, `node`, `fleet`). |
-| `src/hooks/` | Claude hook package identity, paths, install/status/uninstall, recall audience, doctor foundations, and `brigade-hook` / `work hook-run` entry/runtime boundary. |
-| `tests/` | Binary integration tests (`cli.rs`, `work_outcome.rs`, `work_hooks.rs`, `work_hooks_runtime.rs`, `work_verify.rs`, `work_verify_ci.rs`, `work_verify_push_gate.rs`, `memory_handoff.rs`, `node_fleet.rs`). |
+| `src/commands/` | Subcommand argument definitions and dispatch (`work`, `work_hooks`, `work_mode`, `work_verify`, `work_verify_ci`, `work_verify_push_gate*`, `doctor`, `outcome`, `memory`, `handoff`, `node`, `fleet`). |
+| `src/doctor/` | `brigade doctor` checks by area, and the text and JSON report. |
+| `src/work_mode.rs` | Work-mode config reads and writes, and safety-rails reads. |
+| `src/hooks/` | Claude hook package identity, paths, install/status/uninstall, Codex observe hooks, recall audience, hook doctor checks, and `brigade-hook` / `work hook-run` entry/runtime boundary. |
+| `tests/` | Binary integration tests (`cli.rs`, `doctor.rs`, `work_mode.rs`, `work_outcome.rs`, `work_hooks.rs`, `work_hooks_runtime.rs`, `work_verify.rs`, `work_verify_ci.rs`, `work_verify_push_gate.rs`, `memory_handoff.rs`, `node_fleet.rs`). |
 
 ## Workspace
 

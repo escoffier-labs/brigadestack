@@ -1,5 +1,6 @@
 //! Subcommand argument definitions and dispatch for ported verbs.
 
+pub mod doctor;
 pub mod fleet;
 pub mod handoff;
 pub mod memory;
@@ -7,6 +8,7 @@ pub mod node;
 pub mod outcome;
 pub mod work;
 pub mod work_hooks;
+pub mod work_mode;
 pub mod work_verify;
 pub mod work_verify_ci;
 pub(crate) mod work_verify_lifecycle;

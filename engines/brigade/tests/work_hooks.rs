@@ -732,14 +732,6 @@ fn brigade_hook_and_work_hook_run_flag_parity_and_explicit_not_ported() {
         let parsed: Value = serde_json::from_slice(&valid.stdout).expect("single JSON object");
         assert!(parsed.is_object(), "{label} valid managed event: {parsed}");
     }
-
-    // Top-level `brigade doctor` remains NotPorted exit 3
-    let doctor = isolated_cmd(brigade_bin(), &home)
-        .args(["doctor"])
-        .output()
-        .unwrap();
-    assert_eq!(doctor.status.code(), Some(3));
-    assert!(String::from_utf8_lossy(&doctor.stderr).contains("is not ported yet"));
 }
 
 #[cfg(unix)]

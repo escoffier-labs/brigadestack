@@ -1,7 +1,7 @@
 //! Merge-safe installation, status, update, and uninstall for Brigade's Claude work-loop hooks.
 //!
-//! Mirrors `src/brigade/claude_hooks/install_cmd.py` and the uninstall Codex cleanup from
-//! `src/brigade/codex_observe_hooks.py`.
+//! Mirrors `src/brigade/claude_hooks/install_cmd.py`; uninstall also runs the Codex cleanup in
+//! [`crate::hooks::codex_observe`].
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
@@ -13,11 +13,14 @@ use std::time::SystemTime;
 use brigade_memory::fsio::expand_user;
 use brigade_memory::pyjson::{self, Style};
 use brigade_verify_engine::sha256_hex;
-use brigade_work::json::shlex_quote;
 use serde_json::{Map, Value, json};
 
 use crate::CommandOutcome;
+use crate::commands::work_verify_push_gate_hook::py_repr;
 use crate::commands::work_verify_run::format_utc_iso;
+pub use crate::hooks::codex_observe::{
+    CODEX_HOOK_COMMAND, CODEX_POST_TOOL_MATCHER, remove_codex_observe_hooks,
+};
 use crate::hooks::package::{
     HOOK_SCRIPT_NAME, MANAGED_EVENTS, PACKAGE_ID, PACKAGE_VERSION, hook_script_text,
     is_legacy_handler, is_managed_handler, is_managed_user_handler, managed_groups,
@@ -25,14 +28,12 @@ use crate::hooks::package::{
 };
 use crate::hooks::paths::{is_operator_home, resolve_claude_home, resolved_path};
 use crate::hooks::recall_audience;
+use crate::work_mode::{MODE_STRICT, canonical_mode};
 
 pub const SETTINGS_REL_PATH: &str = ".claude/settings.json";
 pub const SIDECAR_REL_PATH: &str = ".brigade/claude-hooks.json";
 pub const USER_SETTINGS_REL_PATH: &str = "settings.json";
 pub const USER_SIDECAR_REL_PATH: &str = "brigade/claude-hooks.json";
-pub const CODEX_HOOK_COMMAND: &str =
-    "brigade work presence-hook --harness codex --stdin --context codex-observe";
-pub const CODEX_POST_TOOL_MATCHER: &str = "^(Bash|apply_patch)$";
 
 static ATOMIC_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -61,6 +62,8 @@ pub enum RecallAudienceChoice {
 pub(crate) struct WorkspaceConfig {
     pub depth: String,
     pub harnesses: Vec<String>,
+    pub owner: String,
+    pub includes: Vec<String>,
     pub work_mode: String,
     pub memory_recall_target: Option<String>,
 }
@@ -164,6 +167,23 @@ const KNOWN_HARNESSES: [&str; 20] = [
     "devin",
 ];
 const KNOWN_INCLUDES: [&str; 2] = ["publisher", "repo-extras"];
+const KNOWN_DEPTHS: [&str; 2] = ["repo", "workspace"];
+
+/// Python `repr` of a sequence of strings between `open` and `close`.
+fn py_repr_seq<S: AsRef<str>>(items: &[S], open: char, close: char) -> String {
+    let body: Vec<String> = items.iter().map(|item| py_repr(item.as_ref())).collect();
+    format!("{open}{}{close}", body.join(", "))
+}
+
+fn py_repr_value(value: Option<&Value>) -> String {
+    match value {
+        None | Some(Value::Null) => "None".to_string(),
+        Some(Value::Bool(true)) => "True".to_string(),
+        Some(Value::Bool(false)) => "False".to_string(),
+        Some(Value::String(text)) => py_repr(text),
+        Some(other) => other.to_string(),
+    }
+}
 
 fn validate_string_list(obj: &Map<String, Value>, key: &str) -> Result<Vec<String>, String> {
     match obj.get(key) {
@@ -224,18 +244,13 @@ fn validate_run_record(value: Option<&Value>) -> Result<(), String> {
 }
 
 fn config_work_mode(obj: &Map<String, Value>) -> String {
-    let raw = obj
-        .get("work")
+    obj.get("work")
         .and_then(Value::as_object)
-        .and_then(|w| w.get("mode"))
-        .and_then(Value::as_str);
-    match raw {
-        None => "strict".to_string(),
-        Some("strict" | "engineer" | "enforced") => "strict".to_string(),
-        Some("observe") => "observe".to_string(),
-        Some("off" | "yolo") => "off".to_string(),
-        Some(_) => "strict".to_string(),
-    }
+        .and_then(|work| work.get("mode"))
+        .and_then(Value::as_str)
+        .and_then(canonical_mode)
+        .unwrap_or(MODE_STRICT)
+        .to_string()
 }
 
 /// Load `.brigade/config.json` (or legacy `.solo-mise/config.json`) with Python `load_config` parity.
@@ -256,8 +271,8 @@ pub(crate) fn load_workspace_config(target: &Path) -> Result<Option<WorkspaceCon
     let version = obj.get("version").and_then(Value::as_i64);
     if version != Some(1) {
         return Err(format!(
-            "ValueError: unsupported config version: {:?} (supported: (1,))",
-            obj.get("version")
+            "ValueError: unsupported config version: {} (supported: (1,))",
+            py_repr_value(obj.get("version"))
         ));
     }
     let depth = match obj.get("depth") {
@@ -265,21 +280,26 @@ pub(crate) fn load_workspace_config(target: &Path) -> Result<Option<WorkspaceCon
         Some(Value::String(s)) => s.as_str(),
         Some(other) => {
             return Err(format!(
-                "ValueError: unknown depth: {other} (valid: ('repo', 'workspace'))"
+                "ValueError: unknown depth: {} (valid: {})",
+                py_repr_value(Some(other)),
+                py_repr_seq(&KNOWN_DEPTHS, '(', ')')
             ));
         }
     };
-    if !matches!(depth, "repo" | "workspace") {
+    if !KNOWN_DEPTHS.contains(&depth) {
         return Err(format!(
-            "ValueError: unknown depth: {depth:?} (valid: ('repo', 'workspace'))"
+            "ValueError: unknown depth: {} (valid: {})",
+            py_repr(depth),
+            py_repr_seq(&KNOWN_DEPTHS, '(', ')')
         ));
     }
     let harnesses = validate_string_list(obj, "harnesses")?;
     for harness in &harnesses {
         if !KNOWN_HARNESSES.contains(&harness.as_str()) {
             return Err(format!(
-                "ValueError: unknown harness: {harness:?} (valid: {:?})",
-                KNOWN_HARNESSES
+                "ValueError: unknown harness: {} (valid: {})",
+                py_repr(harness),
+                py_repr_seq(&KNOWN_HARNESSES, '(', ')')
             ));
         }
     }
@@ -287,26 +307,32 @@ pub(crate) fn load_workspace_config(target: &Path) -> Result<Option<WorkspaceCon
     for include in &includes {
         if !KNOWN_INCLUDES.contains(&include.as_str()) {
             return Err(format!(
-                "ValueError: unknown include: {include:?} (valid: {:?})",
-                KNOWN_INCLUDES
+                "ValueError: unknown include: {} (valid: {})",
+                py_repr(include),
+                py_repr_seq(&KNOWN_INCLUDES, '(', ')')
             ));
         }
     }
-    match obj.get("owner") {
-        None => {}
+    let owner = match obj.get("owner") {
+        None => "this-repo".to_string(),
         Some(Value::String(owner)) => {
             if owner != "this-repo" && !harnesses.contains(owner) {
                 return Err(format!(
-                    "ValueError: owner {owner:?} not in selected harnesses {harnesses:?}"
+                    "ValueError: owner {} not in selected harnesses {}",
+                    py_repr(owner),
+                    py_repr_seq(&harnesses, '[', ']')
                 ));
             }
+            owner.clone()
         }
         Some(other) => {
             return Err(format!(
-                "ValueError: owner {other} not in selected harnesses {harnesses:?}"
+                "ValueError: owner {} not in selected harnesses {}",
+                py_repr_value(Some(other)),
+                py_repr_seq(&harnesses, '[', ']')
             ));
         }
-    }
+    };
     let run = match obj.get("run") {
         None => None,
         Some(Value::Object(run)) => Some(run),
@@ -370,18 +396,14 @@ pub(crate) fn load_workspace_config(target: &Path) -> Result<Option<WorkspaceCon
     Ok(Some(WorkspaceConfig {
         depth: depth.to_string(),
         harnesses,
+        owner,
+        includes,
         work_mode: config_work_mode(obj),
         memory_recall_target,
     }))
 }
 
-/// Fail-safe `work_mode.resolve_mode(target)` parity: defaults to `"strict"` on error or absence.
-pub(crate) fn resolve_work_mode(target: &Path) -> String {
-    match load_workspace_config(target) {
-        Ok(Some(cfg)) => cfg.work_mode,
-        _ => "strict".to_string(),
-    }
-}
+pub(crate) use crate::work_mode::resolve_mode as resolve_work_mode;
 
 fn resolve_user_scope_pin(target: &Path) -> Result<Option<PathBuf>, String> {
     if target == Path::new(".") {
@@ -572,7 +594,7 @@ fn read_json_dict(path: &Path) -> Option<Map<String, Value>> {
     val.as_object().cloned()
 }
 
-fn write_text_atomic(path: &Path, data: &str) -> io::Result<()> {
+pub(crate) fn write_text_atomic(path: &Path, data: &str) -> io::Result<()> {
     write_text_atomic_mode(path, data, false)
 }
 
@@ -1160,198 +1182,6 @@ pub fn hooks_status(target: &Path, scope: HooksScope, json_output: bool) -> Comm
         stdout: Some(lines.join("\n")),
         stderr: None,
     }
-}
-
-const CODEX_RECONCILE_ERROR: &str =
-    "unable to reconcile Codex observe hooks; check .codex/hooks.json";
-
-fn codex_cleaned_document(
-    text: &str,
-    resolved: &Path,
-) -> Result<Option<Map<String, Value>>, String> {
-    let doc: Value = serde_json::from_str(text).map_err(|_| CODEX_RECONCILE_ERROR.to_string())?;
-    let Some(doc_obj) = doc.as_object() else {
-        return Err(CODEX_RECONCILE_ERROR.to_string());
-    };
-    let Some(hooks_obj) = doc_obj.get("hooks").and_then(Value::as_object) else {
-        if doc_obj.contains_key("hooks") {
-            return Err(CODEX_RECONCILE_ERROR.to_string());
-        }
-        return Ok(None);
-    };
-    for groups in hooks_obj.values() {
-        let Some(arr) = groups.as_array() else {
-            return Err(CODEX_RECONCILE_ERROR.to_string());
-        };
-        if arr.iter().any(|entry| !entry.is_object()) {
-            return Err(CODEX_RECONCILE_ERROR.to_string());
-        }
-    }
-
-    let pinned_cmd = format!(
-        "{CODEX_HOOK_COMMAND} --target {}",
-        shlex_quote(&resolved.to_string_lossy())
-    );
-    let owned_pinned = json!({"type": "command", "command": pinned_cmd, "async": true});
-    let owned_legacy = json!({"type": "command", "command": CODEX_HOOK_COMMAND, "async": true});
-
-    let mut updated_doc = doc_obj.clone();
-    let mut updated_hooks = hooks_obj.clone();
-    for event in ["PostToolUse", "Stop", "UserPromptSubmit"] {
-        let Some(existing) = updated_hooks.get(event).and_then(Value::as_array) else {
-            continue;
-        };
-        let mut cleaned = Vec::new();
-        for entry in existing {
-            let Some(entry_obj) = entry.as_object() else {
-                cleaned.push(entry.clone());
-                continue;
-            };
-            let Some(handlers) = entry_obj.get("hooks").and_then(Value::as_array) else {
-                cleaned.push(entry.clone());
-                continue;
-            };
-            let remaining: Vec<Value> = handlers
-                .iter()
-                .filter(|h| *h != &owned_pinned && *h != &owned_legacy)
-                .cloned()
-                .collect();
-            if remaining.len() == handlers.len() {
-                cleaned.push(entry.clone());
-            } else if !remaining.is_empty() {
-                let mut next = entry_obj.clone();
-                next.insert("hooks".to_string(), Value::Array(remaining));
-                cleaned.push(Value::Object(next));
-            }
-        }
-        updated_hooks.insert(event.to_string(), Value::Array(cleaned));
-    }
-    updated_doc.insert("hooks".to_string(), Value::Object(updated_hooks));
-    if updated_doc != *doc_obj {
-        Ok(Some(updated_doc))
-    } else {
-        Ok(None)
-    }
-}
-
-/// Remove Brigade-owned Codex observe hooks from `<target>/.codex/hooks.json` if present.
-///
-/// Mirrors `src/brigade/codex_observe_hooks.py:remove_codex_observe_hooks`. On Unix the
-/// directory and file are opened through held no-follow descriptors, the read is bounded
-/// to 1 MiB, and the replacement is published atomically through the held directory.
-#[cfg(unix)]
-pub fn remove_codex_observe_hooks(target: &Path) -> Option<String> {
-    use crate::hooks::unix_io::{
-        O_CLOEXEC, O_NOFOLLOW, O_NONBLOCK, O_RDONLY, open_child, open_directory_nofollow,
-        replace_file_atomic,
-    };
-    use std::io::Read;
-    use std::os::unix::fs::PermissionsExt;
-
-    let resolved = resolved_path(target).unwrap_or_else(|| expand_user(target));
-    let codex_dir = match open_directory_nofollow(&resolved.join(".codex")) {
-        Ok(dir) => dir,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return None,
-        Err(_) => return Some(CODEX_RECONCILE_ERROR.to_string()),
-    };
-    let mut file = match open_child(
-        &codex_dir,
-        "hooks.json",
-        O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC,
-        0,
-    ) {
-        Ok(file) => file,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return None,
-        Err(_) => return Some(CODEX_RECONCILE_ERROR.to_string()),
-    };
-    let meta = match file.metadata() {
-        Ok(meta) => meta,
-        Err(_) => return Some(CODEX_RECONCILE_ERROR.to_string()),
-    };
-    if !meta.is_file() || meta.len() > 1_048_576 {
-        return Some(CODEX_RECONCILE_ERROR.to_string());
-    }
-    let mut bytes = Vec::new();
-    if std::io::Read::take(&mut file, 1_048_577)
-        .read_to_end(&mut bytes)
-        .is_err()
-        || bytes.len() > 1_048_576
-    {
-        return Some(CODEX_RECONCILE_ERROR.to_string());
-    }
-    let text = match String::from_utf8(bytes) {
-        Ok(text) => text,
-        Err(_) => return Some(CODEX_RECONCILE_ERROR.to_string()),
-    };
-    let updated = match codex_cleaned_document(&text, &resolved) {
-        Ok(Some(updated)) => updated,
-        Ok(None) => return None,
-        Err(_) => return Some(CODEX_RECONCILE_ERROR.to_string()),
-    };
-    let rendered = format!(
-        "{}\n",
-        pyjson::dumps(&Value::Object(updated), Style::Indent2)
-    );
-    let mode = meta.permissions().mode() & 0o777;
-    if replace_file_atomic(&codex_dir, "hooks.json", rendered.as_bytes(), mode).is_err() {
-        return Some(CODEX_RECONCILE_ERROR.to_string());
-    }
-    None
-}
-
-/// Non-Unix fallback preserving the pathname reconciliation behavior.
-#[cfg(not(unix))]
-pub fn remove_codex_observe_hooks(target: &Path) -> Option<String> {
-    use std::io::Read;
-
-    let resolved = resolved_path(target).unwrap_or_else(|| expand_user(target));
-    let codex_dir = resolved.join(".codex");
-    let hooks_path = codex_dir.join("hooks.json");
-    let meta = match fs::symlink_metadata(&hooks_path) {
-        Ok(m) => m,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return None,
-        Err(_) => return Some(CODEX_RECONCILE_ERROR.to_string()),
-    };
-    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > 1_048_576 {
-        return Some(CODEX_RECONCILE_ERROR.to_string());
-    }
-    if fs::symlink_metadata(&codex_dir)
-        .map(|m| m.file_type().is_symlink())
-        .unwrap_or(true)
-    {
-        return Some(CODEX_RECONCILE_ERROR.to_string());
-    }
-    let mut file = match fs::File::open(&hooks_path) {
-        Ok(file) => file,
-        Err(_) => return Some(CODEX_RECONCILE_ERROR.to_string()),
-    };
-    let opened = match file.metadata() {
-        Ok(meta) if meta.is_file() && meta.len() <= 1_048_576 => meta,
-        _ => return Some(CODEX_RECONCILE_ERROR.to_string()),
-    };
-    let _ = opened;
-    let mut bytes = Vec::new();
-    if std::io::Read::take(&mut file, 1_048_577)
-        .read_to_end(&mut bytes)
-        .is_err()
-        || bytes.len() > 1_048_576
-    {
-        return Some(CODEX_RECONCILE_ERROR.to_string());
-    }
-    drop(file);
-    let text = match String::from_utf8(bytes) {
-        Ok(text) => text,
-        Err(_) => return Some(CODEX_RECONCILE_ERROR.to_string()),
-    };
-    let updated = match codex_cleaned_document(&text, &resolved) {
-        Ok(Some(updated)) => updated,
-        Ok(None) => return None,
-        Err(_) => return Some(CODEX_RECONCILE_ERROR.to_string()),
-    };
-    if write_json_atomic(&hooks_path, &updated).is_err() {
-        return Some(CODEX_RECONCILE_ERROR.to_string());
-    }
-    None
 }
 
 pub fn hooks_uninstall(target: &Path, scope: HooksScope) -> CommandOutcome {
