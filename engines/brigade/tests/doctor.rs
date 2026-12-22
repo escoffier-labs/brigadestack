@@ -327,7 +327,9 @@ fn hook_checks_are_wired_into_the_report() {
             .iter()
             .any(|row| row["name"].as_str().unwrap().contains("recall audience"))
     );
-    assert_eq!(find(&report, "outcome loop: dormant").0, "WARN");
+    let dormant = find(&report, "outcome loop: dormant");
+    assert_eq!(dormant.0, "WARN");
+    assert!(dormant.1.contains("with the Python CLI, run"));
 
     fixture.write("CLAUDE.md", "nothing\n");
     fixture.write(".claude/skills/brigade-work/SKILL.md", "old\n");

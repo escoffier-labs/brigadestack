@@ -20,8 +20,7 @@ use crate::work_mode::{
 };
 
 const OUTCOME_LEDGER_STALE_DAYS: i64 = 7;
-const CAPTURE_HINT: &str =
-    "run `brigade work verify run --target . --command \"<test>\" --capture auto`";
+const CAPTURE_HINT: &str = "with the Python CLI, run `brigade work verify run --target . --command \"<test>\" --capture auto`";
 const MICROS_PER_DAY: i64 = 86_400_000_000;
 
 /// `work_mode.doctor_checks`, without the observed-check recording probe.
