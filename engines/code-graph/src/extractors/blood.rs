@@ -2160,17 +2160,15 @@ impl<'a> BloodParser<'a> {
         end_line: usize,
         sig_line: usize,
     ) -> String {
-        let (effective_name, effective_container): (&str, Option<&str>) = if let Some((
-            explicit_parent,
-            short_name,
-        )) =
-            name.rsplit_once('.').filter(|(prefix, _)| {
-                prefix.starts_with(|c: char| c.is_ascii_lowercase())
-            }) {
-            (short_name, Some(explicit_parent))
-        } else {
-            (name, container.filter(|parent| !parent.is_empty()))
-        };
+        let (effective_name, effective_container): (&str, Option<&str>) =
+            if let Some((explicit_parent, short_name)) = name
+                .rsplit_once('.')
+                .filter(|(prefix, _)| prefix.starts_with(|c: char| c.is_ascii_lowercase()))
+            {
+                (short_name, Some(explicit_parent))
+            } else {
+                (name, container.filter(|parent| !parent.is_empty()))
+            };
         let qualified_name = match effective_container {
             Some(parent) => format!("{parent}.{effective_name}"),
             None => effective_name.to_string(),
@@ -2625,7 +2623,13 @@ pub fn app.core.Widget.value(w: app.core.Widget) -> u64 {
         let qnames: Vec<(&str, &str, Option<&str>)> = g
             .symbols
             .iter()
-            .map(|s| (s.kind.as_str(), s.qualified_name.as_str(), s.container.as_deref()))
+            .map(|s| {
+                (
+                    s.kind.as_str(),
+                    s.qualified_name.as_str(),
+                    s.container.as_deref(),
+                )
+            })
             .collect();
         assert!(qnames.contains(&("struct", "app.core.Widget", Some("app.core"))));
         assert!(qnames.contains(&("function", "app.core.helper", Some("app.core"))));
@@ -2649,10 +2653,11 @@ pub fn app.core.Widget.value(w: app.core.Widget) -> u64 {
         .unwrap();
 
         assert!(!g.parse_errors);
-        assert!(g
-            .symbols
-            .iter()
-            .any(|s| s.kind == "package" && s.name == "real-pkg"));
+        assert!(
+            g.symbols
+                .iter()
+                .any(|s| s.kind == "package" && s.name == "real-pkg")
+        );
     }
 
     #[test]

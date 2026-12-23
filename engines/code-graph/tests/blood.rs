@@ -300,3 +300,103 @@ pub fn surviving() -> u64 {
     assert_eq!(doc.parse_errors.count, 1);
     assert_eq!(doc.parse_errors.sample, vec!["src/broken.blood"]);
 }
+
+#[test]
+fn blood_bare_calls_stay_in_namespace_and_relative_qualifiers_take_precedence() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+
+    // Two namespaces in the same file + a root-level `Line.total` to test
+    // bare-call namespace isolation and relative-over-absolute precedence.
+    write(
+        root.join("src/multi.blood"),
+        r#"struct Line {
+    qty: u64
+}
+
+pub fn Line.total(l: Line) -> u64 {
+    l.qty
+}
+
+namespace alpha
+
+pub fn helper() -> u64 {
+    1
+}
+
+namespace beta
+
+pub fn helper() -> u64 {
+    2
+}
+
+pub fn call_bare() -> u64 {
+    helper()
+}
+
+pub fn call_missing_bare() -> u64 {
+    only_in_alpha()
+}
+
+pub fn call_relative_line(l: Line) -> u64 {
+    Line.total(l)
+}
+"#,
+    );
+
+    write(
+        root.join("src/alpha_extra.blood"),
+        r#"namespace alpha
+
+pub fn only_in_alpha() -> u64 {
+    99
+}
+"#,
+    );
+
+    write(
+        root.join("src/beta_line.blood"),
+        r#"namespace beta
+
+pub struct Line {
+    qty: u64
+}
+
+pub fn Line.total(l: Line) -> u64 {
+    l.qty * 10
+}
+"#,
+    );
+
+    let conn = open_db(&root.join("code-graph.db")).unwrap();
+    init_schema(&conn).unwrap();
+    sync_repo(&conn, root).unwrap();
+
+    // `beta.call_bare` -> ONLY `beta.helper`, never `alpha.helper`.
+    let bare_callees = graph_edges(&conn, "beta.call_bare", Direction::Outgoing).unwrap();
+    assert_eq!(
+        bare_callees.len(),
+        1,
+        "expected only beta.helper: {bare_callees:?}"
+    );
+    assert_eq!(bare_callees[0].target, "beta.helper");
+
+    // `beta.call_missing_bare` -> must NOT cross namespaces to `alpha.only_in_alpha`.
+    let missing_callees =
+        graph_edges(&conn, "beta.call_missing_bare", Direction::Outgoing).unwrap();
+    assert!(
+        missing_callees.is_empty(),
+        "bare call must not cross into alpha namespace: {missing_callees:?}"
+    );
+
+    // `beta.call_relative_line` -> relative `beta.Line.total` in `src/beta_line.blood`
+    // must beat same-file root-level `Line.total`!
+    let rel_callees = graph_edges(&conn, "beta.call_relative_line", Direction::Outgoing).unwrap();
+    assert_eq!(
+        rel_callees.len(),
+        1,
+        "expected only relative beta.Line.total: {rel_callees:?}"
+    );
+    assert_eq!(rel_callees[0].target, "beta.Line.total");
+    assert_eq!(rel_callees[0].target_file, "src/beta_line.blood");
+}

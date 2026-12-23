@@ -703,6 +703,10 @@ pub(crate) fn resolve_call_explained(
         };
     }
 
+    if call.source_file.ends_with(".blood") {
+        return resolve_blood_call(call, candidates, source_index);
+    }
+
     if let Some(same_file) =
         resolve_same_file_call(call, candidates, source_index).filter(|matches| !matches.is_empty())
     {
@@ -715,37 +719,6 @@ pub(crate) fn resolve_call_explained(
             path,
             targets: same_file,
         };
-    }
-
-    if call.source_file.ends_with(".blood") && call.kind == CallKind::Scoped {
-        if let Some(qualifier) = call.qualifier.as_deref() {
-            let source_container = source_index
-                .get(&call.source_id)
-                .and_then(|source| source.container.as_deref());
-            let matched: Vec<SymbolCandidate> = candidates
-                .iter()
-                .filter(|candidate| {
-                    blood_container_matches_qualifier(
-                        candidate.container.as_deref(),
-                        qualifier,
-                        source_container,
-                    )
-                })
-                .take(8)
-                .cloned()
-                .collect();
-            if !matched.is_empty() {
-                let path = if matched.len() == 1 {
-                    ResolutionPath::NameUnique
-                } else {
-                    ResolutionPath::NameAmbiguous
-                };
-                return ResolvedCall {
-                    path,
-                    targets: matched,
-                };
-            }
-        }
     }
 
     if call.kind != CallKind::Bare {
@@ -784,25 +757,10 @@ fn language_family(path: &str) -> Option<&'static str> {
     }
 }
 
-/// Match a Blood dotted call qualifier (`shop.cart`, `Line`, `shop.cart.Line`)
-/// against a candidate symbol's container, honoring the caller's active
-/// namespace prefix when resolving relative type/service qualifiers.
-fn blood_container_matches_qualifier(
-    container: Option<&str>,
-    qualifier: &str,
-    source_container: Option<&str>,
-) -> bool {
-    let Some(container) = container else {
-        return false;
-    };
-    if container == qualifier {
-        return true;
-    }
-    let Some(src) = source_container else {
-        return false;
-    };
-    // Leading lowercase dotted segments of `source_container` form the active
-    // Blood namespace (e.g. `shop.cart` from `shop.cart` or `shop.cart.Order`).
+/// Extract the leading lowercase dotted Blood namespace prefix from a symbol's
+/// container (e.g. `"shop.cart"` from `"shop.cart"` or `"shop.cart.Line"`).
+fn blood_namespace(container: Option<&str>) -> Option<&str> {
+    let src = container?;
     let mut ns_end = 0;
     for part in src.split('.') {
         if part.chars().next().is_some_and(char::is_lowercase) {
@@ -815,13 +773,128 @@ fn blood_container_matches_qualifier(
         }
     }
     if ns_end == 0 {
-        return false;
+        None
+    } else {
+        Some(&src[..ns_end])
     }
-    let ns = &src[..ns_end];
-    container
-        .strip_prefix(ns)
-        .and_then(|rest| rest.strip_prefix('.'))
-        == Some(qualifier)
+}
+
+/// Resolve a Blood call strictly within Blood namespace rules:
+/// - Bare calls only match symbols in the caller's exact namespace (never
+///   crossing namespaces within the same file or across files).
+/// - Scoped calls prefer relative namespace resolution (`{ns}.{qualifier}`)
+///   over absolute resolution (`{qualifier}`), then prefer same-file matches
+///   within the winning tier.
+/// - Member calls stay unresolved rather than guessing receiver types.
+fn resolve_blood_call(
+    call: &PendingCall,
+    candidates: &[SymbolCandidate],
+    source_index: &HashMap<String, SymbolCandidate>,
+) -> ResolvedCall {
+    let source_container = source_index
+        .get(&call.source_id)
+        .and_then(|source| source.container.as_deref());
+    let source_ns = blood_namespace(source_container);
+
+    match call.kind {
+        CallKind::Bare => {
+            let in_ns: Vec<SymbolCandidate> = candidates
+                .iter()
+                .filter(|candidate| candidate.container.as_deref() == source_ns)
+                .cloned()
+                .collect();
+            if in_ns.is_empty() {
+                return ResolvedCall {
+                    path: ResolutionPath::NoCandidates,
+                    targets: Vec::new(),
+                };
+            }
+            let same_file: Vec<SymbolCandidate> = in_ns
+                .iter()
+                .filter(|candidate| candidate.file_path == call.source_file)
+                .take(8)
+                .cloned()
+                .collect();
+            if !same_file.is_empty() {
+                return ResolvedCall {
+                    path: ResolutionPath::SameFileBare,
+                    targets: same_file,
+                };
+            }
+            let path = if in_ns.len() == 1 {
+                ResolutionPath::NameUnique
+            } else {
+                ResolutionPath::NameAmbiguous
+            };
+            ResolvedCall {
+                path,
+                targets: in_ns.into_iter().take(8).collect(),
+            }
+        }
+        CallKind::Scoped => {
+            let Some(qualifier) = call.qualifier.as_deref() else {
+                return ResolvedCall {
+                    path: ResolutionPath::UnresolvedQualified,
+                    targets: Vec::new(),
+                };
+            };
+            let relative: Vec<SymbolCandidate> = match source_ns {
+                Some(ns) => candidates
+                    .iter()
+                    .filter(|candidate| {
+                        candidate
+                            .container
+                            .as_deref()
+                            .and_then(|c| c.strip_prefix(ns))
+                            .and_then(|rest| rest.strip_prefix('.'))
+                            == Some(qualifier)
+                    })
+                    .cloned()
+                    .collect(),
+                None => Vec::new(),
+            };
+            let tier = if !relative.is_empty() {
+                relative
+            } else {
+                candidates
+                    .iter()
+                    .filter(|candidate| candidate.container.as_deref() == Some(qualifier))
+                    .cloned()
+                    .collect()
+            };
+            if tier.is_empty() {
+                return ResolvedCall {
+                    path: ResolutionPath::UnresolvedQualified,
+                    targets: Vec::new(),
+                };
+            }
+            let same_file: Vec<SymbolCandidate> = tier
+                .iter()
+                .filter(|candidate| candidate.file_path == call.source_file)
+                .take(8)
+                .cloned()
+                .collect();
+            if !same_file.is_empty() {
+                return ResolvedCall {
+                    path: ResolutionPath::SameFileQualified,
+                    targets: same_file,
+                };
+            }
+            let path = if tier.len() == 1 {
+                ResolutionPath::NameUnique
+            } else {
+                ResolutionPath::NameAmbiguous
+            };
+            ResolvedCall {
+                path,
+                targets: tier.into_iter().take(8).collect(),
+            }
+        }
+        CallKind::Member => ResolvedCall {
+            path: ResolutionPath::UnresolvedQualified,
+            targets: Vec::new(),
+        },
+    }
 }
 
 fn resolve_same_file_call(
@@ -842,20 +915,9 @@ fn resolve_same_file_call(
         CallKind::Bare => Some(same_file),
         CallKind::Scoped => {
             let qualifier = call.qualifier.as_deref()?;
-            let source_container = source_index
-                .get(&call.source_id)
-                .and_then(|source| source.container.as_deref());
             let scoped: Vec<SymbolCandidate> = same_file
                 .into_iter()
-                .filter(|candidate| {
-                    candidate.container.as_deref() == Some(qualifier)
-                        || (call.source_file.ends_with(".blood")
-                            && blood_container_matches_qualifier(
-                                candidate.container.as_deref(),
-                                qualifier,
-                                source_container,
-                            ))
-                })
+                .filter(|candidate| candidate.container.as_deref() == Some(qualifier))
                 .collect();
             Some(scoped)
         }
