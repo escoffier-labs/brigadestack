@@ -278,6 +278,7 @@ jobs:
               - 'engines/work/**'
               - 'engines/memory/**'
               - 'engines/fleet-client/**'
+              - 'engines/evidence/**'
               - 'Cargo.toml'
               - 'Cargo.lock'
               - '.cargo/**'
@@ -488,7 +489,7 @@ jobs:
       - name: Clippy
         run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
       - name: Test workspace crates
-        run: cargo test --locked -p brigade-cli -p brigade-work -p brigade-memory -p brigade-fleet-client -p brigade-guard
+        run: cargo test --locked -p brigade-cli -p brigade-work -p brigade-memory -p brigade-fleet-client -p brigade-guard -p brigade-evidence
 
   rust-workspace-msrv:
     name: rust workspace MSRV (Rust 1.85)
@@ -504,7 +505,7 @@ jobs:
         with:
           workspaces: .
       - name: Check locked workspace crates on Rust 1.85
-        run: cargo check --locked --all-targets --all-features -p brigade-cli -p brigade-work -p brigade-memory -p brigade-fleet-client -p brigade-guard
+        run: cargo check --locked --all-targets --all-features -p brigade-cli -p brigade-work -p brigade-memory -p brigade-fleet-client -p brigade-guard -p brigade-evidence
 
   engine-rename-installer:
     needs: changes

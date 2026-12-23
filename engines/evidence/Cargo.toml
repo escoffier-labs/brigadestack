@@ -1,0 +1,14 @@
+[package]
+name = "brigade-evidence"
+publish = false
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT"
+repository = "https://github.com/escoffier-labs/brigadestack"
+homepage = "https://brigade.tools"
+readme = "README.md"
+description = "Rust evidence-ledger migration scaffold for BrigadeStack (SQLite schema v5 and FTS5 core in later slices)."
+
+[lib]
+name = "brigade_evidence"

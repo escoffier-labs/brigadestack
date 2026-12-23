@@ -197,6 +197,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "brigade-evidence"
+version = "0.1.0"
+
+[[package]]
 name = "brigade-fleet-client"
 version = "0.1.0"
 dependencies = [
