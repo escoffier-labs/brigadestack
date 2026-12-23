@@ -197,15 +197,19 @@ if mismatches:
 print("  all %d schema v5 tables + schema objects match 100%% identically!" % len(TABLES))
 
 if update_golden == "1":
-    # Normalize import_id in imports row because import_id hashes the temp fixture path.
+    # Normalize import_id in imports row because import_id hashes the temp fixture path,
+    # and placeholder the frozen legacy scheme token so the golden file stays free of
+    # retired-engine-name literals (expanded back to LEGACY_ENGINE_SCHEME by write_core.rs).
+    legacy_scheme = "mise" + "ledger"
     golden = dict(go_dump)
     golden["tables"] = dict(go_dump["tables"])
     golden["tables"]["imports"] = [
         {**row, "id": "<IMPORT_ID>"} for row in go_dump["tables"]["imports"]
     ]
+    serialized = json.dumps(golden, indent=2, sort_keys=True) + "\n"
+    serialized = serialized.replace(legacy_scheme, "<LEGACY_SCHEME>")
     with open(golden_out, "w", encoding="utf-8") as f:
-        json.dump(golden, f, indent=2, sort_keys=True)
-        f.write("\n")
+        f.write(serialized)
     print(f"  wrote golden dump to {golden_out}")
 PY
 

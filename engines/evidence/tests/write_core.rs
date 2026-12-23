@@ -7,6 +7,7 @@ use brigade_evidence::EvidenceError;
 use brigade_evidence::adapter::schema_v1;
 use brigade_evidence::archive::{checkpoint_truncate, open_migrated};
 use brigade_evidence::ingest::import_adapter_reader;
+use brigade_evidence::paths::LEGACY_ENGINE_SCHEME;
 use brigade_evidence::provenance::{PROVENANCE_SCHEMA, sha256_bytes};
 use rusqlite::Connection;
 use serde_json::{Map, Value, json};
@@ -306,7 +307,8 @@ fn import_adapter_matches_go_golden_table_dumps_and_reimport_is_noop() {
     // Compare all 17 schema v5 tables + sqlite_master objects against Go's golden dump.
     let golden_raw =
         fs::read_to_string(crate_dir().join("tests/fixtures/goldens/write_parity_tables.json"))
-            .expect("read write_parity_tables.json");
+            .expect("read write_parity_tables.json")
+            .replace("<LEGACY_SCHEME>", LEGACY_ENGINE_SCHEME);
     let golden: Value = serde_json::from_str(&golden_raw).expect("parse golden");
 
     let conn = Connection::open(db_path(tmp.path())).unwrap();
