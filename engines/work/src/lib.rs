@@ -15,6 +15,7 @@ pub mod ledger;
 pub mod lock;
 pub mod outcome;
 pub mod plans;
+pub mod tasks;
 pub mod workspace;
 
 pub use brief::{Brief, BriefArgs, NextSource, build_brief};

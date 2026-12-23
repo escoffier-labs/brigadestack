@@ -1,6 +1,6 @@
 //! `brigade work` CLI wiring over `brigade-work` and `brigade-verify-engine`.
 //!
-//! Implemented subcommands: `tasks`, `ready`, `next`, `claim`, `release`,
+//! Implemented subcommands: `tasks`, `task` (`add`, `done`, `edge remove`), `ready`, `next`, `claim`, `release`,
 //! `reassign`, `brief`, `status`, `resume`, `mode`, `rails`, `hooks`, and `verify` (`required`, `runs`, `show`, `push-check`). Every other
 //! subcommand stays on the explicit `NotPorted` path (exit 3).
 
@@ -23,6 +23,7 @@ use crate::commands::work_mode::{self, WorkModeArgs};
 use crate::commands::work_rails::{self, WorkRailsArgs};
 use crate::commands::work_resume::{self, WorkResumeArgs};
 use crate::commands::work_status::{self, WorkStatusArgs};
+use crate::commands::work_task::{self, WorkTaskArgs};
 use crate::commands::work_verify::{self, WorkVerifyArgs};
 use crate::commands::{expand_user, not_ported_subcommand, short_text};
 use crate::hooks::entry as hooks_entry;
@@ -37,6 +38,8 @@ pub struct WorkArgs {
 pub enum WorkCommand {
     /// List pending (or all) work tasks from the task ledger.
     Tasks(TasksArgs),
+    /// Add, complete, or manage edges on work tasks (`add`, `done`, `edge remove`).
+    Task(WorkTaskArgs),
     /// Show the ready set of work tasks (no open blockers).
     Ready(ReadyArgs),
     /// Show the next daily work task and suggested command.
@@ -215,6 +218,7 @@ pub struct WorkBriefArgs {
 pub fn dispatch(args: &WorkArgs) -> CommandOutcome {
     match &args.command {
         WorkCommand::Tasks(a) => run_tasks(a),
+        WorkCommand::Task(a) => work_task::dispatch(a),
         WorkCommand::Ready(a) => run_ready(a),
         WorkCommand::Next(a) => run_next(a),
         WorkCommand::Claim(a) => run_claim(a),
