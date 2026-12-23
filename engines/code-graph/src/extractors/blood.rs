@@ -962,7 +962,7 @@ impl<'a> BloodParser<'a> {
             Some("type") => self.parse_type_alias_item(start_line, sig_line),
             Some("const") => {
                 let ns = self.current_namespace.clone();
-                self.parse_const_item(start_line, sig_line, ns.as_deref());
+                self.parse_const_item(start_line, sig_line, ns.as_deref(), false);
             }
             Some("service") => self.parse_service_item(start_line, sig_line),
             Some("layer") => self.parse_layer_item(start_line, sig_line),
@@ -1283,6 +1283,7 @@ impl<'a> BloodParser<'a> {
         start_line: usize,
         sig_line: usize,
         enclosing_container: Option<&str>,
+        in_member_block: bool,
     ) {
         self.pos += 1; // skip `const`
         let Some(name) = self.parse_dotted_ident() else {
@@ -1292,7 +1293,7 @@ impl<'a> BloodParser<'a> {
         };
         let mut eq_idx = None;
         let scan_start = self.pos;
-        let end_idx = self.find_expr_item_end(scan_start, enclosing_container.is_some());
+        let end_idx = self.find_expr_item_end(scan_start, in_member_block);
         for (idx, tok) in self
             .tokens
             .iter()
@@ -1705,7 +1706,7 @@ impl<'a> BloodParser<'a> {
                     self.pos = end;
                 }
             } else if tok.is_ident("const") {
-                self.parse_const_item(start_line, sig_line, container);
+                self.parse_const_item(start_line, sig_line, container, true);
                 if self.pos > end {
                     self.pos = end;
                 }
@@ -2491,5 +2492,31 @@ pub fn handle(
         assert!(!g.parse_errors);
         assert!(g.symbols.iter().any(|s| s.qualified_name == "demo.handle"));
         assert!(g.calls.iter().any(|c| c.target_name == "helper"));
+    }
+
+    #[test]
+    fn blood_namespaced_const_does_not_swallow_following_top_level_decls() {
+        let g = extract_blood(
+            "src/consts.blood",
+            r#"namespace demo
+
+const LIMIT: u64 = 10
+
+struct Item {
+    id: u64
+}
+
+test "uses limit" {
+    assert LIMIT == 10
+}
+"#,
+            "hash",
+        )
+        .unwrap();
+
+        assert!(!g.parse_errors);
+        assert!(g.symbols.iter().any(|s| s.qualified_name == "demo.LIMIT"));
+        assert!(g.symbols.iter().any(|s| s.qualified_name == "demo.Item"));
+        assert!(g.symbols.iter().any(|s| s.kind == "test"));
     }
 }
