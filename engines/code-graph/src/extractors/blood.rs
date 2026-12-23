@@ -2008,6 +2008,7 @@ impl<'a> BloodParser<'a> {
             if depth == 1
                 && i > open
                 && tok.line > self.tokens[i - 1].line
+                && tok.kind != TokKind::At
                 && is_top_level_item_start(tok)
             {
                 return None;
@@ -2467,6 +2468,28 @@ pub fn valid_after() -> u64 {
             "should recover subsequent definitions: {:?}",
             g.symbols
         );
+        assert!(g.calls.iter().any(|c| c.target_name == "helper"));
+    }
+
+    #[test]
+    fn blood_allows_multiline_parameter_attributes() {
+        let g = extract_blood(
+            "src/attrs.blood",
+            r#"namespace demo
+
+pub fn handle(
+    @unused req: str,
+    count: u64,
+) -> u64 {
+    helper(count)
+}
+"#,
+            "hash",
+        )
+        .unwrap();
+
+        assert!(!g.parse_errors);
+        assert!(g.symbols.iter().any(|s| s.qualified_name == "demo.handle"));
         assert!(g.calls.iter().any(|c| c.target_name == "helper"));
     }
 }
