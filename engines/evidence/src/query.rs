@@ -413,8 +413,38 @@ pub struct CodeRevision {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SourceSpan {
+    #[serde(deserialize_with = "deserialize_code_ref_int")]
     pub start_line: i64,
+    #[serde(deserialize_with = "deserialize_code_ref_int")]
     pub line_count: i64,
+}
+
+fn deserialize_code_ref_int<'de, D>(deserializer: D) -> Result<i64, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let val = Value::deserialize(deserializer)?;
+    let Value::Number(num) = val else {
+        return Err(serde::de::Error::custom("expected integer JSON number"));
+    };
+    if let Some(i) = num.as_i64() {
+        return Ok(i);
+    }
+    if let Some(u) = num.as_u64() {
+        return i64::try_from(u).map_err(|_| serde::de::Error::custom("integer out of i64 range"));
+    }
+    if let Some(f) = num.as_f64() {
+        if f.is_finite()
+            && f.fract() == 0.0
+            && f >= -(CODE_REF_MAX_LINE as f64)
+            && f <= (CODE_REF_MAX_LINE as f64)
+        {
+            return Ok(f as i64);
+        }
+    }
+    Err(serde::de::Error::custom(
+        "expected integral JSON number within 2^53 - 1",
+    ))
 }
 
 const CODE_REF_MAX_LINE: i64 = (1i64 << 53) - 1;
@@ -1654,5 +1684,19 @@ mod tests {
     #[test]
     fn rfc3339_formatting_handles_epoch() {
         assert_eq!(format_rfc3339_utc(UNIX_EPOCH), "1970-01-01T00:00:00Z");
+    }
+
+    #[test]
+    fn code_reference_accepts_integral_json_numbers_and_rejects_fractions() {
+        let base = |start: &str, count: &str| {
+            format!(
+                r#"{{"schema":"brigade.code-reference.v1","repository":"escoffier-labs/brigadestack","revision":{{"commit":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}},"file_path":"src/lib.rs","qualified_name":"crate::foo","symbol_kind":"function","source_span":{{"start_line":{start},"line_count":{count}}},"change_kind":"changed"}}"#
+            )
+        };
+        let parsed = parse_code_reference_json(&base("1.0", "1e0")).unwrap();
+        assert_eq!(parsed.source_span.start_line, 1);
+        assert_eq!(parsed.source_span.line_count, 1);
+        assert!(parse_code_reference_json(&base("1.5", "1")).is_err());
+        assert!(parse_code_reference_json(&base("9007199254740992", "1")).is_err());
     }
 }
