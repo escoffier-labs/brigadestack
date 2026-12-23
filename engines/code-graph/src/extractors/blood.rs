@@ -1587,6 +1587,7 @@ impl<'a> BloodParser<'a> {
 
         // `layer Alias = { ... }` / `layer Alias = OtherLayer` vs `layer L: S { ... }`.
         if self.peek().is_some_and(|tok| tok.kind == TokKind::Eq) {
+            let eq_line = self.tokens[self.pos].line;
             self.pos += 1;
             let end_line = if self.peek().is_some_and(|tok| tok.kind == TokKind::LBrace) {
                 if let Some(close) = self.find_matching_brace(self.pos) {
@@ -1598,6 +1599,12 @@ impl<'a> BloodParser<'a> {
                     self.pos = self.tokens.len();
                     sig_line
                 }
+            } else if self.is_eof()
+                || (self.tokens[self.pos].line > eq_line
+                    && is_top_level_item_start(&self.tokens[self.pos]))
+            {
+                self.parse_errors = true;
+                sig_line
             } else {
                 let expr_start = self.pos;
                 let expr_end = self.find_expr_item_end(expr_start, false);
@@ -3275,6 +3282,22 @@ pub fn after_test() -> u64 { 3 }
             ws.calls.is_empty(),
             "malformed entry 'pkg.' must not emit empty-target call: {:?}",
             ws.calls
+        );
+    }
+
+    #[test]
+    fn blood_incomplete_layer_alias_does_not_swallow_following_decl() {
+        let g = extract_blood(
+            "src/incomplete_alias.blood",
+            "namespace demo\npub layer Alias =\npub fn surviving() -> u64 { 1 }\n",
+            "hash",
+        )
+        .unwrap();
+        assert!(g.parse_errors);
+        assert!(
+            g.symbols.iter().any(|s| s.name == "surviving"),
+            "missing surviving fn: {:?}",
+            g.symbols
         );
     }
 }
