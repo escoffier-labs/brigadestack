@@ -2010,6 +2010,8 @@ impl<'a> BloodParser<'a> {
     ) {
         let mut i = start;
         let mut suppress_brace_call = false;
+        let mut scope_stack: Vec<Vec<String>> = Vec::new();
+        let mut pending_block_locals: Vec<String> = Vec::new();
         while i < end {
             // Reset block-header suppression once the header's `{` or statement end is reached.
             if matches!(
@@ -2017,7 +2019,18 @@ impl<'a> BloodParser<'a> {
                 TokKind::LBrace | TokKind::RBrace | TokKind::Semi
             ) {
                 if self.tokens[i].kind == TokKind::LBrace {
-                    self.collect_closure_header_params(i + 1, end, locals);
+                    let mut frame = std::mem::take(&mut pending_block_locals);
+                    self.collect_closure_header_params(i + 1, end, locals, &mut frame);
+                    scope_stack.push(frame);
+                } else if self.tokens[i].kind == TokKind::RBrace {
+                    if let Some(frame) = scope_stack.pop() {
+                        for name in frame {
+                            locals.remove(&name);
+                        }
+                    }
+                    pending_block_locals.clear();
+                } else {
+                    pending_block_locals.clear();
                 }
                 suppress_brace_call = false;
                 i += 1;
@@ -2040,7 +2053,8 @@ impl<'a> BloodParser<'a> {
             // Track local bindings from `let [mut|view|move] x`, `let (a, b)`, and `for x in`
             // so `x.method()` is classified as a Member call rather than a Scoped namespace call.
             if self.tokens[i].is_ident("let") || self.tokens[i].is_ident("for") {
-                if self.tokens[i].is_ident("for") {
+                let is_for = self.tokens[i].is_ident("for");
+                if is_for {
                     suppress_brace_call = true;
                 }
                 let mut bind_idx = i + 1;
@@ -2054,6 +2068,15 @@ impl<'a> BloodParser<'a> {
                 {
                     bind_idx += 1;
                 }
+                let mut bind_local = |name: String| {
+                    if locals.insert(name.clone()) {
+                        if is_for {
+                            pending_block_locals.push(name);
+                        } else if let Some(frame) = scope_stack.last_mut() {
+                            frame.push(name);
+                        }
+                    }
+                };
                 if bind_idx < end {
                     if self.tokens[bind_idx].kind == TokKind::LParen {
                         if let Some(close) = self.find_matching_paren(bind_idx) {
@@ -2061,7 +2084,7 @@ impl<'a> BloodParser<'a> {
                             for tok in &self.tokens[bind_idx + 1..limit] {
                                 if let Some(local) = tok.as_ident() {
                                     if tok.is_raw_ident() || !BLOOD_KEYWORDS.contains(&local) {
-                                        locals.insert(local.to_string());
+                                        bind_local(local.to_string());
                                     }
                                 }
                             }
@@ -2069,7 +2092,7 @@ impl<'a> BloodParser<'a> {
                     } else if let Some(local) = self.tokens[bind_idx].as_ident() {
                         if self.tokens[bind_idx].is_raw_ident() || !BLOOD_KEYWORDS.contains(&local)
                         {
-                            locals.insert(local.to_string());
+                            bind_local(local.to_string());
                         }
                     }
                 }
@@ -2184,10 +2207,11 @@ impl<'a> BloodParser<'a> {
         start: usize,
         end: usize,
         locals: &mut HashSet<String>,
+        scope_frame: &mut Vec<String>,
     ) {
         // Closure header inside `{ ... }`: `[mut] p1[: Type], p2 => ...` (bounded scan).
         let limit = (start + 16).min(end);
-        let mut names = Vec::new();
+        let mut names: Vec<String> = Vec::new();
         let mut in_type = false;
         let mut type_depth = 0usize;
         let mut j = start;
@@ -2195,7 +2219,9 @@ impl<'a> BloodParser<'a> {
             let kind = &self.tokens[j].kind;
             if *kind == TokKind::FatArrow {
                 for name in names {
-                    locals.insert(name);
+                    if locals.insert(name.clone()) {
+                        scope_frame.push(name);
+                    }
                 }
                 return;
             }
@@ -3397,5 +3423,27 @@ test "raw param" (
         assert!(g.symbols.iter().any(|s| s.name == "RawLayer"));
         assert!(g.symbols.iter().any(|s| s.name == "run"));
         assert!(g.symbols.iter().any(|s| s.name == "raw param"));
+    }
+
+    #[test]
+    fn blood_closure_and_block_locals_do_not_leak_past_closing_brace() {
+        let g = extract_blood(
+            "src/scope.blood",
+            r#"namespace demo
+
+pub fn run(xs: Vec<Box<Item>>) {
+    xs.map { util: Box<Item> => util.ok() }
+    util.helper()
+}
+"#,
+            "hash",
+        )
+        .unwrap();
+        assert!(!g.parse_errors);
+        let ok_call = g.calls.iter().find(|c| c.target_name == "ok").unwrap();
+        assert_eq!(ok_call.kind, CallKind::Member);
+        let helper_call = g.calls.iter().find(|c| c.target_name == "helper").unwrap();
+        assert_eq!(helper_call.kind, CallKind::Scoped);
+        assert_eq!(helper_call.qualifier.as_deref(), Some("util"));
     }
 }
