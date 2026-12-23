@@ -644,12 +644,8 @@ pub fn end_session(workspace: &Workspace, args: EndSessionArgs) -> Result<EndedS
     map.insert("note".to_string(), args.note.into());
     map.insert("end".to_string(), args.end_snapshot);
 
-    let session_json = session_dir.join("session.json");
-    write_json(&session_json, &payload)
-        .map_err(|err| WorkError::io("write", &session_json, &err))?;
-    let md_text = render_session_markdown("Brigade Work Session End", &payload, "end");
-    write_text_atomic(&end_md, &md_text).map_err(|err| WorkError::io("write", &end_md, &err))?;
-
+    // Write any requested handoff before mutating `session.json` or `end.md` so a failed
+    // handoff (for example, an inbox path that is a file) leaves the active session untouched.
     let mut handoff_written = None;
     if let Some(inbox) = args.handoff_inbox {
         let (filename, body) =
@@ -663,10 +659,14 @@ pub fn end_session(workspace: &Workspace, args: EndSessionArgs) -> Result<EndedS
                 Value::str(handoff_path.display().to_string()),
             );
         }
-        write_json(&session_json, &payload)
-            .map_err(|err| WorkError::io("write", &session_json, &err))?;
         handoff_written = Some(handoff_path);
     }
+
+    let session_json = session_dir.join("session.json");
+    write_json(&session_json, &payload)
+        .map_err(|err| WorkError::io("write", &session_json, &err))?;
+    let md_text = render_session_markdown("Brigade Work Session End", &payload, "end");
+    write_text_atomic(&end_md, &md_text).map_err(|err| WorkError::io("write", &end_md, &err))?;
 
     let current = workspace.current_path();
     check_not_symlink_if_exists(&current)?;

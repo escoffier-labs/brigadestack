@@ -498,3 +498,43 @@ fn concurrent_append_note_preserves_every_note() {
         );
     }
 }
+
+#[test]
+fn failed_handoff_leaves_active_session_untouched() {
+    let (_dir, ws) = workspace();
+    let t0 = Timestamp::parse_iso("2026-05-26T12:00:00+00:00").unwrap();
+    let t1 = Timestamp::parse_iso("2026-05-26T12:30:00+00:00").unwrap();
+    let started = start_session(
+        &ws,
+        StartSessionArgs {
+            title: Some("keep-active".to_string()),
+            force: false,
+            now: t0,
+            start_snapshot: sample_snapshot("main", &[], None),
+            harness_session: None,
+            task_snapshot: None,
+        },
+    )
+    .unwrap();
+
+    // Point handoff_inbox at an existing regular file so writing the handoff fails.
+    let bad_inbox = ws.root().join("not-a-directory");
+    fs::write(&bad_inbox, "file").unwrap();
+
+    let err = end_session(
+        &ws,
+        EndSessionArgs {
+            note: Some("should not persist".to_string()),
+            now: t1,
+            end_snapshot: sample_snapshot("main", &[], None),
+            handoff_inbox: Some(bad_inbox),
+        },
+    )
+    .unwrap_err();
+    assert_eq!(err.exit_code, 1);
+    assert!(ws.current_path().is_file());
+    assert!(!started.dir.join("end.md").exists());
+    let stored = read_session(&started.dir).unwrap();
+    assert_eq!(stored.get("status").and_then(Value::as_str), Some("active"));
+    assert!(stored.get("ended_at").is_none());
+}
