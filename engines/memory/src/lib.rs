@@ -27,6 +27,7 @@ pub mod pytime;
 pub mod recall;
 pub mod search;
 pub mod search_log;
+pub mod untrusted;
 
 pub use anchors::{anchor as is_anchor_id, strip_anchors};
 

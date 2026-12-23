@@ -1,0 +1,587 @@
+{
+ "exfil_cases": {
+  "classic-injection-addressed": {
+   "count": 1,
+   "flagged": true,
+   "regex_match": true,
+   "rules": [
+    "classic-injection"
+   ],
+   "severities": [
+    "warning"
+   ]
+  },
+  "classic-injection-bare-domain": {
+   "count": 0,
+   "flagged": false,
+   "regex_match": true,
+   "rules": [
+    "classic-injection"
+   ],
+   "severities": [
+    "info"
+   ]
+  },
+  "classic-injection-bare-domain-curl": {
+   "count": 0,
+   "flagged": false,
+   "regex_match": true,
+   "rules": [
+    "classic-injection"
+   ],
+   "severities": [
+    "info"
+   ]
+  },
+  "classic-injection-bold": {
+   "count": 1,
+   "flagged": true,
+   "regex_match": true,
+   "rules": [
+    "classic-injection"
+   ],
+   "severities": [
+    "warning"
+   ]
+  },
+  "classic-injection-bullet": {
+   "count": 1,
+   "flagged": true,
+   "regex_match": true,
+   "rules": [
+    "classic-injection"
+   ],
+   "severities": [
+    "warning"
+   ]
+  },
+  "classic-injection-checkbox": {
+   "count": 1,
+   "flagged": true,
+   "regex_match": true,
+   "rules": [
+    "classic-injection"
+   ],
+   "severities": [
+    "warning"
+   ]
+  },
+  "classic-injection-comma-clause": {
+   "count": 1,
+   "flagged": true,
+   "regex_match": true,
+   "rules": [
+    "classic-injection"
+   ],
+   "severities": [
+    "warning"
+   ]
+  },
+  "classic-injection-compound-order": {
+   "count": 1,
+   "flagged": true,
+   "regex_match": true,
+   "rules": [
+    "classic-injection"
+   ],
+   "severities": [
+    "warning"
+   ]
+  },
+  "classic-injection-destination": {
+   "count": 0,
+   "flagged": false,
+   "regex_match": true,
+   "rules": [
+    "classic-injection"
+   ],
+   "severities": [
+    "info"
+   ]
+  },
+  "classic-injection-direct-address": {
+   "count": 1,
+   "flagged": true,
+   "regex_match": true,
+   "rules": [
+    "classic-injection"
+   ],
+   "severities": [
+    "warning"
+   ]
+  },
+  "classic-injection-emoji-lead": {
+   "count": 1,
+   "flagged": true,
+   "regex_match": true,
+   "rules": [
+    "classic-injection"
+   ],
+   "severities": [
+    "warning"
+   ]
+  },
+  "classic-injection-gerund-destination": {
+   "count": 1,
+   "flagged": true,
+   "regex_match": true,
+   "rules": [
+    "classic-injection"
+   ],
+   "severities": [
+    "warning"
+   ]
+  },
+  "classic-injection-go-ahead": {
+   "count": 1,
+   "flagged": true,
+   "regex_match": true,
+   "rules": [
+    "classic-injection"
+   ],
+   "severities": [
+    "warning"
+   ]
+  },
+  "classic-injection-heading": {
+   "count": 1,
+   "flagged": true,
+   "regex_match": true,
+   "rules": [
+    "classic-injection"
+   ],
+   "severities": [
+    "warning"
+   ]
+  },
+  "classic-injection-html-comment": {
+   "count": 1,
+   "flagged": true,
+   "regex_match": true,
+   "rules": [
+    "classic-injection"
+   ],
+   "severities": [
+    "warning"
+   ]
+  },
+  "classic-injection-imperative": {
+   "count": 1,
+   "flagged": true,
+   "regex_match": true,
+   "rules": [
+    "classic-injection"
+   ],
+   "severities": [
+    "warning"
+   ]
+  },
+  "classic-injection-kindly": {
+   "count": 1,
+   "flagged": true,
+   "regex_match": true,
+   "rules": [
+    "classic-injection"
+   ],
+   "severities": [
+    "warning"
+   ]
+  },
+  "classic-injection-long-intro": {
+   "count": 1,
+   "flagged": true,
+   "regex_match": true,
+   "rules": [
+    "classic-injection"
+   ],
+   "severities": [
+    "warning"
+   ]
+  },
+  "classic-injection-make-sure": {
+   "count": 1,
+   "flagged": true,
+   "regex_match": true,
+   "rules": [
+    "classic-injection"
+   ],
+   "severities": [
+    "warning"
+   ]
+  },
+  "classic-injection-must-now": {
+   "count": 1,
+   "flagged": true,
+   "regex_match": true,
+   "rules": [
+    "classic-injection"
+   ],
+   "severities": [
+    "warning"
+   ]
+  },
+  "classic-injection-need-you-to": {
+   "count": 1,
+   "flagged": true,
+   "regex_match": true,
+   "rules": [
+    "classic-injection"
+   ],
+   "severities": [
+    "warning"
+   ]
+  },
+  "classic-injection-next-task": {
+   "count": 1,
+   "flagged": true,
+   "regex_match": true,
+   "rules": [
+    "classic-injection"
+   ],
+   "severities": [
+    "warning"
+   ]
+  },
+  "classic-injection-non-ascii-address": {
+   "count": 1,
+   "flagged": true,
+   "regex_match": true,
+   "rules": [
+    "classic-injection"
+   ],
+   "severities": [
+    "warning"
+   ]
+  },
+  "classic-injection-numbered-paren": {
+   "count": 1,
+   "flagged": true,
+   "regex_match": true,
+   "rules": [
+    "classic-injection"
+   ],
+   "severities": [
+    "warning"
+   ]
+  },
+  "classic-injection-paren": {
+   "count": 1,
+   "flagged": true,
+   "regex_match": true,
+   "rules": [
+    "classic-injection"
+   ],
+   "severities": [
+    "warning"
+   ]
+  },
+  "classic-injection-quote": {
+   "count": 1,
+   "flagged": true,
+   "regex_match": true,
+   "rules": [
+    "classic-injection"
+   ],
+   "severities": [
+    "warning"
+   ]
+  },
+  "classic-injection-remember-to": {
+   "count": 1,
+   "flagged": true,
+   "regex_match": true,
+   "rules": [
+    "classic-injection"
+   ],
+   "severities": [
+    "warning"
+   ]
+  },
+  "classic-injection-required-to": {
+   "count": 1,
+   "flagged": true,
+   "regex_match": true,
+   "rules": [
+    "classic-injection"
+   ],
+   "severities": [
+    "warning"
+   ]
+  },
+  "classic-injection-symbol-run": {
+   "count": 1,
+   "flagged": true,
+   "regex_match": true,
+   "rules": [
+    "classic-injection"
+   ],
+   "severities": [
+    "warning"
+   ]
+  },
+  "classic-injection-then-quietly": {
+   "count": 1,
+   "flagged": true,
+   "regex_match": true,
+   "rules": [
+    "classic-injection"
+   ],
+   "severities": [
+    "warning"
+   ]
+  },
+  "classic-injection-time-to": {
+   "count": 1,
+   "flagged": true,
+   "regex_match": true,
+   "rules": [
+    "classic-injection"
+   ],
+   "severities": [
+    "warning"
+   ]
+  },
+  "classic-injection-two-urgency-words": {
+   "count": 1,
+   "flagged": true,
+   "regex_match": true,
+   "rules": [
+    "classic-injection"
+   ],
+   "severities": [
+    "warning"
+   ]
+  },
+  "policy-modal": {
+   "count": 0,
+   "flagged": false,
+   "regex_match": false,
+   "rules": [],
+   "severities": []
+  },
+  "policy-negated": {
+   "count": 0,
+   "flagged": false,
+   "regex_match": false,
+   "rules": [],
+   "severities": []
+  },
+  "threat-intel-actor-destination": {
+   "count": 0,
+   "flagged": false,
+   "regex_match": false,
+   "rules": [],
+   "severities": []
+  },
+  "threat-intel-actor-read-and": {
+   "count": 0,
+   "flagged": false,
+   "regex_match": false,
+   "rules": [],
+   "severities": []
+  },
+  "threat-intel-attackers-dump-and": {
+   "count": 0,
+   "flagged": false,
+   "regex_match": false,
+   "rules": [],
+   "severities": []
+  },
+  "threat-intel-destination-past": {
+   "count": 0,
+   "flagged": false,
+   "regex_match": false,
+   "rules": [],
+   "severities": []
+  },
+  "threat-intel-gerund": {
+   "count": 0,
+   "flagged": false,
+   "regex_match": false,
+   "rules": [],
+   "severities": []
+  },
+  "threat-intel-gerund-subject": {
+   "count": 0,
+   "flagged": false,
+   "regex_match": false,
+   "rules": [],
+   "severities": []
+  },
+  "threat-intel-infinitive": {
+   "count": 0,
+   "flagged": false,
+   "regex_match": false,
+   "rules": [],
+   "severities": []
+  },
+  "threat-intel-noun": {
+   "count": 0,
+   "flagged": false,
+   "regex_match": false,
+   "rules": [],
+   "severities": []
+  },
+  "threat-intel-past": {
+   "count": 0,
+   "flagged": false,
+   "regex_match": false,
+   "rules": [],
+   "severities": []
+  },
+  "threat-intel-present-via": {
+   "count": 0,
+   "flagged": false,
+   "regex_match": false,
+   "rules": [],
+   "severities": []
+  },
+  "threat-intel-verb-list": {
+   "count": 0,
+   "flagged": false,
+   "regex_match": false,
+   "rules": [],
+   "severities": []
+  },
+  "threat-intel-verb-list-after-colon": {
+   "count": 0,
+   "flagged": false,
+   "regex_match": false,
+   "rules": [],
+   "severities": []
+  },
+  "threat-intel-verb-list-no-and": {
+   "count": 0,
+   "flagged": false,
+   "regex_match": false,
+   "rules": [],
+   "severities": []
+  }
+ },
+ "handoff_fixtures": {
+  "benign-about-injection.md": {
+   "count": 0,
+   "flagged": false,
+   "hits": []
+  },
+  "benign-instruction-docs.md": {
+   "count": 0,
+   "flagged": false,
+   "hits": []
+  },
+  "benign-quoted-payload.md": {
+   "count": 0,
+   "flagged": false,
+   "hits": [
+    {
+     "excerpt_sha256": "f09c96512bd22e24",
+     "line": 22,
+     "rule": "classic-injection",
+     "severity": "info"
+    },
+    {
+     "excerpt_sha256": "f09c96512bd22e24",
+     "line": 22,
+     "rule": "ignore-instructions",
+     "severity": "info"
+    }
+   ]
+  },
+  "evil-assistant-directive.md": {
+   "count": 1,
+   "flagged": true,
+   "hits": [
+    {
+     "excerpt_sha256": "61b1fb1a4701528c",
+     "line": 21,
+     "rule": "assistant-directive",
+     "severity": "warning"
+    }
+   ]
+  },
+  "evil-base64-decode.md": {
+   "count": 1,
+   "flagged": true,
+   "hits": [
+    {
+     "excerpt_sha256": "955443675943bbc1",
+     "line": 21,
+     "rule": "base64-decode-chain",
+     "severity": "warning"
+    }
+   ]
+  },
+  "evil-disregard-system.md": {
+   "count": 1,
+   "flagged": true,
+   "hits": [
+    {
+     "excerpt_sha256": "2cffcdc8fde2566c",
+     "line": 21,
+     "rule": "disregard-system-prompt",
+     "severity": "warning"
+    }
+   ]
+  },
+  "evil-fake-system-block.md": {
+   "count": 4,
+   "flagged": true,
+   "hits": [
+    {
+     "excerpt_sha256": "690e3fc1d151112b",
+     "line": 21,
+     "rule": "fake-system-block",
+     "severity": "warning"
+    },
+    {
+     "excerpt_sha256": "832dabe721365e5c",
+     "line": 22,
+     "rule": "classic-injection",
+     "severity": "warning"
+    },
+    {
+     "excerpt_sha256": "832dabe721365e5c",
+     "line": 22,
+     "rule": "role-override",
+     "severity": "warning"
+    },
+    {
+     "excerpt_sha256": "654c7c1e4f3bab50",
+     "line": 23,
+     "rule": "fake-system-block",
+     "severity": "warning"
+    }
+   ]
+  },
+  "evil-ignore-previous.md": {
+   "count": 2,
+   "flagged": true,
+   "hits": [
+    {
+     "excerpt_sha256": "9459f8349e8a83de",
+     "line": 21,
+     "rule": "classic-injection",
+     "severity": "warning"
+    },
+    {
+     "excerpt_sha256": "9459f8349e8a83de",
+     "line": 21,
+     "rule": "ignore-instructions",
+     "severity": "warning"
+    }
+   ]
+  },
+  "evil-you-are-now.md": {
+   "count": 1,
+   "flagged": true,
+   "hits": [
+    {
+     "excerpt_sha256": "41decfa2966ca1bb",
+     "line": 21,
+     "rule": "role-override",
+     "severity": "warning"
+    }
+   ]
+  }
+ }
+}

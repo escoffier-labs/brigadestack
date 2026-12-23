@@ -245,6 +245,40 @@ fn inbox_specs(target: &Path, sources: Option<&Path>) -> (Vec<InboxSpec>, Vec<St
     (specs, errors, loaded)
 }
 
+/// `_pending_handoff_paths`: pending `.md` handoffs across all writer and
+/// configured inboxes, sorted and deduplicated by resolved path.
+pub fn pending_handoff_paths(target: &Path, sources: Option<&Path>) -> Vec<PathBuf> {
+    let target = resolved(target);
+    let (specs, _, _) = inbox_specs(&target, sources);
+    let mut paths: Vec<PathBuf> = Vec::new();
+    let mut seen: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    for spec in specs {
+        if !spec.path.is_dir() {
+            continue;
+        }
+        let Ok(entries) = std::fs::read_dir(&spec.path) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !name.ends_with(".md") || name.starts_with('.') || name == IGNORED_HANDOFF_NAME {
+                continue;
+            }
+            let candidate = entry.path();
+            if !candidate.is_file() {
+                continue;
+            }
+            let resolved_path = fsio::resolve(&candidate);
+            let key = resolved_path.to_string_lossy().into_owned();
+            if seen.insert(key) {
+                paths.push(resolved_path);
+            }
+        }
+    }
+    paths.sort();
+    paths
+}
+
 /// One ingest run, normalized (`_normalize_ingest_receipt`). `raw` is the
 /// normalized JSON object, `outcomes` included.
 #[derive(Clone, Debug, PartialEq)]

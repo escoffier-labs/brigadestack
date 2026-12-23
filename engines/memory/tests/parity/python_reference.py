@@ -12,11 +12,15 @@ result. Nothing here writes outside the paths it is given.
     python_reference.py show <workspace> <id>
     python_reference.py search-status <workspace>
     python_reference.py recall <workspace> <cwd> <query>
+    python_reference.py injection-fixtures <repo-root>
+    python_reference.py lint-cli <target> <strict:0|1> <json:0|1> [paths...]
 """
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
+import io
 import json
 import sys
 from pathlib import Path
@@ -53,6 +57,49 @@ def retrieval(repo: Path) -> dict:
             )
         out[fixture] = rows
     return out
+
+
+def injection_fixtures(repo: Path) -> dict:
+    from brigade.untrusted import PROMPT_INJECTION_RE, scan_handoff_injection_heuristics, scan_untrusted
+
+    handoff_dir = repo / "tests" / "fixtures" / "handoff_lint" / "injection"
+    handoff_rows = {}
+    for path in sorted(handoff_dir.glob("*.md")):
+        text = path.read_text(encoding="utf-8")
+        hits = scan_handoff_injection_heuristics(text)
+        sig = scan_untrusted(text)
+        handoff_rows[path.name] = {
+            "flagged": sig.flagged,
+            "count": sig.count,
+            "hits": [
+                {
+                    "line": h.line,
+                    "severity": h.severity,
+                    "rule": h.rule,
+                    "excerpt_sha256": hashlib.sha256(h.excerpt.encode("utf-8")).hexdigest()[:16],
+                }
+                for h in hits
+            ],
+        }
+
+    scan_cases = json.loads((repo / "tests" / "fixtures" / "memory-scan-private.json").read_text(encoding="utf-8"))
+    exfil_rows = {}
+    for name in sorted(scan_cases):
+        case = scan_cases[name]
+        if case["rules"] != ["classic-injection"] and not name.startswith(("threat-intel-", "policy-")):
+            continue
+        text = "".join(case["parts"])
+        hits = scan_handoff_injection_heuristics(text)
+        sig = scan_untrusted(text)
+        exfil_rows[name] = {
+            "regex_match": bool(PROMPT_INJECTION_RE.search(text)),
+            "flagged": sig.flagged,
+            "count": sig.count,
+            "rules": [h.rule for h in hits],
+            "severities": [h.severity for h in hits],
+        }
+
+    return {"handoff_fixtures": handoff_rows, "exfil_cases": exfil_rows}
 
 
 def main(argv: list[str]) -> int:
@@ -94,6 +141,24 @@ def main(argv: list[str]) -> int:
         from brigade.memory_hooks import recall_cards_payload
 
         result = recall_cards_payload(target=Path(args[0]), cwd=Path(args[1]), query=args[2])
+    elif command == "injection-fixtures":
+        result = injection_fixtures(Path(args[0]))
+    elif command == "lint-cli":
+        from brigade.handoff_cmd.linting import lint
+
+        target = Path(args[0])
+        strict = args[1] == "1"
+        json_output = args[2] == "1"
+        paths = [Path(p) for p in args[3:]] or None
+        out_buf = io.StringIO()
+        err_buf = io.StringIO()
+        with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
+            code = lint(target=target, paths=paths, json_output=json_output, strict=strict)
+        result = {
+            "exit_code": code,
+            "stdout": out_buf.getvalue(),
+            "stderr": err_buf.getvalue(),
+        }
     else:
         raise SystemExit(f"unknown command: {command}")
     json.dump(result, sys.stdout, ensure_ascii=False, sort_keys=True, default=str)

@@ -1,6 +1,7 @@
 //! Handoff lint (`handoff_cmd/linting.py`, `handoff_card_overlap.py`): the
 //! ingester's content rules, run before a draft is written and on every
 //! pending draft.
+use super::queue::pending_handoff_paths;
 use super::readability::{ReadabilityFinding, scan_standalone_readability};
 use super::rules::{
     CARDS_RELATIVE, CardIdIndex, EXPECTED_SHA_SECTION, SAFE_SPECIAL_TARGETS,
@@ -16,7 +17,8 @@ use crate::pyjson::{self, Style};
 use crate::pytext::{
     Value as FmValue, is_word, py_lower, py_splitlines, py_trim, ranking_text, tokenize,
 };
-use crate::{bm25, fsio};
+use crate::untrusted::{InjectionHit, scan_handoff_injection_heuristics, scan_untrusted};
+use crate::{Error, bm25, fsio};
 use regex::Regex;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
@@ -294,7 +296,7 @@ fn overlap_card(title: &str, facts: &str, cards: &[IndexedCard]) -> Option<Strin
 }
 
 /// `preference_replace.replacement_lines`: the old and new preference line of
-/// a replacement handoff. The Python injection scan is not ported.
+/// a replacement handoff.
 pub fn replacement_lines(sections: &Sections) -> Result<(String, String), String> {
     let get = |name: &str| sections.get(name).unwrap_or("");
     if py_lower(py_trim(get("Type"))) != "preference"
@@ -319,6 +321,9 @@ pub fn replacement_lines(sections: &Sections) -> Result<(String, String), String
             return Err(
                 "old and new preferences must each be one nonempty non-heading line".into(),
             );
+        }
+        if scan_untrusted(line).flagged {
+            return Err("injection scan denied proposed material".into());
         }
     }
     if old == new {
@@ -515,10 +520,13 @@ pub fn lint_text(text: &str, path: Option<&Path>, context: &mut LintContext) -> 
     }
     if missing {
         if migration_gaps(text, sections).is_empty() {
-            hints.push(
-                "this looks like a freeform note; try `brigade handoff migrate --target .`".into(),
-            );
-        } else if salvageable {
+            if !scan_untrusted(text).flagged {
+                hints.push(
+                    "this looks like a freeform note; try `brigade handoff migrate --target .`"
+                        .into(),
+                );
+            }
+        } else if salvageable && !scan_untrusted(text).flagged {
             hints.push(format!(
                 "structured note detected; use Brigade handoff sections: {}",
                 expected_order()
@@ -649,6 +657,194 @@ pub fn lint_paths(target: &Path, paths: &[PathBuf], workspace: Option<&Path>) ->
         results.push(lint_file(&path, &mut context));
     }
     results
+}
+
+/// One row of a `brigade handoff lint` report: the structural/readability
+/// `LintResult` enriched with prompt-injection heuristic results.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LintReportRow {
+    pub result: LintResult,
+    pub injection_signals: usize,
+    pub injection_heuristics: Vec<InjectionHit>,
+}
+
+impl LintReportRow {
+    pub fn to_json(&self) -> Value {
+        let mut row = self.result.to_json();
+        if let Some(obj) = row.as_object_mut() {
+            obj.insert(
+                "injection_signals".to_string(),
+                json!(self.injection_signals),
+            );
+            obj.insert(
+                "injection_heuristics".to_string(),
+                Value::Array(
+                    self.injection_heuristics
+                        .iter()
+                        .map(InjectionHit::to_json)
+                        .collect(),
+                ),
+            );
+        }
+        row
+    }
+}
+
+/// Full output of `brigade handoff lint` (`handoff_cmd/linting.py:lint`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct LintReport {
+    pub target: String,
+    pub count: usize,
+    pub valid: bool,
+    pub injection_flagged_count: usize,
+    pub readability_flagged_count: usize,
+    pub strict: bool,
+    pub results: Vec<LintReportRow>,
+}
+
+impl LintReport {
+    pub fn to_json(&self) -> Value {
+        json!({
+            "target": self.target,
+            "count": self.count,
+            "valid": self.valid,
+            "injection_flagged_count": self.injection_flagged_count,
+            "readability_flagged_count": self.readability_flagged_count,
+            "strict": self.strict,
+            "results": self.results.iter().map(LintReportRow::to_json).collect::<Vec<_>>(),
+            "content_guard": [],
+        })
+    }
+
+    pub fn to_json_text(&self) -> String {
+        pyjson::dumps(&self.to_json(), Style::Indent2)
+    }
+
+    pub fn to_text(&self) -> String {
+        let mut lines = Vec::new();
+        lines.push(format!("handoff lint: {}", self.target));
+        lines.push(format!("files: {}", self.count));
+        for row in &self.results {
+            let result = &row.result;
+            let status = if result.valid { "ok" } else { "fail" };
+            let action = match &result.action {
+                Some(action) if !action.is_empty() => format!(" ({action})"),
+                _ => String::new(),
+            };
+            lines.push(format!("[{status}] {}{action}", result.path));
+            for error in &result.errors {
+                lines.push(format!("  - {error}"));
+            }
+            for hint in &result.hints {
+                lines.push(format!("  hint: {hint}"));
+            }
+            for warning in &result.warnings {
+                if warning.starts_with("line ") {
+                    lines.push(format!("  {warning}"));
+                } else {
+                    lines.push(format!("  warning: {warning}"));
+                }
+            }
+        }
+        if self.readability_flagged_count > 0 {
+            let finding_count: usize = self
+                .results
+                .iter()
+                .map(|row| row.result.readability.len())
+                .sum();
+            let suffix = if self.strict {
+                "(--strict: failing)"
+            } else {
+                "(--strict to fail)"
+            };
+            lines.push(format!(
+                "readability: {finding_count} standalone-readability warning(s) in {} file(s) {suffix}",
+                self.readability_flagged_count
+            ));
+        }
+        lines.join("\n")
+    }
+}
+
+/// Run `handoff lint` over explicit `paths` or (when `paths` is empty) all
+/// pending inbox files under `target`, including prompt-injection heuristics
+/// and optional `--strict` readability promotion.
+pub fn lint_handoffs(
+    target: &Path,
+    paths: &[PathBuf],
+    workspace: Option<&Path>,
+    strict: bool,
+) -> crate::Result<LintReport> {
+    let target = fsio::resolve(&fsio::expand_user(target));
+    if !target.is_dir() {
+        return Err(Error::Invalid(format!(
+            "--target is not a directory: {}",
+            target.display()
+        )));
+    }
+    let resolved_workspace = workspace.map(|p| fsio::resolve(&fsio::expand_user(p)));
+    let candidates: Vec<PathBuf> = if paths.is_empty() {
+        pending_handoff_paths(&target, None)
+    } else {
+        paths.to_vec()
+    };
+    let raw_results = lint_paths(&target, &candidates, resolved_workspace.as_deref());
+
+    let mut flagged_paths: BTreeSet<String> = BTreeSet::new();
+    let mut rows: Vec<LintReportRow> = Vec::with_capacity(raw_results.len());
+    for mut result in raw_results {
+        let mut injection_signals = 0usize;
+        let mut injection_heuristics = Vec::new();
+        if let Ok(data) = fsio::read_bounded(Path::new(&result.path), fsio::MAX_HANDOFF_BYTES) {
+            let text = fsio::decode_replace(&data);
+            let hits = scan_handoff_injection_heuristics(&text);
+            let signal = scan_untrusted(&text);
+            if signal.flagged {
+                injection_signals = signal.count;
+                flagged_paths.insert(result.path.clone());
+            }
+            let mut injection_messages: Vec<String> =
+                hits.iter().map(InjectionHit::message).collect();
+            if injection_messages.is_empty() && signal.flagged {
+                injection_messages.push(format!(
+                    "line ?: warning: [{} prompt-injection signal(s); see `brigade security scan`]",
+                    signal.count
+                ));
+            }
+            result.warnings.extend(injection_messages);
+            injection_heuristics = hits;
+        }
+        if strict && !result.readability.is_empty() {
+            let promoted: Vec<String> = result
+                .readability
+                .iter()
+                .map(ReadabilityFinding::error)
+                .collect();
+            result.errors.extend(promoted);
+            result.valid = false;
+        }
+        rows.push(LintReportRow {
+            result,
+            injection_signals,
+            injection_heuristics,
+        });
+    }
+
+    let readability_flagged_count = rows
+        .iter()
+        .filter(|row| !row.result.readability.is_empty())
+        .count();
+    let count = rows.len();
+    let valid = rows.iter().all(|row| row.result.valid);
+    Ok(LintReport {
+        target: target.to_string_lossy().into_owned(),
+        count,
+        valid,
+        injection_flagged_count: flagged_paths.len(),
+        readability_flagged_count,
+        strict,
+        results: rows,
+    })
 }
 
 #[cfg(test)]

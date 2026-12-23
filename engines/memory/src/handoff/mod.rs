@@ -14,10 +14,13 @@ pub mod rules;
 pub mod sections;
 
 pub use draft::{DraftPayload, DraftRequest, build_draft, render_handoff_draft, slugify};
-pub use lint::{LintContext, LintResult, lint_file, lint_paths, lint_text};
+pub use lint::{
+    LintContext, LintReport, LintReportRow, LintResult, lint_file, lint_handoffs, lint_paths,
+    lint_text,
+};
 pub use queue::{
     DraftQueue, HandoffDraft, IngestReceipt, draft_queue, drafts, find_draft, ingest_receipts,
-    list_drafts, show_draft,
+    list_drafts, pending_handoff_paths, show_draft,
 };
 pub use readability::{ReadabilityFinding, scan_standalone_readability};
 pub use rules::CardIdIndex;

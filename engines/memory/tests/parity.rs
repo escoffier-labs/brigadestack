@@ -457,3 +457,165 @@ fn live_drafts_round_trip_between_python_and_rust() {
     );
     assert_eq!(rust_shown.ingestion_status.as_deref(), Some("ingested"));
 }
+
+fn excerpt_digest(text: &str) -> String {
+    let digest = Sha256::digest(text.as_bytes());
+    digest[..8]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+fn rust_injection_fixtures() -> Value {
+    use brigade_memory::untrusted::{
+        PROMPT_INJECTION_RE, scan_handoff_injection_heuristics, scan_untrusted,
+    };
+
+    let handoff_dir = repo().join("tests/fixtures/handoff_lint/injection");
+    let mut entries: Vec<PathBuf> = std::fs::read_dir(&handoff_dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|ext| ext == "md"))
+        .collect();
+    entries.sort();
+
+    let mut handoff_rows = serde_json::Map::new();
+    for path in entries {
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let hits = scan_handoff_injection_heuristics(&text);
+        let sig = scan_untrusted(&text);
+        let hit_rows: Vec<Value> = hits
+            .iter()
+            .map(|h| {
+                json!({
+                    "line": h.line,
+                    "severity": h.severity,
+                    "rule": h.rule,
+                    "excerpt_sha256": excerpt_digest(&h.excerpt),
+                })
+            })
+            .collect();
+        handoff_rows.insert(
+            name,
+            json!({
+                "flagged": sig.flagged,
+                "count": sig.count,
+                "hits": hit_rows,
+            }),
+        );
+    }
+
+    let scan_cases: Value = serde_json::from_slice(
+        &std::fs::read(repo().join("tests/fixtures/memory-scan-private.json")).unwrap(),
+    )
+    .unwrap();
+    let mut exfil_rows = serde_json::Map::new();
+    let mut names: Vec<&String> = scan_cases.as_object().unwrap().keys().collect();
+    names.sort();
+    for name in names {
+        let case = &scan_cases[name];
+        let is_classic = case["rules"] == json!(["classic-injection"]);
+        if !is_classic && !name.starts_with("threat-intel-") && !name.starts_with("policy-") {
+            continue;
+        }
+        let text: String = case["parts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        let hits = scan_handoff_injection_heuristics(&text);
+        let sig = scan_untrusted(&text);
+        exfil_rows.insert(
+            name.clone(),
+            json!({
+                "regex_match": PROMPT_INJECTION_RE.is_match(&text),
+                "flagged": sig.flagged,
+                "count": sig.count,
+                "rules": hits.iter().map(|h| h.rule).collect::<Vec<_>>(),
+                "severities": hits.iter().map(|h| h.severity).collect::<Vec<_>>(),
+            }),
+        );
+    }
+
+    json!({
+        "handoff_fixtures": handoff_rows,
+        "exfil_cases": exfil_rows,
+    })
+}
+
+#[test]
+fn injection_heuristics_match_recorded_python_reference() {
+    let expected: Value =
+        serde_json::from_str(include_str!("fixtures/injection-expected.json")).unwrap();
+    let actual = rust_injection_fixtures();
+    for section in ["handoff_fixtures", "exfil_cases"] {
+        let want_map = expected[section].as_object().unwrap();
+        let got_map = actual[section].as_object().unwrap();
+        assert_eq!(want_map.len(), got_map.len(), "{section}");
+        for (name, want) in want_map {
+            assert_eq!(got_map.get(name), Some(want), "{section}/{name}");
+        }
+    }
+}
+
+#[test]
+fn live_injection_reference_is_current() {
+    let Some(python) = python() else { return };
+    let home = tempfile::tempdir().unwrap();
+    let live = reference(
+        &python,
+        home.path(),
+        &["injection-fixtures", repo().to_str().unwrap()],
+    );
+    let recorded: Value =
+        serde_json::from_str(include_str!("fixtures/injection-expected.json")).unwrap();
+    assert_eq!(live, recorded);
+}
+
+#[test]
+fn live_lint_report_matches_python() {
+    let Some(python) = python() else { return };
+    let home = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let inbox = dir.path().join(".codex/memory-handoffs");
+    std::fs::create_dir_all(&inbox).unwrap();
+    std::fs::write(inbox.join("TEMPLATE.md"), "# Template\n").unwrap();
+
+    // Copy several real injection and readability fixtures into the temp inbox.
+    let inj_dir = repo().join("tests/fixtures/handoff_lint/injection");
+    for name in [
+        "evil-ignore-previous.md",
+        "evil-base64-decode.md",
+        "benign-quoted-payload.md",
+        "benign-about-injection.md",
+    ] {
+        std::fs::copy(inj_dir.join(name), inbox.join(name)).unwrap();
+    }
+    let read_dir = repo().join("tests/fixtures/handoff_lint/readability");
+    for name in ["relative-date.md", "compliant.md"] {
+        std::fs::copy(read_dir.join(name), inbox.join(name)).unwrap();
+    }
+
+    let target = dir.path().to_str().unwrap();
+    for strict in [false, true] {
+        let strict_arg = if strict { "1" } else { "0" };
+        let rust_report = handoff::lint_handoffs(dir.path(), &[], None, strict).unwrap();
+        let rust_code = if rust_report.valid { 0 } else { 1 };
+
+        let py_json = reference(&python, home.path(), &["lint-cli", target, strict_arg, "1"]);
+        assert_eq!(py_json["exit_code"].as_i64().unwrap(), rust_code);
+        let py_payload: Value = serde_json::from_str(py_json["stdout"].as_str().unwrap()).unwrap();
+        assert_eq!(rust_report.to_json(), py_payload, "strict={strict}");
+
+        let py_text = reference(&python, home.path(), &["lint-cli", target, strict_arg, "0"]);
+        assert_eq!(py_text["exit_code"].as_i64().unwrap(), rust_code);
+        assert_eq!(
+            format!("{}\n", rust_report.to_text()),
+            py_text["stdout"].as_str().unwrap(),
+            "text parity strict={strict}"
+        );
+    }
+}
