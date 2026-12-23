@@ -222,4 +222,109 @@ mod tests {
             xdg_cache.join("miseledger")
         );
     }
+
+    #[test]
+    fn shared_engine_path_fixture_cases_resolve_as_listed() {
+        let fixture_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/engine-paths-cases.json");
+        let raw = fs::read_to_string(&fixture_path)
+            .unwrap_or_else(|err| panic!("read {}: {err}", fixture_path.display()));
+        let fixture: serde_json::Value = serde_json::from_str(&raw).expect("parse fixture");
+        let evidence = &fixture["evidence"];
+        let config_name = evidence["config"].as_str().expect("config name");
+        assert_eq!(config_name, "config.toml");
+
+        for (role, layout) in [("canonical", &CANONICAL_LAYOUT), ("legacy", &LEGACY_LAYOUT)] {
+            let fixture_layout = &evidence["layouts"][role];
+            assert_eq!(
+                fixture_layout["leaf"].as_str().unwrap(),
+                layout.leaf.join("/"),
+                "{role} leaf drifted"
+            );
+            assert_eq!(
+                fixture_layout["db"].as_str().unwrap(),
+                layout.db_name,
+                "{role} database name drifted"
+            );
+        }
+
+        let cases = evidence["cases"].as_array().expect("evidence cases");
+        assert!(!cases.is_empty());
+        for case in cases {
+            let name = case["name"].as_str().expect("case name");
+            let tmp = TempDir::new().unwrap();
+            let home = tmp.path().join("home");
+            let xdg = case["xdg"].as_bool().unwrap_or(false);
+            let data_root = if xdg {
+                tmp.path().join("xdg-data")
+            } else {
+                home.join(".local/share")
+            };
+            let config_root = if xdg {
+                tmp.path().join("xdg-config")
+            } else {
+                home.join(".config")
+            };
+            let cache_root = if xdg {
+                tmp.path().join("xdg-cache")
+            } else {
+                home.join(".cache")
+            };
+            let root_for = |kind: &str| match kind {
+                "data" => data_root.clone(),
+                "config" => config_root.clone(),
+                "cache" => cache_root.clone(),
+                other => panic!("{name}: unknown root {other}"),
+            };
+            for present in case["present"].as_array().unwrap() {
+                let kind = present[0].as_str().unwrap();
+                let role = present[1].as_str().unwrap();
+                let leaf = evidence["layouts"][role]["leaf"].as_str().unwrap();
+                fs::create_dir_all(root_for(kind).join(leaf)).unwrap();
+            }
+
+            let (xdg_config, xdg_data, xdg_cache) = if xdg {
+                (
+                    Some(config_root.to_str().unwrap()),
+                    Some(data_root.to_str().unwrap()),
+                    Some(cache_root.to_str().unwrap()),
+                )
+            } else {
+                (None, None, None)
+            };
+            let resolved =
+                resolve_paths_with(home.to_str().unwrap(), xdg_config, xdg_data, xdg_cache);
+            let expect = &case["expect"];
+            let expected_source = match expect["source"].as_str().unwrap() {
+                "canonical" => PathSource::Canonical,
+                "legacy" => PathSource::Legacy,
+                "new" => PathSource::New,
+                other => panic!("{name}: unknown source {other}"),
+            };
+            let layout = &evidence["layouts"][expect["layout"].as_str().unwrap()];
+            let leaf = layout["leaf"].as_str().unwrap();
+            let db_name = layout["db"].as_str().unwrap();
+            let expected_data = data_root.join(leaf);
+            let expected_config = config_root.join(leaf).join(config_name);
+            let expected_cache = cache_root.join(leaf);
+            assert_eq!(resolved.source, expected_source, "{name}");
+            assert_eq!(
+                resolved.legacy_present,
+                expect["legacy_present"].as_bool().unwrap(),
+                "{name}"
+            );
+            assert_eq!(PathBuf::from(&resolved.data_dir), expected_data, "{name}");
+            assert_eq!(
+                PathBuf::from(&resolved.db_path),
+                expected_data.join(db_name),
+                "{name}"
+            );
+            assert_eq!(
+                PathBuf::from(&resolved.config_path),
+                expected_config,
+                "{name}"
+            );
+            assert_eq!(PathBuf::from(&resolved.cache_dir), expected_cache, "{name}");
+        }
+    }
 }

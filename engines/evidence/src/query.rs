@@ -278,7 +278,12 @@ where source_kind = ? and status = 'completed' and completed_at is not null
 }
 
 fn aggregate_unscanned_memory_health(conn: &Connection) -> Result<(i64, i64), EvidenceError> {
-    let mut stmt = conn
+    // Match Go's single DEFERRED read transaction so collection discovery,
+    // live counts, and unresolved-relation counts see one snapshot.
+    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Deferred)
+        .map_err(|err| EvidenceError::Query(err.to_string()))?;
+
+    let mut stmt = tx
         .prepare(
             "select c.external_id
 from collections c
@@ -316,7 +321,7 @@ where s.kind = ?
     let mut live_count = 0i64;
     let mut unresolved_count = 0i64;
     for collection in collections {
-        let mut live_stmt = conn
+        let mut live_stmt = tx
             .prepare(
                 "select i.external_id
 from items i
@@ -340,7 +345,7 @@ order by i.ingest_seq desc, i.id desc",
         }
         live_count += seen.len() as i64;
 
-        let unresolved: i64 = conn
+        let unresolved: i64 = tx
             .query_row(
                 "select count(*)
 from relations r
@@ -369,6 +374,9 @@ where s.kind = ?
             .map_err(|err| EvidenceError::Query(err.to_string()))?;
         unresolved_count += unresolved;
     }
+    drop(stmt);
+    tx.commit()
+        .map_err(|err| EvidenceError::Query(err.to_string()))?;
     Ok((live_count, unresolved_count))
 }
 
@@ -564,7 +572,14 @@ fn validate_raw_span_number_lexemes(raw: &str) -> Result<(), EvidenceError> {
         if i >= bytes.len() {
             break;
         }
-        let key = &raw[start..i];
+        let key: String = match serde_json::from_str(&raw[start - 1..=i]) {
+            Ok(decoded) => decoded,
+            Err(_) => {
+                // Let the deserializer report malformed JSON string syntax.
+                i += 1;
+                continue;
+            }
+        };
         i += 1;
         if key != "start_line" && key != "line_count" {
             continue;
@@ -1442,8 +1457,9 @@ from items where id = ?",
 pub const READ_TIMEOUT_ENV: &str = "BRIGADE_EVIDENCE_TIMEOUT_SECONDS";
 
 /// Parses a Go-style positive duration (e.g. `25s`, `500ms`, `1m30s`, `1.5s`).
+/// Like Go's `time.ParseDuration`, surrounding whitespace is rejected.
 pub fn parse_go_duration(input: &str) -> Result<Duration, EvidenceError> {
-    let s = input.trim();
+    let s = input;
     if s.is_empty() || s.starts_with('-') || s == "0" {
         return Err(EvidenceError::InvalidInput(
             "--budget must be a positive duration".to_string(),
@@ -1563,10 +1579,36 @@ fn is_interrupt_err(err: &rusqlite::Error) -> bool {
     )
 }
 
+fn is_busy_or_locked_err(err: &rusqlite::Error) -> bool {
+    matches!(
+        err,
+        rusqlite::Error::SqliteFailure(e, _)
+            if matches!(
+                e.code,
+                rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+            )
+    )
+}
+
+fn stats_err_from_sqlite(err: rusqlite::Error) -> StatsErr {
+    if is_interrupt_err(&err) || is_busy_or_locked_err(&err) {
+        StatsErr::TimedOut
+    } else {
+        StatsErr::Other(EvidenceError::Query(err.to_string()))
+    }
+}
+
+fn set_stats_busy_timeout_until(conn: &Connection, deadline: Instant) -> Result<(), StatsErr> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err(StatsErr::TimedOut);
+    }
+    conn.busy_timeout(remaining).map_err(stats_err_from_sqlite)
+}
+
+/// Minimal stats map emitted when archive open times out before stats queries.
+/// Matches Go `cmdStats`: `db_size_bytes` is omitted when the open fails.
 pub fn partial_stats_on_timeout(db_path: &Path) -> Map<String, Value> {
-    let db_size_bytes = std::fs::metadata(db_path)
-        .map(|m| m.len() as i64)
-        .unwrap_or(0);
     let mut stats = Map::new();
     stats.insert(
         "generated_at".to_string(),
@@ -1575,10 +1617,6 @@ pub fn partial_stats_on_timeout(db_path: &Path) -> Map<String, Value> {
     stats.insert(
         "db_path".to_string(),
         Value::String(db_path.to_string_lossy().into_owned()),
-    );
-    stats.insert(
-        "db_size_bytes".to_string(),
-        Value::Number(Number::from(db_size_bytes)),
     );
     stats.insert("timed_out".to_string(), Value::Bool(true));
     stats
@@ -1668,16 +1706,13 @@ fn read_stat_count(
     query: &str,
     deadline: Instant,
 ) -> Result<(), StatsErr> {
-    if Instant::now() >= deadline {
-        return Err(StatsErr::TimedOut);
-    }
+    set_stats_busy_timeout_until(conn, deadline)?;
     match conn.query_row(query, [], |row| row.get::<_, i64>(0)) {
         Ok(count) => {
             into.insert(name.to_string(), Value::Number(Number::from(count)));
             Ok(())
         }
-        Err(err) if is_interrupt_err(&err) => Err(StatsErr::TimedOut),
-        Err(err) => Err(StatsErr::Other(EvidenceError::Query(err.to_string()))),
+        Err(err) => Err(stats_err_from_sqlite(err)),
     }
 }
 
@@ -1744,47 +1779,30 @@ fn archive_stats(
     ];
 
     for (name, query, order) in sections {
-        if Instant::now() >= deadline {
-            return Err(StatsErr::TimedOut);
-        }
+        set_stats_busy_timeout_until(conn, deadline)?;
         let wrapped = format!(
             "with section as materialized ({query}) select * from section order by {order}"
         );
-        let mut stmt = conn.prepare(&wrapped).map_err(|err| {
-            if is_interrupt_err(&err) {
-                StatsErr::TimedOut
-            } else {
-                StatsErr::Other(EvidenceError::Query(err.to_string()))
-            }
-        })?;
+        let mut stmt = conn.prepare(&wrapped).map_err(stats_err_from_sqlite)?;
         let col_names: Vec<String> = stmt
             .column_names()
             .into_iter()
             .map(str::to_string)
             .collect();
-        let mut rows = stmt.query([]).map_err(|err| {
-            if is_interrupt_err(&err) {
-                StatsErr::TimedOut
-            } else {
-                StatsErr::Other(EvidenceError::Query(err.to_string()))
-            }
-        })?;
+        let mut rows = stmt.query([]).map_err(stats_err_from_sqlite)?;
         let mut section_rows = Vec::new();
         loop {
             match rows.next() {
                 Ok(Some(row)) => {
                     let mut m = Map::new();
                     for (i, col) in col_names.iter().enumerate() {
-                        let val = row.get_ref(i).map_err(|err| {
-                            StatsErr::Other(EvidenceError::Query(err.to_string()))
-                        })?;
+                        let val = row.get_ref(i).map_err(stats_err_from_sqlite)?;
                         m.insert(col.clone(), sqlite_value_to_json(val));
                     }
                     section_rows.push(Value::Object(m));
                 }
                 Ok(None) => break,
-                Err(err) if is_interrupt_err(&err) => return Err(StatsErr::TimedOut),
-                Err(err) => return Err(StatsErr::Other(EvidenceError::Query(err.to_string()))),
+                Err(err) => return Err(stats_err_from_sqlite(err)),
             }
         }
         stats.insert(name.to_string(), Value::Array(section_rows));
@@ -1834,6 +1852,8 @@ mod tests {
         assert!(parse_go_duration("0s").is_err());
         assert!(parse_go_duration("-5s").is_err());
         assert!(parse_go_duration("abc").is_err());
+        assert!(parse_go_duration(" 25s").is_err());
+        assert!(parse_go_duration("25s ").is_err());
     }
 
     #[test]
@@ -1860,5 +1880,36 @@ mod tests {
         assert!(parse_code_reference_json(&base("9007199254740992", "1")).is_err());
         assert!(parse_code_reference_json(&base("1e-9223372036854775808", "1")).is_err());
         assert!(parse_code_reference_json(&base("1.0e-9223372036854775807", "1")).is_err());
+    }
+
+    #[test]
+    fn code_reference_unicode_escaped_span_keys_are_validated_exactly() {
+        let base = |span: &str| {
+            format!(
+                r#"{{"schema":"brigade.code-reference.v1","repository":"escoffier-labs/brigadestack","revision":{{"commit":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}},"file_path":"src/lib.rs","qualified_name":"crate::foo","symbol_kind":"function","source_span":{span},"change_kind":"changed"}}"#
+            )
+        };
+        for span in [
+            r#"{"\u0073tart_line":1.0000000000000000001,"line_count":1}"#,
+            r#"{"start_line":1,"\u006cine_count":9007199254740990.4}"#,
+            r#"{"\u0073tart_line":9007199254740991.5,"line_count":1}"#,
+        ] {
+            assert!(
+                parse_code_reference_json(&base(span)).is_err(),
+                "escaped key must reject fractional span: {span}"
+            );
+        }
+        let parsed =
+            parse_code_reference_json(&base(r#"{"\u0073tart_line":1.0,"\u006cine_count":2e0}"#))
+                .unwrap();
+        assert_eq!(parsed.source_span.start_line, 1);
+        assert_eq!(parsed.source_span.line_count, 2);
+    }
+
+    #[test]
+    fn partial_timeout_stats_omits_db_size_like_go() {
+        let stats = partial_stats_on_timeout(Path::new("/tmp/missing-evidence.db"));
+        assert_eq!(stats.get("timed_out"), Some(&Value::Bool(true)));
+        assert!(!stats.contains_key("db_size_bytes"));
     }
 }

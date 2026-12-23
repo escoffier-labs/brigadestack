@@ -23,9 +23,16 @@ maintenance workflows until cutover (S5).
 
 ## Implemented commands (S1)
 
-All S1 commands open the archive strictly read-only (`SQLITE_OPEN_READ_ONLY` +
-`PRAGMA query_only = ON`), validate schema version `5` and required tables, and
-never create or modify the database file or WAL/SHM sidecars.
+All S1 commands open the archive through SQLite's read-only API
+(`SQLITE_OPEN_READ_ONLY` + `PRAGMA query_only = ON`), validate schema version
+`5` and required tables, and never write archive database bytes, mtime, or
+journal mode. For a DELETE-journal archive (including the golden fixture),
+SQLite creates no sidecars. For a WAL-journal archive (as produced by Go
+`archive.Open`), SQLite may create or map `-wal`/`-shm` coordination sidecars
+when the directory is writable, even for a read-only connection. Opening a WAL
+archive in a non-writable directory without existing usable sidecars fails
+closed with an archive error; existing readable sidecars allow read-only access
+from a non-writable directory.
 
 | Command | Flags | Output / Behavior |
 | --- | --- | --- |
@@ -71,7 +78,15 @@ with code `2` (`not ported in Rust S1: <cmd>`):
   Rust S1 opens strictly read-only (`SQLITE_OPEN_READ_ONLY` + `query_only = ON`)
   so read-only commands never alter archive bytes, mtime, or journal mode.
 - `stats` deadline interruption uses `rusqlite::InterruptHandle` with a timer
-  thread (equivalent to Go's `context.WithTimeout` query cancellation).
+  thread (equivalent to Go's `context.WithTimeout` query cancellation). Open
+  and schema validation share one deadline, and a lock timeout emits partial
+  stats with `timed_out: true` without `db_size_bytes`, matching Go.
+- The integration suite also covers WAL-mode archives in writable and read-only
+  directories, exact code-reference lookup/fallback/validation (including
+  Unicode-escaped JSON keys), candidate-pool refill past superseded/tombstoned
+  rows, Codex `untrusted_hint`, malformed/flagged/legacy `show` paths, memory
+  health reconciliation, mid-query stats interruption, and SQL CSV formula
+  neutralization.
 
 ## Tests and golden fixture regeneration
 

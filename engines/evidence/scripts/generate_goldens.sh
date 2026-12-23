@@ -99,8 +99,9 @@ set_provenance(rows["fixture:eligible:2"], trust_label="verified", origin="opera
 # 2) Ineligible quarantined item (fixture:ineligible:1)
 set_provenance(rows["fixture:ineligible:1"], trust_label="quarantined", origin="agent-session", modality="model-generated", project="brigadestack")
 
-# 3) Integrity-mismatch item (fixture:mismatch:1)
-set_provenance(rows["fixture:mismatch:1"], trust_label="verified", origin="operator-input", modality="human-written", tamper_content_hash=True)
+# 3) Integrity-mismatch item (fixture:mismatch:1): clean injection status so
+# --forensic-content actually reveals the body and emits integrity_warning.
+set_provenance(rows["fixture:mismatch:1"], trust_label="verified", origin="operator-input", modality="human-written", injection_status="clean", tamper_content_hash=True)
 
 # 4) Legacy item (fixture:legacy:1): strip provenance envelope & events
 row = rows["fixture:legacy:1"]
@@ -143,8 +144,9 @@ PY
 mkdir -p "$GOLDENS_DIR"
 
 # Warm up Go's open path once so page count is stable, then switch back to DELETE
-# journal mode (without VACUUM) so archive_v5.db is a clean single-file fixture
-# that never creates -wal/-shm sidecars under read-only opens.
+# journal mode (without VACUUM) so archive_v5.db is a clean single-file DELETE-mode
+# fixture that never creates -wal/-shm sidecars under read-only opens. WAL-mode
+# archive behavior is covered by separate integration tests.
 "$GO_BIN" status >/dev/null
 python3 - "$DB_PATH" <<'PY'
 import sqlite3, sys

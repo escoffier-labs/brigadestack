@@ -29,7 +29,12 @@ pub const ENGINE_VERSION: &str = "0.6.0";
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EvidenceError {
     Archive(String),
-    UnsupportedSchema { found: i64, expected: u32 },
+    /// SQLite reported a busy/locked archive or the read deadline expired.
+    Busy(String),
+    UnsupportedSchema {
+        found: i64,
+        expected: u32,
+    },
     InvalidInput(String),
     NotFound(String),
     Query(String),
@@ -39,6 +44,7 @@ impl fmt::Display for EvidenceError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Archive(msg) => write!(f, "{msg}"),
+            Self::Busy(msg) => write!(f, "{msg}"),
             Self::UnsupportedSchema { found, expected } => {
                 write!(
                     f,

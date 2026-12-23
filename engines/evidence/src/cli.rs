@@ -5,7 +5,7 @@ use std::path::Path;
 use serde::Serialize;
 use serde_json::{Map, Value};
 
-use crate::archive::{open_readonly, open_readonly_with_timeout};
+use crate::archive::{open_readonly, open_readonly_with_deadline};
 use crate::paths::resolve_paths;
 use crate::provenance::ShowItemOpts;
 use crate::query::{
@@ -13,7 +13,7 @@ use crate::query::{
     parse_code_reference, partial_stats_on_timeout, search, show_item,
 };
 use crate::sql_cmd::{execute_read_only_sql, write_csv};
-use crate::{COMPONENT_NAME, ENGINE_VERSION};
+use crate::{COMPONENT_NAME, ENGINE_VERSION, EvidenceError};
 
 pub const EXIT_OK: i32 = 0;
 pub const EXIT_ERROR: i32 = 1;
@@ -543,22 +543,13 @@ fn cmd_stats<WOut: Write, WErr: Write>(args: &[String], out: &mut WOut, errw: &m
     let deadline = std::time::Instant::now() + budget;
     let paths = resolve_paths();
     let db_path = Path::new(&paths.db_path);
-    let busy = budget.min(std::time::Duration::from_secs(10));
-    let stats = match open_readonly_with_timeout(db_path, busy) {
+    let stats = match open_readonly_with_deadline(db_path, deadline) {
         Ok(conn) => match collect_stats_until(&conn, db_path, deadline) {
             Ok(s) => s,
             Err(err) => return fatalf(errw, format!("stats: {err}")),
         },
-        Err(err) => {
-            let msg = err.to_string().to_ascii_lowercase();
-            if std::time::Instant::now() >= deadline
-                && (msg.contains("database is locked") || msg.contains("database is busy"))
-            {
-                partial_stats_on_timeout(db_path)
-            } else {
-                return fatalf(errw, format!("stats: {err}"));
-            }
-        }
+        Err(EvidenceError::Busy(_)) => partial_stats_on_timeout(db_path),
+        Err(err) => return fatalf(errw, format!("stats: {err}")),
     };
     if bools.contains("json") {
         write_json(out, &stats);

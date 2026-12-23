@@ -60,7 +60,7 @@
         "injection": {
           "count": 0,
           "rules": [],
-          "status": "pending"
+          "status": "clean"
         },
         "label": "verified",
         "trust_policy": {
@@ -117,7 +117,7 @@
       "injection": {
         "count": 0,
         "rules": [],
-        "status": "pending"
+        "status": "clean"
       },
       "label": "verified",
       "trust_policy": {

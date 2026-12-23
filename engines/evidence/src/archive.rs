@@ -1,8 +1,8 @@
 use std::collections::HashSet;
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::{Connection, ErrorCode, OpenFlags};
 
 use crate::{EvidenceError, TARGET_SCHEMA_VERSION};
 
@@ -29,8 +29,41 @@ const REQUIRED_TABLES: &[&str] = &[
     "item_fts",
 ];
 
+fn is_busy_or_locked(err: &rusqlite::Error) -> bool {
+    matches!(
+        err,
+        rusqlite::Error::SqliteFailure(inner, _)
+            if matches!(inner.code, ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked)
+    )
+}
+
+fn map_sqlite_error(err: rusqlite::Error, context: &str) -> EvidenceError {
+    let busy = is_busy_or_locked(&err);
+    let message = format!("{context}: {err}");
+    if busy {
+        EvidenceError::Busy(message)
+    } else {
+        EvidenceError::Archive(message)
+    }
+}
+
+fn set_busy_timeout_until(conn: &Connection, deadline: Instant) -> Result<(), EvidenceError> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err(EvidenceError::Busy(
+            "archive database read deadline exceeded".to_string(),
+        ));
+    }
+    conn.busy_timeout(remaining)
+        .map_err(|err| map_sqlite_error(err, "set busy_timeout"))
+}
+
 /// Opens an existing schema-v5 evidence archive strictly read-only.
-/// Never creates or modifies the database file or WAL sidecars.
+///
+/// Archive database bytes, mtime, and journal mode are never written. For a
+/// WAL-mode archive, SQLite may still create or map `-wal`/`-shm` coordination
+/// sidecars when the directory is writable; in a non-writable directory without
+/// existing usable sidecars, opening fails closed with an archive error.
 pub fn open_readonly(path: &Path) -> Result<Connection, EvidenceError> {
     open_readonly_with_timeout(path, Duration::from_secs(BUSY_TIMEOUT_SECONDS))
 }
@@ -38,6 +71,16 @@ pub fn open_readonly(path: &Path) -> Result<Connection, EvidenceError> {
 pub fn open_readonly_with_timeout(
     path: &Path,
     busy_timeout: Duration,
+) -> Result<Connection, EvidenceError> {
+    open_readonly_with_deadline(path, Instant::now() + busy_timeout)
+}
+
+/// Opens an archive read-only, bounding the total open and schema-validation
+/// wait to `deadline`. Busy/locked errors and deadline exhaustion are returned
+/// as typed [`EvidenceError::Busy`] values.
+pub fn open_readonly_with_deadline(
+    path: &Path,
+    deadline: Instant,
 ) -> Result<Connection, EvidenceError> {
     let meta = std::fs::metadata(path).map_err(|err| {
         if err.kind() == std::io::ErrorKind::NotFound {
@@ -52,27 +95,41 @@ pub fn open_readonly_with_timeout(
             path.display()
         )));
     }
+    if Instant::now() >= deadline {
+        return Err(EvidenceError::Busy(
+            "archive database read deadline exceeded".to_string(),
+        ));
+    }
 
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
     let conn = Connection::open_with_flags(path, flags)
-        .map_err(|err| EvidenceError::Archive(format!("open archive {}: {err}", path.display())))?;
+        .map_err(|err| map_sqlite_error(err, &format!("open archive {}", path.display())))?;
 
-    conn.busy_timeout(busy_timeout)
-        .map_err(|err| EvidenceError::Archive(format!("set busy_timeout: {err}")))?;
+    set_busy_timeout_until(&conn, deadline)?;
     conn.execute_batch("PRAGMA query_only = ON;")
-        .map_err(|err| EvidenceError::Archive(format!("set query_only: {err}")))?;
+        .map_err(|err| map_sqlite_error(err, "set query_only"))?;
 
-    validate_schema(&conn)?;
+    validate_schema_until(&conn, deadline)?;
     Ok(conn)
 }
 
 pub fn user_version(conn: &Connection) -> Result<i64, EvidenceError> {
     conn.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))
-        .map_err(|err| EvidenceError::Archive(format!("read schema user_version: {err}")))
+        .map_err(|err| map_sqlite_error(err, "read schema user_version"))
 }
 
 pub fn validate_schema(conn: &Connection) -> Result<(), EvidenceError> {
-    let version = user_version(conn)?;
+    validate_schema_until(
+        conn,
+        Instant::now() + Duration::from_secs(BUSY_TIMEOUT_SECONDS),
+    )
+}
+
+fn validate_schema_until(conn: &Connection, deadline: Instant) -> Result<(), EvidenceError> {
+    set_busy_timeout_until(conn, deadline)?;
+    let version = conn
+        .query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))
+        .map_err(|err| map_sqlite_error(err, "read schema user_version"))?;
     if version != i64::from(TARGET_SCHEMA_VERSION) {
         return Err(EvidenceError::UnsupportedSchema {
             found: version,
@@ -80,17 +137,17 @@ pub fn validate_schema(conn: &Connection) -> Result<(), EvidenceError> {
         });
     }
 
+    set_busy_timeout_until(conn, deadline)?;
     let mut stmt = conn
         .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
-        .map_err(|err| EvidenceError::Archive(format!("inspect sqlite_master: {err}")))?;
+        .map_err(|err| map_sqlite_error(err, "inspect sqlite_master"))?;
     let rows = stmt
         .query_map([], |row| row.get::<_, String>(0))
-        .map_err(|err| EvidenceError::Archive(format!("query sqlite_master: {err}")))?;
+        .map_err(|err| map_sqlite_error(err, "query sqlite_master"))?;
 
     let mut present = HashSet::new();
     for row in rows {
-        let name =
-            row.map_err(|err| EvidenceError::Archive(format!("scan sqlite_master: {err}")))?;
+        let name = row.map_err(|err| map_sqlite_error(err, "scan sqlite_master"))?;
         present.insert(name);
     }
 
@@ -191,5 +248,28 @@ mod tests {
         }
         let err = open_readonly(&incomplete).unwrap_err();
         assert!(err.to_string().contains("incomplete"));
+    }
+
+    #[test]
+    fn exclusive_lock_returns_typed_busy_error_within_timeout() {
+        let tmp = TempDir::new().unwrap();
+        let db = tmp.path().join("evidence.db");
+        fs::copy(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/archive_v5.db"),
+            &db,
+        )
+        .unwrap();
+        let locker = Connection::open(&db).unwrap();
+        locker.execute_batch("BEGIN EXCLUSIVE;").unwrap();
+
+        let started = Instant::now();
+        let err = open_readonly_with_timeout(&db, Duration::from_millis(50)).unwrap_err();
+        assert!(matches!(err, EvidenceError::Busy(_)), "err={err}");
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "open exceeded bounded timeout: {:?}",
+            started.elapsed()
+        );
+        let _ = locker.execute_batch("ROLLBACK;");
     }
 }

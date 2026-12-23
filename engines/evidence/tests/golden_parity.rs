@@ -281,7 +281,8 @@ fn golden_parity_all_37_cases_and_archive_unchanged() {
         failures.join("\n\n")
     );
 
-    // Verify archive bytes, mtime, and no WAL/SHM sidecar files created.
+    // DELETE-mode fixture: verify archive bytes, mtime, and no WAL/SHM
+    // sidecar files created by read-only commands.
     let hash_after = file_sha256(&db_path);
     let mtime_after = fs::metadata(&db_path).unwrap().modified().unwrap();
     assert_eq!(hash_before, hash_after, "archive bytes must not change");
@@ -429,4 +430,8 @@ fn stats_respects_short_budget_under_exclusive_lock() {
     );
     let v: serde_json::Value = serde_json::from_str(&stdout).unwrap();
     assert_eq!(v["timed_out"], true);
+    assert!(
+        v.get("db_size_bytes").is_none(),
+        "open timeout partial stats must omit db_size_bytes: {v}"
+    );
 }

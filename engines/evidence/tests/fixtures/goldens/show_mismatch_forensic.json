@@ -14,8 +14,8 @@
   "created_at": "2026-06-06T12:00:00Z",
   "external_id": "fixture:mismatch:1",
   "id": "16628343df4c7e1d5c5220d9",
-  "integrity_body_omitted": true,
   "integrity_mismatch": true,
+  "integrity_warning": "integrity_mismatch: true; body revealed for forensic inspection only; trust unchanged",
   "kind": "message",
   "live": true,
   "metadata": {
@@ -60,7 +60,7 @@
         "injection": {
           "count": 0,
           "rules": [],
-          "status": "pending"
+          "status": "clean"
         },
         "label": "verified",
         "trust_policy": {
@@ -117,13 +117,50 @@
       "injection": {
         "count": 0,
         "rules": [],
-        "status": "pending"
+        "status": "clean"
       },
       "label": "verified",
       "trust_policy": {
         "schema": "brigade.trust-policy.v1",
         "schema_version": 1
       }
+    }
+  },
+  "raw": {
+    "actor": {
+      "external_id": "discord:user:alice",
+      "name": "Alice",
+      "type": "human"
+    },
+    "artifacts": [],
+    "collection": {
+      "external_id": "discord:guild:brigade/channel:evidence-triage",
+      "kind": "discord_channel",
+      "name": "#evidence-triage"
+    },
+    "item": {
+      "created_at": "2026-06-06T12:00:00Z",
+      "external_id": "fixture:mismatch:1",
+      "kind": "message",
+      "summary": "Integrity mismatch message",
+      "tags": [
+        "brigade",
+        "integrity"
+      ],
+      "text": "Tampered integrity-sentinel evidence body whose content hash does not match."
+    },
+    "links": [],
+    "raw": {
+      "format": "json",
+      "ordinal": 2,
+      "path": "raw/discrawl/evidence-triage.jsonl"
+    },
+    "relations": [],
+    "schema": "miseledger.adapter.v1",
+    "source": {
+      "kind": "discrawl",
+      "name": "Discrawl",
+      "version": "0.6.0"
     }
   },
   "raw_ref": {
@@ -136,6 +173,8 @@
     "kind": "discrawl",
     "name": "Codex"
   },
+  "summary": "Integrity mismatch message",
+  "text": "Tampered integrity-sentinel evidence body whose content hash does not match.",
   "tombstoned": false,
   "tombstoned_at": null,
   "trust_label": "verified"

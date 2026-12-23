@@ -1,3 +1,4 @@
 16628343df4c7e1d5c5220d9
 integrity_mismatch: true
-live=true integrity_body_omitted=true (pass --forensic-content to reveal text/raw)
+integrity_mismatch: true; body revealed for forensic inspection only; trust unchanged
+Tampered integrity-sentinel evidence body whose content hash does not match.
