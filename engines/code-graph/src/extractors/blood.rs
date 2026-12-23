@@ -1065,11 +1065,23 @@ impl<'a> BloodParser<'a> {
         // Determine symbol kind, name, and container.
         let (kind, name, container) = if let Some((owner, method_name)) = raw_name.rsplit_once('.')
         {
-            (
-                "method",
-                method_name.to_string(),
-                join_container(enclosing_container, owner),
-            )
+            if owner.starts_with(|c: char| c.is_ascii_lowercase()) {
+                let is_type_owner = owner
+                    .rsplit('.')
+                    .next()
+                    .is_some_and(|seg| seg.starts_with(|c: char| c.is_ascii_uppercase()));
+                (
+                    if is_type_owner { "method" } else { "function" },
+                    method_name.to_string(),
+                    Some(owner.to_string()),
+                )
+            } else {
+                (
+                    "method",
+                    method_name.to_string(),
+                    join_container(enclosing_container, owner),
+                )
+            }
         } else if in_container_body {
             (
                 "method",
@@ -2116,9 +2128,20 @@ impl<'a> BloodParser<'a> {
         end_line: usize,
         sig_line: usize,
     ) -> String {
-        let qualified_name = match container {
-            Some(parent) if !parent.is_empty() => format!("{parent}.{name}"),
-            _ => name.to_string(),
+        let (effective_name, effective_container): (&str, Option<&str>) = if let Some((
+            explicit_parent,
+            short_name,
+        )) =
+            name.rsplit_once('.').filter(|(prefix, _)| {
+                prefix.starts_with(|c: char| c.is_ascii_lowercase())
+            }) {
+            (short_name, Some(explicit_parent))
+        } else {
+            (name, container.filter(|parent| !parent.is_empty()))
+        };
+        let qualified_name = match effective_container {
+            Some(parent) => format!("{parent}.{effective_name}"),
+            None => effective_name.to_string(),
         };
         let occurrence = {
             let counter = self
@@ -2140,13 +2163,13 @@ impl<'a> BloodParser<'a> {
         self.symbols.push(Symbol {
             id: id.clone(),
             kind: kind.to_string(),
-            name: name.to_string(),
+            name: effective_name.to_string(),
             qualified_name,
             file_path: self.path.to_string(),
             start_line,
             end_line: end_line.max(start_line),
             signature,
-            container: container.map(ToString::to_string),
+            container: effective_container.map(ToString::to_string),
             content_hash: self.content_hash.to_string(),
             body_hash: Some(body_hash),
         });
@@ -2542,5 +2565,38 @@ pub fn after() -> u64 {
         assert!(g.symbols.iter().any(|s| s.qualified_name == "demo.wrap"));
         assert!(g.symbols.iter().any(|s| s.qualified_name == "demo.after"));
         assert!(g.calls.iter().any(|c| c.target_name == "decode"));
+    }
+
+    #[test]
+    fn blood_explicitly_qualified_declarations_do_not_duplicate_namespace() {
+        let g = extract_blood(
+            "src/qualified.blood",
+            r#"namespace app.core
+
+pub struct app.core.Widget {
+    id: u64
+}
+
+pub fn app.core.helper() -> u64 {
+    1
+}
+
+pub fn app.core.Widget.value(w: app.core.Widget) -> u64 {
+    w.id
+}
+"#,
+            "hash",
+        )
+        .unwrap();
+
+        assert!(!g.parse_errors);
+        let qnames: Vec<(&str, &str, Option<&str>)> = g
+            .symbols
+            .iter()
+            .map(|s| (s.kind.as_str(), s.qualified_name.as_str(), s.container.as_deref()))
+            .collect();
+        assert!(qnames.contains(&("struct", "app.core.Widget", Some("app.core"))));
+        assert!(qnames.contains(&("function", "app.core.helper", Some("app.core"))));
+        assert!(qnames.contains(&("method", "app.core.Widget.value", Some("app.core.Widget"))));
     }
 }
