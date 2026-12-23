@@ -351,7 +351,7 @@ fn lex_blood(source: &str, start_line: usize, parse_errors: &mut bool) -> Vec<To
                 }
             }
             b'>' => {
-                if i + 1 < len && (bytes[i + 1] == b'=' || bytes[i + 1] == b'>') {
+                if i + 1 < len && bytes[i + 1] == b'=' {
                     tokens.push(Token {
                         kind: TokKind::Other,
                         line,
@@ -2518,5 +2518,29 @@ test "uses limit" {
         assert!(g.symbols.iter().any(|s| s.qualified_name == "demo.LIMIT"));
         assert!(g.symbols.iter().any(|s| s.qualified_name == "demo.Item"));
         assert!(g.symbols.iter().any(|s| s.kind == "test"));
+    }
+
+    #[test]
+    fn blood_handles_nested_generic_closing_angles() {
+        let g = extract_blood(
+            "src/generics.blood",
+            r#"namespace demo
+
+pub fn wrap<T: Option<Vec<u64>>>(x: T) -> u64 {
+    decode<Option<Vec<u64>>>(x)
+}
+
+pub fn after() -> u64 {
+    1
+}
+"#,
+            "hash",
+        )
+        .unwrap();
+
+        assert!(!g.parse_errors);
+        assert!(g.symbols.iter().any(|s| s.qualified_name == "demo.wrap"));
+        assert!(g.symbols.iter().any(|s| s.qualified_name == "demo.after"));
+        assert!(g.calls.iter().any(|c| c.target_name == "decode"));
     }
 }
