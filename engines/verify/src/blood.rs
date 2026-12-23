@@ -347,6 +347,40 @@ fn scan_blood_tokens(source: &str) -> Vec<PositionedTok> {
                     line: start_line,
                 });
             }
+            b'\'' => {
+                // Skip single-quoted character literals (`'{'`, `'}'`, `'\''`, `'\u{...}'`)
+                // so literal braces do not corrupt block brace depth.
+                let start = i;
+                i += 1;
+                if i < len && bytes[i] == b'\\' {
+                    i += 1;
+                    if i < len {
+                        let ch = source[i..].chars().next().unwrap_or(' ');
+                        i += ch.len_utf8();
+                    }
+                    // Consume any remaining escape payload (e.g. \x7b, \u{7b}) until '\'' or newline.
+                    while i < len && bytes[i] != b'\'' && bytes[i] != b'\n' {
+                        let ch = source[i..].chars().next().unwrap_or(' ');
+                        i += ch.len_utf8();
+                    }
+                    if i < len && bytes[i] == b'\'' {
+                        i += 1;
+                    }
+                } else if i < len && bytes[i] != b'\n' {
+                    let ch = source[i..].chars().next().unwrap_or(' ');
+                    let after_ch = i + ch.len_utf8();
+                    if after_ch < len && bytes[after_ch] == b'\'' {
+                        i = after_ch + 1;
+                    }
+                }
+                if i == start + 1 {
+                    // Bare apostrophe (e.g. lifetime `'a`), emit Other and continue.
+                }
+                out.push(PositionedTok {
+                    kind: ScanTok::Other,
+                    line,
+                });
+            }
             b'{' => {
                 out.push(PositionedTok {
                     kind: ScanTok::LBrace,
