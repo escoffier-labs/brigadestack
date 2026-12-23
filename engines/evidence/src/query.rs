@@ -469,7 +469,134 @@ pub fn parse_code_reference(raw: &str) -> Result<Option<CodeReference>, Evidence
     parse_code_reference_json(raw).map(Some)
 }
 
+fn parse_exact_integral_json_number(lexeme: &str) -> Result<i64, String> {
+    let s = lexeme.trim();
+    if s.is_empty() {
+        return Err("empty number".to_string());
+    }
+    let (neg, rest) = match s.strip_prefix('-') {
+        Some(r) => (true, r),
+        None => (false, s),
+    };
+    let (mantissa, exp): (&str, i64) = match rest.find(['e', 'E']) {
+        Some(idx) => {
+            let exp_str = &rest[idx + 1..];
+            let parsed_exp: i64 = exp_str
+                .parse()
+                .map_err(|_| "invalid exponent in JSON number".to_string())?;
+            (&rest[..idx], parsed_exp)
+        }
+        None => (rest, 0),
+    };
+    let (int_part, frac_part) = match mantissa.split_once('.') {
+        Some((i, f)) => (i, f),
+        None => (mantissa, ""),
+    };
+    if int_part.is_empty()
+        || !int_part.bytes().all(|b| b.is_ascii_digit())
+        || !frac_part.bytes().all(|b| b.is_ascii_digit())
+    {
+        return Err("invalid JSON number syntax".to_string());
+    }
+    let mut digits = String::with_capacity(int_part.len() + frac_part.len());
+    digits.push_str(int_part);
+    digits.push_str(frac_part);
+    let scale = exp.saturating_sub(frac_part.len() as i64);
+
+    let trimmed = digits.trim_start_matches('0');
+    if trimmed.is_empty() {
+        return Ok(0);
+    }
+
+    let integer_digits = if scale < 0 {
+        let drop = (-scale) as usize;
+        if drop >= trimmed.len() {
+            return Err("fractional JSON number is not an integer".to_string());
+        }
+        let split = trimmed.len() - drop;
+        if trimmed[split..].bytes().any(|b| b != b'0') {
+            return Err("fractional JSON number is not an integer".to_string());
+        }
+        trimmed[..split].to_string()
+    } else {
+        let add = scale as usize;
+        if trimmed.len().saturating_add(add) > 19 {
+            return Err("integer JSON number out of range".to_string());
+        }
+        let mut out = String::with_capacity(trimmed.len() + add);
+        out.push_str(trimmed);
+        for _ in 0..add {
+            out.push('0');
+        }
+        out
+    };
+
+    let mag: i64 = integer_digits
+        .parse()
+        .map_err(|_| "integer JSON number out of range".to_string())?;
+    let val = if neg { -mag } else { mag };
+    if val.abs() > CODE_REF_MAX_LINE {
+        return Err("integer JSON number exceeds 2^53 - 1".to_string());
+    }
+    Ok(val)
+}
+
+fn validate_raw_span_number_lexemes(raw: &str) -> Result<(), EvidenceError> {
+    let bytes = raw.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] != b'"' {
+            i += 1;
+            continue;
+        }
+        let start = i + 1;
+        i += 1;
+        while i < bytes.len() {
+            if bytes[i] == b'\\' {
+                i += 2;
+                continue;
+            }
+            if bytes[i] == b'"' {
+                break;
+            }
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let key = &raw[start..i];
+        i += 1;
+        if key != "start_line" && key != "line_count" {
+            continue;
+        }
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] != b':' {
+            continue;
+        }
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let num_start = i;
+        while i < bytes.len()
+            && (bytes[i].is_ascii_digit() || matches!(bytes[i], b'-' | b'+' | b'.' | b'e' | b'E'))
+        {
+            i += 1;
+        }
+        if i > num_start {
+            let lexeme = &raw[num_start..i];
+            parse_exact_integral_json_number(lexeme).map_err(|msg| {
+                EvidenceError::InvalidInput(format!("invalid code reference: {key}: {msg}"))
+            })?;
+        }
+    }
+    Ok(())
+}
+
 pub fn parse_code_reference_json(raw: &str) -> Result<CodeReference, EvidenceError> {
+    validate_raw_span_number_lexemes(raw)?;
     let mut deserializer = serde_json::Deserializer::from_str(raw);
     let reference = CodeReference::deserialize(&mut deserializer)
         .map_err(|err| EvidenceError::InvalidInput(format!("invalid code reference: {err}")))?;
@@ -1724,7 +1851,12 @@ mod tests {
         let parsed = parse_code_reference_json(&base("1.0", "1e0")).unwrap();
         assert_eq!(parsed.source_span.start_line, 1);
         assert_eq!(parsed.source_span.line_count, 1);
+        let parsed_exp = parse_code_reference_json(&base("1.5e1", "2.0e0")).unwrap();
+        assert_eq!(parsed_exp.source_span.start_line, 15);
+        assert_eq!(parsed_exp.source_span.line_count, 2);
         assert!(parse_code_reference_json(&base("1.5", "1")).is_err());
+        assert!(parse_code_reference_json(&base("1.0000000000000000001", "1")).is_err());
+        assert!(parse_code_reference_json(&base("9007199254740991.5", "1")).is_err());
         assert!(parse_code_reference_json(&base("9007199254740992", "1")).is_err());
     }
 }
