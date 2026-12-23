@@ -1,0 +1,734 @@
+{
+  "schema_objects": [
+    {
+      "name": "idx_artifacts_item",
+      "type": "index"
+    },
+    {
+      "name": "idx_events_item",
+      "type": "index"
+    },
+    {
+      "name": "idx_item_metadata_key_value",
+      "type": "index"
+    },
+    {
+      "name": "idx_item_tags_tag",
+      "type": "index"
+    },
+    {
+      "name": "idx_items_collection_created",
+      "type": "index"
+    },
+    {
+      "name": "idx_items_ingest_seq",
+      "type": "index"
+    },
+    {
+      "name": "idx_items_source_external",
+      "type": "index"
+    },
+    {
+      "name": "idx_items_source_kind",
+      "type": "index"
+    },
+    {
+      "name": "idx_provenance_events_item_at",
+      "type": "index"
+    },
+    {
+      "name": "idx_relations_source_item",
+      "type": "index"
+    },
+    {
+      "name": "idx_relations_target_item",
+      "type": "index"
+    },
+    {
+      "name": "idx_source_scan_runs_kind",
+      "type": "index"
+    },
+    {
+      "name": "idx_source_scans_kind",
+      "type": "index"
+    },
+    {
+      "name": "actors",
+      "type": "table"
+    },
+    {
+      "name": "artifacts",
+      "type": "table"
+    },
+    {
+      "name": "collections",
+      "type": "table"
+    },
+    {
+      "name": "events",
+      "type": "table"
+    },
+    {
+      "name": "import_warnings",
+      "type": "table"
+    },
+    {
+      "name": "imports",
+      "type": "table"
+    },
+    {
+      "name": "item_fts",
+      "type": "table"
+    },
+    {
+      "name": "item_metadata",
+      "type": "table"
+    },
+    {
+      "name": "item_tags",
+      "type": "table"
+    },
+    {
+      "name": "items",
+      "type": "table"
+    },
+    {
+      "name": "provenance_events",
+      "type": "table"
+    },
+    {
+      "name": "relations",
+      "type": "table"
+    },
+    {
+      "name": "source_scan_observed",
+      "type": "table"
+    },
+    {
+      "name": "source_scan_runs",
+      "type": "table"
+    },
+    {
+      "name": "source_scans",
+      "type": "table"
+    },
+    {
+      "name": "sources",
+      "type": "table"
+    },
+    {
+      "name": "used_capabilities",
+      "type": "table"
+    }
+  ],
+  "tables": {
+    "actors": [
+      {
+        "external_id": "discord:user:charlie",
+        "id": "43301ea18596d8efb2341eab",
+        "metadata_json": "{}",
+        "name": "Charlie",
+        "source_id": "da06a05e4dec6c320f03a9f4",
+        "type": "human"
+      },
+      {
+        "external_id": "discord:user:bob",
+        "id": "552e308c6bec0ba48bdf9706",
+        "metadata_json": "{}",
+        "name": "Bob",
+        "source_id": "da06a05e4dec6c320f03a9f4",
+        "type": "human"
+      },
+      {
+        "external_id": "discord:user:alice",
+        "id": "b56a210374da9743c7c3d347",
+        "metadata_json": "{}",
+        "name": "Alice",
+        "source_id": "da06a05e4dec6c320f03a9f4",
+        "type": "human"
+      },
+      {
+        "external_id": "codex:agent:1",
+        "id": "c49ccc4f08359c400bfb9df8",
+        "metadata_json": "{}",
+        "name": "Codex",
+        "source_id": "9be0779ad3e8e3d3c554faeb",
+        "type": "agent"
+      },
+      {
+        "external_id": "discord:bot:triage",
+        "id": "e7745d1524ca04485c433450",
+        "metadata_json": "{}",
+        "name": "Triage Bot",
+        "source_id": "da06a05e4dec6c320f03a9f4",
+        "type": "agent"
+      }
+    ],
+    "artifacts": [],
+    "collections": [
+      {
+        "external_id": "discord:guild:brigade/channel:evidence-core",
+        "id": "44bbf47b876fa95bcdfc3a14",
+        "kind": "discord_channel",
+        "metadata_json": "{}",
+        "name": "#evidence-core",
+        "source_id": "da06a05e4dec6c320f03a9f4"
+      },
+      {
+        "external_id": "discord:guild:brigade/channel:legacy",
+        "id": "4811fe95b5a1b6fc8d717cf5",
+        "kind": "discord_channel",
+        "metadata_json": "{}",
+        "name": "#legacy",
+        "source_id": "da06a05e4dec6c320f03a9f4"
+      },
+      {
+        "external_id": "discord:guild:brigade/channel:evidence-triage",
+        "id": "8316567070ee6506e280d420",
+        "kind": "discord_channel",
+        "metadata_json": "{}",
+        "name": "#evidence-triage",
+        "source_id": "da06a05e4dec6c320f03a9f4"
+      },
+      {
+        "external_id": "codex:session:demo-1",
+        "id": "dcf391772cf914e5f369d4cd",
+        "kind": "session",
+        "metadata_json": "{}",
+        "name": "Codex Demo Session",
+        "source_id": "9be0779ad3e8e3d3c554faeb"
+      }
+    ],
+    "events": [
+      {
+        "actor_id": "b56a210374da9743c7c3d347",
+        "collection_id": "44bbf47b876fa95bcdfc3a14",
+        "id": "0e708dfb96d79fcd3d071d84",
+        "item_id": "c916b4e83e79f9f368f4a5d2",
+        "kind": "message",
+        "occurred_at": "2026-06-03T12:00:00Z",
+        "source_id": "da06a05e4dec6c320f03a9f4"
+      },
+      {
+        "actor_id": "43301ea18596d8efb2341eab",
+        "collection_id": "4811fe95b5a1b6fc8d717cf5",
+        "id": "20fc30d9775999a1267a232b",
+        "item_id": "a0bf852a89d8599a00faea39",
+        "kind": "message",
+        "occurred_at": "2026-05-01T09:00:00Z",
+        "source_id": "da06a05e4dec6c320f03a9f4"
+      },
+      {
+        "actor_id": "c49ccc4f08359c400bfb9df8",
+        "collection_id": "dcf391772cf914e5f369d4cd",
+        "id": "47401e2ca1f9404922679191",
+        "item_id": "78257bd9ad1b471585794f5e",
+        "kind": "reasoning",
+        "occurred_at": "2026-06-07T12:00:00Z",
+        "source_id": "9be0779ad3e8e3d3c554faeb"
+      },
+      {
+        "actor_id": "e7745d1524ca04485c433450",
+        "collection_id": "8316567070ee6506e280d420",
+        "id": "6fbd88e90dbe045a4ca2baae",
+        "item_id": "199c1853789dba1cf1e6a1c5",
+        "kind": "note",
+        "occurred_at": "2026-06-05T12:00:00Z",
+        "source_id": "da06a05e4dec6c320f03a9f4"
+      },
+      {
+        "actor_id": "b56a210374da9743c7c3d347",
+        "collection_id": "8316567070ee6506e280d420",
+        "id": "9b4aa88ad601d8402a916390",
+        "item_id": "16628343df4c7e1d5c5220d9",
+        "kind": "message",
+        "occurred_at": "2026-06-06T12:00:00Z",
+        "source_id": "da06a05e4dec6c320f03a9f4"
+      },
+      {
+        "actor_id": "552e308c6bec0ba48bdf9706",
+        "collection_id": "44bbf47b876fa95bcdfc3a14",
+        "id": "d2fe4e7859180bfc72077fe9",
+        "item_id": "fde4018ddc18761dc75b2b34",
+        "kind": "message",
+        "occurred_at": "2026-06-04T12:00:00Z",
+        "source_id": "da06a05e4dec6c320f03a9f4"
+      }
+    ],
+    "import_warnings": [],
+    "imports": [
+      {
+        "id": "<IMPORT_ID>",
+        "item_count": 6,
+        "source_hash": "sha256:6128c4bbabce635bdcf98f67a16a7189ac0b52220436b7b809e9097ca681e7b9",
+        "source_kind": "discrawl",
+        "source_path": "<FIXTURE>",
+        "warning_count": 0
+      }
+    ],
+    "item_fts": [
+      {
+        "actor_type": "human",
+        "body": "Tampered integrity-sentinel evidence body whose content hash does not match. Integrity mismatch message",
+        "collection_kind": "discord_channel",
+        "item_id": "16628343df4c7e1d5c5220d9",
+        "item_kind": "message",
+        "source_kind": "discrawl"
+      },
+      {
+        "actor_type": "agent",
+        "body": "Quarantined evidence parity payload with untrusted body that must be omitted by default. Quarantined note",
+        "collection_kind": "discord_channel",
+        "item_id": "199c1853789dba1cf1e6a1c5",
+        "item_kind": "note",
+        "source_kind": "discrawl"
+      },
+      {
+        "actor_type": "agent",
+        "body": "Encrypted reasoning evidence parity trace that must be excluded from ranked search. Encrypted reasoning",
+        "collection_kind": "session",
+        "item_id": "78257bd9ad1b471585794f5e",
+        "item_kind": "reasoning",
+        "source_kind": "codex"
+      },
+      {
+        "actor_type": "human",
+        "body": "Legacy evidence parity item imported without a provenance envelope. Legacy message",
+        "collection_kind": "discord_channel",
+        "item_id": "a0bf852a89d8599a00faea39",
+        "item_kind": "message",
+        "source_kind": "discrawl"
+      },
+      {
+        "actor_type": "human",
+        "body": "Deterministic quartz-needle evidence entry for BrigadeStack read-only parity testing. Eligible verified message",
+        "collection_kind": "discord_channel",
+        "item_id": "c916b4e83e79f9f368f4a5d2",
+        "item_kind": "message",
+        "source_kind": "discrawl"
+      },
+      {
+        "actor_type": "human",
+        "body": "BrigadeStack evidence parity baseline discussing FTS reserved words AND OR NOT NEAR and ranking. FTS reserved baseline",
+        "collection_kind": "discord_channel",
+        "item_id": "fde4018ddc18761dc75b2b34",
+        "item_kind": "message",
+        "source_kind": "discrawl"
+      }
+    ],
+    "item_metadata": [
+      {
+        "item_id": "16628343df4c7e1d5c5220d9",
+        "key": "provenance.content_digest",
+        "value": "1c7d5aaba23a61f4a865ff6be90ae3985bc8437382137ad8f5b689f717d40614"
+      },
+      {
+        "item_id": "16628343df4c7e1d5c5220d9",
+        "key": "provenance.content_scope",
+        "value": "item.text.utf8.v1"
+      },
+      {
+        "item_id": "16628343df4c7e1d5c5220d9",
+        "key": "provenance.modality",
+        "value": "tool-output"
+      },
+      {
+        "item_id": "16628343df4c7e1d5c5220d9",
+        "key": "provenance.origin",
+        "value": "external-service"
+      },
+      {
+        "item_id": "16628343df4c7e1d5c5220d9",
+        "key": "provenance.trust_label",
+        "value": "quarantined"
+      },
+      {
+        "item_id": "199c1853789dba1cf1e6a1c5",
+        "key": "provenance.content_digest",
+        "value": "896c0a80794b4a9259dea96fcd5dcd9ff381b7f9397fe0e81112591322fb5896"
+      },
+      {
+        "item_id": "199c1853789dba1cf1e6a1c5",
+        "key": "provenance.content_scope",
+        "value": "item.text.utf8.v1"
+      },
+      {
+        "item_id": "199c1853789dba1cf1e6a1c5",
+        "key": "provenance.modality",
+        "value": "tool-output"
+      },
+      {
+        "item_id": "199c1853789dba1cf1e6a1c5",
+        "key": "provenance.origin",
+        "value": "external-service"
+      },
+      {
+        "item_id": "199c1853789dba1cf1e6a1c5",
+        "key": "provenance.trust_label",
+        "value": "quarantined"
+      },
+      {
+        "item_id": "78257bd9ad1b471585794f5e",
+        "key": "provenance.content_digest",
+        "value": "5d39990798c0e6774fbe7786d3b97589dc9da262d06d274a5b4b0f2204bf292e"
+      },
+      {
+        "item_id": "78257bd9ad1b471585794f5e",
+        "key": "provenance.content_scope",
+        "value": "item.text.utf8.v1"
+      },
+      {
+        "item_id": "78257bd9ad1b471585794f5e",
+        "key": "provenance.modality",
+        "value": "tool-output"
+      },
+      {
+        "item_id": "78257bd9ad1b471585794f5e",
+        "key": "provenance.origin",
+        "value": "external-service"
+      },
+      {
+        "item_id": "78257bd9ad1b471585794f5e",
+        "key": "provenance.trust_label",
+        "value": "quarantined"
+      },
+      {
+        "item_id": "a0bf852a89d8599a00faea39",
+        "key": "provenance.content_digest",
+        "value": "ad00aee4fbb9d34c7051dabbffb8293b94260d43019809fd320113898728285d"
+      },
+      {
+        "item_id": "a0bf852a89d8599a00faea39",
+        "key": "provenance.content_scope",
+        "value": "item.text.utf8.v1"
+      },
+      {
+        "item_id": "a0bf852a89d8599a00faea39",
+        "key": "provenance.modality",
+        "value": "tool-output"
+      },
+      {
+        "item_id": "a0bf852a89d8599a00faea39",
+        "key": "provenance.origin",
+        "value": "external-service"
+      },
+      {
+        "item_id": "a0bf852a89d8599a00faea39",
+        "key": "provenance.trust_label",
+        "value": "quarantined"
+      },
+      {
+        "item_id": "c916b4e83e79f9f368f4a5d2",
+        "key": "provenance.content_digest",
+        "value": "e100d469172a1b5fef83dec1cab7e65b21b8182270cfdb949a5be013431a7c0b"
+      },
+      {
+        "item_id": "c916b4e83e79f9f368f4a5d2",
+        "key": "provenance.content_scope",
+        "value": "item.text.utf8.v1"
+      },
+      {
+        "item_id": "c916b4e83e79f9f368f4a5d2",
+        "key": "provenance.modality",
+        "value": "tool-output"
+      },
+      {
+        "item_id": "c916b4e83e79f9f368f4a5d2",
+        "key": "provenance.origin",
+        "value": "external-service"
+      },
+      {
+        "item_id": "c916b4e83e79f9f368f4a5d2",
+        "key": "provenance.trust_label",
+        "value": "quarantined"
+      },
+      {
+        "item_id": "fde4018ddc18761dc75b2b34",
+        "key": "provenance.content_digest",
+        "value": "0193996fdeaeca80b545c60323281c370ba026ec23c992867f21ecf2d035a698"
+      },
+      {
+        "item_id": "fde4018ddc18761dc75b2b34",
+        "key": "provenance.content_scope",
+        "value": "item.text.utf8.v1"
+      },
+      {
+        "item_id": "fde4018ddc18761dc75b2b34",
+        "key": "provenance.modality",
+        "value": "tool-output"
+      },
+      {
+        "item_id": "fde4018ddc18761dc75b2b34",
+        "key": "provenance.origin",
+        "value": "external-service"
+      },
+      {
+        "item_id": "fde4018ddc18761dc75b2b34",
+        "key": "provenance.trust_label",
+        "value": "quarantined"
+      }
+    ],
+    "item_tags": [
+      {
+        "item_id": "16628343df4c7e1d5c5220d9",
+        "tag": "brigade"
+      },
+      {
+        "item_id": "16628343df4c7e1d5c5220d9",
+        "tag": "integrity"
+      },
+      {
+        "item_id": "199c1853789dba1cf1e6a1c5",
+        "tag": "brigade"
+      },
+      {
+        "item_id": "199c1853789dba1cf1e6a1c5",
+        "tag": "quarantine"
+      },
+      {
+        "item_id": "78257bd9ad1b471585794f5e",
+        "tag": "codex"
+      },
+      {
+        "item_id": "a0bf852a89d8599a00faea39",
+        "tag": "legacy"
+      },
+      {
+        "item_id": "c916b4e83e79f9f368f4a5d2",
+        "tag": "brigade"
+      },
+      {
+        "item_id": "c916b4e83e79f9f368f4a5d2",
+        "tag": "parity"
+      },
+      {
+        "item_id": "c916b4e83e79f9f368f4a5d2",
+        "tag": "verified"
+      },
+      {
+        "item_id": "fde4018ddc18761dc75b2b34",
+        "tag": "brigade"
+      },
+      {
+        "item_id": "fde4018ddc18761dc75b2b34",
+        "tag": "fts"
+      }
+    ],
+    "items": [
+      {
+        "actor_id": "b56a210374da9743c7c3d347",
+        "collection_id": "44bbf47b876fa95bcdfc3a14",
+        "content_hash": "sha256:c9408c9e191174689ed0f1c7a71c984ccc93848fe2fc459cfc2d9b1fdfa8af38",
+        "created_at": "2026-06-03T12:00:00Z",
+        "external_id": "fixture:eligible:1",
+        "id": "c916b4e83e79f9f368f4a5d2",
+        "ingest_seq": 1,
+        "kind": "message",
+        "metadata_json": "{\"provenance\": {\"attribution\": \"observed\", \"captured_at\": \"2026-06-03T12:00:00Z\", \"collection_id\": \"discord:guild:brigade/channel:evidence-core\", \"hashes\": {\"content\": \"e100d469172a1b5fef83dec1cab7e65b21b8182270cfdb949a5be013431a7c0b\", \"content_algorithm\": \"sha256\", \"content_scope\": \"item.text.utf8.v1\", \"raw\": \"1fd4f175ea7e1f8546d38dcbb6e31b0ff37dafbdfa9965f329bb407e17d8f502\", \"raw_algorithm\": \"sha256\", \"raw_scope\": \"exact_bytes\"}, \"ingested_at\": \"<TS>\", \"item_id\": \"fixture:eligible:1\", \"locator\": {\"kind\": \"uri\", \"value\": \"miseledger://discrawl/discord:guild:brigade/channel:evidence-core/fixture:eligible:1\"}, \"modality\": \"tool-output\", \"origin\": \"external-service\", \"repository\": {\"id\": \"unknown\", \"revision\": null}, \"schema\": \"brigade.provenance-envelope.v1\", \"schema_version\": 1, \"session\": {\"harness\": null, \"id\": null}, \"source\": {\"kind\": \"discrawl\", \"producer\": \"ingest.upsertRecord\", \"system\": \"miseledger\"}, \"trust\": {\"assigned_at\": \"<TS>\", \"assigned_by\": \"ingest:ingest.upsertRecord\", \"injection\": {\"count\": 0, \"rules\": [], \"status\": \"pending\"}, \"label\": \"quarantined\", \"trust_policy\": {\"schema\": \"brigade.trust-policy.v1\", \"schema_version\": 1}}}, \"tags\": [\"brigade\", \"parity\", \"verified\"]}",
+        "raw_hash": "sha256:1fd4f175ea7e1f8546d38dcbb6e31b0ff37dafbdfa9965f329bb407e17d8f502",
+        "raw_json": "{\"schema\":\"miseledger.adapter.v1\",\"source\":{\"kind\":\"discrawl\",\"name\":\"Discrawl\",\"version\":\"0.6.0\"},\"collection\":{\"external_id\":\"discord:guild:brigade/channel:evidence-core\",\"kind\":\"discord_channel\",\"name\":\"#evidence-core\"},\"item\":{\"external_id\":\"fixture:eligible:1\",\"kind\":\"message\",\"created_at\":\"2026-06-03T12:00:00Z\",\"text\":\"Deterministic quartz-needle evidence entry for BrigadeStack read-only parity testing.\",\"summary\":\"Eligible verified message\",\"tags\":[\"brigade\",\"parity\",\"verified\"]},\"actor\":{\"external_id\":\"discord:user:alice\",\"type\":\"human\",\"name\":\"Alice\"},\"artifacts\":[],\"links\":[],\"relations\":[{\"type\":\"replies_to\",\"target_external_id\":\"fixture:eligible:2\"}],\"raw\":{\"format\":\"json\",\"path\":\"raw/discrawl/evidence-core.jsonl\",\"ordinal\":1}}",
+        "raw_ordinal": 1,
+        "raw_path": "raw/discrawl/evidence-core.jsonl",
+        "source_id": "da06a05e4dec6c320f03a9f4",
+        "summary": "Eligible verified message",
+        "text": "Deterministic quartz-needle evidence entry for BrigadeStack read-only parity testing.",
+        "tombstoned_at": null
+      },
+      {
+        "actor_id": "552e308c6bec0ba48bdf9706",
+        "collection_id": "44bbf47b876fa95bcdfc3a14",
+        "content_hash": "sha256:c029c3b5f282e31b0914d9fe47f551bdb5684a9a6dcdf0698f8b7618a1ddc337",
+        "created_at": "2026-06-04T12:00:00Z",
+        "external_id": "fixture:eligible:2",
+        "id": "fde4018ddc18761dc75b2b34",
+        "ingest_seq": 2,
+        "kind": "message",
+        "metadata_json": "{\"provenance\": {\"attribution\": \"observed\", \"captured_at\": \"2026-06-04T12:00:00Z\", \"collection_id\": \"discord:guild:brigade/channel:evidence-core\", \"hashes\": {\"content\": \"0193996fdeaeca80b545c60323281c370ba026ec23c992867f21ecf2d035a698\", \"content_algorithm\": \"sha256\", \"content_scope\": \"item.text.utf8.v1\", \"raw\": \"f99892e30ae94dddd12e5ed57a4b8f63e6ec7bdf82ad57ef6b69323a25df7cdb\", \"raw_algorithm\": \"sha256\", \"raw_scope\": \"exact_bytes\"}, \"ingested_at\": \"<TS>\", \"item_id\": \"fixture:eligible:2\", \"locator\": {\"kind\": \"uri\", \"value\": \"miseledger://discrawl/discord:guild:brigade/channel:evidence-core/fixture:eligible:2\"}, \"modality\": \"tool-output\", \"origin\": \"external-service\", \"repository\": {\"id\": \"unknown\", \"revision\": null}, \"schema\": \"brigade.provenance-envelope.v1\", \"schema_version\": 1, \"session\": {\"harness\": null, \"id\": null}, \"source\": {\"kind\": \"discrawl\", \"producer\": \"ingest.upsertRecord\", \"system\": \"miseledger\"}, \"trust\": {\"assigned_at\": \"<TS>\", \"assigned_by\": \"ingest:ingest.upsertRecord\", \"injection\": {\"count\": 0, \"rules\": [], \"status\": \"pending\"}, \"label\": \"quarantined\", \"trust_policy\": {\"schema\": \"brigade.trust-policy.v1\", \"schema_version\": 1}}}, \"tags\": [\"brigade\", \"fts\"]}",
+        "raw_hash": "sha256:f99892e30ae94dddd12e5ed57a4b8f63e6ec7bdf82ad57ef6b69323a25df7cdb",
+        "raw_json": "{\"schema\":\"miseledger.adapter.v1\",\"source\":{\"kind\":\"discrawl\",\"name\":\"Discrawl\",\"version\":\"0.6.0\"},\"collection\":{\"external_id\":\"discord:guild:brigade/channel:evidence-core\",\"kind\":\"discord_channel\",\"name\":\"#evidence-core\"},\"item\":{\"external_id\":\"fixture:eligible:2\",\"kind\":\"message\",\"created_at\":\"2026-06-04T12:00:00Z\",\"text\":\"BrigadeStack evidence parity baseline discussing FTS reserved words AND OR NOT NEAR and ranking.\",\"summary\":\"FTS reserved baseline\",\"tags\":[\"brigade\",\"fts\"]},\"actor\":{\"external_id\":\"discord:user:bob\",\"type\":\"human\",\"name\":\"Bob\"},\"artifacts\":[],\"links\":[],\"relations\":[],\"raw\":{\"format\":\"json\",\"path\":\"raw/discrawl/evidence-core.jsonl\",\"ordinal\":2}}",
+        "raw_ordinal": 2,
+        "raw_path": "raw/discrawl/evidence-core.jsonl",
+        "source_id": "da06a05e4dec6c320f03a9f4",
+        "summary": "FTS reserved baseline",
+        "text": "BrigadeStack evidence parity baseline discussing FTS reserved words AND OR NOT NEAR and ranking.",
+        "tombstoned_at": null
+      },
+      {
+        "actor_id": "e7745d1524ca04485c433450",
+        "collection_id": "8316567070ee6506e280d420",
+        "content_hash": "sha256:2809496dd7c323b3dda1e94deeea3a38d66968341769716a9f0b791dfc6889ba",
+        "created_at": "2026-06-05T12:00:00Z",
+        "external_id": "fixture:ineligible:1",
+        "id": "199c1853789dba1cf1e6a1c5",
+        "ingest_seq": 3,
+        "kind": "note",
+        "metadata_json": "{\"provenance\": {\"attribution\": \"observed\", \"captured_at\": \"2026-06-05T12:00:00Z\", \"collection_id\": \"discord:guild:brigade/channel:evidence-triage\", \"hashes\": {\"content\": \"896c0a80794b4a9259dea96fcd5dcd9ff381b7f9397fe0e81112591322fb5896\", \"content_algorithm\": \"sha256\", \"content_scope\": \"item.text.utf8.v1\", \"raw\": \"f1e83af98396cbc517c90567e089c82b48c9c5e5158f5263687326b8feb23393\", \"raw_algorithm\": \"sha256\", \"raw_scope\": \"exact_bytes\"}, \"ingested_at\": \"<TS>\", \"item_id\": \"fixture:ineligible:1\", \"locator\": {\"kind\": \"uri\", \"value\": \"miseledger://discrawl/discord:guild:brigade/channel:evidence-triage/fixture:ineligible:1\"}, \"modality\": \"tool-output\", \"origin\": \"external-service\", \"repository\": {\"id\": \"unknown\", \"revision\": null}, \"schema\": \"brigade.provenance-envelope.v1\", \"schema_version\": 1, \"session\": {\"harness\": null, \"id\": null}, \"source\": {\"kind\": \"discrawl\", \"producer\": \"ingest.upsertRecord\", \"system\": \"miseledger\"}, \"trust\": {\"assigned_at\": \"<TS>\", \"assigned_by\": \"ingest:ingest.upsertRecord\", \"injection\": {\"count\": 0, \"rules\": [], \"status\": \"pending\"}, \"label\": \"quarantined\", \"trust_policy\": {\"schema\": \"brigade.trust-policy.v1\", \"schema_version\": 1}}}, \"tags\": [\"brigade\", \"quarantine\"]}",
+        "raw_hash": "sha256:f1e83af98396cbc517c90567e089c82b48c9c5e5158f5263687326b8feb23393",
+        "raw_json": "{\"schema\":\"miseledger.adapter.v1\",\"source\":{\"kind\":\"discrawl\",\"name\":\"Discrawl\",\"version\":\"0.6.0\"},\"collection\":{\"external_id\":\"discord:guild:brigade/channel:evidence-triage\",\"kind\":\"discord_channel\",\"name\":\"#evidence-triage\"},\"item\":{\"external_id\":\"fixture:ineligible:1\",\"kind\":\"note\",\"created_at\":\"2026-06-05T12:00:00Z\",\"text\":\"Quarantined evidence parity payload with untrusted body that must be omitted by default.\",\"summary\":\"Quarantined note\",\"tags\":[\"brigade\",\"quarantine\"]},\"actor\":{\"external_id\":\"discord:bot:triage\",\"type\":\"agent\",\"name\":\"Triage Bot\"},\"artifacts\":[],\"links\":[],\"relations\":[],\"raw\":{\"format\":\"json\",\"path\":\"raw/discrawl/evidence-triage.jsonl\",\"ordinal\":1}}",
+        "raw_ordinal": 1,
+        "raw_path": "raw/discrawl/evidence-triage.jsonl",
+        "source_id": "da06a05e4dec6c320f03a9f4",
+        "summary": "Quarantined note",
+        "text": "Quarantined evidence parity payload with untrusted body that must be omitted by default.",
+        "tombstoned_at": null
+      },
+      {
+        "actor_id": "b56a210374da9743c7c3d347",
+        "collection_id": "8316567070ee6506e280d420",
+        "content_hash": "sha256:53d729ad806f2a9a4c45e68853419dd38f000294584226801ddf032b04f994c2",
+        "created_at": "2026-06-06T12:00:00Z",
+        "external_id": "fixture:mismatch:1",
+        "id": "16628343df4c7e1d5c5220d9",
+        "ingest_seq": 4,
+        "kind": "message",
+        "metadata_json": "{\"provenance\": {\"attribution\": \"observed\", \"captured_at\": \"2026-06-06T12:00:00Z\", \"collection_id\": \"discord:guild:brigade/channel:evidence-triage\", \"hashes\": {\"content\": \"1c7d5aaba23a61f4a865ff6be90ae3985bc8437382137ad8f5b689f717d40614\", \"content_algorithm\": \"sha256\", \"content_scope\": \"item.text.utf8.v1\", \"raw\": \"7896d8f82e6267b728681c0d3c9384b0311397a035c7ef19b2ac1856503c4507\", \"raw_algorithm\": \"sha256\", \"raw_scope\": \"exact_bytes\"}, \"ingested_at\": \"<TS>\", \"item_id\": \"fixture:mismatch:1\", \"locator\": {\"kind\": \"uri\", \"value\": \"miseledger://discrawl/discord:guild:brigade/channel:evidence-triage/fixture:mismatch:1\"}, \"modality\": \"tool-output\", \"origin\": \"external-service\", \"repository\": {\"id\": \"unknown\", \"revision\": null}, \"schema\": \"brigade.provenance-envelope.v1\", \"schema_version\": 1, \"session\": {\"harness\": null, \"id\": null}, \"source\": {\"kind\": \"discrawl\", \"producer\": \"ingest.upsertRecord\", \"system\": \"miseledger\"}, \"trust\": {\"assigned_at\": \"<TS>\", \"assigned_by\": \"ingest:ingest.upsertRecord\", \"injection\": {\"count\": 0, \"rules\": [], \"status\": \"pending\"}, \"label\": \"quarantined\", \"trust_policy\": {\"schema\": \"brigade.trust-policy.v1\", \"schema_version\": 1}}}, \"tags\": [\"brigade\", \"integrity\"]}",
+        "raw_hash": "sha256:7896d8f82e6267b728681c0d3c9384b0311397a035c7ef19b2ac1856503c4507",
+        "raw_json": "{\"schema\":\"miseledger.adapter.v1\",\"source\":{\"kind\":\"discrawl\",\"name\":\"Discrawl\",\"version\":\"0.6.0\"},\"collection\":{\"external_id\":\"discord:guild:brigade/channel:evidence-triage\",\"kind\":\"discord_channel\",\"name\":\"#evidence-triage\"},\"item\":{\"external_id\":\"fixture:mismatch:1\",\"kind\":\"message\",\"created_at\":\"2026-06-06T12:00:00Z\",\"text\":\"Tampered integrity-sentinel evidence body whose content hash does not match.\",\"summary\":\"Integrity mismatch message\",\"tags\":[\"brigade\",\"integrity\"]},\"actor\":{\"external_id\":\"discord:user:alice\",\"type\":\"human\",\"name\":\"Alice\"},\"artifacts\":[],\"links\":[],\"relations\":[],\"raw\":{\"format\":\"json\",\"path\":\"raw/discrawl/evidence-triage.jsonl\",\"ordinal\":2}}",
+        "raw_ordinal": 2,
+        "raw_path": "raw/discrawl/evidence-triage.jsonl",
+        "source_id": "da06a05e4dec6c320f03a9f4",
+        "summary": "Integrity mismatch message",
+        "text": "Tampered integrity-sentinel evidence body whose content hash does not match.",
+        "tombstoned_at": null
+      },
+      {
+        "actor_id": "43301ea18596d8efb2341eab",
+        "collection_id": "4811fe95b5a1b6fc8d717cf5",
+        "content_hash": "sha256:5e1d2c4cbb698cc3cbeb0d9da90c875d9e65fed6817ce6ac86f28f94ccc00683",
+        "created_at": "2026-05-01T09:00:00Z",
+        "external_id": "fixture:legacy:1",
+        "id": "a0bf852a89d8599a00faea39",
+        "ingest_seq": 5,
+        "kind": "message",
+        "metadata_json": "{\"provenance\": {\"attribution\": \"observed\", \"captured_at\": \"2026-05-01T09:00:00Z\", \"collection_id\": \"discord:guild:brigade/channel:legacy\", \"hashes\": {\"content\": \"ad00aee4fbb9d34c7051dabbffb8293b94260d43019809fd320113898728285d\", \"content_algorithm\": \"sha256\", \"content_scope\": \"item.text.utf8.v1\", \"raw\": \"a0e738938b9614506926e77d7eee00d11764720dcef7c06c390740ad03284f38\", \"raw_algorithm\": \"sha256\", \"raw_scope\": \"exact_bytes\"}, \"ingested_at\": \"<TS>\", \"item_id\": \"fixture:legacy:1\", \"locator\": {\"kind\": \"uri\", \"value\": \"miseledger://discrawl/discord:guild:brigade/channel:legacy/fixture:legacy:1\"}, \"modality\": \"tool-output\", \"origin\": \"external-service\", \"repository\": {\"id\": \"unknown\", \"revision\": null}, \"schema\": \"brigade.provenance-envelope.v1\", \"schema_version\": 1, \"session\": {\"harness\": null, \"id\": null}, \"source\": {\"kind\": \"discrawl\", \"producer\": \"ingest.upsertRecord\", \"system\": \"miseledger\"}, \"trust\": {\"assigned_at\": \"<TS>\", \"assigned_by\": \"ingest:ingest.upsertRecord\", \"injection\": {\"count\": 0, \"rules\": [], \"status\": \"pending\"}, \"label\": \"quarantined\", \"trust_policy\": {\"schema\": \"brigade.trust-policy.v1\", \"schema_version\": 1}}}, \"tags\": [\"legacy\"]}",
+        "raw_hash": "sha256:a0e738938b9614506926e77d7eee00d11764720dcef7c06c390740ad03284f38",
+        "raw_json": "{\"schema\":\"miseledger.adapter.v1\",\"source\":{\"kind\":\"discrawl\",\"name\":\"Discrawl\",\"version\":\"0.6.0\"},\"collection\":{\"external_id\":\"discord:guild:brigade/channel:legacy\",\"kind\":\"discord_channel\",\"name\":\"#legacy\"},\"item\":{\"external_id\":\"fixture:legacy:1\",\"kind\":\"message\",\"created_at\":\"2026-05-01T09:00:00Z\",\"text\":\"Legacy evidence parity item imported without a provenance envelope.\",\"summary\":\"Legacy message\",\"tags\":[\"legacy\"]},\"actor\":{\"external_id\":\"discord:user:charlie\",\"type\":\"human\",\"name\":\"Charlie\"},\"artifacts\":[],\"links\":[],\"relations\":[],\"raw\":{\"format\":\"json\",\"path\":\"raw/discrawl/legacy.jsonl\",\"ordinal\":1}}",
+        "raw_ordinal": 1,
+        "raw_path": "raw/discrawl/legacy.jsonl",
+        "source_id": "da06a05e4dec6c320f03a9f4",
+        "summary": "Legacy message",
+        "text": "Legacy evidence parity item imported without a provenance envelope.",
+        "tombstoned_at": null
+      },
+      {
+        "actor_id": "c49ccc4f08359c400bfb9df8",
+        "collection_id": "dcf391772cf914e5f369d4cd",
+        "content_hash": "sha256:3dea9db899335821ff3dfe3930df053df7715d2d0cfc9b9a02dea7a17f1f89d1",
+        "created_at": "2026-06-07T12:00:00Z",
+        "external_id": "fixture:codex:reasoning:1",
+        "id": "78257bd9ad1b471585794f5e",
+        "ingest_seq": 6,
+        "kind": "reasoning",
+        "metadata_json": "{\"provenance\": {\"attribution\": \"observed\", \"captured_at\": \"2026-06-07T12:00:00Z\", \"collection_id\": \"codex:session:demo-1\", \"hashes\": {\"content\": \"5d39990798c0e6774fbe7786d3b97589dc9da262d06d274a5b4b0f2204bf292e\", \"content_algorithm\": \"sha256\", \"content_scope\": \"item.text.utf8.v1\", \"raw\": \"9e7b012fe747f19015765a9ed6e3e7fbbc41aeed8edd643317acdcd2f96d711b\", \"raw_algorithm\": \"sha256\", \"raw_scope\": \"exact_bytes\"}, \"ingested_at\": \"<TS>\", \"item_id\": \"fixture:codex:reasoning:1\", \"locator\": {\"kind\": \"uri\", \"value\": \"miseledger://codex/codex:session:demo-1/fixture:codex:reasoning:1\"}, \"modality\": \"tool-output\", \"origin\": \"external-service\", \"repository\": {\"id\": \"unknown\", \"revision\": null}, \"schema\": \"brigade.provenance-envelope.v1\", \"schema_version\": 1, \"session\": {\"harness\": null, \"id\": null}, \"source\": {\"kind\": \"codex\", \"producer\": \"ingest.upsertRecord\", \"system\": \"miseledger\"}, \"trust\": {\"assigned_at\": \"<TS>\", \"assigned_by\": \"ingest:ingest.upsertRecord\", \"injection\": {\"count\": 0, \"rules\": [], \"status\": \"pending\"}, \"label\": \"quarantined\", \"trust_policy\": {\"schema\": \"brigade.trust-policy.v1\", \"schema_version\": 1}}}, \"tags\": [\"codex\"]}",
+        "raw_hash": "sha256:9e7b012fe747f19015765a9ed6e3e7fbbc41aeed8edd643317acdcd2f96d711b",
+        "raw_json": "{\"schema\":\"miseledger.adapter.v1\",\"source\":{\"kind\":\"codex\",\"name\":\"Codex\",\"version\":\"0.6.0\"},\"collection\":{\"external_id\":\"codex:session:demo-1\",\"kind\":\"session\",\"name\":\"Codex Demo Session\"},\"item\":{\"external_id\":\"fixture:codex:reasoning:1\",\"kind\":\"reasoning\",\"created_at\":\"2026-06-07T12:00:00Z\",\"text\":\"Encrypted reasoning evidence parity trace that must be excluded from ranked search.\",\"summary\":\"Encrypted reasoning\",\"tags\":[\"codex\"]},\"actor\":{\"external_id\":\"codex:agent:1\",\"type\":\"agent\",\"name\":\"Codex\"},\"artifacts\":[],\"links\":[],\"relations\":[],\"raw\":{\"format\":\"json\",\"path\":\"raw/codex/demo-1.jsonl\",\"ordinal\":1}}",
+        "raw_ordinal": 1,
+        "raw_path": "raw/codex/demo-1.jsonl",
+        "source_id": "9be0779ad3e8e3d3c554faeb",
+        "summary": "Encrypted reasoning",
+        "text": "Encrypted reasoning evidence parity trace that must be excluded from ranked search.",
+        "tombstoned_at": null
+      }
+    ],
+    "provenance_events": [
+      {
+        "content_scope": "item.text.utf8.v1",
+        "envelope_content_hash": "0193996fdeaeca80b545c60323281c370ba026ec23c992867f21ecf2d035a698",
+        "event_json": "{\"at\": \"<TS>\", \"content_scope\": \"item.text.utf8.v1\", \"envelope_content_hash\": \"0193996fdeaeca80b545c60323281c370ba026ec23c992867f21ecf2d035a698\", \"evidence\": {\"path\": \"ingest.upsertRecord\", \"source_kind\": \"discrawl\"}, \"from_label\": \"\", \"item_ref\": \"miseledger:item:fde4018ddc18761dc75b2b34\", \"operator_command\": \"ingest:ingest.upsertRecord\", \"schema\": \"brigade.provenance-event.v1\", \"schema_version\": 1, \"to_label\": \"quarantined\"}",
+        "evidence_json": "{\"path\": \"ingest.upsertRecord\", \"source_kind\": \"discrawl\"}",
+        "from_label": null,
+        "id": "43e7efed08dbd0a334d7c2cc",
+        "item_id": "fde4018ddc18761dc75b2b34",
+        "operator_command": "ingest:ingest.upsertRecord",
+        "to_label": "quarantined"
+      },
+      {
+        "content_scope": "item.text.utf8.v1",
+        "envelope_content_hash": "1c7d5aaba23a61f4a865ff6be90ae3985bc8437382137ad8f5b689f717d40614",
+        "event_json": "{\"at\": \"<TS>\", \"content_scope\": \"item.text.utf8.v1\", \"envelope_content_hash\": \"1c7d5aaba23a61f4a865ff6be90ae3985bc8437382137ad8f5b689f717d40614\", \"evidence\": {\"path\": \"ingest.upsertRecord\", \"source_kind\": \"discrawl\"}, \"from_label\": \"\", \"item_ref\": \"miseledger:item:16628343df4c7e1d5c5220d9\", \"operator_command\": \"ingest:ingest.upsertRecord\", \"schema\": \"brigade.provenance-event.v1\", \"schema_version\": 1, \"to_label\": \"quarantined\"}",
+        "evidence_json": "{\"path\": \"ingest.upsertRecord\", \"source_kind\": \"discrawl\"}",
+        "from_label": null,
+        "id": "80355cf46048d01a95b4ce7e",
+        "item_id": "16628343df4c7e1d5c5220d9",
+        "operator_command": "ingest:ingest.upsertRecord",
+        "to_label": "quarantined"
+      },
+      {
+        "content_scope": "item.text.utf8.v1",
+        "envelope_content_hash": "5d39990798c0e6774fbe7786d3b97589dc9da262d06d274a5b4b0f2204bf292e",
+        "event_json": "{\"at\": \"<TS>\", \"content_scope\": \"item.text.utf8.v1\", \"envelope_content_hash\": \"5d39990798c0e6774fbe7786d3b97589dc9da262d06d274a5b4b0f2204bf292e\", \"evidence\": {\"path\": \"ingest.upsertRecord\", \"source_kind\": \"codex\"}, \"from_label\": \"\", \"item_ref\": \"miseledger:item:78257bd9ad1b471585794f5e\", \"operator_command\": \"ingest:ingest.upsertRecord\", \"schema\": \"brigade.provenance-event.v1\", \"schema_version\": 1, \"to_label\": \"quarantined\"}",
+        "evidence_json": "{\"path\": \"ingest.upsertRecord\", \"source_kind\": \"codex\"}",
+        "from_label": null,
+        "id": "8cd2f3db41a502ec3c6d639d",
+        "item_id": "78257bd9ad1b471585794f5e",
+        "operator_command": "ingest:ingest.upsertRecord",
+        "to_label": "quarantined"
+      },
+      {
+        "content_scope": "item.text.utf8.v1",
+        "envelope_content_hash": "ad00aee4fbb9d34c7051dabbffb8293b94260d43019809fd320113898728285d",
+        "event_json": "{\"at\": \"<TS>\", \"content_scope\": \"item.text.utf8.v1\", \"envelope_content_hash\": \"ad00aee4fbb9d34c7051dabbffb8293b94260d43019809fd320113898728285d\", \"evidence\": {\"path\": \"ingest.upsertRecord\", \"source_kind\": \"discrawl\"}, \"from_label\": \"\", \"item_ref\": \"miseledger:item:a0bf852a89d8599a00faea39\", \"operator_command\": \"ingest:ingest.upsertRecord\", \"schema\": \"brigade.provenance-event.v1\", \"schema_version\": 1, \"to_label\": \"quarantined\"}",
+        "evidence_json": "{\"path\": \"ingest.upsertRecord\", \"source_kind\": \"discrawl\"}",
+        "from_label": null,
+        "id": "91bfbd7d80a479845d644f23",
+        "item_id": "a0bf852a89d8599a00faea39",
+        "operator_command": "ingest:ingest.upsertRecord",
+        "to_label": "quarantined"
+      },
+      {
+        "content_scope": "item.text.utf8.v1",
+        "envelope_content_hash": "e100d469172a1b5fef83dec1cab7e65b21b8182270cfdb949a5be013431a7c0b",
+        "event_json": "{\"at\": \"<TS>\", \"content_scope\": \"item.text.utf8.v1\", \"envelope_content_hash\": \"e100d469172a1b5fef83dec1cab7e65b21b8182270cfdb949a5be013431a7c0b\", \"evidence\": {\"path\": \"ingest.upsertRecord\", \"source_kind\": \"discrawl\"}, \"from_label\": \"\", \"item_ref\": \"miseledger:item:c916b4e83e79f9f368f4a5d2\", \"operator_command\": \"ingest:ingest.upsertRecord\", \"schema\": \"brigade.provenance-event.v1\", \"schema_version\": 1, \"to_label\": \"quarantined\"}",
+        "evidence_json": "{\"path\": \"ingest.upsertRecord\", \"source_kind\": \"discrawl\"}",
+        "from_label": null,
+        "id": "9664891d2a07dcbd0c3ceac6",
+        "item_id": "c916b4e83e79f9f368f4a5d2",
+        "operator_command": "ingest:ingest.upsertRecord",
+        "to_label": "quarantined"
+      },
+      {
+        "content_scope": "item.text.utf8.v1",
+        "envelope_content_hash": "896c0a80794b4a9259dea96fcd5dcd9ff381b7f9397fe0e81112591322fb5896",
+        "event_json": "{\"at\": \"<TS>\", \"content_scope\": \"item.text.utf8.v1\", \"envelope_content_hash\": \"896c0a80794b4a9259dea96fcd5dcd9ff381b7f9397fe0e81112591322fb5896\", \"evidence\": {\"path\": \"ingest.upsertRecord\", \"source_kind\": \"discrawl\"}, \"from_label\": \"\", \"item_ref\": \"miseledger:item:199c1853789dba1cf1e6a1c5\", \"operator_command\": \"ingest:ingest.upsertRecord\", \"schema\": \"brigade.provenance-event.v1\", \"schema_version\": 1, \"to_label\": \"quarantined\"}",
+        "evidence_json": "{\"path\": \"ingest.upsertRecord\", \"source_kind\": \"discrawl\"}",
+        "from_label": null,
+        "id": "a8586e11f720ef10f81c3d17",
+        "item_id": "199c1853789dba1cf1e6a1c5",
+        "operator_command": "ingest:ingest.upsertRecord",
+        "to_label": "quarantined"
+      }
+    ],
+    "relations": [
+      {
+        "confidence": 1.0,
+        "id": "6a9626b7e2243effd7727776",
+        "metadata_json": "{}",
+        "relation_type": "replies_to",
+        "source_item_id": "c916b4e83e79f9f368f4a5d2",
+        "target_collection_external_id": null,
+        "target_external_id": "fixture:eligible:2",
+        "target_item_id": "fde4018ddc18761dc75b2b34",
+        "target_source_kind": null
+      }
+    ],
+    "source_scan_observed": [],
+    "source_scan_runs": [],
+    "source_scans": [],
+    "sources": [
+      {
+        "id": "9be0779ad3e8e3d3c554faeb",
+        "kind": "codex",
+        "name": "Codex",
+        "version": "0.6.0"
+      },
+      {
+        "id": "da06a05e4dec6c320f03a9f4",
+        "kind": "discrawl",
+        "name": "Discrawl",
+        "version": "0.6.0"
+      }
+    ],
+    "used_capabilities": []
+  },
+  "user_version": 5
+}

@@ -1,42 +1,53 @@
 # brigade-evidence
 
-Rust read-only evidence-ledger core and CLI for BrigadeStack (SQLite schema v5
-+ FTS5).
+Rust evidence-ledger core and CLI for BrigadeStack (SQLite schema v5 + FTS5).
 
-Slice S1 ports the read-only query core and CLI entry point from the Go engine
-in `engines/evidence-ledger`. The Go engine remains active for all write,
-import, crawl, trust-review mutation, evidence bundle, server/MCP, and
-maintenance workflows until cutover (S5).
+Slices S1 and S2 port the read-only query core, writable archive open + schema
+v1->v5 migrations, `init`, and `import adapter` from the Go engine in
+`engines/evidence-ledger`. The Go engine remains active for native source
+crawlers, trust-review mutations, evidence bundles, server/MCP, and maintenance
+workflows until cutover (S5).
 
 ## Migration scope (S0-S5)
 
 - **S0 (done):** Empty `engines/evidence` (`brigade-evidence`) crate scaffold
   and workspace/CI registration.
-- **S1 (this slice):** Read-only SQLite schema v5 + FTS5 query core, CLI binary
-  for `status`, `search`, `show`, `explain`, `stats`, and `sql`, and Go-vs-Rust
+- **S1 (done):** Read-only SQLite schema v5 + FTS5 query core, CLI binary for
+  `status`, `search`, `show`, `explain`, `stats`, and `sql`, and Go-vs-Rust
   golden parity harness.
-- **S2:** `adapter.v1` record validation and import path.
+- **S2 (this slice):** Writable archive open, schema v1->v5 migrations, `init`,
+  `import adapter` (`adapter.v1` validation, batching, idempotent upsert,
+  tombstones/`ingest_seq`, provenance envelopes/`provenance_events`, relation
+  resolution, FTS indexing), and Go-vs-Rust write parity harness.
 - **S3:** Trust labeling mutations, untrusted-context boundary, and evidence
   bundle export.
 - **S4:** Retention, compaction, and archive maintenance.
 - **S5:** Cutover and retirement of the Go engine and legacy crawlers.
 
-## Implemented commands (S1)
+## Implemented commands (S1 + S2)
 
-All S1 commands open the archive through SQLite's read-only API
+All S1 read-only commands (`status`, `search`, `show`, `explain`, `stats`,
+`sql`) continue to open the archive through SQLite's read-only API
 (`SQLITE_OPEN_READ_ONLY` + `PRAGMA query_only = ON`), validate schema version
 `5` and required tables, and never write archive database bytes, mtime, or
 journal mode. For a DELETE-journal archive (including the golden fixture),
 SQLite creates no sidecars. For a WAL-journal archive (as produced by Go
-`archive.Open`), SQLite may create or map `-wal`/`-shm` coordination sidecars
-when the directory is writable, even for a read-only connection. Opening a WAL
-archive in a non-writable directory without existing usable sidecars fails
-closed with an archive error; existing readable sidecars allow read-only access
-from a non-writable directory.
+`archive.Open` or Rust `init`/`import adapter`), SQLite may create or map
+`-wal`/`-shm` coordination sidecars when the directory is writable, even for a
+read-only connection. Opening a WAL archive in a non-writable directory without
+existing usable sidecars fails closed with an archive error; existing readable
+sidecars allow read-only access from a non-writable directory.
+
+S2 write commands (`init`, `import adapter`) open the archive read-write with
+WAL mode, `synchronous = NORMAL`, `foreign_keys = ON`, 10-second busy timeout,
+private Unix permissions (`0700` directories, `0600` database files), and
+automatic schema v1->v5 migration (refusing `user_version > 5`).
 
 | Command | Flags | Output / Behavior |
 | --- | --- | --- |
 | `version` | — | Prints `brigade-evidence 0.6.0` |
+| `init` | — | Creates private data/cache directories and initializes or migrates the archive to schema v5 (WAL); prints JSON `{ok, paths, schema_version}` |
+| `import adapter <path>` | `[--source KIND] [--json]` | Streams `adapter.v1` JSONL from file or stdin (`-`), validates records, skips malformed/oversized lines with warnings, rejects truncated final records, batches commits (1000/tx), writes sources/collections/actors/items/events/artifacts/links/relations/tags/metadata/provenance/FTS, resolves relations, handles tombstones/`ingest_seq`, and prints text or JSON summary |
 | `status` | `[--json]` | Schema version, resolved paths, counts, FTS health, source counts, memory/capability metadata |
 | `search <query>` | `[--json] [--limit N] [--source KIND] [--collection ID] [--kind KIND] [--actor-type TYPE] [--project NAME] [--tags LIST] [--from DATE] [--to DATE] [--code-reference REF] [--origin ORIGIN] [--modality MODALITY] [--trust-label LABEL]` | FTS5 literal-quoted search, live-version selection, encrypted Codex reasoning exclusion, candidate cap, relation boost, provenance/integrity snippet gating |
 | `show <item-id>` | `[--json] [--include-untrusted-body] [--forensic-content]` | Single-item inspection with nested source/collection/actor/raw_ref/artifacts/relations, provenance validation, hash verification, and body omission by default for ineligible or integrity-mismatched items |
@@ -59,24 +70,42 @@ Matches `engines/evidence-ledger/internal/app/paths.go`:
 
 ### Unported commands
 
-The following Go commands are intentionally unported in S1 and exit explicitly
-with code `2` (`not ported in Rust S1: <cmd>`):
+The following Go commands are intentionally unported in S2 and exit explicitly
+with code `2` (`not ported in Rust S2: <cmd>`):
 
-`init`, `sources`, `scans`, `sessions`, `serve`, `mcp`, `watch`, `schedule`,
-`crawl`, `adapter`, `import`, `evidence`, `export`, `relations`, `fork`, `diff`,
-`compact`, `prune`, `migrate`, `doctor`, `trust`.
+`sources`, `scans`, `sessions`, `serve`, `mcp`, `watch`, `schedule`, `crawl`,
+`adapter`, `evidence`, `export`, `relations`, `fork`, `diff`, `compact`,
+`prune`, `migrate`, `doctor`, `trust`.
+
+Native `import` subcommands other than `import adapter` (`discovered`,
+`stationtrail`, `sourceharvest`, `codex`, `openclaw`, `claude`, `pi`, `hermes`,
+`opencode`, `cursor`, `grok`, `antigravity`, `chatgpt-export`, `claude-export`)
+also exit explicitly with code `2`. Note that `import adapter` performs
+relation resolution automatically at the end of each import (matching Go),
+while standalone `relations backfill` remains unported until S4.
+
+Residual S2 note: `.gz` compressed adapter files fail closed with exit `1`
+(decompress before importing) so S2 adds no new Rust crate dependencies to
+`Cargo.toml`/`Cargo.lock`.
 
 ## Parity notes and SQLite version difference
 
 - Go (`modernc.org/sqlite`) bundles SQLite `3.54.1`; Rust (`rusqlite` 0.40
   `bundled`) bundles SQLite `3.53.2`.
-- Across the 37 Go-captured golden cases (status, rare/broad/filtered/FTS-reserved/
+- Across the 37 Go-captured S1 golden cases (status, rare/broad/filtered/FTS-reserved/
   provenance/mismatch search, eligible/ineligible/mismatch/legacy show + reveal
   flags, explain, stats, and SQL JSON/CSV), BM25 scores, ordering, verified
   snippets, and JSON/text outputs are **37/37 byte-for-byte identical**.
+- Across all 17 schema v5 tables + `sqlite_master` objects, Rust `init` +
+  `import adapter` produces identical rows, stable IDs, content/raw hashes,
+  provenance envelopes, provenance events, relations, tags, metadata, and FTS
+  entries compared to Go (normalizing only wall-clock timestamps and temporary
+  fixture path / `import_id`), re-import is an idempotent no-op, and Go and
+  Rust cross-read each other's archives identically.
 - Residual parity note: Go opens archives read-write (enabling WAL on open);
-  Rust S1 opens strictly read-only (`SQLITE_OPEN_READ_ONLY` + `query_only = ON`)
-  so read-only commands never alter archive bytes, mtime, or journal mode.
+  Rust S1 read-only commands open strictly read-only (`SQLITE_OPEN_READ_ONLY` +
+  `query_only = ON`) so read-only commands never alter archive bytes, mtime, or
+  journal mode.
 - `stats` deadline interruption uses `rusqlite::InterruptHandle` with a timer
   thread (equivalent to Go's `context.WithTimeout` query cancellation). Open
   and schema validation share one deadline, and a lock timeout emits partial
@@ -85,8 +114,10 @@ with code `2` (`not ported in Rust S1: <cmd>`):
   directories, exact code-reference lookup/fallback/validation (including
   Unicode-escaped JSON keys), candidate-pool refill past superseded/tombstoned
   rows, Codex `untrusted_hint`, malformed/flagged/legacy `show` paths, memory
-  health reconciliation, mid-query stats interruption, and SQL CSV formula
-  neutralization.
+  health reconciliation, mid-query stats interruption, SQL CSV formula
+  neutralization, schema v1->v5 migration + `user_version > 5` refusal,
+  `adapter.v1` warnings/override/truncation/stdin handling, version
+  tombstoning/revival/`ingest_seq`, and Go-golden table-dump parity.
 
 ## Tests and golden fixture regeneration
 
@@ -97,10 +128,19 @@ GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null cargo test --locked -p b
 ```
 
 To regenerate the deterministic schema-v5 fixture database
-(`tests/fixtures/archive_v5.db`) and Go golden outputs
+(`tests/fixtures/archive_v5.db`) and Go S1 golden outputs
 (`tests/fixtures/goldens/`) using the Go reference binary in an isolated
 temporary `HOME`/XDG directory:
 
 ```bash
 engines/evidence/scripts/generate_goldens.sh
+```
+
+To run the Go-vs-Rust S2 write/import parity check (init, import adapter, all
+17 schema v5 table dumps, idempotent re-import, and cross-engine reads) in
+isolated temporary `HOME`/XDG directories (add `--update-golden` to refresh
+`tests/fixtures/goldens/write_parity_tables.json`):
+
+```bash
+engines/evidence/scripts/verify_write_parity.sh
 ```

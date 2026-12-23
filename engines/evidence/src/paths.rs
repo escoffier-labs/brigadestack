@@ -57,6 +57,10 @@ const LEGACY_LAYOUT: EvidenceLayout = EvidenceLayout {
     db_name: "miseledger.db",
 };
 
+/// Frozen compatibility scheme/identifier for adapter.v1, provenance locators,
+/// and provenance_events.item_ref (shared with Go `engines/evidence-ledger`).
+pub const LEGACY_ENGINE_SCHEME: &str = LEGACY_LAYOUT.leaf[0];
+
 fn is_dir(path: &Path) -> bool {
     path.metadata().map(|m| m.is_dir()).unwrap_or(false)
 }

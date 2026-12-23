@@ -400,14 +400,30 @@ fn rejects_missing_corrupt_and_unsupported_schema_archives() {
 fn unported_commands_exit_with_explicit_not_ported_status() {
     let tmp = TempDir::new().unwrap();
     for cmd in [
-        "init", "import", "crawl", "trust", "evidence", "prune", "compact", "mcp", "serve",
+        "crawl",
+        "trust",
+        "evidence",
+        "prune",
+        "compact",
+        "mcp",
+        "serve",
+        "relations",
     ] {
         let (code, stdout, stderr) = run_bin(tmp.path(), &[cmd]);
         assert_eq!(code, 2, "cmd={cmd}");
         assert!(stdout.is_empty(), "cmd={cmd}");
         assert!(
-            stderr.contains("not ported in Rust S1"),
+            stderr.contains("not ported in Rust S2"),
             "cmd={cmd} stderr={stderr}"
+        );
+    }
+    for sub in ["codex", "claude", "stationtrail", "discovered"] {
+        let (code, stdout, stderr) = run_bin(tmp.path(), &["import", sub]);
+        assert_eq!(code, 2, "import {sub}");
+        assert!(stdout.is_empty(), "import {sub}");
+        assert!(
+            stderr.contains("not ported in Rust S2"),
+            "import {sub} stderr={stderr}"
         );
     }
 }

@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::fs;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -8,6 +9,68 @@ use crate::{EvidenceError, TARGET_SCHEMA_VERSION};
 
 /// SQLite busy timeout matching Go `archive.BusyTimeoutSeconds`.
 pub const BUSY_TIMEOUT_SECONDS: u64 = 10;
+
+/// Private directory permission bits (`0o700`), matching Go `security.PrivateDirMode`.
+#[cfg(unix)]
+pub const PRIVATE_DIR_MODE: u32 = 0o700;
+/// Private file permission bits (`0o600`), matching Go `security.PrivateFileMode`.
+#[cfg(unix)]
+pub const PRIVATE_FILE_MODE: u32 = 0o600;
+
+/// Ensures `path` exists as a directory with private (`0o700` on Unix) permissions.
+pub fn ensure_private_dir(path: &Path) -> Result<(), EvidenceError> {
+    fs::create_dir_all(path).map_err(|err| {
+        EvidenceError::Archive(format!("create directory {}: {err}", path.display()))
+    })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(PRIVATE_DIR_MODE)).map_err(|err| {
+            EvidenceError::Archive(format!("chmod directory {}: {err}", path.display()))
+        })?;
+    }
+    Ok(())
+}
+
+/// Ensures the parent directory of `path` exists with private permissions.
+pub fn ensure_private_parent(path: &Path) -> Result<(), EvidenceError> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            ensure_private_dir(parent)?;
+        }
+    }
+    Ok(())
+}
+
+/// Sets private (`0o600` on Unix) permissions on `path` if it exists.
+pub fn chmod_private_file(path: &Path) -> Result<(), EvidenceError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(PRIVATE_FILE_MODE)).map_err(
+            |err| EvidenceError::Archive(format!("chmod file {}: {err}", path.display())),
+        )?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+    Ok(())
+}
+
+/// Best-effort private chmod on the main DB file and its `-wal`/`-shm` sidecars.
+pub fn chmod_db_files(path: &Path) {
+    let base = path.as_os_str();
+    let mut wal = base.to_os_string();
+    wal.push("-wal");
+    let mut shm = base.to_os_string();
+    shm.push("-shm");
+    for candidate in [path, Path::new(&wal), Path::new(&shm)] {
+        if candidate.exists() {
+            let _ = chmod_private_file(candidate);
+        }
+    }
+}
 
 const REQUIRED_TABLES: &[&str] = &[
     "sources",
@@ -180,6 +243,366 @@ pub fn has_fts(conn: &Connection) -> bool {
     }
     conn.prepare("SELECT 1 FROM item_fts LIMIT 0").is_ok()
 }
+
+/// Opens (or creates) an evidence archive read-write with WAL mode,
+/// `synchronous = NORMAL`, `foreign_keys = ON`, `busy_timeout = 10s`, and
+/// private (`0o700`/`0o600` on Unix) permissions.
+///
+/// Mirrors Go `archive.Open`.
+pub fn open_writable(path: &Path) -> Result<Connection, EvidenceError> {
+    ensure_private_parent(path)?;
+    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
+        | OpenFlags::SQLITE_OPEN_CREATE
+        | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let conn = Connection::open_with_flags(path, flags)
+        .map_err(|err| map_sqlite_error(err, &format!("open archive {}", path.display())))?;
+    conn.busy_timeout(Duration::from_secs(BUSY_TIMEOUT_SECONDS))
+        .map_err(|err| map_sqlite_error(err, "set busy_timeout"))?;
+    conn.execute_batch(
+        "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;",
+    )
+    .map_err(|err| map_sqlite_error(err, "configure writable archive pragmas"))?;
+    chmod_db_files(path);
+    Ok(conn)
+}
+
+/// Opens an evidence archive read-write and runs idempotent migrations to
+/// schema v5, refusing archives with `user_version > 5`.
+pub fn open_migrated(path: &Path) -> Result<Connection, EvidenceError> {
+    let conn = open_writable(path)?;
+    migrate(&conn)?;
+    chmod_db_files(path);
+    Ok(conn)
+}
+
+/// Runs a non-blocking PASSIVE WAL checkpoint and keeps sidecar permissions private.
+pub fn checkpoint(conn: &Connection, path: &Path) -> Result<(), EvidenceError> {
+    conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);")
+        .map_err(|err| map_sqlite_error(err, "wal checkpoint (passive)"))?;
+    chmod_db_files(path);
+    Ok(())
+}
+
+/// Runs a TRUNCATE WAL checkpoint and keeps sidecar permissions private.
+pub fn checkpoint_truncate(conn: &Connection, path: &Path) -> Result<(), EvidenceError> {
+    conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+        .map_err(|err| map_sqlite_error(err, "wal checkpoint (truncate)"))?;
+    chmod_db_files(path);
+    Ok(())
+}
+
+/// Runs idempotent schema creation and migrations v1 -> v5 on a writable
+/// connection, refusing any archive with `user_version > 5`.
+///
+/// Mirrors Go `archive.Migrate` / `ensureSchemaV2..V5`.
+pub fn migrate(conn: &Connection) -> Result<(), EvidenceError> {
+    let version = user_version(conn)?;
+    if version > i64::from(TARGET_SCHEMA_VERSION) {
+        return Err(EvidenceError::UnsupportedSchema {
+            found: version,
+            expected: TARGET_SCHEMA_VERSION,
+        });
+    }
+    conn.execute_batch(SCHEMA_SQL)
+        .map_err(|err| map_sqlite_error(err, "apply baseline schema"))?;
+    ensure_schema_v2(conn)?;
+    ensure_schema_v3(conn)?;
+    ensure_schema_v4(conn)?;
+    ensure_schema_v5(conn)?;
+    conn.execute_batch(&format!("PRAGMA user_version = {TARGET_SCHEMA_VERSION};"))
+        .map_err(|err| map_sqlite_error(err, "set schema user_version"))?;
+    Ok(())
+}
+
+fn is_duplicate_column_err(err: &rusqlite::Error) -> bool {
+    err.to_string().to_lowercase().contains("duplicate column")
+}
+
+fn ensure_schema_v2(conn: &Connection) -> Result<(), EvidenceError> {
+    const ALTERS: &[&str] = &[
+        "alter table items add column tombstoned_at text",
+        "alter table relations add column target_source_kind text",
+        "alter table relations add column target_collection_external_id text",
+    ];
+    for stmt in ALTERS {
+        if let Err(err) = conn.execute(stmt, []) {
+            if !is_duplicate_column_err(&err) {
+                return Err(map_sqlite_error(err, "migrate schema v2 alter"));
+            }
+        }
+    }
+    conn.execute_batch(SCHEMA_V2_SQL)
+        .map_err(|err| map_sqlite_error(err, "migrate schema v2 tables"))
+}
+
+fn ensure_schema_v3(conn: &Connection) -> Result<(), EvidenceError> {
+    if let Err(err) = conn.execute(
+        "alter table items add column ingest_seq integer not null default 0",
+        [],
+    ) {
+        if !is_duplicate_column_err(&err) {
+            return Err(map_sqlite_error(err, "migrate schema v3 alter"));
+        }
+    }
+    conn.execute(
+        "create index if not exists idx_items_ingest_seq on items(ingest_seq)",
+        [],
+    )
+    .map_err(|err| map_sqlite_error(err, "migrate schema v3 index"))?;
+    backfill_ingest_seq_if_needed(conn)
+}
+
+fn backfill_ingest_seq_if_needed(conn: &Connection) -> Result<(), EvidenceError> {
+    let (max_seq, n): (i64, i64) = conn
+        .query_row(
+            "select coalesce(max(ingest_seq), 0), count(*) from items",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .map_err(|err| map_sqlite_error(err, "inspect ingest_seq for v3 backfill"))?;
+    if n == 0 || max_seq > 0 {
+        return Ok(());
+    }
+    conn.execute(
+        "with ranked as (
+  select id,
+         row_number() over (
+           order by coalesce(updated_at, '') asc, id asc
+         ) as seq
+  from items
+)
+update items
+set ingest_seq = (select seq from ranked where ranked.id = items.id)",
+        [],
+    )
+    .map_err(|err| map_sqlite_error(err, "backfill ingest_seq for schema v3"))?;
+    Ok(())
+}
+
+fn ensure_schema_v4(conn: &Connection) -> Result<(), EvidenceError> {
+    conn.execute_batch(SCHEMA_V4_SQL)
+        .map_err(|err| map_sqlite_error(err, "migrate schema v4"))
+}
+
+fn ensure_schema_v5(conn: &Connection) -> Result<(), EvidenceError> {
+    conn.execute_batch(SCHEMA_V5_SQL)
+        .map_err(|err| map_sqlite_error(err, "migrate schema v5"))
+}
+
+const SCHEMA_V2_SQL: &str = "
+create table if not exists source_scan_runs(
+  id text primary key,
+  source_kind text not null,
+  source_path text,
+  started_at text not null,
+  completed_at text,
+  status text not null,
+  stale integer not null default 0,
+  created_count integer not null default 0,
+  updated_count integer not null default 0,
+  unchanged_count integer not null default 0,
+  removed_count integer not null default 0,
+  skipped_count integer not null default 0,
+  failed_count integer not null default 0,
+  canonical_count integer not null default 0,
+  live_count integer not null default 0,
+  hash_divergence_count integer not null default 0,
+  unresolved_relation_count integer not null default 0,
+  malformed_skipped_count integer not null default 0,
+  metadata_json text not null default '{}'
+);
+create index if not exists idx_source_scan_runs_kind on source_scan_runs(source_kind, started_at);
+create table if not exists source_scan_observed(
+  scan_id text not null references source_scan_runs(id) on delete cascade,
+  external_id text not null,
+  content_hash text,
+  raw_path text,
+  primary key(scan_id, external_id)
+);
+";
+
+const SCHEMA_V4_SQL: &str = "
+create table if not exists provenance_events(
+  id text primary key,
+  item_id text not null references items(id) on delete cascade,
+  at text not null,
+  from_label text,
+  to_label text not null,
+  envelope_content_hash text,
+  content_scope text,
+  operator_command text,
+  evidence_json text not null default '{}',
+  event_json text not null
+);
+create index if not exists idx_provenance_events_item_at on provenance_events(item_id, at);
+";
+
+const SCHEMA_V5_SQL: &str = "
+create table if not exists used_capabilities(
+  nonce text primary key,
+  seen_at text not null,
+  item_id text,
+  from_digest text
+);
+";
+
+const SCHEMA_SQL: &str = "
+create table if not exists sources(
+  id text primary key,
+  kind text not null,
+  name text,
+  version text,
+  created_at text not null,
+  updated_at text not null
+);
+
+create table if not exists collections(
+  id text primary key,
+  source_id text not null references sources(id),
+  external_id text not null,
+  kind text not null,
+  name text,
+  metadata_json text not null default '{}',
+  created_at text,
+  updated_at text,
+  unique(source_id, external_id)
+);
+
+create table if not exists actors(
+  id text primary key,
+  source_id text not null references sources(id),
+  external_id text not null,
+  type text not null,
+  name text,
+  metadata_json text not null default '{}',
+  unique(source_id, external_id)
+);
+
+create table if not exists items(
+  id text primary key,
+  source_id text not null references sources(id),
+  collection_id text not null references collections(id),
+  actor_id text references actors(id),
+  external_id text not null,
+  kind text not null,
+  created_at text,
+  updated_at text,
+  text text,
+  summary text,
+  content_hash text not null,
+  raw_json text not null,
+  raw_hash text,
+  raw_path text,
+  raw_ordinal integer,
+  metadata_json text not null default '{}',
+  ingest_seq integer not null default 0,
+  unique(source_id, collection_id, external_id, content_hash)
+);
+
+create table if not exists events(
+  id text primary key,
+  source_id text not null references sources(id),
+  collection_id text not null references collections(id),
+  actor_id text references actors(id),
+  item_id text not null references items(id),
+  kind text not null,
+  occurred_at text,
+  metadata_json text not null default '{}'
+);
+
+create table if not exists artifacts(
+  id text primary key,
+  source_id text not null references sources(id),
+  item_id text references items(id),
+  external_id text,
+  kind text not null,
+  path text,
+  url text,
+  mime_type text,
+  text text,
+  content_hash text,
+  metadata_json text not null default '{}'
+);
+
+create table if not exists relations(
+  id text primary key,
+  source_item_id text not null,
+  target_item_id text,
+  target_external_id text,
+  relation_type text not null,
+  confidence real not null default 1.0,
+  metadata_json text not null default '{}'
+);
+
+create table if not exists imports(
+  id text primary key,
+  source_kind text not null,
+  source_path text,
+  source_hash text not null,
+  started_at text not null,
+  completed_at text,
+  item_count integer not null default 0,
+  warning_count integer not null default 0,
+  metadata_json text not null default '{}',
+  unique(source_kind, source_hash)
+);
+
+create table if not exists import_warnings(
+  import_id text not null references imports(id),
+  ordinal integer not null,
+  warning text not null,
+  primary key(import_id, ordinal)
+);
+
+create table if not exists item_tags(
+  item_id text not null references items(id),
+  tag text not null,
+  primary key(item_id, tag)
+);
+
+create table if not exists item_metadata(
+  item_id text not null references items(id),
+  key text not null,
+  value text not null,
+  primary key(item_id, key, value)
+);
+
+create table if not exists source_scans(
+  id text primary key,
+  source_kind text not null,
+  path text not null,
+  size integer not null,
+  mtime text not null,
+  content_hash text not null,
+  generated_hash text not null,
+  first_seen_at text not null,
+  last_seen_at text not null,
+  last_imported_at text,
+  records_generated integer not null default 0,
+  warnings integer not null default 0,
+  unique(source_kind, path)
+);
+
+create virtual table if not exists item_fts using fts5(
+  item_id unindexed,
+  source_kind unindexed,
+  collection_kind unindexed,
+  item_kind unindexed,
+  actor_type unindexed,
+  body
+);
+
+create index if not exists idx_items_source_kind on items(source_id, kind, created_at);
+create index if not exists idx_items_source_external on items(source_id, external_id);
+create index if not exists idx_items_collection_created on items(collection_id, created_at, id);
+create index if not exists idx_events_item on events(item_id);
+create index if not exists idx_artifacts_item on artifacts(item_id);
+create index if not exists idx_relations_source_item on relations(source_item_id);
+create index if not exists idx_relations_target_item on relations(target_item_id);
+create index if not exists idx_item_tags_tag on item_tags(tag);
+create index if not exists idx_item_metadata_key_value on item_metadata(key, value);
+create index if not exists idx_source_scans_kind on source_scans(source_kind, last_seen_at);
+";
 
 #[cfg(test)]
 mod tests {
