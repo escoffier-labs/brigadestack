@@ -2011,7 +2011,6 @@ impl<'a> BloodParser<'a> {
         let mut i = start;
         let mut suppress_brace_call = false;
         let mut scope_stack: Vec<Vec<String>> = Vec::new();
-        let mut pending_block_locals: Vec<String> = Vec::new();
         while i < end {
             // Reset block-header suppression once the header's `{` or statement end is reached.
             if matches!(
@@ -2019,7 +2018,7 @@ impl<'a> BloodParser<'a> {
                 TokKind::LBrace | TokKind::RBrace | TokKind::Semi
             ) {
                 if self.tokens[i].kind == TokKind::LBrace {
-                    let mut frame = std::mem::take(&mut pending_block_locals);
+                    let mut frame = Vec::new();
                     self.collect_closure_header_params(i + 1, end, locals, &mut frame);
                     scope_stack.push(frame);
                 } else if self.tokens[i].kind == TokKind::RBrace {
@@ -2028,9 +2027,6 @@ impl<'a> BloodParser<'a> {
                             locals.remove(&name);
                         }
                     }
-                    pending_block_locals.clear();
-                } else {
-                    pending_block_locals.clear();
                 }
                 suppress_brace_call = false;
                 i += 1;
@@ -2053,8 +2049,7 @@ impl<'a> BloodParser<'a> {
             // Track local bindings from `let [mut|view|move] x`, `let (a, b)`, and `for x in`
             // so `x.method()` is classified as a Member call rather than a Scoped namespace call.
             if self.tokens[i].is_ident("let") || self.tokens[i].is_ident("for") {
-                let is_for = self.tokens[i].is_ident("for");
-                if is_for {
+                if self.tokens[i].is_ident("for") {
                     suppress_brace_call = true;
                 }
                 let mut bind_idx = i + 1;
@@ -2070,9 +2065,7 @@ impl<'a> BloodParser<'a> {
                 }
                 let mut bind_local = |name: String| {
                     if locals.insert(name.clone()) {
-                        if is_for {
-                            pending_block_locals.push(name);
-                        } else if let Some(frame) = scope_stack.last_mut() {
+                        if let Some(frame) = scope_stack.last_mut() {
                             frame.push(name);
                         }
                     }
@@ -3434,6 +3427,9 @@ test "raw param" (
 pub fn run(xs: Vec<Box<Item>>) {
     xs.map { util: Box<Item> => util.ok() }
     util.helper()
+    for item in Range { start: 0, end: 10 } {
+        item.process()
+    }
 }
 "#,
             "hash",
@@ -3445,5 +3441,7 @@ pub fn run(xs: Vec<Box<Item>>) {
         let helper_call = g.calls.iter().find(|c| c.target_name == "helper").unwrap();
         assert_eq!(helper_call.kind, CallKind::Scoped);
         assert_eq!(helper_call.qualifier.as_deref(), Some("util"));
+        let process_call = g.calls.iter().find(|c| c.target_name == "process").unwrap();
+        assert_eq!(process_call.kind, CallKind::Member);
     }
 }
