@@ -692,6 +692,22 @@ fn scan_interpolation_end(
                 }
                 *i += 1;
             }
+            b'\'' => {
+                *i += 1;
+                while *i < bytes.len() {
+                    if bytes[*i] == b'\\' && *i + 1 < bytes.len() {
+                        *i += 2;
+                    } else if bytes[*i] == b'\'' {
+                        *i += 1;
+                        break;
+                    } else if bytes[*i] == b'\n' {
+                        *parse_errors = true;
+                        break;
+                    } else {
+                        *i += 1;
+                    }
+                }
+            }
             b'"' => {
                 *i += 1;
                 while *i < bytes.len() {
@@ -2637,5 +2653,25 @@ pub fn app.core.Widget.value(w: app.core.Widget) -> u64 {
             .symbols
             .iter()
             .any(|s| s.kind == "package" && s.name == "real-pkg"));
+    }
+
+    #[test]
+    fn blood_interpolation_skips_char_literal_braces() {
+        let g = extract_blood(
+            "src/interp.blood",
+            r#"namespace demo
+
+pub fn render(c: char) -> str {
+    "match=${check(c == '}', fallback())}"
+}
+"#,
+            "hash",
+        )
+        .unwrap();
+
+        assert!(!g.parse_errors);
+        let names: Vec<&str> = g.calls.iter().map(|c| c.target_name.as_str()).collect();
+        assert!(names.contains(&"check"), "missing check in {names:?}");
+        assert!(names.contains(&"fallback"), "missing fallback in {names:?}");
     }
 }
