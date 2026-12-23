@@ -102,13 +102,17 @@ pub fn explain_calls(conn: &Connection, source: &str, target: &str) -> Result<Ve
             &source_index,
             &file_index,
         );
-        let matched_import = import_index
-            .get(&pending.source_file)
-            .and_then(|imports| matched_import_for(&pending, imports))
-            .map(|import| ExplainImport {
-                module: import.module.clone(),
-                line: import.line,
-            });
+        let matched_import = if pending.source_file.ends_with(".blood") {
+            None
+        } else {
+            import_index
+                .get(&pending.source_file)
+                .and_then(|imports| matched_import_for(&pending, imports))
+                .map(|import| ExplainImport {
+                    module: import.module.clone(),
+                    line: import.line,
+                })
+        };
         let confidence = resolved.path.confidence().unwrap_or(0.0);
         let targets = resolved
             .targets_for_explain()

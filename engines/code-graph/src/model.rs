@@ -360,6 +360,7 @@ pub enum Lang {
     Astro,
     Rust,
     Go,
+    Blood,
 }
 
 impl Lang {
@@ -371,6 +372,7 @@ impl Lang {
             Lang::Astro => "astro",
             Lang::Rust => "rust",
             Lang::Go => "go",
+            Lang::Blood => "blood",
         }
     }
 }

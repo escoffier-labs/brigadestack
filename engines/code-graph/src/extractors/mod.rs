@@ -1,6 +1,7 @@
 //! File indexing: language detection and per-file extraction dispatch.
 
 pub mod astro;
+pub mod blood;
 pub mod common;
 pub mod go;
 pub mod python;
@@ -24,6 +25,7 @@ pub fn language_for(path: &Path) -> Option<Lang> {
         "astro" => Some(Lang::Astro),
         "rs" => Some(Lang::Rust),
         "go" => Some(Lang::Go),
+        "blood" => Some(Lang::Blood),
         _ => None,
     }
 }
@@ -36,6 +38,7 @@ pub fn extractor_fingerprint_for(lang: Lang) -> &'static str {
         Lang::Astro => astro::EXTRACTOR_FINGERPRINT,
         Lang::Rust => rust::EXTRACTOR_FINGERPRINT,
         Lang::Go => go::EXTRACTOR_FINGERPRINT,
+        Lang::Blood => blood::EXTRACTOR_FINGERPRINT,
     }
 }
 
@@ -154,6 +157,7 @@ pub fn index_file(root: &Path, path: &Path, lang: Lang) -> Result<FileGraph, Ind
         Lang::Astro => astro::extract_astro(&rel, &content, &hash),
         Lang::Rust => rust::extract_rust(&rel, &content, &hash),
         Lang::Go => go::extract_go(&rel, &content, &hash),
+        Lang::Blood => blood::extract_blood(&rel, &content, &hash),
     };
     let mut graph =
         extracted.map_err(|err| IndexFailure::new(SkipReason::ParseError, format!("{err:#}")))?;
@@ -178,6 +182,14 @@ mod tests {
         assert!(matches!(
             language_for(Path::new("src/app.ts")),
             Some(Lang::TypeScript)
+        ));
+        assert!(matches!(
+            language_for(Path::new("src/main.blood")),
+            Some(Lang::Blood)
+        ));
+        assert!(matches!(
+            language_for(Path::new("package.blood")),
+            Some(Lang::Blood)
         ));
     }
 }

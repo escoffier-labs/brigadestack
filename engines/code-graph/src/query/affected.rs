@@ -197,6 +197,8 @@ pub(crate) fn is_test_file(path: &str) -> bool {
         || file_name.ends_with("_test.py")
         || file_name.ends_with("_test.go")
         || file_name.ends_with("_test.rs")
+        || file_name.ends_with("_test.blood")
+        || file_name.ends_with("_tests.blood")
         || file_name.contains(".test.")
         || file_name.contains(".spec.");
     let in_fixture_dir = lower.split('/').any(|segment| {
@@ -270,6 +272,8 @@ mod tests {
             "tests/test_sync.py",
             "pkg/test_helpers.py",
             "app/lib_test.py",
+            "src/cart_test.blood",
+            "src/cart_tests.blood",
         ] {
             assert!(is_test_file(path), "{path} should be a test file");
         }

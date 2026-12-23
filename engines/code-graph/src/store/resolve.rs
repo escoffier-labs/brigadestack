@@ -639,6 +639,19 @@ pub(crate) fn resolve_call_explained(
     source_index: &HashMap<String, SymbolCandidate>,
     file_index: &FileIndex,
 ) -> ResolvedCall {
+    if call.source_file.ends_with(".blood") {
+        let Some(candidates) = language_family(&call.source_file)
+            .and_then(|family| name_index.get(family))
+            .and_then(|names| names.get(&call.target_name))
+        else {
+            return ResolvedCall {
+                path: ResolutionPath::NoCandidates,
+                targets: Vec::new(),
+            };
+        };
+        return resolve_blood_call(call, candidates, source_index);
+    }
+
     let import_resolution = resolve_imported_call(call, name_index, import_index, file_index);
     let use_name_fallback = match import_resolution {
         ImportResolution::Resolved(import_targets) => {
@@ -748,7 +761,152 @@ fn language_family(path: &str) -> Option<&'static str> {
         "js" | "jsx" | "ts" | "tsx" | "astro" => Some("js/ts"),
         "rs" => Some("rust"),
         "go" => Some("go"),
+        "blood" => Some("blood"),
         _ => None,
+    }
+}
+
+/// Extract the leading lowercase dotted Blood namespace prefix from a symbol's
+/// container (e.g. `"shop.cart"` from `"shop.cart"` or `"shop.cart.Line"`).
+fn blood_namespace(container: Option<&str>) -> Option<&str> {
+    let src = container?;
+    let mut ns_end = 0;
+    for part in src.split('.') {
+        if part
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_lowercase() || c == '_')
+        {
+            if ns_end > 0 {
+                ns_end += 1;
+            }
+            ns_end += part.len();
+        } else {
+            break;
+        }
+    }
+    if ns_end == 0 {
+        None
+    } else {
+        Some(&src[..ns_end])
+    }
+}
+
+/// Resolve a Blood call strictly within Blood namespace rules:
+/// - Bare calls only match symbols in the caller's exact namespace (never
+///   crossing namespaces within the same file or across files).
+/// - Scoped calls prefer relative namespace resolution (`{ns}.{qualifier}`)
+///   over absolute resolution (`{qualifier}`), then prefer same-file matches
+///   within the winning tier.
+/// - Member calls stay unresolved rather than guessing receiver types.
+fn resolve_blood_call(
+    call: &PendingCall,
+    candidates: &[SymbolCandidate],
+    source_index: &HashMap<String, SymbolCandidate>,
+) -> ResolvedCall {
+    let source_container = source_index
+        .get(&call.source_id)
+        .and_then(|source| source.container.as_deref());
+    let source_ns = blood_namespace(source_container);
+
+    match call.kind {
+        CallKind::Bare => {
+            let in_ns: Vec<SymbolCandidate> = candidates
+                .iter()
+                .filter(|candidate| candidate.container.as_deref() == source_ns)
+                .cloned()
+                .collect();
+            if in_ns.is_empty() {
+                return ResolvedCall {
+                    path: ResolutionPath::NoCandidates,
+                    targets: Vec::new(),
+                };
+            }
+            let same_file: Vec<SymbolCandidate> = in_ns
+                .iter()
+                .filter(|candidate| candidate.file_path == call.source_file)
+                .take(8)
+                .cloned()
+                .collect();
+            if !same_file.is_empty() {
+                return ResolvedCall {
+                    path: ResolutionPath::SameFileBare,
+                    targets: same_file,
+                };
+            }
+            let path = if in_ns.len() == 1 {
+                ResolutionPath::NameUnique
+            } else {
+                ResolutionPath::NameAmbiguous
+            };
+            ResolvedCall {
+                path,
+                targets: in_ns.into_iter().take(8).collect(),
+            }
+        }
+        CallKind::Scoped => {
+            let Some(qualifier) = call.qualifier.as_deref() else {
+                return ResolvedCall {
+                    path: ResolutionPath::UnresolvedQualified,
+                    targets: Vec::new(),
+                };
+            };
+            let relative: Vec<SymbolCandidate> = match source_ns {
+                Some(ns) => candidates
+                    .iter()
+                    .filter(|candidate| {
+                        candidate
+                            .container
+                            .as_deref()
+                            .and_then(|c| c.strip_prefix(ns))
+                            .and_then(|rest| rest.strip_prefix('.'))
+                            == Some(qualifier)
+                    })
+                    .cloned()
+                    .collect(),
+                None => Vec::new(),
+            };
+            let tier = if !relative.is_empty() {
+                relative
+            } else {
+                candidates
+                    .iter()
+                    .filter(|candidate| candidate.container.as_deref() == Some(qualifier))
+                    .cloned()
+                    .collect()
+            };
+            if tier.is_empty() {
+                return ResolvedCall {
+                    path: ResolutionPath::UnresolvedQualified,
+                    targets: Vec::new(),
+                };
+            }
+            let same_file: Vec<SymbolCandidate> = tier
+                .iter()
+                .filter(|candidate| candidate.file_path == call.source_file)
+                .take(8)
+                .cloned()
+                .collect();
+            if !same_file.is_empty() {
+                return ResolvedCall {
+                    path: ResolutionPath::SameFileQualified,
+                    targets: same_file,
+                };
+            }
+            let path = if tier.len() == 1 {
+                ResolutionPath::NameUnique
+            } else {
+                ResolutionPath::NameAmbiguous
+            };
+            ResolvedCall {
+                path,
+                targets: tier.into_iter().take(8).collect(),
+            }
+        }
+        CallKind::Member => ResolvedCall {
+            path: ResolutionPath::UnresolvedQualified,
+            targets: Vec::new(),
+        },
     }
 }
 
