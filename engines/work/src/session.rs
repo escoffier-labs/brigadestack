@@ -663,8 +663,12 @@ pub fn end_session(workspace: &Workspace, args: EndSessionArgs) -> Result<EndedS
     }
 
     let session_json = session_dir.join("session.json");
-    write_json(&session_json, &payload)
-        .map_err(|err| WorkError::io("write", &session_json, &err))?;
+    if let Err(err) = write_json(&session_json, &payload) {
+        if let Some(ref handoff_path) = handoff_written {
+            let _ = fs::remove_file(handoff_path);
+        }
+        return Err(WorkError::io("write", &session_json, &err));
+    }
     let md_text = render_session_markdown("Brigade Work Session End", &payload, "end");
     write_text_atomic(&end_md, &md_text).map_err(|err| WorkError::io("write", &end_md, &err))?;
 
