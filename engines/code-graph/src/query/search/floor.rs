@@ -105,8 +105,8 @@ const PATH_NOISE: &[&str] = &[
 /// Extensions that make a task token a file reference rather than a dotted name.
 #[rustfmt::skip]
 const FILE_EXTENSIONS: &[&str] = &[
-    "adoc", "astro", "bash", "c", "cc", "cjs", "cpp", "cs", "css", "fish", "go", "h", "hpp",
-    "html", "java", "js", "json", "jsx", "kt", "kts", "md", "mjs", "php", "py", "pyi", "rb",
+    "adoc", "astro", "bash", "blood", "c", "cc", "cjs", "cpp", "cs", "css", "fish", "go", "h",
+    "hpp", "html", "java", "js", "json", "jsx", "kt", "kts", "md", "mjs", "php", "py", "pyi", "rb",
     "rs", "rst", "scala", "sh", "sql", "svelte", "swift", "toml", "ts", "tsx", "txt", "vue",
     "yaml", "yml", "zsh",
 ];

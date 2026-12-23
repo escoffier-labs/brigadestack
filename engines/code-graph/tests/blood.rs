@@ -1,0 +1,302 @@
+//! Blood package indexing, cross-file resolution, query, and doctor coverage.
+
+use std::fs;
+use std::path::Path;
+
+use brigade_code_graph::model::Direction;
+use brigade_code_graph::query::{
+    affected, doctor, graph_edges, impact_edges, outline, search_symbols, stats,
+};
+use brigade_code_graph::store::{init_schema, open_db, sync_repo};
+
+fn write(path: impl AsRef<Path>, content: &str) {
+    let path = path.as_ref();
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).unwrap();
+    }
+    fs::write(path, content).unwrap();
+}
+
+fn blood_workspace() -> (tempfile::TempDir, rusqlite::Connection) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+
+    write(
+        root.join("package.blood"),
+        r#"Package {
+    name: "shop-demo"
+    src: "src"
+    entry: "shop.app.main"
+    deps: [
+        Dep { name: "http", caps: [.Net] }
+    ]
+}
+"#,
+    );
+
+    write(
+        root.join("src/cart.blood"),
+        r#"namespace shop.cart
+
+@derive(Copy, Eq)
+pub struct Line {
+    sku: str
+    qty: u64 = 1
+}
+
+linear struct Receipt {
+    total: u64
+}
+
+pub enum Status {
+    Open
+    Paid { at: u64 }
+}
+
+pub const MAX_LINES: u64 = 100
+
+pub fn add(a: u64, b: u64) -> u64 {
+    a + b
+}
+
+pub fn Line.total(l: Line) -> u64 {
+    add(l.qty, 1)
+}
+"#,
+    );
+
+    write(
+        root.join("src/greeter.blood"),
+        r#"namespace shop.greeter
+
+pub service Greeter default Greeter.Plain {
+    fn greet(name: str) -> str;
+}
+
+pub layer Greeter.Plain: Greeter {
+    fn greet(name: str) -> str {
+        format_name(name)
+    }
+}
+
+pub bundle Quiet = { Greeter.Plain }
+
+priv fn format_name(name: str) -> str {
+    "hi $name"
+}
+"#,
+    );
+
+    write(
+        root.join("src/app.blood"),
+        r#"namespace shop.app
+
+pub fn summarize(item: shop.cart.Line, xs: Vec<u64>) -> str {
+    let kept = xs.filter { x => x > 0 }
+    let amount = shop.cart.add(
+        shop.cart.Line.total(item),
+        kept.len(),
+    )
+    let greeting = shop.greeter.Greeter.greet("buyer")
+    let now = std.sys.Clock.now()
+    "$greeting: ${amount} at $now"
+}
+
+pub fn main() -> u8 {
+    let item = shop.cart.Line { sku: "book", qty: 2 }
+    let _ = summarize(item, [])
+    0
+}
+"#,
+    );
+
+    write(
+        root.join("src/cart_tests.blood"),
+        r#"namespace shop.cart
+
+test "line total calls add" {
+    let item = Line { sku: "pen", qty: 4 }
+    assert Line.total(item) == 5
+}
+"#,
+    );
+
+    // Sibling Rust file with a same-named `add` to verify language-family isolation.
+    write(
+        root.join("native/math.rs"),
+        r#"pub fn add(a: u64, b: u64) -> u64 {
+    a + b
+}
+"#,
+    );
+
+    let conn = open_db(&root.join("code-graph.db")).unwrap();
+    init_schema(&conn).unwrap();
+    sync_repo(&conn, root).unwrap();
+    (dir, conn)
+}
+
+#[test]
+fn blood_files_are_indexed_searched_outlined_and_reported_in_stats_and_doctor() {
+    let (dir, conn) = blood_workspace();
+
+    let report = stats(&conn).unwrap();
+    assert_eq!(report.language_files.get("blood").copied(), Some(5));
+    assert_eq!(report.language_files.get("rust").copied(), Some(1));
+    assert!(report.imports >= 1, "expected package.blood dep import");
+
+    let hits = search_symbols(&conn, "Greeter", 20).unwrap();
+    assert!(
+        hits.iter()
+            .any(|h| h.qualified_name == "shop.greeter.Greeter"),
+        "expected Greeter service in search hits: {hits:?}"
+    );
+
+    let cart_outline = outline(&conn, "src/cart.blood").unwrap();
+    let kinds_and_names: Vec<(&str, &str)> = cart_outline
+        .iter()
+        .map(|row| (row.symbol.kind.as_str(), row.symbol.qualified_name.as_str()))
+        .collect();
+    assert!(kinds_and_names.contains(&("struct", "shop.cart.Line")));
+    assert!(kinds_and_names.contains(&("struct", "shop.cart.Receipt")));
+    assert!(kinds_and_names.contains(&("enum", "shop.cart.Status")));
+    assert!(kinds_and_names.contains(&("const", "shop.cart.MAX_LINES")));
+    assert!(kinds_and_names.contains(&("function", "shop.cart.add")));
+    assert!(kinds_and_names.contains(&("method", "shop.cart.Line.total")));
+
+    let doc = doctor(&conn, dir.path(), &dir.path().join("code-graph.db")).unwrap();
+    assert_eq!(doc.verdict, "FRESH");
+    assert_eq!(doc.parse_errors.count, 0);
+    let cov = doc
+        .coverage
+        .get("blood")
+        .expect("blood language coverage in doctor");
+    assert_eq!(cov.files, 5);
+    assert!(cov.symbols >= 12);
+    assert!(cov.resolved_call_sites >= 5);
+    assert!(cov.cross_file_edges >= 4);
+}
+
+#[test]
+fn blood_cross_file_calls_resolve_and_never_cross_language_families() {
+    let (_dir, conn) = blood_workspace();
+
+    // `shop.app.summarize` -> `shop.cart.add` (cross-file namespace-qualified call)
+    let add_callers = graph_edges(&conn, "shop.cart.add", Direction::Incoming).unwrap();
+    assert!(
+        add_callers
+            .iter()
+            .any(|e| e.source_file == "src/app.blood" && e.source == "shop.app.summarize"),
+        "expected summarize -> shop.cart.add edge: {add_callers:?}"
+    );
+
+    // `shop.app.summarize` -> `shop.cart.Line.total`
+    let total_callers = graph_edges(&conn, "shop.cart.Line.total", Direction::Incoming).unwrap();
+    assert!(
+        total_callers
+            .iter()
+            .any(|e| e.source_file == "src/app.blood"),
+        "expected app -> Line.total edge: {total_callers:?}"
+    );
+    assert!(
+        total_callers
+            .iter()
+            .any(|e| e.source_file == "src/cart_tests.blood"),
+        "expected cart_tests -> Line.total edge: {total_callers:?}"
+    );
+
+    // `shop.app.summarize` -> `shop.greeter.Greeter.greet`
+    let greet_callers =
+        graph_edges(&conn, "shop.greeter.Greeter.greet", Direction::Incoming).unwrap();
+    assert!(
+        greet_callers
+            .iter()
+            .any(|e| e.source_file == "src/app.blood"),
+        "expected app -> Greeter.greet edge: {greet_callers:?}"
+    );
+
+    // `package.blood` entry -> `shop.app.main`
+    let main_callers = graph_edges(&conn, "shop.app.main", Direction::Incoming).unwrap();
+    assert!(
+        main_callers
+            .iter()
+            .any(|e| e.source_file == "package.blood"),
+        "expected package.blood -> shop.app.main edge: {main_callers:?}"
+    );
+
+    // Rust `native/math.rs::add` must have zero callers from Blood.
+    let rust_add_callers = graph_edges(&conn, "native/math.rs::add", Direction::Incoming).unwrap();
+    assert!(
+        rust_add_callers.is_empty(),
+        "Blood call must not resolve across language families into Rust: {rust_add_callers:?}"
+    );
+
+    // Unresolved stdlib call `std.sys.Clock.now()` must not fabricate an edge.
+    let summarize_callees = graph_edges(&conn, "shop.app.summarize", Direction::Outgoing).unwrap();
+    assert!(
+        summarize_callees.iter().all(|e| e.target != "now"),
+        "stdlib call should remain unresolved: {summarize_callees:?}"
+    );
+}
+
+#[test]
+fn blood_affected_and_impact_attribute_blood_tests_and_downstream_files() {
+    let (_dir, conn) = blood_workspace();
+
+    let report = affected(&conn, &["src/cart.blood".to_string()], 3).unwrap();
+    assert!(report.missing_files.is_empty());
+    assert!(
+        report
+            .affected_tests
+            .iter()
+            .any(|f| f.file_path == "src/cart_tests.blood"),
+        "expected src/cart_tests.blood in affected_tests: {report:?}"
+    );
+    assert!(
+        report
+            .impacted_files
+            .iter()
+            .any(|f| f.file_path == "src/app.blood"),
+        "expected src/app.blood in impacted_files: {report:?}"
+    );
+
+    let impact = impact_edges(&conn, "shop.cart.add", 2).unwrap();
+    assert!(
+        impact.iter().any(|e| e.source_file == "src/app.blood"),
+        "expected impact(shop.cart.add) to include src/app.blood: {impact:?}"
+    );
+}
+
+#[test]
+fn malformed_blood_file_is_recovered_and_flagged_in_doctor_parse_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+
+    write(
+        root.join("src/broken.blood"),
+        r#"namespace broken
+
+/* forbidden block comment */
+pub fn truncated(x: u64
+
+pub fn surviving() -> u64 {
+    42
+}
+"#,
+    );
+
+    let conn = open_db(&root.join("code-graph.db")).unwrap();
+    init_schema(&conn).unwrap();
+    sync_repo(&conn, root).unwrap();
+
+    let items = outline(&conn, "src/broken.blood").unwrap();
+    assert!(
+        items.iter().any(|row| row.symbol.name == "surviving"),
+        "expected surviving symbol after malformed decl: {items:?}"
+    );
+
+    let doc = doctor(&conn, dir.path(), &dir.path().join("code-graph.db")).unwrap();
+    assert_eq!(doc.verdict, "FRESH");
+    assert_eq!(doc.parse_errors.count, 1);
+    assert_eq!(doc.parse_errors.sample, vec!["src/broken.blood"]);
+}

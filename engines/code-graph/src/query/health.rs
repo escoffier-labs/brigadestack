@@ -171,7 +171,10 @@ fn classify_dead_code_candidate(
     if has_import {
         return ("low", "import evidence references this symbol name");
     }
-    if !matches!(language, "python" | "typescript" | "rust" | "go" | "astro") {
+    if !matches!(
+        language,
+        "python" | "typescript" | "rust" | "go" | "astro" | "blood"
+    ) {
         return (
             "low",
             "source language has no private/local visibility rule",
@@ -197,6 +200,7 @@ fn is_public_or_exported(language: &str, name: &str, signature: &str) -> bool {
         "typescript" | "astro" => signature.starts_with("export "),
         "rust" => signature.starts_with("pub ") || signature.starts_with("pub("),
         "go" => name.chars().next().is_some_and(char::is_uppercase),
+        "blood" => !signature.starts_with("priv "),
         _ => true,
     }
 }

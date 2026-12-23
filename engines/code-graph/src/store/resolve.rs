@@ -717,6 +717,37 @@ pub(crate) fn resolve_call_explained(
         };
     }
 
+    if call.source_file.ends_with(".blood") && call.kind == CallKind::Scoped {
+        if let Some(qualifier) = call.qualifier.as_deref() {
+            let source_container = source_index
+                .get(&call.source_id)
+                .and_then(|source| source.container.as_deref());
+            let matched: Vec<SymbolCandidate> = candidates
+                .iter()
+                .filter(|candidate| {
+                    blood_container_matches_qualifier(
+                        candidate.container.as_deref(),
+                        qualifier,
+                        source_container,
+                    )
+                })
+                .take(8)
+                .cloned()
+                .collect();
+            if !matched.is_empty() {
+                let path = if matched.len() == 1 {
+                    ResolutionPath::NameUnique
+                } else {
+                    ResolutionPath::NameAmbiguous
+                };
+                return ResolvedCall {
+                    path,
+                    targets: matched,
+                };
+            }
+        }
+    }
+
     if call.kind != CallKind::Bare {
         return ResolvedCall {
             path: ResolutionPath::UnresolvedQualified,
@@ -748,8 +779,49 @@ fn language_family(path: &str) -> Option<&'static str> {
         "js" | "jsx" | "ts" | "tsx" | "astro" => Some("js/ts"),
         "rs" => Some("rust"),
         "go" => Some("go"),
+        "blood" => Some("blood"),
         _ => None,
     }
+}
+
+/// Match a Blood dotted call qualifier (`shop.cart`, `Line`, `shop.cart.Line`)
+/// against a candidate symbol's container, honoring the caller's active
+/// namespace prefix when resolving relative type/service qualifiers.
+fn blood_container_matches_qualifier(
+    container: Option<&str>,
+    qualifier: &str,
+    source_container: Option<&str>,
+) -> bool {
+    let Some(container) = container else {
+        return false;
+    };
+    if container == qualifier {
+        return true;
+    }
+    let Some(src) = source_container else {
+        return false;
+    };
+    // Leading lowercase dotted segments of `source_container` form the active
+    // Blood namespace (e.g. `shop.cart` from `shop.cart` or `shop.cart.Order`).
+    let mut ns_end = 0;
+    for part in src.split('.') {
+        if part.chars().next().is_some_and(char::is_lowercase) {
+            if ns_end > 0 {
+                ns_end += 1;
+            }
+            ns_end += part.len();
+        } else {
+            break;
+        }
+    }
+    if ns_end == 0 {
+        return false;
+    }
+    let ns = &src[..ns_end];
+    container
+        .strip_prefix(ns)
+        .and_then(|rest| rest.strip_prefix('.'))
+        == Some(qualifier)
 }
 
 fn resolve_same_file_call(
@@ -770,9 +842,20 @@ fn resolve_same_file_call(
         CallKind::Bare => Some(same_file),
         CallKind::Scoped => {
             let qualifier = call.qualifier.as_deref()?;
+            let source_container = source_index
+                .get(&call.source_id)
+                .and_then(|source| source.container.as_deref());
             let scoped: Vec<SymbolCandidate> = same_file
                 .into_iter()
-                .filter(|candidate| candidate.container.as_deref() == Some(qualifier))
+                .filter(|candidate| {
+                    candidate.container.as_deref() == Some(qualifier)
+                        || (call.source_file.ends_with(".blood")
+                            && blood_container_matches_qualifier(
+                                candidate.container.as_deref(),
+                                qualifier,
+                                source_container,
+                            ))
+                })
                 .collect();
             Some(scoped)
         }

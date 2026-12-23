@@ -1,0 +1,45 @@
+namespace demo.service
+
+@derive(Copy, Eq)
+pub struct Line {
+    sku: str
+    qty: u64 = 1
+}
+
+pub enum Status {
+    Open
+    Paid { at: u64 }
+}
+
+pub service Greeter default Greeter.Plain {
+    fn greet(name: str) -> str;
+}
+
+pub layer Greeter.Plain: Greeter {
+    fn greet(name: str) -> str {
+        format_greeting(name)
+    }
+}
+
+pub bundle Quiet = { Greeter.Plain }
+
+priv fn format_greeting(name: str) -> str {
+    "hello $name"
+}
+
+pub fn Line.total(l: Line) -> u64 {
+    l.qty * 2
+}
+
+pub fn run(line: Line) -> str {
+    let amount = Line.total(line)
+    let msg = Greeter.greet("world")
+    "$msg ($amount)"
+}
+
+test "greeter runs" {
+    provide { Quiet } {
+        let item = Line { sku: "a", qty: 3 }
+        assert run(item) == "hello world (6)"
+    }
+}

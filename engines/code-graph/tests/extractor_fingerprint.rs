@@ -46,6 +46,7 @@ const LANGUAGES: &[(Lang, &[&str])] = &[
     (Lang::Astro, &["fingerprint/astro/Page.astro"]),
     (Lang::Rust, &["fingerprint/rust/service.rs"]),
     (Lang::Go, &["fingerprint/go/service.go"]),
+    (Lang::Blood, &["fingerprint/blood/service.blood"]),
 ];
 
 fn fixtures_root() -> PathBuf {

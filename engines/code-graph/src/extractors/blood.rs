@@ -1,0 +1,2472 @@
+//! Blood extractor: pure-Rust lexer and structural parser for `.blood` source
+//! files and `package.blood` / `workspace.blood` manifests (Blood v0.0.19).
+//!
+//! No external `blood` binary or extra tree-sitter crate is required, so
+//! indexing stays deterministic, network-free, and compatible with the locked
+//! workspace `Cargo.lock`.
+
+use std::collections::{HashMap, HashSet};
+
+use anyhow::Result;
+
+use crate::extractors::common::{cap_signature, hex_hash, symbol_id};
+use crate::model::{CallKind, FileGraph, Import, PendingCall, Symbol};
+
+/// Bump when Blood extraction output can change for the same file content.
+pub const EXTRACTOR_FINGERPRINT: &str = "blood-extractor-v1";
+
+/// Blood keywords that can precede `(` or `{` and are never call targets.
+const BLOOD_KEYWORDS: &[&str] = &[
+    "all",
+    "as",
+    "assert",
+    "break",
+    "bundle",
+    "catch",
+    "const",
+    "continue",
+    "default",
+    "defer",
+    "dyn",
+    "else",
+    "ensures",
+    "enum",
+    "errdefer",
+    "extern",
+    "fail",
+    "fails",
+    "false",
+    "fn",
+    "for",
+    "fork",
+    "from",
+    "if",
+    "impl",
+    "in",
+    "is",
+    "layer",
+    "let",
+    "linear",
+    "loop",
+    "match",
+    "move",
+    "mut",
+    "namespace",
+    "needs",
+    "priv",
+    "prop",
+    "provide",
+    "pub",
+    "race",
+    "requires",
+    "return",
+    "scope",
+    "service",
+    "shareable",
+    "struct",
+    "test",
+    "trait",
+    "true",
+    "try",
+    "type",
+    "view",
+    "where",
+    "while",
+    "with_timeout",
+];
+
+/// Blood built-in callables that never resolve to a project symbol.
+const BLOOD_SKIP: &[&str] = &["dbg"];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TokKind {
+    Ident(String),
+    StringLit(String),
+    Number,
+    LParen,
+    RParen,
+    LBrace,
+    RBrace,
+    LBracket,
+    RBracket,
+    LAngle,
+    RAngle,
+    Dot,
+    DotDot,
+    Comma,
+    Colon,
+    Semi,
+    Eq,
+    Arrow,
+    FatArrow,
+    At,
+    Other,
+}
+
+#[derive(Debug, Clone)]
+struct Token {
+    kind: TokKind,
+    line: usize,
+}
+
+impl Token {
+    fn is_ident(&self, expected: &str) -> bool {
+        matches!(&self.kind, TokKind::Ident(s) if s == expected)
+    }
+
+    fn as_ident(&self) -> Option<&str> {
+        match &self.kind {
+            TokKind::Ident(s) => Some(s.as_str()),
+            _ => None,
+        }
+    }
+}
+
+/// Extract symbols, package dependency imports, and pending calls from a Blood
+/// source file or manifest.
+pub fn extract_blood(path: &str, content: &str, content_hash: &str) -> Result<FileGraph> {
+    let mut parse_errors = false;
+    let tokens = lex_blood(content, 1, &mut parse_errors);
+    let lines: Vec<&str> = content.lines().collect();
+
+    let mut parser = BloodParser {
+        path,
+        content,
+        content_hash,
+        lines: &lines,
+        tokens: &tokens,
+        pos: 0,
+        parse_errors,
+        current_namespace: None,
+        occurrences: HashMap::new(),
+        symbols: Vec::new(),
+        imports: Vec::new(),
+        calls: Vec::new(),
+    };
+    parser.parse_file();
+
+    Ok(FileGraph {
+        path: path.to_string(),
+        language: String::new(),
+        hash: content_hash.to_string(),
+        size: 0,
+        modified_at: 0,
+        symbols: parser.symbols,
+        imports: parser.imports,
+        calls: parser.calls,
+        parse_errors: parser.parse_errors,
+        exports: None,
+        conditional_symbols: Vec::new(),
+        module_assignments: Vec::new(),
+    })
+}
+
+fn lex_blood(source: &str, start_line: usize, parse_errors: &mut bool) -> Vec<Token> {
+    let bytes = source.as_bytes();
+    let len = bytes.len();
+    let mut i = 0;
+    let mut line = start_line;
+    let mut tokens = Vec::new();
+
+    // Optional shebang on line 1.
+    if start_line == 1 && bytes.starts_with(b"#!") {
+        while i < len && bytes[i] != b'\n' {
+            i += 1;
+        }
+    }
+
+    while i < len {
+        let b = bytes[i];
+        match b {
+            b' ' | b'\t' | b'\r' => {
+                i += 1;
+            }
+            b'\n' => {
+                line += 1;
+                i += 1;
+            }
+            b'/' if i + 1 < len && bytes[i + 1] == b'/' => {
+                i += 2;
+                while i < len && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'/' if i + 1 < len && bytes[i + 1] == b'*' => {
+                // Blood explicitly refuses block comments (`/* */`).
+                *parse_errors = true;
+                i += 2;
+                while i + 1 < len && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                    if bytes[i] == b'\n' {
+                        line += 1;
+                    }
+                    i += 1;
+                }
+                if i + 1 < len {
+                    i += 2;
+                } else {
+                    i = len;
+                }
+            }
+            b'"' => {
+                if i + 2 < len && bytes[i + 1] == b'"' && bytes[i + 2] == b'"' {
+                    lex_block_string(source, &mut i, &mut line, &mut tokens, parse_errors);
+                } else {
+                    lex_regular_string(source, &mut i, &mut line, &mut tokens, parse_errors, true);
+                }
+            }
+            b'r' if i + 1 < len && bytes[i + 1] == b'#' && is_ident_start_at(bytes, i + 2) => {
+                // Raw identifier: `r#test`, `r#if`.
+                let tok_line = line;
+                i += 2;
+                let start = i;
+                while i < len && is_ident_continue(bytes[i]) {
+                    i += 1;
+                }
+                tokens.push(Token {
+                    kind: TokKind::Ident(source[start..i].to_string()),
+                    line: tok_line,
+                });
+            }
+            b'r' if is_raw_string_start(bytes, i) => {
+                lex_raw_string(source, &mut i, &mut line, &mut tokens, parse_errors);
+            }
+            b'b' if i + 1 < len && bytes[i + 1] == b'"' => {
+                i += 1;
+                lex_regular_string(source, &mut i, &mut line, &mut tokens, parse_errors, false);
+            }
+            b'\'' => {
+                let tok_line = line;
+                i += 1;
+                let mut closed = false;
+                while i < len {
+                    if bytes[i] == b'\\' && i + 1 < len {
+                        if bytes[i + 1] == b'\n' {
+                            line += 1;
+                        }
+                        i += 2;
+                    } else if bytes[i] == b'\'' {
+                        i += 1;
+                        closed = true;
+                        break;
+                    } else if bytes[i] == b'\n' {
+                        break;
+                    } else {
+                        i += 1;
+                    }
+                }
+                if !closed {
+                    *parse_errors = true;
+                }
+                tokens.push(Token {
+                    kind: TokKind::Number,
+                    line: tok_line,
+                });
+            }
+            b'0'..=b'9' => {
+                let tok_line = line;
+                i += 1;
+                while i < len {
+                    let ch = bytes[i];
+                    if ch.is_ascii_alphanumeric()
+                        || ch == b'_'
+                        || (ch == b'.' && i + 1 < len && bytes[i + 1].is_ascii_digit())
+                    {
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                }
+                tokens.push(Token {
+                    kind: TokKind::Number,
+                    line: tok_line,
+                });
+            }
+            _ if is_ident_start(b) => {
+                let tok_line = line;
+                let start = i;
+                i += 1;
+                while i < len && is_ident_continue(bytes[i]) {
+                    i += 1;
+                }
+                tokens.push(Token {
+                    kind: TokKind::Ident(source[start..i].to_string()),
+                    line: tok_line,
+                });
+            }
+            b'(' => {
+                tokens.push(Token {
+                    kind: TokKind::LParen,
+                    line,
+                });
+                i += 1;
+            }
+            b')' => {
+                tokens.push(Token {
+                    kind: TokKind::RParen,
+                    line,
+                });
+                i += 1;
+            }
+            b'{' => {
+                tokens.push(Token {
+                    kind: TokKind::LBrace,
+                    line,
+                });
+                i += 1;
+            }
+            b'}' => {
+                tokens.push(Token {
+                    kind: TokKind::RBrace,
+                    line,
+                });
+                i += 1;
+            }
+            b'[' => {
+                tokens.push(Token {
+                    kind: TokKind::LBracket,
+                    line,
+                });
+                i += 1;
+            }
+            b']' => {
+                tokens.push(Token {
+                    kind: TokKind::RBracket,
+                    line,
+                });
+                i += 1;
+            }
+            b'<' => {
+                if i + 1 < len && (bytes[i + 1] == b'=' || bytes[i + 1] == b'<') {
+                    tokens.push(Token {
+                        kind: TokKind::Other,
+                        line,
+                    });
+                    i += 2;
+                } else {
+                    tokens.push(Token {
+                        kind: TokKind::LAngle,
+                        line,
+                    });
+                    i += 1;
+                }
+            }
+            b'>' => {
+                if i + 1 < len && (bytes[i + 1] == b'=' || bytes[i + 1] == b'>') {
+                    tokens.push(Token {
+                        kind: TokKind::Other,
+                        line,
+                    });
+                    i += 2;
+                } else {
+                    tokens.push(Token {
+                        kind: TokKind::RAngle,
+                        line,
+                    });
+                    i += 1;
+                }
+            }
+            b'.' => {
+                if i + 1 < len && bytes[i + 1] == b'.' {
+                    tokens.push(Token {
+                        kind: TokKind::DotDot,
+                        line,
+                    });
+                    i += 2;
+                    if i < len && bytes[i] == b'=' {
+                        i += 1;
+                    }
+                } else {
+                    tokens.push(Token {
+                        kind: TokKind::Dot,
+                        line,
+                    });
+                    i += 1;
+                }
+            }
+            b',' => {
+                tokens.push(Token {
+                    kind: TokKind::Comma,
+                    line,
+                });
+                i += 1;
+            }
+            b':' => {
+                tokens.push(Token {
+                    kind: TokKind::Colon,
+                    line,
+                });
+                i += 1;
+            }
+            b';' => {
+                tokens.push(Token {
+                    kind: TokKind::Semi,
+                    line,
+                });
+                i += 1;
+            }
+            b'@' => {
+                tokens.push(Token {
+                    kind: TokKind::At,
+                    line,
+                });
+                i += 1;
+            }
+            b'-' if i + 1 < len && bytes[i + 1] == b'>' => {
+                tokens.push(Token {
+                    kind: TokKind::Arrow,
+                    line,
+                });
+                i += 2;
+            }
+            b'=' if i + 1 < len && bytes[i + 1] == b'>' => {
+                tokens.push(Token {
+                    kind: TokKind::FatArrow,
+                    line,
+                });
+                i += 2;
+            }
+            b'=' if i + 1 < len && bytes[i + 1] == b'=' => {
+                tokens.push(Token {
+                    kind: TokKind::Other,
+                    line,
+                });
+                i += 2;
+            }
+            b'=' => {
+                tokens.push(Token {
+                    kind: TokKind::Eq,
+                    line,
+                });
+                i += 1;
+            }
+            b'!' | b'?' | b'+' | b'-' | b'*' | b'/' | b'%' | b'&' | b'|' | b'^' | b'~' | b'$' => {
+                tokens.push(Token {
+                    kind: TokKind::Other,
+                    line,
+                });
+                i += 1;
+            }
+            _ => {
+                // Non-ASCII bytes in comments/strings are handled above; stray
+                // invalid characters in code mark a parse error.
+                *parse_errors = true;
+                i += 1;
+            }
+        }
+    }
+
+    tokens
+}
+
+fn is_ident_start(b: u8) -> bool {
+    b.is_ascii_alphabetic() || b == b'_'
+}
+
+fn is_ident_continue(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn is_ident_start_at(bytes: &[u8], idx: usize) -> bool {
+    idx < bytes.len() && is_ident_start(bytes[idx])
+}
+
+fn is_raw_string_start(bytes: &[u8], idx: usize) -> bool {
+    let mut j = idx + 1;
+    while j < bytes.len() && bytes[j] == b'#' {
+        j += 1;
+    }
+    j < bytes.len() && bytes[j] == b'"'
+}
+
+fn lex_raw_string(
+    source: &str,
+    i: &mut usize,
+    line: &mut usize,
+    tokens: &mut Vec<Token>,
+    parse_errors: &mut bool,
+) {
+    let bytes = source.as_bytes();
+    let tok_line = *line;
+    *i += 1; // skip 'r'
+    let mut hashes = 0usize;
+    while *i < bytes.len() && bytes[*i] == b'#' {
+        hashes += 1;
+        *i += 1;
+    }
+    *i += 1; // skip '"'
+    let content_start = *i;
+    let mut closed = false;
+    while *i < bytes.len() {
+        if bytes[*i] == b'\n' {
+            *line += 1;
+            *i += 1;
+        } else if bytes[*i] == b'"' {
+            let mut h = 0;
+            while h < hashes && *i + 1 + h < bytes.len() && bytes[*i + 1 + h] == b'#' {
+                h += 1;
+            }
+            if h == hashes {
+                let text = source[content_start..*i].to_string();
+                *i += 1 + hashes;
+                tokens.push(Token {
+                    kind: TokKind::StringLit(text),
+                    line: tok_line,
+                });
+                closed = true;
+                break;
+            }
+            *i += 1;
+        } else {
+            *i += 1;
+        }
+    }
+    if !closed {
+        *parse_errors = true;
+        tokens.push(Token {
+            kind: TokKind::StringLit(String::new()),
+            line: tok_line,
+        });
+    }
+}
+
+fn lex_regular_string(
+    source: &str,
+    i: &mut usize,
+    line: &mut usize,
+    tokens: &mut Vec<Token>,
+    parse_errors: &mut bool,
+    allow_interpolation: bool,
+) {
+    let bytes = source.as_bytes();
+    let tok_line = *line;
+    *i += 1; // skip '"'
+    let content_start = *i;
+    let mut interp_tokens: Vec<Token> = Vec::new();
+    let mut closed = false;
+
+    while *i < bytes.len() {
+        let b = bytes[*i];
+        if b == b'\\' && *i + 1 < bytes.len() {
+            if bytes[*i + 1] == b'\n' {
+                *line += 1;
+            }
+            *i += 2;
+        } else if allow_interpolation && b == b'$' && *i + 1 < bytes.len() && bytes[*i + 1] == b'$'
+        {
+            *i += 2;
+        } else if allow_interpolation && b == b'$' && *i + 1 < bytes.len() && bytes[*i + 1] == b'{'
+        {
+            let expr_line = *line;
+            *i += 2;
+            let expr_start = *i;
+            let expr_end = scan_interpolation_end(bytes, i, line, parse_errors);
+            let sub = lex_blood(&source[expr_start..expr_end], expr_line, parse_errors);
+            if !sub.is_empty() {
+                interp_tokens.push(Token {
+                    kind: TokKind::Other,
+                    line: expr_line,
+                });
+                interp_tokens.extend(sub);
+                interp_tokens.push(Token {
+                    kind: TokKind::Other,
+                    line: *line,
+                });
+            }
+        } else if b == b'"' {
+            let text = source[content_start..*i].to_string();
+            *i += 1;
+            tokens.push(Token {
+                kind: TokKind::StringLit(text),
+                line: tok_line,
+            });
+            closed = true;
+            break;
+        } else if b == b'\n' {
+            // Regular single-line string cannot span an unescaped newline.
+            break;
+        } else {
+            *i += 1;
+        }
+    }
+
+    if !closed {
+        *parse_errors = true;
+        tokens.push(Token {
+            kind: TokKind::StringLit(String::new()),
+            line: tok_line,
+        });
+    }
+    tokens.extend(interp_tokens);
+}
+
+fn lex_block_string(
+    source: &str,
+    i: &mut usize,
+    line: &mut usize,
+    tokens: &mut Vec<Token>,
+    parse_errors: &mut bool,
+) {
+    let bytes = source.as_bytes();
+    let tok_line = *line;
+    *i += 3; // skip `"""`
+    let content_start = *i;
+    let mut interp_tokens: Vec<Token> = Vec::new();
+    let mut closed = false;
+
+    while *i < bytes.len() {
+        let b = bytes[*i];
+        if b == b'\\' && *i + 1 < bytes.len() {
+            if bytes[*i + 1] == b'\n' {
+                *line += 1;
+            }
+            *i += 2;
+        } else if b == b'$' && *i + 1 < bytes.len() && bytes[*i + 1] == b'$' {
+            *i += 2;
+        } else if b == b'$' && *i + 1 < bytes.len() && bytes[*i + 1] == b'{' {
+            let expr_line = *line;
+            *i += 2;
+            let expr_start = *i;
+            let expr_end = scan_interpolation_end(bytes, i, line, parse_errors);
+            let sub = lex_blood(&source[expr_start..expr_end], expr_line, parse_errors);
+            if !sub.is_empty() {
+                interp_tokens.push(Token {
+                    kind: TokKind::Other,
+                    line: expr_line,
+                });
+                interp_tokens.extend(sub);
+                interp_tokens.push(Token {
+                    kind: TokKind::Other,
+                    line: *line,
+                });
+            }
+        } else if b == b'"'
+            && *i + 2 < bytes.len()
+            && bytes[*i + 1] == b'"'
+            && bytes[*i + 2] == b'"'
+        {
+            let text = source[content_start..*i].to_string();
+            *i += 3;
+            tokens.push(Token {
+                kind: TokKind::StringLit(text),
+                line: tok_line,
+            });
+            closed = true;
+            break;
+        } else {
+            if b == b'\n' {
+                *line += 1;
+            }
+            *i += 1;
+        }
+    }
+
+    if !closed {
+        *parse_errors = true;
+        tokens.push(Token {
+            kind: TokKind::StringLit(String::new()),
+            line: tok_line,
+        });
+    }
+    tokens.extend(interp_tokens);
+}
+
+fn scan_interpolation_end(
+    bytes: &[u8],
+    i: &mut usize,
+    line: &mut usize,
+    parse_errors: &mut bool,
+) -> usize {
+    let mut depth = 1usize;
+    while *i < bytes.len() && depth > 0 {
+        match bytes[*i] {
+            b'{' => {
+                depth += 1;
+                *i += 1;
+            }
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    let end = *i;
+                    *i += 1;
+                    return end;
+                }
+                *i += 1;
+            }
+            b'"' => {
+                *i += 1;
+                while *i < bytes.len() {
+                    if bytes[*i] == b'\\' && *i + 1 < bytes.len() {
+                        *i += 2;
+                    } else if bytes[*i] == b'"' {
+                        *i += 1;
+                        break;
+                    } else if bytes[*i] == b'\n' {
+                        *line += 1;
+                        *i += 1;
+                        break;
+                    } else {
+                        *i += 1;
+                    }
+                }
+            }
+            b'\n' => {
+                *line += 1;
+                *i += 1;
+            }
+            _ => {
+                *i += 1;
+            }
+        }
+    }
+    *parse_errors = true;
+    *i
+}
+
+struct BloodParser<'a> {
+    path: &'a str,
+    content: &'a str,
+    content_hash: &'a str,
+    lines: &'a [&'a str],
+    tokens: &'a [Token],
+    pos: usize,
+    parse_errors: bool,
+    current_namespace: Option<String>,
+    occurrences: HashMap<String, usize>,
+    symbols: Vec<Symbol>,
+    imports: Vec<Import>,
+    calls: Vec<PendingCall>,
+}
+
+impl<'a> BloodParser<'a> {
+    fn peek(&self) -> Option<&'a Token> {
+        self.tokens.get(self.pos)
+    }
+
+    fn peek_at(&self, offset: usize) -> Option<&'a Token> {
+        self.tokens.get(self.pos + offset)
+    }
+
+    fn is_eof(&self) -> bool {
+        self.pos >= self.tokens.len()
+    }
+
+    fn parse_file(&mut self) {
+        if self.is_eof() {
+            return;
+        }
+        // Package / Workspace manifest (`package.blood` / `workspace.blood`).
+        if let Some(first) = self.peek() {
+            if (first.is_ident("Package") || first.is_ident("Workspace"))
+                && self
+                    .peek_at(1)
+                    .is_some_and(|tok| tok.kind == TokKind::LBrace)
+            {
+                self.parse_manifest();
+                return;
+            }
+        }
+
+        while !self.is_eof() {
+            let before = self.pos;
+            self.parse_top_level_item();
+            if self.pos == before {
+                self.parse_errors = true;
+                self.pos += 1;
+            }
+        }
+    }
+
+    fn parse_manifest(&mut self) {
+        let kw_tok = &self.tokens[self.pos];
+        let manifest_kind = kw_tok.as_ident().unwrap_or("Package");
+        let start_line = kw_tok.line;
+        let sig_line = start_line;
+        self.pos += 1; // skip Package / Workspace
+
+        let block_start = self.pos;
+        let Some(block_end) = self.find_matching_brace(block_start) else {
+            self.parse_errors = true;
+            self.pos = self.tokens.len();
+            return;
+        };
+        let end_line = self.tokens[block_end].line;
+
+        let mut pkg_name: Option<String> = None;
+        let mut entry: Option<(String, usize)> = None;
+
+        // Scan top-level fields inside `Package { ... }` or `Workspace { ... }`.
+        let mut i = block_start + 1;
+        while i < block_end {
+            if let Some(field_name) = self.tokens[i].as_ident() {
+                if i + 2 < block_end && self.tokens[i + 1].kind == TokKind::Colon {
+                    match field_name {
+                        "name" => {
+                            if let TokKind::StringLit(ref s) = self.tokens[i + 2].kind {
+                                pkg_name = Some(s.clone());
+                            }
+                            i += 3;
+                            continue;
+                        }
+                        "entry" => {
+                            if let TokKind::StringLit(ref s) = self.tokens[i + 2].kind {
+                                entry = Some((s.clone(), self.tokens[i + 2].line));
+                            }
+                            i += 3;
+                            continue;
+                        }
+                        "deps" if self.tokens[i + 2].kind == TokKind::LBracket => {
+                            if let Some(bracket_end) = self.find_matching_bracket(i + 2) {
+                                self.extract_manifest_deps(i + 3, bracket_end);
+                                i = bracket_end + 1;
+                                continue;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            i += 1;
+        }
+
+        let name = pkg_name.unwrap_or_else(|| manifest_kind.to_ascii_lowercase());
+        let pkg_id = self.push_symbol("package", &name, None, start_line, end_line, sig_line);
+
+        if let Some((entry_path, entry_line)) = entry {
+            let trimmed = entry_path.trim();
+            if !trimmed.is_empty() {
+                if let Some((qual, target)) = trimmed.rsplit_once('.') {
+                    self.calls.push(PendingCall {
+                        source_id: pkg_id,
+                        target_name: target.to_string(),
+                        qualifier: Some(qual.to_string()),
+                        kind: CallKind::Scoped,
+                        line: entry_line,
+                        source_file: self.path.to_string(),
+                    });
+                } else {
+                    self.calls.push(PendingCall {
+                        source_id: pkg_id,
+                        target_name: trimmed.to_string(),
+                        qualifier: None,
+                        kind: CallKind::Bare,
+                        line: entry_line,
+                        source_file: self.path.to_string(),
+                    });
+                }
+            }
+        }
+
+        self.pos = block_end + 1;
+    }
+
+    fn extract_manifest_deps(&mut self, start: usize, end: usize) {
+        let mut i = start;
+        while i < end {
+            if self.tokens[i].is_ident("Dep")
+                && i + 1 < end
+                && self.tokens[i + 1].kind == TokKind::LBrace
+            {
+                if let Some(dep_end) = self.find_matching_brace(i + 1) {
+                    let mut j = i + 2;
+                    while j + 2 < dep_end {
+                        if self.tokens[j].is_ident("name")
+                            && self.tokens[j + 1].kind == TokKind::Colon
+                        {
+                            if let TokKind::StringLit(ref dep_name) = self.tokens[j + 2].kind {
+                                if !dep_name.is_empty() {
+                                    self.imports.push(Import {
+                                        module: dep_name.clone(),
+                                        local_name: Some(dep_name.clone()),
+                                        imported_name: None,
+                                        alias: None,
+                                        line: self.tokens[j + 2].line,
+                                        module_scope: true,
+                                        conditional: false,
+                                    });
+                                }
+                            }
+                            break;
+                        }
+                        j += 1;
+                    }
+                    i = dep_end + 1;
+                    continue;
+                }
+            }
+            i += 1;
+        }
+    }
+
+    fn parse_top_level_item(&mut self) {
+        // Skip stray semicolons.
+        if self.peek().is_some_and(|tok| tok.kind == TokKind::Semi) {
+            self.pos += 1;
+            return;
+        }
+
+        let attr_start = self.skip_attributes();
+        let vis_start = self.skip_visibility();
+        let item_start = attr_start.or(vis_start);
+
+        let Some(tok) = self.peek() else {
+            return;
+        };
+
+        // Modifiers before `struct` / `enum` / `service`.
+        if tok.is_ident("linear") {
+            let start = item_start.unwrap_or(tok.line);
+            self.pos += 1;
+            if let Some(next) = self.peek() {
+                if next.is_ident("struct") {
+                    self.parse_block_type_item("struct", start, vis_start.unwrap_or(next.line));
+                    return;
+                }
+                if next.is_ident("enum") {
+                    self.parse_block_type_item("enum", start, vis_start.unwrap_or(next.line));
+                    return;
+                }
+            }
+            self.parse_errors = true;
+            return;
+        }
+
+        if tok.is_ident("shareable") || tok.is_ident("extern") {
+            let start = item_start.unwrap_or(tok.line);
+            let sig_line = vis_start.unwrap_or(tok.line);
+            while self
+                .peek()
+                .is_some_and(|t| t.is_ident("shareable") || t.is_ident("extern"))
+            {
+                self.pos += 1;
+            }
+            if self.peek().is_some_and(|t| t.is_ident("service")) {
+                self.parse_service_item(start, sig_line);
+                return;
+            }
+            self.parse_errors = true;
+            return;
+        }
+
+        let decl_line = tok.line;
+        let start_line = item_start.unwrap_or(decl_line);
+        let sig_line = vis_start.unwrap_or(decl_line);
+
+        match tok.as_ident() {
+            Some("namespace") => self.parse_namespace_item(),
+            Some("fn") => {
+                let ns = self.current_namespace.clone();
+                self.parse_fn_item(start_line, sig_line, ns.as_deref(), false);
+            }
+            Some("struct") => self.parse_block_type_item("struct", start_line, sig_line),
+            Some("enum") => self.parse_block_type_item("enum", start_line, sig_line),
+            Some("type") => self.parse_type_alias_item(start_line, sig_line),
+            Some("const") => {
+                let ns = self.current_namespace.clone();
+                self.parse_const_item(start_line, sig_line, ns.as_deref());
+            }
+            Some("service") => self.parse_service_item(start_line, sig_line),
+            Some("layer") => self.parse_layer_item(start_line, sig_line),
+            Some("bundle") => self.parse_bundle_item(start_line, sig_line),
+            Some("trait") => self.parse_trait_item(start_line, sig_line),
+            Some("impl") => self.parse_impl_item(),
+            Some("test") | Some("prop") => self.parse_test_item(start_line, sig_line),
+            _ => {
+                // Unexpected token at top level: mark parse error and recover.
+                self.parse_errors = true;
+                self.recover_to_next_item();
+            }
+        }
+    }
+
+    fn skip_attributes(&mut self) -> Option<usize> {
+        let mut first_line = None;
+        while self.peek().is_some_and(|tok| tok.kind == TokKind::At) {
+            let at_line = self.tokens[self.pos].line;
+            if first_line.is_none() {
+                first_line = Some(at_line);
+            }
+            self.pos += 1;
+            // Attribute path: `@derive` or `@cli.Command`.
+            let _ = self.parse_dotted_ident();
+            // Optional `(...)` argument list on the same line.
+            if self
+                .peek()
+                .is_some_and(|tok| tok.kind == TokKind::LParen && tok.line == at_line)
+            {
+                if let Some(close) = self.find_matching_paren(self.pos) {
+                    self.pos = close + 1;
+                } else {
+                    self.parse_errors = true;
+                    self.pos = self.tokens.len();
+                    break;
+                }
+            }
+        }
+        first_line
+    }
+
+    fn skip_visibility(&mut self) -> Option<usize> {
+        if let Some(tok) = self.peek() {
+            if tok.is_ident("pub") || tok.is_ident("priv") {
+                let line = tok.line;
+                self.pos += 1;
+                return Some(line);
+            }
+        }
+        None
+    }
+
+    fn parse_namespace_item(&mut self) {
+        self.pos += 1; // skip `namespace`
+        if let Some(ns) = self.parse_dotted_ident() {
+            self.current_namespace = Some(ns);
+        } else {
+            self.parse_errors = true;
+        }
+        if self.peek().is_some_and(|tok| tok.kind == TokKind::Semi) {
+            self.pos += 1;
+        }
+    }
+
+    fn parse_fn_item(
+        &mut self,
+        start_line: usize,
+        sig_line: usize,
+        enclosing_container: Option<&str>,
+        in_container_body: bool,
+    ) {
+        self.pos += 1; // skip `fn`
+        let Some(raw_name) = self.parse_dotted_ident() else {
+            self.parse_errors = true;
+            self.recover_to_next_item();
+            return;
+        };
+
+        // Optional generic type parameters `<T, U: Eq>`.
+        if self.peek().is_some_and(|tok| tok.kind == TokKind::LAngle) {
+            self.skip_angle_group();
+        }
+
+        // Parameter list `(...)`.
+        let mut locals = HashSet::new();
+        if self.peek().is_some_and(|tok| tok.kind == TokKind::LParen) {
+            if let Some(close) = self.find_matching_param_paren(self.pos) {
+                self.collect_param_names(self.pos + 1, close, &mut locals);
+                self.pos = close + 1;
+            } else {
+                self.parse_errors = true;
+                self.recover_to_next_item();
+                return;
+            }
+        } else {
+            self.parse_errors = true;
+        }
+
+        // Determine symbol kind, name, and container.
+        let (kind, name, container) = if let Some((owner, method_name)) = raw_name.rsplit_once('.')
+        {
+            (
+                "method",
+                method_name.to_string(),
+                join_container(enclosing_container, owner),
+            )
+        } else if in_container_body {
+            (
+                "method",
+                raw_name,
+                enclosing_container.map(ToString::to_string),
+            )
+        } else {
+            (
+                "function",
+                raw_name,
+                enclosing_container.map(ToString::to_string),
+            )
+        };
+
+        // Advance through return type and clauses (`needs { .. }`, `fails { .. }`,
+        // `where ...`, `requires ...`, `ensures ...`, `from ...`) until the
+        // body `{ ... }`, `= <expr>`, or `;` (trait/service signature).
+        let clause_start = self.pos;
+        let body_loc = self.advance_to_fn_body(in_container_body);
+
+        let (end_line, body_range) = match body_loc {
+            FnBody::Block(open_brace) => {
+                if let Some(close_brace) = self.find_matching_brace(open_brace) {
+                    let end = self.tokens[close_brace].line;
+                    self.pos = close_brace + 1;
+                    (end, Some((open_brace + 1, close_brace)))
+                } else {
+                    self.parse_errors = true;
+                    let end = self.tokens.last().map_or(sig_line, |t| t.line);
+                    self.pos = self.tokens.len();
+                    (end, Some((open_brace + 1, self.tokens.len())))
+                }
+            }
+            FnBody::Expr(eq_idx) => {
+                let expr_start = eq_idx + 1;
+                let expr_end = self.find_expr_item_end(expr_start, in_container_body);
+                let end = if expr_end > expr_start {
+                    self.tokens[expr_end - 1].line
+                } else {
+                    self.tokens[eq_idx].line
+                };
+                self.pos = expr_end;
+                if self.peek().is_some_and(|tok| tok.kind == TokKind::Semi) {
+                    self.pos += 1;
+                }
+                (end, Some((expr_start, expr_end)))
+            }
+            FnBody::SignatureOnly(end_idx) => {
+                let end = self
+                    .tokens
+                    .get(end_idx.saturating_sub(1))
+                    .map_or(sig_line, |t| t.line);
+                self.pos = end_idx;
+                (end, None)
+            }
+        };
+
+        let sym_id = self.push_symbol(
+            kind,
+            &name,
+            container.as_deref(),
+            start_line,
+            end_line,
+            sig_line,
+        );
+
+        // Scan any `requires`/`ensures` clauses for calls, then the body.
+        let clause_end = match body_loc {
+            FnBody::Block(b) | FnBody::Expr(b) | FnBody::SignatureOnly(b) => b,
+        };
+        if clause_end > clause_start {
+            self.scan_clause_calls(clause_start, clause_end, &sym_id, &locals);
+        }
+        if let Some((b_start, b_end)) = body_range {
+            self.scan_body_calls(b_start, b_end, &sym_id, &mut locals);
+        }
+    }
+
+    fn advance_to_fn_body(&mut self, in_container_body: bool) -> FnBody {
+        while !self.is_eof() {
+            let tok = &self.tokens[self.pos];
+            match tok.kind {
+                TokKind::Semi => {
+                    let next = self.pos + 1;
+                    return FnBody::SignatureOnly(next);
+                }
+                TokKind::Eq => {
+                    return FnBody::Expr(self.pos);
+                }
+                TokKind::LBrace => {
+                    // Skip `{ ... }` belonging to `needs { ... }`, `fails { ... }`,
+                    // `from { ... }`, or `ensures { r => ... }`.
+                    if self.pos > 0
+                        && self.tokens[self.pos - 1].as_ident().is_some_and(|prev| {
+                            matches!(prev, "needs" | "fails" | "from" | "ensures")
+                        })
+                    {
+                        if let Some(close) = self.find_matching_brace(self.pos) {
+                            self.pos = close + 1;
+                            continue;
+                        }
+                        self.parse_errors = true;
+                        self.pos = self.tokens.len();
+                        return FnBody::SignatureOnly(self.pos);
+                    }
+                    return FnBody::Block(self.pos);
+                }
+                TokKind::RBrace if in_container_body => {
+                    // End of enclosing service/trait block without semicolon.
+                    return FnBody::SignatureOnly(self.pos);
+                }
+                TokKind::LParen => {
+                    if let Some(close) = self.find_matching_paren(self.pos) {
+                        self.pos = close + 1;
+                    } else {
+                        self.parse_errors = true;
+                        self.pos = self.tokens.len();
+                        return FnBody::SignatureOnly(self.pos);
+                    }
+                }
+                TokKind::LBracket => {
+                    if let Some(close) = self.find_matching_bracket(self.pos) {
+                        self.pos = close + 1;
+                    } else {
+                        self.parse_errors = true;
+                        self.pos = self.tokens.len();
+                        return FnBody::SignatureOnly(self.pos);
+                    }
+                }
+                _ => {
+                    // In a trait or service, a signature without `;` ends when
+                    // the next item starts on a new line.
+                    if in_container_body
+                        && self.pos > 0
+                        && tok.line > self.tokens[self.pos - 1].line
+                        && is_member_start(tok)
+                    {
+                        return FnBody::SignatureOnly(self.pos);
+                    }
+                    if !in_container_body
+                        && self.pos > 0
+                        && tok.line > self.tokens[self.pos - 1].line
+                        && is_top_level_item_start(tok)
+                    {
+                        self.parse_errors = true;
+                        return FnBody::SignatureOnly(self.pos);
+                    }
+                    self.pos += 1;
+                }
+            }
+        }
+        if !in_container_body {
+            self.parse_errors = true;
+        }
+        FnBody::SignatureOnly(self.pos)
+    }
+
+    fn parse_block_type_item(&mut self, kind: &str, start_line: usize, sig_line: usize) {
+        self.pos += 1; // skip `struct` / `enum`
+        let Some(name) = self.parse_dotted_ident() else {
+            self.parse_errors = true;
+            self.recover_to_next_item();
+            return;
+        };
+        if self.peek().is_some_and(|tok| tok.kind == TokKind::LAngle) {
+            self.skip_angle_group();
+        }
+        let end_line = if self.peek().is_some_and(|tok| tok.kind == TokKind::LBrace) {
+            if let Some(close) = self.find_matching_brace(self.pos) {
+                let line = self.tokens[close].line;
+                self.pos = close + 1;
+                line
+            } else {
+                self.parse_errors = true;
+                let line = self.tokens.last().map_or(sig_line, |t| t.line);
+                self.pos = self.tokens.len();
+                line
+            }
+        } else {
+            self.parse_errors = true;
+            sig_line
+        };
+
+        let ns = self.current_namespace.clone();
+        self.push_symbol(kind, &name, ns.as_deref(), start_line, end_line, sig_line);
+    }
+
+    fn parse_type_alias_item(&mut self, start_line: usize, sig_line: usize) {
+        self.pos += 1; // skip `type`
+        let Some(name) = self.parse_dotted_ident() else {
+            self.parse_errors = true;
+            self.recover_to_next_item();
+            return;
+        };
+        let end_idx = self.find_expr_item_end(self.pos, false);
+        let end_line = if end_idx > self.pos {
+            self.tokens[end_idx - 1].line
+        } else {
+            sig_line
+        };
+        self.pos = end_idx;
+        if self.peek().is_some_and(|tok| tok.kind == TokKind::Semi) {
+            self.pos += 1;
+        }
+        let ns = self.current_namespace.clone();
+        self.push_symbol("type", &name, ns.as_deref(), start_line, end_line, sig_line);
+    }
+
+    fn parse_const_item(
+        &mut self,
+        start_line: usize,
+        sig_line: usize,
+        enclosing_container: Option<&str>,
+    ) {
+        self.pos += 1; // skip `const`
+        let Some(name) = self.parse_dotted_ident() else {
+            self.parse_errors = true;
+            self.recover_to_next_item();
+            return;
+        };
+        let mut eq_idx = None;
+        let scan_start = self.pos;
+        let end_idx = self.find_expr_item_end(scan_start, enclosing_container.is_some());
+        for (idx, tok) in self
+            .tokens
+            .iter()
+            .enumerate()
+            .take(end_idx)
+            .skip(scan_start)
+        {
+            if tok.kind == TokKind::Eq {
+                eq_idx = Some(idx);
+                break;
+            }
+        }
+        let end_line = if end_idx > scan_start {
+            self.tokens[end_idx - 1].line
+        } else {
+            sig_line
+        };
+        self.pos = end_idx;
+        if self.peek().is_some_and(|tok| tok.kind == TokKind::Semi) {
+            self.pos += 1;
+        }
+        let sym_id = self.push_symbol(
+            "const",
+            &name,
+            enclosing_container,
+            start_line,
+            end_line,
+            sig_line,
+        );
+        if let Some(eq) = eq_idx {
+            let mut locals = HashSet::new();
+            self.scan_body_calls(eq + 1, end_idx, &sym_id, &mut locals);
+        }
+    }
+
+    fn parse_service_item(&mut self, start_line: usize, sig_line: usize) {
+        self.pos += 1; // skip `service`
+        let Some(name) = self.parse_dotted_ident() else {
+            self.parse_errors = true;
+            self.recover_to_next_item();
+            return;
+        };
+        // Skip optional `<T>` and `default Greeter.Plain` until `{`.
+        while !self.is_eof() && self.tokens[self.pos].kind != TokKind::LBrace {
+            if self.pos > 0
+                && self.tokens[self.pos].line > self.tokens[self.pos - 1].line
+                && is_top_level_item_start(&self.tokens[self.pos])
+            {
+                self.parse_errors = true;
+                return;
+            }
+            self.pos += 1;
+        }
+        if self.is_eof() {
+            self.parse_errors = true;
+            return;
+        }
+        let open = self.pos;
+        let Some(close) = self.find_matching_brace(open) else {
+            self.parse_errors = true;
+            self.pos = self.tokens.len();
+            return;
+        };
+        let end_line = self.tokens[close].line;
+        let ns = self.current_namespace.clone();
+        let _svc_id = self.push_symbol(
+            "service",
+            &name,
+            ns.as_deref(),
+            start_line,
+            end_line,
+            sig_line,
+        );
+        let container = join_container(ns.as_deref(), &name);
+        self.parse_container_members(open + 1, close, container.as_deref(), None);
+        self.pos = close + 1;
+    }
+
+    fn parse_layer_item(&mut self, start_line: usize, sig_line: usize) {
+        self.pos += 1; // skip `layer`
+        let Some(name) = self.parse_dotted_ident() else {
+            self.parse_errors = true;
+            self.recover_to_next_item();
+            return;
+        };
+        let mut layer_locals = HashSet::new();
+        if self.peek().is_some_and(|tok| tok.kind == TokKind::LParen) {
+            if let Some(close) = self.find_matching_paren(self.pos) {
+                self.collect_param_names(self.pos + 1, close, &mut layer_locals);
+                self.pos = close + 1;
+            } else {
+                self.parse_errors = true;
+                self.pos = self.tokens.len();
+                return;
+            }
+        }
+
+        // `layer Alias = { ... }` bundle-alias form vs `layer L: S { ... }`.
+        if self.peek().is_some_and(|tok| tok.kind == TokKind::Eq) {
+            self.pos += 1;
+            let end_line = if self.peek().is_some_and(|tok| tok.kind == TokKind::LBrace) {
+                if let Some(close) = self.find_matching_brace(self.pos) {
+                    let line = self.tokens[close].line;
+                    self.pos = close + 1;
+                    line
+                } else {
+                    self.parse_errors = true;
+                    self.pos = self.tokens.len();
+                    sig_line
+                }
+            } else {
+                sig_line
+            };
+            if self.peek().is_some_and(|tok| tok.kind == TokKind::Semi) {
+                self.pos += 1;
+            }
+            let ns = self.current_namespace.clone();
+            self.push_symbol(
+                "layer",
+                &name,
+                ns.as_deref(),
+                start_line,
+                end_line,
+                sig_line,
+            );
+            return;
+        }
+
+        // Advance past `: Service, ... needs { .. } fails { .. }` to the layer body `{`.
+        while !self.is_eof() {
+            if self.tokens[self.pos].kind == TokKind::LBrace {
+                if self.pos > 0
+                    && self.tokens[self.pos - 1]
+                        .as_ident()
+                        .is_some_and(|prev| matches!(prev, "needs" | "fails"))
+                {
+                    if let Some(close) = self.find_matching_brace(self.pos) {
+                        self.pos = close + 1;
+                        continue;
+                    }
+                    self.parse_errors = true;
+                    self.pos = self.tokens.len();
+                    return;
+                }
+                break;
+            }
+            self.pos += 1;
+        }
+        if self.is_eof() {
+            self.parse_errors = true;
+            return;
+        }
+        let open = self.pos;
+        let Some(close) = self.find_matching_brace(open) else {
+            self.parse_errors = true;
+            self.pos = self.tokens.len();
+            return;
+        };
+        let end_line = self.tokens[close].line;
+        let ns = self.current_namespace.clone();
+        let layer_id = self.push_symbol(
+            "layer",
+            &name,
+            ns.as_deref(),
+            start_line,
+            end_line,
+            sig_line,
+        );
+        let container = join_container(ns.as_deref(), &name);
+        self.parse_container_members(
+            open + 1,
+            close,
+            container.as_deref(),
+            Some((&layer_id, &mut layer_locals)),
+        );
+        self.pos = close + 1;
+    }
+
+    fn parse_bundle_item(&mut self, start_line: usize, sig_line: usize) {
+        self.pos += 1; // skip `bundle`
+        let Some(name) = self.parse_dotted_ident() else {
+            self.parse_errors = true;
+            self.recover_to_next_item();
+            return;
+        };
+        while !self.is_eof() && self.tokens[self.pos].kind != TokKind::LBrace {
+            if self.pos > 0
+                && self.tokens[self.pos].line > self.tokens[self.pos - 1].line
+                && is_top_level_item_start(&self.tokens[self.pos])
+            {
+                self.parse_errors = true;
+                return;
+            }
+            self.pos += 1;
+        }
+        let end_line = if !self.is_eof() && self.tokens[self.pos].kind == TokKind::LBrace {
+            if let Some(close) = self.find_matching_brace(self.pos) {
+                let line = self.tokens[close].line;
+                self.pos = close + 1;
+                line
+            } else {
+                self.parse_errors = true;
+                self.pos = self.tokens.len();
+                sig_line
+            }
+        } else {
+            self.parse_errors = true;
+            sig_line
+        };
+        if self.peek().is_some_and(|tok| tok.kind == TokKind::Semi) {
+            self.pos += 1;
+        }
+        let ns = self.current_namespace.clone();
+        self.push_symbol(
+            "bundle",
+            &name,
+            ns.as_deref(),
+            start_line,
+            end_line,
+            sig_line,
+        );
+    }
+
+    fn parse_trait_item(&mut self, start_line: usize, sig_line: usize) {
+        self.pos += 1; // skip `trait`
+        let Some(name) = self.parse_dotted_ident() else {
+            self.parse_errors = true;
+            self.recover_to_next_item();
+            return;
+        };
+        if self.peek().is_some_and(|tok| tok.kind == TokKind::LAngle) {
+            self.skip_angle_group();
+        }
+        while !self.is_eof() && self.tokens[self.pos].kind != TokKind::LBrace {
+            self.pos += 1;
+        }
+        if self.is_eof() {
+            self.parse_errors = true;
+            return;
+        }
+        let open = self.pos;
+        let Some(close) = self.find_matching_brace(open) else {
+            self.parse_errors = true;
+            self.pos = self.tokens.len();
+            return;
+        };
+        let end_line = self.tokens[close].line;
+        let ns = self.current_namespace.clone();
+        self.push_symbol(
+            "trait",
+            &name,
+            ns.as_deref(),
+            start_line,
+            end_line,
+            sig_line,
+        );
+        let container = join_container(ns.as_deref(), &name);
+        self.parse_container_members(open + 1, close, container.as_deref(), None);
+        self.pos = close + 1;
+    }
+
+    fn parse_impl_item(&mut self) {
+        self.pos += 1; // skip `impl`
+        if self.peek().is_some_and(|tok| tok.kind == TokKind::LAngle) {
+            self.skip_angle_group();
+        }
+        // Scan until `for` to find the target type, then until `{` or `;`.
+        let mut target_type: Option<String> = None;
+        while !self.is_eof() {
+            if self.tokens[self.pos].is_ident("for") {
+                self.pos += 1;
+                if let Some(ty) = self.parse_dotted_ident() {
+                    let short = ty.rsplit('.').next().unwrap_or(&ty).to_string();
+                    target_type = Some(short);
+                }
+                break;
+            }
+            if matches!(self.tokens[self.pos].kind, TokKind::LBrace | TokKind::Semi) {
+                break;
+            }
+            self.pos += 1;
+        }
+        while !self.is_eof()
+            && !matches!(self.tokens[self.pos].kind, TokKind::LBrace | TokKind::Semi)
+        {
+            self.pos += 1;
+        }
+        if self.is_eof() {
+            self.parse_errors = true;
+            return;
+        }
+        if self.tokens[self.pos].kind == TokKind::Semi {
+            self.pos += 1;
+            return;
+        }
+        let open = self.pos;
+        let Some(close) = self.find_matching_brace(open) else {
+            self.parse_errors = true;
+            self.pos = self.tokens.len();
+            return;
+        };
+        let ns = self.current_namespace.clone();
+        let container = match target_type {
+            Some(ty) => join_container(ns.as_deref(), &ty),
+            None => ns,
+        };
+        self.parse_container_members(open + 1, close, container.as_deref(), None);
+        self.pos = close + 1;
+    }
+
+    fn parse_test_item(&mut self, start_line: usize, sig_line: usize) {
+        self.pos += 1; // skip `test` / `prop`
+        let title = match self.peek() {
+            Some(Token {
+                kind: TokKind::StringLit(s),
+                ..
+            }) => {
+                let title = s.clone();
+                self.pos += 1;
+                title
+            }
+            _ => {
+                self.parse_errors = true;
+                self.recover_to_next_item();
+                return;
+            }
+        };
+
+        let mut locals = HashSet::new();
+        if self.peek().is_some_and(|tok| tok.kind == TokKind::LParen) {
+            if let Some(close) = self.find_matching_paren(self.pos) {
+                self.collect_param_names(self.pos + 1, close, &mut locals);
+                self.pos = close + 1;
+            } else {
+                self.parse_errors = true;
+                self.pos = self.tokens.len();
+                return;
+            }
+        }
+
+        // Advance past optional `where <expr>` / `provide { ... }` to body `{`.
+        while !self.is_eof() {
+            if self.tokens[self.pos].kind == TokKind::LBrace {
+                if self.pos > 0 && self.tokens[self.pos - 1].is_ident("provide") {
+                    if let Some(close) = self.find_matching_brace(self.pos) {
+                        self.pos = close + 1;
+                        continue;
+                    }
+                    self.parse_errors = true;
+                    self.pos = self.tokens.len();
+                    return;
+                }
+                break;
+            }
+            self.pos += 1;
+        }
+        if self.is_eof() {
+            self.parse_errors = true;
+            return;
+        }
+        let open = self.pos;
+        let Some(close) = self.find_matching_brace(open) else {
+            self.parse_errors = true;
+            self.pos = self.tokens.len();
+            return;
+        };
+        let end_line = self.tokens[close].line;
+        let ns = self.current_namespace.clone();
+        let sym_id = self.push_symbol(
+            "test",
+            &title,
+            ns.as_deref(),
+            start_line,
+            end_line,
+            sig_line,
+        );
+        self.scan_body_calls(open + 1, close, &sym_id, &mut locals);
+        self.pos = close + 1;
+    }
+
+    fn parse_container_members(
+        &mut self,
+        start: usize,
+        end: usize,
+        container: Option<&str>,
+        mut owner_for_stmts: Option<(&str, &mut HashSet<String>)>,
+    ) {
+        let saved_pos = self.pos;
+        self.pos = start;
+        while self.pos < end {
+            if self.tokens[self.pos].kind == TokKind::Semi
+                || self.tokens[self.pos].kind == TokKind::DotDot
+                || self.tokens[self.pos].kind == TokKind::Comma
+            {
+                self.pos += 1;
+                continue;
+            }
+            let before = self.pos;
+            let attr_start = self.skip_attributes();
+            let vis_start = self.skip_visibility();
+            if self.pos >= end {
+                break;
+            }
+            let tok = &self.tokens[self.pos];
+            let start_line = attr_start.or(vis_start).unwrap_or(tok.line);
+            let sig_line = vis_start.unwrap_or(tok.line);
+            if tok.is_ident("fn") {
+                self.parse_fn_item(start_line, sig_line, container, true);
+                if self.pos > end {
+                    self.pos = end;
+                }
+            } else if tok.is_ident("const") {
+                self.parse_const_item(start_line, sig_line, container);
+                if self.pos > end {
+                    self.pos = end;
+                }
+            } else if tok.is_ident("let") || tok.is_ident("defer") || tok.is_ident("errdefer") {
+                // Stateful layer `let` / `defer` / `errdefer` steps.
+                let stmt_start = self.pos;
+                let stmt_end = self.find_expr_item_end(stmt_start + 1, true).min(end);
+                if let Some((owner_id, ref mut locals)) = owner_for_stmts {
+                    self.scan_body_calls(stmt_start, stmt_end, owner_id, locals);
+                }
+                self.pos = stmt_end;
+            } else {
+                self.pos += 1;
+            }
+            if self.pos == before {
+                self.pos += 1;
+            }
+        }
+        self.pos = saved_pos;
+    }
+
+    fn scan_clause_calls(
+        &mut self,
+        start: usize,
+        end: usize,
+        source_id: &str,
+        locals: &HashSet<String>,
+    ) {
+        let mut i = start;
+        while i < end {
+            if self.tokens[i].is_ident("requires") || self.tokens[i].is_ident("ensures") {
+                let mut clause_locals = locals.clone();
+                self.scan_body_calls(i + 1, end, source_id, &mut clause_locals);
+                return;
+            }
+            i += 1;
+        }
+    }
+
+    fn scan_body_calls(
+        &mut self,
+        start: usize,
+        end: usize,
+        source_id: &str,
+        locals: &mut HashSet<String>,
+    ) {
+        let mut i = start;
+        while i < end {
+            // Track simple `let x` and `for x in` local bindings so `x.method()`
+            // is classified as a Member call rather than a Scoped namespace call.
+            if self.tokens[i].is_ident("let") || self.tokens[i].is_ident("for") {
+                if let Some(local) = self.tokens.get(i + 1).and_then(Token::as_ident) {
+                    if !BLOOD_KEYWORDS.contains(&local) {
+                        locals.insert(local.to_string());
+                    }
+                }
+                i += 1;
+                continue;
+            }
+
+            // Skip type annotations after `fn` / `struct` / `enum` inside blocks if any.
+            let Some(first_ident) = self.tokens[i].as_ident() else {
+                i += 1;
+                continue;
+            };
+
+            // Leading-dot enum constructors `.Some(x)` or chained member calls
+            // `foo().bar()` are preceded by `.`.
+            let preceded_by_dot = i > start && self.tokens[i - 1].kind == TokKind::Dot;
+            if preceded_by_dot {
+                let chained_receiver = i >= start + 2
+                    && matches!(
+                        self.tokens[i - 2].kind,
+                        TokKind::RParen | TokKind::RBracket | TokKind::RBrace
+                    );
+                if chained_receiver {
+                    let after_generics = self.skip_optional_type_args_from(i + 1, end);
+                    if self.is_call_opener_at(after_generics, end, self.tokens[i].line)
+                        && !BLOOD_KEYWORDS.contains(&first_ident)
+                        && !BLOOD_SKIP.contains(&first_ident)
+                    {
+                        self.calls.push(PendingCall {
+                            source_id: source_id.to_string(),
+                            target_name: first_ident.to_string(),
+                            qualifier: None,
+                            kind: CallKind::Member,
+                            line: self.tokens[i].line,
+                            source_file: self.path.to_string(),
+                        });
+                    }
+                }
+                i += 1;
+                continue;
+            }
+
+            // Skip `@attr(...)` invocations.
+            if i > start && self.tokens[i - 1].kind == TokKind::At {
+                i += 1;
+                continue;
+            }
+
+            // Collect a dotted path: `a`, `a.b`, `shop.cart.Line.total`.
+            let mut segments = vec![first_ident];
+            let mut last_idx = i;
+            while last_idx + 2 < end && self.tokens[last_idx + 1].kind == TokKind::Dot {
+                if let Some(seg) = self.tokens[last_idx + 2].as_ident() {
+                    segments.push(seg);
+                    last_idx += 2;
+                } else {
+                    break;
+                }
+            }
+
+            let call_line = self.tokens[last_idx].line;
+            let after_generics = self.skip_optional_type_args_from(last_idx + 1, end);
+            if self.is_call_opener_at(after_generics, end, call_line) {
+                let target_name = *segments.last().unwrap();
+                if !BLOOD_KEYWORDS.contains(&target_name) && !BLOOD_SKIP.contains(&target_name) {
+                    if segments.len() == 1 {
+                        self.calls.push(PendingCall {
+                            source_id: source_id.to_string(),
+                            target_name: target_name.to_string(),
+                            qualifier: None,
+                            kind: CallKind::Bare,
+                            line: call_line,
+                            source_file: self.path.to_string(),
+                        });
+                    } else {
+                        let qualifier = segments[..segments.len() - 1].join(".");
+                        let is_member = segments.len() == 2
+                            && (segments[0] == "self"
+                                || (segments[0].chars().next().is_some_and(char::is_lowercase)
+                                    && locals.contains(segments[0])));
+                        let kind = if is_member {
+                            CallKind::Member
+                        } else {
+                            CallKind::Scoped
+                        };
+                        self.calls.push(PendingCall {
+                            source_id: source_id.to_string(),
+                            target_name: target_name.to_string(),
+                            qualifier: Some(qualifier),
+                            kind,
+                            line: call_line,
+                            source_file: self.path.to_string(),
+                        });
+                    }
+                }
+                i = last_idx + 1;
+            } else {
+                i = last_idx + 1;
+            }
+        }
+    }
+
+    fn skip_optional_type_args_from(&self, idx: usize, end: usize) -> usize {
+        if idx >= end || self.tokens[idx].kind != TokKind::LAngle {
+            return idx;
+        }
+        let mut depth = 0usize;
+        let mut j = idx;
+        while j < end {
+            match self.tokens[j].kind {
+                TokKind::LAngle => depth += 1,
+                TokKind::RAngle => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        return j + 1;
+                    }
+                }
+                TokKind::Semi | TokKind::LBrace | TokKind::RBrace => return idx,
+                _ => {}
+            }
+            j += 1;
+        }
+        idx
+    }
+
+    fn is_call_opener_at(&self, idx: usize, end: usize, callee_line: usize) -> bool {
+        if idx >= end {
+            return false;
+        }
+        let tok = &self.tokens[idx];
+        if tok.line != callee_line {
+            return false;
+        }
+        if tok.kind == TokKind::LParen {
+            return true;
+        }
+        // Blood v0.0.17+ trailing brace closure: `xs.filter { x => x.ok }` or
+        // `retry { => refresh() }`. Struct literals (`Row { n: 5 }`) have no
+        // depth-0 `=>`, so they stay distinct.
+        if tok.kind == TokKind::LBrace {
+            return self.brace_is_closure(idx, end);
+        }
+        false
+    }
+
+    fn brace_is_closure(&self, open: usize, end: usize) -> bool {
+        let mut depth = 0usize;
+        let mut j = open;
+        while j < end {
+            match self.tokens[j].kind {
+                TokKind::LBrace | TokKind::LParen | TokKind::LBracket => depth += 1,
+                TokKind::RBrace | TokKind::RParen | TokKind::RBracket => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        return false;
+                    }
+                }
+                TokKind::FatArrow if depth == 1 => return true,
+                _ => {}
+            }
+            j += 1;
+        }
+        false
+    }
+
+    fn collect_param_names(&self, start: usize, end: usize, locals: &mut HashSet<String>) {
+        // Parameters have the shape `[...] [@attr] [mut|move|view] name: Type [= default]`.
+        let mut depth = 0usize;
+        let mut i = start;
+        while i < end {
+            match self.tokens[i].kind {
+                TokKind::LParen | TokKind::LBrace | TokKind::LBracket | TokKind::LAngle => {
+                    depth += 1;
+                }
+                TokKind::RParen | TokKind::RBrace | TokKind::RBracket | TokKind::RAngle => {
+                    depth = depth.saturating_sub(1);
+                }
+                TokKind::Colon if depth == 0 && i > start => {
+                    if let Some(name) = self.tokens[i - 1].as_ident() {
+                        if !BLOOD_KEYWORDS.contains(&name) {
+                            locals.insert(name.to_string());
+                        }
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+    }
+
+    fn parse_dotted_ident(&mut self) -> Option<String> {
+        let first = self.peek()?.as_ident()?.to_string();
+        self.pos += 1;
+        let mut out = first;
+        while self.peek().is_some_and(|tok| tok.kind == TokKind::Dot) {
+            if let Some(next) = self.peek_at(1).and_then(Token::as_ident) {
+                out.push('.');
+                out.push_str(next);
+                self.pos += 2;
+            } else {
+                break;
+            }
+        }
+        Some(out)
+    }
+
+    fn skip_angle_group(&mut self) {
+        let mut depth = 0usize;
+        while !self.is_eof() {
+            match self.tokens[self.pos].kind {
+                TokKind::LAngle => {
+                    depth += 1;
+                    self.pos += 1;
+                }
+                TokKind::RAngle => {
+                    depth = depth.saturating_sub(1);
+                    self.pos += 1;
+                    if depth == 0 {
+                        return;
+                    }
+                }
+                TokKind::LBrace | TokKind::RBrace | TokKind::Semi => {
+                    self.parse_errors = true;
+                    return;
+                }
+                _ => {
+                    self.pos += 1;
+                }
+            }
+        }
+        self.parse_errors = true;
+    }
+
+    fn find_matching_brace(&self, open: usize) -> Option<usize> {
+        self.find_matching_delim(open, TokKind::LBrace, TokKind::RBrace)
+    }
+
+    fn find_matching_paren(&self, open: usize) -> Option<usize> {
+        self.find_matching_delim(open, TokKind::LParen, TokKind::RParen)
+    }
+
+    fn find_matching_param_paren(&self, open: usize) -> Option<usize> {
+        let mut depth = 0usize;
+        let mut i = open;
+        while i < self.tokens.len() {
+            let tok = &self.tokens[i];
+            if depth == 1
+                && i > open
+                && tok.line > self.tokens[i - 1].line
+                && is_top_level_item_start(tok)
+            {
+                return None;
+            }
+            if tok.kind == TokKind::LParen {
+                depth += 1;
+            } else if tok.kind == TokKind::RParen {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            i += 1;
+        }
+        None
+    }
+
+    fn find_matching_bracket(&self, open: usize) -> Option<usize> {
+        self.find_matching_delim(open, TokKind::LBracket, TokKind::RBracket)
+    }
+
+    fn find_matching_delim(
+        &self,
+        open: usize,
+        open_kind: TokKind,
+        close_kind: TokKind,
+    ) -> Option<usize> {
+        let mut depth = 0usize;
+        let mut i = open;
+        while i < self.tokens.len() {
+            if self.tokens[i].kind == open_kind {
+                depth += 1;
+            } else if self.tokens[i].kind == close_kind {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            i += 1;
+        }
+        None
+    }
+
+    fn find_expr_item_end(&self, start: usize, in_container: bool) -> usize {
+        let mut depth = 0usize;
+        let mut i = start;
+        while i < self.tokens.len() {
+            let tok = &self.tokens[i];
+            match tok.kind {
+                TokKind::LParen | TokKind::LBrace | TokKind::LBracket => {
+                    depth += 1;
+                }
+                TokKind::RParen | TokKind::RBracket => {
+                    depth = depth.saturating_sub(1);
+                }
+                TokKind::RBrace => {
+                    if depth == 0 && in_container {
+                        return i;
+                    }
+                    depth = depth.saturating_sub(1);
+                }
+                TokKind::Semi if depth == 0 => {
+                    return i;
+                }
+                _ => {
+                    if depth == 0 && i > start && tok.line > self.tokens[i - 1].line {
+                        let next_item = if in_container {
+                            is_member_start(tok)
+                        } else {
+                            is_top_level_item_start(tok)
+                        };
+                        if next_item {
+                            return i;
+                        }
+                    }
+                }
+            }
+            i += 1;
+        }
+        self.tokens.len()
+    }
+
+    fn recover_to_next_item(&mut self) {
+        if self.is_eof() {
+            return;
+        }
+        let start_line = self.tokens[self.pos].line;
+        self.pos += 1;
+        while !self.is_eof() {
+            let tok = &self.tokens[self.pos];
+            if tok.line > start_line && is_top_level_item_start(tok) {
+                return;
+            }
+            self.pos += 1;
+        }
+    }
+
+    fn push_symbol(
+        &mut self,
+        kind: &str,
+        name: &str,
+        container: Option<&str>,
+        start_line: usize,
+        end_line: usize,
+        sig_line: usize,
+    ) -> String {
+        let qualified_name = match container {
+            Some(parent) if !parent.is_empty() => format!("{parent}.{name}"),
+            _ => name.to_string(),
+        };
+        let occurrence = {
+            let counter = self
+                .occurrences
+                .entry(format!("{}:{qualified_name}:{kind}", self.path))
+                .or_insert(0);
+            let current = *counter;
+            *counter += 1;
+            current
+        };
+        let id = symbol_id(self.path, &qualified_name, kind, occurrence);
+        let signature = cap_signature(
+            self.lines
+                .get(sig_line.saturating_sub(1))
+                .map_or("", |line| *line)
+                .trim(),
+        );
+        let body_hash = hex_hash(line_span_text(self.content, start_line, end_line).as_bytes());
+        self.symbols.push(Symbol {
+            id: id.clone(),
+            kind: kind.to_string(),
+            name: name.to_string(),
+            qualified_name,
+            file_path: self.path.to_string(),
+            start_line,
+            end_line: end_line.max(start_line),
+            signature,
+            container: container.map(ToString::to_string),
+            content_hash: self.content_hash.to_string(),
+            body_hash: Some(body_hash),
+        });
+        id
+    }
+}
+
+enum FnBody {
+    Block(usize),
+    Expr(usize),
+    SignatureOnly(usize),
+}
+
+fn join_container(prefix: Option<&str>, segment: &str) -> Option<String> {
+    match prefix {
+        Some(p) if !p.is_empty() => Some(format!("{p}.{segment}")),
+        _ => Some(segment.to_string()),
+    }
+}
+
+fn is_top_level_item_start(tok: &Token) -> bool {
+    if tok.kind == TokKind::At {
+        return true;
+    }
+    tok.as_ident().is_some_and(|ident| {
+        matches!(
+            ident,
+            "namespace"
+                | "pub"
+                | "priv"
+                | "linear"
+                | "shareable"
+                | "extern"
+                | "fn"
+                | "struct"
+                | "enum"
+                | "type"
+                | "const"
+                | "service"
+                | "layer"
+                | "bundle"
+                | "trait"
+                | "impl"
+                | "test"
+                | "prop"
+        )
+    })
+}
+
+fn is_member_start(tok: &Token) -> bool {
+    if tok.kind == TokKind::At {
+        return true;
+    }
+    tok.as_ident().is_some_and(|ident| {
+        matches!(
+            ident,
+            "pub" | "priv" | "fn" | "const" | "let" | "defer" | "errdefer"
+        )
+    })
+}
+
+fn line_span_text(content: &str, start_line: usize, end_line: usize) -> String {
+    if start_line == 0 || end_line < start_line {
+        return String::new();
+    }
+    content
+        .split_inclusive('\n')
+        .enumerate()
+        .filter_map(|(idx, line)| {
+            let line_no = idx + 1;
+            (start_line <= line_no && line_no <= end_line).then_some(line)
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blood_extracts_namespace_structs_enums_functions_and_companions() {
+        let g = extract_blood(
+            "src/cart.blood",
+            r#"namespace shop.cart
+
+/// A line item.
+pub struct Line {
+    sku: str
+    qty: u64 = 1
+}
+
+@derive(Copy, Eq)
+pub enum Status {
+    Open
+    Paid { at: u64 }
+}
+
+const MAX_LINES: u64 = 100
+
+pub fn add(a: u64, b: u64) -> u64 { a + b }
+
+pub fn Line.total(l: Line) -> u64 {
+    add(l.qty, 1)
+}
+"#,
+            "hash",
+        )
+        .unwrap();
+
+        assert!(!g.parse_errors);
+        let qnames: Vec<(&str, &str)> = g
+            .symbols
+            .iter()
+            .map(|s| (s.kind.as_str(), s.qualified_name.as_str()))
+            .collect();
+        assert!(qnames.contains(&("struct", "shop.cart.Line")), "{qnames:?}");
+        assert!(qnames.contains(&("enum", "shop.cart.Status")), "{qnames:?}");
+        assert!(
+            qnames.contains(&("const", "shop.cart.MAX_LINES")),
+            "{qnames:?}"
+        );
+        assert!(
+            qnames.contains(&("function", "shop.cart.add")),
+            "{qnames:?}"
+        );
+        assert!(
+            qnames.contains(&("method", "shop.cart.Line.total")),
+            "{qnames:?}"
+        );
+
+        let status = g.symbols.iter().find(|s| s.name == "Status").unwrap();
+        assert_eq!(status.start_line, 9);
+        assert_eq!(status.signature, "pub enum Status {");
+
+        let call = g
+            .calls
+            .iter()
+            .find(|c| c.target_name == "add")
+            .expect("call to add");
+        assert_eq!(call.kind, CallKind::Bare);
+        assert_eq!(call.line, 20);
+    }
+
+    #[test]
+    fn blood_extracts_services_layers_bundles_traits_impls_and_tests() {
+        let g = extract_blood(
+            "src/greeter.blood",
+            r#"namespace demo
+
+pub service Greeter default Greeter.Plain {
+    fn greet(name: str) -> str;
+}
+
+pub layer Greeter.Plain: Greeter {
+    fn greet(name: str) -> str {
+        format_name(name)
+    }
+}
+
+pub bundle Quiet = { std.sys.Clock.Fixed, Greeter.Plain }
+
+pub trait Label {
+    fn label(self: Self) -> str;
+}
+
+impl Label for Greeter {
+    fn label(self: Greeter) -> str { "greeter" }
+}
+
+priv fn format_name(name: str) -> str { "hi $name" }
+
+test "plain greeter formats name" {
+    provide { Quiet } {
+        assert Greeter.greet("world") == "hi world"
+    }
+}
+"#,
+            "hash",
+        )
+        .unwrap();
+
+        assert!(!g.parse_errors);
+        let qnames: Vec<(&str, &str)> = g
+            .symbols
+            .iter()
+            .map(|s| (s.kind.as_str(), s.qualified_name.as_str()))
+            .collect();
+        assert!(qnames.contains(&("service", "demo.Greeter")), "{qnames:?}");
+        assert!(
+            qnames.contains(&("method", "demo.Greeter.greet")),
+            "{qnames:?}"
+        );
+        assert!(
+            qnames.contains(&("layer", "demo.Greeter.Plain")),
+            "{qnames:?}"
+        );
+        assert!(
+            qnames.contains(&("method", "demo.Greeter.Plain.greet")),
+            "{qnames:?}"
+        );
+        assert!(qnames.contains(&("bundle", "demo.Quiet")), "{qnames:?}");
+        assert!(qnames.contains(&("trait", "demo.Label")), "{qnames:?}");
+        assert!(
+            qnames.contains(&("method", "demo.Greeter.label")),
+            "{qnames:?}"
+        );
+        assert!(
+            qnames.contains(&("test", "demo.plain greeter formats name")),
+            "{qnames:?}"
+        );
+
+        let greet_call = g
+            .calls
+            .iter()
+            .find(|c| c.target_name == "greet")
+            .expect("Greeter.greet call");
+        assert_eq!(greet_call.qualifier.as_deref(), Some("Greeter"));
+        assert_eq!(greet_call.kind, CallKind::Scoped);
+    }
+
+    #[test]
+    fn blood_extracts_package_manifest_deps_and_entry() {
+        let g = extract_blood(
+            "package.blood",
+            r#"Package {
+    name: "llm-gateway"
+    src: "src"
+    entry: "llm_gateway.main"
+    deps: [
+        Dep { name: "http", caps: [.Net] }
+        Dep { name: "json", caps: [] }
+    ]
+}
+"#,
+            "hash",
+        )
+        .unwrap();
+
+        assert!(!g.parse_errors);
+        assert!(
+            g.symbols
+                .iter()
+                .any(|s| s.kind == "package" && s.name == "llm-gateway")
+        );
+        let deps: Vec<&str> = g.imports.iter().map(|i| i.module.as_str()).collect();
+        assert_eq!(deps, vec!["http", "json"]);
+        assert!(g.calls.iter().any(|c| {
+            c.target_name == "main"
+                && c.qualifier.as_deref() == Some("llm_gateway")
+                && c.kind == CallKind::Scoped
+        }));
+    }
+
+    #[test]
+    fn blood_handles_multiline_nested_trailing_closure_and_interpolated_calls() {
+        let g = extract_blood(
+            "src/flow.blood",
+            r#"namespace flow
+
+pub fn run(xs: Vec<u64>) -> str {
+    let filtered = xs.filter { x => check_item(x) }
+    let total = outer(
+        inner_a(1, 2),
+        shop.cart.add(
+            first(),
+            second(),
+        ),
+    )
+    "sum=${render(total)} count=${filtered.len()}"
+}
+"#,
+            "hash",
+        )
+        .unwrap();
+
+        assert!(!g.parse_errors);
+        let names: Vec<&str> = g.calls.iter().map(|c| c.target_name.as_str()).collect();
+        for expected in [
+            "filter",
+            "check_item",
+            "outer",
+            "inner_a",
+            "add",
+            "first",
+            "second",
+            "render",
+            "len",
+        ] {
+            assert!(names.contains(&expected), "missing {expected} in {names:?}");
+        }
+        let filter = g.calls.iter().find(|c| c.target_name == "filter").unwrap();
+        assert_eq!(filter.kind, CallKind::Member);
+        assert_eq!(filter.qualifier.as_deref(), Some("xs"));
+
+        let add = g.calls.iter().find(|c| c.target_name == "add").unwrap();
+        assert_eq!(add.kind, CallKind::Scoped);
+        assert_eq!(add.qualifier.as_deref(), Some("shop.cart"));
+    }
+
+    #[test]
+    fn blood_recovers_from_malformed_syntax_and_marks_parse_errors() {
+        let g = extract_blood(
+            "src/broken.blood",
+            r#"namespace broken
+
+/* block comment is forbidden in Blood */
+pub fn incomplete(a: u64
+
+pub fn valid_after() -> u64 {
+    helper()
+}
+"#,
+            "hash",
+        )
+        .unwrap();
+
+        assert!(g.parse_errors);
+        assert!(
+            g.symbols.iter().any(|s| s.name == "valid_after"),
+            "should recover subsequent definitions: {:?}",
+            g.symbols
+        );
+        assert!(g.calls.iter().any(|c| c.target_name == "helper"));
+    }
+}
