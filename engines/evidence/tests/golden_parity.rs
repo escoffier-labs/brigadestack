@@ -410,3 +410,23 @@ fn unported_commands_exit_with_explicit_not_ported_status() {
         );
     }
 }
+
+#[test]
+fn stats_respects_short_budget_under_exclusive_lock() {
+    let (tmp, db_path) = setup_canonical_temp_home();
+    let locker = Connection::open(&db_path).unwrap();
+    locker.execute_batch("BEGIN EXCLUSIVE;").unwrap();
+
+    let started = std::time::Instant::now();
+    let (code, stdout, stderr) = run_bin(tmp.path(), &["stats", "--budget", "50ms", "--json"]);
+    let elapsed = started.elapsed();
+
+    let _ = locker.execute_batch("ROLLBACK;");
+    assert_eq!(code, 0, "stderr={stderr}");
+    assert!(
+        elapsed < std::time::Duration::from_secs(2),
+        "stats exceeded short budget: elapsed={elapsed:?}"
+    );
+    let v: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(v["timed_out"], true);
+}

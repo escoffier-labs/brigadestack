@@ -32,6 +32,13 @@ const REQUIRED_TABLES: &[&str] = &[
 /// Opens an existing schema-v5 evidence archive strictly read-only.
 /// Never creates or modifies the database file or WAL sidecars.
 pub fn open_readonly(path: &Path) -> Result<Connection, EvidenceError> {
+    open_readonly_with_timeout(path, Duration::from_secs(BUSY_TIMEOUT_SECONDS))
+}
+
+pub fn open_readonly_with_timeout(
+    path: &Path,
+    busy_timeout: Duration,
+) -> Result<Connection, EvidenceError> {
     let meta = std::fs::metadata(path).map_err(|err| {
         if err.kind() == std::io::ErrorKind::NotFound {
             EvidenceError::Archive(format!("archive database not found: {}", path.display()))
@@ -50,7 +57,7 @@ pub fn open_readonly(path: &Path) -> Result<Connection, EvidenceError> {
     let conn = Connection::open_with_flags(path, flags)
         .map_err(|err| EvidenceError::Archive(format!("open archive {}: {err}", path.display())))?;
 
-    conn.busy_timeout(Duration::from_secs(BUSY_TIMEOUT_SECONDS))
+    conn.busy_timeout(busy_timeout)
         .map_err(|err| EvidenceError::Archive(format!("set busy_timeout: {err}")))?;
     conn.execute_batch("PRAGMA query_only = ON;")
         .map_err(|err| EvidenceError::Archive(format!("set query_only: {err}")))?;

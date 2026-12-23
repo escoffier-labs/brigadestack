@@ -1436,12 +1436,40 @@ fn is_interrupt_err(err: &rusqlite::Error) -> bool {
     )
 }
 
+pub fn partial_stats_on_timeout(db_path: &Path) -> Map<String, Value> {
+    let db_size_bytes = std::fs::metadata(db_path)
+        .map(|m| m.len() as i64)
+        .unwrap_or(0);
+    let mut stats = Map::new();
+    stats.insert(
+        "generated_at".to_string(),
+        Value::String(format_rfc3339_utc(SystemTime::now())),
+    );
+    stats.insert(
+        "db_path".to_string(),
+        Value::String(db_path.to_string_lossy().into_owned()),
+    );
+    stats.insert(
+        "db_size_bytes".to_string(),
+        Value::Number(Number::from(db_size_bytes)),
+    );
+    stats.insert("timed_out".to_string(), Value::Bool(true));
+    stats
+}
+
 pub fn collect_stats(
     conn: &Connection,
     db_path: &Path,
     budget: Duration,
 ) -> Result<Map<String, Value>, EvidenceError> {
-    let deadline = Instant::now() + budget;
+    collect_stats_until(conn, db_path, Instant::now() + budget)
+}
+
+pub fn collect_stats_until(
+    conn: &Connection,
+    db_path: &Path,
+    deadline: Instant,
+) -> Result<Map<String, Value>, EvidenceError> {
     let interrupt = conn.get_interrupt_handle();
     let done = std::sync::Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
     let done_bg = std::sync::Arc::clone(&done);

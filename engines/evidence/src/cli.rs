@@ -5,12 +5,12 @@ use std::path::Path;
 use serde::Serialize;
 use serde_json::{Map, Value};
 
-use crate::archive::open_readonly;
+use crate::archive::{open_readonly, open_readonly_with_timeout};
 use crate::paths::resolve_paths;
 use crate::provenance::ShowItemOpts;
 use crate::query::{
-    SearchOpts, collect_stats, collect_status, compute_read_budget, explain_search,
-    parse_code_reference, search, show_item,
+    SearchOpts, collect_stats_until, collect_status, compute_read_budget, explain_search,
+    parse_code_reference, partial_stats_on_timeout, search, show_item,
 };
 use crate::sql_cmd::{execute_read_only_sql, write_csv};
 use crate::{COMPONENT_NAME, ENGINE_VERSION};
@@ -540,14 +540,25 @@ fn cmd_stats<WOut: Write, WErr: Write>(args: &[String], out: &mut WOut, errw: &m
         Ok(b) => b,
         Err(err) => return fatalf(errw, format!("stats: {err}")),
     };
+    let deadline = std::time::Instant::now() + budget;
     let paths = resolve_paths();
-    let conn = match open_readonly(Path::new(&paths.db_path)) {
-        Ok(c) => c,
-        Err(err) => return fatalf(errw, format!("stats: {err}")),
-    };
-    let stats = match collect_stats(&conn, Path::new(&paths.db_path), budget) {
-        Ok(s) => s,
-        Err(err) => return fatalf(errw, format!("stats: {err}")),
+    let db_path = Path::new(&paths.db_path);
+    let busy = budget.min(std::time::Duration::from_secs(10));
+    let stats = match open_readonly_with_timeout(db_path, busy) {
+        Ok(conn) => match collect_stats_until(&conn, db_path, deadline) {
+            Ok(s) => s,
+            Err(err) => return fatalf(errw, format!("stats: {err}")),
+        },
+        Err(err) => {
+            let msg = err.to_string().to_ascii_lowercase();
+            if std::time::Instant::now() >= deadline
+                && (msg.contains("database is locked") || msg.contains("database is busy"))
+            {
+                partial_stats_on_timeout(db_path)
+            } else {
+                return fatalf(errw, format!("stats: {err}"));
+            }
+        }
     };
     if bools.contains("json") {
         write_json(out, &stats);
