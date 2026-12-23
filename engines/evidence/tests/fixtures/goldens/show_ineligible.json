@@ -1,0 +1,143 @@
+{
+  "actor": {
+    "external_id": "discord:bot:triage",
+    "name": "Triage Bot",
+    "type": "agent"
+  },
+  "artifacts": [],
+  "collection": {
+    "external_id": "discord:guild:brigade/channel:evidence-triage",
+    "kind": "discord_channel",
+    "name": "#evidence-triage"
+  },
+  "content_hash": "sha256:2809496dd7c323b3dda1e94deeea3a38d66968341769716a9f0b791dfc6889ba",
+  "created_at": "2026-06-05T12:00:00Z",
+  "external_id": "fixture:ineligible:1",
+  "id": "199c1853789dba1cf1e6a1c5",
+  "integrity_mismatch": false,
+  "kind": "note",
+  "live": true,
+  "metadata": {
+    "project": "brigadestack",
+    "provenance": {
+      "attribution": "observed",
+      "captured_at": "2026-06-05T12:00:00Z",
+      "collection_id": "discord:guild:brigade/channel:evidence-triage",
+      "hashes": {
+        "content": "896c0a80794b4a9259dea96fcd5dcd9ff381b7f9397fe0e81112591322fb5896",
+        "content_algorithm": "sha256",
+        "content_scope": "item.text.utf8.v1",
+        "raw": "f1e83af98396cbc517c90567e089c82b48c9c5e5158f5263687326b8feb23393",
+        "raw_algorithm": "sha256",
+        "raw_scope": "exact_bytes"
+      },
+      "ingested_at": "2026-06-07T12:00:00Z",
+      "item_id": "fixture:ineligible:1",
+      "locator": {
+        "kind": "uri",
+        "value": "miseledger://discrawl/discord:guild:brigade/channel:evidence-triage/fixture:ineligible:1"
+      },
+      "modality": "model-generated",
+      "origin": "agent-session",
+      "repository": {
+        "id": "unknown",
+        "revision": null
+      },
+      "schema": "brigade.provenance-envelope.v1",
+      "schema_version": 1,
+      "session": {
+        "harness": null,
+        "id": null
+      },
+      "source": {
+        "kind": "discrawl",
+        "producer": "ingest.upsertRecord",
+        "system": "miseledger"
+      },
+      "trust": {
+        "assigned_at": "2026-06-07T12:00:00Z",
+        "assigned_by": "ingest:ingest.upsertRecord",
+        "injection": {
+          "count": 0,
+          "rules": [],
+          "status": "pending"
+        },
+        "label": "quarantined",
+        "trust_policy": {
+          "schema": "brigade.trust-policy.v1",
+          "schema_version": 1
+        }
+      }
+    },
+    "tags": [
+      "brigade",
+      "quarantine"
+    ]
+  },
+  "modality": "model-generated",
+  "origin": "agent-session",
+  "provenance": {
+    "attribution": "observed",
+    "captured_at": "2026-06-05T12:00:00Z",
+    "collection_id": "discord:guild:brigade/channel:evidence-triage",
+    "hashes": {
+      "content": "896c0a80794b4a9259dea96fcd5dcd9ff381b7f9397fe0e81112591322fb5896",
+      "content_algorithm": "sha256",
+      "content_scope": "item.text.utf8.v1",
+      "raw": "f1e83af98396cbc517c90567e089c82b48c9c5e5158f5263687326b8feb23393",
+      "raw_algorithm": "sha256",
+      "raw_scope": "exact_bytes"
+    },
+    "ingested_at": "2026-06-07T12:00:00Z",
+    "item_id": "fixture:ineligible:1",
+    "locator": {
+      "kind": "uri",
+      "value": "miseledger://discrawl/discord:guild:brigade/channel:evidence-triage/fixture:ineligible:1"
+    },
+    "modality": "model-generated",
+    "origin": "agent-session",
+    "repository": {
+      "id": "unknown",
+      "revision": null
+    },
+    "schema": "brigade.provenance-envelope.v1",
+    "schema_version": 1,
+    "session": {
+      "harness": null,
+      "id": null
+    },
+    "source": {
+      "kind": "discrawl",
+      "producer": "ingest.upsertRecord",
+      "system": "miseledger"
+    },
+    "trust": {
+      "assigned_at": "2026-06-07T12:00:00Z",
+      "assigned_by": "ingest:ingest.upsertRecord",
+      "injection": {
+        "count": 0,
+        "rules": [],
+        "status": "pending"
+      },
+      "label": "quarantined",
+      "trust_policy": {
+        "schema": "brigade.trust-policy.v1",
+        "schema_version": 1
+      }
+    }
+  },
+  "raw_ref": {
+    "hash": "sha256:f1e83af98396cbc517c90567e089c82b48c9c5e5158f5263687326b8feb23393",
+    "ordinal": 1,
+    "path": "raw/discrawl/evidence-triage.jsonl"
+  },
+  "relations": [],
+  "source": {
+    "kind": "discrawl",
+    "name": "Codex"
+  },
+  "tombstoned": false,
+  "tombstoned_at": null,
+  "trust_label": "quarantined",
+  "untrusted_body_omitted": true
+}

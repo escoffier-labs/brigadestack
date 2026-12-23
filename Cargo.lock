@@ -199,6 +199,14 @@ dependencies = [
 [[package]]
 name = "brigade-evidence"
 version = "0.1.0"
+dependencies = [
+ "regex",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+]
 
 [[package]]
 name = "brigade-fleet-client"

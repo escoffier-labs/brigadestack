@@ -1,0 +1,1 @@
+query="evidence parity" fts="\"evidence\" \"parity\"" results=5 sources=map[codex:1 discrawl:4] kinds=map[message:3 note:1 reasoning:1]

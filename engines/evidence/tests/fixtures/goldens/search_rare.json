@@ -1,0 +1,21 @@
+{
+  "query": "quartz-needle",
+  "results": [
+    {
+      "id": "c916b4e83e79f9f368f4a5d2",
+      "source_kind": "discrawl",
+      "collection_name": "#evidence-core",
+      "collection_kind": "discord_channel",
+      "kind": "message",
+      "actor_type": "human",
+      "actor_name": "Alice",
+      "created_at": "2026-06-03T12:00:00Z",
+      "snippet": "Deterministic [quartz-needle] evidence entry for BrigadeStack read-only parity testing.",
+      "score": "-1.305566",
+      "integrity_mismatch": false,
+      "origin": "operator-input",
+      "modality": "human-written",
+      "trust_label": "verified"
+    }
+  ]
+}

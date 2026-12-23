@@ -1,0 +1,100 @@
+{
+  "by_actor_type": [
+    {
+      "actor_type": "human",
+      "items": 4
+    },
+    {
+      "actor_type": "agent",
+      "items": 2
+    }
+  ],
+  "by_collection_kind": [
+    {
+      "collection_kind": "discord_channel",
+      "items": 5
+    },
+    {
+      "collection_kind": "session",
+      "items": 1
+    }
+  ],
+  "by_day": [
+    {
+      "day": "2026-06-07",
+      "items": 1
+    },
+    {
+      "day": "2026-06-06",
+      "items": 1
+    },
+    {
+      "day": "2026-06-05",
+      "items": 1
+    },
+    {
+      "day": "2026-06-04",
+      "items": 1
+    },
+    {
+      "day": "2026-06-03",
+      "items": 1
+    },
+    {
+      "day": "2026-05-01",
+      "items": 1
+    }
+  ],
+  "by_item_kind": [
+    {
+      "items": 4,
+      "kind": "message"
+    },
+    {
+      "items": 1,
+      "kind": "note"
+    },
+    {
+      "items": 1,
+      "kind": "reasoning"
+    }
+  ],
+  "by_source": [
+    {
+      "items": 1,
+      "source_kind": "codex"
+    },
+    {
+      "items": 5,
+      "source_kind": "discrawl"
+    }
+  ],
+  "db_path": "__TMP_HOME__/.local/share/brigade/evidence/evidence.db",
+  "db_size_bytes": 282624,
+  "generated_at": "__GENERATED_AT__",
+  "recent_imports": [
+    {
+      "completed_at": "2026-06-07T12:00:01Z",
+      "item_count": 6,
+      "source_hash": "sha256:6128c4bbabce635bdcf98f67a16a7189ac0b52220436b7b809e9097ca681e7b9",
+      "source_kind": "discrawl",
+      "source_path": "engines/evidence/tests/fixtures/adapter.fixture.jsonl",
+      "warning_count": 1
+    }
+  ],
+  "scan_manifest_total": 0,
+  "timed_out": false,
+  "totals": {
+    "actors": 5,
+    "artifacts": 0,
+    "collections": 4,
+    "events": 6,
+    "imports": 1,
+    "items": 6,
+    "relations": 1,
+    "source_scan_manifests": 0,
+    "sources": 2,
+    "unresolved_relations": 0,
+    "warnings": 1
+  }
+}

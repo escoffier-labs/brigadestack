@@ -1,0 +1,1 @@
+- Port the read-only SQLite schema v5 + FTS5 evidence-ledger core and `brigade-evidence` CLI (`status`, `search`, `show`, `explain`, `stats`, `sql`) into the Rust `engines/evidence` crate with 37/37 byte-equal Go golden parity tests while keeping `engines/evidence-ledger` active.

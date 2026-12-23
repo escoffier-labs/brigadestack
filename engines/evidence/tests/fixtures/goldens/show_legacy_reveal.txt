@@ -1,0 +1,3 @@
+a0bf852a89d8599a00faea39
+UNKNOWN PROVENANCE - legacy item
+live=true integrity_body_omitted=true (pass --forensic-content to reveal text/raw)
