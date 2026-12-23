@@ -69,6 +69,21 @@ pub fn acquire_ledger_lock(workspace: &Workspace) -> Result<LedgerLock> {
 
 /// Take a directory lock at `path`, retrying a busy lock every 50ms until `requested`.
 pub fn acquire_lock_at(path: &Path, requested: Duration) -> Result<LedgerLock> {
+    acquire_lock_at_named(
+        path,
+        requested,
+        "task_ledger_lock_timeout",
+        "task ledger lock",
+    )
+}
+
+/// Take a directory lock with a caller-specific timeout reason and label.
+pub(crate) fn acquire_lock_at_named(
+    path: &Path,
+    requested: Duration,
+    timeout_reason: &str,
+    label: &str,
+) -> Result<LedgerLock> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|err| WorkError::io("create", parent, &err))?;
     }
@@ -84,9 +99,9 @@ pub fn acquire_lock_at(path: &Path, requested: Duration) -> Result<LedgerLock> {
                     }
                     return Err(WorkError::new(
                         ErrorKind::LockTimeout,
-                        "task_ledger_lock_timeout",
+                        timeout_reason,
                         format!(
-                            "task ledger lock stayed busy for {}s: {}",
+                            "{label} stayed busy for {}s: {}",
                             format_seconds(requested),
                             path.display()
                         ),

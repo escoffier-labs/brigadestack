@@ -569,3 +569,195 @@ fn collect_sessions_refuses_symlinked_brigade_dir() {
     );
     assert_eq!(skipped, 1);
 }
+
+#[test]
+fn failed_note_read_leaves_session_json_unchanged() {
+    let (_dir, ws) = workspace();
+    let t0 = Timestamp::parse_iso("2026-05-26T12:00:00+00:00").unwrap();
+    let t1 = Timestamp::parse_iso("2026-05-26T12:30:00+00:00").unwrap();
+    let started = start_session(
+        &ws,
+        StartSessionArgs {
+            title: Some("notes-read".to_string()),
+            force: false,
+            now: t0,
+            start_snapshot: sample_snapshot("main", &[], None),
+            harness_session: None,
+            task_snapshot: None,
+        },
+    )
+    .unwrap();
+    let session_json = started.dir.join("session.json");
+    fs::write(started.dir.join("notes.md"), [0xff, 0xfe]).unwrap();
+    let before = fs::read(&session_json).unwrap();
+    let err = append_note(&ws, "must not be recorded", t1).unwrap_err();
+    assert_eq!(err.exit_code, 1);
+    assert_eq!(fs::read(&session_json).unwrap(), before);
+    assert_eq!(
+        read_session(&started.dir).unwrap().get("notes"),
+        None,
+        "failed notes.md read must not append to session.json"
+    );
+
+    // A directory at notes.md is refused before mutating the session too.
+    fs::remove_file(started.dir.join("notes.md")).unwrap();
+    fs::create_dir(started.dir.join("notes.md")).unwrap();
+    let err = append_note(&ws, "still must not be recorded", t1).unwrap_err();
+    assert_eq!(err.exit_code, 2);
+    assert_eq!(fs::read(&session_json).unwrap(), before);
+}
+
+#[test]
+fn end_refuses_invalid_end_md_before_handoff_or_session_mutation() {
+    let (_dir, ws) = workspace();
+    let t0 = Timestamp::parse_iso("2026-05-26T12:00:00+00:00").unwrap();
+    let t1 = Timestamp::parse_iso("2026-05-26T13:00:00+00:00").unwrap();
+    let started = start_session(
+        &ws,
+        StartSessionArgs {
+            title: Some("end-md".to_string()),
+            force: false,
+            now: t0,
+            start_snapshot: sample_snapshot("main", &[], None),
+            harness_session: None,
+            task_snapshot: None,
+        },
+    )
+    .unwrap();
+    fs::create_dir(started.dir.join("end.md")).unwrap();
+    let inbox = ws.root().join("inbox");
+    let session_before = fs::read(started.dir.join("session.json")).unwrap();
+    let err = end_session(
+        &ws,
+        EndSessionArgs {
+            note: Some("should not persist".to_string()),
+            now: t1,
+            end_snapshot: sample_snapshot("main", &[], None),
+            handoff_inbox: Some(inbox.clone()),
+        },
+    )
+    .unwrap_err();
+    assert_eq!(err.exit_code, 2);
+    assert!(ws.current_path().is_file());
+    assert_eq!(
+        fs::read(started.dir.join("session.json")).unwrap(),
+        session_before
+    );
+    assert!(!inbox.exists());
+}
+
+#[test]
+fn concurrent_start_on_fresh_workspace_leaves_no_orphan_dirs() {
+    use std::sync::{Arc, Barrier};
+    use std::thread;
+
+    let (_dir, ws) = workspace();
+    let t0 = Timestamp::parse_iso("2026-05-26T12:00:00+00:00").unwrap();
+    let threads = 2;
+    let barrier = Arc::new(Barrier::new(threads));
+    let root = ws.root().to_path_buf();
+    let mut handles = Vec::new();
+    for i in 0..threads {
+        let barrier = Arc::clone(&barrier);
+        let root = root.clone();
+        handles.push(thread::spawn(move || {
+            let ws = Workspace::open(&root).unwrap();
+            barrier.wait();
+            start_session(
+                &ws,
+                StartSessionArgs {
+                    title: Some("fresh-race".to_string()),
+                    force: false,
+                    now: t0,
+                    start_snapshot: sample_snapshot("main", &[], None),
+                    harness_session: None,
+                    task_snapshot: Some({
+                        let mut map = json::Map::new();
+                        map.insert("id".to_string(), Value::str(format!("task-{i}")));
+                        Value::Object(map)
+                    }),
+                },
+            )
+        }));
+    }
+    let results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+    let ok_count = results.iter().filter(|r| r.is_ok()).count();
+    let errs: Vec<_> = results.iter().filter_map(|r| r.as_ref().err()).collect();
+    assert_eq!(ok_count, 1, "exactly one fresh start should win");
+    assert_eq!(errs.len(), 1);
+    assert_eq!(
+        errs[0].exit_code, 2,
+        "loser must be a domain refusal, not io_error: {errs:?}"
+    );
+    assert_ne!(errs[0].kind, brigade_work::error::ErrorKind::Io);
+
+    let sessions = fs::read_dir(ws.work_root())
+        .unwrap()
+        .flatten()
+        .filter(|entry| entry.file_type().unwrap().is_dir())
+        .collect::<Vec<_>>();
+    assert_eq!(sessions.len(), 1, "no orphan session directories");
+    let (collected, skipped) = collect_sessions(&ws);
+    assert_eq!(skipped, 0);
+    assert_eq!(collected.len(), 1);
+    assert!(matches!(
+        inspect_active_pointer(&ws),
+        ActivePointer::Valid { .. }
+    ));
+}
+
+#[cfg(unix)]
+#[test]
+fn resolve_session_dir_refuses_symlinked_brigade_dir() {
+    use std::os::unix::fs::symlink;
+
+    let (_other_dir, other_ws) = workspace();
+    let t0 = Timestamp::parse_iso("2026-05-26T12:00:00+00:00").unwrap();
+    let started = start_session(
+        &other_ws,
+        StartSessionArgs {
+            title: Some("foreign".to_string()),
+            force: false,
+            now: t0,
+            start_snapshot: sample_snapshot("main", &[], None),
+            harness_session: None,
+            task_snapshot: None,
+        },
+    )
+    .unwrap();
+    let (_dir, ws) = workspace();
+    symlink(other_ws.root().join(".brigade"), ws.root().join(".brigade")).unwrap();
+    let err = resolve_session_dir(&ws, &started.id, Path::new(&started.id)).unwrap_err();
+    assert_eq!(err.exit_code, 2);
+    assert!(err.message.contains(".brigade"), "{}", err.message);
+}
+
+#[cfg(unix)]
+#[test]
+fn collect_sessions_counts_symlinked_session_dirs_as_skipped() {
+    use std::os::unix::fs::symlink;
+
+    let (_outside_dir, outside_ws) = workspace();
+    let t0 = Timestamp::parse_iso("2026-05-26T12:00:00+00:00").unwrap();
+    let started = start_session(
+        &outside_ws,
+        StartSessionArgs {
+            title: Some("outside".to_string()),
+            force: false,
+            now: t0,
+            start_snapshot: sample_snapshot("main", &[], None),
+            harness_session: None,
+            task_snapshot: None,
+        },
+    )
+    .unwrap();
+    let (_dir, ws) = workspace();
+    fs::create_dir_all(ws.work_root()).unwrap();
+    symlink(&started.dir, ws.work_root().join("linked-session")).unwrap();
+    let (sessions, skipped) = collect_sessions(&ws);
+    assert!(sessions.is_empty());
+    assert_eq!(
+        skipped, 1,
+        "symlinked session directory must be reported as skipped"
+    );
+}

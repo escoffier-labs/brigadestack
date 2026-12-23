@@ -13,8 +13,8 @@ use brigade_work::brief::{collect_sessions, read_session};
 use brigade_work::clock::Timestamp;
 use brigade_work::json::{Map, Value, object, py_strip, string_array};
 use brigade_work::session::{
-    EndSessionArgs, StartSessionArgs, append_note, claude_session_fingerprint, end_session,
-    parse_since, resolve_session_dir, start_session,
+    ActivePointer, EndSessionArgs, StartSessionArgs, append_note, claude_session_fingerprint,
+    end_session, inspect_active_pointer, parse_since, resolve_session_dir, start_session,
 };
 use clap::Args;
 
@@ -437,6 +437,21 @@ pub fn run_end(args: &WorkEndArgs) -> CommandOutcome {
         Ok(found) => found,
         Err(refusal) => return refusal,
     };
+    match inspect_active_pointer(&workspace) {
+        ActivePointer::None => {
+            return CommandOutcome::err(
+                1,
+                format!(
+                    "error: no active work session in {}",
+                    workspace.work_root().display()
+                ),
+            );
+        }
+        ActivePointer::Invalid { reason, .. } => {
+            return CommandOutcome::err(2, format!("error: invalid active work session: {reason}"));
+        }
+        ActivePointer::Valid { .. } => {}
+    }
     let end_snapshot = session_snapshot(&target);
     let handoff_inbox = if args.handoff {
         Some(resolve_handoff_inbox(

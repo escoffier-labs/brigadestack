@@ -319,7 +319,17 @@ pub fn collect_sessions(workspace: &Workspace) -> (Vec<(PathBuf, Value)>, usize)
                 continue;
             }
         };
-        if !file_type.is_dir() || entry.file_name() == "plans" {
+        if entry.file_name() == "plans" {
+            continue;
+        }
+        if file_type.is_symlink() {
+            let path = entry.path();
+            if fs::metadata(&path).is_ok_and(|meta| meta.is_dir()) {
+                skipped += 1;
+            }
+            continue;
+        }
+        if !file_type.is_dir() {
             continue;
         }
         let path = entry.path();

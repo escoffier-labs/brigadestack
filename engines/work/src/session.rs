@@ -16,18 +16,42 @@ use crate::error::{ErrorKind, Result, WorkError};
 use crate::fsio::{fsync_directory, write_json, write_text_atomic};
 use crate::ids::uuid4_hex;
 use crate::json::{self, Map, Value, object, py_strip};
-use crate::lock::{LedgerLock, acquire_lock_at};
+use crate::lock::{LedgerLock, acquire_lock_at_named};
 use crate::workspace::Workspace;
 
 fn acquire_session_lock(workspace: &Workspace) -> Result<LedgerLock> {
     let brigade_dir = workspace.root().join(".brigade");
     check_confined_dir(&brigade_dir, workspace.root(), ".brigade")?;
     let lock_path = brigade_dir.join(".work-session.lock");
-    acquire_lock_at(&lock_path, workspace.ledger_lock_deadline())
+    acquire_lock_at_named(
+        &lock_path,
+        workspace.ledger_lock_deadline(),
+        "work_session_lock_timeout",
+        "work session lock",
+    )
 }
 
 fn session_err(reason: &str, message: impl Into<String>, exit_code: i32) -> WorkError {
     WorkError::new(ErrorKind::Session, reason, message, exit_code)
+}
+
+fn require_active_session(workspace: &Workspace) -> Result<()> {
+    match inspect_active_pointer(workspace) {
+        ActivePointer::None => Err(session_err(
+            "no_active_session",
+            format!(
+                "no active work session in {}",
+                workspace.work_root().display()
+            ),
+            1,
+        )),
+        ActivePointer::Invalid { reason, .. } => Err(session_err(
+            "invalid_active_session",
+            format!("invalid active work session: {reason}"),
+            2,
+        )),
+        ActivePointer::Valid { .. } => Ok(()),
+    }
 }
 
 /// `helpers._slug`: lowercase ASCII alphanumerics separated by `-`, max 48 chars,
@@ -171,11 +195,27 @@ pub fn ensure_confined_work_root(workspace: &Workspace) -> Result<PathBuf> {
     let root = workspace.root();
     let brigade_dir = root.join(".brigade");
     if !check_confined_dir(&brigade_dir, root, ".brigade")? {
-        fs::create_dir(&brigade_dir).map_err(|err| WorkError::io("create", &brigade_dir, &err))?;
+        match fs::create_dir(&brigade_dir) {
+            Ok(()) => {}
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                if !check_confined_dir(&brigade_dir, root, ".brigade")? {
+                    return Err(WorkError::io("create", &brigade_dir, &err));
+                }
+            }
+            Err(err) => return Err(WorkError::io("create", &brigade_dir, &err)),
+        }
     }
     let work_root = workspace.work_root();
     if !check_confined_dir(&work_root, root, ".brigade/work")? {
-        fs::create_dir(&work_root).map_err(|err| WorkError::io("create", &work_root, &err))?;
+        match fs::create_dir(&work_root) {
+            Ok(()) => {}
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                if !check_confined_dir(&work_root, root, ".brigade/work")? {
+                    return Err(WorkError::io("create", &work_root, &err));
+                }
+            }
+            Err(err) => return Err(WorkError::io("create", &work_root, &err)),
+        }
     }
     Ok(work_root)
 }
@@ -438,6 +478,21 @@ pub fn start_session(workspace: &Workspace, args: StartSessionArgs) -> Result<St
             WorkError::io("create", &session_dir, &err)
         }
     })?;
+    struct RemoveCreatedDir {
+        path: PathBuf,
+        active: bool,
+    }
+    impl Drop for RemoveCreatedDir {
+        fn drop(&mut self) {
+            if self.active {
+                let _ = fs::remove_dir_all(&self.path);
+            }
+        }
+    }
+    let mut created_dir = RemoveCreatedDir {
+        path: session_dir.clone(),
+        active: true,
+    };
 
     let mut map = Map::new();
     map.insert("id".to_string(), Value::str(session_id.clone()));
@@ -466,6 +521,7 @@ pub fn start_session(workspace: &Workspace, args: StartSessionArgs) -> Result<St
         .map_err(|err| WorkError::io("write", &start_md, &err))?;
     write_text_atomic(&current, &format!("{session_id}\n"))
         .map_err(|err| WorkError::io("write", &current, &err))?;
+    created_dir.active = false;
 
     Ok(StartedSession {
         id: session_id,
@@ -489,18 +545,10 @@ pub fn append_note(workspace: &Workspace, text: &str, now: Timestamp) -> Result<
         return Err(session_err("empty_note", "note text is required", 2));
     }
     // Check confinement before taking any lock so we never create `.brigade` on an empty/invalid workspace.
-    if matches!(inspect_active_pointer(workspace), ActivePointer::None) {
-        return Err(session_err(
-            "no_active_session",
-            format!(
-                "no active work session in {}",
-                workspace.work_root().display()
-            ),
-            1,
-        ));
-    }
+    require_active_session(workspace)?;
     let _lock = acquire_session_lock(workspace)?;
     let session_dir = match inspect_active_pointer(workspace) {
+        ActivePointer::Valid { dir, .. } => dir,
         ActivePointer::None => {
             return Err(session_err(
                 "no_active_session",
@@ -518,12 +566,16 @@ pub fn append_note(workspace: &Workspace, text: &str, now: Timestamp) -> Result<
                 2,
             ));
         }
-        ActivePointer::Valid { dir, .. } => dir,
     };
 
     let mut payload = read_session_strict(&session_dir)?;
     let notes_path = session_dir.join("notes.md");
     check_not_symlink_if_exists(&notes_path)?;
+    let existing_notes = match fs::read_to_string(&notes_path) {
+        Ok(content) => Some(content),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+        Err(err) => return Err(WorkError::io("read", &notes_path, &err)),
+    };
 
     let created_at = now.isoformat();
     let entry = object([
@@ -548,21 +600,13 @@ pub fn append_note(workspace: &Workspace, text: &str, now: Timestamp) -> Result<
         }
     }
 
-    let session_json = session_dir.join("session.json");
-    write_json(&session_json, &payload)
-        .map_err(|err| WorkError::io("write", &session_json, &err))?;
-
-    let existing_notes = match fs::read_to_string(&notes_path) {
-        Ok(content) => Some(content),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => None,
-        Err(err) => return Err(WorkError::io("read", &notes_path, &err)),
-    };
-    let updated_notes = match existing_notes {
+    let updated_notes = match &existing_notes {
         None => format!("# Brigade Work Session Notes\n\n## {created_at}\n\n{rendered}\n"),
         Some(existing) if existing.is_empty() => {
             format!("# Brigade Work Session Notes\n\n## {created_at}\n\n{rendered}\n")
         }
-        Some(mut existing) => {
+        Some(existing) => {
+            let mut existing = existing.clone();
             if !existing.ends_with('\n') {
                 existing.push('\n');
             }
@@ -572,6 +616,19 @@ pub fn append_note(workspace: &Workspace, text: &str, now: Timestamp) -> Result<
     };
     write_text_atomic(&notes_path, &updated_notes)
         .map_err(|err| WorkError::io("write", &notes_path, &err))?;
+
+    let session_json = session_dir.join("session.json");
+    if let Err(err) = write_json(&session_json, &payload) {
+        match &existing_notes {
+            Some(previous) => {
+                let _ = write_text_atomic(&notes_path, previous);
+            }
+            None => {
+                let _ = fs::remove_file(&notes_path);
+            }
+        }
+        return Err(WorkError::io("write", &session_json, &err));
+    }
 
     Ok(AppendedNote {
         dir: session_dir,
@@ -600,18 +657,10 @@ pub struct EndedSession {
 
 /// End the active work session, optionally write a handoff, and clear `.brigade/work/current`.
 pub fn end_session(workspace: &Workspace, args: EndSessionArgs) -> Result<EndedSession> {
-    if matches!(inspect_active_pointer(workspace), ActivePointer::None) {
-        return Err(session_err(
-            "no_active_session",
-            format!(
-                "no active work session in {}",
-                workspace.work_root().display()
-            ),
-            1,
-        ));
-    }
+    require_active_session(workspace)?;
     let _lock = acquire_session_lock(workspace)?;
     let session_dir = match inspect_active_pointer(workspace) {
+        ActivePointer::Valid { dir, .. } => dir,
         ActivePointer::None => {
             return Err(session_err(
                 "no_active_session",
@@ -629,12 +678,20 @@ pub fn end_session(workspace: &Workspace, args: EndSessionArgs) -> Result<EndedS
                 2,
             ));
         }
-        ActivePointer::Valid { dir, .. } => dir,
     };
 
     let mut payload = read_session_strict(&session_dir)?;
     let end_md = session_dir.join("end.md");
     check_not_symlink_if_exists(&end_md)?;
+    let end_md_previous = match fs::read(&end_md) {
+        Ok(previous) => Some(previous),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+        Err(err) => {
+            return Err(WorkError::io("read", &end_md, &err));
+        }
+    };
+    let current = workspace.current_path();
+    check_not_symlink_if_exists(&current)?;
 
     let Some(map) = payload.as_object_mut() else {
         unreachable!("read_session_strict guarantees an object");
@@ -644,15 +701,32 @@ pub fn end_session(workspace: &Workspace, args: EndSessionArgs) -> Result<EndedS
     map.insert("note".to_string(), args.note.into());
     map.insert("end".to_string(), args.end_snapshot);
 
-    // Write any requested handoff before mutating `session.json` or `end.md` so a failed
-    // handoff (for example, an inbox path that is a file) leaves the active session untouched.
+    let restore_end_md = || match &end_md_previous {
+        Some(previous) => {
+            let _ = fs::write(&end_md, previous);
+        }
+        None => {
+            let _ = fs::remove_file(&end_md);
+        }
+    };
+
+    // Render and write `end.md` first, then any handoff, then `session.json`.
+    // Each later step rolls back earlier artifacts if it fails.
+    let md_text = render_session_markdown("Brigade Work Session End", &payload, "end");
+    if let Err(err) = write_text_atomic(&end_md, &md_text) {
+        restore_end_md();
+        return Err(WorkError::io("write", &end_md, &err));
+    }
+
     let mut handoff_written = None;
     if let Some(inbox) = args.handoff_inbox {
         let (filename, body) =
             render_work_handoff(workspace.root(), &session_dir, &payload, args.now);
         let handoff_path = inbox.join(filename);
-        write_text_atomic(&handoff_path, &body)
-            .map_err(|err| WorkError::io("write", &handoff_path, &err))?;
+        if let Err(err) = write_text_atomic(&handoff_path, &body) {
+            restore_end_md();
+            return Err(WorkError::io("write", &handoff_path, &err));
+        }
         if let Some(map) = payload.as_object_mut() {
             map.insert(
                 "handoff".to_string(),
@@ -667,13 +741,9 @@ pub fn end_session(workspace: &Workspace, args: EndSessionArgs) -> Result<EndedS
         if let Some(ref handoff_path) = handoff_written {
             let _ = fs::remove_file(handoff_path);
         }
+        restore_end_md();
         return Err(WorkError::io("write", &session_json, &err));
     }
-    let md_text = render_session_markdown("Brigade Work Session End", &payload, "end");
-    write_text_atomic(&end_md, &md_text).map_err(|err| WorkError::io("write", &end_md, &err))?;
-
-    let current = workspace.current_path();
-    check_not_symlink_if_exists(&current)?;
     fs::remove_file(&current).map_err(|err| WorkError::io("remove", &current, &err))?;
     let _ = fsync_directory(&workspace.work_root());
 
@@ -712,11 +782,37 @@ pub fn resolve_session_dir(
         ));
     }
 
+    let root = workspace.root();
+    let brigade_dir = root.join(".brigade");
+    let brigade_valid = check_confined_dir(&brigade_dir, root, ".brigade")?;
+    let work_root = workspace.work_root();
+    let work_root_valid = brigade_valid && check_confined_dir(&work_root, root, ".brigade/work")?;
+
     let mut raw_parts = Path::new(session).components();
     let is_single_normal =
         matches!(raw_parts.next(), Some(Component::Normal(_))) && raw_parts.next().is_none();
 
     if !is_single_normal {
+        if let Ok(relative) = expanded_candidate.strip_prefix(root) {
+            let mut cursor = root.to_path_buf();
+            for component in relative.components() {
+                cursor.push(component.as_os_str());
+                let meta = fs::symlink_metadata(&cursor).map_err(|_| {
+                    session_err(
+                        "session_not_found",
+                        format!("work session not found: {}", expanded_candidate.display()),
+                        2,
+                    )
+                })?;
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return Err(session_err(
+                        "session_not_found",
+                        format!("work session not found: {}", expanded_candidate.display()),
+                        2,
+                    ));
+                }
+            }
+        }
         let meta = fs::symlink_metadata(expanded_candidate).map_err(|_| {
             session_err(
                 "session_not_found",
@@ -736,8 +832,6 @@ pub fn resolve_session_dir(
 
     // Single normal component: prefer confined `.brigade/work/<session>`, then unique prefix
     // under `.brigade/work`, then explicit existing local directory if present.
-    let work_root = workspace.work_root();
-    let work_root_valid = check_confined_dir(&work_root, workspace.root(), ".brigade/work")?;
     if work_root_valid {
         let direct = work_root.join(session);
         match fs::symlink_metadata(&direct) {
@@ -852,7 +946,10 @@ fn render_task_markdown(task: Option<&Value>) -> Vec<String> {
     if let Some(template) = truthy_str(task, "template") {
         lines.push(format!("- Template: {template}"));
     }
-    if let Some(issue) = task.get("issue").filter(|v| v.as_object().is_some()) {
+    if let Some(issue) = task
+        .get("issue")
+        .filter(|v| v.as_object().is_some_and(|m| !m.is_empty()))
+    {
         let label = truthy_str(issue, "url")
             .or_else(|| truthy_str(issue, "number"))
             .unwrap_or_else(|| "None".to_string());
