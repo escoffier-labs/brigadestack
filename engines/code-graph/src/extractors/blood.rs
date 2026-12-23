@@ -2563,41 +2563,45 @@ fn is_top_level_item_start(tok: &Token) -> bool {
     if tok.kind == TokKind::At {
         return true;
     }
-    tok.as_ident().is_some_and(|ident| {
-        matches!(
-            ident,
-            "namespace"
-                | "pub"
-                | "priv"
-                | "linear"
-                | "shareable"
-                | "extern"
-                | "fn"
-                | "struct"
-                | "enum"
-                | "type"
-                | "const"
-                | "service"
-                | "layer"
-                | "bundle"
-                | "trait"
-                | "impl"
-                | "test"
-                | "prop"
-        )
-    })
+    matches!(
+        &tok.kind,
+        TokKind::Ident(ident)
+            if matches!(
+                ident.as_str(),
+                "namespace"
+                    | "pub"
+                    | "priv"
+                    | "linear"
+                    | "shareable"
+                    | "extern"
+                    | "fn"
+                    | "struct"
+                    | "enum"
+                    | "type"
+                    | "const"
+                    | "service"
+                    | "layer"
+                    | "bundle"
+                    | "trait"
+                    | "impl"
+                    | "test"
+                    | "prop"
+            )
+    )
 }
 
 fn is_member_start(tok: &Token) -> bool {
     if tok.kind == TokKind::At {
         return true;
     }
-    tok.as_ident().is_some_and(|ident| {
-        matches!(
-            ident,
-            "pub" | "priv" | "fn" | "const" | "let" | "defer" | "errdefer"
-        )
-    })
+    matches!(
+        &tok.kind,
+        TokKind::Ident(ident)
+            if matches!(
+                ident.as_str(),
+                "pub" | "priv" | "fn" | "const" | "let" | "defer" | "errdefer"
+            )
+    )
 }
 
 fn line_span_text(content: &str, start_line: usize, end_line: usize) -> String {
@@ -3299,5 +3303,36 @@ pub fn after_test() -> u64 { 3 }
             "missing surviving fn: {:?}",
             g.symbols
         );
+    }
+
+    #[test]
+    fn blood_multiline_raw_keyword_params_do_not_break_declarations() {
+        let g = extract_blood(
+            "src/raw_params.blood",
+            r#"namespace demo
+
+pub layer RawLayer(
+    r#test: u64,
+): Svc {
+    fn run(
+        r#fn: u64,
+    ) -> u64 {
+        r#test
+    }
+}
+
+test "raw param" (
+    r#test: u64,
+) {
+    assert r#test == 0
+}
+"#,
+            "hash",
+        )
+        .unwrap();
+        assert!(!g.parse_errors);
+        assert!(g.symbols.iter().any(|s| s.name == "RawLayer"));
+        assert!(g.symbols.iter().any(|s| s.name == "run"));
+        assert!(g.symbols.iter().any(|s| s.name == "raw param"));
     }
 }
