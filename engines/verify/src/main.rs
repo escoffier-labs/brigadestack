@@ -2550,24 +2550,28 @@ fn run_held_out(args: &HeldOutArgs) -> Result<()> {
     Ok(())
 }
 
-fn read_code_graph_missing(path: &Option<PathBuf>) -> Result<Vec<String>> {
+fn read_code_graph_meta(path: &Option<PathBuf>) -> Result<(Vec<String>, bool)> {
     let Some(path) = path else {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), false));
     };
     let text =
         std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
     let value: serde_json::Value =
         serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
-    let Some(arr) = value.get("missing_files").and_then(|v| v.as_array()) else {
-        return Ok(Vec::new());
-    };
-    let mut out = Vec::new();
-    for item in arr {
-        if let Some(s) = item.as_str() {
-            out.push(s.to_string());
-        }
-    }
-    Ok(out)
+    let missing = value
+        .get("missing_files")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    let truncated = value
+        .get("truncated")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    Ok((missing, truncated))
 }
 
 fn run_blood_cli(action: &BloodAction) -> Result<()> {
@@ -2579,7 +2583,7 @@ fn run_blood_cli(action: &BloodAction) -> Result<()> {
         BloodAction::Plan { root, plan } => {
             let input = build_input(plan)?;
             let canary = canary_config(plan)?;
-            let missing = read_code_graph_missing(&plan.static_affected)?;
+            let (missing, truncated) = read_code_graph_meta(&plan.static_affected)?;
             let report =
                 brigade_verify_engine::plan_blood(&brigade_verify_engine::BloodPlanRequest {
                     root: root.clone(),
@@ -2587,6 +2591,7 @@ fn run_blood_cli(action: &BloodAction) -> Result<()> {
                     static_affected_files: input.static_affected_files,
                     has_static_affected_report: plan.static_affected.is_some(),
                     code_graph_missing_files: missing,
+                    code_graph_truncated: truncated,
                     dynamic_edges: input.dynamic_edges,
                     static_edges: input.static_edges,
                     ownership: input.ownership,

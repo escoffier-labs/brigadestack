@@ -152,7 +152,7 @@ fn run_discover(target: &Path, json: bool) -> CommandOutcome {
     CommandOutcome::ok(lines.join("\n"))
 }
 
-fn read_affected_report(path: &Path) -> Result<(Vec<String>, Vec<String>), String> {
+fn read_affected_report(path: &Path) -> Result<(Vec<String>, Vec<String>, bool), String> {
     let text = fs::read_to_string(path).map_err(|e| format!("reading {}: {e}", path.display()))?;
     let val: serde_json::Value =
         serde_json::from_str(&text).map_err(|e| format!("parsing {}: {e}", path.display()))?;
@@ -182,7 +182,11 @@ fn read_affected_report(path: &Path) -> Result<(Vec<String>, Vec<String>), Strin
                 .collect()
         })
         .unwrap_or_default();
-    Ok((affected, missing))
+    let truncated = val
+        .get("truncated")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    Ok((affected, missing, truncated))
 }
 
 fn run_plan(
@@ -192,12 +196,12 @@ fn run_plan(
     json: bool,
 ) -> CommandOutcome {
     let root = resolve_target(target);
-    let (affected_files, missing_files) = match static_affected {
+    let (affected_files, missing_files, truncated) = match static_affected {
         Some(p) => match read_affected_report(p) {
-            Ok(pair) => pair,
+            Ok(triple) => triple,
             Err(e) => return CommandOutcome::err(1, e),
         },
-        None => (Vec::new(), Vec::new()),
+        None => (Vec::new(), Vec::new(), false),
     };
     let req = BloodPlanRequest {
         root,
@@ -205,6 +209,7 @@ fn run_plan(
         static_affected_files: affected_files,
         has_static_affected_report: static_affected.is_some(),
         code_graph_missing_files: missing_files,
+        code_graph_truncated: truncated,
         dynamic_edges: Vec::new(),
         static_edges: Vec::new(),
         ownership: Vec::new(),

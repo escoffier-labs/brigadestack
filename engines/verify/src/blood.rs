@@ -553,6 +553,8 @@ pub struct BloodPlanRequest {
     pub has_static_affected_report: bool,
     /// Optional `missing_files` from a code-graph `affected` report.
     pub code_graph_missing_files: Vec<String>,
+    /// Whether the code-graph `affected` report set `"truncated": true`.
+    pub code_graph_truncated: bool,
     pub dynamic_edges: Vec<Edge>,
     pub static_edges: Vec<Edge>,
     pub ownership: Vec<OwnershipRule>,
@@ -669,18 +671,27 @@ pub fn plan_blood(request: &BloodPlanRequest) -> Result<BloodPlanReport> {
     }
 
     let changed_blood_source_exists = changed_blood.iter().any(|p| !is_blood_test_file(p));
-    let fail_closed_unobserved = changed_blood_source_exists && !request.has_static_affected_report;
-    if fail_closed_unobserved {
-        gaps.push("no_code_graph_affected_for_blood_source_changes".to_string());
-    }
     let has_missing_changed_blood_source = changed_blood
         .iter()
         .any(|p| !is_blood_test_file(p) && missing_files.contains(p));
+    if changed_blood_source_exists && !request.has_static_affected_report {
+        gaps.push("no_code_graph_affected_for_blood_source_changes".to_string());
+    }
     if has_missing_changed_blood_source {
         gaps.push("missing_changed_blood_source_file".to_string());
     }
+    if request.code_graph_truncated {
+        gaps.push("code_graph_affected_truncated".to_string());
+    }
+    let fail_closed_unobserved = changed_blood_source_exists
+        && (!request.has_static_affected_report
+            || has_missing_changed_blood_source
+            || request.code_graph_truncated);
 
     // Filter dynamic/static edges to Blood-only nodeids (language isolation).
+    // When failing closed due to missing/incomplete code-graph attribution,
+    // drop self-file-only dynamic edges (from prior Blood runs that lack
+    // dynamic source coverage) so they do not suppress the Unobserved fallback.
     let mut static_edges: Vec<Edge> = request
         .static_edges
         .iter()
@@ -690,15 +701,56 @@ pub fn plan_blood(request: &BloodPlanRequest) -> Result<BloodPlanReport> {
     let dynamic_edges: Vec<Edge> = request
         .dynamic_edges
         .iter()
-        .filter(|e| is_blood_file(&split_blood_nodeid(&e.nodeid).0))
+        .filter(|e| {
+            let (node_file, _) = split_blood_nodeid(&e.nodeid);
+            if !is_blood_file(&node_file) {
+                return false;
+            }
+            if fail_closed_unobserved {
+                let touches_non_self = e
+                    .touched
+                    .iter()
+                    .chain(e.files.iter())
+                    .map(|f| normalize_path(f))
+                    .any(|f| !f.is_empty() && f != node_file);
+                if !touches_non_self {
+                    return false;
+                }
+            }
+            true
+        })
         .cloned()
         .collect();
 
-    // When we are NOT failing closed due to missing code-graph attribution for
-    // changed Blood source files, attach a self-file static edge to every known
-    // Blood nodeid so planner::plan_with_canary treats them as observed on
-    // their own `.blood` file rather than spuriously selecting unrelated Blood
-    // tests as Unobserved.
+    // Filter ownership rules to Blood-only nodeids so non-Blood rules cannot
+    // leak into Blood plans and break `blood run --plan`.
+    let blood_ownership: Vec<OwnershipRule> = request
+        .ownership
+        .iter()
+        .filter_map(|rule| {
+            let nodeids: Vec<String> = rule
+                .nodeids
+                .iter()
+                .filter(|n| is_blood_file(&split_blood_nodeid(n).0))
+                .cloned()
+                .collect();
+            if nodeids.is_empty() && rule.nodeid_prefixes.is_empty() {
+                None
+            } else {
+                Some(OwnershipRule {
+                    prefix: rule.prefix.clone(),
+                    nodeids,
+                    nodeid_prefixes: rule.nodeid_prefixes.clone(),
+                })
+            }
+        })
+        .collect();
+
+    // When we are NOT failing closed due to missing/incomplete code-graph
+    // attribution for changed Blood source files, attach a self-file static
+    // edge to every known Blood nodeid so planner::plan_with_canary treats
+    // them as observed on their own `.blood` file rather than spuriously
+    // selecting unrelated Blood tests as Unobserved.
     if !fail_closed_unobserved {
         for nodeid in &known {
             let (file_part, _) = split_blood_nodeid(nodeid);
@@ -717,7 +769,7 @@ pub fn plan_blood(request: &BloodPlanRequest) -> Result<BloodPlanReport> {
         static_edges,
         static_affected_files: blood_static_affected.into_iter().collect(),
         known_nodeids: known.into_iter().collect(),
-        ownership: request.ownership.clone(),
+        ownership: blood_ownership,
     };
     let computed = plan_with_canary(&plan_input, &request.canary);
 
