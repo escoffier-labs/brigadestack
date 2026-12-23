@@ -231,6 +231,7 @@ def test_ci_workflow_path_filter_has_valid_structure_and_engine_paths():
         "engines/work/**",
         "engines/memory/**",
         "engines/fleet-client/**",
+        "engines/evidence/**",
         "Cargo.toml",
         "Cargo.lock",
         ".cargo/**",
@@ -905,7 +906,7 @@ def test_rust_workspace_jobs_run_from_the_workspace_root():
     for command in (
         "cargo fmt --all -- --check",
         "cargo clippy --locked --workspace --all-targets --all-features -- -D warnings",
-        "cargo test --locked -p brigade-cli -p brigade-work -p brigade-memory -p brigade-fleet-client -p brigade-guard",
+        "cargo test --locked -p brigade-cli -p brigade-work -p brigade-memory -p brigade-fleet-client -p brigade-guard -p brigade-evidence",
     ):
         assert command in stable
 
@@ -913,7 +914,8 @@ def test_rust_workspace_jobs_run_from_the_workspace_root():
     assert "toolchain: 1.85.0" in msrv
     assert (
         "cargo check --locked --all-targets --all-features "
-        "-p brigade-cli -p brigade-work -p brigade-memory -p brigade-fleet-client -p brigade-guard" in msrv
+        "-p brigade-cli -p brigade-work -p brigade-memory -p brigade-fleet-client -p brigade-guard -p brigade-evidence"
+        in msrv
     )
 
 
