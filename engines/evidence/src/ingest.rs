@@ -1,7 +1,9 @@
 use std::collections::HashSet;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read};
-use std::path::{Component, Path, PathBuf};
+#[cfg(not(windows))]
+use std::path::Component;
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
@@ -258,27 +260,30 @@ pub fn import_adapter_file(
 /// Lexically resolves `path` to an absolute path without following symlinks or
 /// adding Windows extended-length (`\\?\`) prefixes, matching Go `filepath.Abs`.
 fn lexical_abs_path(path: &Path) -> Result<PathBuf, std::io::Error> {
-    let joined = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        std::env::current_dir()?.join(path)
-    };
-    let mut out = PathBuf::new();
-    for comp in joined.components() {
-        match comp {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                if !matches!(
-                    out.components().next_back(),
-                    None | Some(Component::RootDir | Component::Prefix(_))
-                ) {
-                    out.pop();
-                }
-            }
-            other => out.push(other.as_os_str()),
-        }
+    let abs = std::path::absolute(path)?;
+    #[cfg(windows)]
+    {
+        Ok(abs)
     }
-    Ok(out)
+    #[cfg(not(windows))]
+    {
+        let mut out = PathBuf::new();
+        for comp in abs.components() {
+            match comp {
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    if !matches!(
+                        out.components().next_back(),
+                        None | Some(Component::RootDir)
+                    ) {
+                        out.pop();
+                    }
+                }
+                other => out.push(other.as_os_str()),
+            }
+        }
+        Ok(out)
+    }
 }
 
 /// Imports an `adapter.v1` JSONL file from disk with an optional batch-commit
