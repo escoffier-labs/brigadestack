@@ -286,6 +286,15 @@ fn migrations_upgrade_populated_v1_archive_to_v5_and_refuse_future_version() {
         stderr.contains("unsupported archive schema version 6"),
         "stderr={stderr}"
     );
+    let check_conn = Connection::open(&future_db).unwrap();
+    let mode: String = check_conn
+        .pragma_query_value(None, "journal_mode", |r| r.get(0))
+        .unwrap();
+    assert_eq!(
+        mode.to_ascii_lowercase(),
+        "delete",
+        "rejected future archive must not be switched to WAL"
+    );
 }
 
 #[test]

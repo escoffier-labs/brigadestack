@@ -258,6 +258,13 @@ pub fn open_writable(path: &Path) -> Result<Connection, EvidenceError> {
         .map_err(|err| map_sqlite_error(err, &format!("open archive {}", path.display())))?;
     conn.busy_timeout(Duration::from_secs(BUSY_TIMEOUT_SECONDS))
         .map_err(|err| map_sqlite_error(err, "set busy_timeout"))?;
+    let version = user_version(&conn)?;
+    if version > i64::from(TARGET_SCHEMA_VERSION) {
+        return Err(EvidenceError::UnsupportedSchema {
+            found: version,
+            expected: TARGET_SCHEMA_VERSION,
+        });
+    }
     conn.execute_batch(
         "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;",
     )
