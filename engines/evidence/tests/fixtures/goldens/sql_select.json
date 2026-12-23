@@ -1,0 +1,28 @@
+{
+  "rows": [
+    {
+      "external_id": "fixture:codex:reasoning:1",
+      "kind": "reasoning"
+    },
+    {
+      "external_id": "fixture:eligible:1",
+      "kind": "message"
+    },
+    {
+      "external_id": "fixture:eligible:2",
+      "kind": "message"
+    },
+    {
+      "external_id": "fixture:ineligible:1",
+      "kind": "note"
+    },
+    {
+      "external_id": "fixture:legacy:1",
+      "kind": "message"
+    },
+    {
+      "external_id": "fixture:mismatch:1",
+      "kind": "message"
+    }
+  ]
+}

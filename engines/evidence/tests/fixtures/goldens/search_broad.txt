@@ -1,0 +1,4 @@
+c916b4e83e79f9f368f4a5d2 [discrawl/message] Deterministic quartz-needle [evidence] entry for BrigadeStack read-only [parity] testing.
+fde4018ddc18761dc75b2b34 [discrawl/message] BrigadeStack [evidence] [parity] baseline discussing FTS reserved words AND OR NOT NEAR and ranking.
+a0bf852a89d8599a00faea39 [discrawl/message] 
+199c1853789dba1cf1e6a1c5 [discrawl/note] 

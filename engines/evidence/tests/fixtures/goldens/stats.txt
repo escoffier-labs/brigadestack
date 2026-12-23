@@ -1,0 +1,1 @@
+sources=2 collections=4 items=6 artifacts=0 relations=1 unresolved_relations=0 db=__TMP_HOME__/.local/share/brigade/evidence/evidence.db

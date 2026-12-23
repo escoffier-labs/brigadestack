@@ -1,0 +1,124 @@
+{
+  "actor": {
+    "external_id": "discord:user:charlie",
+    "name": "Charlie",
+    "type": "human"
+  },
+  "artifacts": [],
+  "collection": {
+    "external_id": "discord:guild:brigade/channel:legacy",
+    "kind": "discord_channel",
+    "name": "#legacy"
+  },
+  "content_hash": "sha256:5e1d2c4cbb698cc3cbeb0d9da90c875d9e65fed6817ce6ac86f28f94ccc00683",
+  "created_at": "2026-05-01T09:00:00Z",
+  "external_id": "fixture:legacy:1",
+  "id": "a0bf852a89d8599a00faea39",
+  "integrity_body_omitted": true,
+  "integrity_mismatch": false,
+  "kind": "message",
+  "live": true,
+  "metadata": {
+    "provenance": {
+      "attribution": "inferred",
+      "captured_at": null,
+      "collection_id": null,
+      "hashes": {
+        "content": null,
+        "content_algorithm": "sha256",
+        "content_scope": "item.text.utf8.v1",
+        "raw": null,
+        "raw_algorithm": null,
+        "raw_scope": null
+      },
+      "ingested_at": null,
+      "item_id": null,
+      "locator": null,
+      "modality": "unknown",
+      "origin": "unknown",
+      "repository": null,
+      "schema": "brigade.provenance-envelope.v1",
+      "schema_version": 1,
+      "session": null,
+      "source": {
+        "kind": "legacy",
+        "producer": "legacy.read_synthesis",
+        "system": "legacy"
+      },
+      "trust": {
+        "assigned_at": null,
+        "assigned_by": "ingest:legacy.read_synthesis",
+        "injection": {
+          "count": 0,
+          "rules": [],
+          "status": "clean"
+        },
+        "label": "unknown",
+        "trust_policy": {
+          "schema": "brigade.trust-policy.v1",
+          "schema_version": 1
+        }
+      }
+    },
+    "tags": [
+      "legacy"
+    ]
+  },
+  "modality": "unknown",
+  "origin": "unknown",
+  "provenance": {
+    "attribution": "inferred",
+    "captured_at": null,
+    "collection_id": null,
+    "hashes": {
+      "content": null,
+      "content_algorithm": "sha256",
+      "content_scope": "item.text.utf8.v1",
+      "raw": null,
+      "raw_algorithm": null,
+      "raw_scope": null
+    },
+    "ingested_at": null,
+    "item_id": null,
+    "locator": null,
+    "modality": "unknown",
+    "origin": "unknown",
+    "repository": null,
+    "schema": "brigade.provenance-envelope.v1",
+    "schema_version": 1,
+    "session": null,
+    "source": {
+      "kind": "legacy",
+      "producer": "legacy.read_synthesis",
+      "system": "legacy"
+    },
+    "trust": {
+      "assigned_at": null,
+      "assigned_by": "ingest:legacy.read_synthesis",
+      "injection": {
+        "count": 0,
+        "rules": [],
+        "status": "clean"
+      },
+      "label": "unknown",
+      "trust_policy": {
+        "schema": "brigade.trust-policy.v1",
+        "schema_version": 1
+      }
+    }
+  },
+  "provenance_display": "UNKNOWN PROVENANCE - legacy item",
+  "raw_ref": {
+    "hash": "sha256:a0e738938b9614506926e77d7eee00d11764720dcef7c06c390740ad03284f38",
+    "ordinal": 1,
+    "path": "raw/discrawl/legacy.jsonl"
+  },
+  "relations": [],
+  "source": {
+    "kind": "discrawl",
+    "name": "Codex"
+  },
+  "tombstoned": false,
+  "tombstoned_at": null,
+  "trust_label": "unknown"
+}

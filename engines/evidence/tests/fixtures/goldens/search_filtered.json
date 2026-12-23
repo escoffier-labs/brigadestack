@@ -1,0 +1,37 @@
+{
+  "query": "evidence",
+  "results": [
+    {
+      "id": "c916b4e83e79f9f368f4a5d2",
+      "source_kind": "discrawl",
+      "collection_name": "#evidence-core",
+      "collection_kind": "discord_channel",
+      "kind": "message",
+      "actor_type": "human",
+      "actor_name": "Alice",
+      "created_at": "2026-06-03T12:00:00Z",
+      "snippet": "Deterministic quartz-needle [evidence] entry for BrigadeStack read-only parity testing.",
+      "score": "-0.000001",
+      "integrity_mismatch": false,
+      "origin": "operator-input",
+      "modality": "human-written",
+      "trust_label": "verified"
+    },
+    {
+      "id": "fde4018ddc18761dc75b2b34",
+      "source_kind": "discrawl",
+      "collection_name": "#evidence-core",
+      "collection_kind": "discord_channel",
+      "kind": "message",
+      "actor_type": "human",
+      "actor_name": "Bob",
+      "created_at": "2026-06-04T12:00:00Z",
+      "snippet": "BrigadeStack [evidence] parity baseline discussing FTS reserved words AND OR NOT NEAR and ranking.",
+      "score": "-0.000001",
+      "integrity_mismatch": false,
+      "origin": "operator-input",
+      "modality": "human-written",
+      "trust_label": "verified"
+    }
+  ]
+}

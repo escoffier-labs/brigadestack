@@ -1,0 +1,2 @@
+c916b4e83e79f9f368f4a5d2
+Deterministic quartz-needle evidence entry for BrigadeStack read-only parity testing.

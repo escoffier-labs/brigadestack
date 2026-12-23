@@ -1,0 +1,22 @@
+{
+  "schema_version": 5,
+  "paths": {
+    "config_path": "__TMP_HOME__/.config/brigade/evidence/config.toml",
+    "data_dir": "__TMP_HOME__/.local/share/brigade/evidence",
+    "db_path": "__TMP_HOME__/.local/share/brigade/evidence/evidence.db",
+    "cache_dir": "__TMP_HOME__/.cache/brigade/evidence"
+  },
+  "sources": 2,
+  "items": 6,
+  "artifacts": 0,
+  "last_import": "2026-06-07T12:00:01Z",
+  "fts": "ok",
+  "source_counts": {
+    "codex": 1,
+    "discrawl": 5
+  },
+  "capability": {
+    "engine_version": "0.6.0",
+    "memory": "memory-projection.v1"
+  }
+}

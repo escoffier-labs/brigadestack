@@ -1,0 +1,142 @@
+{
+  "actor": {
+    "external_id": "discord:user:alice",
+    "name": "Alice",
+    "type": "human"
+  },
+  "artifacts": [],
+  "collection": {
+    "external_id": "discord:guild:brigade/channel:evidence-triage",
+    "kind": "discord_channel",
+    "name": "#evidence-triage"
+  },
+  "content_hash": "sha256:53d729ad806f2a9a4c45e68853419dd38f000294584226801ddf032b04f994c2",
+  "created_at": "2026-06-06T12:00:00Z",
+  "external_id": "fixture:mismatch:1",
+  "id": "16628343df4c7e1d5c5220d9",
+  "integrity_body_omitted": true,
+  "integrity_mismatch": true,
+  "kind": "message",
+  "live": true,
+  "metadata": {
+    "provenance": {
+      "attribution": "observed",
+      "captured_at": "2026-06-06T12:00:00Z",
+      "collection_id": "discord:guild:brigade/channel:evidence-triage",
+      "hashes": {
+        "content": "0000000000000000000000000000000000000000000000000000000000000000",
+        "content_algorithm": "sha256",
+        "content_scope": "item.text.utf8.v1",
+        "raw": "7896d8f82e6267b728681c0d3c9384b0311397a035c7ef19b2ac1856503c4507",
+        "raw_algorithm": "sha256",
+        "raw_scope": "exact_bytes"
+      },
+      "ingested_at": "2026-06-07T12:00:00Z",
+      "item_id": "fixture:mismatch:1",
+      "locator": {
+        "kind": "uri",
+        "value": "miseledger://discrawl/discord:guild:brigade/channel:evidence-triage/fixture:mismatch:1"
+      },
+      "modality": "human-written",
+      "origin": "operator-input",
+      "repository": {
+        "id": "unknown",
+        "revision": null
+      },
+      "schema": "brigade.provenance-envelope.v1",
+      "schema_version": 1,
+      "session": {
+        "harness": null,
+        "id": null
+      },
+      "source": {
+        "kind": "discrawl",
+        "producer": "ingest.upsertRecord",
+        "system": "miseledger"
+      },
+      "trust": {
+        "assigned_at": "2026-06-07T12:00:00Z",
+        "assigned_by": "ingest:ingest.upsertRecord",
+        "injection": {
+          "count": 0,
+          "rules": [],
+          "status": "clean"
+        },
+        "label": "verified",
+        "trust_policy": {
+          "schema": "brigade.trust-policy.v1",
+          "schema_version": 1
+        }
+      }
+    },
+    "tags": [
+      "brigade",
+      "integrity"
+    ]
+  },
+  "modality": "human-written",
+  "origin": "operator-input",
+  "provenance": {
+    "attribution": "observed",
+    "captured_at": "2026-06-06T12:00:00Z",
+    "collection_id": "discord:guild:brigade/channel:evidence-triage",
+    "hashes": {
+      "content": "0000000000000000000000000000000000000000000000000000000000000000",
+      "content_algorithm": "sha256",
+      "content_scope": "item.text.utf8.v1",
+      "raw": "7896d8f82e6267b728681c0d3c9384b0311397a035c7ef19b2ac1856503c4507",
+      "raw_algorithm": "sha256",
+      "raw_scope": "exact_bytes"
+    },
+    "ingested_at": "2026-06-07T12:00:00Z",
+    "item_id": "fixture:mismatch:1",
+    "locator": {
+      "kind": "uri",
+      "value": "miseledger://discrawl/discord:guild:brigade/channel:evidence-triage/fixture:mismatch:1"
+    },
+    "modality": "human-written",
+    "origin": "operator-input",
+    "repository": {
+      "id": "unknown",
+      "revision": null
+    },
+    "schema": "brigade.provenance-envelope.v1",
+    "schema_version": 1,
+    "session": {
+      "harness": null,
+      "id": null
+    },
+    "source": {
+      "kind": "discrawl",
+      "producer": "ingest.upsertRecord",
+      "system": "miseledger"
+    },
+    "trust": {
+      "assigned_at": "2026-06-07T12:00:00Z",
+      "assigned_by": "ingest:ingest.upsertRecord",
+      "injection": {
+        "count": 0,
+        "rules": [],
+        "status": "clean"
+      },
+      "label": "verified",
+      "trust_policy": {
+        "schema": "brigade.trust-policy.v1",
+        "schema_version": 1
+      }
+    }
+  },
+  "raw_ref": {
+    "hash": "sha256:7896d8f82e6267b728681c0d3c9384b0311397a035c7ef19b2ac1856503c4507",
+    "ordinal": 2,
+    "path": "raw/discrawl/evidence-triage.jsonl"
+  },
+  "relations": [],
+  "source": {
+    "kind": "discrawl",
+    "name": "Codex"
+  },
+  "tombstoned": false,
+  "tombstoned_at": null,
+  "trust_label": "verified"
+}

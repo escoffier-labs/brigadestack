@@ -17,5 +17,8 @@
 /engines/code-graph/tests/fixtures/python_recall/** text eol=lf
 /engines/code-graph/tests/fixtures/python_ast_recall.py text eol=lf
 
+# Evidence golden text preserves Go CLI trailing spaces after empty snippets.
+/engines/evidence/tests/fixtures/goldens/*.txt -whitespace
+
 # Top-level tests are pytest files, not runtime source; exclude them from GitHub Linguist language stats.
 /tests/** linguist-detectable=false

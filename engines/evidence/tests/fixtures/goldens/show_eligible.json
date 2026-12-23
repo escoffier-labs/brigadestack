@@ -1,0 +1,200 @@
+{
+  "actor": {
+    "external_id": "discord:user:alice",
+    "name": "Alice",
+    "type": "human"
+  },
+  "artifacts": [],
+  "collection": {
+    "external_id": "discord:guild:brigade/channel:evidence-core",
+    "kind": "discord_channel",
+    "name": "#evidence-core"
+  },
+  "content_hash": "sha256:c9408c9e191174689ed0f1c7a71c984ccc93848fe2fc459cfc2d9b1fdfa8af38",
+  "created_at": "2026-06-03T12:00:00Z",
+  "external_id": "fixture:eligible:1",
+  "id": "c916b4e83e79f9f368f4a5d2",
+  "integrity_mismatch": false,
+  "kind": "message",
+  "live": true,
+  "metadata": {
+    "project": "brigadestack",
+    "provenance": {
+      "attribution": "observed",
+      "captured_at": "2026-06-03T12:00:00Z",
+      "collection_id": "discord:guild:brigade/channel:evidence-core",
+      "hashes": {
+        "content": "e100d469172a1b5fef83dec1cab7e65b21b8182270cfdb949a5be013431a7c0b",
+        "content_algorithm": "sha256",
+        "content_scope": "item.text.utf8.v1",
+        "raw": "1fd4f175ea7e1f8546d38dcbb6e31b0ff37dafbdfa9965f329bb407e17d8f502",
+        "raw_algorithm": "sha256",
+        "raw_scope": "exact_bytes"
+      },
+      "ingested_at": "2026-06-07T12:00:00Z",
+      "item_id": "fixture:eligible:1",
+      "locator": {
+        "kind": "uri",
+        "value": "miseledger://discrawl/discord:guild:brigade/channel:evidence-core/fixture:eligible:1"
+      },
+      "modality": "human-written",
+      "origin": "operator-input",
+      "repository": {
+        "id": "unknown",
+        "revision": null
+      },
+      "schema": "brigade.provenance-envelope.v1",
+      "schema_version": 1,
+      "session": {
+        "harness": null,
+        "id": null
+      },
+      "source": {
+        "kind": "discrawl",
+        "producer": "ingest.upsertRecord",
+        "system": "miseledger"
+      },
+      "trust": {
+        "assigned_at": "2026-06-07T12:00:00Z",
+        "assigned_by": "ingest:ingest.upsertRecord",
+        "injection": {
+          "count": 0,
+          "rules": [],
+          "status": "clean"
+        },
+        "label": "verified",
+        "trust_policy": {
+          "schema": "brigade.trust-policy.v1",
+          "schema_version": 1
+        }
+      }
+    },
+    "tags": [
+      "brigade",
+      "parity",
+      "verified"
+    ]
+  },
+  "modality": "human-written",
+  "origin": "operator-input",
+  "provenance": {
+    "attribution": "observed",
+    "captured_at": "2026-06-03T12:00:00Z",
+    "collection_id": "discord:guild:brigade/channel:evidence-core",
+    "hashes": {
+      "content": "e100d469172a1b5fef83dec1cab7e65b21b8182270cfdb949a5be013431a7c0b",
+      "content_algorithm": "sha256",
+      "content_scope": "item.text.utf8.v1",
+      "raw": "1fd4f175ea7e1f8546d38dcbb6e31b0ff37dafbdfa9965f329bb407e17d8f502",
+      "raw_algorithm": "sha256",
+      "raw_scope": "exact_bytes"
+    },
+    "ingested_at": "2026-06-07T12:00:00Z",
+    "item_id": "fixture:eligible:1",
+    "locator": {
+      "kind": "uri",
+      "value": "miseledger://discrawl/discord:guild:brigade/channel:evidence-core/fixture:eligible:1"
+    },
+    "modality": "human-written",
+    "origin": "operator-input",
+    "repository": {
+      "id": "unknown",
+      "revision": null
+    },
+    "schema": "brigade.provenance-envelope.v1",
+    "schema_version": 1,
+    "session": {
+      "harness": null,
+      "id": null
+    },
+    "source": {
+      "kind": "discrawl",
+      "producer": "ingest.upsertRecord",
+      "system": "miseledger"
+    },
+    "trust": {
+      "assigned_at": "2026-06-07T12:00:00Z",
+      "assigned_by": "ingest:ingest.upsertRecord",
+      "injection": {
+        "count": 0,
+        "rules": [],
+        "status": "clean"
+      },
+      "label": "verified",
+      "trust_policy": {
+        "schema": "brigade.trust-policy.v1",
+        "schema_version": 1
+      }
+    }
+  },
+  "raw": {
+    "actor": {
+      "external_id": "discord:user:alice",
+      "name": "Alice",
+      "type": "human"
+    },
+    "artifacts": [],
+    "collection": {
+      "external_id": "discord:guild:brigade/channel:evidence-core",
+      "kind": "discord_channel",
+      "name": "#evidence-core"
+    },
+    "item": {
+      "created_at": "2026-06-03T12:00:00Z",
+      "external_id": "fixture:eligible:1",
+      "kind": "message",
+      "summary": "Eligible verified message",
+      "tags": [
+        "brigade",
+        "parity",
+        "verified"
+      ],
+      "text": "Deterministic quartz-needle evidence entry for BrigadeStack read-only parity testing."
+    },
+    "links": [],
+    "raw": {
+      "format": "json",
+      "ordinal": 1,
+      "path": "raw/discrawl/evidence-core.jsonl"
+    },
+    "relations": [
+      {
+        "target_external_id": "fixture:eligible:2",
+        "type": "replies_to"
+      }
+    ],
+    "schema": "miseledger.adapter.v1",
+    "source": {
+      "kind": "discrawl",
+      "name": "Discrawl",
+      "version": "0.6.0"
+    }
+  },
+  "raw_ref": {
+    "hash": "sha256:1fd4f175ea7e1f8546d38dcbb6e31b0ff37dafbdfa9965f329bb407e17d8f502",
+    "ordinal": 1,
+    "path": "raw/discrawl/evidence-core.jsonl"
+  },
+  "relations": [
+    {
+      "confidence": 1,
+      "id": "6a9626b7e2243effd7727776",
+      "relation_type": "replies_to",
+      "target_collection_external_id": null,
+      "target_external_id": "fixture:eligible:2",
+      "target_item_id": "fde4018ddc18761dc75b2b34",
+      "target_live": true,
+      "target_source_kind": null,
+      "target_tombstoned": false
+    }
+  ],
+  "source": {
+    "kind": "discrawl",
+    "name": "Codex"
+  },
+  "summary": "Eligible verified message",
+  "text": "Deterministic quartz-needle evidence entry for BrigadeStack read-only parity testing.",
+  "tombstoned": false,
+  "tombstoned_at": null,
+  "trust_label": "verified"
+}

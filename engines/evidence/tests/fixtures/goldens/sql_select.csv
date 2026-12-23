@@ -1,0 +1,7 @@
+external_id,kind
+fixture:codex:reasoning:1,reasoning
+fixture:eligible:1,message
+fixture:eligible:2,message
+fixture:ineligible:1,note
+fixture:legacy:1,message
+fixture:mismatch:1,message
