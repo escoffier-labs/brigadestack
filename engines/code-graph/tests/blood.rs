@@ -654,6 +654,112 @@ pub fn after() -> u64 {
 }
 
 #[test]
+fn blood_block_and_for_locals_scope_correctly() {
+    let content = r#"namespace demo
+
+pub fn run(xs: Vec<Item>, util: Box<Item>) {
+    for item in Range { start: 0, end: 10 } {
+        item.run()
+    }
+    item.after()
+    for item2 in xs.map { y => y.next() } {
+        item2.run()
+    }
+    item2.after()
+    {
+        let scoped = mk()
+        scoped.work()
+    }
+    scoped.after()
+    xs.map { util: Box<Item> => util.ok() }
+    util.helper()
+    {
+        let util = other()
+        util.shadowed()
+    }
+    util.outer()
+    for nested in Range { start: Item { x: 1 }, end: 10 } {
+        nested.work()
+    }
+    for blocky in { let b = mk(); b } {
+        blocky.work()
+    }
+    for wrapped in (xs.map { y => y.next() }) {
+        wrapped.work()
+    }
+    for arrayed in [Item { id: 1 }] {
+        arrayed.work()
+    }
+    for branched in if cond {
+        1
+    }
+    else {
+        2
+    } {
+        branched.work()
+    }
+    for ghost in xs;
+    ghost.helper()
+    blocky.after()
+    for upper in ITEMS {
+        upper.work()
+    }
+    {
+        let outer = mk()
+        {
+            let inner = mk()
+            inner.deep()
+        }
+        inner.after()
+        outer.work()
+    }
+    upper.after()
+}
+"#;
+    let graph = extract_blood("src/scope.blood", content, "hash").unwrap();
+    assert!(!graph.parse_errors, "scoping fixture caused parse errors");
+    let kind_for = |target: &str, qualifier: &str| {
+        graph
+            .calls
+            .iter()
+            .find(|c| c.target_name == target && c.qualifier.as_deref() == Some(qualifier))
+            .map(|c| c.kind)
+    };
+    assert_eq!(kind_for("run", "item"), Some(CallKind::Member));
+    assert_eq!(kind_for("after", "item"), Some(CallKind::Scoped));
+    assert_eq!(kind_for("run", "item2"), Some(CallKind::Member));
+    assert_eq!(kind_for("after", "item2"), Some(CallKind::Scoped));
+    assert_eq!(kind_for("work", "scoped"), Some(CallKind::Member));
+    assert_eq!(kind_for("after", "scoped"), Some(CallKind::Scoped));
+    assert_eq!(kind_for("ok", "util"), Some(CallKind::Member));
+    assert_eq!(kind_for("helper", "util"), Some(CallKind::Member));
+    assert_eq!(kind_for("shadowed", "util"), Some(CallKind::Member));
+    assert_eq!(kind_for("outer", "util"), Some(CallKind::Member));
+    assert_eq!(kind_for("work", "nested"), Some(CallKind::Member));
+    assert_eq!(kind_for("work", "blocky"), Some(CallKind::Member));
+    assert_eq!(kind_for("work", "wrapped"), Some(CallKind::Member));
+    assert_eq!(kind_for("work", "arrayed"), Some(CallKind::Member));
+    assert_eq!(kind_for("work", "branched"), Some(CallKind::Member));
+    assert_eq!(kind_for("after", "blocky"), Some(CallKind::Scoped));
+    assert_eq!(kind_for("helper", "ghost"), Some(CallKind::Scoped));
+    assert_eq!(kind_for("next", "y"), Some(CallKind::Member));
+    assert_eq!(kind_for("work", "upper"), Some(CallKind::Member));
+    assert_eq!(kind_for("deep", "inner"), Some(CallKind::Member));
+    assert_eq!(kind_for("after", "inner"), Some(CallKind::Scoped));
+    assert_eq!(kind_for("work", "outer"), Some(CallKind::Member));
+    assert_eq!(kind_for("after", "upper"), Some(CallKind::Scoped));
+    assert_eq!(
+        graph
+            .calls
+            .iter()
+            .filter(|c| c.target_name == "next" && c.qualifier.as_deref() == Some("y"))
+            .count(),
+        2,
+        "both closure iterable y.next() calls should be recorded"
+    );
+}
+
+#[test]
 fn blood_multiline_impl_target_keeps_container() {
     let content = r#"namespace app
 

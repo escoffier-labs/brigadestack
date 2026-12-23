@@ -2008,24 +2008,67 @@ impl<'a> BloodParser<'a> {
         source_id: &str,
         locals: &mut HashSet<String>,
     ) {
+        struct ScopeFrame {
+            locals: Vec<String>,
+            header_expr: bool,
+        }
         let mut i = start;
         let mut suppress_brace_call = false;
-        let mut scope_stack: Vec<Vec<String>> = Vec::new();
+        let mut scope_stack: Vec<ScopeFrame> = Vec::new();
+        let mut pending_block_locals: Vec<String> = Vec::new();
+        let mut paren_depth = 0usize;
+        let mut bracket_depth = 0usize;
         while i < end {
+            match self.tokens[i].kind {
+                TokKind::LParen => paren_depth += 1,
+                TokKind::RParen => paren_depth = paren_depth.saturating_sub(1),
+                TokKind::LBracket => bracket_depth += 1,
+                TokKind::RBracket => bracket_depth = bracket_depth.saturating_sub(1),
+                _ => {}
+            }
             // Reset block-header suppression once the header's `{` or statement end is reached.
             if matches!(
                 self.tokens[i].kind,
                 TokKind::LBrace | TokKind::RBrace | TokKind::Semi
             ) {
                 if self.tokens[i].kind == TokKind::LBrace {
-                    let mut frame = Vec::new();
+                    let in_header_expr = scope_stack.iter().any(|frame| frame.header_expr);
+                    let is_loop_body = !pending_block_locals.is_empty()
+                        && !in_header_expr
+                        && paren_depth == 0
+                        && bracket_depth == 0
+                        && !self.brace_has_header_continuation(i, end);
+                    let header_expr = !is_loop_body && !pending_block_locals.is_empty();
+                    let mut frame = if is_loop_body {
+                        std::mem::take(&mut pending_block_locals)
+                    } else {
+                        Vec::new()
+                    };
                     self.collect_closure_header_params(i + 1, end, locals, &mut frame);
-                    scope_stack.push(frame);
+                    scope_stack.push(ScopeFrame {
+                        locals: frame,
+                        header_expr,
+                    });
                 } else if self.tokens[i].kind == TokKind::RBrace {
-                    if let Some(frame) = scope_stack.pop() {
-                        for name in frame {
+                    let closed_header_expr = if let Some(frame) = scope_stack.pop() {
+                        for name in frame.locals {
                             locals.remove(&name);
                         }
+                        frame.header_expr
+                    } else {
+                        false
+                    };
+                    if !closed_header_expr {
+                        for name in pending_block_locals.drain(..) {
+                            locals.remove(&name);
+                        }
+                    }
+                } else if paren_depth == 0
+                    && bracket_depth == 0
+                    && !scope_stack.iter().any(|frame| frame.header_expr)
+                {
+                    for name in pending_block_locals.drain(..) {
+                        locals.remove(&name);
                     }
                 }
                 suppress_brace_call = false;
@@ -2049,7 +2092,8 @@ impl<'a> BloodParser<'a> {
             // Track local bindings from `let [mut|view|move] x`, `let (a, b)`, and `for x in`
             // so `x.method()` is classified as a Member call rather than a Scoped namespace call.
             if self.tokens[i].is_ident("let") || self.tokens[i].is_ident("for") {
-                if self.tokens[i].is_ident("for") {
+                let is_for = self.tokens[i].is_ident("for");
+                if is_for {
                     suppress_brace_call = true;
                 }
                 let mut bind_idx = i + 1;
@@ -2065,8 +2109,10 @@ impl<'a> BloodParser<'a> {
                 }
                 let mut bind_local = |name: String| {
                     if locals.insert(name.clone()) {
-                        if let Some(frame) = scope_stack.last_mut() {
-                            frame.push(name);
+                        if is_for {
+                            pending_block_locals.push(name);
+                        } else if let Some(frame) = scope_stack.last_mut() {
+                            frame.locals.push(name);
                         }
                     }
                 };
@@ -2193,6 +2239,62 @@ impl<'a> BloodParser<'a> {
                 i = last_idx + 1;
             }
         }
+        while let Some(frame) = scope_stack.pop() {
+            for name in frame.locals {
+                locals.remove(&name);
+            }
+        }
+        for name in pending_block_locals.drain(..) {
+            locals.remove(&name);
+        }
+    }
+
+    fn brace_has_header_continuation(&self, open: usize, end: usize) -> bool {
+        let Some(close) = self.find_matching_brace(open) else {
+            return true;
+        };
+        if close + 1 >= end {
+            return false;
+        }
+        let next = &self.tokens[close + 1];
+        if next.is_ident("else") {
+            return true;
+        }
+        let next_same_line = next.line == self.tokens[close].line;
+        if matches!(
+            next.kind,
+            TokKind::Dot | TokKind::LParen | TokKind::LBracket
+        ) {
+            return next_same_line;
+        }
+        if next.kind != TokKind::LBrace {
+            return false;
+        }
+        if next_same_line {
+            return true;
+        }
+        if self.brace_is_closure(open, end) || self.brace_starts_like_struct_or_match(open, close) {
+            return true;
+        }
+        open.checked_sub(1)
+            .and_then(|prev| self.tokens.get(prev))
+            .is_some_and(|prev| prev.is_ident("in") || prev.is_ident("else"))
+            || (open >= 2
+                && self.tokens[open - 2].is_ident("if")
+                && matches!(self.tokens[open - 1].kind, TokKind::Ident(_)))
+    }
+
+    fn brace_starts_like_struct_or_match(&self, open: usize, close: usize) -> bool {
+        let first = open + 1;
+        if first + 1 >= close {
+            return false;
+        }
+        let a = &self.tokens[first];
+        let b = &self.tokens[first + 1];
+        (matches!(a.kind, TokKind::Ident(_) | TokKind::RawIdent(_))
+            && matches!(b.kind, TokKind::Colon | TokKind::FatArrow))
+            || (matches!(a.kind, TokKind::Number | TokKind::StringLit(_))
+                && b.kind == TokKind::FatArrow)
     }
 
     fn collect_closure_header_params(
