@@ -3,7 +3,8 @@
 use std::fs;
 use std::path::Path;
 
-use brigade_code_graph::model::Direction;
+use brigade_code_graph::extractors::blood::extract_blood;
+use brigade_code_graph::model::{CallKind, Direction};
 use brigade_code_graph::query::{
     affected, dead_code, doctor, graph_edges, impact_edges, outline, search_symbols, stats,
 };
@@ -442,8 +443,12 @@ namespace app._priv
 pub fn caller() -> u64 {
     helper()
 }
+"#,
+    );
 
-priv
+    write(
+        root.join("src/priv_multiline.blood"),
+        r#"priv
 fn unused_multiline_priv() -> u64 {
     42
 }
@@ -479,13 +484,17 @@ fn unused_multiline_priv() -> u64 {
         "underscore namespace bare call leaked across namespaces: {priv_callees:?}"
     );
 
-    // Multiline `priv\nfn unused_multiline_priv()` is classified as private dead code.
+    // Multiline `priv\nfn unused_multiline_priv()` in a namespace-less file is
+    // classified as high-confidence private dead code.
     let dead = dead_code(&conn, 50).unwrap();
-    assert!(
-        dead.symbols
-            .iter()
-            .any(|row| row.qualified_name == "app._priv.unused_multiline_priv"),
-        "expected unused_multiline_priv in dead_code: {dead:?}"
+    let priv_row = dead
+        .symbols
+        .iter()
+        .find(|row| row.qualified_name == "unused_multiline_priv")
+        .unwrap_or_else(|| panic!("expected unused_multiline_priv in dead_code: {dead:?}"));
+    assert_eq!(
+        priv_row.confidence, "high",
+        "multiline priv must be recognized as private: {priv_row:?}"
     );
 
     // Incremental re-sync picks up edits to a Blood file.
@@ -512,5 +521,160 @@ pub fn serve() -> u64 {
     assert!(
         main_callees.iter().any(|e| e.target == "http.serve"),
         "expected http.main -> http.serve after re-sync: {main_callees:?}"
+    );
+}
+
+#[test]
+fn blood_raw_identifiers_do_not_trigger_item_boundaries() {
+    let content = r#"namespace app
+
+pub fn expr() -> u64 =
+    r#test()
+
+pub fn params(
+    r#type: u64
+) -> u64 {
+    r#type.foo()
+}
+
+pub fn keyword_raw() -> u64 {
+    r#fn()
+}
+"#;
+    let graph = extract_blood("src/app.blood", content, "hash").unwrap();
+    assert!(!graph.parse_errors, "raw identifiers caused parse errors");
+    for expected in ["app.expr", "app.params", "app.keyword_raw"] {
+        assert!(
+            graph.symbols.iter().any(|s| s.qualified_name == expected),
+            "missing symbol {expected}: {:?}",
+            graph.symbols
+        );
+    }
+    let calls: Vec<(&str, CallKind)> = graph
+        .calls
+        .iter()
+        .map(|c| (c.target_name.as_str(), c.kind))
+        .collect();
+    assert!(
+        calls.contains(&("test", CallKind::Bare)),
+        "line-initial raw call missing: {calls:?}"
+    );
+    assert!(
+        calls.contains(&("fn", CallKind::Bare)),
+        "keyword-named raw call missing: {calls:?}"
+    );
+    let foo_call = graph
+        .calls
+        .iter()
+        .find(|c| c.target_name == "foo")
+        .unwrap_or_else(|| panic!("r#type.foo() missing: {:?}", graph.calls));
+    assert_eq!(foo_call.kind, CallKind::Member, "{foo_call:?}");
+    assert_eq!(foo_call.qualifier.as_deref(), Some("type"));
+}
+
+#[test]
+fn blood_typed_closure_params_stay_member_calls() {
+    let content = r#"namespace app
+
+pub fn typed(xs: Vec<Item>) -> u64 {
+    let mapped = xs.map { entry: pkg.Item => entry.ok() }
+    let other = xs.map { item: my_type => item.finish() }
+    let generic = xs.map { item: Vec<Item> => item.len() }
+    my_type.helper()
+}
+"#;
+    let graph = extract_blood("src/app.blood", content, "hash").unwrap();
+    assert!(
+        !graph.parse_errors,
+        "typed closure params caused parse errors"
+    );
+    let ok_call = graph
+        .calls
+        .iter()
+        .find(|c| c.target_name == "ok")
+        .unwrap_or_else(|| panic!("entry.ok() missing: {:?}", graph.calls));
+    assert_eq!(ok_call.kind, CallKind::Member, "{ok_call:?}");
+    assert_eq!(ok_call.qualifier.as_deref(), Some("entry"));
+    let finish_call = graph
+        .calls
+        .iter()
+        .find(|c| c.target_name == "finish")
+        .unwrap_or_else(|| panic!("item.finish() missing: {:?}", graph.calls));
+    assert_eq!(finish_call.kind, CallKind::Member, "{finish_call:?}");
+    assert_eq!(finish_call.qualifier.as_deref(), Some("item"));
+    let len_call = graph
+        .calls
+        .iter()
+        .find(|c| c.target_name == "len")
+        .unwrap_or_else(|| panic!("item.len() missing: {:?}", graph.calls));
+    assert_eq!(len_call.kind, CallKind::Member, "{len_call:?}");
+    assert_eq!(len_call.qualifier.as_deref(), Some("item"));
+    assert_eq!(
+        graph
+            .calls
+            .iter()
+            .filter(|c| c.target_name == "map")
+            .count(),
+        3,
+        "typed brace closures must keep the xs.map call: {:?}",
+        graph.calls
+    );
+    let helper_call = graph
+        .calls
+        .iter()
+        .find(|c| c.target_name == "helper")
+        .unwrap_or_else(|| panic!("my_type.helper() missing: {:?}", graph.calls));
+    assert_eq!(
+        helper_call.kind,
+        CallKind::Scoped,
+        "closure parameter type was mistaken for a local: {helper_call:?}"
+    );
+    assert_eq!(helper_call.qualifier.as_deref(), Some("my_type"));
+}
+
+#[test]
+fn blood_malformed_impl_does_not_swallow_following_function() {
+    let content = r#"namespace app
+
+impl Trait for
+pub fn after() -> u64 {
+    7
+}
+"#;
+    let graph = extract_blood("src/app.blood", content, "hash").unwrap();
+    assert!(graph.parse_errors, "malformed impl header must be reported");
+    assert!(
+        graph
+            .symbols
+            .iter()
+            .any(|s| s.qualified_name == "app.after"),
+        "following function was swallowed: {:?}",
+        graph.symbols
+    );
+}
+
+#[test]
+fn blood_multiline_impl_target_keeps_container() {
+    let content = r#"namespace app
+
+impl Display for
+    Line {
+    fn fmt() -> u64 {
+        1
+    }
+}
+"#;
+    let graph = extract_blood("src/app.blood", content, "hash").unwrap();
+    assert!(
+        !graph.parse_errors,
+        "valid multiline impl reported parse errors"
+    );
+    assert!(
+        graph
+            .symbols
+            .iter()
+            .any(|s| s.qualified_name == "app.Line.fmt"),
+        "multiline impl target container lost: {:?}",
+        graph.symbols
     );
 }

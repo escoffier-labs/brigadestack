@@ -1132,6 +1132,12 @@ impl<'a> BloodParser<'a> {
         let start_line = item_start.unwrap_or(decl_line);
         let sig_line = vis_start.unwrap_or(decl_line);
 
+        if tok.is_raw_ident() {
+            self.parse_errors = true;
+            self.recover_to_next_item();
+            return;
+        }
+
         match tok.as_ident() {
             Some("namespace") => self.parse_namespace_item(),
             Some("fn") => {
@@ -1795,8 +1801,12 @@ impl<'a> BloodParser<'a> {
             }
             if self.tokens[self.pos].is_ident("for") {
                 self.pos += 1;
-                if let Some(ty) = self.parse_dotted_ident() {
-                    target_type = Some(ty);
+                if let Some(next) = self.peek() {
+                    if !is_top_level_item_start(next) {
+                        if let Some(ty) = self.parse_dotted_ident() {
+                            target_type = Some(ty);
+                        }
+                    }
                 }
                 break;
             }
@@ -2175,17 +2185,43 @@ impl<'a> BloodParser<'a> {
         end: usize,
         locals: &mut HashSet<String>,
     ) {
-        // Closure header inside `{ ... }`: `[mut] p1, p2 => ...` (bounded scan).
+        // Closure header inside `{ ... }`: `[mut] p1[: Type], p2 => ...` (bounded scan).
         let limit = (start + 16).min(end);
         let mut names = Vec::new();
+        let mut in_type = false;
+        let mut type_depth = 0usize;
         let mut j = start;
         while j < limit {
-            match &self.tokens[j].kind {
-                TokKind::FatArrow => {
-                    for name in names {
-                        locals.insert(name);
+            let kind = &self.tokens[j].kind;
+            if *kind == TokKind::FatArrow {
+                for name in names {
+                    locals.insert(name);
+                }
+                return;
+            }
+            if in_type {
+                match kind {
+                    TokKind::LAngle | TokKind::LParen | TokKind::LBracket => type_depth += 1,
+                    TokKind::RAngle | TokKind::RParen | TokKind::RBracket => {
+                        type_depth = type_depth.saturating_sub(1);
                     }
-                    return;
+                    TokKind::Comma if type_depth == 0 => in_type = false,
+                    TokKind::Ident(_)
+                    | TokKind::RawIdent(_)
+                    | TokKind::Dot
+                    | TokKind::Arrow
+                    | TokKind::Colon
+                    | TokKind::Comma
+                    | TokKind::Other => {}
+                    _ => return,
+                }
+                j += 1;
+                continue;
+            }
+            match kind {
+                TokKind::Colon => {
+                    in_type = true;
+                    type_depth = 0;
                 }
                 TokKind::Ident(s) if matches!(s.as_str(), "mut" | "view" | "move") => {}
                 TokKind::Ident(s) => {
@@ -2194,7 +2230,7 @@ impl<'a> BloodParser<'a> {
                     }
                 }
                 TokKind::RawIdent(s) => names.push(s.clone()),
-                TokKind::Comma | TokKind::Colon => {}
+                TokKind::Comma => {}
                 _ => return,
             }
             j += 1;
@@ -2267,18 +2303,45 @@ impl<'a> BloodParser<'a> {
     }
 
     fn brace_is_closure(&self, open: usize, end: usize) -> bool {
-        // A Blood closure header `{ => ... }` or `{ x, y => ... }` places `=>`
-        // immediately after its parameter list (bounded scan to avoid quadratic
-        // rescanning on large blocks).
+        // A Blood closure header `{ => ... }` or `{ x: Type, y => ... }` places
+        // `=>` immediately after its parameter list (bounded scan to avoid
+        // quadratic rescanning on large blocks).
         let limit = (open + 1 + 16).min(end);
+        let mut in_type = false;
+        let mut type_depth = 0usize;
         let mut j = open + 1;
         while j < limit {
-            match &self.tokens[j].kind {
-                TokKind::FatArrow => return true,
+            let kind = &self.tokens[j].kind;
+            if *kind == TokKind::FatArrow {
+                return true;
+            }
+            if in_type {
+                match kind {
+                    TokKind::LAngle | TokKind::LParen | TokKind::LBracket => type_depth += 1,
+                    TokKind::RAngle | TokKind::RParen | TokKind::RBracket => {
+                        type_depth = type_depth.saturating_sub(1);
+                    }
+                    TokKind::Comma if type_depth == 0 => in_type = false,
+                    TokKind::Ident(_)
+                    | TokKind::RawIdent(_)
+                    | TokKind::Dot
+                    | TokKind::Arrow
+                    | TokKind::Colon
+                    | TokKind::Comma
+                    | TokKind::Other => {}
+                    _ => return false,
+                }
+                j += 1;
+                continue;
+            }
+            match kind {
+                TokKind::Colon => {
+                    in_type = true;
+                    type_depth = 0;
+                }
                 TokKind::Ident(_)
                 | TokKind::RawIdent(_)
                 | TokKind::Comma
-                | TokKind::Colon
                 | TokKind::Dot
                 | TokKind::LParen
                 | TokKind::RParen => {}
@@ -2303,7 +2366,7 @@ impl<'a> BloodParser<'a> {
                 }
                 TokKind::Colon if depth == 0 && i > start => {
                     if let Some(name) = self.tokens[i - 1].as_ident() {
-                        if !BLOOD_KEYWORDS.contains(&name) {
+                        if self.tokens[i - 1].is_raw_ident() || !BLOOD_KEYWORDS.contains(&name) {
                             locals.insert(name.to_string());
                         }
                     }
