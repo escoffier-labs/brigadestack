@@ -147,6 +147,81 @@ fn memory_search_accepts_zero_limit_and_missing_target_like_python() {
 }
 
 #[test]
+fn memory_search_limit_one_truncates_matches_and_keeps_match_count() {
+    let tmp = TempDir::new().unwrap();
+    let target = tmp.path().to_str().unwrap();
+    for index in 1..=2 {
+        let body = if index == 1 {
+            "Parity search body 1."
+        } else {
+            "Parity parity parity search body 2."
+        };
+        seed_memory_card(
+            tmp.path(),
+            &format!("parity-search-{index}.md"),
+            &format!(
+                "---\n\
+                 id: parity-search-{index}\n\
+                 title: Parity search card {index}\n\
+                 tags: [rust, parity]\n\
+                 summary: Truncation fixture {index}.\n\
+                 ---\n\n\
+                 {body}\n"
+            ),
+        );
+    }
+
+    let json_out = brigade(&[
+        "memory", "search", "parity", "--target", target, "--limit", "1", "--json",
+    ]);
+    assert!(json_out.status.success(), "{}", stderr(&json_out));
+    let payload: Value = serde_json::from_str(&stdout(&json_out)).unwrap();
+    assert_eq!(payload["query"], "parity");
+    assert_eq!(payload["match_count"], 2);
+    let matches = payload["matches"].as_array().unwrap();
+    assert_eq!(matches.len(), 1);
+    assert_eq!(matches[0]["card_id"], "parity-search-2");
+    assert_eq!(matches[0]["path"], "memory/cards/parity-search-2.md");
+
+    let text_out = brigade(&[
+        "memory", "search", "parity", "--target", target, "--limit", "1",
+    ]);
+    assert!(text_out.status.success(), "{}", stderr(&text_out));
+    let text = stdout(&text_out);
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(
+        lines.first().copied(),
+        Some("memory search: parity (2 match(es))")
+    );
+    assert_eq!(
+        lines.len(),
+        2,
+        "expected header plus one result line, got:\n{text}"
+    );
+    assert!(
+        lines[1].starts_with("- memory/cards/parity-search-2.md  ["),
+        "unexpected result line: {}",
+        lines[1]
+    );
+    assert!(
+        lines[1].ends_with("]  Parity search card 2"),
+        "unexpected result line: {}",
+        lines[1]
+    );
+
+    let entries = brigade_memory::search_log::read_entries(tmp.path());
+    assert_eq!(entries.len(), 2);
+    for entry in &entries {
+        let ids = entry
+            .get("card_ids")
+            .and_then(Value::as_array)
+            .expect("search log entry has card_ids");
+        assert_eq!(ids.len(), 1);
+        assert_eq!(ids[0].as_str(), Some("parity-search-2"));
+    }
+}
+
+#[test]
 fn memory_recall_returns_bounded_results_and_handles_missing_target() {
     let tmp = TempDir::new().unwrap();
     let target = tmp.path().to_str().unwrap();
