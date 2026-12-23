@@ -5,9 +5,9 @@ use std::path::Path;
 
 use brigade_code_graph::model::Direction;
 use brigade_code_graph::query::{
-    affected, doctor, graph_edges, impact_edges, outline, search_symbols, stats,
+    affected, dead_code, doctor, graph_edges, impact_edges, outline, search_symbols, stats,
 };
-use brigade_code_graph::store::{init_schema, open_db, sync_repo};
+use brigade_code_graph::store::{explain_calls, init_schema, open_db, sync_repo};
 
 fn write(path: impl AsRef<Path>, content: &str) {
     let path = path.as_ref();
@@ -399,4 +399,118 @@ pub fn Line.total(l: Line) -> u64 {
     );
     assert_eq!(rel_callees[0].target, "beta.Line.total");
     assert_eq!(rel_callees[0].target_file, "src/beta_line.blood");
+}
+
+#[test]
+fn blood_manifest_entry_not_hijacked_by_matching_dep_and_underscore_ns_isolated() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+
+    write(
+        root.join("package.blood"),
+        r#"Package {
+    name: "app",
+    version: "0.1.0",
+    entry: "http.main",
+    deps: [
+        Dep { name: "http", version: "0.1.0" },
+    ],
+}
+"#,
+    );
+
+    write(
+        root.join("src/http.blood"),
+        r#"namespace http
+
+pub fn main() -> u64 {
+    0
+}
+"#,
+    );
+
+    write(
+        root.join("src/priv_ns.blood"),
+        r#"namespace _internal.util
+
+pub fn helper() -> u64 {
+    1
+}
+
+namespace app._priv
+
+pub fn caller() -> u64 {
+    helper()
+}
+
+priv
+fn unused_multiline_priv() -> u64 {
+    42
+}
+"#,
+    );
+
+    let conn = open_db(&root.join("code-graph.db")).unwrap();
+    init_schema(&conn).unwrap();
+    sync_repo(&conn, root).unwrap();
+
+    // `entry: "http.main"` must resolve to `http.main` even when `Dep { name: "http" }` exists.
+    let entry_callees = graph_edges(&conn, "app", Direction::Outgoing).unwrap();
+    assert_eq!(
+        entry_callees.len(),
+        1,
+        "expected http.main: {entry_callees:?}"
+    );
+    assert_eq!(entry_callees[0].target, "http.main");
+
+    // `explain_calls` must not report a misleading matched `Dep` import for `.blood` files.
+    let explanations = explain_calls(&conn, "app", "main").unwrap();
+    assert_eq!(explanations.len(), 1);
+    assert!(
+        explanations[0].matched_import.is_none(),
+        "expected no matched_import for Blood Dep: {:?}",
+        explanations[0]
+    );
+
+    // Underscore-prefixed namespaces stay isolated: `app._priv.caller` must not call `_internal.util.helper`.
+    let priv_callees = graph_edges(&conn, "app._priv.caller", Direction::Outgoing).unwrap();
+    assert!(
+        priv_callees.is_empty(),
+        "underscore namespace bare call leaked across namespaces: {priv_callees:?}"
+    );
+
+    // Multiline `priv\nfn unused_multiline_priv()` is classified as private dead code.
+    let dead = dead_code(&conn, 50).unwrap();
+    assert!(
+        dead.symbols
+            .iter()
+            .any(|row| row.qualified_name == "app._priv.unused_multiline_priv"),
+        "expected unused_multiline_priv in dead_code: {dead:?}"
+    );
+
+    // Incremental re-sync picks up edits to a Blood file.
+    write(
+        root.join("src/http.blood"),
+        r#"namespace http
+
+pub fn main() -> u64 {
+    serve()
+}
+
+pub fn serve() -> u64 {
+    200
+}
+"#,
+    );
+    sync_repo(&conn, root).unwrap();
+    let updated = search_symbols(&conn, "serve", 10).unwrap();
+    assert!(
+        updated.iter().any(|s| s.qualified_name == "http.serve"),
+        "expected incremental re-sync to index http.serve: {updated:?}"
+    );
+    let main_callees = graph_edges(&conn, "http.main", Direction::Outgoing).unwrap();
+    assert!(
+        main_callees.iter().any(|e| e.target == "http.serve"),
+        "expected http.main -> http.serve after re-sync: {main_callees:?}"
+    );
 }

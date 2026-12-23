@@ -639,6 +639,19 @@ pub(crate) fn resolve_call_explained(
     source_index: &HashMap<String, SymbolCandidate>,
     file_index: &FileIndex,
 ) -> ResolvedCall {
+    if call.source_file.ends_with(".blood") {
+        let Some(candidates) = language_family(&call.source_file)
+            .and_then(|family| name_index.get(family))
+            .and_then(|names| names.get(&call.target_name))
+        else {
+            return ResolvedCall {
+                path: ResolutionPath::NoCandidates,
+                targets: Vec::new(),
+            };
+        };
+        return resolve_blood_call(call, candidates, source_index);
+    }
+
     let import_resolution = resolve_imported_call(call, name_index, import_index, file_index);
     let use_name_fallback = match import_resolution {
         ImportResolution::Resolved(import_targets) => {
@@ -703,10 +716,6 @@ pub(crate) fn resolve_call_explained(
         };
     }
 
-    if call.source_file.ends_with(".blood") {
-        return resolve_blood_call(call, candidates, source_index);
-    }
-
     if let Some(same_file) =
         resolve_same_file_call(call, candidates, source_index).filter(|matches| !matches.is_empty())
     {
@@ -763,7 +772,11 @@ fn blood_namespace(container: Option<&str>) -> Option<&str> {
     let src = container?;
     let mut ns_end = 0;
     for part in src.split('.') {
-        if part.chars().next().is_some_and(char::is_lowercase) {
+        if part
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_lowercase() || c == '_')
+        {
             if ns_end > 0 {
                 ns_end += 1;
             }

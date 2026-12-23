@@ -78,9 +78,12 @@ const BLOOD_KEYWORDS: &[&str] = &[
 /// Blood built-in callables that never resolve to a project symbol.
 const BLOOD_SKIP: &[&str] = &["dbg"];
 
+const MAX_INTERP_DEPTH: usize = 32;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum TokKind {
     Ident(String),
+    RawIdent(String),
     StringLit(String),
     Number,
     LParen,
@@ -116,9 +119,13 @@ impl Token {
 
     fn as_ident(&self) -> Option<&str> {
         match &self.kind {
-            TokKind::Ident(s) => Some(s.as_str()),
+            TokKind::Ident(s) | TokKind::RawIdent(s) => Some(s.as_str()),
             _ => None,
         }
+    }
+
+    fn is_raw_ident(&self) -> bool {
+        matches!(&self.kind, TokKind::RawIdent(_))
     }
 }
 
@@ -126,7 +133,7 @@ impl Token {
 /// source file or manifest.
 pub fn extract_blood(path: &str, content: &str, content_hash: &str) -> Result<FileGraph> {
     let mut parse_errors = false;
-    let tokens = lex_blood(content, 1, &mut parse_errors);
+    let tokens = lex_blood(content, 1, true, 0, &mut parse_errors);
     let lines: Vec<&str> = content.lines().collect();
 
     let mut parser = BloodParser {
@@ -161,15 +168,25 @@ pub fn extract_blood(path: &str, content: &str, content_hash: &str) -> Result<Fi
     })
 }
 
-fn lex_blood(source: &str, start_line: usize, parse_errors: &mut bool) -> Vec<Token> {
+fn lex_blood(
+    source: &str,
+    start_line: usize,
+    allow_shebang: bool,
+    depth: usize,
+    parse_errors: &mut bool,
+) -> Vec<Token> {
+    if depth > MAX_INTERP_DEPTH {
+        *parse_errors = true;
+        return Vec::new();
+    }
     let bytes = source.as_bytes();
     let len = bytes.len();
     let mut i = 0;
     let mut line = start_line;
     let mut tokens = Vec::new();
 
-    // Optional shebang on line 1.
-    if start_line == 1 && bytes.starts_with(b"#!") {
+    // Optional shebang on line 1 (top-level file only).
+    if allow_shebang && start_line == 1 && bytes.starts_with(b"#!") {
         while i < len && bytes[i] != b'\n' {
             i += 1;
         }
@@ -209,9 +226,17 @@ fn lex_blood(source: &str, start_line: usize, parse_errors: &mut bool) -> Vec<To
             }
             b'"' => {
                 if i + 2 < len && bytes[i + 1] == b'"' && bytes[i + 2] == b'"' {
-                    lex_block_string(source, &mut i, &mut line, &mut tokens, parse_errors);
+                    lex_block_string(source, &mut i, &mut line, depth, &mut tokens, parse_errors);
                 } else {
-                    lex_regular_string(source, &mut i, &mut line, &mut tokens, parse_errors, true);
+                    lex_regular_string(
+                        source,
+                        &mut i,
+                        &mut line,
+                        depth,
+                        &mut tokens,
+                        parse_errors,
+                        true,
+                    );
                 }
             }
             b'r' if i + 1 < len && bytes[i + 1] == b'#' && is_ident_start_at(bytes, i + 2) => {
@@ -223,7 +248,7 @@ fn lex_blood(source: &str, start_line: usize, parse_errors: &mut bool) -> Vec<To
                     i += 1;
                 }
                 tokens.push(Token {
-                    kind: TokKind::Ident(source[start..i].to_string()),
+                    kind: TokKind::RawIdent(source[start..i].to_string()),
                     line: tok_line,
                 });
             }
@@ -232,7 +257,15 @@ fn lex_blood(source: &str, start_line: usize, parse_errors: &mut bool) -> Vec<To
             }
             b'b' if i + 1 < len && bytes[i + 1] == b'"' => {
                 i += 1;
-                lex_regular_string(source, &mut i, &mut line, &mut tokens, parse_errors, false);
+                lex_regular_string(
+                    source,
+                    &mut i,
+                    &mut line,
+                    depth,
+                    &mut tokens,
+                    parse_errors,
+                    false,
+                );
             }
             b'\'' => {
                 let tok_line = line;
@@ -439,6 +472,15 @@ fn lex_blood(source: &str, start_line: usize, parse_errors: &mut bool) -> Vec<To
                 });
                 i += 1;
             }
+            b'!' | b'+' | b'-' | b'*' | b'/' | b'%' | b'&' | b'|' | b'^'
+                if i + 1 < len && bytes[i + 1] == b'=' =>
+            {
+                tokens.push(Token {
+                    kind: TokKind::Other,
+                    line,
+                });
+                i += 2;
+            }
             b'!' | b'?' | b'+' | b'-' | b'*' | b'/' | b'%' | b'&' | b'|' | b'^' | b'~' | b'$' => {
                 tokens.push(Token {
                     kind: TokKind::Other,
@@ -533,6 +575,7 @@ fn lex_regular_string(
     source: &str,
     i: &mut usize,
     line: &mut usize,
+    depth: usize,
     tokens: &mut Vec<Token>,
     parse_errors: &mut bool,
     allow_interpolation: bool,
@@ -559,8 +602,14 @@ fn lex_regular_string(
             let expr_line = *line;
             *i += 2;
             let expr_start = *i;
-            let expr_end = scan_interpolation_end(bytes, i, line, parse_errors);
-            let sub = lex_blood(&source[expr_start..expr_end], expr_line, parse_errors);
+            let expr_end = scan_interpolation_end(bytes, i, line, depth + 1, parse_errors);
+            let sub = lex_blood(
+                &source[expr_start..expr_end],
+                expr_line,
+                false,
+                depth + 1,
+                parse_errors,
+            );
             if !sub.is_empty() {
                 interp_tokens.push(Token {
                     kind: TokKind::Other,
@@ -603,6 +652,7 @@ fn lex_block_string(
     source: &str,
     i: &mut usize,
     line: &mut usize,
+    depth: usize,
     tokens: &mut Vec<Token>,
     parse_errors: &mut bool,
 ) {
@@ -626,8 +676,14 @@ fn lex_block_string(
             let expr_line = *line;
             *i += 2;
             let expr_start = *i;
-            let expr_end = scan_interpolation_end(bytes, i, line, parse_errors);
-            let sub = lex_blood(&source[expr_start..expr_end], expr_line, parse_errors);
+            let expr_end = scan_interpolation_end(bytes, i, line, depth + 1, parse_errors);
+            let sub = lex_blood(
+                &source[expr_start..expr_end],
+                expr_line,
+                false,
+                depth + 1,
+                parse_errors,
+            );
             if !sub.is_empty() {
                 interp_tokens.push(Token {
                     kind: TokKind::Other,
@@ -674,18 +730,29 @@ fn scan_interpolation_end(
     bytes: &[u8],
     i: &mut usize,
     line: &mut usize,
+    interp_depth: usize,
     parse_errors: &mut bool,
 ) -> usize {
-    let mut depth = 1usize;
-    while *i < bytes.len() && depth > 0 {
+    if interp_depth > MAX_INTERP_DEPTH {
+        *parse_errors = true;
+        return *i;
+    }
+    let mut brace_depth = 1usize;
+    while *i < bytes.len() && brace_depth > 0 {
         match bytes[*i] {
+            b'/' if *i + 1 < bytes.len() && bytes[*i + 1] == b'/' => {
+                *i += 2;
+                while *i < bytes.len() && bytes[*i] != b'\n' {
+                    *i += 1;
+                }
+            }
             b'{' => {
-                depth += 1;
+                brace_depth += 1;
                 *i += 1;
             }
             b'}' => {
-                depth -= 1;
-                if depth == 0 {
+                brace_depth -= 1;
+                if brace_depth == 0 {
                     let end = *i;
                     *i += 1;
                     return end;
@@ -708,11 +775,91 @@ fn scan_interpolation_end(
                     }
                 }
             }
-            b'"' => {
+            b'r' if is_raw_string_start(bytes, *i) => {
                 *i += 1;
+                let mut hashes = 0usize;
+                while *i < bytes.len() && bytes[*i] == b'#' {
+                    hashes += 1;
+                    *i += 1;
+                }
+                if *i < bytes.len() && bytes[*i] == b'"' {
+                    *i += 1;
+                }
+                while *i < bytes.len() {
+                    if bytes[*i] == b'"' {
+                        let mut matched = 0usize;
+                        while matched < hashes
+                            && *i + 1 + matched < bytes.len()
+                            && bytes[*i + 1 + matched] == b'#'
+                        {
+                            matched += 1;
+                        }
+                        if matched == hashes {
+                            *i += 1 + hashes;
+                            break;
+                        }
+                    }
+                    if bytes[*i] == b'\n' {
+                        *line += 1;
+                    }
+                    *i += 1;
+                }
+            }
+            b'b' if *i + 1 < bytes.len() && bytes[*i + 1] == b'"' => {
+                *i += 2;
                 while *i < bytes.len() {
                     if bytes[*i] == b'\\' && *i + 1 < bytes.len() {
                         *i += 2;
+                    } else if bytes[*i] == b'"' {
+                        *i += 1;
+                        break;
+                    } else if bytes[*i] == b'\n' {
+                        break;
+                    } else {
+                        *i += 1;
+                    }
+                }
+            }
+            b'"' if *i + 2 < bytes.len() && bytes[*i + 1] == b'"' && bytes[*i + 2] == b'"' => {
+                *i += 3;
+                while *i < bytes.len() {
+                    if bytes[*i] == b'\\' && *i + 1 < bytes.len() {
+                        if bytes[*i + 1] == b'\n' {
+                            *line += 1;
+                        }
+                        *i += 2;
+                    } else if bytes[*i] == b'$' && *i + 1 < bytes.len() && bytes[*i + 1] == b'$' {
+                        *i += 2;
+                    } else if bytes[*i] == b'$' && *i + 1 < bytes.len() && bytes[*i + 1] == b'{' {
+                        *i += 2;
+                        let _ =
+                            scan_interpolation_end(bytes, i, line, interp_depth + 1, parse_errors);
+                    } else if bytes[*i] == b'"'
+                        && *i + 2 < bytes.len()
+                        && bytes[*i + 1] == b'"'
+                        && bytes[*i + 2] == b'"'
+                    {
+                        *i += 3;
+                        break;
+                    } else {
+                        if bytes[*i] == b'\n' {
+                            *line += 1;
+                        }
+                        *i += 1;
+                    }
+                }
+            }
+            b'"' => {
+                *i += 1;
+                while *i < bytes.len() {
+                    if (bytes[*i] == b'\\' && *i + 1 < bytes.len())
+                        || (bytes[*i] == b'$' && *i + 1 < bytes.len() && bytes[*i + 1] == b'$')
+                    {
+                        *i += 2;
+                    } else if bytes[*i] == b'$' && *i + 1 < bytes.len() && bytes[*i + 1] == b'{' {
+                        *i += 2;
+                        let _ =
+                            scan_interpolation_end(bytes, i, line, interp_depth + 1, parse_errors);
                     } else if bytes[*i] == b'"' {
                         *i += 1;
                         break;
@@ -867,14 +1014,16 @@ impl<'a> BloodParser<'a> {
             let trimmed = entry_path.trim();
             if !trimmed.is_empty() {
                 if let Some((qual, target)) = trimmed.rsplit_once('.') {
-                    self.calls.push(PendingCall {
-                        source_id: pkg_id,
-                        target_name: target.to_string(),
-                        qualifier: Some(qual.to_string()),
-                        kind: CallKind::Scoped,
-                        line: entry_line,
-                        source_file: self.path.to_string(),
-                    });
+                    if !qual.is_empty() && !target.is_empty() {
+                        self.calls.push(PendingCall {
+                            source_id: pkg_id,
+                            target_name: target.to_string(),
+                            qualifier: Some(qual.to_string()),
+                            kind: CallKind::Scoped,
+                            line: entry_line,
+                            source_file: self.path.to_string(),
+                        });
+                    }
                 } else {
                     self.calls.push(PendingCall {
                         source_id: pkg_id,
@@ -987,7 +1136,7 @@ impl<'a> BloodParser<'a> {
             Some("namespace") => self.parse_namespace_item(),
             Some("fn") => {
                 let ns = self.current_namespace.clone();
-                self.parse_fn_item(start_line, sig_line, ns.as_deref(), false);
+                self.parse_fn_item(start_line, sig_line, ns.as_deref(), false, None);
             }
             Some("struct") => self.parse_block_type_item("struct", start_line, sig_line),
             Some("enum") => self.parse_block_type_item("enum", start_line, sig_line),
@@ -1066,6 +1215,7 @@ impl<'a> BloodParser<'a> {
         sig_line: usize,
         enclosing_container: Option<&str>,
         in_container_body: bool,
+        extra_locals: Option<&HashSet<String>>,
     ) {
         self.pos += 1; // skip `fn`
         let Some(raw_name) = self.parse_dotted_ident() else {
@@ -1080,7 +1230,7 @@ impl<'a> BloodParser<'a> {
         }
 
         // Parameter list `(...)`.
-        let mut locals = HashSet::new();
+        let mut locals = extra_locals.cloned().unwrap_or_default();
         if self.peek().is_some_and(|tok| tok.kind == TokKind::LParen) {
             if let Some(close) = self.find_matching_param_paren(self.pos) {
                 self.collect_param_names(self.pos + 1, close, &mut locals);
@@ -1097,7 +1247,7 @@ impl<'a> BloodParser<'a> {
         // Determine symbol kind, name, and container.
         let (kind, name, container) = if let Some((owner, method_name)) = raw_name.rsplit_once('.')
         {
-            if owner.starts_with(|c: char| c.is_ascii_lowercase()) {
+            if is_blood_ns_start(owner) {
                 let is_type_owner = owner
                     .rsplit('.')
                     .next()
@@ -1425,17 +1575,17 @@ impl<'a> BloodParser<'a> {
         };
         let mut layer_locals = HashSet::new();
         if self.peek().is_some_and(|tok| tok.kind == TokKind::LParen) {
-            if let Some(close) = self.find_matching_paren(self.pos) {
+            if let Some(close) = self.find_matching_param_paren(self.pos) {
                 self.collect_param_names(self.pos + 1, close, &mut layer_locals);
                 self.pos = close + 1;
             } else {
                 self.parse_errors = true;
-                self.pos = self.tokens.len();
+                self.recover_to_next_item();
                 return;
             }
         }
 
-        // `layer Alias = { ... }` bundle-alias form vs `layer L: S { ... }`.
+        // `layer Alias = { ... }` / `layer Alias = OtherLayer` vs `layer L: S { ... }`.
         if self.peek().is_some_and(|tok| tok.kind == TokKind::Eq) {
             self.pos += 1;
             let end_line = if self.peek().is_some_and(|tok| tok.kind == TokKind::LBrace) {
@@ -1449,7 +1599,15 @@ impl<'a> BloodParser<'a> {
                     sig_line
                 }
             } else {
-                sig_line
+                let expr_start = self.pos;
+                let expr_end = self.find_expr_item_end(expr_start, false);
+                let line = if expr_end > expr_start {
+                    self.tokens[expr_end - 1].line
+                } else {
+                    sig_line
+                };
+                self.pos = expr_end;
+                line
             };
             if self.peek().is_some_and(|tok| tok.kind == TokKind::Semi) {
                 self.pos += 1;
@@ -1468,6 +1626,13 @@ impl<'a> BloodParser<'a> {
 
         // Advance past `: Service, ... needs { .. } fails { .. }` to the layer body `{`.
         while !self.is_eof() {
+            if self.pos > 0
+                && self.tokens[self.pos].line > self.tokens[self.pos - 1].line
+                && is_top_level_item_start(&self.tokens[self.pos])
+            {
+                self.parse_errors = true;
+                return;
+            }
             if self.tokens[self.pos].kind == TokKind::LBrace {
                 if self.pos > 0
                     && self.tokens[self.pos - 1]
@@ -1572,6 +1737,13 @@ impl<'a> BloodParser<'a> {
             self.skip_angle_group();
         }
         while !self.is_eof() && self.tokens[self.pos].kind != TokKind::LBrace {
+            if self.pos > 0
+                && self.tokens[self.pos].line > self.tokens[self.pos - 1].line
+                && is_top_level_item_start(&self.tokens[self.pos])
+            {
+                self.parse_errors = true;
+                return;
+            }
             self.pos += 1;
         }
         if self.is_eof() {
@@ -1607,11 +1779,17 @@ impl<'a> BloodParser<'a> {
         // Scan until `for` to find the target type, then until `{` or `;`.
         let mut target_type: Option<String> = None;
         while !self.is_eof() {
+            if self.pos > 0
+                && self.tokens[self.pos].line > self.tokens[self.pos - 1].line
+                && is_top_level_item_start(&self.tokens[self.pos])
+            {
+                self.parse_errors = true;
+                return;
+            }
             if self.tokens[self.pos].is_ident("for") {
                 self.pos += 1;
                 if let Some(ty) = self.parse_dotted_ident() {
-                    let short = ty.rsplit('.').next().unwrap_or(&ty).to_string();
-                    target_type = Some(short);
+                    target_type = Some(ty);
                 }
                 break;
             }
@@ -1623,6 +1801,13 @@ impl<'a> BloodParser<'a> {
         while !self.is_eof()
             && !matches!(self.tokens[self.pos].kind, TokKind::LBrace | TokKind::Semi)
         {
+            if self.pos > 0
+                && self.tokens[self.pos].line > self.tokens[self.pos - 1].line
+                && is_top_level_item_start(&self.tokens[self.pos])
+            {
+                self.parse_errors = true;
+                return;
+            }
             self.pos += 1;
         }
         if self.is_eof() {
@@ -1641,6 +1826,7 @@ impl<'a> BloodParser<'a> {
         };
         let ns = self.current_namespace.clone();
         let container = match target_type {
+            Some(ty) if ty.contains('.') && is_blood_ns_start(&ty) => Some(ty),
             Some(ty) => join_container(ns.as_deref(), &ty),
             None => ns,
         };
@@ -1668,18 +1854,25 @@ impl<'a> BloodParser<'a> {
 
         let mut locals = HashSet::new();
         if self.peek().is_some_and(|tok| tok.kind == TokKind::LParen) {
-            if let Some(close) = self.find_matching_paren(self.pos) {
+            if let Some(close) = self.find_matching_param_paren(self.pos) {
                 self.collect_param_names(self.pos + 1, close, &mut locals);
                 self.pos = close + 1;
             } else {
                 self.parse_errors = true;
-                self.pos = self.tokens.len();
+                self.recover_to_next_item();
                 return;
             }
         }
 
         // Advance past optional `where <expr>` / `provide { ... }` to body `{`.
         while !self.is_eof() {
+            if self.pos > 0
+                && self.tokens[self.pos].line > self.tokens[self.pos - 1].line
+                && is_top_level_item_start(&self.tokens[self.pos])
+            {
+                self.parse_errors = true;
+                return;
+            }
             if self.tokens[self.pos].kind == TokKind::LBrace {
                 if self.pos > 0 && self.tokens[self.pos - 1].is_ident("provide") {
                     if let Some(close) = self.find_matching_brace(self.pos) {
@@ -1745,7 +1938,8 @@ impl<'a> BloodParser<'a> {
             let start_line = attr_start.or(vis_start).unwrap_or(tok.line);
             let sig_line = vis_start.unwrap_or(tok.line);
             if tok.is_ident("fn") {
-                self.parse_fn_item(start_line, sig_line, container, true);
+                let extra = owner_for_stmts.as_ref().map(|(_, locals)| &**locals);
+                self.parse_fn_item(start_line, sig_line, container, true, extra);
                 if self.pos > end {
                     self.pos = end;
                 }
@@ -1798,13 +1992,68 @@ impl<'a> BloodParser<'a> {
         locals: &mut HashSet<String>,
     ) {
         let mut i = start;
+        let mut suppress_brace_call = false;
         while i < end {
-            // Track simple `let x` and `for x in` local bindings so `x.method()`
-            // is classified as a Member call rather than a Scoped namespace call.
+            // Reset block-header suppression once the header's `{` or statement end is reached.
+            if matches!(
+                self.tokens[i].kind,
+                TokKind::LBrace | TokKind::RBrace | TokKind::Semi
+            ) {
+                if self.tokens[i].kind == TokKind::LBrace {
+                    self.collect_closure_header_params(i + 1, end, locals);
+                }
+                suppress_brace_call = false;
+                i += 1;
+                continue;
+            }
+
+            // Control-flow headers (`match`, `if`, `while`, `for`, `else`, `provide`)
+            // precede a block `{`, never a trailing-brace closure call.
+            if matches!(
+                self.tokens[i]
+                    .as_ident()
+                    .filter(|_| !self.tokens[i].is_raw_ident()),
+                Some("match" | "if" | "while" | "else" | "provide")
+            ) {
+                suppress_brace_call = true;
+                i += 1;
+                continue;
+            }
+
+            // Track local bindings from `let [mut|view|move] x`, `let (a, b)`, and `for x in`
+            // so `x.method()` is classified as a Member call rather than a Scoped namespace call.
             if self.tokens[i].is_ident("let") || self.tokens[i].is_ident("for") {
-                if let Some(local) = self.tokens.get(i + 1).and_then(Token::as_ident) {
-                    if !BLOOD_KEYWORDS.contains(&local) {
-                        locals.insert(local.to_string());
+                if self.tokens[i].is_ident("for") {
+                    suppress_brace_call = true;
+                }
+                let mut bind_idx = i + 1;
+                while bind_idx < end
+                    && matches!(
+                        self.tokens[bind_idx]
+                            .as_ident()
+                            .filter(|_| !self.tokens[bind_idx].is_raw_ident()),
+                        Some("mut" | "view" | "move")
+                    )
+                {
+                    bind_idx += 1;
+                }
+                if bind_idx < end {
+                    if self.tokens[bind_idx].kind == TokKind::LParen {
+                        if let Some(close) = self.find_matching_paren(bind_idx) {
+                            let limit = close.min(end);
+                            for tok in &self.tokens[bind_idx + 1..limit] {
+                                if let Some(local) = tok.as_ident() {
+                                    if tok.is_raw_ident() || !BLOOD_KEYWORDS.contains(&local) {
+                                        locals.insert(local.to_string());
+                                    }
+                                }
+                            }
+                        }
+                    } else if let Some(local) = self.tokens[bind_idx].as_ident() {
+                        if self.tokens[bind_idx].is_raw_ident() || !BLOOD_KEYWORDS.contains(&local)
+                        {
+                            locals.insert(local.to_string());
+                        }
                     }
                 }
                 i += 1;
@@ -1828,8 +2077,13 @@ impl<'a> BloodParser<'a> {
                     );
                 if chained_receiver {
                     let after_generics = self.skip_optional_type_args_from(i + 1, end);
-                    if self.is_call_opener_at(after_generics, end, self.tokens[i].line)
-                        && !BLOOD_KEYWORDS.contains(&first_ident)
+                    if self.is_call_opener_at(
+                        after_generics,
+                        end,
+                        self.tokens[i].line,
+                        !suppress_brace_call,
+                    ) && (self.tokens[i].is_raw_ident()
+                        || !BLOOD_KEYWORDS.contains(&first_ident))
                         && !BLOOD_SKIP.contains(&first_ident)
                     {
                         self.calls.push(PendingCall {
@@ -1866,9 +2120,11 @@ impl<'a> BloodParser<'a> {
 
             let call_line = self.tokens[last_idx].line;
             let after_generics = self.skip_optional_type_args_from(last_idx + 1, end);
-            if self.is_call_opener_at(after_generics, end, call_line) {
+            if self.is_call_opener_at(after_generics, end, call_line, !suppress_brace_call) {
                 let target_name = *segments.last().unwrap();
-                if !BLOOD_KEYWORDS.contains(&target_name) && !BLOOD_SKIP.contains(&target_name) {
+                let target_is_keyword =
+                    !self.tokens[last_idx].is_raw_ident() && BLOOD_KEYWORDS.contains(&target_name);
+                if !target_is_keyword && !BLOOD_SKIP.contains(&target_name) {
                     if segments.len() == 1 {
                         self.calls.push(PendingCall {
                             source_id: source_id.to_string(),
@@ -1882,7 +2138,7 @@ impl<'a> BloodParser<'a> {
                         let qualifier = segments[..segments.len() - 1].join(".");
                         let is_member = segments.len() == 2
                             && (segments[0] == "self"
-                                || (segments[0].chars().next().is_some_and(char::is_lowercase)
+                                || (is_blood_ns_start(segments[0])
                                     && locals.contains(segments[0])));
                         let kind = if is_member {
                             CallKind::Member
@@ -1906,14 +2162,51 @@ impl<'a> BloodParser<'a> {
         }
     }
 
+    fn collect_closure_header_params(
+        &self,
+        start: usize,
+        end: usize,
+        locals: &mut HashSet<String>,
+    ) {
+        // Closure header inside `{ ... }`: `[mut] p1, p2 => ...` (bounded scan).
+        let limit = (start + 16).min(end);
+        let mut names = Vec::new();
+        let mut j = start;
+        while j < limit {
+            match &self.tokens[j].kind {
+                TokKind::FatArrow => {
+                    for name in names {
+                        locals.insert(name);
+                    }
+                    return;
+                }
+                TokKind::Ident(s) if matches!(s.as_str(), "mut" | "view" | "move") => {}
+                TokKind::Ident(s) => {
+                    if !BLOOD_KEYWORDS.contains(&s.as_str()) {
+                        names.push(s.clone());
+                    }
+                }
+                TokKind::RawIdent(s) => names.push(s.clone()),
+                TokKind::Comma | TokKind::Colon => {}
+                _ => return,
+            }
+            j += 1;
+        }
+    }
+
     fn skip_optional_type_args_from(&self, idx: usize, end: usize) -> usize {
         if idx >= end || self.tokens[idx].kind != TokKind::LAngle {
             return idx;
         }
+        let start_line = self.tokens[idx].line;
         let mut depth = 0usize;
         let mut j = idx;
         while j < end {
-            match self.tokens[j].kind {
+            let tok = &self.tokens[j];
+            if tok.line != start_line {
+                return idx;
+            }
+            match tok.kind {
                 TokKind::LAngle => depth += 1,
                 TokKind::RAngle => {
                     depth = depth.saturating_sub(1);
@@ -1921,15 +2214,31 @@ impl<'a> BloodParser<'a> {
                         return j + 1;
                     }
                 }
-                TokKind::Semi | TokKind::LBrace | TokKind::RBrace => return idx,
-                _ => {}
+                TokKind::Ident(_)
+                | TokKind::RawIdent(_)
+                | TokKind::Number
+                | TokKind::Comma
+                | TokKind::Colon
+                | TokKind::Dot
+                | TokKind::LBracket
+                | TokKind::RBracket
+                | TokKind::LParen
+                | TokKind::RParen
+                | TokKind::Arrow => {}
+                _ => return idx,
             }
             j += 1;
         }
         idx
     }
 
-    fn is_call_opener_at(&self, idx: usize, end: usize, callee_line: usize) -> bool {
+    fn is_call_opener_at(
+        &self,
+        idx: usize,
+        end: usize,
+        callee_line: usize,
+        allow_brace_closure: bool,
+    ) -> bool {
         if idx >= end {
             return false;
         }
@@ -1942,27 +2251,31 @@ impl<'a> BloodParser<'a> {
         }
         // Blood v0.0.17+ trailing brace closure: `xs.filter { x => x.ok }` or
         // `retry { => refresh() }`. Struct literals (`Row { n: 5 }`) have no
-        // depth-0 `=>`, so they stay distinct.
-        if tok.kind == TokKind::LBrace {
+        // closure header `=>`, and control-flow blocks (`match x { ... => }`)
+        // pass `allow_brace_closure = false`.
+        if allow_brace_closure && tok.kind == TokKind::LBrace {
             return self.brace_is_closure(idx, end);
         }
         false
     }
 
     fn brace_is_closure(&self, open: usize, end: usize) -> bool {
-        let mut depth = 0usize;
-        let mut j = open;
-        while j < end {
-            match self.tokens[j].kind {
-                TokKind::LBrace | TokKind::LParen | TokKind::LBracket => depth += 1,
-                TokKind::RBrace | TokKind::RParen | TokKind::RBracket => {
-                    depth = depth.saturating_sub(1);
-                    if depth == 0 {
-                        return false;
-                    }
-                }
-                TokKind::FatArrow if depth == 1 => return true,
-                _ => {}
+        // A Blood closure header `{ => ... }` or `{ x, y => ... }` places `=>`
+        // immediately after its parameter list (bounded scan to avoid quadratic
+        // rescanning on large blocks).
+        let limit = (open + 1 + 16).min(end);
+        let mut j = open + 1;
+        while j < limit {
+            match &self.tokens[j].kind {
+                TokKind::FatArrow => return true,
+                TokKind::Ident(_)
+                | TokKind::RawIdent(_)
+                | TokKind::Comma
+                | TokKind::Colon
+                | TokKind::Dot
+                | TokKind::LParen
+                | TokKind::RParen => {}
+                _ => return false,
             }
             j += 1;
         }
@@ -2165,7 +2478,7 @@ impl<'a> BloodParser<'a> {
         {
             if let Some((explicit_parent, short_name)) = name.rsplit_once('.').filter(|(p, s)| {
                 !s.is_empty()
-                    && p.starts_with(|c: char| c.is_ascii_lowercase())
+                    && is_blood_ns_start(p)
                     && p.split('.').chain(std::iter::once(*s)).all(|seg| {
                         !seg.is_empty()
                             && seg.bytes().enumerate().all(|(idx, b)| {
@@ -2226,6 +2539,10 @@ enum FnBody {
     Block(usize),
     Expr(usize),
     SignatureOnly(usize),
+}
+
+fn is_blood_ns_start(s: &str) -> bool {
+    s.starts_with(|c: char| c.is_ascii_lowercase() || c == '_')
 }
 
 fn join_container(prefix: Option<&str>, segment: &str) -> Option<String> {
@@ -2714,5 +3031,250 @@ test "handles v1.0 total." {
         assert_eq!(test_sym.container.as_deref(), Some("shop.cart"));
         assert_eq!(test_sym.name, "handles v1.0 total.");
         assert_eq!(test_sym.qualified_name, "shop.cart.handles v1.0 total.");
+    }
+
+    #[test]
+    fn blood_interpolation_depth_cap_comments_raw_and_nested_strings() {
+        // Depth cap prevents stack overflow on deeply nested interpolations.
+        let mut deep = String::from("pub fn deep() -> Str { ");
+        for _ in 0..48 {
+            deep.push_str("\"${");
+        }
+        deep.push_str("leaf()");
+        for _ in 0..48 {
+            deep.push_str("}\"");
+        }
+        deep.push_str(" }\n");
+        let deep_graph = extract_blood("src/deep.blood", &deep, "hash").unwrap();
+        assert!(deep_graph.parse_errors);
+
+        // Comments with `}` and `'`, raw strings, block strings, and nested `${...}`
+        // inside inner quoted strings all scan cleanly.
+        let g = extract_blood(
+            "src/interp_edge.blood",
+            r##"pub fn f(x: u64) -> Str {
+    let a = "${wrap("a=${inner(x)}")}"
+    let b = "${
+        // comment with } and '
+        with_raw(r#"}"#, """}""")
+    }"
+    a
+}
+"##,
+            "hash",
+        )
+        .unwrap();
+        assert!(!g.parse_errors);
+        let names: Vec<&str> = g.calls.iter().map(|c| c.target_name.as_str()).collect();
+        assert!(names.contains(&"wrap"), "missing wrap in {names:?}");
+        assert!(names.contains(&"inner"), "missing inner in {names:?}");
+        assert!(names.contains(&"with_raw"), "missing with_raw in {names:?}");
+
+        // Line-1 interpolation starting with `#!` must not trigger shebang skipping.
+        let line1 = extract_blood(
+            "src/line1.blood",
+            r#"pub fn f() -> Str { "${#!after()}" }"#,
+            "hash",
+        )
+        .unwrap();
+        let line1_names: Vec<&str> = line1.calls.iter().map(|c| c.target_name.as_str()).collect();
+        assert!(
+            line1_names.contains(&"after"),
+            "line-1 interpolation triggered shebang skip: {line1_names:?}"
+        );
+    }
+
+    #[test]
+    fn blood_match_scrutinee_and_comparisons_do_not_fabricate_calls() {
+        let g = extract_blood(
+            "src/no_fake_calls.blood",
+            r#"namespace demo
+
+pub fn check(status: Status, a: u64, b: u64, c: u64, d: u64, e: u64) -> u64 {
+    let ok = a < b && c > (d + e)
+    let parsed = parse<u64>(d)
+    match status {
+        Open => 0,
+        Paid => parsed,
+    }
+}
+"#,
+            "hash",
+        )
+        .unwrap();
+        assert!(!g.parse_errors);
+        let names: Vec<&str> = g.calls.iter().map(|c| c.target_name.as_str()).collect();
+        assert_eq!(names, vec!["parse"]);
+    }
+
+    #[test]
+    fn blood_let_mut_tuple_closure_and_layer_locals_classify_as_member() {
+        let g = extract_blood(
+            "src/locals.blood",
+            r#"namespace demo
+
+pub fn run(xs: Vec<Item>) {
+    let mut cart = make()
+    cart.add(1)
+    let (first, second) = pair()
+    first.ping()
+    let _tmp = make()
+    _tmp.len()
+    xs.map { item => item.ok() }
+}
+
+pub layer DbLayer(pool: Pool): Db {
+    fn query_all() {
+        pool.query()
+    }
+}
+"#,
+            "hash",
+        )
+        .unwrap();
+        assert!(!g.parse_errors);
+        for target in ["add", "ping", "len", "ok", "query"] {
+            let call = g
+                .calls
+                .iter()
+                .find(|c| c.target_name == target)
+                .unwrap_or_else(|| panic!("missing call {target} in {:?}", g.calls));
+            assert_eq!(
+                call.kind,
+                CallKind::Member,
+                "expected {target} to be Member, got {:?}",
+                call
+            );
+        }
+    }
+
+    #[test]
+    fn blood_ne_and_compound_ops_do_not_break_fn_clauses() {
+        let g = extract_blood(
+            "src/clauses.blood",
+            r#"namespace demo
+
+pub trait Ops {
+    fn diff(a: u64, b: u64) -> u64 requires a != b;
+}
+
+pub fn step(mut a: u64, b: u64) -> u64 requires a != b {
+    a += b
+    helper(a)
+}
+"#,
+            "hash",
+        )
+        .unwrap();
+        assert!(!g.parse_errors);
+        assert!(
+            g.symbols
+                .iter()
+                .any(|s| s.qualified_name == "demo.Ops.diff")
+        );
+        assert!(g.symbols.iter().any(|s| s.qualified_name == "demo.step"));
+        assert!(g.calls.iter().any(|c| c.target_name == "helper"));
+    }
+
+    #[test]
+    fn blood_impl_for_qualified_type_and_underscore_namespace_preserve_container() {
+        let g = extract_blood(
+            "src/qual_impl.blood",
+            r#"namespace app._priv
+
+pub fn _internal.helper() -> u64 {
+    1
+}
+
+impl Display for shop.cart.Line {
+    fn fmt() -> Str {
+        "line"
+    }
+}
+"#,
+            "hash",
+        )
+        .unwrap();
+        assert!(!g.parse_errors);
+        let helper = g.symbols.iter().find(|s| s.name == "helper").unwrap();
+        assert_eq!(helper.container.as_deref(), Some("_internal"));
+        assert_eq!(helper.qualified_name, "_internal.helper");
+
+        let fmt = g.symbols.iter().find(|s| s.name == "fmt").unwrap();
+        assert_eq!(fmt.container.as_deref(), Some("shop.cart.Line"));
+        assert_eq!(fmt.qualified_name, "shop.cart.Line.fmt");
+    }
+
+    #[test]
+    fn blood_header_recovery_layer_alias_raw_idents_and_manifest_edge_cases() {
+        let g = extract_blood(
+            "src/recover.blood",
+            r#"namespace demo
+
+pub layer Alias = OtherLayer
+
+trait BrokenTrait
+pub fn after_trait() -> u64 { r#test() }
+
+impl BrokenImpl
+pub fn after_impl() -> u64 { 1 }
+
+layer BrokenLayer(x: u64
+pub fn after_layer() -> u64 { 2 }
+
+test "broken" (x: u64
+pub fn after_test() -> u64 { 3 }
+"#,
+            "hash",
+        )
+        .unwrap();
+        assert!(g.parse_errors);
+        let names: Vec<&str> = g.symbols.iter().map(|s| s.name.as_str()).collect();
+        for expected in [
+            "Alias",
+            "after_trait",
+            "after_impl",
+            "after_layer",
+            "after_test",
+        ] {
+            assert!(names.contains(&expected), "missing {expected} in {names:?}");
+        }
+        assert!(
+            g.calls
+                .iter()
+                .any(|c| c.target_name == "test" && c.kind == CallKind::Bare),
+            "r#test() should emit a Bare call to test: {:?}",
+            g.calls
+        );
+
+        let clean_alias = extract_blood(
+            "src/alias.blood",
+            "namespace demo\npub layer Alias = OtherLayer\n",
+            "hash",
+        )
+        .unwrap();
+        assert!(!clean_alias.parse_errors);
+
+        let ws = extract_blood(
+            "workspace.blood",
+            r#"Workspace {
+    name: "fleet",
+    entry: "pkg.",
+}
+"#,
+            "hash",
+        )
+        .unwrap();
+        assert!(!ws.parse_errors);
+        assert!(
+            ws.symbols
+                .iter()
+                .any(|s| s.kind == "package" && s.name == "fleet")
+        );
+        assert!(
+            ws.calls.is_empty(),
+            "malformed entry 'pkg.' must not emit empty-target call: {:?}",
+            ws.calls
+        );
     }
 }

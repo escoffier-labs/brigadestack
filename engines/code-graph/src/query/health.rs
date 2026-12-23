@@ -200,7 +200,7 @@ fn is_public_or_exported(language: &str, name: &str, signature: &str) -> bool {
         "typescript" | "astro" => signature.starts_with("export "),
         "rust" => signature.starts_with("pub ") || signature.starts_with("pub("),
         "go" => name.chars().next().is_some_and(char::is_uppercase),
-        "blood" => !signature.starts_with("priv "),
+        "blood" => !(signature == "priv" || signature.starts_with("priv ")),
         _ => true,
     }
 }
