@@ -275,6 +275,16 @@ pub fn session_info(path: &Path, payload: &Value) -> Value {
 pub fn collect_sessions(workspace: &Workspace) -> (Vec<(PathBuf, Value)>, usize) {
     let mut sessions: Vec<(String, PathBuf, Value)> = Vec::new();
     let root = workspace.work_root();
+    if let Some(brigade_dir) = root.parent() {
+        match fs::symlink_metadata(brigade_dir) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return (Vec::new(), 0),
+            Err(_) => return (Vec::new(), 1),
+            Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
+                return (Vec::new(), 1);
+            }
+            Ok(_) => {}
+        }
+    }
     match fs::symlink_metadata(&root) {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return (Vec::new(), 0),
         Err(_) => return (Vec::new(), 1),
@@ -282,6 +292,12 @@ pub fn collect_sessions(workspace: &Workspace) -> (Vec<(PathBuf, Value)>, usize)
             return (Vec::new(), 1);
         }
         Ok(_) => {}
+    }
+    let Ok(root_real) = fs::canonicalize(&root) else {
+        return (Vec::new(), 1);
+    };
+    if !root_real.starts_with(workspace.root()) || root_real == workspace.root() {
+        return (Vec::new(), 1);
     }
     let entries = match fs::read_dir(&root) {
         Ok(entries) => entries,

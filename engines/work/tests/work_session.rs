@@ -538,3 +538,34 @@ fn failed_handoff_leaves_active_session_untouched() {
     assert_eq!(stored.get("status").and_then(Value::as_str), Some("active"));
     assert!(stored.get("ended_at").is_none());
 }
+
+#[cfg(unix)]
+#[test]
+fn collect_sessions_refuses_symlinked_brigade_dir() {
+    use std::os::unix::fs::symlink;
+
+    let (_other_dir, other_ws) = workspace();
+    let t0 = Timestamp::parse_iso("2026-05-26T12:00:00+00:00").unwrap();
+    start_session(
+        &other_ws,
+        StartSessionArgs {
+            title: Some("foreign-session".to_string()),
+            force: false,
+            now: t0,
+            start_snapshot: sample_snapshot("main", &[], None),
+            harness_session: None,
+            task_snapshot: None,
+        },
+    )
+    .unwrap();
+
+    let (_dir, ws) = workspace();
+    symlink(other_ws.root().join(".brigade"), ws.root().join(".brigade")).unwrap();
+
+    let (sessions, skipped) = collect_sessions(&ws);
+    assert!(
+        sessions.is_empty(),
+        "must not read foreign workspace sessions"
+    );
+    assert_eq!(skipped, 1);
+}
