@@ -61,14 +61,20 @@ fn lock_error(message: String) -> WorkError {
 /// Take the task-ledger lock, retrying a busy lock every 50ms until the
 /// workspace's deadline (`_acquire_task_ledger_lock`).
 pub fn acquire_ledger_lock(workspace: &Workspace) -> Result<LedgerLock> {
-    let path = workspace.tasks_lock_path();
+    acquire_lock_at(
+        &workspace.tasks_lock_path(),
+        workspace.ledger_lock_deadline(),
+    )
+}
+
+/// Take a directory lock at `path`, retrying a busy lock every 50ms until `requested`.
+pub fn acquire_lock_at(path: &Path, requested: Duration) -> Result<LedgerLock> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|err| WorkError::io("create", parent, &err))?;
     }
-    let requested = workspace.ledger_lock_deadline();
     let deadline = Instant::now() + requested;
     loop {
-        match acquire_once(&path) {
+        match acquire_once(path) {
             Ok(lock) => return Ok(lock),
             Err(err) if err.kind == ErrorKind::Lock => {
                 let now = Instant::now();

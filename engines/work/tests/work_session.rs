@@ -442,3 +442,59 @@ fn session_writes_produce_owner_only_file_modes() {
     let parsed = json::parse_bytes(&fs::read(started.dir.join("session.json")).unwrap()).unwrap();
     assert_eq!(parsed.get("status").and_then(Value::as_str), Some("ended"));
 }
+
+#[test]
+fn concurrent_append_note_preserves_every_note() {
+    use std::sync::{Arc, Barrier};
+    use std::thread;
+
+    let (_dir, ws) = workspace();
+    let t0 = Timestamp::parse_iso("2026-05-26T12:00:00+00:00").unwrap();
+    let started = start_session(
+        &ws,
+        StartSessionArgs {
+            title: Some("concurrent".to_string()),
+            force: false,
+            now: t0,
+            start_snapshot: sample_snapshot("main", &[], None),
+            harness_session: None,
+            task_snapshot: None,
+        },
+    )
+    .unwrap();
+
+    let threads = 6;
+    let barrier = Arc::new(Barrier::new(threads));
+    let root = ws.root().to_path_buf();
+    let mut handles = Vec::new();
+    for i in 0..threads {
+        let barrier = Arc::clone(&barrier);
+        let root = root.clone();
+        handles.push(thread::spawn(move || {
+            let ws = Workspace::open(&root).unwrap();
+            barrier.wait();
+            append_note(&ws, &format!("note-{i}"), t0).unwrap();
+        }));
+    }
+    for handle in handles {
+        handle.join().unwrap();
+    }
+
+    let payload = read_session(&started.dir).unwrap();
+    let notes = payload.get("notes").and_then(Value::as_array).unwrap();
+    assert_eq!(notes.len(), threads);
+    let notes_md = fs::read_to_string(started.dir.join("notes.md")).unwrap();
+    for i in 0..threads {
+        let expected = format!("note-{i}");
+        assert!(
+            notes
+                .iter()
+                .any(|item| item.get("text").and_then(Value::as_str) == Some(expected.as_str())),
+            "missing {expected} in session.json"
+        );
+        assert!(
+            notes_md.contains(&expected),
+            "missing {expected} in notes.md"
+        );
+    }
+}

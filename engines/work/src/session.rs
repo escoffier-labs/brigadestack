@@ -16,7 +16,15 @@ use crate::error::{ErrorKind, Result, WorkError};
 use crate::fsio::{fsync_directory, write_json, write_text_atomic};
 use crate::ids::uuid4_hex;
 use crate::json::{self, Map, Value, object, py_strip};
+use crate::lock::{LedgerLock, acquire_lock_at};
 use crate::workspace::Workspace;
+
+fn acquire_session_lock(workspace: &Workspace) -> Result<LedgerLock> {
+    let brigade_dir = workspace.root().join(".brigade");
+    check_confined_dir(&brigade_dir, workspace.root(), ".brigade")?;
+    let lock_path = brigade_dir.join(".work-session.lock");
+    acquire_lock_at(&lock_path, workspace.ledger_lock_deadline())
+}
 
 fn session_err(reason: &str, message: impl Into<String>, exit_code: i32) -> WorkError {
     WorkError::new(ErrorKind::Session, reason, message, exit_code)
@@ -369,6 +377,7 @@ pub struct StartedSession {
 /// Start a new active work session under `.brigade/work/`.
 pub fn start_session(workspace: &Workspace, args: StartSessionArgs) -> Result<StartedSession> {
     let work_root = ensure_confined_work_root(workspace)?;
+    let _lock = acquire_session_lock(workspace)?;
     let current = workspace.current_path();
     match fs::symlink_metadata(&current) {
         Err(err) if err.kind() == io::ErrorKind::NotFound => {}
@@ -479,6 +488,18 @@ pub fn append_note(workspace: &Workspace, text: &str, now: Timestamp) -> Result<
     if rendered.is_empty() {
         return Err(session_err("empty_note", "note text is required", 2));
     }
+    // Check confinement before taking any lock so we never create `.brigade` on an empty/invalid workspace.
+    if matches!(inspect_active_pointer(workspace), ActivePointer::None) {
+        return Err(session_err(
+            "no_active_session",
+            format!(
+                "no active work session in {}",
+                workspace.work_root().display()
+            ),
+            1,
+        ));
+    }
+    let _lock = acquire_session_lock(workspace)?;
     let session_dir = match inspect_active_pointer(workspace) {
         ActivePointer::None => {
             return Err(session_err(
@@ -579,6 +600,17 @@ pub struct EndedSession {
 
 /// End the active work session, optionally write a handoff, and clear `.brigade/work/current`.
 pub fn end_session(workspace: &Workspace, args: EndSessionArgs) -> Result<EndedSession> {
+    if matches!(inspect_active_pointer(workspace), ActivePointer::None) {
+        return Err(session_err(
+            "no_active_session",
+            format!(
+                "no active work session in {}",
+                workspace.work_root().display()
+            ),
+            1,
+        ));
+    }
+    let _lock = acquire_session_lock(workspace)?;
     let session_dir = match inspect_active_pointer(workspace) {
         ActivePointer::None => {
             return Err(session_err(
