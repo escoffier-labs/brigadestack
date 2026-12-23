@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read};
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
@@ -255,6 +255,32 @@ pub fn import_adapter_file(
     import_adapter_file_progress(conn, path, source_override, None::<fn(usize)>)
 }
 
+/// Lexically resolves `path` to an absolute path without following symlinks or
+/// adding Windows extended-length (`\\?\`) prefixes, matching Go `filepath.Abs`.
+fn lexical_abs_path(path: &Path) -> Result<PathBuf, std::io::Error> {
+    let joined = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(path)
+    };
+    let mut out = PathBuf::new();
+    for comp in joined.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !matches!(
+                    out.components().next_back(),
+                    None | Some(Component::RootDir | Component::Prefix(_))
+                ) {
+                    out.pop();
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    Ok(out)
+}
+
 /// Imports an `adapter.v1` JSONL file from disk with an optional batch-commit
 /// progress callback. Mirrors Go `ingest.ImportAdapterFileProgress`.
 pub fn import_adapter_file_progress<P>(
@@ -266,13 +292,7 @@ pub fn import_adapter_file_progress<P>(
 where
     P: FnMut(usize),
 {
-    let abs = match std::fs::canonicalize(path).or_else(|_| {
-        if path.is_absolute() {
-            Ok(path.to_path_buf())
-        } else {
-            std::env::current_dir().map(|cwd| cwd.join(path))
-        }
-    }) {
+    let abs = match lexical_abs_path(path) {
         Ok(p) => p,
         Err(err) => {
             return (
