@@ -1716,6 +1716,94 @@
     }
   },
   {
+    "path": "engines/evidence/README.md",
+    "kind": "frozen",
+    "reason": "Document legacy Evidence archive path fallback until data migration ships.",
+    "literals": {
+      "miseledger": 5
+    }
+  },
+  {
+    "path": "engines/evidence/src/paths.rs",
+    "kind": "frozen",
+    "reason": "Detect and open existing Evidence archives in place until a data migration with recovery proof ships.",
+    "literals": {
+      "miseledger": 16
+    }
+  },
+  {
+    "path": "engines/evidence/src/query.rs",
+    "kind": "frozen",
+    "reason": "Match Go archive metadata key compatibility for legacy Evidence archives.",
+    "literals": {
+      "miseledger": 1
+    }
+  },
+  {
+    "path": "engines/evidence/tests/fixtures/adapter.fixture.jsonl",
+    "kind": "fixture",
+    "reason": "Compatibility input or regression fixture.",
+    "literals": {
+      "miseledger": 6
+    }
+  },
+  {
+    "path": "engines/evidence/tests/fixtures/archive_v5.db",
+    "kind": "fixture",
+    "reason": "Compatibility input or regression fixture.",
+    "literals": {
+      "miseledger": 21
+    }
+  },
+  {
+    "path": "engines/evidence/tests/fixtures/goldens/show_eligible.json",
+    "kind": "fixture",
+    "reason": "Compatibility input or regression fixture.",
+    "literals": {
+      "miseledger": 5
+    }
+  },
+  {
+    "path": "engines/evidence/tests/fixtures/goldens/show_ineligible.json",
+    "kind": "fixture",
+    "reason": "Compatibility input or regression fixture.",
+    "literals": {
+      "miseledger": 4
+    }
+  },
+  {
+    "path": "engines/evidence/tests/fixtures/goldens/show_ineligible_reveal.json",
+    "kind": "fixture",
+    "reason": "Compatibility input or regression fixture.",
+    "literals": {
+      "miseledger": 5
+    }
+  },
+  {
+    "path": "engines/evidence/tests/fixtures/goldens/show_mismatch.json",
+    "kind": "fixture",
+    "reason": "Compatibility input or regression fixture.",
+    "literals": {
+      "miseledger": 4
+    }
+  },
+  {
+    "path": "engines/evidence/tests/fixtures/goldens/show_mismatch_forensic.json",
+    "kind": "fixture",
+    "reason": "Compatibility input or regression fixture.",
+    "literals": {
+      "miseledger": 4
+    }
+  },
+  {
+    "path": "engines/evidence/tests/golden_parity.rs",
+    "kind": "fixture",
+    "reason": "Compatibility input or regression fixture.",
+    "literals": {
+      "miseledger": 3
+    }
+  },
+  {
     "path": "engines/verify/src/work_plan.rs",
     "kind": "frozen",
     "reason": "Keep legacy evidence export cursor and glob names for runtime compatibility with existing worktrees.",
