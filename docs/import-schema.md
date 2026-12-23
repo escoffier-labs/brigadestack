@@ -34,6 +34,41 @@ brigade work import promote --run <import-id>
 brigade work import promote --all --source memory-care --kind task
 ```
 
+### Recognize a duplicate on a second import
+
+In Bash, run both imports against the same temporary Git target:
+
+```bash
+tmpdir="$(mktemp -d)"
+trap 'rm -rf "$tmpdir"' EXIT
+target="$tmpdir/target"
+mkdir -p "$target"
+git -C "$target" init -q
+printf '%s\n' '{"text":"Review the example","kind":"finding","source":"scanner"}' > "$tmpdir/input.jsonl"
+
+brigade work import ingest "$tmpdir/input.jsonl" --target "$target" --json
+echo "exit code: $?"
+```
+
+First invocation (JSON excerpt, exit code 0):
+
+```json
+{"created": 1, "skipped_duplicates": 0}
+```
+
+```bash
+brigade work import ingest "$tmpdir/input.jsonl" --target "$target" --json
+echo "exit code: $?"
+```
+
+Second invocation (JSON excerpt, exit code 0):
+
+```json
+{"created": 0, "skipped_duplicates": 1}
+```
+
+The inbox at `$target/.brigade/work/imports/inbox.jsonl` contains one row.
+
 `validate` checks a JSONL file without writing. `ingest` appends valid records into `.brigade/work/imports/inbox.jsonl`, skipping duplicate pending records with the same source, kind, and normalized text. Scanner producers can also provide stable source item keys and fingerprints so repeated ingestion skips equivalent pending or promoted imports, while dismissed imports stay dismissed unless the source item changes materially. `inbox` groups pending imports for daily review. `inbox doctor` reports queue hygiene issues, and `inbox archive` moves old closed imports to `.brigade/work/imports/archive.jsonl` without touching pending imports. `import provenance` audits producer imports for stable source identity, source fingerprints, safe summaries, evidence references, scanner run provenance, and a valid `metadata.provenance` envelope. `--backfill` stamps inferred envelopes on rows missing one without treating them as trusted. `brigade research provenance backfill` does the same for research checkpoint and findings rows. `plan` previews the task or handoff a reviewed import would create. `promote --run` promotes one task import and immediately runs it through the normal work-session loop. `plan-handoff` and `promote-handoff` preview and write reviewed Memory Handoff drafts for durable non-task imports. `memory-care` reads `memory/cards/decay/refresh-queue.json` and converts queued cards into task imports. `memory-refresh` accepts the same queue plus `candidates` or `refresh_candidates` and writes TDD-ready refresh task imports. `chat-sweep` reads `.brigade/chat-memory-sweeps/latest.json` and converts sweep `issues`. Actionable issues become task imports. `brigade chat sweep import-issues <surface-id>` produces that same chat-sweep import shape from configured local chat export fixtures. `workflow scan --import-candidates` mines repeated command sequences from local verify receipts and daily run receipts, then writes reviewed workflow imports. `workflow propose-runbook` writes a workshop `runbook.json` from a chosen sequence candidate using its concrete `example_commands` only. It does not execute the runbook.
 
 ### Import triage display limit
