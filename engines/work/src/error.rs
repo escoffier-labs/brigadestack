@@ -20,6 +20,8 @@ pub enum ErrorKind {
     PlanDecision,
     /// A task mutation was refused (unknown task, open children).
     Task,
+    /// A work-session lifecycle or read operation was refused.
+    Session,
     /// `RunLockError`: the task-ledger lock could not be taken or is malformed.
     Lock,
     /// `TaskLedgerLockTimeout`: the task-ledger lock stayed busy past its deadline.

@@ -61,14 +61,35 @@ fn lock_error(message: String) -> WorkError {
 /// Take the task-ledger lock, retrying a busy lock every 50ms until the
 /// workspace's deadline (`_acquire_task_ledger_lock`).
 pub fn acquire_ledger_lock(workspace: &Workspace) -> Result<LedgerLock> {
-    let path = workspace.tasks_lock_path();
+    acquire_lock_at(
+        &workspace.tasks_lock_path(),
+        workspace.ledger_lock_deadline(),
+    )
+}
+
+/// Take a directory lock at `path`, retrying a busy lock every 50ms until `requested`.
+pub fn acquire_lock_at(path: &Path, requested: Duration) -> Result<LedgerLock> {
+    acquire_lock_at_named(
+        path,
+        requested,
+        "task_ledger_lock_timeout",
+        "task ledger lock",
+    )
+}
+
+/// Take a directory lock with a caller-specific timeout reason and label.
+pub(crate) fn acquire_lock_at_named(
+    path: &Path,
+    requested: Duration,
+    timeout_reason: &str,
+    label: &str,
+) -> Result<LedgerLock> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|err| WorkError::io("create", parent, &err))?;
     }
-    let requested = workspace.ledger_lock_deadline();
     let deadline = Instant::now() + requested;
     loop {
-        match acquire_once(&path) {
+        match acquire_once(path) {
             Ok(lock) => return Ok(lock),
             Err(err) if err.kind == ErrorKind::Lock => {
                 let now = Instant::now();
@@ -78,9 +99,9 @@ pub fn acquire_ledger_lock(workspace: &Workspace) -> Result<LedgerLock> {
                     }
                     return Err(WorkError::new(
                         ErrorKind::LockTimeout,
-                        "task_ledger_lock_timeout",
+                        timeout_reason,
                         format!(
-                            "task ledger lock stayed busy for {}s: {}",
+                            "{label} stayed busy for {}s: {}",
                             format_seconds(requested),
                             path.display()
                         ),

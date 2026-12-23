@@ -1,0 +1,1 @@
+- Port `brigade work start`, `work note`, `work end`, `work show`, `work list`, `work latest`, and `work recap` to the Rust `brigade` CLI with confined pointer/symlink validation, atomic owner-only writes, Python-compatible session artifacts/handoffs, and parity tests.

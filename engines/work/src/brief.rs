@@ -198,8 +198,14 @@ impl Brief {
 }
 
 /// `helpers._read_session`: the `session.json` object in `dir`, when readable.
+/// Refuses symlinked or non-regular `session.json` files.
 pub fn read_session(dir: &Path) -> Option<Value> {
-    read_json_object(&dir.join("session.json"))
+    let path = dir.join("session.json");
+    let meta = fs::symlink_metadata(&path).ok()?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return None;
+    }
+    read_json_object(&path)
 }
 
 /// `_snapshot`: the `end` snapshot, else `start`.
@@ -269,6 +275,16 @@ pub fn session_info(path: &Path, payload: &Value) -> Value {
 pub fn collect_sessions(workspace: &Workspace) -> (Vec<(PathBuf, Value)>, usize) {
     let mut sessions: Vec<(String, PathBuf, Value)> = Vec::new();
     let root = workspace.work_root();
+    if let Some(brigade_dir) = root.parent() {
+        match fs::symlink_metadata(brigade_dir) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return (Vec::new(), 0),
+            Err(_) => return (Vec::new(), 1),
+            Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
+                return (Vec::new(), 1);
+            }
+            Ok(_) => {}
+        }
+    }
     match fs::symlink_metadata(&root) {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return (Vec::new(), 0),
         Err(_) => return (Vec::new(), 1),
@@ -276,6 +292,12 @@ pub fn collect_sessions(workspace: &Workspace) -> (Vec<(PathBuf, Value)>, usize)
             return (Vec::new(), 1);
         }
         Ok(_) => {}
+    }
+    let Ok(root_real) = fs::canonicalize(&root) else {
+        return (Vec::new(), 1);
+    };
+    if !root_real.starts_with(workspace.root()) || root_real == workspace.root() {
+        return (Vec::new(), 1);
     }
     let entries = match fs::read_dir(&root) {
         Ok(entries) => entries,
@@ -297,7 +319,17 @@ pub fn collect_sessions(workspace: &Workspace) -> (Vec<(PathBuf, Value)>, usize)
                 continue;
             }
         };
-        if !file_type.is_dir() || entry.file_name() == "plans" {
+        if entry.file_name() == "plans" {
+            continue;
+        }
+        if file_type.is_symlink() {
+            let path = entry.path();
+            if fs::metadata(&path).is_ok_and(|meta| meta.is_dir()) {
+                skipped += 1;
+            }
+            continue;
+        }
+        if !file_type.is_dir() {
             continue;
         }
         let path = entry.path();
@@ -333,6 +365,19 @@ pub fn collect_sessions(workspace: &Workspace) -> (Vec<(PathBuf, Value)>, usize)
 /// symlink, or escapes the work root.
 pub fn active_session_dir(workspace: &Workspace) -> Option<std::result::Result<PathBuf, PathBuf>> {
     let current = workspace.current_path();
+    let work_root = workspace.work_root();
+    if let Some(brigade_dir) = work_root.parent() {
+        if let Ok(meta) = fs::symlink_metadata(brigade_dir) {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Some(Err(current));
+            }
+        }
+    }
+    if let Ok(meta) = fs::symlink_metadata(&work_root) {
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Some(Err(current));
+        }
+    }
     let meta = match fs::symlink_metadata(&current) {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return None,
         Err(_) => return Some(Err(current)),
