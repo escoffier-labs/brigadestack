@@ -796,32 +796,48 @@ impl<'a> BloodParser<'a> {
 
         // Scan top-level fields inside `Package { ... }` or `Workspace { ... }`.
         let mut i = block_start + 1;
+        let mut depth = 0usize;
         while i < block_end {
-            if let Some(field_name) = self.tokens[i].as_ident() {
-                if i + 2 < block_end && self.tokens[i + 1].kind == TokKind::Colon {
-                    match field_name {
-                        "name" => {
-                            if let TokKind::StringLit(ref s) = self.tokens[i + 2].kind {
-                                pkg_name = Some(s.clone());
-                            }
-                            i += 3;
-                            continue;
-                        }
-                        "entry" => {
-                            if let TokKind::StringLit(ref s) = self.tokens[i + 2].kind {
-                                entry = Some((s.clone(), self.tokens[i + 2].line));
-                            }
-                            i += 3;
-                            continue;
-                        }
-                        "deps" if self.tokens[i + 2].kind == TokKind::LBracket => {
-                            if let Some(bracket_end) = self.find_matching_bracket(i + 2) {
-                                self.extract_manifest_deps(i + 3, bracket_end);
-                                i = bracket_end + 1;
+            match self.tokens[i].kind {
+                TokKind::LBrace | TokKind::LBracket | TokKind::LParen => {
+                    depth += 1;
+                    i += 1;
+                    continue;
+                }
+                TokKind::RBrace | TokKind::RBracket | TokKind::RParen => {
+                    depth = depth.saturating_sub(1);
+                    i += 1;
+                    continue;
+                }
+                _ => {}
+            }
+            if depth == 0 {
+                if let Some(field_name) = self.tokens[i].as_ident() {
+                    if i + 2 < block_end && self.tokens[i + 1].kind == TokKind::Colon {
+                        match field_name {
+                            "name" => {
+                                if let TokKind::StringLit(ref s) = self.tokens[i + 2].kind {
+                                    pkg_name = Some(s.clone());
+                                }
+                                i += 3;
                                 continue;
                             }
+                            "entry" => {
+                                if let TokKind::StringLit(ref s) = self.tokens[i + 2].kind {
+                                    entry = Some((s.clone(), self.tokens[i + 2].line));
+                                }
+                                i += 3;
+                                continue;
+                            }
+                            "deps" if self.tokens[i + 2].kind == TokKind::LBracket => {
+                                if let Some(bracket_end) = self.find_matching_bracket(i + 2) {
+                                    self.extract_manifest_deps(i + 3, bracket_end);
+                                    i = bracket_end + 1;
+                                    continue;
+                                }
+                            }
+                            _ => {}
                         }
-                        _ => {}
                     }
                 }
             }
@@ -2598,5 +2614,28 @@ pub fn app.core.Widget.value(w: app.core.Widget) -> u64 {
         assert!(qnames.contains(&("struct", "app.core.Widget", Some("app.core"))));
         assert!(qnames.contains(&("function", "app.core.helper", Some("app.core"))));
         assert!(qnames.contains(&("method", "app.core.Widget.value", Some("app.core.Widget"))));
+    }
+
+    #[test]
+    fn blood_manifest_nested_batch_names_do_not_overwrite_package_name() {
+        let g = extract_blood(
+            "package.blood",
+            r#"Package {
+    name: "real-pkg"
+    batches: [
+        Batch { name: "unit", files: ["src/a.blood"] }
+        Batch { name: "integration", files: ["src/b.blood"] }
+    ]
+}
+"#,
+            "hash",
+        )
+        .unwrap();
+
+        assert!(!g.parse_errors);
+        assert!(g
+            .symbols
+            .iter()
+            .any(|s| s.kind == "package" && s.name == "real-pkg"));
     }
 }
