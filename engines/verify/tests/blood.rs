@@ -687,3 +687,160 @@ fn discover_blood_tests_skips_blood_store_and_target_dirs() {
     assert!(!disc.test_files.iter().any(|f| f.contains(".blood/")));
     assert!(!disc.test_files.iter().any(|f| f.contains("target/")));
 }
+
+#[test]
+fn review_regressions_tia_fallback_truncation_ownership_and_char_braces() {
+    let repo = make_blood_fixture_repo();
+
+    // BUG_0008: char literal `'{'` must not hide subsequent tests.
+    write_file(
+        repo.path(),
+        "src/brace_tests.blood",
+        "namespace probe.brace_tests;\nfn is_brace(c: char) -> bool { c == '{' }\ntest \"after brace\" { assert(is_brace('{')); }\n",
+    );
+    let disc = discover_blood_tests(repo.path()).unwrap();
+    assert!(
+        disc.known_nodeids
+            .contains(&"src/brace_tests.blood::probe.brace_tests.after brace".to_string())
+    );
+
+    // BUG_0003: truncated code-graph report or missing changed Blood source fails closed (selects all).
+    let truncated = plan_blood(&BloodPlanRequest {
+        root: repo.path().to_path_buf(),
+        changed_files: vec!["src/math.blood".to_string()],
+        static_affected_files: vec!["src/math_tests.blood".to_string()],
+        has_static_affected_report: true,
+        code_graph_missing_files: Vec::new(),
+        code_graph_truncated: true,
+        dynamic_edges: Vec::new(),
+        static_edges: Vec::new(),
+        ownership: Vec::new(),
+        known_nodeids: Vec::new(),
+        canary: CanaryConfig { bps: 0, seed: None },
+    })
+    .unwrap();
+    assert!(
+        truncated
+            .gaps
+            .iter()
+            .any(|g| g == "code_graph_affected_truncated")
+    );
+    assert!(
+        truncated
+            .selected_files
+            .contains(&"src/other_test.blood".to_string())
+    );
+
+    // BUG_0004: self-only dynamic edges from prior Blood runs must not suppress Unobserved fallback.
+    let prior_self_only = plan_blood(&BloodPlanRequest {
+        root: repo.path().to_path_buf(),
+        changed_files: vec!["src/math.blood".to_string()],
+        static_affected_files: Vec::new(),
+        has_static_affected_report: false,
+        code_graph_missing_files: Vec::new(),
+        code_graph_truncated: false,
+        dynamic_edges: vec![Edge {
+            nodeid: "src/math_tests.blood::probe.math_tests.adds positive numbers".to_string(),
+            touched: vec!["src/math_tests.blood".to_string()],
+            files: Vec::new(),
+        }],
+        static_edges: Vec::new(),
+        ownership: Vec::new(),
+        known_nodeids: Vec::new(),
+        canary: CanaryConfig { bps: 0, seed: None },
+    })
+    .unwrap();
+    assert!(
+        prior_self_only
+            .selected_nodeids
+            .contains(&"src/math_tests.blood::probe.math_tests.adds positive numbers".to_string())
+    );
+
+    // BUG_0007: ownership rules must filter out non-Blood nodeids.
+    let owned = plan_blood(&BloodPlanRequest {
+        root: repo.path().to_path_buf(),
+        changed_files: vec!["src/math.rs".to_string()],
+        static_affected_files: Vec::new(),
+        has_static_affected_report: false,
+        code_graph_missing_files: Vec::new(),
+        code_graph_truncated: false,
+        dynamic_edges: Vec::new(),
+        static_edges: Vec::new(),
+        ownership: vec![brigade_verify_engine::OwnershipRule {
+            prefix: "src/".to_string(),
+            nodeids: vec![
+                "tests/test_math.py::test_add".to_string(),
+                "src/other_test.blood::probe.other_test.independent check".to_string(),
+            ],
+            nodeid_prefixes: Vec::new(),
+        }],
+        known_nodeids: Vec::new(),
+        canary: CanaryConfig { bps: 0, seed: None },
+    })
+    .unwrap();
+    assert_eq!(
+        owned.selected_nodeids,
+        vec!["src/other_test.blood::probe.other_test.independent check"]
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn review_regressions_file_selection_stale_events_empty_plan_and_mixed_targets() {
+    let repo = make_blood_fixture_repo();
+    let bin_dir = TempDir::new().unwrap();
+
+    // BUG_0001: file-level selection passes when emitted per-test nodeids for that file pass.
+    let pass_script = write_executable_script(
+        bin_dir.path(),
+        "fake-blood-pass-file",
+        &format!(
+            "#!/bin/sh\n/bin/cat <<'JSON'\n{}\nJSON\nexit 0\n",
+            FIXTURE_PASS.trim()
+        ),
+    );
+    let events_out = bin_dir.path().join("events.jsonl");
+    let mut file_opts = BloodRunOptions::new(repo.path().to_path_buf());
+    file_opts.blood_bin = pass_script;
+    file_opts.nodeids = vec!["src/math_tests.blood".to_string()];
+    file_opts.events_out = Some(events_out.clone());
+    let file_report = run_blood_tests(&file_opts).unwrap();
+    assert_eq!(file_report.verdict.verdict, VerdictKind::Pass);
+    assert!(events_out.exists());
+
+    // BUG_0002: failed rerun clears stale passing events file and reports events_out = None.
+    let bad_script = write_executable_script(
+        bin_dir.path(),
+        "fake-blood-bad",
+        "#!/bin/sh\necho 'not-json'\nexit 1\n",
+    );
+    let mut bad_opts = BloodRunOptions::new(repo.path().to_path_buf());
+    bad_opts.blood_bin = bad_script;
+    bad_opts.targets = vec!["src/math_tests.blood".to_string()];
+    bad_opts.events_out = Some(events_out.clone());
+    let bad_report = run_blood_tests(&bad_opts).unwrap();
+    assert_eq!(bad_report.verdict.verdict, VerdictKind::Fail);
+    assert_eq!(bad_report.events_out, None);
+    assert!(!events_out.exists());
+
+    // BUG_0005: empty explicit plan returns fail-closed without spawning blood.
+    let mut empty_opts = BloodRunOptions::new(repo.path().to_path_buf());
+    empty_opts.blood_bin = PathBuf::from("/nonexistent/never-invoked");
+    empty_opts.plan = Some(Plan {
+        changed_files: Vec::new(),
+        selected: Vec::new(),
+        source_counts: BTreeMap::new(),
+    });
+    let empty_report = run_blood_tests(&empty_opts).unwrap();
+    assert!(empty_report.argv.is_empty());
+    assert_eq!(empty_report.verdict.verdict, VerdictKind::Indeterminate);
+
+    // BUG_0006: explicit --target alongside --nodeid must not apply `-k ... --exact`.
+    let mut mixed_opts = BloodRunOptions::new(repo.path().to_path_buf());
+    mixed_opts.targets = vec!["src/other_test.blood".to_string()];
+    mixed_opts.nodeids =
+        vec!["src/math_tests.blood::probe.math_tests.adds positive numbers".to_string()];
+    let mixed_argv = build_blood_argv(&mixed_opts, Path::new("/tmp/db")).unwrap();
+    assert!(!mixed_argv.contains(&"-k".to_string()));
+    assert!(!mixed_argv.contains(&"--exact".to_string()));
+}

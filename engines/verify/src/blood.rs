@@ -1370,6 +1370,9 @@ pub fn build_blood_argv(options: &BloodRunOptions, db_dir: &Path) -> Result<Vec<
     for raw in &options.targets {
         let validated = validate_blood_target(raw)?;
         target_files.insert(validated);
+        // Explicit file targets request all tests in that file, so never narrow
+        // the invocation with `-k <name> --exact` from companion `--nodeid` flags.
+        has_file_level_nodeid = true;
     }
 
     for raw in &options.nodeids {
@@ -1451,6 +1454,54 @@ pub fn run_blood_tests(options: &BloodRunOptions) -> Result<BloodRunReport> {
     let canonical_root = fs::canonicalize(&options.root)
         .with_context(|| format!("resolving root {}", options.root.display()))?;
     let discovery = discover_blood_tests(&canonical_root)?;
+
+    // Clear any stale events file before running so a failed/timed-out rerun
+    // can never leave a prior passing JSONL stream behind at `--events-out`.
+    if let Some(out_path) = &options.events_out {
+        if out_path.exists() {
+            fs::remove_file(out_path)
+                .with_context(|| format!("clearing stale events file {}", out_path.display()))?;
+        }
+    }
+
+    // Fail closed without spawning an unfiltered `blood test` run when an
+    // explicit plan selected zero Blood tests and no explicit target/nodeid
+    // override was provided.
+    if let Some(plan) = &options.plan {
+        if plan.selected.is_empty() && options.targets.is_empty() && options.nodeids.is_empty() {
+            let mut verdict = evaluate(plan, &Batch::default());
+            verdict
+                .reasons
+                .push("empty_blood_plan_not_executed".to_string());
+            verdict.reasons.sort();
+            verdict.reasons.dedup();
+            return Ok(BloodRunReport {
+                schema: BLOOD_RUN_SCHEMA.to_string(),
+                status: CommandStatus::EventsMissing,
+                exit_code: None,
+                signal: None,
+                timed_out: false,
+                duration_ms: 0,
+                argv: Vec::new(),
+                env_fingerprint: String::new(),
+                blood_report: None,
+                events_out: None,
+                event_count: 0,
+                summary: None,
+                verdict,
+                dynamic_edges: Vec::new(),
+                unmapped_nodeids: Vec::new(),
+                gaps: discovery.gaps,
+                stdout_truncated: false,
+                stderr: String::new(),
+                stderr_truncated: false,
+                error: Some(
+                    "empty Blood plan selected no tests; blood was not invoked".to_string(),
+                ),
+            });
+        }
+    }
+
     let scratch = TempDir::new().context("creating scratch directory for blood runner")?;
     let db_dir = scratch.path().join("blood-db");
 
@@ -1524,10 +1575,7 @@ pub fn run_blood_tests(options: &BloodRunOptions) -> Result<BloodRunReport> {
                 argv,
                 env_fingerprint,
                 blood_report: None,
-                events_out: options
-                    .events_out
-                    .as_ref()
-                    .map(|p| p.to_string_lossy().to_string()),
+                events_out: None,
                 event_count: 0,
                 summary: None,
                 verdict,
@@ -1594,10 +1642,7 @@ pub fn run_blood_tests(options: &BloodRunOptions) -> Result<BloodRunReport> {
             argv,
             env_fingerprint,
             blood_report: None,
-            events_out: options
-                .events_out
-                .as_ref()
-                .map(|p| p.to_string_lossy().to_string()),
+            events_out: None,
             event_count: 0,
             summary: None,
             verdict,
@@ -1623,10 +1668,7 @@ pub fn run_blood_tests(options: &BloodRunOptions) -> Result<BloodRunReport> {
             argv,
             env_fingerprint,
             blood_report: None,
-            events_out: options
-                .events_out
-                .as_ref()
-                .map(|p| p.to_string_lossy().to_string()),
+            events_out: None,
             event_count: 0,
             summary: None,
             verdict,
@@ -1655,10 +1697,7 @@ pub fn run_blood_tests(options: &BloodRunOptions) -> Result<BloodRunReport> {
             argv,
             env_fingerprint,
             blood_report: None,
-            events_out: options
-                .events_out
-                .as_ref()
-                .map(|p| p.to_string_lossy().to_string()),
+            events_out: None,
             event_count: 0,
             summary: None,
             verdict,
@@ -1687,10 +1726,7 @@ pub fn run_blood_tests(options: &BloodRunOptions) -> Result<BloodRunReport> {
                 argv,
                 env_fingerprint,
                 blood_report: None,
-                events_out: options
-                    .events_out
-                    .as_ref()
-                    .map(|p| p.to_string_lossy().to_string()),
+                events_out: None,
                 event_count: 0,
                 summary: None,
                 verdict,
@@ -1739,7 +1775,12 @@ pub fn run_blood_tests(options: &BloodRunOptions) -> Result<BloodRunReport> {
             .with_context(|| format!("writing {}", out_path.display()))?;
     }
 
-    let eval_plan = build_eval_plan(&options.plan, &options.nodeids, &conversion.emitted_nodeids);
+    let eval_plan = build_eval_plan(
+        &options.plan,
+        &options.targets,
+        &options.nodeids,
+        &conversion.emitted_nodeids,
+    );
     let mut verdict = evaluate(&eval_plan, &conversion.batch);
     let summary = conversion.batch.summarize();
     let dynamic_edges = conversion.batch.dynamic_edges();
@@ -1820,26 +1861,71 @@ pub fn store_blood_receipt(
     Ok(())
 }
 
+fn expand_file_level_selection(nodeid: &str, emitted: &[String]) -> Vec<String> {
+    let (file_part, test_name) = split_blood_nodeid(nodeid);
+    if test_name.is_some() {
+        return vec![nodeid.to_string()];
+    }
+    let matched: Vec<String> = emitted
+        .iter()
+        .filter(|e| split_blood_nodeid(e).0 == file_part)
+        .cloned()
+        .collect();
+    if matched.is_empty() {
+        vec![file_part]
+    } else {
+        matched
+    }
+}
+
 fn build_eval_plan(
     explicit: &Option<Plan>,
+    requested_targets: &[String],
     requested_nodeids: &[String],
     emitted: &[String],
 ) -> Plan {
     if let Some(plan) = explicit {
-        return plan.clone();
+        let mut expanded_selected = Vec::new();
+        let mut seen = BTreeSet::new();
+        for sel in &plan.selected {
+            for id in expand_file_level_selection(&sel.nodeid, emitted) {
+                if seen.insert(id.clone()) {
+                    expanded_selected.push(Selection {
+                        nodeid: id,
+                        sources: sel.sources.clone(),
+                        matched_files: sel.matched_files.clone(),
+                    });
+                }
+            }
+        }
+        return Plan {
+            changed_files: plan.changed_files.clone(),
+            selected: expanded_selected,
+            source_counts: plan.source_counts.clone(),
+        };
     }
-    let ids: Vec<String> = if !requested_nodeids.is_empty() {
-        requested_nodeids
+
+    let mut raw_ids: Vec<String> = requested_nodeids
+        .iter()
+        .map(|n| n.trim().to_string())
+        .filter(|n| !n.is_empty())
+        .collect();
+    for target in requested_targets {
+        let norm = normalize_path(target);
+        if !norm.is_empty() {
+            raw_ids.push(norm);
+        }
+    }
+
+    let ids: BTreeSet<String> = if !raw_ids.is_empty() {
+        raw_ids
             .iter()
-            .map(|n| n.trim().to_string())
-            .filter(|n| !n.is_empty())
+            .flat_map(|id| expand_file_level_selection(id, emitted))
             .collect()
     } else {
-        emitted.to_vec()
+        emitted.iter().cloned().collect()
     };
     let selected: Vec<Selection> = ids
-        .into_iter()
-        .collect::<BTreeSet<_>>()
         .into_iter()
         .map(|nodeid| Selection {
             nodeid,
