@@ -2160,15 +2160,30 @@ impl<'a> BloodParser<'a> {
         end_line: usize,
         sig_line: usize,
     ) -> String {
-        let (effective_name, effective_container): (&str, Option<&str>) =
-            if let Some((explicit_parent, short_name)) = name
-                .rsplit_once('.')
-                .filter(|(prefix, _)| prefix.starts_with(|c: char| c.is_ascii_lowercase()))
-            {
+        let (effective_name, effective_container): (&str, Option<&str>) = if kind != "test"
+            && kind != "package"
+        {
+            if let Some((explicit_parent, short_name)) = name.rsplit_once('.').filter(|(p, s)| {
+                !s.is_empty()
+                    && p.starts_with(|c: char| c.is_ascii_lowercase())
+                    && p.split('.').chain(std::iter::once(*s)).all(|seg| {
+                        !seg.is_empty()
+                            && seg.bytes().enumerate().all(|(idx, b)| {
+                                if idx == 0 {
+                                    is_ident_start(b)
+                                } else {
+                                    is_ident_continue(b)
+                                }
+                            })
+                    })
+            }) {
                 (short_name, Some(explicit_parent))
             } else {
                 (name, container.filter(|parent| !parent.is_empty()))
-            };
+            }
+        } else {
+            (name, container.filter(|parent| !parent.is_empty()))
+        };
         let qualified_name = match effective_container {
             Some(parent) => format!("{parent}.{effective_name}"),
             None => effective_name.to_string(),
@@ -2678,5 +2693,26 @@ pub fn render(c: char) -> str {
         let names: Vec<&str> = g.calls.iter().map(|c| c.target_name.as_str()).collect();
         assert!(names.contains(&"check"), "missing check in {names:?}");
         assert!(names.contains(&"fallback"), "missing fallback in {names:?}");
+    }
+
+    #[test]
+    fn blood_dotted_test_title_preserves_enclosing_namespace() {
+        let g = extract_blood(
+            "src/dotted_tests.blood",
+            r#"namespace shop.cart
+
+test "handles v1.0 total." {
+    assert helper() == 1
+}
+"#,
+            "hash",
+        )
+        .unwrap();
+
+        assert!(!g.parse_errors);
+        let test_sym = g.symbols.iter().find(|s| s.kind == "test").unwrap();
+        assert_eq!(test_sym.container.as_deref(), Some("shop.cart"));
+        assert_eq!(test_sym.name, "handles v1.0 total.");
+        assert_eq!(test_sym.qualified_name, "shop.cart.handles v1.0 total.");
     }
 }
