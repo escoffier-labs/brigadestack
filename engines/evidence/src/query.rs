@@ -509,11 +509,11 @@ fn parse_exact_integral_json_number(lexeme: &str) -> Result<i64, String> {
     }
 
     let integer_digits = if scale < 0 {
-        let drop = (-scale) as usize;
-        if drop >= trimmed.len() {
+        let drop = scale.unsigned_abs();
+        if drop >= trimmed.len() as u64 {
             return Err("fractional JSON number is not an integer".to_string());
         }
-        let split = trimmed.len() - drop;
+        let split = trimmed.len() - (drop as usize);
         if trimmed[split..].bytes().any(|b| b != b'0') {
             return Err("fractional JSON number is not an integer".to_string());
         }
@@ -1858,5 +1858,7 @@ mod tests {
         assert!(parse_code_reference_json(&base("1.0000000000000000001", "1")).is_err());
         assert!(parse_code_reference_json(&base("9007199254740991.5", "1")).is_err());
         assert!(parse_code_reference_json(&base("9007199254740992", "1")).is_err());
+        assert!(parse_code_reference_json(&base("1e-9223372036854775808", "1")).is_err());
+        assert!(parse_code_reference_json(&base("1.0e-9223372036854775807", "1")).is_err());
     }
 }
