@@ -63,7 +63,11 @@ pub fn sqlite_value_to_json(val: ValueRef<'_>) -> Value {
         ValueRef::Null => Value::Null,
         ValueRef::Integer(i) => Value::Number(Number::from(i)),
         ValueRef::Real(f) => {
-            if f.is_finite() && f.fract() == 0.0 && f >= (i64::MIN as f64) && f <= (i64::MAX as f64)
+            if f.is_finite()
+                && f.fract() == 0.0
+                && f >= (i64::MIN as f64)
+                && f < (i64::MAX as f64)
+                && (f as i64) as f64 == f
             {
                 Value::Number(Number::from(f as i64))
             } else {
@@ -200,5 +204,17 @@ mod tests {
         assert_eq!(neutralize_csv_text("@cmd"), "'@cmd");
         assert_eq!(neutralize_csv_text("plain"), "plain");
         assert_eq!(csv_cell(Some(&Value::Number(Number::from(-42)))), "-42");
+    }
+
+    #[test]
+    fn preserves_2_pow_63_real_without_i64_saturation() {
+        let two_pow_63 = 9_223_372_036_854_775_808.0_f64;
+        let v = sqlite_value_to_json(ValueRef::Real(two_pow_63));
+        assert_eq!(v.as_f64(), Some(two_pow_63));
+        assert_ne!(v.as_i64(), Some(i64::MAX));
+        assert_eq!(
+            sqlite_value_to_json(ValueRef::Real(1.0)),
+            Value::Number(Number::from(1))
+        );
     }
 }
