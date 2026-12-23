@@ -198,8 +198,14 @@ impl Brief {
 }
 
 /// `helpers._read_session`: the `session.json` object in `dir`, when readable.
+/// Refuses symlinked or non-regular `session.json` files.
 pub fn read_session(dir: &Path) -> Option<Value> {
-    read_json_object(&dir.join("session.json"))
+    let path = dir.join("session.json");
+    let meta = fs::symlink_metadata(&path).ok()?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return None;
+    }
+    read_json_object(&path)
 }
 
 /// `_snapshot`: the `end` snapshot, else `start`.
@@ -333,6 +339,19 @@ pub fn collect_sessions(workspace: &Workspace) -> (Vec<(PathBuf, Value)>, usize)
 /// symlink, or escapes the work root.
 pub fn active_session_dir(workspace: &Workspace) -> Option<std::result::Result<PathBuf, PathBuf>> {
     let current = workspace.current_path();
+    let work_root = workspace.work_root();
+    if let Some(brigade_dir) = work_root.parent() {
+        if let Ok(meta) = fs::symlink_metadata(brigade_dir) {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Some(Err(current));
+            }
+        }
+    }
+    if let Ok(meta) = fs::symlink_metadata(&work_root) {
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Some(Err(current));
+        }
+    }
     let meta = match fs::symlink_metadata(&current) {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return None,
         Err(_) => return Some(Err(current)),

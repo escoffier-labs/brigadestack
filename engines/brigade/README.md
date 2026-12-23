@@ -18,7 +18,7 @@ Verbs: `init`, `doctor`, `status`, `version`, `operator`, `receipts`,
 |---|---|---|
 | `version` | `version`, `--version`, `-V` | — |
 | `doctor` | Read-only target checks (`--target`/`-t`, `--full`, `--json`, `--harness generic`); see [Doctor checks](#doctor-checks) | `--cwd`, `--operator`, `--agent`, `--harness openclaw\|hermes\|codex` |
-| `work` | `tasks`, `task add` (text, `--from-next`, `--type`, `--priority`, `--acceptance`, `--template`, `--deps`, `--symbol`, `--file`, `--seat-class`, `--spend-by`, `--graph`, `--dry-run`, `--json`), `task done` (`--force`, `--json`), `task edge remove` (`--id`, `--type`, `--source`, `--edge-target`, `--json`), `ready` (without `--campaign`/`--parallel-safe`), `next`, `claim`, `release`, `reassign`, `brief`, `mode` (`show`, `set`), `rails` (`show`, `on`, `off`, `check`), `status`, `resume`, `hooks` (`install`, `update`, `status`, `uninstall`), `hook-run` / `brigade-hook` (all 9 managed Claude hook events: `SessionStart`, `PostModelSwitch`, `UserPromptSubmit`, `PreToolUse`, `PostToolUse`, `PostToolUseFailure`, `PreCompact`, `Stop`, `SessionEnd`), `verify required`, `verify run` (direct `--command` / `--argv-json`, `--manifest`, reuse, identity/patch, `summary.md`, `digests`/signing, prune/archive), `verify runs`, `verify show`, `verify ci`, `verify push-check`, `verify push-gate` (`run`, `install`, `status`, `uninstall`, `report`, `prune`) | `work task add --from-issue`, `work task plan`, other `work task` / `work task edge` subcommands, `work verify run` optional flags (`--code-graph-timeout`, `--capture`, `--capture-kind`), `work verify plan`, `work closeout`, other `work` subcommands (`doctor`, `start`, `end`, ...), and unported flags |
+| `work` | `start` (`[TITLE...]`, `--target`/`-t`, `--force`), `note` (`TEXT...`, `--target`/`-t`), `end` (`--target`/`-t`, `--note`, `--handoff`, `--handoff-inbox`), `show` (`SESSION`, `--target`/`-t`), `list` (`--target`/`-t`, `--limit`), `latest` (`--target`/`-t`), `recap` (`--target`/`-t`, `--limit`, `--since`), `tasks`, `task add` (text, `--from-next`, `--type`, `--priority`, `--acceptance`, `--template`, `--deps`, `--symbol`, `--file`, `--seat-class`, `--spend-by`, `--graph`, `--dry-run`, `--json`), `task done` (`--force`, `--json`), `task edge remove` (`--id`, `--type`, `--source`, `--edge-target`, `--json`), `ready` (without `--campaign`/`--parallel-safe`), `next`, `claim`, `release`, `reassign`, `brief`, `mode` (`show`, `set`), `rails` (`show`, `on`, `off`, `check`), `status`, `resume`, `hooks` (`install`, `update`, `status`, `uninstall`), `hook-run` / `brigade-hook` (all 9 managed Claude hook events: `SessionStart`, `PostModelSwitch`, `UserPromptSubmit`, `PreToolUse`, `PostToolUse`, `PostToolUseFailure`, `PreCompact`, `Stop`, `SessionEnd`), `verify required`, `verify run` (direct `--command` / `--argv-json`, `--manifest`, reuse, identity/patch, `summary.md`, `digests`/signing, prune/archive), `verify runs`, `verify show`, `verify ci`, `verify push-check`, `verify push-gate` (`run`, `install`, `status`, `uninstall`, `report`, `prune`) | `work task add --from-issue`, `work task plan`, other `work task` / `work task edge` subcommands, `work verify run` optional flags (`--code-graph-timeout`, `--capture`, `--capture-kind`), `work verify plan`, `work closeout`, other `work` subcommands (`doctor`, `run`, `loop`, ...), and unported flags |
 | `outcome` | `list`, `status` (read-only ledger & hash-chain views) | `doctor` (Python also verifies receipts and status projection) and all other `outcome` subcommands (`score`, `capture`, ...) |
 | `memory` | `search` (local BM25 + search-log when `[hub] mode = "off"`, without `--include-archived`/`--repair-citations`), `recall` | Hub-mode search (`[hub]` mode `read`/`sync`), all other `memory` subcommands, and unported flags |
 | `handoff` | `list`, `show`, `draft` (without `--guard`/`--causal-parent`) | `lint` (Python runs the untrusted prompt-injection scan on every lint; not ported yet), all other `handoff` subcommands, and unported flags |
@@ -81,6 +81,25 @@ back silently.
 - `handoff lint` and `outcome doctor` exit 3: their Python implementations
   include checks not ported to the Rust libraries yet (untrusted
   prompt-injection scanning; receipt verification and status-projection drift).
+- `work start`, `work note`, `work end`, `work show`, `work list`, `work latest`,
+  and `work recap` port the daily work-session lifecycle and session views over
+  `.brigade/work/<session>/session.json` and `.brigade/work/current` with
+  Python-compatible text output, exit codes, NUL-separated `z1` git snapshots,
+  and `--handoff` inbox resolution (explicit `--handoff-inbox`, configured
+  `.brigade/dogfood.toml` `handoff_inbox`, or default `.codex/memory-handoffs`).
+  Known differences from Python:
+  - All writes (`session.json`, `start.md`, `notes.md`, `end.md`, `current`, and
+    handoff files) are atomic and owner-only (`0600` on Unix independent of
+    umask), and writers/readers refuse symlinked `.brigade`, `.brigade/work`,
+    `current`, session directories, or `session.json` files as well as `..`
+    traversal; Python follows symlinks and writes with default umask.
+  - `work show SESSION` additionally resolves a unique session id prefix under
+    `.brigade/work/` (returning exit 2 on ambiguous prefixes) alongside exact
+    ids and explicit non-symlink directory paths.
+  - `dogfood` snapshots written into `session.json` come from `Dogfood::to_json`
+    (which includes `config_exists` and `latest_run_error` alongside Python's
+    `ready`, `config`, `target`, `artifacts_dir`, `handoff_inbox`, `latest_run`,
+    `next`, and `next_source` fields).
 - `work task add`, `work task done`, and `work task edge remove` port task-ledger
   mutations on the existing `.brigade/work/tasks.json` v2 schema using
   `LedgerSession` locking and atomic writes. Remaining differences from Python:

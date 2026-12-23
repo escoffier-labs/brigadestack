@@ -11,6 +11,7 @@ pub mod work_hooks;
 pub mod work_mode;
 pub mod work_rails;
 pub mod work_resume;
+pub mod work_session;
 pub mod work_status;
 pub mod work_task;
 pub mod work_verify;

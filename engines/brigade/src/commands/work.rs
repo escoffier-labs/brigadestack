@@ -1,8 +1,9 @@
 //! `brigade work` CLI wiring over `brigade-work` and `brigade-verify-engine`.
 //!
-//! Implemented subcommands: `tasks`, `task` (`add`, `done`, `edge remove`), `ready`, `next`, `claim`, `release`,
-//! `reassign`, `brief`, `status`, `resume`, `mode`, `rails`, `hooks`, and `verify` (`required`, `runs`, `show`, `push-check`). Every other
-//! subcommand stays on the explicit `NotPorted` path (exit 3).
+//! Implemented subcommands: `start`, `note`, `end`, `show`, `list`, `latest`, `recap`, `tasks`,
+//! `task` (`add`, `done`, `edge remove`), `ready`, `next`, `claim`, `release`, `reassign`, `brief`,
+//! `status`, `resume`, `mode`, `rails`, `hooks`, and `verify` (`required`, `runs`, `show`, `push-check`).
+//! Every other subcommand stays on the explicit `NotPorted` path (exit 3).
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -22,6 +23,10 @@ use crate::commands::work_hooks::{self, WorkHooksArgs};
 use crate::commands::work_mode::{self, WorkModeArgs};
 use crate::commands::work_rails::{self, WorkRailsArgs};
 use crate::commands::work_resume::{self, WorkResumeArgs};
+use crate::commands::work_session::{
+    self, WorkEndArgs, WorkLatestArgs, WorkListArgs, WorkNoteArgs, WorkRecapArgs, WorkShowArgs,
+    WorkStartArgs,
+};
 use crate::commands::work_status::{self, WorkStatusArgs};
 use crate::commands::work_task::{self, WorkTaskArgs};
 use crate::commands::work_verify::{self, WorkVerifyArgs};
@@ -36,6 +41,20 @@ pub struct WorkArgs {
 
 #[derive(Debug, Subcommand)]
 pub enum WorkCommand {
+    /// Start a local work session snapshot.
+    Start(WorkStartArgs),
+    /// Append a timestamped note to the active work session.
+    Note(WorkNoteArgs),
+    /// End the active work session and optionally emit a Memory Handoff.
+    End(WorkEndArgs),
+    /// Show details for one work session.
+    Show(WorkShowArgs),
+    /// List recorded work sessions.
+    List(WorkListArgs),
+    /// Show the most recent work session.
+    Latest(WorkLatestArgs),
+    /// Summarize recent work sessions for a target.
+    Recap(WorkRecapArgs),
     /// List pending (or all) work tasks from the task ledger.
     Tasks(TasksArgs),
     /// Add, complete, or manage edges on work tasks (`add`, `done`, `edge remove`).
@@ -217,6 +236,13 @@ pub struct WorkBriefArgs {
 
 pub fn dispatch(args: &WorkArgs) -> CommandOutcome {
     match &args.command {
+        WorkCommand::Start(a) => work_session::run_start(a),
+        WorkCommand::Note(a) => work_session::run_note(a),
+        WorkCommand::End(a) => work_session::run_end(a),
+        WorkCommand::Show(a) => work_session::run_show(a),
+        WorkCommand::List(a) => work_session::run_list(a),
+        WorkCommand::Latest(a) => work_session::run_latest(a),
+        WorkCommand::Recap(a) => work_session::run_recap(a),
         WorkCommand::Tasks(a) => run_tasks(a),
         WorkCommand::Task(a) => work_task::dispatch(a),
         WorkCommand::Ready(a) => run_ready(a),

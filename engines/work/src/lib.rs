@@ -15,6 +15,7 @@ pub mod ledger;
 pub mod lock;
 pub mod outcome;
 pub mod plans;
+pub mod session;
 pub mod tasks;
 pub mod workspace;
 

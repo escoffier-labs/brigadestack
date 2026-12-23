@@ -1,0 +1,444 @@
+//! Core tests for `brigade_work::session`: start/note/end lifecycle,
+//! active-session refusal and `--force`, pointer/symlink confinement,
+//! session resolution, and Python schema parity.
+
+use std::fs;
+use std::path::Path;
+
+use brigade_work::brief::{active_session_dir, collect_sessions, read_session};
+use brigade_work::clock::Timestamp;
+use brigade_work::json::{self, Value, object, string_array};
+use brigade_work::session::{
+    ActivePointer, EndSessionArgs, StartSessionArgs, append_note, end_session,
+    inspect_active_pointer, resolve_session_dir, start_session,
+};
+use brigade_work::workspace::Workspace;
+use tempfile::TempDir;
+
+fn workspace() -> (TempDir, Workspace) {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = Workspace::open(dir.path()).unwrap();
+    (dir, ws)
+}
+
+fn sample_snapshot(branch: &str, dirty: &[&str], next: Option<&str>) -> Value {
+    object([
+        (
+            "git",
+            object([
+                ("available", Value::Bool(true)),
+                ("branch", Value::str(branch)),
+                (
+                    "dirty_files",
+                    string_array(dirty.iter().map(|s| (*s).to_string())),
+                ),
+                ("status_format", Value::str("z1")),
+                ("prefix", Value::str("")),
+            ]),
+        ),
+        (
+            "dogfood",
+            object([
+                ("ready", Value::Bool(true)),
+                ("next", next.map(str::to_string).into()),
+            ]),
+        ),
+    ])
+}
+
+#[test]
+fn start_note_end_round_trip_preserves_python_schema_and_artifacts() {
+    let (_dir, ws) = workspace();
+    let t0 = Timestamp::parse_iso("2026-05-26T12:00:00+00:00").unwrap();
+    let t1 = Timestamp::parse_iso("2026-05-26T12:30:00+00:00").unwrap();
+    let t2 = Timestamp::parse_iso("2026-05-26T13:00:00+00:00").unwrap();
+
+    let started = start_session(
+        &ws,
+        StartSessionArgs {
+            title: Some("Build Work Loop".to_string()),
+            force: false,
+            now: t0,
+            start_snapshot: sample_snapshot("main", &[" M src/app.py"], None),
+            harness_session: Some(object([
+                ("harness", Value::str("claude")),
+                ("fingerprint", Value::str("0123456789abcdef")),
+            ])),
+            task_snapshot: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(started.id, "20260526-120000-build-work-loop");
+    assert_eq!(
+        fs::read_to_string(ws.current_path()).unwrap(),
+        "20260526-120000-build-work-loop\n"
+    );
+    assert!(started.dir.join("start.md").is_file());
+    assert!(started.dir.join("session.json").is_file());
+    assert_eq!(
+        inspect_active_pointer(&ws),
+        ActivePointer::Valid {
+            id: started.id.clone(),
+            dir: started.dir.clone()
+        }
+    );
+
+    let note1 = append_note(&ws, "  wired parser  ", t1).unwrap();
+    assert_eq!(note1.created_at, "2026-05-26T12:30:00+00:00");
+    assert_eq!(note1.text, "wired parser");
+    let notes_md = fs::read_to_string(started.dir.join("notes.md")).unwrap();
+    assert!(notes_md.starts_with(
+        "# Brigade Work Session Notes\n\n## 2026-05-26T12:30:00+00:00\n\nwired parser\n"
+    ));
+
+    let inbox = ws.root().join("handoffs");
+    let ended = end_session(
+        &ws,
+        EndSessionArgs {
+            note: Some("ready for PR".to_string()),
+            now: t2,
+            end_snapshot: sample_snapshot("main", &[], Some("Ship work session views")),
+            handoff_inbox: Some(inbox.clone()),
+        },
+    )
+    .unwrap();
+    assert!(!ws.current_path().exists());
+    assert!(ended.dir.join("end.md").is_file());
+    let handoff_path = ended.handoff.expect("handoff written");
+    assert!(handoff_path.starts_with(&inbox));
+    assert!(handoff_path.is_file());
+    let handoff_text = fs::read_to_string(&handoff_path).unwrap();
+    assert!(handoff_text.contains("# Memory Handoff"));
+    assert!(handoff_text.contains("- note: ready for PR"));
+    assert!(handoff_text.contains("- next: Ship work session views"));
+
+    let stored = read_session(&ended.dir).unwrap();
+    assert_eq!(stored.get("status").and_then(Value::as_str), Some("ended"));
+    assert_eq!(
+        stored.get("ended_at").and_then(Value::as_str),
+        Some("2026-05-26T13:00:00+00:00")
+    );
+    assert_eq!(
+        stored.get("note").and_then(Value::as_str),
+        Some("ready for PR")
+    );
+    assert_eq!(
+        stored.get("handoff").and_then(Value::as_str),
+        Some(handoff_path.to_str().unwrap())
+    );
+    let notes = stored.get("notes").and_then(Value::as_array).unwrap();
+    assert_eq!(notes.len(), 1);
+    assert_eq!(
+        notes[0].get("text").and_then(Value::as_str),
+        Some("wired parser")
+    );
+}
+
+#[test]
+fn start_refuses_active_session_unless_forced() {
+    let (_dir, ws) = workspace();
+    let t0 = Timestamp::parse_iso("2026-05-26T12:00:00+00:00").unwrap();
+    let t1 = Timestamp::parse_iso("2026-05-26T12:01:00+00:00").unwrap();
+
+    let first = start_session(
+        &ws,
+        StartSessionArgs {
+            title: Some("first".to_string()),
+            force: false,
+            now: t0,
+            start_snapshot: sample_snapshot("main", &[], None),
+            harness_session: None,
+            task_snapshot: None,
+        },
+    )
+    .unwrap();
+
+    let err = start_session(
+        &ws,
+        StartSessionArgs {
+            title: Some("second".to_string()),
+            force: false,
+            now: t1,
+            start_snapshot: sample_snapshot("main", &[], None),
+            harness_session: None,
+            task_snapshot: None,
+        },
+    )
+    .unwrap_err();
+    assert_eq!(err.exit_code, 2);
+    assert!(err.message.contains("work session already active"));
+    assert!(err.message.contains(&first.id));
+
+    let second = start_session(
+        &ws,
+        StartSessionArgs {
+            title: Some("second".to_string()),
+            force: true,
+            now: t1,
+            start_snapshot: sample_snapshot("main", &[], None),
+            harness_session: None,
+            task_snapshot: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        fs::read_to_string(ws.current_path()).unwrap().trim(),
+        second.id
+    );
+}
+
+#[test]
+fn no_active_session_and_corrupt_session_fail_with_python_exit_codes() {
+    let (_dir, ws) = workspace();
+    let now = Timestamp::parse_iso("2026-05-26T12:00:00+00:00").unwrap();
+
+    let note_err = append_note(&ws, "hello", now).unwrap_err();
+    assert_eq!(note_err.exit_code, 1);
+    assert!(note_err.message.contains("no active work session"));
+
+    let end_err = end_session(
+        &ws,
+        EndSessionArgs {
+            note: None,
+            now,
+            end_snapshot: sample_snapshot("main", &[], None),
+            handoff_inbox: None,
+        },
+    )
+    .unwrap_err();
+    assert_eq!(end_err.exit_code, 1);
+    assert!(end_err.message.contains("no active work session"));
+
+    // Corrupt active session JSON -> exit 2
+    let session_dir = ws.work_root().join("20260526-120000-corrupt");
+    fs::create_dir_all(&session_dir).unwrap();
+    fs::write(session_dir.join("session.json"), "{not-json").unwrap();
+    fs::write(ws.current_path(), "20260526-120000-corrupt\n").unwrap();
+
+    let note_corrupt = append_note(&ws, "hello", now).unwrap_err();
+    assert_eq!(note_corrupt.exit_code, 2);
+    assert!(note_corrupt.message.contains("invalid active work session"));
+
+    let end_corrupt = end_session(
+        &ws,
+        EndSessionArgs {
+            note: None,
+            now,
+            end_snapshot: sample_snapshot("main", &[], None),
+            handoff_inbox: None,
+        },
+    )
+    .unwrap_err();
+    assert_eq!(end_corrupt.exit_code, 2);
+    assert!(end_corrupt.message.contains("invalid active work session"));
+
+    // Non-object JSON -> exit 2
+    fs::write(session_dir.join("session.json"), "[1, 2, 3]").unwrap();
+    let end_non_obj = end_session(
+        &ws,
+        EndSessionArgs {
+            note: None,
+            now,
+            end_snapshot: sample_snapshot("main", &[], None),
+            handoff_inbox: None,
+        },
+    )
+    .unwrap_err();
+    assert_eq!(end_non_obj.exit_code, 2);
+    assert!(end_non_obj.message.contains("must contain an object"));
+}
+
+#[test]
+fn pointer_confinement_rejects_traversal_dangling_and_symlinks() {
+    let (_dir, ws) = workspace();
+    let outside = tempfile::tempdir().unwrap();
+    let outside_session = outside.path().join("escaped");
+    fs::create_dir_all(&outside_session).unwrap();
+    fs::write(
+        outside_session.join("session.json"),
+        r#"{"id":"escaped","status":"active"}"#,
+    )
+    .unwrap();
+    fs::create_dir_all(ws.work_root()).unwrap();
+    let now = Timestamp::parse_iso("2026-05-26T12:00:00+00:00").unwrap();
+
+    // Parent traversal in current pointer
+    fs::write(ws.current_path(), "../escaped\n").unwrap();
+    assert!(matches!(
+        inspect_active_pointer(&ws),
+        ActivePointer::Invalid { .. }
+    ));
+    assert!(matches!(active_session_dir(&ws), Some(Err(_))));
+    assert_eq!(append_note(&ws, "nope", now).unwrap_err().exit_code, 2);
+    assert_eq!(
+        end_session(
+            &ws,
+            EndSessionArgs {
+                note: None,
+                now,
+                end_snapshot: sample_snapshot("main", &[], None),
+                handoff_inbox: None,
+            },
+        )
+        .unwrap_err()
+        .exit_code,
+        2
+    );
+
+    // Dangling pointer
+    fs::write(ws.current_path(), "does-not-exist\n").unwrap();
+    assert!(matches!(
+        inspect_active_pointer(&ws),
+        ActivePointer::Invalid { .. }
+    ));
+    assert_eq!(append_note(&ws, "nope", now).unwrap_err().exit_code, 2);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+
+        // Symlinked session directory under `.brigade/work/`
+        let linked_dir = ws.work_root().join("linked-session");
+        symlink(&outside_session, &linked_dir).unwrap();
+        fs::write(ws.current_path(), "linked-session\n").unwrap();
+        assert!(matches!(
+            inspect_active_pointer(&ws),
+            ActivePointer::Invalid { .. }
+        ));
+        assert_eq!(append_note(&ws, "nope", now).unwrap_err().exit_code, 2);
+        // resolve_session_dir also refuses symlinked session dirs
+        assert_eq!(
+            resolve_session_dir(&ws, "linked-session", Path::new("linked-session"))
+                .unwrap_err()
+                .exit_code,
+            2
+        );
+        fs::remove_file(&linked_dir).unwrap();
+
+        // Symlinked `current` pointer
+        let decoy_ptr = outside.path().join("ptr");
+        fs::write(&decoy_ptr, "20260526-120000-real\n").unwrap();
+        fs::remove_file(ws.current_path()).unwrap();
+        symlink(&decoy_ptr, ws.current_path()).unwrap();
+        assert!(matches!(
+            inspect_active_pointer(&ws),
+            ActivePointer::Invalid { .. }
+        ));
+        assert_eq!(append_note(&ws, "nope", now).unwrap_err().exit_code, 2);
+        // Refused by start without --force
+        assert_eq!(
+            start_session(
+                &ws,
+                StartSessionArgs {
+                    title: Some("x".to_string()),
+                    force: false,
+                    now,
+                    start_snapshot: sample_snapshot("main", &[], None),
+                    harness_session: None,
+                    task_snapshot: None,
+                },
+            )
+            .unwrap_err()
+            .exit_code,
+            2
+        );
+        fs::remove_file(ws.current_path()).unwrap();
+
+        // Symlinked `session.json` inside a real session directory
+        let real_dir = ws.work_root().join("real-session");
+        fs::create_dir_all(&real_dir).unwrap();
+        symlink(
+            outside_session.join("session.json"),
+            real_dir.join("session.json"),
+        )
+        .unwrap();
+        fs::write(ws.current_path(), "real-session\n").unwrap();
+        assert!(read_session(&real_dir).is_none());
+        assert_eq!(append_note(&ws, "nope", now).unwrap_err().exit_code, 2);
+        let (sessions, skipped) = collect_sessions(&ws);
+        assert!(sessions.is_empty());
+        assert_eq!(skipped, 1);
+    }
+}
+
+#[test]
+fn resolve_session_dir_supports_exact_unique_prefix_and_rejects_ambiguous_or_traversal() {
+    let (_dir, ws) = workspace();
+    let s1 = ws.work_root().join("20260526-120000-alpha");
+    let s2 = ws.work_root().join("20260526-130000-beta");
+    fs::create_dir_all(&s1).unwrap();
+    fs::create_dir_all(&s2).unwrap();
+
+    assert_eq!(
+        resolve_session_dir(
+            &ws,
+            "20260526-120000-alpha",
+            Path::new("20260526-120000-alpha")
+        )
+        .unwrap(),
+        s1
+    );
+    assert_eq!(
+        resolve_session_dir(&ws, "20260526-13", Path::new("20260526-13")).unwrap(),
+        s2
+    );
+    let ambig = resolve_session_dir(&ws, "20260526-", Path::new("20260526-")).unwrap_err();
+    assert_eq!(ambig.exit_code, 2);
+    assert!(ambig.message.contains("ambiguous"));
+
+    let trav = resolve_session_dir(&ws, "../outside", Path::new("../outside")).unwrap_err();
+    assert_eq!(trav.exit_code, 2);
+    assert!(trav.message.contains("traverse"));
+
+    // Explicit path works for a real directory
+    assert_eq!(
+        resolve_session_dir(&ws, s1.to_str().unwrap(), &s1).unwrap(),
+        s1
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn session_writes_produce_owner_only_file_modes() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (_dir, ws) = workspace();
+    let t0 = Timestamp::parse_iso("2026-05-26T12:00:00+00:00").unwrap();
+    let started = start_session(
+        &ws,
+        StartSessionArgs {
+            title: Some("perms".to_string()),
+            force: false,
+            now: t0,
+            start_snapshot: sample_snapshot("main", &[], None),
+            harness_session: None,
+            task_snapshot: None,
+        },
+    )
+    .unwrap();
+    append_note(&ws, "check mode", t0).unwrap();
+    let inbox = ws.root().join("inbox");
+    let ended = end_session(
+        &ws,
+        EndSessionArgs {
+            note: Some("done".to_string()),
+            now: t0,
+            end_snapshot: sample_snapshot("main", &[], None),
+            handoff_inbox: Some(inbox),
+        },
+    )
+    .unwrap();
+
+    for path in [
+        started.dir.join("session.json"),
+        started.dir.join("start.md"),
+        started.dir.join("notes.md"),
+        started.dir.join("end.md"),
+        ended.handoff.unwrap(),
+    ] {
+        let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "expected 0600 on {}", path.display());
+    }
+    let parsed = json::parse_bytes(&fs::read(started.dir.join("session.json")).unwrap()).unwrap();
+    assert_eq!(parsed.get("status").and_then(Value::as_str), Some("ended"));
+}

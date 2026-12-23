@@ -54,7 +54,18 @@ fn create_temp(parent: &Path, name: &str) -> io::Result<(PathBuf, File)> {
             options.mode(0o600);
         }
         match options.open(&candidate) {
-            Ok(file) => return Ok((candidate, file)),
+            Ok(file) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    if let Err(err) = file.set_permissions(fs::Permissions::from_mode(0o600)) {
+                        drop(file);
+                        let _ = fs::remove_file(&candidate);
+                        return Err(err);
+                    }
+                }
+                return Ok((candidate, file));
+            }
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(err) => return Err(err),
         }
