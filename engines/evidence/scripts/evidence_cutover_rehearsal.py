@@ -612,9 +612,12 @@ def run_rehearsal(
         rust_home = active_work_dir / "home-rust"
         for isolated_home in (go_home, rust_home):
             isolated_db = isolated_home / ".local" / "share" / "brigade" / "evidence" / "evidence.db"
-            if _path_overlaps_source(resolved_source, isolated_db):
+            if _path_overlaps_source(resolved_source, isolated_db) or any(
+                _path_overlaps_source(resolved_source, sidecar)
+                for sidecar in _sqlite_sidecars(isolated_db)
+            ):
                 raise RehearsalError(
-                    f"isolated home archive path overlaps source archive: {isolated_db}"
+                    f"isolated home archive path or its sidecars overlap source archive: {isolated_db}"
                 )
         _prepare_isolated_home(go_home, backup_db)
         rust_db = _prepare_isolated_home(rust_home, backup_db)
