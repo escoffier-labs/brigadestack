@@ -1034,37 +1034,64 @@ fn run_capture(args: &OutcomeCaptureArgs) -> CommandOutcome {
     let root = workspace.root();
 
     let (source, receipt_path) = if let Some(ref run_receipt) = args.run_receipt {
-        if let Err(err) = safe_receipt_id(run_receipt, "--run-receipt") {
-            return CommandOutcome::err(1, err);
-        }
-        let path = root
-            .join(".brigade")
-            .join("runs")
-            .join(run_receipt)
-            .join("run.json");
-        if !path.is_file() {
-            return CommandOutcome::err(
-                1,
-                format!("error: run receipt not found: {}", path.display()),
-            );
-        }
+        let path = if run_receipt == "latest" {
+            let runs_dir = root.join(".brigade").join("runs");
+            let Some(p) = latest_receipt_path(&runs_dir, "run.json") else {
+                return CommandOutcome::err(
+                    1,
+                    format!("error: no run receipts found under {}", runs_dir.display()),
+                );
+            };
+            p
+        } else {
+            if let Err(err) = safe_receipt_id(run_receipt, "--run-receipt") {
+                return CommandOutcome::err(1, err);
+            }
+            let p = root
+                .join(".brigade")
+                .join("runs")
+                .join(run_receipt)
+                .join("run.json");
+            if !p.is_file() {
+                return CommandOutcome::err(
+                    1,
+                    format!("error: run receipt not found: {}", p.display()),
+                );
+            }
+            p
+        };
         ("run", path)
     } else if let Some(ref run_id) = args.run_id {
-        if let Err(err) = safe_receipt_id(run_id, "--run-id") {
-            return CommandOutcome::err(1, err);
-        }
-        let path = root
-            .join(".brigade")
-            .join("work")
-            .join("verify-runs")
-            .join(run_id)
-            .join("receipt.json");
-        if !path.is_file() {
-            return CommandOutcome::err(
-                1,
-                format!("error: verify receipt not found: {}", path.display()),
-            );
-        }
+        let path = if run_id == "latest" {
+            let verify_dir = root.join(".brigade").join("work").join("verify-runs");
+            let Some(p) = latest_receipt_path(&verify_dir, "receipt.json") else {
+                return CommandOutcome::err(
+                    1,
+                    format!(
+                        "error: no verify receipts found under {}",
+                        verify_dir.display()
+                    ),
+                );
+            };
+            p
+        } else {
+            if let Err(err) = safe_receipt_id(run_id, "--run-id") {
+                return CommandOutcome::err(1, err);
+            }
+            let p = root
+                .join(".brigade")
+                .join("work")
+                .join("verify-runs")
+                .join(run_id)
+                .join("receipt.json");
+            if !p.is_file() {
+                return CommandOutcome::err(
+                    1,
+                    format!("error: verify receipt not found: {}", p.display()),
+                );
+            }
+            p
+        };
         ("verify", path)
     } else {
         let verify_dir = root.join(".brigade").join("work").join("verify-runs");
