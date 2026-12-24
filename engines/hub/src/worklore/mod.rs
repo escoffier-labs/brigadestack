@@ -474,26 +474,82 @@ fn fleet_config_path_with(env: &impl Fn(&str) -> Option<String>) -> Option<PathB
             }
             expanded
         }
-        None => {
-            let raw = env("HOME")
-                .or_else(|| env("USERPROFILE"))
-                .filter(|value| !value.is_empty())?;
-            PathBuf::from(raw).join(".brigade")
-        }
+        None => default_user_home(env)?.join(".brigade"),
     };
     Some(home.join("fleet.toml"))
 }
 
 fn expand_tilde(path: &str, env: &impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
     if path == "~" {
-        let home = env("HOME").filter(|value| !value.is_empty())?;
-        return Some(PathBuf::from(home));
+        return default_user_home(env);
     }
     if let Some(rest) = path.strip_prefix("~/") {
-        let home = env("HOME").filter(|value| !value.is_empty())?;
-        return Some(PathBuf::from(home).join(rest));
+        return Some(default_user_home(env)?.join(rest));
     }
     Some(PathBuf::from(path))
+}
+
+fn default_user_home(env: &impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
+    if let Some(raw) = env("HOME")
+        .or_else(|| env("USERPROFILE"))
+        .filter(|value| !value.is_empty())
+    {
+        return Some(PathBuf::from(raw));
+    }
+    #[cfg(unix)]
+    {
+        passwd_home_dir()
+    }
+    #[cfg(not(unix))]
+    {
+        None
+    }
+}
+
+#[cfg(unix)]
+fn passwd_home_dir() -> Option<PathBuf> {
+    use std::ffi::{CStr, OsString};
+    use std::os::unix::ffi::OsStringExt;
+
+    let uid = unsafe { libc::getuid() };
+    let mut buf_size = match unsafe { libc::sysconf(libc::_SC_GETPW_R_SIZE_MAX) } {
+        n if n > 0 => n as usize,
+        _ => 1024,
+    };
+    let mut pwd = std::mem::MaybeUninit::<libc::passwd>::uninit();
+    for _ in 0..8 {
+        let mut buf = vec![0u8; buf_size];
+        let mut result: *mut libc::passwd = std::ptr::null_mut();
+        let rc = unsafe {
+            libc::getpwuid_r(
+                uid,
+                pwd.as_mut_ptr(),
+                buf.as_mut_ptr().cast::<libc::c_char>(),
+                buf.len(),
+                &mut result,
+            )
+        };
+        if rc == 0 {
+            if result.is_null() {
+                return None;
+            }
+            let pwd = unsafe { pwd.assume_init() };
+            if pwd.pw_dir.is_null() {
+                return None;
+            }
+            let bytes = unsafe { CStr::from_ptr(pwd.pw_dir) }.to_bytes();
+            if bytes.is_empty() {
+                return None;
+            }
+            return Some(PathBuf::from(OsString::from_vec(bytes.to_vec())));
+        }
+        if rc == libc::ERANGE {
+            buf_size = buf_size.saturating_mul(2);
+            continue;
+        }
+        return None;
+    }
+    None
 }
 
 /// Entry point run inside a reader-pool transaction. `node_id` is `Some` only
@@ -898,5 +954,21 @@ mod tests {
         };
         assert!(!enabled_with(override_env, None));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fleet_config_path_falls_back_to_passwd_home_when_home_unset() {
+        let expected_home = passwd_home_dir().expect("current uid has a passwd home entry");
+        let empty = |_: &str| None;
+        assert_eq!(
+            fleet_config_path_with(&empty),
+            Some(expected_home.join(".brigade").join("fleet.toml"))
+        );
+        let tilde_override = |name: &str| (name == "BRIGADE_HOME").then(|| "~/.brigade-alt".into());
+        assert_eq!(
+            fleet_config_path_with(&tilde_override),
+            Some(expected_home.join(".brigade-alt").join("fleet.toml"))
+        );
     }
 }
