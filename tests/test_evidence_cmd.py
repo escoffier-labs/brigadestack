@@ -390,6 +390,27 @@ def test_crawl_plan_subdir_target_uses_repo_root_for_gitlog_emitter(tmp_path, mo
     assert import_cmd in payload["commands"]
 
 
+def test_crawl_plan_nested_bare_clone_subdir_uses_bare_repo_root(tmp_path, monkeypatch):
+    evidence_bin = _make_stub_executable(tmp_path / "engine" / "brigade-evidence")
+    gitlog_bin = _make_stub_executable(tmp_path / "override" / "brigade-evidence-gitlog")
+    monkeypatch.setattr(evidence_cmd.evidence_brief, "_evidence_bin", lambda: str(evidence_bin))
+    monkeypatch.setenv("BRIGADE_EVIDENCE_GITLOG_BIN", str(gitlog_bin))
+
+    outer_repo = tmp_path / "outer-repo"
+    (outer_repo / ".git").mkdir(parents=True)
+    nested_bare = outer_repo / "mirror.git"
+    (nested_bare / "objects").mkdir(parents=True)
+    (nested_bare / "refs").mkdir(parents=True)
+    (nested_bare / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+    nested_subdir = nested_bare / "refs"
+
+    payload = evidence_cmd.crawl_plan_payload(target=nested_subdir)
+    gitlog_out = str(nested_subdir.resolve() / ".brigade" / "evidence" / "gitlog.jsonl")
+    emit_cmd = [str(gitlog_bin), str(nested_bare.resolve()), "--source", "gitlog", "--out", gitlog_out, "--json"]
+
+    assert emit_cmd in payload["commands"]
+
+
 def test_crawl_plan_mkdir_argv_handles_windows(tmp_path, monkeypatch):
     evidence_dir = tmp_path / "repo" / ".brigade" / "evidence"
     monkeypatch.setattr(evidence_cmd.os, "name", "posix")

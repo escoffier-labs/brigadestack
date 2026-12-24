@@ -1075,11 +1075,11 @@ def _gitlog_import_argv(evidence_cmd: str, target: Path) -> list[str]:
 
 def _git_repo_root(target: Path) -> Path | None:
     """Return the git repository root for ``target`` (work tree ancestor or bare repo), or None."""
-    if (target / "HEAD").is_file() and (target / "objects").is_dir() and (target / "refs").is_dir():
-        return target
     for candidate in (target, *target.parents):
         if (candidate / ".git").exists():
             return candidate
+        if (candidate / "HEAD").is_file() and (candidate / "objects").is_dir() and (candidate / "refs").is_dir():
+            return candidate.parent if candidate.name == ".git" else candidate
     return None
 
 
