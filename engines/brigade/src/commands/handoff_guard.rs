@@ -71,13 +71,26 @@ struct RuleDef {
 }
 
 #[derive(Clone, Debug)]
-struct Policy {
+pub(crate) struct Policy {
     defaults: BTreeMap<String, Action>,
     rules: BTreeMap<String, Action>,
     custom_rules: Vec<RuleDef>,
     known_hosts: Vec<String>,
     allow_values: BTreeSet<String>,
     allow_agent_coauthors: bool,
+}
+
+impl Default for Policy {
+    fn default() -> Self {
+        Self {
+            defaults: Self::default_categories(),
+            rules: BTreeMap::new(),
+            custom_rules: Vec::new(),
+            known_hosts: Vec::new(),
+            allow_values: BTreeSet::new(),
+            allow_agent_coauthors: false,
+        }
+    }
 }
 
 impl Policy {
@@ -822,6 +835,14 @@ impl AllowComments {
 }
 
 fn skipped_ranges(text: &str) -> Vec<(usize, usize)> {
+    skipped_ranges_with_options(text, false, true)
+}
+
+fn skipped_ranges_with_options(
+    text: &str,
+    scan_frontmatter: bool,
+    scan_code_blocks: bool,
+) -> Vec<(usize, usize)> {
     let mut ranges = Vec::new();
     let mut lines: Vec<(usize, usize, &str)> = Vec::new();
     let mut pos = 0usize;
@@ -833,14 +854,45 @@ fn skipped_ranges(text: &str) -> Vec<(usize, usize)> {
     if pos < text.len() {
         lines.push((pos, text.len(), &text[pos..]));
     }
-    if let Some(&(_, _, first)) = lines.first() {
-        if first.trim() == "---" {
-            for &(_, end, line) in &lines[1..] {
-                if line.trim() == "---" {
-                    ranges.push((0, end));
-                    break;
+    if !scan_frontmatter {
+        if let Some(&(_, _, first)) = lines.first() {
+            if first.trim() == "---" {
+                for &(_, end, line) in &lines[1..] {
+                    if line.trim() == "---" {
+                        ranges.push((0, end));
+                        break;
+                    }
                 }
             }
+        }
+    }
+    if !scan_code_blocks {
+        let mut fence_start: Option<(usize, char, usize)> = None;
+        for &(start, end, line) in &lines {
+            let trimmed = line.trim_start();
+            let fence_char = trimmed.chars().next();
+            if let Some(ch @ ('`' | '~')) = fence_char {
+                let count = trimmed.chars().take_while(|&c| c == ch).count();
+                if count >= 3 {
+                    match fence_start {
+                        None => {
+                            fence_start = Some((start, ch, count));
+                        }
+                        Some((fs, fch, fcount))
+                            if ch == fch
+                                && count >= fcount
+                                && trimmed[count..].trim().is_empty() =>
+                        {
+                            ranges.push((fs, end));
+                            fence_start = None;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        if let Some((fs, _, _)) = fence_start {
+            ranges.push((fs, text.len()));
         }
     }
     for &(start, end, line) in &lines {
@@ -1409,6 +1461,177 @@ pub fn guard_handoff_path(scan_path: &Path, target: &Path, policy: &str) -> Guar
         stdout_summary: short_text(&report, 320),
         stderr_summary: String::new(),
     }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ScanOptions {
+    pub scan_frontmatter: bool,
+    pub scan_code_blocks: bool,
+    pub honor_allow_comments: bool,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct ScanFinding {
+    pub rule_id: String,
+    pub category: String,
+    pub action: &'static str,
+    pub source: &'static str,
+    pub line: usize,
+    pub column: usize,
+    pub matched: String,
+    pub allowed_by: Option<String>,
+    pub message: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct ScanResult {
+    pub blocked: bool,
+    pub changed: bool,
+    pub findings: Vec<ScanFinding>,
+}
+
+impl Action {
+    fn as_lower(self) -> &'static str {
+        match self {
+            Action::Allow => "allow",
+            Action::Warn => "warn",
+            Action::Redact => "redact",
+            Action::Block => "block",
+        }
+    }
+}
+
+pub(crate) fn load_cli_policy(target: &Path, policy: Option<&str>) -> Result<Policy, (u8, String)> {
+    let Some(policy_spec) = policy else {
+        return Ok(Policy::default());
+    };
+    let source = resolve_policy(target, None, policy_spec).map_err(|(_, msg)| (2u8, msg))?;
+    load_policy_from_source(source).map_err(|msg| (2u8, msg))
+}
+
+pub(crate) fn scan_text(
+    text: &str,
+    policy: &Policy,
+    options: &ScanOptions,
+) -> Result<ScanResult, String> {
+    if !brigade_guard::pinned() {
+        return Err(
+            "brigade-guard PCRE2 engine unavailable or unpinned; rebuild with the pinned bundled PCRE2 engine"
+                .to_string(),
+        );
+    }
+
+    let utf = !text.is_ascii();
+    let skipped =
+        skipped_ranges_with_options(text, options.scan_frontmatter, options.scan_code_blocks);
+    let allows = if options.honor_allow_comments {
+        Some(parse_allow_comments(text))
+    } else {
+        None
+    };
+
+    let mut claimed: Vec<(usize, usize, String)> = Vec::new();
+    let mut roots: Vec<(usize, usize)> = Vec::new();
+    let mut findings: Vec<ScanFinding> = allows
+        .as_ref()
+        .map(|a| {
+            a.ignored_file_allows
+                .iter()
+                .map(|&(line, column)| ScanFinding {
+                    rule_id: "ignored-file-allow".to_string(),
+                    category: "tooling".to_string(),
+                    action: Action::Warn.as_lower(),
+                    source: "allow-comment",
+                    line,
+                    column,
+                    matched: "content-guard: allow ... file".to_string(),
+                    allowed_by: None,
+                    message: Some(
+                        "file-wide allow marker appeared inside quoted text and was ignored"
+                            .to_string(),
+                    ),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    for rule in policy.all_rules() {
+        let ascii_pattern = ascii_escape_pattern(&rule.pattern);
+        let rule_utf = utf || !rule.pattern.is_ascii();
+        let compiled = brigade_guard::compile(&ascii_pattern, rule.flags, rule_utf)
+            .map_err(|_| format!("brigade-guard failed to compile rule {}", rule.id))?;
+        let is_root_path = rule.id == "root-path" && !rule.is_custom;
+        for found in compiled.find_iter(text.as_bytes()) {
+            let found =
+                found.map_err(|_| format!("brigade-guard match error on rule {}", rule.id))?;
+            let (start, end) = (found.start(), found.end());
+            if start == end || inside_ranges(start, end, &skipped) {
+                continue;
+            }
+            let matched = &text[start..end];
+            let (line_start, line_text) = line_slice(text, start, end);
+            if rule.id == "email" && policy.allows_agent_coauthor_email(matched, line_text) {
+                continue;
+            }
+            if rule.id == "private-hostname"
+                && !rule.is_custom
+                && !hostname_context(text, start, end)
+            {
+                continue;
+            }
+            if !is_root_path && root_blocks(start, end, &rule.category, &roots) {
+                continue;
+            }
+            if precedence_blocks(start, end, &rule.category, is_root_path, &claimed, &roots) {
+                continue;
+            }
+            if is_root_path {
+                roots.push((start, end));
+            } else {
+                claimed.push((start, end, rule.category.clone()));
+            }
+            let (line, column) = line_col(text, start);
+            let comment_allowed = allows
+                .as_ref()
+                .is_some_and(|a| a.allows(line, &rule.id, &rule.category));
+            let value_allowed = policy.allow_values.contains(matched)
+                || allowed_by_superstring_value(
+                    &policy.allow_values,
+                    matched,
+                    line_text,
+                    line_start,
+                    start,
+                    end,
+                );
+            let (action, allowed_by) = if comment_allowed {
+                (Action::Allow, Some("allow-comment".to_string()))
+            } else if value_allowed {
+                (Action::Allow, Some("allow-values".to_string()))
+            } else {
+                (policy.action_for(&rule), None)
+            };
+            findings.push(ScanFinding {
+                rule_id: rule.id.clone(),
+                category: rule.category.clone(),
+                action: action.as_lower(),
+                source: "regex",
+                line,
+                column,
+                matched: matched.to_string(),
+                allowed_by,
+                message: None,
+            });
+        }
+    }
+
+    findings.sort_by_key(|f| (f.line, f.column));
+    let blocked = findings.iter().any(|f| f.action == "block");
+    let changed = findings.iter().any(|f| f.action == "redact");
+    Ok(ScanResult {
+        blocked,
+        changed,
+        findings,
+    })
 }
 
 #[cfg(test)]

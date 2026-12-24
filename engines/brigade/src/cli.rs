@@ -12,7 +12,8 @@ use std::ffi::OsString;
 use clap::{Args, Parser, Subcommand};
 
 use crate::commands::{
-    doctor::DoctorArgs, fleet::FleetArgs, handoff::HandoffArgs, memory::MemoryArgs, node::NodeArgs,
+    code::CodeArgs, completions::CompletionsArgs, doctor::DoctorArgs, evidence::EvidenceArgs,
+    fleet::FleetArgs, guard::GuardArgs, handoff::HandoffArgs, memory::MemoryArgs, node::NodeArgs,
     outcome::OutcomeArgs, work::WorkArgs,
 };
 
@@ -20,7 +21,7 @@ use crate::commands::{
 #[command(
     name = "brigade",
     version,
-    about = "BrigadeStack control plane (Rust CLI; doctor, work, outcome, memory, handoff, node, fleet wired)"
+    about = "BrigadeStack control plane (Rust CLI; doctor, work, outcome, memory, handoff, code, evidence, node, fleet, guard, completions wired)"
 )]
 pub struct Cli {
     #[command(subcommand)]
@@ -63,22 +64,22 @@ pub enum Command {
     Work(WorkArgs),
     /// Inspect the verified outcome ledger.
     Outcome(OutcomeArgs),
-    /// Code graph commands (not ported yet).
-    Code(Unported),
-    /// Evidence ledger commands (not ported yet).
-    Evidence(Unported),
+    /// Run code graph commands through `brigade-code-graph`.
+    Code(CodeArgs),
+    /// Inspect and query the evidence ledger via `brigade-evidence` / `brigade-evidence-gitlog`.
+    Evidence(EvidenceArgs),
     /// Inspect Fleet Hub runs, claims, sessions and enrolled nodes.
     Fleet(FleetArgs),
     /// Fleet Hub commands (not ported yet).
     Hub(Unported),
     /// Show or initialize this machine's Brigade node identity.
     Node(NodeArgs),
-    /// Content guard commands (not ported yet).
-    Guard(Unported),
+    /// Run embedded content-guard scanning (`brigade-guard`).
+    Guard(GuardArgs),
     /// Security scan commands (not ported yet).
     Security(Unported),
-    /// Generate shell completions (not ported yet).
-    Completions(Unported),
+    /// Print a static shell completion script (bash, zsh, or fish).
+    Completions(CompletionsArgs),
 }
 
 impl Command {
@@ -106,18 +107,8 @@ impl Command {
     ];
 
     /// Verbs that remain completely unported (every invocation exits with `EXIT_NOT_PORTED`).
-    pub const UNPORTED_NAMES: [&'static str; 11] = [
-        "init",
-        "status",
-        "operator",
-        "receipts",
-        "ingest",
-        "code",
-        "evidence",
-        "hub",
-        "guard",
-        "security",
-        "completions",
+    pub const UNPORTED_NAMES: [&'static str; 7] = [
+        "init", "status", "operator", "receipts", "ingest", "hub", "security",
     ];
 
     /// The verb as typed on the command line.
