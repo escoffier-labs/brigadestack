@@ -716,7 +716,12 @@ def _observe(
         return incomplete
     # The summary comes from the vendored parser above, applied to the one line pytest prints last.
     line = _summary_line(text)
-    outcomes = pytest_outcomes(line) if line is not None else None
+    try:
+        outcomes = pytest_outcomes(line) if line is not None else None
+    except ValueError:
+        # A crafted summary line with an absurd digit count trips Python's
+        # int-string conversion limit; treat it as unparseable, not a crash.
+        outcomes = None
     if outcomes is None:
         return incomplete
     counts = tuple(int(outcomes[name]) for name in _COUNT_NAMES)
