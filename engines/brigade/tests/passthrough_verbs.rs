@@ -396,6 +396,29 @@ fn guard_scan_and_check_run_in_process_engine_on_fixtures() {
         .expect("run guard scan --scan-frontmatter");
     assert_eq!(with_fm.status.code(), Some(1));
 
+    // 5b. `--no-allow-comments` still scans lines containing `content-guard:`.
+    let directive_line = tmp.path().join("directive.txt");
+    std::fs::write(
+        &directive_line,
+        format!("Host {ip} # content-guard: allow private-ipv4\n"),
+    )
+    .unwrap();
+    let allowed = brigade_cmd()
+        .args(["guard", "scan", directive_line.to_str().unwrap()])
+        .output()
+        .expect("run guard scan honoring allow comment");
+    assert_eq!(allowed.status.code(), Some(0));
+    let strict = brigade_cmd()
+        .args([
+            "guard",
+            "scan",
+            directive_line.to_str().unwrap(),
+            "--no-allow-comments",
+        ])
+        .output()
+        .expect("run guard scan --no-allow-comments");
+    assert_eq!(strict.status.code(), Some(1));
+
     // 6. Directory scan walks markdown files.
     let dir_out = brigade_cmd()
         .args(["guard", "scan", tmp.path().to_str().unwrap(), "--json"])

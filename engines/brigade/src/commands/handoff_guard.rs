@@ -835,13 +835,14 @@ impl AllowComments {
 }
 
 fn skipped_ranges(text: &str) -> Vec<(usize, usize)> {
-    skipped_ranges_with_options(text, false, true)
+    skipped_ranges_with_options(text, false, true, true)
 }
 
 fn skipped_ranges_with_options(
     text: &str,
     scan_frontmatter: bool,
     scan_code_blocks: bool,
+    honor_allow_comments: bool,
 ) -> Vec<(usize, usize)> {
     let mut ranges = Vec::new();
     let mut lines: Vec<(usize, usize, &str)> = Vec::new();
@@ -895,9 +896,11 @@ fn skipped_ranges_with_options(
             ranges.push((fs, text.len()));
         }
     }
-    for &(start, end, line) in &lines {
-        if line.contains("content-guard:") {
-            ranges.push((start, end));
+    if honor_allow_comments {
+        for &(start, end, line) in &lines {
+            if line.contains("content-guard:") {
+                ranges.push((start, end));
+            }
         }
     }
     ranges
@@ -1522,8 +1525,12 @@ pub(crate) fn scan_text(
     }
 
     let utf = !text.is_ascii();
-    let skipped =
-        skipped_ranges_with_options(text, options.scan_frontmatter, options.scan_code_blocks);
+    let skipped = skipped_ranges_with_options(
+        text,
+        options.scan_frontmatter,
+        options.scan_code_blocks,
+        options.honor_allow_comments,
+    );
     let allows = if options.honor_allow_comments {
         Some(parse_allow_comments(text))
     } else {
