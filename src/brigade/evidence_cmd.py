@@ -1042,12 +1042,6 @@ def _gitlog_output_path(target: Path) -> Path:
     return _last_run_dir(target) / "gitlog.jsonl"
 
 
-def _mkdir_argv(directory: Path) -> list[str]:
-    if os.name == "nt":
-        return ["cmd", "/c", "if", "not", "exist", str(directory), "mkdir", str(directory)]
-    return ["mkdir", "-p", str(directory)]
-
-
 def _gitlog_emit_argv(gitlog_cmd: str, target: Path, *, repo_root: Path | None = None) -> list[str]:
     repo_arg = repo_root if repo_root is not None else target
     return [
@@ -1112,7 +1106,6 @@ def _crawl_plan_commands(
         commands.append([evidence_cmd, "crawl", "memory", str(target)])
     repo_root = _git_repo_root(target)
     if gitlog_cmd is not None and repo_root is not None:
-        commands.append(_mkdir_argv(_last_run_dir(target)))
         commands.append(_gitlog_emit_argv(gitlog_cmd, target, repo_root=repo_root))
         commands.append(_gitlog_import_argv(evidence_cmd, target))
     commands.extend(

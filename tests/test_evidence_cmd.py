@@ -264,17 +264,14 @@ def test_crawl_plan_includes_gitlog_emitter_and_import_adapter_from_env_override
     (workspace / ".git").mkdir(parents=True)
     payload = evidence_cmd.crawl_plan_payload(target=workspace)
     target = str(workspace.resolve())
-    evidence_dir = str(workspace.resolve() / ".brigade" / "evidence")
     gitlog_out = str(workspace.resolve() / ".brigade" / "evidence" / "gitlog.jsonl")
-    mkdir_cmd = ["mkdir", "-p", evidence_dir]
     emit_cmd = [str(gitlog_bin), target, "--source", "gitlog", "--out", gitlog_out, "--json"]
     import_cmd = [str(evidence_bin), "import", "adapter", gitlog_out, "--source", "gitlog", "--json"]
 
     commands = payload["commands"]
-    assert mkdir_cmd in commands
     assert emit_cmd in commands
     assert import_cmd in commands
-    assert commands.index(mkdir_cmd) + 1 == commands.index(emit_cmd)
+    assert all(cmd[0] not in {"mkdir", "cmd"} for cmd in commands)
     assert commands.index(emit_cmd) + 1 == commands.index(import_cmd)
     assert commands.index(import_cmd) < commands.index([str(evidence_bin), "status", "--json"])
 
@@ -409,23 +406,6 @@ def test_crawl_plan_nested_bare_clone_subdir_uses_bare_repo_root(tmp_path, monke
     emit_cmd = [str(gitlog_bin), str(nested_bare.resolve()), "--source", "gitlog", "--out", gitlog_out, "--json"]
 
     assert emit_cmd in payload["commands"]
-
-
-def test_crawl_plan_mkdir_argv_handles_windows(tmp_path, monkeypatch):
-    evidence_dir = tmp_path / "repo" / ".brigade" / "evidence"
-    monkeypatch.setattr(evidence_cmd.os, "name", "posix")
-    assert evidence_cmd._mkdir_argv(evidence_dir) == ["mkdir", "-p", str(evidence_dir)]
-    monkeypatch.setattr(evidence_cmd.os, "name", "nt")
-    assert evidence_cmd._mkdir_argv(evidence_dir) == [
-        "cmd",
-        "/c",
-        "if",
-        "not",
-        "exist",
-        str(evidence_dir),
-        "mkdir",
-        str(evidence_dir),
-    ]
 
 
 def test_crawl_plan_resolves_gitlog_emitter_via_symlinked_evidence_bin(tmp_path, monkeypatch):
