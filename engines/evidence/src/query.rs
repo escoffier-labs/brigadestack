@@ -169,7 +169,7 @@ fn memory_health_status_rank(status: &str) -> i32 {
     }
 }
 
-fn collect_aggregate_memory_health(
+pub(crate) fn collect_aggregate_memory_health(
     conn: &Connection,
     engine_version: &str,
 ) -> Result<MemoryHealth, EvidenceError> {

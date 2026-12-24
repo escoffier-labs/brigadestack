@@ -1721,7 +1721,7 @@ fn metadata_strings(v: &Value) -> Vec<String> {
     }
 }
 
-fn index_provenance_projections(
+pub(crate) fn index_provenance_projections(
     tx: &Transaction<'_>,
     item_id: &str,
     env: &Envelope,
@@ -1751,8 +1751,28 @@ fn index_provenance_projections(
     Ok(())
 }
 
+pub(crate) fn replace_provenance_projections(
+    tx: &Transaction<'_>,
+    item_id: &str,
+    env: &Envelope,
+) -> Result<(), EvidenceError> {
+    tx.execute(
+        "delete from item_metadata where item_id = ?1 and key in (?2,?3,?4,?5,?6)",
+        params![
+            item_id,
+            META_KEY_PROVENANCE_ORIGIN,
+            META_KEY_PROVENANCE_MODALITY,
+            META_KEY_PROVENANCE_TRUST_LABEL,
+            META_KEY_PROVENANCE_CONTENT_SCOPE,
+            META_KEY_PROVENANCE_CONTENT_DIGEST,
+        ],
+    )
+    .map_err(|err| map_sqlite_error(err, "delete provenance projections"))?;
+    index_provenance_projections(tx, item_id, env)
+}
+
 #[allow(clippy::too_many_arguments)]
-fn append_idempotent_provenance_event(
+pub(crate) fn append_provenance_event(
     tx: &Transaction<'_>,
     item_id: &str,
     from_label: &str,
@@ -1761,6 +1781,55 @@ fn append_idempotent_provenance_event(
     content_scope: &str,
     operator_command: &str,
     evidence: Value,
+) -> Result<(), EvidenceError> {
+    append_provenance_event_inner(
+        tx,
+        item_id,
+        from_label,
+        to_label,
+        content_hash,
+        content_scope,
+        operator_command,
+        evidence,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn append_idempotent_provenance_event(
+    tx: &Transaction<'_>,
+    item_id: &str,
+    from_label: &str,
+    to_label: &str,
+    content_hash: &str,
+    content_scope: &str,
+    operator_command: &str,
+    evidence: Value,
+) -> Result<(), EvidenceError> {
+    append_provenance_event_inner(
+        tx,
+        item_id,
+        from_label,
+        to_label,
+        content_hash,
+        content_scope,
+        operator_command,
+        evidence,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn append_provenance_event_inner(
+    tx: &Transaction<'_>,
+    item_id: &str,
+    from_label: &str,
+    to_label: &str,
+    content_hash: &str,
+    content_scope: &str,
+    operator_command: &str,
+    evidence: Value,
+    idempotent: bool,
 ) -> Result<(), EvidenceError> {
     let evidence = if evidence.is_object() {
         evidence
@@ -1784,18 +1853,46 @@ fn append_idempotent_provenance_event(
         .map_err(|err| EvidenceError::Archive(format!("serialize provenance event: {err}")))?;
     let evidence_json = serde_json::to_string(&evidence)
         .map_err(|err| EvidenceError::Archive(format!("serialize provenance evidence: {err}")))?;
-    let event_id = stable_id(&[
-        "provenance-event",
-        item_id,
-        from_label,
-        to_label,
-        content_hash,
-        content_scope,
-        operator_command,
-    ]);
-    tx.execute(
+    let event_id = if idempotent {
+        stable_id(&[
+            "provenance-event",
+            item_id,
+            from_label,
+            to_label,
+            content_hash,
+            content_scope,
+            operator_command,
+        ])
+    } else {
+        let prior: i64 = tx
+            .query_row(
+                "select count(*) from provenance_events where item_id = ?1",
+                [item_id],
+                |row| row.get(0),
+            )
+            .map_err(|err| map_sqlite_error(err, "count provenance events"))?;
+        let seq = (prior + 1).to_string();
+        stable_id(&[
+            "provenance-event",
+            item_id,
+            &at,
+            from_label,
+            to_label,
+            content_hash,
+            content_scope,
+            operator_command,
+            &seq,
+        ])
+    };
+    let stmt = if idempotent {
         "insert or ignore into provenance_events(id, item_id, at, from_label, to_label, envelope_content_hash, content_scope, operator_command, evidence_json, event_json)
-values(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+values(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)"
+    } else {
+        "insert into provenance_events(id, item_id, at, from_label, to_label, envelope_content_hash, content_scope, operator_command, evidence_json, event_json)
+values(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)"
+    };
+    tx.execute(
+        stmt,
         params![
             event_id.as_str(),
             item_id,
