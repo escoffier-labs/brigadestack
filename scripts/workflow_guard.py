@@ -28,6 +28,7 @@ PROTECTED_PATTERNS = (
     ".github/workflows/*",
     "conftest.py",
     "*/conftest.py",
+    "distribution/brigade-cli/pypi/*",
     "engines/hub/src/memory/scan.rs",
     "npm/feasibility/*",
     "pyproject.toml",
