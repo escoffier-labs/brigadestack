@@ -1,7 +1,7 @@
 # README coverage map
 
 Migration date: 2026-08-13
-README structure refreshed: 2026-12-18
+README structure refreshed: 2026-12-24
 
 The root README is a short landing page. Every topic that left the earlier README has a durable home below. The current README sections and the docs that go deeper are mapped after the topic table, and claims kept off the front page are listed at the end.
 
@@ -10,7 +10,7 @@ The root README is a short landing page. Every topic that left the earlier READM
 | Old README topic | Durable home |
 | --- | --- |
 | Kitchen scene / social banner / demo SVG (historical topic labels) | Kept as assets under `docs/assets/`. The README links none of them. Current project identity and description: [overview](overview.md#project-identity) |
-| Badge row (CI, PyPI, downloads, Python, Rust, Go, license) | Restored below the README's primary links |
+| Badge row (CI, PyPI, downloads, Python, Rust, license) | Restored below the README's primary links |
 | "The loop" five-step circuit | [overview](overview.md#verified-work-loop) |
 | Agent paste-ready install prompt | [agents guide](agents-guide.md#paste-ready-install-prompt), [agent-assisted setup](agent-assisted-setup.md#paste-ready-install-prompt) |
 | Shell install (`pipx`, `uv tool`, `brigade setup`, quickstart) | [QUICKSTART.md](../QUICKSTART.md), [first 10 minutes](first-10-minutes.md) |
@@ -44,10 +44,10 @@ The root README is a short landing page. Every topic that left the earlier READM
 | README section | Docs that go deeper |
 | --- | --- |
 | Install | [QUICKSTART.md](../QUICKSTART.md), [first 10 minutes](first-10-minutes.md), [update channels](update-channels.md) |
-| Verification receipts and local gates | [verify gate](verify-gate.md), [verify required](verify-required.md), [verify ci](verify-ci.md), [work closeout](work-closeout.md), [receipt schemas](receipt-schemas.md) |
+| Verification receipts and local gates | [verify gate](verify-gate.md), [verify required](verify-required.md), [verify ci](verify-ci.md), [work closeout](work-closeout.md), [proof engineering](proof-engineering.md), [receipt schemas](receipt-schemas.md) |
 | Local code graph | [code intelligence](code-intelligence.md), [wiring guide](wiring-code-graph-evidence.md) |
-| Session visibility, task claims, and worker dispatch | [fleet sync](fleet-sync.md#interactive-session-presence), [claims](fleet-sync.md#phase-4-claims), [T3 governed delegation](t3-governed-delegation.md), [Orca governed delegation](orca-governed-delegation.md), [ChatGPT Dot](grokbot-dot.md), [Claude Duet](duet-connector.md), [Rex terminal](brigade-in-rex.md) |
-| Reviewed memory, handoffs, MCP sync, and skills | [handoff promotion](handoff-promotion.md), [memory care](memory-care.md), [MCP sync](mcp-sync.md), [skill registry](skill-registry.md), [memory MCP tools](agent-plugin.md#tools) |
+| Session visibility, task claims, and fleet coordination | [fleet sync](fleet-sync.md#interactive-session-presence), [claims](fleet-sync.md#phase-4-claims), [ChatGPT Dot](grokbot-dot.md), [Claude Duet](duet-connector.md), [Rex terminal](brigade-in-rex.md) |
+| Reviewed memory, handoffs, and MCP sync | [handoff promotion](handoff-promotion.md), [memory care](memory-care.md), [MCP sync](mcp-sync.md), [memory MCP tools](agent-plugin.md#tools) |
 | Architecture and unified Rust engine direction | [engines/brigade/README.md](../engines/brigade/README.md), [ROADMAP.md](../ROADMAP.md), [Rust hub runbook](runbooks/fleet-hub-rust-engine.md) |
 | Across machines and limits | [fleet sync](fleet-sync.md), [execution model](execution-model.md), [Windows hub runbook](runbooks/fleet-hub-windows.md), [container hub runbook](runbooks/fleet-hub-containers.md) |
 | Contributing | [CONTRIBUTING.md](../CONTRIBUTING.md#your-first-pr) |
@@ -58,7 +58,7 @@ Localized copies of the root README live under `docs/i18n/README.<locale>.md` (`
 ## Kept off the front page
 
 - Full-width hero illustrations, terminal demo recordings, and decorative graphics. The README keeps its compact wordmark, badge row, and one compact check-record diagram (`docs/assets/readme-check-record.svg`)
-- Full receipt dumps and verbose YAML/TOML configuration files. Short CLI commands, an abridged `schema_version: 2` receipt example, and `verify/required-check.json` stay on the front page; full schemas live in [receipt schemas](receipt-schemas.md)
+- Full receipt dumps and verbose YAML/TOML configuration files. Short CLI commands, an abridged `schema_version: 2` receipt example, and `verify/required-check.json` stay on the front page. Full schemas live in [receipt schemas](receipt-schemas.md)
 - Claims that memory learns or rewrites itself without review. Handoffs stay drafts until reviewed and filed, and reflection only proposes updates unless a configured Hub passes policy checks
 - Framing Brigade as a required daemon, hosted memory service, distributed task database, or full autonomous fleet runtime
 - Claiming every Brigade command writes a receipt
