@@ -18,7 +18,9 @@ use crate::provenance::{
     META_KEY_PROVENANCE_TRUST_LABEL, RAW_SCOPE, content_sha256, decode_metadata,
     inspect_item_integrity, new_evidence_envelope, parse_retainable_envelope, validate_envelope,
 };
-use crate::security::{constant_time_eq, go_json_bytes, hex_decode, hex_encode, hmac_sha256_hex};
+use crate::security::{
+    constant_time_eq, go_json_bytes, hex_decode, hex_encode, hmac_sha256_hex, random_bytes_32,
+};
 
 pub const CAPABILITY_DOMAIN: &[u8] = b"brigade.authority.capability.v1\0";
 pub const CAPABILITY_HANDOFF_KIND: &str = "brigade.authority.capability-handoff.v1";
@@ -273,13 +275,10 @@ pub fn mint_trust_capability(
     let nonce_str = match nonce {
         Some(n) => n.to_string(),
         None => {
-            use sha2::{Digest, Sha256};
-            let nanos = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0);
-            let digest = Sha256::digest(format!("{item_id}:{from_digest}:{nanos}").as_bytes());
-            hex_encode(&digest[..16])
+            let bytes = random_bytes_32().map_err(|err| {
+                EvidenceError::Archive(format!("generate trust capability nonce: {err}"))
+            })?;
+            hex_encode(&bytes[..16])
         }
     };
     let mut mint_meta = Map::new();
@@ -414,8 +413,11 @@ pub fn review_trust(
             "trust capability is required".to_string(),
         ));
     };
-    let resolved_id = resolve_item_id(conn, item_id)?;
-    let (metadata_json, text): (String, String) = conn
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|err| map_sqlite_error(err, "begin trust review tx"))?;
+    let resolved_id = resolve_item_id(&tx, item_id)?;
+    let (metadata_json, text): (String, String) = tx
         .query_row(
             "select metadata_json, coalesce(text,'') from items where id = ?1",
             [resolved_id.as_str()],
@@ -478,9 +480,6 @@ pub fn review_trust(
         }
     }
 
-    let tx = conn
-        .transaction_with_behavior(TransactionBehavior::Immediate)
-        .map_err(|err| map_sqlite_error(err, "begin trust review tx"))?;
     consume_capability_nonce(&tx, cap, &resolved_id, &want)?;
     if !label_changed && !injection_changed {
         tx.commit()
@@ -607,7 +606,11 @@ fn backfill_provenance_once(
     batch_size: usize,
     after_id: &str,
 ) -> Result<BackfillProvenanceResult, EvidenceError> {
-    let limit = if batch_size == 0 { 100 } else { batch_size } as i64;
+    let limit = if batch_size == 0 {
+        100
+    } else {
+        batch_size.min(i64::MAX as usize) as i64
+    };
     let mut result = BackfillProvenanceResult {
         cursor: after_id.to_string(),
         ..Default::default()

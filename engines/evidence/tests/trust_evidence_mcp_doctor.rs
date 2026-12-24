@@ -3,10 +3,14 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
+use brigade_evidence::doctor::archive_doctor_checks;
 use brigade_evidence::evidence::{
     compute_evidence_bundle_mac, evidence_bundle_auth_payload_from_tree,
+    load_or_create_evidence_bundle_mac_key,
 };
-use brigade_evidence::security::hex_decode;
+use brigade_evidence::mcp::{McpFraming, read_mcp_frame};
+use brigade_evidence::paths::Paths;
+use brigade_evidence::security::{hex_decode, hmac_sha256_hex};
 use brigade_evidence::trust::{
     TrustCapability, capability_mac_input, encode_handoff, mac_capability, mint_trust_capability,
     verify_trust_capability,
@@ -230,7 +234,78 @@ fn trust_review_accepts_valid_handoff_and_rejects_replay_expired_malformed_and_m
         Some(b"{not valid json\n"),
     );
     assert_ne!(code, 0);
-    assert!(stderr.contains("trust review:"), "stderr={stderr}");
+    assert!(
+        stderr.contains("capability hand-off is malformed"),
+        "stderr={stderr}"
+    );
+
+    // Wrong secret / MAC -> rejected
+    let wrong_secret = [0x99u8; 32];
+    let bad_mac_cap = mint_trust_capability(
+        &wrong_secret,
+        &item_id,
+        &content_hash,
+        "reviewed",
+        true,
+        300,
+        4_102_444_500,
+        Some("cccccccccccccccccccccccccccccccc"),
+    )
+    .unwrap();
+    let bad_mac_handoff = encode_handoff(&secret, &bad_mac_cap).unwrap();
+    let (code, _, stderr) = env.run(
+        &[
+            "trust",
+            "review",
+            "--item",
+            &item_id,
+            "--content-hash",
+            &content_hash,
+            "--to-label",
+            "reviewed",
+            "--mark-injection-clean",
+            "--json",
+        ],
+        Some(&bad_mac_handoff),
+    );
+    assert_ne!(code, 0);
+    assert!(
+        stderr.contains("MAC") || stderr.contains("signature") || stderr.contains("invalid"),
+        "stderr={stderr}"
+    );
+
+    // Claim mismatch (capability minted for `reviewed`, CLI requests `verified`) -> rejected
+    let mismatched_cap = mint_trust_capability(
+        &secret,
+        &item_id,
+        &content_hash,
+        "reviewed",
+        false,
+        300,
+        4_102_444_500,
+        Some("dddddddddddddddddddddddddddddddd"),
+    )
+    .unwrap();
+    let mismatched_handoff = encode_handoff(&secret, &mismatched_cap).unwrap();
+    let (code, _, stderr) = env.run(
+        &[
+            "trust",
+            "review",
+            "--item",
+            &item_id,
+            "--content-hash",
+            &content_hash,
+            "--to-label",
+            "verified",
+            "--json",
+        ],
+        Some(&mismatched_handoff),
+    );
+    assert_ne!(code, 0);
+    assert!(
+        stderr.contains("trust capability to_label does not match the requested transition"),
+        "stderr={stderr}"
+    );
 
     // Expired capability -> rejected
     let expired_cap = mint_trust_capability(
@@ -435,11 +510,8 @@ fn evidence_bundle_lifecycle_go_sealed_verification_and_tamper_rejection() {
     let (code, _, stderr) = env.run(&["evidence", "show", &bundle_id, "--json"], None);
     assert_ne!(code, 0, "tampered bundle must be rejected");
     assert!(
-        stderr.contains("MAC")
-            || stderr.contains("integrity")
-            || stderr.contains("tampered")
-            || stderr.contains("evidence show"),
-        "stderr={stderr}"
+        stderr.contains("evidence bundle authentication failed"),
+        "expected exact MAC auth failure, got stderr={stderr}"
     );
 }
 
@@ -635,7 +707,18 @@ fn doctor_passes_on_rust_and_go_archives_and_flags_failures() {
         );
     }
 
-    // 4b. Provenance backfill subcommand
+    // 4b. Provenance backfill subcommand: strip provenance from one row to exercise real backfill
+    {
+        let conn = Connection::open(env.db_path()).unwrap();
+        let target_id: String = conn
+            .query_row("select id from items order by id limit 1", [], |r| r.get(0))
+            .unwrap();
+        conn.execute(
+            "update items set metadata_json = '{}' where id = ?1",
+            [&target_id],
+        )
+        .unwrap();
+    }
     let (code, bf_out, stderr) = env.run(
         &[
             "doctor",
@@ -650,6 +733,14 @@ fn doctor_passes_on_rust_and_go_archives_and_flags_failures() {
     assert_eq!(code, 0, "stderr={stderr}");
     let bf: Value = serde_json::from_str(&bf_out).unwrap();
     assert_eq!(bf["ok"], true);
+    assert!(
+        bf["updated"].as_u64().unwrap_or(0) >= 1,
+        "expected backfill to update envelope-less item: {bf}"
+    );
+    assert!(
+        bf["events"].as_u64().unwrap_or(0) >= 1,
+        "expected backfill to append provenance event: {bf}"
+    );
 
     // 4c. Failing archive check: delete FTS rows -> archive_items_missing_fts fails, exit 1
     let conn = Connection::open(env.db_path()).unwrap();
@@ -730,4 +821,302 @@ fn evidence_sanitizer_strips_ineligible_bodies_and_non_allowlisted_fields() {
     );
     assert_eq!(results[0]["eligibility_status"], "ineligible");
     assert_eq!(results[0]["reason_code"], "trust_quarantined");
+
+    // Outbound bundle must strip internal/cache fields (`bundle_mac`, `query`, `filters`)
+    assert!(bundle.get("bundle_mac").is_none());
+    assert!(bundle.get("query").is_none());
+    assert!(bundle.get("filters").is_none());
+
+    // Eligible bundle must also strip `bundle_mac`/`query`/`filters` and gate `artifact.text`
+    let (code, eligible_no_art, stderr) = env.run(&["evidence", "quartz-needle", "--json"], None);
+    assert_eq!(code, 0, "stderr={stderr}");
+    let b_no_art: Value = serde_json::from_str(&eligible_no_art).unwrap();
+    assert!(b_no_art.get("bundle_mac").is_none());
+    assert!(b_no_art.get("query").is_none());
+    assert!(b_no_art.get("filters").is_none());
+    for item in b_no_art["results"].as_array().unwrap() {
+        assert!(item.get("metadata_json").is_none());
+        if let Some(arts) = item.get("artifacts").and_then(Value::as_array) {
+            for art in arts {
+                assert!(
+                    art.get("text").is_none(),
+                    "artifact.text must be omitted without --include-artifact-text: {art}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn doctor_archive_checks_fail_closed_on_sql_errors() {
+    let conn = Connection::open_in_memory().unwrap();
+    // Missing archive tables: every table-querying check must fail closed (ok: false)
+    let checks = archive_doctor_checks(&conn);
+    for name in [
+        "archive_orphan_events",
+        "archive_orphan_artifacts",
+        "archive_orphan_relations",
+        "archive_missing_relation_targets",
+        "archive_unresolved_relations",
+        "archive_items_missing_fts",
+        "archive_orphan_fts",
+        "archive_missing_scan_paths",
+    ] {
+        let chk = checks
+            .iter()
+            .find(|c| c.name == name)
+            .unwrap_or_else(|| panic!("missing check {name}"));
+        assert!(
+            !chk.ok,
+            "check {name} must fail closed on SQL error, got detail={}",
+            chk.detail
+        );
+    }
+}
+
+#[test]
+fn evidence_bundle_mac_escapes_html_and_line_separators_like_go() {
+    let key = [0x42u8; 32];
+    let mut tree = Map::new();
+    tree.insert("id".to_string(), json!("0123456789abcdef01234567"));
+    tree.insert("generated_at".to_string(), json!("2026-01-01T00:00:00Z"));
+    let mut filters = Map::new();
+    filters.insert("project".to_string(), json!("a<b&c>d\u{2028}e\u{2029}f"));
+    tree.insert("filters".to_string(), Value::Object(filters));
+    tree.insert("results".to_string(), json!([{"id": "item-1"}]));
+
+    let payload = evidence_bundle_auth_payload_from_tree(&tree).unwrap();
+    let got = compute_evidence_bundle_mac(&key, &payload);
+
+    let expected_json = r#"{"id":"0123456789abcdef01234567","generated_at":"2026-01-01T00:00:00Z","filters":{"project":"a\u003cb\u0026c\u003ed\u2028e\u2029f"},"item_ids":["item-1"]}"#;
+    let domain = format!(
+        "{}.evidence.bundle-mac.v1\0",
+        brigade_evidence::paths::LEGACY_ENGINE_SCHEME
+    );
+    let expected = hmac_sha256_hex(&key, &[domain.as_bytes(), expected_json.as_bytes()]);
+    assert_eq!(got, expected);
+}
+
+#[test]
+fn mcp_rejects_oversize_or_negative_content_length_and_omits_ineligible_show_item_body() {
+    // Negative Content-Length
+    let mut bad_neg = std::io::Cursor::new(b"Content-Length: -1\r\n\r\n{}".to_vec());
+    assert!(read_mcp_frame(&mut bad_neg, McpFraming::Unknown).is_err());
+
+    // Oversize Content-Length (> 8 MiB)
+    let mut bad_big = std::io::Cursor::new(b"Content-Length: 99999999\r\n\r\n{}".to_vec());
+    assert!(read_mcp_frame(&mut bad_big, McpFraming::Unknown).is_err());
+
+    // Ineligible item body must be omitted over MCP show_item
+    let env = IsolatedEnv::new();
+    let _ = env.init_and_import_fixture();
+    let conn = Connection::open(env.db_path()).unwrap();
+    let quarantined_id: String = conn
+        .query_row(
+            "select id from items where external_id = 'fixture:ineligible:1'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    drop(conn);
+
+    let req = json!({
+        "jsonrpc": "2.0",
+        "id": 42,
+        "method": "tools/call",
+        "params": {"name": "show_item", "arguments": {"id": quarantined_id}}
+    });
+    let input = format!("{}\n", serde_json::to_string(&req).unwrap());
+    let (code, stdout, stderr) = env.run(&["mcp"], Some(input.as_bytes()));
+    assert_eq!(code, 0, "stderr={stderr}");
+    let resp: Value = serde_json::from_str(stdout.trim()).unwrap();
+    let text = resp["result"]["content"][0]["text"].as_str().unwrap();
+    let item: Value = serde_json::from_str(text).unwrap();
+    assert!(
+        item.get("text").is_none() || item["text"].as_str().unwrap_or("").is_empty(),
+        "ineligible show_item over MCP must omit body text: {item}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn unix_mac_key_rejects_symlink_wrong_mode_wrong_size_and_symlink_data_dir() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let tmp = TempDir::new().unwrap();
+    let data_dir = tmp.path().join("data");
+    fs::create_dir_all(&data_dir).unwrap();
+    fs::set_permissions(&data_dir, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let paths = Paths {
+        data_dir: data_dir.to_string_lossy().into_owned(),
+        cache_dir: tmp.path().join("cache").to_string_lossy().into_owned(),
+        config_path: tmp
+            .path()
+            .join("config")
+            .join("config.json")
+            .to_string_lossy()
+            .into_owned(),
+        db_path: data_dir.join("evidence.db").to_string_lossy().into_owned(),
+        source: brigade_evidence::paths::PathSource::Canonical,
+        legacy_present: false,
+    };
+
+    // Wrong mode (0644)
+    let key_path = data_dir.join("evidence-bundle-mac.key");
+    fs::write(&key_path, [0x11u8; 32]).unwrap();
+    fs::set_permissions(&key_path, fs::Permissions::from_mode(0o644)).unwrap();
+    let err = load_or_create_evidence_bundle_mac_key(&paths).unwrap_err();
+    assert!(
+        err.to_string().contains("0600"),
+        "expected mode error, got: {err}"
+    );
+
+    // Wrong size (16 bytes)
+    fs::write(&key_path, [0x11u8; 16]).unwrap();
+    fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600)).unwrap();
+    let err = load_or_create_evidence_bundle_mac_key(&paths).unwrap_err();
+    assert!(
+        err.to_string().contains("32 bytes"),
+        "expected size error, got: {err}"
+    );
+
+    // Symlink key file
+    let decoy = tmp.path().join("decoy.key");
+    fs::write(&decoy, [0x22u8; 32]).unwrap();
+    fs::set_permissions(&decoy, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::remove_file(&key_path).unwrap();
+    symlink(&decoy, &key_path).unwrap();
+    let err = load_or_create_evidence_bundle_mac_key(&paths).unwrap_err();
+    assert!(
+        err.to_string().contains("symlink"),
+        "expected symlink error, got: {err}"
+    );
+
+    // Symlink data_dir must be rejected WITHOUT chmodding its target
+    let target_dir = tmp.path().join("target_dir");
+    fs::create_dir_all(&target_dir).unwrap();
+    fs::set_permissions(&target_dir, fs::Permissions::from_mode(0o755)).unwrap();
+    let link_dir = tmp.path().join("link_data_dir");
+    symlink(&target_dir, &link_dir).unwrap();
+    let sym_paths = Paths {
+        data_dir: link_dir.to_string_lossy().into_owned(),
+        ..paths
+    };
+    let err = load_or_create_evidence_bundle_mac_key(&sym_paths).unwrap_err();
+    assert!(
+        err.to_string().contains("symlink"),
+        "expected data_dir symlink error, got: {err}"
+    );
+    let target_mode = fs::metadata(&target_dir).unwrap().permissions().mode() & 0o777;
+    assert_eq!(
+        target_mode, 0o755,
+        "ensure_private_dir must not chmod symlink target"
+    );
+}
+
+#[test]
+fn review_trust_concurrent_updates_preserve_injection_clean_without_lost_update() {
+    use brigade_evidence::archive::open_migrated;
+    use brigade_evidence::trust::{
+        TrustReviewOpts, inspect_stored_item_injection_status, review_trust,
+    };
+
+    let env = IsolatedEnv::new();
+    let _ = env.init_and_import_fixture();
+    let conn = Connection::open(env.db_path()).unwrap();
+    let (item_id, meta_json): (String, String) = conn
+        .query_row(
+            "select id, metadata_json from items where external_id = 'fixture:ineligible:1'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    drop(conn);
+    let meta: Value = serde_json::from_str(&meta_json).unwrap();
+    let digest = meta["provenance"]["hashes"]["content"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let secret = [0x55u8; 32];
+    let cap_a = mint_trust_capability(
+        &secret,
+        &item_id,
+        &digest,
+        "reviewed",
+        true,
+        300,
+        4_102_444_500,
+        None,
+    )
+    .unwrap();
+    let cap_b = mint_trust_capability(
+        &secret,
+        &item_id,
+        &digest,
+        "verified",
+        false,
+        300,
+        4_102_444_500,
+        None,
+    )
+    .unwrap();
+
+    let db_path = env.db_path();
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+
+    let b1 = barrier.clone();
+    let p1 = db_path.clone();
+    let id1 = item_id.clone();
+    let d1 = digest.clone();
+    let t1 = std::thread::spawn(move || {
+        let mut conn = open_migrated(&p1).unwrap();
+        b1.wait();
+        review_trust(
+            &mut conn,
+            &id1,
+            &d1,
+            "reviewed",
+            "operator:t1",
+            Map::new(),
+            TrustReviewOpts {
+                mark_injection_clean: true,
+                capability: Some(cap_a),
+                capability_secret: secret.to_vec(),
+            },
+        )
+    });
+
+    let b2 = barrier;
+    let p2 = db_path.clone();
+    let id2 = item_id.clone();
+    let d2 = digest;
+    let t2 = std::thread::spawn(move || {
+        let mut conn = open_migrated(&p2).unwrap();
+        b2.wait();
+        review_trust(
+            &mut conn,
+            &id2,
+            &d2,
+            "verified",
+            "operator:t2",
+            Map::new(),
+            TrustReviewOpts {
+                mark_injection_clean: false,
+                capability: Some(cap_b),
+                capability_secret: secret.to_vec(),
+            },
+        )
+    });
+
+    t1.join().unwrap().unwrap();
+    t2.join().unwrap().unwrap();
+
+    let conn = Connection::open(&db_path).unwrap();
+    assert_eq!(
+        inspect_stored_item_injection_status(&conn, &item_id).as_deref(),
+        Some("clean"),
+        "concurrent trust review must never lose injection.status = clean"
+    );
 }

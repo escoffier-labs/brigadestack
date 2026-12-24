@@ -184,28 +184,56 @@ pub fn run_doctor(paths: &Paths, opts: DoctorOpts) -> DoctorReport {
 pub fn archive_doctor_checks(conn: &Connection) -> Vec<DoctorCheck> {
     let mut checks = Vec::new();
 
-    let quick_rows = query_single_string_col(conn, "pragma quick_check");
-    let quick_ok = quick_rows.len() == 1 && quick_rows[0] == "ok";
-    checks.push(DoctorCheck {
-        name: "archive_quick_check".to_string(),
-        ok: quick_ok,
-        detail: format!("rows={}", quick_rows.len()),
-    });
+    match query_single_string_col(conn, "pragma quick_check") {
+        Ok(quick_rows) => {
+            let quick_ok = quick_rows.len() == 1 && quick_rows[0] == "ok";
+            checks.push(DoctorCheck {
+                name: "archive_quick_check".to_string(),
+                ok: quick_ok,
+                detail: format!("rows={}", quick_rows.len()),
+            });
+        }
+        Err(err) => {
+            checks.push(DoctorCheck {
+                name: "archive_quick_check".to_string(),
+                ok: false,
+                detail: err.to_string(),
+            });
+        }
+    }
 
-    let fk_count = query_row_count(conn, "pragma foreign_key_check");
-    checks.push(DoctorCheck {
-        name: "archive_foreign_keys".to_string(),
-        ok: fk_count == 0,
-        detail: format!("violations={fk_count}"),
-    });
+    match query_row_count(conn, "pragma foreign_key_check") {
+        Ok(fk_count) => {
+            checks.push(DoctorCheck {
+                name: "archive_foreign_keys".to_string(),
+                ok: fk_count == 0,
+                detail: format!("violations={fk_count}"),
+            });
+        }
+        Err(err) => {
+            checks.push(DoctorCheck {
+                name: "archive_foreign_keys".to_string(),
+                ok: false,
+                detail: err.to_string(),
+            });
+        }
+    }
 
-    let mut check_count = |name: &str, sql: &str| {
-        let n = scalar_i64(conn, sql);
-        checks.push(DoctorCheck {
-            name: name.to_string(),
-            ok: n == 0,
-            detail: format!("count={n}"),
-        });
+    let mut check_count = |name: &str, sql: &str| match scalar_i64(conn, sql) {
+        Ok(n) => {
+            checks.push(DoctorCheck {
+                name: name.to_string(),
+                ok: n == 0,
+                detail: format!("count={n}"),
+            });
+        }
+        Err(err) => {
+            checks.push(DoctorCheck {
+                name: name.to_string(),
+                ok: false,
+                detail: err.to_string(),
+            });
+        }
     };
 
     check_count(
@@ -237,21 +265,26 @@ pub fn archive_doctor_checks(conn: &Connection) -> Vec<DoctorCheck> {
         "select count(*) from item_fts f where not exists(select 1 from items i where i.id = f.item_id)",
     );
 
-    let mut missing_scans = 0usize;
-    if let Ok(mut stmt) = conn.prepare("select path from source_scans order by path") {
-        if let Ok(rows) = stmt.query_map([], |row| row.get::<_, String>(0)) {
-            for path in rows.flatten() {
-                if !path.is_empty() && fs::metadata(&path).is_err() {
-                    missing_scans += 1;
-                }
-            }
+    match query_single_string_col(conn, "select path from source_scans order by path") {
+        Ok(paths) => {
+            let missing_scans = paths
+                .into_iter()
+                .filter(|path| !path.is_empty() && fs::metadata(path).is_err())
+                .count();
+            checks.push(DoctorCheck {
+                name: "archive_missing_scan_paths".to_string(),
+                ok: missing_scans == 0,
+                detail: format!("count={missing_scans}"),
+            });
+        }
+        Err(err) => {
+            checks.push(DoctorCheck {
+                name: "archive_missing_scan_paths".to_string(),
+                ok: false,
+                detail: err.to_string(),
+            });
         }
     }
-    checks.push(DoctorCheck {
-        name: "archive_missing_scan_paths".to_string(),
-        ok: missing_scans == 0,
-        detail: format!("count={missing_scans}"),
-    });
 
     checks
 }
@@ -312,6 +345,9 @@ fn hint_crawler(binary: &str) -> String {
 fn look_path(binary: &str) -> Option<String> {
     let path_var = env::var_os("PATH")?;
     for dir in env::split_paths(&path_var) {
+        if dir.as_os_str().is_empty() {
+            continue;
+        }
         let candidate = dir.join(binary);
         if is_executable(&candidate) {
             return Some(candidate.to_string_lossy().into_owned());
@@ -340,31 +376,26 @@ fn is_executable(path: &Path) -> bool {
     fs::metadata(path).map(|m| m.is_file()).unwrap_or(false)
 }
 
-fn scalar_i64(conn: &Connection, sql: &str) -> i64 {
+fn scalar_i64(conn: &Connection, sql: &str) -> Result<i64, rusqlite::Error> {
     conn.query_row(sql, [], |row| row.get::<_, i64>(0))
-        .unwrap_or(0)
 }
 
-fn query_single_string_col(conn: &Connection, sql: &str) -> Vec<String> {
+fn query_single_string_col(conn: &Connection, sql: &str) -> Result<Vec<String>, rusqlite::Error> {
+    let mut stmt = conn.prepare(sql)?;
+    let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
     let mut out = Vec::new();
-    if let Ok(mut stmt) = conn.prepare(sql) {
-        if let Ok(rows) = stmt.query_map([], |row| row.get::<_, String>(0)) {
-            for v in rows.flatten() {
-                out.push(v);
-            }
-        }
+    for row in rows {
+        out.push(row?);
     }
-    out
+    Ok(out)
 }
 
-fn query_row_count(conn: &Connection, sql: &str) -> usize {
+fn query_row_count(conn: &Connection, sql: &str) -> Result<usize, rusqlite::Error> {
+    let mut stmt = conn.prepare(sql)?;
+    let mut rows = stmt.query([])?;
     let mut count = 0usize;
-    if let Ok(mut stmt) = conn.prepare(sql) {
-        if let Ok(mut rows) = stmt.query([]) {
-            while let Ok(Some(_)) = rows.next() {
-                count += 1;
-            }
-        }
+    while rows.next()?.is_some() {
+        count += 1;
     }
-    count
+    Ok(count)
 }

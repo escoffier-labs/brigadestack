@@ -208,11 +208,11 @@ fn write_command_help<W: Write>(out: &mut W, cmd: &str) {
         ),
         "mcp" => (
             "mcp".to_string(),
-            "Run the read-only stdio JSON-RPC MCP server.",
+            "Run the stdio JSON-RPC MCP server (read-only search/show/list_sources plus evidence bundle tools).",
         ),
         "doctor" => (
             "doctor [--json] [--mcp] [--archive] | doctor provenance backfill [--json] [--batch N] [--after ID]".to_string(),
-            "Run archive, permissions, FTS, wrapper tool, and MCP health checks.",
+            "Open/migrate archive as needed and run archive, permissions, FTS, wrapper tool, and MCP health checks.",
         ),
         "trust" => (
             "trust review --item ID --content-hash DIGEST [--to-label reviewed|verified] [--mark-injection-clean] [--operator-command CMD] [--capability JSON] [--json]".to_string(),
@@ -1163,7 +1163,7 @@ fn cmd_trust<WOut: Write, WErr: Write>(args: &[String], out: &mut WOut, errw: &m
         return fatalf(
             errw,
             format!(
-                "usage: {COMPONENT_NAME} trust review --item ID --content-hash DIGEST [--to-label reviewed] [--mark-injection-clean] [--operator-command CMD] [--capability JSON] [--json]"
+                "usage: {COMPONENT_NAME} trust review --item ID --content-hash DIGEST [--to-label reviewed|verified] [--mark-injection-clean] [--operator-command CMD] [--capability JSON] [--json]"
             ),
         );
     }
@@ -1172,7 +1172,7 @@ fn cmd_trust<WOut: Write, WErr: Write>(args: &[String], out: &mut WOut, errw: &m
         _ => fatalf(
             errw,
             format!(
-                "usage: {COMPONENT_NAME} trust review --item ID --content-hash DIGEST [--to-label reviewed] [--mark-injection-clean] [--operator-command CMD] [--capability JSON] [--json]"
+                "usage: {COMPONENT_NAME} trust review --item ID --content-hash DIGEST [--to-label reviewed|verified] [--mark-injection-clean] [--operator-command CMD] [--capability JSON] [--json]"
             ),
         ),
     }
@@ -1186,7 +1186,7 @@ fn cmd_trust_review<WOut: Write, WErr: Write>(
     if wants_help(args) {
         let _ = writeln!(
             out,
-            "usage: {COMPONENT_NAME} trust review --item ID --content-hash DIGEST [--to-label reviewed] [--mark-injection-clean] [--operator-command CMD] [--capability JSON] [--json]"
+            "usage: {COMPONENT_NAME} trust review --item ID --content-hash DIGEST [--to-label reviewed|verified] [--mark-injection-clean] [--operator-command CMD] [--capability JSON] [--json]"
         );
         return EXIT_OK;
     }
@@ -1210,7 +1210,7 @@ fn cmd_trust_review<WOut: Write, WErr: Write>(
         return fatalf(
             errw,
             format!(
-                "usage: {COMPONENT_NAME} trust review --item ID --content-hash DIGEST [--to-label reviewed] [--mark-injection-clean] [--operator-command CMD] [--capability JSON] [--json]"
+                "usage: {COMPONENT_NAME} trust review --item ID --content-hash DIGEST [--to-label reviewed|verified] [--mark-injection-clean] [--operator-command CMD] [--capability JSON] [--json]"
             ),
         );
     }

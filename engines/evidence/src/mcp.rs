@@ -450,63 +450,59 @@ fn code_reference_argument(
 }
 
 /// Discovers local source candidates without reading transcript content,
-/// matching Go `discoverSources()`.
+/// matching Go `discoverSources()`. When `HOME` is empty/unset, home-relative
+/// roots are left empty rather than resolved against the current working directory.
 pub fn discover_sources() -> Vec<Value> {
-    let home = env::var("HOME").unwrap_or_default();
-    let home_path = Path::new(&home);
+    let home = env::var("HOME").ok().filter(|s| !s.is_empty());
+    let join_home = |parts: &[&str]| -> PathBuf {
+        let Some(ref h) = home else {
+            return PathBuf::new();
+        };
+        let mut p = PathBuf::from(h);
+        for part in parts {
+            p.push(part);
+        }
+        p
+    };
     let xdg_config = env::var("XDG_CONFIG_HOME")
         .ok()
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
-        .unwrap_or_else(|| home_path.join(".config"));
+        .unwrap_or_else(|| join_home(&[".config"]));
+    let cursor_root = if xdg_config.as_os_str().is_empty() {
+        PathBuf::new()
+    } else {
+        xdg_config.join("Cursor").join("User")
+    };
 
     let candidates: [(&str, PathBuf, &str); 9] = [
-        (
-            "codex",
-            home_path.join(".codex").join("sessions"),
-            "native-jsonl",
-        ),
+        ("codex", join_home(&[".codex", "sessions"]), "native-jsonl"),
         (
             "openclaw",
-            home_path.join(".openclaw").join("agents"),
+            join_home(&[".openclaw", "agents"]),
             "native-jsonl",
         ),
         (
             "claude",
-            home_path.join(".claude").join("projects"),
+            join_home(&[".claude", "projects"]),
             "native-jsonl",
         ),
         (
             "pi",
-            home_path.join(".pi").join("agent").join("sessions"),
+            join_home(&[".pi", "agent", "sessions"]),
             "native-jsonl",
         ),
-        (
-            "hermes",
-            home_path.join(".hermes").join("sessions"),
-            "native-json",
-        ),
+        ("hermes", join_home(&[".hermes", "sessions"]), "native-json"),
         (
             "opencode",
-            home_path.join(".local").join("share").join("opencode"),
+            join_home(&[".local", "share", "opencode"]),
             "native-json",
         ),
-        (
-            "cursor",
-            xdg_config.join("Cursor").join("User"),
-            "native-cursor",
-        ),
-        (
-            "grok",
-            home_path.join(".grok").join("sessions"),
-            "native-jsonl",
-        ),
+        ("cursor", cursor_root, "native-cursor"),
+        ("grok", join_home(&[".grok", "sessions"]), "native-jsonl"),
         (
             "antigravity",
-            home_path
-                .join(".gemini")
-                .join("antigravity-cli")
-                .join("brain"),
+            join_home(&[".gemini", "antigravity-cli", "brain"]),
             "native-jsonl",
         ),
     ];

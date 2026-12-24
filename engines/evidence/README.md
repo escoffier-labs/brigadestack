@@ -25,8 +25,9 @@ crawlers, HTTP server, and maintenance workflows until cutover (S5).
   `used_capabilities` replay protection), `evidence` bundles (`evidence`,
   `evidence show`, `evidence list`, outbound allowlist sanitizer, bidirectional
   Go↔Rust HMAC cache auth), `mcp` stdio server (newline & `Content-Length`
-  framing, 5 read-only tools), and `doctor` (`--json`, `--mcp`, `--archive`,
-  `doctor provenance backfill`).
+  framing, 5 tools: read-only `search_evidence`/`show_item`/`list_sources` plus
+  bundle-cache `create_evidence_bundle`/`show_evidence_bundle`), and `doctor`
+  (`--json`, `--mcp`, `--archive`, `doctor provenance backfill`).
 - **S4:** Retention, compaction, and archive maintenance.
 - **S5:** Cutover and retirement of the Go engine and legacy crawlers.
 
@@ -64,8 +65,8 @@ automatic schema v1->v5 migration (refusing `user_version > 5`).
 | `evidence <query>` | `[--json] [--markdown] [--include-related] [--include-artifact-text] [--limit N] [--source KIND] [--project NAME] [--from DATE] [--to DATE] [--code-reference REF]` | Builds search-backed evidence bundle, applies strict outbound allowlist sanitization (ineligible items reduced to metadata-only stubs), seals cache file with HMAC-SHA256 (`evidence-bundle-mac.key`, mode `0600`), and outputs JSON or Markdown |
 | `evidence show <id>` | `[--json] [--markdown]` | Verifies cached bundle HMAC-SHA256 (compatible with Go-sealed bundles; rejects tampered bundles), regenerates from current archive state, and renders JSON or Markdown |
 | `evidence list` | `[--json]` | Lists authenticated cached bundles (skipping invalid/tampered files) in JSON or text |
-| `mcp` | — | Stdio JSON-RPC 2.0 server supporting auto-detected newline-delimited and `Content-Length` framing with 5 tools: `search_evidence`, `show_item`, `create_evidence_bundle`, `show_evidence_bundle`, and `list_sources` |
-| `doctor` | `[--json] [--mcp] [--archive]` | Checks paths, schema v5, FTS5, private runtime directory permissions, wrapper tool discovery, optional SQLite/FTS/relation archive integrity (`--archive`), memory projection health, and optional MCP initialize/tools checks (`--mcp`); exits `1` on failure |
+| `mcp` | — | Stdio JSON-RPC 2.0 server supporting auto-detected newline-delimited and `Content-Length` framing with 5 tools: read-only `search_evidence`, `show_item`, and `list_sources`, plus `create_evidence_bundle` and `show_evidence_bundle` (which open/migrate the archive, manage the bundle cache & MAC key, and may log integrity-mismatch provenance events) |
+| `doctor` | `[--json] [--mcp] [--archive]` | Opens/migrates the archive if needed, then checks paths, schema v5, FTS5, private runtime directory permissions, wrapper tool discovery, optional SQLite/FTS/relation archive integrity (`--archive`), memory projection health, and optional MCP initialize/tools checks (`--mcp`); exits `1` on failure |
 | `doctor provenance backfill` | `[--json] [--batch N] [--after ID]` | Batched provenance envelope backfill for legacy items |
 
 ### Path resolution

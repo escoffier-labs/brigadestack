@@ -7,7 +7,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::EvidenceError;
-use crate::archive::{chmod_private_file, ensure_private_parent};
+use crate::archive::ensure_private_parent;
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -188,10 +188,19 @@ pub fn write_private_file_atomic(path: &Path, data: &[u8]) -> Result<(), Evidenc
     let cleanup = |p: &Path| {
         let _ = fs::remove_file(p);
     };
-    if let Err(err) = chmod_private_file(&temp_path) {
-        drop(file);
-        cleanup(&temp_path);
-        return Err(err);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Err(err) = file.set_permissions(fs::Permissions::from_mode(
+            crate::archive::PRIVATE_FILE_MODE,
+        )) {
+            drop(file);
+            cleanup(&temp_path);
+            return Err(EvidenceError::Archive(format!(
+                "fchmod temp file {}: {err}",
+                temp_path.display()
+            )));
+        }
     }
     if let Err(err) = file.write_all(data) {
         drop(file);
@@ -236,11 +245,17 @@ pub fn read_all_bounded<R: Read>(reader: R, limit: usize) -> Result<Vec<u8>, Evi
     Ok(buf)
 }
 
-/// Reads `path` after checking its size against `limit` bytes.
+/// Reads `path` after rejecting symlinks / non-regular files and checking its size against `limit` bytes.
 pub fn read_file_bounded(path: &Path, limit: u64) -> Result<Vec<u8>, EvidenceError> {
-    let meta = fs::metadata(path)
+    let lmeta = fs::symlink_metadata(path)
         .map_err(|err| EvidenceError::Archive(format!("stat {}: {err}", path.display())))?;
-    if meta.len() > limit {
+    if lmeta.file_type().is_symlink() || !lmeta.is_file() {
+        return Err(EvidenceError::InvalidInput(format!(
+            "{} must be a regular file",
+            path.display()
+        )));
+    }
+    if lmeta.len() > limit {
         return Err(EvidenceError::InvalidInput(format!(
             "{} exceeds the {limit} byte read limit",
             path.display()
@@ -248,6 +263,21 @@ pub fn read_file_bounded(path: &Path, limit: u64) -> Result<Vec<u8>, EvidenceErr
     }
     let file = File::open(path)
         .map_err(|err| EvidenceError::Archive(format!("open {}: {err}", path.display())))?;
+    let fmeta = file
+        .metadata()
+        .map_err(|err| EvidenceError::Archive(format!("fstat {}: {err}", path.display())))?;
+    if !fmeta.is_file() {
+        return Err(EvidenceError::InvalidInput(format!(
+            "{} must be a regular file",
+            path.display()
+        )));
+    }
+    if fmeta.len() > limit {
+        return Err(EvidenceError::InvalidInput(format!(
+            "{} exceeds the {limit} byte read limit",
+            path.display()
+        )));
+    }
     read_all_bounded(file, limit as usize)
 }
 
@@ -260,6 +290,13 @@ pub fn random_bytes_32() -> Result<[u8; 32], EvidenceError> {
     f.read_exact(&mut key)
         .map_err(|err| EvidenceError::Archive(format!("read /dev/urandom: {err}")))?;
     Ok(key)
+}
+
+#[cfg(not(unix))]
+pub fn random_bytes_32() -> Result<[u8; 32], EvidenceError> {
+    Err(EvidenceError::Archive(
+        "OS CSPRNG random_bytes_32 is only supported on Unix".to_string(),
+    ))
 }
 
 #[cfg(test)]

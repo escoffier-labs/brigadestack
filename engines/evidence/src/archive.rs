@@ -18,13 +18,31 @@ pub const PRIVATE_DIR_MODE: u32 = 0o700;
 pub const PRIVATE_FILE_MODE: u32 = 0o600;
 
 /// Ensures `path` exists as a directory with private (`0o700` on Unix) permissions.
+/// Refuses symlinks so it never chmods a symlink target.
 pub fn ensure_private_dir(path: &Path) -> Result<(), EvidenceError> {
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return Err(EvidenceError::Archive(format!(
+                "refusing to use symlink as private directory {}",
+                path.display()
+            )));
+        }
+    }
     fs::create_dir_all(path).map_err(|err| {
         EvidenceError::Archive(format!("create directory {}: {err}", path.display()))
     })?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
+        let meta = fs::symlink_metadata(path).map_err(|err| {
+            EvidenceError::Archive(format!("stat directory {}: {err}", path.display()))
+        })?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(EvidenceError::Archive(format!(
+                "refusing to chmod non-directory or symlink {}",
+                path.display()
+            )));
+        }
         fs::set_permissions(path, fs::Permissions::from_mode(PRIVATE_DIR_MODE)).map_err(|err| {
             EvidenceError::Archive(format!("chmod directory {}: {err}", path.display()))
         })?;

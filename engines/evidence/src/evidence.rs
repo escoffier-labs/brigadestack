@@ -1005,21 +1005,83 @@ fn mac_key_error(reason: impl std::fmt::Display) -> EvidenceError {
     EvidenceError::Archive(format!("evidence bundle MAC key rejected: {reason}"))
 }
 
-#[cfg(unix)]
+#[cfg(any(
+    all(
+        target_os = "linux",
+        any(
+            target_arch = "x86",
+            target_arch = "x86_64",
+            target_arch = "arm",
+            target_arch = "aarch64",
+            target_arch = "riscv32",
+            target_arch = "riscv64",
+            target_arch = "loongarch64"
+        )
+    ),
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd"
+))]
 pub fn load_or_create_evidence_bundle_mac_key(paths: &Paths) -> Result<[u8; 32], EvidenceError> {
     let data_dir = Path::new(&paths.data_dir);
+    if let Ok(meta) = fs::symlink_metadata(data_dir) {
+        if meta.file_type().is_symlink() {
+            return Err(mac_key_error(format!(
+                "refusing to use data directory for key storage: data directory {} refused (symlink or not a directory)",
+                data_dir.display()
+            )));
+        }
+    }
     ensure_private_dir(data_dir)?;
     unix_key::load_or_create_key(data_dir)
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(
+    all(
+        target_os = "linux",
+        any(
+            target_arch = "x86",
+            target_arch = "x86_64",
+            target_arch = "arm",
+            target_arch = "aarch64",
+            target_arch = "riscv32",
+            target_arch = "riscv64",
+            target_arch = "loongarch64"
+        )
+    ),
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd"
+)))]
 pub fn load_or_create_evidence_bundle_mac_key(_paths: &Paths) -> Result<[u8; 32], EvidenceError> {
     Err(mac_key_error(
-        "key storage is not supported on this platform (no race-free no-follow open and no ownership check); refusing to seal or verify cached evidence bundles",
+        "key storage is not supported on this platform (no verified race-free no-follow open and ownership check); refusing to seal or verify cached evidence bundles",
     ))
 }
 
-#[cfg(unix)]
+#[cfg(any(
+    all(
+        target_os = "linux",
+        any(
+            target_arch = "x86",
+            target_arch = "x86_64",
+            target_arch = "arm",
+            target_arch = "aarch64",
+            target_arch = "riscv32",
+            target_arch = "riscv64",
+            target_arch = "loongarch64"
+        )
+    ),
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd"
+))]
 mod unix_key {
     use std::ffi::{CString, c_char, c_int};
     use std::fs::{File, Permissions};
@@ -1051,15 +1113,29 @@ mod unix_key {
     #[cfg(target_os = "linux")]
     const O_EXCL: c_int = 0o200;
     #[cfg(target_os = "linux")]
+    const O_NONBLOCK: c_int = 0o4000;
+    #[cfg(target_os = "linux")]
     const O_CLOEXEC: c_int = 0o2000000;
     #[cfg(all(
         target_os = "linux",
-        not(any(target_arch = "aarch64", target_arch = "arm"))
+        any(
+            target_arch = "x86",
+            target_arch = "x86_64",
+            target_arch = "riscv32",
+            target_arch = "riscv64",
+            target_arch = "loongarch64"
+        )
     ))]
     const O_DIRECTORY: c_int = 0o200000;
     #[cfg(all(
         target_os = "linux",
-        not(any(target_arch = "aarch64", target_arch = "arm"))
+        any(
+            target_arch = "x86",
+            target_arch = "x86_64",
+            target_arch = "riscv32",
+            target_arch = "riscv64",
+            target_arch = "loongarch64"
+        )
     ))]
     const O_NOFOLLOW: c_int = 0o400000;
     #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
@@ -1094,6 +1170,14 @@ mod unix_key {
         target_os = "openbsd",
         target_os = "netbsd"
     ))]
+    const O_NONBLOCK: c_int = 0x0004;
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd"
+    ))]
     const O_CREAT: c_int = 0x0200;
     #[cfg(any(
         target_os = "macos",
@@ -1113,12 +1197,18 @@ mod unix_key {
     const O_NOFOLLOW: c_int = 0x0100;
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     const O_DIRECTORY: c_int = 0x100000;
-    #[cfg(any(target_os = "freebsd", target_os = "openbsd", target_os = "netbsd"))]
+    #[cfg(any(target_os = "freebsd", target_os = "openbsd"))]
     const O_DIRECTORY: c_int = 0x20000;
+    #[cfg(target_os = "netbsd")]
+    const O_DIRECTORY: c_int = 0x00080000;
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     const O_CLOEXEC: c_int = 0x1000000;
-    #[cfg(any(target_os = "freebsd", target_os = "openbsd", target_os = "netbsd"))]
+    #[cfg(target_os = "freebsd")]
     const O_CLOEXEC: c_int = 0x100000;
+    #[cfg(target_os = "openbsd")]
+    const O_CLOEXEC: c_int = 0x10000;
+    #[cfg(target_os = "netbsd")]
+    const O_CLOEXEC: c_int = 0x00400000;
     #[cfg(any(
         target_os = "macos",
         target_os = "ios",
@@ -1135,6 +1225,36 @@ mod unix_key {
         target_os = "netbsd"
     ))]
     const ENOTDIR: i32 = 20;
+
+    // Compile-time sanity check that all open/openat flags are non-zero and pairwise disjoint.
+    const _: () = {
+        assert!(O_RDONLY == 0);
+        assert!(O_WRONLY != 0);
+        assert!(O_CREAT != 0);
+        assert!(O_EXCL != 0);
+        assert!(O_NONBLOCK != 0);
+        assert!(O_DIRECTORY != 0);
+        assert!(O_NOFOLLOW != 0);
+        assert!(O_CLOEXEC != 0);
+        let flags = [
+            O_WRONLY,
+            O_CREAT,
+            O_EXCL,
+            O_NONBLOCK,
+            O_DIRECTORY,
+            O_NOFOLLOW,
+            O_CLOEXEC,
+        ];
+        let mut i = 0;
+        while i < flags.len() {
+            let mut j = i + 1;
+            while j < flags.len() {
+                assert!((flags[i] & flags[j]) == 0);
+                j += 1;
+            }
+            i += 1;
+        }
+    };
 
     fn current_uid() -> u32 {
         // SAFETY: getuid is always safe to call.
@@ -1206,7 +1326,7 @@ mod unix_key {
             openat(
                 dfd.as_raw_fd(),
                 c_name.as_ptr(),
-                O_RDONLY | O_NOFOLLOW | O_CLOEXEC,
+                O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK,
                 0 as c_int,
             )
         };
