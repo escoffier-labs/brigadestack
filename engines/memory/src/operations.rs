@@ -4,7 +4,7 @@
 use crate::cards::discover;
 use crate::config::{CHECKS, config_or_default};
 use crate::frontmatter::Frontmatter;
-use crate::handoff::{SOURCES_REL, WRITER_INBOXES, ingest_runs_root};
+use crate::handoff::{SOURCES_REL, WRITER_INBOXES, ingest_runs_root, pending_handoff_paths};
 use crate::pytext::{Lit, Value as FmValue, py_lower};
 use crate::{Error, Result, fsio, pytime};
 use sha2::{Digest, Sha256};
@@ -1778,7 +1778,6 @@ pub fn topology_payload(target: &Path) -> Result<serde_json::Value> {
 
     // Active writer harnesses
     let (configured_harnesses, config_malformed) = load_configured_harnesses(&target);
-    let mut pending_total: usize = 0;
     for &(harness, inbox_rel) in &WRITER_INBOXES {
         let inbox_path = target.join(inbox_rel);
         let present = inbox_path.is_dir();
@@ -1792,7 +1791,6 @@ pub fn topology_payload(target: &Path) -> Result<serde_json::Value> {
         } else {
             0
         };
-        pending_total += pending;
         if configured_harnesses.contains(harness) || present || pending > 0 || processed > 0 {
             let harness_id = format!("harness:{harness}");
             let inbox_id = format!("inbox:{harness}");
@@ -2053,6 +2051,7 @@ pub fn topology_payload(target: &Path) -> Result<serde_json::Value> {
     ));
 
     // Health blocks
+    let pending_total = pending_handoff_paths(&target, None).len();
     let closeout_block = match closeout_obj {
         Some(obj) if !obj.is_empty() => serde_json::json!({
             "status": obj.get("status").and_then(|v| v.as_str()).unwrap_or("ok"),
