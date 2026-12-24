@@ -490,19 +490,20 @@ fn expand_tilde(path: &str, env: &impl Fn(&str) -> Option<String>) -> Option<Pat
 }
 
 fn default_user_home(env: &impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
-    if let Some(raw) = env("HOME")
-        .or_else(|| env("USERPROFILE"))
-        .filter(|value| !value.is_empty())
-    {
-        return Some(PathBuf::from(raw));
-    }
     #[cfg(unix)]
     {
-        passwd_home_dir()
+        match env("HOME") {
+            Some(raw) if raw.is_empty() => Some(PathBuf::from("/")),
+            Some(raw) => Some(PathBuf::from(raw)),
+            None => passwd_home_dir(),
+        }
     }
     #[cfg(not(unix))]
     {
-        None
+        env("HOME")
+            .or_else(|| env("USERPROFILE"))
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
     }
 }
 
@@ -968,6 +969,20 @@ mod tests {
         let tilde_override = |name: &str| (name == "BRIGADE_HOME").then(|| "~/.brigade-alt".into());
         assert_eq!(
             fleet_config_path_with(&tilde_override),
+            Some(expected_home.join(".brigade-alt").join("fleet.toml"))
+        );
+        let empty_home = |name: &str| (name == "HOME").then(String::new);
+        assert_eq!(
+            fleet_config_path_with(&empty_home),
+            Some(PathBuf::from("/.brigade/fleet.toml"))
+        );
+        let userprofile_only = |name: &str| match name {
+            "USERPROFILE" => Some("/tmp/ignored-userprofile".into()),
+            "BRIGADE_HOME" => Some("~/.brigade-alt".into()),
+            _ => None,
+        };
+        assert_eq!(
+            fleet_config_path_with(&userprofile_only),
             Some(expected_home.join(".brigade-alt").join("fleet.toml"))
         );
     }
