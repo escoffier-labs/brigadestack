@@ -1,1 +1,0 @@
-- Allow a pull request to append a `### Contributors` avatar block to the end of an already released changelog section without editing anything else.

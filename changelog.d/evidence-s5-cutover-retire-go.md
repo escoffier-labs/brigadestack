@@ -1,3 +1,0 @@
-- Cut over release publishing and CI evidence builds from Go to the Rust `engines/evidence` crate (`brigade-evidence` and `sessionfind` binaries, preserving existing component IDs and asset names).
-- Ported `sessions list`, `sessions search`, and the `sessionfind` CLI shim to Rust with schema v5 compatibility and provenance/integrity eligibility gating.
-- Retired and removed the Go `engines/evidence-ledger` tree, moved `station.json` to `engines/evidence/station.json`, and updated the managed station snapshot and frozen identifier pins.

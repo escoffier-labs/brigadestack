@@ -489,6 +489,7 @@ def default_static_dag_nodes(
             input_paths=(
                 "scripts/version_sync.py",
                 "pyproject.toml",
+                "distribution/brigade-cli/pypi/pyproject.toml",
                 "src/brigade/__init__.py",
                 "src/brigade/templates/**/*.json",
                 "mcp-registry/*/server.json",

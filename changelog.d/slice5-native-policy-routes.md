@@ -1,1 +1,0 @@
-- Add opt-in native Rust handlers for `GET /policy`, `GET /policy/status` and `GET /policy/inventory` behind `--route-mode policy=native`, preserving Python response bytes, auth and query validation while keeping the default on the Python upstream.

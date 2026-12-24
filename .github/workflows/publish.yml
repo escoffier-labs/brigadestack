@@ -42,6 +42,9 @@ jobs:
           expected = sys.argv[1]
           versions = {
               "pyproject.toml": tomllib.loads(pathlib.Path("pyproject.toml").read_text())["project"]["version"],
+              "distribution/brigade-cli/pypi/pyproject.toml": tomllib.loads(
+                  pathlib.Path("distribution/brigade-cli/pypi/pyproject.toml").read_text()
+              )["project"]["version"],
               "src/brigade/__init__.py": re.search(
                   r'__version__ = "([^"]+)"', pathlib.Path("src/brigade/__init__.py").read_text()
               ).group(1),
@@ -362,7 +365,7 @@ jobs:
         run: |
           VERSION="${TAG#v}"
           python3 -I scripts/publish_github_release.py \
-            "Python package: brigadestack==${VERSION} (brigade-cli==${VERSION} is the same code under the old name)"
+            "Python package: brigadestack==${VERSION} (brigade-cli==${VERSION} is the final migration stub; run pipx uninstall brigade-cli then pipx install brigadestack)"
 
   release-asset-gate:
     needs: create-release
@@ -403,10 +406,8 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
-    # Job outputs cannot be changed by later jobs. Downstream jobs address the artifact by this ID and
-    # the publish job verifies every file against this manifest, because check-cli-upgrade runs code
-    # from a PyPI release that inherits the runner's artifact credentials and could replace a
-    # same-named artifact.
+    # Job outputs cannot be changed by later jobs. The publish job addresses the artifact by this ID
+    # and verifies every file against this manifest before uploading to PyPI.
     outputs:
       artifact-id: ${{ steps.upload.outputs.artifact-id }}
       artifact-digest: ${{ steps.upload.outputs.artifact-digest }}
@@ -428,13 +429,8 @@ jobs:
         run: python -m pip install --upgrade pip build
       - name: Build sdist + wheel
         run: python -m build --outdir dist
-      - name: Build brigade-cli sdist + wheel from the same tree
-        # Through 0.33 brigade-cli is a full build of this source under the old name, so an
-        # in-place `pipx upgrade brigade-cli` keeps working. The temporary copy differs only in
-        # the distribution name, console scripts and long description; the checkout is untouched.
-        run: |
-          python scripts/stamp_brigade_cli.py "$RUNNER_TEMP/brigade-cli-src"
-          python -m build --outdir dist "$RUNNER_TEMP/brigade-cli-src"
+      - name: Build brigade-cli stub sdist + wheel
+        run: python -m build --outdir dist distribution/brigade-cli/pypi
       - name: Check both distributions share the release version
         env:
           TAG: ${{ github.ref_name }}
@@ -470,33 +466,10 @@ jobs:
           path: dist/
           if-no-files-found: error
 
-  check-cli-upgrade:
-    # Installs the previous brigade-cli release from PyPI and runs its code, so this job holds no
-    # id-token and no environment. It checks the exact dist/ the publish job uploads.
-    needs: build-python-dist
-    if: github.ref_type == 'tag' && startsWith(github.ref_name, 'v')
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          artifact-ids: ${{ needs.build-python-dist.outputs.artifact-id }}
-          merge-multiple: true
-          path: dist
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
-        with:
-          python-version: '3.12'
-      - name: Check an installed brigade-cli upgrades in place to the built wheel
-        env:
-          TAG: ${{ github.ref_name }}
-        run: python scripts/check_cli_upgrade.py --dist dist --version "${TAG#v}"
-
   build-and-publish:
-    # Only uploads the dist/ that build-python-dist built and check-cli-upgrade checked. PyPI trusted
-    # publishing matches the workflow file and the environment, not the job name.
-    needs: [build-python-dist, check-cli-upgrade]
+    # Only uploads the dist/ that build-python-dist built. PyPI trusted publishing matches the
+    # workflow file and the environment, not the job name.
+    needs: build-python-dist
     if: github.ref_type == 'tag' && startsWith(github.ref_name, 'v')
     runs-on: ubuntu-latest
     environment: pypi

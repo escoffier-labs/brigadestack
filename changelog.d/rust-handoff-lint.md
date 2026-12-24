@@ -1,1 +1,0 @@
-- Port prompt-injection heuristics from `src/brigade/untrusted.py` into `brigade-memory::untrusted` (`scan_handoff_injection_heuristics`, `scan_untrusted`, `fold_whitespace`) and wire read-only `brigade handoff lint` in `brigade-cli` (`[paths...]`, `--target`/`-t`, `--workspace`, `--json`, `--strict`), keeping `--content-guard` on the explicit `NotPorted` exit-3 path.

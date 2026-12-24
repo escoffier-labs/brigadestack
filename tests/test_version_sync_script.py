@@ -26,9 +26,12 @@ def test_version_sync_checks_component_manifest_brigade_version(tmp_path):
     repo = tmp_path / "repo"
     init_dir = repo / "src/brigade"
     manifest_dir = repo / "src/brigade/templates/components"
+    stub_dir = repo / "distribution/brigade-cli/pypi"
     init_dir.mkdir(parents=True)
     manifest_dir.mkdir(parents=True)
+    stub_dir.mkdir(parents=True)
     (repo / "pyproject.toml").write_text('[project]\nversion = "1.0.0"\n')
+    (stub_dir / "pyproject.toml").write_text('[project]\nname = "brigade-cli"\nversion = "1.0.0"\n')
     (init_dir / "__init__.py").write_text('__version__ = "1.0.0"\n')
     manifest_rel = "src/brigade/templates/components/manifest-v1.json"
     manifest_path = repo / manifest_rel
@@ -52,8 +55,12 @@ def test_version_sync_checks_component_manifest_brigade_version(tmp_path):
 def test_version_sync_checks_and_rewrites_mcp_server_manifests(tmp_path, capsys):
     repo = tmp_path / "repo"
     (repo / "src/brigade/templates/components").mkdir(parents=True)
+    (repo / "distribution/brigade-cli/pypi").mkdir(parents=True)
     (repo / "mcp-registry/memory").mkdir(parents=True)
     (repo / "pyproject.toml").write_text('[project]\nversion = "1.0.0"\n')
+    (repo / "distribution/brigade-cli/pypi/pyproject.toml").write_text(
+        '[project]\nname = "brigade-cli"\nversion = "1.0.0"\n'
+    )
     (repo / "src/brigade/__init__.py").write_text('__version__ = "1.0.0"\n')
     (repo / "src/brigade/templates/components/manifest-v1.json").write_text('{"brigade_version": "1.0.0"}\n')
     server = repo / "mcp-registry/memory/server.json"
@@ -68,14 +75,14 @@ def test_version_sync_checks_and_rewrites_mcp_server_manifests(tmp_path, capsys)
     assert server.read_text().count('"version": "1.0.0"') == 2
 
 
-def test_shipped_version_sync_has_no_separate_brigade_cli_location():
+def test_shipped_version_sync_tracks_brigade_cli_stub_and_skips_npm_compat():
     spec = importlib.util.spec_from_file_location("version_sync_shipped", ROOT / "scripts/version_sync.py")
     assert spec and spec.loader
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     paths = {path for path, _pattern in module._locations()}
-    # brigade-cli is stamped from the root tree at release time, so it has no version to sync.
-    assert not any(path.startswith("distribution/brigade-cli/") for path in paths)
+    # The final brigade-cli migration stub has its own pyproject.toml kept in sync with root.
+    assert "distribution/brigade-cli/pypi/pyproject.toml" in paths
     # The npm compatibility package follows npm/feasibility/runtime.json, not pyproject.toml.
     assert not any(path.startswith("distribution/escoffier-labs-brigade/") for path in paths)
     assert module.check(module._expected()) == 0

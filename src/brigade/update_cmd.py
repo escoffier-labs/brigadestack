@@ -44,9 +44,8 @@ _RELEASE_REPOSITORIES = (REPOSITORY, RENAMED_REPOSITORY)
 STATE_SCHEMA_VERSION = 1
 MANIFEST_ASSET = "component-manifest-v1.json"
 PYPI_PROJECT = "brigadestack"
-# The pre-0.32 package name. Through 0.37.0 it stays published as a full build of the same
-# source at the same version, so a pipx app installed under this name keeps upgrading
-# under it instead of gaining a second app that shadows `brigade`.
+# The pre-0.32 package name. From 0.38.0 it is published as the final migration stub with no
+# brigadestack dependency; `brigade update` moves existing installs to `brigadestack`.
 LEGACY_PYPI_PROJECT = "brigade-cli"
 PYPI_PROJECT_JSON_URL = f"https://pypi.org/pypi/{PYPI_PROJECT}/json"
 BETA_PREVIEW_BASE = "0.33.0"

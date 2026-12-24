@@ -1,3 +1,0 @@
-- Rust CLI (`brigade-cli`): port `brigade status` (`--target`/`-t`, `--json`) with read-only station health aggregation and work-mode summary.
-- Rust CLI (`brigade-cli`): port `brigade receipts verify` (receipt/log digests, optional HMAC-SHA256 signature verification, outcome ledger chain checks) and `brigade receipts export evidence` (canonical adapter JSONL, cursor idempotence, fail-closed malformed receipt handling, optional `--import`).
-- Rust CLI (`brigade-cli`): extend `brigade outcome` with `doctor` (receipts, completed ledger diagnosis, status projection drift), `capture` (verify/run receipt attribution to `memory/outcome/records.jsonl`), and `score` (deduplicated Wilson lower-bound scoring).

@@ -1,1 +1,0 @@
-- Add `brigade-verify serve`, a read-only shadow daemon holding a stat-cached workspace snapshot and answering plan, evaluate, status, and receipt queries over loopback TCP or stdio, with incremental refresh deltas, idle timeout, and clean shutdown.

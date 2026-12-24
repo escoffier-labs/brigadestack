@@ -1,1 +1,0 @@
-- The GitHub webhook relay worker, the npm compatibility launcher, and the OpenClaw brief hook are now strict TypeScript sources. Their shipped entry points and runtime behavior are unchanged.

@@ -1,1 +1,0 @@
-- The native hub now parses `[memory]` from `hub.toml` in Rust instead of spawning `python3`, so memory configuration parsing no longer needs a Python interpreter.

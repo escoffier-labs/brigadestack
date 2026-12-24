@@ -1,2 +1,0 @@
-- Export additive per-nodeid `static_edges`, `file_level_fallbacks`, and `gaps` from `brigade-code-graph affected --json` while keeping `affected_tests[].file_path` backward compatible.
-- Update `brigade-verify` planner (`engines/verify/src/planner.rs`) to select exact test nodeids when per-nodeid static edges are present and mapped, failing closed to file-level selection with `Plan.gaps` when edges are absent, truncated, malformed, unsupported, or unmapped.
