@@ -20,7 +20,7 @@ ROOT = Path(__file__).resolve().parent.parent
 ENGINE = ROOT / "engines/brigade-guard"
 WORKFLOW = ROOT / ".github/workflows/guard-native.yml"
 BENCHMARK = ROOT / "scripts/benchmark-guard-native.py"
-BINARY = ENGINE / "target/release/brigade-guard"
+BINARY = ROOT / "target/release/brigade-guard"
 
 
 def _read(path: Path) -> str:
@@ -102,3 +102,12 @@ def test_benchmark_smoke_runs_all_backends_and_records_the_engine(tmp_path):
     }
     assert all(r["run"] == 1 and r["seconds"] > 0 for r in runs)
     assert result.stdout.count("\n") == len(records)
+
+
+def test_guard_native_scripts_default_to_workspace_target_binary():
+    verify_script = _read(ROOT / "scripts/verify-guard-native")
+    benchmark_script = _read(BENCHMARK)
+    assert "engines/brigade-guard/target/release/brigade-guard" not in verify_script
+    assert "engines/brigade-guard/target/release/brigade-guard" not in benchmark_script
+    assert "$PWD/target/release/brigade-guard" in verify_script
+    assert 'ROOT / "target/release/brigade-guard"' in benchmark_script

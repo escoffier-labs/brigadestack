@@ -1,7 +1,7 @@
 #!/bin/bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
-export BRIGADE_GUARD_BIN="${BRIGADE_GUARD_BIN:-$PWD/engines/brigade-guard/target/release/brigade-guard}"
+export BRIGADE_GUARD_BIN="${BRIGADE_GUARD_BIN:-$PWD/target/release/brigade-guard}"
 test -x "$BRIGADE_GUARD_BIN"
 export BRIGADE_GUARD_BACKEND=python
 .venv/bin/pytest -q tests/test_verify_brigade_guard_parity.py
