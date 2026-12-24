@@ -1640,7 +1640,19 @@ fn single_repo_export_status(
     }
 }
 
-fn import_evidence_file(path: &Path, strict: bool) -> Result<(u64, u64), String> {
+fn parse_known_flag(val: &Value) -> Option<(bool, String)> {
+    match val {
+        Value::Bool(b) => Some((*b, b.to_string())),
+        Value::Number(n) => match n.as_u64() {
+            Some(0) => Some((false, "0".to_string())),
+            Some(1) => Some((true, "1".to_string())),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn import_evidence_file(path: &Path, strict: bool) -> Result<(u64, String), String> {
     let bin =
         resolve_engine_bin("brigade-evidence", "BRIGADE_EVIDENCE_BIN", &[]).map_err(|_| {
             let prefix = if strict { "error" } else { "warning" };
@@ -1693,18 +1705,55 @@ fn import_evidence_file(path: &Path, strict: bool) -> Result<(u64, u64), String>
             path.display()
         )
     })?;
-    let inserted = parsed.get("inserted_items").and_then(Value::as_u64);
-    let known = parsed.get("already_known").and_then(Value::as_u64);
-    match (inserted, known) {
-        (Some(i), Some(k)) => Ok((i, k)),
-        _ => {
-            let prefix = if strict { "error" } else { "warning" };
-            Err(format!(
-                "{prefix}: evidence import failed; export kept at {}: missing import acknowledgement counts",
-                path.display()
-            ))
+    let prefix = if strict { "error" } else { "warning" };
+    let Some(obj) = parsed.as_object() else {
+        return Err(format!(
+            "{prefix}: evidence import failed; export kept at {}: import summary must be an object",
+            path.display()
+        ));
+    };
+    let inserted = obj
+        .get("inserted_items")
+        .or_else(|| obj.get("inserted"))
+        .and_then(Value::as_u64);
+    let known = obj
+        .get("already_known")
+        .or_else(|| obj.get("known_items"))
+        .and_then(parse_known_flag);
+
+    let (Some(inserted), Some((known_bool, known_display))) = (inserted, known) else {
+        return Err(format!(
+            "{prefix}: evidence import failed; export kept at {}: missing import acknowledgement counts",
+            path.display()
+        ));
+    };
+    for field in ["inserted_items", "inserted"] {
+        if let Some(v) = obj.get(field) {
+            if v.as_u64() != Some(inserted) {
+                return Err(format!(
+                    "{prefix}: evidence import failed; export kept at {}: inconsistent inserted count aliases",
+                    path.display()
+                ));
+            }
         }
     }
+    for field in ["already_known", "known_items"] {
+        if let Some(v) = obj.get(field) {
+            let Some((flag, _)) = parse_known_flag(v) else {
+                return Err(format!(
+                    "{prefix}: evidence import failed; export kept at {}: invalid known flag",
+                    path.display()
+                ));
+            };
+            if flag != known_bool {
+                return Err(format!(
+                    "{prefix}: evidence import failed; export kept at {}: inconsistent known flag aliases",
+                    path.display()
+                ));
+            }
+        }
+    }
+    Ok((inserted, known_display))
 }
 
 fn temp_export_path(target: &Path) -> Result<PathBuf, String> {
