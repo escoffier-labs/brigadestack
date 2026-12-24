@@ -2125,6 +2125,9 @@ pub fn run_blood_tests(options: &BloodRunOptions) -> Result<BloodRunReport> {
     let mut env_spec = options.env_spec.clone();
     env_spec.scratch_dir = Some(scratch.path().to_path_buf());
     if let Some(bin_dir) = blood_bin.parent().filter(|p| !p.as_os_str().is_empty()) {
+        if env_spec.path_entries.is_empty() {
+            env_spec.path_entries = crate::hermetic::default_path_entries(&options.caller_env);
+        }
         let dir_buf = bin_dir.to_path_buf();
         if !env_spec.path_entries.iter().any(|p| p == &dir_buf) {
             env_spec.path_entries.push(dir_buf);
