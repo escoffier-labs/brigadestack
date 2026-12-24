@@ -16,6 +16,7 @@ use clap::{Args, Subcommand};
 use serde_json::{Map, Value, json};
 
 use crate::commands::engine_bin::resolve_engine_bin;
+use crate::commands::handoff_guard::{Policy, ScanOptions, scan_text};
 use crate::commands::work_verify_lifecycle::{
     canonical_json_digest, file_sha256, hmac_sha256_hex, load_key,
 };
@@ -1223,6 +1224,101 @@ fn verify_log_artifacts(
     artifacts
 }
 
+const REDACTION_SCHEMA: &str = "brigade.evidence-redaction.v1";
+const REDACTION_FAILED_PLACEHOLDER: &str = "[ingestion-redaction-failed]";
+const REDACTION_MAX_DETECTORS: usize = 32;
+
+fn redaction_error_record() -> Value {
+    json!({
+        "schema": REDACTION_SCHEMA,
+        "schema_version": 1,
+        "policy_version": REDACTION_SCHEMA,
+        "origin": "workspace",
+        "status": "error",
+        "count": 0,
+        "detectors": [],
+    })
+}
+
+fn redact_receipt_text(text: &str) -> (String, Value) {
+    let options = ScanOptions {
+        scan_frontmatter: false,
+        scan_code_blocks: true,
+        honor_allow_comments: false,
+    };
+    let Ok(result) = scan_text(text, &Policy::default(), &options) else {
+        return (
+            REDACTION_FAILED_PLACEHOLDER.to_string(),
+            redaction_error_record(),
+        );
+    };
+    let mut redacting: Vec<_> = result
+        .findings
+        .iter()
+        .filter(|f| {
+            f.category == "secret"
+                && matches!(f.action, "redact" | "block")
+                && f.start < f.end
+                && !f.rule_id.starts_with("example-")
+        })
+        .collect();
+    if redacting.is_empty() {
+        return (
+            text.to_string(),
+            json!({
+                "schema": REDACTION_SCHEMA,
+                "schema_version": 1,
+                "policy_version": REDACTION_SCHEMA,
+                "origin": "workspace",
+                "status": "clean",
+                "count": 0,
+                "detectors": [],
+            }),
+        );
+    }
+
+    redacting.sort_by_key(|f| (f.start, f.end));
+    let chars: Vec<char> = text.chars().collect();
+    let mut persisted = String::with_capacity(text.len());
+    let mut cursor = 0usize;
+    let mut count = 0usize;
+    let mut detector_set = BTreeSet::new();
+    for finding in redacting {
+        if finding.start < cursor || finding.end > chars.len() {
+            continue;
+        }
+        persisted.extend(&chars[cursor..finding.start]);
+        persisted.push_str(&finding.replacement);
+        cursor = finding.end;
+        count += 1;
+        detector_set.insert(finding.rule_id.clone());
+    }
+    persisted.extend(&chars[cursor..]);
+
+    if count > 0 && persisted == text {
+        return (
+            REDACTION_FAILED_PLACEHOLDER.to_string(),
+            redaction_error_record(),
+        );
+    }
+    let detectors: Vec<String> = detector_set
+        .into_iter()
+        .take(REDACTION_MAX_DETECTORS)
+        .collect();
+    (
+        persisted,
+        json!({
+            "schema": REDACTION_SCHEMA,
+            "schema_version": 1,
+            "policy_version": REDACTION_SCHEMA,
+            "origin": "workspace",
+            "status": "redacted",
+            "count": count,
+            "detectors": detectors,
+        }),
+    )
+}
+
 fn build_adapter_record(candidate: &ExportCandidate, target: &Path, ordinal: usize) -> Value {
     let payload = &candidate.payload;
     let path = &candidate.path;
@@ -1277,8 +1373,10 @@ fn build_adapter_record(candidate: &ExportCandidate, target: &Path, ordinal: usi
             if !cmd_text.is_empty() {
                 text.push_str(&format!(" Commands: {cmd_text}."));
             }
+            let (text, redaction_record) = redact_receipt_text(&text);
 
             let mut metadata = Map::new();
+            metadata.insert("redaction".into(), redaction_record);
             metadata.insert("receipt_type".into(), Value::String("work_verify".into()));
             metadata.insert("run_id".into(), Value::String(run_id));
             metadata.insert(
@@ -1384,8 +1482,10 @@ fn build_adapter_record(candidate: &ExportCandidate, target: &Path, ordinal: usi
             if !task_text.is_empty() {
                 text.push_str(&format!(" Task: {task_text}."));
             }
+            let (text, redaction_record) = redact_receipt_text(&text);
 
             let mut metadata = Map::new();
+            metadata.insert("redaction".into(), redaction_record);
             metadata.insert("receipt_type".into(), Value::String("run".into()));
             metadata.insert("run_id".into(), Value::String(run_id));
             metadata.insert(
