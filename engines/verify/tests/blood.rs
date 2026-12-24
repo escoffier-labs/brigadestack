@@ -1206,4 +1206,81 @@ fn helium_findings_3_4_6_7_8_10_runner_hardening_and_cli_parity() {
         .unwrap();
     assert!(!parse_fail.status.success());
     assert!(!parse_out.exists());
+
+    // Devin Review regressions:
+    // 1. Multibyte UTF-8 after malformed `\x` escape does not panic.
+    let multibyte = brigade_verify_engine::discover_blood_tests_in_str(
+        "src/utf8_tests.blood",
+        "namespace probe.utf8;\nlet s = \"\\xé\";\ntest \"still found\" { assert(true); }\n",
+    );
+    assert_eq!(multibyte.len(), 1);
+    assert_eq!(multibyte[0].qualified_name, "probe.utf8.still found");
+
+    // 2. Dotted directory ownership prefix (`tests/api.v2`) is preserved.
+    let dotted_repo = TempDir::new().unwrap();
+    write_file(
+        dotted_repo.path(),
+        "tests/api.v2/ok_tests.blood",
+        "namespace api.v2;\ntest \"ok\" { assert(true); }\n",
+    );
+    let dotted_plan = plan_blood(&BloodPlanRequest {
+        root: dotted_repo.path().to_path_buf(),
+        changed_files: vec!["src/service.blood".to_string()],
+        static_affected_files: Vec::new(),
+        has_static_affected_report: true,
+        code_graph_missing_files: Vec::new(),
+        code_graph_truncated: false,
+        dynamic_edges: Vec::new(),
+        static_edges: Vec::new(),
+        ownership: vec![brigade_verify_engine::OwnershipRule {
+            prefix: "src/".to_string(),
+            nodeids: Vec::new(),
+            nodeid_prefixes: vec!["tests/api.v2".to_string()],
+        }],
+        known_nodeids: Vec::new(),
+        canary: CanaryConfig { bps: 0, seed: None },
+    })
+    .unwrap();
+    assert!(
+        dotted_plan
+            .selected_nodeids
+            .contains(&"tests/api.v2/ok_tests.blood::api.v2.ok".to_string())
+    );
+
+    // 3. `report.skipped > emitted_skip` emits an error event and fails closed.
+    let mut skip_mismatch = parse_blood_test_json(FIXTURE_PASS, "pass").unwrap();
+    skip_mismatch.skipped = 2;
+    let skip_conv = blood_report_to_jsonl(&skip_mismatch, &BloodEventOptions::default()).unwrap();
+    let skip_plan = Plan {
+        changed_files: Vec::new(),
+        selected: vec![Selection {
+            nodeid: "blood::probe.math_tests.adds positive numbers".to_string(),
+            sources: vec![SelectionSource::Static],
+            matched_files: Vec::new(),
+        }],
+        source_counts: BTreeMap::new(),
+    };
+    assert_eq!(
+        evaluate(&skip_plan, &skip_conv.batch).verdict,
+        VerdictKind::Fail
+    );
+
+    // 4. `blood parse --input F --events-out F` does not delete F on failure.
+    let same_file = bin_dir.path().join("same.json");
+    fs::write(&same_file, FIXTURE_PASS).unwrap();
+    let same_fail = Command::new(env!("CARGO_BIN_EXE_brigade-verify"))
+        .args([
+            "blood",
+            "parse",
+            "--input",
+            same_file.to_str().unwrap(),
+            "--root",
+            "/nonexistent-root-for-parse-test",
+            "--events-out",
+            same_file.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!same_fail.status.success());
+    assert!(same_file.exists());
 }
