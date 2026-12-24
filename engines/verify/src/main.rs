@@ -2550,28 +2550,58 @@ fn run_held_out(args: &HeldOutArgs) -> Result<()> {
     Ok(())
 }
 
-fn read_code_graph_meta(path: &Option<PathBuf>) -> Result<(Vec<String>, bool)> {
+fn parse_code_graph_affected_once(
+    path: &Option<PathBuf>,
+) -> Result<(Vec<String>, Vec<String>, bool)> {
     let Some(path) = path else {
-        return Ok((Vec::new(), false));
+        return Ok((Vec::new(), Vec::new(), false));
     };
     let text =
         std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
     let value: serde_json::Value =
         serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
-    let missing = value
-        .get("missing_files")
+    let obj = value
+        .as_object()
+        .ok_or_else(|| anyhow::anyhow!("{}: expected a JSON object", path.display()))?;
+    let tests = obj
+        .get("affected_tests")
         .and_then(|v| v.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|v| v.as_str().map(str::to_string))
-                .collect()
-        })
-        .unwrap_or_default();
-    let truncated = value
-        .get("truncated")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-    Ok((missing, truncated))
+        .ok_or_else(|| {
+            anyhow::anyhow!("{}: expected an \"affected_tests\" array", path.display())
+        })?;
+    let mut affected = Vec::with_capacity(tests.len());
+    for (idx, entry) in tests.iter().enumerate() {
+        let fp = entry
+            .get("file_path")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "{}: affected_tests[{idx}] missing string \"file_path\"",
+                    path.display()
+                )
+            })?;
+        affected.push(fp.to_string());
+    }
+    let missing = match obj.get("missing_files") {
+        None | Some(serde_json::Value::Null) => Vec::new(),
+        Some(serde_json::Value::Array(arr)) => {
+            let mut out = Vec::with_capacity(arr.len());
+            for (idx, item) in arr.iter().enumerate() {
+                let s = item.as_str().ok_or_else(|| {
+                    anyhow::anyhow!("{}: missing_files[{idx}] must be a string", path.display())
+                })?;
+                out.push(s.to_string());
+            }
+            out
+        }
+        Some(_) => anyhow::bail!("{}: \"missing_files\" must be an array", path.display()),
+    };
+    let truncated = match obj.get("truncated") {
+        None | Some(serde_json::Value::Null) => false,
+        Some(serde_json::Value::Bool(b)) => *b,
+        Some(_) => anyhow::bail!("{}: \"truncated\" must be a boolean", path.display()),
+    };
+    Ok((affected, missing, truncated))
 }
 
 fn run_blood_cli(action: &BloodAction) -> Result<()> {
@@ -2581,14 +2611,17 @@ fn run_blood_cli(action: &BloodAction) -> Result<()> {
             println!("{}", serde_json::to_string_pretty(&discovery)?);
         }
         BloodAction::Plan { root, plan } => {
-            let input = build_input(plan)?;
+            let (static_affected_files, missing, truncated) =
+                parse_code_graph_affected_once(&plan.static_affected)?;
+            let mut plan_without_static = plan.clone();
+            plan_without_static.static_affected = None;
+            let input = build_input(&plan_without_static)?;
             let canary = canary_config(plan)?;
-            let (missing, truncated) = read_code_graph_meta(&plan.static_affected)?;
             let report =
                 brigade_verify_engine::plan_blood(&brigade_verify_engine::BloodPlanRequest {
                     root: root.clone(),
                     changed_files: input.changed_files,
-                    static_affected_files: input.static_affected_files,
+                    static_affected_files,
                     has_static_affected_report: plan.static_affected.is_some(),
                     code_graph_missing_files: missing,
                     code_graph_truncated: truncated,
@@ -2614,9 +2647,7 @@ fn run_blood_cli(action: &BloodAction) -> Result<()> {
             id,
             head,
         } => {
-            if id.is_some() != head.is_some() {
-                anyhow::bail!("--id and --head must be passed together");
-            }
+            validate_receipt_id_head(id, head)?;
             let parsed_engine = match engine.as_str() {
                 "auto" => brigade_verify_engine::BloodEngine::Auto,
                 "vm" => brigade_verify_engine::BloodEngine::Vm,
@@ -2671,29 +2702,43 @@ fn run_blood_cli(action: &BloodAction) -> Result<()> {
             target_file,
             events_out,
         } => {
-            let text = std::fs::read_to_string(input)
-                .with_context(|| format!("reading {}", input.display()))?;
-            let parsed =
-                brigade_verify_engine::parse_blood_test_json(&text, &input.display().to_string())?;
-            let name_to_files = match root {
-                Some(r) => brigade_verify_engine::discover_blood_tests(r)?.name_to_files,
-                None => std::collections::BTreeMap::new(),
-            };
-            let conversion = brigade_verify_engine::blood_report_to_jsonl(
-                &parsed,
-                &brigade_verify_engine::BloodEventOptions {
-                    name_to_files,
-                    single_target_file: target_file.clone(),
-                    env_fingerprint: None,
-                },
-            )?;
-            if let Some(out_path) = events_out {
-                if let Some(parent) = out_path.parent().filter(|p| !p.as_os_str().is_empty()) {
-                    std::fs::create_dir_all(parent)?;
+            let result = (|| -> Result<brigade_verify_engine::BloodConversion> {
+                let text = std::fs::read_to_string(input)
+                    .with_context(|| format!("reading {}", input.display()))?;
+                let parsed = brigade_verify_engine::parse_blood_test_json(
+                    &text,
+                    &input.display().to_string(),
+                )?;
+                let name_to_files = match root {
+                    Some(r) => brigade_verify_engine::discover_blood_tests(r)?.name_to_files,
+                    None => std::collections::BTreeMap::new(),
+                };
+                brigade_verify_engine::blood_report_to_jsonl(
+                    &parsed,
+                    &brigade_verify_engine::BloodEventOptions {
+                        name_to_files,
+                        single_target_file: target_file.clone(),
+                        env_fingerprint: None,
+                    },
+                )
+            })();
+            match result {
+                Ok(conversion) => {
+                    if let Some(out_path) = events_out {
+                        brigade_verify_engine::write_blood_events_atomic(
+                            out_path,
+                            &conversion.jsonl,
+                        )?;
+                    } else {
+                        print!("{}", conversion.jsonl);
+                    }
                 }
-                std::fs::write(out_path, &conversion.jsonl)?;
-            } else {
-                print!("{}", conversion.jsonl);
+                Err(err) => {
+                    if let Some(out_path) = events_out {
+                        let _ = brigade_verify_engine::clear_blood_events_out(out_path);
+                    }
+                    return Err(err);
+                }
             }
         }
     }

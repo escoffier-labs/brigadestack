@@ -553,7 +553,7 @@ fn runner_scrubs_env_writes_jsonl_stores_receipt_and_handles_timeout_and_malform
     assert_eq!(fail_report.status, CommandStatus::Failed);
     assert_eq!(fail_report.verdict.verdict, VerdictKind::Fail);
 
-    // Malformed stdout -> Indeterminate fail-closed.
+    // Malformed stdout -> EventsInvalid and Fail verdict.
     let malformed_script = write_executable_script(
         bin_dir.path(),
         "fake-blood-malformed",
@@ -790,7 +790,12 @@ fn review_regressions_file_selection_stale_events_empty_plan_and_mixed_targets()
     let repo = make_blood_fixture_repo();
     let bin_dir = TempDir::new().unwrap();
 
-    // BUG_0001: file-level selection passes when emitted per-test nodeids for that file pass.
+    // BUG_0001: file-level selection passes when all discovered per-test nodeids for that file pass.
+    write_file(
+        repo.path(),
+        "src/math_tests.blood",
+        "namespace probe.math_tests;\ntest \"adds positive numbers\" { assert(true); }\n",
+    );
     let pass_script = write_executable_script(
         bin_dir.path(),
         "fake-blood-pass-file",
@@ -843,4 +848,362 @@ fn review_regressions_file_selection_stale_events_empty_plan_and_mixed_targets()
     let mixed_argv = build_blood_argv(&mixed_opts, Path::new("/tmp/db")).unwrap();
     assert!(!mixed_argv.contains(&"-k".to_string()));
     assert!(!mixed_argv.contains(&"--exact".to_string()));
+}
+
+#[test]
+fn helium_finding_1_scanner_raw_block_interp_comments_shebang_and_escapes() {
+    let repo = TempDir::new().unwrap();
+    let src = r##"#!/usr/bin/env blood
+namespace probe.lex_tests;
+
+fn helpers() {
+    let raw_bs = r"\";
+    let raw_fake = r#"} test "fake raw" { assert(false); }"#;
+    let blk = """
+        } test "fake block" { assert(false); }
+        ${foo("bar")}
+    """;
+    let interp = "hello ${wrap("world")} } test \"fake interp\" {}";
+    let bstr = b"} test \"fake bytes\" {}";
+    let r#test = "not a test keyword";
+}
+
+test "real\u{0020}name\x21 $$1" {
+    assert(true);
+}
+"##;
+    write_file(repo.path(), "src/lex_tests.blood", src);
+    // Separate file with unsupported block comment + unclosed string recovery.
+    let bad_src = "namespace probe.bad_tests;\n/* block comment */\nlet broken = \"unclosed\ntest \"after unclosed\" { assert(true); }\n";
+    write_file(repo.path(), "src/bad_tests.blood", bad_src);
+
+    let disc = discover_blood_tests(repo.path()).unwrap();
+    let names: Vec<&str> = disc
+        .tests
+        .iter()
+        .map(|t| t.qualified_name.as_str())
+        .collect();
+    assert!(
+        names.contains(&"probe.lex_tests.real name! $1"),
+        "expected decoded test title, got {names:?}"
+    );
+    assert!(
+        names.contains(&"probe.bad_tests.after unclosed"),
+        "expected newline recovery after unclosed string, got {names:?}"
+    );
+    assert!(
+        !names.iter().any(|n| n.contains("fake")),
+        "fabricated test in {names:?}"
+    );
+    assert!(
+        disc.gaps
+            .iter()
+            .any(|g| g == "blood_block_comment_unsupported:src/bad_tests.blood"),
+        "expected block comment gap, got {:?}",
+        disc.gaps
+    );
+}
+
+#[test]
+fn helium_finding_2_jsonl_omitted_budget_exclusions_duplicates_refusals_and_counters() {
+    let base_opts = BloodEventOptions {
+        name_to_files: BTreeMap::from([(
+            "probe.math_tests.adds positive numbers".to_string(),
+            vec!["src/math_tests.blood".to_string()],
+        )]),
+        single_target_file: None,
+        env_fingerprint: None,
+    };
+    let single_plan = Plan {
+        changed_files: vec!["src/math_tests.blood".to_string()],
+        selected: vec![Selection {
+            nodeid: "src/math_tests.blood::probe.math_tests.adds positive numbers".to_string(),
+            sources: vec![SelectionSource::Static],
+            matched_files: vec!["src/math_tests.blood".to_string()],
+        }],
+        source_counts: BTreeMap::new(),
+    };
+
+    // 1. omitted > 0 fails closed.
+    let mut omitted = parse_blood_test_json(FIXTURE_PASS, "pass").unwrap();
+    omitted.omitted = 2;
+    let conv = blood_report_to_jsonl(&omitted, &base_opts).unwrap();
+    assert!(conv.gaps.iter().any(|g| g == "blood_choices_omitted:2"));
+    assert_eq!(
+        evaluate(&single_plan, &conv.batch).verdict,
+        VerdictKind::Fail
+    );
+
+    // 2. budget_reached == true fails closed even with stop == Complete.
+    let mut budgeted = parse_blood_test_json(FIXTURE_PASS, "pass").unwrap();
+    budgeted.choices[0]
+        .observation
+        .as_mut()
+        .unwrap()
+        .budget_reached = true;
+    let conv = blood_report_to_jsonl(&budgeted, &base_opts).unwrap();
+    assert_eq!(
+        evaluate(&single_plan, &conv.batch).verdict,
+        VerdictKind::Fail
+    );
+
+    // 3. listing == true is rejected by parse_blood_test_json.
+    let mut listing_val: serde_json::Value = serde_json::from_str(FIXTURE_PASS).unwrap();
+    listing_val["listing"] = serde_json::json!(true);
+    assert!(parse_blood_test_json(&listing_val.to_string(), "listing").is_err());
+
+    // 4. Malformed exclusion shape fails closed instead of silently disappearing.
+    let mut bad_excl = parse_blood_test_json(FIXTURE_PASS, "pass").unwrap();
+    bad_excl.exclusions = vec![serde_json::json!({"why": "missing name"})];
+    let conv = blood_report_to_jsonl(&bad_excl, &base_opts).unwrap();
+    assert!(conv.gaps.iter().any(|g| g == "malformed_blood_exclusion:0"));
+    assert_eq!(
+        evaluate(&single_plan, &conv.batch).verdict,
+        VerdictKind::Fail
+    );
+
+    // 5. Duplicate choice.name (one pass, one fail) evaluates to Fail, NOT Indeterminate.
+    let mut dup = parse_blood_test_json(FIXTURE_PASS, "pass").unwrap();
+    let mut failed_copy = dup.choices[0].clone();
+    failed_copy.id = Some("dup2".to_string());
+    failed_copy.observation.as_mut().unwrap().stop = "Failed".to_string();
+    dup.choices.push(failed_copy);
+    dup.picked = 2;
+    let conv = blood_report_to_jsonl(&dup, &BloodEventOptions::default()).unwrap();
+    assert_eq!(
+        evaluate(&single_plan, &conv.batch).verdict,
+        VerdictKind::Fail
+    );
+
+    // 6. Unmirrored report.refusals (matching a passing choice) fails closed with file attribution.
+    let mut unmirrored = parse_blood_test_json(FIXTURE_PASS, "pass").unwrap();
+    unmirrored
+        .refusals
+        .push(brigade_verify_engine::BloodRefusal {
+            name: "probe.math_tests.adds positive numbers".to_string(),
+            why: "late refusal".to_string(),
+        });
+    let conv = blood_report_to_jsonl(&unmirrored, &base_opts).unwrap();
+    assert_eq!(
+        evaluate(&single_plan, &conv.batch).verdict,
+        VerdictKind::Fail
+    );
+
+    // 7. ok=false with all-passing choices fails closed.
+    let mut ok_false = parse_blood_test_json(FIXTURE_PASS, "pass").unwrap();
+    ok_false.ok = false;
+    let conv = blood_report_to_jsonl(&ok_false, &base_opts).unwrap();
+    assert_eq!(
+        evaluate(&single_plan, &conv.batch).verdict,
+        VerdictKind::Fail
+    );
+
+    // 8. Contradictory failed counter with all-passing choices fails closed.
+    let mut bad_counter = parse_blood_test_json(FIXTURE_PASS, "pass").unwrap();
+    bad_counter.failed = 1;
+    let conv = blood_report_to_jsonl(&bad_counter, &base_opts).unwrap();
+    assert!(conv.gaps.iter().any(|g| g == "blood_counter_mismatch"));
+    assert_eq!(
+        evaluate(&single_plan, &conv.batch).verdict,
+        VerdictKind::Fail
+    );
+}
+
+#[test]
+fn helium_findings_5_and_9_ownership_isolation_and_bare_blood_nodeid() {
+    let repo = make_blood_fixture_repo();
+    // Finding 5: non-Blood ownership rule must NOT leak src/math.rs into plan.changed_files.
+    let report = plan_blood(&BloodPlanRequest {
+        root: repo.path().to_path_buf(),
+        changed_files: vec!["src/math.rs".to_string()],
+        static_affected_files: Vec::new(),
+        has_static_affected_report: false,
+        code_graph_missing_files: Vec::new(),
+        code_graph_truncated: false,
+        dynamic_edges: Vec::new(),
+        static_edges: Vec::new(),
+        ownership: vec![brigade_verify_engine::OwnershipRule {
+            prefix: "src/".to_string(),
+            nodeids: vec!["tests/test_math.py::test_add".to_string()],
+            nodeid_prefixes: vec!["tests/test_math.py".to_string()],
+        }],
+        known_nodeids: Vec::new(),
+        canary: CanaryConfig { bps: 0, seed: None },
+    })
+    .unwrap();
+    assert!(report.plan.changed_files.is_empty());
+    assert!(report.selected_nodeids.is_empty());
+
+    // Finding 9: bare `"blood"` nodeid without a test name is rejected.
+    let mut opts = BloodRunOptions::new(repo.path().to_path_buf());
+    opts.nodeids = vec!["blood".to_string()];
+    assert!(build_blood_argv(&opts, Path::new("/tmp/db")).is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn helium_findings_3_4_6_7_8_10_runner_hardening_and_cli_parity() {
+    let repo = make_blood_fixture_repo();
+    let bin_dir = TempDir::new().unwrap();
+
+    // Finding 4: symlink target escaping --root is refused.
+    let outside = TempDir::new().unwrap();
+    let outside_file = outside.path().join("evil_tests.blood");
+    fs::write(
+        &outside_file,
+        "namespace evil;\ntest \"x\" { assert(true); }\n",
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(&outside_file, repo.path().join("src/link_tests.blood")).unwrap();
+    let mut sym_opts = BloodRunOptions::new(repo.path().to_path_buf());
+    sym_opts.targets = vec!["src/link_tests.blood".to_string()];
+    assert!(run_blood_tests(&sym_opts).is_err());
+
+    // Finding 4: empty blood_cc is rejected.
+    let mut cc_opts = BloodRunOptions::new(repo.path().to_path_buf());
+    cc_opts.blood_cc = Some(PathBuf::from("   "));
+    assert!(run_blood_tests(&cc_opts).is_err());
+
+    // Finding 6: timeout_s == 0 on an empty plan returns Err and does NOT delete pre-existing events_out.
+    let pre_events = bin_dir.path().join("keep.jsonl");
+    fs::write(&pre_events, "existing\n").unwrap();
+    let mut zero_opts = BloodRunOptions::new(repo.path().to_path_buf());
+    zero_opts.timeout_s = 0;
+    zero_opts.events_out = Some(pre_events.clone());
+    zero_opts.plan = Some(Plan {
+        changed_files: Vec::new(),
+        selected: Vec::new(),
+        source_counts: BTreeMap::new(),
+    });
+    assert!(run_blood_tests(&zero_opts).is_err());
+    assert!(pre_events.exists());
+
+    // Finding 7: missing binary with --target populates selected_count & missing_nodeids.
+    let mut miss_opts = BloodRunOptions::new(repo.path().to_path_buf());
+    miss_opts.blood_bin = PathBuf::from("/nonexistent/blood-missing");
+    miss_opts.targets = vec!["src/math_tests.blood".to_string()];
+    let miss_report = run_blood_tests(&miss_opts).unwrap();
+    assert_eq!(miss_report.verdict.selected_count, 1);
+    assert_eq!(
+        miss_report.verdict.missing_nodeids,
+        vec!["src/math_tests.blood"]
+    );
+
+    // Finding 8: file-level selection expands against discovered tests so partial emission is Indeterminate.
+    write_file(
+        repo.path(),
+        "src/math_tests.blood",
+        "namespace probe.math_tests;\ntest \"adds positive numbers\" { assert(true); }\ntest \"second missing test\" { assert(true); }\n",
+    );
+    let pass_one_script = write_executable_script(
+        bin_dir.path(),
+        "fake-blood-pass-one",
+        &format!(
+            "#!/bin/sh\n/bin/cat <<'JSON'\n{}\nJSON\nprintf '\\033[31merr\\033[0m\\n' >&2\nexit 0\n",
+            FIXTURE_PASS.trim()
+        ),
+    );
+    let mut partial_opts = BloodRunOptions::new(repo.path().to_path_buf());
+    partial_opts.blood_bin = pass_one_script.clone();
+    partial_opts.targets = vec!["src/math_tests.blood".to_string()];
+    let partial_report = run_blood_tests(&partial_opts).unwrap();
+    assert_eq!(partial_report.verdict.verdict, VerdictKind::Indeterminate);
+    assert!(
+        partial_report
+            .verdict
+            .missing_nodeids
+            .contains(&"src/math_tests.blood::probe.math_tests.second missing test".to_string())
+    );
+    // Finding 3: stderr ANSI escapes are sanitized.
+    assert!(!partial_report.stderr.contains('\x1b'));
+
+    // Finding 4: mixed --target + --nodeid does NOT set single_target_file to the --target file.
+    let unmapped_script = write_executable_script(
+        bin_dir.path(),
+        "fake-blood-unmapped",
+        &format!(
+            "#!/bin/sh\n/bin/cat <<'JSON'\n{}\nJSON\nexit 0\n",
+            FIXTURE_PASS
+                .replace(
+                    "probe.math_tests.adds positive numbers",
+                    "probe.unknown.test_x"
+                )
+                .trim()
+        ),
+    );
+    let mut mix_opts = BloodRunOptions::new(repo.path().to_path_buf());
+    mix_opts.blood_bin = unmapped_script;
+    mix_opts.targets = vec!["src/math_tests.blood".to_string()];
+    mix_opts.nodeids = vec!["src/other_test.blood::probe.other_test.independent check".to_string()];
+    let mix_report = run_blood_tests(&mix_opts).unwrap();
+    assert!(
+        mix_report
+            .unmapped_nodeids
+            .contains(&"blood::probe.unknown.test_x".to_string())
+    );
+
+    // Finding 3: pipe-holding descendant gets cleaned up and fails closed instead of hanging.
+    let pipe_hang_script = write_executable_script(
+        bin_dir.path(),
+        "fake-blood-pipe-hang",
+        "#!/bin/sh\n/bin/sleep 30 &\nexit 0\n",
+    );
+    let mut hang_opts = BloodRunOptions::new(repo.path().to_path_buf());
+    hang_opts.blood_bin = pipe_hang_script;
+    hang_opts.targets = vec!["src/other_test.blood".to_string()];
+    hang_opts.timeout_s = 5;
+    let hang_report = run_blood_tests(&hang_opts).unwrap();
+    assert_eq!(hang_report.status, CommandStatus::Failed);
+    assert_eq!(hang_report.verdict.verdict, VerdictKind::Fail);
+
+    // Finding 10: CLI rejects non-boolean `truncated`, empty `--id`, and clears stale parse `--events-out`.
+    let bad_aff = bin_dir.path().join("bad_aff.json");
+    fs::write(&bad_aff, r#"{"affected_tests":[],"truncated":"yes"}"#).unwrap();
+    let plan_bad = Command::new(env!("CARGO_BIN_EXE_brigade-verify"))
+        .args([
+            "blood",
+            "plan",
+            "--root",
+            repo.path().to_str().unwrap(),
+            "--changed",
+            "src/math.blood",
+            "--static-affected",
+            bad_aff.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!plan_bad.status.success());
+
+    let empty_id = Command::new(env!("CARGO_BIN_EXE_brigade-verify"))
+        .args([
+            "blood",
+            "run",
+            "--root",
+            repo.path().to_str().unwrap(),
+            "--id",
+            "   ",
+            "--head",
+            "deadbeef",
+        ])
+        .output()
+        .unwrap();
+    assert!(!empty_id.status.success());
+
+    let parse_out = bin_dir.path().join("parse.jsonl");
+    let bad_json = bin_dir.path().join("bad.json");
+    fs::write(&parse_out, "stale\n").unwrap();
+    fs::write(&bad_json, "not-json").unwrap();
+    let parse_fail = Command::new(env!("CARGO_BIN_EXE_brigade-verify"))
+        .args([
+            "blood",
+            "parse",
+            "--input",
+            bad_json.to_str().unwrap(),
+            "--events-out",
+            parse_out.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!parse_fail.status.success());
+    assert!(!parse_out.exists());
 }

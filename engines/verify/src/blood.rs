@@ -27,7 +27,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::mpsc;
@@ -37,11 +37,14 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tempfile::TempDir;
+use tempfile::{NamedTempFile, TempDir};
 
 use crate::evaluate::{Verdict, VerdictKind, evaluate};
+#[cfg(target_os = "linux")]
+use crate::gate::child_has_exited_without_reaping;
 use crate::gate::{
-    CommandStatus, DEFAULT_COMMAND_TIMEOUT_SECS, MAX_CAPTURE_BYTES, kill_process_group,
+    CommandStatus, DEFAULT_COMMAND_TIMEOUT_SECS, MAX_CAPTURE_BYTES, SignalGuard,
+    kill_process_group, sanitize_text,
 };
 use crate::hermetic::{EnvSpec, ScrubbedEnv, build_scrubbed_env, process_env, validate_repo_path};
 use crate::planner::{
@@ -173,8 +176,15 @@ pub fn split_blood_nodeid(nodeid: &str) -> (String, Option<String>) {
 /// declarations. Pure-Rust, zero extra dependencies; ignores comments,
 /// string contents, and nested blocks.
 pub fn discover_blood_tests_in_str(file_path: &str, source: &str) -> Vec<BloodTestSymbol> {
+    discover_blood_tests_in_str_with_gaps(file_path, source).0
+}
+
+fn discover_blood_tests_in_str_with_gaps(
+    file_path: &str,
+    source: &str,
+) -> (Vec<BloodTestSymbol>, Vec<String>) {
     let norm_path = normalize_path(file_path);
-    let tokens = scan_blood_tokens(source);
+    let (tokens, lex_gaps) = scan_blood_tokens(source);
     let mut namespace: Option<String> = None;
     let mut tests = Vec::new();
     let mut brace_depth: usize = 0;
@@ -246,7 +256,11 @@ pub fn discover_blood_tests_in_str(file_path: &str, source: &str) -> Vec<BloodTe
         }
     }
 
-    tests
+    let formatted_gaps: Vec<String> = lex_gaps
+        .into_iter()
+        .map(|g| format!("{g}:{norm_path}"))
+        .collect();
+    (tests, formatted_gaps)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -265,12 +279,262 @@ struct PositionedTok {
     line: usize,
 }
 
-fn scan_blood_tokens(source: &str) -> Vec<PositionedTok> {
+const MAX_BLOOD_INTERP_DEPTH: usize = 32;
+
+fn is_blood_ident_start(b: u8) -> bool {
+    b.is_ascii_alphabetic() || b == b'_'
+}
+
+fn is_blood_ident_continue(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn is_blood_raw_string_start(bytes: &[u8], idx: usize) -> bool {
+    let mut j = idx + 1;
+    while j < bytes.len() && bytes[j] == b'#' {
+        j += 1;
+    }
+    j < bytes.len() && bytes[j] == b'"'
+}
+
+fn decode_blood_escape(source: &str, i: &mut usize, line: &mut usize, out: &mut String) {
+    let bytes = source.as_bytes();
+    let len = bytes.len();
+    // Caller sits on '\\' with *i + 1 < len.
+    let next = bytes[*i + 1];
+    match next {
+        b'n' => {
+            out.push('\n');
+            *i += 2;
+        }
+        b'r' => {
+            out.push('\r');
+            *i += 2;
+        }
+        b't' => {
+            out.push('\t');
+            *i += 2;
+        }
+        b'0' => {
+            out.push('\0');
+            *i += 2;
+        }
+        b'\\' => {
+            out.push('\\');
+            *i += 2;
+        }
+        b'"' => {
+            out.push('"');
+            *i += 2;
+        }
+        b'\'' => {
+            out.push('\'');
+            *i += 2;
+        }
+        b'x' if *i + 3 < len => {
+            if let Ok(code) = u8::from_str_radix(&source[*i + 2..*i + 4], 16) {
+                out.push(code as char);
+                *i += 4;
+            } else {
+                out.push('\\');
+                out.push('x');
+                *i += 2;
+            }
+        }
+        b'u' if *i + 2 < len && bytes[*i + 2] == b'{' => {
+            let mut j = *i + 3;
+            while j < len && bytes[j] != b'}' && bytes[j] != b'\n' && j - (*i + 3) <= 8 {
+                j += 1;
+            }
+            if j < len && bytes[j] == b'}' {
+                if let Some(ch) = u32::from_str_radix(&source[*i + 3..j], 16)
+                    .ok()
+                    .and_then(char::from_u32)
+                {
+                    out.push(ch);
+                    *i = j + 1;
+                    return;
+                }
+            }
+            out.push('\\');
+            out.push('u');
+            *i += 2;
+        }
+        other => {
+            if other == b'\n' {
+                *line += 1;
+            }
+            out.push('\\');
+            out.push(other as char);
+            *i += 2;
+        }
+    }
+}
+
+fn scan_blood_interpolation_end(
+    bytes: &[u8],
+    i: &mut usize,
+    line: &mut usize,
+    depth: usize,
+    gaps: &mut BTreeSet<String>,
+) {
+    if depth > MAX_BLOOD_INTERP_DEPTH {
+        gaps.insert("blood_interpolation_depth_exceeded".to_string());
+        return;
+    }
+    let len = bytes.len();
+    let mut brace_depth = 1usize;
+    while *i < len && brace_depth > 0 {
+        match bytes[*i] {
+            b'/' if *i + 1 < len && bytes[*i + 1] == b'/' => {
+                *i += 2;
+                while *i < len && bytes[*i] != b'\n' {
+                    *i += 1;
+                }
+            }
+            b'{' => {
+                brace_depth += 1;
+                *i += 1;
+            }
+            b'}' => {
+                brace_depth -= 1;
+                *i += 1;
+            }
+            b'\'' => {
+                *i += 1;
+                while *i < len {
+                    if bytes[*i] == b'\\' && *i + 1 < len {
+                        *i += 2;
+                    } else if bytes[*i] == b'\'' {
+                        *i += 1;
+                        break;
+                    } else if bytes[*i] == b'\n' {
+                        break;
+                    } else {
+                        *i += 1;
+                    }
+                }
+            }
+            b'r' if is_blood_raw_string_start(bytes, *i) => {
+                *i += 1;
+                let mut hashes = 0usize;
+                while *i < len && bytes[*i] == b'#' {
+                    hashes += 1;
+                    *i += 1;
+                }
+                if *i < len && bytes[*i] == b'"' {
+                    *i += 1;
+                }
+                while *i < len {
+                    if bytes[*i] == b'"' {
+                        let mut h = 0usize;
+                        while h < hashes && *i + 1 + h < len && bytes[*i + 1 + h] == b'#' {
+                            h += 1;
+                        }
+                        if h == hashes {
+                            *i += 1 + hashes;
+                            break;
+                        }
+                    }
+                    if bytes[*i] == b'\n' {
+                        *line += 1;
+                    }
+                    *i += 1;
+                }
+            }
+            b'b' if *i + 1 < len && bytes[*i + 1] == b'"' => {
+                *i += 2;
+                while *i < len {
+                    if bytes[*i] == b'\\' && *i + 1 < len {
+                        *i += 2;
+                    } else if bytes[*i] == b'"' {
+                        *i += 1;
+                        break;
+                    } else if bytes[*i] == b'\n' {
+                        break;
+                    } else {
+                        *i += 1;
+                    }
+                }
+            }
+            b'"' if *i + 2 < len && bytes[*i + 1] == b'"' && bytes[*i + 2] == b'"' => {
+                *i += 3;
+                while *i < len {
+                    if bytes[*i] == b'\\' && *i + 1 < len {
+                        if bytes[*i + 1] == b'\n' {
+                            *line += 1;
+                        }
+                        *i += 2;
+                    } else if bytes[*i] == b'$' && *i + 1 < len && bytes[*i + 1] == b'$' {
+                        *i += 2;
+                    } else if bytes[*i] == b'$' && *i + 1 < len && bytes[*i + 1] == b'{' {
+                        *i += 2;
+                        scan_blood_interpolation_end(bytes, i, line, depth + 1, gaps);
+                    } else if bytes[*i] == b'"'
+                        && *i + 2 < len
+                        && bytes[*i + 1] == b'"'
+                        && bytes[*i + 2] == b'"'
+                    {
+                        *i += 3;
+                        break;
+                    } else {
+                        if bytes[*i] == b'\n' {
+                            *line += 1;
+                        }
+                        *i += 1;
+                    }
+                }
+            }
+            b'"' => {
+                *i += 1;
+                while *i < len {
+                    if (bytes[*i] == b'\\' && *i + 1 < len)
+                        || (bytes[*i] == b'$' && *i + 1 < len && bytes[*i + 1] == b'$')
+                    {
+                        *i += 2;
+                    } else if bytes[*i] == b'$' && *i + 1 < len && bytes[*i + 1] == b'{' {
+                        *i += 2;
+                        scan_blood_interpolation_end(bytes, i, line, depth + 1, gaps);
+                    } else if bytes[*i] == b'"' {
+                        *i += 1;
+                        break;
+                    } else if bytes[*i] == b'\n' {
+                        *line += 1;
+                        *i += 1;
+                        break;
+                    } else {
+                        *i += 1;
+                    }
+                }
+            }
+            b'\n' => {
+                *line += 1;
+                *i += 1;
+            }
+            _ => {
+                *i += 1;
+            }
+        }
+    }
+    if brace_depth > 0 {
+        gaps.insert("blood_unterminated_interpolation".to_string());
+    }
+}
+
+fn scan_blood_tokens(source: &str) -> (Vec<PositionedTok>, Vec<String>) {
     let bytes = source.as_bytes();
     let len = bytes.len();
     let mut out = Vec::new();
+    let mut gaps = BTreeSet::new();
     let mut i = 0usize;
     let mut line = 1usize;
+
+    // Optional shebang on line 1.
+    if bytes.starts_with(b"#!") {
+        while i < len && bytes[i] != b'\n' {
+            i += 1;
+        }
+    }
 
     while i < len {
         let b = bytes[i];
@@ -289,68 +553,195 @@ fn scan_blood_tokens(source: &str) -> Vec<PositionedTok> {
                 }
             }
             b'/' if i + 1 < len && bytes[i + 1] == b'*' => {
+                // Blood v0.0.19 refuses block comments (`/* */`); record a gap
+                // and skip through the closing `*/` so discovery stays bounded.
+                gaps.insert("blood_block_comment_unsupported".to_string());
                 i += 2;
-                let mut depth = 1usize;
-                while i < len && depth > 0 {
+                while i + 1 < len && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                    if bytes[i] == b'\n' {
+                        line += 1;
+                    }
+                    i += 1;
+                }
+                if i + 1 < len {
+                    i += 2;
+                } else {
+                    i = len;
+                }
+            }
+            b'r' if i + 2 < len && bytes[i + 1] == b'#' && is_blood_ident_start(bytes[i + 2]) => {
+                // Raw identifier (`r#test`, `r#if`): not a keyword.
+                let start_line = line;
+                i += 2;
+                while i < len && is_blood_ident_continue(bytes[i]) {
+                    i += 1;
+                }
+                out.push(PositionedTok {
+                    kind: ScanTok::Other,
+                    line: start_line,
+                });
+            }
+            b'r' if is_blood_raw_string_start(bytes, i) => {
+                let start_line = line;
+                i += 1; // skip 'r'
+                let mut hashes = 0usize;
+                while i < len && bytes[i] == b'#' {
+                    hashes += 1;
+                    i += 1;
+                }
+                i += 1; // skip '"'
+                let content_start = i;
+                let mut closed = false;
+                while i < len {
                     if bytes[i] == b'\n' {
                         line += 1;
                         i += 1;
-                    } else if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'*' {
-                        depth += 1;
-                        i += 2;
-                    } else if i + 1 < len && bytes[i] == b'*' && bytes[i + 1] == b'/' {
-                        depth -= 1;
-                        i += 2;
+                    } else if bytes[i] == b'"' {
+                        let mut h = 0usize;
+                        while h < hashes && i + 1 + h < len && bytes[i + 1 + h] == b'#' {
+                            h += 1;
+                        }
+                        if h == hashes {
+                            let val = source[content_start..i].to_string();
+                            i += 1 + hashes;
+                            out.push(PositionedTok {
+                                kind: ScanTok::Str(val),
+                                line: start_line,
+                            });
+                            closed = true;
+                            break;
+                        }
+                        i += 1;
                     } else {
                         i += 1;
                     }
                 }
+                if !closed {
+                    gaps.insert("blood_unterminated_raw_string".to_string());
+                    out.push(PositionedTok {
+                        kind: ScanTok::Other,
+                        line: start_line,
+                    });
+                }
             }
-            b'"' => {
+            b'b' if i + 1 < len && bytes[i + 1] == b'"' => {
+                // Byte string literal `b"..."` (single-line, no interpolation).
                 let start_line = line;
-                i += 1;
-                let mut val = String::new();
+                i += 2;
+                let mut closed = false;
                 while i < len {
-                    let c = bytes[i];
-                    if c == b'\\' && i + 1 < len {
-                        let next = bytes[i + 1];
-                        match next {
-                            b'n' => val.push('\n'),
-                            b'r' => val.push('\r'),
-                            b't' => val.push('\t'),
-                            b'\\' => val.push('\\'),
-                            b'"' => val.push('"'),
-                            other => {
-                                val.push('\\');
-                                val.push(other as char);
-                            }
-                        }
-                        if next == b'\n' {
+                    if bytes[i] == b'\\' && i + 1 < len {
+                        if bytes[i + 1] == b'\n' {
                             line += 1;
                         }
                         i += 2;
-                    } else if c == b'"' {
+                    } else if bytes[i] == b'"' {
                         i += 1;
+                        closed = true;
+                        break;
+                    } else if bytes[i] == b'\n' {
+                        break;
+                    } else {
+                        i += 1;
+                    }
+                }
+                if !closed {
+                    gaps.insert("blood_unterminated_string".to_string());
+                }
+                out.push(PositionedTok {
+                    kind: ScanTok::Other,
+                    line: start_line,
+                });
+            }
+            b'"' if i + 2 < len && bytes[i + 1] == b'"' && bytes[i + 2] == b'"' => {
+                // Block string literal `"""..."""` with `${...}` interpolation.
+                let start_line = line;
+                i += 3;
+                let mut val = String::new();
+                let mut closed = false;
+                while i < len {
+                    let c = bytes[i];
+                    if c == b'\\' && i + 1 < len {
+                        decode_blood_escape(source, &mut i, &mut line, &mut val);
+                    } else if c == b'$' && i + 1 < len && bytes[i + 1] == b'$' {
+                        val.push('$');
+                        i += 2;
+                    } else if c == b'$' && i + 1 < len && bytes[i + 1] == b'{' {
+                        i += 2;
+                        scan_blood_interpolation_end(bytes, &mut i, &mut line, 1, &mut gaps);
+                    } else if c == b'"'
+                        && i + 2 < len
+                        && bytes[i + 1] == b'"'
+                        && bytes[i + 2] == b'"'
+                    {
+                        i += 3;
+                        closed = true;
                         break;
                     } else {
                         if c == b'\n' {
                             line += 1;
                         }
-                        let ch_start = i;
-                        let ch = source[ch_start..].chars().next().unwrap_or('\u{FFFD}');
+                        let ch = source[i..].chars().next().unwrap_or('\u{FFFD}');
                         val.push(ch);
                         i += ch.len_utf8();
                     }
                 }
+                if !closed {
+                    gaps.insert("blood_unterminated_block_string".to_string());
+                }
                 out.push(PositionedTok {
-                    kind: ScanTok::Str(val),
+                    kind: if closed {
+                        ScanTok::Str(val)
+                    } else {
+                        ScanTok::Other
+                    },
+                    line: start_line,
+                });
+            }
+            b'"' => {
+                // Regular single-line string literal `"..."` with `${...}` interpolation.
+                let start_line = line;
+                i += 1;
+                let mut val = String::new();
+                let mut closed = false;
+                while i < len {
+                    let c = bytes[i];
+                    if c == b'\\' && i + 1 < len {
+                        decode_blood_escape(source, &mut i, &mut line, &mut val);
+                    } else if c == b'$' && i + 1 < len && bytes[i + 1] == b'$' {
+                        val.push('$');
+                        i += 2;
+                    } else if c == b'$' && i + 1 < len && bytes[i + 1] == b'{' {
+                        i += 2;
+                        scan_blood_interpolation_end(bytes, &mut i, &mut line, 1, &mut gaps);
+                    } else if c == b'"' {
+                        i += 1;
+                        closed = true;
+                        break;
+                    } else if c == b'\n' {
+                        // Regular strings cannot span an unescaped newline; recover at EOL.
+                        break;
+                    } else {
+                        let ch = source[i..].chars().next().unwrap_or('\u{FFFD}');
+                        val.push(ch);
+                        i += ch.len_utf8();
+                    }
+                }
+                if !closed {
+                    gaps.insert("blood_unterminated_string".to_string());
+                }
+                out.push(PositionedTok {
+                    kind: if closed {
+                        ScanTok::Str(val)
+                    } else {
+                        ScanTok::Other
+                    },
                     line: start_line,
                 });
             }
             b'\'' => {
                 // Skip single-quoted character literals (`'{'`, `'}'`, `'\''`, `'\u{...}'`)
                 // so literal braces do not corrupt block brace depth.
-                let start = i;
                 i += 1;
                 if i < len && bytes[i] == b'\\' {
                     i += 1;
@@ -358,7 +749,6 @@ fn scan_blood_tokens(source: &str) -> Vec<PositionedTok> {
                         let ch = source[i..].chars().next().unwrap_or(' ');
                         i += ch.len_utf8();
                     }
-                    // Consume any remaining escape payload (e.g. \x7b, \u{7b}) until '\'' or newline.
                     while i < len && bytes[i] != b'\'' && bytes[i] != b'\n' {
                         let ch = source[i..].chars().next().unwrap_or(' ');
                         i += ch.len_utf8();
@@ -372,9 +762,6 @@ fn scan_blood_tokens(source: &str) -> Vec<PositionedTok> {
                     if after_ch < len && bytes[after_ch] == b'\'' {
                         i = after_ch + 1;
                     }
-                }
-                if i == start + 1 {
-                    // Bare apostrophe (e.g. lifetime `'a`), emit Other and continue.
                 }
                 out.push(PositionedTok {
                     kind: ScanTok::Other,
@@ -402,10 +789,10 @@ fn scan_blood_tokens(source: &str) -> Vec<PositionedTok> {
                 });
                 i += 1;
             }
-            c if c.is_ascii_alphabetic() || c == b'_' => {
+            c if is_blood_ident_start(c) => {
                 let start = i;
                 i += 1;
-                while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                while i < len && is_blood_ident_continue(bytes[i]) {
                     i += 1;
                 }
                 out.push(PositionedTok {
@@ -423,7 +810,7 @@ fn scan_blood_tokens(source: &str) -> Vec<PositionedTok> {
             }
         }
     }
-    out
+    (out, gaps.into_iter().collect())
 }
 
 /// Walk `root` (skipping symlinks and build/VCS dirs) and discover all Blood
@@ -462,7 +849,8 @@ pub fn discover_blood_tests(root: &Path) -> Result<BloodDiscovery> {
                 continue;
             }
         };
-        let found = discover_blood_tests_in_str(&rel, &content);
+        let (found, lex_gaps) = discover_blood_tests_in_str_with_gaps(&rel, &content);
+        gaps.extend(lex_gaps);
         if !found.is_empty() {
             test_files.insert(rel.clone());
             for sym in found {
@@ -587,6 +975,37 @@ pub fn plan_blood(request: &BloodPlanRequest) -> Result<BloodPlanReport> {
     let mut changed_blood = BTreeSet::new();
     let mut ignored_non_blood = BTreeSet::new();
     let mut missing_files = BTreeSet::new();
+    // Build Blood-only ownership rules BEFORE scanning changed_files so
+    // non-Blood rules cannot leak non-Blood paths into `plan.changed_files`
+    // or shift the derived canary seed.
+    let blood_ownership: Vec<OwnershipRule> = request
+        .ownership
+        .iter()
+        .filter_map(|rule| {
+            let nodeids: Vec<String> = rule
+                .nodeids
+                .iter()
+                .filter(|n| is_blood_file(&split_blood_nodeid(n).0))
+                .cloned()
+                .collect();
+            let nodeid_prefixes: Vec<String> = rule
+                .nodeid_prefixes
+                .iter()
+                .filter(|p| is_blood_nodeid_prefix(p))
+                .cloned()
+                .collect();
+            if nodeids.is_empty() && nodeid_prefixes.is_empty() {
+                None
+            } else {
+                Some(OwnershipRule {
+                    prefix: rule.prefix.clone(),
+                    nodeids,
+                    nodeid_prefixes,
+                })
+            }
+        })
+        .collect();
+
     let mut ownership_changed = BTreeSet::new();
 
     for raw in &request.changed_files {
@@ -605,10 +1024,9 @@ pub fn plan_blood(request: &BloodPlanRequest) -> Result<BloodPlanReport> {
             }
         } else {
             ignored_non_blood.insert(norm.clone());
-            // Keep non-Blood changed paths ONLY if an explicit ownership rule
-            // targets them; they can never match Blood file parts or Blood
-            // self-edges.
-            if matches_any_ownership_prefix(&norm, &request.ownership) {
+            // Keep non-Blood changed paths ONLY if a Blood-targeting ownership
+            // rule matches them; they can never match Blood self-edges.
+            if matches_any_ownership_prefix(&norm, &blood_ownership) {
                 ownership_changed.insert(norm);
             }
         }
@@ -722,30 +1140,6 @@ pub fn plan_blood(request: &BloodPlanRequest) -> Result<BloodPlanReport> {
         .cloned()
         .collect();
 
-    // Filter ownership rules to Blood-only nodeids so non-Blood rules cannot
-    // leak into Blood plans and break `blood run --plan`.
-    let blood_ownership: Vec<OwnershipRule> = request
-        .ownership
-        .iter()
-        .filter_map(|rule| {
-            let nodeids: Vec<String> = rule
-                .nodeids
-                .iter()
-                .filter(|n| is_blood_file(&split_blood_nodeid(n).0))
-                .cloned()
-                .collect();
-            if nodeids.is_empty() && rule.nodeid_prefixes.is_empty() {
-                None
-            } else {
-                Some(OwnershipRule {
-                    prefix: rule.prefix.clone(),
-                    nodeids,
-                    nodeid_prefixes: rule.nodeid_prefixes.clone(),
-                })
-            }
-        })
-        .collect();
-
     // When we are NOT failing closed due to missing/incomplete code-graph
     // attribution for changed Blood source files, attach a self-file static
     // edge to every known Blood nodeid so planner::plan_with_canary treats
@@ -796,6 +1190,19 @@ pub fn plan_blood(request: &BloodPlanRequest) -> Result<BloodPlanReport> {
         ignored_non_blood_files: ignored_non_blood.into_iter().collect(),
         gaps,
     })
+}
+
+fn is_blood_nodeid_prefix(prefix: &str) -> bool {
+    let trimmed = prefix.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let file_part = trimmed.split("::").next().unwrap_or(trimmed);
+    if is_blood_file(file_part) {
+        return true;
+    }
+    let last_seg = file_part.rsplit('/').next().unwrap_or(file_part);
+    !last_seg.contains('.')
 }
 
 fn matches_any_ownership_prefix(path: &str, rules: &[OwnershipRule]) -> bool {
@@ -1023,6 +1430,11 @@ pub fn blood_report_to_jsonl(
 
     let mut terminal_records: Vec<Value> = Vec::new();
     let mut start_records: Vec<Value> = Vec::new();
+    let mut choice_has_refusal: BTreeSet<String> = BTreeSet::new();
+    let mut seen_nodeid_counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut emitted_fail: u64 = 0;
+    let mut emitted_error: u64 = 0;
+    let mut emitted_skip: u64 = 0;
 
     for choice in &report.choices {
         let choice_name = choice.name.trim();
@@ -1031,8 +1443,23 @@ pub fn blood_report_to_jsonl(
         }
         emitted_names.insert(choice_name.to_string());
 
-        let (nodeid, resolved_file) =
+        let (base_nodeid, resolved_file) =
             resolve_choice_nodeid(choice_name, options, &mut unmapped_nodeids, &mut gaps);
+        let count = seen_nodeid_counts
+            .entry(base_nodeid.clone())
+            .and_modify(|c| *c += 1)
+            .or_insert(1);
+        let nodeid = if *count == 1 {
+            base_nodeid
+        } else {
+            gaps.insert(format!("duplicate_blood_choice_nodeid:{base_nodeid}"));
+            let suffix = choice.id.as_deref().unwrap_or("").trim();
+            if suffix.is_empty() {
+                format!("{base_nodeid}#dup{count}")
+            } else {
+                format!("{base_nodeid}#{suffix}")
+            }
+        };
         let touched: Vec<String> = match resolved_file {
             Some(ref file) if validate_repo_path(file).is_ok() => vec![file.clone()],
             _ => Vec::new(),
@@ -1044,41 +1471,59 @@ pub fn blood_report_to_jsonl(
         }));
 
         let (event_kind, reason): (&str, Option<String>) = if !choice.refusal.trim().is_empty() {
+            choice_has_refusal.insert(choice_name.to_string());
             saw_non_pass = true;
+            emitted_error += 1;
             ("error", Some(choice.refusal.trim().to_string()))
         } else if let Some(obs) = &choice.observation {
-            match obs.stop.as_str() {
-                "Complete" => ("pass", None),
-                "Failed" => {
-                    saw_non_pass = true;
-                    let detail = if obs.detail.trim().is_empty() {
-                        "blood test failed".to_string()
-                    } else {
-                        obs.detail.trim().to_string()
-                    };
-                    ("fail", Some(detail))
-                }
-                "Skipped" => {
-                    saw_non_pass = true;
-                    let detail = if obs.detail.trim().is_empty() {
-                        "blood test skipped".to_string()
-                    } else {
-                        obs.detail.trim().to_string()
-                    };
-                    ("skip", Some(detail))
-                }
-                other => {
-                    saw_non_pass = true;
-                    let detail = if obs.detail.trim().is_empty() {
-                        format!("blood test stopped with {other:?}")
-                    } else {
-                        format!("{other}: {}", obs.detail.trim())
-                    };
-                    ("error", Some(detail))
+            if obs.budget_reached {
+                saw_non_pass = true;
+                emitted_error += 1;
+                gaps.insert(format!("blood_budget_reached:{choice_name}"));
+                let detail = if obs.detail.trim().is_empty() {
+                    "blood test reached execution budget".to_string()
+                } else {
+                    format!("budget reached: {}", obs.detail.trim())
+                };
+                ("error", Some(detail))
+            } else {
+                match obs.stop.as_str() {
+                    "Complete" => ("pass", None),
+                    "Failed" => {
+                        saw_non_pass = true;
+                        emitted_fail += 1;
+                        let detail = if obs.detail.trim().is_empty() {
+                            "blood test failed".to_string()
+                        } else {
+                            obs.detail.trim().to_string()
+                        };
+                        ("fail", Some(detail))
+                    }
+                    "Skipped" => {
+                        saw_non_pass = true;
+                        emitted_skip += 1;
+                        let detail = if obs.detail.trim().is_empty() {
+                            "blood test skipped".to_string()
+                        } else {
+                            obs.detail.trim().to_string()
+                        };
+                        ("skip", Some(detail))
+                    }
+                    other => {
+                        saw_non_pass = true;
+                        emitted_error += 1;
+                        let detail = if obs.detail.trim().is_empty() {
+                            format!("blood test stopped with {other:?}")
+                        } else {
+                            format!("{other}: {}", obs.detail.trim())
+                        };
+                        ("error", Some(detail))
+                    }
                 }
             }
         } else {
             saw_non_pass = true;
+            emitted_error += 1;
             (
                 "error",
                 Some("blood test choice had neither observation nor refusal".to_string()),
@@ -1100,13 +1545,33 @@ pub fn blood_report_to_jsonl(
         terminal_records.push(Value::Object(ev));
     }
 
-    for excl in &report.exclusions {
+    for (idx, excl) in report.exclusions.iter().enumerate() {
         let (excl_name, excl_reason) = parse_exclusion_entry(excl);
-        if excl_name.is_empty() || emitted_names.contains(&excl_name) {
+        if excl_name.is_empty() {
+            saw_non_pass = true;
+            emitted_error += 1;
+            gaps.insert(format!("malformed_blood_exclusion:{idx}"));
+            let nodeid = format!("blood::__malformed_exclusion_{idx}__");
+            unmapped_nodeids.insert(nodeid.clone());
+            let mut ev = serde_json::Map::new();
+            ev.insert("event".into(), Value::String("error".into()));
+            ev.insert("nodeid".into(), Value::String(nodeid.clone()));
+            ev.insert("duration_s".into(), json!(0.0));
+            ev.insert("retry".into(), json!(0));
+            ev.insert(
+                "reason".into(),
+                Value::String(format!("malformed blood exclusion entry at index {idx}")),
+            );
+            emitted_nodeids.push(nodeid);
+            terminal_records.push(Value::Object(ev));
+            continue;
+        }
+        if emitted_names.contains(&excl_name) {
             continue;
         }
         emitted_names.insert(excl_name.clone());
         saw_non_pass = true;
+        emitted_skip += 1;
         let (nodeid, resolved_file) =
             resolve_choice_nodeid(&excl_name, options, &mut unmapped_nodeids, &mut gaps);
         let touched: Vec<String> = match resolved_file {
@@ -1126,19 +1591,46 @@ pub fn blood_report_to_jsonl(
         terminal_records.push(Value::Object(ev));
     }
 
-    for refusal in &report.refusals {
+    for (idx, refusal) in report.refusals.iter().enumerate() {
         let rname = refusal.name.trim();
-        if rname.is_empty() || emitted_names.contains(rname) {
-            continue;
-        }
-        emitted_names.insert(rname.to_string());
-        saw_non_pass = true;
-        let nodeid = format!("blood::{rname}");
-        unmapped_nodeids.insert(nodeid.clone());
         let why = if refusal.why.trim().is_empty() {
             "blood test refusal".to_string()
         } else {
             refusal.why.trim().to_string()
+        };
+        if rname.is_empty() {
+            saw_non_pass = true;
+            emitted_error += 1;
+            gaps.insert(format!("unnamed_blood_refusal:{idx}"));
+            let nodeid = format!("blood::__unnamed_refusal_{idx}__");
+            unmapped_nodeids.insert(nodeid.clone());
+            let mut ev = serde_json::Map::new();
+            ev.insert("event".into(), Value::String("error".into()));
+            ev.insert("nodeid".into(), Value::String(nodeid.clone()));
+            ev.insert("duration_s".into(), json!(0.0));
+            ev.insert("retry".into(), json!(0));
+            ev.insert("reason".into(), Value::String(why));
+            emitted_nodeids.push(nodeid);
+            terminal_records.push(Value::Object(ev));
+            continue;
+        }
+        if choice_has_refusal.contains(rname) {
+            continue;
+        }
+        choice_has_refusal.insert(rname.to_string());
+        saw_non_pass = true;
+        emitted_error += 1;
+        let (base_nodeid, resolved_file) =
+            resolve_choice_nodeid(rname, options, &mut unmapped_nodeids, &mut gaps);
+        let nodeid = if seen_nodeid_counts.contains_key(&base_nodeid) {
+            gaps.insert(format!("unmirrored_blood_refusal:{rname}"));
+            format!("{base_nodeid}#refusal")
+        } else {
+            base_nodeid
+        };
+        let touched: Vec<String> = match resolved_file {
+            Some(ref file) if validate_repo_path(file).is_ok() => vec![file.clone()],
+            _ => Vec::new(),
         };
         let mut ev = serde_json::Map::new();
         ev.insert("event".into(), Value::String("error".into()));
@@ -1146,6 +1638,73 @@ pub fn blood_report_to_jsonl(
         ev.insert("duration_s".into(), json!(0.0));
         ev.insert("retry".into(), json!(0));
         ev.insert("reason".into(), Value::String(why));
+        if !touched.is_empty() {
+            ev.insert("touched".into(), json!(touched));
+        }
+        emitted_nodeids.push(nodeid);
+        terminal_records.push(Value::Object(ev));
+    }
+
+    if report.omitted > 0 {
+        saw_non_pass = true;
+        emitted_error += 1;
+        gaps.insert(format!("blood_choices_omitted:{}", report.omitted));
+        let nodeid = "blood::__omitted__".to_string();
+        unmapped_nodeids.insert(nodeid.clone());
+        let mut ev = serde_json::Map::new();
+        ev.insert("event".into(), Value::String("error".into()));
+        ev.insert("nodeid".into(), Value::String(nodeid.clone()));
+        ev.insert("duration_s".into(), json!(0.0));
+        ev.insert("retry".into(), json!(0));
+        ev.insert(
+            "reason".into(),
+            Value::String(format!(
+                "blood test omitted {} choice(s) from the run",
+                report.omitted
+            )),
+        );
+        emitted_nodeids.push(nodeid);
+        terminal_records.push(Value::Object(ev));
+    }
+
+    if report.failed > emitted_fail || report.refused > emitted_error {
+        saw_non_pass = true;
+        gaps.insert("blood_counter_mismatch".to_string());
+        let nodeid = "blood::__counter_mismatch__".to_string();
+        unmapped_nodeids.insert(nodeid.clone());
+        let mut ev = serde_json::Map::new();
+        ev.insert("event".into(), Value::String("error".into()));
+        ev.insert("nodeid".into(), Value::String(nodeid.clone()));
+        ev.insert("duration_s".into(), json!(0.0));
+        ev.insert("retry".into(), json!(0));
+        ev.insert(
+            "reason".into(),
+            Value::String(format!(
+                "blood test counters (failed={}, refused={}) exceeded emitted fail/error events (fail={}, error={})",
+                report.failed, report.refused, emitted_fail, emitted_error
+            )),
+        );
+        emitted_nodeids.push(nodeid);
+        terminal_records.push(Value::Object(ev));
+    }
+
+    if report.skipped > emitted_skip {
+        saw_non_pass = true;
+        gaps.insert("blood_skipped_counter_mismatch".to_string());
+        let nodeid = "blood::__counter_skipped_mismatch__".to_string();
+        unmapped_nodeids.insert(nodeid.clone());
+        let mut ev = serde_json::Map::new();
+        ev.insert("event".into(), Value::String("skip".into()));
+        ev.insert("nodeid".into(), Value::String(nodeid.clone()));
+        ev.insert("duration_s".into(), json!(0.0));
+        ev.insert("retry".into(), json!(0));
+        ev.insert(
+            "reason".into(),
+            Value::String(format!(
+                "blood test counter skipped={} exceeded emitted skip events ({})",
+                report.skipped, emitted_skip
+            )),
+        );
         emitted_nodeids.push(nodeid);
         terminal_records.push(Value::Object(ev));
     }
@@ -1384,6 +1943,9 @@ pub fn build_blood_argv(options: &BloodRunOptions, db_dir: &Path) -> Result<Vec<
             bail!("nodeid contains a control character: {trimmed:?}");
         }
         let (file_part, test_name) = split_blood_nodeid(trimmed);
+        if file_part == "blood" && test_name.is_none() {
+            bail!("blood nodeid \"blood\" without a test name is invalid");
+        }
         if file_part != "blood" && !file_part.is_empty() {
             let validated = validate_blood_target(&file_part)?;
             target_files.insert(validated);
@@ -1453,15 +2015,30 @@ fn validate_blood_target(raw: &str) -> Result<String> {
 pub fn run_blood_tests(options: &BloodRunOptions) -> Result<BloodRunReport> {
     let canonical_root = fs::canonicalize(&options.root)
         .with_context(|| format!("resolving root {}", options.root.display()))?;
+
+    // Validate every option BEFORE touching `--events-out` or taking the
+    // empty-plan shortcut so invalid input is never masked.
+    let scratch = TempDir::new().context("creating scratch directory for blood runner")?;
+    let db_dir = scratch.path().join("blood-db");
+    let mut argv = build_blood_argv(options, &db_dir)?;
+    let blood_cc = match &options.blood_cc {
+        Some(cc) => Some(resolve_blood_tool_path(cc, "blood_cc")?),
+        None => None,
+    };
+    let blood_bin = resolve_blood_tool_path(&options.blood_bin, "blood_bin")?;
+    argv[0] = blood_bin.to_string_lossy().to_string();
+    let target_files = collect_blood_target_files(options)?;
+    for rel in &target_files {
+        ensure_blood_target_within_root(&canonical_root, rel)?;
+    }
+    let timeout = Duration::from_secs(options.timeout_s);
+
     let discovery = discover_blood_tests(&canonical_root)?;
 
     // Clear any stale events file before running so a failed/timed-out rerun
     // can never leave a prior passing JSONL stream behind at `--events-out`.
     if let Some(out_path) = &options.events_out {
-        if out_path.exists() {
-            fs::remove_file(out_path)
-                .with_context(|| format!("clearing stale events file {}", out_path.display()))?;
-        }
+        remove_stale_events_file(out_path)?;
     }
 
     // Fail closed without spawning an unfiltered `blood test` run when an
@@ -1476,63 +2053,26 @@ pub fn run_blood_tests(options: &BloodRunOptions) -> Result<BloodRunReport> {
             verdict.reasons.sort();
             verdict.reasons.dedup();
             return Ok(BloodRunReport {
-                schema: BLOOD_RUN_SCHEMA.to_string(),
                 status: CommandStatus::EventsMissing,
-                exit_code: None,
-                signal: None,
-                timed_out: false,
-                duration_ms: 0,
                 argv: Vec::new(),
-                env_fingerprint: String::new(),
-                blood_report: None,
-                events_out: None,
-                event_count: 0,
-                summary: None,
-                verdict,
-                dynamic_edges: Vec::new(),
-                unmapped_nodeids: Vec::new(),
-                gaps: discovery.gaps,
-                stdout_truncated: false,
-                stderr: String::new(),
-                stderr_truncated: false,
                 error: Some(
                     "empty Blood plan selected no tests; blood was not invoked".to_string(),
                 ),
+                ..base_run_report(Vec::new(), String::new(), verdict, discovery.gaps)
             });
         }
     }
 
-    let scratch = TempDir::new().context("creating scratch directory for blood runner")?;
-    let db_dir = scratch.path().join("blood-db");
-
-    let argv = build_blood_argv(options, &db_dir)?;
-
     // Build scrubbed environment with disposable scratch dir as HOME/TMPDIR.
     let mut env_spec = options.env_spec.clone();
     env_spec.scratch_dir = Some(scratch.path().to_path_buf());
-    if let Some(parent) = options
-        .blood_bin
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-    {
-        if !env_spec.path_entries.iter().any(|p| p == parent) {
-            env_spec.path_entries.push(parent.to_path_buf());
-        }
-    }
-    if let Some(cc) = &options.blood_cc {
-        if let Some(parent) = cc.parent().filter(|p| !p.as_os_str().is_empty()) {
-            if !env_spec.path_entries.iter().any(|p| p == parent) {
-                env_spec.path_entries.push(parent.to_path_buf());
-            }
-        }
-    }
     let scrubbed: ScrubbedEnv = build_scrubbed_env(&env_spec, &options.caller_env);
     let env_fingerprint = scrubbed.digest.clone();
     let mut child_env = scrubbed.vars.clone();
     child_env.insert("BLOOD_NO_VERDICT_CACHE".to_string(), "1".to_string());
     let timeout_ms = options.timeout_s.saturating_mul(1000);
     child_env.insert("BLOOD_TEST_TIMEOUT_MS".to_string(), timeout_ms.to_string());
-    if let Some(cc) = &options.blood_cc {
+    if let Some(cc) = &blood_cc {
         child_env.insert("BLOOD_CC".to_string(), cc.to_string_lossy().to_string());
     }
 
@@ -1552,7 +2092,16 @@ pub fn run_blood_tests(options: &BloodRunOptions) -> Result<BloodRunReport> {
         command.process_group(0);
     }
 
+    let selected_for_failure = FailureSelection {
+        plan: &options.plan,
+        targets: &options.targets,
+        nodeids: &options.nodeids,
+    };
+
     let started = Instant::now();
+    let deadline = started
+        .checked_add(timeout)
+        .with_context(|| format!("timeout_s {} is too large", options.timeout_s))?;
     let mut child = match command.spawn() {
         Ok(child) => child,
         Err(err) => {
@@ -1564,33 +2113,18 @@ pub fn run_blood_tests(options: &BloodRunOptions) -> Result<BloodRunReport> {
             } else {
                 format!("spawning blood binary {:?}: {err}", options.blood_bin)
             };
-            let verdict = fail_closed_verdict(&options.plan, &options.nodeids, &msg);
+            let verdict = fail_closed_verdict(&selected_for_failure, &msg);
             return Ok(BloodRunReport {
-                schema: BLOOD_RUN_SCHEMA.to_string(),
                 status: CommandStatus::SpawnError,
-                exit_code: None,
-                signal: None,
-                timed_out: false,
                 duration_ms: elapsed_ms(started),
-                argv,
-                env_fingerprint,
-                blood_report: None,
-                events_out: None,
-                event_count: 0,
-                summary: None,
-                verdict,
-                dynamic_edges: Vec::new(),
-                unmapped_nodeids: Vec::new(),
-                gaps: discovery.gaps,
-                stdout_truncated: false,
-                stderr: String::new(),
-                stderr_truncated: false,
                 error: Some(msg),
+                ..base_run_report(argv, env_fingerprint, verdict, discovery.gaps)
             });
         }
     };
 
     let pid = child.id();
+    let signals = SignalGuard::install();
     let stdout_reader = child
         .stdout
         .take()
@@ -1600,85 +2134,129 @@ pub fn run_blood_tests(options: &BloodRunOptions) -> Result<BloodRunReport> {
         .take()
         .map(|pipe| spawn_bounded_reader(pipe, MAX_CAPTURE_BYTES));
 
-    let deadline = Instant::now() + Duration::from_secs(options.timeout_s);
     let mut timed_out = false;
+    let mut status: Option<ExitStatus> = None;
     let mut wait_error: Option<String> = None;
-    let status: Option<ExitStatus> = loop {
-        match child.try_wait() {
-            Ok(Some(st)) => break Some(st),
-            Ok(None) => {
+    let mut child_reaped = false;
+    loop {
+        if let Some(signum) = signals.received() {
+            kill_process_group(pid);
+            let _ = child.kill();
+            let _ = child.wait();
+            signals.reraise(signum);
+        }
+        // On Linux, detect exit without reaping so the child's PID (and
+        // process group id) stays reserved while descendants may still hold
+        // the output pipes open.
+        #[cfg(target_os = "linux")]
+        let poll = child_has_exited_without_reaping(pid);
+        #[cfg(not(target_os = "linux"))]
+        let poll = match child.try_wait() {
+            Ok(Some(exited)) => {
+                status = Some(exited);
+                child_reaped = true;
+                Ok(true)
+            }
+            Ok(None) => Ok(false),
+            Err(err) => Err(err),
+        };
+        match poll {
+            Ok(true) => break,
+            Ok(false) => {
                 if Instant::now() >= deadline {
                     timed_out = true;
                     kill_process_group(pid);
                     let _ = child.kill();
-                    break child.wait().ok();
+                    #[cfg(not(target_os = "linux"))]
+                    {
+                        match child.wait() {
+                            Ok(exited) => status = Some(exited),
+                            Err(err) => wait_error = Some(err.to_string()),
+                        }
+                        child_reaped = true;
+                    }
+                    break;
                 }
-                thread::sleep(Duration::from_millis(20));
+                thread::sleep(Duration::from_millis(10));
             }
             Err(err) => {
                 wait_error = Some(format!("waiting for blood process: {err}"));
-                break None;
+                if !child_reaped {
+                    kill_process_group(pid);
+                }
+                let _ = child.kill();
+                if let Ok(exited) = child.wait() {
+                    status = Some(exited);
+                }
+                child_reaped = true;
+                break;
             }
         }
-    };
+    }
 
-    let (stdout_buf, stdout_truncated, stdout_err) = collect_bounded_reader(stdout_reader);
-    let (stderr_buf, stderr_truncated, stderr_err) = collect_bounded_reader(stderr_reader);
+    // One shared grace deadline for both pipes; a descendant that keeps a
+    // pipe open past it has its process group killed and the run fails closed.
+    let grace_deadline = Instant::now() + OUTPUT_PIPE_GRACE;
+    let can_kill_group = !child_reaped;
+    let (stdout_buf, stdout_truncated, stdout_err) =
+        collect_bounded_reader(stdout_reader, grace_deadline, pid, can_kill_group);
+    let (stderr_buf, stderr_truncated, stderr_err) =
+        collect_bounded_reader(stderr_reader, grace_deadline, pid, can_kill_group);
+    #[cfg(target_os = "linux")]
+    if !child_reaped {
+        match child.wait() {
+            Ok(exited) => status = Some(exited),
+            Err(err) => {
+                if wait_error.is_none() {
+                    wait_error = Some(format!("waiting for blood process: {err}"));
+                }
+            }
+        }
+    }
+    if let Some(signum) = signals.received() {
+        kill_process_group(pid);
+        signals.reraise(signum);
+    }
+    drop(signals);
+
     let duration_ms = elapsed_ms(started);
     let (exit_code, signal) = exit_code_and_signal(status.as_ref());
     let stdout_text = String::from_utf8_lossy(&stdout_buf).to_string();
-    let stderr_text = String::from_utf8_lossy(&stderr_buf).to_string();
+    let stderr_text = sanitize_text(&String::from_utf8_lossy(&stderr_buf), stderr_truncated);
+
+    let failed_base = |verdict: Verdict| BloodRunReport {
+        exit_code,
+        signal,
+        duration_ms,
+        stdout_truncated,
+        stderr: stderr_text.clone(),
+        stderr_truncated,
+        ..base_run_report(
+            argv.clone(),
+            env_fingerprint.clone(),
+            verdict,
+            discovery.gaps.clone(),
+        )
+    };
 
     if timed_out {
         let msg = format!("blood test timed out after {}s", options.timeout_s);
-        let verdict = fail_closed_verdict(&options.plan, &options.nodeids, &msg);
+        let verdict = fail_closed_verdict(&selected_for_failure, &msg);
         return Ok(BloodRunReport {
-            schema: BLOOD_RUN_SCHEMA.to_string(),
             status: CommandStatus::TimedOut,
-            exit_code,
-            signal,
             timed_out: true,
-            duration_ms,
-            argv,
-            env_fingerprint,
-            blood_report: None,
-            events_out: None,
-            event_count: 0,
-            summary: None,
-            verdict,
-            dynamic_edges: Vec::new(),
-            unmapped_nodeids: Vec::new(),
-            gaps: discovery.gaps,
-            stdout_truncated,
-            stderr: stderr_text,
-            stderr_truncated,
             error: Some(msg),
+            ..failed_base(verdict)
         });
     }
 
     if let Some(io_err) = wait_error.or(stdout_err).or(stderr_err) {
-        let verdict = fail_closed_verdict(&options.plan, &options.nodeids, &io_err);
+        let msg = sanitize_text(&io_err, false);
+        let verdict = fail_closed_verdict(&selected_for_failure, &msg);
         return Ok(BloodRunReport {
-            schema: BLOOD_RUN_SCHEMA.to_string(),
             status: CommandStatus::Failed,
-            exit_code,
-            signal,
-            timed_out: false,
-            duration_ms,
-            argv,
-            env_fingerprint,
-            blood_report: None,
-            events_out: None,
-            event_count: 0,
-            summary: None,
-            verdict,
-            dynamic_edges: Vec::new(),
-            unmapped_nodeids: Vec::new(),
-            gaps: discovery.gaps,
-            stdout_truncated,
-            stderr: stderr_text,
-            stderr_truncated,
-            error: Some(io_err),
+            error: Some(msg),
+            ..failed_base(verdict)
         });
     }
 
@@ -1686,93 +2264,45 @@ pub fn run_blood_tests(options: &BloodRunOptions) -> Result<BloodRunReport> {
         let msg = format!(
             "blood test --json stdout exceeded {MAX_BLOOD_STDOUT_BYTES} bytes and was truncated"
         );
-        let verdict = fail_closed_verdict(&options.plan, &options.nodeids, &msg);
+        let verdict = fail_closed_verdict(&selected_for_failure, &msg);
         return Ok(BloodRunReport {
-            schema: BLOOD_RUN_SCHEMA.to_string(),
             status: CommandStatus::EventsInvalid,
-            exit_code,
-            signal,
-            timed_out: false,
-            duration_ms,
-            argv,
-            env_fingerprint,
-            blood_report: None,
-            events_out: None,
-            event_count: 0,
-            summary: None,
-            verdict,
-            dynamic_edges: Vec::new(),
-            unmapped_nodeids: Vec::new(),
-            gaps: discovery.gaps,
-            stdout_truncated: true,
-            stderr: stderr_text,
-            stderr_truncated,
             error: Some(msg),
+            ..failed_base(verdict)
         });
     }
 
     let parsed = match parse_blood_test_json(&stdout_text, "blood test --json") {
         Ok(report) => report,
         Err(err) => {
-            let msg = format!("{err:#}");
-            let verdict = fail_closed_verdict(&options.plan, &options.nodeids, &msg);
+            let msg = sanitize_text(&format!("{err:#}"), false);
+            let verdict = fail_closed_verdict(&selected_for_failure, &msg);
             return Ok(BloodRunReport {
-                schema: BLOOD_RUN_SCHEMA.to_string(),
                 status: CommandStatus::EventsInvalid,
-                exit_code,
-                signal,
-                timed_out: false,
-                duration_ms,
-                argv,
-                env_fingerprint,
-                blood_report: None,
-                events_out: None,
-                event_count: 0,
-                summary: None,
-                verdict,
-                dynamic_edges: Vec::new(),
-                unmapped_nodeids: Vec::new(),
-                gaps: discovery.gaps,
-                stdout_truncated: false,
-                stderr: stderr_text,
-                stderr_truncated,
                 error: Some(msg),
+                ..failed_base(verdict)
             });
         }
     };
 
-    let single_target_file = if options.targets.len() == 1 {
-        Some(normalize_path(&options.targets[0]))
+    let single_target_file = if target_files.len() == 1 {
+        target_files.iter().next().cloned()
     } else {
-        let mut nodeid_files = BTreeSet::new();
-        for n in &options.nodeids {
-            let (f, _) = split_blood_nodeid(n);
-            if is_blood_file(&f) {
-                nodeid_files.insert(f);
-            }
-        }
-        if nodeid_files.len() == 1 {
-            nodeid_files.into_iter().next()
-        } else {
-            None
-        }
+        None
     };
 
+    let known_nodeids = discovery.known_nodeids.clone();
     let conversion = blood_report_to_jsonl(
         &parsed,
         &BloodEventOptions {
-            name_to_files: discovery.name_to_files,
+            name_to_files: discovery.name_to_files.clone(),
             single_target_file,
             env_fingerprint: Some(env_fingerprint.clone()),
         },
     )?;
 
     if let Some(out_path) = &options.events_out {
-        if let Some(parent) = out_path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
-        }
-        fs::write(out_path, &conversion.jsonl)
-            .with_context(|| format!("writing {}", out_path.display()))?;
+        write_blood_events_atomic(out_path, &conversion.jsonl)?;
     }
 
     let eval_plan = build_eval_plan(
@@ -1780,6 +2310,7 @@ pub fn run_blood_tests(options: &BloodRunOptions) -> Result<BloodRunReport> {
         &options.targets,
         &options.nodeids,
         &conversion.emitted_nodeids,
+        &known_nodeids,
     );
     let mut verdict = evaluate(&eval_plan, &conversion.batch);
     let summary = conversion.batch.summarize();
@@ -1801,6 +2332,12 @@ pub fn run_blood_tests(options: &BloodRunOptions) -> Result<BloodRunReport> {
         verdict.reasons.dedup();
         error = Some(reason);
     }
+    if parsed.listing && verdict.verdict == VerdictKind::Pass {
+        verdict.verdict = VerdictKind::Indeterminate;
+        verdict.reasons.push("blood_listing_only_run".to_string());
+        verdict.reasons.sort();
+        verdict.reasons.dedup();
+    }
 
     let cmd_status = if process_ok && verdict.verdict == VerdictKind::Pass {
         CommandStatus::Passed
@@ -1808,20 +2345,13 @@ pub fn run_blood_tests(options: &BloodRunOptions) -> Result<BloodRunReport> {
         CommandStatus::Failed
     };
 
-    let mut all_gaps = discovery.gaps;
+    let mut all_gaps = discovery.gaps.clone();
     all_gaps.extend(conversion.gaps);
     all_gaps.sort();
     all_gaps.dedup();
 
     Ok(BloodRunReport {
-        schema: BLOOD_RUN_SCHEMA.to_string(),
         status: cmd_status,
-        exit_code,
-        signal,
-        timed_out: false,
-        duration_ms,
-        argv,
-        env_fingerprint,
         blood_report: Some(BloodReportSummary::from(&parsed)),
         events_out: options
             .events_out
@@ -1829,15 +2359,139 @@ pub fn run_blood_tests(options: &BloodRunOptions) -> Result<BloodRunReport> {
             .map(|p| p.to_string_lossy().to_string()),
         event_count: conversion.batch.events.len(),
         summary: Some(summary),
-        verdict,
         dynamic_edges,
         unmapped_nodeids: conversion.unmapped_nodeids,
         gaps: all_gaps,
         stdout_truncated: false,
-        stderr: stderr_text,
-        stderr_truncated,
         error,
+        ..failed_base(verdict)
     })
+}
+
+fn base_run_report(
+    argv: Vec<String>,
+    env_fingerprint: String,
+    verdict: Verdict,
+    gaps: Vec<String>,
+) -> BloodRunReport {
+    BloodRunReport {
+        schema: BLOOD_RUN_SCHEMA.to_string(),
+        status: CommandStatus::Failed,
+        exit_code: None,
+        signal: None,
+        timed_out: false,
+        duration_ms: 0,
+        argv,
+        env_fingerprint,
+        blood_report: None,
+        events_out: None,
+        event_count: 0,
+        summary: None,
+        verdict,
+        dynamic_edges: Vec::new(),
+        unmapped_nodeids: Vec::new(),
+        gaps,
+        stdout_truncated: false,
+        stderr: String::new(),
+        stderr_truncated: false,
+        error: None,
+    }
+}
+
+/// Resolve a tool path from the caller's cwd: bare names (`blood`) stay
+/// PATH-resolved; relative paths with a separator become absolute against the
+/// current directory so `current_dir(root)` cannot reinterpret them.
+fn resolve_blood_tool_path(path: &Path, label: &str) -> Result<PathBuf> {
+    let text = path.to_string_lossy();
+    if text.trim().is_empty() {
+        bail!("{label} must not be empty");
+    }
+    if text.contains('\0') {
+        bail!("{label} contains a NUL byte");
+    }
+    if path.is_absolute() || path.components().count() <= 1 {
+        return Ok(path.to_path_buf());
+    }
+    let cwd = std::env::current_dir().context("resolving current directory")?;
+    Ok(cwd.join(path))
+}
+
+/// Union of validated repo-relative `.blood` files named by `--target` and
+/// `--nodeid` (file parts only).
+fn collect_blood_target_files(options: &BloodRunOptions) -> Result<BTreeSet<String>> {
+    let mut files = BTreeSet::new();
+    for raw in &options.targets {
+        files.insert(validate_blood_target(raw)?);
+    }
+    for raw in &options.nodeids {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let (file_part, _) = split_blood_nodeid(trimmed);
+        if file_part != "blood" && !file_part.is_empty() {
+            files.insert(validate_blood_target(&file_part)?);
+        }
+    }
+    Ok(files)
+}
+
+/// Reject targets that resolve through a symlink or outside `root`.
+fn ensure_blood_target_within_root(root: &Path, rel: &str) -> Result<()> {
+    let mut current = root.to_path_buf();
+    for segment in rel.split('/') {
+        current.push(segment);
+        match fs::symlink_metadata(&current) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                bail!("blood target {rel:?} traverses a symlink; symlinked targets are refused");
+            }
+            Ok(_) => {}
+            Err(_) => return Ok(()),
+        }
+    }
+    let canonical =
+        fs::canonicalize(&current).with_context(|| format!("resolving blood target {rel:?}"))?;
+    if !canonical.starts_with(root) {
+        bail!("blood target {rel:?} resolves outside the repository root");
+    }
+    Ok(())
+}
+
+fn remove_stale_events_file(out_path: &Path) -> Result<()> {
+    match fs::remove_file(out_path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => {
+            Err(err).with_context(|| format!("clearing stale events file {}", out_path.display()))
+        }
+    }
+}
+
+/// Atomically write RFC 3.3 JSONL to `out_path` via a sibling temp file and
+/// rename, so interrupted writes never leave a truncated events file.
+pub fn write_blood_events_atomic(out_path: &Path, jsonl: &str) -> Result<()> {
+    let parent = out_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."));
+    fs::create_dir_all(&parent).with_context(|| format!("creating {}", parent.display()))?;
+    let mut tmp = NamedTempFile::new_in(&parent)
+        .with_context(|| format!("creating temp file in {}", parent.display()))?;
+    tmp.write_all(jsonl.as_bytes())
+        .with_context(|| format!("writing temp events for {}", out_path.display()))?;
+    tmp.as_file()
+        .sync_all()
+        .with_context(|| format!("syncing temp events for {}", out_path.display()))?;
+    tmp.persist(out_path)
+        .map_err(|e| e.error)
+        .with_context(|| format!("writing {}", out_path.display()))?;
+    Ok(())
+}
+
+/// Clear a stale `--events-out` file (used when `blood parse` fails).
+pub fn clear_blood_events_out(out_path: &Path) -> Result<()> {
+    remove_stale_events_file(out_path)
 }
 
 /// Store a [`BloodRunReport`] in the SQLite receipt index as `blood_<verdict>`.
@@ -1861,20 +2515,32 @@ pub fn store_blood_receipt(
     Ok(())
 }
 
-fn expand_file_level_selection(nodeid: &str, emitted: &[String]) -> Vec<String> {
+struct FailureSelection<'a> {
+    plan: &'a Option<Plan>,
+    targets: &'a [String],
+    nodeids: &'a [String],
+}
+
+fn expand_file_level_selection(
+    nodeid: &str,
+    emitted: &[String],
+    known_nodeids: &[String],
+) -> Vec<String> {
     let (file_part, test_name) = split_blood_nodeid(nodeid);
     if test_name.is_some() {
         return vec![nodeid.to_string()];
     }
-    let matched: Vec<String> = emitted
-        .iter()
-        .filter(|e| split_blood_nodeid(e).0 == file_part)
-        .cloned()
-        .collect();
+    let mut matched = BTreeSet::new();
+    for candidate in known_nodeids.iter().chain(emitted.iter()) {
+        let (cand_file, cand_test) = split_blood_nodeid(candidate);
+        if cand_file == file_part && cand_test.is_some() {
+            matched.insert(candidate.clone());
+        }
+    }
     if matched.is_empty() {
         vec![file_part]
     } else {
-        matched
+        matched.into_iter().collect()
     }
 }
 
@@ -1883,12 +2549,13 @@ fn build_eval_plan(
     requested_targets: &[String],
     requested_nodeids: &[String],
     emitted: &[String],
+    known_nodeids: &[String],
 ) -> Plan {
     if let Some(plan) = explicit {
         let mut expanded_selected = Vec::new();
         let mut seen = BTreeSet::new();
         for sel in &plan.selected {
-            for id in expand_file_level_selection(&sel.nodeid, emitted) {
+            for id in expand_file_level_selection(&sel.nodeid, emitted, known_nodeids) {
                 if seen.insert(id.clone()) {
                     expanded_selected.push(Selection {
                         nodeid: id,
@@ -1920,7 +2587,7 @@ fn build_eval_plan(
     let ids: BTreeSet<String> = if !raw_ids.is_empty() {
         raw_ids
             .iter()
-            .flat_map(|id| expand_file_level_selection(id, emitted))
+            .flat_map(|id| expand_file_level_selection(id, emitted, known_nodeids))
             .collect()
     } else {
         emitted.iter().cloned().collect()
@@ -1940,19 +2607,24 @@ fn build_eval_plan(
     }
 }
 
-fn fail_closed_verdict(
-    explicit: &Option<Plan>,
-    requested_nodeids: &[String],
-    reason: &str,
-) -> Verdict {
-    let selected: Vec<String> = if let Some(plan) = explicit {
+fn fail_closed_verdict(selection: &FailureSelection<'_>, reason: &str) -> Verdict {
+    let selected: Vec<String> = if let Some(plan) = selection.plan {
         plan.selected.iter().map(|s| s.nodeid.clone()).collect()
     } else {
-        requested_nodeids
-            .iter()
-            .map(|n| n.trim().to_string())
-            .filter(|n| !n.is_empty())
-            .collect()
+        let mut ids = BTreeSet::new();
+        for n in selection.nodeids {
+            let trimmed = n.trim();
+            if !trimmed.is_empty() {
+                ids.insert(trimmed.to_string());
+            }
+        }
+        for t in selection.targets {
+            let norm = normalize_path(t);
+            if !norm.is_empty() {
+                ids.insert(norm);
+            }
+        }
+        ids.into_iter().collect()
     };
     Verdict {
         verdict: VerdictKind::Fail,
@@ -2012,11 +2684,17 @@ fn spawn_bounded_reader<R: Read + Send + 'static>(
     (rx, handle)
 }
 
-fn collect_bounded_reader(handle: Option<BoundedReaderHandle>) -> (Vec<u8>, bool, Option<String>) {
+fn collect_bounded_reader(
+    handle: Option<BoundedReaderHandle>,
+    grace_deadline: Instant,
+    pid: u32,
+    can_kill_group: bool,
+) -> (Vec<u8>, bool, Option<String>) {
     let Some((rx, join)) = handle else {
         return (Vec::new(), false, None);
     };
-    match rx.recv_timeout(OUTPUT_PIPE_GRACE) {
+    let remaining = grace_deadline.saturating_duration_since(Instant::now());
+    match rx.recv_timeout(remaining) {
         Ok(Ok((bytes, truncated))) => {
             let _ = join.join();
             (bytes, truncated, None)
@@ -2029,11 +2707,24 @@ fn collect_bounded_reader(handle: Option<BoundedReaderHandle>) -> (Vec<u8>, bool
                 Some(format!("reading blood output: {err}")),
             )
         }
-        Err(_) => (
-            Vec::new(),
-            false,
-            Some("blood output pipe did not close".to_string()),
-        ),
+        Err(_) => {
+            if can_kill_group {
+                kill_process_group(pid);
+            }
+            if let Ok(Ok((bytes, truncated))) = rx.recv_timeout(Duration::from_millis(500)) {
+                let _ = join.join();
+                return (
+                    bytes,
+                    truncated,
+                    Some("blood output pipe did not close; terminated process group".to_string()),
+                );
+            }
+            (
+                Vec::new(),
+                false,
+                Some("blood output pipe did not close".to_string()),
+            )
+        }
     }
 }
 

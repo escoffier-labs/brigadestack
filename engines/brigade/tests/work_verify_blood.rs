@@ -101,4 +101,92 @@ fn work_verify_blood_discover_plan_and_missing_binary_run() {
     assert_eq!(run.exit_code, 4, "stdout: {:?}", run.stdout);
     let run_json: serde_json::Value = serde_json::from_str(run.stdout.as_deref().unwrap()).unwrap();
     assert_eq!(run_json["verdict"]["verdict"], "fail");
+
+    // Human-readable output for discover and plan
+    let disc_human = run_from([
+        "brigade",
+        "work",
+        "verify",
+        "blood",
+        "discover",
+        "--target",
+        repo.path().to_str().unwrap(),
+    ]);
+    assert_eq!(disc_human.exit_code, 0);
+    assert!(
+        disc_human
+            .stdout
+            .as_deref()
+            .unwrap_or("")
+            .contains("Blood test files: 1")
+    );
+
+    let plan_human = run_from([
+        "brigade",
+        "work",
+        "verify",
+        "blood",
+        "plan",
+        "--target",
+        repo.path().to_str().unwrap(),
+        "--changed",
+        "src/math.blood",
+        "--static-affected",
+        affected.to_str().unwrap(),
+    ]);
+    assert_eq!(plan_human.exit_code, 0);
+    assert!(
+        plan_human
+            .stdout
+            .as_deref()
+            .unwrap_or("")
+            .contains("Blood TIA plan: 1 selected nodeid(s)")
+    );
+
+    // Run with --plan (from saved plan JSON) -> exit 4 with missing binary
+    let plan_file = repo.path().join("plan.json");
+    fs::write(&plan_file, plan.stdout.as_deref().unwrap()).unwrap();
+    let run_plan = run_from([
+        "brigade",
+        "work",
+        "verify",
+        "blood",
+        "run",
+        "--target",
+        repo.path().to_str().unwrap(),
+        "--blood-bin",
+        "/nonexistent-path/no-blood",
+        "--plan",
+        plan_file.to_str().unwrap(),
+    ]);
+    assert_eq!(run_plan.exit_code, 4);
+    assert!(
+        run_plan
+            .stdout
+            .as_deref()
+            .unwrap_or("")
+            .contains("Blood verify verdict: fail")
+    );
+
+    // Malformed `truncated` type is rejected (schema-drift fail-closed).
+    let bad_affected = repo.path().join("bad_affected.json");
+    fs::write(
+        &bad_affected,
+        r#"{"affected_tests":[],"missing_files":[],"truncated":"yes"}"#,
+    )
+    .unwrap();
+    let bad_plan = run_from([
+        "brigade",
+        "work",
+        "verify",
+        "blood",
+        "plan",
+        "--target",
+        repo.path().to_str().unwrap(),
+        "--changed",
+        "src/math.blood",
+        "--static-affected",
+        bad_affected.to_str().unwrap(),
+    ]);
+    assert_eq!(bad_plan.exit_code, 1);
 }

@@ -39,9 +39,10 @@ pub use blood::{
     BloodDiscovery, BloodEngine, BloodEventOptions, BloodObservation, BloodPlanReport,
     BloodPlanRequest, BloodRefusal, BloodReportSummary, BloodRunOptions, BloodRunReport,
     BloodTestKind, BloodTestReport, BloodTestSymbol, MAX_BLOOD_STDOUT_BYTES, blood_nodeid,
-    blood_report_to_jsonl, build_blood_argv, discover_blood_tests, discover_blood_tests_in_str,
-    is_blood_file, is_blood_test_file, parse_blood_test_json, plan_blood, run_blood_tests,
-    split_blood_nodeid, store_blood_receipt,
+    blood_report_to_jsonl, build_blood_argv, clear_blood_events_out, discover_blood_tests,
+    discover_blood_tests_in_str, is_blood_file, is_blood_test_file, parse_blood_test_json,
+    plan_blood, run_blood_tests, split_blood_nodeid, store_blood_receipt,
+    write_blood_events_atomic,
 };
 pub use cas::{
     CAS_ENGINE_VERSION, CAS_PLUGIN_PROTOCOL_VERSION, CAS_SCHEMA_VERSION, CasCustodyStamp, CasEntry,

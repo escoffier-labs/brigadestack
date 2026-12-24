@@ -138,7 +138,10 @@ fn run_discover(target: &Path, json: bool) -> CommandOutcome {
         Err(e) => return CommandOutcome::err(1, format!("blood discover failed: {e}")),
     };
     if json {
-        let val = serde_json::to_value(&discovery).unwrap_or_default();
+        let val = match serde_json::to_value(&discovery) {
+            Ok(v) => v,
+            Err(e) => return CommandOutcome::err(1, format!("serializing blood discovery: {e}")),
+        };
         return CommandOutcome::ok(json_pretty(&val));
     }
     let mut lines = vec![format!(
@@ -173,19 +176,35 @@ fn read_affected_report(path: &Path) -> Result<(Vec<String>, Vec<String>, bool),
             })?;
         affected.push(fp.to_string());
     }
-    let missing = val
-        .get("missing_files")
-        .and_then(|v| v.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|v| v.as_str().map(str::to_string))
-                .collect()
-        })
-        .unwrap_or_default();
-    let truncated = val
-        .get("truncated")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
+    let missing = match val.get("missing_files") {
+        None | Some(serde_json::Value::Null) => Vec::new(),
+        Some(serde_json::Value::Array(arr)) => {
+            let mut out = Vec::with_capacity(arr.len());
+            for (idx, item) in arr.iter().enumerate() {
+                let s = item.as_str().ok_or_else(|| {
+                    format!("{}: missing_files[{idx}] must be a string", path.display())
+                })?;
+                out.push(s.to_string());
+            }
+            out
+        }
+        Some(_) => {
+            return Err(format!(
+                "{}: \"missing_files\" must be an array",
+                path.display()
+            ));
+        }
+    };
+    let truncated = match val.get("truncated") {
+        None | Some(serde_json::Value::Null) => false,
+        Some(serde_json::Value::Bool(b)) => *b,
+        Some(_) => {
+            return Err(format!(
+                "{}: \"truncated\" must be a boolean",
+                path.display()
+            ));
+        }
+    };
     Ok((affected, missing, truncated))
 }
 
@@ -221,7 +240,10 @@ fn run_plan(
         Err(e) => return CommandOutcome::err(1, format!("blood plan failed: {e}")),
     };
     if json {
-        let val = serde_json::to_value(&report).unwrap_or_default();
+        let val = match serde_json::to_value(&report) {
+            Ok(v) => v,
+            Err(e) => return CommandOutcome::err(1, format!("serializing blood plan: {e}")),
+        };
         return CommandOutcome::ok(json_pretty(&val));
     }
     let mut lines = vec![format!(
@@ -320,7 +342,10 @@ fn run_execute(
     };
 
     let rendered = if json {
-        let val = serde_json::to_value(&report).unwrap_or_default();
+        let val = match serde_json::to_value(&report) {
+            Ok(v) => v,
+            Err(e) => return CommandOutcome::err(1, format!("serializing blood run report: {e}")),
+        };
         json_pretty(&val)
     } else {
         let mut lines = vec![format!(
