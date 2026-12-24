@@ -370,6 +370,81 @@ def test_crawl_plan_includes_gitlog_for_bare_git_repo(tmp_path, monkeypatch):
     assert [str(evidence_bin), "import", "adapter", gitlog_out, "--source", "gitlog", "--json"] in payload["commands"]
 
 
+def test_crawl_plan_subdir_target_uses_repo_root_for_gitlog_emitter(tmp_path, monkeypatch):
+    evidence_bin = _make_stub_executable(tmp_path / "engine" / "brigade-evidence")
+    gitlog_bin = _make_stub_executable(tmp_path / "override" / "brigade-evidence-gitlog")
+    monkeypatch.setattr(evidence_cmd.evidence_brief, "_evidence_bin", lambda: str(evidence_bin))
+    monkeypatch.setenv("BRIGADE_EVIDENCE_GITLOG_BIN", str(gitlog_bin))
+
+    repo_root = tmp_path / "my-repo"
+    (repo_root / ".git").mkdir(parents=True)
+    subdir = repo_root / "packages" / "sub"
+    subdir.mkdir(parents=True)
+
+    payload = evidence_cmd.crawl_plan_payload(target=subdir)
+    gitlog_out = str(subdir.resolve() / ".brigade" / "evidence" / "gitlog.jsonl")
+    emit_cmd = [str(gitlog_bin), str(repo_root.resolve()), "--source", "gitlog", "--out", gitlog_out, "--json"]
+    import_cmd = [str(evidence_bin), "import", "adapter", gitlog_out, "--source", "gitlog", "--json"]
+
+    assert emit_cmd in payload["commands"]
+    assert import_cmd in payload["commands"]
+
+
+def test_crawl_plan_mkdir_argv_handles_windows(tmp_path, monkeypatch):
+    evidence_dir = tmp_path / "repo" / ".brigade" / "evidence"
+    monkeypatch.setattr(evidence_cmd.os, "name", "posix")
+    assert evidence_cmd._mkdir_argv(evidence_dir) == ["mkdir", "-p", str(evidence_dir)]
+    monkeypatch.setattr(evidence_cmd.os, "name", "nt")
+    assert evidence_cmd._mkdir_argv(evidence_dir) == [
+        "cmd",
+        "/c",
+        "if",
+        "not",
+        "exist",
+        str(evidence_dir),
+        "mkdir",
+        str(evidence_dir),
+    ]
+
+
+def test_crawl_plan_resolves_gitlog_emitter_via_symlinked_evidence_bin(tmp_path, monkeypatch):
+    release_dir = tmp_path / "release"
+    real_evidence = _make_stub_executable(release_dir / "brigade-evidence")
+    real_gitlog = _make_stub_executable(release_dir / "brigade-evidence-gitlog")
+    wrapper_dir = tmp_path / "wrapper"
+    wrapper_dir.mkdir()
+    symlinked_evidence = wrapper_dir / "brigade-evidence"
+    symlinked_evidence.symlink_to(real_evidence)
+
+    monkeypatch.delenv("BRIGADE_EVIDENCE_GITLOG_BIN", raising=False)
+    monkeypatch.setattr(evidence_cmd.evidence_brief, "_evidence_bin", lambda: str(symlinked_evidence))
+    monkeypatch.setenv("PATH", "")
+
+    workspace = tmp_path / "repo"
+    (workspace / ".git").mkdir(parents=True)
+    payload = evidence_cmd.crawl_plan_payload(target=workspace)
+    target = str(workspace.resolve())
+    gitlog_out = str(workspace.resolve() / ".brigade" / "evidence" / "gitlog.jsonl")
+
+    assert [str(real_gitlog), target, "--source", "gitlog", "--out", gitlog_out, "--json"] in payload["commands"]
+
+
+def test_crawl_plan_does_not_double_lookup_evidence_bin_when_missing(tmp_path, monkeypatch):
+    calls = 0
+
+    def fake_evidence_bin():
+        nonlocal calls
+        calls += 1
+        return None
+
+    monkeypatch.setattr(evidence_cmd.evidence_brief, "_evidence_bin", fake_evidence_bin)
+    monkeypatch.delenv("BRIGADE_EVIDENCE_GITLOG_BIN", raising=False)
+    monkeypatch.setenv("PATH", "")
+
+    evidence_cmd.crawl_plan_payload(target=tmp_path)
+    assert calls == 1
+
+
 @pytest.mark.parametrize("override_value", ["", "nonexistent-gitlog-binary"])
 def test_crawl_plan_gitlog_override_fails_closed(tmp_path, monkeypatch, override_value):
     bin_dir = tmp_path / "bin"
@@ -379,7 +454,7 @@ def test_crawl_plan_gitlog_override_fails_closed(tmp_path, monkeypatch, override
     monkeypatch.setenv("BRIGADE_EVIDENCE_GITLOG_BIN", override_value)
 
     workspace = tmp_path / "repo"
-    workspace.mkdir()
+    (workspace / ".git").mkdir(parents=True)
     payload = evidence_cmd.crawl_plan_payload(target=workspace)
     target = str(workspace.resolve())
     gitlog_out = str(workspace.resolve() / ".brigade" / "evidence" / "gitlog.jsonl")

@@ -27,7 +27,7 @@ BrigadeStack is migrating the evidence archive engine from Go
 | **S2** | Active (PR #3704) | `adapter.v1` validation and import write core in Rust. |
 | **Cutover rehearsal + gitlog emitter** | This slice | Non-destructive host cutover rehearsal script, this runbook, and standalone `brigade-evidence-gitlog` binary. |
 | **S3** | Remaining | Trust-label mutations, untrusted-context boundary, and evidence bundle export. |
-| **S4** | Remaining | Retention, compaction, archive maintenance, and care-job / crawl-plan follow-ups. |
+| **S4** | In progress (S4b landed) | Retention, compaction, and archive maintenance (remaining); Python crawl-plan and care-job wiring (S4b, landed). |
 | **S5** | Remaining | Live host cutover, Go engine retirement, and legacy crawler removal. |
 
 ## 2. Non-Destructive Host Cutover Rehearsal
@@ -203,7 +203,13 @@ Notes and boundaries:
 - **Crawl-plan and care-job wiring (S4b):** `brigade evidence crawl plan` now
   emits the `brigade-evidence-gitlog` + `brigade-evidence import adapter` steps
   when `brigade-evidence-gitlog` is resolved (via `BRIGADE_EVIDENCE_GITLOG_BIN`,
-  sibling of `brigade-evidence`, or `PATH`) and omits them cleanly when missing.
+  sibling of `brigade-evidence`, or `PATH`) and the target is inside a git
+  repository (passing the resolved repo root so `gitlog:<basename>` collection
+  IDs stay consistent for subdirectory targets), and omits them cleanly when
+  the binary is missing or the target is outside a git repository. For bare
+  clones, the printed `--out` path defaults to `<target>/.brigade/evidence/gitlog.jsonl`
+  (matching `--write` plan conventions); operators targeting read-only or
+  mirror bare clones should redirect `--out` to a separate private directory.
   The `evidence-crawl` scheduled care job stays active throughout cutover.
 - **Session-history boundary:** Future session-history ingestion into Rust
   `engines/evidence` remains strictly **`adapter.v1` JSONL only**; vendor

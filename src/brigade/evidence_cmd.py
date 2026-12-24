@@ -989,6 +989,7 @@ def doctor(*, target: Path, json_output: bool = False) -> int:
 _SOURCEHARVEST_OMIT_REASON = "requires the retired sourceharvest helper; omitted from the printed plan"
 _GITLOG_BIN_NAME = "brigade-evidence-gitlog"
 _GITLOG_BIN_ENV = "BRIGADE_EVIDENCE_GITLOG_BIN"
+_UNSET = object()
 _GITLOG_EMITTER_OMIT_REASON = (
     "requires the brigade-evidence-gitlog emitter binary "
     "(set BRIGADE_EVIDENCE_GITLOG_BIN, install beside brigade-evidence, or add to PATH); "
@@ -1005,7 +1006,7 @@ _MEMORY_NAMESPACE_OMIT_REASON = (
 )
 
 
-def _evidence_gitlog_bin(evidence_binary: str | None = None) -> str | None:
+def _evidence_gitlog_bin(evidence_binary: str | None | object = _UNSET) -> str | None:
     """Resolve ``brigade-evidence-gitlog`` via env override, engine sibling, or PATH."""
     override = os.environ.get(_GITLOG_BIN_ENV)
     if override is not None:
@@ -1015,12 +1016,25 @@ def _evidence_gitlog_bin(evidence_binary: str | None = None) -> str | None:
         if candidate.is_file() and os.access(candidate, os.X_OK):
             return str(candidate)
         return shutil.which(override)
-    base_binary = evidence_binary if evidence_binary is not None else evidence_brief._evidence_bin()
+    base_binary: str | None = (
+        evidence_brief._evidence_bin()
+        if evidence_binary is _UNSET
+        else (evidence_binary if isinstance(evidence_binary, str) else None)
+    )
     if base_binary:
         sibling_name = f"{_GITLOG_BIN_NAME}.exe" if os.name == "nt" else _GITLOG_BIN_NAME
-        sibling = Path(base_binary).parent / sibling_name
-        if sibling.is_file() and os.access(sibling, os.X_OK):
-            return str(sibling)
+        base_path = Path(base_binary)
+        candidate_dirs = [base_path.parent]
+        try:
+            resolved_parent = base_path.resolve().parent
+        except OSError:
+            resolved_parent = base_path.parent
+        if resolved_parent not in candidate_dirs:
+            candidate_dirs.append(resolved_parent)
+        for parent_dir in candidate_dirs:
+            sibling = parent_dir / sibling_name
+            if sibling.is_file() and os.access(sibling, os.X_OK):
+                return str(sibling)
     return component_bins.resolve(_GITLOG_BIN_NAME)
 
 
@@ -1028,10 +1042,17 @@ def _gitlog_output_path(target: Path) -> Path:
     return _last_run_dir(target) / "gitlog.jsonl"
 
 
-def _gitlog_emit_argv(gitlog_cmd: str, target: Path) -> list[str]:
+def _mkdir_argv(directory: Path) -> list[str]:
+    if os.name == "nt":
+        return ["cmd", "/c", "if", "not", "exist", str(directory), "mkdir", str(directory)]
+    return ["mkdir", "-p", str(directory)]
+
+
+def _gitlog_emit_argv(gitlog_cmd: str, target: Path, *, repo_root: Path | None = None) -> list[str]:
+    repo_arg = repo_root if repo_root is not None else target
     return [
         gitlog_cmd,
-        str(target),
+        str(repo_arg),
         "--source",
         "gitlog",
         "--out",
@@ -1052,11 +1073,19 @@ def _gitlog_import_argv(evidence_cmd: str, target: Path) -> list[str]:
     ]
 
 
+def _git_repo_root(target: Path) -> Path | None:
+    """Return the git repository root for ``target`` (work tree ancestor or bare repo), or None."""
+    if (target / "HEAD").is_file() and (target / "objects").is_dir() and (target / "refs").is_dir():
+        return target
+    for candidate in (target, *target.parents):
+        if (candidate / ".git").exists():
+            return candidate
+    return None
+
+
 def _git_repo_ready(target: Path) -> bool:
     """True when ``target`` is inside a git work tree or is a bare git repository."""
-    if (target / "HEAD").is_file() and (target / "objects").is_dir() and (target / "refs").is_dir():
-        return True
-    return any((candidate / ".git").exists() for candidate in (target, *target.parents))
+    return _git_repo_root(target) is not None
 
 
 def _memory_namespace_ready(target: Path) -> bool:
@@ -1081,9 +1110,10 @@ def _crawl_plan_commands(
     ]
     if _memory_namespace_ready(target):
         commands.append([evidence_cmd, "crawl", "memory", str(target)])
-    if gitlog_cmd is not None and _git_repo_ready(target):
-        commands.append(["mkdir", "-p", str(_last_run_dir(target))])
-        commands.append(_gitlog_emit_argv(gitlog_cmd, target))
+    repo_root = _git_repo_root(target)
+    if gitlog_cmd is not None and repo_root is not None:
+        commands.append(_mkdir_argv(_last_run_dir(target)))
+        commands.append(_gitlog_emit_argv(gitlog_cmd, target, repo_root=repo_root))
         commands.append(_gitlog_import_argv(evidence_cmd, target))
     commands.extend(
         [
@@ -1114,14 +1144,15 @@ def _crawl_plan_omitted(
             "reason": _SOURCEHARVEST_OMIT_REASON,
         }
     )
+    repo_root = _git_repo_root(target)
     if gitlog_cmd is None:
         omitted.append(
             {
-                "argv": _gitlog_emit_argv(_GITLOG_BIN_NAME, target),
+                "argv": _gitlog_emit_argv(_GITLOG_BIN_NAME, target, repo_root=repo_root),
                 "reason": _GITLOG_EMITTER_OMIT_REASON,
             }
         )
-    elif not _git_repo_ready(target):
+    elif repo_root is None:
         omitted.append(
             {
                 "argv": _gitlog_emit_argv(gitlog_cmd, target),
