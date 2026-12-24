@@ -1357,7 +1357,7 @@ fn build_adapter_record(candidate: &ExportCandidate, target: &Path, ordinal: usi
                         .unwrap_or_default()
                 });
             let item_external_id = format!("brigade:work-verify:{run_id}");
-            let commands = short_commands(payload);
+            let raw_commands = short_commands(payload);
             let status_str = payload
                 .get("status")
                 .and_then(Value::as_str)
@@ -1365,9 +1365,9 @@ fn build_adapter_record(candidate: &ExportCandidate, target: &Path, ordinal: usi
 
             let mut text = format!(
                 "Brigade work verify run {run_id} status={status_str} commands={}.",
-                commands.len()
+                raw_commands.len()
             );
-            let cmd_joined = commands
+            let cmd_joined = raw_commands
                 .iter()
                 .filter_map(|c| c.get("command").and_then(Value::as_str))
                 .collect::<Vec<_>>()
@@ -1377,6 +1377,18 @@ fn build_adapter_record(candidate: &ExportCandidate, target: &Path, ordinal: usi
                 text.push_str(&format!(" Commands: {cmd_text}."));
             }
             let (text, redaction_record) = redact_receipt_text(&text);
+            let commands: Vec<Value> = raw_commands
+                .into_iter()
+                .map(|mut item| {
+                    if let Some(obj) = item.as_object_mut() {
+                        if let Some(cmd) = obj.get("command").and_then(Value::as_str) {
+                            let (redacted, _) = redact_receipt_text(cmd);
+                            obj.insert("command".into(), Value::String(redacted));
+                        }
+                    }
+                    item
+                })
+                .collect();
 
             let mut metadata = Map::new();
             metadata.insert("redaction".into(), redaction_record);
@@ -1509,7 +1521,10 @@ fn build_adapter_record(candidate: &ExportCandidate, target: &Path, ordinal: usi
             metadata.insert("digest_source".into(), Value::String(digest_source.into()));
             metadata.insert(
                 "task".into(),
-                payload.get("task").cloned().unwrap_or(Value::Null),
+                match payload.get("task").and_then(Value::as_str) {
+                    Some(raw_task) => Value::String(redact_receipt_text(raw_task).0),
+                    None => payload.get("task").cloned().unwrap_or(Value::Null),
+                },
             );
             metadata.insert(
                 "orchestrator".into(),

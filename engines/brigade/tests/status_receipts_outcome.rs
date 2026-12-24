@@ -764,6 +764,10 @@ fn receipts_export_evidence_redacts_secrets_from_searchable_text() {
     let out = brigade(&["receipts", "export", "evidence", "--target", target]);
     assert!(out.status.success(), "stderr: {}", stderr(&out));
     let line = stdout(&out);
+    assert!(
+        !line.contains(&fake_token),
+        "secret token leaked into exported JSONL: {line}"
+    );
     let record: Value = serde_json::from_str(line.trim()).unwrap();
     let text = record["item"]["text"].as_str().unwrap();
     assert!(
