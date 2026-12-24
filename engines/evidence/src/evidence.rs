@@ -1584,7 +1584,7 @@ limit 20"
     query_maps(conn, &sql, &[&item_id, &item_id])
 }
 
-fn record_integrity_mismatch_events(
+pub(crate) fn record_integrity_mismatch_events(
     conn: &mut Connection,
     item_id: &str,
     from_label: &str,

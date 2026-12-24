@@ -15,8 +15,14 @@ use crate::evidence::{
     regenerate_evidence_bundle, render_evidence_list_text, render_evidence_markdown,
     save_evidence_outbound, write_evidence_json,
 };
+use crate::export_md::export_markdown;
 use crate::ingest::{import_adapter_file_progress, import_adapter_reader_progress};
+use crate::maintenance::{
+    compact_archive, load_retention_policy, prune_imports, prune_scans, run_prune_policy,
+    run_relations_backfill,
+};
 use crate::mcp::serve_mcp;
+use crate::migrate::migrate_codex_arguments;
 use crate::paths::{Paths, resolve_paths};
 use crate::provenance::ShowItemOpts;
 use crate::query::{
@@ -37,26 +43,29 @@ pub const EXIT_ERROR: i32 = 1;
 pub const EXIT_NOT_PORTED: i32 = 2;
 
 pub const PORTED_COMMANDS: &[&str] = &[
-    "init", "import", "status", "search", "show", "explain", "stats", "sql", "evidence", "mcp",
-    "doctor", "trust", "version",
-];
-
-pub const UNPORTED_COMMANDS: &[&str] = &[
-    "sources",
-    "scans",
-    "sessions",
-    "serve",
-    "watch",
-    "schedule",
-    "crawl",
-    "adapter",
+    "init",
+    "import",
+    "status",
+    "search",
+    "show",
+    "explain",
+    "stats",
+    "sql",
+    "evidence",
+    "mcp",
+    "doctor",
+    "trust",
     "export",
     "relations",
-    "fork",
-    "diff",
     "compact",
     "prune",
     "migrate",
+    "version",
+];
+
+pub const UNPORTED_COMMANDS: &[&str] = &[
+    "sources", "scans", "sessions", "serve", "watch", "schedule", "crawl", "adapter", "fork",
+    "diff",
 ];
 
 pub const UNPORTED_IMPORT_SUBCOMMANDS: &[&str] = &[
@@ -159,7 +168,7 @@ fn wants_help(args: &[String]) -> bool {
 fn write_usage<W: Write>(out: &mut W) {
     let _ = writeln!(
         out,
-        "{COMPONENT_NAME} version | init | import | status | search | show | explain | stats | sql | evidence | mcp | doctor | trust"
+        "{COMPONENT_NAME} version | init | import | status | search | show | explain | stats | sql | evidence | mcp | doctor | trust | export | relations | compact | prune | migrate"
     );
 }
 
@@ -218,6 +227,22 @@ fn write_command_help<W: Write>(out: &mut W, cmd: &str) {
             "trust review --item ID --content-hash DIGEST [--to-label reviewed|verified] [--mark-injection-clean] [--operator-command CMD] [--capability JSON] [--json]".to_string(),
             "Review item trust labels and injection status with an operator capability.",
         ),
+        "export" => (
+            "export markdown --out <dir>".to_string(),
+            "Export live evidence items as Markdown files with collision-resistant filenames.",
+        ),
+        "relations" => (
+            "relations backfill [--json]".to_string(),
+            "Resolve unresolved relation target_item_id links in the archive.",
+        ),
+        "compact" => (
+            "compact [--json]".to_string(),
+            "Checkpoint WAL, analyze, vacuum, and optimize the evidence archive.",
+        ),
+        "prune" => (
+            "prune imports|scans|policy ...".to_string(),
+            "Prune old imports, missing source scans, or retention-policy operational noise.",
+        ),
         _ => (cmd.to_string(), ""),
     };
     let _ = writeln!(out, "usage: {COMPONENT_NAME} {usage}");
@@ -259,7 +284,7 @@ pub fn run<WOut: Write, WErr: Write>(args: &[String], out: &mut WOut, errw: &mut
     if UNPORTED_COMMANDS.contains(&cmd) {
         let _ = writeln!(
             errw,
-            "not ported in Rust S3: {cmd} (use Go engines/evidence-ledger until cutover)"
+            "not ported in Rust S4a: {cmd} (use Go engines/evidence-ledger until cutover)"
         );
         return EXIT_NOT_PORTED;
     }
@@ -268,7 +293,9 @@ pub fn run<WOut: Write, WErr: Write>(args: &[String], out: &mut WOut, errw: &mut
         return fatalf(errw, format!("unknown command: {cmd}"));
     }
 
-    if !matches!(cmd, "import" | "doctor" | "evidence" | "trust") && wants_help(rest_args) {
+    if !matches!(cmd, "import" | "doctor" | "evidence" | "trust" | "migrate")
+        && wants_help(rest_args)
+    {
         write_command_help(out, cmd);
         return EXIT_OK;
     }
@@ -290,6 +317,11 @@ pub fn run<WOut: Write, WErr: Write>(args: &[String], out: &mut WOut, errw: &mut
         "mcp" => cmd_mcp(rest_args, out, errw),
         "doctor" => cmd_doctor(rest_args, out, errw),
         "trust" => cmd_trust(rest_args, out, errw),
+        "export" => cmd_export(rest_args, out, errw),
+        "relations" => cmd_relations(rest_args, out, errw),
+        "compact" => cmd_compact(rest_args, out, errw),
+        "prune" => cmd_prune(rest_args, out, errw),
+        "migrate" => cmd_migrate(rest_args, out, errw),
         _ => fatalf(errw, format!("unknown command: {cmd}")),
     }
 }
@@ -352,7 +384,7 @@ fn cmd_import<WOut: Write, WErr: Write>(args: &[String], out: &mut WOut, errw: &
     if UNPORTED_IMPORT_SUBCOMMANDS.contains(&subcmd) {
         let _ = writeln!(
             errw,
-            "not ported in Rust S3: import {subcmd} (use Go engines/evidence-ledger until cutover)"
+            "not ported in Rust S4a: import {subcmd} (use Go engines/evidence-ledger until cutover)"
         );
         return EXIT_NOT_PORTED;
     }
@@ -1317,19 +1349,415 @@ fn cmd_trust_review<WOut: Write, WErr: Write>(
     EXIT_OK
 }
 
+fn cmd_export<WOut: Write, WErr: Write>(args: &[String], out: &mut WOut, errw: &mut WErr) -> i32 {
+    if args.is_empty() || args[0] != "markdown" {
+        return fatalf(
+            errw,
+            format!("usage: {COMPONENT_NAME} export markdown --out <dir>"),
+        );
+    }
+    let (values, _, rest) = match split_flags(&args[1..], &["out"], &[]) {
+        Ok(parsed) => parsed,
+        Err(err) => return fatalf(errw, format!("export: {err}")),
+    };
+    let out_dir = values.get("out").map(String::as_str).unwrap_or("");
+    if !rest.is_empty() || out_dir.is_empty() {
+        return fatalf(
+            errw,
+            format!("usage: {COMPONENT_NAME} export markdown --out <dir>"),
+        );
+    }
+    let paths = resolve_paths();
+    let mut conn = match open_migrated(Path::new(&paths.db_path)) {
+        Ok(c) => c,
+        Err(err) => return fatalf(errw, format!("export: {err}")),
+    };
+    let n = match export_markdown(&mut conn, Path::new(out_dir)) {
+        Ok(n) => n,
+        Err(err) => return fatalf(errw, format!("export: {err}")),
+    };
+    #[derive(Serialize)]
+    struct ExportPayload<'a> {
+        files: usize,
+        ok: bool,
+        out: &'a str,
+    }
+    write_json(
+        out,
+        &ExportPayload {
+            files: n,
+            ok: true,
+            out: out_dir,
+        },
+    );
+    EXIT_OK
+}
+
+fn cmd_relations<WOut: Write, WErr: Write>(
+    args: &[String],
+    out: &mut WOut,
+    errw: &mut WErr,
+) -> i32 {
+    if args.is_empty() {
+        return fatalf(
+            errw,
+            format!("usage: {COMPONENT_NAME} relations backfill [--json]"),
+        );
+    }
+    match args[0].as_str() {
+        "backfill" => cmd_relations_backfill(&args[1..], out, errw),
+        _ => fatalf(
+            errw,
+            format!("usage: {COMPONENT_NAME} relations backfill [--json]"),
+        ),
+    }
+}
+
+fn cmd_relations_backfill<WOut: Write, WErr: Write>(
+    args: &[String],
+    out: &mut WOut,
+    errw: &mut WErr,
+) -> i32 {
+    let (_, bools, rest) = match split_flags(args, &[], &["json"]) {
+        Ok(parsed) => parsed,
+        Err(err) => return fatalf(errw, format!("relations backfill: {err}")),
+    };
+    if !rest.is_empty() {
+        return fatalf(
+            errw,
+            format!("usage: {COMPONENT_NAME} relations backfill [--json]"),
+        );
+    }
+    let paths = resolve_paths();
+    let mut conn = match open_migrated(Path::new(&paths.db_path)) {
+        Ok(c) => c,
+        Err(err) => return fatalf(errw, format!("relations backfill: {err}")),
+    };
+    let report = match run_relations_backfill(&mut conn) {
+        Ok(r) => r,
+        Err(err) => return fatalf(errw, format!("relations backfill: {err}")),
+    };
+    if bools.contains("json") {
+        write_json(out, &report);
+    } else {
+        let _ = writeln!(
+            out,
+            "resolved={} unresolved_before={} unresolved_after={}",
+            report.resolved, report.unresolved_before, report.unresolved_after
+        );
+    }
+    EXIT_OK
+}
+
+fn cmd_compact<WOut: Write, WErr: Write>(args: &[String], out: &mut WOut, errw: &mut WErr) -> i32 {
+    let (_, bools, rest) = match split_flags(args, &[], &["json"]) {
+        Ok(parsed) => parsed,
+        Err(err) => return fatalf(errw, format!("compact: {err}")),
+    };
+    if !rest.is_empty() {
+        return fatalf(errw, format!("usage: {COMPONENT_NAME} compact [--json]"));
+    }
+    let paths = resolve_paths();
+    let db_path = Path::new(&paths.db_path);
+    let conn = match open_migrated(db_path) {
+        Ok(c) => c,
+        Err(err) => return fatalf(errw, format!("compact: {err}")),
+    };
+    let report = match compact_archive(&conn, db_path) {
+        Ok(r) => r,
+        Err(err) => return fatalf(errw, format!("compact: {err}")),
+    };
+    if bools.contains("json") {
+        write_json(out, &report);
+    } else {
+        let _ = writeln!(
+            out,
+            "before={} after={} reclaimed={} db={}",
+            report.before_size_bytes,
+            report.after_size_bytes,
+            report.reclaimed_bytes,
+            report.db_path
+        );
+    }
+    EXIT_OK
+}
+
+fn cmd_prune<WOut: Write, WErr: Write>(args: &[String], out: &mut WOut, errw: &mut WErr) -> i32 {
+    if args.is_empty() {
+        return fatalf(
+            errw,
+            format!("usage: {COMPONENT_NAME} prune imports|scans|policy"),
+        );
+    }
+    if args[0].starts_with("--") {
+        return cmd_prune_policy(args, out, errw);
+    }
+    match args[0].as_str() {
+        "imports" => cmd_prune_imports(&args[1..], out, errw),
+        "scans" => cmd_prune_scans(&args[1..], out, errw),
+        "policy" => cmd_prune_policy(&args[1..], out, errw),
+        _ => fatalf(
+            errw,
+            format!("usage: {COMPONENT_NAME} prune imports|scans|policy"),
+        ),
+    }
+}
+
+fn cmd_prune_imports<WOut: Write, WErr: Write>(
+    args: &[String],
+    out: &mut WOut,
+    errw: &mut WErr,
+) -> i32 {
+    let (values, bools, rest) = match split_flags(args, &["before"], &["json", "dry-run"]) {
+        Ok(parsed) => parsed,
+        Err(err) => return fatalf(errw, format!("prune imports: {err}")),
+    };
+    let before = values.get("before").map(String::as_str).unwrap_or("");
+    if !rest.is_empty() || before.is_empty() {
+        return fatalf(
+            errw,
+            format!("usage: {COMPONENT_NAME} prune imports --before DATE [--json] [--dry-run]"),
+        );
+    }
+    let paths = resolve_paths();
+    let db_path = Path::new(&paths.db_path);
+    let mut conn = match open_migrated(db_path) {
+        Ok(c) => c,
+        Err(err) => return fatalf(errw, format!("prune imports: {err}")),
+    };
+    let report = match prune_imports(&mut conn, db_path, before, bools.contains("dry-run")) {
+        Ok(r) => r,
+        Err(err) => return fatalf(errw, format!("prune imports: {err}")),
+    };
+    if bools.contains("json") {
+        write_json(out, &report);
+    } else {
+        let _ = writeln!(
+            out,
+            "imports={} warnings={} dry_run={}",
+            report.deleted_imports, report.deleted_warnings, report.dry_run
+        );
+    }
+    EXIT_OK
+}
+
+fn cmd_prune_scans<WOut: Write, WErr: Write>(
+    args: &[String],
+    out: &mut WOut,
+    errw: &mut WErr,
+) -> i32 {
+    let (_, bools, rest) = match split_flags(args, &[], &["json", "dry-run", "missing"]) {
+        Ok(parsed) => parsed,
+        Err(err) => return fatalf(errw, format!("prune scans: {err}")),
+    };
+    if !rest.is_empty() || !bools.contains("missing") {
+        return fatalf(
+            errw,
+            format!("usage: {COMPONENT_NAME} prune scans --missing [--json] [--dry-run]"),
+        );
+    }
+    let paths = resolve_paths();
+    let mut conn = match open_migrated(Path::new(&paths.db_path)) {
+        Ok(c) => c,
+        Err(err) => return fatalf(errw, format!("prune scans: {err}")),
+    };
+    let report = match prune_scans(&mut conn, bools.contains("dry-run")) {
+        Ok(r) => r,
+        Err(err) => return fatalf(errw, format!("prune scans: {err}")),
+    };
+    if bools.contains("json") {
+        write_json(out, &report);
+    } else {
+        let _ = writeln!(
+            out,
+            "scans={} dry_run={}",
+            report.deleted_scans, report.dry_run
+        );
+    }
+    EXIT_OK
+}
+
+fn cmd_prune_policy<WOut: Write, WErr: Write>(
+    args: &[String],
+    out: &mut WOut,
+    errw: &mut WErr,
+) -> i32 {
+    let (values, bools, rest) =
+        match split_flags(args, &["policy", "export"], &["json", "dry-run", "apply"]) {
+            Ok(parsed) => parsed,
+            Err(err) => return fatalf(errw, format!("prune policy: {err}")),
+        };
+    let apply = bools.contains("apply");
+    let dry_run_flag = bools.contains("dry-run");
+    if !rest.is_empty() || (apply && dry_run_flag) {
+        return fatalf(
+            errw,
+            format!(
+                "usage: {COMPONENT_NAME} prune policy [--policy default|FILE] [--json] [--dry-run] [--apply --export PATH]"
+            ),
+        );
+    }
+    let policy_arg = values.get("policy").map(String::as_str).unwrap_or("");
+    let policy = match load_retention_policy(policy_arg) {
+        Ok(p) => p,
+        Err(err) => return fatalf(errw, format!("prune policy: {err}")),
+    };
+    let export_path = values.get("export").map(String::as_str).unwrap_or("");
+    if apply && export_path.trim().is_empty() {
+        return fatalf(
+            errw,
+            format!(
+                "usage: {COMPONENT_NAME} prune policy [--policy default|FILE] [--json] [--dry-run] [--apply --export PATH]"
+            ),
+        );
+    }
+    let paths = resolve_paths();
+    let db_path = Path::new(&paths.db_path);
+    let mut conn = match open_migrated(db_path) {
+        Ok(c) => c,
+        Err(err) => return fatalf(errw, format!("prune policy: {err}")),
+    };
+    let report = match run_prune_policy(&mut conn, db_path, &policy, apply, export_path) {
+        Ok(r) => r,
+        Err(err) => return fatalf(errw, format!("prune policy: {err}")),
+    };
+    if bools.contains("json") {
+        write_json(out, &report);
+    } else if report.dry_run {
+        let _ = writeln!(
+            out,
+            "matched={} dry_run=true policy={}",
+            report.matched_items, report.policy
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "deleted={} exported={} export={} policy={}",
+            report.deleted_items, report.exported_items, report.export_path, report.policy
+        );
+    }
+    EXIT_OK
+}
+
+fn write_migrate_help<W: Write>(out: &mut W) -> i32 {
+    let _ = writeln!(
+        out,
+        "usage: {COMPONENT_NAME} migrate codex-arguments [--dry-run] [--apply] [--json]"
+    );
+    let _ = writeln!(out);
+    let _ = writeln!(
+        out,
+        "Rewrite stored Codex tool-call rows to truncate oversized arguments and remove duplicate arguments."
+    );
+    let _ = writeln!(
+        out,
+        "Note: Candidate selection performs a full-table LIKE scan across items for matching metadata."
+    );
+    EXIT_OK
+}
+
+fn cmd_migrate<WOut: Write, WErr: Write>(args: &[String], out: &mut WOut, errw: &mut WErr) -> i32 {
+    if args.is_empty() {
+        return fatalf(
+            errw,
+            format!(
+                "usage: {COMPONENT_NAME} migrate codex-arguments [--dry-run] [--apply] [--json]"
+            ),
+        );
+    }
+    if matches!(args[0].as_str(), "--help" | "-h" | "help") {
+        return write_migrate_help(out);
+    }
+    match args[0].as_str() {
+        "codex-arguments" => cmd_migrate_codex_arguments(&args[1..], out, errw),
+        _ => fatalf(
+            errw,
+            format!(
+                "usage: {COMPONENT_NAME} migrate codex-arguments [--dry-run] [--apply] [--json]"
+            ),
+        ),
+    }
+}
+
+fn cmd_migrate_codex_arguments<WOut: Write, WErr: Write>(
+    args: &[String],
+    out: &mut WOut,
+    errw: &mut WErr,
+) -> i32 {
+    let (_, bools, rest) = match split_flags(args, &[], &["dry-run", "apply", "json", "help"]) {
+        Ok(parsed) => parsed,
+        Err(err) => return fatalf(errw, format!("migrate codex-arguments: {err}")),
+    };
+    let mut positional_help = rest.len() == 1 && (rest[0] == "help" || rest[0] == "-h");
+    if positional_help {
+        for arg in args {
+            if arg == "--" {
+                positional_help = false;
+                break;
+            }
+            if arg == &rest[0] {
+                break;
+            }
+        }
+    }
+    if bools.contains("help") || positional_help {
+        return write_migrate_help(out);
+    }
+    if !rest.is_empty() || (bools.contains("apply") && bools.contains("dry-run")) {
+        return fatalf(
+            errw,
+            format!(
+                "usage: {COMPONENT_NAME} migrate codex-arguments [--dry-run] [--apply] [--json]"
+            ),
+        );
+    }
+    let is_dry_run = !bools.contains("apply");
+    let paths = resolve_paths();
+    let mut conn = match open_migrated(Path::new(&paths.db_path)) {
+        Ok(c) => c,
+        Err(err) => return fatalf(errw, format!("migrate codex-arguments: {err}")),
+    };
+    let report = match migrate_codex_arguments(&mut conn, is_dry_run) {
+        Ok(r) => r,
+        Err(err) => return fatalf(errw, format!("migrate codex-arguments: {err}")),
+    };
+    if bools.contains("json") {
+        write_json(out, &report);
+    } else {
+        let prefix = if report.dry_run { "[dry-run] " } else { "" };
+        let _ = writeln!(
+            out,
+            "{prefix}matched {} codex rows with duplicate or oversized arguments",
+            report.matched
+        );
+        let _ = writeln!(out, "{prefix}estimated bytes saved: {}", report.bytes_saved);
+        if report.fts_missing > 0 {
+            let _ = writeln!(
+                out,
+                "{prefix}items missing from fts: {}",
+                report.fts_missing
+            );
+        }
+        if report.dry_run && report.matched > 0 {
+            let _ = writeln!(out, "run with --apply to execute");
+        }
+    }
+    EXIT_OK
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn unported_commands_fail_explicitly_with_not_ported_code() {
-        for cmd in ["crawl", "prune", "relations", "serve"] {
+        for cmd in ["crawl", "serve", "watch", "sources"] {
             let mut out = Vec::new();
             let mut err = Vec::new();
             let code = run(&[cmd.to_string()], &mut out, &mut err);
             assert_eq!(code, EXIT_NOT_PORTED, "command {cmd}");
             let msg = String::from_utf8(err).unwrap();
-            assert!(msg.contains("not ported in Rust S3"), "msg={msg}");
+            assert!(msg.contains("not ported in Rust S4a"), "msg={msg}");
             assert!(out.is_empty());
         }
         for sub in ["codex", "claude", "stationtrail", "discovered"] {
@@ -1338,7 +1766,7 @@ mod tests {
             let code = run(&["import".to_string(), sub.to_string()], &mut out, &mut err);
             assert_eq!(code, EXIT_NOT_PORTED, "import {sub}");
             let msg = String::from_utf8(err).unwrap();
-            assert!(msg.contains("not ported in Rust S3"), "msg={msg}");
+            assert!(msg.contains("not ported in Rust S4a"), "msg={msg}");
             assert!(out.is_empty());
         }
     }
