@@ -613,6 +613,17 @@ struct AllowComments {
 const LINE_START_COMMENT_PREFIXES: &[&str] = &["<!--", "//", "/*", "--", "#", ";", "*"];
 const TRAILING_COMMENT_PREFIXES: &[&str] = &["//", "/*", "#"];
 
+fn is_py_string_prefix(before_quote: &str) -> bool {
+    let word_start = before_quote
+        .rfind(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .map_or(0, |pos| pos + 1);
+    let prefix = &before_quote[word_start..];
+    matches!(
+        prefix.to_ascii_lowercase().as_str(),
+        "r" | "f" | "b" | "u" | "rf" | "fr" | "rb" | "br"
+    )
+}
+
 fn step_quote(
     text: &str,
     index: usize,
@@ -646,11 +657,15 @@ fn step_quote(
     match ch {
         '"' => (index + 1, Some("\""), false),
         '\'' => {
-            let prev_alnum = text[..index]
+            let prev_alpha = text[..index]
                 .chars()
                 .next_back()
-                .is_some_and(char::is_alphanumeric);
-            if prev_alnum {
+                .is_some_and(char::is_alphabetic);
+            let next_alpha = text[index + 1..]
+                .chars()
+                .next()
+                .is_some_and(char::is_alphabetic);
+            if prev_alpha && next_alpha && !is_py_string_prefix(&text[..index]) {
                 (index + 1, None, false)
             } else {
                 (index + 1, Some("'"), false)
@@ -776,10 +791,7 @@ fn parse_allow_comments(text: &str) -> AllowComments {
                 }
             }
         }
-        open_quote = match quote_at(body, body.len(), open_quote) {
-            Some(q @ ("\"\"\"" | "'''" | "`")) => Some(q),
-            _ => None,
-        };
+        open_quote = quote_at(body, body.len(), open_quote);
     }
     AllowComments { by_line, file_wide }
 }
@@ -867,12 +879,22 @@ fn is_hostname_config_key(before: &str) -> bool {
 }
 
 fn is_prose_prefix(before: &str) -> bool {
-    let trimmed = before.trim();
-    let trimmed = trimmed.strip_suffix('(').map_or(trimmed, str::trim_end);
-    if trimmed.is_empty() || !before.ends_with(|c: char| c.is_whitespace() || c == '(') {
+    let trimmed_end = before.trim_end();
+    let without_paren = if let Some(before_paren) = trimmed_end.strip_suffix('(') {
+        if !before_paren.ends_with(char::is_whitespace) {
+            return false;
+        }
+        before_paren.trim()
+    } else {
+        if !before.ends_with(char::is_whitespace) {
+            return false;
+        }
+        trimmed_end.trim_start()
+    };
+    if without_paren.is_empty() {
         return false;
     }
-    trimmed.split_whitespace().all(|word| {
+    without_paren.split_whitespace().all(|word| {
         let core = word.strip_suffix([',', ':']).unwrap_or(word);
         !core.is_empty() && core.bytes().all(|b| b.is_ascii_alphabetic())
     })
@@ -1439,5 +1461,26 @@ mod tests {
             ascii_escape_pattern(r"caf\\é-[0-9]+"),
             r"caf\\\x{E9}-[0-9]+"
         );
+
+        // 5. Multiline double-quoted string must keep ignoring file-wide allow markers.
+        let multiline_quoted = concat!(
+            "example = \"line one\n<!-- content-",
+            "guard: allow private-ipv4 file -->\n\"\nHost: 10.",
+            "1.2.3\n"
+        );
+        let allows_ml = parse_allow_comments(multiline_quoted);
+        assert!(!allows_ml.allows(4, "private-ipv4", "infrastructure"));
+
+        // 6. Python raw single-quoted string with private hostname must be blocked.
+        let raw_py = tmp.path().join("raw_py.md");
+        std::fs::write(&raw_py, concat!("x = r'db.", "local'\n")).unwrap();
+        let raw_res = guard_handoff_path(&raw_py, tmp.path(), "public-repo");
+        assert_eq!(raw_res.exit_code, 1);
+
+        // 7. Function call member access must not be treated as prose hostname.
+        let call_expr = tmp.path().join("call_expr.md");
+        std::fs::write(&call_expr, concat!("callback(obj.", "local)\n")).unwrap();
+        let call_res = guard_handoff_path(&call_expr, tmp.path(), "public-repo");
+        assert_eq!(call_res.exit_code, 0);
     }
 }
