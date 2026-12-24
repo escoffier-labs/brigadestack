@@ -17,6 +17,7 @@ COMPONENT_IDS = (
     "brigade-code-graph",
     "brigade-code-graph-mcp",
     "brigade-evidence",
+    "brigade-evidence-gitlog",
     "brigade-hub",
     "sessionfind",
 )

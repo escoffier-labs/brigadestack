@@ -1330,7 +1330,7 @@ def test_windows_native_acceptance_source_setup_uses_standalone_manifest_online_
     body = source.group("body")
     # Empty-asset ids are derived before either setup invocation so online and
     # offline share the published-only expectation set.
-    unpublished_at = body.index("$unpublishedIds = @(Get-UnpublishedComponentIds -ManifestPath $bundledManifestPath)")
+    unpublished_at = body.index("$unpublishedIds = Get-UnpublishedComponentIds -ManifestPath $bundledManifestPath")
     online_at = body.index('Write-Step "brigade setup (online)"')
     offline_at = body.index('Write-Step "brigade setup --offline"')
     assert unpublished_at < online_at < offline_at
@@ -1648,10 +1648,9 @@ def test_windows_native_acceptance_source_mode_skips_only_bundled_unpublished_co
     unpublished = [component_id for component_id, record in manifest["components"].items() if not record.get("assets")]
     published = [component_id for component_id, record in manifest["components"].items() if record.get("assets")]
     assert "agent-notify" in unpublished
-    # The bundled manifest never lists optional brigade-hub. A second empty-asset
-    # id would reach Get-UnpublishedComponentIds, whose @(...) and [string[]]
-    # cast join two ids into one string, so the skip set must stay one id.
-    assert set(unpublished) == {"agent-notify"}
+    assert "brigade-evidence-gitlog" in unpublished
+    # The bundled manifest never lists optional brigade-hub.
+    assert set(unpublished) == {"agent-notify", "brigade-evidence-gitlog"}
     assert "brigade-hub" not in manifest["components"]
     assert published, "at least one published component must remain strictly required"
 
@@ -1670,13 +1669,11 @@ def test_windows_native_acceptance_source_mode_skips_only_bundled_unpublished_co
     main = script[script.index("$acceptRoot = $null") :]
     source_block = main[main.index('if ($InstallMode -eq "source") {') : main.index("$report = Get-ComponentReport")]
     assert 'Join-Path $RepoRoot "src\\brigade\\templates\\components\\manifest-v1.json"' in source_block
-    assert (
-        "[string[]]$unpublishedIds = @(Get-UnpublishedComponentIds -ManifestPath $bundledManifestPath)" in source_block
-    )
+    assert "[string[]]$unpublishedIds = Get-UnpublishedComponentIds -ManifestPath $bundledManifestPath" in source_block
     # Empty-asset omission applies to both setup requests: ids are computed
     # before online and offline standalone setup, then reused for health/smoke.
     assert source_block.index(
-        "[string[]]$unpublishedIds = @(Get-UnpublishedComponentIds -ManifestPath $bundledManifestPath)"
+        "[string[]]$unpublishedIds = Get-UnpublishedComponentIds -ManifestPath $bundledManifestPath"
     ) < source_block.index('Write-Step "brigade setup (online)"')
     assert source_block.index('Write-Step "brigade setup (online)"') < source_block.index(
         'Write-Step "brigade setup --offline"'
@@ -1696,10 +1693,11 @@ def test_windows_native_acceptance_source_mode_skips_only_bundled_unpublished_co
     # so source mode skips an unpublished agent-notify instead of invoking a
     # missing managed binary.
     assert (
-        '$requiredIds = @("agent-notify", "brigade-code-graph", "brigade-code-graph-mcp", "brigade-evidence", "sessionfind") |'
+        '$requiredIds = @("agent-notify", "brigade-code-graph", "brigade-code-graph-mcp", "brigade-evidence", "brigade-evidence-gitlog", "sessionfind") |'
         in main
     )
     assert "Where-Object { $unpublishedIds -notcontains $_ }" in main
+    assert 'if ($requiredIds -contains "brigade-evidence-gitlog") {' in main
     assert 'if ($requiredIds -contains "agent-notify") {' in main
     agent_block = main[main.index('if ($requiredIds -contains "agent-notify") {') :]
     assert (
@@ -1717,7 +1715,7 @@ def test_windows_native_acceptance_source_setup_command_contract_omits_empty_ass
     manifest = json.loads((ROOT / "src/brigade/templates/components/manifest-v1.json").read_text())
     unpublished = [component_id for component_id, record in manifest["components"].items() if not record.get("assets")]
     published = [component_id for component_id, record in manifest["components"].items() if record.get("assets")]
-    assert unpublished == ["agent-notify"]
+    assert unpublished == ["agent-notify", "brigade-evidence-gitlog"]
     assert "graphtrail" in published
 
     main = script[script.index("$acceptRoot = $null") :]
@@ -1772,7 +1770,10 @@ def test_windows_native_acceptance_pypi_mode_never_skips_agent_notify():
     assert "Assert-ManagedComponentDigests -Manifest $releaseManifest -Report $report -ManagedBin $managedBin" in main
     digest_fn = _extract_powershell_function(script, "Assert-ManagedComponentDigests")
     assert '"agent-notify"' in digest_fn
-    assert '"brigade-code-graph", "brigade-code-graph-mcp", "brigade-evidence", "sessionfind"' in digest_fn
+    assert (
+        '"brigade-code-graph", "brigade-code-graph-mcp", "brigade-evidence", "brigade-evidence-gitlog", "sessionfind"'
+        in digest_fn
+    )
 
     release_fn = _extract_powershell_function(script, "Assert-ReleaseManifestAndAssets")
     for component_id in (
@@ -1780,6 +1781,7 @@ def test_windows_native_acceptance_pypi_mode_never_skips_agent_notify():
         "brigade-code-graph",
         "brigade-code-graph-mcp",
         "brigade-evidence",
+        "brigade-evidence-gitlog",
         "sessionfind",
     ):
         assert component_id in release_fn
@@ -1816,9 +1818,7 @@ def test_windows_native_acceptance_pypi_mode_rejects_bare_agent_notify_metadata(
     # Source-mode skip behavior is preserved: the unpublished-ids derivation and
     # the required-ids gating are unchanged.
     source_block = main[main.index('if ($InstallMode -eq "source") {') : main.index("$report = Get-ComponentReport")]
-    assert (
-        "[string[]]$unpublishedIds = @(Get-UnpublishedComponentIds -ManifestPath $bundledManifestPath)" in source_block
-    )
+    assert "[string[]]$unpublishedIds = Get-UnpublishedComponentIds -ManifestPath $bundledManifestPath" in source_block
     assert "Where-Object { $unpublishedIds -notcontains $_ }" in main
 
 
@@ -1892,7 +1892,7 @@ def test_ci_windows_native_acceptance_builds_and_pins_same_commit_engines():
     assert '$codeGraphBins = @("brigade-code-graph", "brigade-code-graph-mcp")' in section
     assert 'cargo build --release --locked @($codeGraphBins | ForEach-Object { "--bin"; $_ })' in section
     assert 'Copy-Item "target/release/$bin.exe" "$env:GITHUB_WORKSPACE/engine-bin/$bin.exe"' in section
-    assert '$evidenceBins = @("brigade-evidence", "sessionfind")' in section
+    assert '$evidenceBins = @("brigade-evidence", "brigade-evidence-gitlog", "sessionfind")' in section
     assert (
         'cargo build --release --locked -p brigade-evidence @($evidenceBins | ForEach-Object { "--bin"; $_ })'
         in section
@@ -3113,14 +3113,14 @@ def test_windows_release_asset_validation_runtime(tmp_path, case, engine, reposi
         + "$name = $Uri.Split('/')[-1]\n"
         + f"Copy-Item -LiteralPath (Join-Path '{source.as_posix()}' $name) -Destination $OutFile\n}}\n"
         + f"$manifest = Assert-ReleaseManifestAndAssets -Version '0.32.3' -Destination '{(tmp_path / 'out').as_posix()}' -PythonExe '{python_exe}'\n"
-        + "if (@($manifest.components.PSObject.Properties).Count -ne 5) { throw 'legacy return changed' }\n"
+        + "if (@($manifest.components.PSObject.Properties).Count -ne 6) { throw 'legacy return changed' }\n"
     )
     result = subprocess.run(
         [pwsh, "-NoProfile", "-File", str(harness)], text=True, capture_output=True, env=_powershell_runtime_env()
     )
     if case in {"legacy", "additive", "other-name-reused"}:
         assert result.returncode == 0, result.stdout + result.stderr
-        assert len(list((tmp_path / "out").iterdir())) == (27 if case == "legacy" else 42)
+        assert len(list((tmp_path / "out").iterdir())) == (32 if case == "legacy" else 47)
     else:
         assert result.returncode != 0, "malformed release was accepted"
 

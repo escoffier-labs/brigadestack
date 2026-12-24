@@ -19,10 +19,14 @@ def test_every_pinned_release_has_complete_fingerprints() -> None:
     assert asset_pins.keys() == digests.keys()
     assert {"v0.30.0", "v0.32.0", "v0.32.1"} <= {revision.partition("+")[0] for revision in digests}
     for revision, pins in asset_pins.items():
-        components = (
-            component_manifest.DEFAULT_COMPONENT_IDS
-            if revision.startswith("v0.30.0+")
-            else component_manifest.KNOWN_COMPONENT_IDS
+        components = tuple(
+            cid
+            for cid in (
+                component_manifest.DEFAULT_COMPONENT_IDS
+                if revision.startswith("v0.30.0+")
+                else component_manifest.KNOWN_COMPONENT_IDS
+            )
+            if cid != "brigade-evidence-gitlog"
         )
         assert pins.keys() == {
             (component, platform)

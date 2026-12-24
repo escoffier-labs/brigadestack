@@ -16,6 +16,12 @@
       "executable": "agent-notify",
       "assets": {}
     },
+    "brigade-evidence-gitlog": {
+      "component_revision": "2b062f30d817ee05133f0e566f6bb1e0ce14447f",
+      "source": {"repository": "escoffier-labs/brigadestack"},
+      "executable": "brigade-evidence-gitlog",
+      "assets": {}
+    },
     "graphtrail": {
       "component_revision": "64fcd2f9ec37f33e286708845a92e6cfa4abf3bb",
       "source": {"repository": "escoffier-labs/graphtrail", "release_tag": "v0.4.0"},

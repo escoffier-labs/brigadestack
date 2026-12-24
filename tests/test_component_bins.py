@@ -338,3 +338,34 @@ def test_windows_doctor_explains_foreground_graph_sync(tmp_path, monkeypatch, ca
         "Windows foreground graph sync" in line and line.endswith(detail)
         for line in capsys.readouterr().out.splitlines()
     )
+
+
+def test_evidence_gitlog_resolves_env_override_and_managed_install(tmp_path, monkeypatch):
+    from brigade import evidence_cmd
+
+    env = _env(tmp_path)
+    data_home = Path(env["XDG_DATA_HOME"])
+    managed = _write_executable(data_home / "brigade" / "bin" / "brigade-evidence-gitlog")
+    override = _write_executable(tmp_path / "override" / "brigade-evidence-gitlog")
+    _write_installed_state(data_home, {"brigade-evidence-gitlog": managed})
+
+    assert component_bins.resolve("brigade-evidence-gitlog", env=env) == str(managed)
+    assert component_bins.resolve(
+        "brigade-evidence-gitlog",
+        env={**env, "BRIGADE_EVIDENCE_GITLOG_BIN": str(override)},
+    ) == str(override)
+    assert (
+        component_bins.resolve(
+            "brigade-evidence-gitlog",
+            env={**env, "BRIGADE_EVIDENCE_GITLOG_BIN": ""},
+        )
+        is None
+    )
+
+    set_home(monkeypatch, tmp_path)
+    monkeypatch.setenv("XDG_DATA_HOME", str(data_home))
+    monkeypatch.setenv("LOCALAPPDATA", str(data_home))
+    monkeypatch.setenv("PATH", "")
+    monkeypatch.delenv("BRIGADE_EVIDENCE_GITLOG_BIN", raising=False)
+    monkeypatch.delenv("BRIGADE_EVIDENCE_BIN", raising=False)
+    assert evidence_cmd._evidence_gitlog_bin(None) == str(managed)

@@ -195,23 +195,25 @@ jobs:
           toolchain: stable
       - name: Build exact native evidence binaries
         if: runner.os != 'Windows'
-        run: cargo build --release --locked -p brigade-evidence --bin brigade-evidence --bin sessionfind
+        run: cargo build --release --locked -p brigade-evidence --bin brigade-evidence --bin brigade-evidence-gitlog --bin sessionfind
       - name: Stage native evidence binaries
         if: runner.os != 'Windows'
         run: |
           mkdir -p "$GITHUB_WORKSPACE/release-assets"
           cp target/release/brigade-evidence "$GITHUB_WORKSPACE/release-assets/brigade-evidence-${{ matrix.platform }}"
+          cp target/release/brigade-evidence-gitlog "$GITHUB_WORKSPACE/release-assets/brigade-evidence-gitlog-${{ matrix.platform }}"
           cp target/release/sessionfind "$GITHUB_WORKSPACE/release-assets/sessionfind-${{ matrix.platform }}"
       - name: Build exact native evidence binaries
         if: runner.os == 'Windows'
         shell: pwsh
-        run: cargo build --release --locked -p brigade-evidence --bin brigade-evidence --bin sessionfind
+        run: cargo build --release --locked -p brigade-evidence --bin brigade-evidence --bin brigade-evidence-gitlog --bin sessionfind
       - name: Stage native evidence binaries
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path "$env:GITHUB_WORKSPACE/release-assets" | Out-Null
           Copy-Item target/release/brigade-evidence.exe "$env:GITHUB_WORKSPACE/release-assets/brigade-evidence-${{ matrix.platform }}.exe"
+          Copy-Item target/release/brigade-evidence-gitlog.exe "$env:GITHUB_WORKSPACE/release-assets/brigade-evidence-gitlog-${{ matrix.platform }}.exe"
           Copy-Item target/release/sessionfind.exe "$env:GITHUB_WORKSPACE/release-assets/sessionfind-${{ matrix.platform }}.exe"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
@@ -301,13 +303,13 @@ jobs:
           COMMIT: ${{ github.sha }}
         run: |
           mkdir release-assets
-          test "$(find downloaded -type f | wc -l)" -eq 27
+          test "$(find downloaded -type f | wc -l)" -eq 32
           test -z "$(find downloaded -type f -printf '%f\n' | sort | uniq -d)"
           find downloaded -type f -exec cp {} release-assets/ \;
           python scripts/generate_component_manifest.py --tag "$TAG" --commit "$COMMIT" \
             --assets-dir release-assets --output release-assets/component-manifest-v1.json \
             --checksums-output release-assets/checksums.txt
-          test "$(find release-assets -maxdepth 1 -type f | wc -l)" -eq 29
+          test "$(find release-assets -maxdepth 1 -type f | wc -l)" -eq 34
       - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
         with:
           subject-path: |
@@ -336,6 +338,11 @@ jobs:
             release-assets/brigade-evidence-darwin-amd64
             release-assets/brigade-evidence-darwin-arm64
             release-assets/brigade-evidence-windows-amd64.exe
+            release-assets/brigade-evidence-gitlog-linux-amd64
+            release-assets/brigade-evidence-gitlog-linux-arm64
+            release-assets/brigade-evidence-gitlog-darwin-amd64
+            release-assets/brigade-evidence-gitlog-darwin-arm64
+            release-assets/brigade-evidence-gitlog-windows-amd64.exe
             release-assets/brigade-hub-linux-amd64
             release-assets/brigade-hub-linux-arm64
             release-assets/component-manifest-v1.json
@@ -384,7 +391,7 @@ jobs:
         run: |
           mkdir release-assets
           gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir release-assets
-          test "$(find release-assets -maxdepth 1 -type f | wc -l)" -eq 29
+          test "$(find release-assets -maxdepth 1 -type f | wc -l)" -eq 34
           (cd release-assets && sha256sum --check checksums.txt)
           # The release records the repository this workflow ran in, and its attestations are
           # signed under that name, so the signer workflow follows GITHUB_REPOSITORY. The verifier

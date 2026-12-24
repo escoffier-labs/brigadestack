@@ -80,6 +80,21 @@ def current_manifest(acceptance):
                 asset.update(byte_size=len(body), sha256=hashlib.sha256(body).hexdigest())
                 bodies[asset["download_url"]] = body
         payload["components"][canonical] = record
+    gitlog_body = (native / "brigade-evidence-gitlog").read_bytes()
+    gitlog_assets = {}
+    for platform, template_asset in payload["components"]["brigade-evidence"]["assets"].items():
+        asset_name = template_asset["asset_name"].replace("brigade-evidence", "brigade-evidence-gitlog", 1)
+        download_url = "https://github.com/example/components/" + asset_name
+        asset_entry = {**template_asset, "asset_name": asset_name, "download_url": download_url}
+        if platform == "linux-amd64":
+            asset_entry.update(byte_size=len(gitlog_body), sha256=hashlib.sha256(gitlog_body).hexdigest())
+            bodies[download_url] = gitlog_body
+        gitlog_assets[platform] = asset_entry
+    payload["components"]["brigade-evidence-gitlog"] = {
+        **payload["components"]["brigade-evidence"],
+        "executable": "brigade-evidence-gitlog",
+        "assets": gitlog_assets,
+    }
     path = root / "current.json"
     path.write_text(json.dumps(payload))
     return path, bodies

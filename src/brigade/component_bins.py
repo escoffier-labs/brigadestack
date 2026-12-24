@@ -31,10 +31,13 @@ ENV_OVERRIDES = {
     "brigade-code-graph": "BRIGADE_CODE_GRAPH_BIN",
     "brigade-code-graph-mcp": "BRIGADE_CODE_GRAPH_MCP_BIN",
     "brigade-evidence": "BRIGADE_EVIDENCE_BIN",
+    "brigade-evidence-gitlog": "BRIGADE_EVIDENCE_GITLOG_BIN",
     "sessionfind": "SESSIONFIND_BIN",
 }
 
-_ENGINE_COMMANDS = frozenset({"brigade-code-graph", "brigade-code-graph-mcp", "brigade-evidence"})
+_ENGINE_COMMANDS = frozenset(
+    {"brigade-code-graph", "brigade-code-graph-mcp", "brigade-evidence", "brigade-evidence-gitlog"}
+)
 
 # Pre-consolidation install locations for components whose names stayed the same.
 _STANDALONE_RELATIVE = {

@@ -47,6 +47,12 @@ def smoke_stub_script(name: str) -> str:
             '#!/usr/bin/env python3\nimport sys\nif sys.argv[1:] == ["version"]:\n'
             '    print("miseledger test 0.6.0")\n    raise SystemExit(0)\nraise SystemExit(1)\n'
         )
+    if name == "brigade-evidence-gitlog":
+        return (
+            '#!/usr/bin/env python3\nimport sys\nif sys.argv[1:] == ["--help"]:\n'
+            '    print("usage: brigade-evidence-gitlog <repo> [--out FILE|-]")\n'
+            "    raise SystemExit(0)\nraise SystemExit(1)\n"
+        )
     if name == "sessionfind":
         return (
             '#!/usr/bin/env python3\nimport sys\nif sys.argv[1:] == ["--help"]:\n'

@@ -23,8 +23,8 @@ def local_inventory(directory):
     for path in sorted(directory.iterdir()):
         with path.open("rb") as source:
             expected[path.name] = hashlib.file_digest(source, "sha256").hexdigest()
-    if len(expected) != 29:
-        raise ValueError("Expected exactly 29 local release assets")
+    if len(expected) != 34:
+        raise ValueError("Expected exactly 34 local release assets")
 
     checksums = {}
     for line in (directory / CHECKSUMS).read_text(encoding="utf-8").splitlines():

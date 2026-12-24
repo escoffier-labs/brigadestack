@@ -1,0 +1,1 @@
+- Ship `brigade-evidence-gitlog` as a default managed native component across all five platforms in releases, manifests, provenance checks, and acceptance scripts so fresh installs resolve the gitlog emitter automatically.
