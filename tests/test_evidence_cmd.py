@@ -264,13 +264,17 @@ def test_crawl_plan_includes_gitlog_emitter_and_import_adapter_from_env_override
     workspace.mkdir()
     payload = evidence_cmd.crawl_plan_payload(target=workspace)
     target = str(workspace.resolve())
+    evidence_dir = str(workspace.resolve() / ".brigade" / "evidence")
     gitlog_out = str(workspace.resolve() / ".brigade" / "evidence" / "gitlog.jsonl")
+    mkdir_cmd = ["mkdir", "-p", evidence_dir]
     emit_cmd = [str(gitlog_bin), target, "--source", "gitlog", "--out", gitlog_out, "--json"]
     import_cmd = [str(evidence_bin), "import", "adapter", gitlog_out, "--source", "gitlog", "--json"]
 
     commands = payload["commands"]
+    assert mkdir_cmd in commands
     assert emit_cmd in commands
     assert import_cmd in commands
+    assert commands.index(mkdir_cmd) + 1 == commands.index(emit_cmd)
     assert commands.index(emit_cmd) + 1 == commands.index(import_cmd)
     assert commands.index(import_cmd) < commands.index([str(evidence_bin), "status", "--json"])
 

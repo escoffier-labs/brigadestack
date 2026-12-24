@@ -1074,6 +1074,7 @@ def _crawl_plan_commands(
     if _memory_namespace_ready(target):
         commands.append([evidence_cmd, "crawl", "memory", str(target)])
     if gitlog_cmd is not None:
+        commands.append(["mkdir", "-p", str(_last_run_dir(target))])
         commands.append(_gitlog_emit_argv(gitlog_cmd, target))
         commands.append(_gitlog_import_argv(evidence_cmd, target))
     commands.extend(
@@ -1140,7 +1141,7 @@ def crawl_plan_payload(*, target: Path) -> dict[str, Any]:
     else:
         manual_steps.append(
             "Gitlog crawl emits adapter.v1 JSONL via brigade-evidence-gitlog and imports it "
-            "with brigade-evidence import adapter (ensure .brigade/evidence/ exists before running --out)."
+            "with brigade-evidence import adapter."
         )
     return {
         "target": str(target),
