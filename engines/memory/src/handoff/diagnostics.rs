@@ -254,34 +254,62 @@ fn load_full_sources(target: &Path, sources_path: &Path) -> Result<SourceConfig>
     let ingestor = match val.get("ingestor") {
         None | Some(serde_json::Value::Null) => None,
         Some(serde_json::Value::Object(obj)) => {
-            let log_raw = obj
+            let log_val = obj
                 .get("last_run_log")
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
-            match log_raw {
+                .filter(|v| !matches!(v, serde_json::Value::Null) && v.as_str() != Some(""))
+                .or_else(|| {
+                    obj.get("log_path")
+                        .filter(|v| !matches!(v, serde_json::Value::Null) && v.as_str() != Some(""))
+                })
+                .or_else(|| {
+                    obj.get("latest_log")
+                        .filter(|v| !matches!(v, serde_json::Value::Null) && v.as_str() != Some(""))
+                });
+            match log_val {
                 None => None,
-                Some(raw_path) => {
+                Some(v) => {
+                    let Some(raw_path) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                        return Err(Error::Invalid(
+                            "ingestor.last_run_log must be a non-empty string".into(),
+                        ));
+                    };
                     let stale_after_minutes = match obj.get("stale_after_minutes") {
-                        None | Some(serde_json::Value::Null) => DEFAULT_STALE_AFTER_MINUTES,
-                        Some(v) => v.as_i64().unwrap_or(DEFAULT_STALE_AFTER_MINUTES),
+                        None => DEFAULT_STALE_AFTER_MINUTES,
+                        Some(sv) => match sv.as_i64() {
+                            Some(n) if n >= 1 => n,
+                            _ => {
+                                return Err(Error::Invalid(
+                                    "ingestor.stale_after_minutes must be a positive integer"
+                                        .into(),
+                                ));
+                            }
+                        },
                     };
                     let warning_patterns = match obj.get("warning_patterns") {
-                        None | Some(serde_json::Value::Null) => DEFAULT_WARNING_PATTERNS
+                        None => DEFAULT_WARNING_PATTERNS
                             .iter()
                             .map(|s| (*s).to_string())
                             .collect(),
-                        Some(serde_json::Value::Array(arr)) => arr
-                            .iter()
-                            .filter_map(|v| v.as_str())
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_string)
-                            .collect(),
-                        _ => DEFAULT_WARNING_PATTERNS
-                            .iter()
-                            .map(|s| (*s).to_string())
-                            .collect(),
+                        Some(serde_json::Value::Array(arr)) => {
+                            let mut out = Vec::new();
+                            for item in arr {
+                                let Some(s) = item.as_str() else {
+                                    return Err(Error::Invalid(
+                                        "ingestor.warning_patterns must be a list of strings"
+                                            .into(),
+                                    ));
+                                };
+                                if !s.is_empty() {
+                                    out.push(s.to_string());
+                                }
+                            }
+                            out
+                        }
+                        Some(_) => {
+                            return Err(Error::Invalid(
+                                "ingestor.warning_patterns must be a list of strings".into(),
+                            ));
+                        }
                     };
                     Some(IngestorConfig {
                         log_path: resolve_path_relative(target, raw_path),
@@ -291,7 +319,7 @@ fn load_full_sources(target: &Path, sources_path: &Path) -> Result<SourceConfig>
                 }
             }
         }
-        _ => None,
+        Some(_) => return Err(Error::Invalid("ingestor must be an object".into())),
     };
     Ok(SourceConfig { watched, ingestor })
 }
