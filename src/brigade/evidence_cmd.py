@@ -1053,7 +1053,9 @@ def _gitlog_import_argv(evidence_cmd: str, target: Path) -> list[str]:
 
 
 def _git_repo_ready(target: Path) -> bool:
-    """True when ``target`` is inside a git work tree (has a ``.git`` dir or file)."""
+    """True when ``target`` is inside a git work tree or is a bare git repository."""
+    if (target / "HEAD").is_file() and (target / "objects").is_dir() and (target / "refs").is_dir():
+        return True
     return any((candidate / ".git").exists() for candidate in (target, *target.parents))
 
 

@@ -352,6 +352,24 @@ def test_crawl_plan_omits_gitlog_for_non_git_workspace(tmp_path, monkeypatch):
     assert "git repository" in omitted[gitlog_key]
 
 
+def test_crawl_plan_includes_gitlog_for_bare_git_repo(tmp_path, monkeypatch):
+    evidence_bin = _make_stub_executable(tmp_path / "engine" / "brigade-evidence")
+    gitlog_bin = _make_stub_executable(tmp_path / "override" / "brigade-evidence-gitlog")
+    monkeypatch.setattr(evidence_cmd.evidence_brief, "_evidence_bin", lambda: str(evidence_bin))
+    monkeypatch.setenv("BRIGADE_EVIDENCE_GITLOG_BIN", str(gitlog_bin))
+
+    bare = tmp_path / "bare.git"
+    (bare / "objects").mkdir(parents=True)
+    (bare / "refs").mkdir()
+    (bare / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+    payload = evidence_cmd.crawl_plan_payload(target=bare)
+    target = str(bare.resolve())
+    gitlog_out = str(bare.resolve() / ".brigade" / "evidence" / "gitlog.jsonl")
+
+    assert [str(gitlog_bin), target, "--source", "gitlog", "--out", gitlog_out, "--json"] in payload["commands"]
+    assert [str(evidence_bin), "import", "adapter", gitlog_out, "--source", "gitlog", "--json"] in payload["commands"]
+
+
 @pytest.mark.parametrize("override_value", ["", "nonexistent-gitlog-binary"])
 def test_crawl_plan_gitlog_override_fails_closed(tmp_path, monkeypatch, override_value):
     bin_dir = tmp_path / "bin"
