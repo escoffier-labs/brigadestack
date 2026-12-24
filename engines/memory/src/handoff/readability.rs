@@ -100,6 +100,18 @@ impl ReadabilityFinding {
             self.suggestion
         )
     }
+    /// The `--strict` lint error line for this finding.
+    pub fn error(&self) -> String {
+        format!(
+            "line {}: [readability/{}] {}: {} (\"{}\"): {}",
+            self.line,
+            self.category,
+            self.section,
+            self.kind(),
+            self.matched,
+            self.suggestion
+        )
+    }
 }
 
 fn suggestion(category: &str) -> &'static str {

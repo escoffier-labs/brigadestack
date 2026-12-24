@@ -245,6 +245,51 @@ fn inbox_specs(target: &Path, sources: Option<&Path>) -> (Vec<InboxSpec>, Vec<St
     (specs, errors, loaded)
 }
 
+fn is_markdown_filename(name: &str, case_insensitive: bool) -> bool {
+    if case_insensitive {
+        let bytes = name.as_bytes();
+        bytes.len() >= 3 && bytes[bytes.len() - 3..].eq_ignore_ascii_case(b".md")
+    } else {
+        name.ends_with(".md")
+    }
+}
+
+/// `_pending_handoff_paths`: pending `.md` handoffs across all writer and
+/// configured inboxes, sorted and deduplicated by resolved path.
+pub fn pending_handoff_paths(target: &Path, sources: Option<&Path>) -> Vec<PathBuf> {
+    let target = resolved(target);
+    let (specs, _, _) = inbox_specs(&target, sources);
+    let mut paths: Vec<PathBuf> = Vec::new();
+    let mut seen: std::collections::BTreeSet<PathBuf> = std::collections::BTreeSet::new();
+    for spec in specs {
+        if !spec.path.is_dir() {
+            continue;
+        }
+        let Ok(entries) = std::fs::read_dir(&spec.path) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !is_markdown_filename(&name, cfg!(windows))
+                || name.starts_with('.')
+                || name == IGNORED_HANDOFF_NAME
+            {
+                continue;
+            }
+            let candidate = entry.path();
+            if !candidate.is_file() {
+                continue;
+            }
+            let resolved_path = fsio::resolve(&candidate);
+            if seen.insert(resolved_path.clone()) {
+                paths.push(resolved_path);
+            }
+        }
+    }
+    paths.sort();
+    paths
+}
+
 /// One ingest run, normalized (`_normalize_ingest_receipt`). `raw` is the
 /// normalized JSON object, `outcomes` included.
 #[derive(Clone, Debug, PartialEq)]
@@ -1312,5 +1357,16 @@ mod tests {
                 .ends_with("sources[0].inboxes may not include the lesson review outbox")
         );
         assert!(find_draft(dir.path(), "x", None).is_err());
+    }
+
+    #[test]
+    fn markdown_filename_matching_respects_case_sensitivity() {
+        assert!(is_markdown_filename("note.md", false));
+        assert!(!is_markdown_filename("NOTE.MD", false));
+        assert!(is_markdown_filename("note.md", true));
+        assert!(is_markdown_filename("NOTE.MD", true));
+        assert!(is_markdown_filename("Note.Md", true));
+        assert!(!is_markdown_filename("note.txt", true));
+        assert!(!is_markdown_filename("md", true));
     }
 }

@@ -26,7 +26,8 @@ Python CLI is unchanged.
 | Handoff sections | `handoff::sections` | `handoff_cmd/issue_ops.py`, `handoff_content.py` |
 | Content rules | `handoff::rules` | `handoff_ingest_rules.py`, `memory_hub_import.derive_card_id` |
 | Readability | `handoff::scan_standalone_readability` | `handoff_cmd/readability.py` |
-| `handoff lint` | `handoff::lint_text`, `lint_file`, `lint_paths` | `handoff_cmd/linting.py`, `handoff_card_overlap.py` |
+| Prompt-injection heuristics | `untrusted::scan_handoff_injection_heuristics`, `scan_untrusted`, `fold_whitespace` | `untrusted.py` |
+| `handoff lint` | `handoff::lint_text`, `lint_file`, `lint_paths`, `lint_handoffs`, `pending_handoff_paths` | `handoff_cmd/linting.py`, `handoff_card_overlap.py` |
 | `handoff draft` | `handoff::build_draft` | `handoff_cmd/drafts.build_draft`, `handoff_publish.py` |
 | `handoff list`, `show` | `handoff::list_drafts`, `show_draft`, `find_draft` | `handoff_cmd/drafts.py` |
 | Ingest receipts | `handoff::ingest_receipts` | `drafts._ingest_receipts`, `_normalize_ingest_receipt` |
@@ -77,8 +78,10 @@ Recall caps the query at 256 characters and the result at 5 matches.
   problem instead. The instruction inventory behind that routing is not
   ported, so Rust refuses a symlinked `USER.md` that Python would route, and
   does not see a blocked overflow card.
-- The content guard option of `handoff draft` and the prompt-injection scan
-  of a preference replacement are not ported.
+- The `--content-guard` egress leak scan option of `handoff lint` and the
+  `--guard` option of `handoff draft` are not ported. Prompt-injection
+  heuristics (`untrusted.py`) are ported and run on default `handoff lint`
+  and on preference replacement checks.
 
 ## Not ported
 
@@ -98,14 +101,19 @@ cargo test --locked -p brigade-memory
 ```
 
 `tests/parity.rs` checks ranking against the repository's retrieval fixtures
-using results recorded from Python in `tests/fixtures/retrieval-expected.json`.
+using results recorded from Python in `tests/fixtures/retrieval-expected.json`,
+and checks prompt-injection heuristics against `tests/fixtures/injection-expected.json`.
 Its `live_*` tests run the Python package beside the Rust crate on temporary
 workspaces. They use `BRIGADE_PARITY_PYTHON`, or `.venv/bin/python` in the
 repository, and pass with a notice when neither exists. To record the
-fixture again:
+fixtures again:
 
 ```bash
 python engines/memory/tests/parity/python_reference.py retrieval . \
   | python -m json.tool --indent 1 --sort-keys --no-ensure-ascii \
   > engines/memory/tests/fixtures/retrieval-expected.json
+
+python engines/memory/tests/parity/python_reference.py injection-fixtures . \
+  | python -m json.tool --indent 1 --sort-keys --no-ensure-ascii \
+  > engines/memory/tests/fixtures/injection-expected.json
 ```

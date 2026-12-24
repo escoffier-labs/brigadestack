@@ -1,11 +1,8 @@
 //! `brigade handoff` CLI wiring over `brigade-memory::handoff`.
 //!
-//! Implemented subcommands: `list`, `show`, `draft`.
-//! `lint` stays on the explicit `NotPorted` path (exit 3) until the untrusted
-//! prompt-injection scan Python runs on every lint is ported; this slice must
-//! not report untrusted handoffs as having zero injection signals. Unported
-//! flags (`--guard`, `--causal-parent`) and every other subcommand also return
-//! `NotPorted`.
+//! Implemented subcommands: `list`, `show`, `draft`, `lint`.
+//! Unported flags (`--guard`, `--causal-parent`, `--content-guard`) and every
+//! other subcommand return `NotPorted` (exit 3).
 
 use std::ffi::OsString;
 use std::path::PathBuf;
@@ -13,7 +10,7 @@ use std::path::PathBuf;
 use brigade_memory::Error as MemoryError;
 use brigade_memory::handoff::queue::show_json;
 use brigade_memory::handoff::{
-    DEFAULT_DRAFT_DOCUMENT, DraftRequest, build_draft, list_drafts, show_draft,
+    DEFAULT_DRAFT_DOCUMENT, DraftRequest, build_draft, lint_handoffs, list_drafts, show_draft,
 };
 use clap::{Args, Subcommand, ValueEnum};
 use serde_json::json;
@@ -35,6 +32,8 @@ pub enum HandoffCommand {
     Show(HandoffShowArgs),
     /// Write a linted Memory Handoff draft in Brigade style.
     Draft(Box<HandoffDraftArgs>),
+    /// Validate pending or explicit memory handoff files.
+    Lint(HandoffLintArgs),
     /// Unported `handoff` subcommands (explicit exit 3).
     #[command(external_subcommand)]
     Unported(Vec<OsString>),
@@ -158,11 +157,36 @@ pub struct HandoffDraftArgs {
     pub json: bool,
 }
 
+#[derive(Debug, Args)]
+pub struct HandoffLintArgs {
+    /// Handoff files to validate. Defaults to pending inbox files.
+    pub paths: Vec<PathBuf>,
+    /// Repo or workspace to inspect.
+    #[arg(short = 't', long, default_value = ".")]
+    pub target: PathBuf,
+    /// Run content-guard leak scan plus handoff injection heuristics (not ported yet).
+    #[arg(long)]
+    pub content_guard: bool,
+    /// Content Guard policy name or path for --content-guard.
+    #[arg(long, default_value = "personal")]
+    pub guard_policy: String,
+    /// Memory workspace whose cards and bootstrap documents the ingester reads. Defaults to --target.
+    #[arg(long)]
+    pub workspace: Option<PathBuf>,
+    /// Print machine-readable JSON.
+    #[arg(long)]
+    pub json: bool,
+    /// Promote standalone-readability warnings to lint failures.
+    #[arg(long)]
+    pub strict: bool,
+}
+
 pub fn dispatch(args: &HandoffArgs) -> CommandOutcome {
     match &args.command {
         HandoffCommand::List(a) => run_list(a),
         HandoffCommand::Show(a) => run_show(a),
         HandoffCommand::Draft(a) => run_draft(a),
+        HandoffCommand::Lint(a) => run_lint(a),
         HandoffCommand::Unported(rest) => not_ported_subcommand("handoff", rest),
     }
 }
@@ -234,6 +258,30 @@ fn run_draft(args: &HandoffDraftArgs) -> CommandOutcome {
         payload.to_json_text()
     } else {
         payload.to_text()
+    };
+    CommandOutcome {
+        exit_code,
+        stdout: Some(stdout),
+        stderr: None,
+    }
+}
+
+fn run_lint(args: &HandoffLintArgs) -> CommandOutcome {
+    if args.content_guard {
+        return CommandOutcome::not_ported("handoff lint --content-guard");
+    }
+    let target = expand_user(&args.target);
+    let workspace = args.workspace.as_ref().map(|p| expand_user(p));
+    let paths: Vec<PathBuf> = args.paths.iter().map(|p| expand_user(p)).collect();
+    let report = match lint_handoffs(&target, &paths, workspace.as_deref(), args.strict) {
+        Ok(r) => r,
+        Err(err) => return emit_handoff_error(&err, args.json),
+    };
+    let exit_code = if report.valid { 0 } else { 1 };
+    let stdout = if args.json {
+        report.to_json_text()
+    } else {
+        report.to_text()
     };
     CommandOutcome {
         exit_code,
