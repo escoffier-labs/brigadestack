@@ -5,11 +5,12 @@ pyproject.toml.
 Several kinds of location carry the version, each as a literal string decoupled
 from the ``[project].version`` source of truth:
 
-  - ``src/brigade/__init__.py``      -> ``__version__ = "X"``
-  - ``src/brigade/templates/**/*.json`` -> ``"_brigade_version": "X"``
-  - ``mcp-registry/*/server.json``    -> ``"version": "X"`` (server and package)
-  - recorded demo assets             -> a ``brigade X.Y.Z`` token baked into the
-                                        rendered frames (``.cast`` and ``.svg``)
+  - ``src/brigade/__init__.py``                -> ``__version__ = "X"``
+  - ``distribution/brigade-cli/pypi/pyproject.toml`` -> ``version = "X"``
+  - ``src/brigade/templates/**/*.json``        -> ``"_brigade_version": "X"``
+  - ``mcp-registry/*/server.json``             -> ``"version": "X"`` (server and package)
+  - recorded demo assets                       -> a ``brigade X.Y.Z`` token baked into the
+                                                  rendered frames (``.cast`` and ``.svg``)
 
 The recordings are the easy one to forget: a rendered ``.cast``/``.svg`` carries
 the version as literal text, so a release bump silently strands it while the rest
@@ -66,8 +67,11 @@ PLUGIN_LOCATIONS = [
     ("plugins/brigade/.mcp.json", r'"brigadestack@([^"]+)"'),
     ("plugins/brigade/codex.mcp.json", r'"brigadestack@([^"]+)"'),
 ]
-# The PyPI brigade-cli distribution has no version of its own to sync: the release build stamps a
-# temporary copy of this tree (scripts/stamp_brigade_cli.py), so it always carries pyproject.toml's version.
+# The final PyPI brigade-cli migration stub keeps its own pyproject.toml synced to pyproject.toml.
+BRIGADE_CLI_STUB = (
+    "distribution/brigade-cli/pypi/pyproject.toml",
+    r'(?m)^version\s*=\s*"([^"]+)"',
+)
 # The npm compatibility package is deliberately absent. npm publishes from the promotion PR of
 # RELEASE.md section 8, which moves npm/feasibility/runtime.json, so its version follows that
 # file, not pyproject.toml. tests/test_brigadestack_distribution.py gates that on every PR.
@@ -81,7 +85,7 @@ def _expected() -> str:
 
 def _locations() -> list[tuple[str, str]]:
     """Return every (path, pattern) location the version is stamped into."""
-    locs: list[tuple[str, str]] = [INIT_FILE, COMPONENT_MANIFEST]
+    locs: list[tuple[str, str]] = [INIT_FILE, COMPONENT_MANIFEST, BRIGADE_CLI_STUB]
     for path in sorted(ROOT.glob(TEMPLATES_GLOB)):
         if '"_brigade_version"' in path.read_text():
             locs.append((path.relative_to(ROOT).as_posix(), TEMPLATE_PATTERN))

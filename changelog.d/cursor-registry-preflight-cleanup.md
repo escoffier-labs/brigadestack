@@ -1,1 +1,0 @@
-- Cursor Cloud registry preflight now attempts to remove its temporary file after a close error and preserves interruptions during cleanup.

@@ -1,1 +1,0 @@
-- Port `brigade work verify runs` and `brigade work verify show` into the Rust `brigade` CLI with Python-parity text and JSON receipt output, identity-binding display, and run-id prefix/`latest` resolution.

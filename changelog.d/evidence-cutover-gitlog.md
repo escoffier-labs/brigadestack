@@ -1,2 +1,0 @@
-- Add standalone `brigade-evidence-gitlog` Rust binary in `engines/evidence` to emit deterministic `adapter.v1` JSONL records from local git commit history for `import adapter`.
-- Add non-destructive host cutover rehearsal script (`engines/evidence/scripts/evidence_cutover_rehearsal.py`) and pre-alpha cutover runbook (`docs/runbooks/evidence-ledger-rust-cutover.md`) comparing Go and Rust `brigade-evidence` binaries on isolated backup copies.

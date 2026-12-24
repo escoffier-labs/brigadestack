@@ -12,8 +12,8 @@ from pathlib import Path
 from urllib.error import URLError
 from urllib.request import Request, urlopen
 
-# brigadestack is the real package. brigade-cli is the same code under the old name,
-# which existing installs, pipx apps and scripts still use, so both count as PyPI downloads.
+# brigadestack is the real package. brigade-cli is the retired old PyPI name (now a final
+# migration stub), whose historical and remaining downloads still count as PyPI downloads.
 PYPI_PACKAGES = ("brigadestack", "brigade-cli")
 PYPI_URLS = {name: f"https://pypistats.org/api/packages/{name}/overall?mirrors=false" for name in PYPI_PACKAGES}
 # The same split on npm: brigadestack is the real package and @escoffier-labs/brigade is
@@ -105,12 +105,8 @@ def aggregate(pypi, npm, *, now):
         raise ValueError("unexpected PyPI package set")
     if not isinstance(npm, dict) or set(npm) != set(NPM_PACKAGES):
         raise ValueError("unexpected npm package set")
-    pypi_series = {
-        name: daily_counts(pypi[name], pypi=True, today=now.date(), package=name) for name in PYPI_PACKAGES
-    }
-    npm_series = {
-        name: daily_counts(npm[name], pypi=False, today=now.date(), package=name) for name in NPM_PACKAGES
-    }
+    pypi_series = {name: daily_counts(pypi[name], pypi=True, today=now.date(), package=name) for name in PYPI_PACKAGES}
+    npm_series = {name: daily_counts(npm[name], pypi=False, today=now.date(), package=name) for name in NPM_PACKAGES}
     end = min(max(days) for days in (*pypi_series.values(), *npm_series.values()))
     start = end - timedelta(days=29)
     days = [start + timedelta(days=n) for n in range(30)]

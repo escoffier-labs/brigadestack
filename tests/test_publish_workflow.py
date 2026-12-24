@@ -121,35 +121,33 @@ def _uses(job, action):
     return [step for step in job["steps"] if step.get("uses", "").startswith(action)]
 
 
-def test_python_distributions_are_built_checked_and_published_by_three_separate_jobs():
+def test_python_distributions_are_built_and_published_by_two_separate_jobs():
     workflow = _load_workflow_yaml(ROOT / ".github" / "workflows" / "publish.yml")
     jobs = workflow["jobs"]
-    build, gate, publish = jobs["build-python-dist"], jobs["check-cli-upgrade"], jobs["build-and-publish"]
+    assert "check-cli-upgrade" not in jobs
+    build, publish = jobs["build-python-dist"], jobs["build-and-publish"]
     text = (ROOT / ".github" / "workflows" / "publish.yml").read_text()
 
     assert build["needs"] == "release-asset-gate"
-    assert gate["needs"] == "build-python-dist"
-    assert set(publish["needs"]) == {"build-python-dist", "check-cli-upgrade"}
+    assert publish["needs"] == "build-python-dist"
     # PyPI matches the workflow file and environment, so the publishing job keeps its id.
     assert publish["environment"] == "pypi"
     assert jobs["verify-version-check-endpoint"]["needs"] == "build-and-publish"
     assert jobs["published-artifact-acceptance"]["needs"] == "build-and-publish"
 
-    # Build: root wheel, then the stamped brigade-cli copy, then the version and file-set check.
+    # Build: root wheel, then the brigade-cli migration stub, then the version and file-set check.
     build_run = _run_text(build)
     root_build = build_run.index("python -m build --outdir dist\n")
-    stamp = build_run.index('python scripts/stamp_brigade_cli.py "$RUNNER_TEMP/brigade-cli-src"')
-    stamped_build = build_run.index('python -m build --outdir dist "$RUNNER_TEMP/brigade-cli-src"')
+    stub_build = build_run.index("python -m build --outdir dist distribution/brigade-cli/pypi")
     version_check = build_run.index("expected = {")
-    assert root_build < stamp < stamped_build < version_check
+    assert root_build < stub_build < version_check
     for artifact in ("brigadestack-{version}-py3-none-any.whl", "brigade_cli-{version}-py3-none-any.whl"):
         assert artifact in build_run
-    assert "distribution/brigade-cli/pypi" not in text.replace("distribution/brigade-cli/pypi/README.md", "")
-    assert 'python scripts/check_cli_upgrade.py --dist dist --version "${TAG#v}"' in _run_text(gate)
+    assert "stamp_brigade_cli" not in text
+    assert "check_cli_upgrade" not in text
 
-    # The gate runs a previous PyPI release's code with the runner's artifact credentials, which could
-    # replace a same-named artifact. So both downstream jobs download by the immutable ID the build job
-    # exposes as a job output, and the publish job verifies the files against a build-job manifest.
+    # The publish job downloads by the immutable artifact ID the build job exposes as a job output
+    # and verifies every file against the build job's SHA-256 manifest before uploading to PyPI.
     [uploaded] = _uses(build, "actions/upload-artifact@")
     assert uploaded["id"] == "upload"
     assert uploaded["with"]["name"] == "python-dist" and uploaded["with"]["path"] == "dist/"
@@ -164,12 +162,11 @@ def test_python_distributions_are_built_checked_and_published_by_three_separate_
     steps = [step.get("id") for step in build["steps"]]
     assert steps.index("manifest") < steps.index("upload")
     by_id = "${{ needs.build-python-dist.outputs.artifact-id }}"
-    for job in (gate, publish):
-        [downloaded] = _uses(job, "actions/download-artifact@")
-        assert downloaded["with"]["artifact-ids"] == by_id
-        assert "name" not in downloaded["with"]
-        assert downloaded["with"]["path"] == "dist"
-        assert downloaded["with"]["merge-multiple"] is True
+    [downloaded] = _uses(publish, "actions/download-artifact@")
+    assert downloaded["with"]["artifact-ids"] == by_id
+    assert "name" not in downloaded["with"]
+    assert downloaded["with"]["path"] == "dist"
+    assert downloaded["with"]["merge-multiple"] is True
     verify = next(step for step in publish["steps"] if step.get("name", "").startswith("Verify dist/"))
     assert verify["env"] == {"DIST_MANIFEST": "${{ needs.build-python-dist.outputs.dist-manifest }}"}
     assert "needs.build-python-dist.outputs.dist-manifest" not in verify["run"]  # env, never interpolated
@@ -188,28 +185,25 @@ def test_python_distributions_are_built_checked_and_published_by_three_separate_
     assert "packages-dir" not in upload.get("with", {})
     assert text.count("pypa/gh-action-pypi-publish@") == 1
     assert (
-        "Python package: brigadestack==${VERSION} (brigade-cli==${VERSION} is the same code under the old name)" in text
+        "Python package: brigadestack==${VERSION} (brigade-cli==${VERSION} is the final migration stub; "
+        "run pipx uninstall brigade-cli then pipx install brigadestack)" in text
     )
-    # The tag check covers the root version; the stamped copy cannot drift from it.
+    # The tag check covers both the root version and the brigade-cli migration stub version.
     assert '"pyproject.toml"' in text
+    assert '"distribution/brigade-cli/pypi/pyproject.toml"' in text
 
 
 def test_no_job_with_an_oidc_token_runs_code_from_a_pypi_release():
-    # The upgrade gate installs and runs the previous brigade-cli release from PyPI, so it must never
-    # share a job with id-token: write.
     workflow = _load_workflow_yaml(ROOT / ".github" / "workflows" / "publish.yml")
     oidc = {name: job for name, job in workflow["jobs"].items() if "id-token" in job.get("permissions", {})}
     assert "build-and-publish" in oidc
-    assert "check-cli-upgrade" not in oidc and "build-python-dist" not in oidc
+    assert "check-cli-upgrade" not in workflow["jobs"]
+    assert "build-python-dist" not in oidc
     for name, job in oidc.items():
         run = _run_text(job)
         assert "check_cli_upgrade" not in run, name
         assert not re.search(r"pip\b.*\binstall", run), name
         assert "brigade-cli" not in run, name
-    # The gate runs outside the registry environment too.
-    gate = workflow["jobs"]["check-cli-upgrade"]
-    assert "environment" not in gate
-    assert gate["permissions"] == {"contents": "read"}
     assert "environment" not in workflow["jobs"]["build-python-dist"]
 
 

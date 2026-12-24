@@ -4,52 +4,46 @@
 builds it, and it contains the whole CLI. On npm [`npm/feasibility`](../../npm/feasibility/README.md)
 builds it: a launcher that bundles the same wheel and a managed Python runtime.
 
-`brigade-cli` (PyPI) is the same code under the old name, and `@escoffier-labs/brigade` (npm)
-is a compatibility package. Through 0.37.0 the release build publishes `brigade-cli` as a full
-copy of the `brigadestack` build with only the distribution name and console scripts changed,
-so `pipx upgrade brigade-cli` stays an ordinary in-place upgrade. The npm package depends on
-exactly `brigadestack` at the same version and declares its own `brigade` command, so
-`npm update --global @escoffier-labs/brigade` keeps a working `brigade`. Their sources are
-[`distribution/brigade-cli/pypi`](../brigade-cli/pypi/README.md) (the long description only) and
-[`distribution/escoffier-labs-brigade/npm`](../escoffier-labs-brigade/npm/README.md).
+`brigade-cli` (PyPI) is the final migration stub under the old name, and `@escoffier-labs/brigade`
+(npm) is a compatibility package. Starting with 0.38.0 the release build publishes `brigade-cli`
+from [`distribution/brigade-cli/pypi`](../brigade-cli/pypi/README.md) with no `brigadestack`
+dependency; its `brigade`, `brigade-cli`, and `brigade-hook` entry points print
+`pipx uninstall brigade-cli` and `pipx install brigadestack` to stderr and exit with status `1`.
+The npm package depends on exactly `brigadestack` at the same version and declares its own
+`brigade` command, so `npm update --global @escoffier-labs/brigade` keeps a working `brigade`.
+Its source is [`distribution/escoffier-labs-brigade/npm`](../escoffier-labs-brigade/npm/README.md).
 
 | Package | Contains | Commands |
 | --- | --- | --- |
 | PyPI `brigadestack` | the CLI | `brigade`, `brigadestack`, `brigade-hook` |
-| PyPI `brigade-cli` | the same CLI, built from the same tree | `brigade`, `brigade-cli`, `brigade-hook` |
+| PyPI `brigade-cli` | final migration stub (no `brigadestack` dependency; exits 1) | `brigade`, `brigade-cli`, `brigade-hook` |
 | npm `brigadestack` | launcher, bundled `brigadestack` wheel, uv companions | `brigade`, `brigadestack` |
 | npm `@escoffier-labs/brigade` | launcher only, `brigadestack@<version>` | `brigade` |
 
-Both PyPI distributions use the existing CLI behavior, Python imports, workspace
-files, and storage formats. Install only one package per ecosystem globally: the real package
-and its old-name or compatibility package both link a `brigade` command. Documentation lives at
+Install only one package per ecosystem globally: the real package and its old-name or compatibility
+package both link a `brigade` command. Documentation lives at
 [brigadestack.com](https://brigadestack.com/docs). The source repository is
 [escoffier-labs/brigadestack](https://github.com/escoffier-labs/brigadestack/tree/main/distribution/brigadestack).
 
 ## Publishing the Python distributions
 
-Both distributions publish from `publish.yml` on a stable `vX.Y.Z` tag, through three jobs,
-so that no job holding the OIDC token runs code from a PyPI release:
+Both distributions publish from `publish.yml` on a stable `vX.Y.Z` tag, through two jobs so that
+the build runs without OIDC credentials:
 
-1. `build-python-dist` (no `id-token`) builds the root project as `brigadestack`, then runs
-   `scripts/stamp_brigade_cli.py` to write a temporary copy of the same tree under the
-   distribution name `brigade-cli` (same version, dependencies, extras and files; the console
-   scripts and long description differ; the checkout is never edited) and builds that too, into
-   one `dist/` directory. It checks that exactly those four files carry the tag's version,
-   records a SHA-256 manifest of `dist/` as a job output, and uploads `dist/` as the `python-dist`
-   artifact, exposing its artifact ID and digest as outputs.
-2. `check-cli-upgrade` (no `id-token`, no environment) downloads that artifact by ID and runs
-   `scripts/check_cli_upgrade.py`: in a fresh venv it installs the newest older stable
-   `brigade-cli` from PyPI, upgrades it to the built wheel and requires `brigade --version` to
-   report the new version and `brigade-hook --help` to run.
-3. `build-and-publish` (environment `pypi`, `id-token: write`) needs both, downloads the artifact
-   by the same ID, verifies that `dist/` holds exactly the files in the build job's manifest with
-   matching hashes and nothing extra, and only then uploads all four files in one
+1. `build-python-dist` (no `id-token`) builds the root project as `brigadestack` and builds the
+   final `brigade-cli` migration stub from `distribution/brigade-cli/pypi`, both into one `dist/`
+   directory. It checks that exactly those four files carry the tag's version, records a SHA-256
+   manifest of `dist/` as a job output, and uploads `dist/` as the `python-dist` artifact,
+   exposing its artifact ID and digest as outputs.
+2. `build-and-publish` (environment `pypi`, `id-token: write`) needs `build-python-dist`, downloads
+   the artifact by the same ID, verifies that `dist/` holds exactly the files in the build job's
+   manifest with matching hashes and nothing extra, and only then uploads all four files in one
    trusted-publishing step. Job outputs cannot be changed by a later job, and a replaced artifact
-   has a different ID, so code that runs during the gate cannot change what is published.
+   has a different ID.
 
-The tag check in `validate-release` covers the root version. PyPI matches a trusted publisher
-on the workflow file and the environment, not the job name.
+The tag check in `validate-release` covers both `pyproject.toml` and
+`distribution/brigade-cli/pypi/pyproject.toml`. PyPI matches a trusted publisher on the workflow
+file and the environment, not the job name.
 
 Each PyPI project needs a trusted publisher for this workflow. Configure these exact
 fields on `brigadestack` and on `brigade-cli`:

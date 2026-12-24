@@ -1,1 +1,0 @@
-- Add Rust `brigade work task add`, `brigade work task done`, and `brigade work task edge remove` CLI commands backed by `brigade-work` locked atomic v2 task-ledger mutations.

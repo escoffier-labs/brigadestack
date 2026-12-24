@@ -1,1 +1,0 @@
-- Keep Blood refusal nodeids distinct from choice and other refusal nodeids in `brigade-verify blood` events, so an unmirrored refusal can no longer collide with a passing choice whose `id` is `refusal`.

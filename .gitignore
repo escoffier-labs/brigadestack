@@ -115,8 +115,6 @@ Thumbs.db
 !/scripts/publish_github_release.py
 !/scripts/verify_env.py
 !/scripts/version_sync.py
-!/scripts/stamp_brigade_cli.py
-!/scripts/check_cli_upgrade.py
 !/scripts/sync_plugin_skills.py
 /skills/
 

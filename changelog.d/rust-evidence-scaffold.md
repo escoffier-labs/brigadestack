@@ -1,1 +1,0 @@
-- Add `engines/evidence` (`brigade-evidence`), the S0 Rust workspace scaffold for migrating the evidence-ledger SQLite schema v5 and FTS5 core, and register it in the Rust workspace CI jobs. The Go engine in `engines/evidence-ledger` remains active until cutover.

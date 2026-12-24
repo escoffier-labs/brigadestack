@@ -1,1 +1,0 @@
-- Fix the Rust workspace build after #3712 by initializing the new `BloodPlanRequest` fallback/gap fields in `brigade work verify blood` (`engines/brigade/src/commands/work_verify_blood.rs`).

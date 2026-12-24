@@ -1,0 +1,38 @@
+[build-system]
+requires = ["setuptools>=84.2.1", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "brigade-cli"
+version = "0.38.0"
+description = "Final migration stub for brigade-cli; install brigadestack instead."
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+authors = [{ name = "Solomon Neas", email = "me@solomonneas.dev" }] # content-guard: allow email
+classifiers = [
+    "Development Status :: 7 - Inactive",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Operating System :: Microsoft :: Windows",
+    "Operating System :: MacOS",
+    "Operating System :: POSIX :: Linux",
+]
+dependencies = []
+
+[project.urls]
+Homepage = "https://brigadestack.com"
+Documentation = "https://brigadestack.com/docs"
+Repository = "https://github.com/escoffier-labs/brigadestack"
+Issues = "https://github.com/escoffier-labs/brigadestack/issues"
+
+[project.scripts]
+brigade = "brigade_cli_stub:main"
+brigade-cli = "brigade_cli_stub:main"
+brigade-hook = "brigade_cli_stub:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
