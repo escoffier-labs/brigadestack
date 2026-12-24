@@ -1636,6 +1636,211 @@ class PolicyAdminWrites(unittest.TestCase):
                 for hub in hubs:
                     hc.stop_hub(hub)
 
+    def test_status_worklore_burn_parity_and_default_native_mode(self):
+        with tempfile.TemporaryDirectory() as directory:
+            work = Path(directory)
+            clock = work / "clock"
+            clock.write_text(str(START), encoding="utf-8")
+            template = work / "template.db"
+            tokens = seed_db(template)
+
+            def insert_item(
+                conn,
+                work_id,
+                *,
+                status="ready",
+                burn_eligible=1,
+                burn_rank=10,
+                execution_mode="autonomous",
+                acceptance='["passes"]',
+                blocker=None,
+                review_after=None,
+                attempt_count=0,
+            ):
+                conn.execute(
+                    "INSERT INTO work_items (work_id, title, description, kind, scope, status, "
+                    "priority, burn_eligible, burn_rank, token_appetite, execution_mode, "
+                    "acceptance_json, blocker, review_after, spend_by, ready_at, attempt_count, "
+                    "version, created_at, updated_at, archived_at) "
+                    "VALUES (?, ?, 'desc', 'task', NULL, ?, 'normal', ?, ?, 'medium', ?, ?, ?, ?, "
+                    "NULL, ?, ?, 1, ?, ?, NULL)",
+                    (
+                        work_id,
+                        work_id,
+                        status,
+                        burn_eligible,
+                        burn_rank,
+                        execution_mode,
+                        acceptance,
+                        blocker,
+                        review_after,
+                        iso(-3600),
+                        attempt_count,
+                        iso(-3600),
+                        iso(-3600),
+                    ),
+                )
+
+            from brigade import worklore_edges
+
+            conn = sqlite3.connect(template)
+            try:
+                worklore_edges.ensure_schema(conn)
+                insert_item(conn, "work-eligible", burn_rank=1)
+                insert_item(conn, "work-not-ready", status="draft", burn_rank=2)
+                insert_item(conn, "work-not-eligible", burn_eligible=0, burn_rank=3)
+                insert_item(conn, "work-no-accept", acceptance="[]", burn_rank=4)
+                insert_item(conn, "work-manual", execution_mode="manual", burn_rank=5)
+                insert_item(conn, "work-blocker", blocker="waiting", burn_rank=6)
+                insert_item(conn, "work-attempts", attempt_count=2, burn_rank=7)
+                insert_item(conn, "work-future", review_after=iso(3600), burn_rank=8)
+                insert_item(conn, "work-dep-blocked", burn_rank=9)
+                conn.execute(
+                    "INSERT INTO work_edges (edge_id, source_work_id, target_work_id, edge_type, created_at) "
+                    "VALUES ('edge-1', 'work-not-ready', 'work-dep-blocked', 'blocks', ?)",
+                    (iso(-1800),),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+
+            overrides = None
+            if os.environ.get("BRIGADE_HUB_PYTHON"):
+                overrides = {"BRIGADE_HUB_PYTHON": os.environ["BRIGADE_HUB_PYTHON"]}
+
+            hubs = []
+            try:
+                # Proxy hub pins policy=proxy; default hub passes no --route-mode flags at all.
+                for name, extra in (
+                    ("proxy", " --route-mode policy=proxy --route-mode work=proxy"),
+                    ("default", ""),
+                ):
+                    state = work / name
+                    state.mkdir()
+                    shutil.copyfile(template, state / "hub.db")
+                    for suffix in ("-wal", "-shm"):
+                        src = Path(str(template) + suffix)
+                        if src.exists():
+                            shutil.copyfile(src, Path(str(state / "hub.db") + suffix))
+                    cmd = (
+                        f"{BINARY} --host {{host}} --port {{port}} --db {{db}} --token-file {{token_file}} "
+                        f"--test-clock-file {clock}{extra}"
+                    )
+                    hubs.append(
+                        hc.launch_hub(
+                            cmd,
+                            brigade=[sys.executable, "-m", "brigade"],
+                            state_dir=state,
+                            startup_timeout=30,
+                            env_overrides=overrides,
+                        )
+                    )
+
+                for who in ("admin", "node-a", "revoked", "bogus", "none"):
+                    res = self._compare(hubs, tokens, "GET", "/policy/status", who)
+                    if who in ("admin", "node-a"):
+                        self.assertEqual(res.status, 200)
+                        queue = self._payload(res)["queue"]
+                        self.assertTrue(queue["complete"])
+                        self.assertEqual(queue["eligible_count"], 1)
+                        self.assertEqual(queue["queued_count"], 1)
+                        reasons = {entry["reason"]: entry["count"] for entry in queue["blocked"]}
+                        self.assertEqual(
+                            reasons,
+                            {
+                                "acceptance-required": 1,
+                                "not-ready": 1,
+                                "not-eligible": 1,
+                                "manual-mode": 1,
+                                "blocker": 1,
+                                "attempt-limit": 1,
+                                "review-after": 1,
+                                "open-blockers": 1,
+                            },
+                        )
+
+                # Incomplete scan (>50 eligible items) leaves counts null in both engines.
+                for state_name in ("proxy", "default"):
+                    conn = sqlite3.connect(work / state_name / "hub.db")
+                    try:
+                        for i in range(52):
+                            insert_item(conn, f"work-extra-{i:03d}", burn_rank=100 + i)
+                        conn.commit()
+                    finally:
+                        conn.close()
+                paged = self._compare(hubs, tokens, "GET", "/policy/status", "admin")
+                self.assertEqual(paged.status, 200)
+                paged_queue = self._payload(paged)["queue"]
+                self.assertFalse(paged_queue["complete"])
+                self.assertIsNone(paged_queue["eligible_count"])
+                self.assertIsNone(paged_queue["queued_count"])
+
+                # Malformed acceptance_json fails closed identically in both engines.
+                for state_name in ("proxy", "default"):
+                    conn = sqlite3.connect(work / state_name / "hub.db")
+                    try:
+                        conn.execute(
+                            "UPDATE work_items SET acceptance_json='not-json' WHERE work_id='work-eligible'"
+                        )
+                        conn.commit()
+                    finally:
+                        conn.close()
+                broken = self._compare(hubs, tokens, "GET", "/policy/status", "admin")
+                self.assertEqual(broken.status, 200)
+                broken_queue = self._payload(broken)["queue"]
+                self.assertFalse(broken_queue["complete"])
+                self.assertIsNone(broken_queue["eligible_count"])
+                self.assertEqual(broken_queue["blocked"], [])
+                self.assertEqual(broken_queue["pending_autotick"], [])
+            finally:
+                for hub in hubs:
+                    hc.stop_hub(hub)
+
+            # Prove no-flag startup serves policy/status (with non-empty work_items)
+            # and work routes natively without touching an unreachable upstream,
+            # while explicit =proxy overrides still proxy (502 upstream-down).
+            dead_hubs = []
+            try:
+                for name, extra in (
+                    ("dead-default", ""),
+                    ("dead-proxy", " --route-mode policy=proxy --route-mode work=proxy"),
+                ):
+                    state = work / name
+                    state.mkdir()
+                    shutil.copyfile(template, state / "hub.db")
+                    cmd = (
+                        f"{BINARY} --host {{host}} --port {{port}} --db {{db}} --token-file {{token_file}} "
+                        f"--test-clock-file {clock} --upstream http://127.0.0.1:1{extra}"
+                    )
+                    dead_hubs.append(
+                        hc.launch_hub(
+                            cmd,
+                            brigade=[sys.executable, "-m", "brigade"],
+                            state_dir=state,
+                            startup_timeout=30,
+                            env_overrides={
+                                **(overrides or {}),
+                                "BRIGADE_WORKLORE_ENABLED": "1",
+                            },
+                        )
+                    )
+                default_hub, proxy_hub = dead_hubs
+                status_native = send(default_hub, "GET", "/policy/status", default_hub.admin_token)
+                self.assertEqual(status_native.status, 200, status_native.body)
+                self.assertTrue(self._payload(status_native)["queue"]["complete"])
+                self.assertEqual(self._payload(status_native)["queue"]["eligible_count"], 1)
+
+                work_native = send(default_hub, "GET", "/work/items", default_hub.admin_token)
+                self.assertEqual(work_native.status, 200, work_native.body)
+
+                status_proxied = send(proxy_hub, "GET", "/policy/status", proxy_hub.admin_token)
+                self.assertEqual(status_proxied.status, 502, status_proxied.body)
+                work_proxied = send(proxy_hub, "GET", "/work/items", proxy_hub.admin_token)
+                self.assertEqual(work_proxied.status, 502, work_proxied.body)
+            finally:
+                for hub in dead_hubs:
+                    hc.stop_hub(hub)
+
 
 if __name__ == "__main__":
     unittest.main()

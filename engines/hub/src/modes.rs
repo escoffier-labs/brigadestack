@@ -74,16 +74,23 @@ impl Modes {
     }
     /// The effective mode: the CLI value when named, otherwise the family
     /// default. The proven families (`health`, `metrics`, `registration`,
-    /// `heartbeat`, `claims`, `messages`) default to native, so an explicit
-    /// `--route-mode <family>=proxy` is the rollback override. `cold` and
-    /// `browser` default to proxy. Memory is never decided here: it stays on
-    /// `configured()`, so an unnamed memory family falls back to proxy here
-    /// while `/memory` remains unconfigured (404) until named on the CLI.
+    /// `heartbeat`, `claims`, `messages`, `policy`, `work`) default to native,
+    /// so an explicit `--route-mode <family>=proxy` is the rollback override.
+    /// `cold` and `browser` default to proxy. Memory is never decided here: it
+    /// stays on `configured()`, so an unnamed memory family falls back to proxy
+    /// here while `/memory` remains unconfigured (404) until named on the CLI.
     pub fn get(&self, family: &str) -> Mode {
         self.0.get(family).copied().unwrap_or(
             if matches!(
                 family,
-                "health" | "metrics" | "registration" | "heartbeat" | "claims" | "messages"
+                "health"
+                    | "metrics"
+                    | "registration"
+                    | "heartbeat"
+                    | "claims"
+                    | "messages"
+                    | "policy"
+                    | "work"
             ) {
                 Mode::Native
             } else {
@@ -457,8 +464,8 @@ mod tests {
         assert!(Modes::parse(&["claims=shadow".into()]).is_err());
     }
     #[test]
-    fn policy_is_opt_in_native_and_proxy_by_default() {
-        assert_eq!(Modes::default().get("policy"), Mode::Proxy);
+    fn policy_defaults_native_and_accepts_proxy_override() {
+        assert_eq!(Modes::default().get("policy"), Mode::Native);
         let native = Modes::parse(&["policy=native".into()]).unwrap();
         assert_eq!(native.get("policy"), Mode::Native);
         let proxy = Modes::parse(&["policy=proxy".into()]).unwrap();
@@ -472,8 +479,8 @@ mod tests {
         assert_eq!(family("GET", "/policyx", ""), "cold");
     }
     #[test]
-    fn work_is_opt_in_native_and_proxy_by_default() {
-        assert_eq!(Modes::default().get("work"), Mode::Proxy);
+    fn work_defaults_native_and_accepts_proxy_override() {
+        assert_eq!(Modes::default().get("work"), Mode::Native);
         let native = Modes::parse(&["work=native".into()]).unwrap();
         assert_eq!(native.get("work"), Mode::Native);
         let proxy = Modes::parse(&["work=proxy".into()]).unwrap();
@@ -502,10 +509,12 @@ mod tests {
             "heartbeat",
             "claims",
             "messages",
+            "policy",
+            "work",
         ] {
             assert_eq!(Modes::default().get(family), Mode::Native, "{family}");
         }
-        for family in ["cold", "browser", "policy", "work"] {
+        for family in ["cold", "browser"] {
             assert_eq!(Modes::default().get(family), Mode::Proxy, "{family}");
         }
         // Memory has no default of its own: `get()` falls back to proxy, and

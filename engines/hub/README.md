@@ -71,12 +71,12 @@ and the TCP peer address. Every Python request address consumer uses that
 validated address, including browser trust checks and request logging.
 Persisted per-request address auditing is deferred to a later schema slice.
 
-Because `registration`, `heartbeat`, `claims` and `messages` default to
-native, a default startup has a native family: when its managed child dies,
+Because `registration`, `heartbeat`, `claims`, `messages`, `policy` and `work`
+default to native, a default startup has a native family: when its managed child dies,
 the front restarts it after 1
 second and then doubling to 30 seconds, back to 1 second after a run of 60
 seconds, with a fresh ephemeral port and the same per-start key. Only when
-`registration`, `heartbeat`, `claims` and `messages` are all explicitly
+`registration`, `heartbeat`, `claims`, `messages`, `policy` and `work` are all explicitly
 proxied (`--route-mode <family>=proxy` for each) does the front exit nonzero
 instead, and a service manager restarts the pair. Native routes
 keep serving meanwhile. Proxied routes answer 502 `upstream-down`, `/ready`
@@ -194,13 +194,13 @@ registry/skills/verify-brigade/control-brigade.py hub-contract --hub-cmd \
 ### Route modes and observations (S9)
 
 Repeat `--route-mode family=native|shadow|proxy` to override a family. The last
-value wins. `health`, `metrics`, `registration`, `heartbeat`, `claims` and
-`messages` default to native. `health` accepts `native`, `proxy` and
-`shadow` on `GET /health`. `/ready` always stays local. `metrics` accepts
-`native` only. `registration`, `heartbeat`, `claims` and `messages` accept
-`native` or `proxy`: naming one `proxy` is the rollback override that hands
-that family back to the Python upstream. `memory`, `policy` and `work` accept
-`native` or `proxy` but stay opt-in, with their own rules below. `cold` and
+value wins. `health`, `metrics`, `registration`, `heartbeat`, `claims`,
+`messages`, `policy` and `work` default to native. `health` accepts `native`,
+`proxy` and `shadow` on `GET /health`. `/ready` always stays local. `metrics`
+accepts `native` only. `registration`, `heartbeat`, `claims`, `messages`,
+`policy` and `work` accept `native` or `proxy`: naming one `proxy` is the
+rollback override that hands that family back to the Python upstream. `memory`
+accepts `native` or `proxy` and stays opt-in (see below). `cold` and
 `browser` accept `proxy` only and default to it. `health` is the only family
 that has a shadow read audit, so `shadow` is refused for the rest. Selecting an
 unavailable native or shadow handler refuses startup. Long-poll requests
@@ -253,19 +253,19 @@ Request JSON logs count streamed bytes through completion or disconnect and
 include a generated request ID, family, status, elapsed seconds and credential
 kind. Labels and logs omit request queries, identities and bearer material.
 
-### Native policy routes (Slice 5, opt-in)
+### Native policy routes (default native)
 
-The opt-in `policy` family serves the policy reads and the admin policy writes
-natively: `--route-mode policy=native` handles `GET /policy`,
-`GET /policy/status`, `GET /policy/inventory` and `POST /policy` actions
-`preview`, `save` and `rollback`. The default stays `proxy`; naming
-`policy=proxy` is the rollback override. Every other `POST /policy` action
+The `policy` family defaults to `native` and serves the policy reads and admin
+policy writes natively: `GET /policy`, `GET /policy/status`,
+`GET /policy/inventory` and `POST /policy` actions `preview`, `save` and
+`rollback`. Naming `--route-mode policy=proxy` is the rollback override, and
+`--route-mode policy=native` remains accepted. Every other `POST /policy` action
 (`resolve`, `prepare`, `acknowledge`, routing, reservations, observations,
 delegations, `refresh`, `quota-ingest`, `inventory-ingest`) is authenticated
 and checked natively, then handed back to the Python upstream before any
-write. `/work` and `/work/*` use the opt-in `work` family below; every
-`/deck/*`/dashboard/browser route stays on the Python upstream in the `browser`
-family. There is no shadow mode for `policy` yet.
+write. `/work` and `/work/*` use the `work` family below (also default native);
+every `/deck/*`/dashboard/browser route stays on the Python upstream in the
+`browser` family. There is no shadow mode for `policy`.
 
 Previews and writes preserve Python bytes: ordered JSON objects with
 `json.dumps` spacing and ASCII escapes, stored documents and canonical digests,
@@ -298,20 +298,23 @@ payload bytes.
 `fleet_model_inventory_aliases` tables and `idx_fmi_obs_coverage` index on its
 first native use through the shared writer, validating the exact reviewed shape
 before commit; a read-only reader never creates schema, and without a writer
-the route keeps its proxy fallback. Two Python-only edges leave the request to
-the upstream instead of guessing: an out-of-range history `limit`
-(`list_revisions` currently raises an uncaught `FleetHubError` there) and
-`GET /policy/status` while `work_items` has rows (the Worklore burn evaluator
-is not ported yet). `GET /policy/status` still reports the empty/unknown queue
-shape when `work_items` is empty, including pending autotick rows and route
-denials.
+the route keeps its proxy fallback. `GET /policy/status` evaluates the Worklore
+burn queue (`limit=50`) natively via the Rust Worklore burn evaluator whether
+`work_items` is empty or non-empty: it exposes `eligible_count` and
+`queued_count` only when the bounded scan is complete (`null` otherwise),
+projects `blocked` exclusion buckets, `pending_autotick` rows and
+`route_denials`, and fails closed to Python's unknown queue shape on malformed
+inputs or missing tables. One Python-only edge leaves the request to the
+upstream instead of guessing: an out-of-range history `limit` on `GET /policy`
+(`list_revisions` currently raises an uncaught `FleetHubError` there).
 
-### Native Worklore reads and mutations (opt-in)
+### Native Worklore reads and mutations (default native)
 
-The opt-in `work` family serves Worklore reads, phase-1/phase-2 lifecycle
-mutations, phase-4 verification mutations, phase-5 ownership actions and the
-final adapter import batch mutation with `--route-mode work=native`.
-The default stays `proxy`; naming `work=proxy` is the rollback override, and
+The `work` family defaults to `native` and serves Worklore reads,
+phase-1/phase-2 lifecycle mutations, phase-4 verification mutations, phase-5
+ownership actions and the adapter import batch mutation natively without
+needing `--route-mode work=native`. Naming `--route-mode work=proxy` is the
+rollback override, `--route-mode work=native` remains accepted, and
 `work=shadow` is refused. The native read routes are
 `GET /work/items`, `GET /work/events`, `GET /work/campaigns`,
 `GET /work/campaigns/:key`, `GET /work/queue/burn`, `GET /work/queue/ready`,

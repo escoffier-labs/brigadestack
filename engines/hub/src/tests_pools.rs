@@ -603,6 +603,8 @@ async fn leading_slashes_preserve_route_mode_and_credentials() {
         "heartbeat=proxy".into(),
         "claims=proxy".into(),
         "messages=proxy".into(),
+        "policy=proxy".into(),
+        "work=proxy".into(),
     ])
     .unwrap();
 

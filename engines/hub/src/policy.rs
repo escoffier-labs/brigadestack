@@ -685,17 +685,6 @@ fn get_policy(c: &Connection, query: Option<&str>) -> PResult<Outcome> {
 // --- GET /policy/status -----------------------------------------------------
 
 fn get_status(c: &Connection, clock: Option<&str>) -> PResult<Outcome> {
-    // Non-empty Worklore queues need the full burn evaluator (campaigns,
-    // edges, attempts). Leave those requests to Python until that projection
-    // is ported; the empty queue and unknown fallback are exact here.
-    let work_rows: i64 = match c.query_row("SELECT COUNT(*) FROM work_items", [], |r| r.get(0)) {
-        Ok(v) => v,
-        Err(e) if e.to_string().starts_with("no such table") => 0,
-        Err(e) => return Err(Fail::Sql(e.to_string())),
-    };
-    if work_rows > 0 {
-        return Err(Fail::Proxy);
-    }
     let now = crate::wire::epoch_us(clock);
     let current = current_policy(c)?;
     let authority = authority_projection(c)?;
@@ -704,7 +693,6 @@ fn get_status(c: &Connection, clock: Option<&str>) -> PResult<Outcome> {
     let routes = routes_projection(c, now)?;
     let quota = list_observations(c)?;
     let quota_effective = quota_effective(c, &current.document, now)?;
-    let pending = pending_autotick(c)?;
     // Route denials are the unselected route decisions, in route order.
     let mut denials = Vec::new();
     for item in &routes {
@@ -724,14 +712,7 @@ fn get_status(c: &Connection, clock: Option<&str>) -> PResult<Outcome> {
             ]));
         }
     }
-    let queue = PyValue::obj(vec![
-        ("eligible_count", PyValue::Null),
-        ("queued_count", PyValue::Null),
-        ("blocked", PyValue::Array(vec![])),
-        ("complete", PyValue::Bool(false)),
-        ("pending_autotick", PyValue::Array(pending)),
-        ("route_denials", PyValue::Array(denials)),
-    ]);
+    let queue = queue_projection(c, clock, denials)?;
     let policy = PyValue::obj(vec![
         ("version", PyValue::Int(current.revision)),
         ("digest", PyValue::s(&current.digest)),
@@ -752,6 +733,65 @@ fn get_status(c: &Connection, clock: Option<&str>) -> PResult<Outcome> {
             ("integrations", PyValue::Array(vec![])),
         ]),
     ))
+}
+
+fn queue_projection(
+    c: &Connection,
+    clock: Option<&str>,
+    denials: Vec<PyValue>,
+) -> PResult<PyValue> {
+    let query = crate::worklore::Query::parse(Some("limit=50"));
+    let page = match crate::worklore::burn_queue(c, &query, None, clock) {
+        Ok(page) => page,
+        Err(_) => {
+            return Ok(PyValue::obj(vec![
+                ("eligible_count", PyValue::Null),
+                ("queued_count", PyValue::Null),
+                ("blocked", PyValue::Array(vec![])),
+                ("complete", PyValue::Bool(false)),
+                ("pending_autotick", PyValue::Array(vec![])),
+                ("route_denials", PyValue::Array(denials)),
+            ]));
+        }
+    };
+    let eligible_len = page
+        .get("items")
+        .and_then(PyValue::as_array)
+        .map_or(0, <[PyValue]>::len) as i64;
+    let has_work = c
+        .query_row("SELECT COUNT(*) FROM work_items", [], |r| {
+            r.get::<_, i64>(0)
+        })
+        .is_ok_and(|count| count > 0);
+    let complete = has_work
+        && page
+            .get("next_cursor")
+            .is_none_or(|v| matches!(v, PyValue::Null));
+    let mut blocked = Vec::new();
+    if let Some(exclusions) = page.get("exclusions").and_then(PyValue::as_object) {
+        for (name, count) in exclusions {
+            if count.truthy() {
+                blocked.push(PyValue::obj(vec![
+                    ("reason", PyValue::s(name)),
+                    ("count", count.clone()),
+                ]));
+            }
+        }
+    }
+    let pending = pending_autotick(c)?;
+    let count_value = if complete {
+        PyValue::Int(eligible_len)
+    } else {
+        PyValue::Null
+    };
+    Ok(PyValue::obj(vec![
+        ("eligible_count", count_value.clone()),
+        ("queued_count", count_value),
+        ("blocked", PyValue::Array(blocked)),
+        ("complete", PyValue::Bool(complete)),
+        ("pending_autotick", PyValue::Array(pending)),
+        ("route_denials", PyValue::Array(denials)),
+    ]))
 }
 
 fn authority_projection(c: &Connection) -> PResult<PyValue> {
@@ -2581,7 +2621,11 @@ mod tests {
             CREATE TABLE fleet_t3_observations (node_id TEXT PRIMARY KEY, last_success_at TEXT, last_attempt_at TEXT NOT NULL, updated_at TEXT NOT NULL, memory_used REAL);
             CREATE TABLE fleet_route_decisions (decision_id TEXT PRIMARY KEY, request_key TEXT, request_digest TEXT, admission_generation INTEGER, policy_version INTEGER, policy_digest TEXT, origin TEXT, origin_node TEXT, session_id TEXT, consumer TEXT, repo_identity TEXT, workload TEXT, work_id TEXT, selected_machine TEXT, selected_seat TEXT, reservation_id TEXT, reason TEXT, override_reason TEXT, request_document TEXT, document TEXT, created_at TEXT);
             CREATE TABLE fleet_quota_observations (observation_id TEXT PRIMARY KEY, account_id TEXT, pool_id TEXT, provider TEXT, source TEXT, source_ref TEXT, collected_at TEXT, provider_time TEXT, expires_at TEXT, status TEXT, digest TEXT, document TEXT, raw TEXT, overrides_observation_id TEXT, reason TEXT, created_at TEXT);
-            CREATE TABLE work_items (work_id TEXT PRIMARY KEY);
+            CREATE TABLE work_items (work_id TEXT PRIMARY KEY, title TEXT NOT NULL, description TEXT NOT NULL, kind TEXT NOT NULL, scope TEXT, status TEXT NOT NULL, priority TEXT NOT NULL, burn_eligible INTEGER NOT NULL, burn_rank INTEGER NOT NULL, token_appetite TEXT NOT NULL, execution_mode TEXT NOT NULL, acceptance_json TEXT NOT NULL, blocker TEXT, review_after TEXT, spend_by TEXT, ready_at TEXT, attempt_count INTEGER NOT NULL, version INTEGER NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, archived_at TEXT);
+            CREATE TABLE work_events (work_id TEXT NOT NULL, event_id TEXT NOT NULL, event_type TEXT NOT NULL, from_status TEXT, to_status TEXT, actor_type TEXT, actor_id TEXT, node_id TEXT, run_id TEXT, detail_json TEXT, occurred_at TEXT NOT NULL, received_at TEXT NOT NULL, seq INTEGER NOT NULL);
+            CREATE TABLE work_links (link_id TEXT PRIMARY KEY, work_id TEXT, link_type TEXT, external_key TEXT, display_ref TEXT, url TEXT, external_state TEXT, external_updated_at TEXT, source_policy TEXT, source_acceptance_json TEXT, synced_at TEXT, stale_at TEXT, adapter_id TEXT, owner_node TEXT, source_version TEXT);
+            CREATE TABLE work_campaigns (campaign_key TEXT PRIMARY KEY, work_id TEXT NOT NULL UNIQUE, created_at TEXT NOT NULL, created_by TEXT NOT NULL);
+            CREATE TABLE work_campaign_members (campaign_key TEXT NOT NULL, repo TEXT NOT NULL, work_id TEXT NOT NULL UNIQUE, override TEXT NOT NULL DEFAULT '', spec_fingerprint TEXT NOT NULL, created_at TEXT NOT NULL, PRIMARY KEY (campaign_key, repo));
             CREATE TABLE fleet_model_inventory_observations (observation_id TEXT PRIMARY KEY, source TEXT NOT NULL, provider TEXT NOT NULL, harness TEXT NOT NULL DEFAULT '', account_id TEXT NOT NULL DEFAULT '', scope TEXT NOT NULL, status TEXT NOT NULL, captured_at TEXT NOT NULL, expires_at TEXT NOT NULL, models_json TEXT NOT NULL, error_reason TEXT, evidence_type TEXT NOT NULL, created_at TEXT NOT NULL);
             CREATE TABLE fleet_model_inventory_projections (provider TEXT NOT NULL, harness TEXT NOT NULL DEFAULT '', account_id TEXT NOT NULL DEFAULT '', observation_id TEXT NOT NULL, source TEXT NOT NULL, scope TEXT NOT NULL, status TEXT NOT NULL, captured_at TEXT NOT NULL, expires_at TEXT NOT NULL, models_json TEXT NOT NULL, error_reason TEXT, evidence_type TEXT NOT NULL, updated_at TEXT NOT NULL, PRIMARY KEY (provider, harness, account_id));
             CREATE TABLE fleet_model_inventory_aliases (provider TEXT NOT NULL, canonical_model TEXT NOT NULL, native_model TEXT NOT NULL, created_at TEXT NOT NULL, PRIMARY KEY (provider, canonical_model));
@@ -2853,8 +2897,35 @@ mod tests {
         assert_eq!(body["integrations"], J::Array(vec![]));
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn insert_work_item(
+        c: &Connection,
+        work_id: &str,
+        status: &str,
+        burn_eligible: i64,
+        burn_rank: i64,
+        execution_mode: &str,
+        acceptance_json: &str,
+        blocker: Option<&str>,
+    ) {
+        c.execute(
+            "INSERT INTO work_items (work_id, title, description, kind, scope, status, priority, burn_eligible, burn_rank, token_appetite, execution_mode, acceptance_json, blocker, review_after, spend_by, ready_at, attempt_count, version, created_at, updated_at, archived_at) \
+             VALUES (?1, ?1, 'desc', 'task', NULL, ?2, 'normal', ?3, ?4, 'medium', ?5, ?6, ?7, NULL, NULL, '2025-12-31T23:00:00+00:00', 0, 1, '2025-12-31T23:00:00+00:00', '2025-12-31T23:00:00+00:00', NULL)",
+            rusqlite::params![
+                work_id,
+                status,
+                burn_eligible,
+                burn_rank,
+                execution_mode,
+                acceptance_json,
+                blocker
+            ],
+        )
+        .unwrap();
+    }
+
     #[test]
-    fn status_sessions_project_state_and_fall_back_for_work_items() {
+    fn status_sessions_project_state_and_evaluate_worklore_burn() {
         let c = db();
         let digest = seed_basic_policy(&c);
         let context = "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
@@ -2892,12 +2963,97 @@ mod tests {
         assert_eq!(session["context_state"], "stale");
         assert_eq!(session["pending_apply_required"], true);
 
-        c.execute("INSERT INTO work_items (work_id) VALUES ('work-1')", [])
-            .unwrap();
-        assert!(matches!(
-            handle_get(&c, "/policy/status", None, clock.path()),
-            Outcome::Proxy
-        ));
+        // Non-empty work_items now evaluates natively without proxying.
+        insert_work_item(
+            &c,
+            "work-eligible",
+            "ready",
+            1,
+            10,
+            "autonomous",
+            r#"["check passes"]"#,
+            None,
+        );
+        insert_work_item(
+            &c,
+            "work-draft",
+            "draft",
+            1,
+            20,
+            "autonomous",
+            r#"["check passes"]"#,
+            None,
+        );
+        insert_work_item(
+            &c,
+            "work-blocked",
+            "ready",
+            1,
+            30,
+            "autonomous",
+            r#"["check passes"]"#,
+            Some("waiting on review"),
+        );
+        let (status, body) = parse_body(handle_get(&c, "/policy/status", None, clock.path()));
+        assert_eq!(status, 200);
+        assert_eq!(body["queue"]["complete"], true);
+        assert_eq!(body["queue"]["eligible_count"], 1);
+        assert_eq!(body["queue"]["queued_count"], 1);
+        assert_eq!(
+            body["queue"]["blocked"],
+            serde_json::json!([
+                {"reason": "not-ready", "count": 1},
+                {"reason": "blocker", "count": 1}
+            ])
+        );
+    }
+
+    #[test]
+    fn status_burn_incomplete_page_and_fail_closed_errors() {
+        let c = db();
+        seed_basic_policy(&c);
+        let clock = Clock::new("1767225600");
+        // Over one burn page (>50 eligible items) leaves counts unknown.
+        for i in 0..52 {
+            insert_work_item(
+                &c,
+                &format!("work-{i:03}"),
+                "ready",
+                1,
+                i,
+                "autonomous",
+                r#"["ok"]"#,
+                None,
+            );
+        }
+        let (status, body) = parse_body(handle_get(&c, "/policy/status", None, clock.path()));
+        assert_eq!(status, 200);
+        assert_eq!(body["queue"]["complete"], false);
+        assert_eq!(body["queue"]["eligible_count"], J::Null);
+        assert_eq!(body["queue"]["queued_count"], J::Null);
+
+        // Malformed acceptance_json fails closed to the unknown queue shape.
+        c.execute(
+            "UPDATE work_items SET acceptance_json='not-json' WHERE work_id='work-000'",
+            [],
+        )
+        .unwrap();
+        let (status, body) = parse_body(handle_get(&c, "/policy/status", None, clock.path()));
+        assert_eq!(status, 200);
+        assert_eq!(body["queue"]["complete"], false);
+        assert_eq!(body["queue"]["eligible_count"], J::Null);
+        assert_eq!(body["queue"]["queued_count"], J::Null);
+        assert_eq!(body["queue"]["blocked"], serde_json::json!([]));
+        assert_eq!(body["queue"]["pending_autotick"], serde_json::json!([]));
+
+        // Missing work_items table also fails closed.
+        c.execute("DROP TABLE work_items", []).unwrap();
+        let (status, body) = parse_body(handle_get(&c, "/policy/status", None, clock.path()));
+        assert_eq!(status, 200);
+        assert_eq!(body["queue"]["complete"], false);
+        assert_eq!(body["queue"]["eligible_count"], J::Null);
+        assert_eq!(body["queue"]["queued_count"], J::Null);
+        assert_eq!(body["queue"]["blocked"], serde_json::json!([]));
     }
 
     #[test]
