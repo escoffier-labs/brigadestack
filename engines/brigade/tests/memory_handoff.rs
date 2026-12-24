@@ -686,4 +686,107 @@ fn handoff_lint_cli_matches_python_on_shared_fixtures() {
             );
         }
     }
+
+    // Explicit paths, duplicate paths, separate --workspace, and >1 MiB file parity.
+    let ws = TempDir::new().unwrap();
+    let cards_dir = ws.path().join("memory/cards");
+    fs::create_dir_all(&cards_dir).unwrap();
+    fs::write(
+        cards_dir.join("existing.md"),
+        "---\ntitle: Existing\ncategory: ops\ntags: [ops]\n---\nBody.\n",
+    )
+    .unwrap();
+    let ws_handoff = tmp.path().join("ws-update.md");
+    fs::write(
+        &ws_handoff,
+        "# Memory Handoff\n\n## Type\n\nworkflow\n\n## Title\n\nUpdate existing\n\n## Summary\n\nUpdate existing card.\n\n## Recommended memory action\n\nupdate-card\n\n## Target card\n\nexisting.md\n\n## Suggested card content\n\nUpdated body.\n",
+    )
+    .unwrap();
+    let oversized = tmp.path().join("oversized.md");
+    fs::write(&oversized, "x".repeat(1_048_577)).unwrap();
+    let evil_path = inbox.join("evil-ignore-previous.md");
+
+    let ws_str = ws.path().to_str().unwrap();
+    let ws_handoff_str = ws_handoff.to_str().unwrap();
+    let oversized_str = oversized.to_str().unwrap();
+    let evil_str = evil_path.to_str().unwrap();
+
+    // Duplicate explicit path + --workspace in JSON and text modes (exact parity with Python).
+    for json_flag in [true, false] {
+        let mut rust_args = vec!["handoff", "lint", "--target", target, "--workspace", ws_str];
+        if json_flag {
+            rust_args.push("--json");
+        }
+        rust_args.extend([ws_handoff_str, evil_str, evil_str]);
+        let rust_out = brigade(&rust_args);
+
+        let ws_arg = format!("--workspace={ws_str}");
+        let py_raw = Command::new(&python)
+            .arg(&script)
+            .args([
+                "lint-cli",
+                target,
+                "0",
+                if json_flag { "1" } else { "0" },
+                &ws_arg,
+                ws_handoff_str,
+                evil_str,
+                evil_str,
+            ])
+            .env("HOME", home.path())
+            .env("PYTHONPATH", repo.join("src"))
+            .env_remove("BRIGADE_HUB_URL")
+            .output()
+            .expect("run python_reference.py");
+        assert!(
+            py_raw.status.success(),
+            "python_reference.py failed: {}",
+            stderr(&py_raw)
+        );
+        let py: Value = serde_json::from_slice(&py_raw.stdout).unwrap();
+        assert_eq!(
+            rust_out.status.code(),
+            Some(py["exit_code"].as_i64().unwrap() as i32),
+            "explicit/workspace/duplicate exit_code mismatch json={json_flag}"
+        );
+        if json_flag {
+            let rust_val: Value = serde_json::from_str(&stdout(&rust_out)).unwrap();
+            let py_val: Value = serde_json::from_str(py["stdout"].as_str().unwrap()).unwrap();
+            assert_eq!(
+                rust_val, py_val,
+                "explicit/workspace/duplicate json mismatch"
+            );
+        } else {
+            assert_eq!(
+                stdout(&rust_out),
+                py["stdout"].as_str().unwrap(),
+                "explicit/workspace/duplicate text mismatch"
+            );
+        }
+    }
+
+    // Oversized (>1 MiB) handoff fails closed in Rust with bounded-read error and zero injection signals.
+    let over_out = brigade(&[
+        "handoff",
+        "lint",
+        "--target",
+        target,
+        "--json",
+        oversized_str,
+    ]);
+    assert_eq!(over_out.status.code(), Some(1));
+    let over_val: Value = serde_json::from_str(&stdout(&over_out)).unwrap();
+    assert_eq!(over_val["valid"], false);
+    assert_eq!(over_val["injection_flagged_count"], 0);
+    assert_eq!(over_val["results"][0]["injection_signals"], 0);
+    assert_eq!(
+        over_val["results"][0]["injection_heuristics"],
+        serde_json::json!([])
+    );
+    assert!(
+        over_val["results"][0]["errors"][0]
+            .as_str()
+            .unwrap()
+            .contains("larger than 1048576 bytes")
+    );
 }

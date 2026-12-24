@@ -17,7 +17,9 @@ use crate::pyjson::{self, Style};
 use crate::pytext::{
     Value as FmValue, is_word, py_lower, py_splitlines, py_trim, ranking_text, tokenize,
 };
-use crate::untrusted::{InjectionHit, scan_handoff_injection_heuristics, scan_untrusted};
+use crate::untrusted::{
+    InjectionHit, scan_handoff_injection_heuristics, scan_untrusted, signal_from_hits,
+};
 use crate::{Error, bm25, fsio};
 use regex::Regex;
 use serde_json::{Value, json};
@@ -494,6 +496,15 @@ fn migration_gaps(text: &str, sections: &Sections) -> Vec<&'static str> {
 
 /// `lint_text`: lint an in-memory handoff. `path` only labels the result.
 pub fn lint_text(text: &str, path: Option<&Path>, context: &mut LintContext) -> LintResult {
+    lint_text_with_injection_flag(text, path, context, None)
+}
+
+fn lint_text_with_injection_flag(
+    text: &str,
+    path: Option<&Path>,
+    context: &mut LintContext,
+    injection_flagged: Option<bool>,
+) -> LintResult {
     let (mut errors, mut warnings, mut hints) = (Vec::new(), Vec::new(), Vec::new());
     let raw = parse_sections(text);
     let salvageable = raw
@@ -520,17 +531,21 @@ pub fn lint_text(text: &str, path: Option<&Path>, context: &mut LintContext) -> 
     }
     if missing {
         if migration_gaps(text, sections).is_empty() {
-            if !scan_untrusted(text).flagged {
+            let flagged = injection_flagged.unwrap_or_else(|| scan_untrusted(text).flagged);
+            if !flagged {
                 hints.push(
                     "this looks like a freeform note; try `brigade handoff migrate --target .`"
                         .into(),
                 );
             }
-        } else if salvageable && !scan_untrusted(text).flagged {
-            hints.push(format!(
-                "structured note detected; use Brigade handoff sections: {}",
-                expected_order()
-            ));
+        } else if salvageable {
+            let flagged = injection_flagged.unwrap_or_else(|| scan_untrusted(text).flagged);
+            if !flagged {
+                hints.push(format!(
+                    "structured note detected; use Brigade handoff sections: {}",
+                    expected_order()
+                ));
+            }
         }
     }
     let action = sections
@@ -599,29 +614,31 @@ pub fn lint_text(text: &str, path: Option<&Path>, context: &mut LintContext) -> 
     }
 }
 
+fn unreadable_lint_result(path: &Path, error: fsio::ReadError) -> LintResult {
+    let reason = match error {
+        fsio::ReadError::TooLarge => {
+            format!("larger than {} bytes", fsio::MAX_HANDOFF_BYTES)
+        }
+        fsio::ReadError::Io(error) => error.to_string(),
+    };
+    LintResult {
+        path: path.to_string_lossy().into_owned(),
+        action: None,
+        valid: false,
+        errors: vec![format!("cannot read handoff file: {reason}")],
+        warnings: Vec::new(),
+        hints: Vec::new(),
+        readability: Vec::new(),
+        salvageable: false,
+    }
+}
+
 /// `lint_file`: read one handoff, bounded, and lint it.
 pub fn lint_file(path: &Path, context: &mut LintContext) -> LintResult {
     let path = fsio::resolve(&fsio::expand_user(path));
     match fsio::read_bounded(&path, fsio::MAX_HANDOFF_BYTES) {
         Ok(data) => lint_text(&fsio::decode_replace(&data), Some(&path), context),
-        Err(error) => {
-            let reason = match error {
-                fsio::ReadError::TooLarge => {
-                    format!("larger than {} bytes", fsio::MAX_HANDOFF_BYTES)
-                }
-                fsio::ReadError::Io(error) => error.to_string(),
-            };
-            LintResult {
-                path: path.to_string_lossy().into_owned(),
-                action: None,
-                valid: false,
-                errors: vec![format!("cannot read handoff file: {reason}")],
-                warnings: Vec::new(),
-                hints: Vec::new(),
-                readability: Vec::new(),
-                salvageable: false,
-            }
-        }
+        Err(error) => unreadable_lint_result(&path, error),
     }
 }
 
@@ -786,7 +803,10 @@ pub fn lint_handoffs(
             target.display()
         )));
     }
-    let resolved_workspace = workspace.map(|p| fsio::resolve(&fsio::expand_user(p)));
+    let workspace = workspace.map_or_else(
+        || target.clone(),
+        |path| fsio::resolve(&fsio::expand_user(path)),
+    );
     let resolved_candidates: Vec<PathBuf> = if paths.is_empty() {
         pending_handoff_paths(&target, None)
     } else {
@@ -795,32 +815,60 @@ pub fn lint_handoffs(
             .map(|path| resolve_candidate(&target, path))
             .collect()
     };
-    let raw_results = lint_paths(&target, &resolved_candidates, resolved_workspace.as_deref());
 
+    let mut card_ids = CardIdIndex::new(&workspace);
+    let mut updates: Vec<(PathBuf, BTreeSet<String>)> = Vec::new();
     let mut flagged_paths: BTreeSet<PathBuf> = BTreeSet::new();
-    let mut rows: Vec<LintReportRow> = Vec::with_capacity(raw_results.len());
-    for (resolved_path, mut result) in resolved_candidates.into_iter().zip(raw_results) {
-        let mut injection_signals = 0usize;
-        let mut injection_heuristics = Vec::new();
-        if let Ok(data) = fsio::read_bounded(&resolved_path, fsio::MAX_HANDOFF_BYTES) {
-            let text = fsio::decode_replace(&data);
-            let hits = scan_handoff_injection_heuristics(&text);
-            let signal = scan_untrusted(&text);
-            if signal.flagged {
-                injection_signals = signal.count;
-                flagged_paths.insert(resolved_path);
+    let mut rows: Vec<LintReportRow> = Vec::with_capacity(resolved_candidates.len());
+    for resolved_path in resolved_candidates {
+        let parent = resolved_path
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_default();
+        let at = match updates.iter().position(|(dir, _)| *dir == parent) {
+            Some(at) => at,
+            None => {
+                updates.push((parent.clone(), inbox_update_targets(&parent)));
+                updates.len() - 1
             }
-            let mut injection_messages: Vec<String> =
-                hits.iter().map(InjectionHit::message).collect();
-            if injection_messages.is_empty() && signal.flagged {
-                injection_messages.push(format!(
-                    "line ?: warning: [{} prompt-injection signal(s); see `brigade security scan`]",
-                    signal.count
-                ));
+        };
+        let mut context = LintContext {
+            workspace: Some(&workspace),
+            card_ids: Some(&mut card_ids),
+            inbox_updates: Some(&updates[at].1),
+        };
+        let (mut result, injection_signals, injection_heuristics) = match fsio::read_bounded(
+            &resolved_path,
+            fsio::MAX_HANDOFF_BYTES,
+        ) {
+            Ok(data) => {
+                let text = fsio::decode_replace(&data);
+                let hits = scan_handoff_injection_heuristics(&text);
+                let signal = signal_from_hits(&hits);
+                let mut result = lint_text_with_injection_flag(
+                    &text,
+                    Some(&resolved_path),
+                    &mut context,
+                    Some(signal.flagged),
+                );
+                let mut injection_signals = 0usize;
+                if signal.flagged {
+                    injection_signals = signal.count;
+                    flagged_paths.insert(resolved_path);
+                }
+                let mut injection_messages: Vec<String> =
+                    hits.iter().map(InjectionHit::message).collect();
+                if injection_messages.is_empty() && signal.flagged {
+                    injection_messages.push(format!(
+                            "line ?: warning: [{} prompt-injection signal(s); see `brigade security scan`]",
+                            signal.count
+                        ));
+                }
+                result.warnings.extend(injection_messages);
+                (result, injection_signals, hits)
             }
-            result.warnings.extend(injection_messages);
-            injection_heuristics = hits;
-        }
+            Err(error) => (unreadable_lint_result(&resolved_path, error), 0, Vec::new()),
+        };
         if strict && !result.readability.is_empty() {
             let promoted: Vec<String> = result
                 .readability
