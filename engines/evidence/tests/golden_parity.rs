@@ -399,12 +399,12 @@ fn rejects_missing_corrupt_and_unsupported_schema_archives() {
 #[test]
 fn unported_commands_exit_with_explicit_not_ported_status() {
     let tmp = TempDir::new().unwrap();
-    for cmd in ["crawl", "prune", "compact", "serve", "relations"] {
+    for cmd in ["crawl", "serve", "watch", "sources", "fork"] {
         let (code, stdout, stderr) = run_bin(tmp.path(), &[cmd]);
         assert_eq!(code, 2, "cmd={cmd}");
         assert!(stdout.is_empty(), "cmd={cmd}");
         assert!(
-            stderr.contains("not ported in Rust S3"),
+            stderr.contains("not ported in Rust S4a"),
             "cmd={cmd} stderr={stderr}"
         );
     }
@@ -413,7 +413,7 @@ fn unported_commands_exit_with_explicit_not_ported_status() {
         assert_eq!(code, 2, "import {sub}");
         assert!(stdout.is_empty(), "import {sub}");
         assert!(
-            stderr.contains("not ported in Rust S3"),
+            stderr.contains("not ported in Rust S4a"),
             "import {sub} stderr={stderr}"
         );
     }

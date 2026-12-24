@@ -37,7 +37,7 @@ const EXCLUDE_ENCRYPTED_CODEX_REASONING: &str = "not (
   and exists(select 1 from sources fs where fs.id = fi.source_id and fs.kind = 'codex')
 )";
 
-const LIVE_DEFAULT_ITEM_PREDICATE: &str = "i.tombstoned_at is null and i.id = (
+pub(crate) const LIVE_DEFAULT_ITEM_PREDICATE: &str = "i.tombstoned_at is null and i.id = (
   select i2.id from items i2
   where i2.source_id = i.source_id
     and i2.collection_id = i.collection_id

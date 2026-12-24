@@ -22,6 +22,7 @@ name = "brigade-evidence-gitlog"
 path = "src/bin/brigade-evidence-gitlog.rs"
 
 [dependencies]
+flate2 = "1"
 regex = "1"
 rusqlite = { version = "0.40", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }

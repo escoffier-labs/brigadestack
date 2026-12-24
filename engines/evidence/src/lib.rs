@@ -10,17 +10,24 @@
 //! `mcp` stdio JSON-RPC server (newline & Content-Length framing, 5 read-only
 //! tools), and `doctor` (archive, permissions, FTS, MCP, provenance backfill).
 //!
+//! Slice S4a adds maintenance and retention commands (`prune imports`,
+//! `prune scans`, `prune policy`, `compact`, `export markdown`,
+//! `migrate codex-arguments`, and `relations backfill`).
+//!
 //! Until cutover completes, the Go engine in `engines/evidence-ledger` remains
 //! the active implementation for native crawlers, HTTP server, and remaining
-//! maintenance workflows.
+//! commands.
 
 pub mod adapter;
 pub mod archive;
 pub mod cli;
 pub mod doctor;
 pub mod evidence;
+pub mod export_md;
 pub mod ingest;
+pub mod maintenance;
 pub mod mcp;
+pub mod migrate;
 pub mod paths;
 pub mod provenance;
 pub mod query;

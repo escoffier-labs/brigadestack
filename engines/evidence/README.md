@@ -2,13 +2,15 @@
 
 Rust evidence-ledger core and CLI for BrigadeStack (SQLite schema v5 + FTS5).
 
-Slices S1, S2, and S3 port the read-only query core, writable archive open +
+Slices S1, S2, S3, and S4a port the read-only query core, writable archive open +
 schema v1->v5 migrations, `init`, `import adapter`, `trust review` (capability
 MAC + pipe handoff + nonce consumption), `evidence` bundles (outbound
-sanitization + HMAC cache auth + show/list), `mcp` stdio JSON-RPC server, and
-`doctor` (archive/FTS/permissions/MCP/provenance backfill) from the Go engine
-in `engines/evidence-ledger`. The Go engine remains active for native source
-crawlers, HTTP server, and maintenance workflows until cutover (S5).
+sanitization + HMAC cache auth + show/list), `mcp` stdio JSON-RPC server,
+`doctor` (archive/FTS/permissions/MCP/provenance backfill), and archive
+maintenance/retention (`prune imports`, `prune scans`, `prune policy`,
+`compact`, `export markdown`, `migrate codex-arguments`, `relations backfill`)
+from the Go engine in `engines/evidence-ledger`. The Go engine remains active
+for native source crawlers and HTTP server until cutover (S5).
 
 ## Migration scope (S0-S5)
 
@@ -21,17 +23,19 @@ crawlers, HTTP server, and maintenance workflows until cutover (S5).
   `import adapter` (`adapter.v1` validation, batching, idempotent upsert,
   tombstones/`ingest_seq`, provenance envelopes/`provenance_events`, relation
   resolution, FTS indexing), and Go-vs-Rust write parity harness.
-- **S3 (this slice):** `trust review` (capability MAC + pipe handoff +
+- **S3 (done):** `trust review` (capability MAC + pipe handoff +
   `used_capabilities` replay protection), `evidence` bundles (`evidence`,
   `evidence show`, `evidence list`, outbound allowlist sanitizer, bidirectional
   Go↔Rust HMAC cache auth), `mcp` stdio server (newline & `Content-Length`
   framing, 5 tools: read-only `search_evidence`/`show_item`/`list_sources` plus
   bundle-cache `create_evidence_bundle`/`show_evidence_bundle`), and `doctor`
   (`--json`, `--mcp`, `--archive`, `doctor provenance backfill`).
-- **S4:** Retention, compaction, and archive maintenance.
+- **S4a (this slice):** Archive maintenance, retention, export, migration, and
+  relation backfill (`prune imports`, `prune scans`, `prune policy`, `compact`,
+  `export markdown`, `migrate codex-arguments`, `relations backfill`).
 - **S5:** Cutover and retirement of the Go engine and legacy crawlers.
 
-## Implemented commands (S1 + S2 + S3)
+## Implemented commands (S1 + S2 + S3 + S4a)
 
 All S1 read-only commands (`status`, `search`, `show`, `explain`, `stats`,
 `sql`) continue to open the archive through SQLite's read-only API
@@ -68,6 +72,13 @@ automatic schema v1->v5 migration (refusing `user_version > 5`).
 | `mcp` | — | Stdio JSON-RPC 2.0 server supporting auto-detected newline-delimited and `Content-Length` framing with 5 tools: read-only `search_evidence`, `show_item`, and `list_sources`, plus `create_evidence_bundle` and `show_evidence_bundle` (which open/migrate the archive, manage the bundle cache & MAC key, and may log integrity-mismatch provenance events) |
 | `doctor` | `[--json] [--mcp] [--archive]` | Opens/migrates the archive if needed, then checks paths, schema v5, FTS5, private runtime directory permissions, wrapper tool discovery, optional SQLite/FTS/relation archive integrity (`--archive`), memory projection health, and optional MCP initialize/tools checks (`--mcp`); exits `1` on failure |
 | `doctor provenance backfill` | `[--json] [--batch N] [--after ID]` | Batched provenance envelope backfill for legacy items |
+| `prune imports` | `--before DATE [--json] [--dry-run]` | Deletes completed `imports` and dependent `import_warnings` before normalized RFC3339/YYYY-MM-DD cutoff and checkpoints WAL; dry-run counts only |
+| `prune scans` | `--missing [--json] [--dry-run]` | Deletes `source_scans` rows whose `path` no longer exists on disk; dry-run counts only |
+| `prune policy` | `[--policy default\|FILE] [--json] [--dry-run] [--apply --export PATH]` | Evaluates retention policy tiers (default 90-day operational-noise tier), streams atomic private gzipped `raw_json` JSONL export before deleting, cascades across `item_tags`/`item_metadata`/`events`/`artifacts`/`item_fts`/`relations`, tombstones incoming relations, optimizes FTS, and checkpoints WAL |
+| `compact` | `[--json]` | Runs WAL checkpoint truncate, `ANALYZE`, `VACUUM`, and `PRAGMA optimize`; reports before/after file sizes, reclaimed bytes, and page stats |
+| `export markdown` | `--out DIR` | Groups live non-superseded/non-tombstoned items, gates body content by provenance/integrity eligibility, stages private atomic files with SHA-256 collision-resistant filenames, reconciles managed files via manifest while preserving user files, and fails before staging on basename collision |
+| `migrate codex-arguments` | `[--dry-run] [--apply] [--json]` | Keyset-paged (batch 1000) rune-safe truncation of oversized Codex `arguments` (> 4000 runes), SHA-256 `arguments_digest`, recomputed provenance content/raw hashes, and FTS rowid-aware body updates |
+| `relations backfill` | `[--json]` | Resolves unresolved `relations.target_item_id` references and reports before/resolved/after counts |
 
 ### Path resolution
 
@@ -84,23 +95,20 @@ Matches `engines/evidence-ledger/internal/app/paths.go`:
 
 ### Unported commands
 
-The following Go commands are intentionally unported in S3 and exit explicitly
-with code `2` (`not ported in Rust S3: <cmd>`):
+The following Go commands are intentionally unported in S4a and exit explicitly
+with code `2` (`not ported in Rust S4a: <cmd>`):
 
 `sources`, `scans`, `sessions`, `serve`, `watch`, `schedule`, `crawl`,
-`adapter`, `export`, `relations`, `fork`, `diff`, `compact`, `prune`,
-`migrate`.
+`adapter`, `fork`, `diff`.
 
 Native `import` subcommands other than `import adapter` (`discovered`,
 `stationtrail`, `sourceharvest`, `codex`, `openclaw`, `claude`, `pi`, `hermes`,
 `opencode`, `cursor`, `grok`, `antigravity`, `chatgpt-export`, `claude-export`)
-also exit explicitly with code `2`. Note that `import adapter` performs
-relation resolution automatically at the end of each import (matching Go),
-while standalone `relations backfill` remains unported until S4.
+also exit explicitly with code `2`.
 
 Residual S2 note: `.gz` compressed adapter files fail closed with exit `1`
-(decompress before importing) so S2 adds no new Rust crate dependencies to
-`Cargo.toml`/`Cargo.lock`.
+(decompress before importing); S4a adds workspace-locked `flate2` for gzipped
+retention exports.
 
 ## Parity notes and SQLite version difference
 
@@ -165,4 +173,13 @@ isolated temporary `HOME`/XDG directories (add `--update-golden` to refresh
 
 ```bash
 engines/evidence/scripts/verify_write_parity.sh
+```
+
+To run the Go-vs-Rust S4a maintenance/retention parity check (`relations backfill`,
+`export markdown`, `migrate codex-arguments`, `prune imports`, `prune scans`,
+`prune policy`, and `compact`) in isolated temporary `HOME`/XDG directories
+(add `--update-golden` to refresh `tests/fixtures/s4a/maintenance_parity.json`):
+
+```bash
+engines/evidence/scripts/verify_maintenance_parity.sh
 ```

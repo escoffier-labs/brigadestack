@@ -1,0 +1,332 @@
+{
+  "compact": {
+    "after_page_stats": "<DYNAMIC>",
+    "after_size_bytes": "<DYNAMIC>",
+    "before_page_stats": "<DYNAMIC>",
+    "before_size_bytes": "<DYNAMIC>",
+    "db_path": "<TMP>/<ENG>-home/data/brigade/evidence/evidence.db",
+    "generated_at": "<DYNAMIC>",
+    "ok": true,
+    "operations": [
+      "wal_checkpoint",
+      "analyze",
+      "vacuum",
+      "optimize"
+    ],
+    "private_runtime_paths": true,
+    "reclaimed_bytes": "<DYNAMIC>",
+    "untrusted_context": false
+  },
+  "export_markdown": {
+    "files": 3,
+    "ok": true,
+    "out": "<TMP>/out-<ENG>/md"
+  },
+  "final_items": [
+    [
+      "4e1c47afc4433c06d0545129",
+      "s4a:old-message",
+      "message",
+      "important historical message to keep"
+    ],
+    [
+      "aade98822ca991d0c5def588",
+      "s4a:fresh-tool",
+      "tool_call",
+      "fresh operational tool output to keep"
+    ]
+  ],
+  "final_old_imports": 0,
+  "final_old_warnings": 0,
+  "final_relations": [
+    [
+      "4e1c47afc4433c06d0545129",
+      null,
+      "s4a:old-tool",
+      "mentions"
+    ]
+  ],
+  "final_scans": [
+    [
+      "scan-keep",
+      "codex",
+      "<TMP>/existing-scan.jsonl"
+    ]
+  ],
+  "fts_prefix_count": 0,
+  "fts_unicorn_count": 0,
+  "markdown_files": {
+    "codex-agent_session-mig-s1-c2079d27f7d29250d5721cdbe6fa052e9717d6decbc693a5cdbe9bdf72a885c5.md": "# codex/agent_session/mig-s1\n\n## tool_call 99eb575265acba8142fbd750\n\n- Created: 2026-07-14T19:29:50Z\n- Actor: assistant\n- Origin: external-service\n- Modality: tool-output\n- Trust: quarantined\n- Content omitted: metadata only\n\n## tool_call 183a514c55b87fc87dbaccfa\n\n- Created: 2026-07-14T19:29:51Z\n- Actor: assistant\n- Origin: external-service\n- Modality: tool-output\n- Trust: quarantined\n- Content omitted: metadata only\n\n",
+    "codex-agent_session-s4a-alpha-934b18e13263eb688c535f64dd1bc4fd9ec04682d5ff1485c8669ed700ae1669.md": "# codex/agent_session/s4a+alpha\n\n## tool_call 71c01922e731599f885ef945\n\n- Created: 2020-01-02T00:00:00Z\n- Actor: assistant\n- Origin: external-service\n- Modality: tool-output\n- Trust: quarantined\n- Content omitted: metadata only\n\n## message 4e1c47afc4433c06d0545129\n\n- Created: 2020-01-03T00:00:00Z\n- Actor: operator\n- Origin: external-service\n- Modality: tool-output\n- Trust: quarantined\n- Content omitted: metadata only\n\n",
+    "codex-agent_session-s4a-alpha-e1049f9322f06dea5ec0d2fc3ef9939f10b8bcfa6a23cac58cdb19e3c14f51af.md": "# codex/agent_session/s4a-alpha\n\n## tool_call aade98822ca991d0c5def588\n\n- Created: 2030-01-02T00:00:00Z\n- Actor: assistant\n- Origin: external-service\n- Modality: tool-output\n- Trust: quarantined\n- Content omitted: metadata only\n\n"
+  },
+  "migrate_apply": {
+    "bytes_saved": 760,
+    "dry_run": false,
+    "fts_missing": 0,
+    "matched": 1
+  },
+  "migrate_dry": {
+    "bytes_saved": 760,
+    "dry_run": true,
+    "fts_missing": 0,
+    "matched": 1
+  },
+  "prune_imports_apply": {
+    "before": "2021-01-01T00:00:00Z",
+    "deleted_imports": 1,
+    "deleted_warnings": 1,
+    "dry_run": false,
+    "matched_imports": 1,
+    "matched_warnings": 1,
+    "ok": true,
+    "scope": "imports"
+  },
+  "prune_imports_dry": {
+    "before": "2021-01-01T00:00:00Z",
+    "deleted_imports": 1,
+    "deleted_warnings": 1,
+    "dry_run": true,
+    "matched_imports": 1,
+    "matched_warnings": 1,
+    "ok": true,
+    "scope": "imports"
+  },
+  "prune_policy_apply": {
+    "after_size_bytes": "<DYNAMIC>",
+    "apply": true,
+    "before_size_bytes": "<DYNAMIC>",
+    "deleted_artifacts": 1,
+    "deleted_events": 3,
+    "deleted_fts_rows": 3,
+    "deleted_items": 3,
+    "deleted_metadata": 17,
+    "deleted_relations": 0,
+    "deleted_tags": 4,
+    "dry_run": false,
+    "estimated_text_bytes": 4138,
+    "export_path": "<TMP>/out-<ENG>/pruned.jsonl.gz",
+    "exported_items": 3,
+    "generated_at": "<DYNAMIC>",
+    "matched_items": 3,
+    "operations": [
+      "export",
+      "delete",
+      "fts_optimize",
+      "wal_checkpoint"
+    ],
+    "policy": "default",
+    "private_runtime_paths": true,
+    "reclaimed_bytes": "<DYNAMIC>",
+    "tiers": [
+      {
+        "action": "delete",
+        "estimated_text_bytes": 4138,
+        "item_kind": "tool_call",
+        "matched_items": 3,
+        "older_than_days": 90,
+        "source_kind": "codex",
+        "tier": "default-operational-noise"
+      }
+    ],
+    "tombstoned_relations": 1,
+    "untrusted_context": false
+  },
+  "prune_policy_dry": {
+    "after_size_bytes": "<DYNAMIC>",
+    "apply": false,
+    "before_size_bytes": "<DYNAMIC>",
+    "deleted_artifacts": 0,
+    "deleted_events": 0,
+    "deleted_fts_rows": 0,
+    "deleted_items": 0,
+    "deleted_metadata": 0,
+    "deleted_relations": 0,
+    "deleted_tags": 0,
+    "dry_run": true,
+    "estimated_text_bytes": 4138,
+    "exported_items": 0,
+    "generated_at": "<DYNAMIC>",
+    "matched_items": 3,
+    "operations": [
+      "dry_run"
+    ],
+    "policy": "default",
+    "private_runtime_paths": true,
+    "reclaimed_bytes": "<DYNAMIC>",
+    "tiers": [
+      {
+        "action": "delete",
+        "estimated_text_bytes": 4138,
+        "item_kind": "tool_call",
+        "matched_items": 3,
+        "older_than_days": 90,
+        "source_kind": "codex",
+        "tier": "default-operational-noise"
+      }
+    ],
+    "tombstoned_relations": 0,
+    "untrusted_context": false
+  },
+  "prune_scans_apply": {
+    "deleted_scans": 1,
+    "dry_run": false,
+    "matched_scans": 1,
+    "missing_only": true,
+    "ok": true,
+    "scans": [
+      {
+        "id": "scan-missing",
+        "path": "<TMP>/missing-scan.jsonl",
+        "source_kind": "codex"
+      }
+    ],
+    "scope": "scans"
+  },
+  "prune_scans_dry": {
+    "deleted_scans": 1,
+    "dry_run": true,
+    "matched_scans": 1,
+    "missing_only": true,
+    "ok": true,
+    "scans": [
+      {
+        "id": "scan-missing",
+        "path": "<TMP>/missing-scan.jsonl",
+        "source_kind": "codex"
+      }
+    ],
+    "scope": "scans"
+  },
+  "pruned_jsonl_lines": [
+    {
+      "actor": {
+        "external_id": "codex:assistant",
+        "name": "assistant",
+        "type": "agent"
+      },
+      "collection": {
+        "external_id": "codex:mig:s1",
+        "kind": "agent_session",
+        "name": "mig-s1"
+      },
+      "item": {
+        "created_at": "2026-07-14T19:29:51Z",
+        "external_id": "codex:call:mig-2",
+        "kind": "tool_call",
+        "metadata": {
+          "arguments": "{\"cmd\":\"ls -la\"}",
+          "call_id": "mig-2",
+          "harness": "codex"
+        },
+        "tags": [
+          "codex"
+        ],
+        "text": "function_call\nexec_command\nmig-2\n{\"cmd\":\"ls -la\"}"
+      },
+      "raw": {
+        "format": "json",
+        "hash": "sha256:mig2",
+        "ordinal": 2,
+        "path": "s4a/mig.jsonl"
+      },
+      "schema": "<LEGACY_SCHEME>.adapter.v1",
+      "source": {
+        "kind": "codex",
+        "name": "Codex",
+        "version": "1.0.0"
+      }
+    },
+    {
+      "actor": {
+        "external_id": "codex:assistant",
+        "name": "assistant",
+        "type": "agent"
+      },
+      "artifacts": [
+        {
+          "external_id": "art-old-1",
+          "kind": "stdout",
+          "mime_type": "text/plain",
+          "text": "old stdout"
+        }
+      ],
+      "collection": {
+        "external_id": "codex:s4a:session",
+        "kind": "agent_session",
+        "name": "s4a+alpha"
+      },
+      "item": {
+        "created_at": "2020-01-02T00:00:00Z",
+        "external_id": "s4a:old-tool",
+        "kind": "tool_call",
+        "metadata": {
+          "call_id": "c-old"
+        },
+        "summary": "old tool",
+        "tags": [
+          "noise",
+          "codex"
+        ],
+        "text": "old operational tool output to prune"
+      },
+      "raw": {
+        "format": "json",
+        "ordinal": 1,
+        "path": "s4a/retention.jsonl"
+      },
+      "relations": [],
+      "schema": "<LEGACY_SCHEME>.adapter.v1",
+      "source": {
+        "kind": "codex",
+        "name": "Codex",
+        "version": "1.0.0"
+      }
+    },
+    {
+      "actor": {
+        "external_id": "codex:assistant",
+        "name": "assistant",
+        "type": "agent"
+      },
+      "collection": {
+        "external_id": "codex:mig:s1",
+        "kind": "agent_session",
+        "name": "mig-s1"
+      },
+      "item": {
+        "created_at": "2026-07-14T19:29:50Z",
+        "external_id": "codex:call:mig-1",
+        "kind": "tool_call",
+        "metadata": {
+          "arguments": "{\"cmd\":\"exec_prefix aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n[truncated]",
+          "arguments_digest": "d9e175b859c552569890504f5909cf6156523d947a268f740f426ee57325c48c",
+          "call_id": "mig-1",
+          "harness": "codex"
+        },
+        "tags": [
+          "codex"
+        ],
+        "text": "function_call\nexec_command\nmig-1\n{\"cmd\":\"exec_prefix aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n[truncated]"
+      },
+      "raw": {
+        "format": "json",
+        "hash": "sha256:mig1",
+        "ordinal": 1,
+        "path": "s4a/mig.jsonl"
+      },
+      "schema": "<LEGACY_SCHEME>.adapter.v1",
+      "source": {
+        "kind": "codex",
+        "name": "Codex",
+        "version": "1.0.0"
+      }
+    }
+  ],
+  "relations_backfill": {
+    "ok": true,
+    "resolved": 1,
+    "unresolved_after": 0,
+    "unresolved_before": 1
+  }
+}

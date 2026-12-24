@@ -201,6 +201,7 @@ dependencies = [
 name = "brigade-evidence"
 version = "0.1.0"
 dependencies = [
+ "flate2",
  "regex",
  "rusqlite",
  "serde",

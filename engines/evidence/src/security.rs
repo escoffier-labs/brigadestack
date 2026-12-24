@@ -148,6 +148,20 @@ pub fn check_private(path: &Path) -> bool {
 /// Atomically writes `data` to `path` with private (`0o600` on Unix) permissions,
 /// ensuring private parent directories (`0o700` on Unix).
 pub fn write_private_file_atomic(path: &Path, data: &[u8]) -> Result<(), EvidenceError> {
+    write_private_file_atomic_with(path, |file| {
+        file.write_all(data).map_err(|err| {
+            EvidenceError::Archive(format!("write temp file for {}: {err}", path.display()))
+        })
+    })
+}
+
+/// Atomically writes to `path` with private (`0o600` on Unix) permissions by invoking
+/// `writer` with a newly created temp file in the destination directory, flushing,
+/// and renaming on success (or removing the temp file on error).
+pub fn write_private_file_atomic_with<T, F>(path: &Path, writer: F) -> Result<T, EvidenceError>
+where
+    F: FnOnce(&mut File) -> Result<T, EvidenceError>,
+{
     ensure_private_parent(path)?;
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
     let base = path.file_name().and_then(|n| n.to_str()).unwrap_or("tmp");
@@ -202,14 +216,14 @@ pub fn write_private_file_atomic(path: &Path, data: &[u8]) -> Result<(), Evidenc
             )));
         }
     }
-    if let Err(err) = file.write_all(data) {
-        drop(file);
-        cleanup(&temp_path);
-        return Err(EvidenceError::Archive(format!(
-            "write temp file {}: {err}",
-            temp_path.display()
-        )));
-    }
+    let out = match writer(&mut file) {
+        Ok(val) => val,
+        Err(err) => {
+            drop(file);
+            cleanup(&temp_path);
+            return Err(err);
+        }
+    };
     if let Err(err) = file.flush() {
         drop(file);
         cleanup(&temp_path);
@@ -226,7 +240,7 @@ pub fn write_private_file_atomic(path: &Path, data: &[u8]) -> Result<(), Evidenc
             path.display()
         )));
     }
-    Ok(())
+    Ok(out)
 }
 
 /// Reads at most `limit` bytes from `reader`, returning an error if input exceeds `limit`.

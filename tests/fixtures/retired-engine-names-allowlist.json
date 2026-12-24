@@ -1740,6 +1740,14 @@
     }
   },
   {
+    "path": "engines/evidence/src/export_md.rs",
+    "kind": "frozen",
+    "reason": "Preserve frozen markdown export filename domain, manifest, and stage directory identifiers for Go parity.",
+    "literals": {
+      "miseledger": 3
+    }
+  },
+  {
     "path": "engines/evidence/src/paths.rs",
     "kind": "frozen",
     "reason": "Detect and open existing Evidence archives in place until a data migration with recovery proof ships.",
