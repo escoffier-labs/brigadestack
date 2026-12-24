@@ -246,6 +246,8 @@ pub fn read_all_bounded<R: Read>(reader: R, limit: usize) -> Result<Vec<u8>, Evi
 }
 
 /// Reads `path` after rejecting symlinks / non-regular files and checking its size against `limit` bytes.
+/// On verified Unix targets, opens with `O_NOFOLLOW | O_NONBLOCK` so a concurrent symlink or FIFO swap
+/// cannot redirect the read or block indefinitely.
 pub fn read_file_bounded(path: &Path, limit: u64) -> Result<Vec<u8>, EvidenceError> {
     let lmeta = fs::symlink_metadata(path)
         .map_err(|err| EvidenceError::Archive(format!("stat {}: {err}", path.display())))?;
@@ -261,8 +263,7 @@ pub fn read_file_bounded(path: &Path, limit: u64) -> Result<Vec<u8>, EvidenceErr
             path.display()
         )));
     }
-    let file = File::open(path)
-        .map_err(|err| EvidenceError::Archive(format!("open {}: {err}", path.display())))?;
+    let file = open_regular_file_nofollow(path)?;
     let fmeta = file
         .metadata()
         .map_err(|err| EvidenceError::Archive(format!("fstat {}: {err}", path.display())))?;
@@ -279,6 +280,81 @@ pub fn read_file_bounded(path: &Path, limit: u64) -> Result<Vec<u8>, EvidenceErr
         )));
     }
     read_all_bounded(file, limit as usize)
+}
+
+fn open_regular_file_nofollow(path: &Path) -> Result<File, EvidenceError> {
+    #[cfg(any(
+        all(
+            target_os = "linux",
+            any(
+                target_arch = "x86",
+                target_arch = "x86_64",
+                target_arch = "arm",
+                target_arch = "aarch64",
+                target_arch = "riscv32",
+                target_arch = "riscv64",
+                target_arch = "loongarch64"
+            )
+        ),
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd"
+    ))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        #[cfg(all(
+            target_os = "linux",
+            any(
+                target_arch = "x86",
+                target_arch = "x86_64",
+                target_arch = "riscv32",
+                target_arch = "riscv64",
+                target_arch = "loongarch64"
+            )
+        ))]
+        const FLAGS: i32 = 0o400000 | 0o4000; // O_NOFOLLOW | O_NONBLOCK
+        #[cfg(all(target_os = "linux", any(target_arch = "arm", target_arch = "aarch64")))]
+        const FLAGS: i32 = 0o100000 | 0o4000; // O_NOFOLLOW | O_NONBLOCK
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd"
+        ))]
+        const FLAGS: i32 = 0x0100 | 0x0004; // O_NOFOLLOW | O_NONBLOCK
+
+        OpenOptions::new()
+            .read(true)
+            .custom_flags(FLAGS)
+            .open(path)
+            .map_err(|err| EvidenceError::Archive(format!("open {}: {err}", path.display())))
+    }
+    #[cfg(not(any(
+        all(
+            target_os = "linux",
+            any(
+                target_arch = "x86",
+                target_arch = "x86_64",
+                target_arch = "arm",
+                target_arch = "aarch64",
+                target_arch = "riscv32",
+                target_arch = "riscv64",
+                target_arch = "loongarch64"
+            )
+        ),
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd"
+    )))]
+    {
+        File::open(path)
+            .map_err(|err| EvidenceError::Archive(format!("open {}: {err}", path.display())))
+    }
 }
 
 /// Reads 32 cryptographically random bytes from the OS CSPRNG on Unix.

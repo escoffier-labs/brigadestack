@@ -270,8 +270,8 @@ fn trust_review_accepts_valid_handoff_and_rejects_replay_expired_malformed_and_m
     );
     assert_ne!(code, 0);
     assert!(
-        stderr.contains("MAC") || stderr.contains("signature") || stderr.contains("invalid"),
-        "stderr={stderr}"
+        stderr.contains("trust capability MAC is invalid"),
+        "expected exact wrong-MAC error, got stderr={stderr}"
     );
 
     // Claim mismatch (capability minted for `reviewed`, CLI requests `verified`) -> rejected

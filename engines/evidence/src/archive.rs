@@ -18,7 +18,9 @@ pub const PRIVATE_DIR_MODE: u32 = 0o700;
 pub const PRIVATE_FILE_MODE: u32 = 0o600;
 
 /// Ensures `path` exists as a directory with private (`0o700` on Unix) permissions.
-/// Refuses symlinks so it never chmods a symlink target.
+/// Refuses symlinks so it never chmods a symlink target. (Narrow same-UID TOCTOU
+/// between `symlink_metadata` and `set_permissions` is an accepted residual; MAC key
+/// storage separately validates `data_dir` via `open(O_DIRECTORY | O_NOFOLLOW)` + `fstat`.)
 pub fn ensure_private_dir(path: &Path) -> Result<(), EvidenceError> {
     if let Ok(meta) = fs::symlink_metadata(path) {
         if meta.file_type().is_symlink() {

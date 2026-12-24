@@ -1195,12 +1195,16 @@ mod unix_key {
         target_os = "netbsd"
     ))]
     const O_NOFOLLOW: c_int = 0x0100;
+    // macOS/iOS (<sys/fcntl.h>): O_DIRECTORY=0x100000, O_CLOEXEC=0x1000000
+    // FreeBSD (<sys/fcntl.h>): O_DIRECTORY=0x20000, O_CLOEXEC=0x100000
+    // OpenBSD (<sys/fcntl.h>): O_DIRECTORY=0x20000, O_CLOEXEC=0x10000
+    // NetBSD (<sys/fcntl.h>): O_DIRECTORY=0x00200000 (0x00080000 is O_DIRECT), O_CLOEXEC=0x00400000
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     const O_DIRECTORY: c_int = 0x100000;
     #[cfg(any(target_os = "freebsd", target_os = "openbsd"))]
     const O_DIRECTORY: c_int = 0x20000;
     #[cfg(target_os = "netbsd")]
-    const O_DIRECTORY: c_int = 0x00080000;
+    const O_DIRECTORY: c_int = 0x00200000;
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     const O_CLOEXEC: c_int = 0x1000000;
     #[cfg(target_os = "freebsd")]

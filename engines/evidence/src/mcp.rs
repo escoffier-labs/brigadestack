@@ -450,10 +450,14 @@ fn code_reference_argument(
 }
 
 /// Discovers local source candidates without reading transcript content,
-/// matching Go `discoverSources()`. When `HOME` is empty/unset, home-relative
-/// roots are left empty rather than resolved against the current working directory.
+/// matching Go `discoverSources()`. Falls back to `USERPROFILE` when `HOME`
+/// is empty/unset, and leaves home-relative roots empty when neither is set
+/// rather than resolving against the current working directory.
 pub fn discover_sources() -> Vec<Value> {
-    let home = env::var("HOME").ok().filter(|s| !s.is_empty());
+    let home = env::var("HOME")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .or_else(|| env::var("USERPROFILE").ok().filter(|s| !s.is_empty()));
     let join_home = |parts: &[&str]| -> PathBuf {
         let Some(ref h) = home else {
             return PathBuf::new();
