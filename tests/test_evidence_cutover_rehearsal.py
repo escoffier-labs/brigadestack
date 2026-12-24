@@ -388,8 +388,30 @@ def test_rehearsal_hardening_permissions_uri_self_overwrite_and_sentinel_search(
     if sys.platform != "win32":
         backup_db = Path(report["backup"]["dest_path"])
         assert (work_dir.stat().st_mode & 0o777) == 0o700
+        assert (backup_db.parent.stat().st_mode & 0o777) == 0o700
         assert (backup_db.stat().st_mode & 0o777) == 0o600
         assert (report_path.stat().st_mode & 0o777) == 0o600
+
+        # Pre-existing shared --work-dir must keep its existing mode while backup/ is 0o700.
+        shared_work = tmp_path / "shared-work"
+        shared_work.mkdir(mode=0o755)
+        shared_work.chmod(0o755)
+        rc_shared = mod.main(
+            [
+                "--source-db",
+                str(source_db),
+                "--go-bin",
+                str(go_bin),
+                "--rust-bin",
+                str(rust_bin),
+                "--work-dir",
+                str(shared_work),
+                "--keep-backup",
+            ]
+        )
+        assert rc_shared == 0
+        assert (shared_work.stat().st_mode & 0o777) == 0o755
+        assert ((shared_work / "backup").stat().st_mode & 0o777) == 0o700
 
     # 2) --report pointing to --source-db fails closed without modifying source_db.
     before_bytes = source_db.read_bytes()

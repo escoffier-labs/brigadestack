@@ -554,8 +554,10 @@ def run_rehearsal(
         if work_dir is None
         else work_dir.expanduser().resolve()
     )
+    work_dir_existed = active_work_dir.exists()
     active_work_dir.mkdir(parents=True, exist_ok=True)
-    _restrict_dir_permissions(active_work_dir)
+    if created_temp or not work_dir_existed:
+        _restrict_dir_permissions(active_work_dir)
     report["work_dir"] = str(active_work_dir)
 
     try:
