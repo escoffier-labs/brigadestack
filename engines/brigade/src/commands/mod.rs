@@ -15,6 +15,7 @@ pub mod work_session;
 pub mod work_status;
 pub mod work_task;
 pub mod work_verify;
+pub mod work_verify_blood;
 pub mod work_verify_ci;
 pub(crate) mod work_verify_lifecycle;
 pub(crate) mod work_verify_manifest;

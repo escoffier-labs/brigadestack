@@ -485,7 +485,7 @@ fn path_separator() -> &'static str {
     if cfg!(windows) { ";" } else { ":" }
 }
 
-fn default_path_entries(caller_env: &BTreeMap<String, String>) -> Vec<PathBuf> {
+pub(crate) fn default_path_entries(caller_env: &BTreeMap<String, String>) -> Vec<PathBuf> {
     if cfg!(windows) {
         let root = env_get_ci(caller_env, "SystemRoot")
             .unwrap_or(r"C:\Windows")

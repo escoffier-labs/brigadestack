@@ -141,6 +141,10 @@ enum Command {
     /// verdict core, and optionally store a `gate_<verdict>` receipt.
     /// Exit codes: 0 pass, 4 fail, 5 indeterminate, 1 input/receipt error.
     Gate(GateArgs),
+    /// Blood (v0.0.19 pre-alpha) test discovery, TIA planning, RFC 3.3 JSONL
+    /// conversion, and fail-closed test runner.
+    /// `blood run` exit codes: 0 pass, 4 fail, 5 indeterminate, 1 input error.
+    Blood(BloodArgs),
 }
 
 #[derive(Debug, Args)]
@@ -716,6 +720,83 @@ struct EvaluateArgs {
     /// Head commit recorded on the stored receipt (required with --id).
     #[arg(long)]
     head: Option<String>,
+}
+
+#[derive(Debug, Args)]
+struct BloodArgs {
+    #[command(subcommand)]
+    action: BloodAction,
+}
+
+#[derive(Debug, Subcommand)]
+enum BloodAction {
+    /// Discover Blood test files and canonical nodeids under --root.
+    Discover {
+        #[arg(long, default_value = ".")]
+        root: PathBuf,
+    },
+    /// Compute a language-isolated Blood TIA plan from changed files and
+    /// optional code-graph `affected` JSON.
+    Plan {
+        #[arg(long, default_value = ".")]
+        root: PathBuf,
+        #[command(flatten)]
+        plan: PlanArgs,
+    },
+    /// Execute Blood tests with explicit argv, scrubbed env, disposable
+    /// `--db`, timeout, and fail-closed RFC 3.3 evaluation.
+    Run {
+        #[arg(long, default_value = ".")]
+        root: PathBuf,
+        /// Path or program name of the `blood` binary.
+        #[arg(long, default_value = "blood")]
+        blood_bin: PathBuf,
+        /// Blood test execution engine: auto, vm, or native.
+        #[arg(long, default_value = "auto", value_parser = clap::builder::PossibleValuesParser::new(["auto", "vm", "native"]))]
+        engine: String,
+        /// Repo-relative `.blood` target file path. Repeatable.
+        #[arg(long = "target")]
+        targets: Vec<String>,
+        /// Selected Blood nodeid (`<file>::<name>` or `<file>`). Repeatable.
+        #[arg(long = "nodeid")]
+        nodeids: Vec<String>,
+        /// Optional Blood plan JSON file (output of `blood plan` or `plan`).
+        #[arg(long)]
+        plan: Option<PathBuf>,
+        /// Optional path to write emitted RFC 3.3 JSONL events.
+        #[arg(long)]
+        events_out: Option<PathBuf>,
+        /// Timeout in seconds (must be positive).
+        #[arg(long, default_value_t = brigade_verify_engine::DEFAULT_COMMAND_TIMEOUT_SECS)]
+        timeout_s: u64,
+        /// Optional explicit Clang binary path forwarded as BLOOD_CC.
+        #[arg(long)]
+        blood_cc: Option<PathBuf>,
+        /// Receipt index path, used only when --id and --head are given.
+        #[arg(long, default_value = ".brigade/verify/receipts.db")]
+        db: PathBuf,
+        /// Store the run report as a `blood_<verdict>` receipt with this id.
+        #[arg(long)]
+        id: Option<String>,
+        /// Head commit recorded on the stored receipt (required with --id).
+        #[arg(long)]
+        head: Option<String>,
+    },
+    /// Parse recorded `blood test --json` output into RFC 3.3 JSONL events.
+    Parse {
+        /// Path to recorded `blood test --json` stdout JSON file.
+        #[arg(long)]
+        input: PathBuf,
+        /// Optional repository root for resolving Blood test names to files.
+        #[arg(long)]
+        root: Option<PathBuf>,
+        /// Optional single target file fallback for unmapped choices.
+        #[arg(long)]
+        target_file: Option<String>,
+        /// Optional path to write emitted RFC 3.3 JSONL (prints to stdout when omitted).
+        #[arg(long)]
+        events_out: Option<PathBuf>,
+    },
 }
 
 #[derive(Debug, Args)]
@@ -2247,6 +2328,7 @@ fn main() -> Result<()> {
         Command::ChangedLines(args) => changed_lines(args)?,
         Command::Quarantine(args) => run_quarantine(args)?,
         Command::Gate(args) => gate_action(&args.action)?,
+        Command::Blood(args) => run_blood_cli(&args.action)?,
         Command::HeldOut(args) => run_held_out(args)?,
         Command::Call(args) => {
             let request = match (&args.request_json, &args.request_file) {
@@ -2463,6 +2545,211 @@ fn run_held_out(args: &HeldOutArgs) -> Result<()> {
                 *verify_sets,
             )?;
             println!("{}", serde_json::to_string_pretty(&status)?);
+        }
+    }
+    Ok(())
+}
+
+fn parse_code_graph_affected_once(
+    path: &Option<PathBuf>,
+) -> Result<(Vec<String>, Vec<String>, bool)> {
+    let Some(path) = path else {
+        return Ok((Vec::new(), Vec::new(), false));
+    };
+    let text =
+        std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+    let value: serde_json::Value =
+        serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
+    let obj = value
+        .as_object()
+        .ok_or_else(|| anyhow::anyhow!("{}: expected a JSON object", path.display()))?;
+    let tests = obj
+        .get("affected_tests")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| {
+            anyhow::anyhow!("{}: expected an \"affected_tests\" array", path.display())
+        })?;
+    let mut affected = Vec::with_capacity(tests.len());
+    for (idx, entry) in tests.iter().enumerate() {
+        let fp = entry
+            .get("file_path")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "{}: affected_tests[{idx}] missing string \"file_path\"",
+                    path.display()
+                )
+            })?;
+        affected.push(fp.to_string());
+    }
+    let missing = match obj.get("missing_files") {
+        None | Some(serde_json::Value::Null) => Vec::new(),
+        Some(serde_json::Value::Array(arr)) => {
+            let mut out = Vec::with_capacity(arr.len());
+            for (idx, item) in arr.iter().enumerate() {
+                let s = item.as_str().ok_or_else(|| {
+                    anyhow::anyhow!("{}: missing_files[{idx}] must be a string", path.display())
+                })?;
+                out.push(s.to_string());
+            }
+            out
+        }
+        Some(_) => anyhow::bail!("{}: \"missing_files\" must be an array", path.display()),
+    };
+    let truncated = match obj.get("truncated") {
+        None | Some(serde_json::Value::Null) => false,
+        Some(serde_json::Value::Bool(b)) => *b,
+        Some(_) => anyhow::bail!("{}: \"truncated\" must be a boolean", path.display()),
+    };
+    Ok((affected, missing, truncated))
+}
+
+fn run_blood_cli(action: &BloodAction) -> Result<()> {
+    match action {
+        BloodAction::Discover { root } => {
+            let discovery = brigade_verify_engine::discover_blood_tests(root)?;
+            println!("{}", serde_json::to_string_pretty(&discovery)?);
+        }
+        BloodAction::Plan { root, plan } => {
+            let (static_affected_files, missing, truncated) =
+                parse_code_graph_affected_once(&plan.static_affected)?;
+            let mut plan_without_static = plan.clone();
+            plan_without_static.static_affected = None;
+            let input = build_input(&plan_without_static)?;
+            let canary = canary_config(plan)?;
+            let report =
+                brigade_verify_engine::plan_blood(&brigade_verify_engine::BloodPlanRequest {
+                    root: root.clone(),
+                    changed_files: input.changed_files,
+                    static_affected_files,
+                    has_static_affected_report: plan.static_affected.is_some(),
+                    code_graph_missing_files: missing,
+                    code_graph_truncated: truncated,
+                    dynamic_edges: input.dynamic_edges,
+                    static_edges: input.static_edges,
+                    ownership: input.ownership,
+                    known_nodeids: input.known_nodeids,
+                    canary,
+                })?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        }
+        BloodAction::Run {
+            root,
+            blood_bin,
+            engine,
+            targets,
+            nodeids,
+            plan,
+            events_out,
+            timeout_s,
+            blood_cc,
+            db,
+            id,
+            head,
+        } => {
+            validate_receipt_id_head(id, head)?;
+            let parsed_engine = match engine.as_str() {
+                "auto" => brigade_verify_engine::BloodEngine::Auto,
+                "vm" => brigade_verify_engine::BloodEngine::Vm,
+                "native" => brigade_verify_engine::BloodEngine::Native,
+                other => anyhow::bail!("unknown --engine {other:?}"),
+            };
+            let mut opts = brigade_verify_engine::BloodRunOptions::new(root.clone());
+            opts.blood_bin = blood_bin.clone();
+            opts.engine = parsed_engine;
+            opts.targets = targets.clone();
+            opts.nodeids = nodeids.clone();
+            opts.events_out = events_out.clone();
+            opts.timeout_s = *timeout_s;
+            opts.blood_cc = blood_cc.clone();
+
+            if let Some(plan_path) = plan {
+                let text = std::fs::read_to_string(plan_path)
+                    .with_context(|| format!("reading {}", plan_path.display()))?;
+                let val: serde_json::Value = serde_json::from_str(&text)
+                    .with_context(|| format!("parsing {}", plan_path.display()))?;
+                let loaded_plan: brigade_verify_engine::Plan = if val.get("plan").is_some() {
+                    serde_json::from_value(val["plan"].clone())
+                        .with_context(|| format!("decoding plan in {}", plan_path.display()))?
+                } else {
+                    serde_json::from_value(val)
+                        .with_context(|| format!("decoding plan in {}", plan_path.display()))?
+                };
+                if opts.nodeids.is_empty() && opts.targets.is_empty() {
+                    opts.nodeids = loaded_plan
+                        .selected
+                        .iter()
+                        .map(|s| s.nodeid.clone())
+                        .collect();
+                }
+                opts.plan = Some(loaded_plan);
+            }
+
+            let report = brigade_verify_engine::run_blood_tests(&opts)?;
+            if let (Some(rid), Some(h)) = (id, head) {
+                brigade_verify_engine::store_blood_receipt(db, rid, h, now_unix(), &report)?;
+            }
+            println!("{}", serde_json::to_string_pretty(&report)?);
+            match report.verdict.verdict {
+                VerdictKind::Pass => {}
+                VerdictKind::Fail => std::process::exit(4),
+                VerdictKind::Indeterminate => std::process::exit(5),
+            }
+        }
+        BloodAction::Parse {
+            input,
+            root,
+            target_file,
+            events_out,
+        } => {
+            let result = (|| -> Result<brigade_verify_engine::BloodConversion> {
+                let text = std::fs::read_to_string(input)
+                    .with_context(|| format!("reading {}", input.display()))?;
+                let parsed = brigade_verify_engine::parse_blood_test_json(
+                    &text,
+                    &input.display().to_string(),
+                )?;
+                let name_to_files = match root {
+                    Some(r) => brigade_verify_engine::discover_blood_tests(r)?.name_to_files,
+                    None => std::collections::BTreeMap::new(),
+                };
+                brigade_verify_engine::blood_report_to_jsonl(
+                    &parsed,
+                    &brigade_verify_engine::BloodEventOptions {
+                        name_to_files,
+                        single_target_file: target_file.clone(),
+                        env_fingerprint: None,
+                    },
+                )
+            })();
+            match result {
+                Ok(conversion) => {
+                    if let Some(out_path) = events_out {
+                        brigade_verify_engine::write_blood_events_atomic(
+                            out_path,
+                            &conversion.jsonl,
+                        )?;
+                    } else {
+                        print!("{}", conversion.jsonl);
+                    }
+                }
+                Err(err) => {
+                    if let Some(out_path) = events_out {
+                        let same_as_input = out_path == input
+                            || match (
+                                std::fs::canonicalize(out_path),
+                                std::fs::canonicalize(input),
+                            ) {
+                                (Ok(a), Ok(b)) => a == b,
+                                _ => false,
+                            };
+                        if !same_as_input {
+                            let _ = brigade_verify_engine::clear_blood_events_out(out_path);
+                        }
+                    }
+                    return Err(err);
+                }
+            }
         }
     }
     Ok(())

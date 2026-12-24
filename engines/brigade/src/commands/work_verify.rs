@@ -25,6 +25,7 @@ use clap::{Args, Subcommand};
 use serde_json::{Map as JsonMap, Value as JsonValue};
 
 use crate::CommandOutcome;
+use crate::commands::work_verify_blood::{WorkVerifyBloodArgs, dispatch as dispatch_blood};
 use crate::commands::work_verify_ci::{WorkVerifyCiArgs, run_verify_ci};
 use crate::commands::work_verify_push_gate::{
     WorkVerifyPushGateArgs, dispatch as dispatch_push_gate,
@@ -61,6 +62,8 @@ pub enum WorkVerifyCommand {
     /// Manage the pre-push verification gate.
     #[command(name = "push-gate")]
     PushGate(WorkVerifyPushGateArgs),
+    /// Discover, plan (TIA), and run Blood (v0.0.19 pre-alpha) tests.
+    Blood(WorkVerifyBloodArgs),
     /// Unported `work verify` subcommands (explicit exit 3).
     #[command(external_subcommand)]
     Unported(Vec<OsString>),
@@ -126,6 +129,7 @@ pub fn dispatch(args: &WorkVerifyArgs) -> CommandOutcome {
         WorkVerifyCommand::Ci(a) => run_verify_ci(a),
         WorkVerifyCommand::PushCheck(a) => run_push_check(a),
         WorkVerifyCommand::PushGate(a) => dispatch_push_gate(a),
+        WorkVerifyCommand::Blood(a) => dispatch_blood(a),
         WorkVerifyCommand::Unported(rest) => not_ported_subcommand("work verify", rest),
     }
 }

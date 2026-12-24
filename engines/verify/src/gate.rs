@@ -891,7 +891,7 @@ struct CommandOutcome {
 /// process group before the engine itself exits. Without this, a SIGTERM
 /// from the caller would kill only `brigade-verify` and orphan the test tree.
 #[cfg(unix)]
-struct SignalGuard {
+pub(crate) struct SignalGuard {
     previous: Vec<(libc::c_int, libc::sighandler_t)>,
 }
 
@@ -905,7 +905,7 @@ extern "C" fn record_signal(signum: libc::c_int) {
 
 #[cfg(unix)]
 impl SignalGuard {
-    fn install() -> Self {
+    pub(crate) fn install() -> Self {
         RECEIVED_SIGNAL.store(0, std::sync::atomic::Ordering::SeqCst);
         let mut previous = Vec::new();
         for signum in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
@@ -917,14 +917,14 @@ impl SignalGuard {
         Self { previous }
     }
 
-    fn received(&self) -> Option<libc::c_int> {
+    pub(crate) fn received(&self) -> Option<libc::c_int> {
         let signum = RECEIVED_SIGNAL.load(std::sync::atomic::Ordering::SeqCst);
         (signum != 0).then_some(signum)
     }
 
     /// Restore the default disposition and re-deliver the signal so the
     /// engine's own exit status still reports the interruption.
-    fn reraise(mut self, signum: libc::c_int) -> ! {
+    pub(crate) fn reraise(mut self, signum: libc::c_int) -> ! {
         for (signal, previous) in self.previous.drain(..) {
             // SAFETY: restoring the handlers captured by install.
             unsafe {
@@ -952,19 +952,19 @@ impl Drop for SignalGuard {
 }
 
 #[cfg(not(unix))]
-struct SignalGuard;
+pub(crate) struct SignalGuard;
 
 #[cfg(not(unix))]
 impl SignalGuard {
-    fn install() -> Self {
+    pub(crate) fn install() -> Self {
         Self
     }
 
-    fn received(&self) -> Option<i32> {
+    pub(crate) fn received(&self) -> Option<i32> {
         None
     }
 
-    fn reraise(self, signum: i32) -> ! {
+    pub(crate) fn reraise(self, signum: i32) -> ! {
         std::process::exit(128 + signum)
     }
 }
@@ -1725,7 +1725,7 @@ fn sanitize_output(bytes: &[u8], truncated: bool) -> String {
     out
 }
 
-fn sanitize_text(raw: &str, truncated: bool) -> String {
+pub(crate) fn sanitize_text(raw: &str, truncated: bool) -> String {
     sanitize_output(raw.as_bytes(), truncated)
 }
 
