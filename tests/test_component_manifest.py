@@ -306,6 +306,12 @@ def _write_manifest(tmp_path: Path, **overrides) -> Path:
                 assets=_full_graphtrail_assets("graphtrail-mcp"),
             ),
             "miseledger": _minimal_known_component(assets=_full_miseledger_assets("miseledger")),
+            "brigade-evidence-gitlog": _minimal_known_component(
+                repository="escoffier-labs/brigadestack",
+                release_tag=None,
+                executable="brigade-evidence-gitlog",
+                assets={},
+            ),
             "sessionfind": _minimal_known_component(
                 executable="sessionfind",
                 assets=_full_miseledger_assets("sessionfind"),
@@ -612,7 +618,7 @@ def test_manifest_ignores_unknown_components_with_deterministic_diagnostic(tmp_p
     assert "future-tool" not in manifest.components
     assert manifest.unknown_component_diagnostics == (
         "component manifest lists unknown component 'future-tool'; known components: "
-        "agent-notify, brigade-code-graph, brigade-code-graph-mcp, brigade-evidence, sessionfind, brigade-hub",
+        "agent-notify, brigade-code-graph, brigade-code-graph-mcp, brigade-evidence, brigade-evidence-gitlog, sessionfind, brigade-hub",
     )
 
 
@@ -628,7 +634,7 @@ def test_manifest_ignores_unknown_components_regardless_of_value_shape(tmp_path,
     assert "future-tool" not in manifest.components
     assert manifest.unknown_component_diagnostics == (
         "component manifest lists unknown component 'future-tool'; known components: "
-        "agent-notify, brigade-code-graph, brigade-code-graph-mcp, brigade-evidence, sessionfind, brigade-hub",
+        "agent-notify, brigade-code-graph, brigade-code-graph-mcp, brigade-evidence, brigade-evidence-gitlog, sessionfind, brigade-hub",
     )
 
 
@@ -742,7 +748,11 @@ def test_manifest_rejects_empty_sessionfind_assets(tmp_path):
 
 
 def test_manifest_rejects_graphtrail_revision_that_is_not_git_sha(tmp_path, monkeypatch):
-    monkeypatch.setattr(component_manifest, "UNPUBLISHED_COMPONENT_IDS", frozenset({"graphtrail", "brigade-hub"}))
+    monkeypatch.setattr(
+        component_manifest,
+        "UNPUBLISHED_COMPONENT_IDS",
+        frozenset({"graphtrail", "brigade-evidence-gitlog", "brigade-hub"}),
+    )
     base = json.loads(_write_manifest(tmp_path).read_text())
     base["components"]["graphtrail"]["assets"] = {}
     del base["components"]["graphtrail"]["source"]["release_tag"]
@@ -778,7 +788,11 @@ def test_manifest_rejects_published_component_without_release_tag(tmp_path):
 
 
 def test_manifest_rejects_unpublished_component_with_release_tag(tmp_path, monkeypatch):
-    monkeypatch.setattr(component_manifest, "UNPUBLISHED_COMPONENT_IDS", frozenset({"graphtrail", "brigade-hub"}))
+    monkeypatch.setattr(
+        component_manifest,
+        "UNPUBLISHED_COMPONENT_IDS",
+        frozenset({"graphtrail", "brigade-evidence-gitlog", "brigade-hub"}),
+    )
     base = json.loads(_write_manifest(tmp_path).read_text())
     base["components"]["graphtrail"]["source"]["release_tag"] = "v0.1.0"
     base["components"]["graphtrail"]["assets"] = {}
@@ -876,11 +890,40 @@ def test_platform_key_hard_failure_lists_supported_keys():
 
 def test_unpublished_component_ids_pinned_to_agent_notify_and_brigade_hub():
     # The compatibility handoff may tolerate only the component ids declared
-    # currently unpublished. At this commit that set is agent-notify and
-    # brigade-hub, which the last stable release predates; pin the exact set
-    # so a future addition forces an explicit decision here.
-    assert component_manifest.UNPUBLISHED_COMPONENT_IDS == frozenset({"agent-notify", "brigade-hub"})
-    assert {"agent-notify", "brigade-hub"} <= set(component_manifest.KNOWN_COMPONENT_IDS)
+    # currently unpublished. At this commit that set is agent-notify,
+    # brigade-evidence-gitlog, and brigade-hub, which the last stable release
+    # predates; pin the exact set so a future addition forces an explicit
+    # decision here.
+    assert component_manifest.UNPUBLISHED_COMPONENT_IDS == frozenset(
+        {"agent-notify", "brigade-evidence-gitlog", "brigade-hub"}
+    )
+    assert {"agent-notify", "brigade-evidence-gitlog", "brigade-hub"} <= set(component_manifest.KNOWN_COMPONENT_IDS)
+
+
+def test_release_manifest_with_brigade_evidence_gitlog_assets_loads_and_resolves(tmp_path):
+    path = _write_manifest(tmp_path)
+    payload = json.loads(path.read_text())
+    assets = {}
+    for platform in component_manifest.SUPPORTED_PLATFORMS:
+        name = f"brigade-evidence-gitlog-{platform}" + (".exe" if platform == "windows-amd64" else "")
+        assets[platform] = {
+            "asset_name": name,
+            "byte_size": 1024,
+            "sha256": "c" * 64,
+            "download_url": f"https://github.com/escoffier-labs/brigadestack/releases/download/v0.39.0/{name}",
+        }
+    payload["components"]["brigade-evidence-gitlog"] = _minimal_known_component(
+        repository="escoffier-labs/brigadestack",
+        release_tag="v0.39.0",
+        executable="brigade-evidence-gitlog",
+        assets=assets,
+    )
+    path.write_text(json.dumps(payload))
+    manifest = component_manifest.load(path)
+    assert "brigade-evidence-gitlog" in component_manifest.DEFAULT_COMPONENT_IDS
+    assert "brigade-evidence-gitlog" in component_manifest.published_component_ids(manifest)
+    resolved = component_manifest.resolve_asset(manifest, "brigade-evidence-gitlog", "windows-amd64")
+    assert resolved.asset_name == "brigade-evidence-gitlog-windows-amd64.exe"
 
 
 def _hub_assets(platforms) -> dict:
@@ -1008,7 +1051,7 @@ def test_compatible_stable_manifest_rejects_unknown_extras(tmp_path):
     with pytest.raises(
         ValueError,
         match="component manifest lists unknown component 'future-tool'; known components: "
-        "agent-notify, brigade-code-graph, brigade-code-graph-mcp, brigade-evidence, sessionfind, brigade-hub",
+        "agent-notify, brigade-code-graph, brigade-code-graph-mcp, brigade-evidence, brigade-evidence-gitlog, sessionfind, brigade-hub",
     ):
         component_manifest.load(path, allow_compatible_stable_manifest=True)
 

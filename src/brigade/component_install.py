@@ -894,6 +894,26 @@ def _smoke_evidence(
         raise ComponentInstallError(f"brigade-evidence smoke failed: {path} version exited {completed.returncode}")
 
 
+def _smoke_evidence_gitlog(
+    path: Path,
+    run: Callable[..., subprocess.CompletedProcess[str]],
+) -> None:
+    argv = [str(path), "--help"]
+    try:
+        completed = _invoke_smoke_runner(run, argv)
+    except subprocess.TimeoutExpired as exc:
+        raise ComponentInstallError(f"brigade-evidence-gitlog smoke timed out after {_SMOKE_TIMEOUT_SECONDS}s") from exc
+    except OSError as exc:
+        raise ComponentInstallError(f"brigade-evidence-gitlog smoke failed to run {path}: {exc}") from exc
+
+    if completed.returncode != 0:
+        raise ComponentInstallError(
+            f"brigade-evidence-gitlog smoke failed: {path} --help exited {completed.returncode}, expected 0"
+        )
+    if "usage" not in f"{completed.stdout or ''}{completed.stderr or ''}".lower():
+        raise ComponentInstallError(f"brigade-evidence-gitlog smoke failed: {path} --help produced no help text")
+
+
 def _sessionfind_help_is_valid(stdout: str, stderr: str) -> bool:
     combined = f"{stdout}{stderr}"
     if "usage" in combined.lower():
@@ -975,6 +995,7 @@ _SMOKE_DISPATCH: dict[
     "brigade-code-graph": _smoke_code_graph,
     "brigade-code-graph-mcp": _smoke_code_graph_mcp,
     "brigade-evidence": _smoke_evidence,
+    "brigade-evidence-gitlog": _smoke_evidence_gitlog,
     "sessionfind": _smoke_sessionfind,
 }
 

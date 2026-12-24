@@ -1914,7 +1914,7 @@ jobs:
             Copy-Item "target/release/$bin.exe" "$env:GITHUB_WORKSPACE/engine-bin/$bin.exe"
           }
           Pop-Location
-          $evidenceBins = @("brigade-evidence", "sessionfind")
+          $evidenceBins = @("brigade-evidence", "brigade-evidence-gitlog", "sessionfind")
           cargo build --release --locked -p brigade-evidence @($evidenceBins | ForEach-Object { "--bin"; $_ })
           if ($LASTEXITCODE -ne 0) { throw "brigade-evidence build failed" }
           foreach ($bin in $evidenceBins) {

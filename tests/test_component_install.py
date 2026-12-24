@@ -1919,7 +1919,13 @@ def test_setup_offline_reuses_persisted_beta_pre_agent_notify_stable_manifest(tm
 
     installed = component_state.load_installed_state(Path(component_paths.installed_state_path(roots.data_root)))
     assert installed is not None
-    expected = {"brigade-code-graph", "brigade-code-graph-mcp", "brigade-evidence", "sessionfind"}
+    expected = {
+        "brigade-code-graph",
+        "brigade-code-graph-mcp",
+        "brigade-evidence",
+        "brigade-evidence-gitlog",
+        "sessionfind",
+    }
     assert set(installed.components) == expected
     assert "agent-notify" not in installed.components
 
@@ -2511,7 +2517,13 @@ def test_build_setup_plan_skips_unpublished_agent_notify(tmp_path, monkeypatch):
     # setup must skip it and emit the deterministic 4-action batch for each of
     # the four published native engines, in KNOWN_COMPONENT_IDS order.
     per_component = ("verify-cache", "download", "materialize", "smoke")
-    expected_published = ["brigade-code-graph", "brigade-code-graph-mcp", "brigade-evidence", "sessionfind"]
+    expected_published = [
+        "brigade-code-graph",
+        "brigade-code-graph-mcp",
+        "brigade-evidence",
+        "brigade-evidence-gitlog",
+        "sessionfind",
+    ]
     expected_ids = [component_id for component_id in expected_published for _ in per_component]
     assert [action.component_id for action in plan] == expected_ids
     assert [action.action for action in plan] == list(per_component) * len(expected_published)
@@ -2532,7 +2544,13 @@ def test_setup_install_skips_unpublished_agent_notify_and_installs_four(tmp_path
     state_path = Path(component_paths.installed_state_path(roots.data_root))
     state = component_state.load_installed_state(state_path)
     assert state is not None
-    expected = {"brigade-code-graph", "brigade-code-graph-mcp", "brigade-evidence", "sessionfind"}
+    expected = {
+        "brigade-code-graph",
+        "brigade-code-graph-mcp",
+        "brigade-evidence",
+        "brigade-evidence-gitlog",
+        "sessionfind",
+    }
     assert set(state.components) == expected
     assert "agent-notify" not in state.components
     notify_path = Path(component_paths.managed_executable_path(roots.data_root, "agent-notify"))
@@ -2607,7 +2625,13 @@ def test_setup_compatible_stable_manifest_skips_missing_unpublished_agent_notify
     state_path = Path(component_paths.installed_state_path(roots.data_root))
     state = component_state.load_installed_state(state_path)
     assert state is not None
-    expected = {"brigade-code-graph", "brigade-code-graph-mcp", "brigade-evidence", "sessionfind"}
+    expected = {
+        "brigade-code-graph",
+        "brigade-code-graph-mcp",
+        "brigade-evidence",
+        "brigade-evidence-gitlog",
+        "sessionfind",
+    }
     assert set(state.components) == expected
     assert "agent-notify" not in state.components
     notify_path = Path(component_paths.managed_executable_path(roots.data_root, "agent-notify"))
@@ -2925,7 +2949,8 @@ def test_run_post_install_smoke_invokes_absolute_paths_only(tmp_path):
     assert calls[2][0] == [managed["brigade-code-graph-mcp"]]
     assert "input" in calls[2][1]
     assert calls[3][0] == [managed["brigade-evidence"], "version"]
-    assert calls[4][0] == [managed["sessionfind"], "--help"]
+    assert calls[4][0] == [managed["brigade-evidence-gitlog"], "--help"]
+    assert calls[5][0] == [managed["sessionfind"], "--help"]
 
 
 @pytest.mark.parametrize(
@@ -2965,7 +2990,7 @@ def test_run_post_install_smoke_rejects_relative_paths(tmp_path):
 
 def test_run_post_install_smoke_rejects_wrong_component_set(tmp_path):
     managed = {"brigade-code-graph": _write_managed_stub(tmp_path, "brigade-code-graph")}
-    with pytest.raises(ComponentInstallError, match="exactly 5 managed paths"):
+    with pytest.raises(ComponentInstallError, match="exactly 6 managed paths"):
         run_post_install_smoke(managed)
 
 

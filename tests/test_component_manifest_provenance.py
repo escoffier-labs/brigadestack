@@ -35,6 +35,7 @@ COMPONENTS = (
     "brigade-code-graph",
     "brigade-code-graph-mcp",
     "brigade-evidence",
+    "brigade-evidence-gitlog",
     "brigade-hub",
     "sessionfind",
 )
@@ -380,9 +381,9 @@ def test_verifier_accepts_additive_release_with_distinct_alias_digests(tmp_path)
     release, checksums, body = _additive_release()
     path = tmp_path / "manifest.json"
     path.write_text(body)
-    # 40 full-matrix assets, brigade-hub's 2 Linux assets, the manifest and checksums.txt.
-    assert len(release["assets"]) == 44
-    assert len(checksums.splitlines()) == 43
+    # 45 full-matrix assets, brigade-hub's 2 Linux assets, the manifest and checksums.txt.
+    assert len(release["assets"]) == 49
+    assert len(checksums.splitlines()) == 48
     assert _module().verify_manifest(path, fetch=_fetcher(release, checksums, body)) == []
 
 

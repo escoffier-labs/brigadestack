@@ -21,7 +21,14 @@ from typing import Any, Callable, Mapping, Sequence
 from urllib.parse import urlparse
 
 
-COMPONENT_IDS = ("agent-notify", "brigade-code-graph", "brigade-code-graph-mcp", "brigade-evidence", "sessionfind")
+COMPONENT_IDS = (
+    "agent-notify",
+    "brigade-code-graph",
+    "brigade-code-graph-mcp",
+    "brigade-evidence",
+    "brigade-evidence-gitlog",
+    "sessionfind",
+)
 LEGACY_IDS = ("graphtrail", "graphtrail-mcp", "miseledger")
 # Optional components: in the release manifest, but `brigade setup` installs
 # them only on request, so the default install and its report never list them.
@@ -119,7 +126,7 @@ def manifest_repository(manifest: Any) -> str:
         raise AcceptanceError("release manifest has no components object")
     allowed = (*COMPONENT_IDS, *OPTIONAL_IDS)
     if not set(COMPONENT_IDS) <= set(components) or set(components) - set(allowed):
-        raise AcceptanceError("release component manifest must contain the five default components and no unknown one")
+        raise AcceptanceError("release component manifest must contain the six default components and no unknown one")
     recorded = set()
     for component in components:
         record = components[component]
@@ -342,7 +349,7 @@ def verify_release_assets(
     components = manifest["components"]
     released = tuple(component for component in (*COMPONENT_IDS, *OPTIONAL_IDS) if component in components)
     if set(components) != set(released) or not set(COMPONENT_IDS) <= set(released):
-        raise AcceptanceError("release component manifest must contain the five default components and no unknown one")
+        raise AcceptanceError("release component manifest must contain the six default components and no unknown one")
     repository = manifest_repository(manifest)
     if repository not in repositories:
         raise AcceptanceError(f"release manifest records {repository}, expected {', '.join(repositories)}")
@@ -711,7 +718,7 @@ def validate_component_report(report: Any, managed_bin: Path) -> dict[str, Path]
         raise AcceptanceError("component report did not contain a components list")
     components = report["components"]
     if len(components) != len(COMPONENT_IDS):
-        raise AcceptanceError(f"expected exactly 5 components, got {len(components)}")
+        raise AcceptanceError(f"expected exactly {len(COMPONENT_IDS)} components, got {len(components)}")
 
     root = managed_bin.resolve()
     managed_paths: dict[str, Path] = {}
@@ -819,6 +826,9 @@ def smoke_managed_components(
     env: Mapping[str, str] | None = None,
 ) -> None:
     _smoke_graph_and_evidence(managed_paths, runner=runner, env=env)
+    gitlog = run_checked([managed_paths["brigade-evidence-gitlog"], "--help"], runner=runner, env=env)
+    if "usage" not in f"{gitlog.stdout}{gitlog.stderr}".lower():
+        raise AcceptanceError("brigade-evidence-gitlog smoke produced no help text")
     sessionfind = run_checked([managed_paths["sessionfind"], "--help"], runner=runner, env=env)
     if "usage" not in f"{sessionfind.stdout}{sessionfind.stderr}".lower() and not any(
         line.strip().startswith("sessionfind ") for line in sessionfind.stdout.splitlines()
@@ -851,6 +861,7 @@ def smoke_rosetta_darwin_amd64(native_paths: Mapping[str, Mapping[str, Path]], *
     if response.get("jsonrpc") != "2.0" or response.get("id") != 1 or "result" not in response:
         raise AcceptanceError("Rosetta graphtrail-mcp smoke returned invalid JSON-RPC")
     run_checked(["arch", "-x86_64", paths["brigade-evidence"], "version"], runner=runner)
+    run_checked(["arch", "-x86_64", paths["brigade-evidence-gitlog"], "--help"], runner=runner)
     run_checked(["arch", "-x86_64", paths["sessionfind"], "--help"], runner=runner)
     agent_notify = run_checked(["arch", "-x86_64", paths["agent-notify"], "version", "--json"], runner=runner)
     try:
@@ -921,9 +932,9 @@ def smoke_verified_canonical_release(
 ) -> None:
     checksums = _parse_checksums((release_dir / "checksums.txt").read_text(encoding="utf-8"))
     historical = re.match(r"^0\.(?:[0-9]|[12][0-9]|3[0-2])\.", version) is not None
-    if historical and len(checksums) == 26:
+    if historical and len(checksums) == 31:
         return
-    expected_counts = (41, 43) if historical else (26, 28)
+    expected_counts = (46, 48) if historical else (31, 33)
     if len(checksums) not in expected_counts:
         raise AcceptanceError("invalid cached release inventory")
     platform = host_platform_key()

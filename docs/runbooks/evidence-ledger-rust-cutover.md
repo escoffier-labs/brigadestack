@@ -205,7 +205,7 @@ Notes and boundaries:
 - **Crawl-plan and care-job wiring (S4b):** `brigade evidence crawl plan` now
   emits the `brigade-evidence-gitlog` + `brigade-evidence import adapter` steps
   when `brigade-evidence-gitlog` is resolved (via `BRIGADE_EVIDENCE_GITLOG_BIN`,
-  sibling of `brigade-evidence`, or `PATH`) and the target is inside a git
+  sibling of `brigade-evidence`, the managed `brigade setup` install, or `PATH`) and the target is inside a git
   repository (passing the resolved repo root so `gitlog:<basename>` collection
   IDs stay consistent for subdirectory targets), and omits them cleanly when
   the binary is missing or the target is outside a git repository. For bare
