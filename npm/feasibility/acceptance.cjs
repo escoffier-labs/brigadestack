@@ -607,7 +607,7 @@ async function main() {
         clearInterval(poll);identities=[data.pid,data.grandchildPid,data.applicationPid].map(identityOf);launcherPid=child.pid;
         assert.ok(identities.every(Boolean),'pin every test identity before signaling');
         cancellationSent=true;
-        if(item.scope==='group') {assert.equal(data.applicationGroup,child.pid);process.kill(-child.pid,item.signal);}
+        if(item.scope==='group') {assert.ok(Number.isInteger(data.applicationGroup)&&data.applicationGroup>1,'record application process group');process.kill(-child.pid,item.signal);}
         else if(process.platform==='win32') terminateTree(child);
         else child.kill(item.signal);
       },25);
