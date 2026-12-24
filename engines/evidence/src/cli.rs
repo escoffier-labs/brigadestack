@@ -5,26 +5,29 @@ use std::path::Path;
 use serde::Serialize;
 use serde_json::{Map, Value};
 
-use crate::archive::{open_readonly, open_readonly_with_deadline};
-use crate::paths::resolve_paths;
+use crate::archive::{
+    chmod_private_file, ensure_private_dir, open_migrated, open_readonly,
+    open_readonly_with_deadline,
+};
+use crate::ingest::{import_adapter_file_progress, import_adapter_reader_progress};
+use crate::paths::{Paths, resolve_paths};
 use crate::provenance::ShowItemOpts;
 use crate::query::{
     SearchOpts, collect_stats_until, collect_status, compute_read_budget, explain_search,
     parse_code_reference, partial_stats_on_timeout, search, show_item,
 };
 use crate::sql_cmd::{execute_read_only_sql, write_csv};
-use crate::{COMPONENT_NAME, ENGINE_VERSION, EvidenceError};
+use crate::{COMPONENT_NAME, ENGINE_VERSION, EvidenceError, TARGET_SCHEMA_VERSION};
 
 pub const EXIT_OK: i32 = 0;
 pub const EXIT_ERROR: i32 = 1;
 pub const EXIT_NOT_PORTED: i32 = 2;
 
 pub const PORTED_COMMANDS: &[&str] = &[
-    "status", "search", "show", "explain", "stats", "sql", "version",
+    "init", "import", "status", "search", "show", "explain", "stats", "sql", "version",
 ];
 
 pub const UNPORTED_COMMANDS: &[&str] = &[
-    "init",
     "sources",
     "scans",
     "sessions",
@@ -34,7 +37,6 @@ pub const UNPORTED_COMMANDS: &[&str] = &[
     "schedule",
     "crawl",
     "adapter",
-    "import",
     "evidence",
     "export",
     "relations",
@@ -45,6 +47,23 @@ pub const UNPORTED_COMMANDS: &[&str] = &[
     "migrate",
     "doctor",
     "trust",
+];
+
+pub const UNPORTED_IMPORT_SUBCOMMANDS: &[&str] = &[
+    "discovered",
+    "stationtrail",
+    "sourceharvest",
+    "codex",
+    "openclaw",
+    "claude",
+    "pi",
+    "hermes",
+    "opencode",
+    "cursor",
+    "grok",
+    "antigravity",
+    "chatgpt-export",
+    "claude-export",
 ];
 
 fn fatalf<W: Write>(errw: &mut W, msg: impl std::fmt::Display) -> i32 {
@@ -130,7 +149,7 @@ fn wants_help(args: &[String]) -> bool {
 fn write_usage<W: Write>(out: &mut W) {
     let _ = writeln!(
         out,
-        "{COMPONENT_NAME} version | status | search | show | explain | stats | sql"
+        "{COMPONENT_NAME} version | init | import | status | search | show | explain | stats | sql"
     );
 }
 
@@ -138,6 +157,18 @@ fn write_command_help<W: Write>(out: &mut W, cmd: &str) {
     const FILTER_FLAGS: &str = "[--source KIND] [--collection ID] [--kind KIND] [--actor-type TYPE] [--project NAME] [--tags LIST] [--from DATE] [--to DATE]";
     let (usage, desc) = match cmd {
         "version" => ("version".to_string(), "Print the Brigade Evidence version."),
+        "init" => (
+            "init".to_string(),
+            "Initialize the evidence archive database and directories.",
+        ),
+        "import" => (
+            "import adapter <path> [--source <kind>] [--json]".to_string(),
+            "Import adapter.v1 JSONL evidence records into the archive.",
+        ),
+        "import adapter" => (
+            "import adapter <path> --source <kind> [--json]".to_string(),
+            "Import adapter.v1 JSONL records from a file or stdin ('-').",
+        ),
         "status" => (
             "status [--json]".to_string(),
             "Show archive status and counts.",
@@ -202,7 +233,7 @@ pub fn run<WOut: Write, WErr: Write>(args: &[String], out: &mut WOut, errw: &mut
     if UNPORTED_COMMANDS.contains(&cmd) {
         let _ = writeln!(
             errw,
-            "not ported in Rust S1: {cmd} (use Go engines/evidence-ledger until cutover)"
+            "not ported in Rust S2: {cmd} (use Go engines/evidence-ledger until cutover)"
         );
         return EXIT_NOT_PORTED;
     }
@@ -211,7 +242,7 @@ pub fn run<WOut: Write, WErr: Write>(args: &[String], out: &mut WOut, errw: &mut
         return fatalf(errw, format!("unknown command: {cmd}"));
     }
 
-    if wants_help(rest_args) {
+    if cmd != "import" && wants_help(rest_args) {
         write_command_help(out, cmd);
         return EXIT_OK;
     }
@@ -221,6 +252,8 @@ pub fn run<WOut: Write, WErr: Write>(args: &[String], out: &mut WOut, errw: &mut
             let _ = writeln!(out, "{COMPONENT_NAME} {ENGINE_VERSION}");
             EXIT_OK
         }
+        "init" => cmd_init(rest_args, out, errw),
+        "import" => cmd_import(rest_args, out, errw),
         "status" => cmd_status(rest_args, out, errw),
         "search" => cmd_search(rest_args, out, errw),
         "show" => cmd_show(rest_args, out, errw),
@@ -229,6 +262,172 @@ pub fn run<WOut: Write, WErr: Write>(args: &[String], out: &mut WOut, errw: &mut
         "sql" => cmd_sql(rest_args, out, errw),
         _ => fatalf(errw, format!("unknown command: {cmd}")),
     }
+}
+
+fn cmd_init<WOut: Write, WErr: Write>(_args: &[String], out: &mut WOut, errw: &mut WErr) -> i32 {
+    let paths = resolve_paths();
+    if let Err(err) = ensure_private_dir(Path::new(&paths.data_dir)) {
+        return fatalf(errw, format!("init: {err}"));
+    }
+    if let Err(err) = ensure_private_dir(Path::new(&paths.cache_dir)) {
+        return fatalf(errw, format!("init: {err}"));
+    }
+    let db_path = Path::new(&paths.db_path);
+    let conn = match open_migrated(db_path) {
+        Ok(c) => c,
+        Err(err) => return fatalf(errw, format!("init: {err}")),
+    };
+    drop(conn);
+    let _ = chmod_private_file(db_path);
+
+    #[derive(Serialize)]
+    struct InitPayload<'a> {
+        ok: bool,
+        paths: &'a Paths,
+        schema_version: u32,
+    }
+    write_json(
+        out,
+        &InitPayload {
+            ok: true,
+            paths: &paths,
+            schema_version: TARGET_SCHEMA_VERSION,
+        },
+    );
+    EXIT_OK
+}
+
+fn cmd_import<WOut: Write, WErr: Write>(args: &[String], out: &mut WOut, errw: &mut WErr) -> i32 {
+    if args.is_empty() {
+        return fatalf(
+            errw,
+            format!(
+                "usage: {COMPONENT_NAME} import adapter|stationtrail|codex|openclaw|claude|pi|hermes|opencode|cursor|grok|antigravity|chatgpt-export|claude-export <path>"
+            ),
+        );
+    }
+    if matches!(args[0].as_str(), "-h" | "--help") {
+        write_command_help(out, "import");
+        return EXIT_OK;
+    }
+    let subcmd = args[0].as_str();
+    let sub_args = &args[1..];
+    if subcmd == "adapter" {
+        if wants_help(sub_args) {
+            write_command_help(out, "import adapter");
+            return EXIT_OK;
+        }
+        return cmd_import_adapter(sub_args, out, errw);
+    }
+    if UNPORTED_IMPORT_SUBCOMMANDS.contains(&subcmd) {
+        let _ = writeln!(
+            errw,
+            "not ported in Rust S2: import {subcmd} (use Go engines/evidence-ledger until cutover)"
+        );
+        return EXIT_NOT_PORTED;
+    }
+    fatalf(
+        errw,
+        format!(
+            "usage: {COMPONENT_NAME} import adapter|discovered|stationtrail|sourceharvest|codex|openclaw|claude|pi|hermes|opencode|cursor|grok|antigravity|chatgpt-export|claude-export <path>"
+        ),
+    )
+}
+
+fn cmd_import_adapter<WOut: Write, WErr: Write>(
+    args: &[String],
+    out: &mut WOut,
+    errw: &mut WErr,
+) -> i32 {
+    let (values, bools, rest) = match split_flags(args, &["source"], &["json"]) {
+        Ok(parsed) => parsed,
+        Err(err) => return fatalf(errw, format!("import: {err}")),
+    };
+    if rest.len() != 1 {
+        return fatalf(
+            errw,
+            format!("usage: {COMPONENT_NAME} import adapter <path> --source <kind>"),
+        );
+    }
+    let paths = resolve_paths();
+    let mut conn = match open_migrated(Path::new(&paths.db_path)) {
+        Ok(c) => c,
+        Err(err) => return fatalf(errw, format!("import: {err}")),
+    };
+
+    let as_json = bools.contains("json");
+    let source_override = values.get("source").map(String::as_str).unwrap_or("");
+    let target = rest[0].as_str();
+
+    let (mut result, outcome) = if as_json {
+        if target == "-" {
+            let stdin = std::io::stdin();
+            let lock = stdin.lock();
+            import_adapter_reader_progress(
+                &mut conn,
+                lock,
+                "stdin://adapter",
+                source_override,
+                None::<fn(usize)>,
+            )
+        } else {
+            import_adapter_file_progress(
+                &mut conn,
+                Path::new(target),
+                source_override,
+                None::<fn(usize)>,
+            )
+        }
+    } else {
+        let mut progress = |inserted: usize| {
+            let _ = write!(errw, "\rimporting... {inserted} records committed");
+        };
+        let res = if target == "-" {
+            let stdin = std::io::stdin();
+            let lock = stdin.lock();
+            import_adapter_reader_progress(
+                &mut conn,
+                lock,
+                "stdin://adapter",
+                source_override,
+                Some(&mut progress),
+            )
+        } else {
+            import_adapter_file_progress(
+                &mut conn,
+                Path::new(target),
+                source_override,
+                Some(&mut progress),
+            )
+        };
+        let _ = write!(errw, "\r\x1b[K");
+        res
+    };
+
+    if let Err(err) = outcome {
+        if as_json {
+            if result.status.is_empty() {
+                result.status = "failed".to_string();
+                result.errors = vec![err.to_string()];
+            }
+            write_json(out, &result);
+        }
+        return fatalf(errw, format!("import: {err}"));
+    }
+
+    if as_json {
+        write_json(out, &result);
+    } else {
+        let _ = writeln!(
+            out,
+            "imported={} warnings={} already_known={} source={}",
+            result.inserted_items,
+            result.warning_count(),
+            result.already_known,
+            result.source_kind
+        );
+    }
+    EXIT_OK
 }
 
 fn cmd_status<WOut: Write, WErr: Write>(args: &[String], out: &mut WOut, errw: &mut WErr) -> i32 {
@@ -628,14 +827,29 @@ mod tests {
     #[test]
     fn unported_commands_fail_explicitly_with_not_ported_code() {
         for cmd in [
-            "init", "import", "crawl", "trust", "evidence", "prune", "mcp",
+            "crawl",
+            "trust",
+            "evidence",
+            "prune",
+            "mcp",
+            "relations",
+            "serve",
         ] {
             let mut out = Vec::new();
             let mut err = Vec::new();
             let code = run(&[cmd.to_string()], &mut out, &mut err);
             assert_eq!(code, EXIT_NOT_PORTED, "command {cmd}");
             let msg = String::from_utf8(err).unwrap();
-            assert!(msg.contains("not ported in Rust S1"), "msg={msg}");
+            assert!(msg.contains("not ported in Rust S2"), "msg={msg}");
+            assert!(out.is_empty());
+        }
+        for sub in ["codex", "claude", "stationtrail", "discovered"] {
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            let code = run(&["import".to_string(), sub.to_string()], &mut out, &mut err);
+            assert_eq!(code, EXIT_NOT_PORTED, "import {sub}");
+            let msg = String::from_utf8(err).unwrap();
+            assert!(msg.contains("not ported in Rust S2"), "msg={msg}");
             assert!(out.is_empty());
         }
     }
@@ -653,6 +867,13 @@ mod tests {
     fn help_does_not_open_database() {
         for args in [
             vec!["--help".to_string()],
+            vec!["init".to_string(), "--help".to_string()],
+            vec!["import".to_string(), "--help".to_string()],
+            vec![
+                "import".to_string(),
+                "adapter".to_string(),
+                "--help".to_string(),
+            ],
             vec!["status".to_string(), "--help".to_string()],
             vec!["search".to_string(), "-h".to_string()],
             vec!["sql".to_string(), "--help".to_string()],

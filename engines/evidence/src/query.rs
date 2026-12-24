@@ -23,7 +23,7 @@ use crate::{ENGINE_VERSION, EvidenceError};
 pub const MEMORY_SOURCE_KIND: &str = "brigade-memory";
 pub const MEMORY_CAPABILITY: &str = "memory-projection.v1";
 const MEMORY_LEGACY_COLLECTION_ID: &str = "memory:cards";
-const MEMORY_BACKUP_PREFIX: &str = "__miseledger_memory_backup__:";
+pub(crate) const MEMORY_BACKUP_PREFIX: &str = "__miseledger_memory_backup__:";
 
 const STATUS_SOURCE_COUNT_SQL: &str = "select s.kind, count(i.source_id) from sources s left join items i on i.source_id = s.id group by s.kind order by s.kind";
 const UNRESOLVED_RELATION_COUNT_SQL: &str = "select count(*) from relations where target_item_id is null and coalesce(target_external_id,'') != ''";
