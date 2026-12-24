@@ -2116,6 +2116,19 @@ pub fn run_blood_tests(options: &BloodRunOptions) -> Result<BloodRunReport> {
     if let Some(cc) = &blood_cc {
         child_env.insert("BLOOD_CC".to_string(), cc.to_string_lossy().to_string());
     }
+    if let Some(bin_dir) = blood_bin.parent().filter(|p| !p.as_os_str().is_empty()) {
+        let dir_str = bin_dir.to_string_lossy();
+        let sep = if cfg!(windows) { ";" } else { ":" };
+        let existing = child_env.get("PATH").cloned().unwrap_or_default();
+        if !existing.split(sep).any(|seg| seg == dir_str.as_ref()) {
+            let updated = if existing.is_empty() {
+                dir_str.into_owned()
+            } else {
+                format!("{existing}{sep}{dir_str}")
+            };
+            child_env.insert("PATH".to_string(), updated);
+        }
+    }
 
     let mut command = Command::new(&argv[0]);
     command
