@@ -2735,7 +2735,15 @@ fn run_blood_cli(action: &BloodAction) -> Result<()> {
                 }
                 Err(err) => {
                     if let Some(out_path) = events_out {
-                        let _ = brigade_verify_engine::clear_blood_events_out(out_path);
+                        let same_as_input = out_path == input
+                            || match (std::fs::canonicalize(out_path), std::fs::canonicalize(input))
+                            {
+                                (Ok(a), Ok(b)) => a == b,
+                                _ => false,
+                            };
+                        if !same_as_input {
+                            let _ = brigade_verify_engine::clear_blood_events_out(out_path);
+                        }
                     }
                     return Err(err);
                 }
