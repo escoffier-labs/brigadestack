@@ -41,7 +41,7 @@ def test_bundled_snapshot_covers_first_class_sidecars():
     # The engine manifests live in this repository; the snapshot copies them verbatim.
     for name, manifest_path in (
         ("brigade-code-graph", "engines/code-graph/station.json"),
-        ("brigade-evidence", "engines/evidence-ledger/station.json"),
+        ("brigade-evidence", "engines/evidence/station.json"),
     ):
         source = records_by_name[name]["source"]
         assert source["kind"] == "in-tree"

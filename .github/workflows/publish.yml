@@ -166,53 +166,53 @@ jobs:
           path: release-assets/
           if-no-files-found: error
 
-  build-go-native:
-    name: Go native (${{ matrix.platform }})
+  build-evidence-native:
+    name: Rust evidence native (${{ matrix.platform }})
     needs: validate-release
     if: github.ref_type == 'tag' && startsWith(github.ref_name, 'v')
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
       matrix:
         include:
           - platform: linux-amd64
-            goos: linux
-            goarch: amd64
+            runner: ubuntu-latest
           - platform: linux-arm64
-            goos: linux
-            goarch: arm64
+            runner: ubuntu-24.04-arm
           - platform: darwin-amd64
-            goos: darwin
-            goarch: amd64
+            runner: macos-15-intel
           - platform: darwin-arm64
-            goos: darwin
-            goarch: arm64
+            runner: macos-15
           - platform: windows-amd64
-            goos: windows
-            goarch: amd64
-    defaults:
-      run:
-        working-directory: engines/evidence-ledger
+            runner: windows-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
-          go-version: stable
-          cache: false
-      - name: Build pure-Go component binaries
-        env:
-          CGO_ENABLED: '0'
-          GOOS: ${{ matrix.goos }}
-          GOARCH: ${{ matrix.goarch }}
+          toolchain: stable
+      - name: Build exact native evidence binaries
+        if: runner.os != 'Windows'
+        run: cargo build --release --locked -p brigade-evidence --bin brigade-evidence --bin sessionfind
+      - name: Stage native evidence binaries
+        if: runner.os != 'Windows'
         run: |
           mkdir -p "$GITHUB_WORKSPACE/release-assets"
-          suffix=""
-          if [ "$GOOS" = windows ]; then suffix=.exe; fi
-          go build -trimpath -o "$GITHUB_WORKSPACE/release-assets/brigade-evidence-${{ matrix.platform }}$suffix" ./cmd/brigade-evidence
-          go build -trimpath -o "$GITHUB_WORKSPACE/release-assets/sessionfind-${{ matrix.platform }}$suffix" ./cmd/sessionfind
+          cp target/release/brigade-evidence "$GITHUB_WORKSPACE/release-assets/brigade-evidence-${{ matrix.platform }}"
+          cp target/release/sessionfind "$GITHUB_WORKSPACE/release-assets/sessionfind-${{ matrix.platform }}"
+      - name: Build exact native evidence binaries
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: cargo build --release --locked -p brigade-evidence --bin brigade-evidence --bin sessionfind
+      - name: Stage native evidence binaries
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path "$env:GITHUB_WORKSPACE/release-assets" | Out-Null
+          Copy-Item target/release/brigade-evidence.exe "$env:GITHUB_WORKSPACE/release-assets/brigade-evidence-${{ matrix.platform }}.exe"
+          Copy-Item target/release/sessionfind.exe "$env:GITHUB_WORKSPACE/release-assets/sessionfind-${{ matrix.platform }}.exe"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: go-${{ matrix.platform }}
+          name: rust-evidence-${{ matrix.platform }}
           path: release-assets/
           if-no-files-found: error
 
@@ -275,7 +275,7 @@ jobs:
           if-no-files-found: error
 
   assemble-release:
-    needs: [build-rust-native, build-hub-native, build-go-native, build-agent-notify-native]
+    needs: [build-rust-native, build-hub-native, build-evidence-native, build-agent-notify-native]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -288,10 +288,6 @@ jobs:
         with:
           pattern: rust-*
           path: downloaded/rust
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          pattern: go-*
-          path: downloaded/go
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: agent-notify-*

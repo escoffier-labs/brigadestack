@@ -248,10 +248,6 @@ def test_gitignore_protects_scratch_and_local_state() -> None:
     for pattern in ("/docs/plans/", "/docs/specs/", ".brigade/"):
         assert pattern in root_ignore, f"root .gitignore missing {pattern!r}"
 
-    el_ignore = (REPO_ROOT / "engines" / "evidence-ledger" / ".gitignore").read_text(encoding="utf-8")
-    for pattern in ("*.db", "exports/", "/memory/", ".brigade/"):
-        assert pattern in el_ignore, f"engines/evidence-ledger/.gitignore missing {pattern!r}"
-
 
 def test_agents_md_passes_doctor_quality_check() -> None:
     """The trimmed root AGENTS.md must still satisfy `brigade doctor`'s agents-quality check."""

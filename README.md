@@ -212,7 +212,7 @@ Share MCP server config through `.brigade/mcp.json` and preview changes with `br
 
 ## Architecture and unified Rust engine direction
 
-Today, the Python `brigade` CLI coordinates workflows while native Rust engines and subsystem crates live in the root Cargo workspace under `engines/`: `verify`, `code-graph`, `hub`, `brigade-guard`, `work`, `memory`, and `fleet-client` (alongside the Go `evidence-ledger` engine).
+Today, the Python `brigade` CLI coordinates workflows while native Rust engines and subsystem crates live in the root Cargo workspace under `engines/`: `verify`, `code-graph`, `evidence`, `hub`, `brigade-guard`, `work`, `memory`, and `fleet-client` (the former Go `evidence-ledger` engine has been retired).
 
 The long-term direction is a **single unified `brigade` Rust binary** (`engines/brigade/`). Subsystems are being ported incrementally as library crates under `engines/<subsystem>` that read and write the exact same on-disk formats as the Python CLI, so existing workspaces and receipts remain compatible throughout the transition. Until every verb is ported, the Python CLI remains the working entry point. See [engines/brigade/README.md](engines/brigade/README.md) and [ROADMAP.md](ROADMAP.md) for current progress and contributor conventions.
 

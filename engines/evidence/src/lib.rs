@@ -14,9 +14,8 @@
 //! `prune scans`, `prune policy`, `compact`, `export markdown`,
 //! `migrate codex-arguments`, and `relations backfill`).
 //!
-//! Until cutover completes, the Go engine in `engines/evidence-ledger` remains
-//! the active implementation for native crawlers, HTTP server, and remaining
-//! commands.
+//! Slice S5 adds `sessions list`/`sessions search`, the `sessionfind` binary
+//! shim, and cuts over CI/release packaging to Rust (retiring the Go engine).
 
 pub mod adapter;
 pub mod archive;
@@ -32,6 +31,7 @@ pub mod paths;
 pub mod provenance;
 pub mod query;
 pub mod security;
+pub mod sessions;
 pub mod sql_cmd;
 pub mod trust;
 

@@ -117,15 +117,46 @@ def initialize(binary, env, repo, *args):
     return json.loads(result.stdout.splitlines()[0])["result"]["serverInfo"]["name"]
 
 
+def _write_discrawl_fixture(root: Path) -> Path:
+    legacy_scheme = tuple(FAMILIES)[2]
+    fixture = root / "discrawl.fixture.jsonl"
+    rows = [
+        {
+            "schema": f"{legacy_scheme}.adapter.v1",
+            "source": {"kind": "discrawl", "name": "Discrawl", "version": "0.6.0"},
+            "collection": {
+                "external_id": "discord:guild:demo/channel:ai-crawl",
+                "kind": "discord_channel",
+                "name": "#ai-crawl",
+            },
+            "item": {
+                "external_id": "discord:message:1",
+                "kind": "message",
+                "created_at": "2026-06-03T12:39:06-04:00",
+                "text": "Adapter fixture message for installer acceptance testing.",
+                "summary": None,
+                "tags": ["adapter-contract"],
+            },
+            "actor": {"external_id": "discord:user:demo", "type": "human", "name": "Demo User"},
+            "artifacts": [],
+            "links": [],
+            "relations": [],
+            "raw": {"format": "json", "path": "raw/discrawl/ai-crawl.jsonl", "ordinal": 1},
+        }
+    ]
+    fixture.write_text("\n".join(json.dumps(row) for row in rows) + "\n", encoding="utf-8")
+    return fixture
+
+
 def test_fresh_install_and_canonical_storage(acceptance):
-    _, _, _, env, repo, _ = acceptance
+    root, _, _, env, repo, _ = acceptance
     paths = setup(acceptance)
     run([paths["brigade-code-graph"], "sync"], env, repo)
     assert (repo / engine_paths.CODE_GRAPH_DB).is_file()
     assert not (repo / engine_paths.LEGACY_CODE_GRAPH_DB.parent).exists()
     assert ".brigade/code-graph" in (repo / ".gitignore").read_text()
     run([paths["brigade-evidence"], "init"], env, repo)
-    fixture = ROOT / "engines/evidence-ledger/testdata/adapters/discrawl.fixture.jsonl"
+    fixture = _write_discrawl_fixture(root)
     run([paths["brigade-evidence"], "import", "adapter", fixture, "--source", "discrawl", "--json"], env, repo)
     run([paths["brigade-evidence"], "evidence", "fixture", "--json"], env, repo)
     dirs = engine_paths.evidence_dirs(env=env)
@@ -163,7 +194,7 @@ def test_upgrade_legacy_data_downgrade_and_rollback(acceptance, monkeypatch):
     legacy_index_bytes = legacy_index.read_bytes()
     evidence = old / f"{legacy_evidence}-linux-amd64"
     run([evidence, "init"], env, repo)
-    fixture = ROOT / "engines/evidence-ledger/testdata/adapters/discrawl.fixture.jsonl"
+    fixture = _write_discrawl_fixture(root)
     run([evidence, "import", "adapter", fixture, "--source", "discrawl", "--json"], env, repo)
     bundle = json.loads(run([evidence, "evidence", "fixture", "--json"], env, repo).stdout)
     bundle_id = bundle["id"]

@@ -47,7 +47,7 @@ pub(crate) const LIVE_DEFAULT_ITEM_PREDICATE: &str = "i.tombstoned_at is null an
   limit 1
 )";
 
-fn live_default_item_predicate_for(alias: &str) -> String {
+pub(crate) fn live_default_item_predicate_for(alias: &str) -> String {
     if alias.is_empty() || alias == "i" {
         return LIVE_DEFAULT_ITEM_PREDICATE.to_string();
     }
@@ -1572,14 +1572,14 @@ pub fn format_rfc3339_utc(t: SystemTime) -> String {
     }
 }
 
-fn is_interrupt_err(err: &rusqlite::Error) -> bool {
+pub(crate) fn is_interrupt_err(err: &rusqlite::Error) -> bool {
     matches!(
         err,
         rusqlite::Error::SqliteFailure(e, _) if e.code == rusqlite::ErrorCode::OperationInterrupted
     )
 }
 
-fn is_busy_or_locked_err(err: &rusqlite::Error) -> bool {
+pub(crate) fn is_busy_or_locked_err(err: &rusqlite::Error) -> bool {
     matches!(
         err,
         rusqlite::Error::SqliteFailure(e, _)

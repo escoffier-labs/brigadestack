@@ -150,31 +150,44 @@ def test_evidence_doctor_exits_nonzero_on_fail(monkeypatch, tmp_path):
     assert evidence_cmd.doctor(target=tmp_path) == 1
 
 
-_ENGINE_ROOT = Path(__file__).resolve().parents[1] / "engines" / "evidence-ledger"
-_BUNDLED_EVIDENCE = _ENGINE_ROOT / "bin" / "brigade-evidence"
+_REPO_ROOT = Path(__file__).resolve().parents[1]
+_BUNDLED_EVIDENCE = (
+    _REPO_ROOT / "target" / "debug" / ("brigade-evidence.exe" if os.name == "nt" else "brigade-evidence")
+)
 _VALID_MEMORY_NAMESPACE = "memory-12345678-1234-4234-a234-123456789abc"
 
 
 def _bundled_evidence() -> Path:
-    """Build or reuse engines/evidence-ledger/bin/brigade-evidence (in-tree engine)."""
+    """Build or reuse target/debug/brigade-evidence (in-tree Rust engine)."""
     if _BUNDLED_EVIDENCE.is_file() and os.access(_BUNDLED_EVIDENCE, os.X_OK):
         return _BUNDLED_EVIDENCE
-    go = shutil.which("go")
-    if go is None:
+    cargo = shutil.which("cargo")
+    if cargo is None:
         pytest.skip(
             "bundled Brigade Evidence missing; build with "
-            "`go build -o bin/brigade-evidence ./cmd/brigade-evidence` in engines/evidence-ledger"
+            "`cargo build --locked -p brigade-evidence --bin brigade-evidence`"
         )
-    _BUNDLED_EVIDENCE.parent.mkdir(parents=True, exist_ok=True)
+    env = os.environ.copy()
+    if not env.get("RUSTUP_HOME"):
+        candidates = []
+        if env.get("CARGO_HOME"):
+            candidates.append(Path(env["CARGO_HOME"]).parent / ".rustup")
+        candidates.append(Path(cargo).resolve().parents[1] / ".rustup")
+        candidates.append(Path(cargo).resolve().parents[2] / ".rustup")
+        for candidate in candidates:
+            if candidate.is_dir():
+                env["RUSTUP_HOME"] = str(candidate)
+                break
     built = subprocess.run(
-        [go, "build", "-o", str(_BUNDLED_EVIDENCE), "./cmd/brigade-evidence"],
-        cwd=_ENGINE_ROOT,
+        [cargo, "build", "--locked", "-p", "brigade-evidence", "--bin", "brigade-evidence"],
+        cwd=_REPO_ROOT,
+        env=env,
         capture_output=True,
         text=True,
         check=False,
     )
     if built.returncode != 0:
-        pytest.fail(f"go build Brigade Evidence failed:\n{built.stderr}")
+        pytest.fail(f"cargo build Brigade Evidence failed:\n{built.stderr}")
     return _BUNDLED_EVIDENCE
 
 
@@ -199,6 +212,13 @@ def _exec_printed_commands(commands: list[list[str]], env: dict[str, str]) -> No
             timeout=60,
             check=False,
         )
+        if len(command) >= 2 and command[1] == "crawl":
+            # `crawl` remains explicitly unported in Rust S5 (exits 2).
+            assert completed.returncode == 2, (
+                f"{command} exited {completed.returncode}\nstdout={completed.stdout}\nstderr={completed.stderr}"
+            )
+            assert "not ported in Rust: crawl" in completed.stderr
+            continue
         assert completed.returncode == 0, (
             f"{command} exited {completed.returncode}\nstdout={completed.stdout}\nstderr={completed.stderr}"
         )
@@ -486,7 +506,7 @@ def test_crawl_plan_prints_memory_when_namespace_is_declared(tmp_path):
 
 
 def test_crawl_plan_printed_commands_exec_on_bundled_engine(tmp_path, monkeypatch):
-    """Each printed argv must run on the in-tree engine at engines/evidence-ledger/bin/."""
+    """Each printed argv must run on the in-tree Rust engine (unported crawl exits 2)."""
     binary = _bundled_evidence()
     monkeypatch.setenv("BRIGADE_EVIDENCE_BIN", str(binary))
     monkeypatch.setenv("BRIGADE_EVIDENCE_GITLOG_BIN", "")
@@ -529,7 +549,7 @@ def test_native_evidence_entry_point_meets_the_version_floor(tmp_path):
 
 
 def test_issue_1024_mutation_memory_on_clean_workspace_fails_on_bundled_engine(tmp_path):
-    """Printing crawl memory on a clean workspace dies; the omit exists for this."""
+    """Printing crawl memory on a clean workspace fails on the bundled Rust engine (crawl unported, exit 2)."""
     binary = _bundled_evidence()
     workspace = tmp_path / "ws"
     workspace.mkdir()
@@ -542,16 +562,16 @@ def test_issue_1024_mutation_memory_on_clean_workspace_fails_on_bundled_engine(t
         timeout=30,
         check=False,
     )
-    assert completed.returncode != 0
-    assert "memory/NAMESPACE" in completed.stderr
+    assert completed.returncode == 2
+    assert "not ported in Rust: crawl" in completed.stderr
     broken_flags = [
         [str(binary), "crawl", "files", "--root", str(workspace)],
         [str(binary), "crawl", "gitlog", "--repo", str(workspace)],
     ]
     for command in broken_flags:
         failed = subprocess.run(command, capture_output=True, text=True, env=env, timeout=30, check=False)
-        assert failed.returncode != 0, f"{command} unexpectedly succeeded"
-        assert "usage:" in failed.stderr
+        assert failed.returncode == 2, f"{command} unexpectedly exited {failed.returncode}"
+        assert "not ported in Rust: crawl" in failed.stderr
 
 
 def test_crawl_plan_write_creates_files(tmp_path):

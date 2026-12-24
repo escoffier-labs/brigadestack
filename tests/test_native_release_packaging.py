@@ -61,15 +61,25 @@ def test_native_builds_compile_and_stage_distinct_targets_for_every_platform():
             f'Copy-Item target/release/{binary}.exe "$env:GITHUB_WORKSPACE/release-assets/{binary}-${{{{ matrix.platform }}}}.exe"'
             in rust
         )
-    go = _workflow_job_section(workflow(), "build-go-native")
-    assert set(re.findall(r"platform: ([\w-]+)", go)) == set(PLATFORMS)
-    assert "CGO_ENABLED: '0'" in go
-    assert "GOOS: ${{ matrix.goos }}" in go and "GOARCH: ${{ matrix.goarch }}" in go
-    assert set(re.findall(r"\./cmd/([\w-]+)", go)) == {"sessionfind", "brigade-evidence"}
-    for binary in ("sessionfind", "brigade-evidence"):
+    evidence = _workflow_job_section(workflow(), "build-evidence-native")
+    assert set(re.findall(r"platform: ([\w-]+)", evidence)) == set(PLATFORMS)
+    evidence_builds = re.findall(r"run: (cargo build [^\n]+)", evidence)
+    assert len(evidence_builds) == 2  # Unix and PowerShell both build the real targets.
+    for build in evidence_builds:
+        args = shlex.split(build)
+        assert "--release" in args and "--locked" in args
+        assert {args[i + 1] for i, arg in enumerate(args) if arg == "--bin"} == {
+            "brigade-evidence",
+            "sessionfind",
+        }
+    for binary in ("brigade-evidence", "sessionfind"):
         assert (
-            f'go build -trimpath -o "$GITHUB_WORKSPACE/release-assets/{binary}-${{{{ matrix.platform }}}}$suffix" ./cmd/{binary}'
-            in go
+            f'cp target/release/{binary} "$GITHUB_WORKSPACE/release-assets/{binary}-${{{{ matrix.platform }}}}"'
+            in evidence
+        )
+        assert (
+            f'Copy-Item target/release/{binary}.exe "$env:GITHUB_WORKSPACE/release-assets/{binary}-${{{{ matrix.platform }}}}.exe"'
+            in evidence
         )
 
 

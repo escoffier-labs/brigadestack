@@ -2,15 +2,16 @@
 
 Rust evidence-ledger core and CLI for BrigadeStack (SQLite schema v5 + FTS5).
 
-Slices S1, S2, S3, and S4a port the read-only query core, writable archive open +
-schema v1->v5 migrations, `init`, `import adapter`, `trust review` (capability
-MAC + pipe handoff + nonce consumption), `evidence` bundles (outbound
-sanitization + HMAC cache auth + show/list), `mcp` stdio JSON-RPC server,
-`doctor` (archive/FTS/permissions/MCP/provenance backfill), and archive
+Slices S1, S2, S3, S4a, S4b, and S5 port the read-only query core, writable
+archive open + schema v1->v5 migrations, `init`, `import adapter`, `trust review`
+(capability MAC + pipe handoff + nonce consumption), `evidence` bundles
+(outbound sanitization + HMAC cache auth + show/list), `mcp` stdio JSON-RPC
+server, `doctor` (archive/FTS/permissions/MCP/provenance backfill), archive
 maintenance/retention (`prune imports`, `prune scans`, `prune policy`,
-`compact`, `export markdown`, `migrate codex-arguments`, `relations backfill`)
-from the Go engine in `engines/evidence-ledger`. The Go engine remains active
-for native source crawlers and HTTP server until cutover (S5).
+`compact`, `export markdown`, `migrate codex-arguments`, `relations backfill`),
+`sessions list`/`sessions search`, the standalone `brigade-evidence-gitlog`
+emitter, and the `sessionfind` CLI shim. The Rust engine is now authoritative
+and the former Go `engines/evidence-ledger` engine has been retired.
 
 ## Migration scope (S0-S5)
 
@@ -30,12 +31,16 @@ for native source crawlers and HTTP server until cutover (S5).
   framing, 5 tools: read-only `search_evidence`/`show_item`/`list_sources` plus
   bundle-cache `create_evidence_bundle`/`show_evidence_bundle`), and `doctor`
   (`--json`, `--mcp`, `--archive`, `doctor provenance backfill`).
-- **S4a (this slice):** Archive maintenance, retention, export, migration, and
+- **S4a (done):** Archive maintenance, retention, export, migration, and
   relation backfill (`prune imports`, `prune scans`, `prune policy`, `compact`,
   `export markdown`, `migrate codex-arguments`, `relations backfill`).
-- **S5:** Cutover and retirement of the Go engine and legacy crawlers.
+- **S4b (done):** Standalone `brigade-evidence-gitlog` emitter wired into
+  Python crawl plans and care jobs.
+- **S5 (done):** `sessions list`/`sessions search` + `sessionfind` Rust shim,
+  publish/CI cutover to Rust, and retirement/deletion of the Go
+  `engines/evidence-ledger` tree.
 
-## Implemented commands (S1 + S2 + S3 + S4a)
+## Implemented commands (S1-S5)
 
 All S1 read-only commands (`status`, `search`, `show`, `explain`, `stats`,
 `sql`) continue to open the archive through SQLite's read-only API
@@ -79,10 +84,12 @@ automatic schema v1->v5 migration (refusing `user_version > 5`).
 | `export markdown` | `--out DIR` | Groups live non-superseded/non-tombstoned items, gates body content by provenance/integrity eligibility, stages private atomic files with SHA-256 collision-resistant filenames, reconciles managed files via manifest while preserving user files, and fails before staging on basename collision |
 | `migrate codex-arguments` | `[--dry-run] [--apply] [--json]` | Keyset-paged (batch 1000) rune-safe truncation of oversized Codex `arguments` (> 4000 runes), SHA-256 `arguments_digest`, recomputed provenance content/raw hashes, and FTS rowid-aware body updates |
 | `relations backfill` | `[--json]` | Resolves unresolved `relations.target_item_id` references and reports before/resolved/after counts |
+| `sessions list` | `[--source KIND] [--project NAME] [--model NAME] [--limit N] [--json]` | Lists session collections (read-only, schema v5, bounded budget, preview gated on provenance/integrity eligibility); also exposed via the `sessionfind` binary shim |
+| `sessions search <query>` | `[--source KIND] [--project NAME] [--model NAME] [--limit N] [--json]` | Searches session collections via FTS5 grouped by collection with `match_count` and eligibility-gated snippets; also exposed via `sessionfind <query>` |
 
 ### Path resolution
 
-Matches `engines/evidence-ledger/internal/app/paths.go`:
+Canonical + legacy archive layout:
 
 1. Canonical XDG layout (`$XDG_DATA_HOME/brigade/evidence/evidence.db`, default
    `~/.local/share/brigade/evidence/evidence.db`) wins when its data or config
@@ -95,10 +102,10 @@ Matches `engines/evidence-ledger/internal/app/paths.go`:
 
 ### Unported commands
 
-The following Go commands are intentionally unported in S4a and exit explicitly
-with code `2` (`not ported in Rust S4a: <cmd>`):
+The following commands are intentionally unported in Rust and exit explicitly
+with code `2` (`not ported in Rust: <cmd>`):
 
-`sources`, `scans`, `sessions`, `serve`, `watch`, `schedule`, `crawl`,
+`sources`, `scans`, `serve`, `watch`, `schedule`, `crawl`,
 `adapter`, `fork`, `diff`.
 
 Native `import` subcommands other than `import adapter` (`discovered`,
@@ -149,37 +156,15 @@ retention exports.
   `adapter.v1` warnings/override/truncation/stdin handling, version
   tombstoning/revival/`ingest_seq`, and Go-golden table-dump parity.
 
-## Tests and golden fixture regeneration
+## Tests and golden fixtures
 
-Run the Rust unit and golden parity integration tests (does **not** require Go):
+Run the Rust unit, sessions/`sessionfind`, and golden parity integration tests (does **not** require Go):
 
 ```bash
 GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null cargo test --locked -p brigade-evidence
 ```
 
-To regenerate the deterministic schema-v5 fixture database
-(`tests/fixtures/archive_v5.db`) and Go S1 golden outputs
-(`tests/fixtures/goldens/`) using the Go reference binary in an isolated
-temporary `HOME`/XDG directory:
-
-```bash
-engines/evidence/scripts/generate_goldens.sh
-```
-
-To run the Go-vs-Rust S2 write/import parity check (init, import adapter, all
-17 schema v5 table dumps, idempotent re-import, and cross-engine reads) in
-isolated temporary `HOME`/XDG directories (add `--update-golden` to refresh
-`tests/fixtures/goldens/write_parity_tables.json`):
-
-```bash
-engines/evidence/scripts/verify_write_parity.sh
-```
-
-To run the Go-vs-Rust S4a maintenance/retention parity check (`relations backfill`,
-`export markdown`, `migrate codex-arguments`, `prune imports`, `prune scans`,
-`prune policy`, and `compact`) in isolated temporary `HOME`/XDG directories
-(add `--update-golden` to refresh `tests/fixtures/s4a/maintenance_parity.json`):
-
-```bash
-engines/evidence/scripts/verify_maintenance_parity.sh
-```
+The committed golden fixtures (`tests/fixtures/archive_v5.db`,
+`tests/fixtures/goldens/`, `tests/fixtures/s4a/maintenance_parity.json`) were
+captured from the retired Go reference binary prior to S5 deletion and remain
+self-contained regression tests.

@@ -23,7 +23,7 @@ from tests.test_ci_workflow import ROOT, _workflow_bash_command, _workflow_job_s
 
 CI = (ROOT / ".github/workflows/ci.yml").read_text()
 SCRIPT = ROOT / "scripts/ledger_recompute.py"
-CHANGES_OUTPUTS = ("code_graph", "evidence_ledger", "notify", "fleet_hub_container", "hub")
+CHANGES_OUTPUTS = ("code_graph", "notify", "fleet_hub_container", "hub")
 
 
 def run_text(step: str) -> str:

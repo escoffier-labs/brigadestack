@@ -14,7 +14,7 @@ from .inbox_lock import held_file_lock
 
 OUTDATED = "outdated_evidence_engine"
 AUTO_BATCH_SIZE = 32
-# The engine's SQLite BusyTimeoutSeconds is 10 s (engines/evidence-ledger/internal/archive/db.go).
+# The engine's SQLite BUSY_TIMEOUT_SECONDS is 10 s (engines/evidence/src/archive.rs).
 # A healthy attempt needs time for both lock acquisition and import work.
 AUTO_HEALTHY_IMPORT_TIMEOUT = 20
 AUTO_PROBE_IMPORT_TIMEOUT = 5

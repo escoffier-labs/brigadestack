@@ -111,7 +111,7 @@ def code_graph_repo_root(db: Path) -> Path | None:
 
 
 def _root(environment: Mapping[str, str], variable: str, *fallback: str) -> Path:
-    # Same roots and fallbacks as engines/evidence-ledger/internal/app/paths.go.
+    # Same roots and fallbacks as engines/evidence/src/paths.rs.
     value = environment.get(variable)
     if value:
         return Path(value)

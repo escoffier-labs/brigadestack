@@ -249,7 +249,7 @@
       "source": {
         "kind": "in-tree",
         "manifest_sha256": "4293fb0d6c4595e9e34855eefb8351ed0e3b7e10cfff78eea9acee768e0d4e70",
-        "path": "engines/evidence-ledger/station.json",
+        "path": "engines/evidence/station.json",
         "repository": "brigade"
       }
     },
