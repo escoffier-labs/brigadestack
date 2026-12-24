@@ -1,5 +1,6 @@
 //! `brigade guard ...` — in-process content-guard scanning backed by `brigade-guard` (PCRE2 JIT).
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::io::Read;
@@ -147,7 +148,8 @@ fn run_scan(args: &GuardScanArgs, label: &'static str) -> CommandOutcome {
         }
     };
 
-    let result = match scan_text(&text, &policy, &options) {
+    let normalized = normalize_newlines(&text);
+    let result = match scan_text(&normalized, &policy, &options) {
         Ok(res) => res,
         Err(msg) => return CommandOutcome::err(2, format!("error: {msg}")),
     };
@@ -190,7 +192,8 @@ fn scan_directory(
                 );
             }
         };
-        let res = match scan_text(&content, policy, options) {
+        let normalized = normalize_newlines(&content);
+        let res = match scan_text(&normalized, policy, options) {
             Ok(r) => r,
             Err(msg) => return CommandOutcome::err(2, format!("error: {msg}")),
         };
@@ -232,6 +235,14 @@ fn scan_directory(
         exit_code: if blocked { 1 } else { 0 },
         stdout: Some(rendered),
         stderr: None,
+    }
+}
+
+fn normalize_newlines(text: &str) -> Cow<'_, str> {
+    if text.contains('\r') {
+        Cow::Owned(text.replace("\r\n", "\n").replace('\r', "\n"))
+    } else {
+        Cow::Borrowed(text)
     }
 }
 

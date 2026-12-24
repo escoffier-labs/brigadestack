@@ -352,6 +352,20 @@ fn guard_scan_and_check_run_in_process_engine_on_fixtures() {
             .is_some_and(|r| !r.is_empty())
     );
 
+    // 2b. CRLF files normalize line endings so offsets match Python `Path.read_text()`.
+    let crlf_file = tmp.path().join("crlf.txt");
+    std::fs::write(&crlf_file, format!("line1\r\nHost: {ip}\r\n")).unwrap();
+    let crlf_json = brigade_cmd()
+        .args(["guard", "scan", crlf_file.to_str().unwrap(), "--json"])
+        .output()
+        .expect("run guard scan crlf --json");
+    assert_eq!(crlf_json.status.code(), Some(1));
+    let crlf_payload: serde_json::Value = serde_json::from_str(&stdout(&crlf_json)).unwrap();
+    // "line1\nHost: " is 12 characters after universal-newline normalization.
+    assert_eq!(crlf_payload["findings"][0]["line"], 2);
+    assert_eq!(crlf_payload["findings"][0]["start"], 12);
+    assert_eq!(crlf_payload["findings"][0]["end"], 12 + ip.len());
+
     // 3. `check` alias behaves identically.
     let check_out = brigade_cmd()
         .args(["guard", "check", dirty.to_str().unwrap()])
