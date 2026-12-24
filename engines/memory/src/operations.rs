@@ -1523,15 +1523,29 @@ fn latest_closeout(target: &Path) -> Option<serde_json::Map<String, serde_json::
     if !dir.is_dir() {
         return None;
     }
-    let mut files: Vec<PathBuf> = std::fs::read_dir(&dir)
-        .ok()?
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("json") && p.is_file())
-        .collect();
-    files.sort();
-    files.reverse();
-    files.into_iter().find_map(|p| safe_json_object(&p))
+    let mut payloads: Vec<serde_json::Map<String, serde_json::Value>> = Vec::new();
+    for entry in std::fs::read_dir(&dir).ok()?.flatten() {
+        let candidate = entry.path().join("closeout.json");
+        if let Some(mut obj) = safe_json_object(&candidate) {
+            obj.entry("path".to_string())
+                .or_insert_with(|| serde_json::json!(candidate.display().to_string()));
+            payloads.push(obj);
+        }
+    }
+    payloads.sort_by(|a, b| {
+        let ka = a
+            .get("created_at")
+            .or_else(|| a.get("closeout_id"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let kb = b
+            .get("created_at")
+            .or_else(|| b.get("closeout_id"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        kb.cmp(ka)
+    });
+    payloads.into_iter().next()
 }
 
 /// Build the versioned `memory-topology` v1 JSON payload.
