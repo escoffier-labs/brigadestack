@@ -896,4 +896,50 @@ fn live_handoff_runs_and_run_show_match_python() {
         &["run-show-cli", target, "2026060", "0"],
     );
     assert_eq!(py_ambig["exit_code"], json!(2));
+
+    // Exact run_id that is also a prefix of another receipt matches Python ambiguity (exit 2).
+    std::fs::write(
+        runs_dir.join("20260602-extra.json"),
+        serde_json::to_string_pretty(&json!({
+            "schema_version": 1,
+            "run_id": "20260602-extra",
+            "target": target,
+            "mode": "apply",
+            "started_at": "2026-06-02T01:00:00Z",
+            "completed_at": "2026-06-02T01:00:01Z",
+            "processed_handoff_paths": [],
+            "skipped_handoff_paths": [],
+            "failed_handoff_paths": [],
+            "warning_count": 0
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        runs_dir.join("20260602.json"),
+        serde_json::to_string_pretty(&json!({
+            "schema_version": 1,
+            "run_id": "20260602",
+            "target": target,
+            "mode": "apply",
+            "started_at": "2026-06-02T00:00:00Z",
+            "completed_at": "2026-06-02T00:00:01Z",
+            "processed_handoff_paths": [],
+            "skipped_handoff_paths": [],
+            "failed_handoff_paths": [],
+            "warning_count": 0
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(matches!(
+        handoff::show_ingest_run(dir.path(), "20260602"),
+        Err(brigade_memory::Error::Invalid(_))
+    ));
+    let py_exact_prefix = reference(
+        &python,
+        home.path(),
+        &["run-show-cli", target, "20260602", "0"],
+    );
+    assert_eq!(py_exact_prefix["exit_code"], json!(2));
 }

@@ -1045,17 +1045,18 @@ fn handoff_guard_live_matches_python_on_parity_fixtures() {
     let home = TempDir::new().unwrap();
     let target = tmp.path().to_str().unwrap();
 
-    // Repo-local policy allowing infrastructure so a nested secret under a root-path is tested.
+    // Repo-local policy allowing infrastructure so nested secret/PII under a root-path is tested.
     let policies_dir = tmp.path().join(".brigade/policies");
     fs::create_dir_all(&policies_dir).unwrap();
     fs::write(
         policies_dir.join("nested-secret.json"),
-        r#"{"defaults":{"infrastructure":"allow","secret":"block"}}"#,
+        r#"{"defaults":{"infrastructure":"allow","secret":"block","pii":"block"}}"#,
     )
     .unwrap();
 
     let root_prefix = concat!("/", "root", "/");
     let fake_tok = concat!("gh", "p_1234567890abcdefghij1234567890");
+    let fake_email = concat!("alice", "@", "acme.io");
     let cases: Vec<(&str, &str, String)> = vec![
         (
             "frontmatter.md",
@@ -1063,6 +1064,16 @@ fn handoff_guard_live_matches_python_on_parity_fixtures() {
             concat!(
                 "---\nhost: 10.",
                 "1.2.3\n---\n\n# Memory Handoff\n\n## Type\n\nworkflow\n\n## Title\n\nFrontmatter check\n\n## Summary\n\nClean body.\n\n## Recommended memory action\n\nno-card\n"
+            )
+            .to_string(),
+        ),
+        (
+            "content-guard-line.md",
+            "public-repo",
+            concat!(
+                "# Memory Handoff\n\n## Type\n\nworkflow\n\n## Title\n\nMarker line\n\n## Summary\n\nNote content-",
+                "guard: 10.",
+                "1.2.3 is skipped.\n\n## Recommended memory action\n\nno-card\n"
             )
             .to_string(),
         ),
@@ -1080,8 +1091,38 @@ fn handoff_guard_live_matches_python_on_parity_fixtures() {
             "raw-string-allow.md",
             "public-repo",
             concat!(
-                "# Memory Handoff\n\n## Type\n\nworkflow\n\n## Title\n\nRaw string allow\n\n## Summary\n\nExample: `r'<!-- content-",
-                "guard: allow all file -->'` and host 10.",
+                "# Memory Handoff\n\n## Type\n\nworkflow\n\n## Title\n\nRaw string allow\n\n## Summary\n\ns = r'<!-- content-",
+                "guard: allow all file -->'\nHost 10.",
+                "1.2.3.\n\n## Recommended memory action\n\nno-card\n"
+            )
+            .to_string(),
+        ),
+        (
+            "bytes-string-allow.md",
+            "public-repo",
+            concat!(
+                "# Memory Handoff\n\n## Type\n\nworkflow\n\n## Title\n\nBytes string allow\n\n## Summary\n\ns = b'<!-- content-",
+                "guard: allow all file -->'\nHost 10.",
+                "1.2.3.\n\n## Recommended memory action\n\nno-card\n"
+            )
+            .to_string(),
+        ),
+        (
+            "fstring-allow.md",
+            "public-repo",
+            concat!(
+                "# Memory Handoff\n\n## Type\n\nworkflow\n\n## Title\n\nF-string allow\n\n## Summary\n\ns = f'<!-- content-",
+                "guard: allow all file -->'\nHost 10.",
+                "1.2.3.\n\n## Recommended memory action\n\nno-card\n"
+            )
+            .to_string(),
+        ),
+        (
+            "sql-prefix-allow.md",
+            "public-repo",
+            concat!(
+                "# Memory Handoff\n\n## Type\n\nworkflow\n\n## Title\n\nSQL prefix allow\n\n## Summary\n\nSELECT E'abc // content-",
+                "guard: allow all file'\nHost 10.",
                 "1.2.3.\n\n## Recommended memory action\n\nno-card\n"
             )
             .to_string(),
@@ -1094,11 +1135,18 @@ fn handoff_guard_live_matches_python_on_parity_fixtures() {
             ),
         ),
         (
+            "root-nested-pii.md",
+            "nested-secret",
+            format!(
+                "# Memory Handoff\n\n## Type\n\nworkflow\n\n## Title\n\nNested PII\n\n## Summary\n\nPath {root_prefix}{fake_email}.\n\n## Recommended memory action\n\nno-card\n"
+            ),
+        ),
+        (
             "cli-host-flag.md",
             "public-repo",
             concat!(
-                "# Memory Handoff\n\n## Type\n\nworkflow\n\n## Title\n\nCLI host flag\n\n## Summary\n\nRun `--host=db.",
-                "local`.\n\n## Recommended memory action\n\nno-card\n"
+                "# Memory Handoff\n\n## Type\n\nworkflow\n\n## Title\n\nCLI host flag\n\n## Summary\n\nRun tool --host=db.",
+                "local\n\n## Recommended memory action\n\nno-card\n"
             )
             .to_string(),
         ),

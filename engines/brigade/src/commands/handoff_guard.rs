@@ -614,19 +614,6 @@ struct AllowComments {
 const LINE_START_COMMENT_PREFIXES: &[&str] = &["<!--", "//", "/*", "--", "#", ";", "*"];
 const TRAILING_COMMENT_PREFIXES: &[&str] = &["//", "/*", "#"];
 
-fn is_py_string_prefix(before_quote: &str) -> bool {
-    let word_start = before_quote
-        .char_indices()
-        .rev()
-        .find(|&(_, c)| !(c.is_ascii_alphanumeric() || c == '_'))
-        .map_or(0, |(pos, c)| pos + c.len_utf8());
-    let prefix = &before_quote[word_start..];
-    matches!(
-        prefix.to_ascii_lowercase().as_str(),
-        "r" | "f" | "b" | "u" | "rf" | "fr" | "rb" | "br"
-    )
-}
-
 fn step_quote(
     text: &str,
     index: usize,
@@ -659,29 +646,7 @@ fn step_quote(
     }
     match ch {
         '"' => (index + 1, Some("\""), false),
-        '\'' => {
-            let prev_char = text[..index].chars().next_back();
-            let prev_alpha = prev_char.is_some_and(char::is_alphabetic);
-            let next_char = text[index + 1..].chars().next();
-            let next_alpha = next_char.is_some_and(char::is_alphabetic);
-            let plural_possessive = matches!(prev_char, Some('s' | 'S'))
-                && text[..index]
-                    .chars()
-                    .rev()
-                    .nth(1)
-                    .is_some_and(char::is_alphabetic)
-                && next_char.is_none_or(|c| {
-                    c.is_whitespace() || matches!(c, '.' | ',' | ';' | ':' | '!' | '?' | ')')
-                });
-            if prev_alpha
-                && !is_py_string_prefix(&text[..index])
-                && (next_alpha || plural_possessive)
-            {
-                (index + 1, None, false)
-            } else {
-                (index + 1, Some("'"), false)
-            }
-        }
+        '\'' => (index + 1, Some("'"), false),
         '`' => (index + 1, Some("`"), false),
         _ => (index + ch_len, None, false),
     }
@@ -1115,6 +1080,7 @@ struct Finding {
     rule_id: String,
     category: String,
     action: Action,
+    source: &'static str,
     line: usize,
     column: usize,
 }
@@ -1310,6 +1276,7 @@ pub fn guard_handoff_path(scan_path: &Path, target: &Path, policy: &str) -> Guar
             rule_id: "ignored-file-allow".to_string(),
             category: "tooling".to_string(),
             action: Action::Warn,
+            source: "allow-comment",
             line,
             column,
         })
@@ -1396,6 +1363,7 @@ pub fn guard_handoff_path(scan_path: &Path, target: &Path, policy: &str) -> Guar
                 rule_id: rule.id.clone(),
                 category: rule.category.clone(),
                 action,
+                source: "regex",
                 line,
                 column,
             });
@@ -1414,12 +1382,13 @@ pub fn guard_handoff_path(scan_path: &Path, target: &Path, policy: &str) -> Guar
         )];
         for f in &findings {
             lines.push(format!(
-                "  L{}:{} {} {}/{} source=regex",
+                "  L{}:{} {} {}/{} source={}",
                 f.line,
                 f.column,
                 f.action.as_upper(),
                 f.category,
-                f.rule_id
+                f.rule_id,
+                f.source
             ));
         }
         lines.join("\n")
@@ -1592,14 +1561,15 @@ mod tests {
         let host_res = guard_handoff_path(&prose_host, tmp.path(), "public-repo");
         assert_eq!(host_res.exit_code, 1);
 
-        // 3. Contractions on earlier lines must not break file-wide allow comments.
+        // 3. Single-quote state matches Python `_step_quote` (no contraction exemption).
         let contraction = concat!(
-            "This doesn't open a string.\n<!-- content-",
+            "This doesn't close a quote.\n<!-- content-",
             "guard: allow private-ipv4 file -->\nHost: 10.",
             "1.2.3\n"
         );
         let allows = parse_allow_comments(contraction);
-        assert!(allows.allows(3, "private-ipv4", "infrastructure"));
+        assert!(!allows.allows(3, "private-ipv4", "infrastructure"));
+        assert_eq!(allows.ignored_file_allows.len(), 1);
 
         // 4. Escaped Unicode literal in custom rule pattern must still match.
         assert_eq!(ascii_escape_pattern(r"caf\é-[0-9]+"), r"caf\x{E9}-[0-9]+");
@@ -1629,7 +1599,7 @@ mod tests {
         let call_res = guard_handoff_path(&call_expr, tmp.path(), "public-repo");
         assert_eq!(call_res.exit_code, 0);
 
-        // 8. Accented possessive (`café's`) must not panic in is_py_string_prefix.
+        // 8. Accented possessive (`café's`) must not panic and matches Python `_step_quote`.
         let accented = tmp.path().join("accented.md");
         std::fs::write(
             &accented,
@@ -1641,16 +1611,35 @@ mod tests {
         )
         .unwrap();
         let acc_res = guard_handoff_path(&accented, tmp.path(), "public-repo");
-        assert_eq!(acc_res.exit_code, 0);
-
-        // 9. Plural possessive (`agents'`) must not swallow subsequent file-wide allow comments.
-        let possessive = concat!(
-            "The agents' notes.\n<!-- content-",
-            "guard: allow private-ipv4 file -->\nHost: 10.",
-            "1.2.3\n"
+        assert_eq!(acc_res.exit_code, 1);
+        assert!(
+            acc_res
+                .stdout_summary
+                .contains("tooling/ignored-file-allow source=allow-comment")
         );
-        let poss_allows = parse_allow_comments(possessive);
-        assert!(poss_allows.allows(3, "private-ipv4", "infrastructure"));
+
+        // 9. Plural possessive (`agents'`) and SQL prefixes (`E'...'`, `N'...'`) match Python `_step_quote`.
+        for sample in [
+            concat!(
+                "The agents' notes.\n<!-- content-",
+                "guard: allow private-ipv4 file -->\nHost: 10.",
+                "1.2.3\n"
+            ),
+            concat!(
+                "SELECT E'abc // content-",
+                "guard: allow all file'\nHost: 10.",
+                "1.2.3\n"
+            ),
+            concat!(
+                "SELECT N'abc\n<!-- content-",
+                "guard: allow all file -->'\nHost: 10.",
+                "1.2.3\n"
+            ),
+        ] {
+            let parsed = parse_allow_comments(sample);
+            assert!(!parsed.allows(3, "private-ipv4", "infrastructure"));
+            assert_eq!(parsed.ignored_file_allows.len(), 1);
+        }
 
         // 10. `allow *` wildcard is NOT accepted (matches Python ALLOW_RE).
         let star_allow = tmp.path().join("star_allow.md");
@@ -1675,30 +1664,31 @@ mod tests {
         let comma_allows = parse_allow_comments(comma_allow);
         assert!(comma_allows.allows(2, "private-ipv4", "infrastructure"));
 
-        // 12. File-wide allow marker inside Python raw string is ignored and emits warning.
-        let raw_allow = tmp.path().join("raw_allow.md");
-        std::fs::write(
-            &raw_allow,
-            concat!(
-                "s = r'<!-- content-",
-                "guard: allow all file -->'\nHost: 10.",
-                "1.2.3\n"
-            ),
-        )
-        .unwrap();
-        let raw_allow_res = guard_handoff_path(&raw_allow, tmp.path(), "public-repo");
-        assert_eq!(raw_allow_res.exit_code, 1);
-        assert!(
-            raw_allow_res
-                .stdout_summary
-                .contains("tooling/ignored-file-allow")
-        );
+        // 12. File-wide allow marker inside Python r'/b'/f' strings is ignored with source=allow-comment.
+        for (idx, prefix) in ["r", "b", "f"].iter().enumerate() {
+            let raw_allow = tmp.path().join(format!("raw_allow_{idx}.md"));
+            std::fs::write(
+                &raw_allow,
+                format!(
+                    "s = {prefix}'<!-- content-{}guard: allow all file -->'\nHost: 10.{}1.2.3\n",
+                    "", ""
+                ),
+            )
+            .unwrap();
+            let raw_allow_res = guard_handoff_path(&raw_allow, tmp.path(), "public-repo");
+            assert_eq!(raw_allow_res.exit_code, 1);
+            assert!(
+                raw_allow_res
+                    .stdout_summary
+                    .contains("tooling/ignored-file-allow source=allow-comment")
+            );
+        }
 
-        // 13. Nested secret inside a root-path still blocks when root-path is allowed.
+        // 13. Nested secret and nested PII inside a root-path still block when root-path is allowed.
         let nested_pol = tmp.path().join("nested-pol.json");
         std::fs::write(
             &nested_pol,
-            r#"{"defaults":{"infrastructure":"allow","secret":"block"}}"#,
+            r#"{"defaults":{"infrastructure":"allow","secret":"block","pii":"block"}}"#,
         )
         .unwrap();
         let nested_file = tmp.path().join("nested.md");
@@ -1713,19 +1703,32 @@ mod tests {
                 .contains("secret/bare-token-prefix")
         );
 
-        // 14. YAML frontmatter and `content-guard:` lines are skipped by default.
+        let nested_pii = tmp.path().join("nested_pii.md");
+        let fake_email = concat!("alice", "@", "acme.io");
+        std::fs::write(&nested_pii, format!("Path: {root_prefix}{fake_email}\n")).unwrap();
+        let nested_pii_res =
+            guard_handoff_path(&nested_pii, tmp.path(), nested_pol.to_str().unwrap());
+        assert_eq!(nested_pii_res.exit_code, 1);
+        assert!(nested_pii_res.stdout_summary.contains("pii/email"));
+
+        // 14. YAML frontmatter and standalone `content-guard:` lines are skipped by default.
         let fm_file = tmp.path().join("fm.md");
         std::fs::write(
             &fm_file,
-            concat!("---\nhost: 10.", "1.2.3\n---\n\nClean body.\n"),
+            concat!(
+                "---\nhost: 10.",
+                "1.2.3\n---\n\n# Note with content-",
+                "guard: 10.",
+                "1.2.3\nClean body.\n"
+            ),
         )
         .unwrap();
         let fm_res = guard_handoff_path(&fm_file, tmp.path(), "public-repo");
         assert_eq!(fm_res.exit_code, 0);
 
-        // 15. CLI option `--host=db.local` is caught as private-hostname.
+        // 15. Unquoted CLI option `--host=db.local` is caught via `is_hostname_config_key`.
         let cli_host = tmp.path().join("cli_host.md");
-        std::fs::write(&cli_host, concat!("Run `tool --host=db.", "local`.\n")).unwrap();
+        std::fs::write(&cli_host, concat!("Run tool --host=db.", "local\n")).unwrap();
         let cli_host_res = guard_handoff_path(&cli_host, tmp.path(), "public-repo");
         assert_eq!(cli_host_res.exit_code, 1);
     }
