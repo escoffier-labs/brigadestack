@@ -851,13 +851,17 @@ fn score_records(
             if !rec.ts.is_empty() && last_ts.as_deref().is_none_or(|prev| rec.ts.as_str() > prev) {
                 last_ts = Some(rec.ts.clone());
             }
+            // session_observed attribution is forgeable: it may lower a rank, never raise it.
             match rec.signal_value {
-                v if v > 0 => helped += 1,
+                v if v > 0 => {
+                    if rec.attribution_source != AttributionSource::SessionObserved {
+                        helped += 1;
+                    }
+                }
                 v if v < 0 => {
+                    hurt += 1;
                     if rec.attribution_source == AttributionSource::SessionObserved {
                         observed_hurt += 1;
-                    } else {
-                        hurt += 1;
                     }
                 }
                 _ => neutral += 1,
