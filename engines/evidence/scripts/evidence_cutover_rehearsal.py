@@ -103,7 +103,10 @@ def _restrict_file_permissions(path: Path) -> None:
 
 
 def _write_private_json(path: Path, payload: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise RehearsalError(f"failed to write report {path}: {exc}") from exc
     text = json.dumps(payload, indent=2) + "\n"
     if os.name == "posix":
         flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
@@ -121,7 +124,10 @@ def _write_private_json(path: Path, payload: dict[str, Any]) -> None:
     else:
         if path.is_symlink():
             raise RehearsalError(f"refusing to write report to symlink: {path}")
-        path.write_text(text, encoding="utf-8")
+        try:
+            path.write_text(text, encoding="utf-8")
+        except OSError as exc:
+            raise RehearsalError(f"failed to write report {path}: {exc}") from exc
 
 
 def _paths_refer_to_same_file(first: Path, second: Path) -> bool:

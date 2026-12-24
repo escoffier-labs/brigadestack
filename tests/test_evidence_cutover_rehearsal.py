@@ -702,6 +702,30 @@ def test_rehearsal_schema_integrity_sidecars_symlinks_and_real_v5_fixture(tmp_pa
     assert not stale_wal.exists()
     assert not stale_shm.exists()
 
+    # 8) --source-db placed at an isolated home's sidecar path (evidence.db-wal) fails closed without unlinking.
+    sidecar_work = tmp_path / "sidecar-overlap-work"
+    sidecar_source = sidecar_work / "home-go" / ".local" / "share" / "brigade" / "evidence" / "evidence.db-wal"
+    sidecar_source.parent.mkdir(parents=True, exist_ok=True)
+    _create_synthetic_v5_db(sidecar_source)
+    sidecar_before = sidecar_source.read_bytes()
+    assert (
+        mod.main(
+            [
+                "--source-db",
+                str(sidecar_source),
+                "--go-bin",
+                str(go_ok),
+                "--rust-bin",
+                str(rust_ok),
+                "--work-dir",
+                str(sidecar_work),
+            ]
+        )
+        == 1
+    )
+    assert sidecar_source.exists()
+    assert sidecar_source.read_bytes() == sidecar_before
+
 
 def test_rehearsal_non_json_stderr_includes_report_write_error(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
