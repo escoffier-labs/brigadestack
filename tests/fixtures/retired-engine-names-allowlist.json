@@ -184,6 +184,14 @@
     }
   },
   {
+    "path": "docs/runbooks/evidence-ledger-rust-cutover.md",
+    "kind": "frozen",
+    "reason": "Document legacy Evidence archive path, frozen adapter.v1 schema contract, and 3 temporary legacy refresh-timer references slated for removal in S5 post-cutover cleanup.",
+    "literals": {
+      "miseledger": 12
+    }
+  },
+  {
     "path": "docs/technical-guide.md",
     "kind": "frozen",
     "reason": "Persisted schema or source path, archived URL, or compatibility documentation.",
@@ -1724,6 +1732,14 @@
     }
   },
   {
+    "path": "engines/evidence/src/bin/brigade-evidence-gitlog.rs",
+    "kind": "frozen",
+    "reason": "Emit frozen persisted adapter.v1 schema identifier for import adapter compatibility.",
+    "literals": {
+      "miseledger": 1
+    }
+  },
+  {
     "path": "engines/evidence/src/paths.rs",
     "kind": "frozen",
     "reason": "Detect and open existing Evidence archives in place until a data migration with recovery proof ships.",
@@ -1793,6 +1809,14 @@
     "reason": "Compatibility input or regression fixture.",
     "literals": {
       "miseledger": 5
+    }
+  },
+  {
+    "path": "engines/evidence/tests/gitlog_emitter.rs",
+    "kind": "fixture",
+    "reason": "Assert frozen persisted adapter.v1 schema identifier in gitlog emitter tests.",
+    "literals": {
+      "miseledger": 1
     }
   },
   {

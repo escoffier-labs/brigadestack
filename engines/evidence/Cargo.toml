@@ -17,6 +17,10 @@ name = "brigade_evidence"
 name = "brigade-evidence"
 path = "src/main.rs"
 
+[[bin]]
+name = "brigade-evidence-gitlog"
+path = "src/bin/brigade-evidence-gitlog.rs"
+
 [dependencies]
 regex = "1"
 rusqlite = { version = "0.40", features = ["bundled"] }
