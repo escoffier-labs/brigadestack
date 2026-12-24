@@ -46,8 +46,54 @@ if __package__ in (None, ""):
     sys.path[:0] = [str(_ROOT), str(_ROOT / "src")]
 
 from brigade.work_cmd import rerun_claim_compare as _cmp
-from brigade.work_cmd.verify_receipt_details import pytest_outcomes
 from scripts import ci_rerun_claim as _claim
+
+# Vendored frozen copy of `pytest_outcomes` from
+# `src/brigade/work_cmd/verify_receipt_details.py` at 016283db. Main retired
+# the Python verify stdout parser in #3669 (the Rust engine owns it now), but
+# this trusted observer must keep parsing the exact summary-line shape it was
+# reviewed with, so the copy lives here instead of tracking the verify parser.
+_OUTCOMES = ("passed", "failed", "errors", "skipped", "xfailed", "xpassed", "deselected")
+# Outcomes that mean a test was actually run or reported, as opposed to left out.
+_RAN = ("passed", "failed", "errors", "skipped", "xfailed", "xpassed")
+_LABEL = r"passed|failed|errors?|skipped|xfailed|xpassed|deselected|warnings?|rerun|subtests (?:passed|failed|skipped|xfailed|xpassed)"
+_ITEM = rf"\d+ (?:{_LABEL})"
+_DURATION = r" in \d+(?:\.\d+)?s(?: \([^)]*\))?"
+# pytest's terminal summary line, with or without the ``===`` rule that -q drops.
+_SUMMARY = re.compile(rf"^(?:=+ )?(?P<body>{_ITEM}(?:, {_ITEM})*){_DURATION}(?: =+)?$")
+_NO_TESTS = re.compile(rf"^(?:=+ )?no tests ran{_DURATION}(?: =+)?$")
+# The full gate prints one combined line for all shards (scripts/verify_parallel.py).
+_AGGREGATE = re.compile(rf"^Aggregate: (?P<body>{_ITEM}(?:, {_ITEM})*)$")
+_COUNT = re.compile(rf"(?P<count>\d+) (?P<name>{_LABEL})")
+_ANSI = re.compile(r"\x1b\[[0-9;]*m")
+
+
+def pytest_outcomes(stdout: str) -> dict[str, int | bool] | None:
+    """Parse pytest's terminal summary line from complete captured stdout.
+
+    Only a line shaped like the summary counts, read from the end of the
+    output. Other tools print similar phrases ("Found 3 errors in 2 files"),
+    and a test may print "no tests ran" itself.
+    """
+    for raw in reversed(stdout.splitlines()):
+        # pytest colors the summary when asked to, even when its output is captured.
+        line = _ANSI.sub("", raw).strip()
+        if _NO_TESTS.match(line):
+            return {**dict.fromkeys(_OUTCOMES, 0), "no_tests_ran": True}
+        match = _SUMMARY.match(line) or _AGGREGATE.match(line)
+        if match is None:
+            continue
+        counts = dict.fromkeys(_OUTCOMES, 0)
+        for item in _COUNT.finditer(match.group("body")):
+            name = item.group("name")
+            if name == "error":
+                name = "errors"
+            elif name == "subtests failed":
+                name = "failed"
+            if name in counts:
+                counts[name] += int(item.group("count"))
+        return {**counts, "no_tests_ran": sum(counts[name] for name in _RAN) == 0}
+    return None
 
 WORKFLOW_NAME = "Independent re-run"
 JOB_NAME = "Compare claimed check"
@@ -668,7 +714,7 @@ def _observe(
     code = ran.code
     if record is None or code is None or not 0 <= code <= 255 or record.exit_code != code or record.args != plan.tokens:
         return incomplete
-    # The summary comes from the writer's own parser, applied to the one line pytest prints last.
+    # The summary comes from the vendored parser above, applied to the one line pytest prints last.
     line = _summary_line(text)
     outcomes = pytest_outcomes(line) if line is not None else None
     if outcomes is None:
