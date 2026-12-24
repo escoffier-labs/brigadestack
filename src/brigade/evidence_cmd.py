@@ -994,6 +994,7 @@ _GITLOG_EMITTER_OMIT_REASON = (
     "(set BRIGADE_EVIDENCE_GITLOG_BIN, install beside brigade-evidence, or add to PATH); "
     "omitted from the printed plan"
 )
+_GIT_REPO_OMIT_REASON = "target is not inside a git repository; omitted from the printed plan"
 _MEMORY_NAMESPACE_REL = Path("memory") / "NAMESPACE"
 _MEMORY_NAMESPACE_RE = re.compile(
     r"^memory-[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-4[0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}$"
@@ -1051,6 +1052,11 @@ def _gitlog_import_argv(evidence_cmd: str, target: Path) -> list[str]:
     ]
 
 
+def _git_repo_ready(target: Path) -> bool:
+    """True when ``target`` is inside a git work tree (has a ``.git`` dir or file)."""
+    return any((candidate / ".git").exists() for candidate in (target, *target.parents))
+
+
 def _memory_namespace_ready(target: Path) -> bool:
     """True when the workspace has a valid operator-declared memory namespace."""
     try:
@@ -1073,7 +1079,7 @@ def _crawl_plan_commands(
     ]
     if _memory_namespace_ready(target):
         commands.append([evidence_cmd, "crawl", "memory", str(target)])
-    if gitlog_cmd is not None:
+    if gitlog_cmd is not None and _git_repo_ready(target):
         commands.append(["mkdir", "-p", str(_last_run_dir(target))])
         commands.append(_gitlog_emit_argv(gitlog_cmd, target))
         commands.append(_gitlog_import_argv(evidence_cmd, target))
@@ -1113,6 +1119,13 @@ def _crawl_plan_omitted(
                 "reason": _GITLOG_EMITTER_OMIT_REASON,
             }
         )
+    elif not _git_repo_ready(target):
+        omitted.append(
+            {
+                "argv": _gitlog_emit_argv(gitlog_cmd, target),
+                "reason": _GIT_REPO_OMIT_REASON,
+            }
+        )
     return omitted
 
 
@@ -1138,6 +1151,8 @@ def crawl_plan_payload(*, target: Path) -> dict[str, Any]:
             "gitlog crawl is omitted until brigade-evidence-gitlog is installed beside "
             "brigade-evidence, on PATH, or via BRIGADE_EVIDENCE_GITLOG_BIN."
         )
+    elif not _git_repo_ready(target):
+        manual_steps.append("gitlog crawl is omitted because the target is not inside a git repository.")
     else:
         manual_steps.append(
             "Gitlog crawl emits adapter.v1 JSONL via brigade-evidence-gitlog and imports it "
