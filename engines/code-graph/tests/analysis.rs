@@ -494,3 +494,42 @@ fn affected_emits_file_level_fallback_and_gap_for_unsupported_language_and_modul
         "{py_report:?}"
     );
 }
+
+#[test]
+fn affected_falls_back_to_file_level_for_inherited_python_test_class() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::create_dir_all(root.join("tests")).unwrap();
+    std::fs::write(
+        root.join("src/math.py"),
+        "def add(a, b):\n    return a + b\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("tests/test_inherited.py"),
+        "from src.math import add\n\n\
+         class BaseTest:\n    def test_add(self):\n        assert add(1, 2) == 3\n\n\
+         class SubTest(BaseTest):\n    pass\n",
+    )
+    .unwrap();
+
+    let conn = open_db(&root.join("graph.db")).unwrap();
+    init_schema(&conn).unwrap();
+    sync_repo(&conn, root).unwrap();
+
+    let report = affected(&conn, &["src/math.py".to_string()], 3).unwrap();
+    assert_eq!(report.affected_tests.len(), 1);
+    assert!(report.static_edges.is_empty(), "{report:?}");
+    assert_eq!(
+        report.file_level_fallbacks,
+        vec!["tests/test_inherited.py".to_string()]
+    );
+    assert!(
+        report
+            .gaps
+            .iter()
+            .any(|g| g == "exact_nodeids_fallback:inherited_test_class:tests/test_inherited.py"),
+        "{report:?}"
+    );
+}

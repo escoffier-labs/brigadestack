@@ -81,6 +81,7 @@ struct SymbolMeta {
     name: String,
     qualified_name: String,
     file_path: String,
+    signature: String,
 }
 
 /// Which test files (and other dependents) statically reach the changed files.
@@ -123,8 +124,9 @@ pub fn affected(conn: &Connection, files: &[String], depth: usize) -> Result<Aff
     // large repos, far below the cost of per-symbol queries in the BFS.
     let mut symbols: HashMap<String, SymbolMeta> = HashMap::new();
     {
-        let mut stmt =
-            conn.prepare("SELECT id, kind, name, qualified_name, file_path FROM symbols")?;
+        let mut stmt = conn.prepare(
+            "SELECT id, kind, name, qualified_name, file_path, COALESCE(signature, '') FROM symbols",
+        )?;
         let rows = stmt.query_map([], |row| {
             Ok((
                 row.get::<_, String>(0)?,
@@ -133,6 +135,7 @@ pub fn affected(conn: &Connection, files: &[String], depth: usize) -> Result<Aff
                     name: row.get::<_, String>(2)?,
                     qualified_name: row.get::<_, String>(3)?,
                     file_path: row.get::<_, String>(4)?,
+                    signature: row.get::<_, String>(5)?,
                 },
             ))
         })?;
@@ -343,6 +346,16 @@ pub fn affected(conn: &Connection, files: &[String], depth: usize) -> Result<Aff
             continue;
         }
 
+        if lang == "python"
+            && python_has_inherited_test_class(file, &test_syms, &symbols_by_file, &symbols)
+        {
+            file_level_fallbacks.push(file.to_string());
+            gaps.push(format!(
+                "exact_nodeids_fallback:inherited_test_class:{file}"
+            ));
+            continue;
+        }
+
         for (sym_id, meta, hops) in test_syms {
             let nodeid = format_test_nodeid(lang, file, &meta.qualified_name);
             let edge_files: Vec<String> = reached_files
@@ -457,6 +470,52 @@ fn is_test_symbol(
         }
         _ => false,
     }
+}
+
+fn python_has_inherited_test_class(
+    file: &str,
+    test_syms: &[(&str, &SymbolMeta, usize)],
+    symbols_by_file: &HashMap<&str, Vec<&str>>,
+    symbols: &HashMap<String, SymbolMeta>,
+) -> bool {
+    let mut owners: HashSet<&str> = HashSet::new();
+    for &(_, meta, _) in test_syms {
+        if matches!(meta.kind.as_str(), "function" | "method") {
+            if let Some((owner, _)) = meta.qualified_name.rsplit_once('.') {
+                let short_owner = owner.rsplit('.').next().unwrap_or(owner);
+                owners.insert(owner);
+                owners.insert(short_owner);
+            }
+        }
+    }
+    if owners.is_empty() {
+        return false;
+    }
+    let Some(file_syms) = symbols_by_file.get(file) else {
+        return false;
+    };
+    for &sym_id in file_syms {
+        let Some(meta) = symbols.get(sym_id) else {
+            continue;
+        };
+        if meta.kind != "class" {
+            continue;
+        }
+        let Some((_, rest)) = meta.signature.split_once('(') else {
+            continue;
+        };
+        let bases = rest.split(')').next().unwrap_or(rest);
+        for token in bases.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '.')) {
+            if token.is_empty() {
+                continue;
+            }
+            let short = token.rsplit('.').next().unwrap_or(token);
+            if owners.contains(token) || owners.contains(short) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn format_test_nodeid(lang: &str, file_path: &str, qualified_name: &str) -> String {
