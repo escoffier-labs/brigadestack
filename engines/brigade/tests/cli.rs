@@ -79,7 +79,12 @@ fn unported_subcommands_under_partially_ported_verbs_exit_3() {
         ),
         (&["work", "closeout", "--target", "."], "work closeout"),
         (&["work", "done", "t1"], "work done"),
-        (&["outcome", "score"], "outcome score"),
+        (&["outcome", "reconcile"], "outcome reconcile"),
+        (&["receipts", "tail"], "receipts tail"),
+        (
+            &["receipts", "export", "unknown"],
+            "receipts export unknown",
+        ),
         (&["memory", "doctor"], "memory doctor"),
         (&["handoff", "ingest"], "handoff ingest"),
         (&["fleet", "up"], "fleet up"),

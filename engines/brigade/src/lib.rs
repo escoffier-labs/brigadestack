@@ -2,10 +2,11 @@
 //!
 //! Wires `brigade-work`, `brigade-verify-engine`, `brigade-memory`,
 //! `brigade-guard`, `brigade-fleet-client`, and passthrough facades for
-//! `brigade-code-graph` / `brigade-evidence` under `doctor`, `work`, `outcome`,
-//! `memory`, `handoff`, `code`, `evidence`, `node`, `fleet`, `guard`, and
-//! `completions`. Unported verbs and unported subcommands fail explicitly with
-//! [`NotPorted`] and exit code [`EXIT_NOT_PORTED`] (3).
+//! `brigade-code-graph` / `brigade-evidence` under `doctor`, `status`,
+//! `receipts`, `work`, `outcome`, `memory`, `handoff`, `code`, `evidence`,
+//! `node`, `fleet`, `guard`, and `completions`. Unported verbs and unported
+//! subcommands fail explicitly with [`NotPorted`] and exit code
+//! [`EXIT_NOT_PORTED`] (3).
 
 pub mod cli;
 pub mod commands;
@@ -98,6 +99,8 @@ pub fn run(cli: &Cli) -> CommandOutcome {
     match &cli.command {
         Command::Version => CommandOutcome::ok(version_line()),
         Command::Doctor(args) => commands::doctor::dispatch(args),
+        Command::Status(args) => commands::status::dispatch(args),
+        Command::Receipts(args) => commands::receipts::dispatch(args),
         Command::Work(args) => commands::work::dispatch(args),
         Command::Outcome(args) => commands::outcome::dispatch(args),
         Command::Memory(args) => commands::memory::dispatch(args),

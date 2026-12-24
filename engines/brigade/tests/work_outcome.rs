@@ -4,7 +4,6 @@ use std::fs;
 use std::path::Path;
 use std::process::{Command, Output};
 
-use brigade_cli::EXIT_NOT_PORTED;
 use brigade_work::outcome::{AttributionSource, OutcomeRecord, append_records};
 use brigade_work::workspace::Workspace;
 use serde_json::Value;
@@ -295,10 +294,16 @@ fn outcome_list_and_status() {
     assert_eq!(lf_json["count"], 1);
     assert_eq!(lf_json["records"][0]["artifact_id"], "art-alpha");
 
-    // Python's `outcome doctor` verifies receipts and status-projection drift
-    // too; until those checks are ported the Rust CLI keeps it NotPorted.
+    // `outcome doctor` verifies receipts, ledger integrity, and status projection.
     let doctor = brigade(&["outcome", "doctor", "--target", target, "--json"]);
-    assert_eq!(doctor.status.code(), Some(i32::from(EXIT_NOT_PORTED)));
+    assert!(
+        doctor.status.success(),
+        "outcome doctor failed: {}",
+        stderr(&doctor)
+    );
+    let doc_json: Value = serde_json::from_str(&stdout(&doctor)).unwrap();
+    assert_eq!(doc_json["completed_ledger"]["status"], "ok");
+    assert_eq!(doc_json["status_projection"]["reproducible"], true);
 
     // Tamper with the ledger -> `outcome list` and `outcome status` fail closed with exit 1
     let records_path = ws.outcome_records_path();
