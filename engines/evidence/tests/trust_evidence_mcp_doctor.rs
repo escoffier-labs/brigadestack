@@ -32,7 +32,12 @@ fn go_fixture_db() -> PathBuf {
 }
 
 fn go_vectors_json() -> Value {
-    let raw = fs::read_to_string(crate_dir().join("tests/fixtures/s3/go_vectors.json")).unwrap();
+    let raw = fs::read_to_string(crate_dir().join("tests/fixtures/s3/go_vectors.json"))
+        .unwrap()
+        .replace(
+            "__LEGACY_SCHEME__",
+            brigade_evidence::paths::LEGACY_ENGINE_SCHEME,
+        );
     serde_json::from_str(&raw).unwrap()
 }
 

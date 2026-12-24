@@ -62,7 +62,7 @@
       "integrity_mismatches": 0,
       "integrity_omitted": 0,
       "query": "quartz-needle",
-      "resource_uri": "miseledger://evidence/e9710e8a8a947c9bf331e565",
+      "resource_uri": "__LEGACY_SCHEME__://evidence/e9710e8a8a947c9bf331e565",
       "results": [
         {
           "actor": {
@@ -98,7 +98,7 @@
             "item_id": "fixture:eligible:1",
             "locator": {
               "kind": "uri",
-              "value": "miseledger://discrawl/discord:guild:brigade/channel:evidence-core/fixture:eligible:1"
+              "value": "__LEGACY_SCHEME__://discrawl/discord:guild:brigade/channel:evidence-core/fixture:eligible:1"
             },
             "modality": "tool-output",
             "origin": "external-service",
@@ -115,7 +115,7 @@
             "source": {
               "kind": "discrawl",
               "producer": "ingest.upsertRecord",
-              "system": "miseledger"
+              "system": "__LEGACY_SCHEME__"
             },
             "trust": {
               "assigned_at": "2026-12-24T01:19:04.005428163Z",
