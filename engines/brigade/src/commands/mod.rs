@@ -1,7 +1,12 @@
 //! Subcommand argument definitions and dispatch for ported verbs.
 
+pub mod code;
+pub mod completions;
 pub mod doctor;
+pub mod engine_bin;
+pub mod evidence;
 pub mod fleet;
+pub mod guard;
 pub mod handoff;
 pub(crate) mod handoff_guard;
 pub mod memory;

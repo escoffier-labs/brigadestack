@@ -1,8 +1,10 @@
 //! `brigade` Rust CLI: command tree and dispatch for the kept verb set.
 //!
-//! Wires `brigade-work`, `brigade-verify-engine`, `brigade-memory`, and
-//! `brigade-fleet-client` under `doctor`, `work`, `outcome`, `memory`, `handoff`,
-//! `node`, and `fleet`. Unported verbs and unported subcommands fail explicitly with
+//! Wires `brigade-work`, `brigade-verify-engine`, `brigade-memory`,
+//! `brigade-guard`, `brigade-fleet-client`, and passthrough facades for
+//! `brigade-code-graph` / `brigade-evidence` under `doctor`, `work`, `outcome`,
+//! `memory`, `handoff`, `code`, `evidence`, `node`, `fleet`, `guard`, and
+//! `completions`. Unported verbs and unported subcommands fail explicitly with
 //! [`NotPorted`] and exit code [`EXIT_NOT_PORTED`] (3).
 
 pub mod cli;
@@ -100,8 +102,12 @@ pub fn run(cli: &Cli) -> CommandOutcome {
         Command::Outcome(args) => commands::outcome::dispatch(args),
         Command::Memory(args) => commands::memory::dispatch(args),
         Command::Handoff(args) => commands::handoff::dispatch(args),
+        Command::Code(args) => commands::code::dispatch(args),
+        Command::Evidence(args) => commands::evidence::dispatch(args),
         Command::Node(args) => commands::node::dispatch(args),
         Command::Fleet(args) => commands::fleet::dispatch(args),
+        Command::Guard(args) => commands::guard::dispatch(args),
+        Command::Completions(args) => commands::completions::dispatch(args),
         other => CommandOutcome::not_ported(other.name()),
     }
 }

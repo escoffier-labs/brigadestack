@@ -24,7 +24,11 @@ Verbs: `init`, `doctor`, `status`, `version`, `operator`, `receipts`,
 | `handoff` | `list`, `show`, `draft` (including `--guard` / `--guard-policy`), `lint` (`[PATHS...]`, `--target`/`-t`, `--workspace`, `--json`, `--strict`, `--content-guard` / `--guard-policy`, including prompt-injection heuristics and `brigade-guard` egress scanning), `runs`, `run-show` | `handoff draft --causal-parent`, all other `handoff` subcommands, and unported flags |
 | `node` | `node` (`--target`, `--machine`, `--json`) | — |
 | `fleet` | Read-only `status`, `claims` (list only), `sessions`, `nodes list` | `fleet claims --acquire/--heartbeat/--release` (and their write-mode flags), other `fleet nodes` subcommands, and all other `fleet` subcommands |
-| All other verbs | — | `init`, `status`, `operator`, `receipts`, `ingest`, `code`, `evidence`, `hub`, `guard`, `security`, `completions` |
+| `code` | Passthrough to `brigade-code-graph` (`sync`, `digest`, `search`, `neighbors`, `outline`, `callers`, `callees`, `impact`, `context`, `dead-code`, `cycles`, `affected`, `evaluate`, `explain`, `export`, `stats`, `doctor`, `diff`), including `--target <dir>` extraction and `Usage:` rebranding | `code export --json` (Python Center JSON exporter); `init` and `watch` remain unexposed |
+| `evidence` | Passthrough to `brigade-evidence` (`init`, `import`, `status`, `search`, `show`, `explain`, `stats`, `sql`, `mcp`, `doctor`, `trust`, `version`, `crawl`) and `brigade-evidence-gitlog` (`gitlog`) | `evidence crawl plan`, `evidence controls`, `evidence export plan`, `evidence memory audit`, and other Python-only `evidence` subcommands |
+| `guard` | In-process `brigade-guard` (PCRE2 JIT) `scan` and `check` alias (file, markdown directory, or stdin; `--policy`, `--json`, `--scan-frontmatter`, `--skip-code-blocks`, `--no-allow-comments`) | `guard scan --opf`/`--baseline`; `redact`, `diff`, `audit`, `baseline`, `allow`, `git`, `commits`, `publish-check`, `pr`, `pr-prepare`, `n8n-advisory`, `n8n-validate` |
+| `completions` | Static `bash`, `zsh`, and `fish` completion scripts generated from the clap command tree | — |
+| All other verbs | — | `init`, `status`, `operator`, `receipts`, `ingest`, `hub`, `security` |
 
 ## Doctor checks
 
@@ -70,6 +74,28 @@ Python remains the working CLI; these gaps are why entry points are not
 switched yet. Unported verbs, subcommands, and flags exit 3 rather than falling
 back silently.
 
+- `code` and `evidence` are thin process-boundary passthrough facades over
+  `brigade-code-graph`, `brigade-evidence`, and `brigade-evidence-gitlog`.
+  Binary resolution checks the explicit environment override first
+  (`BRIGADE_CODE_GRAPH_BIN`, `BRIGADE_EVIDENCE_BIN`,
+  `BRIGADE_EVIDENCE_GITLOG_BIN` — failing closed with exit 127 if set and
+  empty/missing/non-executable), then sibling binaries next to the running
+  `brigade` executable (and next to `brigade-evidence` for
+  `brigade-evidence-gitlog`), then `PATH`. Missing binaries fail closed with
+  exit 127 and an actionable error message. `code export --json` (Python-only
+  Center JSON export), `evidence crawl plan`, `evidence controls`,
+  `evidence export plan`, and `evidence memory audit` exit 3 (`NotPorted`).
+- `guard scan` (and its `check` alias) runs the embedded `brigade-guard` PCRE2
+  JIT engine in-process with the shared policy/rule/allow-comment/precedence
+  engine from `handoff_guard`. It supports file, markdown directory, and stdin
+  targets plus `--policy`, `--json`, `--scan-frontmatter`, `--skip-code-blocks`,
+  and `--no-allow-comments`. Python-only `--opf*` / `--baseline` flags and
+  unported `guard` subcommands (`redact`, `diff`, `audit`, `baseline`, `allow`,
+  `git`, `commits`, `publish-check`, `pr`, `pr-prepare`, `n8n-*`) exit 3
+  (`NotPorted`).
+- `completions bash|zsh|fish` emits static shell completion scripts directly
+  from the clap `Cli::command()` tree with zero extra crate dependencies,
+  mirroring `src/brigade/completions.py`.
 - `memory search` with `[hub]` mode `read` or `sync` exits 3 instead of running
   the hub/replica search (unless `--include-archived` is passed, which always
   runs local-only search with `search_scope: "local-only"` and a stderr notice,
