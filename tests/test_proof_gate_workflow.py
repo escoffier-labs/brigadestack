@@ -11,6 +11,8 @@ import textwrap
 
 import pytest
 
+from tests.test_ci_workflow import _workflow_bash_command
+
 ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW_PATH = ROOT / ".github" / "workflows" / "proof-gate.yml"
 POLICY_PATH = ROOT / ".brigade" / "proof-policy.json"
@@ -170,16 +172,7 @@ def _run_classifier(
         }
     )
     result = subprocess.run(
-        [
-            "bash",
-            "--noprofile",
-            "--norc",
-            "-e",
-            "-o",
-            "pipefail",
-            "-c",
-            _classifier_script(),
-        ],
+        _workflow_bash_command(_classifier_script()),
         cwd=state.path,
         env=env,
         capture_output=True,
@@ -440,7 +433,7 @@ def test_skip_notice_writes_one_line_to_stdout_and_step_summary(tmp_path: Path) 
     env["GITHUB_STEP_SUMMARY"] = str(summary_path)
 
     result = subprocess.run(
-        ["bash", "--noprofile", "--norc", "-e", "-o", "pipefail", "-c", _block_run(block)],
+        _workflow_bash_command(_block_run(block)),
         env=env,
         capture_output=True,
         text=True,
