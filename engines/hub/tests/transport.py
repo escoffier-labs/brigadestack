@@ -152,6 +152,8 @@ ALL_PROXY = (
     "--route-mode", "heartbeat=proxy",
     "--route-mode", "claims=proxy",
     "--route-mode", "messages=proxy",
+    "--route-mode", "policy=proxy",
+    "--route-mode", "work=proxy",
 )
 
 DRAIN_SECONDS = 25

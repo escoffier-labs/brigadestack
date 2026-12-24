@@ -1,0 +1,2 @@
+- Default `brigade-hub` `policy` and `work` route families to `native` (`--route-mode policy=proxy` and `--route-mode work=proxy` remain explicit rollback overrides; `memory` stays opt-in).
+- Port `GET /policy/status` Worklore burn queue projection into Rust `brigade-hub`, closing the non-empty `work_items` Python proxy fallback with byte-compatible counts, exclusion buckets, and fail-closed error handling.

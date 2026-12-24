@@ -45,6 +45,8 @@ PROXY = (
     "--route-mode", "heartbeat=proxy",
     "--route-mode", "claims=proxy",
     "--route-mode", "messages=proxy",
+    "--route-mode", "policy=proxy",
+    "--route-mode", "work=proxy",
 )
 
 
@@ -158,10 +160,10 @@ class UpstreamRestart(unittest.TestCase):
                 hc.stop_hub(hub)
 
     def test_no_route_modes_defaults_to_native_and_restarts_the_upstream(self):
-        """Default startup, no `--route-mode` at all: registration, claims and
-        heartbeat are native by default, so a dead upstream is restarted
-        while native claims commit and native status keeps serving. Only
-        the still-proxied families (here the cold policy route) answer 502."""
+        """Default startup, no `--route-mode` at all: registration, claims,
+        heartbeat, policy and work are native by default, so a dead upstream is
+        restarted while native claims commit and native status/policy keep
+        serving. Only still-proxied families (here cold /events) answer 502."""
         failures: list[str] = []
         with tempfile.TemporaryDirectory() as directory:
             hub = launch(Path(directory) / "default", ())
@@ -186,9 +188,12 @@ class UpstreamRestart(unittest.TestCase):
                 native_status = status(hub, "GET", "/status", hub.admin_token)
                 if native_status != 200:
                     failures.append(f"native-by-default /status answered {native_status} instead of 200")
-                cold = answer(hub, "GET", "/policy", hub.admin_token)
+                native_policy = status(hub, "GET", "/policy", hub.admin_token)
+                if native_policy != 200:
+                    failures.append(f"native-by-default /policy answered {native_policy} instead of 200")
+                cold = answer(hub, "GET", "/events", hub.admin_token)
                 if cold is None or cold.status != 502 or json.loads(cold.body).get("reason") != "upstream-down":
-                    failures.append(f"proxied /policy answered {cold and cold.status} instead of 502 upstream-down")
+                    failures.append(f"proxied /events answered {cold and cold.status} instead of 502 upstream-down")
                 self.assertIsNone(hub.process.poll(), "the default hub exited during the crash")
                 self.assertTrue(wait_for(lambda: status(hub, "GET", "/ready") == 200, 30), "/ready did not return to 200")
                 second = upstream_pid(hub.process.pid)

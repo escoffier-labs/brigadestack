@@ -1,5 +1,5 @@
-//! Native Worklore seam. Selected by `--route-mode work=native`; the default
-//! stays proxy. Ported GET reads and phase-1 mutations run natively; every
+//! Native Worklore seam. Defaults to native; naming `--route-mode work=proxy`
+//! is the rollback override. Ported GET reads and mutations run natively; every
 //! unported subroute, method or mutation returns `Proxy` before any write so
 //! the request stays on the Python upstream.
 use crate::registration::{Reply, digest, quote};

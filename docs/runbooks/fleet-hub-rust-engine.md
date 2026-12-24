@@ -130,9 +130,9 @@ paths, Rust ensures:
   shared hub writer transaction;
 - `fleet_model_inventory_observations`, `fleet_model_inventory_projections`,
   `fleet_model_inventory_aliases`, and `idx_fmi_obs_coverage` on the first
-  native `GET /policy/inventory` when `policy=native` has a writer. The reader
-  pool itself stays query-only; without a writer that route keeps its proxy
-  fallback.
+  native `GET /policy/inventory` when `policy` is native (the default) and has a
+  writer. The reader pool itself stays query-only; without a writer that route
+  keeps its proxy fallback.
 
 The managed front reuses the same audited shared-writer command when an
 authorized proxied handler raises the internal schema-required signal. Rust
@@ -219,7 +219,7 @@ Still Python-owned (intentional):
 | Setting | Where | Meaning |
 |---|---|---|
 | `--engine auto|rust|python` | `ExecStart` | `auto` is the default: it runs `brigade-hub` when a verified one is installed, else Python. `rust` requires it and fails closed. `python` forces Python (the rollback/opt-out). |
-| `--route-mode FAMILY=MODE` | `ExecStart`, repeatable | `brigade-hub` route modes. `health`, `metrics`, `registration`, `heartbeat`, `claims` and `messages` default to `native`; naming one of the last four `proxy` rolls that family back to the Python upstream. `health` accepts `native`, `proxy` or `shadow`. `metrics` accepts `native` only. `memory` accepts `native` or `proxy` but stays opt-in: without a `memory` route mode `/memory` answers 404 from the Python upstream, and `memory=proxy` answers 503 `memory-unavailable`. `policy` also stays opt-in: `policy=native` serves the three policy reads and the `POST /policy` admin `preview`, `save` and `rollback` actions natively, leaves the remaining policy actions on the Python upstream, and `policy=proxy` rolls the family back. `work` stays opt-in too: `work=native` serves the Worklore GET reads (`/work/items`, `/work/events`, `/work/campaigns`, `/work/campaigns/:key`, `/work/queue/burn`, `/work/queue/ready`, `/work/items/:id`, `/work/items/:id/events`, `/work/items/:id/ownership`, `/work/items/:id/prepared-handoff`, `/work/items/:id/required-checks` and `/work/items/:id/merge-completion`), phase-1 writes (`POST /work/items`, `PATCH /work/items/:id`, `POST /work/items/:id/transitions`, `POST /work/edges`, `DELETE /work/edges/:id` and `POST /work/campaigns`), phase-2 lifecycle writes (`POST /work/items/:id/attempts`, `POST /work/items/:id/completions`, `POST /work/items/:id/links`, `DELETE /work/items/:id/links/:link_id` and `POST /work/items/:id/execution`), phase-4 verification writes (`POST /work/items/:id/required-checks`, `POST /work/items/:id/required-checks/compare` and `POST /work/items/:id/merge-completion`), phase-5 ownership actions (`POST /work/items/:id/ownership`: offer, withdraw, accept, take, checkpoint, report, handoff, release and recover) and adapter batch imports (`POST /work/imports`) natively (compare on the read-only reader pool, writes through the shared hub writer; feature gate, auth, operator/holder capability, path admission, campaign/report, 5 MiB import-bound and body rules match Python); unknown Worklore paths, methods and tails stay on the Python upstream, and `work=proxy` rolls the family back. `cold` and `browser` default to `proxy` and accept `proxy` only. `shadow` is refused for every family but `health`. |
+| `--route-mode FAMILY=MODE` | `ExecStart`, repeatable | `brigade-hub` route modes. `health`, `metrics`, `registration`, `heartbeat`, `claims`, `messages`, `policy` and `work` default to `native`; naming one of the last six `proxy` rolls that family back to the Python upstream. `health` accepts `native`, `proxy` or `shadow`. `metrics` accepts `native` only. `memory` accepts `native` or `proxy` and stays opt-in: without a `memory` route mode `/memory` answers 404 from the Python upstream, and `memory=proxy` answers 503 `memory-unavailable`. `policy` defaults to `native` and serves the three policy reads (including native Worklore burn projection in `GET /policy/status` for non-empty `work_items`) and the `POST /policy` admin `preview`, `save` and `rollback` actions natively, leaving the remaining policy actions on the Python upstream; `policy=proxy` rolls the family back. `work` defaults to `native` and serves the Worklore GET reads (`/work/items`, `/work/events`, `/work/campaigns`, `/work/campaigns/:key`, `/work/queue/burn`, `/work/queue/ready`, `/work/items/:id`, `/work/items/:id/events`, `/work/items/:id/ownership`, `/work/items/:id/prepared-handoff`, `/work/items/:id/required-checks` and `/work/items/:id/merge-completion`), phase-1 writes (`POST /work/items`, `PATCH /work/items/:id`, `POST /work/items/:id/transitions`, `POST /work/edges`, `DELETE /work/edges/:id` and `POST /work/campaigns`), phase-2 lifecycle writes (`POST /work/items/:id/attempts`, `POST /work/items/:id/completions`, `POST /work/items/:id/links`, `DELETE /work/items/:id/links/:link_id` and `POST /work/items/:id/execution`), phase-4 verification writes (`POST /work/items/:id/required-checks`, `POST /work/items/:id/required-checks/compare` and `POST /work/items/:id/merge-completion`), phase-5 ownership actions (`POST /work/items/:id/ownership`: offer, withdraw, accept, take, checkpoint, report, handoff, release and recover) and adapter batch imports (`POST /work/imports`) natively (compare on the read-only reader pool, writes through the shared hub writer; feature gate, auth, operator/holder capability, path admission, campaign/report, 5 MiB import-bound and body rules match Python); unknown Worklore paths, methods and tails stay on the Python upstream, and `work=proxy` rolls the family back. `cold` and `browser` default to `proxy` and accept `proxy` only. `shadow` is refused for every family but `health`. |
 | `--memory-config PATH` | `ExecStart` | The `hub.toml` that `brigade-hub` reads `[memory]` from, instead of the one beside the database. A file named here that cannot be read or does not validate stops startup. The hub log names the file it read. |
 | `--hub-binary PATH` with `--hub-sha256 HEX` or `--hub-sha256-file PATH` | `ExecStart` | Run this binary instead of the one `brigade setup --component brigade-hub` installed. The checksum file may be `sha256sum` output. |
 | `BRIGADE_HUB_BINARY` | unit `Environment=` | A `brigade-hub` to use instead of the installed one, verified with `--hub-sha256`, `--hub-sha256-file`, or the `<binary>.sha256` beside it. |
@@ -274,8 +274,8 @@ backup (`brigade fleet backup`) before each step.
 Phase 1, the front: every family proxied. The proven families now default
 to native, so reproducing the all-proxy phase 1 front takes the explicit
 rollback flags on the `ExecStart` below:
-`--route-mode registration=proxy --route-mode heartbeat=proxy --route-mode claims=proxy --route-mode messages=proxy`.
-Without them the front starts in the phase 3 end state. Add the engine and the stop
+`--route-mode registration=proxy --route-mode heartbeat=proxy --route-mode claims=proxy --route-mode messages=proxy --route-mode policy=proxy --route-mode work=proxy`.
+Without them the front starts in the native-default state. Add the engine and the stop
 timeout to the unit with a drop-in:
 
 ```bash
@@ -306,27 +306,19 @@ The log shows `brigade fleet hub listening on 127.0.0.1:3774 (brigade-hub front,
 Run the S29 read-only probe from the hub host against the loopback port, as
 the gate requires.
 
-Phase 3 is now the default for `registration`, `heartbeat`, `claims` and
-`messages`: they start native with no flag at all. The flags from the
-phase 3 rollout (`--route-mode heartbeat=native` in S6 step 2a,
-`claims=native` in S7 step 2b, then `messages=native` and
-`registration=native`) still work and are redundant unless pinning against
-an earlier `proxy`. To stage the cutover one family at a time again, pin
-the families not yet cut over to `proxy` and remove each pin after its
-gate passes. Phase 4 is unchanged: memory stays opt-in with
-`--route-mode memory=native`. `policy` also stays opt-in: add
-`--route-mode policy=native` to serve the policy reads and admin `preview`,
-`save` and `rollback` writes natively; the remaining POST actions stay on
-the Python upstream, and `policy=proxy` rolls the family back. `work` also
-stays opt-in: add `--route-mode work=native` to serve the Worklore GET reads
-(including ownership, prepared handoff, required checks and merge completion),
-phase-1 item, transition, edge and campaign writes, phase-2 attempt,
-completion, link and execution writes, phase-4 required-check observation,
-compare and merge-completion writes, and phase-5 ownership actions (offer,
-withdraw, accept, take, checkpoint, report, handoff, release and recover)
-natively, including `POST /work/imports` with its 5 MiB bound and
-plain-node body-skip behavior; unknown Worklore paths, methods and tails stay
-on the Python upstream, and `work=proxy` rolls the family back. Each change is the same
+`registration`, `heartbeat`, `claims`, `messages`, `policy` and `work` all start
+native by default with no `--route-mode` flag. The explicit native flags
+(`--route-mode heartbeat=native`, `claims=native`, `messages=native`,
+`registration=native`, `policy=native`, `work=native`) still parse and remain
+valid unless pinning against an earlier `proxy`. To stage a cutover one family
+at a time or roll a single family back, pass `--route-mode <family>=proxy`.
+`memory` stays opt-in with `--route-mode memory=native`. Under native `policy`,
+`GET /policy`, `GET /policy/status` (including Worklore burn queue projection
+for non-empty `work_items`), `GET /policy/inventory`, and admin `POST /policy`
+`preview`/`save`/`rollback` run natively while remaining policy POST actions
+stay on the Python upstream. Under native `work`, Worklore GET reads, phase-1/2/4/5
+mutations and `POST /work/imports` run natively while unknown Worklore paths,
+methods and tails stay on the Python upstream. Each change is the same
 drop-in edit, then `systemctl daemon-reload` and a restart.
 
 ## Rollback

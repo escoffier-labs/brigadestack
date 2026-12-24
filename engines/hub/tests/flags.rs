@@ -142,3 +142,38 @@ fn native_memory_needs_the_managed_upstream() {
     let error = String::from_utf8_lossy(&out.stderr);
     assert!(error.contains("port must be 0-65535"), "{error}");
 }
+
+#[test]
+fn policy_and_work_route_modes_accept_native_and_proxy_and_refuse_shadow() {
+    let host = Ipv4Addr::LOCALHOST.to_string();
+    let token = [("BRIGADE_FLEET_TOKEN", "fake-test-token")];
+    for override_arg in ["policy=native", "policy=proxy", "work=native", "work=proxy"] {
+        let out = hub(
+            &[
+                "--host",
+                &host,
+                "--route-mode",
+                override_arg,
+                "--port",
+                "70000",
+            ],
+            &token,
+        );
+        assert_eq!(out.status.code(), Some(2));
+        let error = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            error.contains("port must be 0-65535"),
+            "{override_arg}: {error}"
+        );
+    }
+    for shadow_arg in ["policy=shadow", "work=shadow"] {
+        let out = hub(&["--host", &host, "--route-mode", shadow_arg], &token);
+        assert_eq!(out.status.code(), Some(2));
+        let error = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            error.contains("has no native handler or shadow read audit yet"),
+            "{shadow_arg}: {error}"
+        );
+        assert!(!error.contains("listening on"), "{error}");
+    }
+}

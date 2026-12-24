@@ -1,6 +1,6 @@
 //! Native route seam for the policy family (`GET /policy`, `/policy/status`,
-//! `/policy/inventory`, and `POST /policy`). Selected by
-//! `--route-mode policy=native`; the default stays proxy. Admin POST actions
+//! `/policy/inventory`, and `POST /policy`). Defaults to native; naming
+//! `--route-mode policy=proxy` is the rollback override. Admin POST actions
 //! `preview`, `save` and `rollback` run natively; every other action returns
 //! `Proxy` to the Python upstream before any write.
 use crate::registration::{Reply, digest, quote};

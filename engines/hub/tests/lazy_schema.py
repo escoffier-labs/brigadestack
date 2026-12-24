@@ -1,6 +1,7 @@
 """Managed-front lazy DDL must preserve readiness, node writes and restart."""
 
 import json
+import os
 import sys
 import sqlite3
 from contextlib import closing
@@ -17,7 +18,7 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "registry/skills/verify-brigade"))
 import hub_contract as hc  # noqa: E402 - repository-local import after path bootstrap
 
-BINARY = ROOT / "engines/hub/target/debug/brigade-hub"
+BINARY = Path(os.environ.get("BRIGADE_HUB_BINARY") or (ROOT / "engines/hub/target/debug/brigade-hub"))
 
 
 from brigade import fleet_hub, fleet_policy
@@ -141,8 +142,7 @@ class LazySchema(unittest.TestCase):
             with closing(fleet_hub.init_db(db)):
                 pass
             template = (
-                f"{BINARY} --host {{host}} --port {{port}} --db {{db}} --token-file {{token_file}} "
-                "--route-mode policy=native"
+                f"{BINARY} --host {{host}} --port {{port}} --db {{db}} --token-file {{token_file}}"
             )
             for phase in range(2):
                 hub = hc.launch_hub(
@@ -183,7 +183,8 @@ class LazySchema(unittest.TestCase):
             work = Path(directory)
             blog = work / "audit.jsonl"
             hub = hc.launch_hub(
-                f"{BINARY} --host {{host}} --port {{port}} --db {{db}} --token-file {{token_file}}",
+                f"{BINARY} --host {{host}} --port {{port}} --db {{db}} --token-file {{token_file}} "
+                "--route-mode policy=proxy --route-mode work=proxy",
                 brigade=[sys.executable, "-m", "brigade"],
                 state_dir=work,
                 startup_timeout=30,
@@ -357,7 +358,8 @@ class LazySchema(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             work = Path(directory)
             hub = hc.launch_hub(
-                f"{BINARY} --host {{host}} --port {{port}} --db {{db}} --token-file {{token_file}}",
+                f"{BINARY} --host {{host}} --port {{port}} --db {{db}} --token-file {{token_file}} "
+                "--route-mode policy=proxy --route-mode work=proxy",
                 brigade=[sys.executable, "-m", "brigade"],
                 state_dir=work,
                 startup_timeout=30,
@@ -535,7 +537,8 @@ class LazySchema(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             work = Path(directory)
             hub = hc.launch_hub(
-                f"{BINARY} --host {{host}} --port {{port}} --db {{db}} --token-file {{token_file}}",
+                f"{BINARY} --host {{host}} --port {{port}} --db {{db}} --token-file {{token_file}} "
+                "--route-mode work=proxy",
                 brigade=[sys.executable, "-m", "brigade"],
                 state_dir=work,
                 startup_timeout=30,
