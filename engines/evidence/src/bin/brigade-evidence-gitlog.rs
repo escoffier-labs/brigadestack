@@ -853,14 +853,6 @@ fn write_records_atomic(
         }
     };
 
-    #[cfg(windows)]
-    if dest.exists() {
-        fs::remove_file(dest).map_err(|err| {
-            let _ = fs::remove_file(&tmp_path);
-            format!("failed to replace output file {}: {err}", dest.display())
-        })?;
-    }
-
     if let Err(err) = fs::rename(&tmp_path, dest) {
         let _ = fs::remove_file(&tmp_path);
         return Err(format!(
