@@ -4,7 +4,7 @@
 use crate::cards::discover;
 use crate::config::{CHECKS, config_or_default};
 use crate::frontmatter::Frontmatter;
-use crate::handoff::{SOURCES_REL, STATE_REL, WRITER_INBOXES};
+use crate::handoff::{SOURCES_REL, WRITER_INBOXES, ingest_runs_root};
 use crate::pytext::{Lit, Value as FmValue, py_lower};
 use crate::{Error, Result, fsio, pytime};
 use sha2::{Digest, Sha256};
@@ -1147,7 +1147,7 @@ fn is_backfill_stamp_filename(name: &str) -> bool {
 }
 
 fn latest_ingest_receipt(target: &Path) -> Option<serde_json::Value> {
-    let runs_dir = target.join(STATE_REL).join("runs");
+    let runs_dir = ingest_runs_root(target);
     if !runs_dir.is_dir() {
         return None;
     }
