@@ -305,7 +305,14 @@ impl IdentityIndex {
 
 fn read_card_lossy(path: &Path) -> Result<String> {
     match fsio::read_bounded(path, fsio::MAX_CARD_BYTES) {
-        Ok(bytes) => Ok(String::from_utf8_lossy(&bytes).into_owned()),
+        Ok(bytes) => {
+            let lossy = String::from_utf8_lossy(&bytes);
+            if lossy.contains('\r') {
+                Ok(lossy.replace("\r\n", "\n").replace('\r', "\n"))
+            } else {
+                Ok(lossy.into_owned())
+            }
+        }
         Err(fsio::ReadError::TooLarge) => Err(Error::Invalid(format!(
             "card exceeds size limit: {}",
             path.display()

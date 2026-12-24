@@ -318,14 +318,14 @@ pub fn review_payload(target: &Path) -> Result<serde_json::Value> {
         let Ok(bytes) = fsio::read_bounded(&card.path, fsio::MAX_CARD_BYTES) else {
             continue;
         };
-        let Ok(body) = std::str::from_utf8(&bytes) else {
+        let Ok(body) = fsio::decode_text(&bytes) else {
             continue;
         };
-        let fm = Frontmatter::parse(body);
+        let fm = Frontmatter::parse(&body);
         if fm.str("trust") != Some("agent-unreviewed") {
             continue;
         }
-        let card_id = card_identity_from_text(body, &card.rel);
+        let card_id = card_identity_from_text(&body, &card.rel);
         let scope = fm
             .str("scope")
             .filter(|s| valid_scope(s))
