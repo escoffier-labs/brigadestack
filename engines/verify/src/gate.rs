@@ -677,6 +677,7 @@ fn parse_plan_input_value(
         dynamic_edges,
         static_edges,
         static_affected_files,
+        static_file_level_fallbacks: Vec::new(),
         static_affected_gaps: Vec::new(),
         known_nodeids,
         ownership,

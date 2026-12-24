@@ -307,19 +307,32 @@ pub fn parse_code_graph_affected(text: &str, source: &str) -> Result<CodeGraphAf
     }
 
     let mut static_edges = Vec::new();
-    if !truncated && !fallbacks_malformed {
+    let mut force_all_file_level = truncated || fallbacks_malformed;
+    if !force_all_file_level {
         match obj.get("static_edges") {
-            None | Some(Value::Null) => {}
+            None | Some(Value::Null) => {
+                force_all_file_level = true;
+            }
             Some(Value::Array(arr)) => {
                 match parse_static_edge_entries(arr, &file_level_fallbacks) {
                     Some(edges) => static_edges = edges,
                     None => {
+                        force_all_file_level = true;
                         gaps.insert("malformed_code_graph_static_edges".to_string());
                     }
                 }
             }
             Some(_) => {
+                force_all_file_level = true;
                 gaps.insert("malformed_code_graph_static_edges".to_string());
+            }
+        }
+    }
+    if force_all_file_level {
+        for fp in &affected_files {
+            let norm = normalize_path(fp);
+            if !norm.is_empty() {
+                file_level_fallbacks.insert(norm);
             }
         }
     }
@@ -395,6 +408,11 @@ pub struct PlanInput {
     /// per-nodeid `static_edges` are absent, truncated, malformed, or unmapped
     /// for a file.
     pub static_affected_files: Vec<String>,
+    /// Affected test files that explicitly require file-level fallback (for
+    /// example, from `file_level_fallbacks`, truncation, malformed edges, or a
+    /// legacy report without `static_edges`). Standalone `static_edges` must
+    /// not suppress file-level expansion for these files.
+    pub static_file_level_fallbacks: Vec<String>,
     /// Fail-closed planning gaps carried from upstream inputs (for example,
     /// code-graph truncation, malformed edges, or unsupported languages).
     pub static_affected_gaps: Vec<String>,
@@ -474,6 +492,7 @@ pub fn plan_with_canary(input: &PlanInput, canary: &CanaryConfig) -> Plan {
         .filter(|n| !n.is_empty())
         .collect();
     let static_affected: BTreeSet<String> = normalize_all(&input.static_affected_files);
+    let forced_file_level: BTreeSet<String> = normalize_all(&input.static_file_level_fallbacks);
 
     let mut acc: BTreeMap<String, Acc> = BTreeMap::new();
     let mut observed: BTreeSet<String> = BTreeSet::new();
@@ -546,6 +565,7 @@ pub fn plan_with_canary(input: &PlanInput, canary: &CanaryConfig) -> Plan {
     // file; otherwise fall back to file-level selection.
     let exact_covered_files: BTreeSet<String> = exact_static_hit_files
         .difference(&unmapped_static_files)
+        .filter(|file| !forced_file_level.contains(*file))
         .cloned()
         .collect();
     let mut candidates: BTreeSet<String> = known.clone();

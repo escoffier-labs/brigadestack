@@ -1139,6 +1139,7 @@ fn build_input(args: &PlanArgs) -> Result<PlanInput> {
         dynamic_edges: read_edges(&args.dynamic)?,
         static_edges,
         static_affected_files: affected.affected_files,
+        static_file_level_fallbacks: affected.file_level_fallbacks,
         static_affected_gaps: affected.gaps,
         known_nodeids: known,
         ownership: read_ownership(&args.ownership)?,

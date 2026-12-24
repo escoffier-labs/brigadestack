@@ -1166,6 +1166,7 @@ pub fn plan_blood(request: &BloodPlanRequest) -> Result<BloodPlanReport> {
         dynamic_edges,
         static_edges,
         static_affected_files: blood_static_affected.into_iter().collect(),
+        static_file_level_fallbacks: Vec::new(),
         static_affected_gaps: Vec::new(),
         known_nodeids: known.into_iter().collect(),
         ownership: blood_ownership,

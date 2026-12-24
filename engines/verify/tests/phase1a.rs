@@ -15,6 +15,7 @@ fn sample_input() -> PlanInput {
         }],
         static_edges: vec![],
         static_affected_files: vec!["tests/test_bar.py".into()],
+        static_file_level_fallbacks: vec![],
         static_affected_gaps: vec![],
         known_nodeids: vec![
             "tests/test_foo.py::test_main".into(),
@@ -176,6 +177,7 @@ fn planner_selects_exact_nodeids_with_static_edges_and_excludes_unrelated_siblin
         dynamic_edges: vec![],
         static_edges: parsed.static_edges,
         static_affected_files: parsed.affected_files,
+        static_file_level_fallbacks: parsed.file_level_fallbacks,
         static_affected_gaps: parsed.gaps,
         known_nodeids: vec![
             "tests/test_math.py::test_add".into(),
@@ -379,4 +381,53 @@ fn planner_preserves_language_isolation_and_cli_consumes_per_nodeid_static_edges
         .collect();
     assert_eq!(selected, vec!["tests/calc_test.rs::test_add"]);
     assert!(parsed.get("gaps").is_none());
+}
+
+#[test]
+fn standalone_static_edges_never_cancel_required_file_level_fallback() {
+    use brigade_verify_engine::planner::parse_code_graph_affected;
+
+    // Report requires file-level fallback for tests/test_math.py (truncated).
+    let parsed = parse_code_graph_affected(
+        r#"{
+            "affected_tests": [{"file_path": "tests/test_math.py"}],
+            "static_edges": [{"nodeid": "tests/test_math.py::test_add", "files": ["src/math.py"]}],
+            "truncated": true
+        }"#,
+        "truncated.json",
+    )
+    .unwrap();
+    assert_eq!(
+        parsed.file_level_fallbacks,
+        vec!["tests/test_math.py".to_string()]
+    );
+
+    // Caller also passes a standalone --static-edges entry for one test in the file.
+    let mut static_edges = vec![Edge::new(
+        "tests/test_math.py::test_add",
+        vec!["src/math.py".into()],
+    )];
+    static_edges.extend(parsed.static_edges);
+
+    let p = plan(&PlanInput {
+        changed_files: vec!["src/math.py".into()],
+        static_edges,
+        static_affected_files: parsed.affected_files,
+        static_file_level_fallbacks: parsed.file_level_fallbacks,
+        static_affected_gaps: parsed.gaps,
+        known_nodeids: vec![
+            "tests/test_math.py::test_add".into(),
+            "tests/test_math.py::test_sub".into(),
+        ],
+        ..Default::default()
+    });
+    let ids: Vec<&str> = p.selected.iter().map(|s| s.nodeid.as_str()).collect();
+    assert_eq!(
+        ids,
+        vec![
+            "tests/test_math.py::test_add",
+            "tests/test_math.py::test_sub",
+        ],
+        "standalone static edge must not cancel file-level fallback: {ids:?}"
+    );
 }
