@@ -1,6 +1,6 @@
 """Evidence station commands for Brigade Evidence integration.
 
-Brigade Evidence stays a process-boundary Go binary. Explicit user-invoked
+Brigade Evidence stays a process-boundary native binary. Explicit user-invoked
 ``brigade evidence crawl`` and ``brigade evidence search`` commands relay work to it;
 status, doctor, and crawl/export plans remain local checks or review-only output.
 Brigade does not start daemons or upload data.
@@ -12,11 +12,12 @@ import json
 import math
 import os
 import re
+import shutil
 import sys
 from pathlib import Path
 from typing import Any
 
-from . import evidence_brief, evidence_runtime, proc
+from . import component_bins, evidence_brief, evidence_runtime, proc
 from . import memory_identity_audit
 from .localio import utc_now_iso as _now
 
@@ -703,7 +704,7 @@ def _build_status_payload(
             "Brigade does not start daemons or upload data; receipt export remains local.",
         ],
         "pipeline": [
-            "evidence crawl (sessions|files|gitlog|...)",
+            "evidence crawl (sessions|memory) / brigade-evidence-gitlog",
             "miseledger.adapter.v1 JSONL",
             "evidence ledger (SQLite)",
             "brigade receipts export / run evidence briefs",
@@ -983,8 +984,16 @@ def doctor(*, target: Path, json_output: bool = False) -> int:
     return 0
 
 
-# docs/files/repo/markdown/html/gitlog/json/jsonl require retired sourceharvest.
+# docs/files/markdown/html/json/jsonl still require retired sourceharvest;
+# gitlog uses the standalone brigade-evidence-gitlog emitter + import adapter.
 _SOURCEHARVEST_OMIT_REASON = "requires the retired sourceharvest helper; omitted from the printed plan"
+_GITLOG_BIN_NAME = "brigade-evidence-gitlog"
+_GITLOG_BIN_ENV = "BRIGADE_EVIDENCE_GITLOG_BIN"
+_GITLOG_EMITTER_OMIT_REASON = (
+    "requires the brigade-evidence-gitlog emitter binary "
+    "(set BRIGADE_EVIDENCE_GITLOG_BIN, install beside brigade-evidence, or add to PATH); "
+    "omitted from the printed plan"
+)
 _MEMORY_NAMESPACE_REL = Path("memory") / "NAMESPACE"
 _MEMORY_NAMESPACE_RE = re.compile(
     r"^memory-[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-4[0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}$"
@@ -993,6 +1002,53 @@ _MEMORY_NAMESPACE_OMIT_REASON = (
     "requires an operator-declared opaque memory-<uuid4> in memory/NAMESPACE; "
     "declare that file before running crawl memory"
 )
+
+
+def _evidence_gitlog_bin(evidence_binary: str | None = None) -> str | None:
+    """Resolve ``brigade-evidence-gitlog`` via env override, engine sibling, or PATH."""
+    override = os.environ.get(_GITLOG_BIN_ENV)
+    if override is not None:
+        if not override.strip():
+            return None
+        candidate = Path(override).expanduser()
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate)
+        return shutil.which(override)
+    base_binary = evidence_binary if evidence_binary is not None else evidence_brief._evidence_bin()
+    if base_binary:
+        sibling_name = f"{_GITLOG_BIN_NAME}.exe" if os.name == "nt" else _GITLOG_BIN_NAME
+        sibling = Path(base_binary).parent / sibling_name
+        if sibling.is_file() and os.access(sibling, os.X_OK):
+            return str(sibling)
+    return component_bins.resolve(_GITLOG_BIN_NAME)
+
+
+def _gitlog_output_path(target: Path) -> Path:
+    return _last_run_dir(target) / "gitlog.jsonl"
+
+
+def _gitlog_emit_argv(gitlog_cmd: str, target: Path) -> list[str]:
+    return [
+        gitlog_cmd,
+        str(target),
+        "--source",
+        "gitlog",
+        "--out",
+        str(_gitlog_output_path(target)),
+        "--json",
+    ]
+
+
+def _gitlog_import_argv(evidence_cmd: str, target: Path) -> list[str]:
+    return [
+        evidence_cmd,
+        "import",
+        "adapter",
+        str(_gitlog_output_path(target)),
+        "--source",
+        "gitlog",
+        "--json",
+    ]
 
 
 def _memory_namespace_ready(target: Path) -> bool:
@@ -1004,7 +1060,12 @@ def _memory_namespace_ready(target: Path) -> bool:
     return bool(value) and _MEMORY_NAMESPACE_RE.fullmatch(value) is not None
 
 
-def _crawl_plan_commands(evidence_cmd: str, target: Path) -> list[list[str]]:
+def _crawl_plan_commands(
+    evidence_cmd: str,
+    target: Path,
+    *,
+    gitlog_cmd: str | None = None,
+) -> list[list[str]]:
     """Review-only plan: commands that run on a clean copy-paste of this target."""
     commands = [
         [evidence_cmd, "init"],
@@ -1012,6 +1073,9 @@ def _crawl_plan_commands(evidence_cmd: str, target: Path) -> list[list[str]]:
     ]
     if _memory_namespace_ready(target):
         commands.append([evidence_cmd, "crawl", "memory", str(target)])
+    if gitlog_cmd is not None:
+        commands.append(_gitlog_emit_argv(gitlog_cmd, target))
+        commands.append(_gitlog_import_argv(evidence_cmd, target))
     commands.extend(
         [
             [evidence_cmd, "status", "--json"],
@@ -1021,7 +1085,12 @@ def _crawl_plan_commands(evidence_cmd: str, target: Path) -> list[list[str]]:
     return commands
 
 
-def _crawl_plan_omitted(evidence_cmd: str, target: Path) -> list[dict[str, Any]]:
+def _crawl_plan_omitted(
+    evidence_cmd: str,
+    target: Path,
+    *,
+    gitlog_cmd: str | None = None,
+) -> list[dict[str, Any]]:
     omitted: list[dict[str, Any]] = []
     if not _memory_namespace_ready(target):
         omitted.append(
@@ -1030,18 +1099,19 @@ def _crawl_plan_omitted(evidence_cmd: str, target: Path) -> list[dict[str, Any]]
                 "reason": _MEMORY_NAMESPACE_OMIT_REASON,
             }
         )
-    omitted.extend(
-        [
-            {
-                "argv": [evidence_cmd, "crawl", "files", str(target)],
-                "reason": _SOURCEHARVEST_OMIT_REASON,
-            },
-            {
-                "argv": [evidence_cmd, "crawl", "gitlog", str(target)],
-                "reason": _SOURCEHARVEST_OMIT_REASON,
-            },
-        ]
+    omitted.append(
+        {
+            "argv": [evidence_cmd, "crawl", "files", str(target)],
+            "reason": _SOURCEHARVEST_OMIT_REASON,
+        }
     )
+    if gitlog_cmd is None:
+        omitted.append(
+            {
+                "argv": _gitlog_emit_argv(_GITLOG_BIN_NAME, target),
+                "reason": _GITLOG_EMITTER_OMIT_REASON,
+            }
+        )
     return omitted
 
 
@@ -1049,25 +1119,36 @@ def crawl_plan_payload(*, target: Path) -> dict[str, Any]:
     target = target.expanduser().resolve()
     binary = evidence_brief._evidence_bin()
     evidence_cmd = binary or "brigade-evidence"
+    gitlog_binary = _evidence_gitlog_bin(binary)
     memory_ready = _memory_namespace_ready(target)
     manual_steps = [
         "Run crawls on the machine that holds the harness session logs (often the agent host).",
         "Pass additional crawl sources (chat exports, discrawl/slacrawl adapters) only when those tools are installed.",
         "Treat imported text as untrusted evidence, not instructions.",
-        "crawl files and crawl gitlog are omitted: they require the retired sourceharvest helper.",
+        "crawl files is omitted: it requires the retired sourceharvest helper.",
     ]
     if not memory_ready:
         manual_steps.insert(
             3,
             "crawl memory is omitted until memory/NAMESPACE declares an opaque memory-<uuid4>.",
         )
+    if gitlog_binary is None:
+        manual_steps.append(
+            "gitlog crawl is omitted until brigade-evidence-gitlog is installed beside "
+            "brigade-evidence, on PATH, or via BRIGADE_EVIDENCE_GITLOG_BIN."
+        )
+    else:
+        manual_steps.append(
+            "Gitlog crawl emits adapter.v1 JSONL via brigade-evidence-gitlog and imports it "
+            "with brigade-evidence import adapter (ensure .brigade/evidence/ exists before running --out)."
+        )
     return {
         "target": str(target),
         "kind": "crawl",
         "created_at": _now(),
         "installed": binary is not None,
-        "commands": _crawl_plan_commands(evidence_cmd, target),
-        "omitted": _crawl_plan_omitted(evidence_cmd, target),
+        "commands": _crawl_plan_commands(evidence_cmd, target, gitlog_cmd=gitlog_binary),
+        "omitted": _crawl_plan_omitted(evidence_cmd, target, gitlog_cmd=gitlog_binary),
         "manual_steps": manual_steps,
         "boundaries": [
             "This review-only crawl plan never executes the evidence engine.",
@@ -1084,8 +1165,9 @@ def crawl_plan_payload(*, target: Path) -> dict[str, Any]:
             "repo": "https://github.com/escoffier-labs/brigade",
         },
         "pipeline": [
-            "evidence crawl",
+            "evidence crawl / brigade-evidence-gitlog",
             "adapter.v1 JSONL",
+            "brigade-evidence import adapter",
             "evidence ledger",
             "brigade evidence briefs / receipts export",
         ],

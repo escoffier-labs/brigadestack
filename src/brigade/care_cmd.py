@@ -214,6 +214,9 @@ MEMORY_JOB_ENTRIES: tuple[CareEntry, ...] = (
         runbook_id="memory-refresh",
         requires_existing_runbook=True,
     ),
+    # Kept active across the Rust evidence-engine cutover (see
+    # docs/runbooks/evidence-ledger-rust-cutover.md); operator runbooks follow
+    # ``brigade evidence crawl plan`` (brigade-evidence-gitlog + import adapter).
     CareEntry(
         entry_id="evidence-crawl",
         schedule="0 8 * * *",

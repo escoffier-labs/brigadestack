@@ -200,10 +200,11 @@ Notes and boundaries:
   deduplicated `tags: ["gitlog"]` (instead of legacy `["gitlog", "gitlog"]`),
   and `raw.hash` uses length-prefixed framing. Item IDs, collection IDs, and
   `import adapter` deduplication semantics remain compatible.
-- **Follow-ups (after S2/S4):** Updating `brigade evidence crawl plan` and
-  operator `evidence-crawl` care-job runbooks to reference
-  `brigade-evidence-gitlog | brigade-evidence import adapter` is intentionally
-  deferred until Rust `import adapter` (S2) and maintenance (S4) land.
+- **Crawl-plan and care-job wiring (S4b):** `brigade evidence crawl plan` now
+  emits the `brigade-evidence-gitlog` + `brigade-evidence import adapter` steps
+  when `brigade-evidence-gitlog` is resolved (via `BRIGADE_EVIDENCE_GITLOG_BIN`,
+  sibling of `brigade-evidence`, or `PATH`) and omits them cleanly when missing.
+  The `evidence-crawl` scheduled care job stays active throughout cutover.
 - **Session-history boundary:** Future session-history ingestion into Rust
   `engines/evidence` remains strictly **`adapter.v1` JSONL only**; vendor
   session parsers stay outside the Rust evidence engine.

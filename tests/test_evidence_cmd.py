@@ -213,10 +213,13 @@ def test_crawl_plan_is_review_only(tmp_path):
     assert "brigade-evidence crawl sessions" in rendered
 
 
-def test_crawl_plan_omits_memory_without_namespace_and_sourceharvest(tmp_path):
+def test_crawl_plan_omits_memory_without_namespace_and_sourceharvest(tmp_path, monkeypatch):
+    monkeypatch.setattr(evidence_cmd.evidence_brief, "_evidence_bin", lambda: None)
+    monkeypatch.setenv("BRIGADE_EVIDENCE_GITLOG_BIN", "")
     payload = evidence_cmd.crawl_plan_payload(target=tmp_path)
     commands = payload["commands"]
     target = str(tmp_path.resolve())
+    gitlog_out = str(tmp_path.resolve() / ".brigade" / "evidence" / "gitlog.jsonl")
 
     assert ["brigade-evidence", "init"] in commands
     assert ["brigade-evidence", "crawl", "sessions"] in commands
@@ -228,15 +231,129 @@ def test_crawl_plan_omits_memory_without_namespace_and_sourceharvest(tmp_path):
         assert command[1:3] != ["crawl", "memory"]
         assert command[1:3] != ["crawl", "files"]
         assert command[1:3] != ["crawl", "gitlog"]
+        assert command[1:3] != ["import", "adapter"]
 
     omitted = {tuple(row["argv"]): row["reason"] for row in payload["omitted"]}
     assert "memory/NAMESPACE" in omitted[("brigade-evidence", "crawl", "memory", target)]
     assert "retired sourceharvest" in omitted[("brigade-evidence", "crawl", "files", target)]
-    assert "retired sourceharvest" in omitted[("brigade-evidence", "crawl", "gitlog", target)]
+    gitlog_key = ("brigade-evidence-gitlog", target, "--source", "gitlog", "--out", gitlog_out, "--json")
+    assert "brigade-evidence-gitlog" in omitted[gitlog_key]
+    assert "sourceharvest" not in omitted[gitlog_key]
+    assert ("brigade-evidence", "crawl", "gitlog", target) not in omitted
     rendered = evidence_cmd._render_plan_md(payload)
     assert "Omitted" in rendered
     assert "memory/NAMESPACE" in rendered
     assert "retired sourceharvest" in rendered
+    assert "brigade-evidence-gitlog" in rendered
+
+
+def _make_stub_executable(path: Path) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    path.chmod(0o755)
+    return path
+
+
+def test_crawl_plan_includes_gitlog_emitter_and_import_adapter_from_env_override(tmp_path, monkeypatch):
+    evidence_bin = _make_stub_executable(tmp_path / "engine" / "brigade-evidence")
+    gitlog_bin = _make_stub_executable(tmp_path / "override" / "brigade-evidence-gitlog")
+    monkeypatch.setattr(evidence_cmd.evidence_brief, "_evidence_bin", lambda: str(evidence_bin))
+    monkeypatch.setenv("BRIGADE_EVIDENCE_GITLOG_BIN", str(gitlog_bin))
+
+    workspace = tmp_path / "repo"
+    workspace.mkdir()
+    payload = evidence_cmd.crawl_plan_payload(target=workspace)
+    target = str(workspace.resolve())
+    gitlog_out = str(workspace.resolve() / ".brigade" / "evidence" / "gitlog.jsonl")
+    emit_cmd = [str(gitlog_bin), target, "--source", "gitlog", "--out", gitlog_out, "--json"]
+    import_cmd = [str(evidence_bin), "import", "adapter", gitlog_out, "--source", "gitlog", "--json"]
+
+    commands = payload["commands"]
+    assert emit_cmd in commands
+    assert import_cmd in commands
+    assert commands.index(emit_cmd) + 1 == commands.index(import_cmd)
+    assert commands.index(import_cmd) < commands.index([str(evidence_bin), "status", "--json"])
+
+    omitted_argv = [tuple(row["argv"]) for row in payload["omitted"]]
+    assert (str(evidence_bin), "crawl", "files", target) in omitted_argv
+    assert all(Path(argv[0]).name != "brigade-evidence-gitlog" for argv in omitted_argv)
+    assert set(payload.keys()) == {
+        "target",
+        "kind",
+        "created_at",
+        "installed",
+        "commands",
+        "omitted",
+        "manual_steps",
+        "boundaries",
+        "next_commands",
+        "docs",
+        "pipeline",
+    }
+
+
+def test_crawl_plan_resolves_gitlog_emitter_as_sibling_of_evidence_bin(tmp_path, monkeypatch):
+    bin_dir = tmp_path / "bin"
+    evidence_bin = _make_stub_executable(bin_dir / "brigade-evidence")
+    gitlog_bin = _make_stub_executable(bin_dir / "brigade-evidence-gitlog")
+    monkeypatch.delenv("BRIGADE_EVIDENCE_GITLOG_BIN", raising=False)
+    monkeypatch.setenv("BRIGADE_EVIDENCE_BIN", str(evidence_bin))
+    monkeypatch.setenv("PATH", "")
+
+    workspace = tmp_path / "repo"
+    workspace.mkdir()
+    payload = evidence_cmd.crawl_plan_payload(target=workspace)
+    target = str(workspace.resolve())
+    gitlog_out = str(workspace.resolve() / ".brigade" / "evidence" / "gitlog.jsonl")
+
+    assert [str(gitlog_bin), target, "--source", "gitlog", "--out", gitlog_out, "--json"] in payload["commands"]
+    assert [str(evidence_bin), "import", "adapter", gitlog_out, "--source", "gitlog", "--json"] in payload["commands"]
+
+
+def test_crawl_plan_resolves_gitlog_emitter_from_path(tmp_path, monkeypatch):
+    evidence_bin = _make_stub_executable(tmp_path / "engine" / "brigade-evidence")
+    path_dir = tmp_path / "pathbin"
+    gitlog_bin = _make_stub_executable(path_dir / "brigade-evidence-gitlog")
+    monkeypatch.delenv("BRIGADE_EVIDENCE_GITLOG_BIN", raising=False)
+    monkeypatch.setattr(evidence_cmd.evidence_brief, "_evidence_bin", lambda: str(evidence_bin))
+    monkeypatch.setenv("PATH", str(path_dir))
+
+    workspace = tmp_path / "repo"
+    workspace.mkdir()
+    payload = evidence_cmd.crawl_plan_payload(target=workspace)
+    target = str(workspace.resolve())
+    gitlog_out = str(workspace.resolve() / ".brigade" / "evidence" / "gitlog.jsonl")
+
+    assert [str(gitlog_bin), target, "--source", "gitlog", "--out", gitlog_out, "--json"] in payload["commands"]
+    assert [str(evidence_bin), "import", "adapter", gitlog_out, "--source", "gitlog", "--json"] in payload["commands"]
+
+
+@pytest.mark.parametrize("override_value", ["", "nonexistent-gitlog-binary"])
+def test_crawl_plan_gitlog_override_fails_closed(tmp_path, monkeypatch, override_value):
+    bin_dir = tmp_path / "bin"
+    evidence_bin = _make_stub_executable(bin_dir / "brigade-evidence")
+    _make_stub_executable(bin_dir / "brigade-evidence-gitlog")
+    monkeypatch.setattr(evidence_cmd.evidence_brief, "_evidence_bin", lambda: str(evidence_bin))
+    monkeypatch.setenv("BRIGADE_EVIDENCE_GITLOG_BIN", override_value)
+
+    workspace = tmp_path / "repo"
+    workspace.mkdir()
+    payload = evidence_cmd.crawl_plan_payload(target=workspace)
+    target = str(workspace.resolve())
+    gitlog_out = str(workspace.resolve() / ".brigade" / "evidence" / "gitlog.jsonl")
+
+    assert all(cmd[1:3] != ["import", "adapter"] for cmd in payload["commands"])
+    assert all(Path(cmd[0]).name != "brigade-evidence-gitlog" for cmd in payload["commands"])
+    omitted = {tuple(row["argv"]): row["reason"] for row in payload["omitted"]}
+    gitlog_key = ("brigade-evidence-gitlog", target, "--source", "gitlog", "--out", gitlog_out, "--json")
+    assert gitlog_key in omitted
+    assert "BRIGADE_EVIDENCE_GITLOG_BIN" in omitted[gitlog_key]
+
+
+def test_evidence_docstring_drops_stale_go_binary_label():
+    doc = evidence_cmd.__doc__ or ""
+    assert "process-boundary Go binary" not in doc
+    assert "process-boundary native binary" in doc
 
 
 def test_crawl_plan_prints_memory_when_namespace_is_declared(tmp_path):
@@ -254,6 +371,7 @@ def test_crawl_plan_printed_commands_exec_on_bundled_engine(tmp_path, monkeypatc
     """Each printed argv must run on the in-tree engine at engines/evidence-ledger/bin/."""
     binary = _bundled_evidence()
     monkeypatch.setenv("BRIGADE_EVIDENCE_BIN", str(binary))
+    monkeypatch.setenv("BRIGADE_EVIDENCE_GITLOG_BIN", "")
     monkeypatch.setattr(evidence_cmd.evidence_brief, "_evidence_bin", lambda: str(binary))
     workspace = tmp_path / "ws"
     workspace.mkdir()
@@ -266,6 +384,7 @@ def test_crawl_plan_printed_commands_exec_on_bundled_engine(tmp_path, monkeypatc
 
 def test_crawl_plan_memory_command_execs_when_namespace_declared(tmp_path, monkeypatch):
     binary = _bundled_evidence()
+    monkeypatch.setenv("BRIGADE_EVIDENCE_GITLOG_BIN", "")
     monkeypatch.setattr(evidence_cmd.evidence_brief, "_evidence_bin", lambda: str(binary))
     workspace = tmp_path / "ws"
     namespace = workspace / "memory" / "NAMESPACE"
