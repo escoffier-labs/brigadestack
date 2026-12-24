@@ -106,13 +106,21 @@ def _write_private_json(path: Path, payload: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     text = json.dumps(payload, indent=2) + "\n"
     if os.name == "posix":
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            fd = os.open(path, flags, 0o600)
+        except OSError as exc:
+            raise RehearsalError(f"refusing to write report {path}: {exc}") from exc
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                if hasattr(os, "fchmod"):
+                    os.fchmod(fh.fileno(), 0o600)
                 fh.write(text)
-        finally:
-            _restrict_file_permissions(path)
+        except OSError as exc:
+            raise RehearsalError(f"failed to write report {path}: {exc}") from exc
     else:
+        if path.is_symlink():
+            raise RehearsalError(f"refusing to write report to symlink: {path}")
         path.write_text(text, encoding="utf-8")
 
 
@@ -122,11 +130,23 @@ def _paths_refer_to_same_file(first: Path, second: Path) -> bool:
     if first_resolved == second_resolved:
         return True
     try:
-        return first_resolved.exists() and second_resolved.exists() and os.path.samefile(
-            first_resolved, second_resolved
+        return (
+            first_resolved.exists()
+            and second_resolved.exists()
+            and os.path.samefile(first_resolved, second_resolved)
         )
     except OSError:
         return False
+
+
+def _sqlite_sidecars(db_path: Path) -> tuple[Path, ...]:
+    return tuple(Path(f"{db_path}{suffix}") for suffix in ("-wal", "-shm", "-journal"))
+
+
+def _path_overlaps_source(source_db: Path, candidate: Path) -> bool:
+    if _paths_refer_to_same_file(source_db, candidate):
+        return True
+    return any(_paths_refer_to_same_file(sidecar, candidate) for sidecar in _sqlite_sidecars(source_db))
 
 
 def _sqlite_ro_uri(path: Path) -> str:
@@ -176,14 +196,17 @@ def create_sqlite_backup(
     (handles WAL archives safely without mutating the source). ``vacuum-into``
     executes ``VACUUM INTO`` over a read-only URI connection when supported.
     """
-    if _paths_refer_to_same_file(source_db, dest_db):
+    if _path_overlaps_source(source_db, dest_db):
         raise RehearsalError(
-            f"backup destination must not be the same file as source archive: {dest_db}"
+            f"backup destination must not overlap source archive or its sidecars: {dest_db}"
         )
     dest_db.parent.mkdir(parents=True, exist_ok=True)
     _restrict_dir_permissions(dest_db.parent)
     if dest_db.exists():
         dest_db.unlink()
+    for stale_sidecar in _sqlite_sidecars(dest_db):
+        if stale_sidecar.exists():
+            stale_sidecar.unlink()
 
     uri = _sqlite_ro_uri(source_db)
     src_conn: sqlite3.Connection | None = None
@@ -222,8 +245,7 @@ def create_sqlite_backup(
     finally:
         clean_conn.close()
 
-    for suffix in ("-wal", "-shm"):
-        sidecar = Path(f"{dest_db}{suffix}")
+    for sidecar in _sqlite_sidecars(dest_db):
         if sidecar.exists():
             sidecar.unlink()
     _restrict_file_permissions(dest_db)
@@ -256,7 +278,7 @@ def inspect_archive_db(db_path: Path) -> dict[str, Any]:
         existing_tables = {
             row[0]
             for row in conn.execute(
-                "SELECT name FROM sqlite_master WHERE type IN ('table', 'view')"
+                "SELECT name FROM sqlite_master WHERE type = 'table'"
             ).fetchall()
         }
         missing_tables = [t for t in REQUIRED_TABLES if t not in existing_tables]
@@ -369,7 +391,7 @@ def _isolated_env(home_dir: Path) -> dict[str, str]:
         "LC_ALL": "C.UTF-8",
     }
     if os.name == "nt":
-        for key in ("SYSTEMROOT", "COMSPEC", "PATHEXT", "WINDIR"):
+        for key in ("SYSTEMROOT", "COMSPEC", "PATHEXT", "WINDIR", "TEMP", "TMP"):
             if key in os.environ:
                 env[key] = os.environ[key]
     return env
@@ -390,6 +412,7 @@ def _run_json_command(
             env=_isolated_env(home_dir),
             capture_output=True,
             text=True,
+            encoding="utf-8",
             timeout=timeout_secs,
             check=False,
         )
@@ -582,6 +605,12 @@ def run_rehearsal(
 
         go_home = active_work_dir / "home-go"
         rust_home = active_work_dir / "home-rust"
+        for isolated_home in (go_home, rust_home):
+            isolated_db = isolated_home / ".local" / "share" / "brigade" / "evidence" / "evidence.db"
+            if _path_overlaps_source(resolved_source, isolated_db):
+                raise RehearsalError(
+                    f"isolated home archive path overlaps source archive: {isolated_db}"
+                )
         _prepare_isolated_home(go_home, backup_db)
         rust_db = _prepare_isolated_home(rust_home, backup_db)
         rust_sha_before = _sha256_file(rust_db)
@@ -623,18 +652,26 @@ def run_rehearsal(
         go_stats_norm = normalize_payload(go_stats, home_dir=go_home, normalize_db_size=True)
         rust_stats_norm = normalize_payload(rust_stats, home_dir=rust_home, normalize_db_size=True)
         stats_diffs = _diff_json(go_stats_norm, rust_stats_norm)
+        go_timed_out = isinstance(go_stats, dict) and bool(go_stats.get("timed_out"))
+        rust_timed_out = isinstance(rust_stats, dict) and bool(rust_stats.get("timed_out"))
         comparisons["stats"] = {
-            "matched": not stats_diffs,
+            "matched": (not stats_diffs) and (not go_timed_out) and (not rust_timed_out),
+            "go_timed_out": go_timed_out,
+            "rust_timed_out": rust_timed_out,
             "go_db_size_bytes": go_stats.get("db_size_bytes") if isinstance(go_stats, dict) else None,
             "rust_db_size_bytes": (
                 rust_stats.get("db_size_bytes") if isinstance(rust_stats, dict) else None
             ),
             "diffs": stats_diffs[:25],
         }
+        if go_timed_out or rust_timed_out:
+            report["errors"].append(
+                f"stats --json timed out (go_timed_out={go_timed_out}, rust_timed_out={rust_timed_out})"
+            )
         if stats_diffs:
             report["errors"].append(f"stats --json mismatch ({len(stats_diffs)} diffs)")
 
-        # 3) search <query> --json (always run at least one sentinel query)
+        # 3) search --json -- <query> (always run at least one sentinel query)
         active_queries = list(queries) if queries else select_representative_queries(backup_db)
         if not active_queries:
             active_queries = ["evidence"]
@@ -642,14 +679,14 @@ def run_rehearsal(
         for query in active_queries:
             go_search, _ = _run_json_command(
                 resolved_go,
-                ["search", query, "--json"],
+                ["search", "--json", "--", query],
                 home_dir=go_home,
                 timeout_secs=timeout_secs,
                 label=f"Go search({query!r})",
             )
             rust_search, _ = _run_json_command(
                 resolved_rust,
-                ["search", query, "--json"],
+                ["search", "--json", "--", query],
                 home_dir=rust_home,
                 timeout_secs=timeout_secs,
                 label=f"Rust search({query!r})",
@@ -757,8 +794,8 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
-    if args.report is not None and _paths_refer_to_same_file(args.source_db, args.report):
-        msg = f"--report path must not point to --source-db: {args.report}"
+    if args.report is not None and _path_overlaps_source(args.source_db, args.report):
+        msg = f"--report path must not overlap --source-db or its sidecars: {args.report}"
         if args.json:
             print(
                 json.dumps(
@@ -787,13 +824,16 @@ def main(argv: list[str] | None = None) -> int:
             dry_run=args.dry_run,
         )
     except RehearsalError as exc:
-        err_report = {
+        err_report: dict[str, Any] = {
             "schema": "brigade.evidence.cutover-rehearsal.v1",
             "ok": False,
             "errors": [str(exc)],
         }
         if args.report is not None:
-            _write_private_json(args.report, err_report)
+            try:
+                _write_private_json(args.report, err_report)
+            except RehearsalError as report_exc:
+                err_report["errors"].append(str(report_exc))
         if args.json:
             print(json.dumps(err_report, indent=2))
         else:
@@ -801,7 +841,11 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     if args.report is not None:
-        _write_private_json(args.report, report)
+        try:
+            _write_private_json(args.report, report)
+        except RehearsalError as exc:
+            print(f"rehearsal failed: {exc}", file=sys.stderr)
+            return 1
 
     if args.json:
         print(json.dumps(report, indent=2))

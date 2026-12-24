@@ -12,10 +12,12 @@
 //!   internal hash inputs are not present in this repository.
 
 use std::env;
-use std::fs::File;
+use std::fs::{self, OpenOptions};
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -181,7 +183,7 @@ fn usage() -> &'static str {
      \n\
      Options:\n\
        --source KIND      Source kind and name (default: gitlog)\n\
-       --collection ID    Collection external_id and name (default: repo:<basename>)\n\
+       --collection ID    Collection external_id and name (default: <source>:<basename>)\n\
        --limit N          Maximum number of commits to emit\n\
        --since DATE       Pass --since=<DATE> to git log\n\
        --rev RANGE        Optional git revision or range (default: HEAD)\n\
@@ -308,30 +310,44 @@ where
     })
 }
 
+#[cfg(any(windows, test))]
+fn strip_windows_verbatim_prefix(raw: &str) -> String {
+    if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else {
+        raw.strip_prefix(r"\\?\").unwrap_or(raw).to_string()
+    }
+}
+
 fn canonical_repo_path(repo: &Path) -> Result<String, String> {
     let canonical = std::fs::canonicalize(repo)
         .map_err(|err| format!("failed to resolve repo path {}: {err}", repo.display()))?;
     let raw = canonical.to_string_lossy().into_owned();
-    // Avoid Windows verbatim prefix (`\\?\`) so emitted paths stay clean and portable.
+    // Avoid Windows verbatim prefix (`\\?\` / `\\?\UNC\`) so emitted paths stay clean and portable.
     #[cfg(windows)]
-    let cleaned = raw.strip_prefix(r"\\?\").unwrap_or(&raw).to_string();
+    let cleaned = strip_windows_verbatim_prefix(&raw);
     #[cfg(not(windows))]
     let cleaned = raw;
     Ok(cleaned)
 }
 
-fn default_collection_id(repo_path: &str) -> String {
+fn default_collection_id(source_kind: &str, repo_path: &str) -> String {
     let base = Path::new(repo_path)
         .file_name()
         .and_then(|s| s.to_str())
         .map(str::trim)
         .filter(|s| !s.is_empty() && *s != ".")
         .unwrap_or("local");
-    format!("repo:{base}")
+    format!("{source_kind}:{base}")
 }
 
-fn sha256_hex(input: &[u8]) -> String {
-    let digest = Sha256::digest(input);
+fn update_len_prefixed(hasher: &mut Sha256, bytes: &[u8]) {
+    hasher.update((bytes.len() as u64).to_be_bytes());
+    hasher.update(bytes);
+}
+
+fn finalize_hex(hasher: Sha256) -> String {
+    let digest = hasher.finalize();
     let mut out = String::with_capacity(digest.len() * 2);
     for b in digest {
         use std::fmt::Write as _;
@@ -376,6 +392,7 @@ fn normalize_commit_text(raw_body: &str) -> String {
 
 fn verify_git_repo(repo: &Path) -> Result<(), String> {
     let output = Command::new("git")
+        .env("GIT_OPTIONAL_LOCKS", "0")
         .arg("-C")
         .arg(repo)
         .args(["rev-parse", "--git-dir"])
@@ -394,12 +411,24 @@ fn verify_git_repo(repo: &Path) -> Result<(), String> {
 
 fn has_head_commit(repo: &Path) -> Result<bool, String> {
     let output = Command::new("git")
+        .env("GIT_OPTIONAL_LOCKS", "0")
         .arg("-C")
         .arg(repo)
         .args(["rev-parse", "--verify", "--quiet", "HEAD"])
         .output()
         .map_err(|err| format!("failed to run git rev-parse --verify: {err}"))?;
-    Ok(output.status.success())
+    match output.status.code() {
+        Some(0) => Ok(true),
+        Some(1) => Ok(false),
+        other => {
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            Err(if stderr.is_empty() {
+                format!("git rev-parse --verify HEAD failed with exit code {other:?}")
+            } else {
+                format!("git rev-parse --verify HEAD failed: {stderr}")
+            })
+        }
+    }
 }
 
 fn read_git_log(
@@ -423,24 +452,35 @@ fn read_git_log(
     }
 
     let mut cmd = Command::new("git");
-    cmd.arg("-C").arg(repo).args([
-        "-c",
-        "core.quotepath=false",
-        "-c",
-        "log.showSignature=false",
-        "-c",
-        "i18n.logOutputEncoding=UTF-8",
-        "log",
-        "--no-show-signature",
-        "--encoding=UTF-8",
-        "--diff-merges=first-parent",
-        "--root",
-        "--name-status",
-        "--find-renames",
-        "--find-copies",
-        "-z",
-        "--format=%x1e%H%x00%an%x00%ae%x00%aI%x00%cn%x00%ce%x00%cI%x00%P%x00%B",
-    ]);
+    cmd.env("GIT_OPTIONAL_LOCKS", "0")
+        .arg("-C")
+        .arg(repo)
+        .args([
+            "-c",
+            "core.quotepath=false",
+            "-c",
+            "log.showSignature=false",
+            "-c",
+            "i18n.logOutputEncoding=UTF-8",
+            "-c",
+            "color.ui=false",
+            "-c",
+            "color.diff=false",
+            "-c",
+            "diff.renameLimit=1000",
+            "log",
+            "--no-color",
+            "--no-mailmap",
+            "--no-show-signature",
+            "--encoding=UTF-8",
+            "--diff-merges=first-parent",
+            "--root",
+            "--name-status",
+            "--find-renames",
+            "--find-copies",
+            "-z",
+            "--format=%x1e%H%x00%an%x00%ae%x00%aI%x00%cn%x00%ce%x00%cI%x00%P%x00%B",
+        ]);
     if let Some(n) = limit {
         cmd.arg("-n").arg(n.to_string());
     }
@@ -651,36 +691,36 @@ fn build_record(
         });
     }
 
-    // Deterministic canonical raw commit fingerprint for raw.hash.
-    let mut raw_payload = String::new();
-    raw_payload.push_str(&commit.sha);
-    raw_payload.push('\n');
-    raw_payload.push_str(&commit.author_name);
-    raw_payload.push('\n');
-    raw_payload.push_str(&commit.author_email);
-    raw_payload.push('\n');
-    raw_payload.push_str(&created_at);
-    raw_payload.push('\n');
-    raw_payload.push_str(&commit.committer_name);
-    raw_payload.push('\n');
-    raw_payload.push_str(&commit.committer_email);
-    raw_payload.push('\n');
-    raw_payload.push_str(&normalize_iso_date(&commit.committer_date));
-    raw_payload.push('\n');
-    raw_payload.push_str(&commit.parents.join(" "));
-    raw_payload.push('\n');
-    raw_payload.push_str(&text);
-    for f in &commit.changed_files {
-        raw_payload.push('\n');
-        raw_payload.push_str(&f.status);
-        raw_payload.push('\t');
-        if let Some(old) = &f.old_path {
-            raw_payload.push_str(old);
-            raw_payload.push('\t');
-        }
-        raw_payload.push_str(&f.path);
+    // Deterministic length-prefixed canonical raw commit fingerprint for raw.hash.
+    let mut raw_hasher = Sha256::new();
+    update_len_prefixed(&mut raw_hasher, commit.sha.as_bytes());
+    update_len_prefixed(&mut raw_hasher, commit.author_name.as_bytes());
+    update_len_prefixed(&mut raw_hasher, commit.author_email.as_bytes());
+    update_len_prefixed(&mut raw_hasher, created_at.as_bytes());
+    update_len_prefixed(&mut raw_hasher, commit.committer_name.as_bytes());
+    update_len_prefixed(&mut raw_hasher, commit.committer_email.as_bytes());
+    let committer_date = normalize_iso_date(&commit.committer_date);
+    update_len_prefixed(&mut raw_hasher, committer_date.as_bytes());
+    raw_hasher.update((commit.parents.len() as u64).to_be_bytes());
+    for parent in &commit.parents {
+        update_len_prefixed(&mut raw_hasher, parent.as_bytes());
     }
-    let raw_hash = format!("sha256:{}", sha256_hex(raw_payload.as_bytes()));
+    update_len_prefixed(&mut raw_hasher, text.as_bytes());
+    raw_hasher.update((commit.changed_files.len() as u64).to_be_bytes());
+    for f in &commit.changed_files {
+        update_len_prefixed(&mut raw_hasher, f.status.as_bytes());
+        update_len_prefixed(
+            &mut raw_hasher,
+            f.old_path.as_deref().unwrap_or("").as_bytes(),
+        );
+        update_len_prefixed(&mut raw_hasher, f.path.as_bytes());
+    }
+    let raw_hash = format!("sha256:{}", finalize_hex(raw_hasher));
+
+    let mut tags = vec![source_kind.to_string()];
+    if source_kind != DEFAULT_SOURCE_KIND {
+        tags.push(DEFAULT_SOURCE_KIND.to_string());
+    }
 
     AdapterRecord {
         schema: ADAPTER_SCHEMA_V1,
@@ -704,7 +744,7 @@ fn build_record(
             updated_at: String::new(),
             text,
             summary: None,
-            tags: vec![source_kind.to_string(), DEFAULT_SOURCE_KIND.to_string()],
+            tags,
             metadata: ItemMetadata {
                 changed_files: changed_files_json,
                 commit: commit.sha.clone(),
@@ -747,6 +787,91 @@ fn write_records<W: Write>(
     Ok(total_files)
 }
 
+static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn write_records_atomic(
+    dest: &Path,
+    commits: &[CommitEntry],
+    source_kind: &str,
+    collection_id: &str,
+    repo_path: &str,
+) -> Result<usize, String> {
+    if let Ok(meta) = fs::symlink_metadata(dest) {
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "refusing to overwrite symlink output path: {}",
+                dest.display()
+            ));
+        }
+    }
+
+    let parent = match dest.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let pid = std::process::id();
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp_name = format!(".brigade-evidence-gitlog.{pid}.{nanos}.{seq}.tmp");
+    let tmp_path = parent.join(tmp_name);
+
+    let mut open_opts = OpenOptions::new();
+    open_opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        open_opts.mode(0o600);
+    }
+
+    let file = open_opts.open(&tmp_path).map_err(|err| {
+        format!(
+            "failed to create temp output file {}: {err}",
+            tmp_path.display()
+        )
+    })?;
+
+    let write_res = (|| -> Result<usize, String> {
+        let mut handle = BufWriter::new(file);
+        let total = write_records(&mut handle, commits, source_kind, collection_id, repo_path)?;
+        let inner = handle
+            .into_inner()
+            .map_err(|err| format!("failed to flush temp output file: {err}"))?;
+        inner
+            .sync_all()
+            .map_err(|err| format!("failed to sync temp output file: {err}"))?;
+        Ok(total)
+    })();
+
+    let total = match write_res {
+        Ok(n) => n,
+        Err(err) => {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err);
+        }
+    };
+
+    #[cfg(windows)]
+    if dest.exists() {
+        fs::remove_file(dest).map_err(|err| {
+            let _ = fs::remove_file(&tmp_path);
+            format!("failed to replace output file {}: {err}", dest.display())
+        })?;
+    }
+
+    if let Err(err) = fs::rename(&tmp_path, dest) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!(
+            "failed to finalize output file {}: {err}",
+            dest.display()
+        ));
+    }
+
+    Ok(total)
+}
+
 fn run() -> Result<(), String> {
     let cli = parse_args(env::args().skip(1))?;
     if cli.help {
@@ -760,7 +885,7 @@ fn run() -> Result<(), String> {
 
     let collection_id = cli
         .collection
-        .unwrap_or_else(|| default_collection_id(&repo_abs));
+        .unwrap_or_else(|| default_collection_id(&cli.source, &repo_abs));
 
     let commits = read_git_log(
         repo_path,
@@ -781,11 +906,8 @@ fn run() -> Result<(), String> {
             &repo_abs,
         )?
     } else {
-        let file = File::create(&cli.out)
-            .map_err(|err| format!("failed to create output file {}: {err}", cli.out))?;
-        let mut handle = BufWriter::new(file);
-        write_records(
-            &mut handle,
+        write_records_atomic(
+            Path::new(&cli.out),
             &commits,
             &cli.source,
             &collection_id,
@@ -821,5 +943,78 @@ fn main() -> ExitCode {
             eprintln!("brigade-evidence-gitlog: {err}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strip_windows_verbatim_prefix_handles_drive_and_unc() {
+        assert_eq!(
+            strip_windows_verbatim_prefix(r"\\?\C:\Users\dev\repo"),
+            r"C:\Users\dev\repo"
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(r"\\?\UNC\server\share\repo"),
+            r"\\server\share\repo"
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix("/home/dev/repo"),
+            "/home/dev/repo"
+        );
+    }
+
+    #[test]
+    fn default_collection_id_uses_source_kind_prefix() {
+        assert_eq!(
+            default_collection_id("gitlog", "/tmp/my-repo"),
+            "gitlog:my-repo"
+        );
+        assert_eq!(
+            default_collection_id("custom", "/tmp/my-repo"),
+            "custom:my-repo"
+        );
+    }
+
+    #[test]
+    fn normalize_iso_date_normalizes_z_suffix() {
+        assert_eq!(
+            normalize_iso_date("2026-01-02T00:00:00Z"),
+            "2026-01-02T00:00:00+00:00"
+        );
+        assert_eq!(
+            normalize_iso_date("2026-01-02T00:00:00+00:00"),
+            "2026-01-02T00:00:00+00:00"
+        );
+    }
+
+    #[test]
+    fn raw_hash_avoids_delimiter_collision_between_text_and_changed_files() {
+        let base_a = CommitEntry {
+            sha: "a".repeat(40),
+            author_name: "Test".into(),
+            author_email: "test@example.com".into(),
+            author_date: "2026-01-02T00:00:00Z".into(),
+            committer_name: "Test".into(),
+            committer_email: "test@example.com".into(),
+            committer_date: "2026-01-02T00:00:00Z".into(),
+            parents: vec![],
+            raw_body: "foo\nM\tbar.txt".into(),
+            changed_files: vec![],
+        };
+        let base_b = CommitEntry {
+            raw_body: "foo".into(),
+            changed_files: vec![ChangedFile {
+                status: "M".into(),
+                path: "bar.txt".into(),
+                old_path: None,
+            }],
+            ..base_a.clone()
+        };
+        let rec_a = build_record(&base_a, 1, "gitlog", "gitlog:r", "/repo");
+        let rec_b = build_record(&base_b, 1, "gitlog", "gitlog:r", "/repo");
+        assert_ne!(rec_a.raw.hash, rec_b.raw.hash);
     }
 }

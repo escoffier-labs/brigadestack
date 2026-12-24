@@ -50,13 +50,14 @@ python3 engines/evidence/scripts/evidence_cutover_rehearsal.py \
   --dry-run --json
 
 # 2) Run full non-destructive backup, integrity check, and Go-vs-Rust parity check
+REPORT_DIR="$(mktemp -d)" && chmod 700 "$REPORT_DIR"
 python3 engines/evidence/scripts/evidence_cutover_rehearsal.py \
   --source-db ~/.local/share/miseledger/miseledger.db \
   --go-bin /path/to/go/brigade-evidence \
   --rust-bin target/debug/brigade-evidence \
   --backup-method vacuum-into \
   --keep-backup \
-  --report /tmp/evidence-rehearsal-report.json
+  --report "$REPORT_DIR/evidence-rehearsal-report.json"
 ```
 
 What the script checks (failing closed on any error or mismatch):
@@ -133,6 +134,7 @@ When moving the archive at cutover (after pausing writers and taking a verified
 
 ```bash
 mkdir -p ~/.local/share/brigade/evidence
+chmod 700 ~/.local/share/brigade/evidence
 cp -p "$BACKUP_DIR/evidence.backup.db" ~/.local/share/brigade/evidence/evidence.db
 chmod 600 ~/.local/share/brigade/evidence/evidence.db
 # Keep the legacy file intact (read-only backup) until the 7-day checkpoint passes.
@@ -165,30 +167,39 @@ deterministic `adapter.v1` JSONL records (newest-first, 1-based ordinal):
 cargo build --locked -p brigade-evidence --bin brigade-evidence-gitlog
 
 # Emit deterministic adapter.v1 JSONL to stdout and pipe to import adapter
+# Default --collection is <source>:<basename> (e.g. gitlog:myrepo), matching
+# Go crawl gitlog / crawl repo collection IDs for already_known deduplication.
 target/debug/brigade-evidence-gitlog /path/to/repo \
   --source gitlog \
-  --collection repo:myrepo \
+  --collection gitlog:myrepo \
   --out - \
 | brigade-evidence import adapter - --source gitlog --json
 
-# Or write to a file with a JSON summary on stdout
+# Or write atomically (0600) to a private file with a JSON summary on stdout
+OUT_DIR="$(mktemp -d)" && chmod 700 "$OUT_DIR"
 target/debug/brigade-evidence-gitlog /path/to/repo \
-  --collection repo:myrepo \
+  --collection gitlog:myrepo \
   --limit 100 \
-  --out /tmp/myrepo-gitlog.jsonl \
+  --out "$OUT_DIR/myrepo-gitlog.jsonl" \
   --json
 ```
 
 Notes and boundaries:
 
-- **Item ID compatibility:** Emits `item.external_id = "<source>:commit:<40hex-sha>"`
-  (default `gitlog:commit:<sha>`), matching the host `already_known` / item
-  deduplication identity used by existing archives.
+- **Item and collection ID compatibility:** Emits
+  `collection.external_id = "<source>:<basename>"` (default `gitlog:<basename>`,
+  matching Go `crawl gitlog` / `crawl repo`) and
+  `item.external_id = "<source>:commit:<40hex-sha>"` (default
+  `gitlog:commit:<sha>`), preserving `already_known` / item deduplication with
+  existing Go-crawled archives. Passing a different collection prefix (such as
+  `repo:<basename>`) creates a separate collection in the archive.
 - **Residual byte-level note:** `actor.external_id` (`<source>:author:<24hex>`)
   and `artifacts[].external_id` (`<24hex>`) use documented deterministic
   SHA-256 prefixes because the retired `sourceharvest` binary's internal hash
-  inputs are not stored in this repository. Item IDs, content hashes, and
-  `import adapter` semantics remain compatible.
+  inputs are not stored in this repository. Default `--source gitlog` emits
+  deduplicated `tags: ["gitlog"]` (instead of legacy `["gitlog", "gitlog"]`),
+  and `raw.hash` uses length-prefixed framing. Item IDs, collection IDs, and
+  `import adapter` deduplication semantics remain compatible.
 - **Follow-ups (after S2/S4):** Updating `brigade evidence crawl plan` and
   operator `evidence-crawl` care-job runbooks to reference
   `brigade-evidence-gitlog | brigade-evidence import adapter` is intentionally

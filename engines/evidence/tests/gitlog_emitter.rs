@@ -177,10 +177,7 @@ fn golden_two_commit_repo_matches_sourceharvest_contract_and_is_deterministic() 
     assert_eq!(newest["item"]["updated_at"], "");
     assert_eq!(newest["item"]["text"], "second commit");
     assert!(newest["item"]["summary"].is_null());
-    assert_eq!(
-        newest["item"]["tags"],
-        serde_json::json!(["gitlog", "gitlog"])
-    );
+    assert_eq!(newest["item"]["tags"], serde_json::json!(["gitlog"]));
     assert_eq!(newest["item"]["metadata"]["commit"], sha2);
     assert_eq!(newest["item"]["metadata"]["repo"], repo_abs);
     assert_eq!(
@@ -461,4 +458,175 @@ fn empty_repo_emits_zero_records_and_non_repo_fails_closed() {
         stderr.contains("not a git repository"),
         "expected clear diagnostic, got: {stderr}"
     );
+}
+
+#[test]
+fn handles_copies_utf8_crlf_empty_message_custom_source_since_limit0_git_config_and_atomic_out() {
+    let tmp = init_repo();
+    let repo = tmp.path();
+    let repo_base = repo.file_name().unwrap().to_string_lossy().to_string();
+
+    // Configure adversarial repo git settings (color.ui=always, log.showSignature=true).
+    run_git(repo, &["config", "color.ui", "always"], &[]);
+    run_git(repo, &["config", "color.diff", "always"], &[]);
+    run_git(repo, &["config", "log.showSignature", "true"], &[]);
+
+    // 1) Initial file with non-ASCII UTF-8 content and filename + CRLF message.
+    let seed = "line one\nline two\nline three\nline four\nline five\n";
+    fs::write(repo.join("café.txt"), seed).unwrap();
+    run_git(repo, &["add", "café.txt"], &[]);
+    commit(
+        repo,
+        "feat: café\r\n\r\nM\tbar.txt",
+        "Alice",
+        "alice@example.com",
+        "2026-01-01T00:00:00Z",
+        "2026-01-01T00:00:00Z",
+        &[],
+    );
+
+    // 2) Copy detection (C*): modify original slightly and copy it to a new file.
+    fs::write(repo.join("café.txt"), format!("{seed}line six\n")).unwrap();
+    fs::write(repo.join("café-copy.txt"), seed).unwrap();
+    run_git(repo, &["add", "café.txt", "café-copy.txt"], &[]);
+    commit(
+        repo,
+        "copy file",
+        "Alice",
+        "alice@example.com",
+        "2026-01-05T00:00:00Z",
+        "2026-01-05T00:00:00Z",
+        &[],
+    );
+
+    // 3) Empty commit message.
+    run_git(
+        repo,
+        &[
+            "commit",
+            "-q",
+            "--allow-empty",
+            "--allow-empty-message",
+            "-m",
+            "",
+        ],
+        &[
+            ("GIT_AUTHOR_NAME", "Alice"),
+            ("GIT_AUTHOR_EMAIL", "alice@example.com"),
+            ("GIT_AUTHOR_DATE", "2026-01-10T00:00:00Z"),
+            ("GIT_COMMITTER_NAME", "Alice"),
+            ("GIT_COMMITTER_EMAIL", "alice@example.com"),
+            ("GIT_COMMITTER_DATE", "2026-01-10T00:00:00Z"),
+        ],
+    );
+
+    // Default collection uses gitlog:<basename> (matching Go crawl gitlog).
+    let default_run = Command::new(gitlog_bin())
+        .arg(repo)
+        .output()
+        .expect("default emit");
+    assert!(
+        default_run.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&default_run.stderr)
+    );
+    let records = parse_jsonl(&String::from_utf8(default_run.stdout).unwrap());
+    assert_eq!(records.len(), 3);
+    assert_eq!(
+        records[0]["collection"]["external_id"],
+        format!("gitlog:{repo_base}")
+    );
+    // Empty commit message -> empty text.
+    assert_eq!(records[0]["item"]["text"], "");
+    // Copy commit -> C* status on café-copy.txt with old_path café.txt.
+    let copy_cf = records[1]["item"]["metadata"]["changed_files"]
+        .as_array()
+        .unwrap();
+    assert!(
+        copy_cf.iter().any(|f| {
+            f["status"].as_str().unwrap_or("").starts_with('C')
+                && f["path"] == "café-copy.txt"
+                && f["old_path"] == "café.txt"
+        }),
+        "expected C* copy status in {copy_cf:?}"
+    );
+    // CRLF normalized to LF and non-ASCII UTF-8 preserved.
+    assert_eq!(records[2]["item"]["text"], "feat: café\n\nM\tbar.txt");
+    assert_eq!(
+        records[2]["item"]["created_at"],
+        "2026-01-01T00:00:00+00:00"
+    );
+
+    // Non-default --source emits tags [custom, gitlog] and collection custom:<basename>.
+    let custom_run = Command::new(gitlog_bin())
+        .arg(repo)
+        .args(["--source", "custom", "--since", "2026-01-04T00:00:00Z"])
+        .output()
+        .expect("custom source + since");
+    assert!(custom_run.status.success());
+    let custom_records = parse_jsonl(&String::from_utf8(custom_run.stdout).unwrap());
+    assert_eq!(custom_records.len(), 2);
+    assert_eq!(
+        custom_records[0]["collection"]["external_id"],
+        format!("custom:{repo_base}")
+    );
+    assert_eq!(
+        custom_records[0]["item"]["tags"],
+        serde_json::json!(["custom", "gitlog"])
+    );
+
+    // --limit 0 emits 0 records cleanly.
+    let zero_run = Command::new(gitlog_bin())
+        .arg(repo)
+        .args(["--limit", "0"])
+        .output()
+        .expect("limit 0");
+    assert!(zero_run.status.success());
+    assert!(
+        String::from_utf8(zero_run.stdout)
+            .unwrap()
+            .trim()
+            .is_empty()
+    );
+
+    // --rev -flag rejected.
+    let bad_rev = Command::new(gitlog_bin())
+        .arg(repo)
+        .args(["--rev", "--all"])
+        .output()
+        .expect("bad rev");
+    assert!(!bad_rev.status.success());
+
+    // Atomic --out file has 0o600 permissions on Unix and refuses symlink targets.
+    let out_dir = TempDir::new().expect("out dir");
+    let out_file = out_dir.path().join("out.jsonl");
+    let out_run = Command::new(gitlog_bin())
+        .arg(repo)
+        .args(["--out", out_file.to_str().unwrap()])
+        .output()
+        .expect("out file");
+    assert!(out_run.status.success());
+    assert_eq!(
+        parse_jsonl(&fs::read_to_string(&out_file).unwrap()).len(),
+        3
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let mode = fs::metadata(&out_file).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+
+        let target = out_dir.path().join("real.txt");
+        fs::write(&target, "keep").unwrap();
+        let link = out_dir.path().join("link.jsonl");
+        symlink(&target, &link).unwrap();
+        let link_run = Command::new(gitlog_bin())
+            .arg(repo)
+            .args(["--out", link.to_str().unwrap()])
+            .output()
+            .expect("symlink out");
+        assert!(!link_run.status.success());
+        assert_eq!(fs::read_to_string(&target).unwrap(), "keep");
+    }
 }

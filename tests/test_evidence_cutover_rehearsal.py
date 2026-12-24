@@ -69,11 +69,17 @@ def _write_stub_binary(
     search_score: str = "-1.250000",
     status_items: int = 1,
     exit_code: int = 0,
+    stats_timed_out: bool = False,
+    invalid_json: bool = False,
+    sleep_secs: float = 0.0,
+    mutate_db: bool = False,
 ) -> Path:
     script = f"""#!{sys.executable}
-import json, os, sys
+import json, os, sys, time
 
 args = sys.argv[1:]
+if {sleep_secs!r} > 0:
+    time.sleep({sleep_secs!r})
 if {exit_code} != 0:
     print("simulated failure", file=sys.stderr)
     sys.exit({exit_code})
@@ -83,6 +89,14 @@ db_path = os.path.join(home, ".local", "share", "brigade", "evidence", "evidence
 if not os.path.exists(db_path):
     print("isolated db missing: " + db_path, file=sys.stderr)
     sys.exit(2)
+
+if {mutate_db!r}:
+    with open(db_path, "ab") as fh:
+        fh.write(b"mutated")
+
+if {invalid_json!r}:
+    print("not valid json {{")
+    sys.exit(0)
 
 if args[:2] == ["status", "--json"]:
     payload = {{
@@ -98,15 +112,22 @@ if args[:2] == ["status", "--json"]:
         "fts": "ok",
     }}
 elif args[:2] == ["stats", "--json"]:
-    payload = {{
-        "db_path": db_path,
-        "db_size_bytes": {db_size_bytes},
-        "generated_at": {generated_at!r},
-        "timed_out": False,
-        "totals": {{"items": 1, "sources": 1}},
-    }}
-elif args and args[0] == "search":
-    query = args[1]
+    if {stats_timed_out!r}:
+        payload = {{
+            "db_path": db_path,
+            "generated_at": {generated_at!r},
+            "timed_out": True,
+        }}
+    else:
+        payload = {{
+            "db_path": db_path,
+            "db_size_bytes": {db_size_bytes},
+            "generated_at": {generated_at!r},
+            "timed_out": False,
+            "totals": {{"items": 1, "sources": 1}},
+        }}
+elif len(args) == 4 and args[:3] == ["search", "--json", "--"]:
+    query = args[3]
     payload = {{
         "query": query,
         "results": [
@@ -451,3 +472,179 @@ def test_rehearsal_hardening_permissions_uri_self_overwrite_and_sentinel_search(
     assert rc_same_backup == 1
     assert retained_backup.exists()
     assert retained_backup.read_bytes() == backup_before
+
+
+def test_rehearsal_fails_closed_on_stats_timeout_mutation_bad_json_and_subprocess_timeout(
+    tmp_path: Path,
+) -> None:
+    mod = _load_module()
+    source_db = tmp_path / "source.db"
+    _create_synthetic_v5_db(source_db)
+
+    # 1) Both binaries returning stats.timed_out=True must fail closed even when payloads match.
+    go_to = _write_stub_binary(
+        tmp_path / "go-to",
+        generated_at="2026-12-23T10:00:00Z",
+        db_size_bytes=40960,
+        stats_timed_out=True,
+    )
+    rust_to = _write_stub_binary(
+        tmp_path / "rust-to",
+        generated_at="2026-12-23T10:00:00Z",
+        db_size_bytes=40960,
+        stats_timed_out=True,
+    )
+    rep_to = mod.run_rehearsal(
+        source_db=source_db,
+        go_bin=go_to,
+        rust_bin=rust_to,
+        work_dir=None,
+        queries=["-dash-query"],
+    )
+    assert rep_to["ok"] is False
+    assert rep_to["comparisons"]["stats"]["matched"] is False
+    assert any("timed out" in e for e in rep_to["errors"])
+    # Dash-prefixed query was safely passed after '--' and compared cleanly.
+    assert rep_to["comparisons"]["search"][0]["query"] == "-dash-query"
+    assert rep_to["comparisons"]["search"][0]["matched"] is True
+
+    # 2) Rust binary mutating its DB copy fails closed with rust_copy_unchanged == False.
+    go_ok = _write_stub_binary(
+        tmp_path / "go-ok",
+        generated_at="2026-12-23T10:00:00Z",
+        db_size_bytes=40960,
+    )
+    rust_mut = _write_stub_binary(
+        tmp_path / "rust-mut",
+        generated_at="2026-12-23T10:00:00Z",
+        db_size_bytes=40960,
+        mutate_db=True,
+    )
+    rep_mut = mod.run_rehearsal(source_db=source_db, go_bin=go_ok, rust_bin=rust_mut, work_dir=None, queries=["q"])
+    assert rep_mut["ok"] is False
+    assert rep_mut["rust_copy_unchanged"] is False
+    assert any("modified its read-only DB copy" in e for e in rep_mut["errors"])
+
+    # 3) Invalid JSON fails closed.
+    rust_bad_json = _write_stub_binary(
+        tmp_path / "rust-bad-json",
+        generated_at="2026-12-23T10:00:00Z",
+        db_size_bytes=40960,
+        invalid_json=True,
+    )
+    assert mod.main(["--source-db", str(source_db), "--go-bin", str(go_ok), "--rust-bin", str(rust_bad_json)]) == 1
+
+    # 4) Subprocess timeout fails closed.
+    rust_slow = _write_stub_binary(
+        tmp_path / "rust-slow",
+        generated_at="2026-12-23T10:00:00Z",
+        db_size_bytes=40960,
+        sleep_secs=1.5,
+    )
+    assert (
+        mod.main(
+            [
+                "--source-db",
+                str(source_db),
+                "--go-bin",
+                str(go_ok),
+                "--rust-bin",
+                str(rust_slow),
+                "--timeout",
+                "0.2",
+            ]
+        )
+        == 1
+    )
+
+
+def test_rehearsal_schema_integrity_sidecars_symlinks_and_real_v5_fixture(tmp_path: Path) -> None:
+    mod = _load_module()
+
+    # 1) Missing required table (or view masquerading as table) fails closed.
+    view_db = tmp_path / "view_table.db"
+    _create_synthetic_v5_db(view_db)
+    conn = sqlite3.connect(str(view_db))
+    conn.execute("DROP TABLE used_capabilities")
+    conn.execute("CREATE VIEW used_capabilities AS SELECT 'x' AS name")
+    conn.commit()
+    conn.close()
+    check_view = mod.inspect_archive_db(view_db)
+    assert check_view["ok"] is False
+    assert any("used_capabilities" in e for e in check_view["errors"])
+
+    # 2) Corrupt database fails closed.
+    corrupt_db = tmp_path / "corrupt.db"
+    corrupt_db.write_bytes(b"not a valid sqlite database" * 64)
+    assert (
+        mod.main(
+            [
+                "--source-db",
+                str(corrupt_db),
+                "--go-bin",
+                str(_write_stub_binary(tmp_path / "go-c", generated_at="2026-12-23T10:00:00Z", db_size_bytes=1)),
+                "--rust-bin",
+                str(_write_stub_binary(tmp_path / "rust-c", generated_at="2026-12-23T10:00:00Z", db_size_bytes=1)),
+            ]
+        )
+        == 1
+    )
+
+    # 3) --report pointing to a source WAL sidecar fails closed without modifying WAL.
+    wal_db = tmp_path / "live.db"
+    _create_synthetic_v5_db(wal_db, wal=True)
+    wal_sidecar = Path(f"{wal_db}-wal")
+    wal_sidecar.write_bytes(b"wal-sentinel")
+    assert mod.main(["--source-db", str(wal_db), "--report", str(wal_sidecar), "--dry-run"]) == 1
+    assert wal_sidecar.read_bytes() == b"wal-sentinel"
+
+    # 4) --source-db inside --work-dir/home-go/.../evidence.db fails closed without overwriting.
+    nested_work = tmp_path / "nested-work"
+    nested_source = nested_work / "home-go" / ".local" / "share" / "brigade" / "evidence" / "evidence.db"
+    nested_source.parent.mkdir(parents=True, exist_ok=True)
+    _create_synthetic_v5_db(nested_source)
+    nested_before = nested_source.read_bytes()
+    go_ok = _write_stub_binary(tmp_path / "go-n", generated_at="2026-12-23T10:00:00Z", db_size_bytes=40960)
+    rust_ok = _write_stub_binary(tmp_path / "rust-n", generated_at="2026-12-23T10:00:00Z", db_size_bytes=40960)
+    assert (
+        mod.main(
+            [
+                "--source-db",
+                str(nested_source),
+                "--go-bin",
+                str(go_ok),
+                "--rust-bin",
+                str(rust_ok),
+                "--work-dir",
+                str(nested_work),
+            ]
+        )
+        == 1
+    )
+    assert nested_source.read_bytes() == nested_before
+
+    # 5) Symlinked --report fails closed without overwriting target (POSIX).
+    if sys.platform != "win32":
+        real_target = tmp_path / "precious.txt"
+        real_target.write_text("keep-me", encoding="utf-8")
+        sym_report = tmp_path / "report-link.json"
+        sym_report.symlink_to(real_target)
+        assert mod.main(["--source-db", str(wal_db), "--report", str(sym_report), "--dry-run"]) == 1
+        assert real_target.read_text(encoding="utf-8") == "keep-me"
+
+    # 6) Real repo schema-v5 fixture passes inspect_archive_db and rehearsal.
+    real_fixture = REPO_ROOT / "engines" / "evidence" / "tests" / "fixtures" / "archive_v5.db"
+    if real_fixture.exists():
+        real_check = mod.inspect_archive_db(real_fixture)
+        assert real_check["ok"] is True
+        assert real_check["user_version"] == 5
+        assert real_check["fts_ok"] is True
+        real_rep = mod.run_rehearsal(
+            source_db=real_fixture,
+            go_bin=go_ok,
+            rust_bin=rust_ok,
+            work_dir=None,
+            queries=[],
+        )
+        assert real_rep["ok"] is True
+        assert real_rep["source_unchanged"] is True

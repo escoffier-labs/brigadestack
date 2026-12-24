@@ -186,7 +186,7 @@
   {
     "path": "docs/runbooks/evidence-ledger-rust-cutover.md",
     "kind": "frozen",
-    "reason": "Document legacy Evidence archive path, refresh timer, and frozen adapter.v1 schema contract during Rust cutover rehearsal.",
+    "reason": "Document legacy Evidence archive path, frozen adapter.v1 schema contract, and 3 temporary legacy refresh-timer references slated for removal in S5 post-cutover cleanup.",
     "literals": {
       "miseledger": 12
     }
