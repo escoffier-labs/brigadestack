@@ -1719,6 +1719,20 @@ fn temp_export_path(target: &Path) -> Result<PathBuf, String> {
     Ok(work_dir.join(format!("evidence-export-{pid}-{nanos}.jsonl")))
 }
 
+fn create_export_file(path: &Path, private_temp: bool) -> std::io::Result<fs::File> {
+    if private_temp {
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        return opts.open(path);
+    }
+    fs::File::create(path)
+}
+
 fn run_export_evidence(args: &ReceiptsExportEvidenceArgs) -> CommandOutcome {
     if args.limit < 0 {
         return CommandOutcome::err(2, "error: --limit must be zero or a positive integer");
@@ -1793,9 +1807,10 @@ fn run_export_evidence(args: &ReceiptsExportEvidenceArgs) -> CommandOutcome {
         };
     }
 
+    let auto_temp_export = args.out == "-" && args.import_evidence && !lines.is_empty();
     let output_path: Option<PathBuf> = if args.out != "-" {
         Some(expand_user(Path::new(&args.out)))
-    } else if args.import_evidence && !lines.is_empty() {
+    } else if auto_temp_export {
         match temp_export_path(&target) {
             Ok(p) => Some(p),
             Err(err) => {
@@ -1822,7 +1837,7 @@ fn run_export_evidence(args: &ReceiptsExportEvidenceArgs) -> CommandOutcome {
                     fs::create_dir_all(parent)?;
                 }
             }
-            let mut file = fs::File::create(path)?;
+            let mut file = create_export_file(path, auto_temp_export)?;
             for (line, hash) in &lines {
                 file.write_all(line.as_bytes())?;
                 written_hashes.push(hash.clone());
