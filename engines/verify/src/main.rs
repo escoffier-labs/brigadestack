@@ -2548,11 +2548,13 @@ fn run_blood_cli(action: &BloodAction) -> Result<()> {
             let mut input = build_input(&plan_without_static)?;
             input.static_edges.extend(affected.static_edges);
             let canary = canary_config(plan)?;
-            let mut report =
+            let report =
                 brigade_verify_engine::plan_blood(&brigade_verify_engine::BloodPlanRequest {
                     root: root.clone(),
                     changed_files: input.changed_files,
                     static_affected_files: affected.affected_files,
+                    static_file_level_fallbacks: affected.file_level_fallbacks,
+                    static_affected_gaps: affected.gaps,
                     has_static_affected_report: plan.static_affected.is_some(),
                     code_graph_missing_files: affected.missing_files,
                     code_graph_truncated: affected.truncated,
@@ -2562,14 +2564,6 @@ fn run_blood_cli(action: &BloodAction) -> Result<()> {
                     known_nodeids: input.known_nodeids,
                     canary,
                 })?;
-            if !affected.gaps.is_empty() {
-                report.gaps.extend(affected.gaps.iter().cloned());
-                report.gaps.sort();
-                report.gaps.dedup();
-                report.plan.gaps.extend(affected.gaps);
-                report.plan.gaps.sort();
-                report.plan.gaps.dedup();
-            }
             println!("{}", serde_json::to_string_pretty(&report)?);
         }
         BloodAction::Run {

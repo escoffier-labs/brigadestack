@@ -181,18 +181,17 @@ pub fn affected(conn: &Connection, files: &[String], depth: usize) -> Result<Aff
         let mut queue: VecDeque<(&str, usize)> = VecDeque::new();
         let mut local_hops: HashMap<&str, usize> = HashMap::new();
         let mut local_syms: HashMap<&str, BTreeSet<&str>> = HashMap::new();
+        let mut sym_frontier: HashMap<&str, BTreeSet<&str>> = HashMap::new();
         for &sym_id in seed_ids {
             let qname = symbols[sym_id].qualified_name.as_str();
             local_hops.insert(sym_id, 0);
             local_syms.entry(sym_id).or_default().insert(qname);
+            sym_frontier.entry(sym_id).or_default().insert(qname);
             queue.push_back((sym_id, 0));
         }
 
+        // Exact minimum hop distance per reached symbol within `depth`.
         while let Some((symbol_id, hops)) = queue.pop_front() {
-            let current_syms: Vec<&str> = local_syms
-                .get(symbol_id)
-                .map(|set| set.iter().copied().collect())
-                .unwrap_or_default();
             if hops >= depth {
                 continue;
             }
@@ -201,16 +200,36 @@ pub fn affected(conn: &Connection, files: &[String], depth: usize) -> Result<Aff
             };
             for source in sources {
                 let src = source.as_str();
-                if let Some(entry) = local_syms.get_mut(src) {
-                    entry.extend(current_syms.iter().copied());
-                } else {
-                    local_syms.insert(src, current_syms.iter().copied().collect());
-                }
                 if !local_hops.contains_key(src) {
                     local_hops.insert(src, hops + 1);
                     queue.push_back((src, hops + 1));
                 }
             }
+        }
+
+        // Deterministic `depth`-round symbol propagation so multi-path DAGs
+        // collect every changed symbol reachable within `depth`, regardless of
+        // BFS pop order or path length differences.
+        for _ in 0..depth {
+            if sym_frontier.is_empty() {
+                break;
+            }
+            let mut next_frontier: HashMap<&str, BTreeSet<&str>> = HashMap::new();
+            for (symbol_id, syms) in sym_frontier {
+                let Some(sources) = callers.get(symbol_id) else {
+                    continue;
+                };
+                for source in sources {
+                    let src = source.as_str();
+                    let dest = local_syms.entry(src).or_default();
+                    for &sym in &syms {
+                        if dest.insert(sym) {
+                            next_frontier.entry(src).or_default().insert(sym);
+                        }
+                    }
+                }
+            }
+            sym_frontier = next_frontier;
         }
 
         for (sym_id, hops) in local_hops {
@@ -503,7 +522,11 @@ fn python_has_inherited_test_class(
         let Some((_, rest)) = meta.signature.split_once('(') else {
             continue;
         };
-        let bases = rest.split(')').next().unwrap_or(rest);
+        let Some((bases, _)) = rest.split_once(')') else {
+            // Multi-line class header truncated before ')': fail closed so
+            // inherited subclasses are never silently skipped.
+            return true;
+        };
         for token in bases.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '.')) {
             if token.is_empty() {
                 continue;

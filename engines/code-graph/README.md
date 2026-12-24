@@ -231,13 +231,13 @@ Call-edge tools cap each direction at 500 real edges. When a traversal is capped
 
 - `static_edges`: array of `{ nodeid, file_path, files, symbols, min_hops }` edges mapping exact runnable test nodeids (`<file_path>::<qualified_symbol>`) to the changed files and qualified symbols they statically reach within `depth`. Capped at 5,000 edges (setting `truncated: true` and recording `static_edges_truncated` in `gaps` if exceeded).
 - `file_level_fallbacks`: sorted list of affected test file paths where exact per-nodeid edges could not be determined safely and callers must fall back to file-level selection.
-- `gaps`: sorted list of fail-closed gap codes explaining each fallback or truncation (`exact_nodeids_unsupported:<lang>:<file>`, `exact_nodeids_fallback:module_scope:<file>`, `exact_nodeids_fallback:no_test_symbols:<file>`, `exact_nodeids_fallback:unattributed_helper:<file>`, `static_edges_truncated`).
+- `gaps`: sorted list of fail-closed gap codes explaining each fallback or truncation (`exact_nodeids_unsupported:<lang>:<file>`, `exact_nodeids_fallback:module_scope:<file>`, `exact_nodeids_fallback:no_test_symbols:<file>`, `exact_nodeids_fallback:unattributed_helper:<file>`, `exact_nodeids_fallback:inherited_test_class:<file>`, `static_edges_truncated`).
 
 Per-language exact-nodeid coverage:
 - **Blood**: exact `<file>::<qualified_name>` edges for `test`/`prop` symbols.
-- **Python**: exact `<file>::<TestClass>::<test_fn>` / `<file>::<test_fn>` edges for `test`/`test_*` functions and methods (module-scope calls or unattributed helpers fall back to file-level + gap).
-- **Rust**: exact `<file>::<path>::<test_fn>` edges for test functions in test files (module-scope or unattributed helpers fall back to file-level + gap; `#[cfg(test)]` inside source files remains classified as source).
-- **Go**: exact `<file>::<Test*|Benchmark*|Example*|Fuzz*>` edges for test functions in `*_test.go` files.
+- **Python**: exact `<file>::<TestClass>::<test_fn>` / `<file>::<test_fn>` edges for `test`/`test_*` functions and methods. Module-scope calls, unattributed helpers, and inherited test classes (including multi-line class headers whose base list spans beyond the first line) fall back to file-level + gap.
+- **Rust**: exact `<file>::<path>::<test_fn>` edges for functions with no intra-file callers in test files. Because `#[test]` attributes are not yet extracted into the graph schema, uncalled helper/trait/main functions in test files may be emitted (caught fail-closed as `unmapped_static_edge_nodeid` when `known_nodeids` is supplied) and a `#[test]` function called by another function in the same file is treated as a helper; module-scope calls and unattributed helpers fall back to file-level + gap, and `#[cfg(test)]` inside source files remains classified as source.
+- **Go**: exact `<file>::<Test*|Benchmark*|Example*|Fuzz*>` edges for matching functions in `*_test.go` files, excluding `TestMain` (which falls back to file-level + gap). Matching is by function name prefix without checking `testing.*` parameter signatures.
 - **TypeScript/JavaScript and Astro**: emit `file_level_fallbacks` and `exact_nodeids_unsupported:<lang>:<file>` gaps, because JS/TS callback-registered tests (`test("...", () => ...)`) and Astro components do not have statically indexed per-test symbol nodeids.
 
 ### Symbol resolution

@@ -602,3 +602,179 @@ fn affected_excludes_go_test_main_and_rust_test_helpers_from_exact_edges() {
         "{rust_report:?}"
     );
 }
+
+#[test]
+fn affected_multi_path_dag_symbols_are_complete_and_deterministic() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::create_dir_all(root.join("tests")).unwrap();
+    std::fs::write(
+        root.join("src/core.py"),
+        "def sym_a():\n    return 1\n\ndef sym_b():\n    return 2\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("src/mid.py"),
+        "from src.core import sym_a\n\ndef mid():\n    return sym_a()\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("src/entry.py"),
+        "from src.core import sym_b\nfrom src.mid import mid\n\n\
+         def entry():\n    return sym_b() + mid()\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("tests/test_dag.py"),
+        "from src.entry import entry\n\ndef test_x():\n    assert entry() == 3\n",
+    )
+    .unwrap();
+
+    let conn = open_db(&root.join("graph.db")).unwrap();
+    init_schema(&conn).unwrap();
+    sync_repo(&conn, root).unwrap();
+
+    let report = affected(&conn, &["src/core.py".to_string()], 3).unwrap();
+    assert_eq!(report.static_edges.len(), 1, "{report:?}");
+    let edge = &report.static_edges[0];
+    assert_eq!(edge.nodeid, "tests/test_dag.py::test_x");
+    assert_eq!(edge.min_hops, 2);
+    assert_eq!(
+        edge.symbols,
+        vec!["sym_a".to_string(), "sym_b".to_string()],
+        "both short-path and longer-within-depth symbols must be collected: {edge:?}"
+    );
+}
+
+#[test]
+fn affected_falls_back_to_file_level_for_multiline_python_subclass() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::create_dir_all(root.join("tests")).unwrap();
+    std::fs::write(
+        root.join("src/math.py"),
+        "def add(a, b):\n    return a + b\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("tests/test_multiline.py"),
+        "from src.math import add\n\n\
+         class BaseTest:\n    def test_add(self):\n        assert add(1, 2) == 3\n\n\
+         class SubTest(\n    BaseTest,\n):\n    pass\n",
+    )
+    .unwrap();
+
+    let conn = open_db(&root.join("graph.db")).unwrap();
+    init_schema(&conn).unwrap();
+    sync_repo(&conn, root).unwrap();
+
+    let report = affected(&conn, &["src/math.py".to_string()], 3).unwrap();
+    assert_eq!(report.affected_tests.len(), 1);
+    assert!(report.static_edges.is_empty(), "{report:?}");
+    assert_eq!(
+        report.file_level_fallbacks,
+        vec!["tests/test_multiline.py".to_string()]
+    );
+    assert!(
+        report
+            .gaps
+            .iter()
+            .any(|g| g == "exact_nodeids_fallback:inherited_test_class:tests/test_multiline.py"),
+        "{report:?}"
+    );
+}
+
+#[test]
+fn affected_emits_go_exact_nodeid_and_handles_unattributed_helper_and_astro_fallback() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::create_dir_all(root.join("pkg")).unwrap();
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::create_dir_all(root.join("tests")).unwrap();
+
+    // Go happy-path exact nodeid.
+    std::fs::write(
+        root.join("pkg/calc.go"),
+        "package pkg\n\nfunc Add(a, b int) int { return a + b }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("pkg/calc_test.go"),
+        "package pkg\n\nimport \"testing\"\n\n\
+         func TestAdd(t *testing.T) { _ = Add(1, 2) }\n\n\
+         func TestOther(t *testing.T) {}\n",
+    )
+    .unwrap();
+
+    // Python unattributed helper: test_direct reaches add at hop 1, helper reaches
+    // add at hop 1, but test_indirect calls helper (hop 2, beyond depth=1).
+    std::fs::write(
+        root.join("src/math.py"),
+        "def add(a, b):\n    return a + b\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("tests/test_helper_gap.py"),
+        "from src.math import add\n\n\
+         def helper():\n    return add(1, 2)\n\n\
+         def test_direct():\n    assert add(1, 2) == 3\n\n\
+         def test_indirect():\n    assert helper() == 3\n",
+    )
+    .unwrap();
+
+    // Astro file under tests/ (unsupported for exact nodeids).
+    std::fs::write(
+        root.join("src/util.ts"),
+        "export function fmt(): string { return 'ok'; }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("tests/Card.astro"),
+        "---\nimport { fmt } from '../src/util';\nfunction renderCard() { return fmt(); }\n---\n<div>{renderCard()}</div>\n",
+    )
+    .unwrap();
+
+    let conn = open_db(&root.join("graph.db")).unwrap();
+    init_schema(&conn).unwrap();
+    sync_repo(&conn, root).unwrap();
+
+    let go_report = affected(&conn, &["pkg/calc.go".to_string()], 3).unwrap();
+    let go_nodeids: Vec<&str> = go_report
+        .static_edges
+        .iter()
+        .map(|e| e.nodeid.as_str())
+        .collect();
+    assert_eq!(go_nodeids, vec!["pkg/calc_test.go::TestAdd"]);
+    assert!(go_report.file_level_fallbacks.is_empty(), "{go_report:?}");
+    assert!(go_report.gaps.is_empty(), "{go_report:?}");
+
+    let helper_report = affected(&conn, &["src/math.py".to_string()], 1).unwrap();
+    assert!(helper_report.static_edges.is_empty(), "{helper_report:?}");
+    assert_eq!(
+        helper_report.file_level_fallbacks,
+        vec!["tests/test_helper_gap.py".to_string()]
+    );
+    assert!(
+        helper_report
+            .gaps
+            .iter()
+            .any(|g| g == "exact_nodeids_fallback:unattributed_helper:tests/test_helper_gap.py"),
+        "{helper_report:?}"
+    );
+
+    let astro_report = affected(&conn, &["src/util.ts".to_string()], 3).unwrap();
+    assert!(astro_report.static_edges.is_empty(), "{astro_report:?}");
+    assert_eq!(
+        astro_report.file_level_fallbacks,
+        vec!["tests/Card.astro".to_string()]
+    );
+    assert!(
+        astro_report
+            .gaps
+            .iter()
+            .any(|g| g == "exact_nodeids_unsupported:astro:tests/Card.astro"),
+        "{astro_report:?}"
+    );
+}

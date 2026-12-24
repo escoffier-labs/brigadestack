@@ -431,3 +431,146 @@ fn standalone_static_edges_never_cancel_required_file_level_fallback() {
         "standalone static edge must not cancel file-level fallback: {ids:?}"
     );
 }
+
+#[test]
+fn parse_code_graph_affected_records_gaps_on_malformed_fallbacks_and_gaps_arrays() {
+    use brigade_verify_engine::planner::parse_code_graph_affected;
+
+    let bad_fallbacks = parse_code_graph_affected(
+        r#"{
+            "affected_tests": [{"file_path": "tests/test_math.py"}],
+            "static_edges": [{"nodeid": "tests/test_math.py::test_add", "files": ["src/math.py"]}],
+            "file_level_fallbacks": [123]
+        }"#,
+        "bad_fallbacks.json",
+    )
+    .unwrap();
+    assert!(bad_fallbacks.static_edges.is_empty());
+    assert_eq!(
+        bad_fallbacks.file_level_fallbacks,
+        vec!["tests/test_math.py".to_string()]
+    );
+    assert!(
+        bad_fallbacks
+            .gaps
+            .iter()
+            .any(|g| g == "malformed_code_graph_file_level_fallbacks"),
+        "{bad_fallbacks:?}"
+    );
+
+    let bad_gaps = parse_code_graph_affected(
+        r#"{
+            "affected_tests": [{"file_path": "tests/test_math.py"}],
+            "static_edges": [{"nodeid": "tests/test_math.py::test_add", "files": ["src/math.py"]}],
+            "gaps": ["existing_gap", 42]
+        }"#,
+        "bad_gaps.json",
+    )
+    .unwrap();
+    assert!(bad_gaps.gaps.iter().any(|g| g == "existing_gap"));
+    assert!(
+        bad_gaps
+            .gaps
+            .iter()
+            .any(|g| g == "malformed_code_graph_gaps"),
+        "{bad_gaps:?}"
+    );
+}
+
+#[test]
+fn blood_cli_plan_honors_file_level_fallbacks_with_standalone_edges_and_isolates_gaps() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::write(
+        root.join("src/math.blood"),
+        "namespace probe.math\n\npub fn add(a: i64, b: i64) -> i64 { a + b }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("src/math_tests.blood"),
+        "namespace probe.math_tests\n\n\
+         test \"adds\" {\n    let x = probe.math.add(1, 2)\n}\n\n\
+         test \"unrelated\" {\n    let y = 1\n}\n",
+    )
+    .unwrap();
+
+    let affected = root.join("affected.json");
+    let standalone = root.join("standalone.json");
+    std::fs::write(
+        &affected,
+        r#"{
+            "affected_tests": [
+                {"file_path": "src/math_tests.blood"},
+                {"file_path": "tests/widget.test.ts"}
+            ],
+            "static_edges": [],
+            "file_level_fallbacks": ["src/math_tests.blood", "tests/widget.test.ts"],
+            "gaps": [
+                "exact_nodeids_unsupported:typescript:tests/widget.test.ts",
+                "exact_nodeids_fallback:module_scope:tests/test_cfg.py",
+                "exact_nodeids_fallback:unattributed_helper:src/math_tests.blood",
+                "static_edges_truncated"
+            ],
+            "truncated": false
+        }"#,
+    )
+    .unwrap();
+    std::fs::write(
+        &standalone,
+        r#"[{"nodeid": "src/math_tests.blood::probe.math_tests.adds", "files": ["src/math.blood"]}]"#,
+    )
+    .unwrap();
+
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_brigade-verify"))
+        .args(["blood", "plan", "--root"])
+        .arg(root)
+        .args(["--changed", "src/math.blood", "--static-affected"])
+        .arg(&affected)
+        .arg("--static-edges")
+        .arg(&standalone)
+        .args(["--canary-bps", "0"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "blood plan failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let parsed: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let selected: Vec<&str> = parsed["selected_nodeids"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert_eq!(
+        selected,
+        vec![
+            "src/math_tests.blood::probe.math_tests.adds",
+            "src/math_tests.blood::probe.math_tests.unrelated",
+        ],
+        "standalone --static-edges must not cancel Blood file_level_fallbacks: {selected:?}"
+    );
+
+    let report_gaps: Vec<&str> = parsed["gaps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert!(
+        report_gaps.contains(&"exact_nodeids_fallback:unattributed_helper:src/math_tests.blood"),
+        "{report_gaps:?}"
+    );
+    assert!(
+        report_gaps.contains(&"static_edges_truncated"),
+        "{report_gaps:?}"
+    );
+    assert!(
+        !report_gaps
+            .iter()
+            .any(|g| g.contains("widget.test.ts") || g.contains("test_cfg.py")),
+        "non-Blood gaps must not leak into Blood plan report: {report_gaps:?}"
+    );
+}

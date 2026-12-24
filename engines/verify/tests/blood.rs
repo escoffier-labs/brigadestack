@@ -128,6 +128,7 @@ fn tia_selects_affected_blood_tests_from_code_graph_and_isolates_languages() {
             "src/math.rs::test_add".to_string(),
         ],
         canary: CanaryConfig { bps: 0, seed: None },
+        ..BloodPlanRequest::default()
     };
 
     let report = plan_blood(&req).unwrap();
@@ -180,6 +181,7 @@ fn tia_always_selects_changed_blood_test_files_including_file_level_fallback() {
         ownership: Vec::new(),
         known_nodeids: Vec::new(),
         canary: CanaryConfig { bps: 0, seed: None },
+        ..BloodPlanRequest::default()
     };
 
     let report = plan_blood(&req).unwrap();
@@ -228,6 +230,7 @@ fn tia_ignores_non_blood_changes_and_records_honest_gaps_for_missing_attribution
         ownership: Vec::new(),
         known_nodeids: Vec::new(),
         canary: CanaryConfig { bps: 0, seed: None },
+        ..BloodPlanRequest::default()
     })
     .unwrap();
     assert!(non_blood.plan.selected.is_empty());
@@ -249,6 +252,7 @@ fn tia_ignores_non_blood_changes_and_records_honest_gaps_for_missing_attribution
         ownership: Vec::new(),
         known_nodeids: Vec::new(),
         canary: CanaryConfig { bps: 0, seed: None },
+        ..BloodPlanRequest::default()
     })
     .unwrap();
     assert!(
@@ -271,6 +275,7 @@ fn tia_ignores_non_blood_changes_and_records_honest_gaps_for_missing_attribution
         ownership: Vec::new(),
         known_nodeids: Vec::new(),
         canary: CanaryConfig { bps: 0, seed: None },
+        ..BloodPlanRequest::default()
     })
     .unwrap();
     assert!(
@@ -719,6 +724,7 @@ fn review_regressions_tia_fallback_truncation_ownership_and_char_braces() {
         ownership: Vec::new(),
         known_nodeids: Vec::new(),
         canary: CanaryConfig { bps: 0, seed: None },
+        ..BloodPlanRequest::default()
     })
     .unwrap();
     assert!(
@@ -750,6 +756,7 @@ fn review_regressions_tia_fallback_truncation_ownership_and_char_braces() {
         ownership: Vec::new(),
         known_nodeids: Vec::new(),
         canary: CanaryConfig { bps: 0, seed: None },
+        ..BloodPlanRequest::default()
     })
     .unwrap();
     assert!(
@@ -778,6 +785,7 @@ fn review_regressions_tia_fallback_truncation_ownership_and_char_braces() {
         }],
         known_nodeids: Vec::new(),
         canary: CanaryConfig { bps: 0, seed: None },
+        ..BloodPlanRequest::default()
     })
     .unwrap();
     assert_eq!(
@@ -1033,6 +1041,7 @@ fn helium_findings_5_and_9_ownership_isolation_and_bare_blood_nodeid() {
         }],
         known_nodeids: Vec::new(),
         canary: CanaryConfig { bps: 0, seed: None },
+        ..BloodPlanRequest::default()
     })
     .unwrap();
     assert!(report.plan.changed_files.is_empty());
@@ -1244,6 +1253,7 @@ fn helium_findings_3_4_6_7_8_10_runner_hardening_and_cli_parity() {
         }],
         known_nodeids: Vec::new(),
         canary: CanaryConfig { bps: 0, seed: None },
+        ..BloodPlanRequest::default()
     })
     .unwrap();
     assert!(
