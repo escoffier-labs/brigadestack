@@ -18,7 +18,7 @@ Execution remains explicit: the operator sets policy and starts commands or serv
 
 ## Where things stand
 
-**v0.38.1** is the latest stable release, published 2026-12-24 ([release](https://github.com/escoffier-labs/brigadestack/releases/tag/v0.38.1)). Development on main (reconciled at `7a3f81b`) contains the merged Rust-cutover groundwork and the Python gut:
+**v0.38.2** is the latest stable release, published 2026-12-24 ([release](https://github.com/escoffier-labs/brigadestack/releases/tag/v0.38.2)). Development on main (reconciled at `7a3f81b`) contains the merged Rust-cutover groundwork and the Python gut:
 
 - **Rust workspace and CLI skeleton:** [#3644](https://github.com/escoffier-labs/brigadestack/pull/3644) unified the Rust workspace with one root `Cargo.lock` and added the `engines/brigade` crate (`brigade-cli`). The binary is a skeleton: `--help`, `--version` and `brigade version` work, and every other verb exits with code 3 until ported. The Python CLI remains the working entry point. See [engines/brigade/README.md](engines/brigade/README.md).
 - **Non-core Python gutted:** [#3646](https://github.com/escoffier-labs/brigadestack/pull/3646) removed 209,647 lines (1,622 added across 561 files) and cut the command tree from 1,139 to 635 parser paths. `dot` was kept intact. `brigade run` now exposes only `run cloud` and `run approve`; task orchestration (`run "<task>"`, `run batch`, `work dispatch`, `work run`, `fleet campaign consume`) is removed.

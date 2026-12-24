@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.38.2] - 2026-12-24
+
+- Reap detached descendants on macOS cancellation in the Rust `brigade-verify` engine so `brigade work verify` cleans up commands that start their own session and the npm acceptance cancellation contract passes on macOS after the Rust verify cutover (#3730).
+
+### Contributors
+
+<p>
+  <a href="https://github.com/solomonneas"><img src="https://github.com/solomonneas.png?size=128" width="64" height="64" alt="solomonneas"></a>
+</p>
+
 ## [0.38.1] - 2026-12-24
 
 - Build and export the Rust `brigade-verify` engine (`BRIGADE_VERIFY_BIN`) in `.github/workflows/publish.yml` (`published-artifact-acceptance`), `.github/workflows/npm-publish.yml`, `.github/workflows/windows-published-acceptance.yml`, `.github/workflows/npm-feasibility.yml`, `.github/workflows/outcome-attest.yml`, and `.github/workflows/guard-native.yml`, recovering post-publish acceptance and npm publication after the `v0.38.0` Rust verify-engine cutover.
@@ -4444,7 +4454,8 @@ Initial release.
 - OpenClaw adapter fragments and harness-aware doctor checks.
 - Experimental Hermes adapter fragments.
 
-[Unreleased]: https://github.com/escoffier-labs/brigadestack/compare/v0.38.1...HEAD
+[Unreleased]: https://github.com/escoffier-labs/brigadestack/compare/v0.38.2...HEAD
+[0.38.2]: https://github.com/escoffier-labs/brigadestack/compare/v0.38.1...v0.38.2
 [0.38.1]: https://github.com/escoffier-labs/brigadestack/compare/v0.38.0...v0.38.1
 [0.38.0]: https://github.com/escoffier-labs/brigadestack/compare/v0.37.0...v0.38.0
 [0.37.0]: https://github.com/escoffier-labs/brigadestack/compare/v0.36.1...v0.37.0
