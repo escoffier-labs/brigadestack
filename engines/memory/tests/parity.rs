@@ -694,3 +694,167 @@ fn live_lint_report_matches_python() {
         );
     }
 }
+
+#[test]
+fn search_include_archived_on_and_off_matches_python_semantics() {
+    let dir = tempfile::tempdir().unwrap();
+    let active_dir = dir.path().join("memory/cards");
+    let archive_dir = dir.path().join("memory/archive/cards");
+    let outside_archive = dir.path().join("memory/archive/other");
+    std::fs::create_dir_all(&active_dir).unwrap();
+    std::fs::create_dir_all(&archive_dir).unwrap();
+    std::fs::create_dir_all(&outside_archive).unwrap();
+
+    std::fs::write(
+        active_dir.join("active-note.md"),
+        "---\nid: active-note\ntitle: Active deployment note\nsummary: Current active card.\ntags: [deploy]\n---\n\nActive body.\n",
+    )
+    .unwrap();
+    std::fs::write(
+        archive_dir.join("retired-note.md"),
+        "---\nid: retired-note\ntitle: Retired archive token zebra\nsummary: Archived legacy card.\ntags: [deploy, zebra]\n---\n\nArchived zebra body.\n",
+    )
+    .unwrap();
+    // Outside configured card roots (memory/cards): must stay excluded even with include_archived.
+    std::fs::write(
+        outside_archive.join("ignored.md"),
+        "---\nid: ignored\ntitle: Outside root zebra\nsummary: Should not be indexed.\n---\n\nzebra.\n",
+    )
+    .unwrap();
+
+    let default_payload = search::search_cards(dir.path(), "zebra", 10, None).unwrap();
+    assert_eq!(default_payload.match_count, 0);
+    assert!(default_payload.search_scope.is_none());
+    assert!(default_payload.to_json().get("search_scope").is_none());
+
+    let archived_payload = search::search_with_archived(dir.path(), "zebra", 10, true).unwrap();
+    assert_eq!(archived_payload.match_count, 1);
+    assert_eq!(archived_payload.matches[0].card_id, "retired-note");
+    assert_eq!(
+        archived_payload.matches[0].path,
+        "memory/archive/cards/retired-note.md"
+    );
+    assert_eq!(archived_payload.search_scope.as_deref(), Some("local-only"));
+    assert_eq!(
+        archived_payload.to_json()["search_scope"],
+        json!("local-only")
+    );
+}
+
+#[test]
+fn live_search_include_archived_matches_python() {
+    let Some(python) = python() else { return };
+    let home = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let active_dir = dir.path().join("memory/cards");
+    let archive_dir = dir.path().join("memory/archive/cards");
+    std::fs::create_dir_all(&active_dir).unwrap();
+    std::fs::create_dir_all(&archive_dir).unwrap();
+    std::fs::write(
+        active_dir.join("active-deploy.md"),
+        "---\nid: active-deploy\ntitle: Active deploy checklist\nsummary: Current deploy runbook.\ntags: [deploy]\n---\n\nRun deploy.\n",
+    )
+    .unwrap();
+    std::fs::write(
+        archive_dir.join("old-deploy.md"),
+        "---\nid: old-deploy\ntitle: Archived deploy checklist\nsummary: Legacy deploy runbook.\ntags: [deploy, archived]\n---\n\nOld deploy.\n",
+    )
+    .unwrap();
+
+    let target = dir.path().to_str().unwrap();
+    let py_default = reference(&python, home.path(), &["search", target, "deploy", "5"]);
+    let rust_default = search::search_cards(dir.path(), "deploy", 5, None).unwrap();
+    assert_eq!(rust_default.to_json(), py_default);
+
+    let py_archived = reference(
+        &python,
+        home.path(),
+        &["search-archived", target, "deploy", "5"],
+    );
+    let rust_archived =
+        search::search_cards_with_archived(dir.path(), "deploy", 5, None, true).unwrap();
+    assert_eq!(rust_archived.to_json(), py_archived);
+}
+
+#[test]
+fn live_handoff_runs_and_run_show_match_python() {
+    let Some(python) = python() else { return };
+    let home = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().to_str().unwrap();
+
+    // Empty runs directory.
+    let rust_empty = handoff::list_ingest_runs(dir.path(), 20).unwrap();
+    let py_empty_json = reference(&python, home.path(), &["runs-cli", target, "20", "1"]);
+    assert_eq!(py_empty_json["exit_code"], json!(0));
+    let py_empty_val: Value =
+        serde_json::from_str(py_empty_json["stdout"].as_str().unwrap()).unwrap();
+    assert_eq!(rust_empty.to_json(), py_empty_val);
+    let py_empty_text = reference(&python, home.path(), &["runs-cli", target, "20", "0"]);
+    assert_eq!(
+        format!("{}\n", rust_empty.to_text()),
+        py_empty_text["stdout"].as_str().unwrap()
+    );
+
+    // Seed two receipts using the canonical ingest-run schema.
+    let runs_dir = dir.path().join(".brigade/handoffs/ingest-runs");
+    std::fs::create_dir_all(&runs_dir).unwrap();
+    std::fs::write(
+        runs_dir.join("20260601T010000Z-aaaa1111.json"),
+        serde_json::to_string_pretty(&json!({
+            "run_id": "20260601T010000Z-aaaa1111",
+            "started_at": "2026-06-01T01:00:00Z",
+            "completed_at": "2026-06-01T01:00:05Z",
+            "processed_handoff_paths": ["draft-1.md"],
+            "skipped_handoff_paths": [],
+            "failed_handoff_paths": [],
+            "warning_count": 0
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        runs_dir.join("20260602T020000Z-bbbb2222.json"),
+        serde_json::to_string_pretty(&json!({
+            "run_id": "20260602T020000Z-bbbb2222",
+            "started_at": "2026-06-02T02:00:00Z",
+            "completed_at": "2026-06-02T02:00:05Z",
+            "processed_handoff_paths": [],
+            "skipped_handoff_paths": [],
+            "failed_handoff_paths": ["draft-2.md"],
+            "warning_count": 1
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let rust_runs = handoff::list_ingest_runs(dir.path(), 20).unwrap();
+    let py_runs_json = reference(&python, home.path(), &["runs-cli", target, "20", "1"]);
+    let py_runs_val: Value =
+        serde_json::from_str(py_runs_json["stdout"].as_str().unwrap()).unwrap();
+    assert_eq!(rust_runs.to_json(), py_runs_val);
+    let py_runs_text = reference(&python, home.path(), &["runs-cli", target, "20", "0"]);
+    assert_eq!(
+        format!("{}\n", rust_runs.to_text()),
+        py_runs_text["stdout"].as_str().unwrap()
+    );
+
+    let rust_show = handoff::show_ingest_run(dir.path(), "20260602").unwrap();
+    let py_show_json = reference(
+        &python,
+        home.path(),
+        &["run-show-cli", target, "20260602", "1"],
+    );
+    let py_show_val: Value =
+        serde_json::from_str(py_show_json["stdout"].as_str().unwrap()).unwrap();
+    assert_eq!(rust_show.to_json(), py_show_val);
+    let py_show_text = reference(
+        &python,
+        home.path(),
+        &["run-show-cli", target, "20260602", "0"],
+    );
+    assert_eq!(
+        format!("{}\n", rust_show.to_text()),
+        py_show_text["stdout"].as_str().unwrap()
+    );
+}

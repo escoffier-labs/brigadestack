@@ -1,0 +1,859 @@
+//! Content-guard egress scanning for `brigade handoff lint --content-guard`
+//! and `brigade handoff draft --guard`, backed by `brigade-guard` (PCRE2 JIT).
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+
+use serde_json::{Value, json};
+
+use crate::commands::{expand_user, short_text};
+
+const FLAG_IGNORECASE: u32 = 2;
+const FLAG_MULTILINE: u32 = 8;
+const FLAG_DOTALL: u32 = 16;
+
+const PERSONAL_POLICY_JSON: &str =
+    include_str!("../../../../src/brigade/templates/policies/personal.json");
+const PUBLIC_REPO_POLICY_JSON: &str =
+    include_str!("../../../../src/brigade/guard/policies/public-repo.json");
+const PUBLIC_CONTENT_POLICY_JSON: &str =
+    include_str!("../../../../src/brigade/guard/policies/public-content.json");
+const IN_HOUSE_REPO_POLICY_JSON: &str =
+    include_str!("../../../../src/brigade/guard/policies/in-house-repo.json");
+const OPENCLAW_MESSAGE_POLICY_JSON: &str =
+    include_str!("../../../../src/brigade/guard/policies/openclaw-message.json");
+const PR_DRAFT_POLICY_JSON: &str =
+    include_str!("../../../../src/brigade/guard/policies/pr-draft.json");
+
+const AGENT_COAUTHOR_EMAIL: &str = r"(?:noreply@anthropic\.com|codex@openai\.com|cursoragent@cursor\.com|[0-9]+@users\.noreply\.github\.com)";
+
+const WINDOWS_USER_ROOT: &str = r"[A-Z]:(?:\\{1,2}|/)Users(?:\\{1,2}|/)";
+const WINDOWS_INVALID_BOUNDARY: &str = r#"(?:[<>"|?*]|:(?=[ \t\r\n]|$))"#;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Action {
+    Allow,
+    Warn,
+    Redact,
+    Block,
+}
+
+impl Action {
+    fn parse(raw: &str, where_field: &str) -> Result<Self, String> {
+        match raw {
+            "allow" => Ok(Action::Allow),
+            "warn" => Ok(Action::Warn),
+            "redact" => Ok(Action::Redact),
+            "block" => Ok(Action::Block),
+            _ => Err(format!(
+                "{where_field} must be one of: allow, block, redact, warn"
+            )),
+        }
+    }
+
+    fn as_upper(self) -> &'static str {
+        match self {
+            Action::Allow => "ALLOW",
+            Action::Warn => "WARN",
+            Action::Redact => "REDACT",
+            Action::Block => "BLOCK",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct RuleDef {
+    id: String,
+    category: String,
+    pattern: String,
+    flags: u32,
+}
+
+#[derive(Clone, Debug)]
+struct Policy {
+    defaults: BTreeMap<String, Action>,
+    rules: BTreeMap<String, Action>,
+    custom_rules: Vec<RuleDef>,
+    known_hosts: Vec<String>,
+    allow_values: BTreeSet<String>,
+    allow_agent_coauthors: bool,
+}
+
+impl Policy {
+    fn default_categories() -> BTreeMap<String, Action> {
+        BTreeMap::from([
+            ("infrastructure".to_string(), Action::Block),
+            ("secret".to_string(), Action::Block),
+            ("pii".to_string(), Action::Warn),
+            ("personal".to_string(), Action::Block),
+            ("business".to_string(), Action::Warn),
+            ("attribution".to_string(), Action::Block),
+        ])
+    }
+
+    fn from_json_str(raw_text: &str) -> Result<Self, String> {
+        let raw: Value =
+            serde_json::from_str(raw_text).map_err(|e| format!("invalid policy JSON: {e}"))?;
+        let obj = raw
+            .as_object()
+            .ok_or_else(|| "policy root must be an object".to_string())?;
+
+        let mut defaults = Self::default_categories();
+        if let Some(map) = obj.get("defaults").and_then(Value::as_object) {
+            for (cat, val) in map {
+                let s = val
+                    .as_str()
+                    .ok_or_else(|| format!("defaults.{cat} must be a string"))?;
+                defaults.insert(cat.clone(), Action::parse(s, &format!("defaults.{cat}"))?);
+            }
+        }
+
+        let mut rules = BTreeMap::new();
+        if let Some(map) = obj.get("rules").and_then(Value::as_object) {
+            for (rule_id, val) in map {
+                let s = val
+                    .as_str()
+                    .ok_or_else(|| format!("rules.{rule_id} must be a string"))?;
+                rules.insert(
+                    rule_id.clone(),
+                    Action::parse(s, &format!("rules.{rule_id}"))?,
+                );
+            }
+        }
+
+        let mut custom_rules = Vec::new();
+        if let Some(items) = obj.get("custom_rules").and_then(Value::as_array) {
+            for (idx, item) in items.iter().enumerate() {
+                let map = item
+                    .as_object()
+                    .ok_or_else(|| format!("custom_rules[{idx}] must be an object"))?;
+                let id = map
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| format!("custom_rules[{idx}] missing required field 'id'"))?
+                    .to_string();
+                let category = map
+                    .get("category")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| {
+                        format!("custom_rules[{idx}] missing required field 'category'")
+                    })?
+                    .to_string();
+                let pattern = map
+                    .get("pattern")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| format!("custom_rules[{idx}] missing required field 'pattern'"))?
+                    .to_string();
+                let mut flags = 0u32;
+                if let Some(flag_list) = map.get("flags").and_then(Value::as_array) {
+                    for flag in flag_list {
+                        match flag.as_str() {
+                            Some("ignorecase") => flags |= FLAG_IGNORECASE,
+                            Some("multiline") => flags |= FLAG_MULTILINE,
+                            Some("dotall") => flags |= FLAG_DOTALL,
+                            other => {
+                                return Err(format!(
+                                    "custom_rules[{idx}].flags has unsupported flag {other:?}"
+                                ));
+                            }
+                        }
+                    }
+                }
+                custom_rules.push(RuleDef {
+                    id,
+                    category,
+                    pattern,
+                    flags,
+                });
+            }
+        }
+
+        let mut known_hosts = Vec::new();
+        if let Some(raw_hosts) = obj.get("known_hosts") {
+            let items = raw_hosts
+                .as_array()
+                .ok_or_else(|| "known_hosts must be a list of host strings".to_string())?;
+            for (idx, entry) in items.iter().enumerate() {
+                let host = entry
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| format!("known_hosts[{idx}] must be a non-empty string"))?;
+                known_hosts.push(host.to_string());
+            }
+        }
+
+        let mut allow_values = BTreeSet::new();
+        if let Some(raw_allow) = obj.get("allow_values") {
+            let items = raw_allow
+                .as_array()
+                .ok_or_else(|| "allow_values must be a list of literal strings".to_string())?;
+            for (idx, entry) in items.iter().enumerate() {
+                let val = entry
+                    .as_str()
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or_else(|| format!("allow_values[{idx}] must be a non-empty string"))?;
+                allow_values.insert(val.to_string());
+            }
+        }
+
+        let allow_agent_coauthors = match obj.get("allow_agent_coauthors") {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(b)) => *b,
+            Some(_) => return Err("allow_agent_coauthors must be a boolean".to_string()),
+        };
+
+        Ok(Policy {
+            defaults,
+            rules,
+            custom_rules,
+            known_hosts,
+            allow_values,
+            allow_agent_coauthors,
+        })
+    }
+
+    fn action_for(&self, rule: &RuleDef) -> Action {
+        if let Some(&action) = self.rules.get(&rule.id) {
+            return action;
+        }
+        match rule.id.as_str() {
+            "example-phone-555" | "example-email-reserved" => return Action::Warn,
+            "known-host" => return Action::Block,
+            _ => {}
+        }
+        self.defaults
+            .get(&rule.category)
+            .copied()
+            .unwrap_or(Action::Warn)
+    }
+
+    fn all_rules(&self) -> Vec<RuleDef> {
+        let mut out = Vec::new();
+        if !self.known_hosts.is_empty() {
+            let escaped: Vec<String> = self.known_hosts.iter().map(|h| escape_regex(h)).collect();
+            out.push(RuleDef {
+                id: "known-host".to_string(),
+                category: "infrastructure".to_string(),
+                pattern: format!(r"\b(?:{})\b", escaped.join("|")),
+                flags: 0,
+            });
+        }
+        let defaults = default_rules(self.allow_agent_coauthors);
+        for rule in defaults.iter().filter(|r| r.id == "coauthored-by-trailer") {
+            out.push(rule.clone());
+        }
+        for rule in defaults
+            .into_iter()
+            .filter(|r| r.id != "coauthored-by-trailer")
+        {
+            out.push(rule);
+        }
+        out.extend(self.custom_rules.iter().cloned());
+        out
+    }
+}
+
+fn escape_regex(literal: &str) -> String {
+    let mut escaped = String::with_capacity(literal.len() + 8);
+    for ch in literal.chars() {
+        if matches!(
+            ch,
+            '\\' | '.' | '+' | '*' | '?' | '(' | ')' | '|' | '[' | ']' | '{' | '}' | '^' | '$'
+        ) {
+            escaped.push('\\');
+        }
+        escaped.push(ch);
+    }
+    escaped
+}
+
+fn default_rules(allow_agent_coauthors: bool) -> Vec<RuleDef> {
+    let coauthor_pattern = if allow_agent_coauthors {
+        format!(r"^Co-authored-by:\s*(?![^\r\n]*<{AGENT_COAUTHOR_EMAIL}>\s*\r?$).+(?:\r?\n)?")
+    } else {
+        r"^Co-authored-by:\s*.+(?:\r?\n)?".to_string()
+    };
+    let windows_home_pattern = format!(
+        concat!(
+            r"(?:",
+            r#"(?<=(?P<windows_quote>["'`]))"#,
+            "{root}",
+            r#"[A-Za-z0-9._-](?:(?!(?P=windows_quote))[^\r\n<>:"|?*])*+(?=(?P=windows_quote))"#,
+            r"|",
+            r"(?:(?<=(?<![\w.-])(?P<windows_bold>__))|(?<=(?<![\w.-])_))",
+            "{root}",
+            r#"[A-Za-z0-9._-][^\r\n\t<>:"|?*]*?(?<! )"#,
+            r"(?=_(?(windows_bold)_)(?![\w\\/]|\\.[\w-])| *+{invalid})",
+            r"|",
+            r"(?<![\w.-])",
+            "{root}",
+            r"(?:[A-Za-z0-9._@+-]++(?: ++[A-Za-z0-9._@+-]++)*(?:\\{{1,2}}|/))*",
+            r"(?:",
+            r"(?![A-Za-z0-9._@+-]+(?: ++[A-Za-z0-9._@+-]+)*\.[A-Za-z][A-Za-z0-9]*+ ++(?-i:[a-z]))",
+            r"[A-Za-z0-9._@+-]++(?: ++(?!--)[A-Za-z0-9._@+-]++)+(?<!\.)(?:\\{{1,2}}|/)?",
+            r"(?:(?<=[\\/])(?=[ \t])|(?= ++#)|(?= *+(?:$|[\r\n\t,;)\]}}]|{invalid})))",
+            r"|[A-Za-z0-9_@+-]++(?:[ .]++[A-Za-z0-9_@+-]++)*?\.[A-Za-z0-9]++(?![\w-]|\.[\w-])",
+            r"|[A-Za-z0-9._@+-]+",
+            r")",
+            r")",
+        ),
+        root = WINDOWS_USER_ROOT,
+        invalid = WINDOWS_INVALID_BOUNDARY,
+    );
+
+    vec![
+        RuleDef {
+            id: "example-phone-555".into(),
+            category: "pii".into(),
+            pattern: concat!(
+                r"(?:",
+                r"(?<!\w)\+1[\s.-]?\(?555\)?[\s.-]?\d{3}[\s.-]?\d{4}(?!\w)",
+                r"|(?<!\w)\(555\)\s{0,256}\d{3}[\s.-]?\d{4}(?!\w)",
+                r"|(?<!\w)555[\s.-]\d{3}[\s.-]\d{4}(?!\w)",
+                r")",
+            )
+            .into(),
+            flags: FLAG_IGNORECASE,
+        },
+        RuleDef {
+            id: "example-email-reserved".into(),
+            category: "pii".into(),
+            pattern: concat!(
+                r"\b[A-Z0-9._%+-]{1,256}@(?:",
+                r"(?:[A-Z0-9-]{1,63}\.){0,127}example\.(?:com|org|net)",
+                r"|(?:[A-Z0-9-]{1,63}\.){0,127}(?:test|invalid|localhost|local)",
+                r")\b",
+            )
+            .into(),
+            flags: FLAG_IGNORECASE,
+        },
+        RuleDef {
+            id: "ssh-private-target".into(),
+            category: "infrastructure".into(),
+            pattern: r"\b[\w.-]{1,256}@(?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|127\.\d{1,3}\.\d{1,3}\.\d{1,3})(?::\S{1,4096})?".into(),
+            flags: 0,
+        },
+        RuleDef {
+            id: "private-ipv4".into(),
+            category: "infrastructure".into(),
+            pattern: r"\b(?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3})\b".into(),
+            flags: 0,
+        },
+        RuleDef {
+            id: "loopback-ipv4".into(),
+            category: "infrastructure".into(),
+            pattern: r"\b127\.\d{1,3}\.\d{1,3}\.\d{1,3}\b".into(),
+            flags: 0,
+        },
+        RuleDef {
+            id: "localhost-port".into(),
+            category: "infrastructure".into(),
+            pattern: r"\blocalhost:\d{1,256}\b".into(),
+            flags: FLAG_IGNORECASE,
+        },
+        RuleDef {
+            id: "localhost-bare".into(),
+            category: "infrastructure".into(),
+            pattern: concat!(r"(?<![\w.-])local", r"host(?![\w.-])").into(),
+            flags: FLAG_IGNORECASE,
+        },
+        RuleDef {
+            id: "port-reference".into(),
+            category: "infrastructure".into(),
+            pattern: r"\bport\s{1,256}\d{4,5}\b".into(),
+            flags: FLAG_IGNORECASE,
+        },
+        RuleDef {
+            id: "coauthored-by-trailer".into(),
+            category: "attribution".into(),
+            pattern: coauthor_pattern,
+            flags: FLAG_IGNORECASE | FLAG_MULTILINE,
+        },
+        RuleDef {
+            id: "windows-home-path".into(),
+            category: "pii".into(),
+            pattern: windows_home_pattern,
+            flags: FLAG_IGNORECASE,
+        },
+        RuleDef {
+            id: "home-path".into(),
+            category: "pii".into(),
+            pattern: concat!(
+                r"(?<![\w.-])/(?:home|Users)/",
+                r"(?!\.(?:agents|cache|claude|codebuddy|codex|commandcode|config|copilot|cursor|factory|gemini|grok",
+                r"|kimi|local|localcode|pi|tabby)(?:/|$|[^A-Za-z0-9._-]))",
+                r"[A-Za-z0-9._-]+(?:/[A-Za-z0-9._@+-]+)*",
+            )
+            .into(),
+            flags: 0,
+        },
+        RuleDef {
+            id: "root-path".into(),
+            category: "infrastructure".into(),
+            pattern: concat!(
+                r"(?<![\w.-])(?:",
+                r#"(?<=(?P<root_quote>["'`]))/root(?:/[A-Za-z0-9._@+ -]+)+(?=(?P=root_quote))"#,
+                r"|/root(?:/[A-Za-z0-9._@+-]+)+)",
+            )
+            .into(),
+            flags: 0,
+        },
+        RuleDef {
+            id: "email".into(),
+            category: "pii".into(),
+            pattern: r"\b[A-Z0-9._%+-]{1,256}@[A-Z0-9.-]{1,256}\.[A-Z]{2,63}\b(?!:\S)".into(),
+            flags: FLAG_IGNORECASE,
+        },
+        RuleDef {
+            id: "us-phone".into(),
+            category: "pii".into(),
+            pattern: concat!(
+                r"(?:",
+                r"(?<!\w)\+1[\s.-]?\(?\d{3}\)?[\s.-]?\d{3}[\s.-]?\d{4}(?!\w)",
+                r"|(?<!\w)\(\d{3}\)\s{0,256}\d{3}[\s.-]?\d{4}(?!\w)",
+                r"|(?<!\w)\d{3}[\s.-]\d{3}[\s.-]\d{4}(?!\w)",
+                r"|\b(?:phone|tel|call)[\s:]{1,256}\+?1?[\s.-]?\(?\d{3}\)?[\s.-]?\d{3}[\s.-]?\d{4}(?!\w)",
+                r")",
+            )
+            .into(),
+            flags: FLAG_IGNORECASE,
+        },
+        RuleDef {
+            id: "jwt-token".into(),
+            category: "secret".into(),
+            pattern: r"\beyJ(?:[A-Za-z0-9_-]{4097}|[A-Za-z0-9_-]{8,4096}\.(?:[A-Za-z0-9_-]{4097}|[A-Za-z0-9_-]{8,4096}\.(?:[A-Za-z0-9_-]{4097}|[A-Za-z0-9_-]{8,4096}\b)))".into(),
+            flags: 0,
+        },
+        RuleDef {
+            id: "bearer-token".into(),
+            category: "secret".into(),
+            pattern: r"\bBearer\s{1,256}(?:[A-Za-z0-9._~+/=-]{4097}|[A-Za-z0-9_~+/=-][A-Za-z0-9._~+/=-]{18,4094}[A-Za-z0-9_~+/=-](?![A-Za-z0-9_~+/=-]))".into(),
+            flags: FLAG_IGNORECASE,
+        },
+        RuleDef {
+            id: "api-key-assignment".into(),
+            category: "secret".into(),
+            pattern: concat!(
+                r"\b(?:api[_-]?key|token|secret)\s{0,256}[:=]\s{0,256}",
+                r#"(?!(?:process\.env|os\.environ|os\.getenv|config\.|cfg\.|settings\.|env\.|\$\{|\$\(|null\b|None\b|undefined\b|''|""))"#,
+                r"(?:",
+                r#"['"](?:[A-Za-z0-9._~+/=-]{4097}|[A-Za-z0-9._~+/=-]{20,4096}['"])"#,
+                r"|",
+                r"(?!(?:[A-Za-z_$][A-Za-z0-9_$]*\.)+[A-Za-z_$][A-Za-z0-9_$]*(?![A-Za-z0-9._~+/=-]))",
+                r"(?:[A-Za-z0-9._~+/=-]{4097}|(?=[A-Za-z._~+/=-]{0,4095}[0-9])",
+                r"[A-Za-z0-9_~+/=-](?:[A-Za-z0-9._~+/=-]{18,4094}[A-Za-z0-9_~+/=-])",
+                r"))",
+            )
+            .into(),
+            flags: FLAG_IGNORECASE,
+        },
+        RuleDef {
+            id: "bare-token-prefix".into(),
+            category: "secret".into(),
+            pattern: concat!(
+                r"\b(?:github_pat_(?:[A-Za-z0-9_]{8193}|[A-Za-z0-9_]{20,8192}\b)",
+                r"|gh[pousr]_(?:[A-Za-z0-9]{8193}|[A-Za-z0-9]{20,8192}\b)",
+                r"|xox[baprs]-(?:[A-Za-z0-9-]{8193}|[A-Za-z0-9-]{8,8192}\b)",
+                r"|sk-(?:live|test|proj|ant)-(?:[A-Za-z0-9_-]{8193}|[A-Za-z0-9_-]{8,8192}\b)",
+                r"|AKIA(?:[A-Z0-9]{8193}|[A-Z0-9]{16}\b)|(?-i:ASIA(?:[A-Z0-9]{8193}|[A-Z0-9]{16}\b))",
+                r"|(?-i:AIza(?:[A-Za-z0-9_-]{8193}|[A-Za-z0-9_-]{30,8192}(?![A-Za-z0-9_-]))",
+                r"|glpat-(?:[A-Za-z0-9_-]{8193}|[A-Za-z0-9_-]{16,8192}(?![A-Za-z0-9_-]))))",
+            )
+            .into(),
+            flags: FLAG_IGNORECASE,
+        },
+        RuleDef {
+            id: "private-key-block".into(),
+            category: "secret".into(),
+            pattern: r"-----BEGIN [A-Z ]{0,64}PRIVATE KEY-----".into(),
+            flags: 0,
+        },
+        RuleDef {
+            id: "private-hostname".into(),
+            category: "infrastructure".into(),
+            pattern: concat!(
+                r"(?<![\w.-])(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+",
+                r"(?:local|internal|lan|corp|home|intranet|localdomain)(?![\w-]|\.[\w-]|\()",
+            )
+            .into(),
+            flags: FLAG_IGNORECASE,
+        },
+    ]
+}
+
+fn embedded_policy_json(name: &str) -> Option<&'static str> {
+    match name {
+        "personal" => Some(PERSONAL_POLICY_JSON),
+        "public-repo" => Some(PUBLIC_REPO_POLICY_JSON),
+        "public-content" => Some(PUBLIC_CONTENT_POLICY_JSON),
+        "in-house-repo" => Some(IN_HOUSE_REPO_POLICY_JSON),
+        "openclaw-message" => Some(OPENCLAW_MESSAGE_POLICY_JSON),
+        "pr-draft" => Some(PR_DRAFT_POLICY_JSON),
+        _ => None,
+    }
+}
+
+/// Output of `_guard_handoff_path` in Python (`handoff_cmd/linting.py`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct GuardItem {
+    pub path: String,
+    pub policy: String,
+    pub available: bool,
+    pub exit_code: i32,
+    pub status: String,
+    pub detail: String,
+    pub stdout_summary: String,
+    pub stderr_summary: String,
+}
+
+impl GuardItem {
+    pub fn to_json(&self) -> Value {
+        json!({
+            "path": self.path,
+            "policy": self.policy,
+            "available": self.available,
+            "exit_code": self.exit_code,
+            "status": self.status,
+            "detail": self.detail,
+            "stdout_summary": self.stdout_summary,
+            "stderr_summary": self.stderr_summary,
+        })
+    }
+}
+
+struct AllowComments {
+    by_line: BTreeMap<usize, BTreeSet<String>>,
+    file_wide: BTreeSet<String>,
+}
+
+fn parse_allow_comments(text: &str) -> AllowComments {
+    let mut by_line: BTreeMap<usize, BTreeSet<String>> = BTreeMap::new();
+    let mut file_wide: BTreeSet<String> = BTreeSet::new();
+    for (idx, line) in text.lines().enumerate() {
+        let line_no = idx + 1;
+        let lower = line.to_ascii_lowercase();
+        let Some(pos) = lower.find("content-guard:") else {
+            continue;
+        };
+        let rest = &line[pos + "content-guard:".len()..];
+        let rest = rest.split("-->").next().unwrap_or(rest).trim();
+        let tokens: Vec<&str> = rest.split_whitespace().collect();
+        if tokens.len() >= 2 && tokens[0].eq_ignore_ascii_case("allow") {
+            let rule_id = tokens[1].to_string();
+            if tokens
+                .get(2)
+                .is_some_and(|tok| tok.eq_ignore_ascii_case("file"))
+            {
+                file_wide.insert(rule_id);
+            } else {
+                by_line.entry(line_no).or_default().insert(rule_id);
+            }
+        }
+    }
+    AllowComments { by_line, file_wide }
+}
+
+impl AllowComments {
+    fn allows(&self, line_no: usize, rule_id: &str) -> bool {
+        if self.file_wide.contains(rule_id) || self.file_wide.contains("*") {
+            return true;
+        }
+        let check_line = |ln: usize| {
+            self.by_line
+                .get(&ln)
+                .is_some_and(|set| set.contains(rule_id) || set.contains("*"))
+        };
+        check_line(line_no) || (line_no > 1 && check_line(line_no - 1))
+    }
+}
+
+struct Finding {
+    rule_id: String,
+    category: String,
+    action: Action,
+    line: usize,
+    column: usize,
+}
+
+fn line_col(text: &str, byte_offset: usize) -> (usize, usize) {
+    let prefix = &text[..byte_offset];
+    let line = prefix.bytes().filter(|&b| b == b'\n').count() + 1;
+    let col = match prefix.rfind('\n') {
+        Some(nl) => prefix[nl + 1..].chars().count() + 1,
+        None => prefix.chars().count() + 1,
+    };
+    (line, col)
+}
+
+enum PolicySource {
+    File(PathBuf),
+    Embedded(&'static str),
+}
+
+fn resolve_policy(
+    target: &Path,
+    scanner_dir: Option<&Path>,
+    policy: &str,
+) -> Result<PolicySource, (i32, String)> {
+    let looks_like_path =
+        policy.contains('/') || policy.contains('\\') || policy.ends_with(".json");
+    if looks_like_path {
+        let path = expand_user(Path::new(policy));
+        if path.is_file() {
+            return Ok(PolicySource::File(path));
+        }
+        return Err((3, format!("policy not found: {}", path.display())));
+    }
+
+    let safe = policy.trim();
+    if safe.is_empty() || safe.contains('/') || safe.contains('\\') || safe.contains("..") {
+        return Err((4, format!("unsafe policy name: '{policy}'")));
+    }
+
+    let repo_candidate = target
+        .join(".brigade")
+        .join("policies")
+        .join(format!("{safe}.json"));
+    if repo_candidate.is_file() {
+        return Ok(PolicySource::File(repo_candidate));
+    }
+    if let Some(dir) = scanner_dir {
+        let external_candidate = dir.join("policies").join(format!("{safe}.json"));
+        if external_candidate.is_file() {
+            return Ok(PolicySource::File(external_candidate));
+        }
+    }
+    if let Some(json) = embedded_policy_json(safe) {
+        return Ok(PolicySource::Embedded(json));
+    }
+    Err((3, format!("policy not found: {}", repo_candidate.display())))
+}
+
+fn load_policy_from_source(source: PolicySource) -> Result<Policy, String> {
+    let raw = match source {
+        PolicySource::File(path) => {
+            std::fs::read_to_string(&path).map_err(|e| format!("cannot read policy: {e}"))?
+        }
+        PolicySource::Embedded(text) => text.to_string(),
+    };
+    Policy::from_json_str(&raw)
+}
+
+/// Scan `scan_path` with `brigade-guard` (PCRE2 JIT) under `policy`, returning
+/// the exact `_guard_handoff_path` payload shape. Fails closed on missing
+/// engine (`CONTENT_GUARD_DIR` broken or PCRE2 unpinned), missing/invalid
+/// policy, unreadable file, or regex compile/match failure.
+pub fn guard_handoff_path(scan_path: &Path, target: &Path, policy: &str) -> GuardItem {
+    let resolved_path = brigade_memory::fsio::resolve(&expand_user(scan_path));
+    let path_str = resolved_path.to_string_lossy().into_owned();
+
+    // Honor CONTENT_GUARD_DIR fail-closed semantics matching Python's scrub.py.
+    let external_dir = match std::env::var_os("CONTENT_GUARD_DIR") {
+        Some(val) if !val.is_empty() => {
+            let dir = brigade_memory::fsio::resolve(&expand_user(Path::new(&val)));
+            if !dir.is_dir() {
+                return GuardItem {
+                    path: path_str,
+                    policy: policy.to_string(),
+                    available: false,
+                    exit_code: 2,
+                    status: "missing".to_string(),
+                    detail: format!(
+                        "CONTENT_GUARD_DIR points at missing content-guard checkout: {}",
+                        dir.display()
+                    ),
+                    stdout_summary: String::new(),
+                    stderr_summary: "unset CONTENT_GUARD_DIR to use Brigade's embedded guard"
+                        .to_string(),
+                };
+            }
+            let init = dir.join("src/content_guard/__init__.py");
+            if !init.is_file() {
+                return GuardItem {
+                    path: path_str,
+                    policy: policy.to_string(),
+                    available: false,
+                    exit_code: 2,
+                    status: "missing".to_string(),
+                    detail: format!(
+                        "content-guard package initializer not found: {}",
+                        init.display()
+                    ),
+                    stdout_summary: String::new(),
+                    stderr_summary: "unset CONTENT_GUARD_DIR to use Brigade's embedded guard"
+                        .to_string(),
+                };
+            }
+            Some(dir)
+        }
+        _ => None,
+    };
+
+    if !brigade_guard::pinned() {
+        return GuardItem {
+            path: path_str,
+            policy: policy.to_string(),
+            available: false,
+            exit_code: 2,
+            status: "missing".to_string(),
+            detail: "brigade-guard PCRE2 engine unavailable or unpinned".to_string(),
+            stdout_summary: String::new(),
+            stderr_summary: "rebuild brigade with the pinned bundled PCRE2 engine".to_string(),
+        };
+    }
+
+    let source = match resolve_policy(target, external_dir.as_deref(), policy) {
+        Ok(src) => src,
+        Err((code, msg)) => {
+            return GuardItem {
+                path: path_str,
+                policy: policy.to_string(),
+                available: true,
+                exit_code: code,
+                status: "error".to_string(),
+                detail: msg.clone(),
+                stdout_summary: String::new(),
+                stderr_summary: short_text(&msg, 320),
+            };
+        }
+    };
+
+    let loaded_policy = match load_policy_from_source(source) {
+        Ok(p) => p,
+        Err(msg) => {
+            return GuardItem {
+                path: path_str,
+                policy: policy.to_string(),
+                available: true,
+                exit_code: 2,
+                status: "error".to_string(),
+                detail: msg.clone(),
+                stdout_summary: String::new(),
+                stderr_summary: short_text(&msg, 320),
+            };
+        }
+    };
+
+    let text = match brigade_memory::fsio::read_bounded(
+        &resolved_path,
+        brigade_memory::fsio::MAX_HANDOFF_BYTES,
+    ) {
+        Ok(bytes) => brigade_memory::fsio::decode_replace(&bytes),
+        Err(err) => {
+            let msg = format!("cannot read handoff file: {err:?}");
+            return GuardItem {
+                path: path_str,
+                policy: policy.to_string(),
+                available: true,
+                exit_code: 2,
+                status: "error".to_string(),
+                detail: msg.clone(),
+                stdout_summary: String::new(),
+                stderr_summary: short_text(&msg, 320),
+            };
+        }
+    };
+
+    let utf = !text.is_ascii();
+    let allows = parse_allow_comments(&text);
+    let mut claimed: Vec<(usize, usize)> = Vec::new();
+    let mut findings: Vec<Finding> = Vec::new();
+
+    for rule in loaded_policy.all_rules() {
+        let compiled = match brigade_guard::compile(&rule.pattern, rule.flags, utf) {
+            Ok(re) => re,
+            Err(_) => {
+                return GuardItem {
+                    path: path_str,
+                    policy: policy.to_string(),
+                    available: false,
+                    exit_code: 2,
+                    status: "error".to_string(),
+                    detail: format!("brigade-guard failed to compile rule {}", rule.id),
+                    stdout_summary: String::new(),
+                    stderr_summary: "brigade-guard: native matching failed".to_string(),
+                };
+            }
+        };
+        for found in compiled.find_iter(text.as_bytes()) {
+            let found = match found {
+                Ok(m) => m,
+                Err(_) => {
+                    return GuardItem {
+                        path: path_str,
+                        policy: policy.to_string(),
+                        available: true,
+                        exit_code: 2,
+                        status: "error".to_string(),
+                        detail: format!("brigade-guard match error on rule {}", rule.id),
+                        stdout_summary: String::new(),
+                        stderr_summary: "brigade-guard: native matching failed".to_string(),
+                    };
+                }
+            };
+            let (start, end) = (found.start(), found.end());
+            if start == end {
+                continue;
+            }
+            if claimed.iter().any(|&(cs, ce)| start < ce && cs < end) {
+                continue;
+            }
+            claimed.push((start, end));
+            let matched = &text[start..end];
+            let (line, column) = line_col(&text, start);
+            let action =
+                if loaded_policy.allow_values.contains(matched) || allows.allows(line, &rule.id) {
+                    Action::Allow
+                } else {
+                    loaded_policy.action_for(&rule)
+                };
+            findings.push(Finding {
+                rule_id: rule.id.clone(),
+                category: rule.category.clone(),
+                action,
+                line,
+                column,
+            });
+        }
+    }
+
+    findings.sort_by_key(|f| (f.line, f.column));
+    let blocked = findings.iter().any(|f| f.action == Action::Block);
+    let report = if findings.is_empty() {
+        format!("Clean. {path_str}: no findings.")
+    } else {
+        let mut lines = vec![format!(
+            "{path_str}: {} finding(s), blocked={}, changed=false",
+            findings.len(),
+            blocked
+        )];
+        for f in &findings {
+            lines.push(format!(
+                "  L{}:{} {} {}/{} source=regex",
+                f.line,
+                f.column,
+                f.action.as_upper(),
+                f.category,
+                f.rule_id
+            ));
+        }
+        lines.join("\n")
+    };
+
+    GuardItem {
+        path: path_str,
+        policy: policy.to_string(),
+        available: true,
+        exit_code: if blocked { 1 } else { 0 },
+        status: if blocked { "blocked" } else { "ok" }.to_string(),
+        detail: if blocked {
+            "content-guard reported findings"
+        } else {
+            "clean"
+        }
+        .to_string(),
+        stdout_summary: short_text(&report, 320),
+        stderr_summary: String::new(),
+    }
+}

@@ -65,18 +65,24 @@ pub struct SearchPayload {
     /// Every matching card, before `limit`.
     pub match_count: usize,
     pub matches: Vec<SearchMatch>,
+    /// Set to `"local-only"` when `memory search --include-archived` runs.
+    pub search_scope: Option<String>,
     /// Cards skipped because they exceed `fsio::MAX_CARD_BYTES`. Not part of
     /// the Python payload and not written by `to_json`.
     pub oversized: Vec<String>,
 }
 impl SearchPayload {
     pub fn to_json(&self) -> Value {
-        json!({
+        let mut value = json!({
             "target": self.target,
             "query": self.query,
             "match_count": self.match_count,
             "matches": self.matches.iter().map(SearchMatch::to_json).collect::<Vec<_>>(),
-        })
+        });
+        if let Some(scope) = &self.search_scope {
+            value["search_scope"] = json!(scope);
+        }
+        value
     }
     /// `json.dumps(payload, indent=2, sort_keys=True)`, as `memory search --json` prints.
     pub fn to_json_text(&self) -> String {
@@ -129,6 +135,18 @@ pub fn search_cards(
     limit: usize,
     config: Option<&MemoryCareConfig>,
 ) -> Result<SearchPayload> {
+    search_cards_with_archived(target, query, limit, config, false)
+}
+
+/// Search active cards and, when `include_archived` is true, retained local
+/// archives under `memory/archive/`. Pure: it writes nothing.
+pub fn search_cards_with_archived(
+    target: &Path,
+    query: &str,
+    limit: usize,
+    config: Option<&MemoryCareConfig>,
+    include_archived: bool,
+) -> Result<SearchPayload> {
     let target = fsio::resolve(&fsio::expand_user(target));
     let loaded;
     let config = match config {
@@ -138,7 +156,7 @@ pub fn search_cards(
             &loaded
         }
     };
-    let found = cards::load_search_fields(&target, config)?;
+    let found = cards::load_search_fields_with_archived(&target, config, include_archived)?;
     let mut matches = rank_cards(&found.cards, query);
     let match_count = matches.len();
     matches.truncate(limit);
@@ -147,6 +165,7 @@ pub fn search_cards(
         query: query.to_string(),
         match_count,
         matches,
+        search_scope: None,
         oversized: found.oversized,
     })
 }
@@ -154,7 +173,20 @@ pub fn search_cards(
 /// `memory search`: search, then append the event to the search log. The
 /// log write is fail-open and never changes the result.
 pub fn search(target: &Path, query: &str, limit: usize) -> Result<SearchPayload> {
-    let payload = search_cards(target, query, limit, None)?;
+    search_with_archived(target, query, limit, false)
+}
+
+/// `memory search` with optional `--include-archived`.
+pub fn search_with_archived(
+    target: &Path,
+    query: &str,
+    limit: usize,
+    include_archived: bool,
+) -> Result<SearchPayload> {
+    let mut payload = search_cards_with_archived(target, query, limit, None, include_archived)?;
+    if include_archived {
+        payload.search_scope = Some("local-only".to_string());
+    }
     search_log::record_search(Path::new(&payload.target), query, &payload.matches, None);
     Ok(payload)
 }

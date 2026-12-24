@@ -1,16 +1,16 @@
 //! `brigade memory` CLI wiring over `brigade-memory`.
 //!
 //! Implemented subcommands: `search` (local BM25 + search-log in `[hub] mode =
-//! "off"`) and `recall` (bounded session-start recall). Unported flags
-//! (`--include-archived`, `--repair-citations`), hub-mode search, and every
-//! other subcommand return `NotPorted` (exit 3).
+//! "off"`, plus `--include-archived` local-only search) and `recall` (bounded
+//! session-start recall). Unported flags (`--repair-citations`), hub-mode
+//! search, and every other subcommand return `NotPorted` (exit 3).
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 use brigade_memory::Error as MemoryError;
 use brigade_memory::recall::recall;
-use brigade_memory::search::{DEFAULT_LIMIT, search};
+use brigade_memory::search::{DEFAULT_LIMIT, search_with_archived};
 use clap::{Args, Subcommand};
 
 use crate::CommandOutcome;
@@ -43,7 +43,7 @@ pub struct MemorySearchArgs {
     /// Maximum matches to show.
     #[arg(long, default_value_t = DEFAULT_LIMIT)]
     pub limit: usize,
-    /// Search retained local archives too (not ported yet).
+    /// Search retained local archives too.
     #[arg(long)]
     pub include_archived: bool,
     /// Attach pinned Python source citations from a JSON manifest (not ported yet).
@@ -113,26 +113,34 @@ fn memory_hub_mode_active(target: &Path) -> bool {
 }
 
 fn run_search(args: &MemorySearchArgs) -> CommandOutcome {
-    if args.include_archived {
-        return CommandOutcome::not_ported("memory search --include-archived");
-    }
     if args.repair_citations.is_some() {
         return CommandOutcome::not_ported("memory search --repair-citations");
     }
     let target = expand_user(&args.target);
-    if memory_hub_mode_active(&target) {
+    if !args.include_archived && memory_hub_mode_active(&target) {
         // Python fuses hub/replica matches and keeps the query off disk here;
         // local BM25 would drop matches and write the query to search-log.jsonl.
         return CommandOutcome::not_ported("memory search (hub mode)");
     }
-    let payload = match search(&target, &args.query, args.limit) {
-        Ok(p) => p,
-        Err(err) => return emit_memory_error(&err),
-    };
-    if args.json {
-        CommandOutcome::ok(payload.to_json_text())
+    let payload =
+        match search_with_archived(&target, &args.query, args.limit, args.include_archived) {
+            Ok(p) => p,
+            Err(err) => return emit_memory_error(&err),
+        };
+    let stdout = if args.json {
+        payload.to_json_text()
     } else {
-        CommandOutcome::ok(payload.to_text())
+        payload.to_text()
+    };
+    let stderr = if args.include_archived {
+        Some("memory search: --include-archived uses local-only search".to_string())
+    } else {
+        None
+    };
+    CommandOutcome {
+        exit_code: 0,
+        stdout: Some(stdout),
+        stderr,
     }
 }
 

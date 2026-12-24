@@ -159,6 +159,44 @@ def main(argv: list[str]) -> int:
         from brigade.memory_cmd import search_cards_payload
 
         result = search_cards_payload(Path(args[0]), args[1], limit=int(args[2]))
+    elif command == "search-archived":
+        from brigade.memory_cmd import search_cards_payload
+
+        result = search_cards_payload(
+            Path(args[0]), args[1], limit=int(args[2]), include_archived=True
+        )
+    elif command == "runs-cli":
+        from brigade.handoff_cmd.receipts import runs
+
+        out_buf = io.StringIO()
+        err_buf = io.StringIO()
+        with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
+            code = runs(
+                target=Path(args[0]),
+                limit=int(args[1]),
+                json_output=args[2] == "1",
+            )
+        result = {
+            "exit_code": code,
+            "stdout": out_buf.getvalue(),
+            "stderr": err_buf.getvalue(),
+        }
+    elif command == "run-show-cli":
+        from brigade.handoff_cmd.receipts import run_show
+
+        out_buf = io.StringIO()
+        err_buf = io.StringIO()
+        with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
+            code = run_show(
+                target=Path(args[0]),
+                run_id=args[1],
+                json_output=args[2] == "1",
+            )
+        result = {
+            "exit_code": code,
+            "stdout": out_buf.getvalue(),
+            "stderr": err_buf.getvalue(),
+        }
     elif command == "lint":
         from brigade.handoff_cmd.linting import lint_targets
 
