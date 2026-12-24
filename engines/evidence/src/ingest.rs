@@ -27,6 +27,10 @@ pub const MAX_LINE_BYTES: usize = 10 * 1024 * 1024;
 /// Records committed per transaction batch. Mirrors Go `ingest.importBatchSize`.
 pub const IMPORT_BATCH_SIZE: usize = 1000;
 
+/// Maximum buffered raw bytes per transaction batch so large records cannot
+/// exhaust memory before a batch commits.
+const IMPORT_BATCH_MAX_BYTES: usize = 32 * 1024 * 1024;
+
 /// Default total attempts (initial try plus retries) around a BUSY-family lock.
 /// Mirrors Go `ingest.DefaultBusyRetries`.
 pub const DEFAULT_BUSY_RETRIES: usize = 4;
@@ -520,10 +524,12 @@ fn import_adapter_inner<R: Read, P: FnMut(usize)>(
     let mut ordinal: i64 = 0;
     let mut warned_override_kinds: HashSet<String> = HashSet::new();
     let mut batch_count: usize = 0;
+    let mut batch_bytes: usize = 0;
 
-    // Buffer parsed records up to IMPORT_BATCH_SIZE before acquiring an
-    // IMMEDIATE write transaction so blocking/idle stdin reads never hold the
-    // archive write lock while waiting on an upstream producer.
+    // Buffer parsed records up to IMPORT_BATCH_SIZE / IMPORT_BATCH_MAX_BYTES
+    // before acquiring an IMMEDIATE write transaction so blocking/idle stdin
+    // reads never hold the archive write lock while waiting on an upstream
+    // producer, while keeping memory bounded for large records.
     let mut batch: Vec<(i64, Vec<u8>, Record)> = Vec::new();
 
     let mut lr = LineReader::new(reader, MAX_LINE_BYTES);
@@ -576,9 +582,10 @@ fn import_adapter_inner<R: Read, P: FnMut(usize)>(
             result.source_kind = source_kind.clone();
         }
 
+        batch_bytes = batch_bytes.saturating_add(raw.len());
         batch.push((ordinal, raw.to_vec(), rec));
         batch_count += 1;
-        if batch_count >= IMPORT_BATCH_SIZE {
+        if batch_count >= IMPORT_BATCH_SIZE || batch_bytes >= IMPORT_BATCH_MAX_BYTES {
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(|err| map_sqlite_error(err, "begin import batch"))?;
@@ -603,6 +610,7 @@ fn import_adapter_inner<R: Read, P: FnMut(usize)>(
                 cb(result.inserted_items);
             }
             batch_count = 0;
+            batch_bytes = 0;
         }
     }
 
