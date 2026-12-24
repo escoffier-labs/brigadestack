@@ -1579,9 +1579,10 @@ pub(crate) fn kill_process_group(pid: u32) {
             if raw > 0 {
                 // Reap descendants that left the child's process group (for
                 // example under `timeout`, which puts its child in a fresh
-                // group) before signaling the group itself. The child is not
-                // reaped yet, so its /proc tree is still complete.
-                #[cfg(target_os = "linux")]
+                // group, or a child that called setsid) before signaling the
+                // group itself. The child is not reaped yet, so the process
+                // tree rooted at it is still complete.
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
                 for descendant in descendant_pids(pid).into_iter().rev() {
                     if let Ok(raw_descendant) = i32::try_from(descendant) {
                         // SAFETY: plain SIGKILL to one pid; a reused pid is
@@ -1606,7 +1607,48 @@ pub(crate) fn kill_process_group(pid: u32) {
     }
 }
 
-/// Every live descendant of `root`, breadth-first, read from `/proc`.
+/// Collect the descendants of `root`, breadth-first, from a `(pid, ppid)`
+/// table. Parents always precede their children in the returned vector, so a
+/// reversed iteration kills the deepest descendants first.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn collect_descendants(root: u32, parents: &[(u32, u32)]) -> Vec<u32> {
+    let mut out = Vec::new();
+    let mut frontier = vec![root];
+    while let Some(parent) = frontier.pop() {
+        for (pid, ppid) in parents {
+            if *ppid == parent && !out.contains(pid) {
+                out.push(*pid);
+                frontier.push(*pid);
+            }
+        }
+    }
+    out
+}
+
+/// Parse the `pid ppid` table printed by `/bin/ps -A -o pid= -o ppid=`.
+/// Only the macOS descendant walk uses it outside tests.
+#[cfg(any(test, target_os = "macos"))]
+fn parse_ps_ppid_table(text: &str) -> Vec<(u32, u32)> {
+    let mut parents = Vec::new();
+    for line in text.lines() {
+        let mut fields = line.split_whitespace();
+        let Some(pid) = fields.next().and_then(|value| value.parse::<u32>().ok()) else {
+            continue;
+        };
+        let Some(ppid) = fields.next().and_then(|value| value.parse::<u32>().ok()) else {
+            continue;
+        };
+        if fields.next().is_some() {
+            continue;
+        }
+        parents.push((pid, ppid));
+    }
+    parents
+}
+
+/// Every live descendant of `root`, read from `/proc` on Linux. Linux keeps
+/// the un-reaped child's process tree complete while `kill_process_group`
+/// runs, including children that started a new session.
 #[cfg(target_os = "linux")]
 fn descendant_pids(root: u32) -> Vec<u32> {
     let mut parents: Vec<(u32, u32)> = Vec::new();
@@ -1633,17 +1675,30 @@ fn descendant_pids(root: u32) -> Vec<u32> {
             parents.push((pid, ppid));
         }
     }
-    let mut out = Vec::new();
-    let mut frontier = vec![root];
-    while let Some(parent) = frontier.pop() {
-        for (pid, ppid) in &parents {
-            if *ppid == parent && !out.contains(pid) {
-                out.push(*pid);
-                frontier.push(*pid);
-            }
-        }
+    collect_descendants(root, &parents)
+}
+
+/// Every live descendant of `root` on macOS. There is no procfs, so read the
+/// pid/ppid table from `/bin/ps` (the same Darwin fallback the retired Python
+/// verify reaper used). This reaches descendants that left the child's process
+/// group, for example a command that spawns a new session.
+#[cfg(target_os = "macos")]
+fn descendant_pids(root: u32) -> Vec<u32> {
+    let output = Command::new("/bin/ps")
+        .args(["-A", "-o", "pid=", "-o", "ppid="])
+        .env("LC_ALL", "C")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output();
+    let Ok(output) = output else {
+        return Vec::new();
+    };
+    if !output.status.success() {
+        return Vec::new();
     }
-    out
+    let text = String::from_utf8_lossy(&output.stdout);
+    collect_descendants(root, &parse_ps_ppid_table(&text))
 }
 
 fn exit_code_and_signal(status: Option<&ExitStatus>) -> (Option<i32>, Option<i32>) {
@@ -2351,6 +2406,25 @@ mod tests {
         let capture = read_bounded(&mut reader).unwrap();
         assert!(!capture.truncated);
         assert_eq!(pytest_outcomes(&capture.sanitized()).unwrap().skipped, 3);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn descendant_collection_orders_parents_before_children() {
+        let parents = vec![(30, 10), (11, 10), (31, 30), (99, 1), (12, 11)];
+        let out = collect_descendants(10, &parents);
+        assert!(out.contains(&11) && out.contains(&12) && out.contains(&30) && out.contains(&31));
+        assert!(
+            !out.contains(&99),
+            "unrelated process must not be collected"
+        );
+        assert!(!out.contains(&10), "root is not one of its own descendants");
+        let pos = |pid: u32| out.iter().position(|value| *value == pid).unwrap();
+        assert!(pos(30) < pos(31), "parents precede their children");
+        assert!(pos(11) < pos(12), "parents precede their children");
+        let parsed = parse_ps_ppid_table("  10     1\n  11    10\n  12    11\nbad line here\n");
+        assert_eq!(parsed, vec![(10, 1), (11, 10), (12, 11)]);
+        assert_eq!(collect_descendants(10, &parsed), vec![11, 12]);
     }
 
     #[test]
