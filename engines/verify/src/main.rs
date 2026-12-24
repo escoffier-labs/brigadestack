@@ -48,7 +48,8 @@ use clap::{Args, Parser, Subcommand};
 
 use brigade_verify_engine::evaluate::VerdictKind;
 use brigade_verify_engine::planner::{
-    CanaryConfig, Edge, OwnershipRule, PlanInput, SelectionSource,
+    CanaryConfig, CodeGraphAffected, Edge, OwnershipRule, PlanInput, SelectionSource,
+    parse_code_graph_affected,
 };
 use brigade_verify_engine::protocol::Batch;
 use brigade_verify_engine::receipt_index::{Receipt, ReceiptIndex};
@@ -1092,34 +1093,13 @@ fn read_edges(path: &Option<PathBuf>) -> Result<Vec<Edge>> {
         .with_context(|| format!("decoding edges in {}", path.display()))
 }
 
-fn read_code_graph_affected(path: &Option<PathBuf>) -> Result<Vec<String>> {
+fn read_code_graph_affected(path: &Option<PathBuf>) -> Result<CodeGraphAffected> {
     let Some(path) = path else {
-        return Ok(Vec::new());
+        return Ok(CodeGraphAffected::default());
     };
     let text =
         std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
-    let value: serde_json::Value =
-        serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
-    // Strict on purpose: a schema-drifted report must fail loudly here,
-    // not silently lose static attribution and under-select.
-    let tests = value
-        .get("affected_tests")
-        .and_then(|v| v.as_array())
-        .with_context(|| format!("{}: expected an \"affected_tests\" array", path.display()))?;
-    let mut out = Vec::new();
-    for t in tests {
-        let p = t
-            .get("file_path")
-            .and_then(|v| v.as_str())
-            .with_context(|| {
-                format!(
-                    "{}: affected_tests entry without a file_path string",
-                    path.display()
-                )
-            })?;
-        out.push(p.to_string());
-    }
-    Ok(out)
+    parse_code_graph_affected(&text, &path.display().to_string())
 }
 
 fn read_ownership(path: &Option<PathBuf>) -> Result<Vec<OwnershipRule>> {
@@ -1151,11 +1131,16 @@ fn build_input(args: &PlanArgs) -> Result<PlanInput> {
         Some(f) => read_lines(f)?,
         None => Vec::new(),
     };
+    let affected = read_code_graph_affected(&args.static_affected)?;
+    let mut static_edges = read_edges(&args.static_edges)?;
+    static_edges.extend(affected.static_edges);
     Ok(PlanInput {
         changed_files: changed,
         dynamic_edges: read_edges(&args.dynamic)?,
-        static_edges: read_edges(&args.static_edges)?,
-        static_affected_files: read_code_graph_affected(&args.static_affected)?,
+        static_edges,
+        static_affected_files: affected.affected_files,
+        static_file_level_fallbacks: affected.file_level_fallbacks,
+        static_affected_gaps: affected.gaps,
         known_nodeids: known,
         ownership: read_ownership(&args.ownership)?,
     })
@@ -2550,60 +2535,6 @@ fn run_held_out(args: &HeldOutArgs) -> Result<()> {
     Ok(())
 }
 
-fn parse_code_graph_affected_once(
-    path: &Option<PathBuf>,
-) -> Result<(Vec<String>, Vec<String>, bool)> {
-    let Some(path) = path else {
-        return Ok((Vec::new(), Vec::new(), false));
-    };
-    let text =
-        std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
-    let value: serde_json::Value =
-        serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
-    let obj = value
-        .as_object()
-        .ok_or_else(|| anyhow::anyhow!("{}: expected a JSON object", path.display()))?;
-    let tests = obj
-        .get("affected_tests")
-        .and_then(|v| v.as_array())
-        .ok_or_else(|| {
-            anyhow::anyhow!("{}: expected an \"affected_tests\" array", path.display())
-        })?;
-    let mut affected = Vec::with_capacity(tests.len());
-    for (idx, entry) in tests.iter().enumerate() {
-        let fp = entry
-            .get("file_path")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| {
-                anyhow::anyhow!(
-                    "{}: affected_tests[{idx}] missing string \"file_path\"",
-                    path.display()
-                )
-            })?;
-        affected.push(fp.to_string());
-    }
-    let missing = match obj.get("missing_files") {
-        None | Some(serde_json::Value::Null) => Vec::new(),
-        Some(serde_json::Value::Array(arr)) => {
-            let mut out = Vec::with_capacity(arr.len());
-            for (idx, item) in arr.iter().enumerate() {
-                let s = item.as_str().ok_or_else(|| {
-                    anyhow::anyhow!("{}: missing_files[{idx}] must be a string", path.display())
-                })?;
-                out.push(s.to_string());
-            }
-            out
-        }
-        Some(_) => anyhow::bail!("{}: \"missing_files\" must be an array", path.display()),
-    };
-    let truncated = match obj.get("truncated") {
-        None | Some(serde_json::Value::Null) => false,
-        Some(serde_json::Value::Bool(b)) => *b,
-        Some(_) => anyhow::bail!("{}: \"truncated\" must be a boolean", path.display()),
-    };
-    Ok((affected, missing, truncated))
-}
-
 fn run_blood_cli(action: &BloodAction) -> Result<()> {
     match action {
         BloodAction::Discover { root } => {
@@ -2611,20 +2542,22 @@ fn run_blood_cli(action: &BloodAction) -> Result<()> {
             println!("{}", serde_json::to_string_pretty(&discovery)?);
         }
         BloodAction::Plan { root, plan } => {
-            let (static_affected_files, missing, truncated) =
-                parse_code_graph_affected_once(&plan.static_affected)?;
+            let affected = read_code_graph_affected(&plan.static_affected)?;
             let mut plan_without_static = plan.clone();
             plan_without_static.static_affected = None;
-            let input = build_input(&plan_without_static)?;
+            let mut input = build_input(&plan_without_static)?;
+            input.static_edges.extend(affected.static_edges);
             let canary = canary_config(plan)?;
             let report =
                 brigade_verify_engine::plan_blood(&brigade_verify_engine::BloodPlanRequest {
                     root: root.clone(),
                     changed_files: input.changed_files,
-                    static_affected_files,
+                    static_affected_files: affected.affected_files,
+                    static_file_level_fallbacks: affected.file_level_fallbacks,
+                    static_affected_gaps: affected.gaps,
                     has_static_affected_report: plan.static_affected.is_some(),
-                    code_graph_missing_files: missing,
-                    code_graph_truncated: truncated,
+                    code_graph_missing_files: affected.missing_files,
+                    code_graph_truncated: affected.truncated,
                     dynamic_edges: input.dynamic_edges,
                     static_edges: input.static_edges,
                     ownership: input.ownership,

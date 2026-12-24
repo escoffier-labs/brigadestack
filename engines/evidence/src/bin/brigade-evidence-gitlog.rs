@@ -806,7 +806,12 @@ fn write_records_atomic(
     }
 
     let parent = match dest.parent() {
-        Some(p) if !p.as_os_str().is_empty() => p,
+        Some(p) if !p.as_os_str().is_empty() => {
+            fs::create_dir_all(p).map_err(|err| {
+                format!("failed to create output directory {}: {err}", p.display())
+            })?;
+            p
+        }
         _ => Path::new("."),
     };
     let pid = std::process::id();
@@ -1008,5 +1013,45 @@ mod tests {
         let rec_a = build_record(&base_a, 1, "gitlog", "gitlog:r", "/repo");
         let rec_b = build_record(&base_b, 1, "gitlog", "gitlog:r", "/repo");
         assert_ne!(rec_a.raw.hash, rec_b.raw.hash);
+    }
+
+    #[test]
+    fn write_records_atomic_creates_missing_parent_dirs() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let root = env::temp_dir().join(format!(
+            "brigade-evidence-gitlog-test-{}-{nanos}",
+            std::process::id()
+        ));
+        let dest = root
+            .join("nested")
+            .join(".brigade")
+            .join("evidence")
+            .join("gitlog.jsonl");
+        let commit = CommitEntry {
+            sha: "b".repeat(40),
+            author_name: "Test".into(),
+            author_email: "test@example.com".into(),
+            author_date: "2026-01-02T00:00:00Z".into(),
+            committer_name: "Test".into(),
+            committer_email: "test@example.com".into(),
+            committer_date: "2026-01-02T00:00:00Z".into(),
+            parents: vec![],
+            raw_body: "init".into(),
+            changed_files: vec![],
+        };
+
+        let res = write_records_atomic(&dest, &[commit], "gitlog", "gitlog:repo", "/repo");
+        assert!(res.is_ok(), "write_records_atomic failed: {res:?}");
+        assert!(dest.is_file());
+        let content = fs::read_to_string(&dest).expect("read output jsonl");
+        let parsed: serde_json::Value =
+            serde_json::from_str(content.trim()).expect("valid jsonl record");
+        assert_eq!(parsed["source"]["kind"], "gitlog");
+        assert_eq!(parsed["collection"]["external_id"], "gitlog:repo");
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

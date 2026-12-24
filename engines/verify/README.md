@@ -65,9 +65,14 @@ remain unchanged for now.
 - **Incremental planner** (`src/planner.rs`): pure `plan(input) -> Plan`
   unioning, in RFC 3.4 authority order:
   1. dynamic coverage edges (`nodeid -> touched files`),
-  2. static edges (`nodeid -> files`), including file-level attribution
-     from a `brigade-code-graph affected` report mapped onto nodeids by
-     file part,
+  2. static edges (`nodeid -> files`), including per-nodeid `static_edges`
+     from `brigade-code-graph affected --json` when present, valid, and
+     mapped to known nodeids (selecting exact Blood, Rust, Python, and Go
+     test nodeids instead of whole files). When `static_edges` are absent,
+     explicitly listed in `file_level_fallbacks`, `truncated`, malformed, or
+     unmapped against `known_nodeids`, the planner fails closed to
+     file-level `affected_tests[].file_path` expansion and records the
+     reason in `Plan.gaps` (omitted from JSON when empty),
   3. explicit path ownership rules (changed prefix selects owning nodeids),
   4. unobserved known nodeids (always selected; bias toward selecting),
   plus nodeids living in a changed test file. Output is deterministic:

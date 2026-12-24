@@ -1,0 +1,3 @@
+- Port `memory search --include-archived` in `brigade-memory` and `brigade-cli` with Python archive-discovery, `search_scope: "local-only"`, and local-only dispatch parity.
+- Wire `brigade-guard` (PCRE2 JIT) into `brigade handoff lint --content-guard` and `brigade handoff draft --guard` with fail-closed missing-engine and policy-resolution parity.
+- Port `brigade handoff runs` and `brigade handoff run-show` over `brigade-memory` ingest receipts with newest-first listing, exact/unique-prefix lookup, and Python exit-code/output parity.

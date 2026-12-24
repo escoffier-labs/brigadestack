@@ -4,7 +4,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::sha256::sha256_hex;
 
@@ -186,6 +188,212 @@ pub struct Selection {
     pub matched_files: Vec<String>,
 }
 
+/// Parsed `brigade-code-graph affected --json` report.
+///
+/// Preserves backward compatibility with legacy reports that only emit
+/// `affected_tests[].file_path`, while consuming additive `static_edges`,
+/// `file_level_fallbacks`, and `gaps` when present and valid. Truncated or
+/// malformed `static_edges` fail closed to file-level `affected_files` plus a
+/// gap entry instead of silently dropping selections.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CodeGraphAffected {
+    /// File-level `affected_tests[].file_path` entries.
+    pub affected_files: Vec<String>,
+    /// Per-nodeid static edges from `static_edges[]` when present, valid, and not truncated.
+    pub static_edges: Vec<Edge>,
+    /// Test files explicitly marked for file-level fallback in `file_level_fallbacks[]`.
+    pub file_level_fallbacks: Vec<String>,
+    /// `missing_files[]` from the report.
+    pub missing_files: Vec<String>,
+    /// Whether `"truncated": true` was set.
+    pub truncated: bool,
+    /// Fail-closed gaps from the report or detected while parsing.
+    pub gaps: Vec<String>,
+}
+
+/// Parse a `brigade-code-graph affected --json` payload.
+pub fn parse_code_graph_affected(text: &str, source: &str) -> Result<CodeGraphAffected> {
+    let value: Value = serde_json::from_str(text).with_context(|| format!("parsing {source}"))?;
+    let obj = value
+        .as_object()
+        .ok_or_else(|| anyhow::anyhow!("{source}: expected a JSON object"))?;
+    // Strict on purpose: a schema-drifted report without `affected_tests` must
+    // fail loudly here, not silently lose static attribution and under-select.
+    let tests = obj
+        .get("affected_tests")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| anyhow::anyhow!("{source}: expected an \"affected_tests\" array"))?;
+    let mut affected_files = Vec::with_capacity(tests.len());
+    for (idx, entry) in tests.iter().enumerate() {
+        let fp = entry
+            .get("file_path")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| {
+                anyhow::anyhow!("{source}: affected_tests[{idx}] missing string \"file_path\"")
+            })?;
+        affected_files.push(fp.to_string());
+    }
+
+    let missing_files = match obj.get("missing_files") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(arr)) => {
+            let mut out = Vec::with_capacity(arr.len());
+            for (idx, item) in arr.iter().enumerate() {
+                let s = item.as_str().ok_or_else(|| {
+                    anyhow::anyhow!("{source}: missing_files[{idx}] must be a string")
+                })?;
+                out.push(s.to_string());
+            }
+            out
+        }
+        Some(_) => bail!("{source}: \"missing_files\" must be an array"),
+    };
+
+    let truncated = match obj.get("truncated") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => bail!("{source}: \"truncated\" must be a boolean"),
+    };
+
+    let mut gaps: BTreeSet<String> = BTreeSet::new();
+    if truncated {
+        gaps.insert("code_graph_affected_truncated".to_string());
+    }
+
+    match obj.get("gaps") {
+        None | Some(Value::Null) => {}
+        Some(Value::Array(arr)) => {
+            let mut malformed = false;
+            for item in arr {
+                if let Some(s) = item.as_str() {
+                    if !s.trim().is_empty() {
+                        gaps.insert(s.trim().to_string());
+                    }
+                } else {
+                    malformed = true;
+                }
+            }
+            if malformed {
+                gaps.insert("malformed_code_graph_gaps".to_string());
+            }
+        }
+        Some(_) => {
+            gaps.insert("malformed_code_graph_gaps".to_string());
+        }
+    }
+
+    let mut file_level_fallbacks: BTreeSet<String> = BTreeSet::new();
+    let mut fallbacks_malformed = false;
+    match obj.get("file_level_fallbacks") {
+        None | Some(Value::Null) => {}
+        Some(Value::Array(arr)) => {
+            for item in arr {
+                if let Some(s) = item.as_str() {
+                    let norm = normalize_path(s);
+                    if !norm.is_empty() {
+                        file_level_fallbacks.insert(norm);
+                    }
+                } else {
+                    fallbacks_malformed = true;
+                }
+            }
+        }
+        Some(_) => {
+            fallbacks_malformed = true;
+        }
+    }
+    if fallbacks_malformed {
+        gaps.insert("malformed_code_graph_file_level_fallbacks".to_string());
+    }
+
+    let mut static_edges = Vec::new();
+    let mut force_all_file_level = truncated || fallbacks_malformed;
+    if !force_all_file_level {
+        match obj.get("static_edges") {
+            None | Some(Value::Null) => {
+                force_all_file_level = true;
+            }
+            Some(Value::Array(arr)) => {
+                match parse_static_edge_entries(arr, &file_level_fallbacks) {
+                    Some(edges) => static_edges = edges,
+                    None => {
+                        force_all_file_level = true;
+                        gaps.insert("malformed_code_graph_static_edges".to_string());
+                    }
+                }
+            }
+            Some(_) => {
+                force_all_file_level = true;
+                gaps.insert("malformed_code_graph_static_edges".to_string());
+            }
+        }
+    }
+    if force_all_file_level {
+        for fp in &affected_files {
+            let norm = normalize_path(fp);
+            if !norm.is_empty() {
+                file_level_fallbacks.insert(norm);
+            }
+        }
+    }
+
+    Ok(CodeGraphAffected {
+        affected_files,
+        static_edges,
+        file_level_fallbacks: file_level_fallbacks.into_iter().collect(),
+        missing_files,
+        truncated,
+        gaps: gaps.into_iter().collect(),
+    })
+}
+
+fn parse_static_edge_entries(
+    arr: &[Value],
+    file_level_fallbacks: &BTreeSet<String>,
+) -> Option<Vec<Edge>> {
+    let mut out = Vec::with_capacity(arr.len());
+    for entry in arr {
+        let obj = entry.as_object()?;
+        let nodeid = obj.get("nodeid")?.as_str()?.trim();
+        if nodeid.is_empty() {
+            return None;
+        }
+        let files = parse_optional_edge_paths(obj.get("files"))?;
+        let touched = parse_optional_edge_paths(obj.get("touched"))?;
+        if files.is_empty() && touched.is_empty() {
+            return None;
+        }
+        let file_part = nodeid_file_part(nodeid);
+        if file_level_fallbacks.contains(&file_part) {
+            continue;
+        }
+        out.push(Edge {
+            nodeid: nodeid.to_string(),
+            touched,
+            files,
+        });
+    }
+    Some(out)
+}
+
+fn parse_optional_edge_paths(value: Option<&Value>) -> Option<Vec<String>> {
+    match value {
+        None | Some(Value::Null) => Some(Vec::new()),
+        Some(Value::Array(items)) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                let s = item.as_str()?.trim();
+                if s.is_empty() {
+                    return None;
+                }
+                out.push(s.to_string());
+            }
+            Some(out)
+        }
+        Some(_) => None,
+    }
+}
+
 /// Everything the planner needs. All collections default to empty so a
 /// partial input is valid; an empty changed set selects only unobserved and
 /// ownership-free nodeids nothing else (by design: no change, no work,
@@ -196,8 +404,18 @@ pub struct PlanInput {
     pub dynamic_edges: Vec<Edge>,
     pub static_edges: Vec<Edge>,
     /// Test files from a code-graph `affected` report
-    /// (`affected_tests[].file_path`). Mapped to nodeids by file part.
+    /// (`affected_tests[].file_path`). Used as file-level fallback when exact
+    /// per-nodeid `static_edges` are absent, truncated, malformed, or unmapped
+    /// for a file.
     pub static_affected_files: Vec<String>,
+    /// Affected test files that explicitly require file-level fallback (for
+    /// example, from `file_level_fallbacks`, truncation, malformed edges, or a
+    /// legacy report without `static_edges`). Standalone `static_edges` must
+    /// not suppress file-level expansion for these files.
+    pub static_file_level_fallbacks: Vec<String>,
+    /// Fail-closed planning gaps carried from upstream inputs (for example,
+    /// code-graph truncation, malformed edges, or unsupported languages).
+    pub static_affected_gaps: Vec<String>,
     /// Every nodeid the caller knows about (collection output). Nodeids with
     /// no dynamic or static observation are always selected.
     pub known_nodeids: Vec<String>,
@@ -210,6 +428,10 @@ pub struct Plan {
     pub selected: Vec<Selection>,
     /// Counts per source label, for shadow reporting.
     pub source_counts: BTreeMap<String, usize>,
+    /// Fail-closed planning gaps (e.g., code-graph truncation, malformed or
+    /// unmapped static edges, or unsupported-language file-level fallbacks).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gaps: Vec<String>,
 }
 
 struct Acc {
@@ -270,35 +492,82 @@ pub fn plan_with_canary(input: &PlanInput, canary: &CanaryConfig) -> Plan {
         .filter(|n| !n.is_empty())
         .collect();
     let static_affected: BTreeSet<String> = normalize_all(&input.static_affected_files);
+    let forced_file_level: BTreeSet<String> = normalize_all(&input.static_file_level_fallbacks);
 
     let mut acc: BTreeMap<String, Acc> = BTreeMap::new();
     let mut observed: BTreeSet<String> = BTreeSet::new();
+    let mut gaps: BTreeSet<String> = input
+        .static_affected_gaps
+        .iter()
+        .map(|g| g.trim().to_string())
+        .filter(|g| !g.is_empty())
+        .collect();
 
-    let mut apply_edges =
-        |edges: &[Edge], source: SelectionSource, acc: &mut BTreeMap<String, Acc>| {
-            for edge in edges {
-                let nodeid = edge.nodeid.trim().to_string();
-                if nodeid.is_empty() {
-                    continue;
-                }
-                let files = edge.all_files();
-                if !files.is_empty() {
-                    observed.insert(nodeid.clone());
-                }
-                let hits: Vec<String> = files.intersection(&changed).cloned().collect();
-                if !hits.is_empty() {
+    for edge in &input.dynamic_edges {
+        let nodeid = edge.nodeid.trim().to_string();
+        if nodeid.is_empty() {
+            continue;
+        }
+        let files = edge.all_files();
+        if !files.is_empty() {
+            observed.insert(nodeid.clone());
+        }
+        let hits: Vec<String> = files.intersection(&changed).cloned().collect();
+        if !hits.is_empty() {
+            acc.entry(nodeid)
+                .or_insert_with(empty_acc)
+                .add(SelectionSource::Dynamic, hits);
+        }
+    }
+
+    let known_files: BTreeSet<String> = known.iter().map(|n| nodeid_file_part(n)).collect();
+    let mut exact_static_hit_files: BTreeSet<String> = BTreeSet::new();
+    let mut unmapped_static_files: BTreeSet<String> = BTreeSet::new();
+
+    for edge in &input.static_edges {
+        let nodeid = edge.nodeid.trim().to_string();
+        if nodeid.is_empty() {
+            continue;
+        }
+        let files = edge.all_files();
+        if !files.is_empty() {
+            observed.insert(nodeid.clone());
+        }
+        let hits: Vec<String> = files.intersection(&changed).cloned().collect();
+        if !hits.is_empty() {
+            let file_part = nodeid_file_part(&nodeid);
+            let is_unmapped_in_affected_file = !known.is_empty()
+                && !known.contains(&nodeid)
+                && static_affected.contains(&file_part);
+            if is_unmapped_in_affected_file {
+                gaps.insert(format!("unmapped_static_edge_nodeid:{nodeid}"));
+                unmapped_static_files.insert(file_part.clone());
+                if !known_files.contains(&file_part) {
                     acc.entry(nodeid)
                         .or_insert_with(empty_acc)
-                        .add(source, hits);
+                        .add(SelectionSource::Static, hits);
+                }
+            } else {
+                acc.entry(nodeid)
+                    .or_insert_with(empty_acc)
+                    .add(SelectionSource::Static, hits);
+                if static_affected.contains(&file_part) {
+                    exact_static_hit_files.insert(file_part);
                 }
             }
-        };
-    apply_edges(&input.dynamic_edges, SelectionSource::Dynamic, &mut acc);
-    apply_edges(&input.static_edges, SelectionSource::Static, &mut acc);
+        }
+    }
 
     // Static file-level attribution and changed test files both map through
-    // the nodeid file part. Candidates: every known nodeid, plus any nodeid
-    // already in the union inputs.
+    // the nodeid file part. When a statically affected file has valid mapped
+    // per-nodeid static edges hitting `changed` (and no unmapped edge for that
+    // file), keep the exact per-nodeid selection instead of expanding the whole
+    // file; otherwise fall back to file-level selection.
+    let exact_covered_files: BTreeSet<String> = exact_static_hit_files
+        .difference(&unmapped_static_files)
+        .filter(|file| !forced_file_level.contains(*file))
+        .cloned()
+        .collect();
     let mut candidates: BTreeSet<String> = known.clone();
     for e in input.dynamic_edges.iter().chain(&input.static_edges) {
         candidates.insert(e.nodeid.trim().to_string());
@@ -309,10 +578,15 @@ pub fn plan_with_canary(input: &PlanInput, canary: &CanaryConfig) -> Plan {
         }
         let file_part = nodeid_file_part(nodeid);
         if static_affected.contains(&file_part) {
-            acc.entry(nodeid.clone())
-                .or_insert_with(empty_acc)
-                .add(SelectionSource::Static, [file_part.clone()]);
             observed.insert(nodeid.clone());
+            let skip_unmapped = unmapped_static_files.contains(&file_part)
+                && known_files.contains(&file_part)
+                && !known.contains(nodeid);
+            if !exact_covered_files.contains(&file_part) && !skip_unmapped {
+                acc.entry(nodeid.clone())
+                    .or_insert_with(empty_acc)
+                    .add(SelectionSource::Static, [file_part.clone()]);
+            }
         }
         if changed.contains(&file_part) {
             acc.entry(nodeid.clone())
@@ -407,6 +681,7 @@ pub fn plan_with_canary(input: &PlanInput, canary: &CanaryConfig) -> Plan {
         changed_files: changed.into_iter().collect(),
         selected,
         source_counts,
+        gaps: gaps.into_iter().collect(),
     }
 }
 

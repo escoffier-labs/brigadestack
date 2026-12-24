@@ -9,14 +9,27 @@ use crate::archive::{
     chmod_private_file, ensure_private_dir, open_migrated, open_readonly,
     open_readonly_with_deadline,
 };
+use crate::doctor::{DoctorOpts, run_doctor};
+use crate::evidence::{
+    EvidenceOpts, build_evidence_outbound, finalize_evidence_response, list_evidence_bundles,
+    regenerate_evidence_bundle, render_evidence_list_text, render_evidence_markdown,
+    save_evidence_outbound, write_evidence_json,
+};
 use crate::ingest::{import_adapter_file_progress, import_adapter_reader_progress};
+use crate::mcp::serve_mcp;
 use crate::paths::{Paths, resolve_paths};
 use crate::provenance::ShowItemOpts;
 use crate::query::{
     SearchOpts, collect_stats_until, collect_status, compute_read_budget, explain_search,
     parse_code_reference, partial_stats_on_timeout, search, show_item,
 };
+use crate::security::hex_decode;
 use crate::sql_cmd::{execute_read_only_sql, write_csv};
+use crate::trust::{
+    TrustReviewOpts, backfill_provenance, inspect_stored_item_injection_status,
+    parse_capability_json, process_stdin_carries_handoff_pipe, read_capability_handoff,
+    review_trust,
+};
 use crate::{COMPONENT_NAME, ENGINE_VERSION, EvidenceError, TARGET_SCHEMA_VERSION};
 
 pub const EXIT_OK: i32 = 0;
@@ -24,7 +37,8 @@ pub const EXIT_ERROR: i32 = 1;
 pub const EXIT_NOT_PORTED: i32 = 2;
 
 pub const PORTED_COMMANDS: &[&str] = &[
-    "init", "import", "status", "search", "show", "explain", "stats", "sql", "version",
+    "init", "import", "status", "search", "show", "explain", "stats", "sql", "evidence", "mcp",
+    "doctor", "trust", "version",
 ];
 
 pub const UNPORTED_COMMANDS: &[&str] = &[
@@ -32,12 +46,10 @@ pub const UNPORTED_COMMANDS: &[&str] = &[
     "scans",
     "sessions",
     "serve",
-    "mcp",
     "watch",
     "schedule",
     "crawl",
     "adapter",
-    "evidence",
     "export",
     "relations",
     "fork",
@@ -45,8 +57,6 @@ pub const UNPORTED_COMMANDS: &[&str] = &[
     "compact",
     "prune",
     "migrate",
-    "doctor",
-    "trust",
 ];
 
 pub const UNPORTED_IMPORT_SUBCOMMANDS: &[&str] = &[
@@ -149,7 +159,7 @@ fn wants_help(args: &[String]) -> bool {
 fn write_usage<W: Write>(out: &mut W) {
     let _ = writeln!(
         out,
-        "{COMPONENT_NAME} version | init | import | status | search | show | explain | stats | sql"
+        "{COMPONENT_NAME} version | init | import | status | search | show | explain | stats | sql | evidence | mcp | doctor | trust"
     );
 }
 
@@ -192,6 +202,22 @@ fn write_command_help<W: Write>(out: &mut W, cmd: &str) {
             "Show archive statistics.",
         ),
         "sql" => ("sql <select> [--json]".to_string(), "Run read-only SQL."),
+        "evidence" => (
+            "evidence <query>|show <bundle-id>|list [--json] [--markdown] [--include-related] [--include-artifact-text] [--limit N] [--source KIND] [--project NAME] [--from DATE] [--to DATE] [--code-reference REF]".to_string(),
+            "Build, show, or list authenticated evidence bundles.",
+        ),
+        "mcp" => (
+            "mcp".to_string(),
+            "Run the stdio JSON-RPC MCP server (read-only search/show/list_sources plus evidence bundle tools).",
+        ),
+        "doctor" => (
+            "doctor [--json] [--mcp] [--archive] | doctor provenance backfill [--json] [--batch N] [--after ID]".to_string(),
+            "Open/migrate archive as needed and run archive, permissions, FTS, wrapper tool, and MCP health checks.",
+        ),
+        "trust" => (
+            "trust review --item ID --content-hash DIGEST [--to-label reviewed|verified] [--mark-injection-clean] [--operator-command CMD] [--capability JSON] [--json]".to_string(),
+            "Review item trust labels and injection status with an operator capability.",
+        ),
         _ => (cmd.to_string(), ""),
     };
     let _ = writeln!(out, "usage: {COMPONENT_NAME} {usage}");
@@ -233,7 +259,7 @@ pub fn run<WOut: Write, WErr: Write>(args: &[String], out: &mut WOut, errw: &mut
     if UNPORTED_COMMANDS.contains(&cmd) {
         let _ = writeln!(
             errw,
-            "not ported in Rust S2: {cmd} (use Go engines/evidence-ledger until cutover)"
+            "not ported in Rust S3: {cmd} (use Go engines/evidence-ledger until cutover)"
         );
         return EXIT_NOT_PORTED;
     }
@@ -242,7 +268,7 @@ pub fn run<WOut: Write, WErr: Write>(args: &[String], out: &mut WOut, errw: &mut
         return fatalf(errw, format!("unknown command: {cmd}"));
     }
 
-    if cmd != "import" && wants_help(rest_args) {
+    if !matches!(cmd, "import" | "doctor" | "evidence" | "trust") && wants_help(rest_args) {
         write_command_help(out, cmd);
         return EXIT_OK;
     }
@@ -260,6 +286,10 @@ pub fn run<WOut: Write, WErr: Write>(args: &[String], out: &mut WOut, errw: &mut
         "explain" => cmd_explain(rest_args, out, errw),
         "stats" => cmd_stats(rest_args, out, errw),
         "sql" => cmd_sql(rest_args, out, errw),
+        "evidence" => cmd_evidence(rest_args, out, errw),
+        "mcp" => cmd_mcp(rest_args, out, errw),
+        "doctor" => cmd_doctor(rest_args, out, errw),
+        "trust" => cmd_trust(rest_args, out, errw),
         _ => fatalf(errw, format!("unknown command: {cmd}")),
     }
 }
@@ -322,7 +352,7 @@ fn cmd_import<WOut: Write, WErr: Write>(args: &[String], out: &mut WOut, errw: &
     if UNPORTED_IMPORT_SUBCOMMANDS.contains(&subcmd) {
         let _ = writeln!(
             errw,
-            "not ported in Rust S2: import {subcmd} (use Go engines/evidence-ledger until cutover)"
+            "not ported in Rust S3: import {subcmd} (use Go engines/evidence-ledger until cutover)"
         );
         return EXIT_NOT_PORTED;
     }
@@ -820,27 +850,486 @@ fn cmd_sql<WOut: Write, WErr: Write>(args: &[String], out: &mut WOut, errw: &mut
     EXIT_OK
 }
 
+fn cmd_evidence<WOut: Write, WErr: Write>(args: &[String], out: &mut WOut, errw: &mut WErr) -> i32 {
+    if args.len() == 1 && matches!(args[0].as_str(), "--help" | "-h") {
+        write_command_help(out, "evidence");
+        return EXIT_OK;
+    }
+    if let Some(first) = args.first() {
+        match first.as_str() {
+            "show" => return cmd_evidence_show(&args[1..], out, errw),
+            "list" => return cmd_evidence_list(&args[1..], out, errw),
+            _ => {}
+        }
+    }
+    let (values, bools, rest) = match split_flags(
+        args,
+        &["source", "from", "to", "limit", "project", "code-reference"],
+        &[
+            "json",
+            "markdown",
+            "include-related",
+            "include-artifact-text",
+        ],
+    ) {
+        Ok(parsed) => parsed,
+        Err(err) => return fatalf(errw, format!("evidence: {err}")),
+    };
+    if rest.is_empty() {
+        return fatalf(
+            errw,
+            format!(
+                "usage: {COMPONENT_NAME} evidence <query>|show <bundle-id>|list [--json] [--markdown] [--include-related] [--include-artifact-text] [--limit N] [--source KIND] [--project NAME] [--from DATE] [--to DATE]"
+            ),
+        );
+    }
+    let limit = match parse_limit(values.get("limit"), 20) {
+        Ok(n) => n,
+        Err(err) => return fatalf(errw, format!("evidence: {err}")),
+    };
+    let query = rest.join(" ");
+    let code_reference = match parse_code_reference(
+        values
+            .get("code-reference")
+            .map(String::as_str)
+            .unwrap_or(""),
+    ) {
+        Ok(r) => r,
+        Err(err) => return fatalf(errw, format!("evidence: {err}")),
+    };
+    let paths = resolve_paths();
+    let mut conn = match open_migrated(Path::new(&paths.db_path)) {
+        Ok(c) => c,
+        Err(err) => return fatalf(errw, format!("evidence: {err}")),
+    };
+    let mut outbound = match build_evidence_outbound(
+        &mut conn,
+        EvidenceOpts {
+            search: SearchOpts {
+                query,
+                source: values.get("source").cloned().unwrap_or_default(),
+                project: values.get("project").cloned().unwrap_or_default(),
+                from: values.get("from").cloned().unwrap_or_default(),
+                to: values.get("to").cloned().unwrap_or_default(),
+                limit,
+                code_reference,
+                ..Default::default()
+            },
+            include_related: bools.contains("include-related"),
+            include_artifact_text: bools.contains("include-artifact-text"),
+        },
+        None,
+    ) {
+        Ok(o) => o,
+        Err(err) => return fatalf(errw, format!("evidence: {err}")),
+    };
+    if let Err(err) = save_evidence_outbound(&paths, &mut outbound) {
+        return fatalf(errw, format!("evidence: {err}"));
+    }
+    let body = match finalize_evidence_response(&outbound) {
+        Ok(b) => b,
+        Err(err) => return fatalf(errw, format!("evidence: {err}")),
+    };
+    if bools.contains("markdown") && !bools.contains("json") {
+        render_evidence_markdown(out, &body);
+        return EXIT_OK;
+    }
+    write_evidence_json(out, &body);
+    EXIT_OK
+}
+
+fn cmd_evidence_show<WOut: Write, WErr: Write>(
+    args: &[String],
+    out: &mut WOut,
+    errw: &mut WErr,
+) -> i32 {
+    if wants_help(args) {
+        let _ = writeln!(
+            out,
+            "usage: {COMPONENT_NAME} evidence show <bundle-id> [--json] [--markdown]"
+        );
+        return EXIT_OK;
+    }
+    let (_, bools, rest) = match split_flags(args, &[], &["json", "markdown"]) {
+        Ok(parsed) => parsed,
+        Err(err) => return fatalf(errw, format!("evidence show: {err}")),
+    };
+    if rest.len() != 1 {
+        return fatalf(
+            errw,
+            format!("usage: {COMPONENT_NAME} evidence show <bundle-id> [--json] [--markdown]"),
+        );
+    }
+    let paths = resolve_paths();
+    let body = match regenerate_evidence_bundle(&paths, &rest[0]) {
+        Ok(b) => b,
+        Err(err) => return fatalf(errw, format!("evidence show: {err}")),
+    };
+    if bools.contains("markdown") && !bools.contains("json") {
+        render_evidence_markdown(out, &body);
+        return EXIT_OK;
+    }
+    write_evidence_json(out, &body);
+    EXIT_OK
+}
+
+fn cmd_evidence_list<WOut: Write, WErr: Write>(
+    args: &[String],
+    out: &mut WOut,
+    errw: &mut WErr,
+) -> i32 {
+    if wants_help(args) {
+        let _ = writeln!(out, "usage: {COMPONENT_NAME} evidence list [--json]");
+        return EXIT_OK;
+    }
+    let (_, bools, rest) = match split_flags(args, &[], &["json"]) {
+        Ok(parsed) => parsed,
+        Err(err) => return fatalf(errw, format!("evidence list: {err}")),
+    };
+    if !rest.is_empty() {
+        return fatalf(
+            errw,
+            format!("usage: {COMPONENT_NAME} evidence list [--json]"),
+        );
+    }
+    let paths = resolve_paths();
+    let body = match list_evidence_bundles(&paths) {
+        Ok(b) => b,
+        Err(err) => return fatalf(errw, format!("evidence list: {err}")),
+    };
+    if bools.contains("json") {
+        write_evidence_json(out, &body);
+    } else {
+        render_evidence_list_text(out, &body);
+    }
+    EXIT_OK
+}
+
+fn cmd_mcp<WOut: Write, WErr: Write>(args: &[String], out: &mut WOut, errw: &mut WErr) -> i32 {
+    if !args.is_empty() {
+        return fatalf(errw, format!("usage: {COMPONENT_NAME} mcp"));
+    }
+    let stdin = std::io::stdin();
+    let locked = stdin.lock();
+    if let Err(err) = serve_mcp(locked, out) {
+        return fatalf(errw, format!("mcp: {err}"));
+    }
+    EXIT_OK
+}
+
+fn cmd_doctor<WOut: Write, WErr: Write>(args: &[String], out: &mut WOut, errw: &mut WErr) -> i32 {
+    if args.len() == 1 && matches!(args[0].as_str(), "--help" | "-h") {
+        let _ = writeln!(
+            out,
+            "usage: {COMPONENT_NAME} doctor [--json] [--mcp] [--archive]"
+        );
+        let _ = writeln!(
+            out,
+            "       {COMPONENT_NAME} doctor provenance backfill [--json] [--batch N] [--after ID]"
+        );
+        return EXIT_OK;
+    }
+    if args.first().map(String::as_str) == Some("provenance") {
+        return cmd_doctor_provenance(&args[1..], out, errw);
+    }
+    let (_, bools, rest) = match split_flags(args, &[], &["json", "mcp", "archive"]) {
+        Ok(parsed) => parsed,
+        Err(err) => return fatalf(errw, format!("doctor: {err}")),
+    };
+    if !rest.is_empty() {
+        return fatalf(
+            errw,
+            format!("usage: {COMPONENT_NAME} doctor [--json] [--mcp] [--archive]"),
+        );
+    }
+    let paths = resolve_paths();
+    let report = run_doctor(
+        &paths,
+        DoctorOpts {
+            check_mcp: bools.contains("mcp"),
+            check_archive: bools.contains("archive"),
+        },
+    );
+    if bools.contains("json") || report.checks.iter().any(|c| c.name == "database" && !c.ok) {
+        write_json(out, &report.payload);
+    } else {
+        for c in &report.checks {
+            let _ = writeln!(out, "{} ok={} {}", c.name, c.ok, c.detail);
+        }
+    }
+    if report.ok { EXIT_OK } else { EXIT_ERROR }
+}
+
+fn cmd_doctor_provenance<WOut: Write, WErr: Write>(
+    args: &[String],
+    out: &mut WOut,
+    errw: &mut WErr,
+) -> i32 {
+    if args.is_empty() {
+        return fatalf(
+            errw,
+            format!(
+                "usage: {COMPONENT_NAME} doctor provenance backfill [--json] [--batch N] [--after ID]"
+            ),
+        );
+    }
+    match args[0].as_str() {
+        "backfill" => cmd_doctor_provenance_backfill(&args[1..], out, errw),
+        _ => fatalf(
+            errw,
+            format!(
+                "usage: {COMPONENT_NAME} doctor provenance backfill [--json] [--batch N] [--after ID]"
+            ),
+        ),
+    }
+}
+
+fn cmd_doctor_provenance_backfill<WOut: Write, WErr: Write>(
+    args: &[String],
+    out: &mut WOut,
+    errw: &mut WErr,
+) -> i32 {
+    if wants_help(args) {
+        let _ = writeln!(
+            out,
+            "usage: {COMPONENT_NAME} doctor provenance backfill [--json] [--batch N] [--after ID]"
+        );
+        return EXIT_OK;
+    }
+    let (values, bools, rest) = match split_flags(args, &["batch", "after"], &["json"]) {
+        Ok(parsed) => parsed,
+        Err(err) => return fatalf(errw, format!("doctor provenance backfill: {err}")),
+    };
+    if !rest.is_empty() {
+        return fatalf(
+            errw,
+            format!(
+                "usage: {COMPONENT_NAME} doctor provenance backfill [--json] [--batch N] [--after ID]"
+            ),
+        );
+    }
+    let batch = match values.get("batch").filter(|s| !s.is_empty()) {
+        Some(raw) => match raw.parse::<usize>() {
+            Ok(n) if n > 0 => n,
+            _ => return fatalf(errw, "doctor provenance backfill: invalid --batch"),
+        },
+        None => 100,
+    };
+    let after = values.get("after").map(String::as_str).unwrap_or("");
+    let paths = resolve_paths();
+    let mut conn = match open_migrated(Path::new(&paths.db_path)) {
+        Ok(c) => c,
+        Err(err) => return fatalf(errw, format!("doctor provenance backfill: {err}")),
+    };
+    let result = match backfill_provenance(&mut conn, batch, after) {
+        Ok(r) => r,
+        Err(err) => return fatalf(errw, format!("doctor provenance backfill: {err}")),
+    };
+    if bools.contains("json") {
+        let payload = serde_json::json!({
+            "ok": true,
+            "scanned": result.scanned,
+            "updated": result.updated,
+            "skipped": result.skipped,
+            "malformed": result.malformed,
+            "events": result.events,
+            "cursor": result.cursor,
+            "remaining": result.remaining,
+            "evidence": result.evidence,
+        });
+        write_json(out, &payload);
+    } else {
+        let _ = writeln!(
+            out,
+            "scanned={} updated={} skipped={} malformed={} events={} cursor={} remaining={}",
+            result.scanned,
+            result.updated,
+            result.skipped,
+            result.malformed,
+            result.events,
+            result.cursor,
+            result.remaining
+        );
+    }
+    EXIT_OK
+}
+
+fn cmd_trust<WOut: Write, WErr: Write>(args: &[String], out: &mut WOut, errw: &mut WErr) -> i32 {
+    if args.len() == 1 && matches!(args[0].as_str(), "--help" | "-h") {
+        write_command_help(out, "trust");
+        return EXIT_OK;
+    }
+    if args.is_empty() {
+        return fatalf(
+            errw,
+            format!(
+                "usage: {COMPONENT_NAME} trust review --item ID --content-hash DIGEST [--to-label reviewed|verified] [--mark-injection-clean] [--operator-command CMD] [--capability JSON] [--json]"
+            ),
+        );
+    }
+    match args[0].as_str() {
+        "review" => cmd_trust_review(&args[1..], out, errw),
+        _ => fatalf(
+            errw,
+            format!(
+                "usage: {COMPONENT_NAME} trust review --item ID --content-hash DIGEST [--to-label reviewed|verified] [--mark-injection-clean] [--operator-command CMD] [--capability JSON] [--json]"
+            ),
+        ),
+    }
+}
+
+fn cmd_trust_review<WOut: Write, WErr: Write>(
+    args: &[String],
+    out: &mut WOut,
+    errw: &mut WErr,
+) -> i32 {
+    if wants_help(args) {
+        let _ = writeln!(
+            out,
+            "usage: {COMPONENT_NAME} trust review --item ID --content-hash DIGEST [--to-label reviewed|verified] [--mark-injection-clean] [--operator-command CMD] [--capability JSON] [--json]"
+        );
+        return EXIT_OK;
+    }
+    let (values, bools, rest) = match split_flags(
+        args,
+        &[
+            "item",
+            "content-hash",
+            "to-label",
+            "operator-command",
+            "capability",
+        ],
+        &["json", "mark-injection-clean"],
+    ) {
+        Ok(parsed) => parsed,
+        Err(err) => return fatalf(errw, format!("trust review: {err}")),
+    };
+    let item = values.get("item").map(String::as_str).unwrap_or("");
+    let content_hash = values.get("content-hash").map(String::as_str).unwrap_or("");
+    if !rest.is_empty() || item.is_empty() || content_hash.is_empty() {
+        return fatalf(
+            errw,
+            format!(
+                "usage: {COMPONENT_NAME} trust review --item ID --content-hash DIGEST [--to-label reviewed|verified] [--mark-injection-clean] [--operator-command CMD] [--capability JSON] [--json]"
+            ),
+        );
+    }
+    let to_label = values
+        .get("to-label")
+        .filter(|s| !s.is_empty())
+        .map(String::as_str)
+        .unwrap_or("reviewed");
+    if to_label != "reviewed" && to_label != "verified" {
+        return fatalf(
+            errw,
+            "trust review: --to-label must be reviewed or verified",
+        );
+    }
+    let operator_command = values
+        .get("operator-command")
+        .filter(|s| !s.is_empty())
+        .map(String::as_str)
+        .unwrap_or("operator:brigade evidence trust review");
+
+    let mut handoff = None;
+    if process_stdin_carries_handoff_pipe() {
+        let stdin = std::io::stdin();
+        let mut locked = stdin.lock();
+        match read_capability_handoff(&mut locked) {
+            Ok(h) => handoff = h,
+            Err(err) => return fatalf(errw, format!("trust review: {err}")),
+        }
+    }
+
+    let mut capability = None;
+    let mut secret: Vec<u8> = Vec::new();
+    if let Some(h) = handoff {
+        match hex_decode(&h.secret) {
+            Ok(decoded) => secret = decoded,
+            Err(_) => {
+                return fatalf(
+                    errw,
+                    "trust review: capability hand-off secret is malformed",
+                );
+            }
+        }
+        capability = h.capability;
+    }
+    if let Some(raw_cap) = values.get("capability").filter(|s| !s.is_empty()) {
+        match parse_capability_json(raw_cap) {
+            Ok(parsed) => capability = Some(parsed),
+            Err(err) => return fatalf(errw, format!("trust review: {err}")),
+        }
+    }
+    let Some(capability) = capability else {
+        return fatalf(
+            errw,
+            "trust review: operator capability is required; use `brigade evidence trust review`",
+        );
+    };
+
+    let paths = resolve_paths();
+    let mut conn = match open_migrated(Path::new(&paths.db_path)) {
+        Ok(c) => c,
+        Err(err) => return fatalf(errw, format!("trust review: {err}")),
+    };
+    let mut evidence = Map::new();
+    evidence.insert(
+        "kind".to_string(),
+        Value::String("operator-review".to_string()),
+    );
+    evidence.insert(
+        "operator_command".to_string(),
+        Value::String(operator_command.to_string()),
+    );
+    if let Err(err) = review_trust(
+        &mut conn,
+        item,
+        content_hash,
+        to_label,
+        operator_command,
+        evidence,
+        TrustReviewOpts {
+            mark_injection_clean: bools.contains("mark-injection-clean"),
+            capability: Some(capability),
+            capability_secret: secret,
+        },
+    ) {
+        return fatalf(errw, format!("trust review: {err}"));
+    }
+    let injection_status = inspect_stored_item_injection_status(&conn, item).unwrap_or_default();
+    if bools.contains("json") {
+        let payload = serde_json::json!({
+            "ok": true,
+            "item": item,
+            "to_label": to_label,
+            "content_hash": content_hash,
+            "injection_status": injection_status,
+            "mark_injection_clean": bools.contains("mark-injection-clean"),
+        });
+        write_json(out, &payload);
+    } else {
+        let _ = writeln!(
+            out,
+            "item={item} to_label={to_label} injection_status={injection_status}"
+        );
+    }
+    EXIT_OK
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn unported_commands_fail_explicitly_with_not_ported_code() {
-        for cmd in [
-            "crawl",
-            "trust",
-            "evidence",
-            "prune",
-            "mcp",
-            "relations",
-            "serve",
-        ] {
+        for cmd in ["crawl", "prune", "relations", "serve"] {
             let mut out = Vec::new();
             let mut err = Vec::new();
             let code = run(&[cmd.to_string()], &mut out, &mut err);
             assert_eq!(code, EXIT_NOT_PORTED, "command {cmd}");
             let msg = String::from_utf8(err).unwrap();
-            assert!(msg.contains("not ported in Rust S2"), "msg={msg}");
+            assert!(msg.contains("not ported in Rust S3"), "msg={msg}");
             assert!(out.is_empty());
         }
         for sub in ["codex", "claude", "stationtrail", "discovered"] {
@@ -849,7 +1338,7 @@ mod tests {
             let code = run(&["import".to_string(), sub.to_string()], &mut out, &mut err);
             assert_eq!(code, EXIT_NOT_PORTED, "import {sub}");
             let msg = String::from_utf8(err).unwrap();
-            assert!(msg.contains("not ported in Rust S2"), "msg={msg}");
+            assert!(msg.contains("not ported in Rust S3"), "msg={msg}");
             assert!(out.is_empty());
         }
     }

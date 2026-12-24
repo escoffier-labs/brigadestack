@@ -13,12 +13,12 @@ Python CLI is unchanged.
 
 | Operation | Rust | Python |
 | --- | --- | --- |
-| Card discovery | `cards::discover`, `cards::load_search_fields` | `memory_cmd._card_paths`, `search_card_fields` |
+| Card discovery | `cards::discover`, `cards::discover_with_archived`, `cards::load_search_fields`, `cards::load_search_fields_with_archived` | `memory_cmd._card_paths`, `search_card_fields` |
 | Front matter | `frontmatter::Frontmatter`, `pytext::front_matter` | `memory_cmd._front_matter`, `frontmatter_literal.py` |
 | Card id and aliases | `identity::card_identity` | `card_identity.py` |
 | Care config | `config::load_config` | `memory_cmd.load_config`, `MemoryCareConfig` |
 | BM25 | `bm25::rank`, `bm25::card_text`, `pytext::ranking_text` | `memory_bm25.py` |
-| `memory search` | `search::search_cards` (pure), `search::search` (also logs) | `memory_cmd.search_cards_payload`, `search` |
+| `memory search` | `search::search_cards`, `search::search_cards_with_archived` (pure), `search::search`, `search::search_with_archived` (also logs) | `memory_cmd.search_cards_payload`, `search` |
 | Search log and follow-up rate | `search_log::record_search`, `record_recall`, `search_recall_status` | `memory_cmd` search log, `memory_recall_log.py`, `memory_search_diagnostics.py` |
 | `memory recall` | `recall::recall_cards`, `recall::recall` | `memory_hooks.recall_cards_payload` |
 | Citation manifest | `citations::load_manifest` | `memory_citations` manifest validation |
@@ -30,7 +30,7 @@ Python CLI is unchanged.
 | `handoff lint` | `handoff::lint_text`, `lint_file`, `lint_paths`, `lint_handoffs`, `pending_handoff_paths` | `handoff_cmd/linting.py`, `handoff_card_overlap.py` |
 | `handoff draft` | `handoff::build_draft` | `handoff_cmd/drafts.build_draft`, `handoff_publish.py` |
 | `handoff list`, `show` | `handoff::list_drafts`, `show_draft`, `find_draft` | `handoff_cmd/drafts.py` |
-| Ingest receipts | `handoff::ingest_receipts` | `drafts._ingest_receipts`, `_normalize_ingest_receipt` |
+| Ingest receipts | `handoff::ingest_receipts`, `handoff::list_ingest_runs`, `handoff::show_ingest_run` | `drafts._ingest_receipts`, `_normalize_ingest_receipt`, `receipts.runs`, `receipts.run_show` |
 | Source config | `handoff::queue::load_sources` | `handoff_cmd/sources.py` |
 
 Result types have `to_json()` for the Python JSON payload and, where the CLI
@@ -78,16 +78,19 @@ Recall caps the query at 256 characters and the result at 5 matches.
   problem instead. The instruction inventory behind that routing is not
   ported, so Rust refuses a symlinked `USER.md` that Python would route, and
   does not see a blocked overflow card.
-- The `--content-guard` egress leak scan option of `handoff lint` and the
-  `--guard` option of `handoff draft` are not ported. Prompt-injection
-  heuristics (`untrusted.py`) are ported and run on default `handoff lint`
-  and on preference replacement checks.
+- `brigade-memory` itself stays free of regex-engine dependencies: the
+  `--content-guard` egress leak scan option of `handoff lint` and the
+  `--guard` option of `handoff draft` are wired in `engines/brigade` over
+  `brigade-guard` (PCRE2 JIT). Prompt-injection heuristics (`untrusted.py`)
+  live in `brigade-memory` and run on default `handoff lint`, on
+  `handoff lint --content-guard`, and on preference replacement checks.
 
 ## Not ported
 
 - Hub-hosted memory and the hub mirror, embeddings and hybrid search.
-- `memory search --archived` and `--repair-citations`, and citation
-  verification against git revisions.
+- `memory search --repair-citations`, and citation verification against git
+  revisions. (`--include-archived` is ported via `search::search_with_archived`
+  / `cards::discover_with_archived`.)
 - Memory care: scan, lint, decay, lifecycle, scheduling, reflect and verify
   auto-apply.
 - The MCP server and the hook installers.

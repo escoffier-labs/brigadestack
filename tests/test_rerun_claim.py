@@ -370,8 +370,13 @@ def test_size_bounds() -> None:
 
 
 def test_deep_nesting_is_rejected_not_raised() -> None:
-    result = cl._parse_description(_fenced('{"head": ' + "[" * 20000 + "]" * 20000 + "}"), HEAD)
+    nested = "[" * 3000 + "]" * 3000
+    body = json.dumps(CLAIM).replace(json.dumps(CLAIM["tree_fingerprint"]), nested, 1)
+    assert len(body.encode("utf-8")) + 1 <= cl._BODY_LIMIT
+    result = cl._parse_description(_fenced(body), HEAD)
     assert result.status is cl._Status.REJECTED
+    # Decoders with a lower nesting limit reject JSON before field validation.
+    assert (result.reason, result.key) in ((cl._Reason.NOT_JSON, None), (cl._Reason.BAD_TYPE, "tree_fingerprint"))
 
 
 def test_non_string_description_is_rejected() -> None:
@@ -380,8 +385,10 @@ def test_non_string_description_is_rejected() -> None:
 
 
 def test_lone_surrogate_is_rejected() -> None:
-    result = cl._parse_description(_fenced('{"argv": "\\ud800"}'), HEAD)
+    body = json.dumps(_claim(argv=["python3", "\ud800"]))
+    result = cl._parse_description(_fenced(body), HEAD)
     assert result.status is cl._Status.REJECTED
+    assert (result.reason, result.key) == (cl._Reason.UNSAFE_TEXT, "argv")
 
 
 def test_rejections_never_echo_description_text() -> None:

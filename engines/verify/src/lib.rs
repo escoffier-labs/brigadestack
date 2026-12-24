@@ -101,8 +101,9 @@ pub use hermetic::{
     resolve_base_with_probe, seal_readonly, unseal_writable, validate_refspec, validate_repo_path,
 };
 pub use planner::{
-    CANARY_SEED_DOMAIN, CanaryConfig, Edge, OwnershipRule, Plan, PlanInput, Selection,
-    SelectionSource, canary_sampled, canary_seed, normalize_path, plan, plan_with_canary,
+    CANARY_SEED_DOMAIN, CanaryConfig, CodeGraphAffected, Edge, OwnershipRule, Plan, PlanInput,
+    Selection, SelectionSource, canary_sampled, canary_seed, normalize_path,
+    parse_code_graph_affected, plan, plan_with_canary,
 };
 pub use protocol::{
     Batch, CoveredRange, EventKind, EventsSummary, Meta, NodeEvent, NodeOutcome, TerminalOutcome,

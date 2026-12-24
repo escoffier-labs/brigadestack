@@ -1,8 +1,9 @@
 //! `brigade handoff` CLI wiring over `brigade-memory::handoff`.
 //!
-//! Implemented subcommands: `list`, `show`, `draft`, `lint`.
-//! Unported flags (`--guard`, `--causal-parent`, `--content-guard`) and every
-//! other subcommand return `NotPorted` (exit 3).
+//! Implemented subcommands: `list`, `show`, `draft` (including `--guard`),
+//! `lint` (including `--content-guard`), `runs`, `run-show`.
+//! Unported flags (`--causal-parent`) and every other subcommand return
+//! `NotPorted` (exit 3).
 
 use std::ffi::OsString;
 use std::path::PathBuf;
@@ -10,12 +11,14 @@ use std::path::PathBuf;
 use brigade_memory::Error as MemoryError;
 use brigade_memory::handoff::queue::show_json;
 use brigade_memory::handoff::{
-    DEFAULT_DRAFT_DOCUMENT, DraftRequest, build_draft, lint_handoffs, list_drafts, show_draft,
+    DEFAULT_DRAFT_DOCUMENT, DraftRequest, build_draft, lint_handoffs, list_drafts,
+    list_ingest_runs, show_draft, show_ingest_run,
 };
 use clap::{Args, Subcommand, ValueEnum};
 use serde_json::json;
 
 use crate::CommandOutcome;
+use crate::commands::handoff_guard::guard_handoff_path;
 use crate::commands::{expand_user, json_pretty, not_ported_subcommand};
 
 #[derive(Debug, Args)]
@@ -34,6 +37,10 @@ pub enum HandoffCommand {
     Draft(Box<HandoffDraftArgs>),
     /// Validate pending or explicit memory handoff files.
     Lint(HandoffLintArgs),
+    /// List local handoff ingestion receipts.
+    Runs(HandoffRunsArgs),
+    /// Show one local handoff ingestion receipt.
+    RunShow(HandoffRunShowArgs),
     /// Unported `handoff` subcommands (explicit exit 3).
     #[command(external_subcommand)]
     Unported(Vec<OsString>),
@@ -146,7 +153,7 @@ pub struct HandoffDraftArgs {
     /// Overwrite an existing generated draft path.
     #[arg(long)]
     pub force: bool,
-    /// Scan the generated draft with content-guard (not ported yet).
+    /// Scan the generated draft with content-guard before returning success.
     #[arg(long)]
     pub guard: bool,
     /// Content Guard policy name or path for --guard.
@@ -164,7 +171,7 @@ pub struct HandoffLintArgs {
     /// Repo or workspace to inspect.
     #[arg(short = 't', long, default_value = ".")]
     pub target: PathBuf,
-    /// Run content-guard leak scan plus handoff injection heuristics (not ported yet).
+    /// Run content-guard leak scan plus handoff injection heuristics.
     #[arg(long)]
     pub content_guard: bool,
     /// Content Guard policy name or path for --content-guard.
@@ -181,12 +188,39 @@ pub struct HandoffLintArgs {
     pub strict: bool,
 }
 
+#[derive(Debug, Args)]
+pub struct HandoffRunsArgs {
+    /// Repo or workspace to inspect.
+    #[arg(short = 't', long, default_value = ".")]
+    pub target: PathBuf,
+    /// Maximum runs to show.
+    #[arg(long, default_value_t = 20)]
+    pub limit: usize,
+    /// Print machine-readable JSON.
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct HandoffRunShowArgs {
+    /// Run id or unique prefix.
+    pub run_id: String,
+    /// Repo or workspace to inspect.
+    #[arg(short = 't', long, default_value = ".")]
+    pub target: PathBuf,
+    /// Print machine-readable JSON.
+    #[arg(long)]
+    pub json: bool,
+}
+
 pub fn dispatch(args: &HandoffArgs) -> CommandOutcome {
     match &args.command {
         HandoffCommand::List(a) => run_list(a),
         HandoffCommand::Show(a) => run_show(a),
         HandoffCommand::Draft(a) => run_draft(a),
         HandoffCommand::Lint(a) => run_lint(a),
+        HandoffCommand::Runs(a) => run_runs(a),
+        HandoffCommand::RunShow(a) => run_run_show(a),
         HandoffCommand::Unported(rest) => not_ported_subcommand("handoff", rest),
     }
 }
@@ -224,9 +258,6 @@ fn run_show(args: &HandoffShowArgs) -> CommandOutcome {
 }
 
 fn run_draft(args: &HandoffDraftArgs) -> CommandOutcome {
-    if args.guard {
-        return CommandOutcome::not_ported("handoff draft --guard");
-    }
     if args.causal_parent.is_some() {
         return CommandOutcome::not_ported("handoff draft --causal-parent");
     }
@@ -253,11 +284,43 @@ fn run_draft(args: &HandoffDraftArgs) -> CommandOutcome {
         Ok(p) => p,
         Err(err) => return emit_handoff_error(&err, args.json),
     };
-    let exit_code = if payload.valid { 0 } else { 1 };
-    let stdout = if args.json {
-        payload.to_json_text()
+    let guard_result = if args.guard {
+        let resolved_target = brigade_memory::fsio::resolve(&target);
+        Some(guard_handoff_path(
+            &payload.path,
+            &resolved_target,
+            &args.guard_policy,
+        ))
     } else {
-        payload.to_text()
+        None
+    };
+    let guard_ok = guard_result.as_ref().is_none_or(|g| g.exit_code == 0);
+    let valid = payload.valid && guard_ok;
+    let exit_code = if valid { 0 } else { 1 };
+    let stdout = if args.json {
+        let mut value = payload.to_json();
+        if let Some(obj) = value.as_object_mut() {
+            if let Some(g) = &guard_result {
+                obj.insert("content_guard".to_string(), g.to_json());
+            }
+            obj.insert("valid".to_string(), json!(valid));
+        }
+        json_pretty(&value)
+    } else {
+        let mut text = payload.to_text();
+        if let Some(g) = &guard_result {
+            text.push('\n');
+            text.push_str(&format!(
+                "content_guard: {} ({})",
+                if guard_ok { "ok" } else { "fail" },
+                args.guard_policy
+            ));
+            if !guard_ok {
+                text.push('\n');
+                text.push_str(&format!("content_guard_detail: {}", g.detail));
+            }
+        }
+        text
     };
     CommandOutcome {
         exit_code,
@@ -266,10 +329,22 @@ fn run_draft(args: &HandoffDraftArgs) -> CommandOutcome {
     }
 }
 
-fn run_lint(args: &HandoffLintArgs) -> CommandOutcome {
-    if args.content_guard {
-        return CommandOutcome::not_ported("handoff lint --content-guard");
+fn injection_detail(warning_count: usize, unscanned: bool) -> String {
+    if unscanned {
+        "unscanned".to_string()
+    } else if warning_count > 0 {
+        let label = if warning_count == 1 {
+            "warning"
+        } else {
+            "warnings"
+        };
+        format!("{warning_count} injection {label}")
+    } else {
+        "clean".to_string()
     }
+}
+
+fn run_lint(args: &HandoffLintArgs) -> CommandOutcome {
     let target = expand_user(&args.target);
     let workspace = args.workspace.as_ref().map(|p| expand_user(p));
     let paths: Vec<PathBuf> = args.paths.iter().map(|p| expand_user(p)).collect();
@@ -277,16 +352,184 @@ fn run_lint(args: &HandoffLintArgs) -> CommandOutcome {
         Ok(r) => r,
         Err(err) => return emit_handoff_error(&err, args.json),
     };
-    let exit_code = if report.valid { 0 } else { 1 };
+    if !args.content_guard {
+        let exit_code = if report.valid { 0 } else { 1 };
+        let stdout = if args.json {
+            report.to_json_text()
+        } else {
+            report.to_text()
+        };
+        return CommandOutcome {
+            exit_code,
+            stdout: Some(stdout),
+            stderr: None,
+        };
+    }
+
+    let resolved_target = brigade_memory::fsio::resolve(&target);
+    let mut guard_items: Vec<serde_json::Value> = Vec::with_capacity(report.results.len());
+    let mut all_egress_ok = true;
+    let mut all_injection_ok = true;
+    for row in &report.results {
+        let base = guard_handoff_path(
+            std::path::Path::new(&row.result.path),
+            &resolved_target,
+            &args.guard_policy,
+        );
+        let egress_verdict = if base.exit_code == 0 { "ok" } else { "fail" };
+        if egress_verdict != "ok" {
+            all_egress_ok = false;
+        }
+        let unscanned = row
+            .result
+            .errors
+            .iter()
+            .any(|e| e.starts_with("cannot read handoff file:"));
+        let mut item = base.to_json();
+        if let Some(obj) = item.as_object_mut() {
+            obj.insert("egress_verdict".to_string(), json!(egress_verdict));
+            if unscanned {
+                obj.insert("injection_heuristics".to_string(), json!([]));
+                obj.insert("injection_warning_count".to_string(), json!(0));
+                obj.insert("injection_unscanned".to_string(), json!(true));
+                obj.insert("injection_verdict".to_string(), json!("fail"));
+                all_injection_ok = false;
+            } else {
+                let hits_json: Vec<serde_json::Value> = row
+                    .injection_heuristics
+                    .iter()
+                    .map(|h| h.to_json())
+                    .collect();
+                let warning_count = row
+                    .injection_heuristics
+                    .iter()
+                    .filter(|h| h.severity == "warning")
+                    .count();
+                let injection_verdict = if warning_count > 0 { "fail" } else { "ok" };
+                if injection_verdict != "ok" {
+                    all_injection_ok = false;
+                }
+                obj.insert("injection_heuristics".to_string(), json!(hits_json));
+                obj.insert("injection_warning_count".to_string(), json!(warning_count));
+                obj.insert("injection_verdict".to_string(), json!(injection_verdict));
+            }
+        }
+        guard_items.push(item);
+    }
+
+    let egress_overall = if all_egress_ok { "ok" } else { "fail" };
+    let injection_overall = if all_injection_ok { "ok" } else { "fail" };
+    let valid = report.valid && all_egress_ok && all_injection_ok;
+    let exit_code = if valid { 0 } else { 1 };
     let stdout = if args.json {
-        report.to_json_text()
+        let mut value = report.to_json();
+        if let Some(obj) = value.as_object_mut() {
+            obj.insert("valid".to_string(), json!(valid));
+            obj.insert("content_guard".to_string(), json!(guard_items));
+            obj.insert("content_guard_egress".to_string(), json!(egress_overall));
+            obj.insert(
+                "content_guard_injection".to_string(),
+                json!(injection_overall),
+            );
+        }
+        json_pretty(&value)
     } else {
-        report.to_text()
+        let mut lines = vec![report.to_text()];
+        lines.push(format!(
+            "content_guard_policy: {} (egress leak scan + injection heuristics)",
+            args.guard_policy
+        ));
+        for item in &guard_items {
+            let egress_status = item
+                .get("egress_verdict")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("ok");
+            let path = item
+                .get("path")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            let detail = item
+                .get("detail")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            lines.push(format!(
+                "[{egress_status}] content_guard egress: {path} {detail}"
+            ));
+            let injection_status = item
+                .get("injection_verdict")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("ok");
+            let warning_count = item
+                .get("injection_warning_count")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0) as usize;
+            let unscanned = item
+                .get("injection_unscanned")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
+            lines.push(format!(
+                "[{injection_status}] content_guard injection: {path} {}",
+                injection_detail(warning_count, unscanned)
+            ));
+            if let Some(hits) = item
+                .get("injection_heuristics")
+                .and_then(serde_json::Value::as_array)
+            {
+                for hit in hits {
+                    let severity = hit
+                        .get("severity")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("");
+                    if severity == "info" || severity == "warning" {
+                        let line_no = hit
+                            .get("line")
+                            .and_then(serde_json::Value::as_u64)
+                            .unwrap_or(0);
+                        let rule = hit
+                            .get("rule")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or("");
+                        let excerpt = hit
+                            .get("excerpt")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or("");
+                        lines.push(format!("  line {line_no}: {severity}: [{rule}] {excerpt}"));
+                    }
+                }
+            }
+        }
+        lines.join("\n")
     };
     CommandOutcome {
         exit_code,
         stdout: Some(stdout),
         stderr: None,
+    }
+}
+
+fn run_runs(args: &HandoffRunsArgs) -> CommandOutcome {
+    let target = expand_user(&args.target);
+    let report = match list_ingest_runs(&target, args.limit) {
+        Ok(r) => r,
+        Err(err) => return emit_handoff_error(&err, args.json),
+    };
+    if args.json {
+        CommandOutcome::ok(report.to_json_text())
+    } else {
+        CommandOutcome::ok(report.to_text())
+    }
+}
+
+fn run_run_show(args: &HandoffRunShowArgs) -> CommandOutcome {
+    let target = expand_user(&args.target);
+    let detail = match show_ingest_run(&target, &args.run_id) {
+        Ok(d) => d,
+        Err(err) => return emit_handoff_error(&err, args.json),
+    };
+    if args.json {
+        CommandOutcome::ok(detail.to_json_text())
+    } else {
+        CommandOutcome::ok(detail.to_text())
     }
 }
 

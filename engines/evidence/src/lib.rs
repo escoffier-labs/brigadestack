@@ -5,19 +5,28 @@
 //! Slice S2 adds writable archive open, schema v1->v5 migrations, `init`, and
 //! `import adapter` with `adapter.v1` validation, provenance envelopes, and
 //! relation resolution.
+//! Slice S3 adds `trust review` (capability MAC + pipe handoff + nonce
+//! consumption), `evidence` bundles (sanitization + HMAC cache auth + show/list),
+//! `mcp` stdio JSON-RPC server (newline & Content-Length framing, 5 read-only
+//! tools), and `doctor` (archive, permissions, FTS, MCP, provenance backfill).
 //!
 //! Until cutover completes, the Go engine in `engines/evidence-ledger` remains
-//! the active implementation for native crawlers, trust review, evidence
-//! bundles, server/MCP, and maintenance workflows.
+//! the active implementation for native crawlers, HTTP server, and remaining
+//! maintenance workflows.
 
 pub mod adapter;
 pub mod archive;
 pub mod cli;
+pub mod doctor;
+pub mod evidence;
 pub mod ingest;
+pub mod mcp;
 pub mod paths;
 pub mod provenance;
 pub mod query;
+pub mod security;
 pub mod sql_cmd;
+pub mod trust;
 
 use std::fmt;
 
