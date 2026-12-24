@@ -533,3 +533,72 @@ fn affected_falls_back_to_file_level_for_inherited_python_test_class() {
         "{report:?}"
     );
 }
+
+#[test]
+fn affected_excludes_go_test_main_and_rust_test_helpers_from_exact_edges() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::create_dir_all(root.join("pkg")).unwrap();
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::create_dir_all(root.join("tests")).unwrap();
+
+    // Go TestMain harness must fall back to file level, not emit TestMain as a runnable test.
+    std::fs::write(
+        root.join("pkg/setup.go"),
+        "package pkg\n\nfunc InitEnv() {}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("pkg/setup_test.go"),
+        "package pkg\n\nimport \"testing\"\n\n\
+         func TestMain(m *testing.M) { InitEnv() }\n\n\
+         func TestSomething(t *testing.T) {}\n",
+    )
+    .unwrap();
+
+    // Rust helper named `test_helper` called by `real_test` must not be emitted as a test nodeid.
+    std::fs::write(
+        root.join("src/calc.rs"),
+        "pub fn add(a: i32, b: i32) -> i32 { a + b }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("tests/helper_test.rs"),
+        "use crate::calc::add;\n\n\
+         fn test_helper() -> i32 { add(1, 2) }\n\n\
+         #[test]\nfn real_test() { let got = test_helper(); assert_eq!(got, 3); }\n\n\
+         #[test]\nfn unrelated_test() { assert_eq!(1, 1); }\n",
+    )
+    .unwrap();
+
+    let conn = open_db(&root.join("graph.db")).unwrap();
+    init_schema(&conn).unwrap();
+    sync_repo(&conn, root).unwrap();
+
+    let go_report = affected(&conn, &["pkg/setup.go".to_string()], 3).unwrap();
+    assert_eq!(go_report.affected_tests.len(), 1);
+    assert!(go_report.static_edges.is_empty(), "{go_report:?}");
+    assert_eq!(
+        go_report.file_level_fallbacks,
+        vec!["pkg/setup_test.go".to_string()]
+    );
+    assert!(
+        go_report
+            .gaps
+            .iter()
+            .any(|g| g == "exact_nodeids_fallback:no_test_symbols:pkg/setup_test.go"),
+        "{go_report:?}"
+    );
+
+    let rust_report = affected(&conn, &["src/calc.rs".to_string()], 3).unwrap();
+    let rust_nodeids: Vec<&str> = rust_report
+        .static_edges
+        .iter()
+        .map(|e| e.nodeid.as_str())
+        .collect();
+    assert_eq!(rust_nodeids, vec!["tests/helper_test.rs::real_test"]);
+    assert!(
+        rust_report.file_level_fallbacks.is_empty(),
+        "{rust_report:?}"
+    );
+}

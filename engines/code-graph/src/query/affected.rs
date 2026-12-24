@@ -457,6 +457,7 @@ fn is_test_symbol(
         }
         "go" => {
             meta.kind == "function"
+                && meta.name != "TestMain"
                 && (meta.name.starts_with("Test")
                     || meta.name.starts_with("Benchmark")
                     || meta.name.starts_with("Example")
@@ -464,9 +465,7 @@ fn is_test_symbol(
         }
         "rust" => {
             meta.kind == "function"
-                && (meta.name == "test"
-                    || meta.name.starts_with("test_")
-                    || intra_file_callers(sym_id, &meta.file_path, callers, symbols).is_empty())
+                && intra_file_callers(sym_id, &meta.file_path, callers, symbols).is_empty()
         }
         _ => false,
     }
