@@ -282,6 +282,13 @@ brigade proof doctor --target .
 `brigade proof ci-init --target .` installs the safe PR workflow template
 (`.github/workflows/proof-gate.yml`), which automatically enables
 `--allow-bootstrap` on first-time policy adoption and stays strict thereafter.
+In Brigade's own repository, `.github/workflows/proof-gate.yml` runs a
+fail-closed preflight step against the base branch's `.brigade/proof-policy.json`
+globs (`spec_globs`, `impl_globs`, `build_config_globs`, `checker.toolchain_file`,
+plus `.brigade/proof-policy.json`, `.github/workflows/proof-gate.yml`,
+`src/brigade/proof/**`, and `src/brigade/cli/proof.py`) so pull requests outside
+proof-relevant paths skip Kani setup and execution, while `proof-repin-approved`
+label events and bootstrap/fallback cases always run the gate.
 
 ## Honest trust boundary
 

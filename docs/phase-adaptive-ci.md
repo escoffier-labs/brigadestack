@@ -637,7 +637,9 @@ adds the RFC-shaped sibling: `scripts/ci_pytest_shard.py --verify-events-out <pa
 registers `scripts/brigade_verify_plugin.py`, which emits per-nodeid `touched`
 (files opened) and `covered` (executed line ranges) dynamic edges for
 `brigade-verify edges`/`plan --dynamic`/`evaluate` in shadow. Phase 1D wires the
-scheduled-only `verify-shadow-nightly` workflow: six shards first run an
+scheduled-only `verify-shadow-nightly` workflow: each shard builds
+`brigade-verify` and exports `BRIGADE_VERIFY_BIN` (matching `ci.yml`'s
+`test-shards`) along with `BRIGADE_CI_SHARD_PLAN`, then runs an
 instrumentation-free `--verify-outcomes-only` full-suite outcome pass
 (`verify-outcomes-*`) that emits only `meta`/`start`/terminal events with no
 `sys.settrace`, no `sys.addaudithook` registration, and no touched/covered
@@ -666,6 +668,23 @@ canary-inclusive counts. The `brigade-verify serve` daemon remains TIA-only
 and unchanged in this slice. Like
 `--cov-context=test` below, per-test tracing stays off the PR critical path;
 the nightly run is measurement only and legacy selectors keep deciding.
+
+### Standalone Rust pull request fast path
+
+Pull requests whose diff touches only standalone Rust crates
+(`engines/{brigade,work,memory,evidence,fleet-client,brigade-guard,code-graph}/**`)
+and optional documentation or changelog fragments skip the Python test, lint,
+and packaging suites (`python_suite=false`). The `changes` job loads
+`scripts/ci_rust_only.py` from the pull request test merge's first parent (the
+trusted base tip, never proposal code) with `python3 -I -S` and fails closed to
+`python_suite=true` on any uncertain diff, non-PR event (`push`, `merge_group`,
+`workflow_dispatch`), or touch outside those paths (including `engines/verify/**`,
+`engines/hub/**`, `engines/evidence-ledger/**`, `Cargo.toml`, `Cargo.lock`,
+`src/**`, `tests/**`, `scripts/**`, and `.github/**`). When `code_graph` is
+touched, `code-graph-*`, `engine-rename-installer`, and
+`windows-native-acceptance` still run while the Python shards skip. `ci-gate`
+accepts the skipped Python jobs only for `pull_request` events with confirmed
+`python_suite=false`.
 
 `--cov-context=test` is deliberately kept off the hot PR `test-shards` path.
 CI run 49400942915 showed that enabling it directly in the

@@ -1,0 +1,3 @@
+- Skip the Python test, lint, and packaging suites on pull requests whose diff is verified by the trusted base-commit `scripts/ci_rust_only.py` classifier to touch only standalone Rust crates and documentation.
+- Path-gate `.github/workflows/proof-gate.yml` against the base branch's `.brigade/proof-policy.json` globs so pull requests outside proof-relevant paths skip Kani setup and execution.
+- Build `brigade-verify` and export `BRIGADE_VERIFY_BIN` (plus `BRIGADE_CI_SHARD_PLAN`) in `.github/workflows/verify-shadow-nightly.yml` so nightly shadow measurement reflects the authoritative Rust verifier.
