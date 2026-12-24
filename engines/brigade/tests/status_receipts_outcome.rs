@@ -686,7 +686,7 @@ fn outcome_doctor_detects_corrupt_ledger_and_projection_drift() {
     fs::write(decisions_dir.join("002-bad.json"), "{broken").unwrap();
     fs::write(
         outcome_dir.join("status.json"),
-        r#"{"artifacts":{"card-a":{"status":"active","updated_at":"2026-04-01T00:00:00Z"}}}"#,
+        r#"{"artifacts":{"card-a":{"status":"active","last_action_ts":"2026-04-01T00:00:00Z"}}}"#,
     )
     .unwrap();
 

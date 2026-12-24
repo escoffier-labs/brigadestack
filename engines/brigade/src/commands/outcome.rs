@@ -556,7 +556,7 @@ fn projection_report(root: &Path) -> SerdeValue {
     for tr in transitions {
         let mut entry = Map::new();
         entry.insert("status".into(), SerdeValue::String(tr.new_status));
-        entry.insert("updated_at".into(), SerdeValue::String(tr.created_at));
+        entry.insert("last_action_ts".into(), SerdeValue::String(tr.created_at));
         if let Some(rp) = tr.route_policy {
             entry.insert("route_policy".into(), SerdeValue::Object(rp));
         }
@@ -586,7 +586,7 @@ fn projection_report(root: &Path) -> SerdeValue {
                     }));
                 }
                 (Some(reb), Some(pers)) => {
-                    let fields_match = ["status", "updated_at", "route_policy"]
+                    let fields_match = ["status", "last_action_ts", "route_policy"]
                         .iter()
                         .all(|f| reb.get(*f) == pers.get(*f));
                     if !fields_match {
