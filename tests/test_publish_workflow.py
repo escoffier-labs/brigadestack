@@ -1490,3 +1490,8 @@ def test_non_ci_workflows_using_work_verify_run_build_and_export_engine(
                 f"{workflow_name}:{job_name} Windows matrix missing brigade-verify.exe export"
             )
     assert jobs_using_verify == expected_jobs
+
+
+def test_npm_acceptance_preserves_brigade_verify_bin() -> None:
+    text = (ROOT / "npm/feasibility/acceptance.cjs").read_text(encoding="utf-8")
+    assert "key!=='BRIGADE_VERIFY_BIN'" in text
