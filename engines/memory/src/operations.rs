@@ -2,7 +2,7 @@
 //! (`memory_operations.py`).
 
 use crate::cards::discover;
-use crate::config::{CHECKS, config_or_default};
+use crate::config::{CHECKS, DEFAULT_OUTPUT_PATH, MemoryCareConfig, config_or_default};
 use crate::frontmatter::Frontmatter;
 use crate::handoff::{SOURCES_REL, WRITER_INBOXES, ingest_runs_root, pending_handoff_paths};
 use crate::pytext::{Lit, Value as FmValue, py_lower};
@@ -576,12 +576,27 @@ fn care_action_from_row(row: &serde_json::Map<String, serde_json::Value>) -> Opt
     raw.and_then(|s| bound_single_line(s, INVENTORY_FIELD_MAX_CHARS, false))
 }
 
+const LEGACY_CARE_OUTPUT_PATH: &str = "memory/cards/decay";
+
+fn care_read_output_dir(target: &Path, cfg: &MemoryCareConfig) -> PathBuf {
+    let output = target.join(&cfg.output_path);
+    if cfg.output_path == DEFAULT_OUTPUT_PATH && !output.join("scan-latest.json").is_file() {
+        let legacy = target.join(LEGACY_CARE_OUTPUT_PATH);
+        if legacy.join("scan-latest.json").is_file() || legacy.join("refresh-queue.json").is_file()
+        {
+            return legacy;
+        }
+    }
+    output
+}
+
 fn load_care_index(target: &Path) -> HashMap<String, CareIndexEntry> {
     let mut index: HashMap<String, CareIndexEntry> = HashMap::new();
     let allowed: HashSet<&str> = CHECKS.iter().copied().collect();
     let cfg = config_or_default(target).unwrap_or_default();
-    let scan_path = target.join(&cfg.output_path).join("scan-latest.json");
-    let queue_path = target.join(&cfg.output_path).join("refresh-queue.json");
+    let out_dir = care_read_output_dir(target, &cfg);
+    let scan_path = out_dir.join("scan-latest.json");
+    let queue_path = out_dir.join("refresh-queue.json");
 
     if let Some(rows) = safe_json_object(&scan_path)
         .and_then(|s| s.get("issues").and_then(|v| v.as_array()).cloned())
@@ -1564,8 +1579,9 @@ pub fn topology_payload(target: &Path) -> Result<serde_json::Value> {
     let mut flags: Vec<serde_json::Value> = Vec::new();
 
     let cfg = config_or_default(&target).unwrap_or_default();
-    let scan_obj = safe_json_object(&target.join(&cfg.output_path).join("scan-latest.json"));
-    let queue_obj = safe_json_object(&target.join(&cfg.output_path).join("refresh-queue.json"));
+    let out_dir = care_read_output_dir(&target, &cfg);
+    let scan_obj = safe_json_object(&out_dir.join("scan-latest.json"));
+    let queue_obj = safe_json_object(&out_dir.join("refresh-queue.json"));
     let closeout_obj = latest_closeout(&target);
 
     let scan_issue_count: Option<u64> = scan_obj
