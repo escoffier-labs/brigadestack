@@ -1389,21 +1389,9 @@ pub fn show_ingest_run(target: &Path, run_id: &str) -> Result<IngestRunDetail> {
             target.display()
         )));
     }
-    let receipts = ingest_receipts(&target);
-    let mut exact: Vec<IngestReceipt> = receipts
-        .iter()
-        .filter(|receipt| receipt.run_id == run_id)
-        .cloned()
-        .collect();
-    if exact.len() == 1 {
-        return Ok(IngestRunDetail {
-            target: target.to_string_lossy().into_owned(),
-            run: exact.remove(0),
-        });
-    }
-    let mut matches: Vec<IngestReceipt> = receipts
+    let mut matches: Vec<IngestReceipt> = ingest_receipts(&target)
         .into_iter()
-        .filter(|receipt| receipt.run_id.starts_with(run_id))
+        .filter(|receipt| receipt.run_id == run_id || receipt.run_id.starts_with(run_id))
         .collect();
     match matches.len() {
         0 => Err(Error::NotFound(format!(

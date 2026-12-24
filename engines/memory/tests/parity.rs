@@ -822,7 +822,11 @@ fn live_handoff_runs_and_run_show_match_python() {
             "processed_handoff_paths": [],
             "skipped_handoff_paths": [],
             "failed_handoff_paths": ["draft-2.md"],
-            "warning_count": 1
+            "warning_count": 1,
+            "safe_summary": "1 failed handoff",
+            "log_path": ".brigade/handoffs/ingest-runs/20260602T020000Z-bbbb2222.log",
+            "no_reply": true,
+            "outcomes": [{"path": "draft-2.md", "status": "failed"}]
         }))
         .unwrap(),
     )
@@ -838,6 +842,17 @@ fn live_handoff_runs_and_run_show_match_python() {
         format!("{}\n", rust_runs.to_text()),
         py_runs_text["stdout"].as_str().unwrap()
     );
+
+    // limit=1 truncation matches Python.
+    let rust_runs_1 = handoff::list_ingest_runs(dir.path(), 1).unwrap();
+    let py_runs_1 = reference(&python, home.path(), &["runs-cli", target, "1", "1"]);
+    let py_runs_1_val: Value = serde_json::from_str(py_runs_1["stdout"].as_str().unwrap()).unwrap();
+    assert_eq!(rust_runs_1.to_json(), py_runs_1_val);
+
+    // limit=0 error matches Python exit 2.
+    assert!(handoff::list_ingest_runs(dir.path(), 0).is_err());
+    let py_runs_0 = reference(&python, home.path(), &["runs-cli", target, "0", "0"]);
+    assert_eq!(py_runs_0["exit_code"], json!(2));
 
     let rust_show = handoff::show_ingest_run(dir.path(), "20260602").unwrap();
     let py_show_json = reference(
@@ -857,4 +872,28 @@ fn live_handoff_runs_and_run_show_match_python() {
         format!("{}\n", rust_show.to_text()),
         py_show_text["stdout"].as_str().unwrap()
     );
+
+    // Missing run exits 1 in Python and returns NotFound in Rust.
+    assert!(matches!(
+        handoff::show_ingest_run(dir.path(), "no-such-run"),
+        Err(brigade_memory::Error::NotFound(_))
+    ));
+    let py_missing = reference(
+        &python,
+        home.path(),
+        &["run-show-cli", target, "no-such-run", "0"],
+    );
+    assert_eq!(py_missing["exit_code"], json!(1));
+
+    // Ambiguous prefix exits 2 in Python and returns Invalid in Rust.
+    assert!(matches!(
+        handoff::show_ingest_run(dir.path(), "2026060"),
+        Err(brigade_memory::Error::Invalid(_))
+    ));
+    let py_ambig = reference(
+        &python,
+        home.path(),
+        &["run-show-cli", target, "2026060", "0"],
+    );
+    assert_eq!(py_ambig["exit_code"], json!(2));
 }

@@ -83,8 +83,13 @@ back silently.
 - `outcome doctor` exits 3 because receipt verification and status-projection
   drift are not ported yet. `handoff lint --content-guard` and
   `handoff draft --guard` are ported over `brigade-guard` (PCRE2 JIT), matching
-  Python's policy resolution, clean/blocked verdicts, fail-closed missing-engine
-  handling (`CONTENT_GUARD_DIR`), and `egress` + `injection` combined reporting.
+  Python's policy resolution, allow-comment/frontmatter/precedence semantics,
+  clean/blocked verdicts, fail-closed missing-engine handling, and
+  `egress` + `injection` combined reporting. When `CONTENT_GUARD_DIR` is set,
+  Rust validates `<dir>/src/content_guard/__init__.py` and consults
+  `<dir>/policies/<name>.json` as a fallback after repo-local and bundled
+  policies, while always executing the embedded `brigade-guard` PCRE2 engine
+  rather than running external Python scanner code.
   Default `handoff lint` runs the ported prompt-injection heuristics
   (`brigade-memory::untrusted`) on every linted file, matching Python's default
   lint behavior (exit 0 when structurally valid and not failing `--strict`,

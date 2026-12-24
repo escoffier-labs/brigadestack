@@ -608,6 +608,7 @@ impl GuardItem {
 struct AllowComments {
     by_line: BTreeMap<usize, BTreeSet<String>>,
     file_wide: BTreeSet<String>,
+    ignored_file_allows: Vec<(usize, usize)>,
 }
 
 const LINE_START_COMMENT_PREFIXES: &[&str] = &["<!--", "//", "/*", "--", "#", ";", "*"];
@@ -615,8 +616,10 @@ const TRAILING_COMMENT_PREFIXES: &[&str] = &["//", "/*", "#"];
 
 fn is_py_string_prefix(before_quote: &str) -> bool {
     let word_start = before_quote
-        .rfind(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-        .map_or(0, |pos| pos + 1);
+        .char_indices()
+        .rev()
+        .find(|&(_, c)| !(c.is_ascii_alphanumeric() || c == '_'))
+        .map_or(0, |(pos, c)| pos + c.len_utf8());
     let prefix = &before_quote[word_start..];
     matches!(
         prefix.to_ascii_lowercase().as_str(),
@@ -657,15 +660,23 @@ fn step_quote(
     match ch {
         '"' => (index + 1, Some("\""), false),
         '\'' => {
-            let prev_alpha = text[..index]
-                .chars()
-                .next_back()
-                .is_some_and(char::is_alphabetic);
-            let next_alpha = text[index + 1..]
-                .chars()
-                .next()
-                .is_some_and(char::is_alphabetic);
-            if prev_alpha && next_alpha && !is_py_string_prefix(&text[..index]) {
+            let prev_char = text[..index].chars().next_back();
+            let prev_alpha = prev_char.is_some_and(char::is_alphabetic);
+            let next_char = text[index + 1..].chars().next();
+            let next_alpha = next_char.is_some_and(char::is_alphabetic);
+            let plural_possessive = matches!(prev_char, Some('s' | 'S'))
+                && text[..index]
+                    .chars()
+                    .rev()
+                    .nth(1)
+                    .is_some_and(char::is_alphabetic)
+                && next_char.is_none_or(|c| {
+                    c.is_whitespace() || matches!(c, '.' | ',' | ';' | ':' | '!' | '?' | ')')
+                });
+            if prev_alpha
+                && !is_py_string_prefix(&text[..index])
+                && (next_alpha || plural_possessive)
+            {
                 (index + 1, None, false)
             } else {
                 (index + 1, Some("'"), false)
@@ -759,51 +770,83 @@ fn is_directive_position(line: &str, match_start: usize, open_quote: Option<&'st
     false
 }
 
+fn is_allow_token_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'/' | b':' | b'-')
+}
+
+/// Match Python's `ALLOW_RE = r"content-guard:\s*allow\s+([A-Za-z0-9_./:-]+|all)(?:\s+(file))?"`
+/// starting at `after_marker` (right after `"content-guard:"`).
+fn parse_allow_directive(after_marker: &str) -> Option<(String, bool)> {
+    let rest = after_marker.trim_start_matches(|c: char| c.is_whitespace());
+    let after_allow = rest.strip_prefix("allow")?;
+    if !after_allow.starts_with(|c: char| c.is_whitespace()) {
+        return None;
+    }
+    let after_ws = after_allow.trim_start_matches(|c: char| c.is_whitespace());
+    let tok_len = after_ws
+        .bytes()
+        .take_while(|&b| is_allow_token_byte(b))
+        .count();
+    if tok_len == 0 {
+        return None;
+    }
+    let token = &after_ws[..tok_len];
+    let trailing = &after_ws[tok_len..];
+    let is_file = if trailing.starts_with(|c: char| c.is_whitespace()) {
+        let after_tok_ws = trailing.trim_start_matches(|c: char| c.is_whitespace());
+        after_tok_ws.strip_prefix("file").is_some_and(|rem| {
+            rem.is_empty()
+                || !rem.as_bytes()[0].is_ascii_alphanumeric() && rem.as_bytes()[0] != b'_'
+        })
+    } else {
+        false
+    };
+    Some((token.to_string(), is_file))
+}
+
 fn parse_allow_comments(text: &str) -> AllowComments {
     let mut by_line: BTreeMap<usize, BTreeSet<String>> = BTreeMap::new();
     let mut file_wide: BTreeSet<String> = BTreeSet::new();
+    let mut ignored_file_allows: Vec<(usize, usize)> = Vec::new();
     let mut open_quote: Option<&'static str> = None;
     for (idx, raw_line) in text.lines().enumerate() {
         let line_no = idx + 1;
         let body = raw_line.trim_end_matches(['\r', '\n']);
-        let lower = body.to_ascii_lowercase();
         let mut search_from = 0usize;
-        while let Some(rel) = lower[search_from..].find("content-guard:") {
+        while let Some(rel) = body[search_from..].find("content-guard:") {
             let pos = search_from + rel;
             let after_marker = pos + "content-guard:".len();
             search_from = after_marker;
-            let rest = &body[after_marker..];
-            let rest = rest.split("-->").next().unwrap_or(rest).trim();
-            let tokens: Vec<&str> = rest.split_whitespace().collect();
-            if tokens.len() >= 2 && tokens[0].eq_ignore_ascii_case("allow") {
-                let token = tokens[1].to_string();
-                let is_file = tokens
-                    .get(2)
-                    .is_some_and(|tok| tok.eq_ignore_ascii_case("file"));
-                if is_file {
-                    if quote_at(body, pos, open_quote).is_none()
-                        && is_directive_position(body, pos, open_quote)
-                    {
-                        file_wide.insert(token);
-                    }
+            let Some((token, is_file)) = parse_allow_directive(&body[after_marker..]) else {
+                continue;
+            };
+            if is_file {
+                if quote_at(body, pos, open_quote).is_none()
+                    && is_directive_position(body, pos, open_quote)
+                {
+                    file_wide.insert(token);
                 } else {
-                    by_line.entry(line_no).or_default().insert(token);
+                    let col = body[..pos].chars().count() + 1;
+                    ignored_file_allows.push((line_no, col));
                 }
+            } else {
+                by_line.entry(line_no).or_default().insert(token);
             }
         }
         open_quote = quote_at(body, body.len(), open_quote);
     }
-    AllowComments { by_line, file_wide }
+    AllowComments {
+        by_line,
+        file_wide,
+        ignored_file_allows,
+    }
 }
 
 impl AllowComments {
     fn allows(&self, line_no: usize, rule_id: &str, category: &str) -> bool {
         let qualified = format!("{category}/{rule_id}");
         let matches_set = |set: &BTreeSet<String>| {
-            set.contains("all")
-                || set.contains("*")
-                || set.contains(rule_id)
-                || set.contains(&qualified)
+            set.contains("all") || set.contains(rule_id) || set.contains(&qualified)
         };
         if matches_set(&self.file_wide) {
             return true;
@@ -811,6 +854,82 @@ impl AllowComments {
         let check_line = |ln: usize| self.by_line.get(&ln).is_some_and(matches_set);
         check_line(line_no) || (line_no > 1 && check_line(line_no - 1))
     }
+}
+
+fn skipped_ranges(text: &str) -> Vec<(usize, usize)> {
+    let mut ranges = Vec::new();
+    let mut lines: Vec<(usize, usize, &str)> = Vec::new();
+    let mut pos = 0usize;
+    for chunk in text.split_inclusive('\n') {
+        let end = pos + chunk.len();
+        lines.push((pos, end, chunk));
+        pos = end;
+    }
+    if pos < text.len() {
+        lines.push((pos, text.len(), &text[pos..]));
+    }
+    if let Some(&(_, _, first)) = lines.first() {
+        if first.trim() == "---" {
+            for &(_, end, line) in &lines[1..] {
+                if line.trim() == "---" {
+                    ranges.push((0, end));
+                    break;
+                }
+            }
+        }
+    }
+    for &(start, end, line) in &lines {
+        if line.contains("content-guard:") {
+            ranges.push((start, end));
+        }
+    }
+    ranges
+}
+
+fn inside_ranges(start: usize, end: usize, ranges: &[(usize, usize)]) -> bool {
+    ranges.iter().any(|&(rs, re)| start < re && end > rs)
+}
+
+fn is_nested_category(category: &str) -> bool {
+    matches!(category, "secret" | "pii")
+}
+
+fn root_blocks(start: usize, end: usize, category: &str, roots: &[(usize, usize)]) -> bool {
+    let nests = is_nested_category(category);
+    for &(rs, re) in roots {
+        if start < re && rs < end && !(nests && rs <= start && end <= re) {
+            return true;
+        }
+    }
+    false
+}
+
+fn precedence_blocks(
+    start: usize,
+    end: usize,
+    category: &str,
+    is_root_path: bool,
+    claimed: &[(usize, usize, String)],
+    roots: &[(usize, usize)],
+) -> bool {
+    let cross_category = is_nested_category(category);
+    for (ps, pe, prev_cat) in claimed {
+        if start < *pe && *ps < end {
+            if is_root_path && start <= *ps && *pe <= end {
+                continue;
+            }
+            if cross_category
+                && category != prev_cat
+                && roots
+                    .iter()
+                    .any(|&(rs, re)| rs <= start.min(*ps) && end.max(*pe) <= re)
+            {
+                continue;
+            }
+            return true;
+        }
+    }
+    false
 }
 
 fn line_slice(text: &str, start: usize, end: usize) -> (usize, &str) {
@@ -852,30 +971,37 @@ fn has_word(text: &str, keywords: &[&str]) -> bool {
         .any(|word| keywords.contains(&word))
 }
 
-fn is_hostname_config_key(before: &str) -> bool {
-    let trimmed = before.trim();
-    let trimmed = trimmed.strip_prefix("- ").unwrap_or(trimmed).trim();
-    let key_part = if let Some(s) = trimmed.strip_suffix(':') {
-        s.trim_end()
-    } else if let Some(s) = trimmed.strip_suffix('=') {
-        s.trim_end()
-    } else {
-        return false;
-    };
-    let last_word = key_part
-        .split_whitespace()
-        .last()
-        .unwrap_or("")
-        .to_ascii_lowercase();
+fn is_hostname_key_word(word: &str) -> bool {
+    let lower = word.trim_start_matches('-').to_ascii_lowercase();
     [
         "host", "hostname", "server", "endpoint", "domain", "url", "address",
     ]
     .iter()
     .any(|suffix| {
-        last_word == *suffix
-            || last_word.ends_with(&format!("_{suffix}"))
-            || last_word.ends_with(&format!("-{suffix}"))
+        lower == *suffix
+            || lower.ends_with(&format!("_{suffix}"))
+            || lower.ends_with(&format!("-{suffix}"))
     })
+}
+
+fn is_hostname_config_key(before: &str) -> bool {
+    let trimmed = before.trim();
+    let trimmed = trimmed.strip_prefix("- ").unwrap_or(trimmed).trim();
+    if let Some(key_part) = trimmed
+        .strip_suffix(':')
+        .or_else(|| trimmed.strip_suffix('='))
+        .map(str::trim_end)
+    {
+        let last_word = key_part.split_whitespace().last().unwrap_or("");
+        return is_hostname_key_word(last_word);
+    }
+    if before.ends_with(char::is_whitespace) {
+        let last_word = trimmed.split_whitespace().last().unwrap_or("");
+        if last_word.starts_with('-') && is_hostname_key_word(last_word) {
+            return true;
+        }
+    }
+    false
 }
 
 fn is_prose_prefix(before: &str) -> bool {
@@ -1173,9 +1299,21 @@ pub fn guard_handoff_path(scan_path: &Path, target: &Path, policy: &str) -> Guar
     };
 
     let utf = !text.is_ascii();
+    let skipped = skipped_ranges(&text);
     let allows = parse_allow_comments(&text);
-    let mut claimed: Vec<(usize, usize)> = Vec::new();
-    let mut findings: Vec<Finding> = Vec::new();
+    let mut claimed: Vec<(usize, usize, String)> = Vec::new();
+    let mut roots: Vec<(usize, usize)> = Vec::new();
+    let mut findings: Vec<Finding> = allows
+        .ignored_file_allows
+        .iter()
+        .map(|&(line, column)| Finding {
+            rule_id: "ignored-file-allow".to_string(),
+            category: "tooling".to_string(),
+            action: Action::Warn,
+            line,
+            column,
+        })
+        .collect();
 
     for rule in loaded_policy.all_rules() {
         let ascii_pattern = ascii_escape_pattern(&rule.pattern);
@@ -1195,6 +1333,7 @@ pub fn guard_handoff_path(scan_path: &Path, target: &Path, policy: &str) -> Guar
                 };
             }
         };
+        let is_root_path = rule.id == "root-path" && !rule.is_custom;
         for found in compiled.find_iter(text.as_bytes()) {
             let found = match found {
                 Ok(m) => m,
@@ -1212,7 +1351,7 @@ pub fn guard_handoff_path(scan_path: &Path, target: &Path, policy: &str) -> Guar
                 }
             };
             let (start, end) = (found.start(), found.end());
-            if start == end {
+            if start == end || inside_ranges(start, end, &skipped) {
                 continue;
             }
             let matched = &text[start..end];
@@ -1226,10 +1365,17 @@ pub fn guard_handoff_path(scan_path: &Path, target: &Path, policy: &str) -> Guar
             {
                 continue;
             }
-            if claimed.iter().any(|&(cs, ce)| start < ce && cs < end) {
+            if !is_root_path && root_blocks(start, end, &rule.category, &roots) {
                 continue;
             }
-            claimed.push((start, end));
+            if precedence_blocks(start, end, &rule.category, is_root_path, &claimed, &roots) {
+                continue;
+            }
+            if is_root_path {
+                roots.push((start, end));
+            } else {
+                claimed.push((start, end, rule.category.clone()));
+            }
             let (line, column) = line_col(&text, start);
             let allowed = allows.allows(line, &rule.id, &rule.category)
                 || loaded_policy.allow_values.contains(matched)
@@ -1482,5 +1628,105 @@ mod tests {
         std::fs::write(&call_expr, concat!("callback(obj.", "local)\n")).unwrap();
         let call_res = guard_handoff_path(&call_expr, tmp.path(), "public-repo");
         assert_eq!(call_res.exit_code, 0);
+
+        // 8. Accented possessive (`café's`) must not panic in is_py_string_prefix.
+        let accented = tmp.path().join("accented.md");
+        std::fs::write(
+            &accented,
+            concat!(
+                "The café's menu.\n<!-- content-",
+                "guard: allow private-ipv4 file -->\nHost: 10.",
+                "1.2.3\n"
+            ),
+        )
+        .unwrap();
+        let acc_res = guard_handoff_path(&accented, tmp.path(), "public-repo");
+        assert_eq!(acc_res.exit_code, 0);
+
+        // 9. Plural possessive (`agents'`) must not swallow subsequent file-wide allow comments.
+        let possessive = concat!(
+            "The agents' notes.\n<!-- content-",
+            "guard: allow private-ipv4 file -->\nHost: 10.",
+            "1.2.3\n"
+        );
+        let poss_allows = parse_allow_comments(possessive);
+        assert!(poss_allows.allows(3, "private-ipv4", "infrastructure"));
+
+        // 10. `allow *` wildcard is NOT accepted (matches Python ALLOW_RE).
+        let star_allow = tmp.path().join("star_allow.md");
+        std::fs::write(
+            &star_allow,
+            concat!(
+                "<!-- content-",
+                "guard: allow * file -->\nHost: 10.",
+                "1.2.3\n"
+            ),
+        )
+        .unwrap();
+        let star_res = guard_handoff_path(&star_allow, tmp.path(), "public-repo");
+        assert_eq!(star_res.exit_code, 1);
+
+        // 11. Trailing comma after rule token (`allow private-ipv4, reason`) still works.
+        let comma_allow = concat!(
+            "<!-- content-",
+            "guard: allow private-ipv4, reason -->\nHost: 10.",
+            "1.2.3\n"
+        );
+        let comma_allows = parse_allow_comments(comma_allow);
+        assert!(comma_allows.allows(2, "private-ipv4", "infrastructure"));
+
+        // 12. File-wide allow marker inside Python raw string is ignored and emits warning.
+        let raw_allow = tmp.path().join("raw_allow.md");
+        std::fs::write(
+            &raw_allow,
+            concat!(
+                "s = r'<!-- content-",
+                "guard: allow all file -->'\nHost: 10.",
+                "1.2.3\n"
+            ),
+        )
+        .unwrap();
+        let raw_allow_res = guard_handoff_path(&raw_allow, tmp.path(), "public-repo");
+        assert_eq!(raw_allow_res.exit_code, 1);
+        assert!(
+            raw_allow_res
+                .stdout_summary
+                .contains("tooling/ignored-file-allow")
+        );
+
+        // 13. Nested secret inside a root-path still blocks when root-path is allowed.
+        let nested_pol = tmp.path().join("nested-pol.json");
+        std::fs::write(
+            &nested_pol,
+            r#"{"defaults":{"infrastructure":"allow","secret":"block"}}"#,
+        )
+        .unwrap();
+        let nested_file = tmp.path().join("nested.md");
+        let root_prefix = concat!("/", "root", "/");
+        let fake_tok = concat!("gh", "p_1234567890abcdefghij1234567890");
+        std::fs::write(&nested_file, format!("Path: {root_prefix}{fake_tok}\n")).unwrap();
+        let nested_res = guard_handoff_path(&nested_file, tmp.path(), nested_pol.to_str().unwrap());
+        assert_eq!(nested_res.exit_code, 1);
+        assert!(
+            nested_res
+                .stdout_summary
+                .contains("secret/bare-token-prefix")
+        );
+
+        // 14. YAML frontmatter and `content-guard:` lines are skipped by default.
+        let fm_file = tmp.path().join("fm.md");
+        std::fs::write(
+            &fm_file,
+            concat!("---\nhost: 10.", "1.2.3\n---\n\nClean body.\n"),
+        )
+        .unwrap();
+        let fm_res = guard_handoff_path(&fm_file, tmp.path(), "public-repo");
+        assert_eq!(fm_res.exit_code, 0);
+
+        // 15. CLI option `--host=db.local` is caught as private-hostname.
+        let cli_host = tmp.path().join("cli_host.md");
+        std::fs::write(&cli_host, concat!("Run `tool --host=db.", "local`.\n")).unwrap();
+        let cli_host_res = guard_handoff_path(&cli_host, tmp.path(), "public-repo");
+        assert_eq!(cli_host_res.exit_code, 1);
     }
 }
