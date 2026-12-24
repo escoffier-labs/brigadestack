@@ -1144,6 +1144,174 @@ fn a_busy_outcome_lock_is_reported_not_bypassed() {
     outcome::append_records(&impatient, &[record("card-b", 1)]).unwrap();
 }
 
+#[cfg(windows)]
+const WINDOWS_LOCK_HELPER_PATH_ENV: &str = "BRIGADE_WORK_TEST_OUTCOME_LOCK_PATH";
+
+#[cfg(windows)]
+struct WindowsOutcomeLockHolder {
+    child: std::process::Child,
+}
+
+#[cfg(windows)]
+impl WindowsOutcomeLockHolder {
+    fn start(lock_path: &std::path::Path) -> Self {
+        use std::io::{BufRead, BufReader};
+        use std::process::{Command, Stdio};
+
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "windows_outcome_lock_helper",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env(WINDOWS_LOCK_HELPER_PATH_ENV, lock_path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stderr = BufReader::new(child.stderr.take().unwrap());
+        let mut line = String::new();
+        let read = stderr.read_line(&mut line).unwrap();
+        assert_ne!(read, 0, "windows lock helper exited before locking");
+        assert_eq!(line.trim(), "locked");
+        Self { child }
+    }
+
+    fn release_cleanly(mut self) {
+        drop(self.child.stdin.take());
+        let status = self.child.wait().unwrap();
+        assert!(status.success(), "helper exited with {status}");
+    }
+
+    fn terminate(mut self) {
+        self.child.kill().unwrap();
+        let status = self.child.wait().unwrap();
+        assert!(!status.success());
+    }
+}
+
+#[cfg(windows)]
+impl Drop for WindowsOutcomeLockHolder {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[cfg(windows)]
+#[test]
+#[ignore = "run in a separate process by the Windows outcome lock tests"]
+fn windows_outcome_lock_helper() {
+    use std::ffi::c_void;
+    use std::io::{Read, Write};
+    use std::os::windows::io::{AsRawHandle, RawHandle};
+    use std::ptr;
+
+    const LOCKFILE_FAIL_IMMEDIATELY: u32 = 0x0000_0001;
+    const LOCKFILE_EXCLUSIVE_LOCK: u32 = 0x0000_0002;
+
+    #[repr(C)]
+    struct Overlapped {
+        internal: usize,
+        internal_high: usize,
+        offset: u32,
+        offset_high: u32,
+        event: *mut c_void,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn LockFileEx(
+            file: RawHandle,
+            flags: u32,
+            reserved: u32,
+            number_of_bytes_to_lock_low: u32,
+            number_of_bytes_to_lock_high: u32,
+            overlapped: *mut Overlapped,
+        ) -> i32;
+    }
+
+    let path = std::env::var_os(WINDOWS_LOCK_HELPER_PATH_ENV).expect("missing lock path env");
+    let mut file = fs::OpenOptions::new()
+        .read(true)
+        .append(true)
+        .create(true)
+        .open(&path)
+        .unwrap();
+    if file.metadata().unwrap().len() == 0 {
+        file.write_all(b"\0").unwrap();
+        file.flush().unwrap();
+    }
+    let mut overlapped = Overlapped {
+        internal: 0,
+        internal_high: 0,
+        offset: 0,
+        offset_high: 0,
+        event: ptr::null_mut(),
+    };
+    // SAFETY: `file` is open for the duration of this call and `overlapped` is
+    // a valid zero-initialized OVERLAPPED for byte range [0, 1).
+    let rc = unsafe {
+        LockFileEx(
+            file.as_raw_handle(),
+            LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
+            0,
+            1,
+            0,
+            &mut overlapped,
+        )
+    };
+    assert_ne!(
+        rc,
+        0,
+        "helper failed to lock {}: {}",
+        std::path::Path::new(&path).display(),
+        std::io::Error::last_os_error()
+    );
+    eprintln!("locked");
+    let _ = std::io::stdin().read(&mut [0_u8]);
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_busy_outcome_lock_is_reported_not_bypassed() {
+    let (_dir, workspace) = workspace();
+    outcome::append_records(&workspace, &[record("card-a", 1)]).unwrap();
+    assert_eq!(fs::read(workspace.outcome_lock_path()).unwrap(), b"\0");
+    let before = fs::read(workspace.outcome_records_path()).unwrap();
+
+    let holder = WindowsOutcomeLockHolder::start(&workspace.outcome_lock_path());
+    let impatient = workspace
+        .clone()
+        .with_outcome_lock_wait(Duration::from_millis(100));
+    let err = outcome::append_records(&impatient, &[record("card-b", 1)]).unwrap_err();
+    assert_eq!(err.reason, "outcome_lock_busy");
+    assert!(
+        err.message
+            .starts_with("could not acquire outcome ledger lock: "),
+        "{err}"
+    );
+    assert_eq!(fs::read(workspace.outcome_records_path()).unwrap(), before);
+
+    holder.release_cleanly();
+    outcome::append_records(&impatient, &[record("card-b", 1)]).unwrap();
+
+    let killed_holder = WindowsOutcomeLockHolder::start(&workspace.outcome_lock_path());
+    let err = outcome::append_records(&impatient, &[record("card-c", 1)]).unwrap_err();
+    assert_eq!(err.reason, "outcome_lock_busy");
+    killed_holder.terminate();
+    outcome::append_records(&impatient, &[record("card-c", 1)]).unwrap();
+
+    outcome::validate_ledger(&workspace).unwrap();
+    let ids: Vec<String> = outcome::load_records(&workspace)
+        .into_iter()
+        .map(|item| item.artifact_id)
+        .collect();
+    assert_eq!(ids, vec!["card-a", "card-b", "card-c"]);
+}
+
 #[test]
 fn concurrent_outcome_appends_keep_one_unbroken_chain() {
     let (_dir, workspace) = workspace();

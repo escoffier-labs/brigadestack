@@ -38,7 +38,7 @@ Outputs have a `to_json()` that produces the Python payload keys.
 | `.brigade/work/<session>/session.json` | Session record | read |
 | `.brigade/work/plans/<task>-<kind>.json` | `brigade.plan-receipt.v1` | read |
 | `memory/outcome/records.jsonl` | One sorted-key JSON object per line with `schema_version`, `prev_digest`, `digest` | read, append |
-| `memory/outcome/.records.lock` | `flock` target holding one NUL byte | lock |
+| `memory/outcome/.records.lock` | Lock target (`flock` on Unix, `LockFileEx` byte-range lock on Windows) holding one NUL byte | lock |
 | `memory/outcome/status.json` | `artifacts` map | read |
 
 `Workspace` also names `.brigade/work/closeouts/` and
@@ -64,7 +64,7 @@ integers of any size and non-finite floats.
 - `item_revision` increases by one on every claim, release, and reassign.
 - `--if-actor` / `--if-status` guards and claim-id fencing are evaluated under the lock; a mismatch is exit 13 and writes nothing. Empty filters fail closed.
 - Ledger writes replace the file atomically after fsync; a failed write removes its temp file and leaves the old ledger.
-- Outcome appends hold the `.records.lock` `flock`, validate the existing chain first, and fsync. Durability is per row, not per batch, as in Python.
+- Outcome appends hold an exclusive lock on `.records.lock` (`flock` on Unix, `LockFileEx` byte-range lock on Windows), validate the existing chain first, and fsync. Durability is per row, not per batch, as in Python.
 
 ## Not ported
 
@@ -78,7 +78,7 @@ Left to the Python CLI or other lanes on purpose:
 - `parallel_safe` readiness partitioning.
 - Dispatch, campaign, scanner, and import surfaces, and `bd` sync.
 - Lock recovery details that only apply to run directories (run journals, `--recover`). A stale ledger lock that names a run directory is refused, not discarded.
-- Non-POSIX locking. Stale-lock recovery and the outcome lock return an explicit unsupported error off Unix.
+- Non-POSIX stale-lock recovery. The task-ledger stale-lock recovery gate returns an explicit unsupported error off Unix. The outcome `.records.lock` supports Windows via `LockFileEx` byte-range locks (other non-Unix platforms return an unsupported error).
 
 ## Tests
 

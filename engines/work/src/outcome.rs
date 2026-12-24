@@ -3,9 +3,9 @@
 //!
 //! Each stored row carries `prev_digest` (the previous signed row's digest) and
 //! `digest` (sha256 of the row's compact sorted-key JSON without `digest`).
-//! Appends hold an exclusive `flock` on `.records.lock`, repair an interrupted
-//! trailing row, and refuse to extend a ledger whose completed rows do not
-//! validate.
+//! Appends hold an exclusive lock on `.records.lock` (`flock` on Unix,
+//! `LockFileEx` byte-range lock on Windows), repair an interrupted trailing
+//! row, and refuse to extend a ledger whose completed rows do not validate.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -388,11 +388,111 @@ fn try_flock(file: &File) -> io::Result<bool> {
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(any(windows, test))]
+const WIN32_ERROR_LOCK_VIOLATION: i32 = 33;
+
+#[cfg(any(windows, test))]
+fn map_windows_lock_error(err: io::Error) -> io::Result<bool> {
+    match err.raw_os_error() {
+        Some(WIN32_ERROR_LOCK_VIOLATION) => Ok(false),
+        _ => Err(err),
+    }
+}
+
+#[cfg(windows)]
+mod windows_lock {
+    use std::ffi::c_void;
+    use std::fs::File;
+    use std::io;
+    use std::os::windows::io::{AsRawHandle, RawHandle};
+    use std::ptr;
+
+    use super::map_windows_lock_error;
+
+    const LOCKFILE_FAIL_IMMEDIATELY: u32 = 0x0000_0001;
+    const LOCKFILE_EXCLUSIVE_LOCK: u32 = 0x0000_0002;
+
+    #[repr(C)]
+    struct Overlapped {
+        internal: usize,
+        internal_high: usize,
+        offset: u32,
+        offset_high: u32,
+        event: *mut c_void,
+    }
+
+    impl Overlapped {
+        fn zeroed() -> Self {
+            Self {
+                internal: 0,
+                internal_high: 0,
+                offset: 0,
+                offset_high: 0,
+                event: ptr::null_mut(),
+            }
+        }
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn LockFileEx(
+            file: RawHandle,
+            flags: u32,
+            reserved: u32,
+            number_of_bytes_to_lock_low: u32,
+            number_of_bytes_to_lock_high: u32,
+            overlapped: *mut Overlapped,
+        ) -> i32;
+        fn UnlockFileEx(
+            file: RawHandle,
+            reserved: u32,
+            number_of_bytes_to_unlock_low: u32,
+            number_of_bytes_to_unlock_high: u32,
+            overlapped: *mut Overlapped,
+        ) -> i32;
+    }
+
+    pub(super) fn try_lock(file: &File) -> io::Result<bool> {
+        let mut overlapped = Overlapped::zeroed();
+        // SAFETY: `file` is an open synchronous handle owned by the caller for
+        // the duration of this call, `LOCKFILE_FAIL_IMMEDIATELY` ensures the
+        // call completes synchronously without retaining `overlapped`, and
+        // `overlapped` is a valid zero-initialized OVERLAPPED for byte [0, 1).
+        let rc = unsafe {
+            LockFileEx(
+                file.as_raw_handle(),
+                LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
+                0,
+                1,
+                0,
+                &mut overlapped,
+            )
+        };
+        if rc != 0 {
+            return Ok(true);
+        }
+        map_windows_lock_error(io::Error::last_os_error())
+    }
+
+    pub(super) fn unlock(file: &File) {
+        let mut overlapped = Overlapped::zeroed();
+        // SAFETY: `file` is an open handle owned by `AppendLock` for the
+        // duration of this call, and `overlapped` is a valid zero-initialized
+        // OVERLAPPED for byte [0, 1). Closing the handle also releases the lock.
+        let _ = unsafe { UnlockFileEx(file.as_raw_handle(), 0, 1, 0, &mut overlapped) };
+    }
+}
+
+#[cfg(windows)]
+fn try_flock(file: &File) -> io::Result<bool> {
+    windows_lock::try_lock(file)
+}
+
+#[cfg(not(any(unix, windows)))]
 fn try_flock(_file: &File) -> io::Result<bool> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
-        "outcome ledger locking is only implemented for POSIX flock",
+        "outcome ledger locking is only implemented for POSIX flock and Windows LockFileEx",
     ))
 }
 
@@ -448,6 +548,10 @@ impl Drop for AppendLock {
             use std::os::unix::io::AsRawFd;
             // SAFETY: unlocking a descriptor this value owns. Closing it would also unlock.
             unsafe { libc::flock(self.file.as_raw_fd(), libc::LOCK_UN) };
+        }
+        #[cfg(windows)]
+        {
+            windows_lock::unlock(&self.file);
         }
     }
 }
@@ -606,4 +710,20 @@ pub fn append_records(workspace: &Workspace, records: &[OutcomeRecord]) -> Resul
         )
     })?;
     Ok(digests)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_lock_error_mapping_treats_only_lock_violation_as_busy() {
+        let busy = io::Error::from_raw_os_error(WIN32_ERROR_LOCK_VIOLATION);
+        assert!(!map_windows_lock_error(busy).unwrap());
+
+        for code in [5, 32, 997] {
+            let err = map_windows_lock_error(io::Error::from_raw_os_error(code)).unwrap_err();
+            assert_eq!(err.raw_os_error(), Some(code));
+        }
+    }
 }

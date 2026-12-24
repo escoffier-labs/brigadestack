@@ -1,0 +1,1 @@
+- Support Windows outcome ledger locking in `brigade-work` using `LockFileEx`/`UnlockFileEx` byte-range locks on `.records.lock` instead of failing with an unsupported error.
