@@ -603,7 +603,9 @@ mod tests {
         let dir = tempdir().unwrap();
         let mem = dir.path().join("memory");
         let cards = mem.join("cards");
+        let handoffs = dir.path().join(".claude").join("memory-handoffs");
         std::fs::create_dir_all(&cards).unwrap();
+        std::fs::create_dir_all(&handoffs).unwrap();
         std::fs::write(mem.join("MEMORY.md"), "# Index\n- alpha\n").unwrap();
         std::fs::write(
             cards.join("alpha.md"),
@@ -614,9 +616,14 @@ mod tests {
 
         let cfg = resolve_paths(&DoctorOptions {
             target: Some(dir.path()),
+            max_lines: Some(DEFAULT_MAX_LINES),
+            max_bytes: Some(DEFAULT_MAX_BYTES),
             ..Default::default()
         })
         .unwrap();
+        let resolved_root = fsio::resolve(dir.path());
+        assert!(cfg.memory_dir.starts_with(&resolved_root));
+        assert!(cfg.handoffs_dir.starts_with(&resolved_root));
         let st = collect_status(&cfg).unwrap();
         assert_eq!(st.cards, 2);
         assert_eq!(st.memory_index_lines, 2);

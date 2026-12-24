@@ -957,6 +957,14 @@ fn run_py_brigade(python: &Path, home: &Path, args: &[&str]) -> std::process::Ou
         .env("PYTHONPATH", repo.join("src"))
         .env("HOME", home)
         .env("USERPROFILE", home)
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .env("XDG_DATA_HOME", home.join(".local").join("share"))
+        .env_remove("MEMORY_DOCTOR_MEMORY_DIR")
+        .env_remove("MEMORY_DOCTOR_HANDOFFS_DIR")
+        .env_remove("MEMORY_DOCTOR_MAX_LINES")
+        .env_remove("MEMORY_DOCTOR_MAX_BYTES")
+        .env_remove("BRIGADE_MEMORY_DIR")
+        .env_remove("BRIGADE_HANDOFFS_DIR")
         .output()
         .expect("run python -m brigade")
 }
@@ -972,7 +980,9 @@ fn live_m2_doctor_status_lint_topology_inventory_review_match_python() {
     // Seed workspace with cards (including dead & alive wiki-links, unreviewed trust, rules, TOOLS.md).
     let mem = target.join("memory");
     let cards = mem.join("cards");
+    let handoffs = target.join(".claude").join("memory-handoffs");
     std::fs::create_dir_all(&cards).unwrap();
+    std::fs::create_dir_all(&handoffs).unwrap();
     std::fs::create_dir_all(target.join("rules")).unwrap();
     std::fs::write(target.join("MEMORY.md"), "# Master Index\n- alpha\n").unwrap();
     std::fs::write(mem.join("MEMORY.md"), "# Memory Index\n- alpha\n- beta\n").unwrap();
@@ -992,9 +1002,14 @@ fn live_m2_doctor_status_lint_topology_inventory_review_match_python() {
     // 1. memory status parity
     let cfg = brigade_memory::doctor::resolve_paths(&brigade_memory::doctor::DoctorOptions {
         target: Some(target),
+        max_lines: Some(brigade_memory::doctor::DEFAULT_MAX_LINES),
+        max_bytes: Some(brigade_memory::doctor::DEFAULT_MAX_BYTES),
         ..Default::default()
     })
     .unwrap();
+    let resolved_target = brigade_memory::fsio::resolve(target);
+    assert!(cfg.memory_dir.starts_with(&resolved_target));
+    assert!(cfg.handoffs_dir.starts_with(&resolved_target));
     let rust_status = brigade_memory::doctor::collect_status(&cfg).unwrap();
     let py_status_out = run_py_brigade(
         &python,

@@ -9,8 +9,21 @@ use serde_json::Value;
 use tempfile::TempDir;
 
 fn brigade(args: &[&str]) -> Output {
+    let home = TempDir::new().expect("create temp HOME");
+    let xdg_config = home.path().join(".config");
+    let xdg_data = home.path().join(".local").join("share");
     Command::new(env!("CARGO_BIN_EXE_brigade"))
         .args(args)
+        .env("HOME", home.path())
+        .env("USERPROFILE", home.path())
+        .env("XDG_CONFIG_HOME", &xdg_config)
+        .env("XDG_DATA_HOME", &xdg_data)
+        .env_remove("MEMORY_DOCTOR_MEMORY_DIR")
+        .env_remove("MEMORY_DOCTOR_HANDOFFS_DIR")
+        .env_remove("MEMORY_DOCTOR_MAX_LINES")
+        .env_remove("MEMORY_DOCTOR_MAX_BYTES")
+        .env_remove("BRIGADE_MEMORY_DIR")
+        .env_remove("BRIGADE_HANDOFFS_DIR")
         .output()
         .expect("run brigade")
 }
@@ -1338,10 +1351,12 @@ fn memory_m2_status_and_lint_cli_shapes_and_exit_codes() {
     let tmp = TempDir::new().unwrap();
     let target = tmp.path().to_str().unwrap();
 
-    // Missing memory/ directory fails closed with exit 2.
+    // Missing memory/ directory fails closed with exit 2 under isolated temp HOME
+    // (must never fall back to a real developer ~/.claude/projects/.../memory).
     let missing = brigade(&["memory", "status", "--target", target]);
     assert_eq!(missing.status.code(), Some(2));
     assert!(stderr(&missing).contains("brigade memory:"));
+    assert!(stderr(&missing).contains("memory dir not found"));
 
     // Empty memory/ vault: 0 cards, 0 dead links, clean lint exit 0.
     let mem = tmp.path().join("memory");
