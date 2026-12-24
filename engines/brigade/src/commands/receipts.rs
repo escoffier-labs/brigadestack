@@ -943,6 +943,9 @@ fn run_verify(args: &ReceiptsVerifyArgs) -> CommandOutcome {
     if args.commit.is_some() {
         return CommandOutcome::not_ported("receipts verify --commit");
     }
+    if args.strict_approvals {
+        return CommandOutcome::not_ported("receipts verify --strict-approvals");
+    }
     let resolved = resolve(&expand_user(&args.target));
     if !resolved.is_dir() {
         return CommandOutcome::err(
