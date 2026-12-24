@@ -1166,6 +1166,9 @@ def test_memory_job_catalog_matches_design_doc():
     assert by_id["memory-refresh"].runbook_rel.endswith("memory-refresh.json")
     assert by_id["memory-refresh"].requires_existing_runbook is True
     assert by_id["evidence-crawl"].schedule == "0 8 * * *"
+    assert by_id["evidence-crawl"].on_calendar == "*-*-* 08:00:00"
+    assert by_id["evidence-crawl"].kind == "runbook"
+    assert by_id["evidence-crawl"].runbook_id == "evidence-crawl"
     assert by_id["evidence-crawl"].runbook_rel.endswith("evidence-crawl.json")
     assert by_id["evidence-crawl"].requires_existing_runbook is True
     assert by_id["memory-closeout"].schedule == "0 9 * * *"

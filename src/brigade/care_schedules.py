@@ -15,6 +15,8 @@ SCHTASKS_WEEKDAYS = ("SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT")
 MEMORY_VERIFY_SCHEDULE = "0 11 * * *"
 MEMORY_VERIFY_CALENDAR = "*-*-* 11:00:00"
 _CRON_FIELD = re.compile(r"^[0-9*/,-]+$")
+# Known same-host evidence-archive writers checked alongside the active
+# evidence-crawl job (see docs/runbooks/evidence-ledger-rust-cutover.md).
 _KNOWN_MISELEDGER_TIMERS = {"brigadeclaw-daily-report": "brigadeclaw-daily-report.timer"}
 _SYSTEMD_ON_CALENDAR = re.compile(
     r"(?:^|[\s{])OnCalendar=(?P<calendar>.*?)(?=\s*;\s*[A-Za-z_][A-Za-z0-9_]*=|\s*})",
@@ -310,7 +312,13 @@ def _canonical_systemd_calendars(calendars: Iterable[str]) -> str | None:
 
 
 def miseledger_schedule_warnings(timer_calendars: dict[str, str | None]) -> list[dict[str, Any]]:
-    """Report known same-host writers that systemd schedules on one calendar."""
+    """Report same-host evidence-archive writers sharing a systemd calendar with evidence-crawl.
+
+    ``evidence-crawl`` stays active for the ``brigade-evidence-gitlog`` +
+    ``brigade-evidence import adapter`` flow (see
+    ``docs/runbooks/evidence-ledger-rust-cutover.md``). The warning ``kind``
+    stays unchanged for compatibility with existing status consumers.
+    """
     calendars = {entry_id: value for entry_id, value in timer_calendars.items() if value}
     if "evidence-crawl" in calendars:
         for entry_id, timer_name in _KNOWN_MISELEDGER_TIMERS.items():
