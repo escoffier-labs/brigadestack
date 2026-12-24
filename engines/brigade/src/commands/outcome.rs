@@ -991,13 +991,34 @@ fn resolve_artifact_file(root: &Path, kind: ArtifactKind, artifact_id: &str) -> 
 
 fn latest_receipt_path(dir: &Path, filename: &str) -> Option<PathBuf> {
     let entries = fs::read_dir(dir).ok()?;
-    let mut paths: Vec<PathBuf> = entries
-        .flatten()
-        .map(|e| e.path().join(filename))
-        .filter(|p| p.is_file())
-        .collect();
-    paths.sort();
-    paths.pop()
+    let mut items: Vec<(String, String, PathBuf)> = Vec::new();
+    for entry in entries.flatten() {
+        let child = entry.path();
+        if !child.is_dir() {
+            continue;
+        }
+        let path = child.join(filename);
+        if !path.is_file() {
+            continue;
+        }
+        let dir_name = child
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let sort_key = fs::read_to_string(&path)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<SerdeValue>(&raw).ok())
+            .and_then(|val| {
+                val.get("started_at")
+                    .and_then(SerdeValue::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            })
+            .unwrap_or_else(|| dir_name.clone());
+        items.push((sort_key, dir_name, path));
+    }
+    items.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    items.pop().map(|(_, _, p)| p)
 }
 
 fn signal_from_status(source: &str, status: &str) -> i64 {

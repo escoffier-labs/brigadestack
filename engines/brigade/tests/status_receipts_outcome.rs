@@ -721,3 +721,212 @@ fn cli_help_exposes_c2_commands() {
         assert!(out.status.success(), "{args:?}: {}", stderr(&out));
     }
 }
+
+#[test]
+fn receipts_verify_strict_approvals_returns_not_ported() {
+    let dir = TempDir::new().unwrap();
+    let target = dir.path().to_str().unwrap();
+    let out = brigade(&[
+        "receipts",
+        "verify",
+        "--target",
+        target,
+        "--strict-approvals",
+    ]);
+    assert_eq!(out.status.code(), Some(3));
+}
+
+#[test]
+fn receipts_export_evidence_redacts_secrets_from_searchable_text() {
+    let dir = TempDir::new().unwrap();
+    let target = dir.path().to_str().unwrap();
+    let fake_token = format!("{}_{}", "ghp", "A".repeat(36));
+    let cmd = format!("curl -H 'Authorization: Bearer {fake_token}' https://example.test");
+    let run_dir = dir
+        .path()
+        .join(".brigade")
+        .join("work")
+        .join("verify-runs")
+        .join("run-secret");
+    fs::create_dir_all(&run_dir).unwrap();
+    fs::write(
+        run_dir.join("receipt.json"),
+        serde_json::to_string_pretty(&serde_json::json!({
+            "run_id": "run-secret",
+            "status": "completed",
+            "started_at": "2026-04-02T00:00:00Z",
+            "commands": [{"command": cmd, "returncode": 0}]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let out = brigade(&["receipts", "export", "evidence", "--target", target]);
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    let line = stdout(&out);
+    let record: Value = serde_json::from_str(line.trim()).unwrap();
+    let text = record["item"]["text"].as_str().unwrap();
+    assert!(
+        !text.contains(&fake_token),
+        "secret token leaked into searchable text: {text}"
+    );
+    assert_eq!(
+        record["item"]["metadata"]["redaction"]["status"],
+        "redacted"
+    );
+    assert!(
+        record["item"]["metadata"]["redaction"]["count"]
+            .as_u64()
+            .unwrap()
+            >= 1
+    );
+}
+
+#[test]
+fn outcome_capture_latest_reused_and_unproductive_runs_and_observed_scoring() {
+    let dir = TempDir::new().unwrap();
+    let target = dir.path().to_str().unwrap();
+
+    // Base verify receipt + reused verify receipt
+    write_verify_receipt(
+        dir.path(),
+        "run-base",
+        "completed",
+        "2026-04-01T00:00:00Z",
+        None,
+    );
+    let reused_dir = dir
+        .path()
+        .join(".brigade")
+        .join("work")
+        .join("verify-runs")
+        .join("run-reused");
+    fs::create_dir_all(&reused_dir).unwrap();
+    fs::write(
+        reused_dir.join("receipt.json"),
+        serde_json::to_string_pretty(&serde_json::json!({
+            "run_id": "run-reused",
+            "status": "completed",
+            "started_at": "2026-04-02T00:00:00Z",
+            "reused_from": "run-base",
+            "commands": []
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    // Capture base and reused with `--run-id latest` (no --task-id): must dedup to 1 helped.
+    let c1 = brigade(&[
+        "outcome",
+        "capture",
+        "skill-dedup",
+        "--run-id",
+        "run-base",
+        "--target",
+        target,
+        "--json",
+    ]);
+    assert!(c1.status.success(), "stderr: {}", stderr(&c1));
+    let c2 = brigade(&[
+        "outcome",
+        "capture",
+        "skill-dedup",
+        "--run-id",
+        "latest",
+        "--target",
+        target,
+        "--json",
+    ]);
+    assert!(c2.status.success(), "stderr: {}", stderr(&c2));
+    let c2_json: Value = serde_json::from_str(&stdout(&c2)).unwrap();
+    assert_eq!(
+        c2_json["record"]["evidence_ref"],
+        ".brigade/work/verify-runs/run-base/receipt.json"
+    );
+    assert_eq!(
+        c2_json["record"]["reused_evidence_ref"],
+        ".brigade/work/verify-runs/run-reused/receipt.json"
+    );
+    assert_eq!(c2_json["record"]["task_id"], "");
+
+    // Read-only run -> neutral (0), suspected_noop run -> negative (-1), resolved via `--run-receipt latest`.
+    let ro_dir = dir.path().join(".brigade").join("runs").join("run-ro");
+    fs::create_dir_all(&ro_dir).unwrap();
+    fs::write(
+        ro_dir.join("run.json"),
+        r#"{"status":"ok","read_only":true,"started_at":"2026-04-01T00:00:00Z"}"#,
+    )
+    .unwrap();
+    let noop_dir = dir.path().join(".brigade").join("runs").join("run-noop");
+    fs::create_dir_all(&noop_dir).unwrap();
+    fs::write(
+        noop_dir.join("run.json"),
+        r#"{"status":"ok","suspected_noop":true,"started_at":"2026-04-03T00:00:00Z"}"#,
+    )
+    .unwrap();
+
+    let ro_cap = brigade(&[
+        "outcome",
+        "capture",
+        "skill-dedup",
+        "--run-receipt",
+        "run-ro",
+        "--target",
+        target,
+        "--json",
+    ]);
+    assert!(ro_cap.status.success(), "stderr: {}", stderr(&ro_cap));
+    let ro_json: Value = serde_json::from_str(&stdout(&ro_cap)).unwrap();
+    assert_eq!(ro_json["record"]["signal_value"], 0);
+
+    let noop_cap = brigade(&[
+        "outcome",
+        "capture",
+        "skill-dedup",
+        "--run-receipt",
+        "latest",
+        "--target",
+        target,
+        "--json",
+    ]);
+    assert!(noop_cap.status.success(), "stderr: {}", stderr(&noop_cap));
+    let noop_json: Value = serde_json::from_str(&stdout(&noop_cap)).unwrap();
+    assert_eq!(noop_json["record"]["signal_value"], -1);
+
+    // Append session_observed positive (must NOT raise helped) and negative (must raise hurt & observed_hurt).
+    let records_path = dir
+        .path()
+        .join("memory")
+        .join("outcome")
+        .join("records.jsonl");
+    let mut existing = fs::read_to_string(&records_path).unwrap();
+    existing.push_str(
+        r#"{"ts":"2026-04-04T00:00:00Z","artifact_kind":"skill","artifact_id":"skill-obs","task_id":"t1","signal_value":1,"source":"verify","evidence_ref":"ref-pos","attribution_source":"session_observed"}"#,
+    );
+    existing.push('\n');
+    existing.push_str(
+        r#"{"ts":"2026-04-04T00:01:00Z","artifact_kind":"skill","artifact_id":"skill-obs","task_id":"t2","signal_value":-1,"source":"verify","evidence_ref":"ref-neg","attribution_source":"session_observed"}"#,
+    );
+    existing.push('\n');
+    fs::write(&records_path, existing).unwrap();
+
+    let scored = brigade(&["outcome", "score", "--target", target, "--json"]);
+    assert!(scored.status.success(), "stderr: {}", stderr(&scored));
+    let sjson: Value = serde_json::from_str(&stdout(&scored)).unwrap();
+    let scores = sjson["scores"].as_array().unwrap();
+    let dedup = scores
+        .iter()
+        .find(|s| s["artifact_id"] == "skill-dedup")
+        .unwrap();
+    assert_eq!(dedup["helped"], 1);
+    assert_eq!(dedup["hurt"], 1);
+    assert_eq!(dedup["neutral"], 1);
+
+    let obs = scores
+        .iter()
+        .find(|s| s["artifact_id"] == "skill-obs")
+        .unwrap();
+    assert_eq!(obs["helped"], 0);
+    assert_eq!(obs["hurt"], 1);
+    assert_eq!(obs["observed_hurt"], 1);
+}
