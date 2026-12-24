@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "brigade-cli"
-version = "0.38.1"
+version = "0.38.2"
 description = "Final migration stub for brigade-cli; install brigadestack instead."
 readme = "README.md"
 requires-python = ">=3.11"
