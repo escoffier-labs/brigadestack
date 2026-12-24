@@ -275,3 +275,222 @@ fn edge_confidence_reflects_the_resolution_path() {
     assert_eq!(confidence("test_run", "run"), 0.9);
     assert_eq!(confidence("caller_local", "helper"), 0.8);
 }
+
+#[test]
+fn affected_emits_per_nodeid_static_edges_for_python_and_preserves_json_compat() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::create_dir_all(root.join("tests")).unwrap();
+    std::fs::write(
+        root.join("src/math.py"),
+        "def add(a, b):\n    return a + b\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("tests/test_math.py"),
+        "from src.math import add\n\n\
+         def test_add():\n    assert add(1, 2) == 3\n\n\
+         class TestSuite:\n    def test_add_method(self):\n        assert add(2, 3) == 5\n\n\
+         def test_unrelated():\n    assert 1 == 1\n",
+    )
+    .unwrap();
+
+    let conn = open_db(&root.join("graph.db")).unwrap();
+    init_schema(&conn).unwrap();
+    sync_repo(&conn, root).unwrap();
+
+    let report = affected(&conn, &["src/math.py".to_string()], 3).unwrap();
+    assert_eq!(report.affected_tests.len(), 1);
+    assert_eq!(report.affected_tests[0].file_path, "tests/test_math.py");
+    assert!(report.file_level_fallbacks.is_empty(), "{report:?}");
+    assert!(report.gaps.is_empty(), "{report:?}");
+
+    let nodeids: Vec<&str> = report
+        .static_edges
+        .iter()
+        .map(|e| e.nodeid.as_str())
+        .collect();
+    assert_eq!(
+        nodeids,
+        vec![
+            "tests/test_math.py::TestSuite::test_add_method",
+            "tests/test_math.py::test_add",
+        ],
+        "unrelated sibling test must not be emitted: {report:?}"
+    );
+    for edge in &report.static_edges {
+        assert_eq!(edge.file_path, "tests/test_math.py");
+        assert_eq!(edge.files, vec!["src/math.py".to_string()]);
+        assert_eq!(edge.symbols, vec!["add".to_string()]);
+        assert_eq!(edge.min_hops, 1);
+    }
+
+    // Additive JSON backward-compatibility check: old fields remain intact.
+    let json: serde_json::Value = serde_json::to_value(&report).unwrap();
+    assert!(json["attribution"].is_string());
+    assert_eq!(json["depth"], 3);
+    assert_eq!(json["changed_files"], serde_json::json!(["src/math.py"]));
+    assert_eq!(json["missing_files"], serde_json::json!([]));
+    assert_eq!(json["truncated"], serde_json::json!(false));
+    assert_eq!(
+        json["affected_tests"][0]["file_path"],
+        serde_json::json!("tests/test_math.py")
+    );
+    assert_eq!(json["affected_tests"][0]["min_hops"], serde_json::json!(1));
+    assert!(json["affected_tests"][0]["via"].is_array());
+    assert_eq!(json["static_edges"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn affected_emits_per_nodeid_static_edges_for_rust_and_blood_excluding_unrelated_siblings() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::create_dir_all(root.join("tests")).unwrap();
+
+    // Rust fixture
+    std::fs::write(
+        root.join("src/calc.rs"),
+        "pub fn add(a: i32, b: i32) -> i32 { a + b }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("tests/calc_test.rs"),
+        "use crate::calc::add;\n\n\
+         #[test]\nfn test_add() { let sum = add(1, 2); assert_eq!(sum, 3); }\n\n\
+         #[test]\nfn test_unrelated() { assert_eq!(1, 1); }\n",
+    )
+    .unwrap();
+
+    // Blood fixture
+    std::fs::write(
+        root.join("src/math.blood"),
+        "namespace probe.math\n\npub fn add(a: i64, b: i64) -> i64 {\n    a + b\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("src/math_tests.blood"),
+        "namespace probe.math_tests\n\n\
+         test \"adds numbers\" {\n    let x = probe.math.add(1, 2)\n}\n\n\
+         test \"unrelated check\" {\n    let y = 1\n}\n",
+    )
+    .unwrap();
+
+    let conn = open_db(&root.join("graph.db")).unwrap();
+    init_schema(&conn).unwrap();
+    sync_repo(&conn, root).unwrap();
+
+    let rust_report = affected(&conn, &["src/calc.rs".to_string()], 3).unwrap();
+    assert_eq!(rust_report.affected_tests.len(), 1);
+    assert_eq!(
+        rust_report.affected_tests[0].file_path,
+        "tests/calc_test.rs"
+    );
+    let rust_nodeids: Vec<&str> = rust_report
+        .static_edges
+        .iter()
+        .map(|e| e.nodeid.as_str())
+        .collect();
+    assert_eq!(rust_nodeids, vec!["tests/calc_test.rs::test_add"]);
+    assert!(
+        rust_report.file_level_fallbacks.is_empty(),
+        "{rust_report:?}"
+    );
+    assert!(rust_report.gaps.is_empty(), "{rust_report:?}");
+
+    let blood_report = affected(&conn, &["src/math.blood".to_string()], 3).unwrap();
+    assert_eq!(blood_report.affected_tests.len(), 1);
+    assert_eq!(
+        blood_report.affected_tests[0].file_path,
+        "src/math_tests.blood"
+    );
+    let blood_nodeids: Vec<&str> = blood_report
+        .static_edges
+        .iter()
+        .map(|e| e.nodeid.as_str())
+        .collect();
+    assert_eq!(
+        blood_nodeids,
+        vec!["src/math_tests.blood::probe.math_tests.adds numbers"]
+    );
+    assert_eq!(
+        blood_report.static_edges[0].files,
+        vec!["src/math.blood".to_string()]
+    );
+    assert!(
+        blood_report.file_level_fallbacks.is_empty(),
+        "{blood_report:?}"
+    );
+    assert!(blood_report.gaps.is_empty(), "{blood_report:?}");
+}
+
+#[test]
+fn affected_emits_file_level_fallback_and_gap_for_unsupported_language_and_module_scope() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::create_dir_all(root.join("tests")).unwrap();
+
+    // TypeScript test file (unsupported for exact per-nodeid edges).
+    std::fs::write(
+        root.join("src/widget.ts"),
+        "export function render(): string { return 'ok'; }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("tests/widget.test.ts"),
+        "import { render } from '../src/widget';\n\
+         export function runCase() { return render(); }\n",
+    )
+    .unwrap();
+
+    // Python test file with module-scope call (must fall back to file level).
+    std::fs::write(root.join("src/cfg.py"), "def load():\n    return 1\n").unwrap();
+    std::fs::write(
+        root.join("tests/test_cfg.py"),
+        "from src.cfg import load\n\
+         DEFAULT = load()\n\n\
+         def test_a():\n    assert DEFAULT == 1\n",
+    )
+    .unwrap();
+
+    let conn = open_db(&root.join("graph.db")).unwrap();
+    init_schema(&conn).unwrap();
+    sync_repo(&conn, root).unwrap();
+
+    let ts_report = affected(&conn, &["src/widget.ts".to_string()], 3).unwrap();
+    assert_eq!(ts_report.affected_tests.len(), 1);
+    assert_eq!(
+        ts_report.affected_tests[0].file_path,
+        "tests/widget.test.ts"
+    );
+    assert!(ts_report.static_edges.is_empty(), "{ts_report:?}");
+    assert_eq!(
+        ts_report.file_level_fallbacks,
+        vec!["tests/widget.test.ts".to_string()]
+    );
+    assert!(
+        ts_report
+            .gaps
+            .iter()
+            .any(|g| g == "exact_nodeids_unsupported:typescript:tests/widget.test.ts"),
+        "{ts_report:?}"
+    );
+
+    let py_report = affected(&conn, &["src/cfg.py".to_string()], 3).unwrap();
+    assert_eq!(py_report.affected_tests.len(), 1);
+    assert_eq!(py_report.affected_tests[0].file_path, "tests/test_cfg.py");
+    assert!(py_report.static_edges.is_empty(), "{py_report:?}");
+    assert_eq!(
+        py_report.file_level_fallbacks,
+        vec!["tests/test_cfg.py".to_string()]
+    );
+    assert!(
+        py_report
+            .gaps
+            .iter()
+            .any(|g| g == "exact_nodeids_fallback:module_scope:tests/test_cfg.py"),
+        "{py_report:?}"
+    );
+}

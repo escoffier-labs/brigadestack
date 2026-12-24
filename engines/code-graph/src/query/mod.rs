@@ -16,7 +16,7 @@ pub mod resolve;
 pub mod search;
 pub mod stats;
 
-pub use affected::{AffectedReport, DEFAULT_AFFECTED_DEPTH, affected};
+pub use affected::{AffectedReport, DEFAULT_AFFECTED_DEPTH, StaticTestEdge, affected};
 pub use blend::{ExternalHit, blend};
 pub use context::{
     build_context_pack, build_context_pack_from_entry_points, personalize_context_pack,

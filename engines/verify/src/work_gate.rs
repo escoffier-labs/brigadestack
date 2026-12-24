@@ -1834,6 +1834,7 @@ pub fn work_run(request: &WorkRunRequest) -> Result<WorkRunReport> {
             changed_files: Vec::new(),
             selected: Vec::new(),
             source_counts: BTreeMap::new(),
+            gaps: Vec::new(),
         },
         specs,
     );

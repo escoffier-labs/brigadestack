@@ -1166,10 +1166,12 @@ pub fn plan_blood(request: &BloodPlanRequest) -> Result<BloodPlanReport> {
         dynamic_edges,
         static_edges,
         static_affected_files: blood_static_affected.into_iter().collect(),
+        static_affected_gaps: Vec::new(),
         known_nodeids: known.into_iter().collect(),
         ownership: blood_ownership,
     };
     let computed = plan_with_canary(&plan_input, &request.canary);
+    gaps.extend(computed.gaps.iter().cloned());
 
     let selected_nodeids: Vec<String> =
         computed.selected.iter().map(|s| s.nodeid.clone()).collect();
@@ -2665,6 +2667,7 @@ fn build_eval_plan(
             changed_files: plan.changed_files.clone(),
             selected: expanded_selected,
             source_counts: plan.source_counts.clone(),
+            gaps: plan.gaps.clone(),
         };
     }
 
@@ -2700,6 +2703,7 @@ fn build_eval_plan(
         changed_files: Vec::new(),
         selected,
         source_counts: BTreeMap::new(),
+        gaps: Vec::new(),
     }
 }
 

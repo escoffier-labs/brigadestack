@@ -213,7 +213,7 @@ The server exposes fifteen tools. This list is verified against the live `tools/
 | `file_neighbors` | `path` | Files connected to an indexed file by incoming or outgoing call edges. |
 | `dead_code` | none (`limit` optional, default 100) | Callables with no incoming call edges. A candidate list, not proof: dynamic dispatch, exports, and entry points are invisible to call edges. |
 | `cycles` | none | File-level dependency cycles from cross-file call edges, grouped into strongly connected components. |
-| `affected` | `files` (`depth` optional, default 3, clamped to 1..5) | Tests statically attributed to the changed files via incoming call edges, plus impacted source files. A lower bound on what to run, not coverage. |
+| `affected` | `files` (`depth` optional, default 3, clamped to 1..5) | Tests statically attributed to the changed files via incoming call edges, plus impacted source files, additive per-nodeid `static_edges`, `file_level_fallbacks`, and `gaps`. A lower bound on what to run, not coverage. |
 | `explain` | `source`, `target` | How call edges from `source` to `target` resolved: resolution path, confidence, matched import, and targets. Exact name match, like the seed of `callers`, `callees`, and `impact`. |
 | `repos` | none (`roots` optional) | Default database metadata plus optional one-level scans for `.brigade/code-graph/code-graph.db` under root directories. |
 | `diff` | `before`, `after` | Structural diff of two indexed graph DBs: added, removed, and changed symbols plus added and removed call edges. |
@@ -224,6 +224,21 @@ MCP `callers`, `callees`, and `impact` also accept an optional `limit` to bound 
 MCP `callers`, `callees`, `impact`, and `affected` responses carry a top-level `freshness` object: `synced_at`, `age_seconds`, `branch_moved`, `head_moved`, `pending_files`, and `verdict`. It reuses the `doctor` contract, so the verdict is the same one `doctor` would give (`FRESH`, `STALE`, or `NEEDS-MIGRATION`). `head_moved` is informational: a commit over already-indexed content stays `FRESH`, while files it changed count in `pending_files`. If the check itself fails, the verdict is `UNKNOWN` with an `error` string and the query still answers. The CLI JSON output does not include this object.
 Doctor JSON includes `coverage`, keyed by language: `files`, `symbols`, `call_sites`, `resolved_call_sites`, `unresolved_call_sites`, and `cross_file_edges`, attributed to the calling file's language. A call site is resolved when it produced at least one edge. Unresolved sites include standard-library and third-party calls the graph never indexes, so compare languages against each other rather than reading the rate as an absolute. When the schema needs migration or resolver state is stale, `coverage` is `{}` and text output omits coverage rows until sync repairs the graph. Empty coverage indicates that counts are unavailable.
 Call-edge tools cap each direction at 500 real edges. When a traversal is capped, the `edges` array includes a final row with `kind: "truncated"`.
+
+### `affected --json` per-nodeid static edges
+
+`brigade-code-graph affected --json` keeps all existing fields (`attribution`, `depth`, `changed_files`, `missing_files`, `affected_tests[].{file_path,min_hops,via}`, `impacted_files`, `truncated`) unchanged for backward compatibility, and adds three fields for incremental test planners such as `engines/verify`:
+
+- `static_edges`: array of `{ nodeid, file_path, files, symbols, min_hops }` edges mapping exact runnable test nodeids (`<file_path>::<qualified_symbol>`) to the changed files and qualified symbols they statically reach within `depth`. Capped at 5,000 edges (setting `truncated: true` and recording `static_edges_truncated` in `gaps` if exceeded).
+- `file_level_fallbacks`: sorted list of affected test file paths where exact per-nodeid edges could not be determined safely and callers must fall back to file-level selection.
+- `gaps`: sorted list of fail-closed gap codes explaining each fallback or truncation (`exact_nodeids_unsupported:<lang>:<file>`, `exact_nodeids_fallback:module_scope:<file>`, `exact_nodeids_fallback:no_test_symbols:<file>`, `exact_nodeids_fallback:unattributed_helper:<file>`, `static_edges_truncated`).
+
+Per-language exact-nodeid coverage:
+- **Blood**: exact `<file>::<qualified_name>` edges for `test`/`prop` symbols.
+- **Python**: exact `<file>::<TestClass>::<test_fn>` / `<file>::<test_fn>` edges for `test`/`test_*` functions and methods (module-scope calls or unattributed helpers fall back to file-level + gap).
+- **Rust**: exact `<file>::<path>::<test_fn>` edges for test functions in test files (module-scope or unattributed helpers fall back to file-level + gap; `#[cfg(test)]` inside source files remains classified as source).
+- **Go**: exact `<file>::<Test*|Benchmark*|Example*|Fuzz*>` edges for test functions in `*_test.go` files.
+- **TypeScript/JavaScript and Astro**: emit `file_level_fallbacks` and `exact_nodeids_unsupported:<lang>:<file>` gaps, because JS/TS callback-registered tests (`test("...", () => ...)`) and Astro components do not have statically indexed per-test symbol nodeids.
 
 ### Symbol resolution
 

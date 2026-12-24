@@ -15,6 +15,7 @@ fn sample_input() -> PlanInput {
         }],
         static_edges: vec![],
         static_affected_files: vec!["tests/test_bar.py".into()],
+        static_affected_gaps: vec![],
         known_nodeids: vec![
             "tests/test_foo.py::test_main".into(),
             "tests/test_bar.py::test_static".into(),
@@ -136,4 +137,246 @@ fn receipt_index_round_trips_a_plan_receipt() {
     assert_eq!(reparsed["source_counts"]["dynamic"], 1);
     assert_eq!(idx.list_by_head("deadbeef").unwrap().len(), 1);
     assert!(idx.list_by_head("other").unwrap().is_empty());
+}
+
+#[test]
+fn planner_selects_exact_nodeids_with_static_edges_and_excludes_unrelated_siblings() {
+    use brigade_verify_engine::planner::parse_code_graph_affected;
+
+    let report_json = r#"{
+        "affected_tests": [
+            {"file_path": "tests/test_math.py"},
+            {"file_path": "src/math_tests.blood"}
+        ],
+        "static_edges": [
+            {
+                "nodeid": "tests/test_math.py::test_add",
+                "file_path": "tests/test_math.py",
+                "files": ["src/math.py"],
+                "symbols": ["add"],
+                "min_hops": 1
+            },
+            {
+                "nodeid": "src/math_tests.blood::probe.math_tests.adds numbers",
+                "file_path": "src/math_tests.blood",
+                "files": ["src/math.blood"],
+                "symbols": ["probe.math.add"],
+                "min_hops": 1
+            }
+        ],
+        "file_level_fallbacks": [],
+        "gaps": [],
+        "truncated": false
+    }"#;
+    let parsed = parse_code_graph_affected(report_json, "affected.json").unwrap();
+    assert!(parsed.gaps.is_empty());
+
+    let p = plan(&PlanInput {
+        changed_files: vec!["src/math.py".into(), "src/math.blood".into()],
+        dynamic_edges: vec![],
+        static_edges: parsed.static_edges,
+        static_affected_files: parsed.affected_files,
+        static_affected_gaps: parsed.gaps,
+        known_nodeids: vec![
+            "tests/test_math.py::test_add".into(),
+            "tests/test_math.py::test_unrelated".into(),
+            "src/math_tests.blood::probe.math_tests.adds numbers".into(),
+            "src/math_tests.blood::probe.math_tests.unrelated".into(),
+        ],
+        ownership: vec![],
+    });
+
+    let ids: Vec<&str> = p.selected.iter().map(|s| s.nodeid.as_str()).collect();
+    assert_eq!(
+        ids,
+        vec![
+            "src/math_tests.blood::probe.math_tests.adds numbers",
+            "tests/test_math.py::test_add",
+        ],
+        "unrelated siblings in exact-edge files must not be selected: {ids:?}"
+    );
+    assert!(p.gaps.is_empty(), "{p:?}");
+}
+
+#[test]
+fn planner_falls_back_to_file_level_when_static_edges_absent_truncated_or_malformed() {
+    use brigade_verify_engine::planner::parse_code_graph_affected;
+
+    let known = vec![
+        "tests/test_math.py::test_add".into(),
+        "tests/test_math.py::test_unrelated".into(),
+    ];
+
+    // 1. Legacy report without static_edges -> file-level selection, no gap.
+    let legacy = parse_code_graph_affected(
+        r#"{"affected_tests": [{"file_path": "tests/test_math.py"}]}"#,
+        "legacy.json",
+    )
+    .unwrap();
+    let p_legacy = plan(&PlanInput {
+        changed_files: vec!["src/math.py".into()],
+        static_edges: legacy.static_edges,
+        static_affected_files: legacy.affected_files,
+        static_affected_gaps: legacy.gaps,
+        known_nodeids: known.clone(),
+        ..Default::default()
+    });
+    assert_eq!(p_legacy.selected.len(), 2);
+    assert!(p_legacy.gaps.is_empty());
+
+    // 2. Truncated report -> file-level fallback + gap, never silently dropped.
+    let trunc = parse_code_graph_affected(
+        r#"{
+            "affected_tests": [{"file_path": "tests/test_math.py"}],
+            "static_edges": [{"nodeid": "tests/test_math.py::test_add", "files": ["src/math.py"]}],
+            "truncated": true
+        }"#,
+        "truncated.json",
+    )
+    .unwrap();
+    assert!(trunc.static_edges.is_empty());
+    let p_trunc = plan(&PlanInput {
+        changed_files: vec!["src/math.py".into()],
+        static_edges: trunc.static_edges,
+        static_affected_files: trunc.affected_files,
+        static_affected_gaps: trunc.gaps,
+        known_nodeids: known.clone(),
+        ..Default::default()
+    });
+    assert_eq!(p_trunc.selected.len(), 2);
+    assert!(
+        p_trunc
+            .gaps
+            .iter()
+            .any(|g| g == "code_graph_affected_truncated"),
+        "{p_trunc:?}"
+    );
+
+    // 3. Malformed static_edges -> file-level fallback + gap, never silently dropped.
+    let malformed = parse_code_graph_affected(
+        r#"{
+            "affected_tests": [{"file_path": "tests/test_math.py"}],
+            "static_edges": [{"nodeid": "", "files": ["src/math.py"]}]
+        }"#,
+        "malformed.json",
+    )
+    .unwrap();
+    assert!(malformed.static_edges.is_empty());
+    let p_malformed = plan(&PlanInput {
+        changed_files: vec!["src/math.py".into()],
+        static_edges: malformed.static_edges,
+        static_affected_files: malformed.affected_files,
+        static_affected_gaps: malformed.gaps,
+        known_nodeids: known,
+        ..Default::default()
+    });
+    assert_eq!(p_malformed.selected.len(), 2);
+    assert!(
+        p_malformed
+            .gaps
+            .iter()
+            .any(|g| g == "malformed_code_graph_static_edges"),
+        "{p_malformed:?}"
+    );
+}
+
+#[test]
+fn planner_unmapped_static_edge_fails_closed_to_file_level_with_gap() {
+    let p = plan(&PlanInput {
+        changed_files: vec!["src/math.py".into()],
+        static_edges: vec![Edge::new(
+            "tests/test_math.py::test_renamed",
+            vec!["src/math.py".into()],
+        )],
+        static_affected_files: vec!["tests/test_math.py".into()],
+        known_nodeids: vec![
+            "tests/test_math.py::test_add".into(),
+            "tests/test_math.py::test_sub".into(),
+        ],
+        ..Default::default()
+    });
+
+    let ids: Vec<&str> = p.selected.iter().map(|s| s.nodeid.as_str()).collect();
+    assert_eq!(
+        ids,
+        vec![
+            "tests/test_math.py::test_add",
+            "tests/test_math.py::test_sub"
+        ],
+        "unmapped edge must fail closed to all known nodeids in the file: {ids:?}"
+    );
+    assert!(
+        p.gaps
+            .iter()
+            .any(|g| g == "unmapped_static_edge_nodeid:tests/test_math.py::test_renamed"),
+        "{p:?}"
+    );
+}
+
+#[test]
+fn planner_preserves_language_isolation_and_cli_consumes_per_nodeid_static_edges() {
+    // Rust change selects only the exact Rust test nodeid and never Blood tests.
+    let dir = tempfile::tempdir().unwrap();
+    let affected = dir.path().join("affected.json");
+    let known = dir.path().join("known.txt");
+    let dyn_edges = dir.path().join("dynamic.json");
+
+    std::fs::write(
+        &affected,
+        r#"{
+            "affected_tests": [{"file_path": "tests/calc_test.rs"}],
+            "static_edges": [
+                {
+                    "nodeid": "tests/calc_test.rs::test_add",
+                    "file_path": "tests/calc_test.rs",
+                    "files": ["src/calc.rs"],
+                    "symbols": ["add"],
+                    "min_hops": 1
+                }
+            ],
+            "file_level_fallbacks": [],
+            "gaps": [],
+            "truncated": false
+        }"#,
+    )
+    .unwrap();
+    std::fs::write(
+        &known,
+        "tests/calc_test.rs::test_add\n\
+         tests/calc_test.rs::test_unrelated\n\
+         src/math_tests.blood::probe.math_tests.adds\n",
+    )
+    .unwrap();
+    // Mark the Blood test as dynamically observed on its own Blood source file
+    // so it is not selected as unobserved.
+    std::fs::write(
+        &dyn_edges,
+        r#"[{"nodeid": "src/math_tests.blood::probe.math_tests.adds", "touched": ["src/math.blood"]}]"#,
+    )
+    .unwrap();
+
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_brigade-verify"))
+        .args(["plan", "--changed", "src/calc.rs", "--static-affected"])
+        .arg(&affected)
+        .arg("--known")
+        .arg(&known)
+        .arg("--dynamic")
+        .arg(&dyn_edges)
+        .args(["--canary-bps", "0"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "cli plan failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let parsed: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let selected: Vec<&str> = parsed["selected"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["nodeid"].as_str().unwrap())
+        .collect();
+    assert_eq!(selected, vec!["tests/calc_test.rs::test_add"]);
+    assert!(parsed.get("gaps").is_none());
 }
