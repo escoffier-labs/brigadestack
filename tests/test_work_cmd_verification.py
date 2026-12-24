@@ -4513,8 +4513,17 @@ def test_work_verify_run_timeout_reaps_descendants_and_records_receipt(tmp_path,
 # These helpers are also embedded in the disposable verifier interpreter.
 _VERIFY_SIGNAL_IDENTITY_SOURCE = """
 def identity(pid):
-    fields = Path(f'/proc/{pid}/stat').read_text().rsplit(')', 1)[1].split()
-    return {'pid': pid, 'ppid': int(fields[1]), 'start': fields[19]}
+    stat = Path(f'/proc/{pid}/stat').read_text()
+    comm = stat[stat.index('(') + 1 : stat.rindex(')')]
+    fields = stat.rsplit(')', 1)[1].split()
+    return {
+        'pid': pid,
+        'ppid': int(fields[1]),
+        'pgrp': int(fields[2]),
+        'session': int(fields[3]),
+        'start': fields[19],
+        'comm': comm,
+    }
 
 def exited(fd, milliseconds=0):
     watcher = select.poll()
@@ -4529,30 +4538,56 @@ from pathlib import Path
 """
     + _VERIFY_SIGNAL_IDENTITY_SOURCE
     + """
-# OWNER was captured by the verifier before launching this command. Opening a
-# handle first and checking identity afterward rejects exit/reuse during open.
+# OWNER was captured by the verifier before launching brigade-verify. Opening
+# handles first and checking identities afterward rejects exit/reuse during open.
 owner_fd = os.pidfd_open(OWNER['pid'])
-if (os.getppid() != OWNER['pid'] or identity(OWNER['pid']) != OWNER
-        or exited(owner_fd)):
-    raise SystemExit('verifier identity changed before child launch')
+engine_pid = os.getppid()
+engine_fd = os.pidfd_open(engine_pid)
+ENGINE = identity(engine_pid)
+self_id = identity(os.getpid())
+if (
+    identity(OWNER['pid']) != OWNER
+    or exited(owner_fd)
+    or exited(engine_fd)
+    or ENGINE['ppid'] != OWNER['pid']
+    or ENGINE['comm'] != 'brigade-verify'
+    or ENGINE['session'] != ENGINE['pid']
+    or self_id['ppid'] != ENGINE['pid']
+    or self_id['pgrp'] != self_id['pid']
+    or self_id['session'] != ENGINE['pid']
+):
+    raise SystemExit('verifier/engine identity changed before child launch')
 
-def register_process(name, pid):
-    record = identity(pid)
+def _write_registration(name, record):
     path = Path(name + '-pid')
     temporary = path.with_suffix('.tmp')
     temporary.write_text(json.dumps(record))
     temporary.replace(path)
 
+def register_process(name, pid):
+    if name == 'child' and not Path('engine-pid').exists():
+        _write_registration('engine', ENGINE)
+    _write_registration(name, identity(pid))
+
 def signal_owner(signum):
     # The controller must bind every reported descendant before any signal.
     deadline = time.monotonic() + 10
     while not Path('probe-ready').exists():
-        if (os.getppid() != OWNER['pid'] or exited(owner_fd)
-                or time.monotonic() >= deadline):
+        if (
+            os.getppid() != ENGINE['pid']
+            or exited(engine_fd)
+            or exited(owner_fd)
+            or time.monotonic() >= deadline
+        ):
             raise SystemExit('verifier lost before ownership handshake')
         time.sleep(.01)
-    if (os.getppid() != OWNER['pid'] or identity(OWNER['pid']) != OWNER
-            or exited(owner_fd)):
+    if (
+        os.getppid() != ENGINE['pid']
+        or identity(ENGINE['pid']) != ENGINE
+        or exited(engine_fd)
+        or identity(OWNER['pid']) != OWNER
+        or exited(owner_fd)
+    ):
         raise SystemExit('verifier ancestry or identity changed')
     # If exit/reparenting races the check, this still addresses ONLY the pinned
     # original verifier, never an adopted parent or a reused numeric PID.
@@ -4592,8 +4627,17 @@ def verify_signal_probe(tmp_path):
         pytest.fail("invalid isolated supervisor attestation")
 
     def identity(pid):
-        fields = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
-        return {"pid": pid, "ppid": int(fields[1]), "start": fields[19]}
+        stat = Path(f"/proc/{pid}/stat").read_text()
+        comm = stat[stat.index("(") + 1 : stat.rindex(")")]
+        fields = stat.rsplit(")", 1)[1].split()
+        return {
+            "pid": pid,
+            "ppid": int(fields[1]),
+            "pgrp": int(fields[2]),
+            "session": int(fields[3]),
+            "start": fields[19],
+            "comm": comm,
+        }
 
     def exited(fd, milliseconds=0):
         watcher = select.poll()
@@ -4703,25 +4747,39 @@ def verify_signal_probe(tmp_path):
                 owner_fd = os.pidfd_open(process.pid)
                 owner = identity(process.pid)
                 assert owner["ppid"] == os.getpid()
+                expected_owned = set(descendants) | ({"engine"} if descendants else set())
                 deadline = time.monotonic() + timeout
                 while process.poll() is None:
-                    child_path = tmp_path / "child-pid"
-                    grandchild_path = tmp_path / "grandchild-pid"
-                    for name, path in (("child", child_path), ("grandchild", grandchild_path)):
+                    registrations = (
+                        ("engine", tmp_path / "engine-pid"),
+                        ("child", tmp_path / "child-pid"),
+                        ("grandchild", tmp_path / "grandchild-pid"),
+                    )
+                    for name, path in registrations:
                         if name in owned or not path.exists():
+                            continue
+                        if name == "child" and "engine" not in owned:
                             continue
                         if name == "grandchild" and "child" not in owned:
                             continue  # registration can become visible between reads
-                        parent = owner if name == "child" else owned["child"][0]
+                        parent = (
+                            owner if name == "engine" else owned["engine"][0] if name == "child" else owned["child"][0]
+                        )
                         record = json.loads(path.read_text())
+                        if name == "engine":
+                            assert record["comm"] == "brigade-verify" and record["session"] == record["pid"]
+                        elif name == "child":
+                            assert record["pgrp"] == record["pid"] and record["session"] == parent["pid"]
                         owned[name] = (record, pin(record, parent))
-                    if descendants and all(name in owned for name in descendants):
+                    if expected_owned and all(name in owned for name in expected_owned):
                         (tmp_path / "probe-ready").touch()
                     if time.monotonic() >= deadline:
                         raise subprocess.TimeoutExpired(process.args, timeout)
                     time.sleep(0.01)
                 process.wait()
-                assert set(owned) == set(descendants), "probe exited before ownership handshake"
+                assert set(owned) == expected_owned, (
+                    f"probe exited before ownership handshake: owned={set(owned)} expected={expected_owned}"
+                )
                 out.seek(0)
                 err.seek(0)
                 diagnostics = out.read() + err.read()
@@ -5105,15 +5163,23 @@ def test_verify_run_signal_during_finalization(verify_signal_probe, swallow):
 @pytest.mark.parametrize("snapshot", [1, 2])
 def test_verify_run_snapshot_interrupt_still_cleans_group(verify_signal_probe, snapshot):
     setup = f"""
-    collect = v.verify_runtime.verify_reaper._collect_descendants
+    from brigade.work_cmd import verify_engine
+    terminate = verify_engine._terminate
+    killpg = verify_engine.os.killpg
     calls = 0
-    def interrupted(pid):
+    def interrupted_terminate(process):
+        if {snapshot} == 1:
+            os.kill(os.getpid(), signal.SIGINT)
+        return terminate(process)
+    def interrupted_killpg(pid, signum):
         global calls
         calls += 1
-        if calls == {snapshot}:
-            raise KeyboardInterrupt
-        return collect(pid)
-    v.verify_runtime.verify_reaper._collect_descendants = interrupted
+        result = killpg(pid, signum)
+        if {snapshot} == 2 and calls == 1:
+            os.kill(os.getpid(), signal.SIGINT)
+        return result
+    verify_engine._terminate = interrupted_terminate
+    verify_engine.os.killpg = interrupted_killpg
     """
     child = (
         "import os, signal, time; from pathlib import Path; "
@@ -5127,8 +5193,8 @@ def test_verify_run_snapshot_interrupt_still_cleans_group(verify_signal_probe, s
         )
         + "signal_owner(signal.SIGINT); time.sleep(60)"
     )
-    # A known escaped group leader survives the first group kill. Interrupting
-    # the second snapshot must not discard the first snapshot's ownership set.
+    # A repeat interrupt during engine teardown must not abort cleanup of the
+    # engine, command process group, or detached session-leader grandchild.
     descendants = ("child", "grandchild") if snapshot == 2 else ("child",)
     rc, receipt, result, alive, diagnostics = verify_signal_probe(setup=setup, child=child, descendants=descendants)
     assert rc == 130, diagnostics
@@ -5154,12 +5220,17 @@ def test_verify_run_preserves_signal_disposition(verify_signal_probe, tmp_path, 
 @pytest.mark.parametrize("launch", ["owned", "failed"])
 def test_verify_run_signal_at_spawn_ownership(verify_signal_probe, launch, signal_name):
     setup = f"""
-    original_popen = v.verify_runtime.subprocess.Popen
+    from brigade.work_cmd import verify_engine
+    original_popen = verify_engine.subprocess.Popen
     def popen(argv, **kw):
-        if argv != command:
+        if not (isinstance(argv, list) and 'gate' in argv and 'run' in argv):
             return original_popen(argv, **kw)
         if {launch == "owned"!r}:
             process = original_popen(argv, **kw)
+            path = target / 'engine-pid'
+            tmp = path.with_suffix('.tmp')
+            tmp.write_text(json.dumps(identity(process.pid)))
+            tmp.replace(path)
             deadline = time.monotonic() + 10
             while not (target / 'probe-ready').exists():
                 assert time.monotonic() < deadline
@@ -5168,10 +5239,10 @@ def test_verify_run_signal_at_spawn_ownership(verify_signal_probe, launch, signa
             return process
         os.kill(os.getpid(), signal.{signal_name})
         raise OSError('launch failed after cancellation')
-    v.verify_runtime.subprocess.Popen = popen
+    verify_engine.subprocess.Popen = popen
     """
-    child = "register_process('child', os.getpid()); time.sleep(60)" if launch == "owned" else "print('ok')"
-    descendants = ("child",) if launch == "owned" else ()
+    child = "print('ok')"
+    descendants = ("engine",) if launch == "owned" else ()
     rc, receipt, result, alive, diagnostics = verify_signal_probe(setup=setup, child=child, descendants=descendants)
     assert rc == 130, diagnostics
     assert not alive
@@ -5313,17 +5384,24 @@ def test_verify_run_reused_receipt_terminalizes_swallowed_signal(verify_signal_p
 
 def test_verify_run_signal_during_timeout_cleanup_is_interrupted(verify_signal_probe):
     setup = """
-    collect = v.verify_runtime.verify_reaper._collect_descendants
+    from brigade.work_cmd import verify_engine
+    original_run_engine = verify_engine.run_engine
+    def short_engine(target_arg, args, **kw):
+        if args[:2] == ['gate', 'run']:
+            kw['timeout'] = 1.0
+        return original_run_engine(target_arg, args, **kw)
+    verify_engine.run_engine = short_engine
+    terminate = verify_engine._terminate
     sent = False
-    def collect_with_signal(pid):
+    def terminate_with_signal(process):
         global sent
         if not sent:
             sent = True
             os.kill(os.getpid(), signal.SIGTERM)
-        return collect(pid)
-    v.verify_runtime.verify_reaper._collect_descendants = collect_with_signal
+        return terminate(process)
+    verify_engine._terminate = terminate_with_signal
     """
-    invocation = "rc = v.verify_run(target=target, commands=[command], timeout=1, reuse=False, capture='brigade-work')"
+    invocation = "rc = v.verify_run(target=target, commands=[command], timeout=10, reuse=False, capture='brigade-work')"
     child = "register_process('child', os.getpid()); time.sleep(60)"
     rc, receipt, result, alive, diagnostics = verify_signal_probe(
         setup=setup, child=child, invocation=invocation, descendants=("child",)
@@ -5426,7 +5504,14 @@ def test_verify_run_capture_storage_eio_is_visible(verify_signal_probe):
 
 def test_verify_run_signal_at_first_timeout_teardown_cleans_owned_child(verify_signal_probe):
     setup = """
-    terminate = v.verify_runtime._terminate_verify_child
+    from brigade.work_cmd import verify_engine
+    original_run_engine = verify_engine.run_engine
+    def short_engine(target_arg, args, **kw):
+        if args[:2] == ['gate', 'run']:
+            kw['timeout'] = 1.0
+        return original_run_engine(target_arg, args, **kw)
+    verify_engine.run_engine = short_engine
+    terminate = verify_engine._terminate
     sent = False
     def first(process):
         global sent
@@ -5434,9 +5519,9 @@ def test_verify_run_signal_at_first_timeout_teardown_cleans_owned_child(verify_s
             sent = True
             os.kill(os.getpid(), signal.SIGTERM)
         return terminate(process)
-    v.verify_runtime._terminate_verify_child = first
+    verify_engine._terminate = first
     """
-    invocation = "rc = v.verify_run(target=target, commands=[command], timeout=1, reuse=False, capture='brigade-work')"
+    invocation = "rc = v.verify_run(target=target, commands=[command], timeout=10, reuse=False, capture='brigade-work')"
     child = "register_process('child', os.getpid()); time.sleep(60)"
     rc, receipt, result, alive, diagnostics = verify_signal_probe(
         setup=setup, invocation=invocation, child=child, descendants=("child",)
@@ -5448,7 +5533,8 @@ def test_verify_run_signal_at_first_timeout_teardown_cleans_owned_child(verify_s
 
 def test_verify_run_term_during_sigint_cleanup_preserves_first_interruption(verify_signal_probe):
     setup = """
-    terminate = v.verify_runtime._terminate_verify_child
+    from brigade.work_cmd import verify_engine
+    terminate = verify_engine._terminate
     sent = False
     def first(process):
         global sent
@@ -5456,7 +5542,7 @@ def test_verify_run_term_during_sigint_cleanup_preserves_first_interruption(veri
             sent = True
             os.kill(os.getpid(), signal.SIGTERM)
         return terminate(process)
-    v.verify_runtime._terminate_verify_child = first
+    verify_engine._terminate = first
     """
     child = "register_process('child', os.getpid()); signal_owner(signal.SIGINT); time.sleep(60)"
     rc, receipt, result, alive, diagnostics = verify_signal_probe(setup=setup, child=child, descendants=("child",))
@@ -5606,14 +5692,21 @@ def test_verify_run_late_signal_windows_preserve_committed_evidence(verify_signa
             os.kill(os.getpid(), signal.SIGHUP)
         return value
     v._commit_verify_receipt = committed
-    terminate = v.verify_runtime._terminate_verify_child
+    from brigade.work_cmd import verify_engine
+    original_run_engine = verify_engine.run_engine
+    def short_engine(target_arg, args, **kw):
+        if window == 'timeout_return' and args[:2] == ['gate', 'run']:
+            kw['timeout'] = 1.0
+        return original_run_engine(target_arg, args, **kw)
+    verify_engine.run_engine = short_engine
+    terminate = verify_engine._terminate
     def teardown(process):
         global sent
         if window == 'timeout_return' and not sent:
             sent = True
             os.kill(os.getpid(), signal.SIGTERM)
         return terminate(process)
-    v.verify_runtime._terminate_verify_child = teardown
+    verify_engine._terminate = teardown
     child_runner = v.verify_runtime._run_verify_child_process
     def child_returned(*args, **kw):
         value = child_runner(*args, **kw)
@@ -5633,8 +5726,8 @@ def test_verify_run_late_signal_windows_preserve_committed_evidence(verify_signa
     from contextlib import redirect_stdout
     output = io.StringIO()
     with redirect_stdout(output):
-        rc = v.verify_run(target=target, commands=[command], timeout=1, reuse=False,
-            capture='brigade-work', json_output={json_output!r})
+        rc = v.verify_run(target=target, commands=[command], timeout=10 if {window == "timeout_return"!r} else 1,
+            reuse=False, capture='brigade-work', json_output={json_output!r})
     if {json_output!r}:
         payload = json.loads(output.getvalue())
         assert payload['run_id'] == v._verify_receipts(target)[0]['run_id']
@@ -5670,10 +5763,17 @@ def test_verify_run_late_signal_windows_preserve_committed_evidence(verify_signa
 def test_verify_run_term_at_handler_entry_cleans_owned_child(verify_signal_probe, tmp_path, interruption):
     setup = f"""
     import subprocess
+    from brigade.work_cmd import verify_engine
+    original_run_engine = verify_engine.run_engine
+    def short_engine(target_arg, args, **kw):
+        if {interruption!r} == 'timeout' and args[:2] == ['gate', 'run']:
+            kw['timeout'] = 1.0
+        return original_run_engine(target_arg, args, **kw)
+    verify_engine.run_engine = short_engine
     pending = False
     sent = False
     expected = subprocess.TimeoutExpired if {interruption!r} == 'timeout' else KeyboardInterrupt
-    owner_code = v.verify_runtime._run_verify_child_process.__code__
+    owner_code = original_run_engine.__code__
     def trace(frame, event, arg):
         global pending, sent
         if frame.f_code is owner_code and not sent:
@@ -5689,7 +5789,7 @@ def test_verify_run_term_at_handler_entry_cleans_owned_child(verify_signal_probe
     """
     invocation = """
     try:
-        rc = v.verify_run(target=target, commands=[command], timeout=1, reuse=False, capture='brigade-work')
+        rc = v.verify_run(target=target, commands=[command], timeout=10, reuse=False, capture='brigade-work')
     finally:
         sys.settrace(None)
     assert sent
@@ -5821,18 +5921,17 @@ def test_verify_run_cancellation_keeps_finished_command_and_stops_next(
     verify_signal_probe, tmp_path, first_status, boundary
 ):
     setup = f"""
-    import inspect
+    from brigade.work_cmd import verify_engine
     sent = False
     boundary = {boundary!r}
-    poll = v.verify_runtime.subprocess.Popen.poll
-    def final_poll(process):
+    status_mapper = verify_engine.engine_command_status
+    def final_poll(record):
         global sent
-        caller = inspect.currentframe().f_back
-        if boundary == 'final_poll' and caller.f_code is v.verify_runtime._run_verify_child_process.__code__ and not sent:
+        if boundary == 'final_poll' and not sent:
             sent = True
             os.kill(os.getpid(), signal.SIGTERM)
-        return poll(process)
-    v.verify_runtime.subprocess.Popen.poll = final_poll
+        return status_mapper(record)
+    verify_engine.engine_command_status = final_poll
     write = Path.write_text
     def bookkeeping(path, data, *args, **kw):
         global sent
@@ -5897,7 +5996,8 @@ def test_verify_run_repeated_sigint_at_owner_boundary_preserves_neutral_evidence
             interrupted.append(type(arg[1]))
         return trace
     sys.settrace(trace)
-    terminate = v.verify_runtime._terminate_verify_child
+    from brigade.work_cmd import verify_engine
+    terminate = verify_engine._terminate
     slow = False
     def cleanup(process):
         global slow
@@ -5906,7 +6006,7 @@ def test_verify_run_repeated_sigint_at_owner_boundary_preserves_neutral_evidence
             time.sleep(1.6)
             (target / 'slow-cleanup-finished').touch()
         return terminate(process)
-    v.verify_runtime._terminate_verify_child = cleanup
+    verify_engine._terminate = cleanup
     repeated = False
     def repeat():
         global repeated
@@ -6044,19 +6144,19 @@ def test_verify_run_sigint_skips_optional_graph_without_repeat(verify_signal_pro
 @pytest.mark.parametrize("json_output", [False, True])
 def test_verify_run_final_command_sigint_skips_graph(verify_signal_probe, tmp_path, boundary, json_output):
     setup = f"""
-    import inspect, io
+    import io
     from contextlib import redirect_stdout
+    from brigade.work_cmd import verify_engine
     sent = False
     boundary = {boundary!r}
-    poll = v.verify_runtime.subprocess.Popen.poll
-    def final_poll(process):
+    status_mapper = verify_engine.engine_command_status
+    def final_poll(record):
         global sent
-        caller = inspect.currentframe().f_back
-        if boundary == 'final_poll' and caller.f_code is v.verify_runtime._run_verify_child_process.__code__ and not sent:
+        if boundary == 'final_poll' and not sent:
             sent = True
             os.kill(os.getpid(), signal.SIGINT)
-        return poll(process)
-    v.verify_runtime.subprocess.Popen.poll = final_poll
+        return status_mapper(record)
+    verify_engine.engine_command_status = final_poll
     write = Path.write_text
     def bookkeeping(path, data, *args, **kw):
         global sent
@@ -6107,6 +6207,7 @@ def test_verify_run_repeat_during_actual_slow_child_cleanup_keeps_evidence(
     verify_signal_probe, tmp_path, repeat_signal
 ):
     setup = f"""
+    from brigade.work_cmd import verify_engine
     interrupted = []
     child_code = v.verify_runtime._run_verify_child_process.__code__
     def trace(frame, event, arg):
@@ -6114,18 +6215,12 @@ def test_verify_run_repeat_during_actual_slow_child_cleanup_keeps_evidence(
             interrupted.append(type(arg[1]))
         return trace
     sys.settrace(trace)
-    terminate = v.verify_runtime.proc._terminate_processes
+    terminate = verify_engine._terminate
     cleanup_entered = threading.Event()
     cleanup_finished = threading.Event()
     repeater = None
     main_thread = threading.get_ident()
-    observed_trace = trace
-    def trace(frame, event, arg):
-        if frame.f_code is terminate.__code__ and event == 'call':
-            cleanup_entered.set()
-        return observed_trace(frame, event, arg) and trace
-    sys.settrace(trace)
-    def slow_termination(processes, **kw):
+    def slow_termination(process):
         global repeater
         if repeater is None:
             def repeat():
@@ -6137,7 +6232,7 @@ def test_verify_run_repeat_during_actual_slow_child_cleanup_keeps_evidence(
                     while frame is not None:
                         codes.append(frame.f_code)
                         frame = frame.f_back
-                    if v.verify_runtime._terminate_verify_child.__code__ in codes and terminate.__code__ in codes:
+                    if slow_termination.__code__ in codes:
                         os.kill(os.getpid(), signal.{repeat_signal})
                         sent += 1
                         (target / 'actual-cleanup-repeat-fired').write_text(str(sent))
@@ -6145,15 +6240,14 @@ def test_verify_run_repeat_during_actual_slow_child_cleanup_keeps_evidence(
                 assert sent, 'repeat missed actual cleanup ownership'
             repeater = threading.Thread(target=repeat)
             repeater.start()
-            # Keep the existing test-only grace. The TERM-ignoring owned child
-            # forces real termination; the event replaces a startup-based timer.
-            kw['terminate_grace'] = 2.0
+            cleanup_entered.set()
             try:
-                return terminate(processes, **kw)
+                time.sleep(0.3)
+                return terminate(process)
             finally:
                 cleanup_finished.set()
-        return terminate(processes, **kw)
-    v.verify_runtime.proc._terminate_processes = slow_termination
+        return terminate(process)
+    verify_engine._terminate = slow_termination
     def slow_after(*args, **kw):
         time.sleep(5)
         (target / 'after-called').touch()

@@ -128,3 +128,48 @@ def test_exact_removal_proof_distinguishes_absence_from_inspection_errors():
         assert runner.container_absent(SimpleNamespace(returncode=1, stderr=message))
     for rc, message in [(0, ""), (1, "permission denied"), (1, "cannot connect to daemon")]:
         assert not runner.container_absent(SimpleNamespace(returncode=rc, stderr=message))
+
+
+def test_require_host_engine_validates_executable_binary(tmp_path):
+    """Isolated runs must fail clearly before docker create if the Rust engine is missing."""
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("signal_runner", HELPER.with_name("run.py"))
+    runner = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(runner)
+
+    with pytest.raises(FileNotFoundError, match="cargo build --locked -p brigade-verify-engine --bin brigade-verify"):
+        runner.require_host_engine(tmp_path)
+
+    engine = tmp_path / runner.ENGINE_RELATIVE
+    engine.parent.mkdir(parents=True)
+    engine.write_bytes(b"#!/bin/sh\n")
+    engine.chmod(0o644)
+    with pytest.raises(FileNotFoundError, match="cargo build --locked -p brigade-verify-engine --bin brigade-verify"):
+        runner.require_host_engine(tmp_path)
+
+    engine.chmod(0o755)
+    assert runner.require_host_engine(tmp_path) == engine
+
+
+def test_trixie_bases_and_engine_hash_coverage(tmp_path, monkeypatch):
+    """Pinned Python bases use trixie (glibc >= 2.39) and mounted_hashes covers the engine binary."""
+    import hashlib
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("signal_runner", HELPER.with_name("run.py"))
+    runner = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(runner)
+
+    for version in ("3.11", "3.12"):
+        assert f"python:{version}-slim-trixie@sha256:" in runner.BASES[version]
+    dockerfile = HELPER.with_name("Dockerfile").read_text()
+    assert f"ARG PYTHON_IMAGE={runner.BASES['3.12']}" in dockerfile
+
+    engine = tmp_path / runner.ENGINE_RELATIVE
+    engine.parent.mkdir(parents=True)
+    payload = b"brigade-verify-binary"
+    engine.write_bytes(payload)
+    monkeypatch.setattr(runner, "SOURCE", tmp_path)
+    hashes = runner.mounted_hashes([runner.ENGINE_RELATIVE])
+    assert hashes == {runner.ENGINE_RELATIVE: hashlib.sha256(payload).hexdigest()}

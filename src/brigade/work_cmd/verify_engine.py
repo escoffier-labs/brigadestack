@@ -92,7 +92,7 @@ def _terminate(process: subprocess.Popen[str]) -> None:
         try:
             process.wait(timeout=2)
             return
-        except subprocess.TimeoutExpired:
+        except (subprocess.TimeoutExpired, KeyboardInterrupt):
             pass
         try:
             os.killpg(process.pid, signal.SIGKILL)
@@ -124,30 +124,59 @@ def run_engine(
     timeout: float | None = None,
 ) -> subprocess.CompletedProcess[str]:
     """Run the engine in its own process group and capture text output."""
+    from . import verify_runtime
+
     engine = require_engine(target)
     command = [str(engine), *args]
-    process = subprocess.Popen(
-        command,
-        # Synthetic receipts may name a target that does not exist; policy
-        # loading handles a missing repository itself (worktree fallback).
-        cwd=target if Path(target).is_dir() else None,
-        stdin=subprocess.PIPE if input_text is not None else subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        encoding="utf-8",
-        start_new_session=os.name == "posix",
-    )
+    spawn_error: OSError | None = None
+    process: subprocess.Popen[str] | None = None
+    with verify_runtime._defer_verify_signal():
+        try:
+            process = subprocess.Popen(
+                command,
+                # Synthetic receipts may name a target that does not exist; policy
+                # loading handles a missing repository itself (worktree fallback).
+                cwd=target if Path(target).is_dir() else None,
+                stdin=subprocess.PIPE if input_text is not None else subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                start_new_session=os.name == "posix",
+            )
+        except OSError as exc:
+            spawn_error = exc
+    if spawn_error is not None:
+        state = verify_runtime._ACTIVE_VERIFY_CANCEL.get()
+        if state is not None:
+            state.raise_if_pending()
+        raise spawn_error
+    assert process is not None
+    completed = False
     try:
+        state = verify_runtime._ACTIVE_VERIFY_CANCEL.get()
+        if state is not None:
+            state.raise_if_pending()
         stdout, stderr = process.communicate(input_text, timeout=timeout)
+        completed = True
     except subprocess.TimeoutExpired:
-        _terminate(process)
-        process.communicate()
+        with verify_runtime._defer_verify_signal():
+            _terminate(process)
+            process.communicate()
+        state = verify_runtime._ACTIVE_VERIFY_CANCEL.get()
+        if state is not None:
+            state.raise_if_pending()
         raise
     except BaseException:
-        _terminate(process)
-        process.communicate()
+        with verify_runtime._defer_verify_signal():
+            _terminate(process)
+            process.communicate()
         raise
+    finally:
+        if not completed and process.poll() is None:
+            with verify_runtime._defer_verify_signal():
+                _terminate(process)
+                process.communicate()
     return subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
 
 
