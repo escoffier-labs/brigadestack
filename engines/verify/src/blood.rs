@@ -331,7 +331,10 @@ fn decode_blood_escape(source: &str, i: &mut usize, line: &mut usize, out: &mut 
             out.push('\'');
             *i += 2;
         }
-        b'x' if *i + 3 < len => {
+        b'x' if *i + 3 < len
+            && bytes[*i + 2].is_ascii_hexdigit()
+            && bytes[*i + 3].is_ascii_hexdigit() =>
+        {
             if let Ok(code) = u8::from_str_radix(&source[*i + 2..*i + 4], 16) {
                 out.push(code as char);
                 *i += 4;
@@ -343,10 +346,10 @@ fn decode_blood_escape(source: &str, i: &mut usize, line: &mut usize, out: &mut 
         }
         b'u' if *i + 2 < len && bytes[*i + 2] == b'{' => {
             let mut j = *i + 3;
-            while j < len && bytes[j] != b'}' && bytes[j] != b'\n' && j - (*i + 3) <= 8 {
+            while j < len && bytes[j].is_ascii_hexdigit() && j - (*i + 3) < 8 {
                 j += 1;
             }
-            if j < len && bytes[j] == b'}' {
+            if j < len && j > *i + 3 && bytes[j] == b'}' {
                 if let Some(ch) = u32::from_str_radix(&source[*i + 3..j], 16)
                     .ok()
                     .and_then(char::from_u32)
