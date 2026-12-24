@@ -3,7 +3,7 @@
 
 use super::lint::{LintResult, lint_paths};
 use super::queue::{WatchedInbox, load_sources, pending_handoff_paths};
-use super::{SOURCES_REL, WRITER_INBOXES};
+use super::{CARD_ACTIONS, NO_CARD_ACTION, SOURCES_REL, WRITER_INBOXES};
 use crate::{Error, Result, fsio, pytime};
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -829,6 +829,21 @@ pub fn format_doctor_text(health: &HandoffHealth) -> String {
     lines.join("\n")
 }
 
+/// Action-specific repair hint for a failed handoff lint result
+/// (`issue_ops._lint_repair_for_result`).
+pub fn lint_repair_for_result(action: &str) -> String {
+    if CARD_ACTIONS.contains(&action) {
+        return format!(
+            "Keep only the card branch in the handoff: Recommended memory action {action}, Target card, and Suggested card content. Delete Target document and Suggested document content sections entirely."
+        );
+    }
+    if action == NO_CARD_ACTION {
+        return "Keep only the document branch in the handoff: Recommended memory action no-card, Target document, and Suggested document content. Delete Target card and Suggested card content sections entirely.".to_string();
+    }
+    "Rewrite the handoff with exactly one valid action branch before rerunning the ingestor."
+        .to_string()
+}
+
 /// Collect and deduplicate actionable handoff issues (`inspect_ops.collect_issues`).
 pub fn collect_issues(
     target: &Path,
@@ -972,8 +987,7 @@ pub fn collect_issues(
             "lint",
             "task",
             format!("Fix pending handoff lint error in {name}: {first}"),
-            "Fix the pending handoff sections and frontmatter so `brigade handoff lint` passes."
-                .into(),
+            lint_repair_for_result(res.action.as_deref().unwrap_or("")),
             res.path.clone(),
             meta,
         ));
@@ -1130,5 +1144,95 @@ mod tests {
         assert_eq!(health.failures.len(), 1);
         let found = collect_issues(dir.path(), None, &[]).unwrap();
         assert!(found.iter().any(|i| i.category == "source-config-invalid"));
+    }
+
+    #[test]
+    fn lint_repair_for_result_matches_python_actions() {
+        assert_eq!(
+            lint_repair_for_result("create-card"),
+            "Keep only the card branch in the handoff: Recommended memory action create-card, Target card, and Suggested card content. Delete Target document and Suggested document content sections entirely."
+        );
+        assert_eq!(
+            lint_repair_for_result("update-card"),
+            "Keep only the card branch in the handoff: Recommended memory action update-card, Target card, and Suggested card content. Delete Target document and Suggested document content sections entirely."
+        );
+        assert_eq!(
+            lint_repair_for_result("no-card"),
+            "Keep only the document branch in the handoff: Recommended memory action no-card, Target document, and Suggested document content. Delete Target card and Suggested card content sections entirely."
+        );
+        assert_eq!(
+            lint_repair_for_result(""),
+            "Rewrite the handoff with exactly one valid action branch before rerunning the ingestor."
+        );
+        assert_eq!(
+            lint_repair_for_result("archive-card"),
+            "Rewrite the handoff with exactly one valid action branch before rerunning the ingestor."
+        );
+    }
+
+    #[test]
+    fn collect_issues_lint_repair_matches_action_branches() {
+        let dir = tempdir().unwrap();
+        let inbox = dir.path().join(".claude/memory-handoffs");
+        std::fs::create_dir_all(&inbox).unwrap();
+
+        std::fs::write(
+            inbox.join("2026-01-01-create-card.md"),
+            "## Type\nworkflow\n## Title\nT\n## Summary\nS\n## Recommended memory action\ncreate-card\n## Target document\nUSER.md\n",
+        )
+        .unwrap();
+        std::fs::write(
+            inbox.join("2026-01-02-update-card.md"),
+            "## Type\nworkflow\n## Title\nT\n## Summary\nS\n## Recommended memory action\nupdate-card\n## Target document\nUSER.md\n",
+        )
+        .unwrap();
+        std::fs::write(
+            inbox.join("2026-01-03-no-card.md"),
+            "## Type\nworkflow\n## Title\nT\n## Summary\nS\n## Recommended memory action\nno-card\n## Target card\ncard.md\n",
+        )
+        .unwrap();
+        std::fs::write(
+            inbox.join("2026-01-04-invalid-action.md"),
+            "## Type\nworkflow\n## Title\nT\n## Summary\nS\n## Recommended memory action\nunknown-action\n",
+        )
+        .unwrap();
+
+        let found = collect_issues(dir.path(), None, &["lint".into()]).unwrap();
+        assert_eq!(found.len(), 4);
+
+        let payload = issues_payload(dir.path(), &found);
+        let items = payload["issues"].as_array().unwrap();
+        let repair_for = |suffix: &str| -> String {
+            items
+                .iter()
+                .find(|item| {
+                    item["evidence"]
+                        .as_str()
+                        .is_some_and(|e| e.ends_with(suffix))
+                })
+                .unwrap_or_else(|| panic!("missing issue for {suffix}"))["repair"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        };
+
+        let expected_create = "Keep only the card branch in the handoff: Recommended memory action create-card, Target card, and Suggested card content. Delete Target document and Suggested document content sections entirely.";
+        let expected_update = "Keep only the card branch in the handoff: Recommended memory action update-card, Target card, and Suggested card content. Delete Target document and Suggested document content sections entirely.";
+        let expected_no_card = "Keep only the document branch in the handoff: Recommended memory action no-card, Target document, and Suggested document content. Delete Target card and Suggested card content sections entirely.";
+        let expected_fallback = "Rewrite the handoff with exactly one valid action branch before rerunning the ingestor.";
+
+        assert_eq!(repair_for("2026-01-01-create-card.md"), expected_create);
+        assert_eq!(repair_for("2026-01-02-update-card.md"), expected_update);
+        assert_eq!(repair_for("2026-01-03-no-card.md"), expected_no_card);
+        assert_eq!(
+            repair_for("2026-01-04-invalid-action.md"),
+            expected_fallback
+        );
+
+        let text = format_issues_text(dir.path(), &found, 20);
+        assert!(text.contains(&format!("  repair: {}", short(expected_create, 140))));
+        assert!(text.contains(&format!("  repair: {}", short(expected_update, 140))));
+        assert!(text.contains(&format!("  repair: {}", short(expected_no_card, 140))));
+        assert!(text.contains(&format!("  repair: {}", short(expected_fallback, 140))));
     }
 }

@@ -1177,3 +1177,79 @@ fn live_m2_handoff_doctor_and_issues_match_python() {
         .collect();
     assert_eq!(rust_ids, py_ids);
 }
+
+#[test]
+fn live_handoff_issues_lint_repair_matches_python() {
+    let Some(python) = python() else { return };
+    let home = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path();
+    let target_str = target.to_str().unwrap();
+
+    let inbox = target.join(".claude/memory-handoffs");
+    std::fs::create_dir_all(&inbox).unwrap();
+    std::fs::write(
+        inbox.join("2026-01-01-create-card.md"),
+        "## Type\nworkflow\n## Title\nT\n## Summary\nS\n## Recommended memory action\ncreate-card\n## Target document\nUSER.md\n",
+    )
+    .unwrap();
+    std::fs::write(
+        inbox.join("2026-01-02-update-card.md"),
+        "## Type\nworkflow\n## Title\nT\n## Summary\nS\n## Recommended memory action\nupdate-card\n## Target document\nUSER.md\n",
+    )
+    .unwrap();
+    std::fs::write(
+        inbox.join("2026-01-03-no-card.md"),
+        "## Type\nworkflow\n## Title\nT\n## Summary\nS\n## Recommended memory action\nno-card\n## Target card\ncard.md\n",
+    )
+    .unwrap();
+    std::fs::write(
+        inbox.join("2026-01-04-invalid-action.md"),
+        "## Type\nworkflow\n## Title\nT\n## Summary\nS\n## Recommended memory action\nunknown-action\n",
+    )
+    .unwrap();
+
+    let rust_found = handoff::collect_issues(target, None, &["lint".into()]).unwrap();
+    let rust_json = handoff::issues_payload(target, &rust_found);
+    let rust_text = format!("{}\n", handoff::format_issues_text(target, &rust_found, 20));
+
+    let py_json_out = run_py_brigade(
+        &python,
+        home.path(),
+        &[
+            "handoff",
+            "issues",
+            "--target",
+            target_str,
+            "--category",
+            "lint",
+            "--json",
+        ],
+    );
+    assert!(
+        py_json_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&py_json_out.stderr)
+    );
+    let py_json: Value = serde_json::from_slice(&py_json_out.stdout).unwrap();
+    assert_eq!(rust_json, py_json);
+
+    let py_text_out = run_py_brigade(
+        &python,
+        home.path(),
+        &[
+            "handoff",
+            "issues",
+            "--target",
+            target_str,
+            "--category",
+            "lint",
+        ],
+    );
+    assert!(
+        py_text_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&py_text_out.stderr)
+    );
+    assert_eq!(rust_text, String::from_utf8_lossy(&py_text_out.stdout));
+}
