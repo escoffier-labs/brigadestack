@@ -1481,9 +1481,12 @@ pub(crate) struct ScanFinding {
     pub source: &'static str,
     pub line: usize,
     pub column: usize,
+    pub start: usize,
+    pub end: usize,
     pub matched: String,
+    pub replacement: String,
     pub allowed_by: Option<String>,
-    pub message: Option<String>,
+    pub message: String,
 }
 
 #[derive(Clone, Debug)]
@@ -1551,12 +1554,13 @@ pub(crate) fn scan_text(
                     source: "allow-comment",
                     line,
                     column,
+                    start: 0,
+                    end: 0,
                     matched: "content-guard: allow ... file".to_string(),
+                    replacement: String::new(),
                     allowed_by: None,
-                    message: Some(
-                        "file-wide allow marker appeared inside quoted text and was ignored"
-                            .to_string(),
-                    ),
+                    message: "file-wide allow marker appeared inside quoted text and was ignored"
+                        .to_string(),
                 })
                 .collect()
         })
@@ -1617,6 +1621,9 @@ pub(crate) fn scan_text(
             } else {
                 (policy.action_for(&rule), None)
             };
+            let char_start = text[..start].chars().count();
+            let char_end = char_start + matched.chars().count();
+            let replacement = format!("<REDACTED:{}>", rule.id.to_uppercase().replace('-', "_"));
             findings.push(ScanFinding {
                 rule_id: rule.id.clone(),
                 category: rule.category.clone(),
@@ -1624,16 +1631,21 @@ pub(crate) fn scan_text(
                 source: "regex",
                 line,
                 column,
+                start: char_start,
+                end: char_end,
                 matched: matched.to_string(),
+                replacement,
                 allowed_by,
-                message: None,
+                message: String::new(),
             });
         }
     }
 
     findings.sort_by_key(|f| (f.line, f.column));
     let blocked = findings.iter().any(|f| f.action == "block");
-    let changed = findings.iter().any(|f| f.action == "redact");
+    let changed = findings
+        .iter()
+        .any(|f| matches!(f.action, "redact" | "block") && f.matched != f.replacement);
     Ok(ScanResult {
         blocked,
         changed,

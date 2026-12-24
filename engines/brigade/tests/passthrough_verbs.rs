@@ -341,8 +341,16 @@ fn guard_scan_and_check_run_in_process_engine_on_fixtures() {
     let payload: serde_json::Value = serde_json::from_str(&stdout(&dirty_json)).unwrap();
     assert_eq!(payload["ok"], false);
     assert_eq!(payload["blocked"], true);
+    assert_eq!(payload["changed"], true);
     assert_eq!(payload["counts_by_action"]["block"], 1);
     assert_eq!(payload["findings"][0]["rule_id"], "private-ipv4");
+    assert_eq!(payload["findings"][0]["start"], 17);
+    assert_eq!(payload["findings"][0]["end"], 17 + ip.len());
+    assert!(
+        payload["findings"][0]["replacement"]
+            .as_str()
+            .is_some_and(|r| !r.is_empty())
+    );
 
     // 3. `check` alias behaves identically.
     let check_out = brigade_cmd()
@@ -428,12 +436,7 @@ fn guard_scan_and_check_run_in_process_engine_on_fixtures() {
         let link_dir = TempDir::new().unwrap();
         std::os::unix::fs::symlink(&linked_src, link_dir.path().join("linked.md")).unwrap();
         let link_out = brigade_cmd()
-            .args([
-                "guard",
-                "scan",
-                link_dir.path().to_str().unwrap(),
-                "--json",
-            ])
+            .args(["guard", "scan", link_dir.path().to_str().unwrap(), "--json"])
             .output()
             .expect("run guard scan dir with symlink");
         assert_eq!(link_out.status.code(), Some(1));

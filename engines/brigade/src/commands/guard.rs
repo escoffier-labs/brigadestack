@@ -272,11 +272,14 @@ fn result_to_payload(result: &ScanResult) -> Value {
             "allowed_by": finding.allowed_by,
             "category": finding.category,
             "column": finding.column,
+            "end": finding.end,
             "line": finding.line,
             "match": finding.matched,
             "message": finding.message,
+            "replacement": finding.replacement,
             "rule_id": finding.rule_id,
             "source": finding.source,
+            "start": finding.start,
         }));
     }
     json!({
@@ -315,8 +318,8 @@ fn result_to_text(result: &ScanResult, path: &str) -> String {
             allow_note,
             finding.matched
         ));
-        if let Some(msg) = &finding.message {
-            lines.push(format!("    {msg}"));
+        if !finding.message.is_empty() {
+            lines.push(format!("    {}", finding.message));
         }
     }
     lines.join("\n")
