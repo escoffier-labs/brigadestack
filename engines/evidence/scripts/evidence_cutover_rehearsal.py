@@ -196,9 +196,11 @@ def create_sqlite_backup(
     (handles WAL archives safely without mutating the source). ``vacuum-into``
     executes ``VACUUM INTO`` over a read-only URI connection when supported.
     """
-    if _path_overlaps_source(source_db, dest_db):
+    if _path_overlaps_source(source_db, dest_db) or any(
+        _path_overlaps_source(source_db, sidecar) for sidecar in _sqlite_sidecars(dest_db)
+    ):
         raise RehearsalError(
-            f"backup destination must not overlap source archive or its sidecars: {dest_db}"
+            f"backup destination or its sidecars must not overlap source archive: {dest_db}"
         )
     dest_db.parent.mkdir(parents=True, exist_ok=True)
     _restrict_dir_permissions(dest_db.parent)
