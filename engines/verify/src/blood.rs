@@ -1474,7 +1474,7 @@ pub fn blood_report_to_jsonl(
     let mut start_records: Vec<Value> = Vec::new();
     let mut choice_has_refusal: BTreeSet<String> = BTreeSet::new();
     let mut seen_nodeid_counts: BTreeMap<String, usize> = BTreeMap::new();
-    let mut emitted_choice_nodeids: BTreeSet<String> = BTreeSet::new();
+    let mut emitted_nodeid_set: BTreeSet<String> = BTreeSet::new();
     let mut emitted_fail: u64 = 0;
     let mut emitted_error: u64 = 0;
     let mut emitted_skip: u64 = 0;
@@ -1492,7 +1492,7 @@ pub fn blood_report_to_jsonl(
             .entry(base_nodeid.clone())
             .and_modify(|c| *c += 1)
             .or_insert(1);
-        let mut nodeid = if *count == 1 {
+        let preferred = if *count == 1 {
             base_nodeid.clone()
         } else {
             gaps.insert(format!("duplicate_blood_choice_nodeid:{base_nodeid}"));
@@ -1503,18 +1503,14 @@ pub fn blood_report_to_jsonl(
                 format!("{base_nodeid}#{suffix}")
             }
         };
-        if !emitted_choice_nodeids.insert(nodeid.clone()) {
-            gaps.insert(format!("duplicate_blood_choice_nodeid:{base_nodeid}"));
-            let mut n = *count;
-            loop {
-                let candidate = format!("{base_nodeid}#dup{n}");
-                if emitted_choice_nodeids.insert(candidate.clone()) {
-                    nodeid = candidate;
-                    break;
-                }
-                n += 1;
-            }
-        }
+        let nodeid = claim_unique_nodeid(
+            preferred,
+            &base_nodeid,
+            &base_nodeid,
+            *count,
+            &mut emitted_nodeid_set,
+            &mut gaps,
+        );
         let touched: Vec<String> = match resolved_file {
             Some(ref file) if validate_repo_path(file).is_ok() => vec![file.clone()],
             _ => Vec::new(),
@@ -1677,12 +1673,21 @@ pub fn blood_report_to_jsonl(
         emitted_error += 1;
         let (base_nodeid, resolved_file) =
             resolve_choice_nodeid(rname, options, &mut unmapped_nodeids, &mut gaps);
-        let nodeid = if seen_nodeid_counts.contains_key(&base_nodeid) {
+        let preferred = if seen_nodeid_counts.contains_key(&base_nodeid) {
             gaps.insert(format!("unmirrored_blood_refusal:{rname}"));
             format!("{base_nodeid}#refusal")
         } else {
-            base_nodeid
+            base_nodeid.clone()
         };
+        let dup_stem = preferred.clone();
+        let nodeid = claim_unique_nodeid(
+            preferred,
+            &base_nodeid,
+            &dup_stem,
+            2,
+            &mut emitted_nodeid_set,
+            &mut gaps,
+        );
         let touched: Vec<String> = match resolved_file {
             Some(ref file) if validate_repo_path(file).is_ok() => vec![file.clone()],
             _ => Vec::new(),
@@ -1852,6 +1857,30 @@ fn parse_exclusion_entry(value: &Value) -> (String, String) {
             (name, reason)
         }
         _ => (String::new(), "excluded by blood test".to_string()),
+    }
+}
+
+/// Reserve `preferred` in `emitted`, or the first free `{dup_stem}#dup{n}`
+/// (from `first_dup`) with a gap recorded when it is already taken.
+fn claim_unique_nodeid(
+    preferred: String,
+    base_nodeid: &str,
+    dup_stem: &str,
+    first_dup: usize,
+    emitted: &mut BTreeSet<String>,
+    gaps: &mut BTreeSet<String>,
+) -> String {
+    if emitted.insert(preferred.clone()) {
+        return preferred;
+    }
+    gaps.insert(format!("duplicate_blood_choice_nodeid:{base_nodeid}"));
+    let mut n = first_dup;
+    loop {
+        let candidate = format!("{dup_stem}#dup{n}");
+        if emitted.insert(candidate.clone()) {
+            return candidate;
+        }
+        n += 1;
     }
 }
 
