@@ -167,9 +167,21 @@ def _bundled_evidence() -> Path:
             "bundled Brigade Evidence missing; build with "
             "`cargo build --locked -p brigade-evidence --bin brigade-evidence`"
         )
+    env = os.environ.copy()
+    if not env.get("RUSTUP_HOME"):
+        candidates = []
+        if env.get("CARGO_HOME"):
+            candidates.append(Path(env["CARGO_HOME"]).parent / ".rustup")
+        candidates.append(Path(cargo).resolve().parents[1] / ".rustup")
+        candidates.append(Path(cargo).resolve().parents[2] / ".rustup")
+        for candidate in candidates:
+            if candidate.is_dir():
+                env["RUSTUP_HOME"] = str(candidate)
+                break
     built = subprocess.run(
         [cargo, "build", "--locked", "-p", "brigade-evidence", "--bin", "brigade-evidence"],
         cwd=_REPO_ROOT,
+        env=env,
         capture_output=True,
         text=True,
         check=False,
