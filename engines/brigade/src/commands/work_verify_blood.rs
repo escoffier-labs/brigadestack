@@ -226,6 +226,11 @@ fn run_plan(
         root,
         changed_files: changed.to_vec(),
         static_affected_files: affected_files,
+        // `work verify blood --static-affected` is the legacy file-level
+        // triple reader; the richer fallback/gap fields are supplied by the
+        // standalone `brigade-verify blood plan` CLI path.
+        static_file_level_fallbacks: Vec::new(),
+        static_affected_gaps: Vec::new(),
         has_static_affected_report: static_affected.is_some(),
         code_graph_missing_files: missing_files,
         code_graph_truncated: truncated,
