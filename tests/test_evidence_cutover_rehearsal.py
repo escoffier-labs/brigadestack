@@ -124,6 +124,12 @@ else:
 
 print(json.dumps(payload))
 """
+    if sys.platform == "win32":
+        py_path = path.with_suffix(".py")
+        cmd_path = path.with_suffix(".cmd")
+        py_path.write_text(script, encoding="utf-8")
+        cmd_path.write_text(f'@echo off\r\n"{sys.executable}" "{py_path}" %*\r\n', encoding="utf-8")
+        return cmd_path
     path.write_text(script, encoding="utf-8")
     path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
     return path
@@ -340,8 +346,8 @@ def test_rehearsal_hardening_permissions_uri_self_overwrite_and_sentinel_search(
 ) -> None:
     mod = _load_module()
 
-    # 1) Archive path with '#' and '?' opens cleanly via percent-encoded SQLite URI.
-    tricky_dir = tmp_path / "dir#1?q"
+    # 1) Archive path with '#' and spaces opens cleanly via percent-encoded SQLite URI.
+    tricky_dir = tmp_path / "dir#1 space"
     tricky_dir.mkdir()
     source_db = tricky_dir / "archive#v5.db"
     _create_synthetic_v5_db(source_db)

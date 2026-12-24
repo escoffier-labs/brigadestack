@@ -368,8 +368,10 @@ def _isolated_env(home_dir: Path) -> dict[str, str]:
         "LANG": "C.UTF-8",
         "LC_ALL": "C.UTF-8",
     }
-    if os.name == "nt" and "SYSTEMROOT" in os.environ:
-        env["SYSTEMROOT"] = os.environ["SYSTEMROOT"]
+    if os.name == "nt":
+        for key in ("SYSTEMROOT", "COMSPEC", "PATHEXT", "WINDIR"):
+            if key in os.environ:
+                env[key] = os.environ[key]
     return env
 
 
