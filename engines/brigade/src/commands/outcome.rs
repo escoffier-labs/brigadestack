@@ -1005,15 +1005,17 @@ fn latest_receipt_path(dir: &Path, filename: &str) -> Option<PathBuf> {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
-        let sort_key = fs::read_to_string(&path)
-            .ok()
-            .and_then(|raw| serde_json::from_str::<SerdeValue>(&raw).ok())
-            .and_then(|val| {
-                val.get("started_at")
-                    .and_then(SerdeValue::as_str)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string)
-            })
+        let Ok(raw) = fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(SerdeValue::Object(obj)) = serde_json::from_str::<SerdeValue>(&raw) else {
+            continue;
+        };
+        let sort_key = obj
+            .get("started_at")
+            .and_then(SerdeValue::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
             .unwrap_or_else(|| dir_name.clone());
         items.push((sort_key, dir_name, path));
     }
