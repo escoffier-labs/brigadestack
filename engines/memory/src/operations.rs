@@ -10,7 +10,7 @@ use crate::{Error, Result, fsio, pytime};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::File;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 
 pub const SCHEMA_NAME: &str = "memory-topology";
@@ -312,7 +312,7 @@ fn read_frontmatter_only(path: &Path) -> Frontmatter {
     let Ok(file) = File::open(path) else {
         return Frontmatter::default();
     };
-    let mut reader = BufReader::new(file);
+    let mut reader = BufReader::new(file.take((FRONTMATTER_READ_MAX_BYTES + 1) as u64));
     let mut buf = Vec::new();
     let mut line = Vec::new();
 
