@@ -1200,12 +1200,50 @@ fn is_blood_nodeid_prefix(prefix: &str) -> bool {
     if trimmed.is_empty() {
         return false;
     }
-    let file_part = trimmed.split("::").next().unwrap_or(trimmed);
-    if is_blood_file(file_part) {
+    if let Some((file_part, _)) = trimmed.split_once("::") {
+        return is_blood_file(file_part);
+    }
+    if is_blood_file(trimmed) {
         return true;
     }
-    let last_seg = file_part.rsplit('/').next().unwrap_or(file_part);
-    !last_seg.contains('.')
+    let last_seg = trimmed
+        .trim_end_matches('/')
+        .rsplit('/')
+        .next()
+        .unwrap_or("");
+    let Some((_, ext)) = last_seg.rsplit_once('.') else {
+        return true;
+    };
+    !matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "py" | "pyi"
+            | "rs"
+            | "go"
+            | "ts"
+            | "tsx"
+            | "js"
+            | "jsx"
+            | "mjs"
+            | "cjs"
+            | "java"
+            | "kt"
+            | "c"
+            | "cc"
+            | "cpp"
+            | "h"
+            | "hpp"
+            | "cs"
+            | "rb"
+            | "php"
+            | "swift"
+            | "scala"
+            | "sh"
+            | "md"
+            | "json"
+            | "toml"
+            | "yaml"
+            | "yml"
+    )
 }
 
 fn matches_any_ownership_prefix(path: &str, rules: &[OwnershipRule]) -> bool {
