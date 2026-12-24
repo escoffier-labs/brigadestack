@@ -6,6 +6,7 @@
 //! `.codex/memory-handoffs/<YYYYMMDD-HHMMSS>-<slug>.md`. Tooling state lives
 //! under `.brigade/handoffs/`. Ingest itself (promoting cards, routing
 //! documents, writing receipts), archive and closeout are not ported.
+pub mod diagnostics;
 pub mod draft;
 pub mod lint;
 pub mod queue;
@@ -13,6 +14,10 @@ pub mod readability;
 pub mod rules;
 pub mod sections;
 
+pub use diagnostics::{
+    HandoffHealth, HandoffIssue, InboxHealth, IngestorConfig, IngestorHealth, SourceConfig,
+    collect_issues, doctor_checks, format_doctor_text, format_issues_text, inspect, issues_payload,
+};
 pub use draft::{DraftPayload, DraftRequest, build_draft, render_handoff_draft, slugify};
 pub use lint::{
     LintContext, LintReport, LintReportRow, LintResult, lint_file, lint_handoffs, lint_paths,

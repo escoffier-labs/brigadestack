@@ -943,3 +943,222 @@ fn live_handoff_runs_and_run_show_match_python() {
     );
     assert_eq!(py_exact_prefix["exit_code"], json!(2));
 }
+
+fn run_py_brigade(python: &Path, home: &Path, args: &[&str]) -> std::process::Output {
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap();
+    Command::new(python)
+        .arg("-m")
+        .arg("brigade")
+        .args(args)
+        .env("PYTHONPATH", repo.join("src"))
+        .env("HOME", home)
+        .env("USERPROFILE", home)
+        .output()
+        .expect("run python -m brigade")
+}
+
+#[test]
+fn live_m2_doctor_status_lint_topology_inventory_review_match_python() {
+    let Some(python) = python() else { return };
+    let home = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path();
+    let target_str = target.to_str().unwrap();
+
+    // Seed workspace with cards (including dead & alive wiki-links, unreviewed trust, rules, TOOLS.md).
+    let mem = target.join("memory");
+    let cards = mem.join("cards");
+    std::fs::create_dir_all(&cards).unwrap();
+    std::fs::create_dir_all(target.join("rules")).unwrap();
+    std::fs::write(target.join("MEMORY.md"), "# Master Index\n- alpha\n").unwrap();
+    std::fs::write(mem.join("MEMORY.md"), "# Memory Index\n- alpha\n- beta\n").unwrap();
+    std::fs::write(
+        cards.join("alpha.md"),
+        "---\nid: card-0123abcd-0123-4abc-8def-0123456789ab\ntitle: Alpha\ncategory: ops\ntags: [rust, cli]\nfresh_until: 2099-01-01\nlast_reviewed: 2026-01-01\nevidence: [README.md]\ntrust: agent-unreviewed\nscope: fleet\n---\nLinks to [[beta]] and [[betx]].\n",
+    )
+    .unwrap();
+    std::fs::write(
+        cards.join("beta.md"),
+        "---\ntitle: Beta\ntrust: human-reviewed\n---\nAlive target.\n",
+    )
+    .unwrap();
+    std::fs::write(target.join("rules/style.md"), "# Style\n").unwrap();
+    std::fs::write(target.join("TOOLS.md"), "# Tools\n").unwrap();
+
+    // 1. memory status parity
+    let cfg = brigade_memory::doctor::resolve_paths(&brigade_memory::doctor::DoctorOptions {
+        target: Some(target),
+        ..Default::default()
+    })
+    .unwrap();
+    let rust_status = brigade_memory::doctor::collect_status(&cfg).unwrap();
+    let py_status_out = run_py_brigade(
+        &python,
+        home.path(),
+        &["memory", "status", "--target", target_str, "--json"],
+    );
+    assert!(
+        py_status_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&py_status_out.stderr)
+    );
+    let py_status: Value = serde_json::from_slice(&py_status_out.stdout).unwrap();
+    assert_eq!(rust_status.to_json()["cards"], py_status["cards"]);
+    assert_eq!(rust_status.to_json()["dead_links"], py_status["dead_links"]);
+    assert_eq!(
+        rust_status.to_json()["memory_index_lines"],
+        py_status["memory_index_lines"]
+    );
+    assert_eq!(
+        rust_status.to_json()["memory_index_bytes"],
+        py_status["memory_index_bytes"]
+    );
+    assert_eq!(
+        rust_status.to_json()["over_threshold"],
+        py_status["over_threshold"]
+    );
+    assert_eq!(rust_status.to_json()["over_bytes"], py_status["over_bytes"]);
+
+    // 2. memory lint parity
+    let rust_lint = brigade_memory::doctor::lint(&cfg).unwrap();
+    let py_lint_out = run_py_brigade(
+        &python,
+        home.path(),
+        &["memory", "lint", "--target", target_str],
+    );
+    assert_eq!(py_lint_out.status.code(), Some(1));
+    assert!(!rust_lint.is_clean());
+    assert_eq!(
+        format!("{}\n", rust_lint.to_text()),
+        String::from_utf8_lossy(&py_lint_out.stdout)
+    );
+
+    // 3. memory inventory parity (ignoring volatile generated_at)
+    let mut rust_inv = brigade_memory::operations::inventory_payload(
+        target,
+        &brigade_memory::operations::InventoryOptions::with_defaults(),
+    )
+    .unwrap();
+    let py_inv_out = run_py_brigade(
+        &python,
+        home.path(),
+        &["memory", "inventory", "--target", target_str, "--json"],
+    );
+    assert!(
+        py_inv_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&py_inv_out.stderr)
+    );
+    let mut py_inv: Value = serde_json::from_slice(&py_inv_out.stdout).unwrap();
+    rust_inv["generated_at"] = json!("REDACTED");
+    py_inv["generated_at"] = json!("REDACTED");
+    assert_eq!(rust_inv, py_inv);
+
+    // 4. memory review parity
+    let rust_rev = brigade_memory::review::review_payload(target).unwrap();
+    let py_rev_out = run_py_brigade(
+        &python,
+        home.path(),
+        &["memory", "review", "--target", target_str, "--json"],
+    );
+    assert!(
+        py_rev_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&py_rev_out.stderr)
+    );
+    let py_rev: Value = serde_json::from_slice(&py_rev_out.stdout).unwrap();
+    assert_eq!(rust_rev, py_rev);
+
+    // 5. memory topology schema & core structure parity
+    let rust_topo = brigade_memory::operations::topology_payload(target).unwrap();
+    let py_topo_out = run_py_brigade(
+        &python,
+        home.path(),
+        &["memory", "topology", "--target", target_str, "--json"],
+    );
+    assert!(
+        py_topo_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&py_topo_out.stderr)
+    );
+    let py_topo: Value = serde_json::from_slice(&py_topo_out.stdout).unwrap();
+    assert_eq!(rust_topo["schema"], py_topo["schema"]);
+    assert_eq!(rust_topo["schema_version"], py_topo["schema_version"]);
+    assert_eq!(rust_topo["target"], py_topo["target"]);
+    assert_eq!(rust_topo["paths"], py_topo["paths"]);
+    assert_eq!(rust_topo["health"]["config"], py_topo["health"]["config"]);
+    assert_eq!(
+        rust_topo["health"]["handoff_backlog"]["pending"],
+        py_topo["health"]["handoff_backlog"]["pending"]
+    );
+}
+
+#[test]
+fn live_m2_handoff_doctor_and_issues_match_python() {
+    let Some(python) = python() else { return };
+    let home = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path();
+    let target_str = target.to_str().unwrap();
+
+    // Seed an untracked inbox with an invalid pending handoff.
+    let inbox = target.join(".claude/memory-handoffs");
+    std::fs::create_dir_all(&inbox).unwrap();
+    std::fs::write(inbox.join("2026-01-01-bad.md"), "not a valid handoff\n").unwrap();
+
+    // handoff doctor parity
+    let rust_health = handoff::inspect(target, None).unwrap();
+    let py_doc_out = run_py_brigade(
+        &python,
+        home.path(),
+        &["handoff", "doctor", "--target", target_str, "--json"],
+    );
+    assert!(
+        py_doc_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&py_doc_out.stderr)
+    );
+    let py_doc: Value = serde_json::from_slice(&py_doc_out.stdout).unwrap();
+    let rust_doc = rust_health.as_json();
+    assert_eq!(rust_doc["sources_loaded"], py_doc["sources_loaded"]);
+    assert_eq!(rust_doc["failures"], py_doc["failures"]);
+    assert_eq!(rust_doc["warnings"], py_doc["warnings"]);
+    assert_eq!(
+        rust_doc["inboxes"].as_array().unwrap().len(),
+        py_doc["inboxes"].as_array().unwrap().len()
+    );
+
+    // handoff issues parity (exact IDs, categories, counts!)
+    let rust_found = handoff::collect_issues(target, None, &[]).unwrap();
+    let rust_issues = handoff::issues_payload(target, &rust_found);
+    let py_iss_out = run_py_brigade(
+        &python,
+        home.path(),
+        &["handoff", "issues", "--target", target_str, "--json"],
+    );
+    assert!(
+        py_iss_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&py_iss_out.stderr)
+    );
+    let py_iss: Value = serde_json::from_slice(&py_iss_out.stdout).unwrap();
+    assert_eq!(rust_issues["count"], py_iss["count"]);
+    assert_eq!(rust_issues["by_category"], py_iss["by_category"]);
+    let rust_ids: Vec<&str> = rust_issues["issues"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["id"].as_str().unwrap())
+        .collect();
+    let py_ids: Vec<&str> = py_iss["issues"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(rust_ids, py_ids);
+}

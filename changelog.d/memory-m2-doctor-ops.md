@@ -1,0 +1,1 @@
+- Ported read-only M2 memory doctor and handoff diagnostics to Rust (`brigade-memory` + `brigade-cli`): `memory status`, `memory lint`, `memory topology`, `memory inventory`, `memory review`, `handoff doctor`, and `handoff issues`, with JSON/text output and exit-code parity against Python.
