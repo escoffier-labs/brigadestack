@@ -2,7 +2,7 @@
 
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use crate::CommandOutcome;
 use crate::commands::expand_user;
@@ -143,7 +143,8 @@ fn format_stream(raw: &[u8], rebrand: Option<fn(&str) -> String>) -> Option<Stri
     Some(trimmed.to_string())
 }
 
-/// Execute `binary` with `argv` and optional `cwd`, preserving stdout, stderr, and exit code.
+/// Execute `binary` with `argv` and optional `cwd`, inheriting stdin and capturing
+/// stdout/stderr for optional usage rebranding while preserving the exit code.
 pub fn run_passthrough(
     binary: &Path,
     argv: &[OsString],
@@ -151,7 +152,7 @@ pub fn run_passthrough(
     rebrand: Option<fn(&str) -> String>,
 ) -> CommandOutcome {
     let mut cmd = Command::new(binary);
-    cmd.args(argv);
+    cmd.args(argv).stdin(Stdio::inherit());
     if let Some(dir) = cwd {
         cmd.current_dir(dir);
     }
@@ -172,5 +173,41 @@ pub fn run_passthrough(
         exit_code,
         stdout: format_stream(&output.stdout, rebrand),
         stderr: format_stream(&output.stderr, rebrand),
+    }
+}
+
+/// Execute `binary` with `argv` and optional `cwd`, inheriting stdin/stdout/stderr
+/// directly so piped inputs (e.g. `import adapter -`) and interactive stdio servers
+/// (e.g. `mcp`) stream without buffering.
+pub fn run_passthrough_inherited(
+    binary: &Path,
+    argv: &[OsString],
+    cwd: Option<&Path>,
+) -> CommandOutcome {
+    let mut cmd = Command::new(binary);
+    cmd.args(argv)
+        .stdin(Stdio::inherit())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit());
+    if let Some(dir) = cwd {
+        cmd.current_dir(dir);
+    }
+    let status = match cmd.status() {
+        Ok(st) => st,
+        Err(err) => {
+            return CommandOutcome::err(
+                EXIT_MISSING_BINARY,
+                format!("error: failed to execute {}: {err}", binary.display()),
+            );
+        }
+    };
+    let exit_code = match status.code() {
+        Some(code) => u8::try_from(code).unwrap_or(if code == 0 { 0 } else { 1 }),
+        None => 1,
+    };
+    CommandOutcome {
+        exit_code,
+        stdout: None,
+        stderr: None,
     }
 }

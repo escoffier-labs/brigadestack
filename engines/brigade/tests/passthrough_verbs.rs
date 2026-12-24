@@ -222,6 +222,36 @@ exit 9
         .expect("run brigade evidence gitlog via env");
     assert_eq!(gitlog_env.status.code(), Some(9));
     assert_eq!(stdout(&gitlog_env), "gitlog-out:--help\n");
+
+    // Stdin forwarding: `brigade evidence import adapter -` receives piped stdin.
+    let stdin_stub = write_stub_script(
+        tmp.path(),
+        "brigade-evidence-stdin",
+        r#"
+input=$(cat)
+printf 'argv:%s|stdin:%s\n' "$*" "$input"
+"#,
+    );
+    let mut child = brigade_cmd()
+        .env("BRIGADE_EVIDENCE_BIN", &stdin_stub)
+        .args(["evidence", "import", "adapter", "-", "--source", "gitlog"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn brigade evidence import");
+    child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(b"{\"record\":1}\n")
+        .unwrap();
+    let piped = child.wait_with_output().unwrap();
+    assert_eq!(piped.status.code(), Some(0));
+    assert_eq!(
+        stdout(&piped),
+        "argv:import adapter - --source gitlog|stdin:{\"record\":1}\n"
+    );
 }
 
 #[test]

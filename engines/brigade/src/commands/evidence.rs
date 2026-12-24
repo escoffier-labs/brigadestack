@@ -6,7 +6,9 @@ use std::ffi::OsString;
 use clap::{Args, Subcommand};
 
 use crate::CommandOutcome;
-use crate::commands::engine_bin::{EXIT_MISSING_BINARY, resolve_engine_bin, run_passthrough};
+use crate::commands::engine_bin::{
+    EXIT_MISSING_BINARY, resolve_engine_bin, run_passthrough_inherited,
+};
 use crate::commands::not_ported_subcommand;
 
 pub const EVIDENCE_BIN_NAME: &str = "brigade-evidence";
@@ -121,7 +123,7 @@ fn dispatch_evidence(verb: &str, args: &[OsString]) -> CommandOutcome {
     let mut argv = Vec::with_capacity(args.len() + 1);
     argv.push(OsString::from(verb));
     argv.extend(args.iter().cloned());
-    run_passthrough(&binary, &argv, None, None)
+    run_passthrough_inherited(&binary, &argv, None)
 }
 
 fn dispatch_gitlog(args: &[OsString]) -> CommandOutcome {
@@ -135,5 +137,5 @@ fn dispatch_gitlog(args: &[OsString]) -> CommandOutcome {
         Ok(bin) => bin,
         Err(msg) => return CommandOutcome::err(EXIT_MISSING_BINARY, msg),
     };
-    run_passthrough(&binary, args, None, None)
+    run_passthrough_inherited(&binary, args, None)
 }
