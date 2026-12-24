@@ -4,6 +4,7 @@ import re
 ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW = ROOT / ".github/workflows/verify-shadow-nightly.yml"
 RUST_TOOLCHAIN = "dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master"
+RUST_CACHE = "Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3"
 SHARD_PLAN_ENV = (
     "BRIGADE_CI_SHARD_PLAN: ${{ hashFiles('scripts/ci_shard_plan.json') != '' && 'scripts/ci_shard_plan.json' || '' }}"
 )
@@ -45,7 +46,7 @@ def test_verify_shadow_observe_builds_brigade_verify_before_observation_steps():
 
     assert f"uses: {RUST_TOOLCHAIN}" in observe
     assert "          toolchain: stable" in observe
-    assert "uses: Swatinem/rust-cache@v2" in observe
+    assert f"uses: {RUST_CACHE}" in observe
     assert "          workspaces: ." in observe
     assert (
         "      - name: Build brigade-verify\n"
@@ -56,7 +57,7 @@ def test_verify_shadow_observe_builds_brigade_verify_before_observation_steps():
     outcomes_marker = "      - name: Collect clean ground-truth outcomes\n"
     edges_marker = "      - name: Collect traced dynamic edges\n"
     assert observe.index(RUST_TOOLCHAIN) < build
-    assert observe.index("Swatinem/rust-cache@v2") < build
+    assert observe.index(RUST_CACHE) < build
     assert build < observe.index(outcomes_marker)
     assert build < observe.index(edges_marker)
     # The build must also follow the Python install so a dependency failure

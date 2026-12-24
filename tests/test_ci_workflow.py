@@ -203,9 +203,14 @@ def test_ci_workflow_path_filter_has_valid_structure_and_engine_paths():
     assert "jobs:\n  changes:" in text
     assert "runs-on: ubuntu-latest" in changes
     assert f"uses: {PATHS_FILTER_ACTION}" in changes
-    for flag in ("code_graph", "evidence_ledger", "verify_engine", "rust_workspace", "notify", "fleet_hub_container"):
+    for flag in ("evidence_ledger", "verify_engine", "notify", "fleet_hub_container"):
         assert (
             f"{flag}: ${{{{ steps.docs.outputs.uncertain != 'false' && 'true' || github.event_name == 'merge_group' && 'true' || steps.filter.outputs.{flag} }}}}"
+            in changes
+        )
+    for flag in ("code_graph", "rust_workspace"):
+        assert (
+            f"{flag}: ${{{{ steps.docs.outputs.uncertain != 'false' && 'true' || github.event_name == 'merge_group' && 'true' || steps.rust.outputs.{flag} == 'true' && 'true' || steps.filter.outputs.{flag} }}}}"
             in changes
         )
     assert HUB_OUTPUT_EXPRESSION in changes
@@ -2104,9 +2109,14 @@ def test_ci_merge_groups_force_non_hub_component_checks_and_select_hub_from_trus
     assert "python3 -I -S - <<'PY'" in body
     assert f"      {HUB_OUTPUT_EXPRESSION}\n" in changes
     # Scope: every other component flag is still forced in merge groups.
-    for flag in ("code_graph", "evidence_ledger", "verify_engine", "rust_workspace", "notify", "fleet_hub_container"):
+    for flag in ("evidence_ledger", "verify_engine", "notify", "fleet_hub_container"):
         assert (
             f"      {flag}: ${{{{ steps.docs.outputs.uncertain != 'false' && 'true' || github.event_name == 'merge_group' && 'true' || steps.filter.outputs.{flag} }}}}\n"
+            in changes
+        )
+    for flag in ("code_graph", "rust_workspace"):
+        assert (
+            f"      {flag}: ${{{{ steps.docs.outputs.uncertain != 'false' && 'true' || github.event_name == 'merge_group' && 'true' || steps.rust.outputs.{flag} == 'true' && 'true' || steps.filter.outputs.{flag} }}}}\n"
             in changes
         )
 

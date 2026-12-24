@@ -21,10 +21,51 @@ STANDALONE_CRATES = [
     "brigade-guard",
     "code-graph",
 ]
-RUST_ONLY = {"rust_only": "true", "uncertain": "false", "reason": "standalone-rust-only"}
-NOT_RUST_ONLY = {"rust_only": "false", "uncertain": "false", "reason": "non-standalone-rust-change"}
-DOCS_ONLY = {"rust_only": "false", "uncertain": "false", "reason": "no-standalone-rust-change"}
-NON_PR = {"rust_only": "false", "uncertain": "false", "reason": "event-not-pull-request"}
+RUST_ONLY = {
+    "rust_only": "true",
+    "uncertain": "false",
+    "reason": "standalone-rust-only",
+    "rust_workspace": "true",
+    "code_graph": "false",
+}
+CODE_GRAPH_ONLY = {
+    "rust_only": "true",
+    "uncertain": "false",
+    "reason": "standalone-rust-only",
+    "rust_workspace": "false",
+    "code_graph": "true",
+}
+NOT_RUST_ONLY = {
+    "rust_only": "false",
+    "uncertain": "false",
+    "reason": "non-standalone-rust-change",
+    "rust_workspace": "false",
+    "code_graph": "false",
+}
+DOCS_ONLY = {
+    "rust_only": "false",
+    "uncertain": "false",
+    "reason": "no-standalone-rust-change",
+    "rust_workspace": "false",
+    "code_graph": "false",
+}
+NON_PR = {
+    "rust_only": "false",
+    "uncertain": "false",
+    "reason": "event-not-pull-request",
+    "rust_workspace": "false",
+    "code_graph": "false",
+}
+
+
+def _uncertain(reason: str) -> dict[str, str]:
+    return {
+        "rust_only": "false",
+        "uncertain": "true",
+        "reason": reason,
+        "rust_workspace": "false",
+        "code_graph": "false",
+    }
 
 
 def _git(repo, *args):
@@ -138,15 +179,24 @@ def classify(
     appended = written[len(output_initial) :]
     assert completed.stdout == appended
     lines = appended.splitlines()
-    assert len(lines) == 3
-    assert [line.split("=", 1)[0] for line in lines] == ["rust_only", "uncertain", "reason"]
+    assert len(lines) == 5
+    assert [line.split("=", 1)[0] for line in lines] == [
+        "rust_only",
+        "uncertain",
+        "reason",
+        "rust_workspace",
+        "code_graph",
+    ]
     values = dict(line.split("=", 1) for line in lines)
     assert values["rust_only"] in {"true", "false"}
     assert values["uncertain"] in {"true", "false"}
+    assert values["rust_workspace"] in {"true", "false"}
+    assert values["code_graph"] in {"true", "false"}
     assert re.fullmatch(r"[a-z-]{1,80}", values["reason"])
     assert values["reason"] in completed.stdout
     if values["rust_only"] == "true":
         assert values["uncertain"] == "false"
+        assert values["rust_workspace"] == "true" or values["code_graph"] == "true"
     return values
 
 
@@ -157,7 +207,8 @@ def classify_pr(repo, feature, head):
 @pytest.mark.parametrize("crate", STANDALONE_CRATES)
 def test_each_standalone_rust_crate_can_be_rust_only(repo, crate):
     _, feature, head = open_pr(repo, files={f"engines/{crate}/src/lib.rs": "pub fn changed() {}\n"})
-    assert classify_pr(repo, feature, head) == RUST_ONLY
+    expected = CODE_GRAPH_ONLY if crate == "code-graph" else RUST_ONLY
+    assert classify_pr(repo, feature, head) == expected
 
 
 def test_standalone_crates_mix_with_root_docs_docs_and_changelog(repo):
@@ -165,7 +216,7 @@ def test_standalone_crates_mix_with_root_docs_docs_and_changelog(repo):
         repo,
         files={
             "engines/brigade/src/lib.rs": "pub fn changed() {}\n",
-            "engines/work/Cargo.toml": '[package]\nname = "brigade-work"\n',
+            "engines/work/src/lib.rs": "pub fn work() {}\n",
             "engines/evidence/scripts/run.sh": "#!/bin/sh\nexit 0\n",
             "README.md": "updated\n",
             "docs/guide.md": "# Guide\n",
@@ -207,7 +258,7 @@ def test_deleting_a_standalone_crate_file_with_a_docs_fragment_is_rust_only(repo
         deletions=("engines/code-graph/remove_me.rs", "docs/old.md"),
         files={"changelog.d/99.md": "- Remove old crate file.\n"},
     )
-    assert classify_pr(repo, feature, head) == RUST_ONLY
+    assert classify_pr(repo, feature, head) == CODE_GRAPH_ONLY
 
 
 EXCLUDED_PATHS = [
@@ -216,6 +267,21 @@ EXCLUDED_PATHS = [
     "engines/evidence-ledger/go.mod",
     "engines/other-crate/src/lib.rs",
     "engines/brigade",
+    "engines/code-graph/Cargo.toml",
+    "engines/work/Cargo.toml",
+    "engines/brigade-guard/Cargo.toml",
+    "engines/brigade-guard/Cargo.lock",
+    "engines/brigade-guard/.cargo/config.toml",
+    "engines/brigade-guard/src/main.rs",
+    "engines/brigade-guard/README.md",
+    "engines/code-graph/AGENTS.md",
+    "engines/code-graph/station.json",
+    "engines/code-graph/src/query/graph.rs",
+    "engines/brigade/CLAUDE.md",
+    "engines/brigade/GEMINI.md",
+    "engines/brigade/.cursorrules",
+    "engines/brigade/rules.mdc",
+    "engines/brigade/conftest.py",
     "Cargo.toml",
     "Cargo.lock",
     ".cargo/config.toml",
@@ -338,7 +404,7 @@ def test_non_pull_request_events_do_not_read_event_or_validate_sha(repo, event):
 def test_symlink_in_standalone_crate_fails_closed(repo):
     _, feature, head = open_pr(repo, symlinks={"engines/brigade/link": "../README.md"})
     result = classify_pr(repo, feature, head)
-    assert result == {"rust_only": "false", "uncertain": "true", "reason": "unsafe-file-mode"}
+    assert result == _uncertain("unsafe-file-mode")
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX symlinks")
@@ -346,7 +412,7 @@ def test_deleting_a_symlink_in_standalone_crate_fails_closed(repo):
     commit_changes(repo, symlinks={"engines/brigade/link": "../README.md"})
     _, feature, head = open_pr(repo, deletions=("engines/brigade/link",))
     result = classify_pr(repo, feature, head)
-    assert result == {"rust_only": "false", "uncertain": "true", "reason": "unsafe-file-mode"}
+    assert result == _uncertain("unsafe-file-mode")
 
 
 def test_gitlink_in_standalone_crate_fails_closed(repo):
@@ -359,7 +425,7 @@ def test_gitlink_in_standalone_crate_fails_closed(repo):
     _git(repo, "merge", "--no-ff", "-qm", "test merge feature", feature)
     head = _git(repo, "rev-parse", "HEAD")
     result = classify_pr(repo, feature, head)
-    assert result == {"rust_only": "false", "uncertain": "true", "reason": "unsafe-file-mode"}
+    assert result == _uncertain("unsafe-file-mode")
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX executable bits")
@@ -373,7 +439,7 @@ def test_executable_docs_companion_fails_closed(repo):
         executable=("docs/guide.md",),
     )
     result = classify_pr(repo, feature, head)
-    assert result == {"rust_only": "false", "uncertain": "true", "reason": "unsafe-file-mode"}
+    assert result == _uncertain("unsafe-file-mode")
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX symlinks")
@@ -384,7 +450,7 @@ def test_symlink_docs_companion_fails_closed(repo):
         symlinks={"docs/link.md": "../README.md"},
     )
     result = classify_pr(repo, feature, head)
-    assert result == {"rust_only": "false", "uncertain": "true", "reason": "unsafe-file-mode"}
+    assert result == _uncertain("unsafe-file-mode")
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX symlinks")
@@ -398,7 +464,7 @@ def test_file_to_symlink_typechange_fails_closed(repo):
     assert _git(repo, "show", f"{base}:engines/brigade/link") == "regular"
     assert _git(repo, "show", f"{feature}:engines/brigade/link") == "../README.md"
     result = classify_pr(repo, feature, head)
-    assert result == {"rust_only": "false", "uncertain": "true", "reason": "unsupported-change-status"}
+    assert result == _uncertain("unsupported-change-status")
 
 
 def test_pull_request_requires_synthetic_test_merge(repo):
@@ -409,7 +475,7 @@ def test_pull_request_requires_synthetic_test_merge(repo):
         {"pull_request": {"head": {"sha": single_parent}}},
         single_parent,
     )
-    assert result == {"rust_only": "false", "uncertain": "true", "reason": "not-the-pull-request-test-merge"}
+    assert result == _uncertain("not-the-pull-request-test-merge")
 
 
 def test_pull_request_rejects_wrong_second_parent(repo):
@@ -420,7 +486,7 @@ def test_pull_request_rejects_wrong_second_parent(repo):
         {"pull_request": {"head": {"sha": base}}},
         head,
     )
-    assert result == {"rust_only": "false", "uncertain": "true", "reason": "not-the-pull-request-test-merge"}
+    assert result == _uncertain("not-the-pull-request-test-merge")
 
 
 @pytest.mark.parametrize(
@@ -446,7 +512,7 @@ def test_invalid_or_mismatched_sha_fails_closed(repo, problem, expected_reason):
         {"pull_request": {"head": {"sha": feature}}},
         sha,
     )
-    assert result == {"rust_only": "false", "uncertain": "true", "reason": expected_reason}
+    assert result == _uncertain(expected_reason)
 
 
 @pytest.mark.parametrize("bad_head", ["0" * 40, "not-a-sha", "", 123, None])
@@ -458,7 +524,7 @@ def test_invalid_pull_request_head_sha_fails_closed(repo, bad_head):
         {"pull_request": {"head": {"sha": bad_head}}},
         head,
     )
-    assert result == {"rust_only": "false", "uncertain": "true", "reason": "missing-or-invalid-commit"}
+    assert result == _uncertain("missing-or-invalid-commit")
 
 
 @pytest.mark.parametrize(
@@ -493,7 +559,7 @@ def test_malformed_or_unknown_event_fails_closed(repo, problem, expected_reason)
     elif problem == "missing-event-name":
         kwargs["remove_env"] = ("GITHUB_EVENT_NAME",)
     result = classify(repo, event_name, payload, head, **kwargs)
-    assert result == {"rust_only": "false", "uncertain": "true", "reason": expected_reason}
+    assert result == _uncertain(expected_reason)
 
 
 def test_untrusted_metadata_never_reaches_reason_or_output(repo):
@@ -504,7 +570,7 @@ def test_untrusted_metadata_never_reaches_reason_or_output(repo):
         {"pull_request": {"head": {"sha": "bad\nreason=forged\nrust_only=true"}}},
         head,
     )
-    assert result == {"rust_only": "false", "uncertain": "true", "reason": "missing-or-invalid-commit"}
+    assert result == _uncertain("missing-or-invalid-commit")
 
 
 def test_output_is_appended_and_matches_stdout(repo):
@@ -523,6 +589,7 @@ def test_output_is_appended_and_matches_stdout(repo):
     )
     assert (repo.parent / "output.txt").read_text(encoding="utf-8") == (
         "existing=1\nrust_only=true\nuncertain=false\nreason=standalone-rust-only\n"
+        "rust_workspace=true\ncode_graph=false\n"
     )
 
 
@@ -533,7 +600,7 @@ def test_empty_standalone_crate_diff_fails_closed(repo):
     _git(repo, "merge", "--no-ff", "-s", "ours", "-qm", "empty test merge", feature)
     head = _git(repo, "rev-parse", "HEAD")
     result = classify_pr(repo, feature, head)
-    assert result == {"rust_only": "false", "uncertain": "true", "reason": "empty-or-unreadable-diff"}
+    assert result == _uncertain("empty-or-unreadable-diff")
 
 
 # --- ci.yml bootstrap and ci-gate integration ------------------------------
@@ -586,7 +653,7 @@ def _run_ci_rust_step(repo, event, payload, sha):
     )
     assert proc.returncode == 0, proc.stdout + proc.stderr
     values = dict(line.split("=", 1) for line in output_path.read_text(encoding="utf-8").splitlines())
-    assert set(values) == {"rust_only", "uncertain", "reason"}
+    assert set(values) == {"rust_only", "uncertain", "reason", "rust_workspace", "code_graph"}
     return values
 
 
@@ -629,7 +696,7 @@ def test_ci_workflow_rust_step_fails_closed_when_classifier_missing_at_base(repo
         },
     )
     result = _run_ci_rust_step(repo, "pull_request", {"pull_request": {"head": {"sha": feature}}}, head)
-    assert result == {"rust_only": "false", "uncertain": "true", "reason": "trusted-rust-classifier-unavailable"}
+    assert result == _uncertain("trusted-rust-classifier-unavailable")
 
 
 @pytest.mark.parametrize("event", ["push", "merge_group", "workflow_dispatch"])
@@ -640,23 +707,26 @@ def test_ci_workflow_rust_step_skips_fast_path_on_non_pr_events(repo, event):
 
 
 @pytest.mark.parametrize(
-    ("event", "python_suite", "code_graph", "skip_jobs", "passes"),
+    ("event", "python_suite", "code_graph", "rust_workspace", "skip_jobs", "passes"),
     [
-        ("pull_request", "false", "false", PYTHON_ONLY_JOBS | NATIVE_INSTALLER_JOBS, True),
-        ("pull_request", "false", "true", PYTHON_ONLY_JOBS, True),
-        ("pull_request", "false", "true", {"engine-rename-installer"}, False),
-        ("pull_request", "false", "true", {"windows-native-acceptance"}, False),
-        ("pull_request", "false", "false", {"content-guard"}, False),
-        ("pull_request", "false", "false", {"rust-workspace"}, False),
-        ("pull_request", "true", "false", {"test-shards"}, False),
-        ("pull_request", "", "false", {"test-shards"}, False),
-        ("pull_request", None, "false", {"test-shards"}, False),
-        ("push", "false", "false", PYTHON_ONLY_JOBS, False),
-        ("merge_group", "false", "false", PYTHON_ONLY_JOBS, False),
-        ("workflow_dispatch", "false", "false", PYTHON_ONLY_JOBS, False),
+        ("pull_request", "false", "false", "true", PYTHON_ONLY_JOBS | NATIVE_INSTALLER_JOBS, True),
+        ("pull_request", "false", "true", "false", PYTHON_ONLY_JOBS, True),
+        ("pull_request", "false", "false", "false", PYTHON_ONLY_JOBS, False),
+        ("pull_request", "false", "true", "false", {"engine-rename-installer"}, False),
+        ("pull_request", "false", "true", "false", {"windows-native-acceptance"}, False),
+        ("pull_request", "false", "false", "true", {"content-guard"}, False),
+        ("pull_request", "false", "false", "true", {"rust-workspace"}, False),
+        ("pull_request", "true", "false", "true", {"test-shards"}, False),
+        ("pull_request", "", "false", "true", {"test-shards"}, False),
+        ("pull_request", None, "false", "true", {"test-shards"}, False),
+        ("push", "false", "false", "true", PYTHON_ONLY_JOBS, False),
+        ("merge_group", "false", "false", "true", PYTHON_ONLY_JOBS, False),
+        ("workflow_dispatch", "false", "false", "true", PYTHON_ONLY_JOBS, False),
     ],
 )
-def test_ci_gate_enforces_python_suite_skip_contract(event, python_suite, code_graph, skip_jobs, passes):
+def test_ci_gate_enforces_python_suite_skip_contract(
+    event, python_suite, code_graph, rust_workspace, skip_jobs, passes
+):
     import re
     import textwrap
 
@@ -666,7 +736,7 @@ def test_ci_gate_enforces_python_suite_skip_contract(event, python_suite, code_g
     gate = _workflow_job_section(ci_text, "ci-gate")
     names = re.findall(r"^      - ([a-z0-9-]+)$", gate, re.MULTILINE)
     needs = {name: {"result": "success"} for name in names}
-    outputs = {"docs_only": "false", "code_graph": code_graph, "rust_workspace": "true"}
+    outputs = {"docs_only": "false", "code_graph": code_graph, "rust_workspace": rust_workspace}
     if python_suite is not None:
         outputs["python_suite"] = python_suite
     needs["changes"]["outputs"] = outputs
@@ -682,10 +752,19 @@ def test_ci_gate_enforces_python_suite_skip_contract(event, python_suite, code_g
     assert proc.returncode == (0 if passes else 1), proc.stdout + proc.stderr
 
 
+@pytest.mark.skipif(os.name == "nt", reason="POSIX control characters in filenames")
+def test_newline_filename_in_standalone_crate_fails_closed(repo):
+    _, feature, head = open_pr(repo, files={"engines/brigade/src/a\nb.rs": "pub fn x() {}\n"})
+    assert classify_pr(repo, feature, head) == _uncertain("invalid-path-character")
+
+
 def test_ci_workflow_gates_python_and_native_installer_jobs_on_python_suite():
     from tests.test_ci_workflow import _workflow_job_section
 
     ci_text = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+    changes = _workflow_job_section(ci_text, "changes")
+    assert "steps.rust.outputs.code_graph == 'true' && 'true' || steps.filter.outputs.code_graph" in changes
+    assert "steps.rust.outputs.rust_workspace == 'true' && 'true' || steps.filter.outputs.rust_workspace" in changes
     for job in sorted(
         PYTHON_ONLY_JOBS
         | {

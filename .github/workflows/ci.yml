@@ -34,10 +34,10 @@ jobs:
       # Python test/lint/packaging suite. Pushes to main, merge groups, manual
       # dispatches, uncertain diffs, and mixed/Python PRs always run it.
       python_suite: ${{ steps.docs.outputs.uncertain != 'false' && 'true' || github.event_name != 'pull_request' && 'true' || steps.rust.outputs.uncertain != 'false' && 'true' || steps.rust.outputs.rust_only == 'true' && 'false' || 'true' }}
-      code_graph: ${{ steps.docs.outputs.uncertain != 'false' && 'true' || github.event_name == 'merge_group' && 'true' || steps.filter.outputs.code_graph }}
+      code_graph: ${{ steps.docs.outputs.uncertain != 'false' && 'true' || github.event_name == 'merge_group' && 'true' || steps.rust.outputs.code_graph == 'true' && 'true' || steps.filter.outputs.code_graph }}
       evidence_ledger: ${{ steps.docs.outputs.uncertain != 'false' && 'true' || github.event_name == 'merge_group' && 'true' || steps.filter.outputs.evidence_ledger }}
       verify_engine: ${{ steps.docs.outputs.uncertain != 'false' && 'true' || github.event_name == 'merge_group' && 'true' || steps.filter.outputs.verify_engine }}
-      rust_workspace: ${{ steps.docs.outputs.uncertain != 'false' && 'true' || github.event_name == 'merge_group' && 'true' || steps.filter.outputs.rust_workspace }}
+      rust_workspace: ${{ steps.docs.outputs.uncertain != 'false' && 'true' || github.event_name == 'merge_group' && 'true' || steps.rust.outputs.rust_workspace == 'true' && 'true' || steps.filter.outputs.rust_workspace }}
       notify: ${{ steps.docs.outputs.uncertain != 'false' && 'true' || github.event_name == 'merge_group' && 'true' || steps.filter.outputs.notify }}
       fleet_hub_container: ${{ steps.docs.outputs.uncertain != 'false' && 'true' || github.event_name == 'merge_group' && 'true' || steps.filter.outputs.fleet_hub_container }}
       proof_kani: ${{ steps.docs.outputs.uncertain != 'false' && 'true' || github.event_name == 'merge_group' && 'true' || steps.filter.outputs.proof_kani }}
@@ -306,9 +306,21 @@ jobs:
 
           name = os.environ.get("GITHUB_EVENT_NAME", "")
           if name != "pull_request":
-              result = {"rust_only": "false", "uncertain": "false", "reason": "event-not-pull-request"}
+              result = {
+                  "rust_only": "false",
+                  "uncertain": "false",
+                  "reason": "event-not-pull-request",
+                  "rust_workspace": "false",
+                  "code_graph": "false",
+              }
           else:
-              result = {"rust_only": "false", "uncertain": "true", "reason": "trusted-rust-classifier-unavailable"}
+              result = {
+                  "rust_only": "false",
+                  "uncertain": "true",
+                  "reason": "trusted-rust-classifier-unavailable",
+                  "rust_workspace": "false",
+                  "code_graph": "false",
+              }
               try:
                   event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text(encoding="utf-8"))
                   head = oid(os.environ["GITHUB_SHA"])
@@ -338,11 +350,21 @@ jobs:
                           env=dict(os.environ, GITHUB_OUTPUT=str(output)),
                           stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                       )
-                      candidate = parse_output(output.read_text(encoding="utf-8"), ("rust_only", "uncertain", "reason"))
+                      candidate = parse_output(
+                          output.read_text(encoding="utf-8"),
+                          ("rust_only", "uncertain", "reason", "rust_workspace", "code_graph"),
+                      )
                       if (
                           candidate["rust_only"] not in {"true", "false"}
                           or candidate["uncertain"] not in {"true", "false"}
+                          or candidate["rust_workspace"] not in {"true", "false"}
+                          or candidate["code_graph"] not in {"true", "false"}
                           or (candidate["rust_only"] == "true" and candidate["uncertain"] != "false")
+                          or (
+                              candidate["rust_only"] == "true"
+                              and candidate["rust_workspace"] != "true"
+                              and candidate["code_graph"] != "true"
+                          )
                           or not re.fullmatch(r"[a-z-]{1,80}", candidate["reason"])
                       ):
                           raise ValueError("invalid classifier output")
@@ -1356,10 +1378,15 @@ jobs:
               "fleet-hub-container", "hub-rust", "component-manifest-provenance", "engine-rename-installer", "install-from-source",
               "quickstart-smoke", "windows-native-acceptance",
           }
+          rust_ran_for_fast_path = (
+              changes.get("outputs", {}).get("rust_workspace") == "true"
+              or changes.get("outputs", {}).get("code_graph") == "true"
+          )
           python_suite_skip_allowed = (
               changes.get("result") == "success"
               and changes.get("outputs", {}).get("python_suite") == "false"
               and os.environ["EVENT_NAME"] == "pull_request"
+              and rust_ran_for_fast_path
           )
           native_installer_skip_allowed = (
               python_suite_skip_allowed

@@ -110,7 +110,7 @@ def _build_pr_repo(
     empty_diff: bool = False,
 ) -> RepoState:
     repo = tmp_path / "repo"
-    repo.mkdir()
+    repo.mkdir(parents=True)
     _git(repo, "init", "-b", "main")
     _git(repo, "config", "user.email", "proof-gate-test@example.com")
     _git(repo, "config", "user.name", "Proof Gate Test")
@@ -284,7 +284,10 @@ def test_classifier_reads_policy_from_base_ref_not_working_tree(tmp_path: Path) 
 
 
 def test_classifier_uses_base_policy_for_custom_globs(tmp_path: Path) -> None:
-    base_policy = '{"spec_globs": ["specs/swarm/**"], "impl_globs": [], "build_config_globs": [], "checker": {}}\n'
+    base_policy = (
+        '{"spec_globs": ["specs/swarm/**"], "impl_globs": ["src/swarm/**"], '
+        '"build_config_globs": ["Cargo.toml"], "checker": {}}\n'
+    )
     state = _build_pr_repo(
         tmp_path,
         base_policy=base_policy,
@@ -414,10 +417,13 @@ def test_workflow_keeps_strict_security_posture_and_gates_every_heavy_step() -> 
         assert expected in classifier
 
     for name in HEAVY_TRUE_STEPS:
-        assert "        if: ${{ steps.scope.outputs.run_gate == 'true' }}\n" in blocks[name], name
+        assert "        if: ${{ steps.scope.outputs.run_gate != 'false' }}\n" in blocks[name], name
     for name in ALWAYS_TRUE_STEPS:
-        assert "        if: ${{ always() && steps.scope.outputs.run_gate == 'true' }}\n" in blocks[name], name
-    assert "        if: ${{ steps.scope.outputs.run_gate == 'false' }}\n" in blocks[SKIP_STEP]
+        assert "        if: ${{ always() && steps.scope.outputs.run_gate != 'false' }}\n" in blocks[name], name
+    assert (
+        "        if: ${{ steps.scope.outcome == 'success' && steps.scope.outputs.run_gate == 'false' }}\n"
+        in blocks[SKIP_STEP]
+    )
 
     # No pull-request metadata expressions inside any run script.
     for name, block in blocks.items():
@@ -445,3 +451,78 @@ def test_skip_notice_writes_one_line_to_stdout_and_step_summary(tmp_path: Path) 
     assert "Proof gate skipped" in notice
     assert "no proof-policy paths changed" in notice
     assert summary_path.read_text(encoding="utf-8").splitlines() == [notice]
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        ".cargo/config",
+        ".cargo/config.toml",
+        "engines/memory/.cargo/config",
+        "rust-toolchain",
+        "rust-toolchain.toml",
+        "engines/memory/rust-toolchain.toml",
+        "build.rs",
+        "engines/memory/build.rs",
+        "engines/brigade/Cargo.toml",
+        "lean-toolchain",
+        "lakefile.lean",
+        "lakefile.toml",
+        "lake-manifest.json",
+    ],
+)
+def test_build_and_toolchain_surfaces_trigger_proof_gate(tmp_path: Path, path: str) -> None:
+    state = _build_pr_repo(tmp_path, changes={path: "changed\n"})
+    outputs, _ = _run_classifier(state)
+    assert outputs == {"run_gate": "true", "reason": "proof-paths-changed"}
+
+
+def test_empty_policy_glob_list_fails_closed(tmp_path: Path) -> None:
+    import json
+
+    policy = json.loads(POLICY_PATH.read_text(encoding="utf-8"))
+    policy["spec_globs"] = []
+    state = _build_pr_repo(
+        tmp_path,
+        base_policy=json.dumps(policy),
+        changes={"docs/guide.md": "changed\n"},
+    )
+    outputs, _ = _run_classifier(state)
+    assert outputs == {"run_gate": "true", "reason": "classifier-error"}
+
+
+def test_character_class_glob_in_base_policy_matches(tmp_path: Path) -> None:
+    import json
+
+    policy = json.loads(POLICY_PATH.read_text(encoding="utf-8"))
+    policy["impl_globs"] = ["engines/memory/src/part_[ab].rs"]
+    state = _build_pr_repo(
+        tmp_path,
+        base_policy=json.dumps(policy),
+        changes={"engines/memory/src/part_b.rs": "pub fn x() {}\n"},
+    )
+    outputs, _ = _run_classifier(state)
+    assert outputs == {"run_gate": "true", "reason": "proof-paths-changed"}
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX symlinks and newline filenames")
+def test_newline_filename_and_symlink_fail_closed(tmp_path: Path) -> None:
+    state_nl = _build_pr_repo(
+        tmp_path / "nl",
+        changes={"src/brigade/proof/a\nb.py": "x = 1\n"},
+    )
+    outputs_nl, _ = _run_classifier(state_nl)
+    assert outputs_nl == {"run_gate": "true", "reason": "proof-paths-changed"}
+
+    state_sym = _build_pr_repo(tmp_path / "sym", changes={"docs/guide.md": "ok\n"})
+    _git(state_sym.path, "checkout", "pr")
+    link = state_sym.path / "docs" / "escape"
+    link.parent.mkdir(parents=True, exist_ok=True)
+    link.symlink_to("../engines/memory")
+    pr_head = _commit(state_sym.path, "add symlink")
+    _git(state_sym.path, "checkout", "main")
+    _git(state_sym.path, "reset", "--hard", state_sym.base_sha)
+    _git(state_sym.path, "merge", "--no-ff", "--no-edit", "pr")
+    merge_sha = _git(state_sym.path, "rev-parse", "HEAD")
+    outputs_sym, _ = _run_classifier(RepoState(state_sym.path, state_sym.base_sha, pr_head, merge_sha))
+    assert outputs_sym == {"run_gate": "true", "reason": "unsafe-diff-mode"}

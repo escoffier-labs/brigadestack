@@ -13,7 +13,7 @@ import re
 import subprocess
 
 
-STANDALONE_RUST_CRATES = frozenset(
+STANDALONE_WORKSPACE_CRATES = frozenset(
     {
         "brigade",
         "work",
@@ -21,9 +21,9 @@ STANDALONE_RUST_CRATES = frozenset(
         "evidence",
         "fleet-client",
         "brigade-guard",
-        "code-graph",
     }
 )
+STANDALONE_RUST_CRATES = STANDALONE_WORKSPACE_CRATES | frozenset({"code-graph"})
 NON_PR_EVENTS = frozenset({"push", "merge_group", "workflow_dispatch"})
 
 # Documentation/changelog companions mirror scripts/ci_docs_only.py exactly.
@@ -42,6 +42,28 @@ ROOT_DOCS = {
 # SVG can contain executable content. Only raster images are documentation here.
 DOC_SUFFIXES = {".md", ".png", ".jpg", ".jpeg", ".gif", ".webp"}
 POLICY_NAMES = {"AGENTS.md", "CLAUDE.md", "SKILL.md"}
+RUST_EXCLUDED_BASENAMES = frozenset(
+    {
+        "AGENTS.md",
+        "CLAUDE.md",
+        "SKILL.md",
+        "GEMINI.md",
+        ".cursorrules",
+        "conftest.py",
+        "station.json",
+        "Cargo.toml",
+        "Cargo.lock",
+    }
+)
+# Files inside standalone Rust crate trees that are pinned by Python contract
+# tests (test_frozen_engine_identifiers.py, test_guard_native_pin_and_bench.py).
+RUST_EXCLUDED_PATHS = frozenset(
+    {
+        "engines/code-graph/src/query/graph.rs",
+        "engines/brigade-guard/src/main.rs",
+        "engines/brigade-guard/README.md",
+    }
+)
 
 RUST_MODES = {b"000000", b"100644", b"100755"}
 DOC_MODES = {b"000000", b"100644"}
@@ -55,6 +77,7 @@ SAFE_REASONS = {
     "not-the-pull-request-test-merge",
     "unsupported-event",
     "invalid-path-encoding",
+    "invalid-path-character",
     "empty-or-unreadable-diff",
     "malformed-diff",
     "unsafe-file-mode",
@@ -103,22 +126,39 @@ def documentation_path(path: bytes) -> bool:
     )
 
 
-def standalone_rust_path(path: bytes) -> bool:
+def _has_unsafe_path_char(name: str) -> bool:
+    return "\\" in name or any(ord(ch) < 32 or ord(ch) == 127 for ch in name)
+
+
+def standalone_rust_crate(path: bytes) -> str | None:
     name = path.decode("utf-8")
+    if name in RUST_EXCLUDED_PATHS:
+        return None
     parts = PurePosixPath(name).parts
-    return (
+    if not (
         len(parts) >= 3
         and parts[0] == "engines"
         and parts[1] in STANDALONE_RUST_CRATES
         and all(part not in {"", ".", ".."} for part in parts)
-    )
+    ):
+        return None
+    if ".cargo" in parts:
+        return None
+    basename = parts[-1]
+    if basename in RUST_EXCLUDED_BASENAMES or basename.endswith(".mdc"):
+        return None
+    return parts[1]
 
 
-def classify() -> tuple[bool, bool, str]:
+def standalone_rust_path(path: bytes) -> bool:
+    return standalone_rust_crate(path) is not None
+
+
+def classify() -> tuple[bool, bool, str, bool, bool]:
     try:
         event_name = os.environ.get("GITHUB_EVENT_NAME", "")
         if event_name in NON_PR_EVENTS:
-            return False, False, "event-not-pull-request"
+            return False, False, "event-not-pull-request", False, False
         if event_name != "pull_request":
             raise ValueError("unsupported-event")
 
@@ -157,43 +197,56 @@ def classify() -> tuple[bool, bool, str]:
         if len(records) % 2:
             raise ValueError("malformed-diff")
 
-        rust_changed = False
+        rust_workspace = False
+        code_graph = False
         for header, path in zip(records[::2], records[1::2], strict=True):
             match = re.fullmatch(rb":([0-7]{6}) ([0-7]{6}) [0-9a-f]{40} [0-9a-f]{40} ([A-Z])", header)
             if not match or not path:
                 raise ValueError("malformed-diff")
             try:
-                path.decode("utf-8")
-                is_rust = standalone_rust_path(path)
-                is_doc = documentation_path(path)
+                decoded = path.decode("utf-8")
             except UnicodeDecodeError as error:
                 raise ValueError("invalid-path-encoding") from error
+            if _has_unsafe_path_char(decoded):
+                raise ValueError("invalid-path-character")
+            crate = standalone_rust_crate(path)
+            is_rust = crate is not None
+            is_doc = documentation_path(path)
             old_mode, new_mode, status = match.groups()
             if not is_rust and not is_doc:
-                return False, False, "non-standalone-rust-change"
+                return False, False, "non-standalone-rust-change", False, False
             if status not in ALLOWED_STATUSES:
                 raise ValueError("unsupported-change-status")
             modes = {old_mode, new_mode}
             if is_rust:
                 if modes - RUST_MODES:
                     raise ValueError("unsafe-file-mode")
-                rust_changed = True
+                if crate == "code-graph":
+                    code_graph = True
+                else:
+                    rust_workspace = True
             if is_doc and modes - DOC_MODES:
                 raise ValueError("unsafe-file-mode")
-        if not rust_changed:
-            return False, False, "no-standalone-rust-change"
-        return True, False, "standalone-rust-only"
+        if not (rust_workspace or code_graph):
+            return False, False, "no-standalone-rust-change", False, False
+        return True, False, "standalone-rust-only", rust_workspace, code_graph
     except ValueError as error:
         # Reasons are fixed strings, never untrusted paths/metadata in output.
         reason = str(error) if str(error) in SAFE_REASONS else "invalid-event-or-path"
-        return False, True, reason
+        return False, True, reason, False, False
     except (KeyError, TypeError, OSError, subprocess.SubprocessError):
-        return False, True, "unavailable-event-or-git-diff"
+        return False, True, "unavailable-event-or-git-diff", False, False
 
 
 def main() -> None:
-    rust_only, uncertain, reason = classify()
-    output = f"rust_only={str(rust_only).lower()}\nuncertain={str(uncertain).lower()}\nreason={reason}\n"
+    rust_only, uncertain, reason, rust_workspace, code_graph = classify()
+    output = (
+        f"rust_only={str(rust_only).lower()}\n"
+        f"uncertain={str(uncertain).lower()}\n"
+        f"reason={reason}\n"
+        f"rust_workspace={str(rust_workspace).lower()}\n"
+        f"code_graph={str(code_graph).lower()}\n"
+    )
     print(output, end="")
     with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as stream:
         stream.write(output)

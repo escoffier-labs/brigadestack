@@ -44,51 +44,65 @@ jobs:
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
           python3 -I -S - <<'PY'
+          import fnmatch
           import json
           import os
           import re
           import subprocess
 
+          # Always run proof-gate on policy/workflow/proof code AND every Cargo,
+          # Kani, or Lean build/toolchain surface checked by build_config_coverage_violations().
           FIXED_PATTERNS = (
               ".brigade/proof-policy.json",
               ".github/workflows/proof-gate.yml",
               "src/brigade/proof/**",
               "src/brigade/cli/proof.py",
+              "**/Cargo.toml",
+              "Cargo.lock",
+              "**/build.rs",
+              "**/.cargo/config",
+              "**/.cargo/config.toml",
+              "**/rust-toolchain",
+              "**/rust-toolchain.toml",
+              "lean-toolchain",
+              "lakefile.lean",
+              "lakefile.toml",
+              "lake-manifest.json",
           )
+          ALLOWED_MODES = {b"000000", b"100644", b"100755"}
+          ALLOWED_STATUSES = {b"A", b"D", b"M"}
+          MAX_POLICY_BYTES = 131072
 
-          def git(*args: str) -> subprocess.CompletedProcess[str]:
+          def git(*args: str) -> subprocess.CompletedProcess[bytes]:
               return subprocess.run(
                   ["git", "--no-replace-objects", *args],
                   check=False,
                   stdout=subprocess.PIPE,
                   stderr=subprocess.PIPE,
-                  text=True,
+                  timeout=60,
               )
 
-          def glob_to_regex(pattern: str) -> re.Pattern[str]:
-              regex: list[str] = []
-              index = 0
-              length = len(pattern)
-              while index < length:
-                  char = pattern[index]
-                  if char == "*":
-                      if index + 1 < length and pattern[index + 1] == "*":
-                          index += 2
-                          if index < length and pattern[index] == "/":
-                              index += 1
-                              regex.append("(?:.*/)?")
-                          else:
-                              regex.append(".*")
-                          continue
-                      regex.append("[^/]*")
-                      index += 1
-                  elif char == "?":
-                      regex.append("[^/]")
-                      index += 1
-                  else:
-                      regex.append(re.escape(char))
-                      index += 1
-              return re.compile("^" + "".join(regex) + "$")
+          def _glob_matches_parts(pattern: tuple[str, ...], parts: tuple[str, ...]) -> bool:
+              def match(pattern_index: int, parts_index: int) -> bool:
+                  if pattern_index == len(pattern):
+                      return parts_index == len(parts)
+                  part = pattern[pattern_index]
+                  if part == "**":
+                      for skip in range(parts_index, len(parts) + 1):
+                          if match(pattern_index + 1, skip):
+                              return True
+                      return False
+                  if parts_index >= len(parts):
+                      return False
+                  if not fnmatch.fnmatchcase(parts[parts_index], part):
+                      return False
+                  return match(pattern_index + 1, parts_index + 1)
+
+              return match(0, 0)
+
+          def glob_matches(glob: str, rel_path: str) -> bool:
+              parts = tuple(rel_path.split("/")) if rel_path else ()
+              return _glob_matches_parts(tuple(glob.split("/")), parts)
 
           def classify() -> tuple[bool, str]:
               base_ref = os.environ.get("BASE_REF", "")
@@ -107,14 +121,14 @@ jobs:
               head_result = git("rev-parse", "--verify", "HEAD")
               if head_result.returncode != 0:
                   raise RuntimeError("cannot resolve HEAD")
-              head = head_result.stdout.strip()
+              head = head_result.stdout.decode("ascii").strip()
               if not head or head != os.environ.get("GITHUB_SHA", ""):
                   raise ValueError("HEAD does not match GITHUB_SHA")
 
               parents_result = git("rev-list", "--parents", "-n", "1", "HEAD")
               if parents_result.returncode != 0:
                   raise RuntimeError("cannot inspect HEAD parents")
-              parents = parents_result.stdout.split()[1:]
+              parents = parents_result.stdout.decode("ascii").split()[1:]
               if len(parents) != 2:
                   raise ValueError("HEAD is not a two-parent merge commit")
               if parents[1] != os.environ.get("PR_HEAD_SHA", ""):
@@ -124,26 +138,42 @@ jobs:
               base_ref_check = git("rev-parse", "--verify", f"origin/{base_ref}^{{commit}}")
               if base_ref_check.returncode != 0:
                   raise RuntimeError(f"cannot resolve origin/{base_ref}")
+              base_commit = base_ref_check.stdout.decode("ascii").strip()
 
-              policy_exists = git("cat-file", "-e", f"origin/{base_ref}:.brigade/proof-policy.json")
-              if policy_exists.returncode != 0:
+              policy_entry = git("ls-tree", "-z", base_commit, "--", ".brigade/proof-policy.json")
+              if policy_entry.returncode != 0:
+                  raise RuntimeError("cannot inspect base policy tree entry")
+              if not policy_entry.stdout:
                   return True, "policy-bootstrap"
+              entry_match = re.fullmatch(
+                  rb"100644 blob ([0-9a-f]{40})\t\.brigade/proof-policy\.json\x00",
+                  policy_entry.stdout,
+              )
+              if not entry_match:
+                  raise ValueError("unsafe base policy entry")
+              policy_blob = entry_match[1].decode("ascii")
+              size_result = git("cat-file", "-s", policy_blob)
+              if size_result.returncode != 0:
+                  raise RuntimeError("cannot read base policy size")
+              policy_size = int(size_result.stdout.decode("ascii").strip())
+              if not 0 < policy_size <= MAX_POLICY_BYTES:
+                  raise ValueError("invalid base policy size")
 
-              policy_show = git("show", f"origin/{base_ref}:.brigade/proof-policy.json")
+              policy_show = git("cat-file", "blob", policy_blob)
               if policy_show.returncode != 0:
-                  raise RuntimeError(f"cannot read base policy: {policy_show.stderr.strip()}")
-              policy = json.loads(policy_show.stdout)
+                  raise RuntimeError("cannot read base policy blob")
+              policy = json.loads(policy_show.stdout.decode("utf-8"))
               if not isinstance(policy, dict):
                   raise ValueError("base policy is not an object")
 
               patterns: list[str] = []
               for key in ("spec_globs", "impl_globs", "build_config_globs"):
-                  values = policy.get(key, [])
-                  if not isinstance(values, list):
-                      raise ValueError(f"{key} is not a list")
+                  values = policy.get(key)
+                  if not isinstance(values, list) or not values:
+                      raise ValueError(f"{key} must be a non-empty list")
                   for value in values:
-                      if not isinstance(value, str):
-                          raise ValueError(f"{key} contains a non-string glob")
+                      if not isinstance(value, str) or not value:
+                          raise ValueError(f"{key} contains an invalid glob")
                       patterns.append(value)
               checker = policy.get("checker")
               if isinstance(checker, dict):
@@ -154,21 +184,40 @@ jobs:
 
               diff = git(
                   "diff",
-                  "--name-only",
+                  "--raw",
                   "-z",
+                  "--no-abbrev",
                   "--no-renames",
+                  "--no-ext-diff",
+                  "--no-textconv",
+                  "--ignore-submodules=none",
                   base,
                   "HEAD",
                   "--",
               )
               if diff.returncode != 0:
-                  raise RuntimeError(f"cannot diff against base: {diff.stderr.strip()}")
-              changed = [path for path in diff.stdout.split("\0") if path]
+                  raise RuntimeError("cannot diff against base")
+              raw = diff.stdout
+              if not raw or not raw.endswith(b"\0"):
+                  return True, "empty-diff"
+              records = raw[:-1].split(b"\0")
+              if len(records) % 2:
+                  raise ValueError("malformed raw diff")
+
+              changed: list[str] = []
+              for header, raw_path in zip(records[::2], records[1::2], strict=True):
+                  match = re.fullmatch(rb":([0-7]{6}) ([0-7]{6}) [0-9a-f]{40} [0-9a-f]{40} ([A-Z])", header)
+                  if not match or not raw_path:
+                      raise ValueError("malformed raw diff entry")
+                  old_mode, new_mode, status = match.groups()
+                  if status not in ALLOWED_STATUSES or {old_mode, new_mode} - ALLOWED_MODES:
+                      return True, "unsafe-diff-mode"
+                  changed.append(raw_path.decode("utf-8"))
+
               if not changed:
                   return True, "empty-diff"
 
-              matchers = [glob_to_regex(pattern) for pattern in patterns]
-              if any(matcher.match(path) for path in changed for matcher in matchers):
+              if any(glob_matches(pattern, path) for path in changed for pattern in patterns):
                   return True, "proof-paths-changed"
               return False, "no-proof-paths-changed"
 
@@ -187,19 +236,19 @@ jobs:
           PY
 
       - name: Set up Python
-        if: ${{ steps.scope.outputs.run_gate == 'true' }}
+        if: ${{ steps.scope.outputs.run_gate != 'false' }}
         uses: actions/setup-python@v6
         with:
           python-version: "3.12"
 
       - name: Install Brigade
-        if: ${{ steps.scope.outputs.run_gate == 'true' }}
+        if: ${{ steps.scope.outputs.run_gate != 'false' }}
         run: |
           python -m pip install --upgrade pip
           python -m pip install -e '.[dev]'
 
       - name: Read proof toolchain pins
-        if: ${{ steps.scope.outputs.run_gate == 'true' }}
+        if: ${{ steps.scope.outputs.run_gate != 'false' }}
         id: pins
         run: |
           python - <<'PY'
@@ -217,7 +266,7 @@ jobs:
           PY
 
       - name: Install pinned Rust toolchain
-        if: ${{ steps.scope.outputs.run_gate == 'true' }}
+        if: ${{ steps.scope.outputs.run_gate != 'false' }}
         env:
           RUST_VERSION: ${{ steps.pins.outputs.rust }}
         run: |
@@ -225,7 +274,7 @@ jobs:
           rustup default "${RUST_VERSION}"
 
       - name: Cache cargo registry and Kani
-        if: ${{ steps.scope.outputs.run_gate == 'true' }}
+        if: ${{ steps.scope.outputs.run_gate != 'false' }}
         uses: actions/cache@v4
         with:
           # Deliberately excludes the Cargo build tree: a stale one can hide
@@ -239,7 +288,7 @@ jobs:
             proof-${{ runner.os }}-rust-${{ steps.pins.outputs.rust }}-kani-${{ steps.pins.outputs.kani }}-
 
       - name: Install pinned Kani
-        if: ${{ steps.scope.outputs.run_gate == 'true' }}
+        if: ${{ steps.scope.outputs.run_gate != 'false' }}
         env:
           KANI_VERSION: ${{ steps.pins.outputs.kani }}
         run: |
@@ -247,7 +296,7 @@ jobs:
           cargo kani setup
 
       - name: Check re-pin approval
-        if: ${{ steps.scope.outputs.run_gate == 'true' }}
+        if: ${{ steps.scope.outputs.run_gate != 'false' }}
         id: repin
         env:
           EVENT_ACTION: ${{ github.event.action }}
@@ -390,7 +439,7 @@ jobs:
           PY
 
       - name: Proof gate
-        if: ${{ steps.scope.outputs.run_gate == 'true' }}
+        if: ${{ steps.scope.outputs.run_gate != 'false' }}
         env:
           BASE_REF: ${{ github.base_ref }}
           REPIN_APPROVED: ${{ steps.repin.outputs.approved }}
@@ -415,11 +464,11 @@ jobs:
           brigade proof gate --target . --policy-base "origin/${BASE_REF}" --verify-fresh ${BOOTSTRAP_FLAG} ${REPIN_FLAG} --format markdown --summary-out "$GITHUB_STEP_SUMMARY"
 
       - name: Verify proof receipts
-        if: ${{ always() && steps.scope.outputs.run_gate == 'true' }}
+        if: ${{ always() && steps.scope.outputs.run_gate != 'false' }}
         run: brigade receipts verify --target .
 
       - name: Upload proof evidence
-        if: ${{ always() && steps.scope.outputs.run_gate == 'true' }}
+        if: ${{ always() && steps.scope.outputs.run_gate != 'false' }}
         uses: actions/upload-artifact@v4
         with:
           name: proof-evidence
@@ -428,7 +477,7 @@ jobs:
           retention-days: 14
 
       - name: Skip proof gate (no proof-relevant changes)
-        if: ${{ steps.scope.outputs.run_gate == 'false' }}
+        if: ${{ steps.scope.outcome == 'success' && steps.scope.outputs.run_gate == 'false' }}
         run: |
           notice="Proof gate skipped because no proof-policy paths changed."
           echo "${notice}"
