@@ -100,7 +100,7 @@ fn is_busy_or_locked(err: &rusqlite::Error) -> bool {
     )
 }
 
-fn map_sqlite_error(err: rusqlite::Error, context: &str) -> EvidenceError {
+pub(crate) fn map_sqlite_error(err: rusqlite::Error, context: &str) -> EvidenceError {
     let busy = is_busy_or_locked(&err);
     let message = format!("{context}: {err}");
     if busy {
@@ -251,6 +251,25 @@ pub fn has_fts(conn: &Connection) -> bool {
 /// Mirrors Go `archive.Open`.
 pub fn open_writable(path: &Path) -> Result<Connection, EvidenceError> {
     ensure_private_parent(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(PRIVATE_FILE_MODE)
+            .open(path)
+        {
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(err) => {
+                return Err(EvidenceError::Archive(format!(
+                    "create private archive {}: {err}",
+                    path.display()
+                )));
+            }
+        }
+    }
     let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
         | OpenFlags::SQLITE_OPEN_CREATE
         | OpenFlags::SQLITE_OPEN_NO_MUTEX;

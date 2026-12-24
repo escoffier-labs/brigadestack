@@ -106,6 +106,14 @@ Residual S2 note: `.gz` compressed adapter files fail closed with exit `1`
   Rust S1 read-only commands open strictly read-only (`SQLITE_OPEN_READ_ONLY` +
   `query_only = ON`) so read-only commands never alter archive bytes, mtime, or
   journal mode.
+- Write-safety improvements over Go: Rust opens write transactions with
+  `BEGIN IMMEDIATE` (avoiding `SQLITE_BUSY_SNAPSHOT` on `SELECT`-first upserts
+  under concurrent WAL writers), preserves typed `EvidenceError::Busy` with
+  bounded `retry_on_busy` (`DEFAULT_BUSY_RETRIES = 4`, `DEFAULT_BUSY_TOTAL_WAIT = 4s`),
+  pre-creates new DB files with `0o600` on Unix before opening, and recovers
+  incomplete (`completed_at IS NULL`) `imports` rows retried from a different
+  `source_path` by reusing the persisted `imports.id` (avoiding Go's FK error on
+  `import_warnings` in `importer.go:291-313`).
 - `stats` deadline interruption uses `rusqlite::InterruptHandle` with a timer
   thread (equivalent to Go's `context.WithTimeout` query cancellation). Open
   and schema validation share one deadline, and a lock timeout emits partial

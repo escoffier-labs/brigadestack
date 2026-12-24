@@ -5,8 +5,10 @@ use std::process::{Command, Stdio};
 
 use brigade_evidence::EvidenceError;
 use brigade_evidence::adapter::schema_v1;
-use brigade_evidence::archive::{checkpoint_truncate, open_migrated};
-use brigade_evidence::ingest::import_adapter_reader;
+use brigade_evidence::archive::{checkpoint_truncate, open_migrated, open_readonly, open_writable};
+use brigade_evidence::ingest::{
+    BusyRetryOptions, MAX_LINE_BYTES, each_line, import_adapter_reader, retry_on_busy,
+};
 use brigade_evidence::paths::LEGACY_ENGINE_SCHEME;
 use brigade_evidence::provenance::{PROVENANCE_SCHEMA, sha256_bytes};
 use rusqlite::Connection;
@@ -180,8 +182,18 @@ fn init_creates_v5_wal_archive_with_private_permissions_and_is_idempotent() {
             .mode()
             & 0o777;
         assert_eq!(data_mode, 0o700);
+        let cache_dir = PathBuf::from(payload["paths"]["cache_dir"].as_str().unwrap());
+        let cache_mode = fs::metadata(&cache_dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(cache_mode, 0o700);
         let db_mode = fs::metadata(&db).unwrap().permissions().mode() & 0o777;
         assert_eq!(db_mode, 0o600);
+        for suffix in ["-wal", "-shm"] {
+            let sidecar = PathBuf::from(format!("{}{}", db.display(), suffix));
+            if sidecar.exists() {
+                let mode = fs::metadata(&sidecar).unwrap().permissions().mode() & 0o777;
+                assert_eq!(mode, 0o600, "sidecar {suffix} mode");
+            }
+        }
     }
 
     // Re-running init is idempotent.
@@ -326,24 +338,6 @@ fn import_adapter_matches_go_golden_table_dumps_and_reimport_is_noop() {
         .unwrap();
     assert_eq!(uv, golden["user_version"].as_u64().unwrap() as u32);
 
-    let objects: Vec<Value> = {
-        let mut stmt = conn
-            .prepare(
-                "SELECT type, name FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' AND name NOT LIKE 'item_fts_%' ORDER BY type, name",
-            )
-            .unwrap();
-        stmt.query_map([], |r| {
-            Ok(json!({
-                "type": r.get::<_, String>(0)?,
-                "name": r.get::<_, String>(1)?,
-            }))
-        })
-        .unwrap()
-        .map(|r| r.unwrap())
-        .collect()
-    };
-    assert_eq!(Value::Array(objects), golden["schema_objects"]);
-
     let queries: &[(&str, &str, bool)] = &[
         (
             "sources",
@@ -431,6 +425,32 @@ fn import_adapter_matches_go_golden_table_dumps_and_reimport_is_noop() {
             false,
         ),
     ];
+
+    // Verify sqlite_master schema_objects including normalized DDL text match Go.
+    let actual_objects: Vec<Value> = {
+        let mut stmt = conn
+            .prepare(
+                "SELECT type, name, sql FROM sqlite_master \
+                 WHERE name NOT LIKE 'sqlite_%' AND name NOT LIKE 'item_fts_%' \
+                 ORDER BY type, name",
+            )
+            .unwrap();
+        stmt.query_map([], |row| {
+            let typ: String = row.get(0)?;
+            let name: String = row.get(1)?;
+            let sql: Option<String> = row.get(2)?;
+            let norm_sql = sql.map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "));
+            Ok(json!({ "type": typ, "name": name, "sql": norm_sql }))
+        })
+        .unwrap()
+        .map(|r| r.unwrap())
+        .collect()
+    };
+    assert_eq!(
+        Value::Array(actual_objects),
+        golden["schema_objects"],
+        "sqlite_master schema_objects + DDL mismatch"
+    );
 
     for (name, sql, norm_import_id) in queries {
         let actual = Value::Array(dump_table_rows(&conn, sql, &fixture_str, *norm_import_id));
@@ -705,6 +725,22 @@ fn import_adapter_versions_tombstones_revival_and_ingest_seq() {
         .unwrap();
     assert_eq!(active_id, v1_id);
     assert!(active_seq > v2_seq);
+    let v2_fts_after_revive: i64 = conn
+        .query_row(
+            "select count(*) from item_fts where item_id = ?1",
+            [&v2_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(v2_fts_after_revive, 0);
+    let v1_fts_after_revive: i64 = conn
+        .query_row(
+            "select count(*) from item_fts where item_id = ?1",
+            [&v1_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(v1_fts_after_revive, 1);
     let rel_target_after: String = conn
         .query_row(
             "select target_item_id from relations where target_external_id = 'target-1'",
@@ -875,17 +911,411 @@ fn s1_readonly_commands_never_mutate_rust_written_archive() {
     let before_bytes = fs::read(&db).unwrap();
     let before_mtime = fs::metadata(&db).unwrap().modified().unwrap();
 
+    let first_item_id: String = {
+        let conn = open_readonly(&db).unwrap();
+        conn.query_row(
+            "select id from items order by ingest_seq limit 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap()
+    };
+
     for args in [
-        &["status", "--json"][..],
-        &["search", "Rust", "--json"][..],
-        &["explain", "Rust", "--json"][..],
-        &["stats", "--json"][..],
-        &["sql", "SELECT count(*) AS n FROM items", "--json"][..],
+        vec!["status", "--json"],
+        vec!["search", "quartz-needle", "--json"],
+        vec!["explain", "quartz-needle", "--json"],
+        vec!["show", first_item_id.as_str(), "--json"],
+        vec!["stats", "--json"],
+        vec!["sql", "SELECT count(*) AS n FROM items", "--json"],
     ] {
-        let (code, _, stderr) = run_bin(tmp.path(), args);
+        let (code, stdout, stderr) = run_bin(tmp.path(), &args);
         assert_eq!(code, 0, "args={args:?} stderr={stderr}");
+        if args[0] == "search" {
+            let parsed: Value = serde_json::from_str(&stdout).unwrap();
+            assert!(
+                !parsed["results"].as_array().unwrap().is_empty(),
+                "search must be non-vacuous"
+            );
+        }
     }
 
     assert_eq!(fs::read(&db).unwrap(), before_bytes);
     assert_eq!(fs::metadata(&db).unwrap().modified().unwrap(), before_mtime);
+}
+
+#[test]
+fn concurrent_wal_writers_succeed_with_immediate_tx_and_busy_is_typed_with_retry() {
+    let tmp = TempDir::new().unwrap();
+    let db = tmp.path().join("concurrent.db");
+    {
+        let _ = open_migrated(&db).unwrap();
+    }
+
+    // 4 concurrent WAL writers importing distinct batches simultaneously must
+    // serialize via IMMEDIATE transactions + busy_timeout without SQLITE_BUSY_SNAPSHOT.
+    let mut handles = Vec::new();
+    for worker in 0..4usize {
+        let db_clone = db.clone();
+        handles.push(std::thread::spawn(move || {
+            let mut conn = open_migrated(&db_clone).unwrap();
+            let mut payload = String::new();
+            for i in 0..15usize {
+                payload.push_str(&make_record(
+                    "concurrent",
+                    &format!("col-{worker}"),
+                    &format!("w{worker}-item-{i}"),
+                    &format!("worker {worker} message {i}"),
+                    json!({}),
+                    json!({}),
+                ));
+                payload.push('\n');
+            }
+            let (res, err) = import_adapter_reader(
+                &mut conn,
+                payload.as_bytes(),
+                &format!("worker-{worker}.jsonl"),
+                "",
+            );
+            err.unwrap_or_else(|e| panic!("worker {worker} failed: {e}"));
+            assert_eq!(res.inserted_items, 15);
+        }));
+    }
+    for h in handles {
+        h.join().unwrap();
+    }
+    let conn = open_readonly(&db).unwrap();
+    let total: i64 = conn
+        .query_row("select count(*) from items", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(total, 60);
+
+    // Verify busy errors remain typed as EvidenceError::Busy and retry_on_busy
+    // succeeds once a competing EXCLUSIVE lock releases.
+    let holder = open_writable(&db).unwrap();
+    holder.execute_batch("BEGIN EXCLUSIVE").unwrap();
+
+    let mut waiter = open_writable(&db).unwrap();
+    waiter
+        .busy_timeout(std::time::Duration::from_millis(30))
+        .unwrap();
+    let line = format!(
+        "{}\n",
+        make_record(
+            "busy",
+            "col",
+            "busy-1",
+            "locked write",
+            json!({}),
+            json!({})
+        )
+    );
+    let (_, err) = import_adapter_reader(&mut waiter, line.as_bytes(), "busy.jsonl", "");
+    assert!(
+        matches!(err, Err(EvidenceError::Busy(_))),
+        "expected EvidenceError::Busy, got {err:?}"
+    );
+
+    let releaser = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        holder.execute_batch("COMMIT").unwrap();
+    });
+    let retry_res = retry_on_busy(
+        || {
+            let (r, e) = import_adapter_reader(&mut waiter, line.as_bytes(), "busy.jsonl", "");
+            e.map(|()| r)
+        },
+        BusyRetryOptions {
+            attempts: 6,
+            initial_wait: std::time::Duration::from_millis(30),
+            max_wait: std::time::Duration::from_millis(60),
+            max_total_wait: std::time::Duration::from_secs(2),
+        },
+    );
+    releaser.join().unwrap();
+    let ok = retry_res.expect("retry_on_busy should succeed after lock release");
+    assert_eq!(ok.inserted_items, 1);
+}
+
+#[test]
+fn incomplete_import_row_recovers_cleanly_from_different_source_path() {
+    let tmp = TempDir::new().unwrap();
+    let db = tmp.path().join("recover.db");
+    let mut conn = open_migrated(&db).unwrap();
+
+    let valid = make_record(
+        "recsrc",
+        "col",
+        "item-1",
+        "recovery body",
+        json!({}),
+        json!({}),
+    );
+    let payload = format!("{valid}\n{{not valid json\n");
+
+    // First run to learn exact source_hash, then reset imports row to incomplete under path A.
+    let (r0, err0) = import_adapter_reader(&mut conn, payload.as_bytes(), "/path/a.jsonl", "");
+    err0.unwrap();
+    conn.execute("delete from import_warnings", []).unwrap();
+    conn.execute(
+        "update imports set completed_at = null, item_count = 0, warning_count = 0 where id = ?1",
+        [&r0.import_id],
+    )
+    .unwrap();
+
+    // Retry the exact same content from path B -> must NOT fail with FK error.
+    let (r1, err1) = import_adapter_reader(&mut conn, payload.as_bytes(), "/path/b.jsonl", "");
+    err1.expect("retry from different source_path must recover incomplete imports row");
+    assert!(!r1.already_known);
+    assert_eq!(r1.import_id, r0.import_id);
+
+    let (stored_path, completed_at, warn_count): (String, Option<String>, i64) = conn
+        .query_row(
+            "select source_path, completed_at, warning_count from imports where id = ?1",
+            [&r0.import_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(stored_path, "/path/b.jsonl");
+    assert!(completed_at.is_some());
+    assert_eq!(warn_count, 1);
+
+    let persisted_warnings: i64 = conn
+        .query_row(
+            "select count(*) from import_warnings where import_id = ?1",
+            [&r0.import_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(persisted_warnings, 1);
+}
+
+#[test]
+fn line_reader_handles_exact_max_crlf_chunk_boundary_oversized_invalid_utf8_and_null_meta() {
+    // 1. Exact max_bytes + CRLF in one chunk must NOT be marked too_long.
+    let exact = format!("{}\r\n", "a".repeat(16));
+    let mut seen = Vec::new();
+    each_line(exact.as_bytes(), 16, |line, too_long, size, terminated| {
+        seen.push((line.len(), too_long, size, terminated));
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(seen, vec![(16, false, 16, true)]);
+
+    // 2. Exact 65535-byte payload with \r at byte 65535 (end of 64 KiB buffer)
+    //    and \n at byte 65536 (start of next buffer) must NOT be marked too_long.
+    let mut boundary_exact = vec![b'x'; 65_535];
+    boundary_exact.push(b'\r');
+    boundary_exact.push(b'\n');
+    let mut seen2 = Vec::new();
+    each_line(
+        boundary_exact.as_slice(),
+        65_535,
+        |line, too_long, size, terminated| {
+            seen2.push((line.len(), too_long, size, terminated));
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_eq!(seen2, vec![(65_535, false, 65_535, true)]);
+
+    // 3. Oversized line with \r at 64 KiB boundary reports exact byte size excluding \r.
+    let mut boundary_over = vec![b'y'; 65_535];
+    boundary_over.push(b'\r');
+    boundary_over.push(b'\n');
+    let mut seen3 = Vec::new();
+    each_line(
+        boundary_over.as_slice(),
+        1024,
+        |line, too_long, size, terminated| {
+            seen3.push((line.len(), too_long, size, terminated));
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_eq!(seen3, vec![(0, true, 65_535, true)]);
+
+    // 4. Oversized line (> MAX_LINE_BYTES), invalid UTF-8 line, Unicode/VT blank line,
+    //    and explicit "metadata": null all behave cleanly.
+    let tmp = TempDir::new().unwrap();
+    let db = tmp.path().join("edges.db");
+    let mut conn = open_migrated(&db).unwrap();
+    let valid_null_meta = format!(
+        r#"{{"schema":"{}.adapter.v1","source":{{"kind":"edge","name":"Edge"}},"collection":{{"external_id":"c1","kind":"chat","name":"C1","metadata":null}},"item":{{"external_id":"i1","kind":"message","created_at":"2026-06-03T00:00:00Z","text":"after oversized","metadata":null}},"actor":{{"external_id":"a1","type":"human","name":"A1","metadata":null}}}}"#,
+        LEGACY_ENGINE_SCHEME
+    );
+    let mut stream = Vec::with_capacity(MAX_LINE_BYTES + 2048);
+    stream.extend_from_slice(&vec![b'z'; MAX_LINE_BYTES + 10]);
+    stream.push(b'\n');
+    stream.extend_from_slice(b"\xff\xfe\xfd\n"); // invalid UTF-8
+    stream.extend_from_slice("\u{00a0}\x0b\t \n".as_bytes()); // Unicode + VT blank line
+    stream.extend_from_slice(valid_null_meta.as_bytes());
+    stream.push(b'\n');
+
+    let (res, err) = import_adapter_reader(&mut conn, stream.as_slice(), "edges.jsonl", "");
+    err.unwrap();
+    assert_eq!(res.inserted_items, 1);
+    let warnings = res.warnings.unwrap();
+    assert_eq!(warnings.len(), 2, "warnings={warnings:?}");
+    assert!(warnings[0].contains("line too long"));
+    let col_meta: String = conn
+        .query_row("select metadata_json from collections", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(col_meta, "null");
+    let actor_meta: String = conn
+        .query_row("select metadata_json from actors", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(actor_meta, "null");
+}
+
+#[test]
+fn multi_batch_commit_over_1000_records_with_truncated_final_line_reports_partial() {
+    let tmp = TempDir::new().unwrap();
+    let db = tmp.path().join("batches.db");
+    let mut conn = open_migrated(&db).unwrap();
+
+    let mut payload = String::new();
+    for i in 0..1005usize {
+        payload.push_str(&make_record(
+            "batchsrc",
+            "col-1",
+            &format!("item-{i}"),
+            &format!("batch item body {i}"),
+            json!({}),
+            json!({}),
+        ));
+        payload.push('\n');
+    }
+    payload.push_str(r#"{"schema":"truncated"#); // no trailing newline -> truncated final record
+
+    let (res, err) = import_adapter_reader(&mut conn, payload.as_bytes(), "batches.jsonl", "");
+    assert!(err.is_err());
+    assert_eq!(res.status, "partial");
+    assert_eq!(res.inserted_items, 1000);
+
+    let persisted: i64 = conn
+        .query_row("select count(*) from items", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(persisted, 1000);
+}
+
+#[test]
+fn relations_handle_ambiguous_unqualified_cross_source_and_brigade_memory_scoping() {
+    let tmp = TempDir::new().unwrap();
+    let db = tmp.path().join("rels.db");
+    let mut conn = open_migrated(&db).unwrap();
+
+    // Ambiguous unqualified cross-source target: two collections in source "other" share "dup-ext".
+    let other_a = make_record("other", "col-a", "dup-ext", "other a", json!({}), json!({}));
+    let other_b = make_record("other", "col-b", "dup-ext", "other b", json!({}), json!({}));
+    let referrer_ambig = make_record(
+        "caller",
+        "col-1",
+        "caller-1",
+        "points at ambiguous cross-source",
+        json!({}),
+        json!({
+            "relations": [{
+                "type": "references",
+                "target": {"source": "other", "external_id": "dup-ext"}
+            }]
+        }),
+    );
+
+    // brigade-memory legacy relation must only match within the SAME collection.
+    let mem_col_a_target = make_record(
+        "brigade-memory",
+        "mem-a",
+        "card-1",
+        "memory card in col a",
+        json!({}),
+        json!({}),
+    );
+    let mem_col_b_referrer = make_record(
+        "brigade-memory",
+        "mem-b",
+        "card-2",
+        "memory card in col b referencing card-1",
+        json!({}),
+        json!({
+            "relations": [{
+                "type": "relates_to",
+                "target_external_id": "card-1"
+            }]
+        }),
+    );
+    let mem_col_a_referrer = make_record(
+        "brigade-memory",
+        "mem-a",
+        "card-3",
+        "memory card in col a referencing card-1",
+        json!({}),
+        json!({
+            "relations": [{
+                "type": "relates_to",
+                "target_external_id": "card-1"
+            }]
+        }),
+    );
+
+    let stream = format!(
+        "{other_a}\n{other_b}\n{referrer_ambig}\n{mem_col_a_target}\n{mem_col_b_referrer}\n{mem_col_a_referrer}\n"
+    );
+    let (_, err) = import_adapter_reader(&mut conn, stream.as_bytes(), "rels.jsonl", "");
+    err.unwrap();
+
+    // Ambiguous cross-source relation stays unresolved (NULL).
+    let ambig_target: Option<String> = conn
+        .query_row(
+            "select r.target_item_id from relations r join items i on i.id = r.source_item_id where i.external_id = 'caller-1'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(ambig_target.is_none());
+
+    // brigade-memory cross-collection legacy relation stays unresolved (NULL).
+    let cross_col_mem: Option<String> = conn
+        .query_row(
+            "select r.target_item_id from relations r join items i on i.id = r.source_item_id where i.external_id = 'card-2'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(cross_col_mem.is_none());
+
+    // brigade-memory same-collection legacy relation resolves cleanly.
+    let same_col_mem: Option<String> = conn
+        .query_row(
+            "select r.target_item_id from relations r join items i on i.id = r.source_item_id where i.external_id = 'card-3'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(same_col_mem.is_some());
+}
+
+#[test]
+fn import_adapter_refuses_future_schema_version_v6_without_mutating_journal_mode() {
+    let tmp = TempDir::new().unwrap();
+    let db = db_path(tmp.path());
+    fs::create_dir_all(db.parent().unwrap()).unwrap();
+    {
+        let conn = Connection::open(&db).unwrap();
+        conn.execute_batch("PRAGMA journal_mode = DELETE; PRAGMA user_version = 6;")
+            .unwrap();
+    }
+    let fixture = crate_dir().join("tests/fixtures/adapter.fixture.jsonl");
+    let (code, _, stderr) = run_bin(
+        tmp.path(),
+        &["import", "adapter", fixture.to_str().unwrap(), "--json"],
+    );
+    assert_ne!(code, 0);
+    assert!(stderr.contains("schema"), "stderr={stderr}");
+
+    let conn = Connection::open(&db).unwrap();
+    let mode: String = conn
+        .pragma_query_value(None, "journal_mode", |r| r.get(0))
+        .unwrap();
+    assert_eq!(mode.to_ascii_lowercase(), "delete");
 }

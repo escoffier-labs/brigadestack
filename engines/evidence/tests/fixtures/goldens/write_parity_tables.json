@@ -2,122 +2,152 @@
   "schema_objects": [
     {
       "name": "idx_artifacts_item",
+      "sql": "CREATE INDEX idx_artifacts_item on artifacts(item_id)",
       "type": "index"
     },
     {
       "name": "idx_events_item",
+      "sql": "CREATE INDEX idx_events_item on events(item_id)",
       "type": "index"
     },
     {
       "name": "idx_item_metadata_key_value",
+      "sql": "CREATE INDEX idx_item_metadata_key_value on item_metadata(key, value)",
       "type": "index"
     },
     {
       "name": "idx_item_tags_tag",
+      "sql": "CREATE INDEX idx_item_tags_tag on item_tags(tag)",
       "type": "index"
     },
     {
       "name": "idx_items_collection_created",
+      "sql": "CREATE INDEX idx_items_collection_created on items(collection_id, created_at, id)",
       "type": "index"
     },
     {
       "name": "idx_items_ingest_seq",
+      "sql": "CREATE INDEX idx_items_ingest_seq on items(ingest_seq)",
       "type": "index"
     },
     {
       "name": "idx_items_source_external",
+      "sql": "CREATE INDEX idx_items_source_external on items(source_id, external_id)",
       "type": "index"
     },
     {
       "name": "idx_items_source_kind",
+      "sql": "CREATE INDEX idx_items_source_kind on items(source_id, kind, created_at)",
       "type": "index"
     },
     {
       "name": "idx_provenance_events_item_at",
+      "sql": "CREATE INDEX idx_provenance_events_item_at on provenance_events(item_id, at)",
       "type": "index"
     },
     {
       "name": "idx_relations_source_item",
+      "sql": "CREATE INDEX idx_relations_source_item on relations(source_item_id)",
       "type": "index"
     },
     {
       "name": "idx_relations_target_item",
+      "sql": "CREATE INDEX idx_relations_target_item on relations(target_item_id)",
       "type": "index"
     },
     {
       "name": "idx_source_scan_runs_kind",
+      "sql": "CREATE INDEX idx_source_scan_runs_kind on source_scan_runs(source_kind, started_at)",
       "type": "index"
     },
     {
       "name": "idx_source_scans_kind",
+      "sql": "CREATE INDEX idx_source_scans_kind on source_scans(source_kind, last_seen_at)",
       "type": "index"
     },
     {
       "name": "actors",
+      "sql": "CREATE TABLE actors( id text primary key, source_id text not null references sources(id), external_id text not null, type text not null, name text, metadata_json text not null default '{}', unique(source_id, external_id) )",
       "type": "table"
     },
     {
       "name": "artifacts",
+      "sql": "CREATE TABLE artifacts( id text primary key, source_id text not null references sources(id), item_id text references items(id), external_id text, kind text not null, path text, url text, mime_type text, text text, content_hash text, metadata_json text not null default '{}' )",
       "type": "table"
     },
     {
       "name": "collections",
+      "sql": "CREATE TABLE collections( id text primary key, source_id text not null references sources(id), external_id text not null, kind text not null, name text, metadata_json text not null default '{}', created_at text, updated_at text, unique(source_id, external_id) )",
       "type": "table"
     },
     {
       "name": "events",
+      "sql": "CREATE TABLE events( id text primary key, source_id text not null references sources(id), collection_id text not null references collections(id), actor_id text references actors(id), item_id text not null references items(id), kind text not null, occurred_at text, metadata_json text not null default '{}' )",
       "type": "table"
     },
     {
       "name": "import_warnings",
+      "sql": "CREATE TABLE import_warnings( import_id text not null references imports(id), ordinal integer not null, warning text not null, primary key(import_id, ordinal) )",
       "type": "table"
     },
     {
       "name": "imports",
+      "sql": "CREATE TABLE imports( id text primary key, source_kind text not null, source_path text, source_hash text not null, started_at text not null, completed_at text, item_count integer not null default 0, warning_count integer not null default 0, metadata_json text not null default '{}', unique(source_kind, source_hash) )",
       "type": "table"
     },
     {
       "name": "item_fts",
+      "sql": "CREATE VIRTUAL TABLE item_fts using fts5( item_id unindexed, source_kind unindexed, collection_kind unindexed, item_kind unindexed, actor_type unindexed, body )",
       "type": "table"
     },
     {
       "name": "item_metadata",
+      "sql": "CREATE TABLE item_metadata( item_id text not null references items(id), key text not null, value text not null, primary key(item_id, key, value) )",
       "type": "table"
     },
     {
       "name": "item_tags",
+      "sql": "CREATE TABLE item_tags( item_id text not null references items(id), tag text not null, primary key(item_id, tag) )",
       "type": "table"
     },
     {
       "name": "items",
+      "sql": "CREATE TABLE items( id text primary key, source_id text not null references sources(id), collection_id text not null references collections(id), actor_id text references actors(id), external_id text not null, kind text not null, created_at text, updated_at text, text text, summary text, content_hash text not null, raw_json text not null, raw_hash text, raw_path text, raw_ordinal integer, metadata_json text not null default '{}', ingest_seq integer not null default 0, tombstoned_at text, unique(source_id, collection_id, external_id, content_hash) )",
       "type": "table"
     },
     {
       "name": "provenance_events",
+      "sql": "CREATE TABLE provenance_events( id text primary key, item_id text not null references items(id) on delete cascade, at text not null, from_label text, to_label text not null, envelope_content_hash text, content_scope text, operator_command text, evidence_json text not null default '{}', event_json text not null )",
       "type": "table"
     },
     {
       "name": "relations",
+      "sql": "CREATE TABLE relations( id text primary key, source_item_id text not null, target_item_id text, target_external_id text, relation_type text not null, confidence real not null default 1.0, metadata_json text not null default '{}' , target_source_kind text, target_collection_external_id text)",
       "type": "table"
     },
     {
       "name": "source_scan_observed",
+      "sql": "CREATE TABLE source_scan_observed( scan_id text not null references source_scan_runs(id) on delete cascade, external_id text not null, content_hash text, raw_path text, primary key(scan_id, external_id) )",
       "type": "table"
     },
     {
       "name": "source_scan_runs",
+      "sql": "CREATE TABLE source_scan_runs( id text primary key, source_kind text not null, source_path text, started_at text not null, completed_at text, status text not null, stale integer not null default 0, created_count integer not null default 0, updated_count integer not null default 0, unchanged_count integer not null default 0, removed_count integer not null default 0, skipped_count integer not null default 0, failed_count integer not null default 0, canonical_count integer not null default 0, live_count integer not null default 0, hash_divergence_count integer not null default 0, unresolved_relation_count integer not null default 0, malformed_skipped_count integer not null default 0, metadata_json text not null default '{}' )",
       "type": "table"
     },
     {
       "name": "source_scans",
+      "sql": "CREATE TABLE source_scans( id text primary key, source_kind text not null, path text not null, size integer not null, mtime text not null, content_hash text not null, generated_hash text not null, first_seen_at text not null, last_seen_at text not null, last_imported_at text, records_generated integer not null default 0, warnings integer not null default 0, unique(source_kind, path) )",
       "type": "table"
     },
     {
       "name": "sources",
+      "sql": "CREATE TABLE sources( id text primary key, kind text not null, name text, version text, created_at text not null, updated_at text not null )",
       "type": "table"
     },
     {
       "name": "used_capabilities",
+      "sql": "CREATE TABLE used_capabilities( nonce text primary key, seen_at text not null, item_id text, from_digest text )",
       "type": "table"
     }
   ],

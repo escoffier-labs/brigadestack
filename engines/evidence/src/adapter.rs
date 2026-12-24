@@ -18,6 +18,13 @@ where
     Ok(opt.unwrap_or_default())
 }
 
+fn deserialize_present_value<'de, D>(deserializer: D) -> Result<Option<Value>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Value::deserialize(deserializer).map(Some)
+}
+
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub struct Record {
@@ -60,6 +67,7 @@ pub struct Collection {
     pub kind: String,
     #[serde(deserialize_with = "deserialize_null_default")]
     pub name: String,
+    #[serde(default, deserialize_with = "deserialize_present_value")]
     pub metadata: Option<Value>,
 }
 
@@ -78,6 +86,7 @@ pub struct Item {
     pub text: String,
     pub summary: Option<String>,
     pub tags: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "deserialize_present_value")]
     pub metadata: Option<Value>,
 }
 
@@ -90,6 +99,7 @@ pub struct Actor {
     pub actor_type: String,
     #[serde(deserialize_with = "deserialize_null_default")]
     pub name: String,
+    #[serde(default, deserialize_with = "deserialize_present_value")]
     pub metadata: Option<Value>,
 }
 
@@ -110,6 +120,7 @@ pub struct Artifact {
     pub text: String,
     #[serde(deserialize_with = "deserialize_null_default")]
     pub hash: String,
+    #[serde(default, deserialize_with = "deserialize_present_value")]
     pub metadata: Option<Value>,
 }
 
@@ -146,6 +157,7 @@ pub struct Relation {
     #[serde(rename = "type", deserialize_with = "deserialize_null_default")]
     pub relation_type: String,
     pub confidence: Option<f64>,
+    #[serde(default, deserialize_with = "deserialize_present_value")]
     pub metadata: Option<Value>,
 }
 

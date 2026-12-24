@@ -1,18 +1,17 @@
 use std::collections::HashSet;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read};
-#[cfg(not(windows))]
-use std::path::Component;
-use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::path::{Component, Path, PathBuf};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::EvidenceError;
 use crate::adapter::{self, Record};
+use crate::archive::map_sqlite_error;
 use crate::paths::LEGACY_ENGINE_SCHEME;
 use crate::provenance::{
     Envelope, EvidenceInput, META_KEY_PROVENANCE_CONTENT_DIGEST, META_KEY_PROVENANCE_CONTENT_SCOPE,
@@ -27,6 +26,85 @@ pub const MAX_LINE_BYTES: usize = 10 * 1024 * 1024;
 
 /// Records committed per transaction batch. Mirrors Go `ingest.importBatchSize`.
 pub const IMPORT_BATCH_SIZE: usize = 1000;
+
+/// Default total attempts (initial try plus retries) around a BUSY-family lock.
+/// Mirrors Go `ingest.DefaultBusyRetries`.
+pub const DEFAULT_BUSY_RETRIES: usize = 4;
+
+/// Initial backoff after a retryable SQLite BUSY lock. Mirrors Go `ingest.DefaultBusyBackoff`.
+pub const DEFAULT_BUSY_BACKOFF: Duration = Duration::from_millis(100);
+
+/// Maximum per-attempt backoff sleep. Mirrors Go `ingest.DefaultBusyBackoffMax`.
+pub const DEFAULT_BUSY_BACKOFF_MAX: Duration = Duration::from_millis(400);
+
+/// Wall-clock ceiling for `retry_on_busy`. Mirrors Go `ingest.DefaultBusyTotalWait`.
+pub const DEFAULT_BUSY_TOTAL_WAIT: Duration = Duration::from_secs(4);
+
+/// Options controlling bounded retry on `EvidenceError::Busy`.
+#[derive(Debug, Clone, Copy)]
+pub struct BusyRetryOptions {
+    pub attempts: usize,
+    pub initial_wait: Duration,
+    pub max_wait: Duration,
+    pub max_total_wait: Duration,
+}
+
+impl Default for BusyRetryOptions {
+    fn default() -> Self {
+        Self {
+            attempts: DEFAULT_BUSY_RETRIES,
+            initial_wait: DEFAULT_BUSY_BACKOFF,
+            max_wait: DEFAULT_BUSY_BACKOFF_MAX,
+            max_total_wait: DEFAULT_BUSY_TOTAL_WAIT,
+        }
+    }
+}
+
+/// Runs `op`, retrying with bounded exponential backoff while it returns
+/// `EvidenceError::Busy`, bounded by both `attempts` and `max_total_wait`.
+/// Mirrors Go `ingest.RetryOnBusy`.
+pub fn retry_on_busy<T, F>(mut op: F, opts: BusyRetryOptions) -> Result<T, EvidenceError>
+where
+    F: FnMut() -> Result<T, EvidenceError>,
+{
+    let attempts = opts.attempts.max(1);
+    let mut wait = if opts.initial_wait.is_zero() {
+        DEFAULT_BUSY_BACKOFF
+    } else {
+        opts.initial_wait
+    };
+    let max_wait = if opts.max_wait.is_zero() {
+        DEFAULT_BUSY_BACKOFF_MAX
+    } else {
+        opts.max_wait
+    };
+    let max_total = if opts.max_total_wait.is_zero() {
+        DEFAULT_BUSY_TOTAL_WAIT
+    } else {
+        opts.max_total_wait
+    };
+    let started = Instant::now();
+    for attempt in 1..=attempts {
+        match op() {
+            Ok(val) => return Ok(val),
+            Err(EvidenceError::Busy(msg)) => {
+                if attempt == attempts || started.elapsed() >= max_total {
+                    return Err(EvidenceError::Busy(format!(
+                        "evidence database still locked after {attempt} attempts: {msg}"
+                    )));
+                }
+                let remaining = max_total.saturating_sub(started.elapsed());
+                let sleep_for = wait.min(max_wait).min(remaining);
+                if !sleep_for.is_zero() {
+                    std::thread::sleep(sleep_for);
+                }
+                wait = (wait.saturating_mul(2)).min(max_wait);
+            }
+            Err(other) => return Err(other),
+        }
+    }
+    unreachable!("attempts >= 1 guarantees loop returns")
+}
 
 /// Summary returned by `import adapter`, matching Go `ingest.AdapterResult`.
 #[derive(Debug, Clone, Default, Serialize)]
@@ -171,6 +249,7 @@ impl<R: Read> LineReader<R> {
         self.buf.clear();
         let mut size: usize = 0;
         let mut too_long = false;
+        let mut prev_was_cr = false;
 
         loop {
             let chunk = self
@@ -179,8 +258,16 @@ impl<R: Read> LineReader<R> {
                 .map_err(|err| EvidenceError::Archive(format!("read adapter input: {err}")))?;
             if chunk.is_empty() {
                 if size > 0 || too_long {
-                    if !too_long && self.buf.last() == Some(&b'\r') {
-                        self.buf.pop();
+                    if !too_long {
+                        if self.buf.last() == Some(&b'\r') {
+                            self.buf.pop();
+                            size = size.saturating_sub(1);
+                        }
+                        if self.buf.len() > self.max_bytes {
+                            too_long = true;
+                            self.buf.clear();
+                        }
+                    } else if prev_was_cr {
                         size = size.saturating_sub(1);
                     }
                     return Ok(Some(ScannedLine {
@@ -193,8 +280,15 @@ impl<R: Read> LineReader<R> {
             }
 
             if let Some(pos) = chunk.iter().position(|&b| b == b'\n') {
-                let piece = &chunk[..pos];
-                let ends_cr = piece.last() == Some(&b'\r');
+                let mut piece = &chunk[..pos];
+                if piece.last() == Some(&b'\r') {
+                    piece = &piece[..piece.len() - 1];
+                } else if piece.is_empty() && prev_was_cr {
+                    if !too_long && self.buf.last() == Some(&b'\r') {
+                        self.buf.pop();
+                    }
+                    size = size.saturating_sub(1);
+                }
                 size += piece.len();
                 if !too_long {
                     if self.buf.len() + piece.len() > self.max_bytes {
@@ -205,13 +299,6 @@ impl<R: Read> LineReader<R> {
                     }
                 }
                 self.br.consume(pos + 1);
-
-                if !too_long && self.buf.last() == Some(&b'\r') {
-                    self.buf.pop();
-                    size = size.saturating_sub(1);
-                } else if too_long && ends_cr {
-                    size = size.saturating_sub(1);
-                }
                 return Ok(Some(ScannedLine {
                     too_long,
                     size,
@@ -219,9 +306,13 @@ impl<R: Read> LineReader<R> {
                 }));
             } else {
                 let len = chunk.len();
+                prev_was_cr = chunk.last() == Some(&b'\r');
                 size += len;
                 if !too_long {
-                    if self.buf.len() + len > self.max_bytes {
+                    // Allow up to `max_bytes + 1` while scanning so a line of
+                    // exact `max_bytes` payload ending in `\r` at the chunk
+                    // boundary before `\n` is not prematurely marked too_long.
+                    if self.buf.len() + len > self.max_bytes.saturating_add(1) {
                         too_long = true;
                         self.buf.clear();
                     } else {
@@ -260,29 +351,32 @@ pub fn import_adapter_file(
 /// Lexically resolves `path` to an absolute path without following symlinks or
 /// adding Windows extended-length (`\\?\`) prefixes, matching Go `filepath.Abs`.
 fn lexical_abs_path(path: &Path) -> Result<PathBuf, std::io::Error> {
-    let abs = std::path::absolute(path)?;
-    #[cfg(windows)]
-    {
-        Ok(abs)
+    if path.as_os_str().is_empty() {
+        return std::env::current_dir();
     }
-    #[cfg(not(windows))]
-    {
-        let mut out = PathBuf::new();
-        for comp in abs.components() {
-            match comp {
-                Component::CurDir => {}
-                Component::ParentDir => {
-                    if !matches!(
-                        out.components().next_back(),
-                        None | Some(Component::RootDir)
-                    ) {
-                        out.pop();
-                    }
+    let abs = std::path::absolute(path)?;
+    let mut out = PathBuf::new();
+    for comp in abs.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !matches!(
+                    out.components().next_back(),
+                    None | Some(Component::RootDir | Component::Prefix(_))
+                ) {
+                    out.pop();
                 }
-                other => out.push(other.as_os_str()),
             }
+            other => out.push(other.as_os_str()),
         }
-        Ok(out)
+    }
+    Ok(out)
+}
+
+fn is_blank_line(raw: &[u8]) -> bool {
+    match std::str::from_utf8(raw) {
+        Ok(s) => s.trim().is_empty(),
+        Err(_) => false,
     }
 }
 
@@ -428,8 +522,8 @@ fn import_adapter_inner<R: Read, P: FnMut(usize)>(
     let mut batch_count: usize = 0;
 
     let mut tx = conn
-        .transaction()
-        .map_err(|err| EvidenceError::Archive(format!("begin import transaction: {err}")))?;
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|err| map_sqlite_error(err, "begin import transaction"))?;
 
     let mut lr = LineReader::new(reader, MAX_LINE_BYTES);
     while let Some(meta) = lr.next_line()? {
@@ -442,7 +536,7 @@ fn import_adapter_inner<R: Read, P: FnMut(usize)>(
             continue;
         }
         let raw = &lr.buf;
-        if raw.iter().all(|b| b.is_ascii_whitespace()) {
+        if is_blank_line(raw) {
             continue;
         }
         if !meta.terminated && serde_json::from_slice::<serde::de::IgnoredAny>(raw).is_err() {
@@ -481,23 +575,29 @@ fn import_adapter_inner<R: Read, P: FnMut(usize)>(
             result.source_kind = source_kind.clone();
         }
 
-        let inserted = upsert_record(&tx, &rec, source_path, ordinal, raw).map_err(|err| {
-            EvidenceError::Archive(format!("line {ordinal}: persist adapter record: {err}"))
-        })?;
+        let inserted =
+            upsert_record(&tx, &rec, source_path, ordinal, raw).map_err(|err| match err {
+                EvidenceError::Busy(msg) => {
+                    EvidenceError::Busy(format!("line {ordinal}: persist adapter record: {msg}"))
+                }
+                other => EvidenceError::Archive(format!(
+                    "line {ordinal}: persist adapter record: {other}"
+                )),
+            })?;
         if inserted {
             result.inserted_items += 1;
         }
         batch_count += 1;
         if batch_count >= IMPORT_BATCH_SIZE {
             tx.commit()
-                .map_err(|err| EvidenceError::Archive(format!("commit import batch: {err}")))?;
+                .map_err(|err| map_sqlite_error(err, "commit import batch"))?;
             *durable_inserted = result.inserted_items;
             if let Some(cb) = progress.as_mut() {
                 cb(result.inserted_items);
             }
             tx = conn
-                .transaction()
-                .map_err(|err| EvidenceError::Archive(format!("begin import batch: {err}")))?;
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(|err| map_sqlite_error(err, "begin import batch"))?;
             batch_count = 0;
         }
     }
@@ -525,22 +625,35 @@ fn import_adapter_inner<R: Read, P: FnMut(usize)>(
             params![source_kind.as_str(), source_hash.as_str()],
             |row| row.get(0),
         )
-        .map_err(|err| EvidenceError::Archive(format!("check existing import: {err}")))?;
+        .map_err(|err| map_sqlite_error(err, "check existing import"))?;
     result.already_known = exists > 0;
 
+    let mut persisted_import_id = import_id.clone();
     if !result.already_known {
         tx.execute(
             "insert or ignore into imports(id, source_kind, source_path, source_hash, started_at) values(?1,?2,?3,?4,?5)",
             params![import_id.as_str(), source_kind.as_str(), source_path, source_hash.as_str(), now],
         )
-        .map_err(|err| EvidenceError::Archive(format!("insert import row: {err}")))?;
+        .map_err(|err| map_sqlite_error(err, "insert import row"))?;
+        // If an earlier crashed import left an incomplete (completed_at IS NULL)
+        // row for this (source_kind, source_hash) under a different source_path,
+        // reuse its persisted id so import_warnings satisfies its FK and the row
+        // is finalized cleanly instead of staying orphaned.
+        persisted_import_id = tx
+            .query_row(
+                "select id from imports where source_kind = ?1 and source_hash = ?2",
+                params![source_kind.as_str(), source_hash.as_str()],
+                |row| row.get(0),
+            )
+            .map_err(|err| map_sqlite_error(err, "lookup import row"))?;
+        result.import_id = persisted_import_id.clone();
         if let Some(warnings) = &result.warnings {
             for (i, warning) in warnings.iter().enumerate() {
                 tx.execute(
                     "insert or replace into import_warnings(import_id, ordinal, warning) values(?1,?2,?3)",
-                    params![import_id.as_str(), (i + 1) as i64, warning.as_str()],
+                    params![persisted_import_id.as_str(), (i + 1) as i64, warning.as_str()],
                 )
-                .map_err(|err| EvidenceError::Archive(format!("insert import warning: {err}")))?;
+                .map_err(|err| map_sqlite_error(err, "insert import warning"))?;
             }
         }
     }
@@ -549,19 +662,20 @@ fn import_adapter_inner<R: Read, P: FnMut(usize)>(
 
     if !result.already_known {
         tx.execute(
-            "update imports set completed_at = ?1, item_count = ?2, warning_count = ?3 where id = ?4",
+            "update imports set source_path = ?1, completed_at = ?2, item_count = ?3, warning_count = ?4 where id = ?5",
             params![
+                source_path,
                 now,
                 result.inserted_items as i64,
                 result.warning_count() as i64,
-                import_id.as_str()
+                persisted_import_id.as_str()
             ],
         )
-        .map_err(|err| EvidenceError::Archive(format!("finalize import row: {err}")))?;
+        .map_err(|err| map_sqlite_error(err, "finalize import row"))?;
     }
 
     tx.commit()
-        .map_err(|err| EvidenceError::Archive(format!("commit import: {err}")))?;
+        .map_err(|err| map_sqlite_error(err, "commit import"))?;
     *durable_inserted = result.inserted_items;
     Ok(())
 }
@@ -569,13 +683,18 @@ fn import_adapter_inner<R: Read, P: FnMut(usize)>(
 /// Resolves unresolved or stale relations across the archive, mirroring Go
 /// `ingest.BackfillRelations`.
 pub fn backfill_relations(conn: &mut Connection) -> Result<usize, EvidenceError> {
-    let tx = conn
-        .transaction()
-        .map_err(|err| EvidenceError::Archive(format!("begin relation backfill: {err}")))?;
-    let n = resolve_relations(&tx)?;
-    tx.commit()
-        .map_err(|err| EvidenceError::Archive(format!("commit relation backfill: {err}")))?;
-    Ok(n)
+    retry_on_busy(
+        || {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(|err| map_sqlite_error(err, "begin relation backfill"))?;
+            let n = resolve_relations(&tx)?;
+            tx.commit()
+                .map_err(|err| map_sqlite_error(err, "commit relation backfill"))?;
+            Ok(n)
+        },
+        BusyRetryOptions::default(),
+    )
 }
 
 /// Resolves qualified cross-source and legacy same-source relation edges onto
@@ -678,7 +797,7 @@ where coalesce(target_source_kind, '') != ''
                 backup_like
             ],
         )
-        .map_err(|err| EvidenceError::Archive(format!("resolve qualified relations: {err}")))?;
+        .map_err(|err| map_sqlite_error(err, "resolve qualified relations"))?;
 
     let ln = tx
         .execute(
@@ -722,7 +841,7 @@ where coalesce(target_source_kind, '') = ''
   )",
             params![MEMORY_SOURCE_KIND, MEMORY_SOURCE_KIND, MEMORY_SOURCE_KIND],
         )
-        .map_err(|err| EvidenceError::Archive(format!("resolve legacy relations: {err}")))?;
+        .map_err(|err| map_sqlite_error(err, "resolve legacy relations"))?;
 
     Ok(qn + ln)
 }
@@ -775,7 +894,7 @@ fn upsert_record(
             |row| row.get(0),
         )
         .optional()
-        .map_err(|err| EvidenceError::Archive(err.to_string()))?;
+        .map_err(|err| map_sqlite_error(err, "sqlite write"))?;
 
     if known.is_some() {
         ensure_item_event(tx, &item_id)?;
@@ -817,7 +936,7 @@ on conflict(id) do update set name=excluded.name, version=excluded.version, upda
             now.as_str(),
         ],
     )
-    .map_err(|err| EvidenceError::Archive(err.to_string()))?;
+    .map_err(|err| map_sqlite_error(err, "sqlite write"))?;
 
     tx.execute(
         "insert into collections(id, source_id, external_id, kind, name, metadata_json, created_at, updated_at) values(?1,?2,?3,?4,?5,?6,?7,?8)
@@ -833,7 +952,7 @@ on conflict(source_id, external_id) do update set kind=excluded.kind, name=exclu
             now.as_str(),
         ],
     )
-    .map_err(|err| EvidenceError::Archive(err.to_string()))?;
+    .map_err(|err| map_sqlite_error(err, "sqlite write"))?;
 
     if !actor_id.is_empty() {
         if let Some(actor) = &rec.actor {
@@ -850,7 +969,7 @@ on conflict(source_id, external_id) do update set type=excluded.type, name=exclu
                     actor_meta.as_str(),
                 ],
             )
-            .map_err(|err| EvidenceError::Archive(err.to_string()))?;
+            .map_err(|err| map_sqlite_error(err, "sqlite write"))?;
         }
     }
 
@@ -909,7 +1028,7 @@ values(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)",
                 ingest_seq,
             ],
         )
-        .map_err(|err| EvidenceError::Archive(err.to_string()))?;
+        .map_err(|err| map_sqlite_error(err, "sqlite write"))?;
 
     if inserted_rows == 0 {
         ensure_item_event(tx, &item_id)?;
@@ -969,7 +1088,7 @@ fn ensure_item_event(tx: &Transaction<'_>, item_id: &str) -> Result<(), Evidence
             [item_id],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
-        .map_err(|err| EvidenceError::Archive(format!("read event identity: {err}")))?;
+        .map_err(|err| map_sqlite_error(err, "read event identity"))?;
     let event_id = stable_id(&["event", item_id, &created_at, &kind]);
     tx.execute(
         "insert or ignore into events(id, source_id, collection_id, actor_id, item_id, kind, occurred_at)
@@ -977,7 +1096,7 @@ select ?1, source_id, collection_id, actor_id, id, kind, created_at from items
 where id = ?2 and not exists (select 1 from events where item_id = ?3)",
         params![event_id.as_str(), item_id, item_id],
     )
-    .map_err(|err| EvidenceError::Archive(format!("insert event: {err}")))?;
+    .map_err(|err| map_sqlite_error(err, "insert event"))?;
     Ok(())
 }
 
@@ -996,7 +1115,7 @@ fn soft_tombstone_superseded_versions(
         "update items set tombstoned_at = null where id = ?1",
         [keep_item_id],
     )
-    .map_err(|err| EvidenceError::Archive(err.to_string()))?;
+    .map_err(|err| map_sqlite_error(err, "sqlite write"))?;
 
     let superseded: Vec<String> = {
         let mut stmt = tx
@@ -1005,16 +1124,16 @@ fn soft_tombstone_superseded_versions(
 where source_id = ?1 and collection_id = ?2 and external_id = ?3
   and tombstoned_at is null and id != ?4",
             )
-            .map_err(|err| EvidenceError::Archive(err.to_string()))?;
+            .map_err(|err| map_sqlite_error(err, "sqlite write"))?;
         let rows = stmt
             .query_map(
                 params![source_id, collection_id, external_id, keep_item_id],
                 |row| row.get::<_, String>(0),
             )
-            .map_err(|err| EvidenceError::Archive(err.to_string()))?;
+            .map_err(|err| map_sqlite_error(err, "sqlite write"))?;
         let mut ids = Vec::new();
         for row in rows {
-            ids.push(row.map_err(|err| EvidenceError::Archive(err.to_string()))?);
+            ids.push(row.map_err(|err| map_sqlite_error(err, "sqlite write"))?);
         }
         ids
     };
@@ -1024,14 +1143,14 @@ where source_id = ?1 and collection_id = ?2 and external_id = ?3
             "update items set tombstoned_at = ?1 where id = ?2 and tombstoned_at is null",
             params![now, id.as_str()],
         )
-        .map_err(|err| EvidenceError::Archive(err.to_string()))?;
+        .map_err(|err| map_sqlite_error(err, "sqlite write"))?;
         tx.execute("delete from item_fts where item_id = ?1", [id.as_str()])
-            .map_err(|err| EvidenceError::Archive(err.to_string()))?;
+            .map_err(|err| map_sqlite_error(err, "sqlite write"))?;
         tx.execute(
             "update relations set target_item_id = null where target_item_id = ?1 and source_item_id != ?2",
             params![id.as_str(), id.as_str()],
         )
-        .map_err(|err| EvidenceError::Archive(err.to_string()))?;
+        .map_err(|err| map_sqlite_error(err, "sqlite write"))?;
     }
     Ok(())
 }
@@ -1042,7 +1161,7 @@ fn next_ingest_seq(tx: &Transaction<'_>) -> Result<i64, EvidenceError> {
         [],
         |row| row.get(0),
     )
-    .map_err(|err| EvidenceError::Archive(err.to_string()))
+    .map_err(|err| map_sqlite_error(err, "sqlite write"))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1073,7 +1192,7 @@ on conflict(id) do nothing",
             now,
         ],
     )
-    .map_err(|err| EvidenceError::Archive(err.to_string()))?;
+    .map_err(|err| map_sqlite_error(err, "sqlite write"))?;
 
     let collection_meta = raw_or_empty_object(rec.collection.metadata.as_ref());
     tx.execute(
@@ -1090,7 +1209,7 @@ on conflict(source_id, external_id) do nothing",
             now,
         ],
     )
-    .map_err(|err| EvidenceError::Archive(err.to_string()))?;
+    .map_err(|err| map_sqlite_error(err, "sqlite write"))?;
 
     if !actor_id.is_empty() {
         if let Some(actor) = &rec.actor {
@@ -1107,7 +1226,7 @@ on conflict(source_id, external_id) do update set type=excluded.type, name=exclu
                     actor_meta.as_str(),
                 ],
             )
-            .map_err(|err| EvidenceError::Archive(err.to_string()))?;
+            .map_err(|err| map_sqlite_error(err, "sqlite write"))?;
         }
     }
 
@@ -1155,7 +1274,7 @@ where id = ?10",
             item_id,
         ],
     )
-    .map_err(|err| EvidenceError::Archive(err.to_string()))?;
+    .map_err(|err| map_sqlite_error(err, "sqlite write"))?;
 
     replace_item_side_tables(
         tx,
@@ -1184,15 +1303,15 @@ fn replace_item_side_tables(
 ) -> Result<(), EvidenceError> {
     if replace_existing {
         tx.execute("delete from item_tags where item_id = ?1", [item_id])
-            .map_err(|err| EvidenceError::Archive(err.to_string()))?;
+            .map_err(|err| map_sqlite_error(err, "sqlite write"))?;
         tx.execute("delete from item_metadata where item_id = ?1", [item_id])
-            .map_err(|err| EvidenceError::Archive(err.to_string()))?;
+            .map_err(|err| map_sqlite_error(err, "sqlite write"))?;
         tx.execute("delete from artifacts where item_id = ?1", [item_id])
-            .map_err(|err| EvidenceError::Archive(err.to_string()))?;
+            .map_err(|err| map_sqlite_error(err, "sqlite write"))?;
         tx.execute("delete from relations where source_item_id = ?1", [item_id])
-            .map_err(|err| EvidenceError::Archive(err.to_string()))?;
+            .map_err(|err| map_sqlite_error(err, "sqlite write"))?;
         tx.execute("delete from item_fts where item_id = ?1", [item_id])
-            .map_err(|err| EvidenceError::Archive(err.to_string()))?;
+            .map_err(|err| map_sqlite_error(err, "sqlite write"))?;
     }
 
     let item_locator = format!(
@@ -1283,7 +1402,7 @@ fn replace_item_side_tables(
                 art_meta.as_str(),
             ],
         )
-        .map_err(|err| EvidenceError::Archive(err.to_string()))?;
+        .map_err(|err| map_sqlite_error(err, "sqlite write"))?;
         if !art.text.is_empty() {
             fts_body.push('\n');
             fts_body.push_str(&normalize_text(&art.text));
@@ -1334,7 +1453,7 @@ fn replace_item_side_tables(
                 link_meta.as_str(),
             ],
         )
-        .map_err(|err| EvidenceError::Archive(err.to_string()))?;
+        .map_err(|err| map_sqlite_error(err, "sqlite write"))?;
         fts_body.push('\n');
         fts_body.push_str(&normalize_text(&format!("{} {}", link.url, link.text)));
     }
@@ -1366,7 +1485,7 @@ fn replace_item_side_tables(
                 rel_meta.as_str(),
             ],
         )
-        .map_err(|err| EvidenceError::Archive(err.to_string()))?;
+        .map_err(|err| map_sqlite_error(err, "sqlite write"))?;
     }
 
     let actor_type = rec
@@ -1385,7 +1504,7 @@ fn replace_item_side_tables(
             fts_body.as_str(),
         ],
     )
-    .map_err(|err| EvidenceError::Archive(err.to_string()))?;
+    .map_err(|err| map_sqlite_error(err, "sqlite write"))?;
 
     Ok(())
 }
@@ -1485,7 +1604,7 @@ fn index_item_metadata(
             "insert or ignore into item_tags(item_id, tag) values(?1,?2)",
             params![item_id, trimmed],
         )
-        .map_err(|err| EvidenceError::Archive(err.to_string()))?;
+        .map_err(|err| map_sqlite_error(err, "sqlite write"))?;
     }
 
     let Ok(Value::Object(meta)) = serde_json::from_str::<Value>(meta_json) else {
@@ -1513,7 +1632,7 @@ fn index_item_metadata(
                     "insert or ignore into item_metadata(item_id, key, value) values(?1,?2,?3)",
                     params![item_id, *key, s.as_str()],
                 )
-                .map_err(|err| EvidenceError::Archive(err.to_string()))?;
+                .map_err(|err| map_sqlite_error(err, "sqlite write"))?;
             }
         }
     }
@@ -1555,7 +1674,7 @@ fn index_provenance_projections(
             "insert or ignore into item_metadata(item_id, key, value) values(?1,?2,?3)",
             params![item_id, key, value],
         )
-        .map_err(|err| EvidenceError::Archive(err.to_string()))?;
+        .map_err(|err| map_sqlite_error(err, "sqlite write"))?;
     }
     Ok(())
 }
@@ -1618,7 +1737,7 @@ values(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
             event_json.as_str(),
         ],
     )
-    .map_err(|err| EvidenceError::Archive(format!("insert provenance event: {err}")))?;
+    .map_err(|err| map_sqlite_error(err, "insert provenance event"))?;
     Ok(())
 }
 
