@@ -67,6 +67,7 @@ struct RuleDef {
     category: String,
     pattern: String,
     flags: u32,
+    is_custom: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -99,73 +100,94 @@ impl Policy {
             .ok_or_else(|| "policy root must be an object".to_string())?;
 
         let mut defaults = Self::default_categories();
-        if let Some(map) = obj.get("defaults").and_then(Value::as_object) {
-            for (cat, val) in map {
-                let s = val
-                    .as_str()
-                    .ok_or_else(|| format!("defaults.{cat} must be a string"))?;
-                defaults.insert(cat.clone(), Action::parse(s, &format!("defaults.{cat}"))?);
+        match obj.get("defaults") {
+            None | Some(Value::Null) => {}
+            Some(Value::Object(map)) => {
+                for (cat, val) in map {
+                    let s = val
+                        .as_str()
+                        .ok_or_else(|| format!("defaults.{cat} must be a string"))?;
+                    defaults.insert(cat.clone(), Action::parse(s, &format!("defaults.{cat}"))?);
+                }
             }
+            Some(_) => return Err("defaults must be an object".to_string()),
         }
 
         let mut rules = BTreeMap::new();
-        if let Some(map) = obj.get("rules").and_then(Value::as_object) {
-            for (rule_id, val) in map {
-                let s = val
-                    .as_str()
-                    .ok_or_else(|| format!("rules.{rule_id} must be a string"))?;
-                rules.insert(
-                    rule_id.clone(),
-                    Action::parse(s, &format!("rules.{rule_id}"))?,
-                );
+        match obj.get("rules") {
+            None | Some(Value::Null) => {}
+            Some(Value::Object(map)) => {
+                for (rule_id, val) in map {
+                    let s = val
+                        .as_str()
+                        .ok_or_else(|| format!("rules.{rule_id} must be a string"))?;
+                    rules.insert(
+                        rule_id.clone(),
+                        Action::parse(s, &format!("rules.{rule_id}"))?,
+                    );
+                }
             }
+            Some(_) => return Err("rules must be an object".to_string()),
         }
 
         let mut custom_rules = Vec::new();
-        if let Some(items) = obj.get("custom_rules").and_then(Value::as_array) {
-            for (idx, item) in items.iter().enumerate() {
-                let map = item
-                    .as_object()
-                    .ok_or_else(|| format!("custom_rules[{idx}] must be an object"))?;
-                let id = map
-                    .get("id")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| format!("custom_rules[{idx}] missing required field 'id'"))?
-                    .to_string();
-                let category = map
-                    .get("category")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| {
-                        format!("custom_rules[{idx}] missing required field 'category'")
-                    })?
-                    .to_string();
-                let pattern = map
-                    .get("pattern")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| format!("custom_rules[{idx}] missing required field 'pattern'"))?
-                    .to_string();
-                let mut flags = 0u32;
-                if let Some(flag_list) = map.get("flags").and_then(Value::as_array) {
-                    for flag in flag_list {
-                        match flag.as_str() {
-                            Some("ignorecase") => flags |= FLAG_IGNORECASE,
-                            Some("multiline") => flags |= FLAG_MULTILINE,
-                            Some("dotall") => flags |= FLAG_DOTALL,
-                            other => {
-                                return Err(format!(
-                                    "custom_rules[{idx}].flags has unsupported flag {other:?}"
-                                ));
+        match obj.get("custom_rules") {
+            None | Some(Value::Null) => {}
+            Some(Value::Array(items)) => {
+                for (idx, item) in items.iter().enumerate() {
+                    let map = item
+                        .as_object()
+                        .ok_or_else(|| format!("custom_rules[{idx}] must be an object"))?;
+                    let id = map
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| format!("custom_rules[{idx}] missing required field 'id'"))?
+                        .to_string();
+                    let category = map
+                        .get("category")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| {
+                            format!("custom_rules[{idx}] missing required field 'category'")
+                        })?
+                        .to_string();
+                    let pattern = map
+                        .get("pattern")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| {
+                            format!("custom_rules[{idx}] missing required field 'pattern'")
+                        })?
+                        .to_string();
+                    let mut flags = 0u32;
+                    match map.get("flags") {
+                        None | Some(Value::Null) => {}
+                        Some(Value::Array(flag_list)) => {
+                            for flag in flag_list {
+                                match flag.as_str() {
+                                    Some("ignorecase") => flags |= FLAG_IGNORECASE,
+                                    Some("multiline") => flags |= FLAG_MULTILINE,
+                                    Some("dotall") => flags |= FLAG_DOTALL,
+                                    other => {
+                                        return Err(format!(
+                                            "custom_rules[{idx}].flags has unsupported flag {other:?}"
+                                        ));
+                                    }
+                                }
                             }
                         }
+                        Some(_) => {
+                            return Err(format!("custom_rules[{idx}].flags must be a list"));
+                        }
                     }
+                    custom_rules.push(RuleDef {
+                        id,
+                        category,
+                        pattern,
+                        flags,
+                        is_custom: true,
+                    });
                 }
-                custom_rules.push(RuleDef {
-                    id,
-                    category,
-                    pattern,
-                    flags,
-                });
             }
+            Some(_) => return Err("custom_rules must be a list".to_string()),
         }
 
         let mut known_hosts = Vec::new();
@@ -237,6 +259,7 @@ impl Policy {
                 category: "infrastructure".to_string(),
                 pattern: format!(r"\b(?:{})\b", escaped.join("|")),
                 flags: 0,
+                is_custom: false,
             });
         }
         let defaults = default_rules(self.allow_agent_coauthors);
@@ -251,6 +274,39 @@ impl Policy {
         }
         out.extend(self.custom_rules.iter().cloned());
         out
+    }
+
+    fn allows_agent_coauthor_email(&self, email: &str, line: &str) -> bool {
+        if !self.allow_agent_coauthors {
+            return false;
+        }
+        let trimmed = line.trim_end_matches(['\r', '\n']).trim_end();
+        let prefix = "co-authored-by:";
+        if trimmed.len() < prefix.len() || !trimmed[..prefix.len()].eq_ignore_ascii_case(prefix) {
+            return false;
+        }
+        let rest = trimmed[prefix.len()..].trim_start();
+        let Some(lt) = rest.find('<') else {
+            return false;
+        };
+        if lt == 0 || !rest.ends_with('>') {
+            return false;
+        }
+        let bracketed = &rest[lt + 1..rest.len() - 1];
+        if !bracketed.eq_ignore_ascii_case(email) {
+            return false;
+        }
+        let lower = bracketed.to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "noreply@anthropic.com" | "codex@openai.com" | "cursoragent@cursor.com"
+        ) {
+            return true;
+        }
+        if let Some(digits) = lower.strip_suffix("@users.noreply.github.com") {
+            return !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit());
+        }
+        false
     }
 }
 
@@ -315,6 +371,7 @@ fn default_rules(allow_agent_coauthors: bool) -> Vec<RuleDef> {
             )
             .into(),
             flags: FLAG_IGNORECASE,
+            is_custom: false,
         },
         RuleDef {
             id: "example-email-reserved".into(),
@@ -327,54 +384,63 @@ fn default_rules(allow_agent_coauthors: bool) -> Vec<RuleDef> {
             )
             .into(),
             flags: FLAG_IGNORECASE,
+            is_custom: false,
         },
         RuleDef {
             id: "ssh-private-target".into(),
             category: "infrastructure".into(),
             pattern: r"\b[\w.-]{1,256}@(?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|127\.\d{1,3}\.\d{1,3}\.\d{1,3})(?::\S{1,4096})?".into(),
             flags: 0,
+            is_custom: false,
         },
         RuleDef {
             id: "private-ipv4".into(),
             category: "infrastructure".into(),
             pattern: r"\b(?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3})\b".into(),
             flags: 0,
+            is_custom: false,
         },
         RuleDef {
             id: "loopback-ipv4".into(),
             category: "infrastructure".into(),
             pattern: r"\b127\.\d{1,3}\.\d{1,3}\.\d{1,3}\b".into(),
             flags: 0,
+            is_custom: false,
         },
         RuleDef {
             id: "localhost-port".into(),
             category: "infrastructure".into(),
             pattern: r"\blocalhost:\d{1,256}\b".into(),
             flags: FLAG_IGNORECASE,
+            is_custom: false,
         },
         RuleDef {
             id: "localhost-bare".into(),
             category: "infrastructure".into(),
             pattern: concat!(r"(?<![\w.-])local", r"host(?![\w.-])").into(),
             flags: FLAG_IGNORECASE,
+            is_custom: false,
         },
         RuleDef {
             id: "port-reference".into(),
             category: "infrastructure".into(),
             pattern: r"\bport\s{1,256}\d{4,5}\b".into(),
             flags: FLAG_IGNORECASE,
+            is_custom: false,
         },
         RuleDef {
             id: "coauthored-by-trailer".into(),
             category: "attribution".into(),
             pattern: coauthor_pattern,
             flags: FLAG_IGNORECASE | FLAG_MULTILINE,
+            is_custom: false,
         },
         RuleDef {
             id: "windows-home-path".into(),
             category: "pii".into(),
             pattern: windows_home_pattern,
             flags: FLAG_IGNORECASE,
+            is_custom: false,
         },
         RuleDef {
             id: "home-path".into(),
@@ -387,6 +453,7 @@ fn default_rules(allow_agent_coauthors: bool) -> Vec<RuleDef> {
             )
             .into(),
             flags: 0,
+            is_custom: false,
         },
         RuleDef {
             id: "root-path".into(),
@@ -398,12 +465,14 @@ fn default_rules(allow_agent_coauthors: bool) -> Vec<RuleDef> {
             )
             .into(),
             flags: 0,
+            is_custom: false,
         },
         RuleDef {
             id: "email".into(),
             category: "pii".into(),
             pattern: r"\b[A-Z0-9._%+-]{1,256}@[A-Z0-9.-]{1,256}\.[A-Z]{2,63}\b(?!:\S)".into(),
             flags: FLAG_IGNORECASE,
+            is_custom: false,
         },
         RuleDef {
             id: "us-phone".into(),
@@ -418,18 +487,21 @@ fn default_rules(allow_agent_coauthors: bool) -> Vec<RuleDef> {
             )
             .into(),
             flags: FLAG_IGNORECASE,
+            is_custom: false,
         },
         RuleDef {
             id: "jwt-token".into(),
             category: "secret".into(),
             pattern: r"\beyJ(?:[A-Za-z0-9_-]{4097}|[A-Za-z0-9_-]{8,4096}\.(?:[A-Za-z0-9_-]{4097}|[A-Za-z0-9_-]{8,4096}\.(?:[A-Za-z0-9_-]{4097}|[A-Za-z0-9_-]{8,4096}\b)))".into(),
             flags: 0,
+            is_custom: false,
         },
         RuleDef {
             id: "bearer-token".into(),
             category: "secret".into(),
             pattern: r"\bBearer\s{1,256}(?:[A-Za-z0-9._~+/=-]{4097}|[A-Za-z0-9_~+/=-][A-Za-z0-9._~+/=-]{18,4094}[A-Za-z0-9_~+/=-](?![A-Za-z0-9_~+/=-]))".into(),
             flags: FLAG_IGNORECASE,
+            is_custom: false,
         },
         RuleDef {
             id: "api-key-assignment".into(),
@@ -447,6 +519,7 @@ fn default_rules(allow_agent_coauthors: bool) -> Vec<RuleDef> {
             )
             .into(),
             flags: FLAG_IGNORECASE,
+            is_custom: false,
         },
         RuleDef {
             id: "bare-token-prefix".into(),
@@ -462,12 +535,14 @@ fn default_rules(allow_agent_coauthors: bool) -> Vec<RuleDef> {
             )
             .into(),
             flags: FLAG_IGNORECASE,
+            is_custom: false,
         },
         RuleDef {
             id: "private-key-block".into(),
             category: "secret".into(),
             pattern: r"-----BEGIN [A-Z ]{0,64}PRIVATE KEY-----".into(),
             flags: 0,
+            is_custom: false,
         },
         RuleDef {
             id: "private-hostname".into(),
@@ -478,6 +553,7 @@ fn default_rules(allow_agent_coauthors: bool) -> Vec<RuleDef> {
             )
             .into(),
             flags: FLAG_IGNORECASE,
+            is_custom: false,
         },
     ]
 }
@@ -527,45 +603,323 @@ struct AllowComments {
     file_wide: BTreeSet<String>,
 }
 
+const LINE_START_COMMENT_PREFIXES: &[&str] = &["<!--", "//", "/*", "--", "#", ";", "*"];
+const TRAILING_COMMENT_PREFIXES: &[&str] = &["//", "/*", "#"];
+
+fn step_quote(
+    text: &str,
+    index: usize,
+    quote: Option<&'static str>,
+    escape: bool,
+) -> (usize, Option<&'static str>, bool) {
+    if index >= text.len() {
+        return (index, quote, false);
+    }
+    let rest = &text[index..];
+    let ch = rest.chars().next().unwrap();
+    let ch_len = ch.len_utf8();
+    if let Some(q) = quote {
+        if escape {
+            return (index + ch_len, Some(q), false);
+        }
+        if ch == '\\' && q.len() == 1 {
+            return (index + ch_len, Some(q), true);
+        }
+        if rest.starts_with(q) {
+            return (index + q.len(), None, false);
+        }
+        return (index + ch_len, Some(q), false);
+    }
+    if rest.starts_with("\"\"\"") {
+        return (index + 3, Some("\"\"\""), false);
+    }
+    if rest.starts_with("'''") {
+        return (index + 3, Some("'''"), false);
+    }
+    match ch {
+        '"' => (index + 1, Some("\""), false),
+        '\'' => (index + 1, Some("'"), false),
+        '`' => (index + 1, Some("`"), false),
+        _ => (index + ch_len, None, false),
+    }
+}
+
+fn is_line_comment_start(text: &str, index: usize) -> bool {
+    let rest = &text[index..];
+    if rest.starts_with("//") || rest.starts_with('#') {
+        return true;
+    }
+    rest.starts_with("--")
+        && (rest.len() == 2 || rest[2..].chars().next().is_some_and(char::is_whitespace))
+}
+
+fn quote_at(line: &str, until: usize, open_quote: Option<&'static str>) -> Option<&'static str> {
+    let mut quote = open_quote;
+    let mut escape = false;
+    let mut index = 0usize;
+    let limit = until.min(line.len());
+    while index < limit {
+        if quote.is_none() && is_line_comment_start(line, index) {
+            break;
+        }
+        if quote.is_none() && line[index..].starts_with("<!--") {
+            if let Some(rel_close) = line[index + 4..].find("-->") {
+                let close_pos = index + 4 + rel_close;
+                if close_pos >= limit {
+                    break;
+                }
+                index = close_pos + 3;
+                continue;
+            }
+            break;
+        }
+        let next = step_quote(line, index, quote, escape);
+        index = next.0;
+        quote = next.1;
+        escape = next.2;
+    }
+    quote
+}
+
+fn is_directive_position(line: &str, match_start: usize, open_quote: Option<&'static str>) -> bool {
+    if quote_at(line, match_start, open_quote).is_some() {
+        return false;
+    }
+    let before = &line[..match_start];
+    if before.trim().is_empty() {
+        return true;
+    }
+    let stripped = before.trim_start();
+    if LINE_START_COMMENT_PREFIXES
+        .iter()
+        .any(|p| stripped.starts_with(p))
+    {
+        return true;
+    }
+    let mut quote = open_quote;
+    let mut escape = false;
+    let mut index = 0usize;
+    while index < match_start {
+        if quote.is_none() {
+            if TRAILING_COMMENT_PREFIXES
+                .iter()
+                .any(|p| line[index..].starts_with(p))
+            {
+                return true;
+            }
+            if line[index..].starts_with("--") {
+                let after = index + 2;
+                if after >= match_start
+                    || line[after..]
+                        .chars()
+                        .next()
+                        .is_some_and(char::is_whitespace)
+                {
+                    return true;
+                }
+            }
+        }
+        let next = step_quote(line, index, quote, escape);
+        index = next.0;
+        quote = next.1;
+        escape = next.2;
+    }
+    false
+}
+
 fn parse_allow_comments(text: &str) -> AllowComments {
     let mut by_line: BTreeMap<usize, BTreeSet<String>> = BTreeMap::new();
     let mut file_wide: BTreeSet<String> = BTreeSet::new();
-    for (idx, line) in text.lines().enumerate() {
+    let mut open_quote: Option<&'static str> = None;
+    for (idx, raw_line) in text.lines().enumerate() {
         let line_no = idx + 1;
-        let lower = line.to_ascii_lowercase();
-        let Some(pos) = lower.find("content-guard:") else {
-            continue;
-        };
-        let rest = &line[pos + "content-guard:".len()..];
-        let rest = rest.split("-->").next().unwrap_or(rest).trim();
-        let tokens: Vec<&str> = rest.split_whitespace().collect();
-        if tokens.len() >= 2 && tokens[0].eq_ignore_ascii_case("allow") {
-            let rule_id = tokens[1].to_string();
-            if tokens
-                .get(2)
-                .is_some_and(|tok| tok.eq_ignore_ascii_case("file"))
-            {
-                file_wide.insert(rule_id);
-            } else {
-                by_line.entry(line_no).or_default().insert(rule_id);
+        let body = raw_line.trim_end_matches(['\r', '\n']);
+        let lower = body.to_ascii_lowercase();
+        let mut search_from = 0usize;
+        while let Some(rel) = lower[search_from..].find("content-guard:") {
+            let pos = search_from + rel;
+            let after_marker = pos + "content-guard:".len();
+            search_from = after_marker;
+            let rest = &body[after_marker..];
+            let rest = rest.split("-->").next().unwrap_or(rest).trim();
+            let tokens: Vec<&str> = rest.split_whitespace().collect();
+            if tokens.len() >= 2 && tokens[0].eq_ignore_ascii_case("allow") {
+                let token = tokens[1].to_string();
+                let is_file = tokens
+                    .get(2)
+                    .is_some_and(|tok| tok.eq_ignore_ascii_case("file"));
+                if is_file {
+                    if quote_at(body, pos, open_quote).is_none()
+                        && is_directive_position(body, pos, open_quote)
+                    {
+                        file_wide.insert(token);
+                    }
+                } else {
+                    by_line.entry(line_no).or_default().insert(token);
+                }
             }
         }
+        open_quote = quote_at(body, body.len(), open_quote);
     }
     AllowComments { by_line, file_wide }
 }
 
 impl AllowComments {
-    fn allows(&self, line_no: usize, rule_id: &str) -> bool {
-        if self.file_wide.contains(rule_id) || self.file_wide.contains("*") {
+    fn allows(&self, line_no: usize, rule_id: &str, category: &str) -> bool {
+        let qualified = format!("{category}/{rule_id}");
+        let matches_set = |set: &BTreeSet<String>| {
+            set.contains("all")
+                || set.contains("*")
+                || set.contains(rule_id)
+                || set.contains(&qualified)
+        };
+        if matches_set(&self.file_wide) {
             return true;
         }
-        let check_line = |ln: usize| {
-            self.by_line
-                .get(&ln)
-                .is_some_and(|set| set.contains(rule_id) || set.contains("*"))
-        };
+        let check_line = |ln: usize| self.by_line.get(&ln).is_some_and(matches_set);
         check_line(line_no) || (line_no > 1 && check_line(line_no - 1))
     }
+}
+
+fn line_slice(text: &str, start: usize, end: usize) -> (usize, &str) {
+    let line_start = text[..start].rfind('\n').map_or(0, |nl| nl + 1);
+    let line_end = text[end..].find('\n').map_or(text.len(), |rel| end + rel);
+    (line_start, &text[line_start..line_end])
+}
+
+fn allowed_by_superstring_value(
+    allow_values: &BTreeSet<String>,
+    matched: &str,
+    line_text: &str,
+    line_start: usize,
+    start: usize,
+    end: usize,
+) -> bool {
+    for value in allow_values {
+        if !value.contains(matched) {
+            continue;
+        }
+        let mut search_from = 0usize;
+        while let Some(rel) = line_text[search_from..].find(value.as_str()) {
+            let idx = search_from + rel;
+            let value_start = line_start + idx;
+            if value_start <= start && end <= value_start + value.len() {
+                return true;
+            }
+            search_from = idx + 1;
+            while search_from < line_text.len() && !line_text.is_char_boundary(search_from) {
+                search_from += 1;
+            }
+        }
+    }
+    false
+}
+
+fn has_word(text: &str, keywords: &[&str]) -> bool {
+    text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .any(|word| keywords.contains(&word))
+}
+
+fn is_hostname_config_key(before: &str) -> bool {
+    let trimmed = before.trim();
+    let trimmed = trimmed.strip_prefix("- ").unwrap_or(trimmed).trim();
+    let key_part = if let Some(s) = trimmed.strip_suffix(':') {
+        s.trim_end()
+    } else if let Some(s) = trimmed.strip_suffix('=') {
+        s.trim_end()
+    } else {
+        return false;
+    };
+    let last_word = key_part
+        .split_whitespace()
+        .last()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    [
+        "host", "hostname", "server", "endpoint", "domain", "url", "address",
+    ]
+    .iter()
+    .any(|suffix| {
+        last_word == *suffix
+            || last_word.ends_with(&format!("_{suffix}"))
+            || last_word.ends_with(&format!("-{suffix}"))
+    })
+}
+
+fn hostname_context(text: &str, start: usize, end: usize) -> bool {
+    let (line_start, line) = line_slice(text, start, end);
+    let col = start - line_start;
+    let before = &line[..col];
+    let after = &line[end - line_start..];
+    if let Some(scheme_pos) = before.rfind("://") {
+        let after_scheme = &before[scheme_pos + 3..];
+        if !after_scheme.chars().any(char::is_whitespace) {
+            return true;
+        }
+    }
+    if before.trim_end().ends_with('[') || before.trim_end().ends_with('{') {
+        return false;
+    }
+    if quote_at(line, col, None).is_some() {
+        return true;
+    }
+    if has_word(
+        before,
+        &["return", "if", "const", "let", "var", "assert", "import"],
+    ) {
+        return false;
+    }
+    if before.trim_end().ends_with('(') {
+        return false;
+    }
+    let after_trimmed = after.trim_start();
+    if after_trimmed.starts_with('=') || after_trimmed.starts_with('?') {
+        return false;
+    }
+    if is_hostname_config_key(before) {
+        return true;
+    }
+    if before
+        .chars()
+        .any(|c| matches!(c, '(' | ')' | '{' | '}' | '[' | ']' | ';' | '='))
+    {
+        return false;
+    }
+    if after_trimmed.starts_with([',', ')', '}', ']', ';']) {
+        return false;
+    }
+    let before_prose = before.ends_with(char::is_whitespace)
+        && before
+            .trim_end()
+            .chars()
+            .rev()
+            .take(2)
+            .filter(|c| c.is_ascii_alphabetic())
+            .count()
+            == 2;
+    let after_prose = after.starts_with(char::is_whitespace)
+        && after_trimmed
+            .chars()
+            .take(2)
+            .filter(|c| c.is_ascii_alphabetic())
+            .count()
+            == 2;
+    before_prose || after_prose
+}
+
+fn ascii_escape_pattern(pattern: &str) -> String {
+    if pattern.is_ascii() {
+        return pattern.to_string();
+    }
+    let mut out = String::with_capacity(pattern.len() + 16);
+    for ch in pattern.chars() {
+        if ch.is_ascii() {
+            out.push(ch);
+        } else {
+            out.push_str(&format!("\\x{{{:X}}}", ch as u32));
+        }
+    }
+    out
 }
 
 struct Finding {
@@ -618,14 +972,14 @@ fn resolve_policy(
     if repo_candidate.is_file() {
         return Ok(PolicySource::File(repo_candidate));
     }
+    if let Some(json) = embedded_policy_json(safe) {
+        return Ok(PolicySource::Embedded(json));
+    }
     if let Some(dir) = scanner_dir {
         let external_candidate = dir.join("policies").join(format!("{safe}.json"));
         if external_candidate.is_file() {
             return Ok(PolicySource::File(external_candidate));
         }
-    }
-    if let Some(json) = embedded_policy_json(safe) {
-        return Ok(PolicySource::Embedded(json));
     }
     Err((3, format!("policy not found: {}", repo_candidate.display())))
 }
@@ -761,7 +1115,9 @@ pub fn guard_handoff_path(scan_path: &Path, target: &Path, policy: &str) -> Guar
     let mut findings: Vec<Finding> = Vec::new();
 
     for rule in loaded_policy.all_rules() {
-        let compiled = match brigade_guard::compile(&rule.pattern, rule.flags, utf) {
+        let ascii_pattern = ascii_escape_pattern(&rule.pattern);
+        let rule_utf = utf || !rule.pattern.is_ascii();
+        let compiled = match brigade_guard::compile(&ascii_pattern, rule.flags, rule_utf) {
             Ok(re) => re,
             Err(_) => {
                 return GuardItem {
@@ -796,18 +1152,37 @@ pub fn guard_handoff_path(scan_path: &Path, target: &Path, policy: &str) -> Guar
             if start == end {
                 continue;
             }
+            let matched = &text[start..end];
+            let (line_start, line_text) = line_slice(&text, start, end);
+            if rule.id == "email" && loaded_policy.allows_agent_coauthor_email(matched, line_text) {
+                continue;
+            }
+            if rule.id == "private-hostname"
+                && !rule.is_custom
+                && !hostname_context(&text, start, end)
+            {
+                continue;
+            }
             if claimed.iter().any(|&(cs, ce)| start < ce && cs < end) {
                 continue;
             }
             claimed.push((start, end));
-            let matched = &text[start..end];
             let (line, column) = line_col(&text, start);
-            let action =
-                if loaded_policy.allow_values.contains(matched) || allows.allows(line, &rule.id) {
-                    Action::Allow
-                } else {
-                    loaded_policy.action_for(&rule)
-                };
+            let allowed = allows.allows(line, &rule.id, &rule.category)
+                || loaded_policy.allow_values.contains(matched)
+                || allowed_by_superstring_value(
+                    &loaded_policy.allow_values,
+                    matched,
+                    line_text,
+                    line_start,
+                    start,
+                    end,
+                );
+            let action = if allowed {
+                Action::Allow
+            } else {
+                loaded_policy.action_for(&rule)
+            };
             findings.push(Finding {
                 rule_id: rule.id.clone(),
                 category: rule.category.clone(),
@@ -855,5 +1230,115 @@ pub fn guard_handoff_path(scan_path: &Path, target: &Path, policy: &str) -> Guar
         .to_string(),
         stdout_summary: short_text(&report, 320),
         stderr_summary: String::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn quoted_file_allow_marker_is_ignored_but_directive_works() {
+        let quoted =
+            "Example: \"<!-- content-guard: allow private-ipv4 file -->\"\nHost: 10.1.2.3\n";
+        let allows = parse_allow_comments(quoted);
+        assert!(!allows.allows(2, "private-ipv4", "infrastructure"));
+
+        let directive =
+            "<!-- content-guard: allow infrastructure/private-ipv4 file -->\nHost: 10.1.2.3\n";
+        let allows_dir = parse_allow_comments(directive);
+        assert!(allows_dir.allows(2, "private-ipv4", "infrastructure"));
+
+        let all_marker = "<!-- content-guard: allow all -->\nHost: 10.1.2.3\n";
+        let allows_all = parse_allow_comments(all_marker);
+        assert!(allows_all.allows(2, "private-ipv4", "infrastructure"));
+    }
+
+    #[test]
+    fn malformed_policy_sections_fail_closed() {
+        assert!(Policy::from_json_str(r#"{"defaults": "block"}"#).is_err());
+        assert!(Policy::from_json_str(r#"{"rules": ["private-ipv4"]}"#).is_err());
+        assert!(Policy::from_json_str(r#"{"custom_rules": {"id": "x"}}"#).is_err());
+        assert!(
+            Policy::from_json_str(
+                r#"{"custom_rules": [{"id": "x", "category": "secret", "pattern": "foo", "flags": "ignorecase"}]}"#
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn approved_agent_coauthor_trailer_is_allowed_under_in_house_repo() {
+        let tmp = TempDir::new().unwrap();
+        let file = tmp.path().join("handoff.md");
+        std::fs::write(
+            &file,
+            "Summary line.\n\nCo-authored-by: Claude <noreply@anthropic.com>\n",
+        )
+        .unwrap();
+        let item = guard_handoff_path(&file, tmp.path(), "in-house-repo");
+        assert_eq!(
+            item.exit_code, 0,
+            "detail={} stdout={}",
+            item.detail, item.stdout_summary
+        );
+        assert_eq!(item.status, "ok");
+    }
+
+    #[test]
+    fn code_expression_is_not_blocked_as_private_hostname() {
+        let tmp = TempDir::new().unwrap();
+        let file = tmp.path().join("code.md");
+        std::fs::write(&file, "```python\nif args.local:\n    return True\n```\n").unwrap();
+        let item = guard_handoff_path(&file, tmp.path(), "public-repo");
+        assert_eq!(item.exit_code, 0, "stdout={}", item.stdout_summary);
+    }
+
+    #[test]
+    fn superstring_allow_value_and_unicode_custom_rule_work() {
+        let tmp = TempDir::new().unwrap();
+        let sample_path = concat!("/", "home", "/demo/public-docs");
+        let pol_path = tmp.path().join("custom.json");
+        std::fs::write(
+            &pol_path,
+            serde_json::to_string(&json!({
+                "defaults": {"pii": "block", "secret": "block"},
+                "allow_values": [format!("{sample_path}/extra")],
+                "custom_rules": [{
+                    "id": "unicode-secret",
+                    "category": "secret",
+                    "pattern": "café-[0-9]+"
+                }]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let allowed_file = tmp.path().join("allowed.md");
+        std::fs::write(
+            &allowed_file,
+            format!("See {sample_path}/extra for details.\n"),
+        )
+        .unwrap();
+        let ok_item = guard_handoff_path(&allowed_file, tmp.path(), pol_path.to_str().unwrap());
+        assert_eq!(ok_item.exit_code, 0, "stdout={}", ok_item.stdout_summary);
+
+        let unicode_file = tmp.path().join("unicode.md");
+        std::fs::write(&unicode_file, "Token: café-42\n").unwrap();
+        let blocked_item =
+            guard_handoff_path(&unicode_file, tmp.path(), pol_path.to_str().unwrap());
+        assert_eq!(blocked_item.exit_code, 1);
+        assert_eq!(blocked_item.status, "blocked");
+    }
+
+    #[test]
+    fn bundled_policy_takes_precedence_over_external_scanner_dir() {
+        let tmp = TempDir::new().unwrap();
+        let ext = tmp.path().join("ext");
+        std::fs::create_dir_all(ext.join("policies")).unwrap();
+        std::fs::write(ext.join("policies/public-repo.json"), r#"{"defaults": {}}"#).unwrap();
+        let resolved = resolve_policy(tmp.path(), Some(&ext), "public-repo").unwrap();
+        assert!(matches!(resolved, PolicySource::Embedded(_)));
     }
 }
