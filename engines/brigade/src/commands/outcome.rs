@@ -1016,6 +1016,45 @@ fn signal_from_status(source: &str, status: &str) -> i64 {
     }
 }
 
+fn canonical_verify_receipt_path(
+    root: &Path,
+    initial_path: &Path,
+    initial_payload: &Map<String, SerdeValue>,
+) -> PathBuf {
+    let verify_root = root.join(".brigade").join("work").join("verify-runs");
+    let mut current_path = initial_path.to_path_buf();
+    let mut current_payload = initial_payload.clone();
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    loop {
+        let Some(reused) = current_payload
+            .get("reused_from")
+            .and_then(SerdeValue::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return current_path;
+        };
+        if !seen.insert(reused.to_string()) || safe_receipt_id(reused, "reused_from").is_err() {
+            return current_path;
+        }
+        let next_path = verify_root.join(reused).join("receipt.json");
+        let Ok(raw) = fs::read_to_string(&next_path) else {
+            return next_path;
+        };
+        let Ok(SerdeValue::Object(next_payload)) = serde_json::from_str::<SerdeValue>(&raw) else {
+            return next_path;
+        };
+        current_path = next_path;
+        current_payload = next_payload;
+    }
+}
+
+fn format_evidence_ref(root: &Path, path: &Path) -> String {
+    path.strip_prefix(root)
+        .map(|rel| rel.to_string_lossy().replace('\\', "/"))
+        .unwrap_or_else(|_| path.display().to_string())
+}
+
 fn run_capture(args: &OutcomeCaptureArgs) -> CommandOutcome {
     if args.artifact_id == "auto" {
         return CommandOutcome::not_ported("outcome capture auto");
@@ -1165,28 +1204,21 @@ fn run_capture(args: &OutcomeCaptureArgs) -> CommandOutcome {
     } else {
         signal_from_status(source, status)
     };
-    let receipt_id = payload
-        .get("run_id")
-        .and_then(SerdeValue::as_str)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .or_else(|| {
-            receipt_path
-                .parent()
-                .and_then(|p| p.file_name())
-                .map(|n| n.to_string_lossy().into_owned())
-        })
-        .unwrap_or_else(|| "unknown".to_string());
     let task_id = args
         .task_id
         .clone()
         .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| receipt_id.clone());
+        .unwrap_or_default();
 
-    let evidence_ref = receipt_path
-        .strip_prefix(root)
-        .map(|rel| rel.to_string_lossy().replace('\\', "/"))
-        .unwrap_or_else(|_| receipt_path.display().to_string());
+    let own_ref = format_evidence_ref(root, &receipt_path);
+    let (evidence_ref, reused_evidence_ref) = if source == "verify" {
+        let canonical_path = canonical_verify_receipt_path(root, &receipt_path, payload);
+        let canonical_ref = format_evidence_ref(root, &canonical_path);
+        let reused = (own_ref != canonical_ref).then_some(own_ref);
+        (canonical_ref, reused)
+    } else {
+        (own_ref, None)
+    };
 
     let artifact_file = resolve_artifact_file(root, args.kind, &args.artifact_id);
     let mut warnings = Vec::new();
@@ -1212,6 +1244,7 @@ fn run_capture(args: &OutcomeCaptureArgs) -> CommandOutcome {
         signal_value,
         source: source.to_string(),
         evidence_ref,
+        reused_evidence_ref,
         content_fingerprint,
         attribution_source: AttributionSource::CallerTyped,
         ..OutcomeRecord::default()
