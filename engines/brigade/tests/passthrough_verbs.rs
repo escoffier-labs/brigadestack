@@ -419,7 +419,29 @@ fn guard_scan_and_check_run_in_process_engine_on_fixtures() {
         .expect("run guard scan --no-allow-comments");
     assert_eq!(strict.status.code(), Some(1));
 
-    // 6. Directory scan walks markdown files.
+    // 6. Directory scan walks markdown files (including symlinked `.md` regular files).
+    #[cfg(unix)]
+    {
+        let symlink_target = TempDir::new().unwrap();
+        let linked_src = symlink_target.path().join("external.md");
+        std::fs::write(&linked_src, format!("Linked host: {ip}\n")).unwrap();
+        let link_dir = TempDir::new().unwrap();
+        std::os::unix::fs::symlink(&linked_src, link_dir.path().join("linked.md")).unwrap();
+        let link_out = brigade_cmd()
+            .args([
+                "guard",
+                "scan",
+                link_dir.path().to_str().unwrap(),
+                "--json",
+            ])
+            .output()
+            .expect("run guard scan dir with symlink");
+        assert_eq!(link_out.status.code(), Some(1));
+        let link_payload: serde_json::Value = serde_json::from_str(&stdout(&link_out)).unwrap();
+        assert_eq!(link_payload["files_scanned"], 1);
+        assert_eq!(link_payload["blocked"], true);
+    }
+
     let dir_out = brigade_cmd()
         .args(["guard", "scan", tmp.path().to_str().unwrap(), "--json"])
         .output()

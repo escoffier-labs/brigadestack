@@ -249,7 +249,9 @@ fn collect_markdown_files(dir: &Path, out: &mut Vec<PathBuf>) -> std::io::Result
                 continue;
             }
             collect_markdown_files(&path, out)?;
-        } else if file_type.is_file() && path.extension().and_then(|e| e.to_str()) == Some("md") {
+        } else if (file_type.is_file() || (file_type.is_symlink() && path.is_file()))
+            && path.extension().and_then(|e| e.to_str()) == Some("md")
+        {
             out.push(path);
         }
     }
