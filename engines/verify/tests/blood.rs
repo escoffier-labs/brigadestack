@@ -1283,4 +1283,53 @@ fn helium_findings_3_4_6_7_8_10_runner_hardening_and_cli_parity() {
         .unwrap();
     assert!(!same_fail.status.success());
     assert!(same_file.exists());
+
+    // Helium re-review regressions:
+    // 1. Multibyte UTF-8 directly after `\` (`\€`, `\🦀`, `\é`) neither panics nor corrupts.
+    let mb_direct = brigade_verify_engine::discover_blood_tests_in_str(
+        "src/utf8_direct_tests.blood",
+        "namespace probe.utf8d;\nlet a = \"\\€\";\nlet b = \"\\🦀\";\ntest \"caf\\é \\€\" { assert(true); }\n",
+    );
+    assert_eq!(mb_direct.len(), 1);
+    assert_eq!(mb_direct[0].qualified_name, "probe.utf8d.caf\\é \\€");
+
+    // 2. Three duplicate choices with repeated `choice.id` still disambiguate uniquely and evaluate to Fail.
+    let mut dup3 = parse_blood_test_json(FIXTURE_PASS, "pass").unwrap();
+    let mut c2 = dup3.choices[0].clone();
+    c2.id = Some("same-id".to_string());
+    let mut c3 = dup3.choices[0].clone();
+    c3.id = Some("same-id".to_string());
+    c3.observation.as_mut().unwrap().stop = "Failed".to_string();
+    dup3.choices.push(c2);
+    dup3.choices.push(c3);
+    dup3.picked = 3;
+    let dup3_conv = blood_report_to_jsonl(&dup3, &BloodEventOptions::default()).unwrap();
+    let unique_ids: std::collections::BTreeSet<&String> =
+        dup3_conv.emitted_nodeids.iter().collect();
+    assert_eq!(unique_ids.len(), 3);
+    assert_eq!(
+        evaluate(&skip_plan, &dup3_conv.batch).verdict,
+        VerdictKind::Fail
+    );
+
+    // 3. `timeout_s = u64::MAX` fails validation BEFORE deleting `--events-out` or returning on an empty plan.
+    let keep_max = bin_dir.path().join("keep_max.jsonl");
+    fs::write(&keep_max, "keep\n").unwrap();
+    let mut max_opts = BloodRunOptions::new(repo.path().to_path_buf());
+    max_opts.timeout_s = u64::MAX;
+    max_opts.events_out = Some(keep_max.clone());
+    max_opts.plan = Some(Plan {
+        changed_files: Vec::new(),
+        selected: Vec::new(),
+        source_counts: BTreeMap::new(),
+    });
+    assert!(run_blood_tests(&max_opts).is_err());
+    assert!(keep_max.exists());
+
+    // 4. Skipped-counter synthetic error uses `"reason"` consistently.
+    assert!(
+        skip_conv
+            .jsonl
+            .contains("\"reason\":\"blood test counter skipped=2")
+    );
 }

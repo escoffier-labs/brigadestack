@@ -363,13 +363,14 @@ fn decode_blood_escape(source: &str, i: &mut usize, line: &mut usize, out: &mut 
             out.push('u');
             *i += 2;
         }
-        other => {
-            if other == b'\n' {
+        _ => {
+            let ch = source[*i + 1..].chars().next().unwrap_or('\u{FFFD}');
+            if ch == '\n' {
                 *line += 1;
             }
             out.push('\\');
-            out.push(other as char);
-            *i += 2;
+            out.push(ch);
+            *i += 1 + ch.len_utf8();
         }
     }
 }
@@ -1473,6 +1474,7 @@ pub fn blood_report_to_jsonl(
     let mut start_records: Vec<Value> = Vec::new();
     let mut choice_has_refusal: BTreeSet<String> = BTreeSet::new();
     let mut seen_nodeid_counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut emitted_choice_nodeids: BTreeSet<String> = BTreeSet::new();
     let mut emitted_fail: u64 = 0;
     let mut emitted_error: u64 = 0;
     let mut emitted_skip: u64 = 0;
@@ -1490,8 +1492,8 @@ pub fn blood_report_to_jsonl(
             .entry(base_nodeid.clone())
             .and_modify(|c| *c += 1)
             .or_insert(1);
-        let nodeid = if *count == 1 {
-            base_nodeid
+        let mut nodeid = if *count == 1 {
+            base_nodeid.clone()
         } else {
             gaps.insert(format!("duplicate_blood_choice_nodeid:{base_nodeid}"));
             let suffix = choice.id.as_deref().unwrap_or("").trim();
@@ -1501,6 +1503,18 @@ pub fn blood_report_to_jsonl(
                 format!("{base_nodeid}#{suffix}")
             }
         };
+        if !emitted_choice_nodeids.insert(nodeid.clone()) {
+            gaps.insert(format!("duplicate_blood_choice_nodeid:{base_nodeid}"));
+            let mut n = *count;
+            loop {
+                let candidate = format!("{base_nodeid}#dup{n}");
+                if emitted_choice_nodeids.insert(candidate.clone()) {
+                    nodeid = candidate;
+                    break;
+                }
+                n += 1;
+            }
+        }
         let touched: Vec<String> = match resolved_file {
             Some(ref file) if validate_repo_path(file).is_ok() => vec![file.clone()],
             _ => Vec::new(),
@@ -1740,7 +1754,7 @@ pub fn blood_report_to_jsonl(
         ev.insert("duration_s".into(), json!(0.0));
         ev.insert("retry".into(), json!(0));
         ev.insert(
-            "message".into(),
+            "reason".into(),
             Value::String(format!(
                 "blood test counter skipped={} exceeded emitted skip events ({})",
                 report.skipped, emitted_skip
@@ -2073,6 +2087,9 @@ pub fn run_blood_tests(options: &BloodRunOptions) -> Result<BloodRunReport> {
         ensure_blood_target_within_root(&canonical_root, rel)?;
     }
     let timeout = Duration::from_secs(options.timeout_s);
+    Instant::now()
+        .checked_add(timeout)
+        .with_context(|| format!("timeout_s {} is too large", options.timeout_s))?;
 
     let discovery = discover_blood_tests(&canonical_root)?;
 
@@ -2107,6 +2124,12 @@ pub fn run_blood_tests(options: &BloodRunOptions) -> Result<BloodRunReport> {
     // Build scrubbed environment with disposable scratch dir as HOME/TMPDIR.
     let mut env_spec = options.env_spec.clone();
     env_spec.scratch_dir = Some(scratch.path().to_path_buf());
+    if let Some(bin_dir) = blood_bin.parent().filter(|p| !p.as_os_str().is_empty()) {
+        let dir_buf = bin_dir.to_path_buf();
+        if !env_spec.path_entries.iter().any(|p| p == &dir_buf) {
+            env_spec.path_entries.push(dir_buf);
+        }
+    }
     let scrubbed: ScrubbedEnv = build_scrubbed_env(&env_spec, &options.caller_env);
     let env_fingerprint = scrubbed.digest.clone();
     let mut child_env = scrubbed.vars.clone();
@@ -2115,19 +2138,6 @@ pub fn run_blood_tests(options: &BloodRunOptions) -> Result<BloodRunReport> {
     child_env.insert("BLOOD_TEST_TIMEOUT_MS".to_string(), timeout_ms.to_string());
     if let Some(cc) = &blood_cc {
         child_env.insert("BLOOD_CC".to_string(), cc.to_string_lossy().to_string());
-    }
-    if let Some(bin_dir) = blood_bin.parent().filter(|p| !p.as_os_str().is_empty()) {
-        let dir_str = bin_dir.to_string_lossy();
-        let sep = if cfg!(windows) { ";" } else { ":" };
-        let existing = child_env.get("PATH").cloned().unwrap_or_default();
-        if !existing.split(sep).any(|seg| seg == dir_str.as_ref()) {
-            let updated = if existing.is_empty() {
-                dir_str.into_owned()
-            } else {
-                format!("{existing}{sep}{dir_str}")
-            };
-            child_env.insert("PATH".to_string(), updated);
-        }
     }
 
     let mut command = Command::new(&argv[0]);
