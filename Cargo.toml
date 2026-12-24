@@ -4,7 +4,5 @@
 [workspace]
 resolver = "3"
 # The glob takes every direct child of `engines/`, so a new crate needs no
-# edit here. Cargo does not skip a matched directory that has no `Cargo.toml`,
-# so non-Rust engines are listed in `exclude`.
+# edit here.
 members = ["engines/*"]
-exclude = ["engines/evidence-ledger"]

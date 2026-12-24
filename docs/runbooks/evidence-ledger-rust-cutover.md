@@ -1,14 +1,16 @@
-# Evidence-Ledger Rust Cutover Runbook (Pre-Alpha / Rehearsal)
+# Evidence-Ledger Rust Cutover Runbook
 
-> **Status: in progress (pre-alpha).** The Go engine in `engines/evidence-ledger`
-> is **not** retired yet, and no live host archive has been moved or modified.
-> Use this runbook to rehearse parity non-destructively against a backup copy
-> before S2-S5 complete.
+> **Status: S5 cutover complete.** The Rust engine in `engines/evidence`
+> (`brigade-evidence`, `brigade-evidence-gitlog`, `sessionfind`) is now
+> authoritative in CI and release publishing, and the former Go
+> `engines/evidence-ledger` tree has been retired and deleted. Keep this
+> runbook for operator backup/rollback procedures and legacy archive path
+> reference.
 
 ## 1. Option C Migration Summary and Slice Status
 
-BrigadeStack is migrating the evidence archive engine from Go
-(`engines/evidence-ledger`) to Rust (`engines/evidence`, binary
+BrigadeStack migrated the evidence archive engine from Go
+(`engines/evidence-ledger`, retired) to Rust (`engines/evidence`, binary
 `brigade-evidence`) under **Option C**:
 
 - Keep SQLite **schema v5** and **FTS5** (`item_fts`) unchanged so existing
@@ -22,13 +24,13 @@ BrigadeStack is migrating the evidence archive engine from Go
 
 | Slice | Status | Scope |
 | --- | --- | --- |
-| **S0** | Merged on `main` | `engines/evidence` crate scaffold and workspace/CI registration. |
-| **S1** | Merged on `main` | Read-only SQLite schema v5 + FTS5 query core and CLI (`status`, `search`, `show`, `explain`, `stats`, `sql`, `version`) with 37/37 golden parity cases. |
-| **S2** | Active (PR #3704) | `adapter.v1` validation and import write core in Rust. |
-| **Cutover rehearsal + gitlog emitter** | This slice | Non-destructive host cutover rehearsal script, this runbook, and standalone `brigade-evidence-gitlog` binary. |
-| **S3** | Remaining | Trust-label mutations, untrusted-context boundary, and evidence bundle export. |
-| **S4** | In progress (S4b landed) | Retention, compaction, and archive maintenance (remaining); Python crawl-plan and care-job wiring (S4b, landed). |
-| **S5** | Remaining | Live host cutover, Go engine retirement, and legacy crawler removal. |
+| **S0** | Done | `engines/evidence` crate scaffold and workspace/CI registration. |
+| **S1** | Done | Read-only SQLite schema v5 + FTS5 query core and CLI (`status`, `search`, `show`, `explain`, `stats`, `sql`, `version`) with 37/37 golden parity cases. |
+| **S2** | Done | `adapter.v1` validation and import write core in Rust. |
+| **Cutover rehearsal + gitlog emitter** | Done | Non-destructive host cutover rehearsal script, this runbook, and standalone `brigade-evidence-gitlog` binary. |
+| **S3** | Done | Trust-label mutations (`trust review`), untrusted-context boundary, `evidence` bundles, `mcp` stdio server, and `doctor`. |
+| **S4a / S4b** | Done | Retention, compaction, and archive maintenance (S4a); Python crawl-plan and care-job wiring (S4b). |
+| **S5** | Done | `sessions list`/`sessions search` + `sessionfind` Rust shim, release/CI cutover to Rust, and Go engine retirement. |
 
 ## 2. Non-Destructive Host Cutover Rehearsal
 

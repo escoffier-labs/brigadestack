@@ -30,6 +30,7 @@ use crate::query::{
     parse_code_reference, partial_stats_on_timeout, search, show_item,
 };
 use crate::security::hex_decode;
+use crate::sessions::{SessionFilters, SessionResult, list_sessions_until, search_sessions};
 use crate::sql_cmd::{execute_read_only_sql, write_csv};
 use crate::trust::{
     TrustReviewOpts, backfill_provenance, inspect_stored_item_injection_status,
@@ -60,12 +61,12 @@ pub const PORTED_COMMANDS: &[&str] = &[
     "compact",
     "prune",
     "migrate",
+    "sessions",
     "version",
 ];
 
 pub const UNPORTED_COMMANDS: &[&str] = &[
-    "sources", "scans", "sessions", "serve", "watch", "schedule", "crawl", "adapter", "fork",
-    "diff",
+    "sources", "scans", "serve", "watch", "schedule", "crawl", "adapter", "fork", "diff",
 ];
 
 pub const UNPORTED_IMPORT_SUBCOMMANDS: &[&str] = &[
@@ -168,7 +169,7 @@ fn wants_help(args: &[String]) -> bool {
 fn write_usage<W: Write>(out: &mut W) {
     let _ = writeln!(
         out,
-        "{COMPONENT_NAME} version | init | import | status | search | show | explain | stats | sql | evidence | mcp | doctor | trust | export | relations | compact | prune | migrate"
+        "{COMPONENT_NAME} version | init | import | status | search | show | explain | stats | sql | sessions | evidence | mcp | doctor | trust | export | relations | compact | prune | migrate"
     );
 }
 
@@ -243,6 +244,18 @@ fn write_command_help<W: Write>(out: &mut W, cmd: &str) {
             "prune imports|scans|policy ...".to_string(),
             "Prune old imports, missing source scans, or retention-policy operational noise.",
         ),
+        "sessions" => (
+            "sessions list|search ...".to_string(),
+            "List or search archived agent sessions and conversations.",
+        ),
+        "sessions list" => (
+            "sessions list [--source KIND] [--project NAME] [--model NAME] [--limit N] [--json] [--budget 25s]".to_string(),
+            "List archived agent sessions and conversations.",
+        ),
+        "sessions search" => (
+            "sessions search <query> [--source KIND] [--project NAME] [--model NAME] [--limit N] [--json]".to_string(),
+            "Search archived agent sessions and conversations.",
+        ),
         _ => (cmd.to_string(), ""),
     };
     let _ = writeln!(out, "usage: {COMPONENT_NAME} {usage}");
@@ -282,10 +295,7 @@ pub fn run<WOut: Write, WErr: Write>(args: &[String], out: &mut WOut, errw: &mut
     let rest_args = &args[1..];
 
     if UNPORTED_COMMANDS.contains(&cmd) {
-        let _ = writeln!(
-            errw,
-            "not ported in Rust S4a: {cmd} (use Go engines/evidence-ledger until cutover)"
-        );
+        let _ = writeln!(errw, "not ported in Rust: {cmd}");
         return EXIT_NOT_PORTED;
     }
 
@@ -293,8 +303,10 @@ pub fn run<WOut: Write, WErr: Write>(args: &[String], out: &mut WOut, errw: &mut
         return fatalf(errw, format!("unknown command: {cmd}"));
     }
 
-    if !matches!(cmd, "import" | "doctor" | "evidence" | "trust" | "migrate")
-        && wants_help(rest_args)
+    if !matches!(
+        cmd,
+        "import" | "doctor" | "evidence" | "trust" | "migrate" | "sessions"
+    ) && wants_help(rest_args)
     {
         write_command_help(out, cmd);
         return EXIT_OK;
@@ -313,6 +325,7 @@ pub fn run<WOut: Write, WErr: Write>(args: &[String], out: &mut WOut, errw: &mut
         "explain" => cmd_explain(rest_args, out, errw),
         "stats" => cmd_stats(rest_args, out, errw),
         "sql" => cmd_sql(rest_args, out, errw),
+        "sessions" => cmd_sessions(rest_args, out, errw),
         "evidence" => cmd_evidence(rest_args, out, errw),
         "mcp" => cmd_mcp(rest_args, out, errw),
         "doctor" => cmd_doctor(rest_args, out, errw),
@@ -382,10 +395,7 @@ fn cmd_import<WOut: Write, WErr: Write>(args: &[String], out: &mut WOut, errw: &
         return cmd_import_adapter(sub_args, out, errw);
     }
     if UNPORTED_IMPORT_SUBCOMMANDS.contains(&subcmd) {
-        let _ = writeln!(
-            errw,
-            "not ported in Rust S4a: import {subcmd} (use Go engines/evidence-ledger until cutover)"
-        );
+        let _ = writeln!(errw, "not ported in Rust: import {subcmd}");
         return EXIT_NOT_PORTED;
     }
     fatalf(
@@ -1745,6 +1755,205 @@ fn cmd_migrate_codex_arguments<WOut: Write, WErr: Write>(
     EXIT_OK
 }
 
+fn write_sessions<W: Write>(rows: &[SessionResult], out: &mut W) {
+    for row in rows {
+        let _ = writeln!(
+            out,
+            "{} {} items={} matches={} last={} path={}",
+            row.source_kind,
+            row.collection_external_id,
+            row.item_count,
+            row.match_count,
+            row.last_seen,
+            row.raw_path
+        );
+        if !row.snippet.is_empty() {
+            let _ = writeln!(out, "  {}", row.snippet);
+        }
+    }
+}
+
+fn cmd_sessions<WOut: Write, WErr: Write>(args: &[String], out: &mut WOut, errw: &mut WErr) -> i32 {
+    if args.is_empty() {
+        return fatalf(
+            errw,
+            format!("usage: {COMPONENT_NAME} sessions list|search"),
+        );
+    }
+    if matches!(args[0].as_str(), "-h" | "--help") {
+        write_command_help(out, "sessions");
+        return EXIT_OK;
+    }
+    match args[0].as_str() {
+        "list" => {
+            if wants_help(&args[1..]) {
+                write_command_help(out, "sessions list");
+                return EXIT_OK;
+            }
+            cmd_sessions_list(&args[1..], out, errw)
+        }
+        "search" => {
+            if wants_help(&args[1..]) {
+                write_command_help(out, "sessions search");
+                return EXIT_OK;
+            }
+            cmd_sessions_search(&args[1..], out, errw)
+        }
+        _ => fatalf(
+            errw,
+            format!("usage: {COMPONENT_NAME} sessions list|search"),
+        ),
+    }
+}
+
+fn cmd_sessions_list<WOut: Write, WErr: Write>(
+    args: &[String],
+    out: &mut WOut,
+    errw: &mut WErr,
+) -> i32 {
+    let (values, bools, rest) = match split_flags(
+        args,
+        &["source", "project", "model", "limit", "budget"],
+        &["json"],
+    ) {
+        Ok(parsed) => parsed,
+        Err(err) => return fatalf(errw, format!("sessions list: {err}")),
+    };
+    if !rest.is_empty() {
+        return fatalf(
+            errw,
+            format!(
+                "usage: {COMPONENT_NAME} sessions list [--source KIND] [--project NAME] [--model NAME] [--limit N] [--json] [--budget 25s]"
+            ),
+        );
+    }
+    let limit = match parse_limit(values.get("limit"), 50) {
+        Ok(n) => n,
+        Err(err) => return fatalf(errw, format!("sessions list: {err}")),
+    };
+    let budget = match compute_read_budget(values.get("budget").map(String::as_str)) {
+        Ok(b) => b,
+        Err(err) => return fatalf(errw, format!("sessions list: {err}")),
+    };
+    let deadline = std::time::Instant::now() + budget;
+    let filters = SessionFilters {
+        source: values
+            .get("source")
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default(),
+        project: values
+            .get("project")
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default(),
+        model: values
+            .get("model")
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default(),
+    };
+    let paths = resolve_paths();
+    let db_path = Path::new(&paths.db_path);
+    let (rows, timed_out) = match open_readonly_with_deadline(db_path, deadline) {
+        Ok(conn) => match list_sessions_until(&conn, &filters, limit, deadline) {
+            Ok(res) => res,
+            Err(err) => return fatalf(errw, format!("sessions list: {err}")),
+        },
+        Err(EvidenceError::Busy(_)) => (Vec::new(), true),
+        Err(err) => return fatalf(errw, format!("sessions list: {err}")),
+    };
+
+    if bools.contains("json") {
+        // A complete listing has historically reported null for no matches.
+        #[derive(Serialize)]
+        struct SessionsListPayload<'a> {
+            sessions: Option<&'a [SessionResult]>,
+            timed_out: bool,
+        }
+        let sessions_opt = if !timed_out && rows.is_empty() {
+            None
+        } else {
+            Some(rows.as_slice())
+        };
+        write_json(
+            out,
+            &SessionsListPayload {
+                sessions: sessions_opt,
+                timed_out,
+            },
+        );
+    } else {
+        if timed_out {
+            let _ = writeln!(out, "partial results (deadline exceeded)");
+        }
+        write_sessions(&rows, out);
+    }
+    EXIT_OK
+}
+
+fn cmd_sessions_search<WOut: Write, WErr: Write>(
+    args: &[String],
+    out: &mut WOut,
+    errw: &mut WErr,
+) -> i32 {
+    let (values, bools, rest) =
+        match split_flags(args, &["source", "project", "model", "limit"], &["json"]) {
+            Ok(parsed) => parsed,
+            Err(err) => return fatalf(errw, format!("sessions search: {err}")),
+        };
+    if rest.is_empty() {
+        return fatalf(
+            errw,
+            format!(
+                "usage: {COMPONENT_NAME} sessions search <query> [--source KIND] [--project NAME] [--model NAME] [--limit N] [--json]"
+            ),
+        );
+    }
+    let limit = match parse_limit(values.get("limit"), 20) {
+        Ok(n) => n,
+        Err(err) => return fatalf(errw, format!("sessions search: {err}")),
+    };
+    let paths = resolve_paths();
+    let conn = match open_readonly(Path::new(&paths.db_path)) {
+        Ok(c) => c,
+        Err(err) => return fatalf(errw, format!("sessions search: {err}")),
+    };
+    let filters = SessionFilters {
+        source: values
+            .get("source")
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default(),
+        project: values
+            .get("project")
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default(),
+        model: values
+            .get("model")
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default(),
+    };
+    let query = rest.join(" ");
+    let rows = match search_sessions(&conn, &query, &filters, limit) {
+        Ok(r) => r,
+        Err(err) => return fatalf(errw, format!("sessions search: {err}")),
+    };
+    if bools.contains("json") {
+        #[derive(Serialize)]
+        struct SessionsSearchPayload<'a> {
+            query: &'a str,
+            sessions: &'a [SessionResult],
+        }
+        write_json(
+            out,
+            &SessionsSearchPayload {
+                query: &query,
+                sessions: &rows,
+            },
+        );
+    } else {
+        write_sessions(&rows, out);
+    }
+    EXIT_OK
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1757,7 +1966,7 @@ mod tests {
             let code = run(&[cmd.to_string()], &mut out, &mut err);
             assert_eq!(code, EXIT_NOT_PORTED, "command {cmd}");
             let msg = String::from_utf8(err).unwrap();
-            assert!(msg.contains("not ported in Rust S4a"), "msg={msg}");
+            assert!(msg.contains("not ported in Rust:"), "msg={msg}");
             assert!(out.is_empty());
         }
         for sub in ["codex", "claude", "stationtrail", "discovered"] {
@@ -1766,7 +1975,7 @@ mod tests {
             let code = run(&["import".to_string(), sub.to_string()], &mut out, &mut err);
             assert_eq!(code, EXIT_NOT_PORTED, "import {sub}");
             let msg = String::from_utf8(err).unwrap();
-            assert!(msg.contains("not ported in Rust S4a"), "msg={msg}");
+            assert!(msg.contains("not ported in Rust:"), "msg={msg}");
             assert!(out.is_empty());
         }
     }

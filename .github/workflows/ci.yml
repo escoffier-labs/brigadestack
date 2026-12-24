@@ -35,7 +35,6 @@ jobs:
       # dispatches, uncertain diffs, and mixed/Python PRs always run it.
       python_suite: ${{ steps.docs.outputs.uncertain != 'false' && 'true' || github.event_name != 'pull_request' && 'true' || steps.rust.outputs.uncertain != 'false' && 'true' || steps.rust.outputs.rust_only == 'true' && 'false' || 'true' }}
       code_graph: ${{ steps.docs.outputs.uncertain != 'false' && 'true' || github.event_name == 'merge_group' && 'true' || steps.rust.outputs.code_graph == 'true' && 'true' || steps.filter.outputs.code_graph }}
-      evidence_ledger: ${{ steps.docs.outputs.uncertain != 'false' && 'true' || github.event_name == 'merge_group' && 'true' || steps.filter.outputs.evidence_ledger }}
       verify_engine: ${{ steps.docs.outputs.uncertain != 'false' && 'true' || github.event_name == 'merge_group' && 'true' || steps.filter.outputs.verify_engine }}
       rust_workspace: ${{ steps.docs.outputs.uncertain != 'false' && 'true' || github.event_name == 'merge_group' && 'true' || steps.rust.outputs.rust_workspace == 'true' && 'true' || steps.filter.outputs.rust_workspace }}
       notify: ${{ steps.docs.outputs.uncertain != 'false' && 'true' || github.event_name == 'merge_group' && 'true' || steps.filter.outputs.notify }}
@@ -386,10 +385,6 @@ jobs:
               - 'src/brigade/templates/components/manifest-v1.json'
               - '.github/workflows/ci.yml'
               - '.github/workflows/publish.yml'
-            evidence_ledger:
-              - 'engines/evidence-ledger/**'
-              - 'src/brigade/templates/components/manifest-v1.json'
-              - '.github/workflows/ci.yml'
             verify_engine:
               - 'engines/verify/**'
               - '.github/workflows/ci.yml'
@@ -642,39 +637,14 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: engines/code-graph
-      - uses: actions/setup-go@v7.1.0
-        with:
-          go-version: stable
+          workspaces: |
+            .
+            engines/code-graph
       - run: python -m pip install -e '.[dev]'
       - name: Verify native installer transitions
         env:
           GH_TOKEN: ${{ github.token }}
         run: scripts/verify-engine-rename-installer
-
-  evidence-ledger-test:
-    needs: changes
-    if: ${{ !cancelled() && needs.changes.result == 'success' && needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.evidence_ledger == 'true' }}
-    runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: engines/evidence-ledger
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-go@v7.1.0
-        with:
-          go-version: stable
-      - run: go test ./...
-      - run: go vet ./...
-      - run: go install golang.org/x/vuln/cmd/govulncheck@v1.3.0
-      - run: govulncheck ./...
-      - run: go build -o bin/brigade-evidence ./cmd/brigade-evidence
-      - run: go build -o bin/sessionfind ./cmd/sessionfind
-      - name: Smoke Brigade Evidence
-        run: |
-          scripts/smoke_archive.sh
-          scripts/smoke_mcp.sh
-          scripts/smoke_http.sh
 
   notify-build-and-test:
     if: ${{ !cancelled() && needs.changes.result == 'success' && needs.changes.outputs.docs_only != 'true' }}
@@ -1929,11 +1899,9 @@ jobs:
           toolchain: stable
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: engines/code-graph
-      - uses: actions/setup-go@v7.1.0
-        with:
-          go-version: stable
-          cache: false
+          workspaces: |
+            .
+            engines/code-graph
       - name: Build same-commit native engines
         shell: pwsh
         run: |
@@ -1946,13 +1914,12 @@ jobs:
             Copy-Item "target/release/$bin.exe" "$env:GITHUB_WORKSPACE/engine-bin/$bin.exe"
           }
           Pop-Location
-          Push-Location engines/evidence-ledger
-          $env:CGO_ENABLED = "0"
-          go build -trimpath -o "$env:GITHUB_WORKSPACE/engine-bin/sessionfind.exe" ./cmd/sessionfind
-          if ($LASTEXITCODE -ne 0) { throw "sessionfind build failed" }
-          go build -trimpath -o "$env:GITHUB_WORKSPACE/engine-bin/brigade-evidence.exe" ./cmd/brigade-evidence
+          $evidenceBins = @("brigade-evidence", "sessionfind")
+          cargo build --release --locked -p brigade-evidence @($evidenceBins | ForEach-Object { "--bin"; $_ })
           if ($LASTEXITCODE -ne 0) { throw "brigade-evidence build failed" }
-          Pop-Location
+          foreach ($bin in $evidenceBins) {
+            Copy-Item "target/release/$bin.exe" "$env:GITHUB_WORKSPACE/engine-bin/$bin.exe"
+          }
           cargo build --locked -p brigade-verify-engine --bin brigade-verify
           if ($LASTEXITCODE -ne 0) { throw "verify engine build failed" }
           Copy-Item "target/debug/brigade-verify.exe" "$env:GITHUB_WORKSPACE/engine-bin/brigade-verify.exe"

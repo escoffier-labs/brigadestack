@@ -59,23 +59,6 @@ updates:
           - minor
           - patch
 
-  - package-ecosystem: gomod
-    directory: /engines/evidence-ledger
-    schedule:
-      interval: weekly
-    open-pull-requests-limit: 5
-    labels:
-      - dependencies
-    commit-message:
-      prefix: "chore(deps)"
-    groups:
-      minor-and-patch:
-        patterns:
-          - "*"
-        update-types:
-          - minor
-          - patch
-
   - package-ecosystem: github-actions
     directory: /
     schedule:

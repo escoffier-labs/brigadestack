@@ -20,8 +20,6 @@ REPO = Path(__file__).resolve().parent.parent
 INSTRUCTION_FILES = (
     "AGENTS.md",
     "engines/code-graph/AGENTS.md",
-    "engines/evidence-ledger/AGENTS.md",
-    "engines/evidence-ledger/CLAUDE.md",
 )
 
 # Byte ceilings. Lower one when a file shrinks; raising one needs a reason in
@@ -29,8 +27,6 @@ INSTRUCTION_FILES = (
 INSTRUCTION_BUDGET_BYTES = {
     "AGENTS.md": 2600,
     "engines/code-graph/AGENTS.md": 2400,
-    "engines/evidence-ledger/AGENTS.md": 1600,
-    "engines/evidence-ledger/CLAUDE.md": 200,
 }
 
 _LINK = re.compile(r"\]\(([^)#\s]+)(?:#[^)]*)?\)")

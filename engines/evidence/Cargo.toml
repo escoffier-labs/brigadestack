@@ -21,6 +21,10 @@ path = "src/main.rs"
 name = "brigade-evidence-gitlog"
 path = "src/bin/brigade-evidence-gitlog.rs"
 
+[[bin]]
+name = "sessionfind"
+path = "src/bin/sessionfind.rs"
+
 [dependencies]
 flate2 = "1"
 regex = "1"

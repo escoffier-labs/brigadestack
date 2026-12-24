@@ -219,13 +219,14 @@ def test_dev_publish_stays_brigadestack_only():
         assert name not in text
 
 
-def test_go_native_build_disables_setup_go_cache_for_the_cross_platform_matrix():
+def test_evidence_native_build_uses_rust_for_all_platforms():
     text = (ROOT / ".github" / "workflows" / "publish.yml").read_text()
-    section = text[text.index("  build-go-native:") : text.index("  assemble-release:")]
+    assert "  build-go-native:" not in text
+    section = _job(text, "build-evidence-native")
 
-    setup_go = section[section.index("      - uses: actions/setup-go@") : section.index("      - name: Build pure-Go")]
-    assert "go-version: stable" in setup_go
-    assert "cache: false" in setup_go
+    assert "actions/setup-go@" not in section
+    assert "cargo build --release --locked -p brigade-evidence --bin brigade-evidence --bin sessionfind" in section
+    assert "name: rust-evidence-${{ matrix.platform }}" in section
 
 
 def test_publish_acceptance_covers_native_arm64_and_rosetta_without_self_hosted_runner():
@@ -367,7 +368,9 @@ def _staged_native_files(text: str) -> int:
         # Unix staging lines; the Windows lines stage the same files.
         "build-rust-native": lambda job: len(re.findall(r'^\s+cp target/release/\S+ "\$GITHUB_WORKSPACE', job, re.M)),
         "build-hub-native": lambda job: len(re.findall(r'^\s+cp engines/hub/target/release/brigade-hub "', job, re.M)),
-        "build-go-native": lambda job: job.count("go build -trimpath -o"),
+        "build-evidence-native": lambda job: len(
+            re.findall(r'^\s+cp target/release/\S+ "\$GITHUB_WORKSPACE', job, re.M)
+        ),
         "build-agent-notify-native": lambda job: job.count("go build -trimpath -ldflags"),
     }
     total = 0
@@ -381,16 +384,18 @@ def test_publish_workflow_assemble_release_counts_27_native_assets_and_29_releas
     text = (ROOT / ".github" / "workflows" / "publish.yml").read_text()
     assemble = text[text.index("  assemble-release:") : text.index("  create-release:")]
 
-    # 10 code-graph, 10 Go, 5 agent-notify and 2 Linux-only brigade-hub binaries.
+    # 10 code-graph, 10 Rust evidence, 5 agent-notify and 2 Linux-only brigade-hub binaries.
     assert _staged_native_files(text) == 27
     assert 'test "$(find downloaded -type f | wc -l)" -eq 27' in assemble
     # Plus component-manifest-v1.json and checksums.txt.
     assert 'test "$(find release-assets -maxdepth 1 -type f | wc -l)" -eq 29' in assemble
     assert "pattern: agent-notify-*" in assemble
-    # brigade-hub uploads as rust-hub-<platform>, which the rust-* download takes.
+    # brigade-evidence and brigade-hub upload as rust-*, which the rust-* download takes.
     assert "pattern: rust-*" in assemble
-    # assemble-release waits on the agent-notify and brigade-hub native jobs.
+    assert "pattern: go-*" not in assemble
+    # assemble-release waits on the evidence, agent-notify, and brigade-hub native jobs.
     needs_line = next(line for line in assemble.splitlines() if line.strip().startswith("needs:"))
+    assert "build-evidence-native" in needs_line
     assert "build-agent-notify-native" in needs_line
     assert "build-hub-native" in needs_line
 

@@ -125,7 +125,7 @@ def test_fresh_install_and_canonical_storage(acceptance):
     assert not (repo / engine_paths.LEGACY_CODE_GRAPH_DB.parent).exists()
     assert ".brigade/code-graph" in (repo / ".gitignore").read_text()
     run([paths["brigade-evidence"], "init"], env, repo)
-    fixture = ROOT / "engines/evidence-ledger/testdata/adapters/discrawl.fixture.jsonl"
+    fixture = ROOT / "engines/evidence/tests/fixtures/adapter.fixture.jsonl"
     run([paths["brigade-evidence"], "import", "adapter", fixture, "--source", "discrawl", "--json"], env, repo)
     run([paths["brigade-evidence"], "evidence", "fixture", "--json"], env, repo)
     dirs = engine_paths.evidence_dirs(env=env)
@@ -163,7 +163,7 @@ def test_upgrade_legacy_data_downgrade_and_rollback(acceptance, monkeypatch):
     legacy_index_bytes = legacy_index.read_bytes()
     evidence = old / f"{legacy_evidence}-linux-amd64"
     run([evidence, "init"], env, repo)
-    fixture = ROOT / "engines/evidence-ledger/testdata/adapters/discrawl.fixture.jsonl"
+    fixture = ROOT / "engines/evidence/tests/fixtures/adapter.fixture.jsonl"
     run([evidence, "import", "adapter", fixture, "--source", "discrawl", "--json"], env, repo)
     bundle = json.loads(run([evidence, "evidence", "fixture", "--json"], env, repo).stdout)
     bundle_id = bundle["id"]

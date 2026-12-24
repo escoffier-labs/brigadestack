@@ -2818,8 +2818,10 @@ def test_relative_evidence_engine_is_keyed_and_invoked_by_absolute_path(tmp_path
 def test_healthy_import_timeout_exceeds_engine_busy_wait():
     import re
 
-    engine_db = Path(__file__).resolve().parents[1] / "engines/evidence-ledger/internal/archive/db.go"
-    setting = re.search(r"^const BusyTimeoutSeconds = (\d+)$", engine_db.read_text(encoding="utf-8"), re.MULTILINE)
+    engine_db = Path(__file__).resolve().parents[1] / "engines/evidence/src/archive.rs"
+    setting = re.search(
+        r"^pub const BUSY_TIMEOUT_SECONDS: u64 = (\d+);$", engine_db.read_text(encoding="utf-8"), re.MULTILINE
+    )
     assert setting is not None and int(setting[1]) == 10
     assert receipts_cmd.receipt_replay.AUTO_HEALTHY_IMPORT_TIMEOUT > int(setting[1])
 

@@ -420,7 +420,7 @@ The root `Cargo.toml` is one workspace over every crate directly under
 `engines/` (members glob `engines/*`): this crate and the four engines
 (`brigade-guard`, `code-graph`, `hub`, `verify`), with one root `Cargo.lock`.
 A directory under `engines/` without a `Cargo.toml` must be in `exclude`, as
-the Go `evidence-ledger` is, or cargo fails to load the workspace.
+any non-Rust directory under `engines/`, or cargo fails to load the workspace.
 From the repository root:
 
 ```sh

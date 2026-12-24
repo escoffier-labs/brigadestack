@@ -404,7 +404,7 @@ fn unported_commands_exit_with_explicit_not_ported_status() {
         assert_eq!(code, 2, "cmd={cmd}");
         assert!(stdout.is_empty(), "cmd={cmd}");
         assert!(
-            stderr.contains("not ported in Rust S4a"),
+            stderr.contains("not ported in Rust:"),
             "cmd={cmd} stderr={stderr}"
         );
     }
@@ -413,7 +413,7 @@ fn unported_commands_exit_with_explicit_not_ported_status() {
         assert_eq!(code, 2, "import {sub}");
         assert!(stdout.is_empty(), "import {sub}");
         assert!(
-            stderr.contains("not ported in Rust S4a"),
+            stderr.contains("not ported in Rust:"),
             "import {sub} stderr={stderr}"
         );
     }

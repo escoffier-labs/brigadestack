@@ -203,11 +203,12 @@ def test_ci_workflow_path_filter_has_valid_structure_and_engine_paths():
     assert "jobs:\n  changes:" in text
     assert "runs-on: ubuntu-latest" in changes
     assert f"uses: {PATHS_FILTER_ACTION}" in changes
-    for flag in ("evidence_ledger", "verify_engine", "notify", "fleet_hub_container"):
+    for flag in ("verify_engine", "notify", "fleet_hub_container"):
         assert (
             f"{flag}: ${{{{ steps.docs.outputs.uncertain != 'false' && 'true' || github.event_name == 'merge_group' && 'true' || steps.filter.outputs.{flag} }}}}"
             in changes
         )
+    assert "evidence_ledger:" not in changes
     for flag in ("code_graph", "rust_workspace"):
         assert (
             f"{flag}: ${{{{ steps.docs.outputs.uncertain != 'false' && 'true' || github.event_name == 'merge_group' && 'true' || steps.rust.outputs.{flag} == 'true' && 'true' || steps.filter.outputs.{flag} }}}}"
@@ -222,13 +223,13 @@ def test_ci_workflow_path_filter_has_valid_structure_and_engine_paths():
 
     for path in (
         "engines/code-graph/**",
-        "engines/evidence-ledger/**",
         "engines/verify/**",
         "stations/notify/**",
         "src/brigade/templates/components/manifest-v1.json",
         ".github/workflows/ci.yml",
     ):
         assert path in changes
+    assert "engines/evidence-ledger/**" not in changes
     workspace_paths = changes.split("            rust_workspace:\n", 1)[1].split("            notify:\n", 1)[0]
     for path in (
         "engines/brigade/**",
@@ -261,7 +262,6 @@ def test_ci_workflow_gates_native_engine_jobs_with_valid_expressions():
         "code-graph-build-and-test": "code_graph",
         "code-graph-feature-configurations": "code_graph",
         "code-graph-windows": "code_graph",
-        "evidence-ledger-test": "evidence_ledger",
         "verify-engine-msrv": "verify_engine",
         "verify-engine-build-and-test": "verify_engine",
         "verify-engine-windows": "verify_engine",
@@ -397,21 +397,7 @@ def test_ci_workflow_runs_embedded_engine_commands_from_engine_directories():
     feature_configurations = _workflow_job_section(text, "code-graph-feature-configurations")
     assert "cargo check --locked ${{ matrix.cargo_args }}" in feature_configurations
 
-    evidence_ledger = _workflow_job_section(text, "evidence-ledger-test")
-    assert "working-directory: engines/evidence-ledger" in evidence_ledger
-    for command in (
-        "go test ./...",
-        "go vet ./...",
-        "go install golang.org/x/vuln/cmd/govulncheck@v1.3.0",
-        "govulncheck ./...",
-        "go build -o bin/brigade-evidence ./cmd/brigade-evidence",
-        "go build -o bin/sessionfind ./cmd/sessionfind",
-        "scripts/smoke_archive.sh",
-        "scripts/smoke_mcp.sh",
-        "scripts/smoke_http.sh",
-    ):
-        assert command in evidence_ledger
-    assert "./cmd/miseledger" not in evidence_ledger
+    assert "  evidence-ledger-test:" not in text
 
 
 def test_ci_workflow_runs_notify_go_commands_from_notify_directory():
@@ -1906,8 +1892,13 @@ def test_ci_windows_native_acceptance_builds_and_pins_same_commit_engines():
     assert '$codeGraphBins = @("brigade-code-graph", "brigade-code-graph-mcp")' in section
     assert 'cargo build --release --locked @($codeGraphBins | ForEach-Object { "--bin"; $_ })' in section
     assert 'Copy-Item "target/release/$bin.exe" "$env:GITHUB_WORKSPACE/engine-bin/$bin.exe"' in section
-    assert "./cmd/brigade-evidence" in section
-    assert "./cmd/sessionfind" in section
+    assert '$evidenceBins = @("brigade-evidence", "sessionfind")' in section
+    assert (
+        'cargo build --release --locked -p brigade-evidence @($evidenceBins | ForEach-Object { "--bin"; $_ })'
+        in section
+    )
+    assert "./cmd/brigade-evidence" not in section
+    assert "./cmd/sessionfind" not in section
     assert "-EngineBinDir" in section
     assert "-InstallMode source" in section
 
@@ -1971,7 +1962,6 @@ EXISTING_CI_JOBS = {
     "verify-engine-msrv": "verify MSRV (Rust 1.85)",
     "verify-engine-build-and-test": "verify build-and-test",
     "verify-engine-windows": "verify Windows (stable, default features)",
-    "evidence-ledger-test": None,
     "notify-build-and-test": "notify-build-and-test (ubuntu-latest)",
     "notify-windows": "notify-build-and-test (windows-latest)",
     "lint": None,
@@ -2109,7 +2099,7 @@ def test_ci_merge_groups_force_non_hub_component_checks_and_select_hub_from_trus
     assert "python3 -I -S - <<'PY'" in body
     assert f"      {HUB_OUTPUT_EXPRESSION}\n" in changes
     # Scope: every other component flag is still forced in merge groups.
-    for flag in ("evidence_ledger", "verify_engine", "notify", "fleet_hub_container"):
+    for flag in ("verify_engine", "notify", "fleet_hub_container"):
         assert (
             f"      {flag}: ${{{{ steps.docs.outputs.uncertain != 'false' && 'true' || github.event_name == 'merge_group' && 'true' || steps.filter.outputs.{flag} }}}}\n"
             in changes
