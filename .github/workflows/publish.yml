@@ -573,6 +573,11 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: '3.12'
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - name: Build brigade-verify
+        run: cargo build --locked -p brigade-verify-engine --bin brigade-verify
       - name: Ensure Rosetta for darwin-amd64 smoke
         if: matrix.extra == '--rosetta-darwin-amd64'
         run: |
@@ -585,6 +590,7 @@ jobs:
         if: matrix.kind == 'unix'
         env:
           BRIGADE_VERSION: ${{ github.ref_name }}
+          BRIGADE_VERIFY_BIN: ${{ github.workspace }}/target/debug/brigade-verify
           GITHUB_TOKEN: ${{ github.token }}
         run: python scripts/published-artifact-acceptance.py --brigade-version "${BRIGADE_VERSION#v}" --pin-workflow-repository ${{ matrix.extra }}
       - name: Run Windows native acceptance (published CLI)
@@ -592,6 +598,7 @@ jobs:
         shell: powershell
         env:
           BRIGADE_VERSION: ${{ github.ref_name }}
+          BRIGADE_VERIFY_BIN: ${{ github.workspace }}\target\debug\brigade-verify.exe
           GH_TOKEN: ${{ github.token }}
         run: |
           $version = $env:BRIGADE_VERSION.Substring(1)

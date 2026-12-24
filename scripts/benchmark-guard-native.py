@@ -24,7 +24,7 @@ from brigade.guard.native import native_spans
 from brigade.guard.rules import DEFAULT_RULES
 
 ROOT = Path(__file__).resolve().parent.parent
-GUARD_BIN = ROOT / "engines/brigade-guard/target/release/brigade-guard"
+GUARD_BIN = ROOT / "target/release/brigade-guard"
 SMOKE_TIME_LIMIT_SECONDS = 90.0
 
 

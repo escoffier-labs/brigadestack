@@ -752,7 +752,7 @@ def test_npm_release_workflow_has_stable_tag_source_oidc_and_native_gates():
         for step in job["steps"]:
             if "uses" not in step:
                 continue
-            assert re.fullmatch(r"actions/[a-z-]+@[a-f0-9]{40}", step["uses"])
+            assert re.fullmatch(r"(?:actions/[a-z-]+|dtolnay/rust-toolchain)@[a-f0-9]{40}", step["uses"])
             if step["uses"].startswith("actions/checkout@"):
                 assert step["with"]["persist-credentials"] is False
                 expected_ref = "${{ github.sha }}" if name == "build" else "${{ needs.build.outputs.commit }}"
@@ -1301,12 +1301,18 @@ def test_windows_published_recheck_is_read_only_and_runs_the_encoding_proof():
     assert job["if"] == "github.repository_id == '1238165856' && github.ref == 'refs/heads/main'"
     assert job["runs-on"] == "windows-latest"
     assert "permissions" not in job
-    checkout, setup, run = job["steps"]
+    checkout, setup, rust_toolchain, build_verify, run = job["steps"]
     assert re.fullmatch(r"actions/checkout@[a-f0-9]{40}", checkout["uses"])
     assert checkout["with"] == {"persist-credentials": False}
     assert re.fullmatch(r"actions/setup-python@[a-f0-9]{40}", setup["uses"])
+    assert re.fullmatch(r"dtolnay/rust-toolchain@[a-f0-9]{40}", rust_toolchain["uses"])
+    assert "cargo build --locked -p brigade-verify-engine --bin brigade-verify" in build_verify["run"]
     assert run["shell"] == "powershell"
-    assert run["env"] == {"BRIGADE_VERSION": "${{ inputs.version }}", "GH_TOKEN": "${{ github.token }}"}
+    assert run["env"] == {
+        "BRIGADE_VERSION": "${{ inputs.version }}",
+        "BRIGADE_VERIFY_BIN": r"${{ github.workspace }}\target\debug\brigade-verify.exe",
+        "GH_TOKEN": "${{ github.token }}",
+    }
     assert r"\A(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}\z" in run["run"]
     assert "-InstallMode pypi -BrigadeVersion $version -ProveCanonicalMcpEncoding" in run["run"]
 
@@ -1405,3 +1411,87 @@ def test_workflow_yaml_loader_reports_pip_exit_code_and_chains_the_import_error(
 
     assert len(attempts) == 3
     assert isinstance(raised.value.__cause__, ImportError)
+
+
+def test_publish_acceptance_builds_and_exports_verify_engine() -> None:
+    workflow = _load_workflow_yaml(ROOT / ".github/workflows/publish.yml")
+    steps = workflow["jobs"]["published-artifact-acceptance"]["steps"]
+    assert any(str(step.get("uses", "")).startswith("dtolnay/rust-toolchain@") for step in steps)
+    build_idx = next(
+        i
+        for i, step in enumerate(steps)
+        if "cargo build --locked -p brigade-verify-engine --bin brigade-verify" in str(step.get("run", ""))
+    )
+    unix_idx = next(i for i, step in enumerate(steps) if "published-artifact-acceptance.py" in str(step.get("run", "")))
+    win_idx = next(i for i, step in enumerate(steps) if "windows-native-acceptance.ps1" in str(step.get("run", "")))
+    assert build_idx < unix_idx
+    assert build_idx < win_idx
+    assert steps[unix_idx]["env"]["BRIGADE_VERIFY_BIN"] == "${{ github.workspace }}/target/debug/brigade-verify"
+    assert steps[win_idx]["env"]["BRIGADE_VERIFY_BIN"] == r"${{ github.workspace }}\target\debug\brigade-verify.exe"
+
+
+def test_windows_published_acceptance_builds_and_exports_verify_engine() -> None:
+    workflow = _load_workflow_yaml(ROOT / ".github/workflows/windows-published-acceptance.yml")
+    steps = workflow["jobs"]["windows-published-acceptance"]["steps"]
+    assert any(str(step.get("uses", "")).startswith("dtolnay/rust-toolchain@") for step in steps)
+    build_idx = next(
+        i
+        for i, step in enumerate(steps)
+        if "cargo build --locked -p brigade-verify-engine --bin brigade-verify" in str(step.get("run", ""))
+    )
+    accept_idx = next(i for i, step in enumerate(steps) if "windows-native-acceptance.ps1" in str(step.get("run", "")))
+    assert build_idx < accept_idx
+    assert steps[accept_idx]["env"]["BRIGADE_VERIFY_BIN"] == r"${{ github.workspace }}\target\debug\brigade-verify.exe"
+
+
+@pytest.mark.parametrize(
+    ("workflow_name", "expected_jobs"),
+    [
+        ("npm-publish.yml", {"build", "acceptance", "publish", "registry-acceptance"}),
+        ("npm-feasibility.yml", {"package", "acceptance", "isolated-signals"}),
+        ("outcome-attest.yml", {"attest"}),
+        ("guard-native.yml", {"msrv", "guard"}),
+    ],
+)
+def test_non_ci_workflows_using_work_verify_run_build_and_export_engine(
+    workflow_name: str, expected_jobs: set[str]
+) -> None:
+    workflow = _load_workflow_yaml(ROOT / ".github/workflows" / workflow_name)
+    jobs_using_verify: set[str] = set()
+    for job_name, job in workflow["jobs"].items():
+        steps = job.get("steps") or []
+        verify_indices = [i for i, step in enumerate(steps) if "work verify run" in str(step.get("run", ""))]
+        if not verify_indices:
+            continue
+        jobs_using_verify.add(job_name)
+        assert any(str(step.get("uses", "")).startswith("dtolnay/rust-toolchain@") for step in steps), (
+            f"{workflow_name}:{job_name} missing dtolnay/rust-toolchain"
+        )
+        build_indices = [
+            i
+            for i, step in enumerate(steps)
+            if "cargo build --locked -p brigade-verify-engine --bin brigade-verify" in str(step.get("run", ""))
+        ]
+        assert build_indices, f"{workflow_name}:{job_name} missing brigade-verify build step"
+        assert build_indices[0] < verify_indices[0], (
+            f"{workflow_name}:{job_name} builds brigade-verify after verify run"
+        )
+        sets_env_via_github_env = any(
+            "BRIGADE_VERIFY_BIN" in str(step.get("run", "")) and "GITHUB_ENV" in str(step.get("run", ""))
+            for step in steps[: verify_indices[0]]
+        )
+        sets_env_on_verify_steps = all("BRIGADE_VERIFY_BIN" in (steps[i].get("env") or {}) for i in verify_indices)
+        assert sets_env_via_github_env or sets_env_on_verify_steps, (
+            f"{workflow_name}:{job_name} does not export BRIGADE_VERIFY_BIN"
+        )
+        matrix_include = (job.get("strategy") or {}).get("matrix", {}).get("include") or []
+        if any("windows" in str(entry.get("os", "")).lower() for entry in matrix_include):
+            assert any("brigade-verify.exe" in str(step.get("run", "")) for step in steps[: verify_indices[0]]), (
+                f"{workflow_name}:{job_name} Windows matrix missing brigade-verify.exe export"
+            )
+    assert jobs_using_verify == expected_jobs
+
+
+def test_npm_acceptance_preserves_brigade_verify_bin() -> None:
+    text = (ROOT / "npm/feasibility/acceptance.cjs").read_text(encoding="utf-8")
+    assert "key!=='BRIGADE_VERIFY_BIN'" in text

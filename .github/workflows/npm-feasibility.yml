@@ -78,6 +78,13 @@ jobs:
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7
         with:
           python-version: '3.12'
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - name: Build brigade-verify
+        run: |
+          cargo build --locked -p brigade-verify-engine --bin brigade-verify
+          echo "BRIGADE_VERIFY_BIN=$GITHUB_WORKSPACE/target/debug/brigade-verify" >> "$GITHUB_ENV"
       - name: Verify real source provenance cryptography
         shell: bash
         run: >-
@@ -177,6 +184,17 @@ jobs:
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7
         with:
           python-version: '3.12'
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - name: Build brigade-verify
+        run: |
+          cargo build --locked -p brigade-verify-engine --bin brigade-verify
+          if [ "${RUNNER_OS:-}" = "Windows" ]; then
+            printf 'BRIGADE_VERIFY_BIN=%s\\target\\debug\\brigade-verify.exe\n' "$GITHUB_WORKSPACE" >> "$GITHUB_ENV"
+          else
+            printf 'BRIGADE_VERIFY_BIN=%s/target/debug/brigade-verify\n' "$GITHUB_WORKSPACE" >> "$GITHUB_ENV"
+          fi
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: unreleased-npm-candidate-archives
@@ -249,6 +267,13 @@ jobs:
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7
         with:
           python-version: '3.12'
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - name: Build brigade-verify
+        run: |
+          cargo build --locked -p brigade-verify-engine --bin brigade-verify
+          echo "BRIGADE_VERIFY_BIN=$GITHUB_WORKSPACE/target/debug/brigade-verify" >> "$GITHUB_ENV"
       - name: Install pinned pytest for harmless runner owner cases
         if: matrix.mode == 'transport'
         run: |

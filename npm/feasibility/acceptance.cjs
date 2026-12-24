@@ -123,7 +123,7 @@ else {
 const inherited={...process.env};
 for(const key of Object.keys(inherited)) if(/^npm_/i.test(key) || /^(NODE_AUTH_TOKEN|NPM_TOKEN)$/i.test(key)) delete inherited[key];
 env={...inherited,HOME:home,USERPROFILE:home,APPDATA:path.join(home,'appdata'),LOCALAPPDATA:path.join(home,'local'),XDG_CONFIG_HOME:path.join(home,'config'),XDG_CACHE_HOME:path.join(home,'cache'),PATH:bin+(process.platform==='win32'?path.delimiter+path.join(process.env.SystemRoot || 'C:\\Windows','System32')+path.delimiter+gitDir:''),BRIGADE_NPM_CACHE:path.join(root,'warm-state'),npm_config_cache:path.join(root,'npm-cache'),npm_config_offline:registryMode?'false':'true',npm_config_registry:'https://registry.npmjs.org/',npm_config_audit:'false',npm_config_fund:'false',npm_config_userconfig:path.join(home,'empty-npmrc'),npm_config_globalconfig:path.join(home,'empty-global-npmrc')};
-for(const key of Object.keys(env)) if(key.startsWith('BRIGADE_') && key!=='BRIGADE_NPM_CACHE') delete env[key];
+for(const key of Object.keys(env)) if(key.startsWith('BRIGADE_') && key!=='BRIGADE_NPM_CACHE' && key!=='BRIGADE_VERIFY_BIN') delete env[key];
 for(const key of Object.keys(env)) if(key.toUpperCase().startsWith('GIT_')) delete env[key];
 const gitConfig=path.join(home,'empty-gitconfig');fs.writeFileSync(gitConfig,'');
 gitTemplate=path.join(home,'empty-git-template');fs.mkdirSync(gitTemplate);
