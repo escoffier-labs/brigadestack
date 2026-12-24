@@ -630,3 +630,215 @@ fn handles_copies_utf8_crlf_empty_message_custom_source_since_limit0_git_config_
         assert_eq!(fs::read_to_string(&target).unwrap(), "keep");
     }
 }
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GoAdapterSource {
+    kind: String,
+    #[allow(dead_code)]
+    name: String,
+    #[allow(dead_code)]
+    version: String,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GoAdapterCollection {
+    external_id: String,
+    kind: String,
+    #[allow(dead_code)]
+    name: String,
+    #[allow(dead_code)]
+    metadata: serde_json::Value,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GoAdapterItem {
+    external_id: String,
+    kind: String,
+    #[allow(dead_code)]
+    created_at: String,
+    #[allow(dead_code)]
+    updated_at: String,
+    #[allow(dead_code)]
+    text: String,
+    #[allow(dead_code)]
+    summary: Option<String>,
+    #[allow(dead_code)]
+    tags: Vec<String>,
+    #[allow(dead_code)]
+    metadata: serde_json::Value,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GoAdapterActor {
+    #[allow(dead_code)]
+    external_id: String,
+    #[allow(dead_code)]
+    #[serde(rename = "type")]
+    actor_type: String,
+    #[allow(dead_code)]
+    name: String,
+    #[allow(dead_code)]
+    metadata: serde_json::Value,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GoAdapterArtifact {
+    #[allow(dead_code)]
+    external_id: String,
+    #[allow(dead_code)]
+    kind: String,
+    #[allow(dead_code)]
+    path: String,
+    #[allow(dead_code)]
+    url: String,
+    #[allow(dead_code)]
+    mime_type: String,
+    #[allow(dead_code)]
+    text: String,
+    #[allow(dead_code)]
+    hash: String,
+    #[allow(dead_code)]
+    metadata: serde_json::Value,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GoAdapterRawRef {
+    #[allow(dead_code)]
+    format: String,
+    #[allow(dead_code)]
+    hash: String,
+    #[allow(dead_code)]
+    path: String,
+    #[allow(dead_code)]
+    ordinal: Option<i64>,
+}
+
+/// Strict Rust mirror of Go `engines/evidence-ledger/internal/adapter/record.go` (`adapter.Record`).
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GoAdapterRecord {
+    schema: String,
+    source: GoAdapterSource,
+    collection: GoAdapterCollection,
+    item: GoAdapterItem,
+    #[allow(dead_code)]
+    actor: Option<GoAdapterActor>,
+    #[allow(dead_code)]
+    artifacts: Vec<GoAdapterArtifact>,
+    #[allow(dead_code)]
+    links: Vec<serde_json::Value>,
+    #[allow(dead_code)]
+    relations: Vec<serde_json::Value>,
+    #[allow(dead_code)]
+    raw: GoAdapterRawRef,
+}
+
+impl GoAdapterRecord {
+    fn validate(&self) -> Result<(), String> {
+        if self.schema != ADAPTER_SCHEMA_V1 {
+            return Err(format!("unsupported schema {:?}", self.schema));
+        }
+        if self.source.kind.is_empty() {
+            return Err("missing source.kind".to_string());
+        }
+        if self.collection.external_id.is_empty() {
+            return Err("missing collection.external_id".to_string());
+        }
+        if self.collection.kind.is_empty() {
+            return Err("missing collection.kind".to_string());
+        }
+        if self.item.external_id.is_empty() {
+            return Err("missing item.external_id".to_string());
+        }
+        if self.item.kind.is_empty() {
+            return Err("missing item.kind".to_string());
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn handles_non_utf8_raw_commit_bytes_and_matches_go_adapter_parse_contract() {
+    let tmp = init_repo();
+    let repo = tmp.path();
+
+    fs::write(repo.join("notes.txt"), "hello\n").unwrap();
+    run_git(repo, &["add", "notes.txt"], &[]);
+    let tree_sha = run_git(repo, &["write-tree"], &[]);
+
+    // Construct a raw commit object containing invalid UTF-8 bytes (0xE9, 0xFF) in the message
+    // without an encoding header so git log --encoding=UTF-8 outputs raw non-UTF-8 bytes.
+    let mut raw_commit = Vec::new();
+    raw_commit.extend_from_slice(format!("tree {tree_sha}\n").as_bytes());
+    raw_commit.extend_from_slice(b"author Alice <alice@example.com> 1767225600 +0000\n");
+    raw_commit.extend_from_slice(b"committer Alice <alice@example.com> 1767225600 +0000\n\n");
+    raw_commit.extend_from_slice(b"legacy latin1 caf\xe9 \xff bytes\n");
+
+    let mut hash_child = Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(["hash-object", "-t", "commit", "-w", "--stdin"])
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_SYSTEM", "/dev/null")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn git hash-object");
+    {
+        use std::io::Write;
+        hash_child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(&raw_commit)
+            .expect("write raw commit");
+    }
+    let hash_out = hash_child.wait_with_output().expect("wait git hash-object");
+    assert!(
+        hash_out.status.success(),
+        "git hash-object failed: {}",
+        String::from_utf8_lossy(&hash_out.stderr)
+    );
+    let commit_sha = String::from_utf8(hash_out.stdout)
+        .unwrap()
+        .trim()
+        .to_string();
+    run_git(repo, &["update-ref", "HEAD", &commit_sha], &[]);
+
+    let emitted = Command::new(gitlog_bin())
+        .arg(repo)
+        .output()
+        .expect("emit non-utf8 commit");
+    assert!(
+        emitted.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&emitted.stderr)
+    );
+    let stdout = String::from_utf8(emitted.stdout).expect("emitter stdout must be valid UTF-8");
+    let lines: Vec<&str> = stdout.lines().filter(|l| !l.trim().is_empty()).collect();
+    assert_eq!(lines.len(), 1);
+
+    // Every emitted line must deserialize strictly into Go's adapter.Record and pass Validate().
+    let parsed: GoAdapterRecord =
+        serde_json::from_str(lines[0]).expect("strict Go adapter.Record deserialize");
+    parsed
+        .validate()
+        .expect("Go adapter.Record.Validate() must succeed");
+    assert_eq!(
+        parsed.item.external_id,
+        format!("gitlog:commit:{commit_sha}")
+    );
+    // Raw non-UTF-8 bytes are lossily replaced with U+FFFD rather than failing or corrupting JSON.
+    assert!(
+        parsed.item.text.contains('\u{fffd}'),
+        "expected replacement char in lossy UTF-8 text, got {:?}",
+        parsed.item.text
+    );
+}

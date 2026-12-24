@@ -8,6 +8,8 @@ import stat
 import sys
 from typing import Any
 
+import pytest
+
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SCRIPT_PATH = REPO_ROOT / "engines" / "evidence" / "scripts" / "evidence_cutover_rehearsal.py"
 
@@ -573,7 +575,7 @@ def test_rehearsal_schema_integrity_sidecars_symlinks_and_real_v5_fixture(tmp_pa
     assert check_view["ok"] is False
     assert any("used_capabilities" in e for e in check_view["errors"])
 
-    # 2) Corrupt database fails closed.
+    # 2) Corrupt database (non-SQLite garbage) fails closed.
     corrupt_db = tmp_path / "corrupt.db"
     corrupt_db.write_bytes(b"not a valid sqlite database" * 64)
     assert (
@@ -589,6 +591,36 @@ def test_rehearsal_schema_integrity_sidecars_symlinks_and_real_v5_fixture(tmp_pa
         )
         == 1
     )
+
+    # 2b) Real PRAGMA integrity_check non-"ok" failure (index/table mismatch in valid SQLite DB).
+    bad_page_db = tmp_path / "bad_integrity.db"
+    _create_synthetic_v5_db(bad_page_db)
+    idx_conn = sqlite3.connect(str(bad_page_db))
+    idx_conn.execute("CREATE INDEX idx_items_text_test ON items(text)")
+    idx_conn.commit()
+    idx_conn.close()
+    raw = bytearray(bad_page_db.read_bytes())
+    needle = b"Deterministic cutover rehearsal needle"
+    first_pos = raw.find(needle)
+    assert first_pos != -1
+    # Mutate only the first occurrence so the table and secondary index disagree.
+    raw[first_pos : first_pos + len(needle)] = b"Xeterministic cutover rehearsal needle"
+    bad_page_db.write_bytes(bytes(raw))
+    bad_page_check = mod.inspect_archive_db(bad_page_db)
+    assert bad_page_check["ok"] is False
+    assert bad_page_check["integrity_check"] != ["ok"]
+    assert any("PRAGMA integrity_check failed" in e for e in bad_page_check["errors"])
+
+    # 2c) Corrupt FTS5 shadow table fails closed (fts_ok is False).
+    bad_fts_db = tmp_path / "bad_fts.db"
+    _create_synthetic_v5_db(bad_fts_db)
+    fts_conn = sqlite3.connect(str(bad_fts_db))
+    fts_conn.execute("UPDATE item_fts_data SET block = X'deadbeef' WHERE id > 1")
+    fts_conn.commit()
+    fts_conn.close()
+    bad_fts_check = mod.inspect_archive_db(bad_fts_db)
+    assert bad_fts_check["ok"] is False
+    assert bad_fts_check["fts_ok"] is False
 
     # 3) --report pointing to a source WAL sidecar fails closed without modifying WAL.
     wal_db = tmp_path / "live.db"
@@ -632,19 +664,67 @@ def test_rehearsal_schema_integrity_sidecars_symlinks_and_real_v5_fixture(tmp_pa
         assert mod.main(["--source-db", str(wal_db), "--report", str(sym_report), "--dry-run"]) == 1
         assert real_target.read_text(encoding="utf-8") == "keep-me"
 
-    # 6) Real repo schema-v5 fixture passes inspect_archive_db and rehearsal.
+    # 6) Real repo schema-v5 fixture exists, is copied before inspection, and passes rehearsal.
     real_fixture = REPO_ROOT / "engines" / "evidence" / "tests" / "fixtures" / "archive_v5.db"
-    if real_fixture.exists():
-        real_check = mod.inspect_archive_db(real_fixture)
-        assert real_check["ok"] is True
-        assert real_check["user_version"] == 5
-        assert real_check["fts_ok"] is True
-        real_rep = mod.run_rehearsal(
-            source_db=real_fixture,
-            go_bin=go_ok,
-            rust_bin=rust_ok,
-            work_dir=None,
-            queries=[],
-        )
-        assert real_rep["ok"] is True
-        assert real_rep["source_unchanged"] is True
+    assert real_fixture.exists(), f"missing checked-in fixture: {real_fixture}"
+    fixture_copy = tmp_path / "archive_v5_copy.db"
+    fixture_copy.write_bytes(real_fixture.read_bytes())
+    real_check = mod.inspect_archive_db(fixture_copy)
+    assert real_check["ok"] is True
+    assert real_check["user_version"] == 5
+    assert real_check["fts_ok"] is True
+    real_rep = mod.run_rehearsal(
+        source_db=fixture_copy,
+        go_bin=go_ok,
+        rust_bin=rust_ok,
+        work_dir=None,
+        queries=[],
+    )
+    assert real_rep["ok"] is True
+    assert real_rep["source_unchanged"] is True
+
+    # 7) Reused --work-dir clears stale sidecars in isolated home-go before copying backup DB.
+    reused_work = tmp_path / "reused-work"
+    stale_go_dir = reused_work / "home-go" / ".local" / "share" / "brigade" / "evidence"
+    stale_go_dir.mkdir(parents=True, exist_ok=True)
+    stale_wal = stale_go_dir / "evidence.db-wal"
+    stale_shm = stale_go_dir / "evidence.db-shm"
+    stale_wal.write_bytes(b"stale-wal-frames")
+    stale_shm.write_bytes(b"stale-shm-frames")
+    reused_rep = mod.run_rehearsal(
+        source_db=fixture_copy,
+        go_bin=go_ok,
+        rust_bin=rust_ok,
+        work_dir=reused_work,
+        queries=["evidence"],
+    )
+    assert reused_rep["ok"] is True
+    assert not stale_wal.exists()
+    assert not stale_shm.exists()
+
+
+def test_rehearsal_non_json_stderr_includes_report_write_error(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    mod = _load_module()
+    missing_db = tmp_path / "does-not-exist.db"
+    report_dir = tmp_path / "report-is-a-directory"
+    report_dir.mkdir()
+    go_ok = _write_stub_binary(tmp_path / "go-e", generated_at="2026-12-23T10:00:00Z", db_size_bytes=1)
+    rust_ok = _write_stub_binary(tmp_path / "rust-e", generated_at="2026-12-23T10:00:00Z", db_size_bytes=1)
+    rc = mod.main(
+        [
+            "--source-db",
+            str(missing_db),
+            "--go-bin",
+            str(go_ok),
+            "--rust-bin",
+            str(rust_ok),
+            "--report",
+            str(report_dir),
+        ]
+    )
+    assert rc == 1
+    stderr = capsys.readouterr().err
+    assert "source archive not found" in stderr
+    assert "report-is-a-directory" in stderr

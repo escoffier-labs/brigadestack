@@ -377,6 +377,9 @@ def _prepare_isolated_home(home_dir: Path, backup_db: Path) -> Path:
     config_dir.mkdir(parents=True, exist_ok=True)
     cache_dir.mkdir(parents=True, exist_ok=True)
     target_db = data_dir / "evidence.db"
+    for stale_sidecar in _sqlite_sidecars(target_db):
+        if stale_sidecar.exists():
+            stale_sidecar.unlink()
     shutil.copy2(backup_db, target_db)
     _restrict_file_permissions(target_db)
     return target_db
@@ -839,7 +842,8 @@ def main(argv: list[str] | None = None) -> int:
         if args.json:
             print(json.dumps(err_report, indent=2))
         else:
-            print(f"rehearsal failed: {exc}", file=sys.stderr)
+            for err in err_report["errors"]:
+                print(f"rehearsal failed: {err}", file=sys.stderr)
         return 1
 
     if args.report is not None:

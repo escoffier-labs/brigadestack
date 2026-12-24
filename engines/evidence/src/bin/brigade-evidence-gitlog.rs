@@ -945,16 +945,16 @@ mod tests {
     #[test]
     fn strip_windows_verbatim_prefix_handles_drive_and_unc() {
         assert_eq!(
-            strip_windows_verbatim_prefix(r"\\?\C:\Users\dev\repo"),
-            r"C:\Users\dev\repo"
+            strip_windows_verbatim_prefix(r"\\?\C:\work\repo"),
+            r"C:\work\repo"
         );
         assert_eq!(
             strip_windows_verbatim_prefix(r"\\?\UNC\server\share\repo"),
             r"\\server\share\repo"
         );
         assert_eq!(
-            strip_windows_verbatim_prefix("/home/dev/repo"),
-            "/home/dev/repo"
+            strip_windows_verbatim_prefix("/opt/work/repo"),
+            "/opt/work/repo"
         );
     }
 
