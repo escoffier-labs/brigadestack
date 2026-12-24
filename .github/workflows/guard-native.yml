@@ -40,6 +40,10 @@ jobs:
           python -m venv .venv
           .venv/bin/pip install -e .
           echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
+      - name: Build brigade-verify
+        run: |
+          cargo build --locked -p brigade-verify-engine --bin brigade-verify
+          echo "BRIGADE_VERIFY_BIN=$GITHUB_WORKSPACE/target/debug/brigade-verify" >> "$GITHUB_ENV"
       - name: Check Rust 1.85
         run: TMPDIR=$(mktemp -d -p /tmp) brigade work verify run --target . --argv-json '["cargo","check","--locked","--all-features","--manifest-path","engines/brigade-guard/Cargo.toml"]' --capture brigade-work
   guard:
@@ -61,6 +65,10 @@ jobs:
           python -m venv .venv
           .venv/bin/pip install -e '.[dev]'
           echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
+      - name: Build brigade-verify
+        run: |
+          cargo build --locked -p brigade-verify-engine --bin brigade-verify
+          echo "BRIGADE_VERIFY_BIN=$GITHUB_WORKSPACE/target/debug/brigade-verify" >> "$GITHUB_ENV"
       - name: Rust checks and release build
         run: TMPDIR=$(mktemp -d -p /tmp) brigade work verify run --target . --argv-json '["./scripts/verify-rust-guard"]' --capture brigade-work
       - name: Fetch release tags

@@ -18,7 +18,7 @@
       },
       {
         "sha256": "9535795625c10e855f807e08f6efbc9466767bee28131779fa53893dc043c7d9",
-        "tag": null
+        "tag": "v0.38.0"
       }
     ],
     "runbook:.brigade/memory-care/runbooks/ingest-sweep.json": [
@@ -57,15 +57,15 @@
         "tag": "v0.33.0"
       },
       {
+        "sha256": "615980b392acffd1a446b92d3baf7cf9c542001a5d217dded820c52c5228f944",
+        "tag": "v0.38.0"
+      },
+      {
         "sha256": "1ba29b5de264aebfb9937e7f123d0ace227da6108eeb99d88908599fcff0a295",
         "tag": null
       },
       {
         "sha256": "f7ca3f9660c085016bb14238d3da55169438646ae204122c3a82db0b5b00892d",
-        "tag": null
-      },
-      {
-        "sha256": "615980b392acffd1a446b92d3baf7cf9c542001a5d217dded820c52c5228f944",
         "tag": null
       }
     ],

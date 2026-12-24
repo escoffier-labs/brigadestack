@@ -48,6 +48,11 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: '3.12'
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - name: Build brigade-verify
+        run: cargo build --locked -p brigade-verify-engine --bin brigade-verify
       - name: Install Brigade
         run: |
           python -m venv .venv
@@ -56,4 +61,5 @@ jobs:
       - name: Rerun manifest
         env:
           MANIFEST_ID: ${{ matrix.manifest }}
+          BRIGADE_VERIFY_BIN: ${{ github.workspace }}/target/debug/brigade-verify
         run: brigade work verify run --target . --manifest "$MANIFEST_ID"

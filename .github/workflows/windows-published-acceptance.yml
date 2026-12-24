@@ -24,10 +24,19 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: '3.12'
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - name: Build brigade-verify
+        shell: powershell
+        run: |
+          cargo build --locked -p brigade-verify-engine --bin brigade-verify
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Recheck published Windows artifacts and prove MCP encoding
         shell: powershell
         env:
           BRIGADE_VERSION: ${{ inputs.version }}
+          BRIGADE_VERIFY_BIN: ${{ github.workspace }}\target\debug\brigade-verify.exe
           GH_TOKEN: ${{ github.token }}
         run: |
           $version = $env:BRIGADE_VERSION

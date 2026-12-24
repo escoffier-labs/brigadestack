@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.38.1] - 2026-12-24
+
+- Build and export the Rust `brigade-verify` engine (`BRIGADE_VERIFY_BIN`) in `.github/workflows/publish.yml` (`published-artifact-acceptance`), `.github/workflows/npm-publish.yml`, `.github/workflows/windows-published-acceptance.yml`, `.github/workflows/npm-feasibility.yml`, `.github/workflows/outcome-attest.yml`, and `.github/workflows/guard-native.yml`, recovering post-publish acceptance and npm publication after the `v0.38.0` Rust verify-engine cutover.
+
+### Contributors
+
+<p>
+  <a href="https://github.com/solomonneas"><img src="https://github.com/solomonneas.png?size=128" width="64" height="64" alt="solomonneas"></a>
+</p>
+
 ## [0.38.0] - 2026-12-24
 
 - Add a report-only Independent re-run observer (`.github/workflows/independent-rerun.yml` + `scripts/ci_rerun_observe.py`): after a same-repository PR's `ci` run completes, the trusted default-branch observer re-binds the bounded rerun claim to the PR's current head and, when a sandboxed (Bubblewrap) preflight passes, re-runs the claimed pytest command inside the sandbox and writes only a job summary comparing the claimed and observed outcomes (Match / Mismatch / Claim missing / Not re-runnable / Environment differs). It creates no check, comment, artifact, or gate, and never imports code from the PR head. The pytest summary parser is a vendored frozen copy, since the Python verify parser was retired in the Rust cutover (#3669).
@@ -4434,7 +4444,8 @@ Initial release.
 - OpenClaw adapter fragments and harness-aware doctor checks.
 - Experimental Hermes adapter fragments.
 
-[Unreleased]: https://github.com/escoffier-labs/brigadestack/compare/v0.38.0...HEAD
+[Unreleased]: https://github.com/escoffier-labs/brigadestack/compare/v0.38.1...HEAD
+[0.38.1]: https://github.com/escoffier-labs/brigadestack/compare/v0.38.0...v0.38.1
 [0.38.0]: https://github.com/escoffier-labs/brigadestack/compare/v0.37.0...v0.38.0
 [0.37.0]: https://github.com/escoffier-labs/brigadestack/compare/v0.36.1...v0.37.0
 [0.36.1]: https://github.com/escoffier-labs/brigadestack/compare/v0.36.0...v0.36.1

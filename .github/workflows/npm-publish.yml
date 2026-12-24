@@ -45,6 +45,13 @@ jobs:
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7
         with:
           python-version: '3.12'
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - name: Build brigade-verify
+        run: |
+          cargo build --locked -p brigade-verify-engine --bin brigade-verify
+          echo "BRIGADE_VERIFY_BIN=$GITHUB_WORKSPACE/target/debug/brigade-verify" >> "$GITHUB_ENV"
       - name: Qualify the exact stable tag, published assets, attestation and wheel pin
         id: release
         env:
@@ -143,6 +150,17 @@ jobs:
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7
         with:
           python-version: '3.12'
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - name: Build brigade-verify
+        run: |
+          cargo build --locked -p brigade-verify-engine --bin brigade-verify
+          if [ "${RUNNER_OS:-}" = "Windows" ]; then
+            printf 'BRIGADE_VERIFY_BIN=%s\\target\\debug\\brigade-verify.exe\n' "$GITHUB_WORKSPACE" >> "$GITHUB_ENV"
+          else
+            printf 'BRIGADE_VERIFY_BIN=%s/target/debug/brigade-verify\n' "$GITHUB_WORKSPACE" >> "$GITHUB_ENV"
+          fi
       - name: Require a single immutable artifact ID
         env:
           ARTIFACT_ID: ${{ needs.build.outputs.artifact-id }}
@@ -217,6 +235,13 @@ jobs:
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7
         with:
           python-version: '3.12'
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - name: Build brigade-verify
+        run: |
+          cargo build --locked -p brigade-verify-engine --bin brigade-verify
+          echo "BRIGADE_VERIFY_BIN=$GITHUB_WORKSPACE/target/debug/brigade-verify" >> "$GITHUB_ENV"
       - name: Require a single immutable artifact ID
         env:
           ARTIFACT_ID: ${{ needs.build.outputs.artifact-id }}
@@ -295,6 +320,17 @@ jobs:
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7
         with:
           python-version: '3.12'
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - name: Build brigade-verify
+        run: |
+          cargo build --locked -p brigade-verify-engine --bin brigade-verify
+          if [ "${RUNNER_OS:-}" = "Windows" ]; then
+            printf 'BRIGADE_VERIFY_BIN=%s\\target\\debug\\brigade-verify.exe\n' "$GITHUB_WORKSPACE" >> "$GITHUB_ENV"
+          else
+            printf 'BRIGADE_VERIFY_BIN=%s/target/debug/brigade-verify\n' "$GITHUB_WORKSPACE" >> "$GITHUB_ENV"
+          fi
       - name: Require a single immutable artifact ID
         env:
           ARTIFACT_ID: ${{ needs.build.outputs.artifact-id }}
