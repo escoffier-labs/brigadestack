@@ -120,6 +120,60 @@ pub fn run(target: &Path, json_output: bool, full: bool) -> CommandOutcome {
     }
 }
 
+/// Grouped station checks exposed for `brigade status` (read-only, offline).
+pub(crate) struct StationChecks {
+    pub(crate) target: PathBuf,
+    pub(crate) wired: bool,
+    pub(crate) core: Vec<DoctorCheck>,
+    pub(crate) skills: Vec<DoctorCheck>,
+    pub(crate) memory: Vec<DoctorCheck>,
+    pub(crate) guard: Vec<DoctorCheck>,
+}
+
+/// Gather per-station read-only checks for `brigade status`.
+pub(crate) fn gather_station_checks(target: &Path) -> StationChecks {
+    let target = resolve(&expand_user(target));
+    let ctx = Context {
+        config: load_workspace_config(&target),
+        target,
+    };
+    let root = ctx.target.as_path();
+    let wired = ctx.selection().is_some();
+
+    let mut core = vec![workspace::config_check(&ctx)];
+    core.extend(workspace::file_checks(root));
+    core.extend(workspace::agents_quality_check(root));
+    if let Some(work_loop) = claude_work_loop_doctor_check(root) {
+        core.push(work_loop);
+        core.push(recall_audience_doctor_check(
+            resolve_memory_recall_target(root).is_some(),
+        ));
+    }
+    if wired {
+        core.extend(work_loop::mode_checks(root));
+        core.extend(work_loop::outcome_loop_checks(root));
+    }
+    core.extend(work_loop::task_checks(root));
+    core.extend(workspace::runtime_checks(root));
+    core.extend(latch_doctor_check(root));
+
+    let skills = workspace::default_skill_checks(root, ctx.harnesses());
+
+    let mut memory = workspace::orphan_inbox_checks(root, ctx.harnesses());
+    memory.extend(memory::checks(root, ctx.harnesses()));
+
+    let guard = workspace::push_gate_checks(root);
+
+    StationChecks {
+        target: ctx.target,
+        wired,
+        core,
+        skills,
+        memory,
+        guard,
+    }
+}
+
 /// `count` items by name, the first five and how many more there are.
 fn preview(items: &[String]) -> String {
     let shown = items[..items.len().min(5)].join(", ");

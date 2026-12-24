@@ -3,9 +3,10 @@
 //! One variant per kept verb. A verb that is not ported takes its remaining
 //! arguments verbatim, so `brigade <verb> ...` always reaches the "not ported
 //! yet" error instead of a parse error about a subcommand tree that does not
-//! exist. Partially ported verbs (`work`, `outcome`, `memory`, `handoff`,
-//! `fleet`) expose their ported subcommands and route unknown subcommands to
-//! the same `NotPorted` error via `#[command(external_subcommand)]`.
+//! exist. Partially ported verbs (`work`, `outcome`, `receipts`, `memory`,
+//! `handoff`, `fleet`) expose their ported subcommands and route unknown
+//! subcommands to the same `NotPorted` error via
+//! `#[command(external_subcommand)]`.
 
 use std::ffi::OsString;
 
@@ -14,14 +15,14 @@ use clap::{Args, Parser, Subcommand};
 use crate::commands::{
     code::CodeArgs, completions::CompletionsArgs, doctor::DoctorArgs, evidence::EvidenceArgs,
     fleet::FleetArgs, guard::GuardArgs, handoff::HandoffArgs, memory::MemoryArgs, node::NodeArgs,
-    outcome::OutcomeArgs, work::WorkArgs,
+    outcome::OutcomeArgs, receipts::ReceiptsArgs, status::StatusArgs, work::WorkArgs,
 };
 
 #[derive(Debug, Parser)]
 #[command(
     name = "brigade",
     version,
-    about = "BrigadeStack control plane (Rust CLI; doctor, work, outcome, memory, handoff, code, evidence, node, fleet, guard, completions wired)"
+    about = "BrigadeStack control plane (Rust CLI; doctor, status, receipts, work, outcome, memory, handoff, code, evidence, node, fleet, guard, completions wired)"
 )]
 pub struct Cli {
     #[command(subcommand)]
@@ -46,14 +47,14 @@ pub enum Command {
     Init(Unported),
     /// Check workspace health, read-only (core target checks; others are listed as not ported).
     Doctor(DoctorArgs),
-    /// Show workspace status (not ported yet).
-    Status(Unported),
+    /// Show read-only workspace and station health status.
+    Status(StatusArgs),
     /// Print the version.
     Version,
     /// Operator workspace commands (not ported yet).
     Operator(Unported),
-    /// Receipt commands (not ported yet).
-    Receipts(Unported),
+    /// Verify receipt digest chains and export receipts for evidence ingest.
+    Receipts(ReceiptsArgs),
     /// Draft, lint and inspect memory handoffs.
     Handoff(HandoffArgs),
     /// Search and recall local memory cards.
@@ -62,7 +63,7 @@ pub enum Command {
     Ingest(Unported),
     /// Inspect and manage daily Brigade work tasks, claims and briefs.
     Work(WorkArgs),
-    /// Inspect the verified outcome ledger.
+    /// Inspect, score, capture, and diagnose the verified outcome ledger.
     Outcome(OutcomeArgs),
     /// Run code graph commands through `brigade-code-graph`.
     Code(CodeArgs),
@@ -107,9 +108,7 @@ impl Command {
     ];
 
     /// Verbs that remain completely unported (every invocation exits with `EXIT_NOT_PORTED`).
-    pub const UNPORTED_NAMES: [&'static str; 7] = [
-        "init", "status", "operator", "receipts", "ingest", "hub", "security",
-    ];
+    pub const UNPORTED_NAMES: [&'static str; 5] = ["init", "operator", "ingest", "hub", "security"];
 
     /// The verb as typed on the command line.
     pub fn name(&self) -> &'static str {
@@ -163,7 +162,7 @@ mod tests {
     fn unported_and_standalone_verbs_parse_to_their_own_name() {
         for verb in Command::UNPORTED_NAMES
             .into_iter()
-            .chain(["version", "node", "doctor"])
+            .chain(["version", "node", "doctor", "status"])
         {
             let cli = Cli::try_parse_from(["brigade", verb]).unwrap();
             assert_eq!(cli.command.name(), verb);
@@ -172,9 +171,9 @@ mod tests {
 
     #[test]
     fn unported_verbs_accept_any_trailing_arguments() {
-        let cli = Cli::try_parse_from(["brigade", "status", "--target", ".", "--json"]).unwrap();
-        let Command::Status(rest) = cli.command else {
-            panic!("expected status");
+        let cli = Cli::try_parse_from(["brigade", "operator", "--target", ".", "--json"]).unwrap();
+        let Command::Operator(rest) = cli.command else {
+            panic!("expected operator");
         };
         assert_eq!(rest.args, ["--target", ".", "--json"]);
     }

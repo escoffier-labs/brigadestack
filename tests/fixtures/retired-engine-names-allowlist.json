@@ -210,6 +210,14 @@
     }
   },
   {
+    "path": "engines/brigade/src/commands/receipts.rs",
+    "kind": "frozen",
+    "reason": "Frozen evidence adapter, export cursor path/schema, and export result schema compatibility constants.",
+    "literals": {
+      "miseledger": 4
+    }
+  },
+  {
     "path": "engines/code-graph/.gitignore",
     "kind": "frozen",
     "reason": "Exclude the retired index when working in the standalone Code Graph tree.",

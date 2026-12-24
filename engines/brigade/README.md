@@ -18,8 +18,10 @@ Verbs: `init`, `doctor`, `status`, `version`, `operator`, `receipts`,
 |---|---|---|
 | `version` | `version`, `--version`, `-V` | — |
 | `doctor` | Read-only target checks (`--target`/`-t`, `--full`, `--json`, `--harness generic`); see [Doctor checks](#doctor-checks) | `--cwd`, `--operator`, `--agent`, `--harness openclaw\|hermes\|codex` |
+| `status` | Read-only workspace and station health summary (`--target`/`-t`, `--json`) | — |
+| `receipts` | `verify` (`--target`/`-t`, `--json`), `export evidence` (`--target`/`-t`, `--out`, `--limit`, `--new-only`, `--import`, `--json`) | `receipts verify --commit`, `receipts verify --strict-approvals`, `receipts export evidence --fleet`, and other `receipts` subcommands (`list`, `show`, `tail`, `prune`, `sign`, ...) |
 | `work` | `start` (`[TITLE...]`, `--target`/`-t`, `--force`), `note` (`TEXT...`, `--target`/`-t`), `end` (`--target`/`-t`, `--note`, `--handoff`, `--handoff-inbox`), `show` (`SESSION`, `--target`/`-t`), `list` (`--target`/`-t`, `--limit`), `latest` (`--target`/`-t`), `recap` (`--target`/`-t`, `--limit`, `--since`), `tasks`, `task add` (text, `--from-next`, `--type`, `--priority`, `--acceptance`, `--template`, `--deps`, `--symbol`, `--file`, `--seat-class`, `--spend-by`, `--graph`, `--dry-run`, `--json`), `task done` (`--force`, `--json`), `task edge remove` (`--id`, `--type`, `--source`, `--edge-target`, `--json`), `ready` (without `--campaign`/`--parallel-safe`), `next`, `claim`, `release`, `reassign`, `brief`, `mode` (`show`, `set`), `rails` (`show`, `on`, `off`, `check`), `status`, `resume`, `hooks` (`install`, `update`, `status`, `uninstall`), `hook-run` / `brigade-hook` (all 9 managed Claude hook events: `SessionStart`, `PostModelSwitch`, `UserPromptSubmit`, `PreToolUse`, `PostToolUse`, `PostToolUseFailure`, `PreCompact`, `Stop`, `SessionEnd`), `verify required`, `verify run` (direct `--command` / `--argv-json`, `--manifest`, reuse, identity/patch, `summary.md`, `digests`/signing, prune/archive), `verify runs`, `verify show`, `verify ci`, `verify push-check`, `verify push-gate` (`run`, `install`, `status`, `uninstall`, `report`, `prune`) | `work task add --from-issue`, `work task plan`, other `work task` / `work task edge` subcommands, `work verify run` optional flags (`--code-graph-timeout`, `--capture`, `--capture-kind`), `work verify plan`, `work closeout`, other `work` subcommands (`doctor`, `run`, `loop`, ...), and unported flags |
-| `outcome` | `list`, `status` (read-only ledger & hash-chain views) | `doctor` (Python also verifies receipts and status projection) and all other `outcome` subcommands (`score`, `capture`, ...) |
+| `outcome` | `list`, `status`, `doctor` (receipt digests, completed ledger integrity, status projection drift), `capture` (`ARTIFACT_ID`, `--kind`, `--task-id`, `--run-id`, `--run-receipt`, `--target`/`-t`, `--json`), `score` (`[ARTIFACT_ID]`, `--target`/`-t`, `--json`) | `outcome capture auto` and remaining `outcome` subcommands (`record`, `reconcile`, `repair`, ...) |
 | `memory` | `search` (local BM25 + search-log when `[hub] mode = "off"`, including `--include-archived` which always searches locally), `recall`, `status`, `lint`, `topology`, `inventory`, `review` (all read-only diagnostics) | Hub-mode search (`[hub]` mode `read`/`sync` without `--include-archived`), `--repair-citations`, and mutating/care/vault/proposals/hub/archive subcommands |
 | `handoff` | `list`, `show`, `draft` (including `--guard` / `--guard-policy`), `lint` (`[PATHS...]`, `--target`/`-t`, `--workspace`, `--json`, `--strict`, `--content-guard` / `--guard-policy`, including prompt-injection heuristics and `brigade-guard` egress scanning), `runs`, `run-show`, `doctor`, `issues` | `handoff draft --causal-parent`, mutating `handoff sources init`, `handoff archive`, `handoff ingest`, and other unported subcommands/flags |
 | `node` | `node` (`--target`, `--machine`, `--json`) | — |
@@ -28,7 +30,7 @@ Verbs: `init`, `doctor`, `status`, `version`, `operator`, `receipts`,
 | `evidence` | Passthrough to `brigade-evidence` (`init`, `import`, `status`, `search`, `show`, `explain`, `stats`, `sql`, `mcp`, `doctor`, `trust`, `version`, `crawl`) and `brigade-evidence-gitlog` (`gitlog`) | `evidence crawl plan`, `evidence controls`, `evidence export plan`, `evidence memory audit`, and other Python-only `evidence` subcommands |
 | `guard` | In-process `brigade-guard` (PCRE2 JIT) `scan` and `check` alias (file, markdown directory, or stdin; `--policy`, `--json`, `--scan-frontmatter`, `--skip-code-blocks`, `--no-allow-comments`) | `guard scan --opf`/`--baseline`; `redact`, `diff`, `audit`, `baseline`, `allow`, `git`, `commits`, `publish-check`, `pr`, `pr-prepare`, `n8n-advisory`, `n8n-validate` |
 | `completions` | Static `bash`, `zsh`, and `fish` completion scripts generated from the clap command tree | — |
-| All other verbs | — | `init`, `status`, `operator`, `receipts`, `ingest`, `hub`, `security` |
+| All other verbs | — | `init`, `operator`, `ingest`, `hub`, `security` |
 
 ## Doctor checks
 
@@ -106,8 +108,32 @@ back silently.
   deeper than serde_json's nesting limit or containing non-standard
   `NaN`/`Infinity` numbers that Python's `json.loads` accepts, and an unreadable
   run subdirectory is skipped rather than failing the metadata check.
-- `outcome doctor` exits 3 because receipt verification and status-projection
-  drift are not ported yet. `handoff lint --content-guard` and
+- `status` runs read-only, offline station health aggregation over the ported
+  `doctor` station checks (`core`, `skills`, `memory`, `guard`), engine binary
+  availability probes (`search` via `brigade-code-graph`, `evidence` via
+  `brigade-evidence`), and `unchecked` placeholders for unported Python-only
+  stations (`tokens`, `security`, `pantry`, `notifications`, `mcp`). Update
+  checks stay `null` (offline) and exit code is always `0`.
+- `receipts verify` verifies SHA-256 canonical payload digests, log file
+  digests, optional HMAC-SHA256 signatures (`BRIGADE_RECEIPT_SIGNING_KEY_FILE`
+  or `<target>/.brigade/receipt-signing-key`), and `memory/outcome/records.jsonl`
+  hash chains across verify, runbook, and proof receipt trees (exit 0 when
+  clean, 1 on any `MISMATCH`/`MISSING`/`SIGNATURE-MISMATCH`, 2 on invalid
+  `--target`). `--commit` exits 3 (`NotPorted`).
+- `receipts export evidence` exports `.brigade/work/verify-runs/*/receipt.json`
+  and `.brigade/runs/*/run.json` as sorted-key canonical adapter JSONL, keeps
+  the frozen cursor file path and schema identifiers for compatibility with
+  existing workspaces, enforces fail-closed handling on malformed/unreadable
+  receipts, supports `--new-only` idempotent cursor advancement, and optionally
+  invokes `brigade-evidence import adapter` on `--import` (failing closed
+  without advancing the cursor on import errors). `--fleet` exits 3
+  (`NotPorted`).
+- `outcome doctor` combines receipt digest verification, completed outcome
+  ledger diagnosis (`memory/outcome/records.jsonl`), and status projection
+  drift checks (`memory/outcome/status.json` vs `memory/outcome/decisions/*.json`).
+  `outcome capture` appends hash-chained records from verify or run receipts
+  (`outcome capture auto` exits 3), and `outcome score` computes deduplicated
+  Wilson lower-bound scores (`z = 1.96`). `handoff lint --content-guard` and
   `handoff draft --guard` are ported over `brigade-guard` (PCRE2 JIT), matching
   Python's policy resolution, allow-comment/frontmatter/precedence semantics,
   clean/blocked verdicts, fail-closed missing-engine handling, and

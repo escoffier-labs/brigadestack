@@ -12,6 +12,8 @@ pub(crate) mod handoff_guard;
 pub mod memory;
 pub mod node;
 pub mod outcome;
+pub mod receipts;
+pub mod status;
 pub mod work;
 pub mod work_hooks;
 pub mod work_mode;
