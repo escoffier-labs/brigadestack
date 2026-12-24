@@ -318,9 +318,7 @@ pub fn review_payload(target: &Path) -> Result<serde_json::Value> {
         let Ok(bytes) = fsio::read_bounded(&card.path, fsio::MAX_CARD_BYTES) else {
             continue;
         };
-        let Ok(body) = fsio::decode_text(&bytes) else {
-            continue;
-        };
+        let body = fsio::decode_replace(&bytes);
         let fm = Frontmatter::parse(&body);
         if fm.str("trust") != Some("agent-unreviewed") {
             continue;
