@@ -128,6 +128,7 @@ fn tia_selects_affected_blood_tests_from_code_graph_and_isolates_languages() {
             "src/math.rs::test_add".to_string(),
         ],
         canary: CanaryConfig { bps: 0, seed: None },
+        ..BloodPlanRequest::default()
     };
 
     let report = plan_blood(&req).unwrap();
@@ -180,6 +181,7 @@ fn tia_always_selects_changed_blood_test_files_including_file_level_fallback() {
         ownership: Vec::new(),
         known_nodeids: Vec::new(),
         canary: CanaryConfig { bps: 0, seed: None },
+        ..BloodPlanRequest::default()
     };
 
     let report = plan_blood(&req).unwrap();
@@ -228,6 +230,7 @@ fn tia_ignores_non_blood_changes_and_records_honest_gaps_for_missing_attribution
         ownership: Vec::new(),
         known_nodeids: Vec::new(),
         canary: CanaryConfig { bps: 0, seed: None },
+        ..BloodPlanRequest::default()
     })
     .unwrap();
     assert!(non_blood.plan.selected.is_empty());
@@ -249,6 +252,7 @@ fn tia_ignores_non_blood_changes_and_records_honest_gaps_for_missing_attribution
         ownership: Vec::new(),
         known_nodeids: Vec::new(),
         canary: CanaryConfig { bps: 0, seed: None },
+        ..BloodPlanRequest::default()
     })
     .unwrap();
     assert!(
@@ -271,6 +275,7 @@ fn tia_ignores_non_blood_changes_and_records_honest_gaps_for_missing_attribution
         ownership: Vec::new(),
         known_nodeids: Vec::new(),
         canary: CanaryConfig { bps: 0, seed: None },
+        ..BloodPlanRequest::default()
     })
     .unwrap();
     assert!(
@@ -326,6 +331,7 @@ fn recorded_blood_v0019_fixtures_round_trip_through_rfc33_and_evaluate() {
             matched_files: vec!["src/math.blood".to_string()],
         }],
         source_counts: BTreeMap::new(),
+        gaps: Vec::new(),
     };
     let pass_verdict = evaluate(&pass_plan, &pass_batch);
     assert_eq!(pass_verdict.verdict, VerdictKind::Pass);
@@ -380,6 +386,7 @@ fn recorded_blood_v0019_fixtures_round_trip_through_rfc33_and_evaluate() {
             })
             .collect(),
         source_counts: BTreeMap::new(),
+        gaps: Vec::new(),
     };
     let mixed_verdict = evaluate(&mixed_plan, &mixed_batch);
     assert_eq!(mixed_verdict.verdict, VerdictKind::Fail);
@@ -717,6 +724,7 @@ fn review_regressions_tia_fallback_truncation_ownership_and_char_braces() {
         ownership: Vec::new(),
         known_nodeids: Vec::new(),
         canary: CanaryConfig { bps: 0, seed: None },
+        ..BloodPlanRequest::default()
     })
     .unwrap();
     assert!(
@@ -748,6 +756,7 @@ fn review_regressions_tia_fallback_truncation_ownership_and_char_braces() {
         ownership: Vec::new(),
         known_nodeids: Vec::new(),
         canary: CanaryConfig { bps: 0, seed: None },
+        ..BloodPlanRequest::default()
     })
     .unwrap();
     assert!(
@@ -776,6 +785,7 @@ fn review_regressions_tia_fallback_truncation_ownership_and_char_braces() {
         }],
         known_nodeids: Vec::new(),
         canary: CanaryConfig { bps: 0, seed: None },
+        ..BloodPlanRequest::default()
     })
     .unwrap();
     assert_eq!(
@@ -835,6 +845,7 @@ fn review_regressions_file_selection_stale_events_empty_plan_and_mixed_targets()
         changed_files: Vec::new(),
         selected: Vec::new(),
         source_counts: BTreeMap::new(),
+        gaps: Vec::new(),
     });
     let empty_report = run_blood_tests(&empty_opts).unwrap();
     assert!(empty_report.argv.is_empty());
@@ -922,6 +933,7 @@ fn helium_finding_2_jsonl_omitted_budget_exclusions_duplicates_refusals_and_coun
             matched_files: vec!["src/math_tests.blood".to_string()],
         }],
         source_counts: BTreeMap::new(),
+        gaps: Vec::new(),
     };
 
     // 1. omitted > 0 fails closed.
@@ -1029,6 +1041,7 @@ fn helium_findings_5_and_9_ownership_isolation_and_bare_blood_nodeid() {
         }],
         known_nodeids: Vec::new(),
         canary: CanaryConfig { bps: 0, seed: None },
+        ..BloodPlanRequest::default()
     })
     .unwrap();
     assert!(report.plan.changed_files.is_empty());
@@ -1074,6 +1087,7 @@ fn helium_findings_3_4_6_7_8_10_runner_hardening_and_cli_parity() {
         changed_files: Vec::new(),
         selected: Vec::new(),
         source_counts: BTreeMap::new(),
+        gaps: Vec::new(),
     });
     assert!(run_blood_tests(&zero_opts).is_err());
     assert!(pre_events.exists());
@@ -1239,6 +1253,7 @@ fn helium_findings_3_4_6_7_8_10_runner_hardening_and_cli_parity() {
         }],
         known_nodeids: Vec::new(),
         canary: CanaryConfig { bps: 0, seed: None },
+        ..BloodPlanRequest::default()
     })
     .unwrap();
     assert!(
@@ -1259,6 +1274,7 @@ fn helium_findings_3_4_6_7_8_10_runner_hardening_and_cli_parity() {
             matched_files: Vec::new(),
         }],
         source_counts: BTreeMap::new(),
+        gaps: Vec::new(),
     };
     assert_eq!(
         evaluate(&skip_plan, &skip_conv.batch).verdict,
@@ -1322,6 +1338,7 @@ fn helium_findings_3_4_6_7_8_10_runner_hardening_and_cli_parity() {
         changed_files: Vec::new(),
         selected: Vec::new(),
         source_counts: BTreeMap::new(),
+        gaps: Vec::new(),
     });
     assert!(run_blood_tests(&max_opts).is_err());
     assert!(keep_max.exists());
@@ -1351,6 +1368,7 @@ fn adds_options() -> (BloodEventOptions, Plan, String) {
             matched_files: vec![file],
         }],
         source_counts: BTreeMap::new(),
+        gaps: Vec::new(),
     };
     (options, plan, nodeid)
 }

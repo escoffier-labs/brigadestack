@@ -100,6 +100,8 @@ impl Request {
             dynamic_edges: self.dynamic_edges.clone(),
             static_edges: self.static_edges.clone(),
             static_affected_files: self.static_affected_files.clone(),
+            static_file_level_fallbacks: Vec::new(),
+            static_affected_gaps: Vec::new(),
             known_nodeids: self.known_nodeids.clone(),
             ownership: self.ownership.clone(),
         }

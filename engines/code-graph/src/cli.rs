@@ -493,6 +493,26 @@ pub fn run(cli: Cli) -> Result<()> {
                         row.via.join(", ")
                     );
                 }
+                if !report.static_edges.is_empty() {
+                    println!("static edges: {}", report.static_edges.len());
+                    for edge in &report.static_edges {
+                        println!(
+                            "- {} hops={} files={}",
+                            edge.nodeid,
+                            edge.min_hops,
+                            edge.files.join(", ")
+                        );
+                    }
+                }
+                if !report.file_level_fallbacks.is_empty() {
+                    println!(
+                        "file-level fallbacks: {}",
+                        report.file_level_fallbacks.join(", ")
+                    );
+                }
+                if !report.gaps.is_empty() {
+                    println!("gaps: {}", report.gaps.join(", "));
+                }
                 println!("impacted files: {}", report.impacted_files.len());
                 for row in &report.impacted_files {
                     println!("- {} hops={}", row.file_path, row.min_hops);

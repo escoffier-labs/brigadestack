@@ -938,6 +938,13 @@ pub struct BloodPlanRequest {
     pub changed_files: Vec<String>,
     /// Test file paths from `brigade-code-graph affected` (`affected_tests[].file_path`).
     pub static_affected_files: Vec<String>,
+    /// Affected test file paths that explicitly require file-level fallback
+    /// (from `file_level_fallbacks`, truncation, malformed edges, or legacy
+    /// reports without `static_edges`). Filtered to `.blood` paths.
+    pub static_file_level_fallbacks: Vec<String>,
+    /// Fail-closed gap codes from an upstream code-graph `affected` report.
+    /// Filtered to global gaps and `.blood`-scoped gaps inside `plan_blood`.
+    pub static_affected_gaps: Vec<String>,
     /// Whether the caller supplied a code-graph `affected` report (even if it
     /// returned zero affected tests). When `false` and a non-test `.blood`
     /// source file changed, planning fails closed by selecting all discovered
@@ -1158,6 +1165,31 @@ pub fn plan_blood(request: &BloodPlanRequest) -> Result<BloodPlanReport> {
         }
     }
 
+    let mut blood_static_file_level_fallbacks = BTreeSet::new();
+    for raw in &request.static_file_level_fallbacks {
+        let norm = normalize_path(raw);
+        if norm.is_empty() {
+            continue;
+        }
+        if validate_repo_path(&norm).is_err() {
+            gaps.push(format!("rejected_non_repo_static_fallback:{raw}"));
+            continue;
+        }
+        if is_blood_file(&norm) {
+            blood_static_file_level_fallbacks.insert(norm);
+        }
+    }
+    if request.code_graph_truncated {
+        blood_static_file_level_fallbacks.extend(blood_static_affected.iter().cloned());
+    }
+
+    let blood_static_affected_gaps: Vec<String> = request
+        .static_affected_gaps
+        .iter()
+        .map(|g| g.trim().to_string())
+        .filter(|g| !g.is_empty() && is_blood_relevant_gap(g))
+        .collect();
+
     let mut planner_changed: BTreeSet<String> = changed_blood.clone();
     planner_changed.extend(ownership_changed);
 
@@ -1166,10 +1198,13 @@ pub fn plan_blood(request: &BloodPlanRequest) -> Result<BloodPlanReport> {
         dynamic_edges,
         static_edges,
         static_affected_files: blood_static_affected.into_iter().collect(),
+        static_file_level_fallbacks: blood_static_file_level_fallbacks.into_iter().collect(),
+        static_affected_gaps: blood_static_affected_gaps,
         known_nodeids: known.into_iter().collect(),
         ownership: blood_ownership,
     };
     let computed = plan_with_canary(&plan_input, &request.canary);
+    gaps.extend(computed.gaps.iter().cloned());
 
     let selected_nodeids: Vec<String> =
         computed.selected.iter().map(|s| s.nodeid.clone()).collect();
@@ -1194,6 +1229,23 @@ pub fn plan_blood(request: &BloodPlanRequest) -> Result<BloodPlanReport> {
         ignored_non_blood_files: ignored_non_blood.into_iter().collect(),
         gaps,
     })
+}
+
+fn is_blood_relevant_gap(gap: &str) -> bool {
+    if matches!(
+        gap,
+        "code_graph_affected_truncated" | "static_edges_truncated"
+    ) || gap.starts_with("malformed_code_graph_")
+    {
+        return true;
+    }
+    if let Some(nodeid) = gap.strip_prefix("unmapped_static_edge_nodeid:") {
+        return is_blood_file(&split_blood_nodeid(nodeid).0);
+    }
+    if let Some((_, tail)) = gap.rsplit_once(':') {
+        return is_blood_file(&normalize_path(tail));
+    }
+    true
 }
 
 fn is_blood_nodeid_prefix(prefix: &str) -> bool {
@@ -2665,6 +2717,7 @@ fn build_eval_plan(
             changed_files: plan.changed_files.clone(),
             selected: expanded_selected,
             source_counts: plan.source_counts.clone(),
+            gaps: plan.gaps.clone(),
         };
     }
 
@@ -2700,6 +2753,7 @@ fn build_eval_plan(
         changed_files: Vec::new(),
         selected,
         source_counts: BTreeMap::new(),
+        gaps: Vec::new(),
     }
 }
 

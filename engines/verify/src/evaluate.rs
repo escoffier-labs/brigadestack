@@ -235,6 +235,7 @@ mod tests {
                 })
                 .collect(),
             source_counts: Default::default(),
+            gaps: Vec::new(),
         }
     }
 

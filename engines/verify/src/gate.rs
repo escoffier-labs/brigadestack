@@ -677,6 +677,8 @@ fn parse_plan_input_value(
         dynamic_edges,
         static_edges,
         static_affected_files,
+        static_file_level_fallbacks: Vec::new(),
+        static_affected_gaps: Vec::new(),
         known_nodeids,
         ownership,
     };
@@ -807,10 +809,12 @@ fn parse_plan_output_value(
             counts
         }
     };
+    let gaps = opt_string_list(obj, &["gaps"], source)?.unwrap_or_default();
     Ok(Plan {
         changed_files,
         selected,
         source_counts,
+        gaps,
     })
 }
 
