@@ -163,6 +163,7 @@ name = "brigade-cli"
 version = "0.1.0"
 dependencies = [
  "brigade-fleet-client",
+ "brigade-guard",
  "brigade-memory",
  "brigade-verify-engine",
  "brigade-work",

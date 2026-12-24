@@ -9,6 +9,8 @@ use std::path::{Path, PathBuf};
 
 /// The deepest directory nesting discovery walks below a card root.
 pub const MAX_WALK_DEPTH: usize = 64;
+/// Retained local archive root (`memory_archive.ARCHIVE_ROOT`).
+pub const ARCHIVE_ROOT: &str = "memory/archive";
 
 /// One discovered card file.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -64,11 +66,64 @@ fn walk(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
     }
 }
 
+/// Validate a workspace-relative POSIX path with no symlinks (`memory_care_journal.safe_path`).
+fn safe_archive_path(target: &Path, rel: &str) -> Result<PathBuf> {
+    if rel.is_empty() || rel.starts_with('/') {
+        return Err(Error::Invalid(format!("path must be relative: {rel}")));
+    }
+    if rel.contains('\\') {
+        return Err(Error::Invalid("path must use POSIX separators".into()));
+    }
+    let mut path = target.to_path_buf();
+    for segment in rel.split('/') {
+        if segment.is_empty() || segment == "." || segment == ".." {
+            return Err(Error::Invalid(format!("non-canonical path: {rel}")));
+        }
+        path.push(segment);
+        if fsio::is_symlink(&path) {
+            return Err(Error::Invalid(format!("symlink path: {rel}")));
+        }
+    }
+    if fsio::is_symlink(target) {
+        return Err(Error::Invalid(format!("symlink path: {rel}")));
+    }
+    Ok(path)
+}
+
+/// `memory_archive.archive_rel`: the archive path for an active card path.
+pub fn archive_rel(card_rel: &str) -> Result<String> {
+    if card_rel.is_empty() || card_rel.starts_with('/') || card_rel.contains('\\') {
+        return Err(Error::Invalid(format!("invalid card path: {card_rel}")));
+    }
+    if card_rel
+        .split('/')
+        .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+    {
+        return Err(Error::Invalid(format!(
+            "non-canonical card path: {card_rel}"
+        )));
+    }
+    let suffix = card_rel.strip_prefix("memory/").unwrap_or(card_rel);
+    Ok(format!("{ARCHIVE_ROOT}/{suffix}"))
+}
+
 /// Every card file under the configured roots, sorted as Python sorts paths.
 ///
 /// Symlinks, `memory/archive/`, paths outside `include_paths` and paths
 /// under `exclude_paths` are skipped. `target` must already be resolved.
 pub fn discover(target: &Path, config: &MemoryCareConfig) -> Result<Vec<CardPath>> {
+    discover_with_archived(target, config, false)
+}
+
+/// Discover active cards and, when `include_archived` is true, retained local
+/// archives under `memory/archive/` whose original path belongs to a configured
+/// card root and passes `include_paths`/`exclude_paths`
+/// (`memory_cmd.search_card_fields`).
+pub fn discover_with_archived(
+    target: &Path,
+    config: &MemoryCareConfig,
+    include_archived: bool,
+) -> Result<Vec<CardPath>> {
     let mut found: Vec<CardPath> = Vec::new();
     for root_text in &config.card_roots {
         let parts: Vec<&str> = root_text
@@ -104,6 +159,54 @@ pub fn discover(target: &Path, config: &MemoryCareConfig) -> Result<Vec<CardPath
     }
     // Python orders `Path` objects part by part, not by the joined string.
     found.sort_by(|a, b| a.path.components().cmp(b.path.components()));
+
+    if include_archived {
+        let root = safe_archive_path(target, ARCHIVE_ROOT)?;
+        if root.is_dir() {
+            let mut archive_paths = Vec::new();
+            walk(&root, 0, &mut archive_paths);
+            archive_paths.sort_by(|a, b| a.components().cmp(b.components()));
+            for path in archive_paths {
+                let Some(rel) = fsio::posix_relative(&path, target) else {
+                    continue;
+                };
+                let Some(suffix) = rel.strip_prefix("memory/archive/") else {
+                    continue;
+                };
+                let raw_candidates = [suffix.to_string(), format!("memory/{suffix}")];
+                let originals: Vec<String> = raw_candidates
+                    .into_iter()
+                    .filter(|original| {
+                        config.card_roots.iter().any(|card_root| {
+                            path_matches(original, std::slice::from_ref(card_root))
+                        }) && archive_rel(original).ok().as_deref() == Some(rel.as_str())
+                    })
+                    .collect();
+                if originals.is_empty() {
+                    continue;
+                }
+                let mut candidates = originals;
+                candidates.push(rel.clone());
+                if !config.include_paths.is_empty()
+                    && !candidates
+                        .iter()
+                        .any(|p| path_matches(p, &config.include_paths))
+                {
+                    continue;
+                }
+                if !config.exclude_paths.is_empty()
+                    && candidates
+                        .iter()
+                        .any(|p| path_matches(p, &config.exclude_paths))
+                {
+                    continue;
+                }
+                if safe_archive_path(target, &rel)?.is_file() {
+                    found.push(CardPath { path, rel });
+                }
+            }
+        }
+    }
     Ok(found)
 }
 
@@ -143,8 +246,17 @@ pub struct LoadedCards {
 /// `memory_cmd.search_card_fields`: the fields of every discovered card. A
 /// card that cannot be read is left out, as in Python.
 pub fn load_search_fields(target: &Path, config: &MemoryCareConfig) -> Result<LoadedCards> {
+    load_search_fields_with_archived(target, config, false)
+}
+
+/// `memory_cmd.search_card_fields(..., include_archived=...)`.
+pub fn load_search_fields_with_archived(
+    target: &Path,
+    config: &MemoryCareConfig,
+    include_archived: bool,
+) -> Result<LoadedCards> {
     let mut loaded = LoadedCards::default();
-    for card in discover(target, config)? {
+    for card in discover_with_archived(target, config, include_archived)? {
         match fsio::read_bounded(&card.path, fsio::MAX_CARD_BYTES) {
             Ok(data) => {
                 let text = fsio::decode_replace(&data);

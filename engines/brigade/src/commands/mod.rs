@@ -3,6 +3,7 @@
 pub mod doctor;
 pub mod fleet;
 pub mod handoff;
+pub(crate) mod handoff_guard;
 pub mod memory;
 pub mod node;
 pub mod outcome;

@@ -24,6 +24,7 @@ path = "src/bin/brigade-hook.rs"
 
 [dependencies]
 brigade-fleet-client = { path = "../fleet-client" }
+brigade-guard = { path = "../brigade-guard" }
 brigade-memory = { path = "../memory" }
 brigade-verify-engine = { path = "../verify" }
 brigade-work = { path = "../work" }

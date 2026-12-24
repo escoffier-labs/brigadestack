@@ -1208,6 +1208,205 @@ pub fn show_json(target: &Path, draft: &HandoffDraft) -> Value {
     json!({"target": resolved(target).to_string_lossy(), "draft": draft.to_json()})
 }
 
+fn py_display(value: Option<&Value>) -> String {
+    match value {
+        None | Some(Value::Null) => "None".to_string(),
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Number(n)) => n.to_string(),
+        Some(Value::Bool(b)) => if *b { "True" } else { "False" }.to_string(),
+        Some(other) => other.to_string(),
+    }
+}
+
+fn py_truthy(value: Option<&Value>) -> bool {
+    match value {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(Value::String(s)) => !s.is_empty(),
+        Some(Value::Number(n)) => n.as_f64().is_some_and(|v| v != 0.0),
+        Some(Value::Array(a)) => !a.is_empty(),
+        Some(Value::Object(m)) => !m.is_empty(),
+    }
+}
+
+/// Output of `brigade handoff runs` (`handoff_cmd/receipts.py::runs`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct IngestRunsReport {
+    pub target: String,
+    pub runs_root: String,
+    pub count: usize,
+    pub runs: Vec<Value>,
+}
+
+impl IngestRunsReport {
+    pub fn to_json(&self) -> Value {
+        json!({
+            "target": self.target,
+            "runs_root": self.runs_root,
+            "count": self.count,
+            "runs": self.runs,
+        })
+    }
+
+    pub fn to_json_text(&self) -> String {
+        pyjson::dumps(&self.to_json(), Style::Indent2)
+    }
+
+    pub fn to_text(&self) -> String {
+        let mut lines = vec![
+            format!("handoff ingest runs: {}", self.target),
+            format!("runs_root: {}", self.runs_root),
+            format!("runs: {}", self.count),
+        ];
+        for item in &self.runs {
+            lines.push(format!(
+                "- {} completed={} processed={} skipped={} failed={} warnings={}",
+                py_display(item.get("run_id")),
+                py_display(item.get("completed_at")),
+                py_display(item.get("processed")),
+                py_display(item.get("skipped")),
+                py_display(item.get("failed")),
+                py_display(item.get("warning_count")),
+            ));
+        }
+        lines.join("\n")
+    }
+}
+
+/// `handoff runs`: list local handoff ingestion receipts, newest first.
+pub fn list_ingest_runs(target: &Path, limit: usize) -> Result<IngestRunsReport> {
+    if limit < 1 {
+        return Err(Error::Invalid("--limit must be a positive integer".into()));
+    }
+    let target = resolved(target);
+    if !target.is_dir() {
+        return Err(Error::Invalid(format!(
+            "--target is not a directory: {}",
+            target.display()
+        )));
+    }
+    let receipts = ingest_receipts(&target);
+    let count = receipts.len();
+    let runs = receipts
+        .iter()
+        .take(limit)
+        .map(IngestReceipt::summary)
+        .collect();
+    Ok(IngestRunsReport {
+        target: target.to_string_lossy().into_owned(),
+        runs_root: ingest_runs_root(&target).to_string_lossy().into_owned(),
+        count,
+        runs,
+    })
+}
+
+/// Output of `brigade handoff run-show` (`handoff_cmd/receipts.py::run_show`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct IngestRunDetail {
+    pub target: String,
+    pub run: IngestReceipt,
+}
+
+impl IngestRunDetail {
+    pub fn to_json(&self) -> Value {
+        json!({
+            "target": self.target,
+            "run": Value::Object(self.run.raw.clone()),
+        })
+    }
+
+    pub fn to_json_text(&self) -> String {
+        pyjson::dumps(&self.to_json(), Style::Indent2)
+    }
+
+    pub fn to_text(&self) -> String {
+        let raw = &self.run.raw;
+        let mut lines = vec![
+            format!("handoff ingest run: {}", py_display(raw.get("run_id"))),
+            format!("started_at: {}", py_display(raw.get("started_at"))),
+            format!("completed_at: {}", py_display(raw.get("completed_at"))),
+            format!("source_root: {}", py_display(raw.get("source_root"))),
+            format!("warning_count: {}", py_display(raw.get("warning_count"))),
+        ];
+        if py_truthy(raw.get("safe_summary")) {
+            lines.push(format!(
+                "safe_summary: {}",
+                py_display(raw.get("safe_summary"))
+            ));
+        }
+        if py_truthy(raw.get("log_path")) {
+            lines.push(format!("log_path: {}", py_display(raw.get("log_path"))));
+        }
+        lines.push(format!(
+            "processed: {}",
+            self.run.len("processed_handoff_paths")
+        ));
+        lines.push(format!(
+            "skipped: {}",
+            self.run.len("skipped_handoff_paths")
+        ));
+        lines.push(format!("failed: {}", self.run.len("failed_handoff_paths")));
+        lines.push(format!(
+            "malformed: {}",
+            self.run.len("malformed_handoff_paths")
+        ));
+        lines.push(format!(
+            "unreachable_sources: {}",
+            self.run.len("unreachable_sources")
+        ));
+        lines.push(format!(
+            "no_reply: {}",
+            if py_truthy(raw.get("no_reply")) {
+                "yes"
+            } else {
+                "no"
+            }
+        ));
+        for outcome in self.run.outcomes() {
+            if let Some(obj) = outcome.as_object() {
+                lines.push(format!(
+                    "- {} {}",
+                    py_display(obj.get("status")),
+                    py_display(obj.get("path"))
+                ));
+            }
+        }
+        lines.join("\n")
+    }
+}
+
+/// `handoff run-show`: show one local handoff ingestion receipt by id or unique prefix.
+pub fn show_ingest_run(target: &Path, run_id: &str) -> Result<IngestRunDetail> {
+    if run_id.is_empty() {
+        return Err(Error::Invalid(
+            "handoff ingest run id must not be empty".into(),
+        ));
+    }
+    let target = resolved(target);
+    if !target.is_dir() {
+        return Err(Error::Invalid(format!(
+            "--target is not a directory: {}",
+            target.display()
+        )));
+    }
+    let mut matches: Vec<IngestReceipt> = ingest_receipts(&target)
+        .into_iter()
+        .filter(|receipt| receipt.run_id == run_id || receipt.run_id.starts_with(run_id))
+        .collect();
+    match matches.len() {
+        0 => Err(Error::NotFound(format!(
+            "handoff ingest run not found: {run_id}"
+        ))),
+        1 => Ok(IngestRunDetail {
+            target: target.to_string_lossy().into_owned(),
+            run: matches.remove(0),
+        }),
+        _ => Err(Error::Invalid(format!(
+            "handoff ingest run id is ambiguous: {run_id}"
+        ))),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
