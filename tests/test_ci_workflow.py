@@ -3113,14 +3113,14 @@ def test_windows_release_asset_validation_runtime(tmp_path, case, engine, reposi
         + "$name = $Uri.Split('/')[-1]\n"
         + f"Copy-Item -LiteralPath (Join-Path '{source.as_posix()}' $name) -Destination $OutFile\n}}\n"
         + f"$manifest = Assert-ReleaseManifestAndAssets -Version '0.32.3' -Destination '{(tmp_path / 'out').as_posix()}' -PythonExe '{python_exe}'\n"
-        + "if (@($manifest.components.PSObject.Properties).Count -ne 5) { throw 'legacy return changed' }\n"
+        + "if (@($manifest.components.PSObject.Properties).Count -ne 6) { throw 'legacy return changed' }\n"
     )
     result = subprocess.run(
         [pwsh, "-NoProfile", "-File", str(harness)], text=True, capture_output=True, env=_powershell_runtime_env()
     )
     if case in {"legacy", "additive", "other-name-reused"}:
         assert result.returncode == 0, result.stdout + result.stderr
-        assert len(list((tmp_path / "out").iterdir())) == (27 if case == "legacy" else 42)
+        assert len(list((tmp_path / "out").iterdir())) == (32 if case == "legacy" else 47)
     else:
         assert result.returncode != 0, "malformed release was accepted"
 
