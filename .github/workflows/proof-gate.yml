@@ -275,7 +275,7 @@ jobs:
 
       - name: Cache cargo registry and Kani
         if: ${{ steps.scope.outputs.run_gate != 'false' }}
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           # Deliberately excludes the Cargo build tree: a stale one can hide
           # build-config and macro bugs from the gate.
