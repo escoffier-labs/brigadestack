@@ -2,11 +2,13 @@
 
 Rust evidence-ledger core and CLI for BrigadeStack (SQLite schema v5 + FTS5).
 
-Slices S1 and S2 port the read-only query core, writable archive open + schema
-v1->v5 migrations, `init`, and `import adapter` from the Go engine in
-`engines/evidence-ledger`. The Go engine remains active for native source
-crawlers, trust-review mutations, evidence bundles, server/MCP, and maintenance
-workflows until cutover (S5).
+Slices S1, S2, and S3 port the read-only query core, writable archive open +
+schema v1->v5 migrations, `init`, `import adapter`, `trust review` (capability
+MAC + pipe handoff + nonce consumption), `evidence` bundles (outbound
+sanitization + HMAC cache auth + show/list), `mcp` stdio JSON-RPC server, and
+`doctor` (archive/FTS/permissions/MCP/provenance backfill) from the Go engine
+in `engines/evidence-ledger`. The Go engine remains active for native source
+crawlers, HTTP server, and maintenance workflows until cutover (S5).
 
 ## Migration scope (S0-S5)
 
@@ -15,16 +17,20 @@ workflows until cutover (S5).
 - **S1 (done):** Read-only SQLite schema v5 + FTS5 query core, CLI binary for
   `status`, `search`, `show`, `explain`, `stats`, and `sql`, and Go-vs-Rust
   golden parity harness.
-- **S2 (this slice):** Writable archive open, schema v1->v5 migrations, `init`,
+- **S2 (done):** Writable archive open, schema v1->v5 migrations, `init`,
   `import adapter` (`adapter.v1` validation, batching, idempotent upsert,
   tombstones/`ingest_seq`, provenance envelopes/`provenance_events`, relation
   resolution, FTS indexing), and Go-vs-Rust write parity harness.
-- **S3:** Trust labeling mutations, untrusted-context boundary, and evidence
-  bundle export.
+- **S3 (this slice):** `trust review` (capability MAC + pipe handoff +
+  `used_capabilities` replay protection), `evidence` bundles (`evidence`,
+  `evidence show`, `evidence list`, outbound allowlist sanitizer, bidirectional
+  Go↔Rust HMAC cache auth), `mcp` stdio server (newline & `Content-Length`
+  framing, 5 read-only tools), and `doctor` (`--json`, `--mcp`, `--archive`,
+  `doctor provenance backfill`).
 - **S4:** Retention, compaction, and archive maintenance.
 - **S5:** Cutover and retirement of the Go engine and legacy crawlers.
 
-## Implemented commands (S1 + S2)
+## Implemented commands (S1 + S2 + S3)
 
 All S1 read-only commands (`status`, `search`, `show`, `explain`, `stats`,
 `sql`) continue to open the archive through SQLite's read-only API
@@ -54,6 +60,13 @@ automatic schema v1->v5 migration (refusing `user_version > 5`).
 | `explain <query>` | `[--json] [--limit N] [--source KIND] [--collection ID] [--kind KIND] [--actor-type TYPE] [--project NAME] [--tags LIST] [--from DATE] [--to DATE] [--code-reference REF]` | FTS query translation, source/kind counts, top results, and untrusted-context warnings |
 | `stats` | `[--json] [--budget 25s]` | Bounded-budget aggregate archive statistics with deadline interrupt handling |
 | `sql <select>` | `[--json]` | Read-only SQL (`SELECT`, `WITH`, safe `PRAGMA`s only); rejects mutations, multi-statement queries, and unsafe PRAGMAs; CSV output neutralizes spreadsheet formula cells |
+| `trust review` | `--item ID --content-hash DIGEST [--to-label reviewed\|verified] [--mark-injection-clean] [--operator-command CMD] [--capability JSON] [--json]` | Verifies domain-separated HMAC-SHA256 operator capability via stdin pipe handoff (rejects TTY/chardev, malformed, expired, and replayed nonces via `used_capabilities`), atomically updates trust label / injection status, refreshes projections, and appends provenance events |
+| `evidence <query>` | `[--json] [--markdown] [--include-related] [--include-artifact-text] [--limit N] [--source KIND] [--project NAME] [--from DATE] [--to DATE] [--code-reference REF]` | Builds search-backed evidence bundle, applies strict outbound allowlist sanitization (ineligible items reduced to metadata-only stubs), seals cache file with HMAC-SHA256 (`evidence-bundle-mac.key`, mode `0600`), and outputs JSON or Markdown |
+| `evidence show <id>` | `[--json] [--markdown]` | Verifies cached bundle HMAC-SHA256 (compatible with Go-sealed bundles; rejects tampered bundles), regenerates from current archive state, and renders JSON or Markdown |
+| `evidence list` | `[--json]` | Lists authenticated cached bundles (skipping invalid/tampered files) in JSON or text |
+| `mcp` | — | Stdio JSON-RPC 2.0 server supporting auto-detected newline-delimited and `Content-Length` framing with 5 tools: `search_evidence`, `show_item`, `create_evidence_bundle`, `show_evidence_bundle`, and `list_sources` |
+| `doctor` | `[--json] [--mcp] [--archive]` | Checks paths, schema v5, FTS5, private runtime directory permissions, wrapper tool discovery, optional SQLite/FTS/relation archive integrity (`--archive`), memory projection health, and optional MCP initialize/tools checks (`--mcp`); exits `1` on failure |
+| `doctor provenance backfill` | `[--json] [--batch N] [--after ID]` | Batched provenance envelope backfill for legacy items |
 
 ### Path resolution
 
@@ -70,12 +83,12 @@ Matches `engines/evidence-ledger/internal/app/paths.go`:
 
 ### Unported commands
 
-The following Go commands are intentionally unported in S2 and exit explicitly
-with code `2` (`not ported in Rust S2: <cmd>`):
+The following Go commands are intentionally unported in S3 and exit explicitly
+with code `2` (`not ported in Rust S3: <cmd>`):
 
-`sources`, `scans`, `sessions`, `serve`, `mcp`, `watch`, `schedule`, `crawl`,
-`adapter`, `evidence`, `export`, `relations`, `fork`, `diff`, `compact`,
-`prune`, `migrate`, `doctor`, `trust`.
+`sources`, `scans`, `sessions`, `serve`, `watch`, `schedule`, `crawl`,
+`adapter`, `export`, `relations`, `fork`, `diff`, `compact`, `prune`,
+`migrate`.
 
 Native `import` subcommands other than `import adapter` (`discovered`,
 `stationtrail`, `sourceharvest`, `codex`, `openclaw`, `claude`, `pi`, `hermes`,
