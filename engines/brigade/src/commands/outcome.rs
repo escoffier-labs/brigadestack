@@ -1141,12 +1141,30 @@ fn run_capture(args: &OutcomeCaptureArgs) -> CommandOutcome {
         );
     };
 
-    let status = payload
+    let raw_status = payload
         .get("status")
         .and_then(SerdeValue::as_str)
         .filter(|s| !s.is_empty())
         .unwrap_or("unknown");
-    let signal_value = signal_from_status(source, status);
+    let status = if source == "run" {
+        if payload.get("dry_run").and_then(SerdeValue::as_bool) == Some(true) {
+            "dry-run"
+        } else if payload.get("read_only").and_then(SerdeValue::as_bool) == Some(true) {
+            "read-only"
+        } else {
+            raw_status
+        }
+    } else {
+        raw_status
+    };
+    let signal_value = if source == "run"
+        && !matches!(status, "dry-run" | "read-only")
+        && payload.get("suspected_noop").and_then(SerdeValue::as_bool) == Some(true)
+    {
+        -1
+    } else {
+        signal_from_status(source, status)
+    };
     let receipt_id = payload
         .get("run_id")
         .and_then(SerdeValue::as_str)
