@@ -508,6 +508,42 @@ where
     }
 }
 
+fn flush_import_batch<P: FnMut(usize)>(
+    conn: &mut Connection,
+    batch: &mut Vec<(i64, Vec<u8>, Record)>,
+    source_path: &str,
+    result: &mut AdapterResult,
+    durable_inserted: &mut usize,
+    progress: &mut Option<P>,
+) -> Result<(), EvidenceError> {
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|err| map_sqlite_error(err, "begin import batch"))?;
+    for (rec_ordinal, rec_raw, rec_item) in batch.drain(..) {
+        let inserted =
+            upsert_record(&tx, &rec_item, source_path, rec_ordinal, &rec_raw).map_err(|err| {
+                match err {
+                    EvidenceError::Busy(msg) => EvidenceError::Busy(format!(
+                        "line {rec_ordinal}: persist adapter record: {msg}"
+                    )),
+                    other => EvidenceError::Archive(format!(
+                        "line {rec_ordinal}: persist adapter record: {other}"
+                    )),
+                }
+            })?;
+        if inserted {
+            result.inserted_items += 1;
+        }
+    }
+    tx.commit()
+        .map_err(|err| map_sqlite_error(err, "commit import batch"))?;
+    *durable_inserted = result.inserted_items;
+    if let Some(cb) = progress.as_mut() {
+        cb(result.inserted_items);
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn import_adapter_inner<R: Read, P: FnMut(usize)>(
     conn: &mut Connection,
@@ -582,33 +618,30 @@ fn import_adapter_inner<R: Read, P: FnMut(usize)>(
             result.source_kind = source_kind.clone();
         }
 
+        if !batch.is_empty() && batch_bytes.saturating_add(raw.len()) > IMPORT_BATCH_MAX_BYTES {
+            flush_import_batch(
+                conn,
+                &mut batch,
+                source_path,
+                result,
+                durable_inserted,
+                progress,
+            )?;
+            batch_count = 0;
+            batch_bytes = 0;
+        }
         batch_bytes = batch_bytes.saturating_add(raw.len());
         batch.push((ordinal, raw.to_vec(), rec));
         batch_count += 1;
         if batch_count >= IMPORT_BATCH_SIZE || batch_bytes >= IMPORT_BATCH_MAX_BYTES {
-            let tx = conn
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(|err| map_sqlite_error(err, "begin import batch"))?;
-            for (rec_ordinal, rec_raw, rec_item) in batch.drain(..) {
-                let inserted = upsert_record(&tx, &rec_item, source_path, rec_ordinal, &rec_raw)
-                    .map_err(|err| match err {
-                        EvidenceError::Busy(msg) => EvidenceError::Busy(format!(
-                            "line {rec_ordinal}: persist adapter record: {msg}"
-                        )),
-                        other => EvidenceError::Archive(format!(
-                            "line {rec_ordinal}: persist adapter record: {other}"
-                        )),
-                    })?;
-                if inserted {
-                    result.inserted_items += 1;
-                }
-            }
-            tx.commit()
-                .map_err(|err| map_sqlite_error(err, "commit import batch"))?;
-            *durable_inserted = result.inserted_items;
-            if let Some(cb) = progress.as_mut() {
-                cb(result.inserted_items);
-            }
+            flush_import_batch(
+                conn,
+                &mut batch,
+                source_path,
+                result,
+                durable_inserted,
+                progress,
+            )?;
             batch_count = 0;
             batch_bytes = 0;
         }
@@ -679,6 +712,13 @@ fn import_adapter_inner<R: Read, P: FnMut(usize)>(
             )
             .map_err(|err| map_sqlite_error(err, "lookup import row"))?;
         result.import_id = persisted_import_id.clone();
+        // A repaired incomplete import can have fewer warnings than its crashed
+        // attempt persisted; clear the old list before writing the new one.
+        tx.execute(
+            "delete from import_warnings where import_id = ?1",
+            params![persisted_import_id.as_str()],
+        )
+        .map_err(|err| map_sqlite_error(err, "clear import warnings"))?;
         if let Some(warnings) = &result.warnings {
             for (i, warning) in warnings.iter().enumerate() {
                 tx.execute(

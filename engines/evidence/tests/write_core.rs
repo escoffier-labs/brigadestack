@@ -187,19 +187,41 @@ fn init_creates_v5_wal_archive_with_private_permissions_and_is_idempotent() {
         assert_eq!(cache_mode, 0o700);
         let db_mode = fs::metadata(&db).unwrap().permissions().mode() & 0o777;
         assert_eq!(db_mode, 0o600);
-        for suffix in ["-wal", "-shm"] {
-            let sidecar = PathBuf::from(format!("{}{}", db.display(), suffix));
-            if sidecar.exists() {
-                let mode = fs::metadata(&sidecar).unwrap().permissions().mode() & 0o777;
-                assert_eq!(mode, 0o600, "sidecar {suffix} mode");
-            }
-        }
     }
 
     // Re-running init is idempotent.
     let (code2, stdout2, stderr2) = run_bin(tmp.path(), &["init"]);
     assert_eq!(code2, 0, "stderr={stderr2}");
     assert_eq!(stdout, stdout2);
+}
+
+#[cfg(unix)]
+#[test]
+fn writable_open_keeps_wal_and_shm_sidecars_private() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDir::new().unwrap();
+    let db = tmp.path().join("evidence.db");
+    let conn = open_writable(&db).unwrap();
+    conn.execute_batch(
+        "create table if not exists sidecar_probe(id integer);
+         insert into sidecar_probe(id) values (1);",
+    )
+    .unwrap();
+    assert_eq!(
+        fs::metadata(&db).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    for suffix in ["-wal", "-shm"] {
+        let sidecar = PathBuf::from(format!("{}{}", db.display(), suffix));
+        assert!(sidecar.exists(), "expected live WAL sidecar {suffix}");
+        assert_eq!(
+            fs::metadata(&sidecar).unwrap().permissions().mode() & 0o777,
+            0o600,
+            "sidecar {suffix} mode"
+        );
+    }
+    drop(conn);
 }
 
 #[test]
@@ -1058,7 +1080,12 @@ fn incomplete_import_row_recovers_cleanly_from_different_source_path() {
     err0.unwrap();
     conn.execute("delete from import_warnings", []).unwrap();
     conn.execute(
-        "update imports set completed_at = null, item_count = 0, warning_count = 0 where id = ?1",
+        "insert into import_warnings(import_id, ordinal, warning) values(?1, 2, 'stale warning')",
+        [&r0.import_id],
+    )
+    .unwrap();
+    conn.execute(
+        "update imports set completed_at = null, item_count = 0, warning_count = 2 where id = ?1",
         [&r0.import_id],
     )
     .unwrap();
@@ -1088,6 +1115,14 @@ fn incomplete_import_row_recovers_cleanly_from_different_source_path() {
         )
         .unwrap();
     assert_eq!(persisted_warnings, 1);
+    let stale_warnings: i64 = conn
+        .query_row(
+            "select count(*) from import_warnings where import_id = ?1 and warning = 'stale warning'",
+            [&r0.import_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(stale_warnings, 0);
 }
 
 #[test]
