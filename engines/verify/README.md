@@ -1045,6 +1045,32 @@ absolute by normalization and will not match repo-relative edges.
   for a machine-readable report, and `--fail-on-target-miss` to exit 1 on a
   missed threshold.
 
+## Blood test runner and TIA (pre-alpha)
+
+`src/blood.rs` integrates Blood (`anomalyco/blood` v0.0.19 pre-alpha) test discovery, language-isolated TIA planning, RFC 3.3 JSONL conversion, and fail-closed test execution with the shared `planner::plan_with_canary`, `protocol::parse_batch`, `evaluate`, `hermetic::build_scrubbed_env`, and `ReceiptIndex` core.
+
+- **CLI entry points**:
+  - `brigade-verify blood discover --root .`
+  - `brigade-verify blood plan --root . --changed <path> [--static-affected <code-graph-affected.json>]`
+  - `brigade-verify blood run --root . [--blood-bin blood] [--engine auto|vm|native] [--target <file>] [--nodeid <id>] [--plan <plan.json>] [--events-out <events.jsonl>] [--timeout-s 900] [--blood-cc <clang>] [--id <id> --head <sha>]`
+  - `brigade-verify blood parse --input <blood-test.json> [--root .] [--target-file <file>] [--events-out <events.jsonl>]`
+  - `brigade work verify blood {discover|plan|run}` exposes a bounded Blood wrapper under `brigade work verify` without changing Python/JS/Rust/Go verification semantics or policy authority. Flag differences vs `brigade-verify blood`: uses `-t/--target` for repo root (vs `--root`), `--file` for test files (vs `--target`), runs `plan` with `canary_bps = 0` (deterministic, no canary), and omits `--changed-file`/`--dynamic`/`--static-edges`/`--known`/`--ownership`/`--canary-*`.
+- **Nodeid semantics**:
+  - Canonical per-test/prop nodeids use `<normalized-repo-file>::<qualified-blood-name>` (for example `src/math_tests.blood::probe.math_tests.adds positive numbers`), matching Blood's `namespace` + `test "..."` / `prop "..."` naming.
+  - When a Blood test file has no statically parsed `test`/`prop` declarations (or is newly added), the planner falls back to a file-level nodeid (`<normalized-repo-file>`) and records a `blood_test_file_without_parsed_tests:<path>` gap. When a file-level nodeid or explicit `--target`/`--file` is selected, `build_blood_argv` runs the target file(s) without `-k ... --exact` so tests are not silently narrowed away; when multiple files have distinct `-k <name>` filters in one invocation, Blood applies the `-k` names across the passed files (over-selecting rather than under-selecting).
+  - If Blood JSON reports a test name that cannot be uniquely mapped back to a file, the converter uses `blood::<qualified-name>` and records an `unmapped_blood_test_name` gap rather than guessing.
+- **TIA and language-family isolation**:
+  - Blood test file conventions match `engines/code-graph`: `*_tests.blood`, `*_test.blood`, `test_*.blood`, `*.test.blood`, `*.spec.blood`, and `.blood` files under `tests/`/`test/`.
+  - `plan_blood` consumes `brigade-code-graph affected --json` (`affected_tests[].file_path`, `missing_files`, and `truncated`), filters all changed files, static affected files, dynamic/static edges, ownership rules, and known nodeids to `.blood` paths so same-named Rust/Go/TS/Python files cannot cross-select Blood tests or vice versa, and always selects changed Blood test files.
+  - Changed Blood source files without a code-graph affected report, with missing/unindexed files, or with a `truncated: true` report fail closed by selecting all discovered Blood tests as unobserved and recording explicit gaps (`no_code_graph_affected_for_blood_source_changes`, `missing_changed_blood_source_file`, `code_graph_affected_truncated`).
+- **Execution and fail-closed guarantees**:
+  - Invokes `blood --db <tmp-db> test [files...] [-k <name>... --exact] [--engine ...] --json` via explicit argv (never a shell), using `build_scrubbed_env` with a disposable temp `--db` and scratch `HOME`/`TMPDIR`, `BLOOD_NO_VERDICT_CACHE=1`, `BLOOD_TEST_TIMEOUT_MS`, bounded stdout/stderr capture with ANSI/control-character sanitization, atomic `--events-out` writes, symlink-escape refusal, and signal-guarded process-group timeout and pipe-hang cleanup.
+  - Missing `blood` binary (`CommandStatus::SpawnError`), timeout (`CommandStatus::TimedOut`), malformed/truncated JSON (`CommandStatus::EventsInvalid`), Blood refusals, omitted choices, budget exhaustion, malformed exclusions, contradictory counters, unknown stop states, and non-zero exit codes all fail closed (`VerdictKind::Fail`, exit 4); skipped choices or empty plans evaluate to `VerdictKind::Indeterminate` (exit 5).
+- **Pre-alpha limitations and next steps**:
+  - Blood v0.0.19 requires Clang 16+ (or `BLOOD_CC`) for native execution (`--engine native` / host-effect `prop` tests); `--engine vm` runs pure Blood tests without Clang.
+  - Blood v0.0.19 `blood test --json` does not emit per-test dynamic file or line coverage, so `dynamic_edges` contain only the resolved declaring test file and every run records `blood_no_dynamic_file_or_line_coverage`.
+  - Blood is pre-alpha and is intentionally excluded from auth/crypto/TLS/secret paths and from required CI gates. Next step: wire `blood plan`/`blood run` as an optional runner entry inside `brigade work verify required`/`run` once Blood repos adopt explicit verify-policy declarations.
+
 ## Build and test
 
 ```text
