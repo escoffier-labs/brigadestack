@@ -521,9 +521,10 @@ fn import_adapter_inner<R: Read, P: FnMut(usize)>(
     let mut warned_override_kinds: HashSet<String> = HashSet::new();
     let mut batch_count: usize = 0;
 
-    let mut tx = conn
-        .transaction_with_behavior(TransactionBehavior::Immediate)
-        .map_err(|err| map_sqlite_error(err, "begin import transaction"))?;
+    // Buffer parsed records up to IMPORT_BATCH_SIZE before acquiring an
+    // IMMEDIATE write transaction so blocking/idle stdin reads never hold the
+    // archive write lock while waiting on an upstream producer.
+    let mut batch: Vec<(i64, Vec<u8>, Record)> = Vec::new();
 
     let mut lr = LineReader::new(reader, MAX_LINE_BYTES);
     while let Some(meta) = lr.next_line()? {
@@ -575,30 +576,53 @@ fn import_adapter_inner<R: Read, P: FnMut(usize)>(
             result.source_kind = source_kind.clone();
         }
 
-        let inserted =
-            upsert_record(&tx, &rec, source_path, ordinal, raw).map_err(|err| match err {
-                EvidenceError::Busy(msg) => {
-                    EvidenceError::Busy(format!("line {ordinal}: persist adapter record: {msg}"))
-                }
-                other => EvidenceError::Archive(format!(
-                    "line {ordinal}: persist adapter record: {other}"
-                )),
-            })?;
-        if inserted {
-            result.inserted_items += 1;
-        }
+        batch.push((ordinal, raw.to_vec(), rec));
         batch_count += 1;
         if batch_count >= IMPORT_BATCH_SIZE {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(|err| map_sqlite_error(err, "begin import batch"))?;
+            for (rec_ordinal, rec_raw, rec_item) in batch.drain(..) {
+                let inserted = upsert_record(&tx, &rec_item, source_path, rec_ordinal, &rec_raw)
+                    .map_err(|err| match err {
+                        EvidenceError::Busy(msg) => EvidenceError::Busy(format!(
+                            "line {rec_ordinal}: persist adapter record: {msg}"
+                        )),
+                        other => EvidenceError::Archive(format!(
+                            "line {rec_ordinal}: persist adapter record: {other}"
+                        )),
+                    })?;
+                if inserted {
+                    result.inserted_items += 1;
+                }
+            }
             tx.commit()
                 .map_err(|err| map_sqlite_error(err, "commit import batch"))?;
             *durable_inserted = result.inserted_items;
             if let Some(cb) = progress.as_mut() {
                 cb(result.inserted_items);
             }
-            tx = conn
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(|err| map_sqlite_error(err, "begin import batch"))?;
             batch_count = 0;
+        }
+    }
+
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|err| map_sqlite_error(err, "begin import transaction"))?;
+    for (rec_ordinal, rec_raw, rec_item) in batch.drain(..) {
+        let inserted =
+            upsert_record(&tx, &rec_item, source_path, rec_ordinal, &rec_raw).map_err(|err| {
+                match err {
+                    EvidenceError::Busy(msg) => EvidenceError::Busy(format!(
+                        "line {rec_ordinal}: persist adapter record: {msg}"
+                    )),
+                    other => EvidenceError::Archive(format!(
+                        "line {rec_ordinal}: persist adapter record: {other}"
+                    )),
+                }
+            })?;
+        if inserted {
+            result.inserted_items += 1;
         }
     }
 
