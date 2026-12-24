@@ -9,8 +9,21 @@ use serde_json::Value;
 use tempfile::TempDir;
 
 fn brigade(args: &[&str]) -> Output {
+    let home = TempDir::new().expect("create temp HOME");
+    let xdg_config = home.path().join(".config");
+    let xdg_data = home.path().join(".local").join("share");
     Command::new(env!("CARGO_BIN_EXE_brigade"))
         .args(args)
+        .env("HOME", home.path())
+        .env("USERPROFILE", home.path())
+        .env("XDG_CONFIG_HOME", &xdg_config)
+        .env("XDG_DATA_HOME", &xdg_data)
+        .env_remove("MEMORY_DOCTOR_MEMORY_DIR")
+        .env_remove("MEMORY_DOCTOR_HANDOFFS_DIR")
+        .env_remove("MEMORY_DOCTOR_MAX_LINES")
+        .env_remove("MEMORY_DOCTOR_MAX_BYTES")
+        .env_remove("BRIGADE_MEMORY_DIR")
+        .env_remove("BRIGADE_HANDOFFS_DIR")
         .output()
         .expect("run brigade")
 }
@@ -1331,4 +1344,190 @@ fn handoff_runs_and_run_show_cli_parity() {
     let ambig = brigade(&["handoff", "run-show", "2026060", "--target", target]);
     assert_eq!(ambig.status.code(), Some(2));
     assert!(stderr(&ambig).contains("handoff ingest run id is ambiguous"));
+}
+
+#[test]
+fn memory_m2_status_and_lint_cli_shapes_and_exit_codes() {
+    let tmp = TempDir::new().unwrap();
+    let target = tmp.path().to_str().unwrap();
+
+    // Missing memory/ directory fails closed with exit 2 under isolated temp HOME
+    // (must never fall back to a real developer ~/.claude/projects/.../memory).
+    let missing = brigade(&["memory", "status", "--target", target]);
+    assert_eq!(missing.status.code(), Some(2));
+    assert!(stderr(&missing).contains("brigade memory:"));
+    assert!(stderr(&missing).contains("memory dir not found"));
+
+    // Empty memory/ vault: 0 cards, 0 dead links, clean lint exit 0.
+    let mem = tmp.path().join("memory");
+    let cards = mem.join("cards");
+    fs::create_dir_all(&cards).unwrap();
+    let empty_st = brigade(&["memory", "status", "--target", target, "--json"]);
+    assert!(empty_st.status.success(), "{}", stderr(&empty_st));
+    let empty_val: Value = serde_json::from_str(&stdout(&empty_st)).unwrap();
+    assert_eq!(empty_val["cards"], 0);
+    assert_eq!(empty_val["dead_links"], 0);
+    assert_eq!(empty_val["over_threshold"], false);
+    assert_eq!(empty_val["over_bytes"], false);
+
+    let clean_lint = brigade(&["memory", "lint", "--target", target]);
+    assert!(clean_lint.status.success());
+    assert!(stdout(&clean_lint).contains("brigade memory lint: 0 dead links"));
+
+    // Alive and dead [[wiki-links]] resolution + Levenshtein suggestion -> lint exit 1.
+    fs::write(
+        cards.join("restic.md"),
+        "---\nid: card-0123abcd-0123-4abc-8def-0123456789ab\ntitle: Restic\naliases: ['backup-tool']\n---\nTarget.\n",
+    )
+    .unwrap();
+    fs::write(
+        cards.join("ops.md"),
+        "---\ntitle: Ops\n---\nAlive [[restic]] and [[backup-tool]], dead [[restik]].\n",
+    )
+    .unwrap();
+    let dead_lint = brigade(&["memory", "lint", "--target", target]);
+    assert_eq!(dead_lint.status.code(), Some(1));
+    let lint_text = stdout(&dead_lint);
+    assert!(lint_text.contains("[[restik]] - no card found  (did you mean restic?)"));
+    assert!(lint_text.contains("brigade memory lint: 1 dead link(s)"));
+
+    // Text status output and threshold violation.
+    fs::write(mem.join("MEMORY.md"), "line1\nline2\nline3\n").unwrap();
+    let over = brigade(&[
+        "memory",
+        "status",
+        "--target",
+        target,
+        "--max-lines",
+        "2",
+        "--json",
+    ]);
+    assert!(over.status.success());
+    let over_val: Value = serde_json::from_str(&stdout(&over)).unwrap();
+    assert_eq!(over_val["over_threshold"], true);
+    assert_eq!(over_val["dead_links"], 1);
+
+    let bad_limit = brigade(&["memory", "status", "--target", target, "--max-lines", "0"]);
+    assert_eq!(bad_limit.status.code(), Some(2));
+}
+
+#[test]
+fn memory_m2_topology_inventory_and_review_cli() {
+    let tmp = TempDir::new().unwrap();
+    let target = tmp.path().to_str().unwrap();
+
+    // Empty workspace: topology, inventory, review all succeed read-only.
+    let topo_empty = brigade(&["memory", "topology", "--target", target]);
+    assert!(topo_empty.status.success(), "{}", stderr(&topo_empty));
+    assert!(stdout(&topo_empty).starts_with("memory topology: nodes="));
+
+    let inv_empty = brigade(&["memory", "inventory", "--target", target, "--json"]);
+    assert!(inv_empty.status.success(), "{}", stderr(&inv_empty));
+    let inv_empty_val: Value = serde_json::from_str(&stdout(&inv_empty)).unwrap();
+    assert_eq!(inv_empty_val["schema"]["name"], "memory-inventory");
+    assert_eq!(inv_empty_val["pagination"]["total"], 0);
+
+    let rev_empty = brigade(&["memory", "review", "--target", target, "--json"]);
+    assert!(rev_empty.status.success(), "{}", stderr(&rev_empty));
+    let rev_empty_val: Value = serde_json::from_str(&stdout(&rev_empty)).unwrap();
+    assert_eq!(rev_empty_val["schema"], "brigade.memory-review.v1");
+    assert_eq!(rev_empty_val["total"], 0);
+    assert_eq!(rev_empty_val["offline"], true);
+
+    // Malformed .brigade/config.json surfaces malformed_config flag in topology.
+    fs::create_dir_all(tmp.path().join(".brigade")).unwrap();
+    fs::write(tmp.path().join(".brigade/config.json"), "{broken").unwrap();
+    let topo_bad = brigade(&["memory", "topology", "--target", target, "--json"]);
+    assert!(topo_bad.status.success());
+    let topo_bad_val: Value = serde_json::from_str(&stdout(&topo_bad)).unwrap();
+    assert_eq!(topo_bad_val["health"]["config"]["status"], "malformed");
+
+    // Inventory pagination and invalid filter fail closed with exit 2.
+    let bad_store = brigade(&[
+        "memory",
+        "inventory",
+        "--target",
+        target,
+        "--store-type",
+        "bogus",
+    ]);
+    assert_eq!(bad_store.status.code(), Some(2));
+    let bad_limit = brigade(&["memory", "inventory", "--target", target, "--limit", "501"]);
+    assert_eq!(bad_limit.status.code(), Some(2));
+    let bad_offset = brigade(&["memory", "inventory", "--target", target, "--offset=-1"]);
+    assert_eq!(bad_offset.status.code(), Some(2));
+
+    // Review lists only agent-unreviewed cards.
+    seed_memory_card(
+        tmp.path(),
+        "draft-card.md",
+        "---\ntitle: Unreviewed\ntrust: agent-unreviewed\n---\nBody.\n",
+    );
+    seed_memory_card(
+        tmp.path(),
+        "ok-card.md",
+        "---\ntitle: Reviewed\ntrust: human-reviewed\n---\nBody.\n",
+    );
+    let rev = brigade(&["memory", "review", "--target", target]);
+    assert!(rev.status.success());
+    let rev_text = stdout(&rev);
+    assert!(rev_text.contains("Promotion review: 1 unreviewed card(s), local snapshots only"));
+    assert!(rev_text.contains("memory/cards/draft-card.md"));
+    assert!(!rev_text.contains("ok-card.md"));
+}
+
+#[test]
+fn handoff_m2_doctor_issues_and_sources_unported_cli() {
+    let tmp = TempDir::new().unwrap();
+    let target = tmp.path().to_str().unwrap();
+
+    // Clean empty workspace: doctor exits 0, issues exits 0 with count 0.
+    let doc_ok = brigade(&["handoff", "doctor", "--target", target]);
+    assert!(doc_ok.status.success(), "{}", stderr(&doc_ok));
+    assert!(stdout(&doc_ok).contains("handoff doctor:"));
+
+    let iss_ok = brigade(&["handoff", "issues", "--target", target, "--json"]);
+    assert!(iss_ok.status.success(), "{}", stderr(&iss_ok));
+    let iss_ok_val: Value = serde_json::from_str(&stdout(&iss_ok)).unwrap();
+    assert_eq!(iss_ok_val["count"], 0);
+
+    // Malformed .brigade/handoff-sources.json: doctor exits 1 (failure), issues reports source-config-invalid.
+    fs::create_dir_all(tmp.path().join(".brigade")).unwrap();
+    fs::write(tmp.path().join(".brigade/handoff-sources.json"), "{invalid").unwrap();
+    let doc_fail = brigade(&["handoff", "doctor", "--target", target, "--json"]);
+    assert_eq!(doc_fail.status.code(), Some(1));
+    let doc_fail_val: Value = serde_json::from_str(&stdout(&doc_fail)).unwrap();
+    assert_eq!(doc_fail_val["failures"].as_array().unwrap().len(), 1);
+
+    let iss_fail = brigade(&[
+        "handoff",
+        "issues",
+        "--target",
+        target,
+        "--category",
+        "source-config-invalid",
+        "--json",
+    ]);
+    assert!(iss_fail.status.success());
+    let iss_fail_val: Value = serde_json::from_str(&stdout(&iss_fail)).unwrap();
+    assert_eq!(iss_fail_val["count"], 1);
+    assert_eq!(
+        iss_fail_val["issues"][0]["category"],
+        "source-config-invalid"
+    );
+
+    // Invalid --limit exits 2; non-existent target exits 2.
+    let bad_lim = brigade(&["handoff", "issues", "--target", target, "--limit", "0"]);
+    assert_eq!(bad_lim.status.code(), Some(2));
+    let bad_target = brigade(&[
+        "handoff",
+        "doctor",
+        "--target",
+        tmp.path().join("nope").to_str().unwrap(),
+    ]);
+    assert_eq!(bad_target.status.code(), Some(2));
+
+    // Mutating `handoff sources init` stays NotPorted (exit 3) in read-only M2.
+    let sources_unported = brigade(&["handoff", "sources", "init", "--target", target]);
+    assert_eq!(sources_unported.status.code(), Some(3));
 }

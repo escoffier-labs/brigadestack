@@ -21,6 +21,10 @@ Python CLI is unchanged.
 | `memory search` | `search::search_cards`, `search::search_cards_with_archived` (pure), `search::search`, `search::search_with_archived` (also logs) | `memory_cmd.search_cards_payload`, `search` |
 | Search log and follow-up rate | `search_log::record_search`, `record_recall`, `search_recall_status` | `memory_cmd` search log, `memory_recall_log.py`, `memory_search_diagnostics.py` |
 | `memory recall` | `recall::recall_cards`, `recall::recall` | `memory_hooks.recall_cards_payload` |
+| `memory status`, `lint` | `doctor::resolve_paths`, `doctor::collect_status`, `doctor::lint`, `doctor::scan_dead_links` | `memory_doctor_cmd.status`, `memory_doctor_cmd.lint`, `memory_doctor/{paths,status,lint,parsing}.py` |
+| `memory topology`, `inventory` | `operations::topology_payload`, `operations::inventory_payload`, `operations::detect_flags` | `memory_operations.py` |
+| `memory review` | `review::review_payload`, `review::format_review_text` | `memory_review.py` |
+| `handoff doctor`, `issues` | `handoff::inspect`, `handoff::doctor_checks`, `handoff::collect_issues`, `handoff::issues_payload` | `handoff_cmd/{models,sources,inspect_ops,issue_ops}.py` |
 | Citation manifest | `citations::load_manifest` | `memory_citations` manifest validation |
 | Anchor stripping | `strip_anchors`, `is_anchor_id` | `memory_claim_blocks.py` |
 | Handoff sections | `handoff::sections` | `handoff_cmd/issue_ops.py`, `handoff_content.py` |
@@ -78,6 +82,18 @@ Recall caps the query at 256 characters and the result at 5 matches.
   problem instead. The instruction inventory behind that routing is not
   ported, so Rust refuses a symlinked `USER.md` that Python would route, and
   does not see a blocked overflow card.
+- `operations::topology_payload` keeps scheduler/evidence/vault/external-surface
+  probes offline and fail-open (`care_job:*` defaults to `disabled`,
+  `evidence_projection.status` is `unknown`, optional Obsidian vault and
+  external scheduler surface nodes are omitted until M3-M5).
+- `review::review_payload` evaluates local `trust: agent-unreviewed` cards,
+  authenticated interactive hook recall ledgers (HMAC-SHA256 with
+  `.brigade/receipt-signing-key`), and legacy `card-reads.json` reads; cached
+  hub replica heads and hub fairness totals (`hub_total_reads`) remain `null`
+  in the local-only slice.
+- `handoff::collect_issues` covers source config, inbox coverage, pending lint,
+  and missing/stale ingestor log issues; fine-grained per-line ingestor log
+  warning extraction and mutating `handoff sources init` remain unported.
 - `brigade-memory` itself stays free of regex-engine dependencies: the
   `--content-guard` egress leak scan option of `handoff lint` and the
   `--guard` option of `handoff draft` are wired in `engines/brigade` over

@@ -1,9 +1,9 @@
 //! `brigade handoff` CLI wiring over `brigade-memory::handoff`.
 //!
 //! Implemented subcommands: `list`, `show`, `draft` (including `--guard`),
-//! `lint` (including `--content-guard`), `runs`, `run-show`.
-//! Unported flags (`--causal-parent`) and every other subcommand return
-//! `NotPorted` (exit 3).
+//! `lint` (including `--content-guard`), `runs`, `run-show`, `doctor`, and
+//! `issues`. Unported flags (`--causal-parent`) and mutating/unported
+//! subcommands (including `sources init`) return `NotPorted` (exit 3).
 
 use std::ffi::OsString;
 use std::path::PathBuf;
@@ -11,8 +11,9 @@ use std::path::PathBuf;
 use brigade_memory::Error as MemoryError;
 use brigade_memory::handoff::queue::show_json;
 use brigade_memory::handoff::{
-    DEFAULT_DRAFT_DOCUMENT, DraftRequest, build_draft, lint_handoffs, list_drafts,
-    list_ingest_runs, show_draft, show_ingest_run,
+    DEFAULT_DRAFT_DOCUMENT, DraftRequest, build_draft, collect_issues, format_doctor_text,
+    format_issues_text, inspect, issues_payload, lint_handoffs, list_drafts, list_ingest_runs,
+    show_draft, show_ingest_run,
 };
 use clap::{Args, Subcommand, ValueEnum};
 use serde_json::json;
@@ -41,6 +42,10 @@ pub enum HandoffCommand {
     Runs(HandoffRunsArgs),
     /// Show one local handoff ingestion receipt.
     RunShow(HandoffRunShowArgs),
+    /// Check local handoff inbox coverage, ingestor freshness, and pending lint health.
+    Doctor(HandoffDoctorArgs),
+    /// List deduplicated actionable issues from handoff health checks.
+    Issues(HandoffIssuesArgs),
     /// Unported `handoff` subcommands (explicit exit 3).
     #[command(external_subcommand)]
     Unported(Vec<OsString>),
@@ -213,6 +218,38 @@ pub struct HandoffRunShowArgs {
     pub json: bool,
 }
 
+#[derive(Debug, Args)]
+pub struct HandoffDoctorArgs {
+    /// Repo or workspace to inspect.
+    #[arg(short = 't', long, default_value = ".")]
+    pub target: PathBuf,
+    /// Override .brigade/handoff-sources.json.
+    #[arg(long)]
+    pub sources: Option<PathBuf>,
+    /// Print machine-readable JSON.
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct HandoffIssuesArgs {
+    /// Repo or workspace to inspect.
+    #[arg(short = 't', long, default_value = ".")]
+    pub target: PathBuf,
+    /// Override .brigade/handoff-sources.json.
+    #[arg(long)]
+    pub sources: Option<PathBuf>,
+    /// Print machine-readable JSON.
+    #[arg(long)]
+    pub json: bool,
+    /// Maximum issues to print in text output.
+    #[arg(long, default_value_t = 20)]
+    pub limit: i64,
+    /// Filter by issue category. May be repeated.
+    #[arg(long)]
+    pub category: Vec<String>,
+}
+
 pub fn dispatch(args: &HandoffArgs) -> CommandOutcome {
     match &args.command {
         HandoffCommand::List(a) => run_list(a),
@@ -221,8 +258,47 @@ pub fn dispatch(args: &HandoffArgs) -> CommandOutcome {
         HandoffCommand::Lint(a) => run_lint(a),
         HandoffCommand::Runs(a) => run_runs(a),
         HandoffCommand::RunShow(a) => run_run_show(a),
+        HandoffCommand::Doctor(a) => run_doctor(a),
+        HandoffCommand::Issues(a) => run_issues(a),
         HandoffCommand::Unported(rest) => not_ported_subcommand("handoff", rest),
     }
+}
+
+fn run_doctor(args: &HandoffDoctorArgs) -> CommandOutcome {
+    let target = expand_user(&args.target);
+    let sources = args.sources.as_ref().map(|p| expand_user(p));
+    let health = match inspect(&target, sources.as_deref()) {
+        Ok(h) => h,
+        Err(err) => return emit_handoff_error(&err, false),
+    };
+    let stdout = if args.json {
+        json_pretty(&health.as_json())
+    } else {
+        format_doctor_text(&health)
+    };
+    CommandOutcome {
+        exit_code: if health.failures.is_empty() { 0 } else { 1 },
+        stdout: Some(stdout),
+        stderr: None,
+    }
+}
+
+fn run_issues(args: &HandoffIssuesArgs) -> CommandOutcome {
+    if args.limit < 1 {
+        return CommandOutcome::err(2, "error: --limit must be a positive integer");
+    }
+    let target = expand_user(&args.target);
+    let sources = args.sources.as_ref().map(|p| expand_user(p));
+    let found = match collect_issues(&target, sources.as_deref(), &args.category) {
+        Ok(f) => f,
+        Err(err) => return emit_handoff_error(&err, false),
+    };
+    let stdout = if args.json {
+        json_pretty(&issues_payload(&target, &found))
+    } else {
+        format_issues_text(&target, &found, args.limit as usize)
+    };
+    CommandOutcome::ok(stdout)
 }
 
 fn run_list(args: &HandoffListArgs) -> CommandOutcome {
