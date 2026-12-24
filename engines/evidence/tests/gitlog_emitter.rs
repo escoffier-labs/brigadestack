@@ -351,12 +351,36 @@ fn handles_statuses_body_empty_commit_merge_limit_out_and_json_summary() {
     assert_eq!(empty_rec["artifacts"].as_array().unwrap().len(), 1);
     assert_eq!(empty_rec["artifacts"][0]["kind"], "repo");
 
-    // Verify merge commit is emitted cleanly.
+    // Verify merge commit is emitted cleanly with first-parent changed files.
     let merge_rec = records
         .iter()
         .find(|r| r["item"]["metadata"]["commit"] == merge_sha)
         .expect("merge commit present");
     assert_eq!(merge_rec["item"]["text"], "merge side branch");
+    let merge_cf = merge_rec["item"]["metadata"]["changed_files"]
+        .as_array()
+        .unwrap();
+    assert!(
+        merge_cf
+            .iter()
+            .any(|f| f["status"] == "A" && f["path"] == "side.txt"),
+        "expected merge commit to include side.txt, got {merge_cf:?}"
+    );
+
+    // Verify --rev A..B range works cleanly.
+    let range = Command::new(gitlog_bin())
+        .arg(repo)
+        .args(["--rev", &format!("{root_sha}..{rename_sha}")])
+        .output()
+        .expect("emit with rev range");
+    assert!(
+        range.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&range.stderr)
+    );
+    let range_records = parse_jsonl(&String::from_utf8(range.stdout).unwrap());
+    assert_eq!(range_records.len(), 1);
+    assert_eq!(range_records[0]["item"]["metadata"]["commit"], rename_sha);
 
     // Verify rename + delete commit.
     let rename_rec = records

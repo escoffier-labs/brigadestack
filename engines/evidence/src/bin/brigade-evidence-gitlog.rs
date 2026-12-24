@@ -392,12 +392,11 @@ fn verify_git_repo(repo: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn has_commits(repo: &Path, rev: Option<&str>) -> Result<bool, String> {
-    let target = rev.unwrap_or("HEAD");
+fn has_head_commit(repo: &Path) -> Result<bool, String> {
     let output = Command::new("git")
         .arg("-C")
         .arg(repo)
-        .args(["rev-parse", "--verify", "--quiet", target])
+        .args(["rev-parse", "--verify", "--quiet", "HEAD"])
         .output()
         .map_err(|err| format!("failed to run git rev-parse --verify: {err}"))?;
     Ok(output.status.success())
@@ -412,11 +411,14 @@ fn read_git_log(
     if limit == Some(0) {
         return Ok(Vec::new());
     }
-    if !has_commits(repo, rev)? {
-        // Distinguish an unborn HEAD (empty repo with 0 commits) from an invalid explicit --rev.
-        if let Some(explicit_rev) = rev {
-            return Err(format!("invalid git revision: {explicit_rev}"));
+    if let Some(explicit_rev) = rev {
+        if explicit_rev.starts_with('-') {
+            return Err(format!(
+                "invalid git revision (must not start with '-'): {explicit_rev}"
+            ));
         }
+    } else if !has_head_commit(repo)? {
+        // Unborn HEAD (empty repo with 0 commits).
         return Ok(Vec::new());
     }
 
@@ -424,7 +426,14 @@ fn read_git_log(
     cmd.arg("-C").arg(repo).args([
         "-c",
         "core.quotepath=false",
+        "-c",
+        "log.showSignature=false",
+        "-c",
+        "i18n.logOutputEncoding=UTF-8",
         "log",
+        "--no-show-signature",
+        "--encoding=UTF-8",
+        "--diff-merges=first-parent",
         "--root",
         "--name-status",
         "--find-renames",
