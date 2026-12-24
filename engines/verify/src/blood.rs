@@ -1735,12 +1735,12 @@ pub fn blood_report_to_jsonl(
         let nodeid = "blood::__counter_skipped_mismatch__".to_string();
         unmapped_nodeids.insert(nodeid.clone());
         let mut ev = serde_json::Map::new();
-        ev.insert("event".into(), Value::String("skip".into()));
+        ev.insert("event".into(), Value::String("error".into()));
         ev.insert("nodeid".into(), Value::String(nodeid.clone()));
         ev.insert("duration_s".into(), json!(0.0));
         ev.insert("retry".into(), json!(0));
         ev.insert(
-            "reason".into(),
+            "message".into(),
             Value::String(format!(
                 "blood test counter skipped={} exceeded emitted skip events ({})",
                 report.skipped, emitted_skip
