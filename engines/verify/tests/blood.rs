@@ -9,10 +9,10 @@ use std::process::Command;
 
 use brigade_verify_engine::{
     BLOOD_PLAN_SCHEMA, BLOOD_RUN_SCHEMA, BloodEngine, BloodEventOptions, BloodPlanRequest,
-    BloodRunOptions, CanaryConfig, CommandStatus, Edge, Plan, ReceiptIndex, Selection,
-    SelectionSource, VerdictKind, blood_nodeid, blood_report_to_jsonl, build_blood_argv,
-    discover_blood_tests, evaluate, parse_batch, parse_blood_test_json, plan_blood,
-    run_blood_tests, store_blood_receipt,
+    BloodRefusal, BloodRunOptions, CanaryConfig, CommandStatus, Edge, EnvSpec, Plan, ReceiptIndex,
+    Selection, SelectionSource, VerdictKind, blood_nodeid, blood_report_to_jsonl, build_blood_argv,
+    build_scrubbed_env, discover_blood_tests, evaluate, parse_batch, parse_blood_test_json,
+    plan_blood, run_blood_tests, store_blood_receipt,
 };
 use tempfile::TempDir;
 
@@ -1332,4 +1332,169 @@ fn helium_findings_3_4_6_7_8_10_runner_hardening_and_cli_parity() {
             .jsonl
             .contains("\"reason\":\"blood test counter skipped=2")
     );
+}
+
+const ADDS_NAME: &str = "probe.math_tests.adds positive numbers";
+
+fn adds_options() -> (BloodEventOptions, Plan, String) {
+    let file = "src/math_tests.blood".to_string();
+    let nodeid = blood_nodeid(&file, ADDS_NAME);
+    let options = BloodEventOptions {
+        single_target_file: Some(file.clone()),
+        ..BloodEventOptions::default()
+    };
+    let plan = Plan {
+        changed_files: vec![file.clone()],
+        selected: vec![Selection {
+            nodeid: nodeid.clone(),
+            sources: vec![SelectionSource::Static],
+            matched_files: vec![file],
+        }],
+        source_counts: BTreeMap::new(),
+    };
+    (options, plan, nodeid)
+}
+
+fn refusal(name: &str, why: &str) -> BloodRefusal {
+    BloodRefusal {
+        name: name.to_string(),
+        why: why.to_string(),
+    }
+}
+
+#[test]
+fn unmirrored_refusal_nodeid_is_distinct_from_passing_choice_with_id_refusal() {
+    let (options, plan, base) = adds_options();
+    let mut report = parse_blood_test_json(FIXTURE_PASS, "pass").unwrap();
+    let mut second = report.choices[0].clone();
+    second.id = Some("refusal".to_string());
+    report.choices.push(second);
+    report.picked = 2;
+    report.refusals.push(refusal(ADDS_NAME, "late refusal"));
+
+    let conv = blood_report_to_jsonl(&report, &options).unwrap();
+    assert_eq!(
+        conv.emitted_nodeids,
+        vec![
+            base.clone(),
+            format!("{base}#refusal"),
+            format!("{base}#refusal#dup2"),
+        ]
+    );
+    for gap in [
+        format!("duplicate_blood_choice_nodeid:{base}"),
+        format!("unmirrored_blood_refusal:{ADDS_NAME}"),
+    ] {
+        assert!(conv.gaps.contains(&gap), "missing {gap}: {:?}", conv.gaps);
+    }
+    let verdict = evaluate(&plan, &conv.batch);
+    assert_eq!(verdict.verdict, VerdictKind::Fail);
+    assert!(
+        verdict
+            .reasons
+            .contains(&format!("unexpected_error:{base}#refusal#dup2"))
+    );
+}
+
+#[test]
+fn unmirrored_refusals_mapping_to_the_same_nodeid_are_distinct() {
+    let (options, plan, base) = adds_options();
+    let suffixed_name = format!("{ADDS_NAME}#refusal");
+    // `X` (mirroring a choice) and a refusal literally named `X#refusal` both
+    // prefer the nodeid `X#refusal`, whichever is reported first.
+    for names in [
+        [ADDS_NAME, suffixed_name.as_str()],
+        [suffixed_name.as_str(), ADDS_NAME],
+    ] {
+        let mut report = parse_blood_test_json(FIXTURE_PASS, "pass").unwrap();
+        report.refusals = vec![refusal(names[0], "first"), refusal(names[1], "second")];
+
+        let conv = blood_report_to_jsonl(&report, &options).unwrap();
+        assert_eq!(
+            conv.emitted_nodeids,
+            vec![
+                base.clone(),
+                format!("{base}#refusal"),
+                format!("{base}#refusal#dup2"),
+            ]
+        );
+        assert!(
+            conv.gaps
+                .iter()
+                .any(|g| g.starts_with("duplicate_blood_choice_nodeid:"))
+        );
+        assert_eq!(evaluate(&plan, &conv.batch).verdict, VerdictKind::Fail);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn blood_bin_parent_extends_default_path_and_env_fingerprint() {
+    let repo = make_blood_fixture_repo();
+    let capture_dir = TempDir::new().unwrap();
+    let capture = capture_dir.path().join("env.txt");
+    let script = format!(
+        "#!/bin/sh\n/usr/bin/env > '{}'\n/bin/cat <<'JSON'\n{}\nJSON\n",
+        capture.display(),
+        FIXTURE_PASS.trim()
+    );
+    let bin_a = TempDir::new().unwrap();
+    let bin_b = TempDir::new().unwrap();
+    let a_one = write_executable_script(bin_a.path(), "blood", &script);
+    let a_two = write_executable_script(bin_a.path(), "blood-alt", &script);
+    let b_one = write_executable_script(bin_b.path(), "blood", &script);
+
+    let caller_env = BTreeMap::new();
+    let default_path = build_scrubbed_env(&EnvSpec::default(), &caller_env).vars["PATH"].clone();
+    assert!(!default_path.is_empty());
+
+    // Returns the child's PATH and its fingerprint under a fixed scratch dir.
+    // Each run gets a random HOME/TMPDIR that is itself fingerprinted, so raw
+    // report fingerprints always differ. Rebuild the reported one from the
+    // captured child env first, then hold the scratch dir constant.
+    let run = |blood_bin: PathBuf, path_entries: Vec<PathBuf>| {
+        let mut opts = BloodRunOptions::new(repo.path());
+        opts.blood_bin = blood_bin;
+        opts.targets = vec!["src/math_tests.blood".to_string()];
+        opts.caller_env = caller_env.clone();
+        opts.env_spec.path_entries = path_entries;
+        opts.timeout_s = 15;
+        let _ = fs::remove_file(&capture);
+        let report = run_blood_tests(&opts).unwrap();
+        let captured = fs::read_to_string(&capture)
+            .unwrap_or_else(|e| panic!("blood did not run: {e}; {:?}", report.error));
+        let var = |key: &str| {
+            captured
+                .lines()
+                .find_map(|l| l.strip_prefix(&format!("{key}=")))
+                .unwrap()
+                .to_string()
+        };
+        let path = var("PATH");
+        let mut spec = EnvSpec {
+            path_entries: std::env::split_paths(&path).collect(),
+            scratch_dir: Some(PathBuf::from(var("HOME"))),
+            ..EnvSpec::default()
+        };
+        assert_eq!(
+            report.env_fingerprint,
+            build_scrubbed_env(&spec, &caller_env).digest
+        );
+        spec.scratch_dir = Some(PathBuf::from("/fixed-scratch"));
+        (path, build_scrubbed_env(&spec, &caller_env).digest)
+    };
+
+    let (path_a, fp_a) = run(a_one, Vec::new());
+    let (path_a_two, fp_a_two) = run(a_two, Vec::new());
+    let (path_b, fp_b) = run(b_one, Vec::new());
+    assert_eq!(path_a, format!("{default_path}:{}", bin_a.path().display()));
+    assert_eq!(path_b, format!("{default_path}:{}", bin_b.path().display()));
+    assert_eq!(path_a_two, path_a);
+    assert_eq!(fp_a_two, fp_a);
+    assert_ne!(fp_b, fp_a);
+
+    // A bare program name has no parent, so PATH is exactly what was configured.
+    let entries = vec![bin_a.path().to_path_buf(), PathBuf::from("/usr/bin")];
+    let (bare_path, _) = run(PathBuf::from("blood"), entries);
+    assert_eq!(bare_path, format!("{}:/usr/bin", bin_a.path().display()));
 }
