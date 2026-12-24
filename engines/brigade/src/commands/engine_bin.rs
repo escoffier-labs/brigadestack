@@ -71,11 +71,60 @@ fn sibling_in_parents(base: &Path, filename: &str) -> Option<PathBuf> {
     None
 }
 
+fn managed_data_root() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        let local = std::env::var_os("LOCALAPPDATA")?;
+        if local.is_empty() {
+            return None;
+        }
+        Some(PathBuf::from(local))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let home = std::env::var_os("HOME")?;
+        if home.is_empty() {
+            return None;
+        }
+        Some(
+            PathBuf::from(home)
+                .join("Library")
+                .join("Application Support"),
+        )
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        if let Some(xdg) = std::env::var_os("XDG_DATA_HOME") {
+            if !xdg.is_empty() {
+                return Some(PathBuf::from(xdg));
+            }
+        }
+        let home = std::env::var_os("HOME")?;
+        if home.is_empty() {
+            return None;
+        }
+        Some(PathBuf::from(home).join(".local").join("share"))
+    }
+}
+
+fn find_in_managed_bin(filename: &str) -> Option<PathBuf> {
+    let candidate = managed_data_root()?
+        .join("brigade")
+        .join("bin")
+        .join(filename);
+    if is_executable(&candidate) {
+        Some(candidate)
+    } else {
+        None
+    }
+}
+
 /// Resolve a managed native engine binary in order:
 /// 1. Explicit environment variable override (`env_var`) — fails closed if set and invalid.
 /// 2. Sibling of any provided `extra_sibling_bases` (e.g. `brigade-evidence` for gitlog).
 /// 3. Sibling of the currently running `brigade` executable.
-/// 4. Executable lookup on `PATH`.
+/// 4. Managed `brigade setup` bin directory (`<data_root>/brigade/bin/<bin_name>`).
+/// 5. Executable lookup on `PATH`.
 pub fn resolve_engine_bin(
     bin_name: &str,
     env_var: &str,
@@ -116,6 +165,10 @@ pub fn resolve_engine_bin(
         if let Some(found) = sibling_in_parents(&exe, &filename) {
             return Ok(found);
         }
+    }
+
+    if let Some(found) = find_in_managed_bin(&filename) {
+        return Ok(found);
     }
 
     if let Some(found) = find_in_path(OsStr::new(bin_name)) {

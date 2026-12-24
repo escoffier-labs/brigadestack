@@ -149,6 +149,39 @@ fn code_missing_binary_fails_closed_with_actionable_error() {
         .expect("run brigade code with empty override");
     assert_eq!(empty_override.status.code(), Some(127));
     assert!(stderr(&empty_override).contains("BRIGADE_CODE_GRAPH_BIN"));
+
+    // Managed `brigade setup` bin directory fallback (`$XDG_DATA_HOME/brigade/bin`).
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let managed_data = tmp.path().join("xdg-data");
+        let managed_bin_dir = managed_data.join("brigade").join("bin");
+        std::fs::create_dir_all(&managed_bin_dir).unwrap();
+        write_stub_script(
+            &managed_bin_dir,
+            "brigade-code-graph",
+            "printf 'managed-bin-ok:%s\\n' \"$*\"\n",
+        );
+        let exe_dir = std::path::PathBuf::from(env!("CARGO_BIN_EXE_brigade"))
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let has_sibling = exe_dir.join("brigade-code-graph").exists()
+            || exe_dir
+                .parent()
+                .map(|p| p.join("brigade-code-graph").exists())
+                .unwrap_or(false);
+        if !has_sibling {
+            let managed = brigade_cmd()
+                .env_remove("BRIGADE_CODE_GRAPH_BIN")
+                .env("PATH", tmp.path())
+                .env("XDG_DATA_HOME", &managed_data)
+                .args(["code", "stats"])
+                .output()
+                .expect("run brigade code stats via managed bin");
+            assert_eq!(managed.status.code(), Some(0));
+            assert_eq!(stdout(&managed), "managed-bin-ok:stats\n");
+        }
+    }
 }
 
 #[test]
