@@ -14,11 +14,22 @@ from uuid import uuid4
 
 
 BASES = {
-    "3.11": "python:3.11-slim@sha256:db20d8506e2f15b6db39b40b6015ca46bae855dec6dd326d462cfe79ae972893",
-    "3.12": "python:3.12-slim@sha256:44ff437bba879d4941b710a369a8f19266aea34b29002807f0c487fabc9eec9b",
+    "3.11": "python:3.11-slim-trixie@sha256:460ebf263e489b10d56154d7e3f4380623a3dbbb28c1c71d49a0a9766864801d",
+    "3.12": "python:3.12-slim-trixie@sha256:df5f432ededef71dda688441d1e57f631b2427541ac6cce5cf65da41745d3f76",
 }
+ENGINE_RELATIVE = "target/debug/brigade-verify"
 HELPERS = Path(__file__).resolve().parent
 SOURCE = HELPERS.parents[2]
+
+
+def require_host_engine(source=SOURCE):
+    engine = source / ENGINE_RELATIVE
+    if not (engine.is_file() and os.access(engine, os.X_OK)):
+        raise FileNotFoundError(
+            f"missing executable host engine at {engine}; "
+            "run `cargo build --locked -p brigade-verify-engine --bin brigade-verify` first"
+        )
+    return engine
 
 
 def docker(*args, check=True):
@@ -104,9 +115,10 @@ def main():
     receipt["helper_sha256"] = {
         p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in HELPERS.iterdir() if p.is_file()
     }
-    mounts = ["src", "tests", "pyproject.toml"]
+    mounts = ["src", "tests", "pyproject.toml", ENGINE_RELATIVE]
     if args.mode == "transport":
         mounts += ["npm/feasibility/" + p for p in ("launcher.cjs", "launcher.test.cjs", "prepare.py", "runtime.json")]
+    receipt["engine"] = ENGINE_RELATIVE
     tmpfs_options = (
         "rw,nosuid,nodev,exec,size=256m,mode=1777"
         if args.mode == "transport"
@@ -149,7 +161,6 @@ def main():
     for relative in mounts:
         argv += ["--mount", f"type=bind,src={SOURCE / relative},dst=/source/{relative},readonly"]
     argv += ["image-built-before-create", args.mode, args.python]
-    expected_hashes = mounted_hashes(mounts)
     process = None
     reader = None
 
@@ -159,6 +170,8 @@ def main():
     for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
         signal.signal(sig, interrupted)
     try:
+        require_host_engine()
+        expected_hashes = mounted_hashes(mounts)
         # Build these exact tracked helpers before use, then address immutable ID.
         iid = args.out / "image-id.txt"
         build = [

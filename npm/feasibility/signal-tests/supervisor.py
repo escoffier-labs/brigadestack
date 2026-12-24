@@ -121,6 +121,10 @@ def main():
             if item.is_file() and "__pycache__" not in item.parts:
                 source_hashes[item.relative_to("/source").as_posix()] = hashlib.sha256(item.read_bytes()).hexdigest()
     source_hashes["pyproject.toml"] = hashlib.sha256(Path("/source/pyproject.toml").read_bytes()).hexdigest()
+    engine = Path("/source/target/debug/brigade-verify")
+    if not (engine.is_file() and os.access(engine, os.X_OK)):
+        raise SystemExit("missing executable mounted brigade-verify engine")
+    source_hashes["target/debug/brigade-verify"] = hashlib.sha256(engine.read_bytes()).hexdigest()
     print("SOURCE_SHA256 " + json.dumps(source_hashes, sort_keys=True), flush=True)
     env = {
         **os.environ,

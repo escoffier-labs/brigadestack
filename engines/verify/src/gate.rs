@@ -904,7 +904,12 @@ static RECEIVED_SIGNAL: std::sync::atomic::AtomicI32 = std::sync::atomic::Atomic
 
 #[cfg(unix)]
 extern "C" fn record_signal(signum: libc::c_int) {
-    RECEIVED_SIGNAL.store(signum, std::sync::atomic::Ordering::SeqCst);
+    let _ = RECEIVED_SIGNAL.compare_exchange(
+        0,
+        signum,
+        std::sync::atomic::Ordering::SeqCst,
+        std::sync::atomic::Ordering::SeqCst,
+    );
 }
 
 #[cfg(unix)]
@@ -929,8 +934,9 @@ impl SignalGuard {
     /// Restore the default disposition and re-deliver the signal so the
     /// engine's own exit status still reports the interruption.
     pub(crate) fn reraise(mut self, signum: libc::c_int) -> ! {
-        for (signal, previous) in self.previous.drain(..) {
-            // SAFETY: restoring the handlers captured by install.
+        if let Some(pos) = self.previous.iter().position(|(s, _)| *s == signum) {
+            let (signal, previous) = self.previous.remove(pos);
+            // SAFETY: restoring the handler captured by install.
             unsafe {
                 libc::signal(signal, previous);
             }
@@ -938,6 +944,12 @@ impl SignalGuard {
         // SAFETY: raising a signal with its default disposition terminates.
         unsafe {
             libc::raise(signum);
+        }
+        for (signal, previous) in self.previous.drain(..) {
+            // SAFETY: restoring the remaining handlers captured by install.
+            unsafe {
+                libc::signal(signal, previous);
+            }
         }
         std::process::exit(128 + signum);
     }
@@ -1187,8 +1199,20 @@ fn execute_command(
     }
     let duration_ms = elapsed_ms(started);
     let can_kill_group = !child_reaped;
-    let (stdout_capture, stdout_error) = collect_reader(stdout_reader, pid, can_kill_group);
-    let (stderr_capture, stderr_error) = collect_reader(stderr_reader, pid, can_kill_group);
+    let (stdout_capture, stdout_error) =
+        collect_reader(stdout_reader, pid, can_kill_group, &signals);
+    let (stderr_capture, stderr_error) =
+        collect_reader(stderr_reader, pid, can_kill_group, &signals);
+    // A signal that arrived during output pipe drain still owns cleanup while
+    // the child PID is reserved (unreaped on Linux).
+    if let Some(signum) = signals.received() {
+        if !child_reaped {
+            kill_process_group(pid);
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        signals.reraise(signum);
+    }
     #[cfg(target_os = "linux")]
     if !child_reaped {
         match child.wait() {
@@ -1200,10 +1224,8 @@ fn execute_command(
             }
         }
     }
-    // A signal that arrived after the wait loop still owns cleanup: the
-    // command group must not outlive the engine.
+    // A signal that arrived during final reap still reports a signal exit.
     if let Some(signum) = signals.received() {
-        kill_process_group(pid);
         signals.reraise(signum);
     }
     let output_error = stdout_error.is_some() || stderr_error.is_some();
@@ -1516,33 +1538,50 @@ fn collect_reader(
     reader: Option<CaptureReader>,
     pid: u32,
     can_kill_group: bool,
+    signals: &SignalGuard,
 ) -> (BoundedCapture, Option<String>) {
     let Some((rx, handle)) = reader else {
         return (BoundedCapture::default(), None);
     };
-    match rx.recv_timeout(OUTPUT_PIPE_GRACE) {
-        Ok(Ok(capture)) => {
-            let _ = handle.join();
-            (capture, None)
+    let deadline = Instant::now() + OUTPUT_PIPE_GRACE;
+    loop {
+        if signals.received().is_some() {
+            return (BoundedCapture::default(), None);
         }
-        Ok(Err(err)) => {
-            let _ = handle.join();
-            (
-                BoundedCapture::default(),
-                Some(format!("reading command output: {err}")),
-            )
-        }
-        Err(_) => {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
             // A descendant kept the pipe open. Kill the process group only
             // while the child PID is still reserved (not yet reaped); do not
             // block forever waiting for the reader thread.
             if can_kill_group {
                 kill_process_group(pid);
             }
-            (
+            return (
                 BoundedCapture::default(),
                 Some("command output pipe did not close".to_string()),
-            )
+            );
+        }
+        let slice = remaining.min(Duration::from_millis(20));
+        match rx.recv_timeout(slice) {
+            Ok(Ok(capture)) => {
+                let _ = handle.join();
+                return (capture, None);
+            }
+            Ok(Err(err)) => {
+                let _ = handle.join();
+                return (
+                    BoundedCapture::default(),
+                    Some(format!("reading command output: {err}")),
+                );
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                let _ = handle.join();
+                return (
+                    BoundedCapture::default(),
+                    Some("command output reader disconnected".to_string()),
+                );
+            }
         }
     }
 }

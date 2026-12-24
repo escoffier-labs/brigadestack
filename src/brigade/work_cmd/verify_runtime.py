@@ -214,23 +214,24 @@ def _run_verify_child_process(
         return "timed_out", None, "", "verification engine did not finish in time", None
     except verify_engine.VerifyEngineError as exc:
         return "failed", 127, "", str(exc), None
-    record: dict[str, Any] = next(
-        (item for item in report.get("commands") or [] if isinstance(item, dict)),
-        {},
-    )
-    status = verify_engine.engine_command_status(record)
-    raw_exit = record.get("exit_code")
-    exit_code = raw_exit if type(raw_exit) is int else None
-    raw_stdout = record.get("stdout")
-    stdout = raw_stdout if isinstance(raw_stdout, str) else ""
-    raw_stderr = record.get("stderr")
-    stderr = raw_stderr if isinstance(raw_stderr, str) else ""
-    if record.get("status") == "spawn_error":
-        # Legacy receipt contract: a process that never started records 127
-        # and the spawn error as its stderr evidence.
-        exit_code = 127 if exit_code is None else exit_code
-        if not stderr:
-            error = record.get("error")
-            stderr = error if isinstance(error, str) else "verification command failed to start"
-    outcomes = record.get("test_outcomes")
-    return status, exit_code, stdout, stderr, outcomes if isinstance(outcomes, dict) else None
+    with _defer_verify_signal():
+        record: dict[str, Any] = next(
+            (item for item in report.get("commands") or [] if isinstance(item, dict)),
+            {},
+        )
+        status = verify_engine.engine_command_status(record)
+        raw_exit = record.get("exit_code")
+        exit_code = raw_exit if type(raw_exit) is int else None
+        raw_stdout = record.get("stdout")
+        stdout = raw_stdout if isinstance(raw_stdout, str) else ""
+        raw_stderr = record.get("stderr")
+        stderr = raw_stderr if isinstance(raw_stderr, str) else ""
+        if record.get("status") == "spawn_error":
+            # Legacy receipt contract: a process that never started records 127
+            # and the spawn error as its stderr evidence.
+            exit_code = 127 if exit_code is None else exit_code
+            if not stderr:
+                error = record.get("error")
+                stderr = error if isinstance(error, str) else "verification command failed to start"
+        outcomes = record.get("test_outcomes")
+        return status, exit_code, stdout, stderr, outcomes if isinstance(outcomes, dict) else None
