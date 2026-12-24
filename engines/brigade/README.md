@@ -21,7 +21,7 @@ Verbs: `init`, `doctor`, `status`, `version`, `operator`, `receipts`,
 | `work` | `start` (`[TITLE...]`, `--target`/`-t`, `--force`), `note` (`TEXT...`, `--target`/`-t`), `end` (`--target`/`-t`, `--note`, `--handoff`, `--handoff-inbox`), `show` (`SESSION`, `--target`/`-t`), `list` (`--target`/`-t`, `--limit`), `latest` (`--target`/`-t`), `recap` (`--target`/`-t`, `--limit`, `--since`), `tasks`, `task add` (text, `--from-next`, `--type`, `--priority`, `--acceptance`, `--template`, `--deps`, `--symbol`, `--file`, `--seat-class`, `--spend-by`, `--graph`, `--dry-run`, `--json`), `task done` (`--force`, `--json`), `task edge remove` (`--id`, `--type`, `--source`, `--edge-target`, `--json`), `ready` (without `--campaign`/`--parallel-safe`), `next`, `claim`, `release`, `reassign`, `brief`, `mode` (`show`, `set`), `rails` (`show`, `on`, `off`, `check`), `status`, `resume`, `hooks` (`install`, `update`, `status`, `uninstall`), `hook-run` / `brigade-hook` (all 9 managed Claude hook events: `SessionStart`, `PostModelSwitch`, `UserPromptSubmit`, `PreToolUse`, `PostToolUse`, `PostToolUseFailure`, `PreCompact`, `Stop`, `SessionEnd`), `verify required`, `verify run` (direct `--command` / `--argv-json`, `--manifest`, reuse, identity/patch, `summary.md`, `digests`/signing, prune/archive), `verify runs`, `verify show`, `verify ci`, `verify push-check`, `verify push-gate` (`run`, `install`, `status`, `uninstall`, `report`, `prune`) | `work task add --from-issue`, `work task plan`, other `work task` / `work task edge` subcommands, `work verify run` optional flags (`--code-graph-timeout`, `--capture`, `--capture-kind`), `work verify plan`, `work closeout`, other `work` subcommands (`doctor`, `run`, `loop`, ...), and unported flags |
 | `outcome` | `list`, `status` (read-only ledger & hash-chain views) | `doctor` (Python also verifies receipts and status projection) and all other `outcome` subcommands (`score`, `capture`, ...) |
 | `memory` | `search` (local BM25 + search-log when `[hub] mode = "off"`, without `--include-archived`/`--repair-citations`), `recall` | Hub-mode search (`[hub]` mode `read`/`sync`), all other `memory` subcommands, and unported flags |
-| `handoff` | `list`, `show`, `draft` (without `--guard`/`--causal-parent`) | `lint` (Python runs the untrusted prompt-injection scan on every lint; not ported yet), all other `handoff` subcommands, and unported flags |
+| `handoff` | `list`, `show`, `draft` (without `--guard`/`--causal-parent`), `lint` (`[PATHS...]`, `--target`/`-t`, `--workspace`, `--json`, `--strict`, including prompt-injection heuristics) | `handoff lint --content-guard` (egress leak scan), all other `handoff` subcommands, and unported flags |
 | `node` | `node` (`--target`, `--machine`, `--json`) | — |
 | `fleet` | Read-only `status`, `claims` (list only), `sessions`, `nodes list` | `fleet claims --acquire/--heartbeat/--release` (and their write-mode flags), other `fleet nodes` subcommands, and all other `fleet` subcommands |
 | All other verbs | — | `init`, `status`, `operator`, `receipts`, `ingest`, `code`, `evidence`, `hub`, `guard`, `security`, `completions` |
@@ -78,9 +78,16 @@ back silently.
   deeper than serde_json's nesting limit or containing non-standard
   `NaN`/`Infinity` numbers that Python's `json.loads` accepts, and an unreadable
   run subdirectory is skipped rather than failing the metadata check.
-- `handoff lint` and `outcome doctor` exit 3: their Python implementations
-  include checks not ported to the Rust libraries yet (untrusted
-  prompt-injection scanning; receipt verification and status-projection drift).
+- `handoff lint --content-guard` and `outcome doctor` exit 3: their Python
+  implementations include checks not ported to the Rust libraries yet
+  (content-guard egress leak scanning; receipt verification and
+  status-projection drift). Default `handoff lint` runs the ported
+  prompt-injection heuristics (`brigade-memory::untrusted`) on every linted
+  file, matching Python's default lint behavior (exit 0 when structurally valid
+  and not failing `--strict`, surfacing injection warnings/info in text and
+  `injection_signals`/`injection_heuristics`/`injection_flagged_count` in JSON;
+  exit 1 on structural errors or `--strict` readability failures; exit 2 on
+  invalid `--target`).
 - `work start`, `work note`, `work end`, `work show`, `work list`, `work latest`,
   and `work recap` port the daily work-session lifecycle and session views over
   `.brigade/work/<session>/session.json` and `.brigade/work/current` with
