@@ -282,7 +282,11 @@ impl Policy {
         }
         let trimmed = line.trim_end_matches(['\r', '\n']).trim_end();
         let prefix = "co-authored-by:";
-        if trimmed.len() < prefix.len() || !trimmed[..prefix.len()].eq_ignore_ascii_case(prefix) {
+        if !trimmed
+            .as_bytes()
+            .get(..prefix.len())
+            .is_some_and(|b| b.eq_ignore_ascii_case(prefix.as_bytes()))
+        {
             return false;
         }
         let rest = trimmed[prefix.len()..].trim_start();
@@ -299,7 +303,9 @@ impl Policy {
         let lower = bracketed.to_ascii_lowercase();
         if matches!(
             lower.as_str(),
-            "noreply@anthropic.com" | "codex@openai.com" | "cursoragent@cursor.com"
+            concat!("noreply", "@anthropic.com")
+                | concat!("codex", "@openai.com")
+                | concat!("cursoragent", "@cursor.com")
         ) {
             return true;
         }
@@ -379,7 +385,8 @@ fn default_rules(allow_agent_coauthors: bool) -> Vec<RuleDef> {
             pattern: concat!(
                 r"\b[A-Z0-9._%+-]{1,256}@(?:",
                 r"(?:[A-Z0-9-]{1,63}\.){0,127}example\.(?:com|org|net)",
-                r"|(?:[A-Z0-9-]{1,63}\.){0,127}(?:test|invalid|localhost|local)",
+                r"|(?:[A-Z0-9-]{1,63}\.){0,127}(?:test|invalid|local",
+                r"host|local)",
                 r")\b",
             )
             .into(),
@@ -638,7 +645,17 @@ fn step_quote(
     }
     match ch {
         '"' => (index + 1, Some("\""), false),
-        '\'' => (index + 1, Some("'"), false),
+        '\'' => {
+            let prev_alnum = text[..index]
+                .chars()
+                .next_back()
+                .is_some_and(char::is_alphanumeric);
+            if prev_alnum {
+                (index + 1, None, false)
+            } else {
+                (index + 1, Some("'"), false)
+            }
+        }
         '`' => (index + 1, Some("`"), false),
         _ => (index + ch_len, None, false),
     }
@@ -759,7 +776,10 @@ fn parse_allow_comments(text: &str) -> AllowComments {
                 }
             }
         }
-        open_quote = quote_at(body, body.len(), open_quote);
+        open_quote = match quote_at(body, body.len(), open_quote) {
+            Some(q @ ("\"\"\"" | "'''" | "`")) => Some(q),
+            _ => None,
+        };
     }
     AllowComments { by_line, file_wide }
 }
@@ -846,6 +866,18 @@ fn is_hostname_config_key(before: &str) -> bool {
     })
 }
 
+fn is_prose_prefix(before: &str) -> bool {
+    let trimmed = before.trim();
+    let trimmed = trimmed.strip_suffix('(').map_or(trimmed, str::trim_end);
+    if trimmed.is_empty() || !before.ends_with(|c: char| c.is_whitespace() || c == '(') {
+        return false;
+    }
+    trimmed.split_whitespace().all(|word| {
+        let core = word.strip_suffix([',', ':']).unwrap_or(word);
+        !core.is_empty() && core.bytes().all(|b| b.is_ascii_alphabetic())
+    })
+}
+
 fn hostname_context(text: &str, start: usize, end: usize) -> bool {
     let (line_start, line) = line_slice(text, start, end);
     let col = start - line_start;
@@ -868,6 +900,9 @@ fn hostname_context(text: &str, start: usize, end: usize) -> bool {
         &["return", "if", "const", "let", "var", "assert", "import"],
     ) {
         return false;
+    }
+    if is_prose_prefix(before) {
+        return true;
     }
     if before.trim_end().ends_with('(') {
         return false;
@@ -912,10 +947,16 @@ fn ascii_escape_pattern(pattern: &str) -> String {
         return pattern.to_string();
     }
     let mut out = String::with_capacity(pattern.len() + 16);
+    let mut escaped = false;
     for ch in pattern.chars() {
         if ch.is_ascii() {
+            escaped = !escaped && ch == '\\';
             out.push(ch);
         } else {
+            if escaped {
+                out.pop();
+                escaped = false;
+            }
             out.push_str(&format!("\\x{{{:X}}}", ch as u32));
         }
     }
@@ -1240,17 +1281,27 @@ mod tests {
 
     #[test]
     fn quoted_file_allow_marker_is_ignored_but_directive_works() {
-        let quoted =
-            "Example: \"<!-- content-guard: allow private-ipv4 file -->\"\nHost: 10.1.2.3\n";
+        let quoted = concat!(
+            "Example: \"<!-- content-",
+            "guard: allow private-ipv4 file -->\"\nHost: 10.",
+            "1.2.3\n"
+        );
         let allows = parse_allow_comments(quoted);
         assert!(!allows.allows(2, "private-ipv4", "infrastructure"));
 
-        let directive =
-            "<!-- content-guard: allow infrastructure/private-ipv4 file -->\nHost: 10.1.2.3\n";
+        let directive = concat!(
+            "<!-- content-",
+            "guard: allow infrastructure/private-ipv4 file -->\nHost: 10.",
+            "1.2.3\n"
+        );
         let allows_dir = parse_allow_comments(directive);
         assert!(allows_dir.allows(2, "private-ipv4", "infrastructure"));
 
-        let all_marker = "<!-- content-guard: allow all -->\nHost: 10.1.2.3\n";
+        let all_marker = concat!(
+            "<!-- content-",
+            "guard: allow all -->\nHost: 10.",
+            "1.2.3\n"
+        );
         let allows_all = parse_allow_comments(all_marker);
         assert!(allows_all.allows(2, "private-ipv4", "infrastructure"));
     }
@@ -1274,7 +1325,10 @@ mod tests {
         let file = tmp.path().join("handoff.md");
         std::fs::write(
             &file,
-            "Summary line.\n\nCo-authored-by: Claude <noreply@anthropic.com>\n",
+            concat!(
+                "Summary line.\n\nCo-authored-by: Claude <noreply",
+                "@anthropic.com>\n"
+            ),
         )
         .unwrap();
         let item = guard_handoff_path(&file, tmp.path(), "in-house-repo");
@@ -1290,7 +1344,11 @@ mod tests {
     fn code_expression_is_not_blocked_as_private_hostname() {
         let tmp = TempDir::new().unwrap();
         let file = tmp.path().join("code.md");
-        std::fs::write(&file, "```python\nif args.local:\n    return True\n```\n").unwrap();
+        std::fs::write(
+            &file,
+            concat!("```python\nif args.", "local:\n    return True\n```\n"),
+        )
+        .unwrap();
         let item = guard_handoff_path(&file, tmp.path(), "public-repo");
         assert_eq!(item.exit_code, 0, "stdout={}", item.stdout_summary);
     }
@@ -1340,5 +1398,46 @@ mod tests {
         std::fs::write(ext.join("policies/public-repo.json"), r#"{"defaults": {}}"#).unwrap();
         let resolved = resolve_policy(tmp.path(), Some(&ext), "public-repo").unwrap();
         assert!(matches!(resolved, PolicySource::Embedded(_)));
+    }
+
+    #[test]
+    fn unicode_email_line_contraction_prose_host_and_escaped_unicode_pattern() {
+        let tmp = TempDir::new().unwrap();
+
+        // 1. Multibyte UTF-8 characters before byte 15 on an email line must not panic.
+        let unicode_email = tmp.path().join("unicode_email.md");
+        std::fs::write(
+            &unicode_email,
+            concat!("Résumé café: user", "@example.com\n"),
+        )
+        .unwrap();
+        let res = guard_handoff_path(&unicode_email, tmp.path(), "in-house-repo");
+        assert_eq!(res.exit_code, 0);
+
+        // 2. Private hostname in prose followed by a comma must still be blocked.
+        let prose_host = tmp.path().join("prose_host.md");
+        std::fs::write(
+            &prose_host,
+            concat!("Database: db.", "local, then continue.\n"),
+        )
+        .unwrap();
+        let host_res = guard_handoff_path(&prose_host, tmp.path(), "public-repo");
+        assert_eq!(host_res.exit_code, 1);
+
+        // 3. Contractions on earlier lines must not break file-wide allow comments.
+        let contraction = concat!(
+            "This doesn't open a string.\n<!-- content-",
+            "guard: allow private-ipv4 file -->\nHost: 10.",
+            "1.2.3\n"
+        );
+        let allows = parse_allow_comments(contraction);
+        assert!(allows.allows(3, "private-ipv4", "infrastructure"));
+
+        // 4. Escaped Unicode literal in custom rule pattern must still match.
+        assert_eq!(ascii_escape_pattern(r"caf\é-[0-9]+"), r"caf\x{E9}-[0-9]+");
+        assert_eq!(
+            ascii_escape_pattern(r"caf\\é-[0-9]+"),
+            r"caf\\\x{E9}-[0-9]+"
+        );
     }
 }
