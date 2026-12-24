@@ -1,15 +1,19 @@
-//! Rust read-only evidence-ledger core (`brigade-evidence`).
+//! Rust evidence-ledger core (`brigade-evidence`).
 //!
-//! Slice S1 ports the read-only SQLite schema v5 + FTS5 query core and CLI
-//! entry point for `status`, `search`, `show`, `explain`, `stats`, and `sql`
-//! from `engines/evidence-ledger`.
+//! Slice S1 ported the read-only SQLite schema v5 + FTS5 query core and CLI
+//! entry point for `status`, `search`, `show`, `explain`, `stats`, and `sql`.
+//! Slice S2 adds writable archive open, schema v1->v5 migrations, `init`, and
+//! `import adapter` with `adapter.v1` validation, provenance envelopes, and
+//! relation resolution.
 //!
 //! Until cutover completes, the Go engine in `engines/evidence-ledger` remains
-//! the active implementation for write, import, trust review, evidence bundle,
-//! server, and maintenance workflows.
+//! the active implementation for native crawlers, trust review, evidence
+//! bundles, server/MCP, and maintenance workflows.
 
+pub mod adapter;
 pub mod archive;
 pub mod cli;
+pub mod ingest;
 pub mod paths;
 pub mod provenance;
 pub mod query;

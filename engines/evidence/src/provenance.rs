@@ -10,12 +10,16 @@ pub const LEGACY_DISPLAY: &str = "UNKNOWN PROVENANCE - legacy item";
 pub const HASH_ALGORITHM: &str = "sha256";
 pub const RAW_SCOPE: &str = "exact_bytes";
 pub const MAX_COMPACT_BYTES: usize = 4096;
+pub const MAX_ENVELOPE_IDENTITY_BYTES: usize = 512;
 pub const FORENSIC_MISMATCH_WARNING: &str =
     "integrity_mismatch: true; body revealed for forensic inspection only; trust unchanged";
 
 pub const META_KEY_PROVENANCE_ORIGIN: &str = "provenance.origin";
 pub const META_KEY_PROVENANCE_MODALITY: &str = "provenance.modality";
 pub const META_KEY_PROVENANCE_TRUST_LABEL: &str = "provenance.trust_label";
+pub const META_KEY_PROVENANCE_CONTENT_SCOPE: &str = "provenance.content_scope";
+pub const META_KEY_PROVENANCE_CONTENT_DIGEST: &str = "provenance.content_digest";
+pub const PROVENANCE_EVENT_SCHEMA: &str = "brigade.provenance-event.v1";
 
 const ORIGINS: &[&str] = &[
     "operator-input",
@@ -211,6 +215,118 @@ pub fn sha256_bytes(data: &[u8]) -> String {
 
 pub fn content_sha256(text: &str) -> String {
     sha256_bytes(text.as_bytes())
+}
+
+/// Returns `s` when it fits `MAX_ENVELOPE_IDENTITY_BYTES`, otherwise a
+/// deterministic `sha256:<hex>` digest of its exact UTF-8 bytes.
+///
+/// Mirrors Go `provenance.BoundEnvelopeIdentity`.
+pub fn bound_envelope_identity(s: &str) -> String {
+    if s.len() <= MAX_ENVELOPE_IDENTITY_BYTES {
+        s.to_string()
+    } else {
+        format!("sha256:{}", sha256_bytes(s.as_bytes()))
+    }
+}
+
+/// Inputs for [`new_evidence_envelope`], matching Go `provenance.EvidenceInput`.
+pub struct EvidenceInput<'a> {
+    pub source_system: &'a str,
+    pub source_kind: &'a str,
+    pub source_producer: &'a str,
+    pub origin: &'a str,
+    pub repository_id: &'a str,
+    pub repository_revision: Option<String>,
+    pub session_id: Option<String>,
+    pub session_harness: Option<String>,
+    pub collection_id: &'a str,
+    pub item_id: &'a str,
+    pub locator_kind: &'a str,
+    pub locator_value: &'a str,
+    pub attribution: &'a str,
+    pub modality: &'a str,
+    pub trust_label: &'a str,
+    pub trust_assigned_by: &'a str,
+    pub trust_assigned_at: Option<String>,
+    pub injection_status: &'a str,
+    pub injection_rules: Vec<String>,
+    pub text: &'a str,
+    pub raw_bytes: Option<&'a [u8]>,
+    pub captured_at: Option<String>,
+    pub ingested_at: Option<String>,
+}
+
+/// Builds and validates a `brigade.provenance-envelope.v1` envelope for
+/// persisted item/artifact/link text, matching Go `provenance.NewEvidenceEnvelope`.
+pub fn new_evidence_envelope(input: EvidenceInput<'_>) -> Result<Envelope, String> {
+    let content = content_sha256(input.text);
+    let (raw_algorithm, raw_scope, raw_digest) = match input.raw_bytes {
+        Some(raw) => (
+            Some(HASH_ALGORITHM.to_string()),
+            Some(RAW_SCOPE.to_string()),
+            Some(sha256_bytes(raw)),
+        ),
+        None => (None, None, None),
+    };
+    let collection_id = bound_envelope_identity(input.collection_id);
+    let item_id = bound_envelope_identity(input.item_id);
+    let locator_value = bound_envelope_identity(input.locator_value);
+    let repository_id = bound_envelope_identity(input.repository_id);
+    let session_id = input.session_id.as_deref().map(bound_envelope_identity);
+    let rule_count = input.injection_rules.len() as i64;
+
+    let env = Envelope {
+        schema: PROVENANCE_SCHEMA.to_string(),
+        schema_version: PROVENANCE_SCHEMA_VERSION,
+        source: Source {
+            system: input.source_system.to_string(),
+            kind: input.source_kind.to_string(),
+            producer: input.source_producer.to_string(),
+        },
+        origin: input.origin.to_string(),
+        repository: Some(Repository {
+            id: repository_id,
+            revision: input.repository_revision,
+        }),
+        session: Some(Session {
+            id: session_id,
+            harness: input.session_harness,
+        }),
+        collection_id: Some(collection_id),
+        item_id: Some(item_id),
+        locator: Some(Locator {
+            kind: input.locator_kind.to_string(),
+            value: locator_value,
+        }),
+        attribution: input.attribution.to_string(),
+        modality: input.modality.to_string(),
+        trust: Trust {
+            label: input.trust_label.to_string(),
+            assigned_by: input.trust_assigned_by.to_string(),
+            assigned_at: input.trust_assigned_at,
+            trust_policy: TrustPolicy {
+                schema: TRUST_POLICY_SCHEMA.to_string(),
+                schema_version: TRUST_POLICY_VERSION,
+            },
+            injection: Injection {
+                status: input.injection_status.to_string(),
+                count: rule_count,
+                rules: input.injection_rules,
+            },
+        },
+        hashes: Hashes {
+            content_algorithm: HASH_ALGORITHM.to_string(),
+            content_scope: "item.text.utf8.v1".to_string(),
+            content: Some(content),
+            raw_algorithm,
+            raw_scope,
+            raw: raw_digest,
+        },
+        captured_at: input.captured_at,
+        ingested_at: input.ingested_at,
+    };
+    validate_envelope(&env)?;
+    Ok(env)
 }
 
 fn bytes_to_lower_hex(bytes: &[u8]) -> String {
