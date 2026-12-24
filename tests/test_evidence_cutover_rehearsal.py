@@ -333,3 +333,93 @@ def test_rehearsal_dry_run_and_fail_closed_validation(tmp_path: Path) -> None:
         ]
     )
     assert rc_fail_bin == 1
+
+
+def test_rehearsal_hardening_permissions_uri_self_overwrite_and_sentinel_search(
+    tmp_path: Path,
+) -> None:
+    mod = _load_module()
+
+    # 1) Archive path with '#' and '?' opens cleanly via percent-encoded SQLite URI.
+    tricky_dir = tmp_path / "dir#1?q"
+    tricky_dir.mkdir()
+    source_db = tricky_dir / "archive#v5.db"
+    _create_synthetic_v5_db(source_db)
+    # Remove items so auto-selection yields empty list and sentinel search must run.
+    conn = sqlite3.connect(str(source_db))
+    conn.execute("DELETE FROM items")
+    conn.commit()
+    conn.close()
+
+    go_bin = _write_stub_binary(
+        tmp_path / "go-evidence",
+        generated_at="2026-12-23T10:00:00Z",
+        db_size_bytes=40960,
+    )
+    rust_bin = _write_stub_binary(
+        tmp_path / "rust-evidence",
+        generated_at="2026-12-23T10:00:01Z",
+        db_size_bytes=40960,
+    )
+    work_dir = tmp_path / "rehearsal-work"
+    report_path = tmp_path / "private-report.json"
+
+    rc = mod.main(
+        [
+            "--source-db",
+            str(source_db),
+            "--go-bin",
+            str(go_bin),
+            "--rust-bin",
+            str(rust_bin),
+            "--work-dir",
+            str(work_dir),
+            "--report",
+            str(report_path),
+            "--keep-backup",
+        ]
+    )
+    assert rc == 0
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    assert len(report["comparisons"]["search"]) == 1
+    assert report["comparisons"]["search"][0]["query"] == "evidence"
+
+    # POSIX permission checks (0o700 dirs, 0o600 backup & report).
+    if sys.platform != "win32":
+        backup_db = Path(report["backup"]["dest_path"])
+        assert (work_dir.stat().st_mode & 0o777) == 0o700
+        assert (backup_db.stat().st_mode & 0o777) == 0o600
+        assert (report_path.stat().st_mode & 0o777) == 0o600
+
+    # 2) --report pointing to --source-db fails closed without modifying source_db.
+    before_bytes = source_db.read_bytes()
+    rc_same_report = mod.main(
+        [
+            "--source-db",
+            str(source_db),
+            "--report",
+            str(source_db),
+            "--dry-run",
+        ]
+    )
+    assert rc_same_report == 1
+    assert source_db.read_bytes() == before_bytes
+
+    # 3) Rehearsing from the retained backup in the same --work-dir refuses to unlink source.
+    retained_backup = work_dir / "backup" / "evidence.backup.db"
+    backup_before = retained_backup.read_bytes()
+    rc_same_backup = mod.main(
+        [
+            "--source-db",
+            str(retained_backup),
+            "--go-bin",
+            str(go_bin),
+            "--rust-bin",
+            str(rust_bin),
+            "--work-dir",
+            str(work_dir),
+        ]
+    )
+    assert rc_same_backup == 1
+    assert retained_backup.exists()
+    assert retained_backup.read_bytes() == backup_before

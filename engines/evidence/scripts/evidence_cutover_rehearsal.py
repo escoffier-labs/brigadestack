@@ -92,6 +92,48 @@ class RehearsalError(RuntimeError):
     """Fail-closed operational or validation error during rehearsal."""
 
 
+def _restrict_dir_permissions(path: Path) -> None:
+    if os.name == "posix":
+        os.chmod(path, 0o700)
+
+
+def _restrict_file_permissions(path: Path) -> None:
+    if os.name == "posix":
+        os.chmod(path, 0o600)
+
+
+def _write_private_json(path: Path, payload: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    text = json.dumps(payload, indent=2) + "\n"
+    if os.name == "posix":
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(text)
+        finally:
+            _restrict_file_permissions(path)
+    else:
+        path.write_text(text, encoding="utf-8")
+
+
+def _paths_refer_to_same_file(first: Path, second: Path) -> bool:
+    first_resolved = first.expanduser().resolve()
+    second_resolved = second.expanduser().resolve()
+    if first_resolved == second_resolved:
+        return True
+    try:
+        return first_resolved.exists() and second_resolved.exists() and os.path.samefile(
+            first_resolved, second_resolved
+        )
+    except OSError:
+        return False
+
+
+def _sqlite_ro_uri(path: Path) -> str:
+    # Path.as_uri() percent-encodes '#', '?', '%', spaces, etc. per RFC 8089.
+    return f"{path.resolve().as_uri()}?mode=ro"
+
+
 def _sha256_file(path: Path) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as fh:
@@ -134,11 +176,16 @@ def create_sqlite_backup(
     (handles WAL archives safely without mutating the source). ``vacuum-into``
     executes ``VACUUM INTO`` over a read-only URI connection when supported.
     """
+    if _paths_refer_to_same_file(source_db, dest_db):
+        raise RehearsalError(
+            f"backup destination must not be the same file as source archive: {dest_db}"
+        )
     dest_db.parent.mkdir(parents=True, exist_ok=True)
+    _restrict_dir_permissions(dest_db.parent)
     if dest_db.exists():
         dest_db.unlink()
 
-    uri = f"file:{source_db.as_posix()}?mode=ro"
+    uri = _sqlite_ro_uri(source_db)
     src_conn: sqlite3.Connection | None = None
     dst_conn: sqlite3.Connection | None = None
     used_method = method
@@ -179,6 +226,7 @@ def create_sqlite_backup(
         sidecar = Path(f"{dest_db}{suffix}")
         if sidecar.exists():
             sidecar.unlink()
+    _restrict_file_permissions(dest_db)
 
     return {
         "method": used_method,
@@ -191,7 +239,7 @@ def create_sqlite_backup(
 def inspect_archive_db(db_path: Path) -> dict[str, Any]:
     """Verify PRAGMA integrity_check, user_version, required tables, row counts, and FTS5."""
     errors: list[str] = []
-    conn = sqlite3.connect(f"file:{db_path.as_posix()}?mode=ro", uri=True, timeout=15.0)
+    conn = sqlite3.connect(_sqlite_ro_uri(db_path), uri=True, timeout=15.0)
     try:
         conn.execute("PRAGMA query_only = ON")
         integrity_rows = [row[0] for row in conn.execute("PRAGMA integrity_check").fetchall()]
@@ -267,7 +315,7 @@ def inspect_archive_db(db_path: Path) -> dict[str, Any]:
 
 def select_representative_queries(db_path: Path, max_queries: int = 3) -> list[str]:
     """Select up to ``max_queries`` deterministic search tokens from live items."""
-    conn = sqlite3.connect(f"file:{db_path.as_posix()}?mode=ro", uri=True, timeout=15.0)
+    conn = sqlite3.connect(_sqlite_ro_uri(db_path), uri=True, timeout=15.0)
     try:
         conn.execute("PRAGMA query_only = ON")
         rows = conn.execute(
@@ -299,11 +347,14 @@ def _prepare_isolated_home(home_dir: Path, backup_db: Path) -> Path:
     data_dir = home_dir / ".local" / "share" / "brigade" / "evidence"
     config_dir = home_dir / ".config" / "brigade" / "evidence"
     cache_dir = home_dir / ".cache" / "brigade" / "evidence"
+    home_dir.mkdir(parents=True, exist_ok=True)
+    _restrict_dir_permissions(home_dir)
     data_dir.mkdir(parents=True, exist_ok=True)
     config_dir.mkdir(parents=True, exist_ok=True)
     cache_dir.mkdir(parents=True, exist_ok=True)
     target_db = data_dir / "evidence.db"
     shutil.copy2(backup_db, target_db)
+    _restrict_file_permissions(target_db)
     return target_db
 
 
@@ -504,6 +555,7 @@ def run_rehearsal(
         else work_dir.expanduser().resolve()
     )
     active_work_dir.mkdir(parents=True, exist_ok=True)
+    _restrict_dir_permissions(active_work_dir)
     report["work_dir"] = str(active_work_dir)
 
     try:
@@ -578,8 +630,10 @@ def run_rehearsal(
         if stats_diffs:
             report["errors"].append(f"stats --json mismatch ({len(stats_diffs)} diffs)")
 
-        # 3) search <query> --json
+        # 3) search <query> --json (always run at least one sentinel query)
         active_queries = list(queries) if queries else select_representative_queries(backup_db)
+        if not active_queries:
+            active_queries = ["evidence"]
         search_checks: list[dict[str, Any]] = []
         for query in active_queries:
             go_search, _ = _run_json_command(
@@ -699,6 +753,23 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    if args.report is not None and _paths_refer_to_same_file(args.source_db, args.report):
+        msg = f"--report path must not point to --source-db: {args.report}"
+        if args.json:
+            print(
+                json.dumps(
+                    {
+                        "schema": "brigade.evidence.cutover-rehearsal.v1",
+                        "ok": False,
+                        "errors": [msg],
+                    },
+                    indent=2,
+                )
+            )
+        else:
+            print(f"rehearsal failed: {msg}", file=sys.stderr)
+        return 1
+
     try:
         report = run_rehearsal(
             source_db=args.source_db,
@@ -718,8 +789,7 @@ def main(argv: list[str] | None = None) -> int:
             "errors": [str(exc)],
         }
         if args.report is not None:
-            args.report.parent.mkdir(parents=True, exist_ok=True)
-            args.report.write_text(json.dumps(err_report, indent=2) + "\n", encoding="utf-8")
+            _write_private_json(args.report, err_report)
         if args.json:
             print(json.dumps(err_report, indent=2))
         else:
@@ -727,8 +797,7 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     if args.report is not None:
-        args.report.parent.mkdir(parents=True, exist_ok=True)
-        args.report.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+        _write_private_json(args.report, report)
 
     if args.json:
         print(json.dumps(report, indent=2))
