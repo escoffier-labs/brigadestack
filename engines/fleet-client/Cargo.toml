@@ -8,7 +8,7 @@ publish = false
 description = "Node identity and Fleet Hub HTTP client for Brigade, wire-compatible with the Python client."
 
 [dependencies]
-getrandom = "0.3"
+getrandom = "0.4"
 http-body-util = "0.1"
 hyper = { version = "1", features = ["client", "http1"] }
 hyper-rustls = { version = "=0.27.11", default-features = false, features = ["http1", "ring", "webpki-roots", "tls12"] }
