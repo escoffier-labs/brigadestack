@@ -725,6 +725,14 @@ def _observe(
     if outcomes is None:
         return incomplete
     counts = tuple(int(outcomes[name]) for name in _COUNT_NAMES)
+    try:
+        # Repeated labels can sum past Python's int-to-str digit limit even
+        # when each token parsed; such counts cannot be rendered in the
+        # summary, so treat the observation as incomplete.
+        for count in counts:
+            str(count)
+    except ValueError:
+        return incomplete
     return _Observation(
         ("python3", "-m", "pytest", *record.args),
         _cmp._Observed(
