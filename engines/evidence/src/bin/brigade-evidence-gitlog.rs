@@ -448,7 +448,7 @@ fn read_git_log(
         cmd.arg(format!("--since={s}"));
     }
     if let Some(r) = rev {
-        cmd.arg(r);
+        cmd.arg(r).arg("--");
     }
 
     let output = cmd

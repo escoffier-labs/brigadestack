@@ -382,6 +382,17 @@ fn handles_statuses_body_empty_commit_merge_limit_out_and_json_summary() {
     assert_eq!(range_records.len(), 1);
     assert_eq!(range_records[0]["item"]["metadata"]["commit"], rename_sha);
 
+    // Verify --rev rejects existing file paths that are not revisions.
+    let path_as_rev = Command::new(gitlog_bin())
+        .arg(repo)
+        .args(["--rev", "side.txt"])
+        .output()
+        .expect("emit with path as rev");
+    assert!(
+        !path_as_rev.status.success(),
+        "expected --rev side.txt to fail"
+    );
+
     // Verify rename + delete commit.
     let rename_rec = records
         .iter()
