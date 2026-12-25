@@ -326,12 +326,7 @@ fn memory_recall_clamps_limit_to_one_through_five() {
     assert_eq!(high_json["matches"].as_array().unwrap().len(), 5);
 }
 
-#[test]
-fn handoff_draft_list_and_show_roundtrip() {
-    let tmp = TempDir::new().unwrap();
-    let target = tmp.path().to_str().unwrap();
-
-    // Draft a valid no-card handoff
+fn draft_no_card(target: &str, id: &str) -> String {
     let draft = brigade(&[
         "handoff",
         "draft",
@@ -342,7 +337,7 @@ fn handoff_draft_list_and_show_roundtrip() {
         "--type",
         "workflow",
         "--id",
-        "rust-cli-smoke",
+        id,
         "--title",
         "Rust CLI integration smoke handoff",
         "--summary",
@@ -360,7 +355,58 @@ fn handoff_draft_list_and_show_roundtrip() {
     assert!(draft.status.success(), "stderr={}", stderr(&draft));
     let draft_json: Value = serde_json::from_str(&stdout(&draft)).unwrap();
     assert_eq!(draft_json["valid"], true);
-    let written_path = draft_json["path"].as_str().unwrap().to_string();
+    draft_json["path"].as_str().unwrap().to_string()
+}
+
+#[test]
+fn handoff_show_rejects_unknown_and_ambiguous_draft_ids() {
+    let tmp = TempDir::new().unwrap();
+    let target = tmp.path().to_str().unwrap();
+    draft_no_card(target, "rust-cli-first");
+    draft_no_card(target, "rust-cli-second");
+
+    let list = brigade(&["handoff", "list", "--target", target, "--json"]);
+    assert!(list.status.success(), "{}", stderr(&list));
+    let listed: Value = serde_json::from_slice(&list.stdout).unwrap();
+    let drafts = listed["drafts"].as_array().unwrap();
+    assert_eq!(drafts.len(), 2);
+    let first = drafts[0]["id"].as_str().unwrap();
+    let second = drafts[1]["id"].as_str().unwrap();
+    assert_ne!(first, second);
+    let prefix: String = first
+        .chars()
+        .zip(second.chars())
+        .take_while(|(a, b)| a == b)
+        .map(|(a, _)| a)
+        .collect();
+    assert!(!prefix.is_empty());
+
+    for (id, code, message) in [
+        ("nope", 1, "handoff draft not found"),
+        (prefix.as_str(), 2, "handoff draft id is ambiguous"),
+    ] {
+        for json in [false, true] {
+            let mut args = vec!["handoff", "show", id, "--target", target];
+            if json {
+                args.push("--json");
+            }
+            let show = brigade(&args);
+            assert_eq!(show.status.code(), Some(code), "{args:?}: {show:?}");
+            assert!(show.stdout.is_empty(), "{args:?}: {show:?}");
+            assert_eq!(
+                stderr(&show),
+                format!("error: {message}: {id}\n"),
+                "{args:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn handoff_draft_list_and_show_roundtrip() {
+    let tmp = TempDir::new().unwrap();
+    let target = tmp.path().to_str().unwrap();
+    let written_path = draft_no_card(target, "rust-cli-smoke");
     assert!(Path::new(&written_path).is_file());
 
     // List drafts
