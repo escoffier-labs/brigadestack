@@ -140,6 +140,64 @@ Record the supporting evidence alongside the verification result. If the records
 cannot establish custody or authorization, record it as unknown. A
 `COMPLETE-OK` result alone cannot establish independent human approval.
 
+### Mapping keys and principals to people
+
+Verification ends at a principal name and a key fingerprint. To say which
+person or role stood behind them, a reviewer needs a mapping that your
+organization keeps. Brigade does not read, store, or check that mapping. Keep it
+outside the target, and cite it in the review record.
+
+An entry could look like this (synthetic names):
+
+| Principal | Key fingerprint | Controlling person or role | Authorized from | Authorized until |
+| --- | --- | --- | --- | --- |
+| `synthetic-approver` | `SHA256:synthetic-key-a` | Synthetic Person A, release approver | 2026-01-10 | 2026-06-30 |
+| `synthetic-approver` | `SHA256:synthetic-key-b` | unknown | unknown | unknown |
+
+The parts come from different places:
+
+| Question | What Brigade records | What you supply |
+| --- | --- | --- |
+| Which key signed? | The verified `principal` and `keyid`, and the entries in `.brigade/attestation/allowed_signers` | The person or role that controlled the key |
+| Which mapping was used? | Nothing. The `policy` digest in an agent-change index covers the agent-change policy, not this mapping or `allowed_signers` | The mapping's source, revision, and SHA-256 digest, plus a digest of the `allowed_signers` file used |
+| Was the principal authorized then? | Nothing. Agent-change verification reports `timestamp-absent`, so the time inside a signed statement is the signer's own claim | The authorized interval, and independent evidence of when the decision was made |
+| Who administers the trust root? | Nothing. `allowed_signers` is a file in the target, and anyone who can write to it can add a key | The administrator, and evidence that they are independent of the people being approved |
+| Was the key revoked? | `freshness`: `revocation-checked` when `.brigade/attestation/revoked_keys` exists, else `revocation-absent` | When and why the key was revoked |
+
+**Trust root.** `brigade receipts attestation-keygen` creates a key and adds it
+to the target's own `allowed_signers`. That is convenient, but it lets the person
+who holds the key also decide that it is trusted. For independent approval, have
+someone other than the requester and the approver maintain `allowed_signers` and
+`revoked_keys`, and compare the target's copies with theirs before you verify.
+
+**Revocation and archives.** Verification uses the trust files as they are now,
+not as they were when the decision was signed. Once a key is in `revoked_keys`,
+or is no longer in `allowed_signers`, every signature it made stops verifying as
+trusted, including those from before the revocation. Rotating with
+`attestation-keygen --force` also removes the old key from `allowed_signers`.
+To verify an archived run later:
+
+1. Archive the `allowed_signers` and `revoked_keys` files used for the original
+   verification, with their digests, next to the verification output and the
+   mapping revision.
+2. Verify against the current files too, and record both results. Do not replace
+   one with the other.
+3. If a key was revoked because it was compromised, treat its earlier signatures
+   as unknown unless independent evidence places them before the compromise. The
+   time in the signed statement is not such evidence.
+
+**Unknown is an answer.** Write `unknown` in the review record, and do not infer
+a value, when the records do not establish:
+
+- who controlled the key at the time of the decision;
+- whether that person was authorized at that time;
+- which revision of the mapping or of `allowed_signers` applied;
+- whether the administrator of the trust root was independent;
+- whether the signature predates a revocation.
+
+A matching name, a trusted signature, or a `COMPLETE-OK` result does not turn an
+unknown into a known.
+
 ### Worked example: evidence-packet sampling and rejection
 
 During a change-control review, an assessor samples completed, failed, and
