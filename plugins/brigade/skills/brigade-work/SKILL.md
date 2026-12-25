@@ -20,7 +20,7 @@ At the start of a work session, before deciding what to do:
 ```bash
 brigade work brief --target .        # pending work, imports, warnings, suggested next command
 ```
-In a memory/operator workspace, `brigade daily status --target .` is the lighter equivalent. Read it first.
+In a memory/operator workspace, `brigade work status --target .` is the quick dashboard for branch state, dogfood readiness, paths, latest run, and extracted next step. Read it first.
 
 ### 2. Check the workspace mode before verifying
 
@@ -67,8 +67,7 @@ Do not invent a skill name you are not running just to have something to capture
 When brigade-code-graph and brigade-evidence are installed, close the receipts-to-context loop so the next run sees measured evidence, not only a handoff. `brigade work verify run --capture auto` auto-exports and imports pending receipts after capture (fail-open when `brigade-evidence` is absent). For backlog catch-up or fleet repos, run manually:
 ```bash
 brigade receipts export evidence --target . --new-only --import   # fail-open if brigade-evidence is absent
-# next brigade run attaches a capped evidence brief from brigade-evidence automatically
-# or fetch on demand:
+# or fetch a capped evidence brief on demand:
 brigade work import context --from-evidence "auth receipts" --target .
 ```
 brigade-code-graph is what makes the brief measurable: verify/run receipts carry `code_graph_delta`, and non-read-only runs record `context_eval.brief_hit_rate` (did the pre-run context name the files the run actually touched?). `brigade outcome rank` surfaces mean brief hit rate per skill as a quality signal (secondary sort; install/rollback still use exit-code signals only).
@@ -82,9 +81,9 @@ brigade operator checkup --target .   # doctors + graph ok / ledger ok / last br
 At session end, write a Memory Handoff only for knowledge a later session cannot get from the repo, git history or an existing card: a root cause, a decision with its reason, a new operational fact, or a stated preference. Run `brigade memory search` first, update that card where one exists, and write it with `brigade handoff draft`. If nothing qualifies, end with one line, `Nothing durable: <reason>`, and write no file. A code or config edit alone is not a reason. The ratchet then closes itself, on a schedule or by hand:
 ```bash
 brigade outcome rank --target .            # most-proven skills first (and brief_hit when present)
-brigade outcome reconcile --target .       # dry-run; --apply promotes a proven skill / rolls back a regressed one across harnesses
+brigade outcome reconcile --target .       # dry-run; --apply records promotion or demotion status and route policy only
 ```
-`reconcile --apply` installs a proven skill only if it lives in the registry. To make a candidate skill promotable, accept it first (`brigade skills inbox accept <id>`); the ledger id must match the registry slug. A reconcile that cannot install reports `install-skipped: not in registry` and leaves the skill a candidate (it never silently marks it promoted).
+`reconcile --apply` records promotion or demotion status and route policy for a skill that lives in the registry; it never installs or rolls back a skill file, and it lists the operator commands for any pending physical change. The ledger id must match the registry slug.
 
 ## Rules
 - Follow the workspace mode and any repository-specific check requirements.
@@ -97,7 +96,7 @@ brigade outcome reconcile --target .       # dry-run; --apply promotes a proven 
 - Running tests raw leaves no Brigade receipt. Capturing an ad hoc receipt records audit evidence but does not supply a score for `outcome rank`.
 - Capturing against a skill you did not actually use, which poisons the ranking.
 - Skipping capture on failures loses audit evidence. Failures can affect artifact ranking only when the receipt meets the scoring and attribution requirements.
-- Stopping at capture without export: receipts pile up locally and the next `brigade run` has no brigade-evidence evidence brief to attach.
+- Stopping at capture without export: receipts pile up locally and later sessions cannot fetch them as a capped evidence brief.
 - Putting shell operators in the verify command. `brigade work verify run` splits `--command` with `shlex` and runs it with `shell=False` in the `--target` directory, so `cd x && pytest`, pipes, and `&&` do NOT work. Set the working directory with `--target <dir>` and pass a single command, e.g. `--target ./pkg --command "pytest -q tests/test_example.py"`.
 
 The receipt export subcommand and context import flag retain their legacy spelling for compatibility through v0.32.

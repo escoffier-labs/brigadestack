@@ -1,0 +1,1 @@
+- Update the bundled `brigade-work` skill to replace removed command references: use `brigade work status`, describe `outcome reconcile --apply` as status and route-policy recording only, and drop retired `brigade run` evidence-brief claims.

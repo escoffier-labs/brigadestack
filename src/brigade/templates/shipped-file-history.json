@@ -125,6 +125,10 @@
       {
         "sha256": "c16d74d1b8c5d0cf9faef3857c44f611046f548541dea5ba2abd4eadf580c10c",
         "tag": null
+      },
+      {
+        "sha256": "006c0cf777b8de5c32659b1780237c80b1b5450b6d03d0aefb9c1b11f60235d6",
+        "tag": null
       }
     ],
     "skill:note": [
