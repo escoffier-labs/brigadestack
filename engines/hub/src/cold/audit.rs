@@ -130,19 +130,56 @@ fn parse_py_int(raw: &str) -> Option<i64> {
     if trimmed.is_empty() {
         return None;
     }
-    let (sign, digits) = if let Some(rest) = trimmed.strip_prefix('+') {
-        (1i64, rest)
+    let (negative, digits) = if let Some(rest) = trimmed.strip_prefix('+') {
+        (false, rest)
     } else if let Some(rest) = trimmed.strip_prefix('-') {
-        (-1i64, rest)
+        (true, rest)
     } else {
-        (1i64, trimmed)
+        (false, trimmed)
     };
-    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+    if digits.is_empty() {
         return None;
     }
-    let val: i64 = trimmed.parse().ok()?;
-    let _ = sign;
-    Some(val)
+    let mut cleaned = String::with_capacity(digits.len() + 1);
+    if negative {
+        cleaned.push('-');
+    }
+    let mut prev_digit = false;
+    for ch in digits.chars() {
+        if ch == '_' {
+            if !prev_digit {
+                return None;
+            }
+            prev_digit = false;
+            continue;
+        }
+        let d = decimal_digit(ch)?;
+        cleaned.push(char::from(b'0' + d));
+        prev_digit = true;
+    }
+    if !prev_digit {
+        return None;
+    }
+    cleaned.parse::<i64>().ok()
+}
+
+fn decimal_digit(c: char) -> Option<u8> {
+    if c.is_ascii_digit() {
+        return Some(c as u8 - b'0');
+    }
+    let cp = c as u32;
+    for (start, end) in [
+        (0x0660, 0x0669),
+        (0x06F0, 0x06F9),
+        (0x0966, 0x096F),
+        (0x0E50, 0x0E59),
+        (0xFF10, 0xFF19),
+    ] {
+        if (start..=end).contains(&cp) {
+            return Some((cp - start) as u8);
+        }
+    }
+    None
 }
 
 fn page(conn: &Connection, after_id: i64, limit: i64) -> Result<String, PageError> {
@@ -416,5 +453,13 @@ mod tests {
         assert_eq!(handle_get(&conn, Some("limit=501")).status, 400);
         assert_eq!(handle_get(&conn, Some("after_id=-1")).status, 400);
         assert_eq!(handle_get(&conn, Some("after_id=abc")).status, 400);
+        assert_eq!(handle_get(&conn, Some("after_id=1__0")).status, 400);
+        assert_eq!(handle_get(&conn, Some("after_id=_1")).status, 400);
+        assert_eq!(handle_get(&conn, Some("after_id=1_")).status, 400);
+        assert_eq!(
+            handle_get(&conn, Some("after_id=1_000&limit=１")).status,
+            200
+        );
+        assert_eq!(parse_py_int("١_٥"), Some(15));
     }
 }
