@@ -1478,7 +1478,8 @@ fn require_credential_isolation(
             return Err(());
         }
         if other.exists() {
-            let mut file = open_nonblocking_nofollow(&other).map_err(|_| ())?;
+            let resolved = fs::canonicalize(&other).map_err(|_| ())?;
+            let mut file = open_nonblocking_nofollow(&resolved).map_err(|_| ())?;
             let mut buf = Vec::new();
             Read::by_ref(&mut file)
                 .take(4097)

@@ -962,6 +962,43 @@ fn hub_connector_isolation_duet_retired_copied_tokens_and_fleet() {
     fs::remove_file(&fleet_toml).unwrap();
     fs::remove_file(&fleet_node_token).unwrap();
 
+    // Symlinked fleet.toml node_token_file pointing to a distinct 0600 token must succeed
+    #[cfg(unix)]
+    {
+        let real_fleet_token = secrets_dir.join("real-fleet-node.token");
+        write_private(
+            &real_fleet_token,
+            "distinct_fleet_node_secret_0123456789abcdefghijklmnopqrstuvwxyz",
+        );
+        let sym_fleet_token = home.join("node-link.token");
+        std::os::unix::fs::symlink(&real_fleet_token, &sym_fleet_token).unwrap();
+        write_private(
+            &fleet_toml,
+            "[fleet]\nnode_token_file = \"node-link.token\"\n",
+        );
+        let fleet_sym_ok = brigade_with_env(
+            &[
+                "hub",
+                "connector",
+                "setup",
+                "--id",
+                "cloud-agent",
+                "--target",
+                target_s,
+                "--runtime-path",
+                cloud_rt.to_str().unwrap(),
+            ],
+            &env,
+        );
+        assert!(
+            fleet_sym_ok.status.success(),
+            "symlinked distinct fleet token must succeed: {}",
+            stderr(&fleet_sym_ok)
+        );
+        fs::remove_file(&fleet_toml).unwrap();
+        fs::remove_file(&sym_fleet_token).unwrap();
+    }
+
     // Retired instance (grokbot-memory) sharing state_dir -> rejected
     let retired_packs_dir = target.join(".brigade/grokbot/packs");
     fs::create_dir_all(&retired_packs_dir).unwrap();
