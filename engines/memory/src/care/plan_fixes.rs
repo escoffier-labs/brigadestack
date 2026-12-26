@@ -166,72 +166,113 @@ fn card_within_roots(target: &Path, config: &MemoryCareConfig, rel: &str) -> boo
 }
 
 /// Check whether an operator previously undid a fix for `(rel, issue_type)` and the card
-/// is still at the bytes restored by that undo (matching Python `UndoneFixIndex`).
+/// is still at the bytes restored by that undo (matching Python `UndoneFixIndex` across
+/// both `.brigade/memory-care/journal` and `.brigade/memory-care/fix-journal`).
 fn is_undone_fix(target: &Path, rel: &str, issue_type: &str, current_bytes: &[u8]) -> bool {
-    let journal_rel = ".brigade/memory-care/fix-journal";
-    if has_symlink_component(target, journal_rel) {
-        return false;
-    }
-    let journal_dir = target.join(journal_rel);
-    let Ok(entries) = fs::read_dir(&journal_dir) else {
-        return false;
-    };
     let expected_field = match issue_type {
         "missing-freshness" => "fresh_until",
         "missing-reviewed" => "last_reviewed",
         _ => "",
     };
-    for entry in entries.flatten() {
-        let dir = entry.path();
-        if !dir.is_dir() || is_symlink(&dir) {
+    let reason_tag = format!("{issue_type}:");
+    for journal_rel in [
+        ".brigade/memory-care/journal",
+        ".brigade/memory-care/fix-journal",
+    ] {
+        if has_symlink_component(target, journal_rel) {
             continue;
         }
-        let decision_path = dir.join("decision.json");
-        if is_symlink(&decision_path) {
-            continue;
-        }
-        let Ok(Some(doc)) = load_json_object(&decision_path) else {
+        let journal_dir = target.join(journal_rel);
+        let Ok(entries) = fs::read_dir(&journal_dir) else {
             continue;
         };
-        let is_undone = doc
-            .get("status")
-            .and_then(Value::as_str)
-            .is_some_and(|s| s == "undone")
-            || doc
-                .get("undone_by")
+        for entry in entries.flatten() {
+            let dir = entry.path();
+            if !dir.is_dir() || is_symlink(&dir) {
+                continue;
+            }
+            let decision_path = dir.join("decision.json");
+            if is_symlink(&decision_path) {
+                continue;
+            }
+            let Ok(Some(doc)) = load_json_object(&decision_path) else {
+                continue;
+            };
+            let is_undone = doc
+                .get("status")
                 .and_then(Value::as_str)
-                .is_some_and(|s| !s.trim().is_empty());
-        if !is_undone {
-            continue;
-        }
-        let doc_file = doc
-            .get("file")
-            .or_else(|| doc.get("card_file"))
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        if doc_file != rel {
-            continue;
-        }
-        let matches_kind = doc
-            .get("issue_type")
-            .and_then(Value::as_str)
-            .is_some_and(|k| k == issue_type)
-            || (!expected_field.is_empty()
-                && doc
-                    .get("field")
+                .is_some_and(|s| s == "undone")
+                || doc
+                    .get("undone_by")
                     .and_then(Value::as_str)
-                    .is_some_and(|f| f == expected_field));
-        if !matches_kind {
-            continue;
-        }
-        let before_file = dir.join("before.md");
-        if is_symlink(&before_file) {
+                    .is_some_and(|s| !s.trim().is_empty());
+            if !is_undone {
+                continue;
+            }
+            let matches_file = doc
+                .get("file")
+                .or_else(|| doc.get("card_file"))
+                .and_then(Value::as_str)
+                .is_some_and(|f| f == rel)
+                || doc
+                    .get("paths")
+                    .and_then(Value::as_array)
+                    .is_some_and(|arr| arr.iter().any(|v| v.as_str() == Some(rel)));
+            if !matches_file {
+                continue;
+            }
+            let matches_kind = doc
+                .get("issue_type")
+                .and_then(Value::as_str)
+                .is_some_and(|k| k == issue_type)
+                || (!expected_field.is_empty()
+                    && doc
+                        .get("field")
+                        .and_then(Value::as_str)
+                        .is_some_and(|f| f == expected_field))
+                || (doc.get("kind").and_then(Value::as_str) == Some("fix")
+                    && doc
+                        .get("reason")
+                        .and_then(Value::as_str)
+                        .is_some_and(|r| r.contains(&reason_tag)));
+            if !matches_kind {
+                continue;
+            }
+            let before_file = dir.join("before.md");
+            if before_file.exists() || is_symlink(&before_file) {
+                if is_symlink(&before_file) {
+                    return true;
+                }
+                match fs::read(&before_file) {
+                    Ok(restored) if restored == current_bytes => return true,
+                    Err(_) => return true,
+                    Ok(_) => continue,
+                }
+            }
+            // Python `memory_care_journal` stores before-state snapshots under `before/`.
+            let before_dir = dir.join("before");
+            if before_dir.is_dir() && !is_symlink(&before_dir) {
+                if let Ok(b_entries) = fs::read_dir(&before_dir) {
+                    let mut matched_any = false;
+                    for b_entry in b_entries.flatten() {
+                        let bp = b_entry.path();
+                        if is_symlink(&bp) {
+                            return true;
+                        }
+                        if bp.is_file() {
+                            matched_any = true;
+                            if fs::read(&bp).is_ok_and(|b| b == current_bytes) {
+                                return true;
+                            }
+                        }
+                    }
+                    if matched_any {
+                        continue;
+                    }
+                }
+            }
+            // Fail closed when an undone decision's before-bytes cannot be read.
             return true;
-        }
-        match fs::read(&before_file) {
-            Ok(restored) if restored == current_bytes => return true,
-            Err(_) => return true,
-            Ok(_) => {}
         }
     }
     false
