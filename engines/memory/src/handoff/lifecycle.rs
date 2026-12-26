@@ -125,14 +125,83 @@ fn timestamp_id(now_secs: f64) -> String {
 }
 
 fn move_file(src: &Path, dst: &Path) -> std::io::Result<()> {
+    if fsio::is_symlink(src) || fsio::is_symlink(dst) {
+        return Err(std::io::Error::other("refusing to move symlinked file"));
+    }
+    if dst.exists() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "destination already exists",
+        ));
+    }
     match fs::rename(src, dst) {
         Ok(()) => Ok(()),
-        Err(_) => {
-            fs::copy(src, dst)?;
+        Err(err) => {
+            #[cfg(unix)]
+            let is_exdev = err.raw_os_error() == Some(libc::EXDEV);
+            #[cfg(not(unix))]
+            let is_exdev = false;
+            if !is_exdev {
+                return Err(err);
+            }
+            let mut src_opts = OpenOptions::new();
+            src_opts.read(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                src_opts.custom_flags(libc::O_NOFOLLOW);
+            }
+            let mut reader = src_opts.open(src)?;
+            if !reader.metadata()?.file_type().is_file() {
+                return Err(std::io::Error::other("source is not a regular file"));
+            }
+            let mut dst_opts = OpenOptions::new();
+            dst_opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                dst_opts.custom_flags(libc::O_NOFOLLOW).mode(0o600);
+            }
+            let mut writer = dst_opts.open(dst)?;
+            if let Err(copy_err) = std::io::copy(&mut reader, &mut writer) {
+                let _ = fs::remove_file(dst);
+                return Err(copy_err);
+            }
+            writer.sync_all()?;
+            drop(writer);
             fs::remove_file(src)?;
             Ok(())
         }
     }
+}
+
+fn write_raw_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+    let stem = path.file_name().and_then(|n| n.to_str()).unwrap_or("tmp");
+    let tmp = parent.join(format!(".{stem}.tmp.{}", fsio::random_hex(6)?));
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let write_res = (|| -> std::io::Result<()> {
+        let mut f = opts.open(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
 }
 
 fn append_archive_record(target: &Path, record: &Value) -> Result<()> {
@@ -149,16 +218,25 @@ fn append_archive_record(target: &Path, record: &Value) -> Result<()> {
 /// atomically if any record changed.
 pub fn refresh_archive_ingest_outcomes(target: &Path) -> Result<Vec<Value>> {
     let path = archive_records_path(target);
-    let raw_records: Vec<Value> = match fsio::read_bounded(&path, fsio::MAX_STATE_BYTES) {
+    let raw_text = match fsio::read_bounded(&path, fsio::MAX_STATE_BYTES) {
         Ok(data) => match String::from_utf8(data) {
-            Ok(text) => pyjson::jsonl_objects(&text)
-                .into_iter()
-                .map(Value::Object)
-                .collect(),
+            Ok(text) => text,
             Err(_) => return Ok(Vec::new()),
         },
         Err(_) => return Ok(Vec::new()),
     };
+    let mut raw_records: Vec<Value> = Vec::new();
+    let mut unparseable_lines: Vec<String> = Vec::new();
+    for line in raw_text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        match serde_json::from_str::<Value>(trimmed) {
+            Ok(Value::Object(map)) => raw_records.push(Value::Object(map)),
+            _ => unparseable_lines.push(line.to_string()),
+        }
+    }
     if raw_records.is_empty() {
         return Ok(Vec::new());
     }
@@ -167,6 +245,10 @@ pub fn refresh_archive_ingest_outcomes(target: &Path) -> Result<Vec<Value>> {
         let mut out = String::new();
         for record in &refreshed {
             out.push_str(&pyjson::dumps(record, Style::Default));
+            out.push('\n');
+        }
+        for line in &unparseable_lines {
+            out.push_str(line);
             out.push('\n');
         }
         fsio::write_text_atomic(&path, &out)?;
@@ -416,10 +498,19 @@ pub fn closeout_drafts(req: &CloseoutRequest<'_>) -> Result<CloseoutReport> {
         )?]
     };
     let created_at = pytime::iso_offset_from_seconds(pytime::now_seconds());
-    let closeout_id = format!(
+    let base_closeout_id = format!(
         "{}-handoff-closeout",
         created_at.replace(':', "").replace('+', "Z")
     );
+    let closeouts_dir = state_root(&target).join("closeouts");
+    let mut closeout_id = base_closeout_id.clone();
+    let mut out_path = closeouts_dir.join(&closeout_id).join("closeout.json");
+    let mut suffix = 2usize;
+    while out_path.exists() || fsio::is_symlink(&out_path) {
+        closeout_id = format!("{base_closeout_id}-{suffix}");
+        out_path = closeouts_dir.join(&closeout_id).join("closeout.json");
+        suffix += 1;
+    }
     let status = if req.defer { "deferred" } else { "reviewed" };
     let mut records = Vec::with_capacity(selected.len());
     let mut fingerprints = Vec::with_capacity(selected.len());
@@ -439,10 +530,6 @@ pub fn closeout_drafts(req: &CloseoutRequest<'_>) -> Result<CloseoutReport> {
             "closeout_fingerprint": fp,
         }));
     }
-    let out_path = state_root(&target)
-        .join("closeouts")
-        .join(&closeout_id)
-        .join("closeout.json");
     let reason = req.reason.unwrap_or(if req.defer {
         "handoff drafts deferred"
     } else {
@@ -918,6 +1005,7 @@ fn looks_malformed(line: &str) -> bool {
         || lower.starts_with("parse-error ")
         || lower.starts_with("parse error ")
         || lower.contains("malformed handoff")
+        || lower.contains("invalid handoff")
 }
 
 fn safe_log_subject(line: &str) -> String {
@@ -1504,13 +1592,30 @@ pub fn migrate_handoffs(target: &Path, inbox: Option<&str>, apply: bool) -> Resu
                 fs::create_dir_all(&originals)?;
                 let fname = path
                     .file_name()
+                    .and_then(|n| n.to_str())
                     .ok_or_else(|| Error::Invalid("invalid handoff file name".into()))?;
-                let backup = originals.join(fname);
-                fsio::write_text_atomic(&backup, &text)?;
+                let mut backup = originals.join(fname);
+                if backup.exists() || fsio::is_symlink(&backup) {
+                    let stem = path
+                        .file_stem()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("handoff");
+                    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("md");
+                    let mut idx = 2usize;
+                    loop {
+                        let candidate = originals.join(format!("{stem}-{idx}.{ext}"));
+                        if !candidate.exists() && !fsio::is_symlink(&candidate) {
+                            backup = candidate;
+                            break;
+                        }
+                        idx += 1;
+                    }
+                }
+                write_raw_atomic(&backup, &raw)?;
                 fsio::write_text_atomic(&path, &rendered)?;
                 let converted = lint_file(&path, &mut LintContext::default());
                 if !converted.valid {
-                    fsio::write_text_atomic(&path, &text)?;
+                    write_raw_atomic(&path, &raw)?;
                     let _ = fs::remove_file(&backup);
                     item.insert("status".into(), json!("unmigratable"));
                     item.insert("missing".into(), json!(converted.errors));
@@ -1530,7 +1635,12 @@ pub fn migrate_handoffs(target: &Path, inbox: Option<&str>, apply: bool) -> Resu
         let stamp = timestamp_id(pytime::now_seconds())
             .trim_end_matches('Z')
             .to_string();
-        let path = migrations_dir.join(format!("{stamp}.json"));
+        let mut path = migrations_dir.join(format!("{stamp}.json"));
+        let mut suffix = 2usize;
+        while path.exists() || fsio::is_symlink(&path) {
+            path = migrations_dir.join(format!("{stamp}-{suffix}.json"));
+            suffix += 1;
+        }
         let receipt = json!({
             "target": target.to_string_lossy(),
             "migrated_count": migrated,
@@ -1646,10 +1756,21 @@ fn harness_inboxes(harnesses: &[String]) -> Result<Vec<String>> {
         ));
     }
     let mut inboxes = Vec::new();
+    let mut unknown = Vec::new();
     for id in &ids {
         if let Some((_, rel)) = WRITER_INBOXES.iter().find(|(h, _)| h == id) {
             inboxes.push((*rel).to_string());
+        } else {
+            unknown.push(id.clone());
         }
+    }
+    if !unknown.is_empty() {
+        let valid: Vec<&str> = WRITER_INBOXES.iter().map(|(h, _)| *h).collect();
+        return Err(Error::Invalid(format!(
+            "unknown harness id(s): {} (valid: {})",
+            unknown.join(", "),
+            valid.join(", ")
+        )));
     }
     if inboxes.is_empty() {
         return Err(Error::Invalid(format!(
@@ -1754,6 +1875,12 @@ pub fn sources_init(
     };
 
     let path = target.join(SOURCES_REL);
+    if fsio::is_symlink(&path) {
+        return Err(Error::Invalid(format!(
+            "invalid handoff source config {}: symlinked config path refused",
+            path.display()
+        )));
+    }
     let (payload, written, effective_inboxes) = if path.exists() && !force {
         let raw = fsio::read_bounded(&path, fsio::MAX_STATE_BYTES).map_err(|e| match e {
             fsio::ReadError::TooLarge => Error::Invalid(format!(

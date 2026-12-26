@@ -99,13 +99,18 @@ Recall caps the query at 256 characters and the result at 5 matches.
   in the local-only slice.
 - `handoff::collect_issues` covers source config, inbox coverage, pending lint,
   and missing/stale ingestor log issues; fine-grained per-line ingestor log
-  warning extraction and mutating `handoff sources init` remain unported.
-- `brigade-memory` itself stays free of regex-engine dependencies: the
+  warning extraction remains unported (`handoff sources init` is ported).
+- `brigade-memory` itself stays free of extra crate dependencies: the
   `--content-guard` egress leak scan option of `handoff lint` and the
   `--guard` option of `handoff draft` are wired in `engines/brigade` over
-  `brigade-guard` (PCRE2 JIT). Prompt-injection heuristics (`untrusted.py`)
-  live in `brigade-memory` and run on default `handoff lint`, on
-  `handoff lint --content-guard`, and on preference replacement checks.
+  `brigade-guard` (PCRE2 JIT). In `handoff::ingest` content-policy scanning,
+  `brigade-memory` enforces Unicode Default_Ignorable/bidi detection, secret
+  token patterns, `untrusted::scan_untrusted` prompt-injection heuristics, and
+  `max_card_bytes`; delegating to the full `memory_content_scan` bundle scanner
+  (currently in `brigade-hub`) remains a crate-boundary residual.
+- Key owner UID verification in `handoff::origin` uses `/proc/self` on Linux
+  and a cached `id -u` fallback on other Unix platforms to keep `origin.rs`
+  free of `unsafe` blocks (outside the Kani-allowlisted `fsio.rs`/`search_log.rs`).
 
 ## Not ported
 
@@ -121,8 +126,8 @@ Recall caps the query at 256 characters and the result at 5 matches.
   fail-closed with `requires-current-evidence-review` in Rust; use `backfill`
   for git/mtime review-date derivation).
 - The MCP server and the hook installers.
-- `handoff ingest`, `closeout`, `archive`, `migrate`, `doctor`, `rescue`,
-  worktree sweeps and near-duplicate detection at ingest.
+- `handoff import-issues`, `handoff sync-issues`, `handoff draft --causal-parent`,
+  and `handoff rescue` remain `NotPorted` (exit 3).
 
 ## Tests
 

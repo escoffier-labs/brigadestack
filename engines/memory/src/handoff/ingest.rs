@@ -19,7 +19,7 @@ use crate::pyjson::{self, Style};
 use crate::pytext::{py_splitlines, py_trim};
 use crate::untrusted::scan_untrusted;
 use crate::{fsio, pytime};
-use serde_json::json;
+use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -53,11 +53,12 @@ const KNOWN_SECTIONS: [&str; 13] = [
     "memory proposal notification",
 ];
 
-const IDENTITY_MIGRATION_KEYS: [&str; 4] = [
-    "replaces_card_id",
-    "merged_from",
-    "superseded_by",
+const IDENTITY_MIGRATION_KEYS: [&str; 5] = [
     "aliases",
+    "merged_from",
+    "supersedes",
+    "memory_proposal",
+    "memory_proposal_sources",
 ];
 
 const REPLACED_POLICY_METADATA: [&str; 7] = [
@@ -160,6 +161,7 @@ struct OverflowTarget {
 fn git_command(dir: &Path) -> Command {
     let mut cmd = Command::new("git");
     cmd.current_dir(dir);
+    cmd.args(["-c", "core.fsmonitor=false"]);
     for key in [
         "GIT_DIR",
         "GIT_WORK_TREE",
@@ -243,16 +245,53 @@ fn git_ancestors(dir: &Path) -> Vec<PathBuf> {
     roots
 }
 
-/// Return tracked file names inside `directory` across every enclosing Git
+struct TrackedIndex {
+    names: BTreeSet<String>,
+    lower_names: BTreeSet<String>,
+    #[cfg(unix)]
+    inodes: BTreeSet<(u64, u64)>,
+}
+
+impl TrackedIndex {
+    fn new() -> Self {
+        Self {
+            names: BTreeSet::new(),
+            lower_names: BTreeSet::new(),
+            #[cfg(unix)]
+            inodes: BTreeSet::new(),
+        }
+    }
+
+    fn contains(&self, path: &Path) -> bool {
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            return true;
+        };
+        if self.names.contains(name) || self.lower_names.contains(&name.to_ascii_lowercase()) {
+            return true;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if let Ok(meta) = fs::symlink_metadata(path) {
+                if self.inodes.contains(&(meta.dev(), meta.ino())) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+}
+
+/// Return tracked file identities inside `directory` across every enclosing Git
 /// repository (including nested repos), `Some(empty)` if not in any git repo,
 /// or `None` if inside a git repo and git cannot verify tracking (fail-closed!).
-fn git_tracked_names(directory: &Path) -> Option<BTreeSet<String>> {
+fn git_tracked_names(directory: &Path) -> Option<TrackedIndex> {
     let resolved_dir = fsio::resolve(directory);
     let ancestors = git_ancestors(&resolved_dir);
     if ancestors.is_empty() {
-        return Some(BTreeSet::new());
+        return Some(TrackedIndex::new());
     }
-    let mut tracked = BTreeSet::new();
+    let mut tracked = TrackedIndex::new();
     for ancestor in ancestors {
         let top = git_toplevel(&ancestor)?;
         let rel_dir = resolved_dir.strip_prefix(&top).ok()?;
@@ -278,7 +317,15 @@ fn git_tracked_names(directory: &Path) -> Option<BTreeSet<String>> {
             let full = top.join(rel_str);
             if full.parent() == Some(resolved_dir.as_path()) {
                 if let Some(name) = full.file_name().and_then(|n| n.to_str()) {
-                    tracked.insert(name.to_string());
+                    tracked.names.insert(name.to_string());
+                    tracked.lower_names.insert(name.to_ascii_lowercase());
+                }
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    if let Ok(meta) = fs::symlink_metadata(&full) {
+                        tracked.inodes.insert((meta.dev(), meta.ino()));
+                    }
                 }
             }
         }
@@ -290,11 +337,8 @@ fn is_file_tracked(path: &Path) -> bool {
     let Some(parent) = path.parent() else {
         return true;
     };
-    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-        return true;
-    };
     match git_tracked_names(parent) {
-        Some(set) => set.contains(name),
+        Some(index) => index.contains(path),
         None => true, // fail closed
     }
 }
@@ -398,12 +442,8 @@ fn list_handoffs(handoffs_dir: &Path) -> std::io::Result<(Vec<PathBuf>, Vec<Path
     let mut runnable = Vec::new();
     let mut skipped_tracked = Vec::new();
     for path in entries {
-        let name = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or_default();
         let is_tracked = match &tracked {
-            Some(set) => set.contains(name),
+            Some(index) => index.contains(&path),
             None => true,
         };
         if is_tracked {
@@ -620,8 +660,26 @@ fn tokenize_words(text: &str) -> BTreeSet<String> {
         .collect()
 }
 
-/// Check existing cards under `<owner>/memory/cards/` for exact fingerprint
-/// match (reinforcement) or high word-overlap near-duplicate (review hold).
+fn collect_card_markdown_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut paths: Vec<PathBuf> = entries.filter_map(|e| e.ok().map(|e| e.path())).collect();
+    paths.sort();
+    for path in paths {
+        if fsio::is_symlink(&path) {
+            continue;
+        }
+        if path.is_dir() {
+            collect_card_markdown_files(&path, out);
+        } else if path.is_file() && path.extension().and_then(|e| e.to_str()) == Some("md") {
+            out.push(path);
+        }
+    }
+}
+
+/// Check existing cards under `<owner>/memory/cards/` (recursively) for exact
+/// fingerprint match (reinforcement) or high word-overlap near-duplicate (review hold).
 fn find_existing_card_match(owner: &Path, candidate_content: &str) -> Option<(PathBuf, bool)> {
     let cards_dir = owner.join(CARDS_RELATIVE);
     if !cards_dir.is_dir() || fsio::is_symlink(&cards_dir) {
@@ -629,18 +687,8 @@ fn find_existing_card_match(owner: &Path, candidate_content: &str) -> Option<(Pa
     }
     let cand_fp = content_fingerprint(candidate_content);
     let cand_words = tokenize_words(&strip_frontmatter(candidate_content));
-    let Ok(entries) = fs::read_dir(&cards_dir) else {
-        return None;
-    };
-    let mut files: Vec<PathBuf> = entries
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| {
-            p.is_file()
-                && !fsio::is_symlink(p)
-                && p.extension().and_then(|e| e.to_str()) == Some("md")
-        })
-        .collect();
-    files.sort();
+    let mut files = Vec::new();
+    collect_card_markdown_files(&cards_dir, &mut files);
     let mut near_match: Option<PathBuf> = None;
     for path in files {
         let Ok(raw) = fsio::read_bounded(&path, fsio::MAX_CARD_BYTES) else {
@@ -904,8 +952,9 @@ fn decide(
                     reason: err,
                 };
             }
-            if let Some(current) = read_card_bytes(owner, card) {
-                if !sha_matches(&current, &expected) {
+            match read_card_bytes(owner, card) {
+                Some(current) if sha_matches(&current, &expected) => {}
+                _ => {
                     return DecisionKind::Inboxed {
                         code: "expected-sha-mismatch".into(),
                         reason: format!(
@@ -1013,9 +1062,27 @@ fn decide(
             String::new()
         };
         let norm_suggested = normalize_for_dedupe(content);
+        let dedupe_ov = overflow.clone().or_else(|| {
+            if is_instruction_file(document) {
+                let (_, max_card, _) = load_instructions_act_at(owner);
+                let htype = handoff_type_from_sections(sections);
+                let fkey = instruction_file_key(document);
+                let card_name = format!("{fkey}--overflow-{htype}.md");
+                let card_rel = format!("{OVERFLOW_CARDS_REL}/{card_name}");
+                Some(OverflowTarget {
+                    card_path: owner.join(&card_rel),
+                    card_rel,
+                    source_doc: document.to_string(),
+                    handoff_type: htype,
+                    card_limit: max_card,
+                })
+            } else {
+                None
+            }
+        });
         if !norm_suggested.is_empty()
             && (normalize_for_dedupe(&existing).contains(&norm_suggested)
-                || overflow
+                || dedupe_ov
                     .as_ref()
                     .is_some_and(|ov| overflow_chain_contains(ov, &norm_suggested)))
         {
@@ -1048,6 +1115,17 @@ fn decide(
                     code: "document-destination-unsafe".into(),
                     reason: problem,
                 };
+            }
+            if ov.card_path.is_file() && !fsio::is_symlink(&ov.card_path) {
+                if let Ok(raw) = fsio::read_bounded(&ov.card_path, INSPECTION_CEILING as u64) {
+                    let existing_ov = fsio::decode_replace(&raw);
+                    if !is_trusted_overflow_card(&existing_ov) {
+                        return DecisionKind::Inboxed {
+                            code: "overflow-card-untrusted".into(),
+                            reason: "existing overflow card lacks required trust metadata".into(),
+                        };
+                    }
+                }
             }
             let effective_limit = ov.card_limit.min(INSPECTION_CEILING);
             let rendered_len =
@@ -1209,6 +1287,21 @@ fn content_policy_check(
                     reason: "handoff carries sensitive or untrusted content signals".into(),
                 };
             }
+            if let DecisionKind::Promoted { content, .. } = &decision {
+                let card_rel = format!("{CARDS_RELATIVE}/{card_name}");
+                let existing_str = existing.as_deref().map(fsio::decode_replace);
+                let built = build_promoted_card(&card_rel, content, existing_str.as_deref());
+                let max_card_bytes = load_max_card_bytes(owner);
+                if built.len() > max_card_bytes {
+                    return DecisionKind::Inboxed {
+                        code: "card-budget-exceeded".into(),
+                        reason: format!(
+                            "card exceeds max_card_bytes ({} > {max_card_bytes})",
+                            built.len()
+                        ),
+                    };
+                }
+            }
             decision
         }
         DecisionKind::Reinforced { .. } => {
@@ -1275,6 +1368,86 @@ fn write_review_draft(inbox_dir: &Path, base: &str, bytes: &[u8]) -> std::io::Re
     )))
 }
 
+fn has_symlinked_ancestors(anchor: &Path, path: &Path) -> bool {
+    let Ok(rel) = path.strip_prefix(anchor) else {
+        return false;
+    };
+    let mut cur = anchor.to_path_buf();
+    for comp in rel.components() {
+        cur.push(comp);
+        if fsio::is_symlink(&cur) {
+            return true;
+        }
+    }
+    false
+}
+
+fn safe_move_file(src: &Path, dst: &Path) -> std::io::Result<()> {
+    if fsio::is_symlink(src) || fsio::is_symlink(dst) {
+        return Err(std::io::Error::other("refusing to move symlinked file"));
+    }
+    if dst.exists() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "destination already exists",
+        ));
+    }
+    match fs::rename(src, dst) {
+        Ok(()) => Ok(()),
+        Err(err) => {
+            #[cfg(unix)]
+            let is_exdev = err.raw_os_error() == Some(libc::EXDEV);
+            #[cfg(not(unix))]
+            let is_exdev = false;
+            if !is_exdev {
+                return Err(err);
+            }
+            let mut src_opts = OpenOptions::new();
+            src_opts.read(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                src_opts.custom_flags(libc::O_NOFOLLOW);
+            }
+            let mut reader = src_opts.open(src)?;
+            if !reader.metadata()?.file_type().is_file() {
+                return Err(std::io::Error::other("source is not a regular file"));
+            }
+            let mut dst_opts = OpenOptions::new();
+            dst_opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                dst_opts.custom_flags(libc::O_NOFOLLOW).mode(0o600);
+            }
+            let mut writer = dst_opts.open(dst)?;
+            if let Err(copy_err) = std::io::copy(&mut reader, &mut writer) {
+                let _ = fs::remove_file(dst);
+                return Err(copy_err);
+            }
+            writer.sync_all()?;
+            drop(writer);
+            fs::remove_file(src)?;
+            Ok(())
+        }
+    }
+}
+
+fn write_text_atomic_preserving_mode(path: &Path, text: &str) -> std::io::Result<()> {
+    #[cfg(unix)]
+    let existing_mode = fs::symlink_metadata(path).ok().map(|m| {
+        use std::os::unix::fs::PermissionsExt;
+        m.permissions().mode() & 0o777
+    });
+    fsio::write_text_atomic(path, text)?;
+    #[cfg(unix)]
+    if let Some(mode) = existing_mode {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode));
+    }
+    Ok(())
+}
+
 fn archive_handoff(
     src: &Path,
     processed_dir: &Path,
@@ -1283,12 +1456,18 @@ fn archive_handoff(
     if is_file_tracked(src) {
         return Err(std::io::Error::other("handoff became git-tracked"));
     }
+    if fsio::is_symlink(processed_dir) {
+        return Err(std::io::Error::other("processed directory is a symlink"));
+    }
     let current = origin::read_handoff(src, INSPECTION_CEILING, false)
         .map_err(|e| std::io::Error::other(e.to_string()))?;
     if sha256_hex(&current) != expected_sha {
         return Err(std::io::Error::other("handoff changed before archive"));
     }
     fs::create_dir_all(processed_dir)?;
+    if fsio::is_symlink(processed_dir) {
+        return Err(std::io::Error::other("processed directory is a symlink"));
+    }
     let fname = src
         .file_name()
         .ok_or_else(|| std::io::Error::other("missing handoff filename"))?;
@@ -1299,45 +1478,53 @@ fn archive_handoff(
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_default();
         let stamp = pytime::compact_stamp_from_seconds(pytime::now_seconds());
-        dest = processed_dir.join(format!("{stem}-{stamp}.md"));
-    }
-    match fs::rename(src, &dest) {
-        Ok(()) => Ok(dest),
-        Err(_) => {
-            fs::copy(src, &dest)?;
-            fs::remove_file(src)?;
-            Ok(dest)
+        let mut candidate = processed_dir.join(format!("{stem}-{stamp}.md"));
+        let mut idx = 2usize;
+        while candidate.exists() || fsio::is_symlink(&candidate) {
+            candidate = processed_dir.join(format!("{stem}-{stamp}-{idx}.md"));
+            idx += 1;
         }
+        dest = candidate;
     }
+    safe_move_file(src, &dest)?;
+    Ok(dest)
+}
+
+enum QuarantineOutcome {
+    Quarantined,
+    Tracked,
 }
 
 fn quarantine_oversized(
     owner: &Path,
+    source: &Path,
     inbox_dir: &Path,
     src: &Path,
     size: u64,
-) -> std::io::Result<PathBuf> {
+    promote_cards: bool,
+    route_documents: bool,
+) -> std::io::Result<QuarantineOutcome> {
+    if is_file_tracked(src) {
+        return Ok(QuarantineOutcome::Tracked);
+    }
+    let held_parent = owner.join(".brigade").join("handoffs").join("held");
+    if has_symlinked_ancestors(owner, &held_parent) {
+        return Err(std::io::Error::other(
+            "held directory ancestor is a symlink",
+        ));
+    }
     let token = fsio::random_hex(8)?;
-    let held_dir = owner
-        .join(".brigade")
-        .join("handoffs")
-        .join("held")
-        .join(&token);
+    let held_dir = held_parent.join(&token);
     fs::create_dir_all(&held_dir)?;
     let name = src
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "handoff.md".to_string());
     let held_path = held_dir.join(&name);
-    match fs::rename(src, &held_path) {
-        Ok(()) => {}
-        Err(_) => {
-            fs::copy(src, &held_path)?;
-            fs::remove_file(src)?;
-        }
-    }
+    safe_move_file(src, &held_path)?;
+    origin::remove_stamp(&origin::stamp_path(source, src));
     let meta = json!({
-        "reason": "oversized-handoff",
+        "reason": "handoff-too-large",
         "size": size,
         "limit": INSPECTION_CEILING,
         "held_path": held_path.to_string_lossy(),
@@ -1345,9 +1532,10 @@ fn quarantine_oversized(
     });
     let routed_at = utc_compact_stamp();
     let note = format!(
-        "<!-- routed from oversized-handoff\n     reason: oversized-handoff\n     routed-at: {routed_at} -->\n\n\
+        "<!-- routed from {}\n     reason: handoff-too-large\n     routed-at: {routed_at}\n     retry-flags: promote={promote_cards} route={route_documents} -->\n\n\
          This handoff exceeded the automatic inspection limit ({size} > {INSPECTION_CEILING} bytes) \
          and was quarantined for manual review.\n\n```json\n{}\n```\n",
+        safe_text(&name),
         pyjson::dumps(&meta, Style::Indent2)
     );
     let stamp = pytime::compact_stamp_from_seconds(pytime::now_seconds());
@@ -1355,35 +1543,38 @@ fn quarantine_oversized(
         .file_stem()
         .map(|s| super::draft::slugify(&s.to_string_lossy()))
         .unwrap_or_else(|| "oversized".into());
-    write_review_draft(inbox_dir, &format!("{stamp}-{stem}"), note.as_bytes())
+    write_review_draft(inbox_dir, &format!("{stamp}-{stem}"), note.as_bytes())?;
+    Ok(QuarantineOutcome::Quarantined)
 }
 
-fn write_policy_undo_journal(
+fn prepare_policy_undo_journal(
     owner: &Path,
     card_rel: &str,
-    before: &[u8],
+    before: Option<&[u8]>,
     after: &[u8],
     unstamped: bool,
-) -> std::io::Result<()> {
+) -> std::io::Result<(PathBuf, Value)> {
     let journal_root = owner.join(".brigade").join("memory-care").join("journal");
-    if [
-        owner.join(".brigade"),
-        owner.join(".brigade/memory-care"),
-        journal_root.clone(),
-    ]
-    .iter()
-    .any(|p| fsio::is_symlink(p))
-    {
+    if has_symlinked_ancestors(owner, &journal_root) {
         return Err(std::io::Error::other(
             "memory-care journal path is a symlink",
         ));
     }
     let decision_id = format!("{}-{}", utc_compact_stamp(), fsio::random_hex(4)?);
     let decision_dir = journal_root.join(&decision_id);
-    let before_dir = decision_dir.join("before");
-    fs::create_dir_all(&before_dir)?;
-    let snap_path = before_dir.join("0.bin");
-    write_private_bytes(&snap_path, before)?;
+    fs::create_dir_all(&decision_dir)?;
+    let (before_sha, before_snapshot, existed) = if let Some(prev) = before {
+        let before_dir = decision_dir.join("before");
+        fs::create_dir_all(&before_dir)?;
+        write_private_bytes(&before_dir.join("0.bin"), prev)?;
+        (
+            Value::String(sha256_hex(prev)),
+            Value::String("before/0.bin".into()),
+            true,
+        )
+    } else {
+        (Value::Null, Value::Null, false)
+    };
     let record = json!({
         "decision_id": decision_id,
         "kind": "inbox",
@@ -1392,17 +1583,21 @@ fn write_policy_undo_journal(
         "status": "committed",
         "changes": [{
             "path": card_rel,
-            "before_sha256": sha256_hex(before),
+            "before_sha256": before_sha,
             "after_sha256": sha256_hex(after),
-            "before_snapshot": "before/0.bin",
-            "existed": true,
+            "before_snapshot": before_snapshot,
+            "existed": existed,
         }],
         "metadata": {
             "decision": "content-policy",
             "unstamped": unstamped,
         },
     });
-    let decision_json = format!("{}\n", pyjson::dumps(&record, Style::Indent2));
+    Ok((decision_dir, record))
+}
+
+fn commit_policy_undo_journal(decision_dir: &Path, record: &Value) -> std::io::Result<()> {
+    let decision_json = format!("{}\n", pyjson::dumps(record, Style::Indent2));
     write_private_bytes(
         &decision_dir.join("decision.json"),
         decision_json.as_bytes(),
@@ -1442,6 +1637,17 @@ fn write_private_bytes(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     Ok(())
 }
 
+enum LockedWriteError {
+    ClaimRefused,
+    Io,
+}
+
+impl From<std::io::Error> for LockedWriteError {
+    fn from(_err: std::io::Error) -> Self {
+        Self::Io
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn publish_promoted_card(
     owner: &Path,
@@ -1451,8 +1657,9 @@ fn publish_promoted_card(
     action: &str,
     expected_sha: Option<&str>,
     mark_policy: Option<bool>,
+    stamp: Option<&origin::VerifiedStamp>,
     card_ids: &mut CardIdIndex,
-) -> std::io::Result<()> {
+) -> std::result::Result<(), LockedWriteError> {
     let lock_path = owner
         .join(".brigade")
         .join("memory")
@@ -1462,8 +1669,8 @@ fn publish_promoted_card(
         fs::create_dir_all(parent)?;
     }
     let _lock = fsio::FileLock::acquire(&lock_path, LOCK_TIMEOUT)?;
-    if fsio::is_symlink(dest) {
-        return Err(std::io::Error::other("card destination is a symlink"));
+    if fsio::is_symlink(dest) || has_symlinked_ancestors(owner, dest) {
+        return Err(std::io::Error::other("card destination is a symlink").into());
     }
     let existing_bytes = if dest.is_file() {
         Some(
@@ -1475,33 +1682,60 @@ fn publish_promoted_card(
     };
     if action == "update-card" {
         let Some(ref raw) = existing_bytes else {
-            return Err(std::io::Error::other(
-                "target card disappeared before update",
-            ));
+            return Err(std::io::Error::other("target card disappeared before update").into());
         };
         if let Some(sha) = expected_sha {
             if !sha_matches(raw, sha) {
-                return Err(std::io::Error::other("target card changed before update"));
+                return Err(std::io::Error::other("target card changed before update").into());
             }
         }
     } else if action == "create-card" && existing_bytes.is_some() {
-        return Err(std::io::Error::other("target card already exists"));
+        return Err(std::io::Error::other("target card already exists").into());
     }
     let existing = existing_bytes.as_deref().map(fsio::decode_replace);
     let card_rel = format!("{CARDS_RELATIVE}/{card_name}");
     let mut built = build_promoted_card(&card_rel, content, existing.as_deref());
-    if let Some(unstamped) = mark_policy {
+    let prepared_journal = if let Some(unstamped) = mark_policy {
         built = mark_unreviewed(&built, unstamped);
-        if let Some(ref before) = existing_bytes {
-            write_policy_undo_journal(owner, &card_rel, before, built.as_bytes(), unstamped)?;
+        let max_card_bytes = load_max_card_bytes(owner);
+        if built.len() > max_card_bytes {
+            return Err(std::io::Error::other("card exceeds max_card_bytes").into());
         }
+        Some(prepare_policy_undo_journal(
+            owner,
+            &card_rel,
+            existing_bytes.as_deref(),
+            built.as_bytes(),
+            unstamped,
+        )?)
+    } else {
+        None
+    };
+    if !stamp.is_some_and(|s| s.claim()) {
+        if let Some((ref dir, _)) = prepared_journal {
+            let _ = fs::remove_dir_all(dir);
+        }
+        return Err(LockedWriteError::ClaimRefused);
     }
-    fsio::write_text_atomic(dest, &built)?;
+    if let Err(err) = write_text_atomic_preserving_mode(dest, &built) {
+        if let Some((ref dir, _)) = prepared_journal {
+            let _ = fs::remove_dir_all(dir);
+        }
+        return Err(err.into());
+    }
+    if let Some((ref dir, ref record)) = prepared_journal {
+        let _ = commit_policy_undo_journal(dir, record);
+    }
     card_ids.register(&card_rel, &built);
     Ok(())
 }
 
-fn reinforce_card_metadata(owner: &Path, dest: &Path, evidence_rel: &str) -> std::io::Result<()> {
+fn reinforce_card_metadata(
+    owner: &Path,
+    dest: &Path,
+    evidence_val: &str,
+    stamp: Option<&origin::VerifiedStamp>,
+) -> std::result::Result<(), LockedWriteError> {
     let lock_path = owner
         .join(".brigade")
         .join("memory")
@@ -1511,8 +1745,8 @@ fn reinforce_card_metadata(owner: &Path, dest: &Path, evidence_rel: &str) -> std
         fs::create_dir_all(parent)?;
     }
     let _lock = fsio::FileLock::acquire(&lock_path, LOCK_TIMEOUT)?;
-    if fsio::is_symlink(dest) || !dest.is_file() {
-        return Err(std::io::Error::other("matched card is not a regular file"));
+    if fsio::is_symlink(dest) || has_symlinked_ancestors(owner, dest) || !dest.is_file() {
+        return Err(std::io::Error::other("matched card is not a regular file").into());
     }
     let raw = fsio::read_bounded(dest, fsio::MAX_CARD_BYTES)
         .map_err(|_| std::io::Error::other("matched card exceeds size limit"))?;
@@ -1525,10 +1759,14 @@ fn reinforce_card_metadata(owner: &Path, dest: &Path, evidence_rel: &str) -> std
     let mut updated = replace_frontmatter_field(&existing, "last_reviewed", &today);
     updated = replace_frontmatter_field(&updated, "reinforcements", &next_count);
     updated = replace_frontmatter_field(&updated, "last_reinforced", &today);
-    if !evidence_rel.is_empty() && !has_frontmatter_key(&updated, "evidence") {
-        updated = replace_frontmatter_field(&updated, "evidence", evidence_rel);
+    if !evidence_val.is_empty() && !has_frontmatter_key(&updated, "evidence") {
+        updated = replace_frontmatter_field(&updated, "evidence", evidence_val);
     }
-    fsio::write_text_atomic(dest, &updated)
+    if !stamp.is_some_and(|s| s.claim()) {
+        return Err(LockedWriteError::ClaimRefused);
+    }
+    write_text_atomic_preserving_mode(dest, &updated)?;
+    Ok(())
 }
 
 fn has_frontmatter_key(text: &str, key: &str) -> bool {
@@ -1561,6 +1799,9 @@ fn frontmatter_scalar(text: &str, key: &str) -> Option<String> {
         if line.trim() == "---" {
             break;
         }
+        if line.starts_with(' ') || line.starts_with('\t') {
+            continue;
+        }
         if let Some((k, v)) = line.split_once(':') {
             if k.trim().eq_ignore_ascii_case(key) {
                 let val = v.trim().trim_matches('"').trim_matches('\'');
@@ -1573,7 +1814,48 @@ fn frontmatter_scalar(text: &str, key: &str) -> Option<String> {
     None
 }
 
-fn append_document(owner: &Path, dest: &Path, content: &str) -> std::io::Result<()> {
+fn load_max_card_bytes(owner: &Path) -> usize {
+    let cfg_path = owner.join(".brigade").join("memory-care.toml");
+    let Ok(raw) = fsio::read_bounded(&cfg_path, fsio::MAX_STATE_BYTES) else {
+        return fsio::MAX_CARD_BYTES as usize;
+    };
+    let text = fsio::decode_replace(&raw);
+    for line in text.lines() {
+        let stripped = line.split('#').next().unwrap_or("").trim();
+        if let Some((k, v)) = stripped.split_once('=') {
+            if k.trim() == "max_card_bytes" {
+                if let Ok(n) = v.trim().parse::<usize>() {
+                    if n > 0 {
+                        return n.min(fsio::MAX_CARD_BYTES as usize);
+                    }
+                }
+            }
+        }
+    }
+    fsio::MAX_CARD_BYTES as usize
+}
+
+fn is_trusted_overflow_card(text: &str) -> bool {
+    let visibility_ok = frontmatter_scalar(text, "visibility").as_deref() == Some("private");
+    let archive_ok = frontmatter_scalar(text, "archive").as_deref() == Some("never");
+    let source_ok = frontmatter_scalar(text, "source_file").is_some();
+    let tags_ok = frontmatter_scalar(text, "tags").is_some_and(|raw| {
+        let inner = raw.trim_start_matches('[').trim_end_matches(']');
+        inner
+            .split(',')
+            .map(|t| t.trim().trim_matches('"').trim_matches('\''))
+            .any(|t| t == OVERFLOW_MARKER_TAG)
+    });
+    visibility_ok && archive_ok && source_ok && tags_ok
+}
+
+fn append_document(
+    owner: &Path,
+    dest: &Path,
+    content: &str,
+    sections: &BTreeMap<String, String>,
+    stamp: Option<&origin::VerifiedStamp>,
+) -> std::result::Result<(), LockedWriteError> {
     let lock_path = owner
         .join(".brigade")
         .join("memory-care")
@@ -1582,8 +1864,28 @@ fn append_document(owner: &Path, dest: &Path, content: &str) -> std::io::Result<
         fs::create_dir_all(parent)?;
     }
     let _lock = fsio::FileLock::acquire(&lock_path, LOCK_TIMEOUT)?;
-    if fsio::is_symlink(dest) {
-        return Err(std::io::Error::other("document destination is a symlink"));
+    let rel = dest
+        .strip_prefix(owner)
+        .unwrap_or(dest)
+        .to_string_lossy()
+        .replace('\\', "/");
+    if let Some(problem) = document_destination_problem(&rel, Some(owner)) {
+        return Err(std::io::Error::other(problem).into());
+    }
+    if fsio::is_symlink(dest) || has_symlinked_ancestors(owner, dest) {
+        return Err(std::io::Error::other("document destination is a symlink").into());
+    }
+    #[cfg(unix)]
+    if dest.exists() {
+        use std::os::unix::fs::MetadataExt;
+        if let Ok(meta) = fs::symlink_metadata(dest) {
+            if meta.nlink() != 1 {
+                return Err(std::io::Error::other("document destination is hardlinked").into());
+            }
+        }
+    }
+    if let Some(ov) = check_instruction_overflow(owner, &rel, content, sections) {
+        return append_overflow_card_unlocked(owner, &ov, content, stamp);
     }
     let existing = if dest.is_file() {
         let raw = fsio::read_bounded(dest, INSPECTION_CEILING as u64)
@@ -1601,7 +1903,14 @@ fn append_document(owner: &Path, dest: &Path, content: &str) -> std::io::Result<
     }
     updated.push_str(content.trim());
     updated.push('\n');
-    fsio::write_text_atomic(dest, &updated)
+    if updated.len() > INSPECTION_CEILING {
+        return Err(std::io::Error::other("document exceeds inspection ceiling").into());
+    }
+    if !stamp.is_some_and(|s| s.claim()) {
+        return Err(LockedWriteError::ClaimRefused);
+    }
+    write_text_atomic_preserving_mode(dest, &updated)?;
+    Ok(())
 }
 
 fn overflow_card_path_for_index(ov: &OverflowTarget, index: usize) -> (String, PathBuf) {
@@ -1658,8 +1967,12 @@ fn new_overflow_card_text(ov: &OverflowTarget, card_rel: &str, today: &str, body
     )
 }
 
-fn append_overflow_card(owner: &Path, ov: &OverflowTarget, content: &str) -> std::io::Result<()> {
-    const MAX_OVERFLOW_CARDS: usize = 1000;
+fn append_overflow_card(
+    owner: &Path,
+    ov: &OverflowTarget,
+    content: &str,
+    stamp: Option<&origin::VerifiedStamp>,
+) -> std::result::Result<(), LockedWriteError> {
     let lock_path = owner
         .join(".brigade")
         .join("memory-care")
@@ -1668,19 +1981,35 @@ fn append_overflow_card(owner: &Path, ov: &OverflowTarget, content: &str) -> std
         fs::create_dir_all(parent)?;
     }
     let _lock = fsio::FileLock::acquire(&lock_path, LOCK_TIMEOUT)?;
+    append_overflow_card_unlocked(owner, ov, content, stamp)
+}
+
+fn append_overflow_card_unlocked(
+    owner: &Path,
+    ov: &OverflowTarget,
+    content: &str,
+    stamp: Option<&origin::VerifiedStamp>,
+) -> std::result::Result<(), LockedWriteError> {
+    const MAX_OVERFLOW_CARDS: usize = 1000;
     let today = pytime::iso_offset_from_seconds(pytime::now_seconds())[..10].to_string();
     let effective_limit = ov.card_limit.min(INSPECTION_CEILING);
     let trimmed = content.trim();
 
     for index in 1..=MAX_OVERFLOW_CARDS {
         let (card_rel, card_path) = overflow_card_path_for_index(ov, index);
-        if fsio::is_symlink(&card_path) {
-            return Err(std::io::Error::other("overflow card is a symlink"));
+        if fsio::is_symlink(&card_path) || has_symlinked_ancestors(owner, &card_path) {
+            return Err(std::io::Error::other("overflow card is a symlink").into());
         }
         if card_path.is_file() {
             let raw = fsio::read_bounded(&card_path, INSPECTION_CEILING as u64)
                 .map_err(|_| std::io::Error::other("overflow card exceeds size limit"))?;
             let mut text = fsio::decode_replace(&raw);
+            if !is_trusted_overflow_card(&text) {
+                return Err(std::io::Error::other(
+                    "existing overflow card lacks required trust metadata",
+                )
+                .into());
+            }
             if !text.ends_with('\n') {
                 text.push('\n');
             }
@@ -1688,17 +2017,25 @@ fn append_overflow_card(owner: &Path, ov: &OverflowTarget, content: &str) -> std
             text.push_str(trimmed);
             text.push('\n');
             if text.len() <= effective_limit {
-                return fsio::write_text_atomic(&card_path, &text);
+                if !stamp.is_some_and(|s| s.claim()) {
+                    return Err(LockedWriteError::ClaimRefused);
+                }
+                write_text_atomic_preserving_mode(&card_path, &text)?;
+                return Ok(());
             }
             continue;
         }
         let fresh = new_overflow_card_text(ov, &card_rel, &today, trimmed);
         if fresh.len() > effective_limit {
-            return Err(std::io::Error::other("overflow block exceeds card limit"));
+            return Err(std::io::Error::other("overflow block exceeds card limit").into());
         }
-        return fsio::write_text_atomic(&card_path, &fresh);
+        if !stamp.is_some_and(|s| s.claim()) {
+            return Err(LockedWriteError::ClaimRefused);
+        }
+        fsio::write_text_atomic(&card_path, &fresh)?;
+        return Ok(());
     }
-    Err(std::io::Error::other("overflow card chain limit exceeded"))
+    Err(std::io::Error::other("overflow card chain limit exceeded").into())
 }
 
 // ---------------------------------------------------------------------------
@@ -1743,6 +2080,52 @@ fn canonicalize_sections_lowercase(raw_text: &str) -> BTreeMap<String, String> {
     map
 }
 
+fn first_evidence_for_reinforcement(
+    sections: &BTreeMap<String, String>,
+    source: &Path,
+    handoff_path: &Path,
+) -> String {
+    if let Some(body) = sections.get("evidence") {
+        for line in body.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let bullet = trimmed
+                .strip_prefix("- ")
+                .or_else(|| trimmed.strip_prefix("* "))
+                .unwrap_or(trimmed)
+                .trim();
+            if !bullet.is_empty() {
+                return bullet.to_string();
+            }
+        }
+    }
+    handoff_path
+        .strip_prefix(source)
+        .unwrap_or(handoff_path)
+        .to_string_lossy()
+        .replace('\\', "/")
+}
+
+fn record_pending_review(inbox_dir: &Path, name: &str, reason: &str, req: &IngestRequest<'_>) {
+    let routed_at = utc_compact_stamp();
+    let note = format!(
+        "<!-- routed from {}\n     reason: {}\n     routed-at: {routed_at}\n     retry-flags: promote={} route={} -->\n\n\
+         This handoff could not be read during ingest ({reason}) and requires manual review.\n",
+        safe_text(name),
+        safe_text(reason),
+        req.promote_cards,
+        req.route_documents,
+    );
+    let stamp = pytime::compact_stamp_from_seconds(pytime::now_seconds());
+    let stem = Path::new(name)
+        .file_stem()
+        .map(|s| super::draft::slugify(&s.to_string_lossy()))
+        .unwrap_or_else(|| "unreadable".into());
+    let _ = write_review_draft(inbox_dir, &format!("{stamp}-{stem}"), note.as_bytes());
+}
+
 pub fn run(req: &IngestRequest<'_>) -> IngestRunResult {
     let source = fsio::resolve(&fsio::expand_user(req.target));
     let owner = req
@@ -1774,7 +2157,8 @@ pub fn run(req: &IngestRequest<'_>) -> IngestRunResult {
     }
 
     let mut card_ids = CardIdIndex::new(&owner);
-    let own_inboxes = own_inbox_paths(&owner);
+    let own_inboxes = own_inbox_paths(&source);
+    let mut seen_digests: BTreeSet<(String, bool)> = BTreeSet::new();
 
     for handoffs_dir in &handoff_dirs {
         let processed_dir = handoffs_dir.join("processed");
@@ -1824,25 +2208,55 @@ pub fn run(req: &IngestRequest<'_>) -> IngestRunResult {
                     continue;
                 }
                 Err(ReadHandoffError::TooLarge(size)) => {
-                    if !req.dry_run
-                        && quarantine_oversized(&owner, &inbox_dir, &path, size).is_err()
-                    {
-                        stats.failed += 1;
-                        stats.actions.push(format!(
-                            "{}  in={}",
-                            summary_line("fail", &name, "quarantine-failed", ""),
-                            safe_text(&handoffs_dir.to_string_lossy())
-                        ));
+                    if !req.dry_run {
+                        match quarantine_oversized(
+                            &owner,
+                            &source,
+                            &inbox_dir,
+                            &path,
+                            size,
+                            req.promote_cards,
+                            req.route_documents,
+                        ) {
+                            Ok(QuarantineOutcome::Tracked) => {
+                                stats.skipped += 1;
+                                stats.actions.push(summary_line(
+                                    "skip",
+                                    &name,
+                                    TRACKED_SKIP_CODE,
+                                    "",
+                                ));
+                                continue;
+                            }
+                            Ok(QuarantineOutcome::Quarantined) => {}
+                            Err(_) => {
+                                stats.failed += 1;
+                                stats.actions.push(format!(
+                                    "{}  in={}",
+                                    summary_line("fail", &name, "quarantine-failed", ""),
+                                    safe_text(&handoffs_dir.to_string_lossy())
+                                ));
+                                continue;
+                            }
+                        }
+                    } else if is_file_tracked(&path) {
+                        stats.skipped += 1;
+                        stats
+                            .actions
+                            .push(summary_line("skip", &name, TRACKED_SKIP_CODE, ""));
                         continue;
                     }
                     stats.processed += 1;
                     stats.inboxed += 1;
                     stats
                         .actions
-                        .push(summary_line("inbox", &name, "oversized-handoff", ""));
+                        .push(summary_line("inbox", &name, "handoff-too-large", ""));
                     continue;
                 }
                 Err(ReadHandoffError::Io(_)) => {
+                    if !req.dry_run {
+                        record_pending_review(&inbox_dir, &name, "io-error", req);
+                    }
                     stats.failed += 1;
                     stats.actions.push(format!(
                         "{}  in={}",
@@ -1854,16 +2268,127 @@ pub fn run(req: &IngestRequest<'_>) -> IngestRunResult {
             };
 
             let snap_sha = sha256_hex(&snapshot);
-            let text = fsio::decode_replace(&snapshot);
-            let sections = canonicalize_sections_lowercase(&text);
+            let sidecar_to_remove = origin::stamp_path(&source, &path);
 
             // Origin verification:
-            // 1. Signed sidecar verified -> either full authority (interactive + untrusted_tools=false)
-            //    or content-policy lane.
-            // 2. No sidecar at all in owner's own inbox -> unstamped content-policy lane.
+            // 1. Signed sidecar verified under source -> interactive + untrusted_tools=false gets
+            //    full authority; unknown + untrusted_tools!=true gets content-policy lane; all
+            //    other signed origins (worker, cron, subagent, untrusted_tools=true) are held with
+            //    origin-review-required.
+            // 2. No sidecar at all in source's own inbox (when source == owner) -> unstamped
+            //    content-policy lane.
             // 3. Present but invalid/tampered/consumed sidecar -> held for human review.
-            let verified: Option<VerifiedOrigin> = origin::verify_handoff(&owner, &path, &snapshot)
-                .or_else(|| origin::unstamped_origin(&owner, &path, &snapshot, &own_inboxes));
+            let verified: Option<VerifiedOrigin> =
+                origin::verify_handoff(&source, &path, &snapshot).or_else(|| {
+                    if source == owner {
+                        origin::unstamped_origin(&source, &path, &snapshot, &own_inboxes)
+                    } else {
+                        None
+                    }
+                });
+
+            let allows_auto = verified
+                .as_ref()
+                .is_some_and(|v| v.allows_automatic_filing());
+            if seen_digests.contains(&(snap_sha.clone(), allows_auto)) {
+                if !req.dry_run {
+                    if archive_handoff(&path, &processed_dir, &snap_sha).is_err() {
+                        stats.failed += 1;
+                        stats.actions.push(format!(
+                            "{}  in={}",
+                            summary_line("fail", &name, "archive-failed", ""),
+                            safe_text(&handoffs_dir.to_string_lossy())
+                        ));
+                        continue;
+                    }
+                    origin::remove_stamp(&sidecar_to_remove);
+                }
+                stats.skipped += 1;
+                stats
+                    .actions
+                    .push(summary_line("skip", &name, "duplicate-content", ""));
+                continue;
+            }
+
+            let text = match std::str::from_utf8(&snapshot) {
+                Ok(t) => t,
+                Err(_) => {
+                    if !req.dry_run {
+                        if let Some(ref v) = verified {
+                            if !v.stamp.claim() {
+                                stats.failed += 1;
+                                stats.actions.push(format!(
+                                    "{}  in={}",
+                                    summary_line("fail", &name, "origin-claim-refused", ""),
+                                    safe_text(&handoffs_dir.to_string_lossy())
+                                ));
+                                continue;
+                            }
+                        }
+                        let routed_at = utc_compact_stamp();
+                        let header = format!(
+                            "<!-- routed from {}\n     reason: handoff is not valid UTF-8\n     routed-at: {routed_at}\n     retry-flags: promote={} route={} -->\n\n",
+                            safe_text(&name),
+                            req.promote_cards,
+                            req.route_documents,
+                        );
+                        let mut draft_bytes = header.into_bytes();
+                        draft_bytes.extend_from_slice(&snapshot);
+                        let stamp = pytime::compact_stamp_from_seconds(pytime::now_seconds());
+                        let stem = path
+                            .file_stem()
+                            .map(|s| super::draft::slugify(&s.to_string_lossy()))
+                            .unwrap_or_else(|| "handoff".into());
+                        let draft_path = match write_review_draft(
+                            &inbox_dir,
+                            &format!("{stamp}-{stem}"),
+                            &draft_bytes,
+                        ) {
+                            Ok(p) => p,
+                            Err(_) => {
+                                stats.failed += 1;
+                                stats.actions.push(format!(
+                                    "{}  in={}",
+                                    summary_line("fail", &name, "review-draft-failed", ""),
+                                    safe_text(&handoffs_dir.to_string_lossy())
+                                ));
+                                continue;
+                            }
+                        };
+                        let _ = origin::stamp_review_draft(
+                            &owner,
+                            &draft_path,
+                            &draft_bytes,
+                            &ReviewDraft {
+                                code: "invalid-encoding".into(),
+                                promote_cards: req.promote_cards,
+                                route_documents: req.route_documents,
+                            },
+                        );
+                        if archive_handoff(&path, &processed_dir, &snap_sha).is_err() {
+                            let _ = fs::remove_file(&draft_path);
+                            origin::remove_stamp(&origin::stamp_path(&owner, &draft_path));
+                            stats.failed += 1;
+                            stats.actions.push(format!(
+                                "{}  in={}",
+                                summary_line("fail", &name, "archive-failed", ""),
+                                safe_text(&handoffs_dir.to_string_lossy())
+                            ));
+                            continue;
+                        }
+                        origin::remove_stamp(&sidecar_to_remove);
+                    }
+                    seen_digests.insert((snap_sha, allows_auto));
+                    stats.processed += 1;
+                    stats.inboxed += 1;
+                    stats
+                        .actions
+                        .push(summary_line("inbox", &name, "invalid-encoding", ""));
+                    continue;
+                }
+            };
+
+            let sections = canonicalize_sections_lowercase(text);
 
             let (decision, via_policy) = match &verified {
                 Some(v) if v.allows_automatic_filing() => (
@@ -1876,15 +2401,27 @@ pub fn run(req: &IngestRequest<'_>) -> IngestRunResult {
                     ),
                     false,
                 ),
+                Some(v)
+                    if v.origin.session_kind == "unknown"
+                        && v.origin.untrusted_tools != Some(true) =>
+                {
+                    (
+                        content_policy_check(
+                            &sections,
+                            &snapshot,
+                            &owner,
+                            req.promote_cards,
+                            &mut card_ids,
+                        ),
+                        true,
+                    )
+                }
                 Some(_) => (
-                    content_policy_check(
-                        &sections,
-                        &snapshot,
-                        &owner,
-                        req.promote_cards,
-                        &mut card_ids,
-                    ),
-                    true,
+                    DecisionKind::Inboxed {
+                        code: "origin-review-required".into(),
+                        reason: "non-interactive or untrusted-tools origin requires review".into(),
+                    },
+                    false,
                 ),
                 None => (
                     DecisionKind::Inboxed {
@@ -1896,7 +2433,7 @@ pub fn run(req: &IngestRequest<'_>) -> IngestRunResult {
                 ),
             };
 
-            let sidecar_to_remove = origin::stamp_path(&owner, &path);
+            let verified_stamp = verified.as_ref().map(|v| &v.stamp);
 
             match decision {
                 DecisionKind::Promoted {
@@ -1906,22 +2443,12 @@ pub fn run(req: &IngestRequest<'_>) -> IngestRunResult {
                     action,
                 } => {
                     if !req.dry_run {
-                        let claimed = verified.as_ref().is_some_and(|v| v.stamp.claim());
-                        if !claimed {
-                            stats.failed += 1;
-                            stats.actions.push(format!(
-                                "{}  in={}",
-                                summary_line("fail", &name, "origin-claim-refused", ""),
-                                safe_text(&handoffs_dir.to_string_lossy())
-                            ));
-                            continue;
-                        }
                         let expected_sha = sections
                             .get(&EXPECTED_SHA_SECTION.to_ascii_lowercase())
                             .and_then(|s| first_meaningful_line(s));
                         let policy_flag =
                             via_policy.then(|| verified.as_ref().is_some_and(|v| v.unstamped));
-                        if publish_promoted_card(
+                        match publish_promoted_card(
                             &owner,
                             &dest,
                             &card_name,
@@ -1929,17 +2456,28 @@ pub fn run(req: &IngestRequest<'_>) -> IngestRunResult {
                             &action,
                             expected_sha.as_deref(),
                             policy_flag,
+                            verified_stamp,
                             &mut card_ids,
-                        )
-                        .is_err()
-                        {
-                            stats.failed += 1;
-                            stats.actions.push(format!(
-                                "{}  in={}",
-                                summary_line("fail", &name, "card-write-failed", ""),
-                                safe_text(&handoffs_dir.to_string_lossy())
-                            ));
-                            continue;
+                        ) {
+                            Ok(()) => {}
+                            Err(LockedWriteError::ClaimRefused) => {
+                                stats.failed += 1;
+                                stats.actions.push(format!(
+                                    "{}  in={}",
+                                    summary_line("fail", &name, "origin-claim-refused", ""),
+                                    safe_text(&handoffs_dir.to_string_lossy())
+                                ));
+                                continue;
+                            }
+                            Err(LockedWriteError::Io) => {
+                                stats.failed += 1;
+                                stats.actions.push(format!(
+                                    "{}  in={}",
+                                    summary_line("fail", &name, "card-write-failed", ""),
+                                    safe_text(&handoffs_dir.to_string_lossy())
+                                ));
+                                continue;
+                            }
                         }
                         if archive_handoff(&path, &processed_dir, &snap_sha).is_err() {
                             stats.failed += 1;
@@ -1952,6 +2490,7 @@ pub fn run(req: &IngestRequest<'_>) -> IngestRunResult {
                         }
                         origin::remove_stamp(&sidecar_to_remove);
                     }
+                    seen_digests.insert((snap_sha, allows_auto));
                     stats.processed += 1;
                     stats.promoted += 1;
                     stats.actions.push(summary_line(
@@ -1963,23 +2502,39 @@ pub fn run(req: &IngestRequest<'_>) -> IngestRunResult {
                 }
                 DecisionKind::Reinforced { dest, card_name } => {
                     if !req.dry_run {
-                        let claimed = verified.as_ref().is_some_and(|v| v.stamp.claim());
-                        if !claimed {
-                            stats.failed += 1;
-                            stats.actions.push(format!(
-                                "{}  in={}",
-                                summary_line("fail", &name, "origin-claim-refused", ""),
-                                safe_text(&handoffs_dir.to_string_lossy())
-                            ));
-                            continue;
+                        let evidence_val =
+                            first_evidence_for_reinforcement(&sections, &source, &path);
+                        match reinforce_card_metadata(&owner, &dest, &evidence_val, verified_stamp)
+                        {
+                            Ok(()) => {}
+                            Err(LockedWriteError::ClaimRefused) => {
+                                stats.failed += 1;
+                                stats.actions.push(format!(
+                                    "{}  in={}",
+                                    summary_line("fail", &name, "origin-claim-refused", ""),
+                                    safe_text(&handoffs_dir.to_string_lossy())
+                                ));
+                                continue;
+                            }
+                            Err(LockedWriteError::Io) => {
+                                stats.failed += 1;
+                                stats.actions.push(format!(
+                                    "{}  in={}",
+                                    summary_line("fail", &name, "reinforce-write-failed", ""),
+                                    safe_text(&handoffs_dir.to_string_lossy())
+                                ));
+                                continue;
+                            }
                         }
                         let routed_at = utc_compact_stamp();
                         let receipt_header = format!(
-                            "<!-- routed from {}\n     reason: card-reinforced -> {}\n     routed-at: {routed_at} -->\n\n\
+                            "<!-- routed from {}\n     reason: card-reinforced -> {}\n     routed-at: {routed_at}\n     retry-flags: promote={} route={} -->\n\n\
                              <!-- reinforcement receipt: card-reinforced -> {} -->\n\n\
                              ## Memory proposal notification\nExact match already reinforced. Retained for review.\n\n",
                             safe_text(&name),
                             safe_text(&card_name),
+                            req.promote_cards,
+                            req.route_documents,
                             safe_text(&card_name),
                         );
                         let mut receipt_bytes = receipt_header.into_bytes();
@@ -2015,23 +2570,9 @@ pub fn run(req: &IngestRequest<'_>) -> IngestRunResult {
                                 route_documents: req.route_documents,
                             },
                         );
-                        let evidence_rel = receipt_path
-                            .strip_prefix(&owner)
-                            .unwrap_or(&receipt_path)
-                            .to_string_lossy()
-                            .replace('\\', "/");
-                        if reinforce_card_metadata(&owner, &dest, &evidence_rel).is_err() {
+                        if archive_handoff(&path, &processed_dir, &snap_sha).is_err() {
                             let _ = fs::remove_file(&receipt_path);
                             origin::remove_stamp(&origin::stamp_path(&owner, &receipt_path));
-                            stats.failed += 1;
-                            stats.actions.push(format!(
-                                "{}  in={}",
-                                summary_line("fail", &name, "reinforce-write-failed", ""),
-                                safe_text(&handoffs_dir.to_string_lossy())
-                            ));
-                            continue;
-                        }
-                        if archive_handoff(&path, &processed_dir, &snap_sha).is_err() {
                             stats.failed += 1;
                             stats.actions.push(format!(
                                 "{}  in={}",
@@ -2042,6 +2583,7 @@ pub fn run(req: &IngestRequest<'_>) -> IngestRunResult {
                         }
                         origin::remove_stamp(&sidecar_to_remove);
                     }
+                    seen_digests.insert((snap_sha, allows_auto));
                     stats.processed += 1;
                     stats.reinforced += 1;
                     stats.actions.push(summary_line(
@@ -2067,28 +2609,32 @@ pub fn run(req: &IngestRequest<'_>) -> IngestRunResult {
                         ),
                     };
                     if !req.dry_run {
-                        let claimed = verified.as_ref().is_some_and(|v| v.stamp.claim());
-                        if !claimed {
-                            stats.failed += 1;
-                            stats.actions.push(format!(
-                                "{}  in={}",
-                                summary_line("fail", &name, "origin-claim-refused", ""),
-                                safe_text(&handoffs_dir.to_string_lossy())
-                            ));
-                            continue;
-                        }
                         let write_res = match &overflow_card {
-                            Some(ov) => append_overflow_card(&owner, ov, &content),
-                            None => append_document(&owner, &dest, &content),
+                            Some(ov) => append_overflow_card(&owner, ov, &content, verified_stamp),
+                            None => {
+                                append_document(&owner, &dest, &content, &sections, verified_stamp)
+                            }
                         };
-                        if write_res.is_err() {
-                            stats.failed += 1;
-                            stats.actions.push(format!(
-                                "{}  in={}",
-                                summary_line("fail", &name, "document-write-failed", ""),
-                                safe_text(&handoffs_dir.to_string_lossy())
-                            ));
-                            continue;
+                        match write_res {
+                            Ok(()) => {}
+                            Err(LockedWriteError::ClaimRefused) => {
+                                stats.failed += 1;
+                                stats.actions.push(format!(
+                                    "{}  in={}",
+                                    summary_line("fail", &name, "origin-claim-refused", ""),
+                                    safe_text(&handoffs_dir.to_string_lossy())
+                                ));
+                                continue;
+                            }
+                            Err(LockedWriteError::Io) => {
+                                stats.failed += 1;
+                                stats.actions.push(format!(
+                                    "{}  in={}",
+                                    summary_line("fail", &name, "document-write-failed", ""),
+                                    safe_text(&handoffs_dir.to_string_lossy())
+                                ));
+                                continue;
+                            }
                         }
                         if archive_handoff(&path, &processed_dir, &snap_sha).is_err() {
                             stats.failed += 1;
@@ -2101,6 +2647,7 @@ pub fn run(req: &IngestRequest<'_>) -> IngestRunResult {
                         }
                         origin::remove_stamp(&sidecar_to_remove);
                     }
+                    seen_digests.insert((snap_sha, allows_auto));
                     stats.processed += 1;
                     stats.routed += 1;
                     stats.actions.push(summary_line(
@@ -2112,11 +2659,24 @@ pub fn run(req: &IngestRequest<'_>) -> IngestRunResult {
                 }
                 DecisionKind::Inboxed { code, reason } => {
                     if !req.dry_run {
+                        if let Some(stamp) = verified_stamp {
+                            if !stamp.claim() {
+                                stats.failed += 1;
+                                stats.actions.push(format!(
+                                    "{}  in={}",
+                                    summary_line("fail", &name, "origin-claim-refused", ""),
+                                    safe_text(&handoffs_dir.to_string_lossy())
+                                ));
+                                continue;
+                            }
+                        }
                         let routed_at = utc_compact_stamp();
                         let header = format!(
-                            "<!-- routed from {}\n     reason: {}\n     routed-at: {routed_at} -->\n\n",
+                            "<!-- routed from {}\n     reason: {}\n     routed-at: {routed_at}\n     retry-flags: promote={} route={} -->\n\n",
                             safe_text(&name),
-                            safe_text(&reason)
+                            safe_text(&reason),
+                            req.promote_cards,
+                            req.route_documents,
                         );
                         let mut draft_bytes = header.into_bytes();
                         draft_bytes.extend_from_slice(&snapshot);
@@ -2152,6 +2712,8 @@ pub fn run(req: &IngestRequest<'_>) -> IngestRunResult {
                             },
                         );
                         if archive_handoff(&path, &processed_dir, &snap_sha).is_err() {
+                            let _ = fs::remove_file(&draft_path);
+                            origin::remove_stamp(&origin::stamp_path(&owner, &draft_path));
                             stats.failed += 1;
                             stats.actions.push(format!(
                                 "{}  in={}",
@@ -2162,6 +2724,7 @@ pub fn run(req: &IngestRequest<'_>) -> IngestRunResult {
                         }
                         origin::remove_stamp(&sidecar_to_remove);
                     }
+                    seen_digests.insert((snap_sha, allows_auto));
                     stats.processed += 1;
                     stats.inboxed += 1;
                     stats.actions.push(summary_line("inbox", &name, &code, ""));

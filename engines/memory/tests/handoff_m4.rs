@@ -30,6 +30,21 @@ fn write_private_key(target: &Path) {
     fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600)).unwrap();
 }
 
+fn git(dir: &Path, args: &[&str]) {
+    let out = Command::new("git")
+        .current_dir(dir)
+        .args(args)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_SYSTEM", "/dev/null")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "git {args:?} failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
 fn interactive_origin() -> Origin {
     Origin {
         session_kind: "interactive".into(),
@@ -572,4 +587,561 @@ fn handoff_lifecycle_archive_closeout_receipt_reconcile_migrate_and_sources() {
     assert_eq!(mig_apply.payload["blocked_count"], 1);
     assert!(inbox.join("migrated-originals/loose-note.md").is_file());
     assert!(mig_apply.payload["receipt_path"].is_string());
+}
+
+#[test]
+fn non_unknown_signed_origins_require_review_and_unknown_policy_journals_creates() {
+    let tmp = tempfile::tempdir().unwrap();
+    let target = tmp.path();
+    write_private_key(target);
+    let inbox = target.join(".claude/memory-handoffs");
+    fs::create_dir_all(&inbox).unwrap();
+
+    // worker, cron, subagent, and interactive+untrusted_tools=true must all be held as origin-review-required.
+    let cases = [
+        (
+            "worker",
+            Some(false),
+            "20260401-120001-worker.md",
+            "worker.md",
+        ),
+        ("cron", Some(false), "20260401-120002-cron.md", "cron.md"),
+        ("subagent", Some(false), "20260401-120003-sub.md", "sub.md"),
+        (
+            "interactive",
+            Some(true),
+            "20260401-120004-untrusted.md",
+            "untrusted.md",
+        ),
+    ];
+    for (kind, untrusted, fname, card) in cases {
+        let p = inbox.join(fname);
+        let body = card_handoff(
+            "create-card",
+            card,
+            &format!("---\ntopic: {card}\ntags: [test]\n---\n\nSafe body for {kind}.\n"),
+            None,
+        );
+        fs::write(&p, &body).unwrap();
+        let origin = Origin {
+            session_kind: kind.into(),
+            untrusted_tools: untrusted,
+            ..interactive_origin()
+        };
+        assert!(stamp_handoff(target, &p, body.as_bytes(), &origin).unwrap());
+    }
+
+    // Signed unknown origin with untrusted_tools=None enters content-policy lane and journals create-card.
+    let unknown_path = inbox.join("20260401-120005-unknown.md");
+    let unknown_body = card_handoff(
+        "create-card",
+        "policy-created.md",
+        "---\ntopic: policy-created\ntags: [test]\n---\n\nBenign policy-created card.\n",
+        None,
+    );
+    fs::write(&unknown_path, &unknown_body).unwrap();
+    let unknown_origin = Origin {
+        session_kind: "unknown".into(),
+        untrusted_tools: None,
+        ..interactive_origin()
+    };
+    assert!(
+        stamp_handoff(
+            target,
+            &unknown_path,
+            unknown_body.as_bytes(),
+            &unknown_origin
+        )
+        .unwrap()
+    );
+
+    let res = run_ingest(&IngestRequest {
+        target,
+        owner: None,
+        dry_run: false,
+        promote_cards: true,
+        route_documents: true,
+    });
+    assert_eq!(res.exit_code, 0);
+    assert_eq!(res.stats.inboxed, 4);
+    assert_eq!(res.stats.promoted, 1);
+    for (_, _, _, card) in cases {
+        assert!(!target.join("memory/cards").join(card).exists());
+    }
+    assert!(
+        res.stats
+            .actions
+            .iter()
+            .filter(|a| a.contains("origin-review-required"))
+            .count()
+            == 4,
+        "expected 4 origin-review-required actions: {:?}",
+        res.stats.actions
+    );
+    assert!(target.join("memory/cards/policy-created.md").is_file());
+
+    // Verify policy undo journal recorded the create-card with existed: false and committed status.
+    let journal_dir = target.join(".brigade/memory-care/journal");
+    let entries: Vec<_> = fs::read_dir(&journal_dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .collect();
+    assert_eq!(entries.len(), 1);
+    let decision: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(entries[0].path().join("decision.json")).unwrap())
+            .unwrap();
+    assert_eq!(decision["status"], "committed");
+    assert_eq!(decision["changes"][0]["existed"], false);
+    assert!(decision["changes"][0]["before_snapshot"].is_null());
+}
+
+#[test]
+fn fleet_mode_verifies_and_cleans_sidecar_under_source_and_migration_keys_hold() {
+    let tmp = tempfile::tempdir().unwrap();
+    let source = tmp.path().join("source-repo");
+    let owner = tmp.path().join("owner-hub");
+    fs::create_dir_all(source.join(".claude/memory-handoffs")).unwrap();
+    fs::create_dir_all(owner.join("memory/cards")).unwrap();
+    write_private_key(&source);
+
+    // 1. Valid interactive card signed under source should promote into owner and remove source sidecar.
+    let good = source.join(".claude/memory-handoffs/20260401-130001-fleet.md");
+    let good_body = card_handoff(
+        "create-card",
+        "fleet-card.md",
+        "---\ntopic: fleet\ntags: [fleet]\n---\n\nFleet promoted content.\n",
+        None,
+    );
+    fs::write(&good, &good_body).unwrap();
+    assert!(stamp_handoff(&source, &good, good_body.as_bytes(), &interactive_origin()).unwrap());
+    let good_sidecar = origin::stamp_path(&source, &good);
+    assert!(good_sidecar.is_file());
+
+    // 2. Card carrying governed identity-migration keys (supersedes / memory_proposal / memory_proposal_sources)
+    //    must be held for review instead of auto-promoted.
+    for (idx, key) in ["supersedes", "memory_proposal", "memory_proposal_sources"]
+        .iter()
+        .enumerate()
+    {
+        let p = source.join(format!(
+            ".claude/memory-handoffs/20260401-13000{}-mig.md",
+            idx + 2
+        ));
+        let body = card_handoff(
+            "create-card",
+            &format!("mig-{idx}.md"),
+            &format!("---\ntopic: mig-{idx}\n{key}: old-card\ntags: [test]\n---\n\nGoverned.\n"),
+            None,
+        );
+        fs::write(&p, &body).unwrap();
+        assert!(stamp_handoff(&source, &p, body.as_bytes(), &interactive_origin()).unwrap());
+    }
+
+    let res = run_ingest(&IngestRequest {
+        target: &source,
+        owner: Some(&owner),
+        dry_run: false,
+        promote_cards: true,
+        route_documents: true,
+    });
+    assert_eq!(res.exit_code, 0);
+    assert_eq!(res.stats.promoted, 1);
+    assert_eq!(res.stats.inboxed, 3);
+    assert!(owner.join("memory/cards/fleet-card.md").is_file());
+    assert!(!good_sidecar.exists(), "source sidecar must be cleaned up");
+    for idx in 0..3 {
+        assert!(!owner.join(format!("memory/cards/mig-{idx}.md")).exists());
+    }
+}
+
+#[test]
+fn oversized_tracked_skipped_untracked_quarantined_and_same_second_archive_no_overwrite() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(repo.join(".claude/memory-handoffs")).unwrap();
+    git(&repo, &["init"]);
+    git(&repo, &["config", "user.email", "test@example.com"]);
+    git(&repo, &["config", "user.name", "Test"]);
+    write_private_key(&repo);
+
+    // Tracked oversized handoff must be skipped, NOT quarantined.
+    let tracked_big = repo.join(".claude/memory-handoffs/20260401-140001-tracked-big.md");
+    fs::write(&tracked_big, vec![b'a'; INSPECTION_CEILING + 1024]).unwrap();
+    git(
+        &repo,
+        &[
+            "add",
+            ".claude/memory-handoffs/20260401-140001-tracked-big.md",
+        ],
+    );
+    git(&repo, &["commit", "-m", "track oversized"]);
+
+    // Untracked oversized handoff must be quarantined with handoff-too-large and sidecar removed.
+    let untracked_big = repo.join(".claude/memory-handoffs/20260401-140002-untracked-big.md");
+    fs::write(&untracked_big, vec![b'b'; INSPECTION_CEILING + 1024]).unwrap();
+    let big_sidecar = origin::stamp_path(&repo, &untracked_big);
+    fs::create_dir_all(big_sidecar.parent().unwrap()).unwrap();
+    fs::write(&big_sidecar, "{}").unwrap();
+
+    let res = run_ingest(&IngestRequest {
+        target: &repo,
+        owner: None,
+        dry_run: false,
+        promote_cards: true,
+        route_documents: true,
+    });
+    assert_eq!(res.exit_code, 0);
+    assert!(tracked_big.exists(), "tracked oversized handoff must stay");
+    assert!(
+        !untracked_big.exists(),
+        "untracked oversized must be quarantined"
+    );
+    assert!(
+        !big_sidecar.exists(),
+        "sidecar of quarantined handoff must be removed"
+    );
+    assert!(
+        res.stats
+            .actions
+            .iter()
+            .any(|a| a.contains("handoff-too-large")),
+        "expected handoff-too-large code: {:?}",
+        res.stats.actions
+    );
+    // Review draft header includes retry-flags.
+    let review_files: Vec<_> = fs::read_dir(repo.join("memory/handoff-inbox"))
+        .unwrap()
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .collect();
+    assert_eq!(review_files.len(), 1);
+    let review_text = fs::read_to_string(&review_files[0]).unwrap();
+    assert!(review_text.contains("retry-flags: promote=true route=true"));
+
+    // Same-second archive collision: archive two handoffs with the same filename in rapid succession.
+    let name = "20260401-140003-dup.md";
+    for idx in 1..=3 {
+        let p = repo.join(".claude/memory-handoffs").join(name);
+        let body = doc_handoff(
+            "workflow",
+            ".learnings/LEARNINGS.md",
+            &format!("- Run {idx}."),
+        );
+        fs::write(&p, &body).unwrap();
+        assert!(stamp_handoff(&repo, &p, body.as_bytes(), &interactive_origin()).unwrap());
+        let r = run_ingest(&IngestRequest {
+            target: &repo,
+            owner: None,
+            dry_run: false,
+            promote_cards: false,
+            route_documents: false,
+        });
+        assert_eq!(r.exit_code, 0);
+    }
+    let processed: Vec<_> = fs::read_dir(repo.join(".claude/memory-handoffs/processed"))
+        .unwrap()
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .collect();
+    assert_eq!(
+        processed.len(),
+        3,
+        "all 3 same-second archived handoffs must survive without overwriting: {:?}",
+        processed
+    );
+}
+
+#[test]
+fn untagged_overflow_card_refused_and_doc_append_preserves_mode_and_missing_expected_sha() {
+    let tmp = tempfile::tempdir().unwrap();
+    let target = tmp.path();
+    write_private_key(target);
+    let inbox = target.join(".claude/memory-handoffs");
+    fs::create_dir_all(&inbox).unwrap();
+
+    // 1. User-authored card at overflow path WITHOUT moved-instructions tag must not be appended to.
+    fs::write(target.join("CLAUDE.md"), "x".repeat(9_000)).unwrap();
+    let user_card = target.join("memory/cards/instructions/claude-md--overflow-workflow.md");
+    fs::create_dir_all(user_card.parent().unwrap()).unwrap();
+    let original_user_card = "---\ntopic: user-authored\ntags: [custom]\n---\n\nDo not touch.\n";
+    fs::write(&user_card, original_user_card).unwrap();
+
+    let ov_handoff = inbox.join("20260401-150001-ov.md");
+    let ov_body = doc_handoff("workflow", "CLAUDE.md", "- Should not overwrite user card.");
+    fs::write(&ov_handoff, &ov_body).unwrap();
+    assert!(
+        stamp_handoff(
+            target,
+            &ov_handoff,
+            ov_body.as_bytes(),
+            &interactive_origin()
+        )
+        .unwrap()
+    );
+
+    // 2. Document append preserves 0o644 file mode.
+    let doc_path = target.join(".learnings/LEARNINGS.md");
+    fs::create_dir_all(doc_path.parent().unwrap()).unwrap();
+    fs::write(&doc_path, "# Learnings\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&doc_path, fs::Permissions::from_mode(0o644)).unwrap();
+    }
+    let doc_h = inbox.join("20260401-150002-doc.md");
+    let doc_body = doc_handoff(
+        "workflow",
+        ".learnings/LEARNINGS.md",
+        "- Mode check bullet.",
+    );
+    fs::write(&doc_h, &doc_body).unwrap();
+    assert!(stamp_handoff(target, &doc_h, doc_body.as_bytes(), &interactive_origin()).unwrap());
+
+    // 3. update-card with valid expected_sha on missing card returns expected-sha-mismatch (inboxed), not failed.
+    let upd_h = inbox.join("20260401-150003-missing-upd.md");
+    let fake_sha = "a".repeat(64);
+    let upd_body = card_handoff(
+        "update-card",
+        "nonexistent.md",
+        "---\ntopic: missing\n---\n\nBody.\n",
+        Some(&fake_sha),
+    );
+    fs::write(&upd_h, &upd_body).unwrap();
+    assert!(stamp_handoff(target, &upd_h, upd_body.as_bytes(), &interactive_origin()).unwrap());
+
+    let res = run_ingest(&IngestRequest {
+        target,
+        owner: None,
+        dry_run: false,
+        promote_cards: true,
+        route_documents: true,
+    });
+    assert_eq!(res.exit_code, 0);
+    assert_eq!(fs::read_to_string(&user_card).unwrap(), original_user_card);
+    assert_eq!(res.stats.routed, 1);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&doc_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o644, "document append must preserve 0o644 mode");
+    }
+    assert!(
+        res.stats
+            .actions
+            .iter()
+            .any(|a| a.contains("expected-sha-mismatch")),
+        "missing card with expected_sha must be expected-sha-mismatch: {:?}",
+        res.stats.actions
+    );
+}
+
+#[test]
+fn cross_worktree_seen_digests_deduplicates_and_invalid_utf8_held_without_corruption() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(repo.join(".claude/memory-handoffs")).unwrap();
+    git(&repo, &["init"]);
+    git(&repo, &["config", "user.email", "test@example.com"]);
+    git(&repo, &["config", "user.name", "Test"]);
+    fs::write(repo.join("README.md"), "# test\n").unwrap();
+    git(&repo, &["add", "README.md"]);
+    git(&repo, &["commit", "-m", "init"]);
+
+    let wt = tmp.path().join("wt2");
+    git(
+        &repo,
+        &["worktree", "add", "-b", "wt2", wt.to_str().unwrap()],
+    );
+    fs::create_dir_all(wt.join(".claude/memory-handoffs")).unwrap();
+
+    // Same handoff bytes in both main repo and linked worktree.
+    let shared = doc_handoff("workflow", ".learnings/LEARNINGS.md", "- Shared bullet.");
+    fs::write(
+        repo.join(".claude/memory-handoffs/20260401-160001-a.md"),
+        &shared,
+    )
+    .unwrap();
+    fs::write(
+        wt.join(".claude/memory-handoffs/20260401-160001-a.md"),
+        &shared,
+    )
+    .unwrap();
+
+    // Invalid UTF-8 bytes in main repo inbox.
+    let bad_bytes: &[u8] = b"# Handoff\n\xff\xfe invalid utf8\n";
+    fs::write(
+        repo.join(".claude/memory-handoffs/20260401-160002-bad.md"),
+        bad_bytes,
+    )
+    .unwrap();
+
+    let res = run_ingest(&IngestRequest {
+        target: &repo,
+        owner: None,
+        dry_run: false,
+        promote_cards: false,
+        route_documents: false,
+    });
+    assert_eq!(res.exit_code, 0);
+    assert!(
+        res.stats
+            .actions
+            .iter()
+            .any(|a| a.contains("duplicate-content")),
+        "second worktree copy must be skipped as duplicate-content: {:?}",
+        res.stats.actions
+    );
+    assert!(
+        res.stats
+            .actions
+            .iter()
+            .any(|a| a.contains("invalid-encoding")),
+        "invalid UTF-8 must be held as invalid-encoding: {:?}",
+        res.stats.actions
+    );
+    // Verify raw invalid UTF-8 bytes were preserved in the review draft.
+    let has_raw = fs::read_dir(repo.join("memory/handoff-inbox"))
+        .unwrap()
+        .filter_map(|e| e.ok().map(|e| fs::read(e.path()).unwrap()))
+        .any(|bytes| bytes.windows(bad_bytes.len()).any(|w| w == bad_bytes));
+    assert!(
+        has_raw,
+        "review draft must preserve raw invalid UTF-8 bytes"
+    );
+}
+
+#[test]
+fn sources_init_rejects_unknown_harness_and_dangling_symlink_and_migrate_preserves_bytes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let target = tmp.path();
+
+    // Unknown harness ID must error even alongside a valid harness ID.
+    let err = sources_init(
+        target,
+        false,
+        None,
+        Some(&["codex".into(), "bogus-harness".into()]),
+    );
+    assert!(err.is_err(), "unknown harness ID must be rejected");
+
+    // Dangling symlink at .brigade/handoff-sources.json must be refused when force == false.
+    #[cfg(unix)]
+    {
+        let cfg = target.join(".brigade/handoff-sources.json");
+        fs::create_dir_all(cfg.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(target.join("does-not-exist"), &cfg).unwrap();
+        let sym_err = sources_init(target, false, None, Some(&["codex".into()]));
+        assert!(
+            sym_err.is_err(),
+            "dangling symlink must be refused without --force"
+        );
+        fs::remove_file(&cfg).unwrap();
+    }
+
+    // migrate --apply preserves raw non-UTF-8 bytes in migrated-originals/.
+    let inbox = target.join(".claude/memory-handoffs");
+    fs::create_dir_all(&inbox).unwrap();
+    let raw_note = b"- Type: workflow\n- Title: Raw \xff Note\n- Summary: Homegrown.\n\
+        - Recommended memory action: no-card\n- Target document: .learnings/LEARNINGS.md\n\n\
+        ## Suggested document content\n\n- Bullet.\n";
+    let note_path = inbox.join("raw-note.md");
+    fs::write(&note_path, raw_note).unwrap();
+    let mig = migrate_handoffs(target, Some("claude"), true).unwrap();
+    assert_eq!(mig.payload["migrated_count"], 1);
+    let backup = fs::read(inbox.join("migrated-originals/raw-note.md")).unwrap();
+    assert_eq!(
+        backup, raw_note,
+        "migrated-originals backup must preserve raw bytes"
+    );
+}
+
+#[test]
+fn python_and_rust_signed_sidecar_interoperability() {
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap();
+    let python = repo_root.join(".venv/bin/python");
+    if !python.is_file() {
+        return;
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let target = tmp.path();
+    let inbox = target.join(".claude/memory-handoffs");
+    fs::create_dir_all(&inbox).unwrap();
+    write_private_key(target);
+
+    // 1. Python stamps a handoff -> Rust verifies & promotes it.
+    let py_handoff = inbox.join("20260401-170001-from-py.md");
+    let py_body = card_handoff(
+        "create-card",
+        "from-python.md",
+        "---\ntopic: from-python\ntags: [interop]\n---\n\nSigned by Python.\n",
+        None,
+    );
+    fs::write(&py_handoff, &py_body).unwrap();
+    let out = Command::new(&python)
+        .env("PYTHONPATH", repo_root.join("src"))
+        .args([
+            "-c",
+            "import sys; from pathlib import Path; \
+             from brigade import handoff_origin as ho; \
+             t, p = Path(sys.argv[1]), Path(sys.argv[2]); \
+             ok = ho.stamp_handoff(t, p, p.read_bytes(), ho.Origin(session_kind='interactive', untrusted_tools=False, harness='codex', host='test-host')); \
+             assert ok",
+            target.to_str().unwrap(),
+            py_handoff.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "python stamp failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let verified = verify_handoff(target, &py_handoff, py_body.as_bytes());
+    assert!(
+        verified
+            .as_ref()
+            .is_some_and(|v| v.allows_automatic_filing()),
+        "Rust must verify Python-signed interactive sidecar"
+    );
+
+    // 2. Rust stamps a handoff -> Python verifies it.
+    let rs_handoff = inbox.join("20260401-170002-from-rs.md");
+    let rs_body = card_handoff(
+        "create-card",
+        "from-rust.md",
+        "---\ntopic: from-rust\ntags: [interop]\n---\n\nSigned by Rust.\n",
+        None,
+    );
+    fs::write(&rs_handoff, &rs_body).unwrap();
+    assert!(
+        stamp_handoff(
+            target,
+            &rs_handoff,
+            rs_body.as_bytes(),
+            &interactive_origin()
+        )
+        .unwrap()
+    );
+    let out2 = Command::new(&python)
+        .env("PYTHONPATH", repo_root.join("src"))
+        .args([
+            "-c",
+            "import sys; from pathlib import Path; \
+             from brigade import handoff_origin as ho; \
+             t, p = Path(sys.argv[1]), Path(sys.argv[2]); \
+             v = ho.verify_handoff(t, p, p.read_bytes()); \
+             assert v is not None and v.allows_automatic_filing, f'got {v}'",
+            target.to_str().unwrap(),
+            rs_handoff.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out2.status.success(),
+        "python verify of Rust sidecar failed: {}",
+        String::from_utf8_lossy(&out2.stderr)
+    );
 }

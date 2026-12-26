@@ -234,7 +234,23 @@ fn valid_review(review: &ReviewDraft) -> bool {
 fn current_uid() -> Option<u32> {
     #[cfg(unix)]
     {
-        fs::metadata("/proc/self").ok().map(|m| m.uid())
+        if let Ok(meta) = fs::metadata("/proc/self") {
+            return Some(meta.uid());
+        }
+        static CACHED_UID: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+        *CACHED_UID.get_or_init(|| {
+            std::process::Command::new("id")
+                .arg("-u")
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .and_then(|o| {
+                    String::from_utf8_lossy(&o.stdout)
+                        .trim()
+                        .parse::<u32>()
+                        .ok()
+                })
+        })
     }
     #[cfg(not(unix))]
     {
@@ -303,12 +319,15 @@ pub fn read_handoff(
                 "origin key is not private to the current user",
             )));
         }
-        if let Some(uid) = current_uid() {
-            if before.uid() != uid {
-                return Err(ReadHandoffError::Io(io::Error::other(
-                    "origin key is not private to the current user",
-                )));
-            }
+        let Some(uid) = current_uid() else {
+            return Err(ReadHandoffError::Io(io::Error::other(
+                "cannot determine current user for origin key check",
+            )));
+        };
+        if before.uid() != uid {
+            return Err(ReadHandoffError::Io(io::Error::other(
+                "origin key is not private to the current user",
+            )));
         }
     }
     let mut data = Vec::with_capacity((before.len() as usize).min(max_bytes));
@@ -456,6 +475,10 @@ fn stamp_internal(
     let parent = sidecar
         .parent()
         .ok_or_else(|| io::Error::other("invalid sidecar path"))?;
+    let resolved_target = fsio::resolve(&fsio::expand_user(target));
+    if has_symlinked_ancestors_under(&resolved_target, parent) {
+        return Err(io::Error::other("origin sidecar directory is a symlink"));
+    }
     make_dir_0700(parent)?;
     let text = format!(
         "{}\n",
@@ -540,6 +563,10 @@ pub fn publish_unverified_stamp(target: &Path, handoff: &Path) -> io::Result<()>
     let parent = sidecar
         .parent()
         .ok_or_else(|| io::Error::other("invalid sidecar path"))?;
+    let resolved_target = fsio::resolve(&fsio::expand_user(target));
+    if has_symlinked_ancestors_under(&resolved_target, parent) {
+        return Err(io::Error::other("origin sidecar directory is a symlink"));
+    }
     make_dir_0700(parent)?;
     let path_digest = sidecar
         .file_stem()
@@ -613,6 +640,28 @@ pub fn verify_handoff(target: &Path, handoff: &Path, snapshot: &[u8]) -> Option<
     })
 }
 
+fn absolute_unresolved(path: &Path) -> PathBuf {
+    let expanded = fsio::expand_user(path);
+    let joined = if expanded.is_absolute() {
+        expanded
+    } else if let Ok(cwd) = std::env::current_dir() {
+        cwd.join(expanded)
+    } else {
+        expanded
+    };
+    let mut normalized = PathBuf::new();
+    for comp in joined.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                normalized.pop();
+            }
+            other => normalized.push(other),
+        }
+    }
+    normalized
+}
+
 /// Read a stamp-less draft in the owner's own inbox as an unknown origin.
 pub fn unstamped_origin(
     target: &Path,
@@ -620,8 +669,15 @@ pub fn unstamped_origin(
     snapshot: &[u8],
     own_inboxes: &BTreeSet<PathBuf>,
 ) -> Option<VerifiedOrigin> {
-    let parent = fsio::resolve(&fsio::expand_user(handoff.parent()?));
-    if !own_inboxes.contains(&parent) {
+    let unresolved_handoff = absolute_unresolved(handoff);
+    let unresolved_parent = unresolved_handoff.parent()?;
+    let resolved_target = fsio::resolve(&fsio::expand_user(target));
+    if fsio::is_symlink(unresolved_parent)
+        || has_symlinked_ancestors_under(&resolved_target, unresolved_parent)
+    {
+        return None;
+    }
+    if !own_inboxes.contains(unresolved_parent) {
         return None;
     }
     let sidecar = stamp_path(target, handoff);
@@ -655,13 +711,16 @@ pub fn unstamped_origin(
 }
 
 fn is_review_location(target: &Path, draft: &Path) -> bool {
-    let expected = fsio::resolve(&fsio::expand_user(target))
-        .join("memory")
-        .join("handoff-inbox");
-    draft
-        .parent()
-        .map(|p| fsio::resolve(&fsio::expand_user(p)) == expected)
-        .unwrap_or(false)
+    let resolved_target = fsio::resolve(&fsio::expand_user(target));
+    let expected = resolved_target.join("memory").join("handoff-inbox");
+    let unresolved_draft = absolute_unresolved(draft);
+    let Some(parent) = unresolved_draft.parent() else {
+        return false;
+    };
+    if fsio::is_symlink(parent) || has_symlinked_ancestors_under(&resolved_target, parent) {
+        return false;
+    }
+    parent == expected
 }
 
 /// Sign ingest's review routing decision and flags, bound to this publication's bytes.
@@ -701,6 +760,22 @@ pub fn remove_stamp(sidecar: &Path) {
     let _ = fs::remove_file(sidecar);
 }
 
+fn sweep_claim_temporaries(parent: &Path) {
+    let temp_dir = parent.join("temporaries");
+    let Ok(entries) = fs::read_dir(&temp_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if name.starts_with(".claim-") && name.ends_with(".tmp") {
+            let _ = fs::remove_file(&path);
+        }
+    }
+}
+
 fn claim_marker(consumed: &Path, decision_id: &str) -> bool {
     let Some(parent) = consumed.parent() else {
         return false;
@@ -717,9 +792,14 @@ fn claim_marker(consumed: &Path, decision_id: &str) -> bool {
     ) else {
         return false;
     };
+    sweep_claim_temporaries(parent);
     let data = decision_id.as_bytes();
     if let Ok(meta) = fs::symlink_metadata(consumed) {
         if !meta.file_type().is_file() || decision_id.is_empty() {
+            return false;
+        }
+        #[cfg(unix)]
+        if meta.nlink() != 1 {
             return false;
         }
         return fs::read(consumed).is_ok_and(|existing| existing == data);
@@ -770,11 +850,17 @@ pub fn owns_review_claim(target: &Path, mac: &str, decision_id: &str) -> bool {
     if !valid_hex64(mac) || decision_id.is_empty() {
         return false;
     }
-    let consumed = fsio::resolve(&fsio::expand_user(target))
+    let claims_dir = fsio::resolve(&fsio::expand_user(target))
         .join(".brigade")
         .join("handoffs")
-        .join("consumed-stamps")
-        .join(mac);
+        .join("consumed-stamps");
+    let consumed = claims_dir.join(mac);
+    if let Ok(_lock) = fsio::FileLock::acquire(
+        &claims_dir.join(".claims.lock"),
+        std::time::Duration::from_secs(30),
+    ) {
+        sweep_claim_temporaries(&claims_dir);
+    }
     let Ok(meta) = fs::symlink_metadata(&consumed) else {
         return false;
     };
@@ -861,14 +947,31 @@ pub fn selection_writer_inbox_rels(target: &Path) -> Result<Vec<String>> {
     })?;
     let doc: Value = serde_json::from_slice(&raw)
         .map_err(|e| Error::Invalid(format!("invalid brigade config JSON: {e}")))?;
-    let Some(harnesses) = doc
-        .get("selection")
-        .and_then(|s| s.get("harnesses"))
-        .and_then(Value::as_array)
-    else {
+    let Some(selection) = doc.get("selection") else {
         return Ok(vec![".claude/memory-handoffs".into()]);
     };
-    let mut names: Vec<&str> = harnesses.iter().filter_map(Value::as_str).collect();
+    let Some(selection_obj) = selection.as_object() else {
+        return Err(Error::Invalid(
+            "invalid brigade config: selection must be an object".into(),
+        ));
+    };
+    let Some(harnesses_val) = selection_obj.get("harnesses") else {
+        return Ok(vec![".claude/memory-handoffs".into()]);
+    };
+    let Some(harnesses) = harnesses_val.as_array() else {
+        return Err(Error::Invalid(
+            "invalid brigade config: selection.harnesses must be a list".into(),
+        ));
+    };
+    let mut names: Vec<&str> = Vec::with_capacity(harnesses.len());
+    for item in harnesses {
+        let Some(name) = item.as_str() else {
+            return Err(Error::Invalid(
+                "invalid brigade config: selection.harnesses entries must be strings".into(),
+            ));
+        };
+        names.push(name);
+    }
     names.sort_unstable();
     names.dedup();
     let mut out = Vec::new();
