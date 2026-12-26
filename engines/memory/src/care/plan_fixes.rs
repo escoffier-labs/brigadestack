@@ -39,15 +39,26 @@ fn write_owner_only_snapshot(
     raw_bytes: &[u8],
 ) -> std::io::Result<()> {
     use std::io::Write;
+    if is_symlink(decision_dir) || is_symlink(before_file) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "refusing symlink in fix-journal snapshot path",
+        ));
+    }
     fs::create_dir_all(decision_dir)?;
+    if is_symlink(decision_dir) || is_symlink(before_file) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "refusing symlink in fix-journal snapshot path",
+        ));
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
         let _ = fs::set_permissions(decision_dir, fs::Permissions::from_mode(0o700));
         let mut f = fs::OpenOptions::new()
             .write(true)
-            .create(true)
-            .truncate(true)
+            .create_new(true)
             .mode(0o600)
             .open(before_file)?;
         f.write_all(raw_bytes)?;
@@ -58,8 +69,7 @@ fn write_owner_only_snapshot(
     {
         let mut f = fs::OpenOptions::new()
             .write(true)
-            .create(true)
-            .truncate(true)
+            .create_new(true)
             .open(before_file)?;
         f.write_all(raw_bytes)?;
         f.sync_all()?;
