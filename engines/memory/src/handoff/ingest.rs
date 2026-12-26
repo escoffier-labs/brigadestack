@@ -1298,7 +1298,41 @@ fn append_document(owner: &Path, dest: &Path, content: &str) -> std::io::Result<
     fsio::write_text_atomic(dest, &updated)
 }
 
+fn overflow_card_path_for_index(ov: &OverflowTarget, index: usize) -> (String, PathBuf) {
+    if index <= 1 {
+        return (ov.card_rel.clone(), ov.card_path.clone());
+    }
+    let rel_base = ov.card_rel.strip_suffix(".md").unwrap_or(&ov.card_rel);
+    let next_rel = format!("{rel_base}-{index}.md");
+    let next_path = ov
+        .card_path
+        .parent()
+        .map(|p| {
+            let stem = ov
+                .card_path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("overflow");
+            p.join(format!("{stem}-{index}.md"))
+        })
+        .unwrap_or_else(|| ov.card_path.clone());
+    (next_rel, next_path)
+}
+
+fn new_overflow_card_text(ov: &OverflowTarget, card_rel: &str, today: &str, body: &str) -> String {
+    let card_id = derive_card_id(card_rel);
+    format!(
+        "---\nid: {card_id}\ntitle: \"Overflow from {} ({})\"\ncategory: instructions\nvisibility: private\ntags: [{OVERFLOW_MARKER_TAG}, {}]\ncreated: {today}\nupdated: {today}\nsource_instruction: {}\n---\n\n{}\n",
+        ov.source_doc,
+        ov.handoff_type,
+        ov.handoff_type,
+        ov.source_doc,
+        body.trim()
+    )
+}
+
 fn append_overflow_card(owner: &Path, ov: &OverflowTarget, content: &str) -> std::io::Result<()> {
+    const MAX_OVERFLOW_CARDS: usize = 1000;
     let lock_path = owner
         .join(".brigade")
         .join("memory-care")
@@ -1307,33 +1341,37 @@ fn append_overflow_card(owner: &Path, ov: &OverflowTarget, content: &str) -> std
         fs::create_dir_all(parent)?;
     }
     let _lock = fsio::FileLock::acquire(&lock_path, LOCK_TIMEOUT)?;
-    if fsio::is_symlink(&ov.card_path) {
-        return Err(std::io::Error::other("overflow card is a symlink"));
-    }
     let today = pytime::iso_offset_from_seconds(pytime::now_seconds())[..10].to_string();
-    let updated = if ov.card_path.is_file() {
-        let raw = fsio::read_bounded(&ov.card_path, INSPECTION_CEILING as u64)
-            .map_err(|_| std::io::Error::other("overflow card exceeds size limit"))?;
-        let mut text = fsio::decode_replace(&raw);
-        if !text.ends_with('\n') {
-            text.push('\n');
+    let effective_limit = ov.card_limit.min(INSPECTION_CEILING);
+    let trimmed = content.trim();
+
+    for index in 1..=MAX_OVERFLOW_CARDS {
+        let (card_rel, card_path) = overflow_card_path_for_index(ov, index);
+        if fsio::is_symlink(&card_path) {
+            return Err(std::io::Error::other("overflow card is a symlink"));
         }
-        text.push('\n');
-        text.push_str(content.trim());
-        text.push('\n');
-        text
-    } else {
-        let card_id = derive_card_id(&ov.card_rel);
-        format!(
-            "---\nid: {card_id}\ntitle: \"Overflow from {} ({})\"\ncategory: instructions\ntags: [{OVERFLOW_MARKER_TAG}, {}]\ncreated: {today}\nupdated: {today}\nsource_instruction: {}\n---\n\n{}\n",
-            ov.source_doc,
-            ov.handoff_type,
-            ov.handoff_type,
-            ov.source_doc,
-            content.trim()
-        )
-    };
-    fsio::write_text_atomic(&ov.card_path, &updated)
+        if card_path.is_file() {
+            let raw = fsio::read_bounded(&card_path, INSPECTION_CEILING as u64)
+                .map_err(|_| std::io::Error::other("overflow card exceeds size limit"))?;
+            let mut text = fsio::decode_replace(&raw);
+            if !text.ends_with('\n') {
+                text.push('\n');
+            }
+            text.push('\n');
+            text.push_str(trimmed);
+            text.push('\n');
+            if text.len() <= effective_limit {
+                return fsio::write_text_atomic(&card_path, &text);
+            }
+            continue;
+        }
+        let fresh = new_overflow_card_text(ov, &card_rel, &today, trimmed);
+        if fresh.len() > effective_limit {
+            return Err(std::io::Error::other("overflow block exceeds card limit"));
+        }
+        return fsio::write_text_atomic(&card_path, &fresh);
+    }
+    Err(std::io::Error::other("overflow card chain limit exceeded"))
 }
 
 // ---------------------------------------------------------------------------

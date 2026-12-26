@@ -310,11 +310,9 @@ fn ingest_promotes_reinforces_routes_overflows_and_enforces_safety() {
     assert_eq!(res3.stats.routed, 1);
     let overflow_card = target.join("memory/cards/instructions/user-md--overflow-preference.md");
     assert!(overflow_card.is_file());
-    assert!(
-        fs::read_to_string(&overflow_card)
-            .unwrap()
-            .contains("Prefer concise output.")
-    );
+    let overflow_text = fs::read_to_string(&overflow_card).unwrap();
+    assert!(overflow_text.contains("visibility: private"));
+    assert!(overflow_text.contains("Prefer concise output."));
 
     // 7. Oversized handoff (> INSPECTION_CEILING) -> quarantined under .brigade/handoffs/held/.
     let h8 = inbox.join("20260401-100007-huge.md");
