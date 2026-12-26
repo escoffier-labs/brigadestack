@@ -167,7 +167,7 @@ pub fn tend(target: &Path, stages: &[String], dry_run: bool, json_output: bool) 
     }
 
     let mut results = Map::new();
-    let failed_stages: Vec<String> = Vec::new();
+    let mut failed_stages: Vec<String> = Vec::new();
     let mut stderr = String::new();
 
     for stage in &selected {
@@ -194,6 +194,7 @@ pub fn tend(target: &Path, stages: &[String], dry_run: bool, json_output: bool) 
                         stderr.push_str(&format!(
                             "error: failed to publish post-repair scan outputs: {e}\n"
                         ));
+                        failed_stages.push("fixes".to_string());
                         results.insert(
                             "fixes".into(),
                             json!({
@@ -205,34 +206,18 @@ pub fn tend(target: &Path, stages: &[String], dry_run: bool, json_output: bool) 
                                 "blocked_count": applied.get("blocked_count").and_then(Value::as_u64).unwrap_or(0),
                             }),
                         );
-                        let payload = json!({
-                            "enabled": true,
-                            "dry_run": dry_run,
-                            "stages": selected,
-                            "results": results,
-                            "generated_at": utc_now_iso_z(),
-                        });
-                        let stdout = if json_output {
-                            format!("{}\n", dumps_pretty(&payload))
-                        } else {
-                            format!("memory care tend: failed publishing scan outputs ({e})\n")
-                        };
-                        return TendResult {
-                            exit_code: 1,
-                            stdout,
-                            stderr,
-                        };
+                    } else {
+                        results.insert(
+                            "fixes".into(),
+                            json!({
+                                "status": "ok",
+                                "dry_run": false,
+                                "applied_count": applied.get("applied_count").and_then(Value::as_u64).unwrap_or(0),
+                                "skipped_count": applied.get("skipped_count").and_then(Value::as_u64).unwrap_or(0),
+                                "blocked_count": applied.get("blocked_count").and_then(Value::as_u64).unwrap_or(0),
+                            }),
+                        );
                     }
-                    results.insert(
-                        "fixes".into(),
-                        json!({
-                            "status": "ok",
-                            "dry_run": false,
-                            "applied_count": applied.get("applied_count").and_then(Value::as_u64).unwrap_or(0),
-                            "skipped_count": applied.get("skipped_count").and_then(Value::as_u64).unwrap_or(0),
-                            "blocked_count": applied.get("blocked_count").and_then(Value::as_u64).unwrap_or(0),
-                        }),
-                    );
                 }
             }
             // External Python-owned stages (hub sync, signed lifecycle receipts, retire, inbox,
