@@ -1048,7 +1048,10 @@ fn decide(
                     reason: problem,
                 };
             }
-            if content.trim().len() + 256 > ov.card_limit {
+            let effective_limit = ov.card_limit.min(INSPECTION_CEILING);
+            let rendered_len =
+                new_overflow_card_text(ov, &ov.card_rel, "2000-01-01", content.trim()).len();
+            if rendered_len > effective_limit {
                 return DecisionKind::Inboxed {
                     code: "overflow-block-too-large".into(),
                     reason: "overflow block exceeds configured card limit".into(),
