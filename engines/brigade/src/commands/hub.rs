@@ -663,10 +663,15 @@ fn load_runtime_summary(
         return Err(());
     }
     let auth = obj.get("auth").and_then(Value::as_object).ok_or(())?;
+    let default_mode = if expected_schema == "brigade.cloud-agent.runtime.v1" {
+        "token"
+    } else {
+        "access"
+    };
     let auth_mode = auth
         .get("mode")
         .and_then(Value::as_str)
-        .unwrap_or("access")
+        .unwrap_or(default_mode)
         .to_string();
     let (auth_token_file, auth_audience, auth_resource) = match auth_mode.as_str() {
         "token" => {
@@ -719,6 +724,19 @@ fn load_runtime_summary(
     let workspace = PathBuf::from(paths.get("workspace").and_then(Value::as_str).ok_or(())?);
     if !state_dir.is_absolute() || !workspace.is_absolute() {
         return Err(());
+    }
+    let bin = paths.get("bin").and_then(Value::as_object).ok_or(())?;
+    for req_bin in ["brigade", "git", "gh"] {
+        let p = PathBuf::from(bin.get(req_bin).and_then(Value::as_str).ok_or(())?);
+        if !p.is_absolute() {
+            return Err(());
+        }
+    }
+    if let Some(octo_val) = bin.get("octopool") {
+        let p = PathBuf::from(octo_val.as_str().ok_or(())?);
+        if !p.is_absolute() {
+            return Err(());
+        }
     }
 
     let hub = obj.get("hub").and_then(Value::as_object).ok_or(())?;

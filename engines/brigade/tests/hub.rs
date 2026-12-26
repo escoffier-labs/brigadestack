@@ -182,15 +182,20 @@ fn hub_connector_setup_update_install_service_doctor_canary_and_remove() {
 
     let listener_token_path = tmp.path().join("listener-token");
     let runtime_path = tmp.path().join("cloud-agent-runtime.json");
+    // Omit explicit `auth.mode` to verify cloud-agent defaults to "token".
     let runtime_json = json!({
         "schema": "brigade.cloud-agent.runtime.v1",
         "auth": {
-            "mode": "token",
             "token_file": listener_token_path.to_str().unwrap(),
         },
         "paths": {
             "state_dir": state_dir.to_str().unwrap(),
             "workspace": target.to_str().unwrap(),
+            "bin": {
+                "brigade": "/usr/local/bin/brigade",
+                "git": "/usr/bin/git",
+                "gh": "/usr/bin/gh",
+            },
         },
         "hub": {
             "principal": "agent:cloud",
@@ -201,6 +206,42 @@ fn hub_connector_setup_update_install_service_doctor_canary_and_remove() {
         }
     });
     write_private(&runtime_path, &runtime_json.to_string());
+
+    // Hosted runtime missing `paths.bin` must be rejected by setup (exit 2).
+    let bad_runtime_path = tmp.path().join("bad-runtime.json");
+    let bad_runtime_json = json!({
+        "schema": "brigade.cloud-agent.runtime.v1",
+        "auth": {
+            "token_file": listener_token_path.to_str().unwrap(),
+        },
+        "paths": {
+            "state_dir": state_dir.to_str().unwrap(),
+            "workspace": target.to_str().unwrap(),
+        },
+        "hub": {
+            "principal": "agent:cloud",
+            "node_id": "node-test-1234",
+            "message_token_file": msg_token_path.to_str().unwrap(),
+        }
+    });
+    write_private(&bad_runtime_path, &bad_runtime_json.to_string());
+    let missing_bin = brigade_with_env(
+        &[
+            "hub",
+            "connector",
+            "setup",
+            "--id",
+            "cloud-agent",
+            "--target",
+            target.to_str().unwrap(),
+            "--bind",
+            &mcp_bind,
+            "--runtime-path",
+            bad_runtime_path.to_str().unwrap(),
+        ],
+        &[],
+    );
+    assert_eq!(missing_bin.status.code(), Some(2));
 
     let target_s = target.to_str().unwrap();
     let rt_s = runtime_path.to_str().unwrap();
