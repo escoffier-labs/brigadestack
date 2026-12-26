@@ -6,9 +6,10 @@ use crate::care::dates::{
     FRESHNESS_KEYS, derive_freshness_map, first_review_date_map, format_iso_date,
     freshness_blocker, has_malformed_review_date_map, map_str, parse_date, today_utc_days,
 };
-use crate::care::dumps_pretty;
 use crate::care::frontmatter::{plain_frontmatter, rewrite_preserving_eol};
 use crate::care::scan::{is_read_only, path_matches, queue_path, scan_path};
+use crate::care::tend::load_tend_config;
+use crate::care::{dumps_pretty, has_symlink_component};
 use crate::config::{MemoryCareConfig, config_or_default};
 use crate::fsio::{is_symlink, resolve, write_text_atomic};
 use crate::pytime::utc_now_iso_z;
@@ -30,6 +31,59 @@ pub struct PlanFixesResult {
 fn sha256_hex(bytes: &[u8]) -> String {
     let digest = Sha256::digest(bytes);
     digest.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn frontmatter_archive_refusal(text: &str) -> Option<&'static str> {
+    let normalized = text
+        .strip_prefix('\u{feff}')
+        .unwrap_or(text)
+        .replace("\r\n", "\n");
+    let trimmed = normalized.trim_start_matches('\n');
+    if !trimmed.trim_start().starts_with("---") {
+        return None;
+    }
+    let lines: Vec<&str> = trimmed.lines().collect();
+    if lines.first().copied() != Some("---") {
+        return Some("malformed-frontmatter");
+    }
+    let end = (1..lines.len()).find(|&i| lines[i].trim() == "---")?;
+    for line in &lines[1..end] {
+        let stripped = line.trim();
+        if stripped.is_empty() || stripped.starts_with('#') {
+            continue;
+        }
+        if let Some((key, val)) = line.split_once(':') {
+            if key.trim().eq_ignore_ascii_case("archive") {
+                let pin = val
+                    .split('#')
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .trim_matches(|c| c == '"' || c == '\'')
+                    .to_ascii_lowercase();
+                if pin.starts_with("never")
+                    || matches!(pin.as_str(), "" | "|" | ">" | "|-" | ">-" | "|+" | ">+")
+                {
+                    return Some("archive-never");
+                }
+            }
+        }
+    }
+    None
+}
+
+fn path_confined_without_symlinks(target: &Path, rel: &str) -> bool {
+    if has_symlink_component(target, rel) {
+        return false;
+    }
+    let path = target.join(rel);
+    let Ok(canon_target) = fs::canonicalize(target) else {
+        return false;
+    };
+    let Ok(canon_path) = fs::canonicalize(&path) else {
+        return false;
+    };
+    canon_path.starts_with(&canon_target)
 }
 
 fn card_within_roots(target: &Path, config: &MemoryCareConfig, rel: &str) -> bool {
@@ -70,7 +124,7 @@ fn metadata_plan_blockers(
         return (None, vec!["outside-card-roots".to_string()]);
     }
     let path = target.join(rel);
-    if is_symlink(&path) {
+    if is_symlink(&path) || !path_confined_without_symlinks(target, rel) {
         return (None, vec!["symlink-refused".to_string()]);
     }
     let Ok(raw_bytes) = fs::read(&path) else {
@@ -82,6 +136,9 @@ fn metadata_plan_blockers(
     let Ok(text) = std::str::from_utf8(&raw_bytes) else {
         return (None, vec!["invalid-utf8".to_string()]);
     };
+    if let Some(reason) = frontmatter_archive_refusal(text) {
+        return (None, vec![reason.to_string()]);
+    }
     let meta = match plain_frontmatter(text) {
         Ok(m) => m,
         Err(reason) => return (None, vec![reason.to_string()]),
@@ -184,6 +241,22 @@ pub fn plan_payload(target: &Path, config: &MemoryCareConfig, scan: &Value) -> V
 /// Apply all planable metadata fixes atomically with digest verification.
 pub fn apply_fixes(target: &Path, config: &MemoryCareConfig, scan: &Value) -> Value {
     let target = resolve(target);
+    let tend_cfg = load_tend_config(&target).unwrap_or_default();
+    if !tend_cfg.enabled {
+        return json!({
+            "target": target.display().to_string(),
+            "disabled": true,
+            "reason": "disabled",
+            "applied_count": 0,
+            "skipped_count": 0,
+            "blocked_count": 0,
+            "block_reasons": ["disabled"],
+            "decision_ids": [],
+            "applied": [],
+            "skipped": [],
+            "generated_at": utc_now_iso_z(),
+        });
+    }
     let plan = plan_payload(&target, config, scan);
     let items = plan
         .get("items")
@@ -192,9 +265,24 @@ pub fn apply_fixes(target: &Path, config: &MemoryCareConfig, scan: &Value) -> Va
         .unwrap_or_default();
     let mut applied: Vec<Value> = Vec::new();
     let mut skipped: Vec<Value> = Vec::new();
+    let mut decision_ids: Vec<String> = Vec::new();
 
-    // Prepare journal directory for auditability.
-    let journal_dir: PathBuf = target.join(".brigade/memory-care/fix-journal");
+    // Prepare journal directory for auditability and undo support.
+    let journal_rel = ".brigade/memory-care/fix-journal";
+    if has_symlink_component(&target, journal_rel) {
+        return json!({
+            "target": target.display().to_string(),
+            "applied_count": 0,
+            "skipped_count": items.len(),
+            "blocked_count": plan.get("blocked_count").and_then(Value::as_u64).unwrap_or(0),
+            "block_reasons": ["symlink-refused"],
+            "decision_ids": [],
+            "applied": [],
+            "skipped": [{"file": journal_rel, "reason": "symlink-refused"}],
+            "generated_at": utc_now_iso_z(),
+        });
+    }
+    let journal_dir: PathBuf = target.join(journal_rel);
     let _ = fs::create_dir_all(&journal_dir);
 
     for item in items {
@@ -206,11 +294,16 @@ pub fn apply_fixes(target: &Path, config: &MemoryCareConfig, scan: &Value) -> Va
             .and_then(Value::as_str)
             .unwrap_or("");
         let path = target.join(rel);
+        if is_symlink(&path) || !path_confined_without_symlinks(&target, rel) {
+            skipped.push(json!({"file": rel, "reason": "symlink-refused"}));
+            continue;
+        }
         let Ok(raw_bytes) = fs::read(&path) else {
             skipped.push(json!({"file": rel, "reason": "unreadable-card"}));
             continue;
         };
-        if sha256_hex(&raw_bytes) != expected_sha {
+        let before_sha = sha256_hex(&raw_bytes);
+        if before_sha != expected_sha {
             skipped.push(json!({"file": rel, "reason": "content-changed"}));
             continue;
         }
@@ -223,14 +316,44 @@ pub fn apply_fixes(target: &Path, config: &MemoryCareConfig, scan: &Value) -> Va
             skipped.push(json!({"file": rel, "reason": "rewrite-refused"}));
             continue;
         };
+        let after_sha = sha256_hex(updated.as_bytes());
+        let decision_seed = format!("{rel}:{field}:{value}:{before_sha}");
+        let decision_id = format!("fix-{}", &sha256_hex(decision_seed.as_bytes())[..12]);
+        let decision_dir = journal_dir.join(&decision_id);
+        let before_file = decision_dir.join("before.md");
+        if fs::create_dir_all(&decision_dir).is_err()
+            || fs::write(&before_file, &raw_bytes).is_err()
+        {
+            skipped.push(json!({"file": rel, "reason": "journal-write-failed"}));
+            continue;
+        }
         if let Err(e) = write_text_atomic(&path, &updated) {
             skipped.push(json!({"file": rel, "reason": format!("write-failed: {e}")}));
             continue;
         }
-        applied.push(json!({
+        let decision_record = json!({
+            "decision_id": decision_id,
+            "status": "committed",
             "file": rel,
             "field": field,
             "value": value,
+            "before_sha256": before_sha,
+            "after_sha256": after_sha,
+            "before_path": format!("{journal_rel}/{decision_id}/before.md"),
+            "applied_at": format_iso_date(today_utc_days()),
+        });
+        let _ = write_text_atomic(
+            &decision_dir.join("decision.json"),
+            &format!("{}\n", dumps_pretty(&decision_record)),
+        );
+        decision_ids.push(decision_id.clone());
+        applied.push(json!({
+            "decision_id": decision_id,
+            "file": rel,
+            "field": field,
+            "value": value,
+            "before_sha256": before_sha,
+            "after_sha256": after_sha,
             "applied_at": format_iso_date(today_utc_days()),
         }));
     }
@@ -241,6 +364,7 @@ pub fn apply_fixes(target: &Path, config: &MemoryCareConfig, scan: &Value) -> Va
         "skipped_count": skipped.len(),
         "blocked_count": plan.get("blocked_count").and_then(Value::as_u64).unwrap_or(0),
         "block_reasons": plan.get("block_reasons").cloned().unwrap_or_else(|| json!([])),
+        "decision_ids": decision_ids,
         "applied": applied,
         "skipped": skipped,
         "generated_at": utc_now_iso_z(),
