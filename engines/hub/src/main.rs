@@ -1,6 +1,7 @@
 //! S3 transport front. Python remains the authority for route semantics and storage.
 mod admission;
 mod claims_route;
+mod cold_route;
 mod heartbeat;
 mod memory_config;
 mod memory_route;
@@ -75,7 +76,7 @@ const RESTART_MAX: Duration = Duration::from_secs(30);
 const RESTART_STABLE: Duration = Duration::from_secs(60);
 /// Families whose native handlers keep serving while the upstream is down.
 /// Health and metrics are always local and do not count.
-const RESTART_FAMILIES: [&str; 7] = [
+const RESTART_FAMILIES: [&str; 8] = [
     "registration",
     "heartbeat",
     "claims",
@@ -83,6 +84,7 @@ const RESTART_FAMILIES: [&str; 7] = [
     "memory",
     "policy",
     "work",
+    "cold",
 ];
 
 /// Block or unblock SIGTERM and SIGINT on the calling thread. `main` blocks
@@ -530,6 +532,7 @@ struct App {
     claims: Option<claims_route::Claims>,
     policy: Option<policy_route::Policy>,
     work: Option<worklore_route::Worklore>,
+    cold: Option<cold_route::Cold>,
     heartbeat: Option<heartbeat::Heartbeat>,
     messages: Option<messages_route::Messages>,
     /// None: memory is not configured and `/memory` is proxied like any unknown path.
@@ -564,6 +567,7 @@ impl App {
             claims: None,
             policy: None,
             work: None,
+            cold: None,
             heartbeat: None,
             messages: None,
             memory: None,
@@ -1026,7 +1030,17 @@ async fn handle_inner(State(app): State<App>, req: Request<Body>) -> Response<Bo
     // Native memory answers framing and size refusals itself, each with its
     // memory error code (D21), in `MemoryRoute::admit`.
     let memory_request = app.memory.is_some() && req.uri().path() == "/memory";
-    if !memory_request
+    let cold_write_request = app.cold.is_some()
+        && !query_names_token(req.uri().query())
+        && matches!(
+            (req.method().as_str(), req.uri().path()),
+            ("PUT", "/preference")
+                | ("POST", "/dashboard/enrollment")
+                | ("POST", "/dashboard/sessions")
+                | ("POST", "/findings")
+        );
+    let skip_preauth_bounds = memory_request || cold_write_request;
+    if !skip_preauth_bounds
         && (req.headers().contains_key("transfer-encoding")
             || req.headers().get_all("content-length").iter().count() > 1)
     {
@@ -1041,7 +1055,7 @@ async fn handle_inner(State(app): State<App>, req: Request<Body>) -> Response<Bo
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.parse::<u64>().ok())
         .unwrap_or(0);
-    if length > BODY_LIMIT as u64 && !memory_request {
+    if length > BODY_LIMIT as u64 && !skip_preauth_bounds {
         return body_too_large();
     }
     if let Some(storage) = &app.storage {
@@ -1173,6 +1187,20 @@ async fn handle_inner(State(app): State<App>, req: Request<Body>) -> Response<Bo
         .filter(|_| worklore_route::Worklore::route(parts.method.as_str(), parts.uri.path()))
         .filter(|_| !query_names_token(parts.uri.query()));
     let work = match work {
+        Some(route) => match route.auth(&parts).await {
+            Ok(caller) => Some((route, caller)),
+            Err(refusal) => return *refusal,
+        },
+        None => None,
+    };
+    let cold = app
+        .cold
+        .as_ref()
+        .filter(|_| {
+            cold_route::Cold::route(parts.method.as_str(), parts.uri.path(), parts.uri.query())
+        })
+        .filter(|_| !query_names_token(parts.uri.query()));
+    let cold = match cold {
         Some(route) => match route.auth(&parts).await {
             Ok(caller) => Some((route, caller)),
             Err(refusal) => return *refusal,
@@ -1332,6 +1360,21 @@ async fn handle_inner(State(app): State<App>, req: Request<Body>) -> Response<Bo
     if let Some((route, caller)) = work {
         if let Some(response) = route.handle(&parts, caller, &body).await {
             return response;
+        }
+    }
+    if let Some((route, caller)) = cold {
+        // The same serde_json gap as registration/claims/heartbeat/messages:
+        // serde_json rejects NaN, Infinity, 1e400, and lone surrogate escapes
+        // that Python's json.loads accepts; let Python answer those bodies.
+        let standard_json = !matches!(
+            (parts.method.as_str(), req_path(&parts)),
+            ("PUT", "/preference") | ("POST", "/findings")
+        ) || body.is_empty()
+            || serde_json::from_slice::<serde_json::Value>(&body).is_ok();
+        if standard_json {
+            if let Some(response) = route.handle(&parts, caller, &body).await {
+                return response;
+            }
         }
     }
     let header_timeout = long_poll_deadline(req_path(&parts), &body);
@@ -2035,7 +2078,8 @@ async fn start_and_serve(
         || native("messages")
         || native("heartbeat")
         || native("policy")
-        || native("work");
+        || native("work")
+        || native("cold");
     let memory_store = match &state.memory {
         Some(memory_route::MemoryRoute::Store(store)) => Some(store.clone()),
         _ => None,
@@ -2144,6 +2188,15 @@ async fn start_and_serve(
     }
     if native("work") {
         state.work = Some(worklore_route::Worklore {
+            readers: readers.clone(),
+            lookups: lookups.clone(),
+            admin: registration::digest(&admin),
+            clock: native_clock.clone(),
+            writer: writer.clone(),
+        });
+    }
+    if native("cold") {
+        state.cold = Some(cold_route::Cold {
             readers: readers.clone(),
             lookups: lookups.clone(),
             admin: registration::digest(&admin),
