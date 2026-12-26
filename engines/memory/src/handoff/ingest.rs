@@ -25,7 +25,10 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::OnceLock;
 use std::time::Duration;
+
+use regex::Regex;
 
 pub const NO_HANDOFF_INBOX: i32 = 2;
 pub const INVALID_SOURCE_CONFIG: i32 = 3;
@@ -1096,6 +1099,48 @@ fn decide(
 // Content policy gate for unknown/unstamped origins
 // ---------------------------------------------------------------------------
 
+fn has_invisible_or_bidi_char(text: &str) -> bool {
+    text.chars().any(|c| {
+        let cp = c as u32;
+        matches!(
+            cp,
+            0x00AD
+                | 0x034F
+                | 0x061C
+                | 0x115F..=0x1160
+                | 0x17B4..=0x17B5
+                | 0x180B..=0x180F
+                | 0x200B..=0x200F
+                | 0x202A..=0x202E
+                | 0x2060..=0x206F
+                | 0x3164
+                | 0xFE00..=0xFE0F
+                | 0xFEFF
+                | 0xFFA0
+                | 0xFFF0..=0xFFFB
+                | 0x1BCA0..=0x1BCA3
+                | 0x1D173..=0x1D17A
+                | 0xE0000..=0xE0FFF
+        )
+    })
+}
+
+fn sensitive_content_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)(-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-(?:proj-|ant-)?[A-Za-z0-9_-]{20,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{10,}|AIza[0-9A-Za-z_-]{35})",
+        )
+        .expect("sensitive content regex")
+    })
+}
+
+fn content_policy_part_flagged(part: &str) -> bool {
+    has_invisible_or_bidi_char(part)
+        || sensitive_content_regex().is_match(part)
+        || scan_untrusted(part).flagged
+}
+
 fn content_policy_check(
     sections: &BTreeMap<String, String>,
     snapshot: &[u8],
@@ -1160,18 +1205,34 @@ fn content_policy_check(
                     };
                 }
             }
-            if scan_untrusted(&text).flagged {
+            if content_policy_part_flagged(&text)
+                || sections
+                    .values()
+                    .any(|body| content_policy_part_flagged(body))
+            {
                 return DecisionKind::Inboxed {
                     code: "handoff-content-signal".into(),
-                    reason: "handoff carries untrusted content signals".into(),
+                    reason: "handoff carries sensitive or untrusted content signals".into(),
                 };
             }
             decision
         }
-        DecisionKind::Reinforced { .. } => DecisionKind::Inboxed {
-            code: "duplicate-card-content".into(),
-            reason: "duplicate card content held for review".into(),
-        },
+        DecisionKind::Reinforced { .. } => {
+            if content_policy_part_flagged(&text)
+                || sections
+                    .values()
+                    .any(|body| content_policy_part_flagged(body))
+            {
+                return DecisionKind::Inboxed {
+                    code: "handoff-content-signal".into(),
+                    reason: "handoff carries sensitive or untrusted content signals".into(),
+                };
+            }
+            DecisionKind::Inboxed {
+                code: "duplicate-card-content".into(),
+                reason: "duplicate card content held for review".into(),
+            }
+        }
         other => other.clone(),
     }
 }
