@@ -17,6 +17,7 @@ use brigade_fleet_client::FleetClient;
 use brigade_fleet_client::home::{
     Env, SettingsRequest, constant_time_eq, load_fleet_settings, open_nonblocking_nofollow,
     read_fleet_section, read_private_file_strict, resolve_token_path, verify_private_directory,
+    verify_safe_ancestor_directory,
 };
 use brigade_fleet_client::messages::{
     MessageAuthority, MessageCredential, read_message_token_file,
@@ -842,6 +843,8 @@ struct RuntimeSummary {
     auth_resource: Option<String>,
     state_dir: PathBuf,
     workspace: PathBuf,
+    fleet_config: Option<PathBuf>,
+    dispatch_enabled: bool,
     bin_brigade: PathBuf,
     hub_principal: String,
     hub_node_id: String,
@@ -1289,7 +1292,6 @@ fn load_runtime_summary(
             "memory_card",
             "memory_search",
             "message_send",
-            "message_status",
         ]
     } else if is_duet {
         duet_grant_tools = DUET_TOOLS
@@ -1330,16 +1332,17 @@ fn load_runtime_summary(
     };
 
     let paths = obj.get("paths").and_then(Value::as_object).ok_or(())?;
-    if dispatch_paths_required {
+    let fleet_config = if dispatch_paths_required {
         check_object_keys(
             paths,
             &["state_dir", "workspace", "fleet_config", "bin"],
             &[],
         )?;
-        let _ = absolute_path_value(paths.get("fleet_config"))?;
+        Some(absolute_path_value(paths.get("fleet_config"))?)
     } else {
         check_object_keys(paths, &["state_dir", "workspace", "bin"], &[])?;
-    }
+        None
+    };
     let state_dir = absolute_path_value(paths.get("state_dir"))?;
     let workspace = absolute_path_value(paths.get("workspace"))?;
     let bin = paths.get("bin").and_then(Value::as_object).ok_or(())?;
@@ -1409,6 +1412,8 @@ fn load_runtime_summary(
         auth_resource,
         state_dir,
         workspace,
+        fleet_config,
+        dispatch_enabled: dispatch_paths_required,
         bin_brigade,
         hub_principal,
         hub_node_id,
@@ -1456,20 +1461,19 @@ fn require_credential_isolation(
     if let Some(htf) = hub_token_file {
         paths.push((htf.to_path_buf(), false));
     }
-    if let Ok(Some(config_path)) = env.fleet_config_path(true) {
-        if let Ok(section) = read_fleet_section(&config_path, true) {
-            for raw in [
-                section.node_token_file.as_deref(),
-                section.token_file.as_deref(),
-            ]
-            .into_iter()
-            .flatten()
-            {
-                let trimmed = raw.trim();
-                if !trimmed.is_empty() {
-                    let resolved = resolve_token_path(&env, trimmed, &config_path).ok_or(())?;
-                    paths.push((resolved, true));
-                }
+    if let Some(config_path) = env.fleet_config_path(true).map_err(|_| ())? {
+        let section = read_fleet_section(&config_path, true).map_err(|_| ())?;
+        for raw in [
+            section.node_token_file.as_deref(),
+            section.token_file.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                let resolved = resolve_token_path(&env, trimmed, &config_path).ok_or(())?;
+                paths.push((resolved, true));
             }
         }
     }
@@ -1663,6 +1667,72 @@ fn bind_port_from_existing_config(path: &Path) -> Result<Option<u16>, ()> {
     Ok(Some(port))
 }
 
+fn normalize_lexical(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(p) => out.push(p.as_os_str()),
+            Component::RootDir => out.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::Normal(s) => out.push(s),
+        }
+    }
+    out
+}
+
+/// Resolve symlinks along `path` even when the final target does not exist yet
+/// (matching Python's `Path.resolve()` for planned-path collision checks).
+fn resolve_path_lexically(path: &Path) -> PathBuf {
+    if let Ok(canon) = fs::canonicalize(path) {
+        return canon;
+    }
+    let mut cur = path.to_path_buf();
+    for _ in 0..40 {
+        let mut suffix: Vec<OsString> = Vec::new();
+        let mut prefix = cur.as_path();
+        loop {
+            if let Ok(canon) = fs::canonicalize(prefix) {
+                let mut rebuilt = canon;
+                for part in suffix.into_iter().rev() {
+                    rebuilt.push(part);
+                }
+                return normalize_lexical(&rebuilt);
+            }
+            if let Ok(meta) = fs::symlink_metadata(prefix) {
+                if meta.file_type().is_symlink() {
+                    if let Ok(target) = fs::read_link(prefix) {
+                        let mut next = if target.is_absolute() {
+                            target
+                        } else {
+                            prefix
+                                .parent()
+                                .unwrap_or_else(|| Path::new("/"))
+                                .join(target)
+                        };
+                        for part in suffix.into_iter().rev() {
+                            next.push(part);
+                        }
+                        cur = normalize_lexical(&next);
+                        break;
+                    }
+                }
+            }
+            match (prefix.parent(), prefix.file_name()) {
+                (Some(parent), Some(name)) => {
+                    suffix.push(name.to_os_string());
+                    prefix = parent;
+                }
+                _ => return normalize_lexical(&cur),
+            }
+        }
+    }
+    normalize_lexical(&cur)
+}
+
 fn same_location(a: &Path, b: &Path) -> bool {
     #[cfg(unix)]
     {
@@ -1671,9 +1741,7 @@ fn same_location(a: &Path, b: &Path) -> bool {
             return ma.dev() == mb.dev() && ma.ino() == mb.ino();
         }
     }
-    let ca = a.canonicalize().unwrap_or_else(|_| a.to_path_buf());
-    let cb = b.canonicalize().unwrap_or_else(|_| b.to_path_buf());
-    ca == cb
+    resolve_path_lexically(a) == resolve_path_lexically(b)
 }
 
 fn same_token_content(left: &Path, right: &Path) -> bool {
@@ -1774,6 +1842,17 @@ fn isolated_from_neighbors(target: &Path, runtime: &RuntimeSummary) -> Result<bo
             return Ok(false);
         }
         if same_location(&runtime.state_dir, &other_rt.state_dir) {
+            return Ok(false);
+        }
+        // Python `lifecycle.py:648-655`: dispatch-enabled `duet` must not share
+        // `paths.fleet_config` with `dot`.
+        if ((other.id == "dot" && runtime.dispatch_enabled)
+            || (runtime.schema == "brigade.dot.runtime.v1" && other_rt.dispatch_enabled))
+            && matches!(
+                (&runtime.fleet_config, &other_rt.fleet_config),
+                (Some(fc1), Some(fc2)) if same_location(fc1, fc2)
+            )
+        {
             return Ok(false);
         }
         if let (Some(a1), Some(a2)) = (&runtime.auth_audience, &other_rt.auth_audience) {
@@ -1898,8 +1977,12 @@ fn run_setup(target: &Path, args: &HubConnectorSetupArgs) -> Result<Value, ()> {
         };
         if mode == "token" {
             let tf = absolute_path_value(auth.get("token_file"))?;
-            if fs::symlink_metadata(&tf).is_err() {
-                generated_token = Some(tf);
+            match fs::symlink_metadata(&tf) {
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    generated_token = Some(tf);
+                }
+                Ok(_) => {}
+                Err(_) => return Err(()),
             }
         }
     }
@@ -2106,6 +2189,76 @@ fn systemd_quote(value: &str) -> Result<String, ()> {
     }
 }
 
+/// Resolve the Python `module_argv` prefix for `ExecStart` while Rust
+/// `hub connector serve` remains `NotPorted` (exit 3). Refuses any native
+/// binary (including copies of the Rust CLI) or non-Python shell wrapper so
+/// generated units never crash-loop on exit 3.
+fn resolve_python_serve_prefix(bin_brigade: &Path) -> Result<Vec<String>, ()> {
+    if let Ok(exe) = std::env::current_exe() {
+        if same_location(bin_brigade, &exe) {
+            return Err(());
+        }
+    }
+    let mut file = match fs::File::open(bin_brigade) {
+        Ok(f) => f,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(vec![
+                "python3".to_string(),
+                "-m".to_string(),
+                "brigade".to_string(),
+            ]);
+        }
+        Err(_) => return Err(()),
+    };
+    let mut head = [0u8; 256];
+    let n = file.read(&mut head).map_err(|_| ())?;
+    let slice = &head[..n];
+    if !slice.starts_with(b"#!") {
+        return Err(());
+    }
+    let line_end = slice
+        .iter()
+        .position(|&b| b == b'\n')
+        .unwrap_or(slice.len());
+    let shebang = std::str::from_utf8(&slice[2..line_end])
+        .map_err(|_| ())?
+        .trim();
+    let mut parts = shebang.split_ascii_whitespace();
+    let first = parts.next().ok_or(())?;
+    let first_name = Path::new(first)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    if first_name.starts_with("python") {
+        return Ok(vec![
+            first.to_string(),
+            "-m".to_string(),
+            "brigade".to_string(),
+        ]);
+    }
+    if first_name == "env" {
+        let mut out = vec![first.to_string()];
+        for tok in parts {
+            if tok == "-S" {
+                out.push(tok.to_string());
+                continue;
+            }
+            let name = Path::new(tok)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("");
+            if name.starts_with("python") {
+                out.push(tok.to_string());
+                out.push("-m".to_string());
+                out.push("brigade".to_string());
+                return Ok(out);
+            }
+            return Err(());
+        }
+    }
+    Err(())
+}
+
 fn render_unit(target: &Path, pack_id: &str) -> Result<String, ()> {
     let profile = profile_for(pack_id)?;
     let target_abs = target.canonicalize().map_err(|_| ())?;
@@ -2119,8 +2272,8 @@ fn render_unit(target: &Path, pack_id: &str) -> Result<String, ()> {
     let runtime = load_runtime_summary(&runtime_path, profile.runtime_schema, false)?;
     let bind = instance.get("bind").and_then(Value::as_str).ok_or(())?;
 
-    let mut argv = vec![
-        runtime.bin_brigade.to_string_lossy().into_owned(),
+    let mut argv = resolve_python_serve_prefix(&runtime.bin_brigade)?;
+    argv.extend([
         "hub".to_string(),
         "connector".to_string(),
         "serve".to_string(),
@@ -2130,7 +2283,7 @@ fn render_unit(target: &Path, pack_id: &str) -> Result<String, ()> {
         target_abs.to_string_lossy().into_owned(),
         "--bind".to_string(),
         bind.to_string(),
-    ];
+    ]);
     for (flag, key) in [
         ("--allow-host", "allowed_hosts"),
         ("--allow-origin", "allowed_origins"),
@@ -2181,14 +2334,6 @@ fn run_install_service(
     let rendered = render_unit(target, profile.id)?;
     if !args.apply {
         return Ok(CommandOutcome::ok(rendered));
-    }
-    // Refuse writing a systemd unit whose ExecStart points at this Rust CLI
-    // binary while `hub connector serve` is NotPorted (exit 3).
-    let (_, runtime) = load_instance_config(target, profile.id)?;
-    if let Ok(exe) = std::env::current_exe() {
-        if same_location(&runtime.bin_brigade, &exe) {
-            return Err(());
-        }
     }
     let Some(out_dir_raw) = args.out_dir.as_deref() else {
         return Err(());
@@ -2332,21 +2477,28 @@ fn check_row(name: &str, ok: bool) -> Value {
     })
 }
 
-fn has_local_markdown_cards(dir: &Path) -> bool {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return false;
+fn has_local_markdown_cards(dir: &Path) -> Result<bool, ()> {
+    let entries = match fs::read_dir(dir) {
+        Ok(e) => e,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(_) => return Err(()),
     };
-    for entry in entries.flatten() {
+    for entry in entries {
+        let entry = entry.map_err(|_| ())?;
+        let ft = entry.file_type().map_err(|_| ())?;
+        if ft.is_symlink() {
+            continue;
+        }
         let path = entry.path();
-        if path.is_dir() {
-            if has_local_markdown_cards(&path) {
-                return true;
+        if ft.is_dir() {
+            if has_local_markdown_cards(&path)? {
+                return Ok(true);
             }
-        } else if path.extension().and_then(|s| s.to_str()) == Some("md") {
-            return true;
+        } else if ft.is_file() && path.extension().and_then(|s| s.to_str()) == Some("md") {
+            return Ok(true);
         }
     }
-    false
+    Ok(false)
 }
 
 fn check_hub_identity(runtime: &RuntimeSummary) -> Result<(), String> {
@@ -2394,7 +2546,10 @@ fn run_doctor(target: &Path, pack_id: &str) -> Result<Vec<Value>, ()> {
         verify_private_directory(&runtime.state_dir).is_ok()
     } else {
         !has_symlink_component(&runtime.state_dir)
-            && runtime.state_dir.parent().is_some_and(Path::is_dir)
+            && runtime
+                .state_dir
+                .parent()
+                .is_some_and(|p| verify_safe_ancestor_directory(p).is_ok())
     };
     checks.push(check_row("state", state_ok));
 
@@ -2456,7 +2611,7 @@ fn run_doctor(target: &Path, pack_id: &str) -> Result<Vec<Value>, ()> {
             let cards_dir = runtime.workspace.join("memory").join("cards");
             checks.push(check_row(
                 "local-cards",
-                !has_local_markdown_cards(&cards_dir),
+                matches!(has_local_markdown_cards(&cards_dir), Ok(false)),
             ));
         }
     } else {

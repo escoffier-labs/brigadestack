@@ -231,7 +231,10 @@ pub fn resolve_token_path(env: &Env, raw: &str, config_path: &Path) -> Option<Pa
 }
 
 #[cfg(unix)]
-fn open_private_dir_fd(dir: &Path) -> std::io::Result<std::os::unix::io::OwnedFd> {
+fn open_dir_walk_fd(
+    dir: &Path,
+    require_final_0700: bool,
+) -> std::io::Result<std::os::unix::io::OwnedFd> {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
@@ -255,7 +258,7 @@ fn open_private_dir_fd(dir: &Path) -> std::io::Result<std::os::unix::io::OwnedFd
             }
         }
     }
-    if parts.is_empty() {
+    if require_final_0700 && parts.is_empty() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::PermissionDenied,
             "root directory is not a private directory",
@@ -290,7 +293,7 @@ fn open_private_dir_fd(dir: &Path) -> std::io::Result<std::os::unix::io::OwnedFd
             return Err(std::io::Error::last_os_error());
         }
         let mode = st.st_mode & 0o7777;
-        if last {
+        if last && require_final_0700 {
             if st.st_uid != euid || mode != 0o700 {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::PermissionDenied,
@@ -311,6 +314,11 @@ fn open_private_dir_fd(dir: &Path) -> std::io::Result<std::os::unix::io::OwnedFd
     Ok(current)
 }
 
+#[cfg(unix)]
+fn open_private_dir_fd(dir: &Path) -> std::io::Result<std::os::unix::io::OwnedFd> {
+    open_dir_walk_fd(dir, true)
+}
+
 /// Verify that `dir` is an owner-private `0700` directory with safe ancestors
 /// via an `O_NOFOLLOW | O_DIRECTORY` descriptor walk (matches `safe_state.private_directory`).
 #[cfg(unix)]
@@ -321,6 +329,23 @@ pub fn verify_private_directory(dir: &Path) -> std::io::Result<()> {
 
 #[cfg(not(unix))]
 pub fn verify_private_directory(_dir: &Path) -> std::io::Result<()> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "unsupported_on_windows",
+    ))
+}
+
+/// Verify that `dir` and all of its ancestors are safe parent directories
+/// (owned by root or `euid`, no group/world write unless root-owned sticky)
+/// via an `O_NOFOLLOW | O_DIRECTORY` descriptor walk.
+#[cfg(unix)]
+pub fn verify_safe_ancestor_directory(dir: &Path) -> std::io::Result<()> {
+    let _fd = open_dir_walk_fd(dir, false)?;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+pub fn verify_safe_ancestor_directory(_dir: &Path) -> std::io::Result<()> {
     Err(std::io::Error::new(
         std::io::ErrorKind::Unsupported,
         "unsupported_on_windows",

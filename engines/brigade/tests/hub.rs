@@ -1372,3 +1372,582 @@ fn hub_connector_loopback_probe_chunked_utf8_post_body_and_oversize() {
     );
     h2.join().unwrap();
 }
+
+#[cfg(unix)]
+#[test]
+fn hub_connector_pass2_fleet_strict_duet_dot_isolation_and_planned_token_checks() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    let target = root.join("target");
+    let home = root.join("home");
+    let rt_dir = root.join("rt");
+    mkdir_private(&target);
+    mkdir_private(&home);
+    mkdir_private(&rt_dir);
+
+    let msg_tok = rt_dir.join("msg.token");
+    write_private(
+        &msg_tok,
+        "msg_token_pass2_unique_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    );
+    let planned_listener = rt_dir.join("planned-listener.token");
+    let state_dir = rt_dir.join("state");
+    mkdir_private(&state_dir);
+
+    let make_cloud_rt = |deny: Value, token_file: &Path| {
+        json!({
+            "schema": "brigade.cloud-agent.runtime.v1",
+            "auth": {"mode": "token", "token_file": token_file.to_str().unwrap()},
+            "paths": {
+                "state_dir": state_dir.to_str().unwrap(),
+                "workspace": target.to_str().unwrap(),
+                "bin": {"brigade": "/usr/local/bin/brigade", "git": "/usr/bin/git", "gh": "/usr/bin/gh"}
+            },
+            "hub": {
+                "principal": "agent:cloud-agent",
+                "node_id": "11111111-1111-4111-8111-111111111111",
+                "message_token_file": msg_tok.to_str().unwrap(),
+                "poll_seconds": 30,
+                "recipients": {}
+            },
+            "tool_grants": {
+                "classes": ["read", "messaging"],
+                "deny": deny
+            }
+        })
+    };
+
+    // Finding #6: cloud-agent rejects "message_status" in tool_grants.deny, accepts "message_send"
+    let bad_deny_rt = rt_dir.join("bad-deny.json");
+    write_private(
+        &bad_deny_rt,
+        &serde_json::to_string_pretty(&make_cloud_rt(json!(["message_status"]), &planned_listener))
+            .unwrap(),
+    );
+    let env_clean = [("BRIGADE_HOME", home.to_str().unwrap())];
+    let bad_deny = brigade_with_env(
+        &[
+            "hub",
+            "connector",
+            "setup",
+            "--id",
+            "cloud-agent",
+            "--target",
+            target.to_str().unwrap(),
+            "--bind",
+            "127.0.0.1:8783",
+            "--runtime-path",
+            bad_deny_rt.to_str().unwrap(),
+        ],
+        &env_clean,
+    );
+    assert_eq!(
+        bad_deny.status.code(),
+        Some(2),
+        "message_status must be rejected in cloud-agent tool_grants.deny"
+    );
+
+    let ok_rt = rt_dir.join("ok-cloud.json");
+    write_private(
+        &ok_rt,
+        &serde_json::to_string_pretty(&make_cloud_rt(json!(["message_send"]), &planned_listener))
+            .unwrap(),
+    );
+    let ok_preview = brigade_with_env(
+        &[
+            "hub",
+            "connector",
+            "setup",
+            "--id",
+            "cloud-agent",
+            "--target",
+            target.to_str().unwrap(),
+            "--bind",
+            "127.0.0.1:8783",
+            "--runtime-path",
+            ok_rt.to_str().unwrap(),
+        ],
+        &env_clean,
+    );
+    assert!(ok_preview.status.success(), "{}", stderr(&ok_preview));
+
+    // Finding #1: all 3 fleet env vars set + malformed fleet.toml must still fail closed
+    write_private(&home.join("fleet.toml"), "[fleet\nbroken = true\n");
+    let env_all_three = [
+        ("BRIGADE_HOME", home.to_str().unwrap()),
+        ("BRIGADE_FLEET_HUB_URL", "http://127.0.0.1:1"),
+        (
+            "BRIGADE_FLEET_TOKEN",
+            "admin_tok_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        ),
+        (
+            "BRIGADE_FLEET_NODE_TOKEN",
+            "node_tok_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        ),
+    ];
+    let bad_toml = brigade_with_env(
+        &[
+            "hub",
+            "connector",
+            "setup",
+            "--id",
+            "cloud-agent",
+            "--target",
+            target.to_str().unwrap(),
+            "--bind",
+            "127.0.0.1:8783",
+            "--runtime-path",
+            ok_rt.to_str().unwrap(),
+        ],
+        &env_all_three,
+    );
+    assert_eq!(
+        bad_toml.status.code(),
+        Some(2),
+        "malformed fleet.toml must fail closed even when all 3 fleet env vars are set"
+    );
+
+    // Relative BRIGADE_HOME with all 3 fleet env vars set must also fail closed
+    let env_rel_home = [
+        ("BRIGADE_HOME", "relative/brigade-home"),
+        ("BRIGADE_FLEET_HUB_URL", "http://127.0.0.1:1"),
+        (
+            "BRIGADE_FLEET_TOKEN",
+            "admin_tok_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        ),
+        (
+            "BRIGADE_FLEET_NODE_TOKEN",
+            "node_tok_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        ),
+    ];
+    let rel_home = brigade_with_env(
+        &[
+            "hub",
+            "connector",
+            "setup",
+            "--id",
+            "cloud-agent",
+            "--target",
+            target.to_str().unwrap(),
+            "--bind",
+            "127.0.0.1:8783",
+            "--runtime-path",
+            ok_rt.to_str().unwrap(),
+        ],
+        &env_rel_home,
+    );
+    assert_eq!(
+        rel_home.status.code(),
+        Some(2),
+        "relative BRIGADE_HOME must fail closed even when all 3 fleet env vars are set"
+    );
+
+    // Finding #4a: dangling fleet token symlink pointing at not-yet-created planned listener path
+    let dangling_link = home.join("dangling-node.token");
+    symlink(&planned_listener, &dangling_link).unwrap();
+    write_private(
+        &home.join("fleet.toml"),
+        &format!(
+            "[fleet]\nnode_token_file = \"{}\"\n",
+            dangling_link.to_str().unwrap()
+        ),
+    );
+    let dangling_collision = brigade_with_env(
+        &[
+            "hub",
+            "connector",
+            "setup",
+            "--id",
+            "cloud-agent",
+            "--target",
+            target.to_str().unwrap(),
+            "--bind",
+            "127.0.0.1:8783",
+            "--runtime-path",
+            ok_rt.to_str().unwrap(),
+        ],
+        &env_clean,
+    );
+    assert_eq!(
+        dangling_collision.status.code(),
+        Some(2),
+        "dangling fleet token symlink to planned listener path must be rejected in dry-run"
+    );
+    let _ = fs::remove_file(home.join("fleet.toml"));
+
+    // Finding #4b: non-NotFound symlink_metadata error (EACCES) on planned token_file fails closed
+    let locked_dir = root.join("locked-dir");
+    mkdir_private(&locked_dir);
+    let unreadable_tok = locked_dir.join("listener.token");
+    fs::set_permissions(&locked_dir, fs::Permissions::from_mode(0o000)).unwrap();
+    let eacces_rt = rt_dir.join("eacces.json");
+    write_private(
+        &eacces_rt,
+        &serde_json::to_string_pretty(&make_cloud_rt(json!([]), &unreadable_tok)).unwrap(),
+    );
+    let eacces_res = brigade_with_env(
+        &[
+            "hub",
+            "connector",
+            "setup",
+            "--id",
+            "cloud-agent",
+            "--target",
+            target.to_str().unwrap(),
+            "--bind",
+            "127.0.0.1:8783",
+            "--runtime-path",
+            eacces_rt.to_str().unwrap(),
+        ],
+        &env_clean,
+    );
+    fs::set_permissions(&locked_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(
+        eacces_res.status.code(),
+        Some(2),
+        "EACCES on planned token_file must fail closed instead of treating as missing"
+    );
+
+    // Finding #2: dispatch-enabled duet sharing paths.fleet_config with dot must fail isolation
+    let shared_fleet_cfg = rt_dir.join("shared-fleet.toml");
+    write_private(&shared_fleet_cfg, "[fleet]\n");
+    let dot_msg = rt_dir.join("dot-msg.token");
+    let duet_msg = rt_dir.join("duet-msg.token");
+    write_private(
+        &dot_msg,
+        "dot_msg_token_unique_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    );
+    write_private(
+        &duet_msg,
+        "duet_msg_token_unique_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    );
+    let dot_state = rt_dir.join("dot-state");
+    let duet_state = rt_dir.join("duet-state");
+    mkdir_private(&dot_state);
+    mkdir_private(&duet_state);
+
+    let dot_rt = rt_dir.join("dot.json");
+    write_private(
+        &dot_rt,
+        &serde_json::to_string_pretty(&json!({
+            "schema": "brigade.dot.runtime.v1",
+            "dispatch_enabled": true,
+            "events_enabled": false,
+            "messaging_enabled": true,
+            "digest_pr_repo": "escoffier-labs/brigadestack",
+            "callback_hosts": ["dot.example.test"],
+            "owner_authorization": {"version": "1", "text": "approved"},
+            "auth": {
+                "team_domain": "dot.cloudflareaccess.com",
+                "issuer": "https://dot.cloudflareaccess.com",
+                "audience": "a".repeat(64),
+                "resource": "https://dot.example.test/mcp",
+                "approved_email": "dot@example.test"
+            },
+            "paths": {
+                "state_dir": dot_state.to_str().unwrap(),
+                "workspace": target.to_str().unwrap(),
+                "fleet_config": shared_fleet_cfg.to_str().unwrap(),
+                "bin": {
+                    "t3_fleet": "/usr/local/bin/t3-fleet",
+                    "brigade": "/usr/local/bin/brigade",
+                    "git": "/usr/bin/git",
+                    "gh": "/usr/bin/gh"
+                }
+            },
+            "hub": {
+                "principal": "agent:dot",
+                "node_id": "22222222-2222-4222-8222-222222222222",
+                "message_token_file": dot_msg.to_str().unwrap(),
+                "poll_seconds": 30,
+                "recipients": {}
+            }
+        }))
+        .unwrap(),
+    );
+    let dot_setup = brigade_with_env(
+        &[
+            "hub",
+            "connector",
+            "setup",
+            "--id",
+            "dot",
+            "--target",
+            target.to_str().unwrap(),
+            "--bind",
+            "127.0.0.1:8779",
+            "--runtime-path",
+            dot_rt.to_str().unwrap(),
+            "--apply",
+        ],
+        &env_clean,
+    );
+    assert!(dot_setup.status.success(), "{}", stderr(&dot_setup));
+
+    let duet_rt = rt_dir.join("duet.json");
+    write_private(
+        &duet_rt,
+        &serde_json::to_string_pretty(&json!({
+            "schema": "brigade.duet.runtime.v1",
+            "messaging_enabled": true,
+            "digest_pr_repo": "escoffier-labs/brigadestack",
+            "dispatch_enabled": true,
+            "owner_authorization": {"version": "1", "text": "approved"},
+            "auth": {
+                "team_domain": "duet.cloudflareaccess.com",
+                "issuer": "https://duet.cloudflareaccess.com",
+                "audience": "b".repeat(64),
+                "resource": "https://duet.example.test/mcp",
+                "approved_email": "duet@example.test"
+            },
+            "paths": {
+                "state_dir": duet_state.to_str().unwrap(),
+                "workspace": target.to_str().unwrap(),
+                "fleet_config": shared_fleet_cfg.to_str().unwrap(),
+                "bin": {
+                    "t3_fleet": "/usr/local/bin/t3-fleet",
+                    "brigade": "/usr/local/bin/brigade",
+                    "git": "/usr/bin/git",
+                    "gh": "/usr/bin/gh"
+                }
+            },
+            "hub": {
+                "principal": "agent:duet",
+                "node_id": "33333333-3333-4333-8333-333333333333",
+                "message_token_file": duet_msg.to_str().unwrap(),
+                "poll_seconds": 30,
+                "recipients": {}
+            }
+        }))
+        .unwrap(),
+    );
+    let duet_shared = brigade_with_env(
+        &[
+            "hub",
+            "connector",
+            "setup",
+            "--id",
+            "duet",
+            "--target",
+            target.to_str().unwrap(),
+            "--bind",
+            "127.0.0.1:8780",
+            "--runtime-path",
+            duet_rt.to_str().unwrap(),
+        ],
+        &env_clean,
+    );
+    assert_eq!(
+        duet_shared.status.code(),
+        Some(2),
+        "dispatch-enabled duet sharing paths.fleet_config with dot must be rejected"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn hub_connector_pass2_install_service_binary_wrapper_and_doctor_cards_ancestors() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    let target = root.join("target");
+    let home = root.join("home");
+    let rt_dir = root.join("rt");
+    let bin_dir = root.join("bin");
+    mkdir_private(&target);
+    mkdir_private(&home);
+    mkdir_private(&rt_dir);
+    mkdir_private(&bin_dir);
+
+    let msg_tok = rt_dir.join("msg.token");
+    write_private(
+        &msg_tok,
+        "msg_token_pass2_svc_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    );
+    let listener_tok = rt_dir.join("listener.token");
+    write_private(
+        &listener_tok,
+        "listener_tok_pass2_svc_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    );
+    let unsafe_parent = root.join("unsafe-parent");
+    fs::create_dir_all(&unsafe_parent).unwrap();
+    fs::set_permissions(&unsafe_parent, fs::Permissions::from_mode(0o777)).unwrap();
+    let absent_state = unsafe_parent.join("state-not-yet-created");
+
+    let copied_bin = bin_dir.join("brigade-copy");
+    fs::copy(env!("CARGO_BIN_EXE_brigade"), &copied_bin).unwrap();
+    let sh_wrapper = bin_dir.join("brigade-wrap");
+    fs::write(
+        &sh_wrapper,
+        "#!/bin/sh\nexec /usr/local/bin/brigade \"$@\"\n",
+    )
+    .unwrap();
+    fs::set_permissions(&sh_wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+    let py_script = bin_dir.join("brigade-py");
+    fs::write(&py_script, "#!/opt/venv/bin/python3\nimport sys\n").unwrap();
+    fs::set_permissions(&py_script, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let rt_path = rt_dir.join("cloud.json");
+    let write_rt = |bin_brigade: &Path| {
+        write_private(
+            &rt_path,
+            &serde_json::to_string_pretty(&json!({
+                "schema": "brigade.cloud-agent.runtime.v1",
+                "auth": {"mode": "token", "token_file": listener_tok.to_str().unwrap()},
+                "paths": {
+                    "state_dir": absent_state.to_str().unwrap(),
+                    "workspace": target.to_str().unwrap(),
+                    "bin": {
+                        "brigade": bin_brigade.to_str().unwrap(),
+                        "git": "/usr/bin/git",
+                        "gh": "/usr/bin/gh"
+                    }
+                },
+                "hub": {
+                    "principal": "agent:cloud-agent",
+                    "node_id": "44444444-4444-4444-8444-444444444444",
+                    "message_token_file": msg_tok.to_str().unwrap(),
+                    "poll_seconds": 30,
+                    "recipients": {}
+                }
+            }))
+            .unwrap(),
+        );
+    };
+
+    let env = [("BRIGADE_HOME", home.to_str().unwrap())];
+    write_rt(&copied_bin);
+    let setup = brigade_with_env(
+        &[
+            "hub",
+            "connector",
+            "setup",
+            "--id",
+            "cloud-agent",
+            "--target",
+            target.to_str().unwrap(),
+            "--bind",
+            "127.0.0.1:8783",
+            "--runtime-path",
+            rt_path.to_str().unwrap(),
+            "--apply",
+        ],
+        &env,
+    );
+    assert!(setup.status.success(), "{}", stderr(&setup));
+
+    // Finding #3a: copied Rust ELF binary refused in both preview and --apply
+    let svc_copy = brigade_with_env(
+        &[
+            "hub",
+            "connector",
+            "install-service",
+            "--id",
+            "cloud-agent",
+            "--target",
+            target.to_str().unwrap(),
+        ],
+        &env,
+    );
+    assert_eq!(
+        svc_copy.status.code(),
+        Some(2),
+        "copied Rust binary must be refused by install-service"
+    );
+
+    // Finding #3b: shell wrapper refused
+    write_rt(&sh_wrapper);
+    let svc_wrap = brigade_with_env(
+        &[
+            "hub",
+            "connector",
+            "install-service",
+            "--id",
+            "cloud-agent",
+            "--target",
+            target.to_str().unwrap(),
+        ],
+        &env,
+    );
+    assert_eq!(
+        svc_wrap.status.code(),
+        Some(2),
+        "non-Python shell wrapper must be refused by install-service"
+    );
+
+    // Finding #3c: Python console script emits `<python> -m brigade hub connector serve ...`
+    write_rt(&py_script);
+    let svc_py = brigade_with_env(
+        &[
+            "hub",
+            "connector",
+            "install-service",
+            "--id",
+            "cloud-agent",
+            "--target",
+            target.to_str().unwrap(),
+        ],
+        &env,
+    );
+    assert!(svc_py.status.success(), "{}", stderr(&svc_py));
+    assert!(
+        stdout(&svc_py).contains("ExecStart=/opt/venv/bin/python3 -m brigade hub connector serve"),
+        "expected python module_argv ExecStart, got:\n{}",
+        stdout(&svc_py)
+    );
+
+    // Finding #7 + #5a: absent state_dir under 0777 parent fails `state`,
+    // and unreadable memory/cards fails `local-cards`
+    let cards_dir = target.join("memory").join("cards");
+    fs::create_dir_all(&cards_dir).unwrap();
+    fs::set_permissions(&cards_dir, fs::Permissions::from_mode(0o000)).unwrap();
+    let doc1 = brigade_with_env(
+        &[
+            "hub",
+            "connector",
+            "doctor",
+            "--id",
+            "cloud-agent",
+            "--target",
+            target.to_str().unwrap(),
+        ],
+        &env,
+    );
+    fs::set_permissions(&cards_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(doc1.status.code(), Some(1));
+    let rows1: Vec<Value> = serde_json::from_str(&stdout(&doc1)).unwrap();
+    let state_row = rows1.iter().find(|r| r["check"] == "state").unwrap();
+    assert_eq!(
+        state_row["status"], "fail",
+        "absent state_dir under 0777 parent must fail state check"
+    );
+    let cards_row = rows1.iter().find(|r| r["check"] == "local-cards").unwrap();
+    assert_eq!(
+        cards_row["status"], "fail",
+        "unreadable memory/cards must fail closed"
+    );
+
+    // Finding #5b: symlink cycle inside memory/cards does not hang and reports ok
+    symlink(&cards_dir, cards_dir.join("self-loop")).unwrap();
+    fs::set_permissions(&unsafe_parent, fs::Permissions::from_mode(0o700)).unwrap();
+    let doc2 = brigade_with_env(
+        &[
+            "hub",
+            "connector",
+            "doctor",
+            "--id",
+            "cloud-agent",
+            "--target",
+            target.to_str().unwrap(),
+        ],
+        &env,
+    );
+    let rows2: Vec<Value> = serde_json::from_str(&stdout(&doc2)).unwrap();
+    let state_row2 = rows2.iter().find(|r| r["check"] == "state").unwrap();
+    assert_eq!(state_row2["status"], "ok");
+    let cards_row2 = rows2.iter().find(|r| r["check"] == "local-cards").unwrap();
+    assert_eq!(cards_row2["status"], "ok");
+}

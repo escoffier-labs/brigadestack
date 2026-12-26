@@ -198,9 +198,10 @@ back silently.
   duplicate-key rejection, closed runtime schemas, and active/retired/fleet
   credential isolation. Remaining differences from Python:
   - `hub connector serve` remains `NotPorted` (exit 3) pending the Rust MCP
-    listener stack; `install-service --apply` refuses writing a systemd unit
-    when `paths.bin.brigade` resolves to the running Rust `brigade` binary so
-    units do not crash-loop on exit 3.
+    listener stack; `install-service` emits Python `module_argv`
+    (`<python> -m brigade hub connector serve ...`, matching `lifecycle.py`)
+    and refuses native binaries (including copies of the Rust CLI) or
+    non-Python shell wrappers so units never crash-loop on exit 3.
   - `hub connector doctor` reports the Python `dependency` check and `dot`'s
     `t3-fleet` check explicitly as `"status": "skipped"` (with reason) rather
     than silently omitting them.
