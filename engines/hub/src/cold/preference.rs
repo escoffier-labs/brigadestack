@@ -220,7 +220,7 @@ pub fn parse_put_body(body: &[u8]) -> Result<[Option<String>; 7], String> {
         return Err("body must be a JSON object or array".to_string());
     }
     let target = match parsed.as_object() {
-        Some(entries) => match entries.iter().find(|(k, _)| k == "preference") {
+        Some(entries) => match entries.iter().rfind(|(k, _)| k == "preference") {
             Some((_, v)) => v,
             None => &parsed,
         },
@@ -268,7 +268,7 @@ fn parse_preference(raw: &PyValue) -> Result<[Option<String>; 7], String> {
     }
     let mut out: [Option<String>; 7] = Default::default();
     for (i, field) in ALLOWED_FIELDS.iter().enumerate() {
-        let Some((_, value)) = normalized.iter().find(|(k, _)| k == field) else {
+        let Some((_, value)) = normalized.iter().rfind(|(k, _)| k == field) else {
             continue;
         };
         if matches!(value, PyValue::Null) {
@@ -371,5 +371,11 @@ mod tests {
             parse_put_body(br#"{"preference":null}"#).unwrap(),
             [None, None, None, None, None, None, None]
         );
+        let dup = parse_put_body(br#"{"impl":"seat-a","impl":"seat-b"}"#).unwrap();
+        assert_eq!(dup[0].as_deref(), Some("seat-b"));
+        let dup_outer =
+            parse_put_body(br#"{"preference":{"impl":"seat-a"},"preference":{"impl":"seat-c"}}"#)
+                .unwrap();
+        assert_eq!(dup_outer[0].as_deref(), Some("seat-c"));
     }
 }

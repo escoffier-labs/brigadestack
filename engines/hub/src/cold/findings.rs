@@ -438,8 +438,15 @@ fn load_or_create_key(_tx: &dyn WriteTx) -> Result<[u8; 32], FindingError> {
     ))
 }
 
+fn last_get<'a>(raw: &'a PyValue, name: &str) -> Option<&'a PyValue> {
+    raw.as_object()?
+        .iter()
+        .rfind(|(k, _)| k == name)
+        .map(|(_, v)| v)
+}
+
 fn require_text(raw: &PyValue, name: &str, limit: usize) -> Result<String, FindingError> {
-    let Some(s) = raw.get(name).and_then(PyValue::as_str) else {
+    let Some(s) = last_get(raw, name).and_then(PyValue::as_str) else {
         return Err(FindingError::invalid(format!("invalid {name}")));
     };
     let trimmed = wire::py_trim(s);
@@ -685,7 +692,7 @@ impl FindingsCommand {
             return Err(FindingError::invalid("request must be an object"));
         }
         let now = wire::epoch(self.clock.as_deref());
-        let action = self.raw.get("action").and_then(PyValue::as_str);
+        let action = last_get(&self.raw, "action").and_then(PyValue::as_str);
         if !matches!(action, Some("observe" | "reported" | "resolve" | "grant")) {
             return Err(FindingError::invalid("unknown findings action"));
         }
@@ -701,7 +708,7 @@ impl FindingsCommand {
                 ));
             }
             let principal = require_text(&self.raw, "principal_id", 128)?;
-            let Some(enabled) = self.raw.get("enabled").and_then(PyValue::as_bool) else {
+            let Some(enabled) = last_get(&self.raw, "enabled").and_then(PyValue::as_bool) else {
                 return Err(FindingError::invalid("enabled must be boolean"));
             };
             if classify_principal(tx, &principal)
@@ -873,7 +880,7 @@ impl FindingsCommand {
                 ));
             }
             let supplied = require_text(&self.raw, "reservation_id", 128)?;
-            let supplied_gen = match self.raw.get("generation") {
+            let supplied_gen = match last_get(&self.raw, "generation") {
                 Some(PyValue::Int(n)) => Some(*n),
                 Some(PyValue::UInt(n)) => i64::try_from(*n).ok(),
                 _ => None,
@@ -1030,5 +1037,10 @@ mod tests {
         );
         assert!(canonical_key("job", "ftp://example.com/x").is_err());
         assert!(canonical_key("job", "https://user:pass@example.com/x").is_err());
+        let dup = parse_json(r#"{"action":"observe","action":"resolve"}"#).unwrap();
+        assert_eq!(
+            last_get(&dup, "action").and_then(PyValue::as_str),
+            Some("resolve")
+        );
     }
 }
