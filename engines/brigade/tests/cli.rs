@@ -74,10 +74,13 @@ fn unported_verbs_fail_and_say_so() {
 fn unported_subcommands_under_partially_ported_verbs_exit_3() {
     let cases: &[(&[&str], &str)] = &[
         (
-            &["work", "verify", "plan", "--target", "."],
-            "work verify plan",
+            &["work", "verify", "future-subcmd", "--target", "."],
+            "work verify future-subcmd",
         ),
-        (&["work", "closeout", "--target", "."], "work closeout"),
+        (
+            &["work", "future-work-subcmd", "--target", "."],
+            "work future-work-subcmd",
+        ),
         (&["work", "done", "t1"], "work done"),
         (&["outcome", "reconcile"], "outcome reconcile"),
         (&["receipts", "tail"], "receipts tail"),

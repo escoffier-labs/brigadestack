@@ -20,7 +20,7 @@ Verbs: `init`, `doctor`, `status`, `version`, `operator`, `receipts`,
 | `doctor` | Read-only target checks (`--target`/`-t`, `--full`, `--json`, `--harness generic`); see [Doctor checks](#doctor-checks) | `--cwd`, `--operator`, `--agent`, `--harness openclaw\|hermes\|codex` |
 | `status` | Read-only workspace and station health summary (`--target`/`-t`, `--json`) | — |
 | `receipts` | `verify` (`--target`/`-t`, `--json`), `export evidence` (`--target`/`-t`, `--out`, `--limit`, `--new-only`, `--import`, `--json`) | `receipts verify --commit`, `receipts verify --strict-approvals`, `receipts export evidence --fleet`, and other `receipts` subcommands (`list`, `show`, `tail`, `prune`, `sign`, ...) |
-| `work` | `start` (`[TITLE...]`, `--target`/`-t`, `--force`), `note` (`TEXT...`, `--target`/`-t`), `end` (`--target`/`-t`, `--note`, `--handoff`, `--handoff-inbox`), `show` (`SESSION`, `--target`/`-t`), `list` (`--target`/`-t`, `--limit`), `latest` (`--target`/`-t`), `recap` (`--target`/`-t`, `--limit`, `--since`), `tasks`, `task add` (text, `--from-next`, `--type`, `--priority`, `--acceptance`, `--template`, `--deps`, `--symbol`, `--file`, `--seat-class`, `--spend-by`, `--graph`, `--dry-run`, `--json`), `task done` (`--force`, `--json`), `task edge remove` (`--id`, `--type`, `--source`, `--edge-target`, `--json`), `ready` (without `--campaign`/`--parallel-safe`), `next`, `claim`, `release`, `reassign`, `brief`, `mode` (`show`, `set`), `rails` (`show`, `on`, `off`, `check`), `status`, `resume`, `hooks` (`install`, `update`, `status`, `uninstall`), `hook-run` / `brigade-hook` (all 9 managed Claude hook events: `SessionStart`, `PostModelSwitch`, `UserPromptSubmit`, `PreToolUse`, `PostToolUse`, `PostToolUseFailure`, `PreCompact`, `Stop`, `SessionEnd`), `verify required`, `verify run` (direct `--command` / `--argv-json`, `--manifest`, reuse, identity/patch, `summary.md`, `digests`/signing, prune/archive), `verify runs`, `verify show`, `verify ci`, `verify push-check`, `verify push-gate` (`run`, `install`, `status`, `uninstall`, `report`, `prune`) | `work task add --from-issue`, `work task plan`, other `work task` / `work task edge` subcommands, `work verify run` optional flags (`--code-graph-timeout`, `--capture`, `--capture-kind`), `work verify plan`, `work closeout`, other `work` subcommands (`doctor`, `run`, `loop`, ...), and unported flags |
+| `work` | `start` (`[TITLE...]`, `--target`/`-t`, `--force`), `note` (`TEXT...`, `--target`/`-t`), `end` (`--target`/`-t`, `--note`, `--handoff`, `--handoff-inbox`), `show` (`SESSION`, `--target`/`-t`), `list` (`--target`/`-t`, `--limit`), `latest` (`--target`/`-t`), `recap` (`--target`/`-t`, `--limit`, `--since`), `tasks`, `task add` (text, `--from-next`, `--type`, `--priority`, `--acceptance`, `--template`, `--deps`, `--symbol`, `--file`, `--seat-class`, `--spend-by`, `--graph`, `--dry-run`, `--json`), `task done` (`--force`, `--json`), `task edge remove` (`--id`, `--type`, `--source`, `--edge-target`, `--json`), `ready` (without `--campaign`/`--parallel-safe`), `next`, `claim`, `release`, `reassign`, `brief`, `mode` (`show`, `set`), `rails` (`show`, `on`, `off`, `check`), `status`, `resume`, `hooks` (`install`, `update`, `status`, `uninstall`), `hook-run` / `brigade-hook` (all 9 managed Claude hook events: `SessionStart`, `PostModelSwitch`, `UserPromptSubmit`, `PreToolUse`, `PostToolUse`, `PostToolUseFailure`, `PreCompact`, `Stop`, `SessionEnd`), `verify required`, `verify plan` (`--target`/`-t`, `--command`, `--manifest`, `--file`, `--json`), `verify run` (direct `--command` / `--argv-json`, `--manifest`, `--code-graph-timeout`, `--capture`, `--capture-kind`, `capture_before_retry`, reuse, identity/patch, `summary.md`, `digests`/signing, prune/archive), `verify runs`, `verify show`, `verify ci`, `verify push-check`, `verify push-gate` (`run`, `install`, `status`, `uninstall`, `report`, `prune`), `closeout` (`[SESSION_ID|latest]`, `--target`/`-t`, `--json`) | `work task add --from-issue`, `work task plan`, other `work task` / `work task edge` subcommands, other `work` subcommands (`doctor`, `run`, `loop`, ...), and unported flags |
 | `outcome` | `list`, `status`, `doctor` (receipt digests, completed ledger integrity, status projection drift), `capture` (`ARTIFACT_ID`, `--kind`, `--task-id`, `--run-id`, `--run-receipt`, `--target`/`-t`, `--json`), `score` (`[ARTIFACT_ID]`, `--target`/`-t`, `--json`) | `outcome capture auto` and remaining `outcome` subcommands (`record`, `reconcile`, `repair`, ...) |
 | `memory` | `search` (local BM25 + search-log when `[hub] mode = "off"`, including `--include-archived` which always searches locally), `recall`, `status`, `lint`, `topology`, `inventory`, `review` (all read-only diagnostics) | Hub-mode search (`[hub]` mode `read`/`sync` without `--include-archived`), `--repair-citations`, and mutating/care/vault/proposals/hub/archive subcommands |
 | `handoff` | `list`, `show`, `draft` (including `--guard` / `--guard-policy`), `lint` (`[PATHS...]`, `--target`/`-t`, `--workspace`, `--json`, `--strict`, `--content-guard` / `--guard-policy`, including prompt-injection heuristics and `brigade-guard` egress scanning), `runs`, `run-show`, `doctor`, `issues` | `handoff draft --causal-parent`, mutating `handoff sources init`, `handoff archive`, `handoff ingest`, and other unported subcommands/flags |
@@ -204,8 +204,11 @@ back silently.
   `verify_archive_enabled`, `verify_archive_dir`, integrity checks, append-only
   `index.jsonl`, symlink and overlap safety). `run`, `runs` and `show` refuse
   a `.brigade/work/verify-runs` that is a symbolic link, which Python follows.
-  Optional run features
-  (`--code-graph-timeout`, `--capture`, `--capture-kind`) exit 3 (`NotPorted`).
+  `--code-graph-timeout`, `--capture` (including `--capture auto` with
+  session-observed skill resolution and `brigade-work` fallback),
+  `--capture-kind` (`skill`|`card`), `capture_before_retry` (`warn`|`block`|`off`),
+  `producer_work_session_id` / `outcome_capture` receipt stamping, outcome
+  ledger writes, and scoreability notices are ported.
   Remaining receipt/lifecycle differences from Python:
   - Manifest `verification_contract` declarations are checked only for object
     shape and consequential presence; full contract validation, `budget_use`,
@@ -404,8 +407,14 @@ back silently.
 - `work resume` and `work status` read `.brigade/dogfood.toml` with the
   `toml` crate and the pre-TOML fallback Python keeps. Values that only
   `ast.literal_eval` accepts beyond scalars, lists and tuples stay text.
-- `work verify plan` and `work closeout` remain `NotPorted` (exit 3) because
-  they depend on Python graph/session plumbing.
+- `work verify plan` and `work closeout` are ported. `work verify plan` runs
+  advisory `brigade-code-graph affected` ranking when the binary and index are
+  present (degrading cleanly when absent) and validates `--command` / `--manifest`
+  inputs. `work closeout` delegates receipt eligibility to
+  `brigade-verify-engine::evaluate_closeout`, reuses `work_verify_ci::closeout_evidence`,
+  and writes `.brigade/work/closeouts/<closeout_id>/closeout.{json,md}`; scanner
+  sweep, code-review run, and handoff-draft rollups in closeout remain lightweight
+  until those subsystems are ported.
 - `node` does not read or print `center_url`/`center_url_status`; the fleet
   client ignores `center_url` on load by design until its validation is ported.
 

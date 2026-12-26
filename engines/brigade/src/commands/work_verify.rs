@@ -33,6 +33,10 @@ use crate::commands::work_verify_push_gate::{
 use crate::commands::work_verify_run::{WorkVerifyRunArgs, run_verify_run};
 use crate::commands::{expand_user, json_pretty, not_ported_subcommand, short_text};
 
+#[path = "work_verify_plan.rs"]
+mod plan;
+use plan::{WorkVerifyPlanArgs, run_plan};
+
 const MAX_HINT_CHARS: usize = 4000;
 const VERIFY_SHOW_SUMMARY_LIMIT: usize = 140;
 const DEFAULT_VERIFY_ARCHIVE_DIR: &str = ".brigade/work/verify-archive";
@@ -48,6 +52,8 @@ pub struct WorkVerifyArgs {
 pub enum WorkVerifyCommand {
     /// Plan the tests required by the current diff.
     Required(WorkVerifyRequiredArgs),
+    /// Plan local verification without running commands.
+    Plan(WorkVerifyPlanArgs),
     /// Run local verification commands and write a receipt.
     Run(WorkVerifyRunArgs),
     /// List local work verification receipts.
@@ -123,6 +129,7 @@ pub struct WorkVerifyPushCheckArgs {
 pub fn dispatch(args: &WorkVerifyArgs) -> CommandOutcome {
     match &args.command {
         WorkVerifyCommand::Required(a) => run_required(a),
+        WorkVerifyCommand::Plan(a) => run_plan(a),
         WorkVerifyCommand::Run(a) => run_verify_run(a),
         WorkVerifyCommand::Runs(a) => run_runs(a),
         WorkVerifyCommand::Show(a) => run_show(a),
