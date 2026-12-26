@@ -184,7 +184,7 @@ pub(super) fn run_verify_run(args: &WorkVerifyRunArgs) -> CommandOutcome {
     if source_count == 0 && !args.blood {
         return CommandOutcome::err(
             2,
-            "error: no verification commands found; pass --command, --manifest, or --blood",
+            "error: no verification commands found; pass --command or --manifest",
         );
     }
 
