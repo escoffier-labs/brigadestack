@@ -670,4 +670,17 @@ with open(sys.argv[out_idx], "w", encoding="utf-8") as fh:
         report.reuse_reason.as_deref(),
         Some("blood_policy_disables_reuse")
     );
+
+    // Hermetic work_run must fail closed when an enabled Blood policy is active
+    // rather than mixing a sealed snapshot verdict with live-worktree Blood results.
+    let mut hermetic_req = req.clone();
+    hermetic_req.hermetic = true;
+    assert!(
+        work_run(&hermetic_req).is_err(),
+        "hermetic work_run must fail closed when Blood policy is active"
+    );
+    hermetic_req.blood_policy_mode = BloodPolicyMode::Off;
+    let off_report = work_run(&hermetic_req).expect("hermetic work_run succeeds with Blood Off");
+    assert_eq!(off_report.rc, 0);
+    assert!(off_report.blood_run.is_none());
 }
