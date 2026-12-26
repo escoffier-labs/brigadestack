@@ -24,6 +24,9 @@ Python CLI is unchanged.
 | `memory status`, `lint` | `doctor::resolve_paths`, `doctor::collect_status`, `doctor::lint`, `doctor::scan_dead_links` | `memory_doctor_cmd.status`, `memory_doctor_cmd.lint`, `memory_doctor/{paths,status,lint,parsing}.py` |
 | `memory topology`, `inventory` | `operations::topology_payload`, `operations::inventory_payload`, `operations::detect_flags` | `memory_operations.py` |
 | `memory review` | `review::review_payload`, `review::format_review_text` | `memory_review.py` |
+| `memory care` (`init`, `scan`, `status`, `doctor`, `backfill`, `plan-fixes`, `closeout`, `tend`) | `care::{init,scan,status,backfill,plan_fixes,closeout,tend}` | `memory_cmd.py`, `memory_care_{dates,frontmatter,plan,fixes,backfill,closeout,status,tend}.py` |
+| `memory compact` | `care::compact::run` | `memory_doctor/{compact,safety,git}.py` |
+| `memory anchor` | `care::anchor::run`, `care::anchor::anchor_text` | `memory_anchor_cmd.py`, `memory_proposal_v2_ops.anchor_text` |
 | `handoff doctor`, `issues` | `handoff::inspect`, `handoff::doctor_checks`, `handoff::collect_issues`, `handoff::issues_payload` | `handoff_cmd/{models,sources,inspect_ops,issue_ops}.py` |
 | Citation manifest | `citations::load_manifest` | `memory_citations` manifest validation |
 | Anchor stripping | `strip_anchors`, `is_anchor_id` | `memory_claim_blocks.py` |
@@ -107,8 +110,10 @@ Recall caps the query at 256 characters and the result at 5 matches.
 - `memory search --repair-citations`, and citation verification against git
   revisions. (`--include-archived` is ported via `search::search_with_archived`
   / `cards::discover_with_archived`.)
-- Memory care: scan, lint, decay, lifecycle, scheduling, reflect and verify
-  auto-apply.
+- Memory care external surfaces: `memory care init --with-runbooks` (Python
+  runbook publisher), `memory care schedule` / `import`, and Python-only `tend`
+  stages (`hub`, `lifecycle`, `retire`, `inbox`, `instructions`, which report
+  explicit `"status": "skipped", "residual": true` in Rust).
 - The MCP server and the hook installers.
 - `handoff ingest`, `closeout`, `archive`, `migrate`, `doctor`, `rescue`,
   worktree sweeps and near-duplicate detection at ingest.

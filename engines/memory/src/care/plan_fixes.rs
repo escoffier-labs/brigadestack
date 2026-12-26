@@ -1,0 +1,355 @@
+//! `brigade memory care plan-fixes` and fail-closed metadata auto-fixes
+//! (`memory_care_plan.py` and `memory_care_fixes.py`).
+
+use crate::care::closeout::load_json_object;
+use crate::care::dates::{
+    FRESHNESS_KEYS, derive_freshness_map, first_review_date_map, format_iso_date,
+    freshness_blocker, has_malformed_review_date_map, map_str, parse_date, today_utc_days,
+};
+use crate::care::dumps_pretty;
+use crate::care::frontmatter::{plain_frontmatter, rewrite_preserving_eol};
+use crate::care::scan::{is_read_only, path_matches, queue_path, scan_path};
+use crate::config::{MemoryCareConfig, config_or_default};
+use crate::fsio::{is_symlink, resolve, write_text_atomic};
+use crate::pytime::utc_now_iso_z;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::collections::BTreeSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+pub const PLANABLE_METADATA_FIXES: [&str; 2] = ["missing-freshness", "missing-reviewed"];
+
+#[derive(Debug, Clone)]
+pub struct PlanFixesResult {
+    pub exit_code: i32,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    digest.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn card_within_roots(target: &Path, config: &MemoryCareConfig, rel: &str) -> bool {
+    let parts: Vec<&str> = rel.split('/').collect();
+    if parts.contains(&"archive") || parts.contains(&"..") {
+        return false;
+    }
+    if path_matches(rel, &config.exclude_paths) {
+        return false;
+    }
+    if !config.include_paths.is_empty() && !path_matches(rel, &config.include_paths) {
+        return false;
+    }
+    config
+        .card_roots
+        .iter()
+        .any(|root| rel == root || rel.starts_with(&format!("{root}/")))
+        && target.join(rel).is_file()
+}
+
+fn metadata_plan_blockers(
+    target: &Path,
+    config: &MemoryCareConfig,
+    issue: &Value,
+) -> (Option<(String, String)>, Vec<String>) {
+    let issue_type = issue
+        .get("issue_type")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let rel = issue.get("file").and_then(Value::as_str).unwrap_or("");
+    if !PLANABLE_METADATA_FIXES.contains(&issue_type) {
+        return (None, vec!["not-auto-fixable".to_string()]);
+    }
+    if is_read_only(config, rel) {
+        return (None, vec!["read-only-card".to_string()]);
+    }
+    if !card_within_roots(target, config, rel) {
+        return (None, vec!["outside-card-roots".to_string()]);
+    }
+    let path = target.join(rel);
+    if is_symlink(&path) {
+        return (None, vec!["symlink-refused".to_string()]);
+    }
+    let Ok(raw_bytes) = fs::read(&path) else {
+        return (None, vec!["unreadable-card".to_string()]);
+    };
+    if raw_bytes.len() > config.max_card_bytes as usize {
+        return (None, vec!["oversized-card".to_string()]);
+    }
+    let Ok(text) = std::str::from_utf8(&raw_bytes) else {
+        return (None, vec!["invalid-utf8".to_string()]);
+    };
+    let meta = match plain_frontmatter(text) {
+        Ok(m) => m,
+        Err(reason) => return (None, vec![reason.to_string()]),
+    };
+
+    match issue_type {
+        "missing-reviewed" => {
+            if has_malformed_review_date_map(&meta) {
+                return (None, vec!["malformed-review-date".to_string()]);
+            }
+            if first_review_date_map(&meta).is_some() {
+                return (None, vec!["already-has-reviewed".to_string()]);
+            }
+            // Requires current evidence review — fail closed unless operator supplies date.
+            (None, vec!["requires-current-evidence-review".to_string()])
+        }
+        "missing-freshness" => {
+            if map_str(&meta, &FRESHNESS_KEYS)
+                .and_then(parse_date)
+                .is_some()
+            {
+                return (None, vec!["already-has-freshness".to_string()]);
+            }
+            let (fresh, source) = derive_freshness_map(&meta, config, None, true);
+            if let Some(blocker) = freshness_blocker(fresh.as_deref(), source) {
+                return (None, vec![blocker.to_string()]);
+            }
+            let fresh_val = fresh.unwrap_or_default();
+            (Some(("fresh_until".to_string(), fresh_val)), Vec::new())
+        }
+        _ => (None, vec!["not-auto-fixable".to_string()]),
+    }
+}
+
+/// Build the plan payload from a loaded `scan-latest.json` payload.
+pub fn plan_payload(target: &Path, config: &MemoryCareConfig, scan: &Value) -> Value {
+    let target = resolve(target);
+    let sp = scan_path(&target, config);
+    let qp = queue_path(&target, config);
+    let issues = scan
+        .get("issues")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+
+    let mut items: Vec<Value> = Vec::new();
+    let mut block_reasons: BTreeSet<String> = BTreeSet::new();
+    let mut blocked_count = 0usize;
+
+    for issue in &issues {
+        let issue_type = issue
+            .get("issue_type")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if !PLANABLE_METADATA_FIXES.contains(&issue_type) {
+            continue;
+        }
+        let rel = issue.get("file").and_then(Value::as_str).unwrap_or("");
+        let (planned, blockers) = metadata_plan_blockers(&target, config, issue);
+        if let Some((field, value)) = planned {
+            let path = target.join(rel);
+            let digest = fs::read(&path).map(|b| sha256_hex(&b)).unwrap_or_default();
+            items.push(json!({
+                "file": rel,
+                "issue_type": issue_type,
+                "field": field,
+                "value": value,
+                "content_sha256": digest,
+                "source_fingerprint": issue.get("source_fingerprint").cloned().unwrap_or(Value::Null),
+            }));
+        } else {
+            blocked_count += 1;
+            for b in blockers {
+                block_reasons.insert(b);
+            }
+        }
+    }
+
+    let plan_count = items.len();
+    let reasons_vec: Vec<String> = block_reasons.into_iter().collect();
+    json!({
+        "target": target.display().to_string(),
+        "scan_path": sp.display().to_string(),
+        "queue_path": qp.display().to_string(),
+        "generated_at": utc_now_iso_z(),
+        "valid": true,
+        "would_write": false,
+        "plan_count": plan_count,
+        "blocked_count": blocked_count,
+        "block_reasons": reasons_vec,
+        "items": items,
+        "suggested_next_command": if plan_count > 0 {
+            Value::String("brigade memory care plan-fixes --apply".to_string())
+        } else {
+            Value::Null
+        },
+    })
+}
+
+/// Apply all planable metadata fixes atomically with digest verification.
+pub fn apply_fixes(target: &Path, config: &MemoryCareConfig, scan: &Value) -> Value {
+    let target = resolve(target);
+    let plan = plan_payload(&target, config, scan);
+    let items = plan
+        .get("items")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let mut applied: Vec<Value> = Vec::new();
+    let mut skipped: Vec<Value> = Vec::new();
+
+    // Prepare journal directory for auditability.
+    let journal_dir: PathBuf = target.join(".brigade/memory-care/fix-journal");
+    let _ = fs::create_dir_all(&journal_dir);
+
+    for item in items {
+        let rel = item.get("file").and_then(Value::as_str).unwrap_or("");
+        let field = item.get("field").and_then(Value::as_str).unwrap_or("");
+        let value = item.get("value").and_then(Value::as_str).unwrap_or("");
+        let expected_sha = item
+            .get("content_sha256")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let path = target.join(rel);
+        let Ok(raw_bytes) = fs::read(&path) else {
+            skipped.push(json!({"file": rel, "reason": "unreadable-card"}));
+            continue;
+        };
+        if sha256_hex(&raw_bytes) != expected_sha {
+            skipped.push(json!({"file": rel, "reason": "content-changed"}));
+            continue;
+        }
+        let Ok(text) = std::str::from_utf8(&raw_bytes) else {
+            skipped.push(json!({"file": rel, "reason": "invalid-utf8"}));
+            continue;
+        };
+        let Some(updated) = rewrite_preserving_eol(text, &[(field.to_string(), value.to_string())])
+        else {
+            skipped.push(json!({"file": rel, "reason": "rewrite-refused"}));
+            continue;
+        };
+        if let Err(e) = write_text_atomic(&path, &updated) {
+            skipped.push(json!({"file": rel, "reason": format!("write-failed: {e}")}));
+            continue;
+        }
+        applied.push(json!({
+            "file": rel,
+            "field": field,
+            "value": value,
+            "applied_at": format_iso_date(today_utc_days()),
+        }));
+    }
+
+    let result = json!({
+        "target": target.display().to_string(),
+        "applied_count": applied.len(),
+        "skipped_count": skipped.len(),
+        "blocked_count": plan.get("blocked_count").and_then(Value::as_u64).unwrap_or(0),
+        "block_reasons": plan.get("block_reasons").cloned().unwrap_or_else(|| json!([])),
+        "applied": applied,
+        "skipped": skipped,
+        "generated_at": utc_now_iso_z(),
+    });
+    let _ = write_text_atomic(
+        &journal_dir.join("latest.json"),
+        &format!("{}\n", dumps_pretty(&result)),
+    );
+    result
+}
+
+pub fn plan_fixes(target: &Path, json_output: bool, apply: bool) -> PlanFixesResult {
+    let target = resolve(target);
+    if !target.is_dir() {
+        return PlanFixesResult {
+            exit_code: 2,
+            stdout: String::new(),
+            stderr: format!("error: --target is not a directory: {}\n", target.display()),
+        };
+    }
+    let config = match config_or_default(&target) {
+        Ok(c) => c,
+        Err(e) => {
+            return PlanFixesResult {
+                exit_code: 2,
+                stdout: String::new(),
+                stderr: format!("error: invalid memory-care config: {e}\n"),
+            };
+        }
+    };
+    let sp = scan_path(&target, &config);
+    let scan_val = match load_json_object(&sp) {
+        Ok(Some(v)) => v,
+        Ok(None) => {
+            return PlanFixesResult {
+                exit_code: 1,
+                stdout: String::new(),
+                stderr: format!(
+                    "error: scan output not found at {}; run `brigade memory care scan` first\n",
+                    sp.display()
+                ),
+            };
+        }
+        Err(e) => {
+            return PlanFixesResult {
+                exit_code: 1,
+                stdout: String::new(),
+                stderr: format!("error: invalid scan output at {}: {e}\n", sp.display()),
+            };
+        }
+    };
+
+    if apply {
+        let applied = apply_fixes(&target, &config, &scan_val);
+        let stdout = if json_output {
+            format!("{}\n", dumps_pretty(&applied))
+        } else {
+            format!(
+                "memory care plan-fixes --apply: applied={} skipped={} blocked={}\n",
+                applied
+                    .get("applied_count")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0),
+                applied
+                    .get("skipped_count")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0),
+                applied
+                    .get("blocked_count")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0),
+            )
+        };
+        return PlanFixesResult {
+            exit_code: 0,
+            stdout,
+            stderr: String::new(),
+        };
+    }
+
+    let plan = plan_payload(&target, &config, &scan_val);
+    let stdout = if json_output {
+        format!("{}\n", dumps_pretty(&plan))
+    } else {
+        let mut out = format!(
+            "memory care plan-fixes: planned={} blocked={}\n",
+            plan.get("plan_count").and_then(Value::as_u64).unwrap_or(0),
+            plan.get("blocked_count")
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+        );
+        if let Some(items) = plan.get("items").and_then(Value::as_array) {
+            for item in items {
+                out.push_str(&format!(
+                    "  {} -> {}: {}\n",
+                    item.get("file").and_then(Value::as_str).unwrap_or(""),
+                    item.get("field").and_then(Value::as_str).unwrap_or(""),
+                    item.get("value").and_then(Value::as_str).unwrap_or(""),
+                ));
+            }
+        }
+        if let Some(cmd) = plan.get("suggested_next_command").and_then(Value::as_str) {
+            out.push_str(&format!("next_command: {cmd}\n"));
+        }
+        out
+    };
+    PlanFixesResult {
+        exit_code: 0,
+        stdout,
+        stderr: String::new(),
+    }
+}

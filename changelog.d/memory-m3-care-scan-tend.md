@@ -1,0 +1,1 @@
+- Ported Memory M3 (`brigade memory care init|scan|status|doctor|backfill|plan-fixes|closeout|tend`, `brigade memory compact`, and `brigade memory anchor`) to Rust (`brigade-memory::care` and `brigade-cli`).
