@@ -19,6 +19,7 @@ COMPONENT_IDS = (
     "brigade-evidence",
     "brigade-evidence-gitlog",
     "brigade-hub",
+    "brigade-verify",
     "sessionfind",
 )
 SUPPORTED_PLATFORMS = ("linux-amd64", "linux-arm64", "darwin-amd64", "darwin-arm64", "windows-amd64")

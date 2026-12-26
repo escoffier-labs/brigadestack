@@ -369,3 +369,32 @@ def test_evidence_gitlog_resolves_env_override_and_managed_install(tmp_path, mon
     monkeypatch.delenv("BRIGADE_EVIDENCE_GITLOG_BIN", raising=False)
     monkeypatch.delenv("BRIGADE_EVIDENCE_BIN", raising=False)
     assert evidence_cmd._evidence_gitlog_bin(None) == str(managed)
+
+
+def test_verify_engine_prefers_override_then_managed_install_then_path(tmp_path, monkeypatch):
+    from brigade.work_cmd import verify_engine
+
+    env = _env(tmp_path)
+    data_home = Path(env["XDG_DATA_HOME"])
+    managed = _write_executable(data_home / "brigade" / "bin" / "brigade-verify")
+    override = _write_executable(tmp_path / "override" / "brigade-verify")
+    on_path = _write_executable(tmp_path / "path-bin" / "brigade-verify")
+    env["PATH"] = str(on_path.parent)
+    monkeypatch.setattr(verify_engine, "_SOURCE_ROOT", tmp_path / "no-source")
+
+    assert verify_engine.resolve_engine(env=env) == on_path
+    _write_installed_state(data_home, {"brigade-verify": managed})
+    assert component_bins.resolve("brigade-verify", env=env) == str(managed)
+    assert verify_engine.resolve_engine(env=env) == managed
+
+    overridden = {**env, "BRIGADE_VERIFY_BIN": str(override)}
+    assert component_bins.resolve("brigade-verify", env=overridden) == str(override)
+    assert verify_engine.resolve_engine(env=overridden) == override
+    for invalid in ("", str(tmp_path / "missing")):
+        rejected = {**env, "BRIGADE_VERIFY_BIN": invalid}
+        assert component_bins.resolve("brigade-verify", env=rejected) is None
+        with pytest.raises(verify_engine.VerifyEngineError, match="invalid explicit executable override"):
+            verify_engine.resolve_engine(env=rejected)
+
+    managed.unlink()
+    assert verify_engine.resolve_engine(env=env) == on_path

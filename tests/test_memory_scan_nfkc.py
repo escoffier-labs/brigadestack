@@ -209,7 +209,7 @@ def test_unicode_normalization_crate_is_pinned_exactly_and_matches_the_lockfile(
     pin = re.search(r'^unicode-normalization = \{ version = "=(\d+\.\d+\.\d+)", optional = true \}$', manifest, re.M)
     assert pin, "unicode-normalization needs an exact = pin and stays optional behind memory-scan"
     assert '"dep:unicode-normalization"' in manifest
-    lock = (ROOT / "engines/hub/Cargo.lock").read_text(encoding="utf-8")
+    lock = (ROOT / "Cargo.lock").read_text(encoding="utf-8")
     locked = re.search(r'\[\[package\]\]\nname = "unicode-normalization"\nversion = "([^"]+)"', lock)
     assert locked and locked[1] == pin[1]
 

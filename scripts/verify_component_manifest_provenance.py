@@ -36,6 +36,7 @@ COMPONENT_IDS = (
     "brigade-evidence",
     "brigade-evidence-gitlog",
     "brigade-hub",
+    "brigade-verify",
     "sessionfind",
 )
 LEGACY_ALIASES = ("graphtrail", "graphtrail-mcp", "miseledger")

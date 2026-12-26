@@ -66,6 +66,7 @@ def _healthy_report(managed_bin):
                 "brigade-code-graph-mcp",
                 "brigade-evidence",
                 "brigade-evidence-gitlog",
+                "brigade-verify",
                 "sessionfind",
             )
         ]
@@ -80,6 +81,7 @@ def _write_managed_binaries(managed_bin):
         "brigade-code-graph-mcp",
         "brigade-evidence",
         "brigade-evidence-gitlog",
+        "brigade-verify",
         "sessionfind",
     ):
         executable = managed_bin / component_id
@@ -147,13 +149,13 @@ def test_component_report_rejects_missing_or_unhealthy_component(acceptance_modu
         acceptance_module.validate_component_report(report, managed_bin)
 
 
-def test_component_report_requires_exactly_five_components(acceptance_module, tmp_path):
+def test_component_report_requires_every_default_component(acceptance_module, tmp_path):
     managed_bin = tmp_path / "xdg-data" / "brigade" / "bin"
     _write_managed_binaries(managed_bin)
     report = _healthy_report(managed_bin)
     report["components"].pop()
 
-    with pytest.raises(acceptance_module.AcceptanceError, match="exactly 6"):
+    with pytest.raises(acceptance_module.AcceptanceError, match="exactly 7"):
         acceptance_module.validate_component_report(report, managed_bin)
 
 
@@ -420,6 +422,8 @@ def test_smoke_uses_only_absolute_managed_executables(acceptance_module, tmp_pat
             return subprocess.CompletedProcess(argv, 0, "usage: sessionfind", "")
         if Path(argv[0]).name == "brigade-evidence-gitlog":
             return subprocess.CompletedProcess(argv, 0, "usage: brigade-evidence-gitlog <repo>\n", "")
+        if Path(argv[0]).name == "brigade-verify":
+            return subprocess.CompletedProcess(argv, 0, "usage: brigade-verify <COMMAND>\n", "")
         if Path(argv[0]).name == "agent-notify":
             return subprocess.CompletedProcess(
                 argv,
@@ -447,6 +451,8 @@ def test_smoke_accepts_sessionfind_command_list_help(acceptance_module, tmp_path
             return subprocess.CompletedProcess(argv, 0, '{"jsonrpc":"2.0","id":1,"result":{}}', "")
         if Path(argv[0]).name == "brigade-evidence-gitlog":
             return subprocess.CompletedProcess(argv, 0, "usage: brigade-evidence-gitlog <repo>\n", "")
+        if Path(argv[0]).name == "brigade-verify":
+            return subprocess.CompletedProcess(argv, 0, "usage: brigade-verify <COMMAND>\n", "")
         if Path(argv[0]).name == "sessionfind":
             return subprocess.CompletedProcess(argv, 0, "\n  sessionfind query [PATH]...\n", "")
         if Path(argv[0]).name == "agent-notify":
@@ -474,6 +480,8 @@ def test_smoke_rejects_sessionfind_unrelated_success_output(acceptance_module, t
             return subprocess.CompletedProcess(argv, 0, '{"jsonrpc":"2.0","id":1,"result":{}}', "")
         if Path(argv[0]).name == "brigade-evidence-gitlog":
             return subprocess.CompletedProcess(argv, 0, "usage: brigade-evidence-gitlog <repo>\n", "")
+        if Path(argv[0]).name == "brigade-verify":
+            return subprocess.CompletedProcess(argv, 0, "usage: brigade-verify <COMMAND>\n", "")
         if Path(argv[0]).name == "sessionfind":
             return subprocess.CompletedProcess(argv, 0, "commands available", "no help text")
         if Path(argv[0]).name == "agent-notify":
@@ -542,7 +550,7 @@ def test_release_asset_verification_requires_one_tag_and_verifies_all_native_byt
     )
 
     assert set(verified["native_paths"]) == set(acceptance_module.COMPONENT_IDS)
-    assert len(list((tmp_path / "release-assets").iterdir())) == 32
+    assert len(list((tmp_path / "release-assets").iterdir())) == 37
     assert (tmp_path / "release-assets" / "checksums.txt").read_bytes() == assets[base + "checksums.txt"]
 
 
@@ -1177,6 +1185,7 @@ def _release_fixture(*, additive=True, hub=False, repository="escoffier-labs/bri
         "brigade-code-graph-mcp",
         "brigade-evidence",
         "brigade-evidence-gitlog",
+        "brigade-verify",
         "sessionfind",
     )
     aliases = ("graphtrail", "graphtrail-mcp", "miseledger")
@@ -1246,13 +1255,13 @@ def test_canonical_release_rejects_aliases(acceptance_module, tmp_path, additive
             _verify_fixture(acceptance_module, tmp_path, bodies, checksums, version=version)
     else:
         _verify_fixture(acceptance_module, tmp_path, bodies, checksums, version=version)
-        assert len(list((tmp_path / "release-assets").iterdir())) == 34
+        assert len(list((tmp_path / "release-assets").iterdir())) == 39
 
 
-def test_additive_release_hashes_all_forty_binaries_without_changing_legacy_return(acceptance_module, tmp_path):
+def test_additive_release_hashes_every_binary_without_changing_legacy_return(acceptance_module, tmp_path):
     _, bodies, checksums = _release_fixture()
     result = _verify_fixture(acceptance_module, tmp_path, bodies, checksums)
-    assert len(list((tmp_path / "release-assets").iterdir())) == 47
+    assert len(list((tmp_path / "release-assets").iterdir())) == 52
     assert set(result) == {"manifest", "native_paths"}
     assert set(result["native_paths"]) == {
         "agent-notify",
@@ -1260,6 +1269,7 @@ def test_additive_release_hashes_all_forty_binaries_without_changing_legacy_retu
         "brigade-code-graph-mcp",
         "brigade-evidence",
         "brigade-evidence-gitlog",
+        "brigade-verify",
         "sessionfind",
     }
     for name, body in bodies.items():
@@ -1269,8 +1279,8 @@ def test_additive_release_hashes_all_forty_binaries_without_changing_legacy_retu
 def test_release_with_brigade_hub_hashes_its_linux_assets_and_keeps_the_default_set(acceptance_module, tmp_path):
     _, bodies, checksums = _release_fixture(hub=True)
     result = _verify_fixture(acceptance_module, tmp_path, bodies, checksums)
-    # 45 full-matrix binaries, 2 brigade-hub binaries, the manifest and checksums.txt.
-    assert len(list((tmp_path / "release-assets").iterdir())) == 49
+    # 50 full-matrix binaries, 2 brigade-hub binaries, the manifest and checksums.txt.
+    assert len(list((tmp_path / "release-assets").iterdir())) == 54
     assert (tmp_path / "release-assets" / "brigade-hub-linux-arm64").read_bytes() == b"brigade-hub-linux-arm64"
     # Setup installs brigade-hub only on request, so the default smoke set is unchanged.
     assert "brigade-hub" not in result["native_paths"]

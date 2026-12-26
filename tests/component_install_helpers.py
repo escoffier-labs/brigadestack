@@ -53,6 +53,12 @@ def smoke_stub_script(name: str) -> str:
             '    print("usage: brigade-evidence-gitlog <repo> [--out FILE|-]")\n'
             "    raise SystemExit(0)\nraise SystemExit(1)\n"
         )
+    if name == "brigade-verify":
+        return (
+            '#!/usr/bin/env python3\nimport sys\nif sys.argv[1:] == ["--help"]:\n'
+            '    print("Usage: brigade-verify <COMMAND>")\n'
+            "    raise SystemExit(0)\nraise SystemExit(1)\n"
+        )
     if name == "sessionfind":
         return (
             '#!/usr/bin/env python3\nimport sys\nif sys.argv[1:] == ["--help"]:\n'

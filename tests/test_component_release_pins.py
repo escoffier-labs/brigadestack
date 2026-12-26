@@ -26,7 +26,7 @@ def test_every_pinned_release_has_complete_fingerprints() -> None:
                 if revision.startswith("v0.30.0+")
                 else component_manifest.KNOWN_COMPONENT_IDS
             )
-            if cid != "brigade-evidence-gitlog"
+            if cid not in {"brigade-evidence-gitlog", "brigade-verify"}
         )
         assert pins.keys() == {
             (component, platform)

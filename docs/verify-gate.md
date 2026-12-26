@@ -111,8 +111,17 @@ closeout policy verdicts from `.brigade/work/verify-runs/` (keeping both
 current `event_outcomes` and legacy `test_outcomes` receipts readable).
 Python keeps the receipt directory, identity snapshot, capture/outcome
 recording, code-graph delta, hook logging/archival, and signing.
-`BRIGADE_VERIFY_BIN` points at the engine when it is not on `PATH` or in a
-`target/{debug,release}` build directory.
+
+Brigade looks for the engine in this order:
+
+1. `BRIGADE_VERIFY_BIN`. An invalid value is an error, not a fallback.
+2. The managed copy that `brigade setup` installs from the release manifest.
+3. `brigade-verify` on `PATH`.
+4. `target/{debug,release}` in the Brigade source checkout.
+
+`brigade setup` skips the managed copy until a stable release publishes
+`brigade-verify`. In a source checkout that also has a managed copy, set
+`BRIGADE_VERIFY_BIN` to test the engine you just built.
 
 A one-file source edit took about two and a half seconds to plan in a
 local benchmark. Previewing and then verifying computes the plan twice.

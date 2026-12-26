@@ -27,6 +27,7 @@ COMPONENT_IDS = (
     "brigade-code-graph-mcp",
     "brigade-evidence",
     "brigade-evidence-gitlog",
+    "brigade-verify",
     "sessionfind",
 )
 LEGACY_IDS = ("graphtrail", "graphtrail-mcp", "miseledger")
@@ -126,7 +127,7 @@ def manifest_repository(manifest: Any) -> str:
         raise AcceptanceError("release manifest has no components object")
     allowed = (*COMPONENT_IDS, *OPTIONAL_IDS)
     if not set(COMPONENT_IDS) <= set(components) or set(components) - set(allowed):
-        raise AcceptanceError("release component manifest must contain the six default components and no unknown one")
+        raise AcceptanceError("release component manifest must contain the seven default components and no unknown one")
     recorded = set()
     for component in components:
         record = components[component]
@@ -349,7 +350,7 @@ def verify_release_assets(
     components = manifest["components"]
     released = tuple(component for component in (*COMPONENT_IDS, *OPTIONAL_IDS) if component in components)
     if set(components) != set(released) or not set(COMPONENT_IDS) <= set(released):
-        raise AcceptanceError("release component manifest must contain the six default components and no unknown one")
+        raise AcceptanceError("release component manifest must contain the seven default components and no unknown one")
     repository = manifest_repository(manifest)
     if repository not in repositories:
         raise AcceptanceError(f"release manifest records {repository}, expected {', '.join(repositories)}")
@@ -829,6 +830,9 @@ def smoke_managed_components(
     gitlog = run_checked([managed_paths["brigade-evidence-gitlog"], "--help"], runner=runner, env=env)
     if "usage" not in f"{gitlog.stdout}{gitlog.stderr}".lower():
         raise AcceptanceError("brigade-evidence-gitlog smoke produced no help text")
+    verify = run_checked([managed_paths["brigade-verify"], "--help"], runner=runner, env=env)
+    if "usage" not in f"{verify.stdout}{verify.stderr}".lower():
+        raise AcceptanceError("brigade-verify smoke produced no help text")
     sessionfind = run_checked([managed_paths["sessionfind"], "--help"], runner=runner, env=env)
     if "usage" not in f"{sessionfind.stdout}{sessionfind.stderr}".lower() and not any(
         line.strip().startswith("sessionfind ") for line in sessionfind.stdout.splitlines()
@@ -862,6 +866,7 @@ def smoke_rosetta_darwin_amd64(native_paths: Mapping[str, Mapping[str, Path]], *
         raise AcceptanceError("Rosetta graphtrail-mcp smoke returned invalid JSON-RPC")
     run_checked(["arch", "-x86_64", paths["brigade-evidence"], "version"], runner=runner)
     run_checked(["arch", "-x86_64", paths["brigade-evidence-gitlog"], "--help"], runner=runner)
+    run_checked(["arch", "-x86_64", paths["brigade-verify"], "--help"], runner=runner)
     run_checked(["arch", "-x86_64", paths["sessionfind"], "--help"], runner=runner)
     agent_notify = run_checked(["arch", "-x86_64", paths["agent-notify"], "version", "--json"], runner=runner)
     try:
@@ -932,9 +937,9 @@ def smoke_verified_canonical_release(
 ) -> None:
     checksums = _parse_checksums((release_dir / "checksums.txt").read_text(encoding="utf-8"))
     historical = re.match(r"^0\.(?:[0-9]|[12][0-9]|3[0-2])\.", version) is not None
-    if historical and len(checksums) == 31:
+    if historical and len(checksums) == 36:
         return
-    expected_counts = (46, 48) if historical else (31, 33)
+    expected_counts = (51, 53) if historical else (36, 38)
     if len(checksums) not in expected_counts:
         raise AcceptanceError("invalid cached release inventory")
     platform = host_platform_key()
@@ -1023,6 +1028,8 @@ def run_acceptance(
         manifest_path = root / "release-assets" / "component-manifest-v1.json"
 
         env = os.environ.copy()
+        # The published install must resolve its own managed verify engine.
+        env.pop("BRIGADE_VERIFY_BIN", None)
         env.update(
             {
                 "HOME": str(profile),

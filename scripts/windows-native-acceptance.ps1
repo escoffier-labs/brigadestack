@@ -940,7 +940,7 @@ function Get-ManifestRepository {
     # repository comes from its manifest, never from the environment. Exactly these two names
     # are accepted. Keep in step with scripts/published-artifact-acceptance.py.
     $accepted = @("escoffier-labs/brigade", "escoffier-labs/brigadestack")
-    $required = @("agent-notify", "brigade-code-graph", "brigade-code-graph-mcp", "brigade-evidence", "brigade-evidence-gitlog", "sessionfind")
+    $required = @("agent-notify", "brigade-code-graph", "brigade-code-graph-mcp", "brigade-evidence", "brigade-evidence-gitlog", "brigade-verify", "sessionfind")
     $allowed = $required + @("brigade-hub")
     $names = @($Manifest.components.PSObject.Properties | ForEach-Object { $_.Name })
     foreach ($name in $names) {
@@ -998,14 +998,14 @@ function Assert-ReleaseManifestAndAssets {
         if ($checksums.ContainsKey($Matches[2])) { throw "duplicate checksums.txt asset: $($Matches[2])" }
         $checksums[$Matches[2]] = $Matches[1]
     }
-    $legacyIds = @("agent-notify", "brigade-code-graph", "brigade-code-graph-mcp", "brigade-evidence", "brigade-evidence-gitlog", "sessionfind")
+    $legacyIds = @("agent-notify", "brigade-code-graph", "brigade-code-graph-mcp", "brigade-evidence", "brigade-evidence-gitlog", "brigade-verify", "sessionfind")
     $platforms = @("linux-amd64", "linux-arm64", "darwin-amd64", "darwin-arm64", "windows-amd64")
     # Optional components ship in the manifest for fewer platforms, and a
     # plain setup never installs them: brigade-hub publishes Linux assets only.
     $optionalIds = @("brigade-hub")
     $hubPlatforms = @("linux-amd64", "linux-arm64")
     $componentCount = @($manifest.components.PSObject.Properties).Count
-    if ($componentCount -lt 6 -or $componentCount -gt 7) { throw "release manifest must contain the six default components and at most brigade-hub" }
+    if ($componentCount -lt 7 -or $componentCount -gt 8) { throw "release manifest must contain the seven default components and at most brigade-hub" }
     foreach ($property in $manifest.components.PSObject.Properties) {
         if (@(($legacyIds + $optionalIds) | Where-Object { $_ -ceq $property.Name }).Count -ne 1) { throw "invalid release component ID" }
     }
@@ -1185,11 +1185,11 @@ function Invoke-VerifiedCanonicalSmoke {
         [switch]$ProveMcpEncoding)
     $checksums = @(Get-Content -LiteralPath (Join-Path $ReleaseDirectory "checksums.txt"))
     $historical = $Version -cmatch '^0\.(?:[0-9]|[12][0-9]|3[0-2])\.'
-    if ($historical -and $checksums.Count -eq 31) {
+    if ($historical -and $checksums.Count -eq 36) {
         if ($ProveMcpEncoding) { throw "published release has no separate canonical graph MCP asset for the encoding proof" }
         return
     }
-    $expectedCounts = if ($historical) { @(46, 48) } else { @(31, 33) }
+    $expectedCounts = if ($historical) { @(51, 53) } else { @(36, 38) }
     if ($checksums.Count -notin $expectedCounts) { throw "invalid cached release inventory" }
     $paths = @("brigade-code-graph", "brigade-code-graph-mcp", "brigade-evidence") | ForEach-Object {
         $path = [IO.Path]::GetFullPath((Join-Path $ReleaseDirectory "$_-windows-amd64.exe"))
@@ -1204,7 +1204,7 @@ function Invoke-VerifiedCanonicalSmoke {
     $repository = Get-ManifestRepository -Manifest $manifest
     Assert-RepositoryId -Repository $repository
     $revision = $null
-    foreach ($id in @("agent-notify", "brigade-code-graph", "brigade-code-graph-mcp", "brigade-evidence", "brigade-evidence-gitlog", "sessionfind")) {
+    foreach ($id in @("agent-notify", "brigade-code-graph", "brigade-code-graph-mcp", "brigade-evidence", "brigade-evidence-gitlog", "brigade-verify", "sessionfind")) {
         $current = $manifest.components.$id.component_revision
         if ($current -isnot [string] -or $current -cnotmatch '\A[0-9a-f]{40}\z' -or ($revision -and $revision -cne $current)) {
             throw "primary manifest must contain one valid source commit for all components"
@@ -1237,7 +1237,7 @@ function Assert-ManagedComponentDigests {
         $Report,
         [string]$ManagedBin
     )
-    foreach ($componentId in @("agent-notify", "brigade-code-graph", "brigade-code-graph-mcp", "brigade-evidence", "brigade-evidence-gitlog", "sessionfind")) {
+    foreach ($componentId in @("agent-notify", "brigade-code-graph", "brigade-code-graph-mcp", "brigade-evidence", "brigade-evidence-gitlog", "brigade-verify", "sessionfind")) {
         $path = Get-ManagedExecutablePath -Report $Report -ComponentId $componentId -ManagedBin $ManagedBin
         $expected = $Manifest.components.$componentId.assets."windows-amd64".sha256
         if ((Get-FileHash -Algorithm SHA256 -LiteralPath $path).Hash.ToLowerInvariant() -ne $expected) {
@@ -1302,8 +1302,8 @@ function Assert-AllComponentsHealthy {
         $Report,
         [string[]]$Skippable = @()
     )
-    if ($Report.components.Count -ne 6) {
-        throw "expected 6 components, got $($Report.components.Count)"
+    if ($Report.components.Count -ne 7) {
+        throw "expected 7 components, got $($Report.components.Count)"
     }
     $skippableSet = @{}
     foreach ($id in $Skippable) { $skippableSet[$id] = $true }
@@ -2016,6 +2016,7 @@ try {
         "XDG_CONFIG_HOME",
         "XDG_DATA_HOME",
         "XDG_CACHE_HOME",
+        "BRIGADE_VERIFY_BIN",
         "PIPX_HOME",
         "PIPX_BIN_DIR"
     )
@@ -2053,6 +2054,8 @@ try {
     # Absence is fatal only for additive releases, preserving legacy acceptance.
     $ghExe = $null
     if ($InstallMode -eq "pypi") {
+        # The published install must resolve its own managed verify engine.
+        Remove-Item -Path Env:BRIGADE_VERIFY_BIN -ErrorAction SilentlyContinue
         $ghCommand = Get-Command gh -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
         if ($ghCommand) { $ghExe = $ghCommand.Source }
     }
@@ -2134,14 +2137,14 @@ try {
             if (Test-Path -LiteralPath $shim) { throw "unexpected compatibility executable: $legacy" }
         }
     }
-    $requiredIds = @("agent-notify", "brigade-code-graph", "brigade-code-graph-mcp", "brigade-evidence", "brigade-evidence-gitlog", "sessionfind") |
+    $requiredIds = @("agent-notify", "brigade-code-graph", "brigade-code-graph-mcp", "brigade-evidence", "brigade-evidence-gitlog", "brigade-verify", "sessionfind") |
         Where-Object { $unpublishedIds -notcontains $_ }
     if ($InstallMode -eq "source") {
         # Setup installed the released engines and the report above proved they
         # match the manifest. Replace them with binaries built from this commit
         # so the smoke steps below exercise the engines that ship with this
         # checkout instead of the previous release's.
-        $pinIds = @("brigade-code-graph", "brigade-code-graph-mcp", "brigade-evidence", "brigade-evidence-gitlog", "sessionfind") |
+        $pinIds = @("brigade-code-graph", "brigade-code-graph-mcp", "brigade-evidence", "brigade-evidence-gitlog", "brigade-verify", "sessionfind") |
             Where-Object { $unpublishedIds -notcontains $_ }
         Write-Step "pin same-commit engines"
         Install-SameCommitEngines -EngineBinDir $EngineBinDir -ManagedBin $managedBin -ComponentIds $pinIds
@@ -2229,6 +2232,12 @@ try {
         $gitlogHelp = (& $evidenceGitlogExe --help 2>&1 | Out-String)
         if ($LASTEXITCODE -ne 0) { throw "brigade-evidence-gitlog absolute-path smoke failed" }
         if ($gitlogHelp -notmatch '(?i)usage:') { throw "brigade-evidence-gitlog absolute-path smoke produced no help text" }
+    }
+    if ($requiredIds -contains "brigade-verify") {
+        $verifyExe = Get-ManagedExecutablePath -Report $report -ComponentId "brigade-verify" -ManagedBin $managedBin
+        $verifyHelp = (& $verifyExe --help 2>&1 | Out-String)
+        if ($LASTEXITCODE -ne 0) { throw "brigade-verify absolute-path smoke failed" }
+        if ($verifyHelp -notmatch '(?i)usage:') { throw "brigade-verify absolute-path smoke produced no help text" }
     }
     if ($requiredIds -contains "agent-notify") {
         $agentNotifyExe = Get-ManagedExecutablePath -Report $report -ComponentId "agent-notify" -ManagedBin $managedBin

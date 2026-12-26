@@ -497,7 +497,6 @@ cargo test --locked --workspace
   `tests/test_guard_native_pin_and_bench.py` forbids an engine-local cargo
   config there, so it builds into the root `target/`. So does any cargo run
   from the repository root, including with `--manifest-path`.
-- `engines/brigade-guard/Cargo.lock`, `engines/hub/Cargo.lock` and
-  `engines/code-graph/Cargo.lock` remain. Python tests read the first two for
-  pin checks, and the code-graph Docker image builds from that directory
-  alone. Cargo ignores all three inside this repository.
+- `engines/code-graph/Cargo.lock` remains, because the code-graph Docker image
+  builds from that directory alone. Cargo ignores it inside this repository.
+  No other engine keeps its own lockfile.
