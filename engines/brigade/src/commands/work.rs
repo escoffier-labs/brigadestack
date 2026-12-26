@@ -33,6 +33,10 @@ use crate::commands::work_verify::{self, WorkVerifyArgs};
 use crate::commands::{expand_user, not_ported_subcommand, short_text};
 use crate::hooks::entry as hooks_entry;
 
+#[path = "work_closeout.rs"]
+mod closeout;
+use closeout::{WorkCloseoutArgs, run_closeout};
+
 #[derive(Debug, Args)]
 pub struct WorkArgs {
     #[command(subcommand)]
@@ -71,8 +75,10 @@ pub enum WorkCommand {
     Reassign(WorkReassignArgs),
     /// Show the daily work brief and suggested next command.
     Brief(WorkBriefArgs),
-    /// Plan local checks and verify local receipts (`required`, `runs`, `show`, `push-check`).
+    /// Plan local checks and verify local receipts (`required`, `plan`, `run`, `runs`, `show`, `push-check`).
     Verify(WorkVerifyArgs),
+    /// Write a work closeout packet for a work session.
+    Closeout(WorkCloseoutArgs),
     /// Install, update, inspect, or uninstall managed Claude work-loop hooks.
     Hooks(WorkHooksArgs),
     /// Show or set the work-loop mode: strict, observe or off.
@@ -252,6 +258,7 @@ pub fn dispatch(args: &WorkArgs) -> CommandOutcome {
         WorkCommand::Reassign(a) => run_reassign(a),
         WorkCommand::Brief(a) => run_brief(a),
         WorkCommand::Verify(a) => work_verify::dispatch(a),
+        WorkCommand::Closeout(a) => run_closeout(a),
         WorkCommand::Hooks(a) => work_hooks::dispatch(a),
         WorkCommand::Mode(a) => work_mode::dispatch(a),
         WorkCommand::Rails(a) => work_rails::dispatch(a),

@@ -907,48 +907,15 @@ completed: None\n\
 }
 
 #[test]
-fn unported_work_verify_and_closeout_exit_3() {
+fn unported_work_verify_and_work_subcommands_exit_3() {
     let cases: &[(&[&str], &str)] = &[
         (
-            &["work", "verify", "plan", "--target", "."],
-            "work verify plan",
-        ),
-        (&["work", "closeout", "--target", "."], "work closeout"),
-        (
-            &[
-                "work",
-                "verify",
-                "run",
-                "--command",
-                "true",
-                "--code-graph-timeout",
-                "5.5",
-            ],
-            "work verify run --code-graph-timeout",
+            &["work", "verify", "future-subcmd", "--target", "."],
+            "work verify future-subcmd",
         ),
         (
-            &[
-                "work",
-                "verify",
-                "run",
-                "--command",
-                "true",
-                "--capture",
-                "brigade-work",
-            ],
-            "work verify run --capture",
-        ),
-        (
-            &[
-                "work",
-                "verify",
-                "run",
-                "--command",
-                "true",
-                "--capture-kind",
-                "skill",
-            ],
-            "work verify run --capture-kind",
+            &["work", "future-work-subcmd", "--target", "."],
+            "work future-work-subcmd",
         ),
     ];
     for (args, expected_label) in cases {

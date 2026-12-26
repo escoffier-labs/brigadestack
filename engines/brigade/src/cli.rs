@@ -183,8 +183,15 @@ mod tests {
     fn partially_ported_verbs_route_unknown_subcommands_to_unported() {
         use crate::commands::work_verify::WorkVerifyCommand;
 
-        let cli =
-            Cli::try_parse_from(["brigade", "work", "verify", "plan", "--target", "."]).unwrap();
+        let cli = Cli::try_parse_from([
+            "brigade",
+            "work",
+            "verify",
+            "future-subcmd",
+            "--target",
+            ".",
+        ])
+        .unwrap();
         let Command::Work(work_args) = cli.command else {
             panic!("expected work");
         };
@@ -194,15 +201,16 @@ mod tests {
         let WorkVerifyCommand::Unported(rest) = verify_args.command else {
             panic!("expected unported work verify subcommand");
         };
-        assert_eq!(rest, ["plan", "--target", "."]);
+        assert_eq!(rest, ["future-subcmd", "--target", "."]);
 
-        let cli = Cli::try_parse_from(["brigade", "work", "closeout", "--target", "."]).unwrap();
+        let cli = Cli::try_parse_from(["brigade", "work", "future-work-subcmd", "--target", "."])
+            .unwrap();
         let Command::Work(work_args) = cli.command else {
             panic!("expected work");
         };
         let WorkCommand::Unported(rest) = work_args.command else {
             panic!("expected unported work subcommand");
         };
-        assert_eq!(rest, ["closeout", "--target", "."]);
+        assert_eq!(rest, ["future-work-subcmd", "--target", "."]);
     }
 }

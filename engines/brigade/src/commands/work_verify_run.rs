@@ -29,6 +29,10 @@ use clap::Args;
 use serde_json::{Map as JsonMap, Value as JsonValue, json};
 
 use crate::CommandOutcome;
+
+#[path = "work_verify_capture.rs"]
+mod capture;
+
 use crate::commands::json_pretty;
 use crate::commands::work_verify::{py_field, resolve_existing_dir, verify_runs_root};
 use crate::commands::work_verify_lifecycle::{
@@ -38,6 +42,12 @@ use crate::commands::work_verify_lifecycle::{
 use crate::commands::work_verify_manifest::{
     VerifyManifest, apply_manifest_scoring_fields, resolve_manifest,
     stamp_verify_command_failure_taxonomy, stamp_verify_receipt_failure_taxonomy,
+};
+use capture::{
+    CaptureKind, CapturePlan, capture_run_outcomes, compute_scoreability_notice,
+    enforce_capture_before_retry, format_scoreability_notice, resolve_capture_before_retry,
+    resolve_capture_plan, resolve_code_graph_timeout, stamp_outcome_capture,
+    stamp_producer_work_session_id,
 };
 
 const VERIFY_RECEIPT_SCHEMA_VERSION: u64 = 2;
@@ -101,19 +111,19 @@ pub struct WorkVerifyRunArgs {
     /// Registered verifier manifest id or tracked workspace manifest path.
     #[arg(long = "manifest", value_name = "ID")]
     pub manifest: Option<String>,
-    /// Timeout for code graph sync/diff (not ported yet; exits 3).
+    /// Timeout in seconds for code-graph delta capture (validates/resolves timeout only; live graph-delta.json capture is deferred).
     #[arg(
         long = "code-graph-timeout",
         value_name = "FLOAT",
         allow_hyphen_values = true
     )]
     pub code_graph_timeout: Option<f64>,
-    /// Capture outcome for an artifact id (not ported yet; exits 3).
-    #[arg(long = "capture", value_name = "ID")]
+    /// Capture this run's outcome for ARTIFACT_ID in the same step (or 'auto' for session-observed skills).
+    #[arg(long = "capture", value_name = "ARTIFACT_ID")]
     pub capture: Option<String>,
-    /// Artifact kind for --capture (not ported yet; exits 3).
-    #[arg(long = "capture-kind", value_name = "KIND")]
-    pub capture_kind: Option<String>,
+    /// Artifact kind for --capture.
+    #[arg(long = "capture-kind", value_enum, default_value_t = CaptureKind::Skill)]
+    pub capture_kind: CaptureKind,
 }
 
 #[derive(Debug, Clone)]
@@ -139,16 +149,6 @@ struct PreparedCommand {
 }
 
 pub(super) fn run_verify_run(args: &WorkVerifyRunArgs) -> CommandOutcome {
-    if args.code_graph_timeout.is_some() {
-        return CommandOutcome::not_ported("work verify run --code-graph-timeout");
-    }
-    if args.capture.is_some() {
-        return CommandOutcome::not_ported("work verify run --capture");
-    }
-    if args.capture_kind.is_some() {
-        return CommandOutcome::not_ported("work verify run --capture-kind");
-    }
-
     let has_command = !args.command.is_empty();
     let has_argv_json = args.argv_json.is_some();
     let has_manifest = args.manifest.is_some();
@@ -220,6 +220,35 @@ pub(super) fn run_verify_run(args: &WorkVerifyRunArgs) -> CommandOutcome {
     }
 
     let planned_display: Vec<String> = planned.iter().map(PlannedInput::display).collect();
+    let _code_graph_timeouts = match resolve_code_graph_timeout(&resolved, args.code_graph_timeout)
+    {
+        Ok(timeouts) => timeouts,
+        Err(msg) => return CommandOutcome::err(2, format!("error: {msg}")),
+    };
+    let capture_plan =
+        match resolve_capture_plan(&resolved, args.capture.as_deref(), args.capture_kind) {
+            Ok(plan) => plan,
+            Err(msg) => return CommandOutcome::err(2, format!("error: {msg}")),
+        };
+    let capture_before_retry = match resolve_capture_before_retry(&resolved) {
+        Ok(mode) => mode,
+        Err(msg) => return CommandOutcome::err(2, format!("error: {msg}")),
+    };
+    let mut stderr_notes: Vec<String> = Vec::new();
+    if let Some(ref plan) = capture_plan {
+        stderr_notes.extend(plan.stderr_notes.iter().cloned());
+    }
+    match enforce_capture_before_retry(
+        &resolved,
+        &planned_display,
+        &capture_before_retry,
+        capture_plan.as_ref(),
+    ) {
+        Ok(Some(warn)) => stderr_notes.push(warn),
+        Ok(None) => {}
+        Err(block_err) => return CommandOutcome::err(1, block_err),
+    }
+
     let prepared: Vec<PreparedCommand> = planned
         .iter()
         .map(|item| {
@@ -234,7 +263,6 @@ pub(super) fn run_verify_run(args: &WorkVerifyRunArgs) -> CommandOutcome {
     let all_valid = prepared.iter().all(|c| c.parsed.is_ok());
     let (tree_before, _head_before) = read_worktree_identity(&resolved);
     let inherited_env = inherited_test_env();
-    let mut stderr_notes: Vec<String> = Vec::new();
     let mut reuse_skipped: Option<String> = None;
 
     if !args.no_reuse && manifest.is_none() && all_valid {
@@ -261,9 +289,17 @@ pub(super) fn run_verify_run(args: &WorkVerifyRunArgs) -> CommandOutcome {
                         args.timeout,
                         gating,
                         Some(fingerprint),
+                        capture_plan.as_ref(),
                     ) {
                         Ok(Some(receipt)) => {
-                            return finish_outcome(receipt, 0, args.json, stderr_notes);
+                            return finish_outcome(
+                                &resolved,
+                                receipt,
+                                0,
+                                args.json,
+                                stderr_notes,
+                                capture_plan.as_ref(),
+                            );
                         }
                         Ok(None) => {
                             reuse_skipped = Some("tree_changed_during_reuse_capture".to_string());
@@ -295,22 +331,55 @@ pub(super) fn run_verify_run(args: &WorkVerifyRunArgs) -> CommandOutcome {
         &inherited_env,
         reuse_skipped,
         manifest.as_ref(),
+        capture_plan.as_ref(),
     ) {
-        Ok((receipt, rc)) => finish_outcome(receipt, rc, args.json, stderr_notes),
+        Ok((receipt, rc)) => finish_outcome(
+            &resolved,
+            receipt,
+            rc,
+            args.json,
+            stderr_notes,
+            capture_plan.as_ref(),
+        ),
         Err(err) => CommandOutcome::err(1, format!("error: failed to write receipt: {err}")),
     }
 }
 
 fn finish_outcome(
-    receipt: JsonMap<String, JsonValue>,
-    rc: i32,
+    target: &Path,
+    mut receipt: JsonMap<String, JsonValue>,
+    mut rc: i32,
     json_output: bool,
-    stderr_notes: Vec<String>,
+    mut stderr_notes: Vec<String>,
+    capture_plan: Option<&CapturePlan>,
 ) -> CommandOutcome {
+    let mut extra_stdout_lines: Vec<String> = Vec::new();
+    if let Some(plan) = capture_plan {
+        let scoreability = compute_scoreability_notice(target, &receipt);
+        let captured = capture_run_outcomes(target, &receipt, plan);
+        stderr_notes.extend(captured.stderr_lines);
+        if captured.had_error && rc == 0 {
+            rc = 1;
+        }
+        if json_output {
+            receipt.insert(
+                "outcome_scoreability".into(),
+                JsonValue::Object(scoreability),
+            );
+        } else {
+            extra_stdout_lines.extend(captured.stdout_lines);
+            extra_stdout_lines.extend(format_scoreability_notice(&scoreability));
+        }
+    }
     let stdout = if json_output {
         json_pretty(&JsonValue::Object(receipt))
     } else {
-        render_run_human(&receipt)
+        let mut text = render_run_human(&receipt);
+        if !extra_stdout_lines.is_empty() {
+            text.push('\n');
+            text.push_str(&extra_stdout_lines.join("\n"));
+        }
+        text
     };
     let stderr = if stderr_notes.is_empty() {
         None
@@ -583,7 +652,7 @@ fn read_git_snapshot(target: &Path, head_hint: Option<&str>) -> Option<JsonValue
     }))
 }
 
-fn same_verification_tree(target: &Path, before: &str, after: &str) -> bool {
+pub(super) fn same_verification_tree(target: &Path, before: &str, after: &str) -> bool {
     if before == after {
         return true;
     }
@@ -802,6 +871,7 @@ fn inherited_test_env() -> JsonValue {
     JsonValue::Object(map)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn try_write_reused_receipt(
     target: &Path,
     source: &JsonMap<String, JsonValue>,
@@ -809,6 +879,7 @@ fn try_write_reused_receipt(
     timeout: i64,
     gating: JsonMap<String, JsonValue>,
     admitted_fingerprint: Option<&str>,
+    capture_plan: Option<&CapturePlan>,
 ) -> Result<Option<JsonMap<String, JsonValue>>, String> {
     let started_sys = SystemTime::now();
     let started_inst = Instant::now();
@@ -926,6 +997,8 @@ fn try_write_reused_receipt(
     }
 
     stamp_harness_session(&mut receipt);
+    stamp_producer_work_session_id(target, &mut receipt);
+    stamp_outcome_capture(&mut receipt, capture_plan);
     stamp_receipt_digests_and_signatures(target, &run_dir, &mut receipt);
     write_receipt_json(&run_dir, &receipt)?;
     let _ = write_verify_markdown(&run_dir, &receipt);
@@ -943,6 +1016,7 @@ fn execute_and_write_receipt(
     inherited_env: &JsonValue,
     reuse_skipped: Option<String>,
     manifest: Option<&VerifyManifest>,
+    capture_plan: Option<&CapturePlan>,
 ) -> Result<(JsonMap<String, JsonValue>, i32), String> {
     let started_sys = SystemTime::now();
     let started_inst = Instant::now();
@@ -1205,6 +1279,8 @@ fn execute_and_write_receipt(
         stamp_verify_receipt_failure_taxonomy(&mut receipt);
     }
     stamp_harness_session(&mut receipt);
+    stamp_producer_work_session_id(target, &mut receipt);
+    stamp_outcome_capture(&mut receipt, capture_plan);
     stamp_receipt_digests_and_signatures(target, &run_dir, &mut receipt);
     write_receipt_json(&run_dir, &receipt)?;
     let _ = write_verify_markdown(&run_dir, &receipt);
@@ -1574,7 +1650,7 @@ fn shlex_join(parts: &[String]) -> String {
 // Command preflight (parity with src/brigade/work_cmd/verify_commands.py & constants.py)
 // ---------------------------------------------------------------------------
 
-fn verify_parse_command(command: &str, target: &Path) -> ParsedCommand {
+pub(super) fn verify_parse_command(command: &str, target: &Path) -> ParsedCommand {
     let parts = split_verify_command(command)
         .map_err(|exc| (BTreeMap::new(), format!("invalid command: {exc}")))?;
     if parts.is_empty() {
@@ -1618,7 +1694,7 @@ fn verify_parse_command(command: &str, target: &Path) -> ParsedCommand {
     Ok((argv, env))
 }
 
-fn verify_parse_argv(argv: &[String], target: &Path) -> ParsedCommand {
+pub(super) fn verify_parse_argv(argv: &[String], target: &Path) -> ParsedCommand {
     if argv.is_empty() {
         return Err((BTreeMap::new(), "empty command".to_string()));
     }
