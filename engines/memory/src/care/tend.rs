@@ -251,15 +251,21 @@ pub fn tend(target: &Path, stages: &[String], dry_run: bool, json_output: bool) 
         "generated_at": utc_now_iso_z(),
     });
 
+    let mut report_failed = false;
     if !dry_run {
         let state_rel = ".brigade/memory-care/tend";
         let state_dir = target.join(state_rel);
         let latest_path = state_dir.join("latest.json");
-        if !crate::care::has_symlink_component(&target, state_rel)
-            && !crate::fsio::is_symlink(&latest_path)
+        if crate::care::has_symlink_component(&target, state_rel)
+            || crate::fsio::is_symlink(&latest_path)
         {
-            let _ = fs::create_dir_all(&state_dir);
-            let _ = write_text_atomic(&latest_path, &format!("{}\n", dumps_pretty(&payload)));
+            stderr.push_str("error: refusing to save tend report through symlinked state path\n");
+            report_failed = true;
+        } else if let Err(e) = fs::create_dir_all(&state_dir).and_then(|()| {
+            write_text_atomic(&latest_path, &format!("{}\n", dumps_pretty(&payload)))
+        }) {
+            stderr.push_str(&format!("error: failed to save tend report: {e}\n"));
+            report_failed = true;
         }
     }
 
@@ -274,7 +280,11 @@ pub fn tend(target: &Path, stages: &[String], dry_run: bool, json_output: bool) 
         )
     };
     TendResult {
-        exit_code: if failed_stages.is_empty() { 0 } else { 1 },
+        exit_code: if failed_stages.is_empty() && !report_failed {
+            0
+        } else {
+            1
+        },
         stdout,
         stderr,
     }
