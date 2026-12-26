@@ -114,9 +114,9 @@ recording, code-graph delta, hook logging/archival, and signing.
 
 Brigade looks for the engine in this order:
 
-1. `BRIGADE_VERIFY_BIN`, which must be a path. `~` expands to `HOME`, and a
-   relative path starts at the current directory. A bare command name or any
-   other invalid value is an error, not a fallback.
+1. `BRIGADE_VERIFY_BIN`, which must be a path. `~/` (or `~\` on Windows)
+   expands to `HOME`, and a relative path starts at the current directory. A
+   bare command name or any other invalid value is an error, not a fallback.
 2. The managed copy that `brigade setup` installs from the release manifest.
 3. `brigade-verify` on `PATH`.
 4. `target/{debug,release}` in the Brigade source checkout.

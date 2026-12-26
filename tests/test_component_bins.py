@@ -136,6 +136,47 @@ def test_resolve_override_tilde_uses_supplied_home(tmp_path, monkeypatch):
     assert component_bins.resolve("brigade-code-graph", env=env) == str(override_bin)
 
 
+def test_override_tilde_accepts_the_native_separator(tmp_path, monkeypatch):
+    from brigade.work_cmd import verify_engine
+
+    override_bin = _write_executable(tmp_path / "supplied-home" / "tools" / "brigade-verify")
+    set_home(monkeypatch, str(tmp_path / "host-home"))
+    env = _env(tmp_path, BRIGADE_VERIFY_BIN=os.sep.join(("~", "tools", override_bin.name)))
+    env["HOME"] = str(tmp_path / "supplied-home")
+    assert component_bins.resolve("brigade-verify", env=env) == str(override_bin)
+    assert verify_engine.resolve_engine(env=env) == override_bin
+
+
+@pytest.mark.parametrize(
+    ("separator", "alternate", "value", "expands"),
+    [
+        ("\\", "/", "~\\engine.exe", True),
+        ("\\", "/", "~/engine.exe", True),
+        ("/", None, "~/engine.exe", True),
+        ("/", None, "~\\engine.exe", False),
+    ],
+)
+def test_expand_home_follows_platform_separators(tmp_path, monkeypatch, separator, alternate, value, expands):
+    set_home(monkeypatch, str(tmp_path / "host-home"))
+    monkeypatch.setattr(component_bins, "os", SimpleNamespace(sep=separator, altsep=alternate))
+    supplied = tmp_path / "supplied-home"
+    expanded = component_bins.expand_home(value, {"HOME": str(supplied)})
+    assert (expanded == supplied / "engine.exe") is expands
+
+
+def test_override_with_an_unknown_home_is_invalid(tmp_path, monkeypatch):
+    from brigade.work_cmd import verify_engine
+
+    def unknown_home(self):
+        raise RuntimeError("Could not determine home directory.")
+
+    monkeypatch.setattr(Path, "expanduser", unknown_home)
+    env = _env(tmp_path, BRIGADE_VERIFY_BIN="~no-such-user/brigade-verify")
+    assert component_bins.resolve("brigade-verify", env=env) is None
+    with pytest.raises(verify_engine.VerifyEngineError, match="invalid explicit executable override"):
+        verify_engine.resolve_engine(env=env)
+
+
 def test_resolve_argv_rewrites_engine_head(tmp_path, monkeypatch):
     managed = _write_executable(tmp_path / "managed" / "brigade-evidence")
     _write_installed_state(tmp_path / "data", {"brigade-evidence": managed})

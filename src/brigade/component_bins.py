@@ -57,9 +57,13 @@ def expand_home(value: str, environment: Mapping[str, str]) -> Path:
     if home:
         if value == "~":
             return Path(home)
-        if value.startswith("~/"):
+        # Windows also accepts a backslash; on POSIX it is an ordinary filename character.
+        if value.startswith(tuple(f"~{separator}" for separator in (os.sep, os.altsep) if separator)):
             return Path(home) / value[2:]
-    return Path(value).expanduser()
+    try:
+        return Path(value).expanduser()
+    except RuntimeError:  # unknown user: leave it unexpanded so callers report an invalid override
+        return Path(value)
 
 
 def _managed_record(
