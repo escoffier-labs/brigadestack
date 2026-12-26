@@ -390,7 +390,7 @@ pub(super) fn run_closeout(args: &WorkCloseoutArgs) -> CommandOutcome {
         }
     };
 
-    let (session_path, mut session) = match resolve_session(&resolved, args.session_id.as_deref()) {
+    let (session_path, session) = match resolve_session(&resolved, args.session_id.as_deref()) {
         Ok(found) => found,
         Err((code, err)) => return CommandOutcome::err(code, format!("error: {err}")),
     };
@@ -516,29 +516,39 @@ pub(super) fn run_closeout(args: &WorkCloseoutArgs) -> CommandOutcome {
         return CommandOutcome::err(1, format!("error: failed to write closeout.md: {err}"));
     }
     let session_json_path = session_path.join("session.json");
-    if session_json_path.is_file() {
-        let mut closeout_ref = JsonMap::new();
-        closeout_ref.insert("closeout_id".into(), JsonValue::String(closeout_id.clone()));
-        closeout_ref.insert("status".into(), JsonValue::String(status.to_string()));
-        closeout_ref.insert("ready".into(), JsonValue::Bool(ready));
-        closeout_ref.insert(
-            "path".into(),
-            JsonValue::String(json_path.display().to_string()),
-        );
-        closeout_ref.insert(
-            "created_at".into(),
-            payload
-                .get("created_at")
-                .cloned()
-                .unwrap_or(JsonValue::Null),
-        );
-        session.insert("closeout".into(), JsonValue::Object(closeout_ref));
-        let updated_session = json_pretty(&JsonValue::Object(session));
-        if let Err(err) = write_text_atomic(&session_json_path, &format!("{updated_session}\n")) {
-            return CommandOutcome::err(
-                1,
-                format!("error: failed to update session.json with closeout summary: {err}"),
+    if let Ok(meta) = fs::symlink_metadata(&session_json_path) {
+        if !meta.file_type().is_symlink() && meta.is_file() {
+            // Re-read the latest session.json before merging `closeout` so a concurrent
+            // `work end` cannot be overwritten with a stale pre-evidence snapshot.
+            let mut latest_session = fs::read_to_string(&session_json_path)
+                .ok()
+                .and_then(|raw| serde_json::from_str::<JsonValue>(&raw).ok())
+                .and_then(|val| val.as_object().cloned())
+                .unwrap_or(session);
+            let mut closeout_ref = JsonMap::new();
+            closeout_ref.insert("closeout_id".into(), JsonValue::String(closeout_id.clone()));
+            closeout_ref.insert("status".into(), JsonValue::String(status.to_string()));
+            closeout_ref.insert("ready".into(), JsonValue::Bool(ready));
+            closeout_ref.insert(
+                "path".into(),
+                JsonValue::String(json_path.display().to_string()),
             );
+            closeout_ref.insert(
+                "created_at".into(),
+                payload
+                    .get("created_at")
+                    .cloned()
+                    .unwrap_or(JsonValue::Null),
+            );
+            latest_session.insert("closeout".into(), JsonValue::Object(closeout_ref));
+            let updated_session = json_pretty(&JsonValue::Object(latest_session));
+            if let Err(err) = write_text_atomic(&session_json_path, &format!("{updated_session}\n"))
+            {
+                return CommandOutcome::err(
+                    1,
+                    format!("error: failed to update session.json with closeout summary: {err}"),
+                );
+            }
         }
     }
 
