@@ -126,10 +126,15 @@ fn parse_blood_policy_validates_strictly_and_fails_closed() {
     assert_eq!(parsed.base_commit.as_deref(), Some("abc123"));
     assert!(parsed.policy_sha256.is_some());
 
+    let abs_blood_bin = if cfg!(windows) {
+        r"C:\opt\blood\bin\blood.exe"
+    } else {
+        "/opt/blood/bin/blood"
+    };
     let full = json!({
         "schema": BLOOD_POLICY_SCHEMA,
         "enabled": true,
-        "blood_bin": "/opt/blood/bin/blood",
+        "blood_bin": abs_blood_bin,
         "engine": "vm",
         "timeout_s": 45,
         "blood_cc": "clang-18",
