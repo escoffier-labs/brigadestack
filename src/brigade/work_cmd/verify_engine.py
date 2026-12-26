@@ -6,8 +6,8 @@ only locates and launches it; it never re-implements a decision.
 
 Resolution order:
 
-1. ``BRIGADE_VERIFY_BIN`` (invalid explicit overrides raise instead of
-   silently falling back),
+1. ``BRIGADE_VERIFY_BIN`` (a path; invalid explicit overrides and bare
+   command names raise instead of silently falling back),
 2. the managed install recorded by ``brigade setup``,
 3. ``brigade-verify`` on ``PATH``,
 4. ``target/{debug,release}/brigade-verify`` beside this Brigade source
@@ -57,7 +57,15 @@ def resolve_engine(target: Path | None = None, *, env: dict[str, str] | None = N
     environment = os.environ if env is None else env
     override = environment.get(ENGINE_ENV)
     if override is not None:
-        candidate = Path(override).expanduser()
+        candidate = component_bins.expand_home(override, environment)
+        # A bare name would depend on the working directory, and a relative path
+        # would be looked up again inside the repository being verified.
+        if os.path.dirname(override):
+            candidate = Path(os.path.abspath(candidate))
+        else:
+            raise VerifyEngineError(
+                f"invalid explicit executable override for brigade-verify: {override!r} is not a path"
+            )
         if candidate.is_file() and os.access(candidate, os.X_OK):
             return candidate
         raise VerifyEngineError(f"invalid explicit executable override for brigade-verify: {override}")

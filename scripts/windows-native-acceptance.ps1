@@ -1185,23 +1185,30 @@ function Invoke-VerifiedCanonicalSmoke {
         [switch]$ProveMcpEncoding)
     $checksums = @(Get-Content -LiteralPath (Join-Path $ReleaseDirectory "checksums.txt"))
     $historical = $Version -cmatch '^0\.(?:[0-9]|[12][0-9]|3[0-2])\.'
-    if ($historical -and $checksums.Count -eq 36) {
+    $manifestPath = [IO.Path]::GetFullPath((Join-Path $ReleaseDirectory "component-manifest-v1.json"))
+    Assert-UniqueManifestKeys -ManifestPath $manifestPath -PythonExe $PythonExe
+    $manifest = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json
+    # Rejects unknown or missing components before the manifest is trusted for counts.
+    $repository = Get-ManifestRepository -Manifest $manifest
+    # The release's own manifest sets the inventory: every native asset plus the manifest.
+    # Rename-window releases also list the 15 legacy aliases, which the manifest omits.
+    $listed = 1
+    foreach ($property in $manifest.components.PSObject.Properties) {
+        $listed += @($property.Value.assets.PSObject.Properties).Count
+    }
+    if ($historical -and $checksums.Count -eq $listed) {
         if ($ProveMcpEncoding) { throw "published release has no separate canonical graph MCP asset for the encoding proof" }
         return
     }
-    $expectedCounts = if ($historical) { @(51, 53) } else { @(36, 38) }
-    if ($checksums.Count -notin $expectedCounts) { throw "invalid cached release inventory" }
+    $expectedCount = if ($historical) { $listed + 15 } else { $listed }
+    if ($checksums.Count -ne $expectedCount) { throw "invalid cached release inventory" }
     $paths = @("brigade-code-graph", "brigade-code-graph-mcp", "brigade-evidence") | ForEach-Object {
         $path = [IO.Path]::GetFullPath((Join-Path $ReleaseDirectory "$_-windows-amd64.exe"))
         if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw "missing canonical host asset in release" }
         $path
     }
-    $manifestPath = [IO.Path]::GetFullPath((Join-Path $ReleaseDirectory "component-manifest-v1.json"))
-    Assert-UniqueManifestKeys -ManifestPath $manifestPath -PythonExe $PythonExe
-    $manifest = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json
     # Attestations are signed under the repository name the release was built in, which
     # the manifest records, so --repo and the signer workflow both follow the manifest.
-    $repository = Get-ManifestRepository -Manifest $manifest
     Assert-RepositoryId -Repository $repository
     $revision = $null
     foreach ($id in @("agent-notify", "brigade-code-graph", "brigade-code-graph-mcp", "brigade-evidence", "brigade-evidence-gitlog", "brigade-verify", "sessionfind")) {
@@ -1244,6 +1251,25 @@ function Assert-ManagedComponentDigests {
             throw "managed $componentId digest does not match release manifest"
         }
     }
+}
+
+function Invoke-WithPoisonVerifyEngine {
+    # Puts a failing brigade-verify first on PATH, so the command only passes
+    # through the managed engine that setup installed.
+    param([string]$PoisonDir, [scriptblock]$Command)
+    New-Item -ItemType Directory -Force -Path $PoisonDir | Out-Null
+    $marker = Join-Path $PoisonDir "invoked.txt"
+    $stub = "@echo off`r`necho invoked>`"%~dp0invoked.txt`"`r`nexit /b 97`r`n"
+    [IO.File]::WriteAllText((Join-Path $PoisonDir "brigade-verify.cmd"), $stub)
+    $savedPath = $env:PATH
+    try {
+        $env:PATH = $PoisonDir + [IO.Path]::PathSeparator + $savedPath
+        & $Command
+    }
+    finally {
+        $env:PATH = $savedPath
+    }
+    if (Test-Path -LiteralPath $marker) { throw "brigade-verify resolved from PATH instead of the managed install" }
 }
 
 function Assert-OperatorDoctorReady {
@@ -2442,7 +2468,13 @@ finally:
         'print("ok")' | Set-Content -Path $verifyScript -Encoding UTF8
 
         Write-Step "brigade work verify run"
-        & brigade work verify run --target $workRepo --command "python $verifyScriptName" --capture brigade-work
+        $verifyRun = { & brigade work verify run --target $workRepo --command "python $verifyScriptName" --capture brigade-work }
+        if ($InstallMode -eq "pypi") {
+            Invoke-WithPoisonVerifyEngine -PoisonDir (Join-Path $acceptRoot "poison-bin") -Command $verifyRun
+        }
+        else {
+            & $verifyRun
+        }
         if ($LASTEXITCODE -ne 0) { throw "work verify run failed" }
 
         Write-Step "brigade work verify run (manual export)"

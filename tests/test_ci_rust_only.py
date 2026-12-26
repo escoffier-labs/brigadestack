@@ -270,7 +270,7 @@ EXCLUDED_PATHS = [
     "engines/code-graph/Cargo.toml",
     "engines/work/Cargo.toml",
     "engines/brigade-guard/Cargo.toml",
-    "engines/brigade-guard/Cargo.lock",
+    "engines/code-graph/Cargo.lock",
     "engines/brigade-guard/.cargo/config.toml",
     "engines/brigade-guard/src/main.rs",
     "engines/brigade-guard/README.md",

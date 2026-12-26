@@ -1841,3 +1841,20 @@ def test_require_attestation_repository_id_rejects_malformed_or_foreign_output(a
 
 def test_require_attestation_repository_id_accepts_the_real_id(acceptance_module):
     acceptance_module.require_attestation_repository_id(_attestation_json())
+
+
+@pytest.mark.parametrize("version", ["0.32.3", "0.33.0"])
+@pytest.mark.parametrize("change", ["extra", "missing"])
+def test_cached_inventory_must_match_the_release_manifest(acceptance_module, tmp_path, monkeypatch, version, change):
+    release_dir = _materialized_release(
+        acceptance_module, tmp_path, monkeypatch, manifest_repository=OLD_REPOSITORY, version=version
+    )
+    path = release_dir / "checksums.txt"
+    lines = path.read_text().splitlines(keepends=True)
+    path.write_text("".join(lines[1:] if change == "missing" else [*lines, f"{'0' * 64}  stray-asset\n"]))
+    calls = []
+    with pytest.raises(acceptance_module.AcceptanceError, match="invalid cached release inventory"):
+        acceptance_module.smoke_verified_canonical_release(
+            release_dir, version, runner=_signing_runner(OLD_REPOSITORY, calls), env={}
+        )
+    assert calls == []

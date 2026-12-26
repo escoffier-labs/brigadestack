@@ -3780,3 +3780,35 @@ def test_verify_shadow_nightly_yaml_parses_and_measure_order_is_pinned():
     assert f"--shard-count {EXPECTED_SHARDS}" in text
     assert f"--shards-expected {EXPECTED_SHARDS}" in text
     assert EXPECTED_SHARDS == 6
+
+
+@pytest.mark.parametrize("engine", ["powershell", "pwsh"])
+@pytest.mark.parametrize("poisoned", [False, True])
+def test_windows_acceptance_rejects_a_verify_engine_from_path(tmp_path, engine, poisoned):
+    script = (ROOT / "scripts/windows-native-acceptance.ps1").read_text()
+    main = script[script.index("$acceptRoot = $null") :]
+    run = main[main.index('Write-Step "brigade work verify run"') :]
+    assert 'if ($InstallMode -eq "pypi") {\n            Invoke-WithPoisonVerifyEngine' in run
+
+    shell = shutil.which(engine)
+    if shell is None:
+        pytest.skip(f"{engine} unavailable; poison verify engine not executed")
+    poison = tmp_path / "poison"
+    harness = tmp_path / "harness.ps1"
+    write_marker = f"Set-Content -LiteralPath '{(poison / 'invoked.txt').as_posix()}' -Value invoked"
+    harness.write_text(
+        "$ErrorActionPreference = 'Stop'\n"
+        + _extract_powershell_function(script, "Invoke-WithPoisonVerifyEngine")
+        + "\n$before = $env:PATH\n"
+        + f"try {{ Invoke-WithPoisonVerifyEngine -PoisonDir '{poison.as_posix()}' -Command {{\n"
+        + f"if (-not $env:PATH.StartsWith('{poison.as_posix()}')) {{ throw 'poison is not first on PATH' }}\n"
+        + (write_marker if poisoned else "")
+        + "\n} } finally { if ($env:PATH -cne $before) { throw 'PATH was not restored' } }\n"
+    )
+    result = subprocess.run(
+        [shell, "-NoProfile", "-File", str(harness)], capture_output=True, text=True, env=_powershell_runtime_env()
+    )
+    output = result.stdout + result.stderr
+    assert (poison / "brigade-verify.cmd").is_file(), output
+    assert (result.returncode != 0) == poisoned, output
+    assert ("instead of the managed install" in " ".join(output.split())) == poisoned

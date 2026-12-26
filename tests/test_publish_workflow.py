@@ -1317,7 +1317,7 @@ def test_windows_published_recheck_is_read_only_and_runs_the_encoding_proof():
     trigger = workflow[True]["workflow_dispatch"]  # PyYAML treats `on` as a YAML 1.1 boolean.
     assert set(workflow[True]) == {"workflow_dispatch"}
     assert trigger["inputs"]["version"] == {
-        "description": "Published stable version without the v prefix (for example, 0.32.0)",
+        "description": "Published stable version without the v prefix (X.Y.Z, later than 0.38.2; earlier releases do not ship brigade-verify)",
         "required": True,
         "type": "string",
     }
@@ -1408,9 +1408,10 @@ Invoke-CanonicalComponentSmoke -Paths @($version, 'fixture-mcp.exe', $version) -
 def test_acceptance_scripts_accept_the_same_checksum_inventories() -> None:
     windows = (ROOT / "scripts/windows-native-acceptance.ps1").read_text()
     posix = (ROOT / "scripts/published-artifact-acceptance.py").read_text()
-    assert "expected_counts = (51, 53) if historical else (36, 38)" in posix
-    assert "if ($historical) { @(51, 53) } else { @(36, 38) }" in windows
-    assert "$checksums.Count -ne 41" not in windows
+    # Both read the inventory from the release manifest, so adding a component changes neither.
+    assert "len(checksums) != listed + (len(LEGACY_IDS) * len(SUPPORTED_PLATFORMS) if historical else 0)" in posix
+    assert "$expectedCount = if ($historical) { $listed + 15 } else { $listed }" in windows
+    assert not re.search(r"checksums\.Count -(?:eq|ne|in|notin) @?\(?\d", windows)
 
 
 def test_workflow_yaml_loader_reports_pip_exit_code_and_chains_the_import_error(monkeypatch, tmp_path):

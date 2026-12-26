@@ -51,7 +51,7 @@ def _is_executable(path: Path) -> bool:
     return path.is_file() and os.access(path, os.X_OK)
 
 
-def _expand_home(value: str, environment: Mapping[str, str]) -> Path:
+def expand_home(value: str, environment: Mapping[str, str]) -> Path:
     """Expand a leading ``~`` against the supplied environment's HOME."""
     home = environment.get("HOME")
     if home:
@@ -162,7 +162,7 @@ def resolve(name: str, *, env: Mapping[str, str] | None = None) -> str | None:
     if override is not None:
         if not override.strip():
             return None
-        candidate = _expand_home(override, environment)
+        candidate = expand_home(override, environment)
         if _is_executable(candidate):
             return str(candidate)
         return shutil.which(override, path=search_path)

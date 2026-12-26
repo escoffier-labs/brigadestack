@@ -398,3 +398,39 @@ def test_verify_engine_prefers_override_then_managed_install_then_path(tmp_path,
 
     managed.unlink()
     assert verify_engine.resolve_engine(env=env) == on_path
+
+    source = tmp_path / "source"
+    name = verify_engine._executable_name()
+    release_build = _write_executable(source / "target" / "release" / name)
+    debug_build = _write_executable(source / "target" / "debug" / name)
+    monkeypatch.setattr(verify_engine, "_SOURCE_ROOT", source)
+    _write_executable(managed)
+    assert verify_engine.resolve_engine(env=env) == managed
+    managed.unlink()
+    assert verify_engine.resolve_engine(env=env) == on_path
+    on_path.unlink()
+    assert verify_engine.resolve_engine(env=env) == debug_build
+    debug_build.unlink()
+    assert verify_engine.resolve_engine(env=env) == release_build
+    release_build.unlink()
+    assert verify_engine.resolve_engine(env=env) is None
+
+
+def test_verify_engine_override_must_be_a_path(tmp_path, monkeypatch):
+    from brigade.work_cmd import verify_engine
+
+    env = _env(tmp_path)
+    in_home = _write_executable(Path(env["HOME"]) / "engines" / "brigade-verify")
+    assert verify_engine.resolve_engine(env={**env, "BRIGADE_VERIFY_BIN": "~/engines/brigade-verify"}) == in_home
+
+    # A relative path is fixed before the engine starts inside the verified repository.
+    checkout = tmp_path / "checkout"
+    local = _write_executable(checkout / "bin" / "brigade-verify")
+    monkeypatch.chdir(checkout)
+    assert verify_engine.resolve_engine(env={**env, "BRIGADE_VERIFY_BIN": "bin/brigade-verify"}) == local
+
+    # A bare name never selects a file from the working directory or PATH.
+    planted = _write_executable(checkout / "brigade-verify")
+    bare = {**env, "BRIGADE_VERIFY_BIN": "brigade-verify", "PATH": str(planted.parent)}
+    with pytest.raises(verify_engine.VerifyEngineError, match="is not a path"):
+        verify_engine.resolve_engine(env=bare)

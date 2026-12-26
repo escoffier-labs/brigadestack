@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: Published stable version without the v prefix (for example, 0.32.0)
+        description: Published stable version without the v prefix (X.Y.Z, later than 0.38.2; earlier releases do not ship brigade-verify)
         type: string
         required: true
 
