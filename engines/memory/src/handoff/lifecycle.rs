@@ -190,6 +190,14 @@ fn move_file(src: &Path, dst: &Path) -> std::io::Result<()> {
 }
 
 fn write_raw_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    write_raw_atomic_with_mode(path, bytes, None)
+}
+
+fn write_raw_atomic_with_mode(
+    path: &Path,
+    bytes: &[u8],
+    #[allow(unused_variables)] mode: Option<u32>,
+) -> std::io::Result<()> {
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent)?;
     let stem = path.file_name().and_then(|n| n.to_str()).unwrap_or("tmp");
@@ -199,10 +207,15 @@ fn write_raw_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
+        opts.mode(mode.unwrap_or(0o600));
     }
     let write_res = (|| -> std::io::Result<()> {
         let mut f = opts.open(&tmp)?;
+        #[cfg(unix)]
+        if let Some(m) = mode {
+            use std::os::unix::fs::PermissionsExt;
+            f.set_permissions(fs::Permissions::from_mode(m))?;
+        }
         f.write_all(bytes)?;
         f.sync_all()?;
         Ok(())
@@ -1630,25 +1643,17 @@ pub fn migrate_handoffs(target: &Path, inbox: Option<&str>, apply: bool) -> Resu
                     use std::os::unix::fs::PermissionsExt;
                     m.permissions().mode() & 0o777
                 });
+                #[cfg(not(unix))]
+                let orig_mode: Option<u32> = None;
                 write_raw_atomic(&backup, &raw)?;
-                fsio::write_text_atomic(&path, &rendered)?;
+                write_raw_atomic_with_mode(&path, rendered.as_bytes(), orig_mode)?;
                 let converted = lint_file(&path, &mut LintContext::default());
                 if !converted.valid {
-                    write_raw_atomic(&path, &raw)?;
-                    #[cfg(unix)]
-                    if let Some(mode) = orig_mode {
-                        use std::os::unix::fs::PermissionsExt;
-                        let _ = fs::set_permissions(&path, fs::Permissions::from_mode(mode));
-                    }
+                    write_raw_atomic_with_mode(&path, &raw, orig_mode)?;
                     let _ = fs::remove_file(&backup);
                     item.insert("status".into(), json!("unmigratable"));
                     item.insert("missing".into(), json!(converted.errors));
                 } else {
-                    #[cfg(unix)]
-                    if let Some(mode) = orig_mode {
-                        use std::os::unix::fs::PermissionsExt;
-                        let _ = fs::set_permissions(&path, fs::Permissions::from_mode(mode));
-                    }
                     item.insert("status".into(), json!("migrated"));
                     migrated += 1;
                 }

@@ -1182,24 +1182,13 @@ fn is_emoji_base(c: char) -> bool {
             | 0x2049
             | 0x2122
             | 0x2139
-            | 0x2194..=0x2199
-            | 0x21A9..=0x21AA
-            | 0x231A..=0x231B
-            | 0x2328
-            | 0x23CF
-            | 0x23E9..=0x23F3
-            | 0x23F8..=0x23FA
+            | 0x2190..=0x21FF
+            | 0x2300..=0x23FF
             | 0x24C2
-            | 0x25AA..=0x25AB
-            | 0x25B6
-            | 0x25C0
-            | 0x25FB..=0x25FE
+            | 0x25A0..=0x25FF
             | 0x2600..=0x27BF
             | 0x2934..=0x2935
-            | 0x2B05..=0x2B07
-            | 0x2B1B..=0x2B1C
-            | 0x2B50
-            | 0x2B55
+            | 0x2B00..=0x2BFF
             | 0x3030
             | 0x303D
             | 0x3297
@@ -1273,6 +1262,9 @@ fn memory_rules_regexes() -> &'static Vec<Regex> {
                         if flags & 8 != 0 {
                             prefix.push_str("(?m)");
                         }
+                        if flags & 32 != 0 {
+                            prefix.push_str("(?s)");
+                        }
                         if let Ok(re) = Regex::new(&format!("{prefix}{pat}")) {
                             compiled.push(re);
                         }
@@ -1283,14 +1275,14 @@ fn memory_rules_regexes() -> &'static Vec<Regex> {
         // Lookaround-free equivalents for bundle rules the `regex` crate cannot compile.
         for pat in [
             r"(?i)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----",
-            r"(?i)\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-(?:proj-|ant-)?[A-Za-z0-9_-]{20,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{10,}|AIza[0-9A-Za-z_-]{35})",
+            r"(?i)\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-(?:live|test|proj|ant)-[A-Za-z0-9_-]{8,}|sk-[A-Za-z0-9_-]{20,}|AKIA[0-9A-Z]{16}\b|(?-i:ASIA[A-Z0-9]{16}\b)|xox[baprs]-[A-Za-z0-9-]{8,}|(?-i:AIza[0-9A-Za-z_-]{30,})|glpat-[A-Za-z0-9_-]{16,})",
             r"(?i)(?:^|[^\w.-])localhost(?:$|[^\w.-])",
-            r"(?i)(?:^|[^\w.-])(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+(?:local|internal|lan|corp|home|intranet)(?:$|[^\w.-])",
+            r"(?i)(?:^|[^\w.-])(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+(?:local|internal|lan|corp|home|intranet|localdomain)(?:$|[^\w.-])",
             r"(?:^|[^\w.-])/(?:home|Users)/[A-Za-z0-9_-][A-Za-z0-9._-]*",
             r"(?:^|[^\w.-])/root/[A-Za-z0-9._@+-]+",
             r"(?i)\b[A-Z]:(?:\\{1,2}|/)Users(?:\\{1,2}|/)[A-Za-z0-9._-]+",
             r"(?i)\b[A-Z0-9._%+-]{1,256}@[A-Z0-9.-]{1,256}\.[A-Z]{2,63}\b",
-            r"(?:^|\W)(?:\+1[\s.-]?\(?\d{3}\)?[\s.-]?\d{3}[\s.-]?\d{4}|\(\d{3}\)\s*\d{3}[\s.-]?\d{4})(?:$|\W)",
+            r"(?i)(?:^|\W)(?:\+1[\s.-]?\(?\d{3}\)?[\s.-]?\d{3}[\s.-]?\d{4}|\(\d{3}\)\s*\d{3}[\s.-]?\d{4}|\d{3}[\s.-]\d{3}[\s.-]\d{4}|(?:phone|tel|call)[\s:]+\+?1?[\s.-]?\(?\d{3}\)?[\s.-]?\d{3}[\s.-]?\d{4})(?:$|\W)",
             r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{20,}",
         ] {
             if let Ok(re) = Regex::new(pat) {
@@ -1305,31 +1297,44 @@ fn has_api_key_assignment(text: &str) -> bool {
     static RE: OnceLock<Regex> = OnceLock::new();
     let re = RE.get_or_init(|| {
         Regex::new(
-            r"(?i)\b(?:api[_-]?key|token|secret)\s*[:=]\s*(['\x22]?)([A-Za-z0-9._~+/=-]{8,})",
+            r"(?i)\b(?:api[_-]?key|token|secret)\s*[:=]\s*(['\x22]?)([A-Za-z0-9._~+/=-]{20,})(['\x22]?)",
         )
         .expect("api key assignment regex")
     });
     for cap in re.captures_iter(text) {
-        let quote = cap.get(1).map(|m| m.as_str()).unwrap_or("");
-        let Some(val) = cap.get(2).map(|m| m.as_str().to_ascii_lowercase()) else {
+        let open_q = cap.get(1).map(|m| m.as_str()).unwrap_or("");
+        let close_q = cap.get(3).map(|m| m.as_str()).unwrap_or("");
+        let Some(raw_val) = cap.get(2).map(|m| m.as_str()) else {
             continue;
         };
-        let is_unquoted_lookup = quote.is_empty()
-            && (val == "process.env"
-                || val.starts_with("process.env.")
-                || val.starts_with("os.environ")
-                || val.starts_with("os.getenv")
-                || val.starts_with("config.")
-                || val.starts_with("cfg.")
-                || val.starts_with("settings.")
-                || val.starts_with("env."))
-            && val
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.'));
-        if is_unquoted_lookup {
+        if !open_q.is_empty() {
+            if close_q == open_q {
+                return true;
+            }
             continue;
         }
-        return true;
+        let val = raw_val.to_ascii_lowercase();
+        let is_unquoted_lookup = val == "process.env"
+            || val == "undefined"
+            || val == "null"
+            || val == "none"
+            || val.starts_with("process.env.")
+            || val.starts_with("os.environ")
+            || val.starts_with("os.getenv")
+            || val.starts_with("config.")
+            || val.starts_with("cfg.")
+            || val.starts_with("settings.")
+            || val.starts_with("env.");
+        if is_unquoted_lookup
+            && val
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.'))
+        {
+            continue;
+        }
+        if raw_val.bytes().any(|b| b.is_ascii_digit()) {
+            return true;
+        }
     }
     false
 }
@@ -2149,10 +2154,10 @@ fn append_document(
         return Err(std::io::Error::other("document destination is a symlink").into());
     }
     if let Some(ov) = check_instruction_overflow(owner, &rel, content, sections) {
-        append_overflow_card_unlocked(owner, &ov, content, stamp)?;
+        let target_label = append_overflow_card_unlocked(owner, &ov, content, stamp)?;
         return Ok(DocumentAppendOutcome {
             code: "overflow-card-appended",
-            target_label: ov.card_rel,
+            target_label,
         });
     }
     let mut existing_len = 0usize;
@@ -2298,7 +2303,7 @@ fn append_overflow_card(
     ov: &OverflowTarget,
     content: &str,
     stamp: Option<&origin::VerifiedStamp>,
-) -> std::result::Result<(), LockedWriteError> {
+) -> std::result::Result<String, LockedWriteError> {
     let lock_path = owner
         .join(".brigade")
         .join("memory-care")
@@ -2315,7 +2320,7 @@ fn append_overflow_card_unlocked(
     ov: &OverflowTarget,
     content: &str,
     stamp: Option<&origin::VerifiedStamp>,
-) -> std::result::Result<(), LockedWriteError> {
+) -> std::result::Result<String, LockedWriteError> {
     const MAX_OVERFLOW_CARDS: usize = 1000;
     let today = pytime::iso_offset_from_seconds(pytime::now_seconds())[..10].to_string();
     let effective_limit = ov.card_limit.min(INSPECTION_CEILING);
@@ -2347,7 +2352,7 @@ fn append_overflow_card_unlocked(
                     return Err(LockedWriteError::ClaimRefused);
                 }
                 write_text_atomic_preserving_mode(&card_path, &text)?;
-                return Ok(());
+                return Ok(card_rel);
             }
             continue;
         }
@@ -2358,8 +2363,8 @@ fn append_overflow_card_unlocked(
         if !stamp.is_some_and(|s| s.claim()) {
             return Err(LockedWriteError::ClaimRefused);
         }
-        fsio::write_text_atomic(&card_path, &fresh)?;
-        return Ok(());
+        write_text_atomic_preserving_mode(&card_path, &fresh)?;
+        return Ok(card_rel);
     }
     Err(std::io::Error::other("overflow card chain limit exceeded").into())
 }
@@ -2926,9 +2931,9 @@ pub fn run(req: &IngestRequest<'_>) -> IngestRunResult {
                     if !req.dry_run {
                         let write_res = match &overflow_card {
                             Some(ov) => append_overflow_card(&owner, ov, &content, verified_stamp)
-                                .map(|()| DocumentAppendOutcome {
+                                .map(|target_label| DocumentAppendOutcome {
                                     code: "overflow-card-appended",
-                                    target_label: ov.card_rel.clone(),
+                                    target_label,
                                 }),
                             None => {
                                 append_document(&owner, &dest, &content, &sections, verified_stamp)
