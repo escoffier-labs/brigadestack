@@ -3373,6 +3373,59 @@ pub(crate) fn blood_plan_fail_closed_reason(
     None
 }
 
+fn materialize_git_blood_files(root: &Path) -> Result<Option<tempfile::TempDir>> {
+    let output = Command::new("git")
+        .args([
+            "ls-files",
+            "-z",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+        ])
+        .current_dir(root)
+        .output();
+    let Ok(output) = output else {
+        return Ok(None);
+    };
+    if !output.status.success() {
+        return Ok(None);
+    }
+    let temp = tempfile::tempdir().context("creating Blood policy planning directory")?;
+    for raw in output.stdout.split(|b| *b == 0) {
+        if raw.is_empty() {
+            continue;
+        }
+        let Ok(rel) = std::str::from_utf8(raw) else {
+            continue;
+        };
+        if !is_blood_file(rel) {
+            continue;
+        }
+        let norm = normalize_path(rel);
+        if norm.is_empty()
+            || norm == ".."
+            || norm.starts_with("../")
+            || Path::new(&norm).is_absolute()
+        {
+            continue;
+        }
+        let src = root.join(&norm);
+        let Ok(meta) = fs::symlink_metadata(&src) else {
+            continue;
+        };
+        if !meta.file_type().is_file() {
+            continue;
+        }
+        let dst = temp.path().join(&norm);
+        if let Some(parent) = dst.parent() {
+            fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+        }
+        fs::copy(&src, &dst)
+            .with_context(|| format!("copying {} to {}", src.display(), dst.display()))?;
+    }
+    Ok(Some(temp))
+}
+
 /// Execute the optional Blood runner for an enabled `verify/blood-policy.json`.
 ///
 /// Returns `Ok(None)` only when `require_non_empty` is `false`, `policy.targets`
@@ -3389,8 +3442,13 @@ pub fn run_blood_for_policy(
     require_non_empty: bool,
 ) -> Result<Option<BloodRunReport>> {
     let deleted = deleted_blood_test_paths(root, changed_files);
+    let materialized = materialize_git_blood_files(root)?;
+    let plan_root = materialized
+        .as_ref()
+        .map(tempfile::TempDir::path)
+        .unwrap_or(root);
     let mut plan_report = plan_blood(&BloodPlanRequest {
-        root: root.to_path_buf(),
+        root: plan_root.to_path_buf(),
         changed_files: changed_files.to_vec(),
         ownership: policy.ownership.clone(),
         canary: CanaryConfig { bps: 0, seed: None },

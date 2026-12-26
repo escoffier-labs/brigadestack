@@ -1189,3 +1189,49 @@ fn run_blood_for_policy_fails_closed_on_missing_source_even_with_selected_tests_
         "unexpected error: {err}"
     );
 }
+
+#[test]
+fn run_blood_for_policy_ignores_gitignored_invalid_blood_files() {
+    let (_tmp, repo) = init_repo_with_origin();
+    let bin_dir = tempfile::tempdir().unwrap();
+    let pass_fixture = bin_dir.path().join("pass.json");
+    fs::write(&pass_fixture, FIXTURE_PASS).unwrap();
+    let fake_blood = write_fake_blood(
+        bin_dir.path(),
+        "fake-blood",
+        &format!("cat \"{}\"", pass_fixture.display()),
+        &format!("type \"{}\"", pass_fixture.display()),
+    );
+    write_file(&repo.join(".gitignore"), "scratch/\n");
+    write_file(
+        &repo.join("src/math_tests.blood"),
+        "namespace probe.math_tests;\n\ntest \"adds positive numbers\" {\n    assert(1 == 1);\n}\n",
+    );
+    write_file(
+        &repo.join("scratch/broken.blood"),
+        "namespace probe.broken;\n\ntest \"wip\" {\n    \"unterminated\n",
+    );
+    let policy = parse_blood_policy(
+        serde_json::to_vec(&json!({
+            "schema": BLOOD_POLICY_SCHEMA,
+            "enabled": true,
+            "blood_bin": fake_blood.to_string_lossy().to_string(),
+        }))
+        .unwrap()
+        .as_slice(),
+        None,
+    )
+    .unwrap();
+
+    let report = brigade_verify_engine::run_blood_for_policy(
+        &repo,
+        &policy,
+        &["src/math_tests.blood".to_string()],
+        None,
+        None,
+        true,
+    )
+    .expect("Git-ignored invalid .blood file must not block run_blood_for_policy")
+    .expect("selected Blood tests should run");
+    assert_eq!(report.exit_code, Some(0));
+}
