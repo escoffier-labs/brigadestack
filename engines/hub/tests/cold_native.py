@@ -356,6 +356,7 @@ class ColdNativeParityTest(unittest.TestCase):
         # Malformed / secret-bearing PUTs
         for bad in (
             b"not-json",
+            b"null",
             b"[]",
             json.dumps({"unknown": 1}).encode(),
             json.dumps({"impl": "BAD SEAT!"}).encode(),

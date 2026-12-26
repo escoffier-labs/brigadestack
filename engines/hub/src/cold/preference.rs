@@ -216,6 +216,9 @@ fn is_valid_seat_name(s: &str) -> bool {
 pub fn parse_put_body(body: &[u8]) -> Result<[Option<String>; 7], String> {
     let raw_str = std::str::from_utf8(body).map_err(|_| "body is not valid JSON".to_string())?;
     let parsed = parse_json(raw_str).map_err(|_| "body is not valid JSON".to_string())?;
+    if matches!(parsed, PyValue::Null) {
+        return Err("body must be a JSON object or array".to_string());
+    }
     let target = match parsed.as_object() {
         Some(entries) => match entries.iter().find(|(k, _)| k == "preference") {
             Some((_, v)) => v,
@@ -360,5 +363,13 @@ mod tests {
         assert!(parse_put_body(home_path_body.as_bytes()).is_err());
         assert!(parse_put_body(br#"{"impl":"bad seat!"}"#).is_err());
         assert!(parse_put_body(br#"{"unknown":"x"}"#).is_err());
+        assert_eq!(
+            parse_put_body(b"null").unwrap_err(),
+            "body must be a JSON object or array"
+        );
+        assert_eq!(
+            parse_put_body(br#"{"preference":null}"#).unwrap(),
+            [None, None, None, None, None, None, None]
+        );
     }
 }
