@@ -198,7 +198,9 @@ fn apply_candidate(target: &Path, cand: &Candidate) -> Option<Vec<(String, Strin
 }
 
 fn receipt_stamp() -> String {
-    utc_now_iso_z()
+    let iso = utc_now_iso_z();
+    let whole_secs = iso.split('.').next().unwrap_or(&iso);
+    whole_secs
         .chars()
         .filter(|c| c.is_ascii_alphanumeric())
         .collect::<String>()
