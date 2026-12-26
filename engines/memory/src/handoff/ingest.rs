@@ -1569,13 +1569,10 @@ fn write_raw_atomic_preserving_mode(path: &Path, bytes: &[u8]) -> std::io::Resul
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent)?;
     #[cfg(unix)]
-    let mode = fs::symlink_metadata(path)
-        .ok()
-        .map(|m| {
-            use std::os::unix::fs::PermissionsExt;
-            m.permissions().mode() & 0o777
-        })
-        .unwrap_or(0o644);
+    let existing_mode = fs::symlink_metadata(path).ok().map(|m| {
+        use std::os::unix::fs::PermissionsExt;
+        m.permissions().mode() & 0o777
+    });
     let stem = path.file_name().and_then(|n| n.to_str()).unwrap_or("tmp");
     let tmp = parent.join(format!(".{stem}.tmp.{}", fsio::random_hex(6)?));
     let mut opts = OpenOptions::new();
@@ -1583,12 +1580,14 @@ fn write_raw_atomic_preserving_mode(path: &Path, bytes: &[u8]) -> std::io::Resul
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(mode);
+        // Let the OS apply the process umask when creating a brand-new file;
+        // preserve the previous file's mode only when updating an existing file.
+        opts.mode(existing_mode.unwrap_or(0o666));
     }
     let write_res = (|| -> std::io::Result<()> {
         let mut file = opts.open(&tmp)?;
         #[cfg(unix)]
-        {
+        if let Some(mode) = existing_mode {
             use std::os::unix::fs::PermissionsExt;
             file.set_permissions(fs::Permissions::from_mode(mode))?;
         }
