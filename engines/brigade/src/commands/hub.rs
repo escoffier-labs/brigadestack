@@ -2492,10 +2492,13 @@ fn has_local_markdown_cards(dir: &Path) -> Result<bool, ()> {
     for entry in entries {
         let entry = entry.map_err(|_| ())?;
         let ft = entry.file_type().map_err(|_| ())?;
+        let path = entry.path();
         if ft.is_symlink() {
+            if path.extension().and_then(|s| s.to_str()) == Some("md") {
+                return Ok(true);
+            }
             continue;
         }
-        let path = entry.path();
         if ft.is_dir() {
             if has_local_markdown_cards(&path)? {
                 return Ok(true);

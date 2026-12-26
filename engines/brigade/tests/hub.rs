@@ -1978,4 +1978,27 @@ fn hub_connector_pass2_install_service_binary_wrapper_and_doctor_cards_ancestors
     assert_eq!(state_row2["status"], "ok");
     let cards_row2 = rows2.iter().find(|r| r["check"] == "local-cards").unwrap();
     assert_eq!(cards_row2["status"], "ok");
+
+    // Symlinked .md card inside memory/cards must fail `local-cards`
+    let linked_target = root.join("external-card.md");
+    fs::write(&linked_target, "# linked card\n").unwrap();
+    symlink(&linked_target, cards_dir.join("linked.md")).unwrap();
+    let doc3 = brigade_with_env(
+        &[
+            "hub",
+            "connector",
+            "doctor",
+            "--id",
+            "cloud-agent",
+            "--target",
+            target.to_str().unwrap(),
+        ],
+        &env,
+    );
+    let rows3: Vec<Value> = serde_json::from_str(&stdout(&doc3)).unwrap();
+    let cards_row3 = rows3.iter().find(|r| r["check"] == "local-cards").unwrap();
+    assert_eq!(
+        cards_row3["status"], "fail",
+        "symlinked .md card must fail local-cards check"
+    );
 }
