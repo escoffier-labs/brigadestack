@@ -1,6 +1,7 @@
 //! S3 transport front. Python remains the authority for route semantics and storage.
 mod admission;
 mod claims_route;
+mod cold_route;
 mod heartbeat;
 mod memory_config;
 mod memory_route;
@@ -75,7 +76,7 @@ const RESTART_MAX: Duration = Duration::from_secs(30);
 const RESTART_STABLE: Duration = Duration::from_secs(60);
 /// Families whose native handlers keep serving while the upstream is down.
 /// Health and metrics are always local and do not count.
-const RESTART_FAMILIES: [&str; 7] = [
+const RESTART_FAMILIES: [&str; 8] = [
     "registration",
     "heartbeat",
     "claims",
@@ -83,6 +84,7 @@ const RESTART_FAMILIES: [&str; 7] = [
     "memory",
     "policy",
     "work",
+    "cold",
 ];
 
 /// Block or unblock SIGTERM and SIGINT on the calling thread. `main` blocks
@@ -530,6 +532,7 @@ struct App {
     claims: Option<claims_route::Claims>,
     policy: Option<policy_route::Policy>,
     work: Option<worklore_route::Worklore>,
+    cold: Option<cold_route::Cold>,
     heartbeat: Option<heartbeat::Heartbeat>,
     messages: Option<messages_route::Messages>,
     /// None: memory is not configured and `/memory` is proxied like any unknown path.
@@ -564,6 +567,7 @@ impl App {
             claims: None,
             policy: None,
             work: None,
+            cold: None,
             heartbeat: None,
             messages: None,
             memory: None,
@@ -1179,6 +1183,20 @@ async fn handle_inner(State(app): State<App>, req: Request<Body>) -> Response<Bo
         },
         None => None,
     };
+    let cold = app
+        .cold
+        .as_ref()
+        .filter(|_| {
+            cold_route::Cold::route(parts.method.as_str(), parts.uri.path(), parts.uri.query())
+        })
+        .filter(|_| !query_names_token(parts.uri.query()));
+    let cold = match cold {
+        Some(route) => match route.auth(&parts).await {
+            Ok(caller) => Some((route, caller)),
+            Err(refusal) => return *refusal,
+        },
+        None => None,
+    };
     let heartbeat = app
         .heartbeat
         .as_ref()
@@ -1330,6 +1348,11 @@ async fn handle_inner(State(app): State<App>, req: Request<Body>) -> Response<Bo
         }
     }
     if let Some((route, caller)) = work {
+        if let Some(response) = route.handle(&parts, caller, &body).await {
+            return response;
+        }
+    }
+    if let Some((route, caller)) = cold {
         if let Some(response) = route.handle(&parts, caller, &body).await {
             return response;
         }
@@ -2035,7 +2058,8 @@ async fn start_and_serve(
         || native("messages")
         || native("heartbeat")
         || native("policy")
-        || native("work");
+        || native("work")
+        || native("cold");
     let memory_store = match &state.memory {
         Some(memory_route::MemoryRoute::Store(store)) => Some(store.clone()),
         _ => None,
@@ -2144,6 +2168,15 @@ async fn start_and_serve(
     }
     if native("work") {
         state.work = Some(worklore_route::Worklore {
+            readers: readers.clone(),
+            lookups: lookups.clone(),
+            admin: registration::digest(&admin),
+            clock: native_clock.clone(),
+            writer: writer.clone(),
+        });
+    }
+    if native("cold") {
+        state.cold = Some(cold_route::Cold {
             readers: readers.clone(),
             lookups: lookups.clone(),
             admin: registration::digest(&admin),
