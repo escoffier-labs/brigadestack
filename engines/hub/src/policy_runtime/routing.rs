@@ -1123,7 +1123,7 @@ pub fn evaluate_work_item_read<R: SqlRead>(
                     if link_acceptance.is_none() {
                         if let Some(arr) = sql_text(&lr[2])
                             .and_then(|s| policy::parse_json(&s).ok())
-                            .and_then(|v| v.as_array().cloned())
+                            .and_then(|v| v.as_array().map(<[PyValue]>::to_vec))
                             .filter(|a| !a.is_empty())
                         {
                             link_acceptance = Some(arr);
@@ -1138,7 +1138,7 @@ pub fn evaluate_work_item_read<R: SqlRead>(
 
     let item_acceptance = policy::parse_json(&acceptance_json)
         .ok()
-        .and_then(|v| v.as_array().cloned())
+        .and_then(|v| v.as_array().map(<[PyValue]>::to_vec))
         .unwrap_or_default();
     let effective_acceptance = if !item_acceptance.is_empty() {
         item_acceptance
