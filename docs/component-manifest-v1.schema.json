@@ -32,6 +32,7 @@
         "brigade-code-graph-mcp",
         "brigade-evidence",
         "brigade-evidence-gitlog",
+        "brigade-verify",
         "sessionfind"
       ],
       "properties": {
@@ -188,6 +189,39 @@
               "properties": {
                 "component_revision": {"$ref": "#/$defs/brigade-code-graph_component_revision"},
                 "executable": {"const": "brigade-evidence-gitlog"},
+                "source": {},
+                "assets": {}
+              }
+            },
+            {
+              "oneOf": [
+                {
+                  "properties": {
+                    "source": {"$ref": "#/$defs/unpublished_source"},
+                    "assets": {"$ref": "#/$defs/empty_assets"}
+                  },
+                  "required": ["source", "assets"]
+                },
+                {
+                  "properties": {
+                    "source": {"$ref": "#/$defs/published_source"},
+                    "assets": {"$ref": "#/$defs/published_assets"}
+                  },
+                  "required": ["source", "assets"]
+                }
+              ]
+            }
+          ]
+        },
+        "brigade-verify": {
+          "allOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["component_revision", "source", "executable", "assets"],
+              "properties": {
+                "component_revision": {"$ref": "#/$defs/brigade-code-graph_component_revision"},
+                "executable": {"const": "brigade-verify"},
                 "source": {},
                 "assets": {}
               }

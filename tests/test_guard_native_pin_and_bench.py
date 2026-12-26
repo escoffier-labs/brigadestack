@@ -34,9 +34,7 @@ def _pinned(name: str) -> str:
 
 
 def _locked(name: str) -> str:
-    match = re.search(
-        rf'\[\[package\]\]\nname = "{re.escape(name)}"\nversion = "([^"]+)"', _read(ENGINE / "Cargo.lock")
-    )
+    match = re.search(rf'\[\[package\]\]\nname = "{re.escape(name)}"\nversion = "([^"]+)"', _read(ROOT / "Cargo.lock"))
     assert match, f"{name} missing from Cargo.lock"
     return match[1]
 

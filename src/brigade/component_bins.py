@@ -1,6 +1,6 @@
 """Resolve executables for the native components ``brigade setup`` manages.
 
-Every consumer of a managed engine (code graph, evidence, sessionfind) goes
+Every consumer of a managed engine (code graph, evidence, sessionfind, verify) goes
 through :func:`resolve` so one resolution order applies everywhere:
 
 1. an explicit env override (``BRIGADE_CODE_GRAPH_BIN``, ``BRIGADE_EVIDENCE_BIN``,
@@ -32,11 +32,12 @@ ENV_OVERRIDES = {
     "brigade-code-graph-mcp": "BRIGADE_CODE_GRAPH_MCP_BIN",
     "brigade-evidence": "BRIGADE_EVIDENCE_BIN",
     "brigade-evidence-gitlog": "BRIGADE_EVIDENCE_GITLOG_BIN",
+    "brigade-verify": "BRIGADE_VERIFY_BIN",
     "sessionfind": "SESSIONFIND_BIN",
 }
 
 _ENGINE_COMMANDS = frozenset(
-    {"brigade-code-graph", "brigade-code-graph-mcp", "brigade-evidence", "brigade-evidence-gitlog"}
+    {"brigade-code-graph", "brigade-code-graph-mcp", "brigade-evidence", "brigade-evidence-gitlog", "brigade-verify"}
 )
 
 # Pre-consolidation install locations for components whose names stayed the same.

@@ -1,5 +1,6 @@
 from datetime import datetime, timezone
 from pathlib import Path
+import json
 import re
 import shutil
 import subprocess
@@ -88,6 +89,8 @@ def test_publish_workflow_builds_the_complete_native_matrix_then_attests_and_rel
         "release-assets/brigade-evidence-darwin-arm64",
         "release-assets/brigade-evidence-gitlog-linux-amd64",
         "release-assets/brigade-evidence-gitlog-windows-amd64.exe",
+        "release-assets/brigade-verify-linux-amd64",
+        "release-assets/brigade-verify-windows-amd64.exe",
         "sessionfind-linux-arm64",
         "agent-notify-linux-amd64",
         "agent-notify-linux-arm64",
@@ -226,6 +229,21 @@ def test_evidence_native_build_uses_rust_for_all_platforms():
         in section
     )
     assert "name: rust-evidence-${{ matrix.platform }}" in section
+
+
+def test_verify_native_build_covers_every_platform():
+    text = (ROOT / ".github" / "workflows" / "publish.yml").read_text()
+    section = _job(text, "build-verify-native")
+
+    assert section.count("cargo build --release --locked -p brigade-verify-engine --bin brigade-verify\n") == 2
+    assert re.findall(r"- platform: (\S+)", section) == [
+        "linux-amd64",
+        "linux-arm64",
+        "darwin-amd64",
+        "darwin-arm64",
+        "windows-amd64",
+    ]
+    assert "name: rust-verify-${{ matrix.platform }}" in section
 
 
 def test_publish_acceptance_covers_native_arm64_and_rosetta_without_self_hosted_runner():
@@ -370,6 +388,7 @@ def _staged_native_files(text: str) -> int:
         "build-evidence-native": lambda job: len(
             re.findall(r'^\s+cp target/release/\S+ "\$GITHUB_WORKSPACE', job, re.M)
         ),
+        "build-verify-native": lambda job: len(re.findall(r'^\s+cp target/release/\S+ "\$GITHUB_WORKSPACE', job, re.M)),
         "build-agent-notify-native": lambda job: job.count("go build -trimpath -ldflags"),
     }
     total = 0
@@ -379,17 +398,17 @@ def _staged_native_files(text: str) -> int:
     return total
 
 
-def test_publish_workflow_assemble_release_counts_32_native_assets_and_34_release_files():
+def test_publish_workflow_assemble_release_counts_37_native_assets_and_39_release_files():
     text = (ROOT / ".github" / "workflows" / "publish.yml").read_text()
     assemble = text[text.index("  assemble-release:") : text.index("  create-release:")]
 
-    # 10 code-graph, 15 Rust evidence (evidence + gitlog + sessionfind), 5 agent-notify and 2 Linux-only brigade-hub binaries.
-    assert _staged_native_files(text) == 32
-    assert 'test "$(find downloaded -type f | wc -l)" -eq 32' in assemble
+    # 10 code-graph, 15 Rust evidence (evidence + gitlog + sessionfind), 5 brigade-verify, 5 agent-notify and 2 Linux-only brigade-hub binaries.
+    assert _staged_native_files(text) == 37
+    assert 'test "$(find downloaded -type f | wc -l)" -eq 37' in assemble
     # Plus component-manifest-v1.json and checksums.txt.
-    assert 'test "$(find release-assets -maxdepth 1 -type f | wc -l)" -eq 34' in assemble
+    assert 'test "$(find release-assets -maxdepth 1 -type f | wc -l)" -eq 39' in assemble
     assert "pattern: agent-notify-*" in assemble
-    # brigade-evidence and brigade-hub upload as rust-*, which the rust-* download takes.
+    # brigade-evidence, brigade-verify and brigade-hub upload as rust-*, which the rust-* download takes.
     assert "pattern: rust-*" in assemble
     assert "pattern: go-*" not in assemble
     # assemble-release waits on the evidence, agent-notify, and brigade-hub native jobs.
@@ -397,13 +416,14 @@ def test_publish_workflow_assemble_release_counts_32_native_assets_and_34_releas
     assert "build-evidence-native" in needs_line
     assert "build-agent-notify-native" in needs_line
     assert "build-hub-native" in needs_line
+    assert "build-verify-native" in needs_line
 
 
-def test_publish_release_gate_requires_34_release_assets():
+def test_publish_release_gate_requires_39_release_assets():
     text = (ROOT / ".github" / "workflows" / "publish.yml").read_text()
     gate = text[text.index("  release-asset-gate:") : text.index("  build-and-publish:")]
-    assert _staged_native_files(text) + 2 == 34
-    assert 'test "$(find release-assets -maxdepth 1 -type f | wc -l)" -eq 34' in gate
+    assert _staged_native_files(text) + 2 == 39
+    assert 'test "$(find release-assets -maxdepth 1 -type f | wc -l)" -eq 39' in gate
 
 
 def _load_workflow_yaml(path: Path):
@@ -1306,16 +1326,13 @@ def test_windows_published_recheck_is_read_only_and_runs_the_encoding_proof():
     assert job["if"] == "github.repository_id == '1238165856' && github.ref == 'refs/heads/main'"
     assert job["runs-on"] == "windows-latest"
     assert "permissions" not in job
-    checkout, setup, rust_toolchain, build_verify, run = job["steps"]
+    checkout, setup, run = job["steps"]
     assert re.fullmatch(r"actions/checkout@[a-f0-9]{40}", checkout["uses"])
     assert checkout["with"] == {"persist-credentials": False}
     assert re.fullmatch(r"actions/setup-python@[a-f0-9]{40}", setup["uses"])
-    assert re.fullmatch(r"dtolnay/rust-toolchain@[a-f0-9]{40}", rust_toolchain["uses"])
-    assert "cargo build --locked -p brigade-verify-engine --bin brigade-verify" in build_verify["run"]
     assert run["shell"] == "powershell"
     assert run["env"] == {
         "BRIGADE_VERSION": "${{ inputs.version }}",
-        "BRIGADE_VERIFY_BIN": r"${{ github.workspace }}\target\debug\brigade-verify.exe",
         "GH_TOKEN": "${{ github.token }}",
     }
     assert r"\A(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}\z" in run["run"]
@@ -1391,8 +1408,8 @@ Invoke-CanonicalComponentSmoke -Paths @($version, 'fixture-mcp.exe', $version) -
 def test_acceptance_scripts_accept_the_same_checksum_inventories() -> None:
     windows = (ROOT / "scripts/windows-native-acceptance.ps1").read_text()
     posix = (ROOT / "scripts/published-artifact-acceptance.py").read_text()
-    assert "expected_counts = (46, 48) if historical else (31, 33)" in posix
-    assert "if ($historical) { @(46, 48) } else { @(31, 33) }" in windows
+    assert "expected_counts = (51, 53) if historical else (36, 38)" in posix
+    assert "if ($historical) { @(51, 53) } else { @(36, 38) }" in windows
     assert "$checksums.Count -ne 41" not in windows
 
 
@@ -1418,35 +1435,25 @@ def test_workflow_yaml_loader_reports_pip_exit_code_and_chains_the_import_error(
     assert isinstance(raised.value.__cause__, ImportError)
 
 
-def test_publish_acceptance_builds_and_exports_verify_engine() -> None:
-    workflow = _load_workflow_yaml(ROOT / ".github/workflows/publish.yml")
-    steps = workflow["jobs"]["published-artifact-acceptance"]["steps"]
-    assert any(str(step.get("uses", "")).startswith("dtolnay/rust-toolchain@") for step in steps)
-    build_idx = next(
-        i
-        for i, step in enumerate(steps)
-        if "cargo build --locked -p brigade-verify-engine --bin brigade-verify" in str(step.get("run", ""))
-    )
-    unix_idx = next(i for i, step in enumerate(steps) if "published-artifact-acceptance.py" in str(step.get("run", "")))
-    win_idx = next(i for i, step in enumerate(steps) if "windows-native-acceptance.ps1" in str(step.get("run", "")))
-    assert build_idx < unix_idx
-    assert build_idx < win_idx
-    assert steps[unix_idx]["env"]["BRIGADE_VERIFY_BIN"] == "${{ github.workspace }}/target/debug/brigade-verify"
-    assert steps[win_idx]["env"]["BRIGADE_VERIFY_BIN"] == r"${{ github.workspace }}\target\debug\brigade-verify.exe"
+@pytest.mark.parametrize(
+    ("workflow_name", "job_name"),
+    [
+        ("publish.yml", "published-artifact-acceptance"),
+        ("windows-published-acceptance.yml", "windows-published-acceptance"),
+    ],
+)
+def test_published_acceptance_resolves_the_managed_verify_engine(workflow_name: str, job_name: str) -> None:
+    # A source build or override here would hide a release that does not ship brigade-verify.
+    job = _load_workflow_yaml(ROOT / ".github/workflows" / workflow_name)["jobs"][job_name]
+    assert "BRIGADE_VERIFY_BIN" not in json.dumps(job)
+    assert "cargo build" not in json.dumps(job)
 
-
-def test_windows_published_acceptance_builds_and_exports_verify_engine() -> None:
-    workflow = _load_workflow_yaml(ROOT / ".github/workflows/windows-published-acceptance.yml")
-    steps = workflow["jobs"]["windows-published-acceptance"]["steps"]
-    assert any(str(step.get("uses", "")).startswith("dtolnay/rust-toolchain@") for step in steps)
-    build_idx = next(
-        i
-        for i, step in enumerate(steps)
-        if "cargo build --locked -p brigade-verify-engine --bin brigade-verify" in str(step.get("run", ""))
-    )
-    accept_idx = next(i for i, step in enumerate(steps) if "windows-native-acceptance.ps1" in str(step.get("run", "")))
-    assert build_idx < accept_idx
-    assert steps[accept_idx]["env"]["BRIGADE_VERIFY_BIN"] == r"${{ github.workspace }}\target\debug\brigade-verify.exe"
+    posix = (ROOT / "scripts/published-artifact-acceptance.py").read_text(encoding="utf-8")
+    assert posix.count('env.pop("BRIGADE_VERIFY_BIN", None)') == 1
+    windows = (ROOT / "scripts/windows-native-acceptance.ps1").read_text(encoding="utf-8")
+    pypi = windows[windows.index("    $ghExe = $null\n") :]
+    assert pypi.index("Remove-Item -Path Env:BRIGADE_VERIFY_BIN") < pypi.index("$ghCommand = ")
+    assert pypi.index("Remove-Item -Path Env:BRIGADE_VERIFY_BIN") < pypi.index("brigade work verify run")
 
 
 @pytest.mark.parametrize(

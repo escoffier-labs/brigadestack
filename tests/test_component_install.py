@@ -1924,6 +1924,7 @@ def test_setup_offline_reuses_persisted_beta_pre_agent_notify_stable_manifest(tm
         "brigade-code-graph-mcp",
         "brigade-evidence",
         "brigade-evidence-gitlog",
+        "brigade-verify",
         "sessionfind",
     }
     assert set(installed.components) == expected
@@ -2522,6 +2523,7 @@ def test_build_setup_plan_skips_unpublished_agent_notify(tmp_path, monkeypatch):
         "brigade-code-graph-mcp",
         "brigade-evidence",
         "brigade-evidence-gitlog",
+        "brigade-verify",
         "sessionfind",
     ]
     expected_ids = [component_id for component_id in expected_published for _ in per_component]
@@ -2549,6 +2551,7 @@ def test_setup_install_skips_unpublished_agent_notify_and_installs_four(tmp_path
         "brigade-code-graph-mcp",
         "brigade-evidence",
         "brigade-evidence-gitlog",
+        "brigade-verify",
         "sessionfind",
     }
     assert set(state.components) == expected
@@ -2630,6 +2633,7 @@ def test_setup_compatible_stable_manifest_skips_missing_unpublished_agent_notify
         "brigade-code-graph-mcp",
         "brigade-evidence",
         "brigade-evidence-gitlog",
+        "brigade-verify",
         "sessionfind",
     }
     assert set(state.components) == expected
@@ -2950,7 +2954,8 @@ def test_run_post_install_smoke_invokes_absolute_paths_only(tmp_path):
     assert "input" in calls[2][1]
     assert calls[3][0] == [managed["brigade-evidence"], "version"]
     assert calls[4][0] == [managed["brigade-evidence-gitlog"], "--help"]
-    assert calls[5][0] == [managed["sessionfind"], "--help"]
+    assert calls[5][0] == [managed["brigade-verify"], "--help"]
+    assert calls[6][0] == [managed["sessionfind"], "--help"]
 
 
 @pytest.mark.parametrize(
@@ -2990,7 +2995,7 @@ def test_run_post_install_smoke_rejects_relative_paths(tmp_path):
 
 def test_run_post_install_smoke_rejects_wrong_component_set(tmp_path):
     managed = {"brigade-code-graph": _write_managed_stub(tmp_path, "brigade-code-graph")}
-    with pytest.raises(ComponentInstallError, match="exactly 6 managed paths"):
+    with pytest.raises(ComponentInstallError, match="exactly 7 managed paths"):
         run_post_install_smoke(managed)
 
 

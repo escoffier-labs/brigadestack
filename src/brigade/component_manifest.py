@@ -27,6 +27,7 @@ KNOWN_COMPONENT_IDS: tuple[str, ...] = (
     "brigade-code-graph-mcp",
     "brigade-evidence",
     "brigade-evidence-gitlog",
+    "brigade-verify",
     "sessionfind",
     "brigade-hub",
 )
@@ -79,7 +80,9 @@ def manifest_component_ids(manifest: ComponentManifest) -> tuple[str, ...]:
 # release. The bundled compatibility manifest carries them with empty assets so
 # the loader accepts the manifest before the first release that publishes them;
 # `brigade setup` skips them until a release manifest pins real native assets.
-UNPUBLISHED_COMPONENT_IDS: frozenset[str] = frozenset({"agent-notify", "brigade-evidence-gitlog", "brigade-hub"})
+UNPUBLISHED_COMPONENT_IDS: frozenset[str] = frozenset(
+    {"agent-notify", "brigade-evidence-gitlog", "brigade-hub", "brigade-verify"}
+)
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")
 _GIT_SHA = re.compile(r"^[0-9a-f]{40}$")
 _PLATFORM = re.compile(r"^(linux|darwin|windows)-(amd64|arm64)$")

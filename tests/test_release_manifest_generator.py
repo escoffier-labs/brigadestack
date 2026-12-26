@@ -19,6 +19,7 @@ COMPONENTS = (
     "brigade-code-graph-mcp",
     "brigade-evidence",
     "brigade-evidence-gitlog",
+    "brigade-verify",
     "brigade-hub",
     "sessionfind",
 )

@@ -115,12 +115,13 @@ The stable publish workflow repeats the guard after validating tag identity.
 ```
 
 The publish workflow builds `agent-notify`, `brigade-code-graph`,
-`brigade-code-graph-mcp`, `brigade-evidence`, and `sessionfind` for
+`brigade-code-graph-mcp`, `brigade-evidence`, `brigade-evidence-gitlog`,
+`brigade-verify`, and `sessionfind` for
 `linux-amd64`, `linux-arm64`, `darwin-amd64`, `darwin-arm64`, and
 `windows-amd64`, plus `brigade-hub` for both Linux architectures. The release
-contains 29 total GitHub release files: 27 native assets,
+contains 39 total GitHub release files: 37 native assets,
 `component-manifest-v1.json`, and `checksums.txt`. Checksums and attestations
-cover 28 files, comprising the native binaries and the manifest. Package
+cover 38 files, comprising the native binaries and the manifest. Package
 assembly bundles the generated manifest for the exact tag. Historical tags
 retain their original asset inventories.
 
