@@ -306,7 +306,7 @@ fn select_closeout_receipt(
 
     let view: ReceiptView =
         serde_json::from_value(JsonValue::Object(receipt.clone())).unwrap_or_default();
-    let effective_tree = receipt_tree.or(current_tree);
+    let effective_tree = current_tree.and(receipt_tree);
     let decision = evaluate_closeout(target, &view, effective_tree, None);
     CloseoutVerification {
         receipt: Some(receipt),
