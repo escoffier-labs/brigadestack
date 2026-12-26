@@ -24,7 +24,6 @@ use crate::commands::work_verify_ci::{closeout_evidence, closeout_summary};
 use crate::commands::work_verify_run::{read_worktree_identity, same_verification_tree};
 
 const WORK_CLOSEOUT_SCHEMA_VERSION: u64 = 1;
-const WORK_CLOSEOUTS_REL: &str = ".brigade/work/closeouts";
 static CLOSEOUT_ID_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Args)]
@@ -39,8 +38,53 @@ pub struct WorkCloseoutArgs {
     pub json: bool,
 }
 
-fn closeouts_root(target: &Path) -> PathBuf {
-    target.join(WORK_CLOSEOUTS_REL)
+fn ensure_confined_dir(root: &Path, rel_components: &[&str]) -> Result<PathBuf, String> {
+    let canonical_root =
+        fs::canonicalize(root).map_err(|e| format!("cannot resolve target root: {e}"))?;
+    let mut cur = canonical_root.clone();
+    for comp in rel_components {
+        if comp.is_empty()
+            || *comp == "."
+            || *comp == ".."
+            || comp.contains('/')
+            || comp.contains('\\')
+        {
+            return Err(format!("invalid path component: {comp}"));
+        }
+        cur.push(comp);
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(format!(
+                        "refusing symlinked closeout path: {}",
+                        cur.display()
+                    ));
+                }
+                if !meta.is_dir() {
+                    return Err(format!(
+                        "expected directory in closeout path: {}",
+                        cur.display()
+                    ));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                fs::create_dir(&cur)
+                    .map_err(|err| format!("failed to create {}: {err}", cur.display()))?;
+            }
+            Err(e) => {
+                return Err(format!("cannot inspect {}: {e}", cur.display()));
+            }
+        }
+        let resolved =
+            fs::canonicalize(&cur).map_err(|e| format!("cannot resolve {}: {e}", cur.display()))?;
+        if !resolved.starts_with(&canonical_root) {
+            return Err(format!(
+                "closeout path escapes workspace root: {}",
+                cur.display()
+            ));
+        }
+    }
+    Ok(cur)
 }
 
 fn format_closeout_id(now: SystemTime) -> String {
@@ -122,7 +166,11 @@ fn resolve_session(
 fn harness_identity(obj: &JsonMap<String, JsonValue>) -> Option<(String, String)> {
     let hs = obj.get("harness_session")?.as_object()?;
     let harness = hs.get("harness")?.as_str()?.trim();
-    let sid = hs.get("session_id")?.as_str()?.trim();
+    let sid = hs
+        .get("fingerprint")
+        .or_else(|| hs.get("session_id"))
+        .and_then(JsonValue::as_str)?
+        .trim();
     if harness.is_empty() || sid.is_empty() {
         return None;
     }
@@ -193,7 +241,7 @@ fn select_closeout_receipt(
     current_tree: Option<&str>,
 ) -> CloseoutVerification {
     let receipts = collect_verify_receipts(target).unwrap_or_default();
-    let mut matched: Vec<JsonMap<String, JsonValue>> = receipts
+    let matched: Vec<JsonMap<String, JsonValue>> = receipts
         .into_iter()
         .filter(|r| receipt_belongs_to_session(r, session_id, session))
         .collect();
@@ -208,48 +256,52 @@ fn select_closeout_receipt(
         };
     }
 
-    let mut first_ineligible: Option<CloseoutVerification> = None;
-    for receipt in matched.drain(..) {
-        let receipt_tree = receipt
-            .get("tree_fingerprint_after")
-            .or_else(|| receipt.get("tree_fingerprint"))
-            .and_then(JsonValue::as_str);
-        let tree_matches = match (current_tree, receipt_tree) {
-            (Some(cur), Some(rec)) => same_verification_tree(target, rec, cur),
-            (None, _) => true,
-            (Some(_), None) => false,
+    // Evaluate only the newest non-busy receipt belonging to this session so an
+    // older pass can never mask a newer failure, and fail closed if the current
+    // worktree no longer matches the receipt's tree fingerprint.
+    let newest = matched
+        .into_iter()
+        .find(|r| r.get("status").and_then(JsonValue::as_str) != Some("busy"));
+    let Some(receipt) = newest else {
+        return CloseoutVerification {
+            receipt: None,
+            eligible: false,
+            reason: "missing_verify_receipt".to_string(),
+            explanation: Some(
+                "No verification receipt recorded for this work session.".to_string(),
+            ),
         };
-        let effective_tree = if tree_matches {
-            receipt_tree.or(current_tree)
-        } else {
-            current_tree
+    };
+
+    let receipt_tree = receipt
+        .get("tree_fingerprint_after")
+        .or_else(|| receipt.get("tree_fingerprint"))
+        .and_then(JsonValue::as_str);
+    let tree_matches = match (current_tree, receipt_tree) {
+        (Some(cur), Some(rec)) => same_verification_tree(target, rec, cur),
+        (None, _) => true,
+        (Some(_), None) => false,
+    };
+    if !tree_matches {
+        return CloseoutVerification {
+            receipt: Some(receipt),
+            eligible: false,
+            reason: "tree_changed".to_string(),
+            explanation: Some(
+                "Latest verification receipt does not match the current worktree.".to_string(),
+            ),
         };
-        let view: ReceiptView =
-            serde_json::from_value(JsonValue::Object(receipt.clone())).unwrap_or_default();
-        let decision = evaluate_closeout(target, &view, effective_tree, None);
-        if decision.eligible {
-            return CloseoutVerification {
-                receipt: Some(receipt),
-                eligible: true,
-                reason: decision.reason,
-                explanation: decision.explanation,
-            };
-        }
-        if first_ineligible.is_none() {
-            first_ineligible = Some(CloseoutVerification {
-                receipt: Some(receipt),
-                eligible: false,
-                reason: decision.reason,
-                explanation: decision.explanation,
-            });
-        }
     }
-    first_ineligible.unwrap_or(CloseoutVerification {
-        receipt: None,
-        eligible: false,
-        reason: "missing_verify_receipt".to_string(),
-        explanation: Some("No verification receipt recorded for this work session.".to_string()),
-    })
+
+    let view: ReceiptView =
+        serde_json::from_value(JsonValue::Object(receipt.clone())).unwrap_or_default();
+    let decision = evaluate_closeout(target, &view, current_tree, None);
+    CloseoutVerification {
+        receipt: Some(receipt),
+        eligible: decision.eligible,
+        reason: decision.reason,
+        explanation: decision.explanation,
+    }
 }
 
 fn render_closeout_markdown(payload: &JsonMap<String, JsonValue>) -> String {
@@ -361,22 +413,20 @@ pub(super) fn run_closeout(args: &WorkCloseoutArgs) -> CommandOutcome {
             });
         blockers.push(msg);
     }
-    if ci.get("status").and_then(JsonValue::as_str) == Some("failed") {
+    if ci.get("state").and_then(JsonValue::as_str) == Some("failed") {
         blockers.push("CI on HEAD failed.".to_string());
     }
 
-    let status = if blockers.is_empty() {
-        "ready"
-    } else {
-        "incomplete"
-    };
+    let ready = blockers.is_empty();
+    let status = if ready { "ready" } else { "incomplete" };
     let now = SystemTime::now();
     let created_at = Timestamp::now().isoformat();
     let closeout_id = format_closeout_id(now);
-    let closeout_dir = closeouts_root(&resolved).join(&closeout_id);
-    if let Err(err) = fs::create_dir_all(&closeout_dir) {
-        return CommandOutcome::err(1, format!("error: failed to create closeout dir: {err}"));
-    }
+    let closeout_dir =
+        match ensure_confined_dir(&resolved, &[".brigade", "work", "closeouts", &closeout_id]) {
+            Ok(dir) => dir,
+            Err(err) => return CommandOutcome::err(1, format!("error: {err}")),
+        };
     let json_path = closeout_dir.join("closeout.json");
     let md_path = closeout_dir.join("closeout.md");
 
@@ -408,6 +458,7 @@ pub(super) fn run_closeout(args: &WorkCloseoutArgs) -> CommandOutcome {
         JsonValue::String(resolved.display().to_string()),
     );
     payload.insert("status".into(), JsonValue::String(status.to_string()));
+    payload.insert("ready".into(), JsonValue::Bool(ready));
     payload.insert(
         "session".into(),
         json!({

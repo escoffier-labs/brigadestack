@@ -483,8 +483,29 @@ fn work_closeout_evaluates_session_and_writes_packet() {
     );
     let ready_json: Value = serde_json::from_slice(&ready.stdout).unwrap();
     assert_eq!(ready_json["status"], "ready");
+    assert_eq!(ready_json["ready"], true);
     assert_eq!(ready_json["blockers"], json!([]));
     assert_eq!(ready_json["verification"]["eligible"], true);
     assert!(Path::new(ready_json["path"].as_str().unwrap()).is_file());
     assert!(Path::new(ready_json["markdown_path"].as_str().unwrap()).is_file());
+
+    // Editing a tracked file after verification must make closeout incomplete (stale tree).
+    fs::write(repo.join("README.md"), "modified after verify\n").unwrap();
+    let stale = run_brigade(
+        &home,
+        &[
+            "work",
+            "closeout",
+            &session_id,
+            "--target",
+            repo.to_str().unwrap(),
+            "--json",
+        ],
+        &[],
+    );
+    assert_eq!(stale.status.code(), Some(1));
+    let stale_json: Value = serde_json::from_slice(&stale.stdout).unwrap();
+    assert_eq!(stale_json["status"], "incomplete");
+    assert_eq!(stale_json["ready"], false);
+    assert_eq!(stale_json["verification"]["reason"], "tree_changed");
 }
