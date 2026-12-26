@@ -111,7 +111,7 @@ pub struct WorkVerifyRunArgs {
     /// Registered verifier manifest id or tracked workspace manifest path.
     #[arg(long = "manifest", value_name = "ID")]
     pub manifest: Option<String>,
-    /// Timeout in seconds for each code graph sync/diff during code graph delta capture.
+    /// Timeout in seconds for code-graph delta capture (validates/resolves timeout only; live graph-delta.json capture is deferred).
     #[arg(
         long = "code-graph-timeout",
         value_name = "FLOAT",

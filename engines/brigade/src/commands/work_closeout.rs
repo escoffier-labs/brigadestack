@@ -317,7 +317,7 @@ fn select_closeout_receipt(
             };
         }
     };
-    let decision = evaluate_closeout(target, &view, Some(receipt_tree), None);
+    let decision = evaluate_closeout(target, &view, Some(cur_tree), None);
     CloseoutVerification {
         receipt: Some(receipt),
         eligible: decision.eligible,
@@ -334,7 +334,7 @@ fn render_closeout_markdown(payload: &JsonMap<String, JsonValue>) -> String {
     let status = payload
         .get("status")
         .and_then(JsonValue::as_str)
-        .unwrap_or("incomplete");
+        .unwrap_or("blocked");
     let session = payload.get("session").and_then(JsonValue::as_object);
     let session_id = session
         .and_then(|s| s.get("id"))
@@ -435,7 +435,7 @@ pub(super) fn run_closeout(args: &WorkCloseoutArgs) -> CommandOutcome {
     }
 
     let ready = blockers.is_empty();
-    let status = if ready { "ready" } else { "incomplete" };
+    let status = if ready { "ready" } else { "blocked" };
     let now = SystemTime::now();
     let created_at = Timestamp::now().isoformat();
     let closeout_id = format_closeout_id(now);
@@ -492,7 +492,7 @@ pub(super) fn run_closeout(args: &WorkCloseoutArgs) -> CommandOutcome {
         session.get("task").cloned().unwrap_or(JsonValue::Null),
     );
     payload.insert("verification".into(), verify_obj.clone());
-    payload.insert("ci".into(), JsonValue::Object(ci));
+    payload.insert("ci_verification".into(), JsonValue::Object(ci));
     payload.insert("ci_summary".into(), JsonValue::String(ci_line.clone()));
     payload.insert(
         "blockers".into(),
@@ -520,11 +520,34 @@ pub(super) fn run_closeout(args: &WorkCloseoutArgs) -> CommandOutcome {
         if !meta.file_type().is_symlink() && meta.is_file() {
             // Re-read the latest session.json before merging `closeout` so a concurrent
             // `work end` cannot be overwritten with a stale pre-evidence snapshot.
-            let mut latest_session = fs::read_to_string(&session_json_path)
-                .ok()
-                .and_then(|raw| serde_json::from_str::<JsonValue>(&raw).ok())
-                .and_then(|val| val.as_object().cloned())
-                .unwrap_or(session);
+            let raw = match fs::read_to_string(&session_json_path) {
+                Ok(raw) => raw,
+                Err(err) => {
+                    return CommandOutcome::err(
+                        1,
+                        format!(
+                            "error: failed to re-read session.json before closeout update: {err}"
+                        ),
+                    );
+                }
+            };
+            let mut latest_session = match serde_json::from_str::<JsonValue>(&raw) {
+                Ok(JsonValue::Object(obj)) => obj,
+                Ok(_) => {
+                    return CommandOutcome::err(
+                        1,
+                        "error: session.json must contain a JSON object".to_string(),
+                    );
+                }
+                Err(err) => {
+                    return CommandOutcome::err(
+                        1,
+                        format!(
+                            "error: failed to parse session.json before closeout update: {err}"
+                        ),
+                    );
+                }
+            };
             let mut closeout_ref = JsonMap::new();
             closeout_ref.insert("closeout_id".into(), JsonValue::String(closeout_id.clone()));
             closeout_ref.insert("status".into(), JsonValue::String(status.to_string()));

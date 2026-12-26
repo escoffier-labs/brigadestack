@@ -891,8 +891,13 @@ fn extract_wiki_link_stems(text: &str) -> Vec<String> {
     let mut i = 0;
     while i + 3 < bytes.len() {
         if bytes[i] == b'[' && bytes[i + 1] == b'[' {
-            if let Some(end_rel) = text[i + 2..].find("]]") {
-                let raw = &text[i + 2..i + 2 + end_rel];
+            let start = i + 2;
+            let mut j = start;
+            while j < bytes.len() && bytes[j] != b'[' && bytes[j] != b']' && bytes[j] != b'\n' {
+                j += 1;
+            }
+            if j > start && j + 1 < bytes.len() && bytes[j] == b']' && bytes[j + 1] == b']' {
+                let raw = &text[start..j];
                 let body = raw
                     .split('|')
                     .next()
@@ -906,9 +911,11 @@ fn extract_wiki_link_stems(text: &str) -> Vec<String> {
                 if !stem.is_empty() && !stem.contains('/') && !stem.contains('\\') {
                     out.push(stem.to_ascii_lowercase());
                 }
-                i += 2 + end_rel + 2;
+                i = j + 2;
                 continue;
             }
+            i = start;
+            continue;
         }
         i += 1;
     }

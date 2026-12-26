@@ -422,7 +422,7 @@ fn work_closeout_evaluates_session_and_writes_packet() {
         .trim()
         .to_string();
 
-    // Active session without verify receipt -> incomplete, exit 1.
+    // Active session without verify receipt -> blocked, exit 1.
     let early = run_brigade(
         &home,
         &[
@@ -437,7 +437,8 @@ fn work_closeout_evaluates_session_and_writes_packet() {
     );
     assert_eq!(early.status.code(), Some(1));
     let early_json: Value = serde_json::from_slice(&early.stdout).unwrap();
-    assert_eq!(early_json["status"], "incomplete");
+    assert_eq!(early_json["status"], "blocked");
+    assert!(early_json["ci_verification"].is_object());
     assert!(Path::new(early_json["path"].as_str().unwrap()).is_file());
     assert!(Path::new(early_json["markdown_path"].as_str().unwrap()).is_file());
 
@@ -509,7 +510,7 @@ fn work_closeout_evaluates_session_and_writes_packet() {
         ready_json["closeout_id"]
     );
 
-    // Editing a tracked file after verification must make closeout incomplete (stale tree).
+    // Editing a tracked file after verification must make closeout blocked (stale tree).
     fs::write(repo.join("README.md"), "modified after verify\n").unwrap();
     let stale = run_brigade(
         &home,
@@ -525,7 +526,7 @@ fn work_closeout_evaluates_session_and_writes_packet() {
     );
     assert_eq!(stale.status.code(), Some(1));
     let stale_json: Value = serde_json::from_slice(&stale.stdout).unwrap();
-    assert_eq!(stale_json["status"], "incomplete");
+    assert_eq!(stale_json["status"], "blocked");
     assert_eq!(stale_json["ready"], false);
     assert_eq!(stale_json["verification"]["reason"], "tree_changed");
 }
@@ -917,6 +918,247 @@ fn work_closeout_parity_edge_cases() {
     );
     assert_eq!(ng_closeout.status.code(), Some(1));
     let ng_json: Value = serde_json::from_slice(&ng_closeout.stdout).unwrap();
+    assert_eq!(ng_json["status"], "blocked");
     assert_eq!(ng_json["ready"], false);
     assert_eq!(ng_json["verification"]["reason"], "tree_unreadable");
+}
+
+#[test]
+fn work_closeout_harness_fallback_timestamps_and_canceled_skip() {
+    let (_tmp, home, repo) = make_repo();
+    let start = run_brigade(
+        &home,
+        &[
+            "work",
+            "start",
+            "legacy-harness",
+            "--target",
+            repo.to_str().unwrap(),
+        ],
+        &[],
+    );
+    assert_eq!(start.status.code(), Some(0));
+    let session_id = fs::read_to_string(repo.join(".brigade/work/current"))
+        .unwrap()
+        .trim()
+        .to_string();
+    let verify = run_brigade(
+        &home,
+        &[
+            "work",
+            "verify",
+            "run",
+            "--target",
+            repo.to_str().unwrap(),
+            "--command",
+            "true",
+            "--json",
+        ],
+        &[],
+    );
+    assert_eq!(verify.status.code(), Some(0));
+    let verify_json: Value = serde_json::from_slice(&verify.stdout).unwrap();
+    let run_dir = PathBuf::from(verify_json["path"].as_str().unwrap());
+    let _ = run_brigade(
+        &home,
+        &["work", "end", "--target", repo.to_str().unwrap()],
+        &[],
+    );
+
+    // Rewrite session & receipt to test legacy harness_session fallback with Z vs +00:00 timestamps.
+    let session_json_path = repo
+        .join(".brigade/work")
+        .join(&session_id)
+        .join("session.json");
+    let mut sess: Value =
+        serde_json::from_str(&fs::read_to_string(&session_json_path).unwrap()).unwrap();
+    sess["started_at"] = json!("2026-01-01T10:00:00+00:00");
+    sess["ended_at"] = json!("2026-01-01T11:00:00+00:00");
+    sess["harness_session"] = json!({"harness": "claude", "fingerprint": "1122334455667788"});
+    fs::write(
+        &session_json_path,
+        serde_json::to_string_pretty(&sess).unwrap(),
+    )
+    .unwrap();
+
+    let receipt_path = run_dir.join("receipt.json");
+    let mut rec: Value = serde_json::from_str(&fs::read_to_string(&receipt_path).unwrap()).unwrap();
+    rec.as_object_mut()
+        .unwrap()
+        .remove("producer_work_session_id");
+    rec["harness_session"] = json!({"harness": "claude", "fingerprint": "1122334455667788"});
+    rec["started_at"] = json!("2026-01-01T10:15:00Z");
+    rec["completed_at"] = json!("2026-01-01T10:20:00Z");
+    fs::write(&receipt_path, serde_json::to_string_pretty(&rec).unwrap()).unwrap();
+
+    // Add a newer canceled receipt that must be skipped in favor of the passing receipt.
+    let canceled_dir = repo.join(".brigade/work/verify-runs/20991231-235959-work-verify-cccccc");
+    fs::create_dir_all(&canceled_dir).unwrap();
+    let mut canceled = rec.clone();
+    canceled["run_id"] = json!("20991231-235959-work-verify-cccccc");
+    canceled["status"] = json!("canceled");
+    canceled["started_at"] = json!("2026-01-01T10:30:00Z");
+    canceled["completed_at"] = json!("2026-01-01T10:31:00Z");
+    fs::write(
+        canceled_dir.join("receipt.json"),
+        serde_json::to_string_pretty(&canceled).unwrap(),
+    )
+    .unwrap();
+
+    let ok_closeout = run_brigade(
+        &home,
+        &[
+            "work",
+            "closeout",
+            "--target",
+            repo.to_str().unwrap(),
+            "--json",
+        ],
+        &[],
+    );
+    assert_eq!(
+        ok_closeout.status.code(),
+        Some(0),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&ok_closeout.stdout),
+        String::from_utf8_lossy(&ok_closeout.stderr)
+    );
+    let ok_json: Value = serde_json::from_slice(&ok_closeout.stdout).unwrap();
+    assert_eq!(ok_json["status"], "ready");
+    assert_eq!(ok_json["ready"], true);
+
+    // Move receipt completed_at past session ended_at -> must NOT match.
+    rec["completed_at"] = json!("2026-01-01T11:05:00Z");
+    fs::write(&receipt_path, serde_json::to_string_pretty(&rec).unwrap()).unwrap();
+    let late_closeout = run_brigade(
+        &home,
+        &[
+            "work",
+            "closeout",
+            "--target",
+            repo.to_str().unwrap(),
+            "--json",
+        ],
+        &[],
+    );
+    assert_eq!(late_closeout.status.code(), Some(1));
+    let late_json: Value = serde_json::from_slice(&late_closeout.stdout).unwrap();
+    assert_eq!(late_json["status"], "blocked");
+    assert_eq!(late_json["ready"], false);
+}
+
+#[test]
+fn work_verify_plan_stub_code_graph_and_warn_retry_config() {
+    let (_tmp, home, repo) = make_repo();
+    fs::create_dir_all(repo.join(".brigade")).unwrap();
+
+    // Negative code_graph_delta_timeout_seconds must exit 2.
+    fs::write(
+        repo.join(".brigade/config.json"),
+        r#"{"code_graph_delta_timeout_seconds": -2.0}"#,
+    )
+    .unwrap();
+    let neg_cfg = run_brigade(
+        &home,
+        &[
+            "work",
+            "verify",
+            "run",
+            "--target",
+            repo.to_str().unwrap(),
+            "--command",
+            "true",
+        ],
+        &[],
+    );
+    assert_eq!(neg_cfg.status.code(), Some(2));
+
+    // capture_before_retry = warn emits warning on retry but does not block.
+    fs::write(
+        repo.join(".brigade/config.json"),
+        r#"{"capture_before_retry": "warn"}"#,
+    )
+    .unwrap();
+    let _ = run_brigade(
+        &home,
+        &[
+            "work",
+            "verify",
+            "run",
+            "--target",
+            repo.to_str().unwrap(),
+            "--command",
+            "false warn-case",
+        ],
+        &[],
+    );
+    let warn_retry = run_brigade(
+        &home,
+        &[
+            "work",
+            "verify",
+            "run",
+            "--target",
+            repo.to_str().unwrap(),
+            "--command",
+            "false warn-case",
+        ],
+        &[],
+    );
+    assert_eq!(warn_retry.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&warn_retry.stderr).contains("warning: brigade outcome capture"),
+        "expected warn guidance on stderr; got: {}",
+        String::from_utf8_lossy(&warn_retry.stderr)
+    );
+
+    // work verify plan with stub brigade-code-graph binary + db produces ranked tests.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let db_path = repo.join(".brigade/code-graph.db");
+        fs::write(&db_path, b"stub-db").unwrap();
+        let stub_bin = repo.join("stub-code-graph.sh");
+        fs::write(
+            &stub_bin,
+            "#!/bin/sh\necho '{\"changed_files\":[\"src/app.py\"],\"affected_tests\":[{\"file_path\":\"tests/test_app.py\",\"min_hops\":1,\"via\":[\"app\"]}]}'\n",
+        )
+        .unwrap();
+        let mut perms = fs::metadata(&stub_bin).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&stub_bin, perms).unwrap();
+
+        let planned = run_brigade(
+            &home,
+            &[
+                "work",
+                "verify",
+                "plan",
+                "--target",
+                repo.to_str().unwrap(),
+                "--command",
+                "true",
+                "--file",
+                "src/app.py",
+                "--json",
+            ],
+            &[
+                ("BRIGADE_CODE_GRAPH_BIN", stub_bin.to_str().unwrap()),
+                ("BRIGADE_CODE_GRAPH_DB", db_path.to_str().unwrap()),
+            ],
+        );
+        assert_eq!(
+            planned.status.code(),
+            Some(0),
+            "stdout={} stderr={}",
+            String::from_utf8_lossy(&planned.stdout),
+            String::from_utf8_lossy(&planned.stderr)
+        );
+        let plan_json: Value = serde_json::from_slice(&planned.stdout).unwrap();
+        assert_eq!(plan_json["graph_impact"]["degraded"], false);
+        assert_eq!(
+            plan_json["graph_impact"]["candidates"][0]["test_path"],
+            "tests/test_app.py"
+        );
+    }
 }
