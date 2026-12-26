@@ -14,9 +14,9 @@ use clap::{Args, Parser, Subcommand};
 
 use crate::commands::{
     code::CodeArgs, completions::CompletionsArgs, doctor::DoctorArgs, evidence::EvidenceArgs,
-    fleet::FleetArgs, guard::GuardArgs, handoff::HandoffArgs, hub::HubArgs, memory::MemoryArgs,
-    node::NodeArgs, outcome::OutcomeArgs, receipts::ReceiptsArgs, status::StatusArgs,
-    work::WorkArgs,
+    fleet::FleetArgs, guard::GuardArgs, handoff::HandoffArgs, hub::HubArgs, ingest::IngestArgs,
+    memory::MemoryArgs, node::NodeArgs, outcome::OutcomeArgs, receipts::ReceiptsArgs,
+    status::StatusArgs, work::WorkArgs,
 };
 
 #[derive(Debug, Parser)]
@@ -60,8 +60,8 @@ pub enum Command {
     Handoff(HandoffArgs),
     /// Search and recall local memory cards.
     Memory(MemoryArgs),
-    /// Ingest handoffs into memory (not ported yet).
-    Ingest(Unported),
+    /// Process writer memory-handoff inboxes into canonical memory.
+    Ingest(IngestArgs),
     /// Inspect and manage daily Brigade work tasks, claims and briefs.
     Work(WorkArgs),
     /// Inspect, score, capture, and diagnose the verified outcome ledger.
@@ -109,7 +109,7 @@ impl Command {
     ];
 
     /// Verbs that remain completely unported (every invocation exits with `EXIT_NOT_PORTED`).
-    pub const UNPORTED_NAMES: [&'static str; 4] = ["init", "operator", "ingest", "security"];
+    pub const UNPORTED_NAMES: [&'static str; 3] = ["init", "operator", "security"];
 
     /// The verb as typed on the command line.
     pub fn name(&self) -> &'static str {

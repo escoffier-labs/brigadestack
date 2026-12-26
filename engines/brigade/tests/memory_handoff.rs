@@ -1573,7 +1573,9 @@ fn handoff_m2_doctor_issues_and_sources_unported_cli() {
     ]);
     assert_eq!(bad_target.status.code(), Some(2));
 
-    // Mutating `handoff sources init` stays NotPorted (exit 3) in read-only M2.
-    let sources_unported = brigade(&["handoff", "sources", "init", "--target", target]);
-    assert_eq!(sources_unported.status.code(), Some(3));
+    // Work-ledger `handoff import-issues` stays NotPorted (exit 3); `sources init` is ported in M4.
+    let import_unported = brigade(&["handoff", "import-issues", "--target", target]);
+    assert_eq!(import_unported.status.code(), Some(3));
+    let sources_reinit = brigade(&["handoff", "sources", "init", "--target", target, "--force"]);
+    assert_eq!(sources_reinit.status.code(), Some(0));
 }

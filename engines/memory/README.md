@@ -37,6 +37,9 @@ Python CLI is unchanged.
 | `handoff lint` | `handoff::lint_text`, `lint_file`, `lint_paths`, `lint_handoffs`, `pending_handoff_paths` | `handoff_cmd/linting.py`, `handoff_card_overlap.py` |
 | `handoff draft` | `handoff::build_draft` | `handoff_cmd/drafts.build_draft`, `handoff_publish.py` |
 | `handoff list`, `show` | `handoff::list_drafts`, `show_draft`, `find_draft` | `handoff_cmd/drafts.py` |
+| `handoff archive`, `closeout`, `migrate`, `reconcile`, `receipt {plan,record}`, `sources init` | `handoff::lifecycle::{archive_drafts,closeout_drafts,migrate_handoffs,reconcile_ingestor,receipt_plan,receipt_record,sources_init}` | `handoff_cmd/{drafts,receipts,migrate_ops,sources,issue_ops}.py` |
+| Signed handoff origins | `handoff::origin::{stamp_handoff,verify_handoff,unstamped_origin,stamp_review_draft,verify_review_draft,read_handoff}` | `handoff_origin.py`, `receipt_signing.py` |
+| `brigade ingest` | `handoff::ingest::run` | `ingest.py`, `ingest_content_policy.py`, `handoff_worktrees.py`, `handoff_quarantine.py`, `instruction_overflow.py` |
 | Ingest receipts | `handoff::ingest_receipts`, `handoff::list_ingest_runs`, `handoff::show_ingest_run` | `drafts._ingest_receipts`, `_normalize_ingest_receipt`, `receipts.runs`, `receipts.run_show` |
 | Source config | `handoff::queue::load_sources` | `handoff_cmd/sources.py` |
 
