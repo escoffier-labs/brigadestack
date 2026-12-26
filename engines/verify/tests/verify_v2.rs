@@ -566,6 +566,7 @@ fn work_gate_load_base_pinned_policy_fails_closed_on_fallback_and_uses_base() {
         reuse_candidates: Vec::new(),
         hermetic: false,
         require_base_pinned: true,
+        ..Default::default()
     };
     assert!(
         work_run(&req).is_err(),
@@ -636,6 +637,7 @@ fn work_gate_load_base_pinned_policy_fails_closed_on_fallback_and_uses_base() {
         reuse_candidates: vec![matching_candidate],
         hermetic: true,
         require_base_pinned: true,
+        ..Default::default()
     };
     let report = work_run(&hermetic_req).expect("hermetic work_run should succeed");
     assert_eq!(report.mode, "run");
@@ -671,6 +673,7 @@ fn work_gate_load_base_pinned_policy_fails_closed_on_fallback_and_uses_base() {
         reuse_candidates: Vec::new(),
         hermetic: true,
         require_base_pinned: true,
+        ..Default::default()
     };
     let report =
         work_run(&unapproved_req).expect("work_run returns fail report on policy mismatch");

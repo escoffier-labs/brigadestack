@@ -21,8 +21,10 @@ use brigade_memory::fsio::{MAX_STATE_BYTES, ReadError, read_bounded};
 use brigade_verify_engine::gate::CommandStatus;
 use brigade_verify_engine::work_plan::{planner_env, worktree_tree};
 use brigade_verify_engine::{
-    ReceiptCommand, ReceiptView, ReuseRequest, WorkCommand, WorkRunRequest, process_env,
-    select_reuse_receipt, sha256_hex, stamp_gating, work_run,
+    BLOOD_POLICY_PATH, BloodEngine, BloodPolicy, BloodPolicyMode, ReceiptCommand, ReceiptView,
+    ReuseRequest, WorkCommand, WorkRunRequest, blood_receipt_command, blood_report_rc,
+    load_blood_policy, process_env, run_blood_for_policy, select_reuse_receipt, sha256_hex,
+    stamp_gating, work_run,
 };
 use brigade_work::json::shlex_quote;
 use clap::Args;
@@ -124,6 +126,12 @@ pub struct WorkVerifyRunArgs {
     /// Artifact kind for --capture.
     #[arg(long = "capture-kind", value_enum, default_value_t = CaptureKind::Skill)]
     pub capture_kind: CaptureKind,
+    /// Require and run the optional Blood runner declared in verify/blood-policy.json.
+    #[arg(long = "blood")]
+    pub blood: bool,
+    /// Override Blood execution engine for this run (auto, vm, native).
+    #[arg(long = "blood-engine", value_name = "ENGINE")]
+    pub blood_engine: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -149,6 +157,19 @@ struct PreparedCommand {
 }
 
 pub(super) fn run_verify_run(args: &WorkVerifyRunArgs) -> CommandOutcome {
+    let blood_engine_override = match args.blood_engine.as_deref() {
+        None => None,
+        Some("auto") => Some(BloodEngine::Auto),
+        Some("vm") => Some(BloodEngine::Vm),
+        Some("native") => Some(BloodEngine::Native),
+        Some(other) => {
+            return CommandOutcome::err(
+                2,
+                format!("error: unsupported --blood-engine {other:?} (expected auto|vm|native)"),
+            );
+        }
+    };
+
     let has_command = !args.command.is_empty();
     let has_argv_json = args.argv_json.is_some();
     let has_manifest = args.manifest.is_some();
@@ -160,10 +181,10 @@ pub(super) fn run_verify_run(args: &WorkVerifyRunArgs) -> CommandOutcome {
             "error: --command, --argv-json, and --manifest are mutually exclusive",
         );
     }
-    if source_count == 0 {
+    if source_count == 0 && !args.blood {
         return CommandOutcome::err(
             2,
-            "error: no verification commands found; pass --command or --manifest",
+            "error: no verification commands found; pass --command, --manifest, or --blood",
         );
     }
 
@@ -181,6 +202,26 @@ pub(super) fn run_verify_run(args: &WorkVerifyRunArgs) -> CommandOutcome {
         return CommandOutcome::err(2, "error: --timeout must be a positive integer");
     }
     let timeout_s = u64::try_from(args.timeout).unwrap_or(u64::MAX);
+
+    let active_blood_policy: Option<BloodPolicy> = match load_blood_policy(&resolved, None) {
+        Ok(Some(policy)) if policy.enabled => Some(policy),
+        Ok(Some(_)) if args.blood => {
+            return CommandOutcome::err(
+                2,
+                format!("error: Blood runner requested, but {BLOOD_POLICY_PATH} has enabled=false"),
+            );
+        }
+        Ok(None) if args.blood => {
+            return CommandOutcome::err(
+                2,
+                format!("error: Blood runner requested, but {BLOOD_POLICY_PATH} does not exist"),
+            );
+        }
+        Ok(_) => None,
+        Err(err) => {
+            return CommandOutcome::err(2, format!("error: invalid {BLOOD_POLICY_PATH}: {err}"));
+        }
+    };
 
     let mut manifest: Option<VerifyManifest> = None;
     let planned: Vec<PlannedInput> = if let Some(manifest_id) = &args.manifest {
@@ -265,7 +306,7 @@ pub(super) fn run_verify_run(args: &WorkVerifyRunArgs) -> CommandOutcome {
     let inherited_env = inherited_test_env();
     let mut reuse_skipped: Option<String> = None;
 
-    if !args.no_reuse && manifest.is_none() && all_valid {
+    if !args.no_reuse && manifest.is_none() && all_valid && active_blood_policy.is_none() {
         if let Some(fingerprint) = tree_before.as_deref() {
             let (candidate_views, candidate_sources) = load_reuse_candidates(&resolved);
             let planned_argv: Vec<Vec<String>> = prepared
@@ -318,6 +359,9 @@ pub(super) fn run_verify_run(args: &WorkVerifyRunArgs) -> CommandOutcome {
         }
     }
 
+    if active_blood_policy.is_some() && reuse_skipped.is_none() && !args.no_reuse {
+        reuse_skipped = Some("blood_policy_disables_reuse".to_string());
+    }
     if let Some(reason) = &reuse_skipped {
         stderr_notes.push(format!("verification reuse skipped: {reason}"));
     }
@@ -332,6 +376,9 @@ pub(super) fn run_verify_run(args: &WorkVerifyRunArgs) -> CommandOutcome {
         reuse_skipped,
         manifest.as_ref(),
         capture_plan.as_ref(),
+        active_blood_policy.as_ref(),
+        blood_engine_override,
+        args.blood,
     ) {
         Ok((receipt, rc)) => finish_outcome(
             &resolved,
@@ -1017,6 +1064,9 @@ fn execute_and_write_receipt(
     reuse_skipped: Option<String>,
     manifest: Option<&VerifyManifest>,
     capture_plan: Option<&CapturePlan>,
+    active_blood_policy: Option<&BloodPolicy>,
+    blood_engine_override: Option<BloodEngine>,
+    blood_required: bool,
 ) -> Result<(JsonMap<String, JsonValue>, i32), String> {
     let started_sys = SystemTime::now();
     let started_inst = Instant::now();
@@ -1093,6 +1143,8 @@ fn execute_and_write_receipt(
                     reuse_candidates: Vec::new(),
                     hermetic: false,
                     require_base_pinned: false,
+                    blood_policy_mode: BloodPolicyMode::Off,
+                    blood_engine: None,
                 };
                 let report = work_run(&req);
                 let completed_sys = SystemTime::now();
@@ -1158,6 +1210,33 @@ fn execute_and_write_receipt(
         }
     }
 
+    let mut effective_planned_display = planned_display.to_vec();
+    let mut blood_run_json: Option<JsonValue> = None;
+    if let Some(policy) = active_blood_policy {
+        let require_non_empty = blood_required || planned.is_empty();
+        let blood_result = run_blood_for_policy(
+            target,
+            policy,
+            &[],
+            blood_engine_override,
+            Some(timeout_s),
+            require_non_empty,
+        )
+        .map_err(|err| format!("Blood policy runner failed: {err}"))?;
+        if let Some(report) = blood_result {
+            let record = blood_receipt_command(&report);
+            if let Some(cmd_str) = record.get("command").and_then(JsonValue::as_str) {
+                effective_planned_display.push(cmd_str.to_string());
+            }
+            let blood_rc = blood_report_rc(&report);
+            if blood_rc != 0 && (rc == 0 || blood_rc == 124) {
+                rc = blood_rc;
+            }
+            command_records.push(record);
+            blood_run_json = serde_json::to_value(&report).ok();
+        }
+    }
+
     let completed_sys = SystemTime::now();
     let duration_seconds = started_inst.elapsed().as_secs_f64();
     let (tree_after, _) = read_worktree_identity(target);
@@ -1165,7 +1244,7 @@ fn execute_and_write_receipt(
         (Some(before), Some(after)) => Some(same_verification_tree(target, before, after)),
         _ => None,
     };
-    let (status, rc) = terminal_status(&command_records, planned_display.len(), rc);
+    let (status, rc) = terminal_status(&command_records, effective_planned_display.len(), rc);
 
     let parsed_commands: Vec<ReceiptCommand> = command_records
         .iter()
@@ -1181,7 +1260,7 @@ fn execute_and_write_receipt(
         reused_from: None,
         verify_manifest_id: manifest.map(|m| m.manifest_id.clone()),
         inherited_test_env: Some(inherited_env.clone()),
-        planned_commands: Some(planned_display.to_vec()),
+        planned_commands: Some(effective_planned_display.clone()),
         argv_file_hashes: argv_hashes.clone(),
         started_at: Some(started_at.clone()),
         completed_at: Some(completed_at.clone()),
@@ -1214,13 +1293,16 @@ fn execute_and_write_receipt(
     receipt.insert(
         "planned_commands".into(),
         JsonValue::Array(
-            planned_display
+            effective_planned_display
                 .iter()
                 .cloned()
                 .map(JsonValue::String)
                 .collect(),
         ),
     );
+    if let Some(blood_val) = blood_run_json {
+        receipt.insert("blood_run".into(), blood_val);
+    }
     receipt.insert("argv_file_hashes".into(), argv_hashes_to_json(argv_hashes));
     receipt.insert("inherited_test_env".into(), inherited_env.clone());
     if let Some(reason) = reuse_skipped {

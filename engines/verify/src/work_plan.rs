@@ -119,6 +119,8 @@ pub struct RequiredPlanPayload {
     pub test_files_total: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub planner_reported_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blood: Option<crate::blood::BloodRequiredPlan>,
 }
 
 impl RequiredPlanPayload {
@@ -145,6 +147,7 @@ pub struct PlanFields {
     pub reasons: Vec<Value>,
     pub test_files_total: Option<u64>,
     pub planner_reported_digest: Option<String>,
+    pub blood: Option<crate::blood::BloodRequiredPlan>,
 }
 
 impl PlanFields {
@@ -1079,7 +1082,76 @@ fn plan_fields(
         reasons,
         test_files_total: None,
         planner_reported_digest,
+        blood: None,
     })
+}
+
+fn blood_policy_at(
+    git: &Git<'_>,
+    base: &str,
+    entries: Option<&TreeEntries>,
+) -> Result<Option<crate::blood::BloodPolicy>> {
+    let owned;
+    let entries = match entries {
+        Some(entries) => entries,
+        None => {
+            owned = tree_entries(git, base, Some(crate::blood::BLOOD_POLICY_PATH), false)?;
+            &owned
+        }
+    };
+    let Some(entry) = entries.get(crate::blood::BLOOD_POLICY_PATH) else {
+        return Ok(None);
+    };
+    let blob = read_blob(git, entry, crate::blood::BLOOD_POLICY_PATH)?;
+    let policy = crate::blood::parse_blood_policy(&blob, Some(base))?;
+    Ok(Some(policy))
+}
+
+pub(crate) fn changed_files_between(
+    git: &Git<'_>,
+    base: &str,
+    head_or_tree: &str,
+) -> Result<Vec<String>> {
+    let raw = git.run(&[
+        "diff-tree",
+        "-r",
+        "--no-commit-id",
+        "--name-only",
+        "-z",
+        base,
+        head_or_tree,
+    ])?;
+    let mut files = BTreeSet::new();
+    for item in raw.split(|b| *b == 0) {
+        if item.is_empty() {
+            continue;
+        }
+        let path = String::from_utf8_lossy(item).into_owned();
+        if !path.is_empty() {
+            files.insert(path);
+        }
+    }
+    Ok(files.into_iter().collect())
+}
+
+fn plan_blood_from_tree(
+    git: &Git<'_>,
+    base: &str,
+    head: &str,
+    policy: &crate::blood::BloodPolicy,
+    entries: &TreeEntries,
+) -> Result<crate::blood::BloodRequiredPlan> {
+    let blood_entries: TreeEntries = entries
+        .iter()
+        .filter(|(name, entry)| regular_mode(&entry.mode) && crate::blood::is_blood_file(name))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    let temp = tempfile::tempdir().context("creating Blood policy planning directory")?;
+    if !blood_entries.is_empty() {
+        copy_head(git, &blood_entries, temp.path(), true, None)?;
+    }
+    let changed = changed_files_between(git, base, head)?;
+    crate::blood::plan_blood_for_policy(temp.path(), policy, &changed)
 }
 
 fn plan_at(
@@ -1098,7 +1170,46 @@ fn plan_at(
         None
     };
     let config = config_at(&git, base, base_entries.as_ref())?;
+    let blood_policy = blood_policy_at(&git, base, base_entries.as_ref())?;
+    let active_blood = blood_policy.filter(|p| p.enabled);
+
     let Some(config) = config else {
+        if let Some(bp) = active_blood {
+            let entries = tree_entries(&git, head, None, false)?;
+            let blood_plan = plan_blood_from_tree(&git, base, head, &bp, &entries)?;
+            if !blood_plan.selected_files.is_empty() && blood_plan.missing_files.is_empty() {
+                let fields = PlanFields {
+                    mode: "selective".into(),
+                    tests: blood_plan.selected_files.clone(),
+                    run_argv: blood_plan.run_argv.clone(),
+                    planner_digest: Some(blood_plan.policy_sha256.clone()),
+                    local_requirement: "tests".into(),
+                    reason: Some("optional Blood policy selected Blood test files".into()),
+                    reasons: Vec::new(),
+                    test_files_total: None,
+                    planner_reported_digest: None,
+                    blood: Some(blood_plan),
+                };
+                remaining(deadline, PLANNER_TIMEOUT_SECS)?;
+                return Ok((fields, None, entries));
+            }
+            if !blood_plan.missing_files.is_empty() || !blood_plan.gaps.is_empty() {
+                bail!(
+                    "Blood policy planning failed closed: {}",
+                    if blood_plan.gaps.is_empty() {
+                        format!("missing files: {}", blood_plan.missing_files.join(", "))
+                    } else {
+                        blood_plan.gaps.join(", ")
+                    }
+                );
+            }
+            let mut fields = PlanFields::unconfigured(
+                "optional Blood policy selected no Blood tests for this diff",
+            );
+            fields.blood = Some(blood_plan);
+            remaining(deadline, PLANNER_TIMEOUT_SECS)?;
+            return Ok((fields, None, entries));
+        }
         return Ok((
             PlanFields::unconfigured(format!("{CONFIG_PATH} does not exist at the base commit")),
             None,
@@ -1145,6 +1256,10 @@ fn plan_at(
             }
             fields.test_files_total = Some(total);
         }
+    }
+    if let Some(bp) = active_blood {
+        let blood_plan = plan_blood_from_tree(&git, base, head, &bp, &entries)?;
+        fields.blood = Some(blood_plan);
     }
     remaining(deadline, PLANNER_TIMEOUT_SECS)?;
     Ok((fields, Some(config), entries))
@@ -1215,6 +1330,7 @@ pub fn plan_required(options: &RequiredPlanOptions) -> RequiredPlanPayload {
         reason: None,
         test_files_total: None,
         planner_reported_digest: None,
+        blood: None,
     };
     let mut record_root: Option<PathBuf> = None;
     let result = (|| -> Result<()> {
@@ -1306,6 +1422,7 @@ pub fn plan_required(options: &RequiredPlanOptions) -> RequiredPlanPayload {
         }
         payload.test_files_total = fields.test_files_total;
         payload.planner_reported_digest = fields.planner_reported_digest;
+        payload.blood = fields.blood;
         Ok(())
     })();
     if let Err(err) = result {

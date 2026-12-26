@@ -56,6 +56,10 @@ use crate::receipt_index::{Receipt, ReceiptIndex};
 
 pub const BLOOD_PLAN_SCHEMA: &str = "brigade.verify_blood_plan.v1";
 pub const BLOOD_RUN_SCHEMA: &str = "brigade.verify_blood_run.v1";
+pub const BLOOD_POLICY_PATH: &str = "verify/blood-policy.json";
+pub const BLOOD_POLICY_SCHEMA: &str = "brigade.verify_blood_policy.v1";
+/// Maximum size of a `verify/blood-policy.json` declaration (1 MiB).
+pub const MAX_BLOOD_POLICY_BYTES: usize = 1024 * 1024;
 pub const BLOOD_RUNNER_VERSION: &str = "blood-0.0.19/verify-shim-v1";
 /// Maximum stdout bytes captured from `blood test --json` (16 MiB).
 pub const MAX_BLOOD_STDOUT_BYTES: usize = 16 * 1024 * 1024;
@@ -2900,6 +2904,359 @@ fn exit_code_and_signal(status: Option<&ExitStatus>) -> (Option<i32>, Option<i32
 fn elapsed_ms(started: Instant) -> u64 {
     let millis = started.elapsed().as_millis();
     u64::try_from(millis).unwrap_or(u64::MAX)
+}
+
+/// How `work_run` / `brigade work verify run` handles `verify/blood-policy.json`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BloodPolicyMode {
+    /// Run the optional Blood runner if and only if the repository declares an
+    /// enabled `verify/blood-policy.json` (default).
+    #[default]
+    Auto,
+    /// Require an enabled `verify/blood-policy.json` declaration and execute
+    /// Blood; fail closed if missing, invalid, or disabled.
+    Require,
+    /// Skip Blood policy evaluation for this invocation (used by inner
+    /// per-command calls when an outer runner invokes Blood once per receipt).
+    Off,
+}
+
+/// Parsed opt-in Blood verify-policy declaration (`verify/blood-policy.json`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BloodPolicy {
+    pub schema: String,
+    pub enabled: bool,
+    pub blood_bin: PathBuf,
+    pub engine: BloodEngine,
+    pub timeout_s: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blood_cc: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub targets: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ownership: Vec<OwnershipRule>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_commit: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_source: Option<String>,
+}
+
+/// Optional Blood TIA plan attached to `brigade.verify_required.v1` when a
+/// repository declares an enabled `verify/blood-policy.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BloodRequiredPlan {
+    pub schema: String,
+    pub policy_path: String,
+    pub policy_sha256: String,
+    pub engine: BloodEngine,
+    pub selected_nodeids: Vec<String>,
+    pub selected_files: Vec<String>,
+    pub discovered_test_files: Vec<String>,
+    pub run_argv: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub missing_files: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gaps: Vec<String>,
+}
+
+fn validate_policy_program_string(label: &str, raw: &str) -> Result<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        bail!("{BLOOD_POLICY_PATH}: {label} must be a non-empty string");
+    }
+    if trimmed.chars().any(|ch| {
+        ch == '`' || matches!(ch, '\n' | '\r' | '\u{2028}' | '\u{2029}') || ch.is_control()
+    }) {
+        bail!(
+            "{BLOOD_POLICY_PATH}: {label} cannot contain backticks, line breaks, or control characters"
+        );
+    }
+    Ok(PathBuf::from(trimmed))
+}
+
+/// Strictly parse a `verify/blood-policy.json` declaration (`brigade.verify_blood_policy.v1`).
+///
+/// Fail-closed: rejects oversized payloads, malformed JSON, unsupported schema,
+/// unknown keys, invalid engine values, non-positive timeouts, control
+/// characters, and non-Blood or escaping target paths.
+pub fn parse_blood_policy(raw: &[u8], commit: Option<&str>) -> Result<BloodPolicy> {
+    if raw.len() > MAX_BLOOD_POLICY_BYTES {
+        bail!("{BLOOD_POLICY_PATH} exceeds the size limit ({MAX_BLOOD_POLICY_BYTES} bytes)");
+    }
+    let value: Value = serde_json::from_slice(raw)
+        .with_context(|| format!("{BLOOD_POLICY_PATH} must be valid UTF-8 JSON"))?;
+    let Some(map) = value.as_object() else {
+        bail!("{BLOOD_POLICY_PATH} must be a JSON object");
+    };
+    const ALLOWED_KEYS: [&str; 8] = [
+        "schema",
+        "enabled",
+        "blood_bin",
+        "engine",
+        "timeout_s",
+        "blood_cc",
+        "targets",
+        "ownership",
+    ];
+    for key in map.keys() {
+        if !ALLOWED_KEYS.contains(&key.as_str()) {
+            bail!("{BLOOD_POLICY_PATH} has unsupported key {key:?}");
+        }
+    }
+    if map.get("schema").and_then(Value::as_str) != Some(BLOOD_POLICY_SCHEMA) {
+        bail!("{BLOOD_POLICY_PATH}: expected schema {BLOOD_POLICY_SCHEMA}");
+    }
+    let enabled = map
+        .get("enabled")
+        .and_then(Value::as_bool)
+        .with_context(|| format!("{BLOOD_POLICY_PATH}: enabled must be a boolean"))?;
+    let blood_bin = match map.get("blood_bin") {
+        None | Some(Value::Null) => PathBuf::from("blood"),
+        Some(Value::String(s)) => validate_policy_program_string("blood_bin", s)?,
+        Some(_) => bail!("{BLOOD_POLICY_PATH}: blood_bin must be a string"),
+    };
+    let engine = match map.get("engine") {
+        None | Some(Value::Null) => BloodEngine::Auto,
+        Some(Value::String(s)) => match s.as_str() {
+            "auto" => BloodEngine::Auto,
+            "vm" => BloodEngine::Vm,
+            "native" => BloodEngine::Native,
+            other => {
+                bail!("{BLOOD_POLICY_PATH}: unsupported engine {other:?} (expected auto|vm|native)")
+            }
+        },
+        Some(_) => bail!("{BLOOD_POLICY_PATH}: engine must be auto, vm, or native"),
+    };
+    let timeout_s = match map.get("timeout_s") {
+        None | Some(Value::Null) => DEFAULT_COMMAND_TIMEOUT_SECS,
+        Some(v) => {
+            let secs = v.as_u64().with_context(|| {
+                format!("{BLOOD_POLICY_PATH}: timeout_s must be a positive integer")
+            })?;
+            if secs == 0 {
+                bail!("{BLOOD_POLICY_PATH}: timeout_s must be positive");
+            }
+            secs
+        }
+    };
+    let blood_cc = match map.get("blood_cc") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(validate_policy_program_string("blood_cc", s)?),
+        Some(_) => bail!("{BLOOD_POLICY_PATH}: blood_cc must be a string or null"),
+    };
+    let mut targets_set = BTreeSet::new();
+    match map.get("targets") {
+        None | Some(Value::Null) => {}
+        Some(Value::Array(items)) => {
+            for item in items {
+                let raw_target = item.as_str().with_context(|| {
+                    format!("{BLOOD_POLICY_PATH}: targets must be an array of .blood file paths")
+                })?;
+                let validated = validate_blood_target(raw_target)
+                    .with_context(|| format!("{BLOOD_POLICY_PATH}: invalid target"))?;
+                targets_set.insert(validated);
+            }
+        }
+        Some(_) => bail!("{BLOOD_POLICY_PATH}: targets must be an array of .blood file paths"),
+    }
+    let ownership: Vec<OwnershipRule> = match map.get("ownership") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(_)) => serde_json::from_value(map["ownership"].clone())
+            .with_context(|| format!("{BLOOD_POLICY_PATH}: invalid ownership rules"))?,
+        Some(_) => bail!("{BLOOD_POLICY_PATH}: ownership must be an array"),
+    };
+    Ok(BloodPolicy {
+        schema: BLOOD_POLICY_SCHEMA.to_string(),
+        enabled,
+        blood_bin,
+        engine,
+        timeout_s,
+        blood_cc,
+        targets: targets_set.into_iter().collect(),
+        ownership,
+        policy_sha256: Some(crate::sha256::sha256_hex(raw)),
+        base_commit: commit.map(str::to_string),
+        fallback_source: None,
+    })
+}
+
+/// Build the recommended `brigade work verify blood run` argv for a planned
+/// Blood selection under `policy`.
+pub fn build_blood_required_run_argv(
+    policy: &BloodPolicy,
+    selected_files: &[String],
+    selected_nodeids: &[String],
+) -> Vec<String> {
+    if selected_nodeids.is_empty() && selected_files.is_empty() {
+        return Vec::new();
+    }
+    let mut argv = vec![
+        "brigade".to_string(),
+        "work".to_string(),
+        "verify".to_string(),
+        "blood".to_string(),
+        "run".to_string(),
+    ];
+    if policy.blood_bin != Path::new("blood") {
+        argv.push("--blood-bin".to_string());
+        argv.push(policy.blood_bin.to_string_lossy().into_owned());
+    }
+    if let Some(flag) = policy.engine.as_flag() {
+        argv.push("--engine".to_string());
+        argv.push(flag.to_string());
+    }
+    if policy.timeout_s != DEFAULT_COMMAND_TIMEOUT_SECS {
+        argv.push("--timeout-s".to_string());
+        argv.push(policy.timeout_s.to_string());
+    }
+    if let Some(cc) = &policy.blood_cc {
+        argv.push("--blood-cc".to_string());
+        argv.push(cc.to_string_lossy().into_owned());
+    }
+    if !selected_nodeids.is_empty() {
+        for nodeid in selected_nodeids {
+            argv.push("--nodeid".to_string());
+            argv.push(nodeid.clone());
+        }
+    } else {
+        for file in selected_files {
+            argv.push("--file".to_string());
+            argv.push(file.clone());
+        }
+    }
+    argv
+}
+
+/// Compute the optional Blood TIA plan for a repository that declared an
+/// enabled `verify/blood-policy.json`.
+pub fn plan_blood_for_policy(
+    root: &Path,
+    policy: &BloodPolicy,
+    changed_files: &[String],
+) -> Result<BloodRequiredPlan> {
+    let report = plan_blood(&BloodPlanRequest {
+        root: root.to_path_buf(),
+        changed_files: changed_files.to_vec(),
+        ownership: policy.ownership.clone(),
+        canary: CanaryConfig { bps: 0, seed: None },
+        ..BloodPlanRequest::default()
+    })?;
+    let mut selected_nodeids = report.selected_nodeids;
+    let mut selected_files = report.selected_files;
+    let mut missing_files = report.missing_files;
+    let mut gaps = report.gaps;
+
+    if selected_nodeids.is_empty() && selected_files.is_empty() && !policy.targets.is_empty() {
+        for target in &policy.targets {
+            if !root.join(target).is_file() {
+                if !missing_files.contains(target) {
+                    missing_files.push(target.clone());
+                }
+                gaps.push(format!("missing_policy_blood_target:{target}"));
+            } else {
+                selected_files.push(target.clone());
+                selected_nodeids.push(target.clone());
+            }
+        }
+        selected_files.sort();
+        selected_files.dedup();
+        selected_nodeids.sort();
+        selected_nodeids.dedup();
+        missing_files.sort();
+        missing_files.dedup();
+        gaps.sort();
+        gaps.dedup();
+    }
+
+    let run_argv = build_blood_required_run_argv(policy, &selected_files, &selected_nodeids);
+    Ok(BloodRequiredPlan {
+        schema: BLOOD_PLAN_SCHEMA.to_string(),
+        policy_path: BLOOD_POLICY_PATH.to_string(),
+        policy_sha256: policy.policy_sha256.clone().unwrap_or_default(),
+        engine: policy.engine,
+        selected_nodeids,
+        selected_files,
+        discovered_test_files: report.discovered_test_files,
+        run_argv,
+        missing_files,
+        gaps,
+    })
+}
+
+/// Execute the optional Blood runner for an enabled `verify/blood-policy.json`.
+///
+/// Returns `Ok(None)` only when `require_non_empty` is `false`, `policy.targets`
+/// is empty, and the Blood TIA plan selected no tests and recorded no gaps
+/// (e.g., a non-Blood edit in a mixed repository). Otherwise runs
+/// [`run_blood_tests`] with the policy's `blood_bin`, `engine`, `timeout_s`,
+/// and `blood_cc`, preserving all fail-closed semantics.
+pub fn run_blood_for_policy(
+    root: &Path,
+    policy: &BloodPolicy,
+    changed_files: &[String],
+    engine_override: Option<BloodEngine>,
+    timeout_override: Option<u64>,
+    require_non_empty: bool,
+) -> Result<Option<BloodRunReport>> {
+    let plan_report = plan_blood(&BloodPlanRequest {
+        root: root.to_path_buf(),
+        changed_files: changed_files.to_vec(),
+        ownership: policy.ownership.clone(),
+        canary: CanaryConfig { bps: 0, seed: None },
+        ..BloodPlanRequest::default()
+    })?;
+
+    let mut targets = Vec::new();
+    let mut nodeids = Vec::new();
+    let mut explicit_plan = None;
+
+    if !plan_report.selected_nodeids.is_empty() {
+        nodeids = plan_report.selected_nodeids.clone();
+        explicit_plan = Some(plan_report.plan.clone());
+    } else if !policy.targets.is_empty() {
+        for target in &policy.targets {
+            if !root.join(target).is_file() {
+                bail!("{BLOOD_POLICY_PATH}: declared target {target:?} does not exist");
+            }
+        }
+        targets = policy.targets.clone();
+    } else if !plan_report.gaps.is_empty() {
+        bail!(
+            "Blood TIA planning failed closed with gap(s): {}",
+            plan_report.gaps.join(", ")
+        );
+    } else if require_non_empty {
+        if plan_report.discovered_test_files.is_empty() {
+            bail!(
+                "{BLOOD_POLICY_PATH} is enabled, but no Blood test files were discovered under {}",
+                root.display()
+            );
+        }
+        targets = plan_report.discovered_test_files.clone();
+    } else {
+        return Ok(None);
+    }
+
+    let timeout_s = match timeout_override {
+        Some(0) => bail!("timeout_s must be positive"),
+        Some(t) => t.min(policy.timeout_s),
+        None => policy.timeout_s,
+    };
+
+    let mut opts = BloodRunOptions::new(root);
+    opts.blood_bin = policy.blood_bin.clone();
+    opts.engine = engine_override.unwrap_or(policy.engine);
+    opts.timeout_s = timeout_s;
+    opts.blood_cc = policy.blood_cc.clone();
+    opts.targets = targets;
+    opts.nodeids = nodeids;
+    opts.plan = explicit_plan;
+
+    let report = run_blood_tests(&opts)?;
+    Ok(Some(report))
 }
 
 #[cfg(test)]
