@@ -176,22 +176,28 @@ fn load_claims(
             let owner_conductor: Option<String> = r.get(2)?;
             let role: Option<String> = r.get(3)?;
             let harness: Option<String> = r.get(4)?;
-            let acquired_at: f64 = r.get(5)?;
+            let acquired_at: rusqlite::types::Value = r.get(5)?;
             let generation: Option<i64> = r.get(6)?;
+            let since = match acquired_at {
+                rusqlite::types::Value::Text(s) => s,
+                rusqlite::types::Value::Real(f) => wire::iso(f),
+                rusqlite::types::Value::Integer(i) => wire::iso(i as f64),
+                _ => String::new(),
+            };
             Ok((
                 target,
                 owner_node,
                 owner_conductor,
                 role,
                 harness,
-                acquired_at,
+                since,
                 generation,
             ))
         })
         .map_err(|e| e.to_string())?;
     let mut out = Vec::new();
     for row in rows {
-        let (target, owner_node, owner_conductor, role, harness, acquired_at, generation) =
+        let (target, owner_node, owner_conductor, role, harness, since, generation) =
             row.map_err(|e| e.to_string())?;
         // Mirror fleet_hub_claims._checked_generation: generation must be >= 1 and < 2^63 - 1.
         match generation {
@@ -220,7 +226,7 @@ fn load_claims(
             repo: target,
             node_label: label(labels, Some(&owner_node)),
             detail,
-            since: wire::iso(acquired_at),
+            since,
             nodes: vec![owner_node],
             harness: harness.unwrap_or_default(),
             conductor: owner_conductor.unwrap_or_default(),
