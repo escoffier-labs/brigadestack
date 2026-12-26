@@ -312,7 +312,13 @@ native by default with no `--route-mode` flag. The explicit native flags
 `registration=native`, `policy=native`, `work=native`) still parse and remain
 valid unless pinning against an earlier `proxy`. To stage a cutover one family
 at a time or roll a single family back, pass `--route-mode <family>=proxy`.
-`memory` stays opt-in with `--route-mode memory=native`. Under native `policy`,
+`memory` stays opt-in with `--route-mode memory=native`. `cold` defaults to
+`proxy` and accepts opt-in `--route-mode cold=native` for ported API-only cold
+routes (`GET /audit`, `GET /mesh/identity`, `GET /preference`,
+`PUT /preference`, `GET /master-roster`, `GET /cloud?view=capabilities`,
+`GET /dashboard/sessions`, `POST /dashboard/enrollment`,
+`POST /dashboard/sessions`, and `POST /findings`); unported cold routes and
+`/deck/*` browser UI remain Python-owned. Under native `policy`,
 `GET /policy`, `GET /policy/status` (including native Worklore burn queue
 projection whether `work_items` is empty or non-empty, exposing
 `eligible_count`/`queued_count` only when the bounded scan is complete and

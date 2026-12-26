@@ -34,6 +34,7 @@ impl Modes {
                     | "memory"
                     | "policy"
                     | "work"
+                    | "cold"
             );
             // Only health has a shadow comparator and housekeeping audit so far.
             let shadow = family == "health";
@@ -547,5 +548,11 @@ mod tests {
         );
         assert_eq!(family("POST", "/messages", "events_list"), "cold");
         assert_eq!(family("POST", "/messages", "question_create"), "messages");
+        assert_eq!(Modes::default().get("cold"), Mode::Proxy);
+        assert_eq!(
+            Modes::parse(&["cold=native".into()]).unwrap().get("cold"),
+            Mode::Native
+        );
+        assert!(Modes::parse(&["cold=shadow".into()]).is_err());
     }
 }

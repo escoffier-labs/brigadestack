@@ -1,0 +1,522 @@
+//! Native route seam for the `cold` API family (opt-in via `--route-mode cold=native`).
+//!
+//! Default mode remains `proxy`. When enabled, ported API-only cold routes run
+//! natively on the shared lookup, reader, and writer pools; unported cold routes
+//! return `None` and fall through to the Python upstream.
+use crate::registration::{Reply, digest, quote};
+use axum::{
+    body::Body,
+    http::{Response, request::Parts},
+};
+use brigade_hub::{
+    claims::{self, ReadConnection},
+    cold::{self, ColdReply, audit, enrollment, findings, identity, master_roster, preference},
+    policy::parse_json,
+    read::ReaderPool,
+    writer::{self, Budget},
+};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+#[derive(Clone)]
+pub struct Cold {
+    pub readers: Arc<ReaderPool>,
+    pub lookups: Arc<ReaderPool>,
+    pub writer: Option<writer::Writer>,
+    pub admin: String,
+    pub clock: Option<String>,
+}
+
+pub enum ColdCaller {
+    Public,
+    Admin,
+    Node(String),
+    Findings {
+        admin: bool,
+        caller: String,
+        bearer_digest: Option<String>,
+    },
+}
+
+fn bearer_raw(parts: &Parts) -> Option<&str> {
+    parts
+        .headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .filter(|s| !s.is_empty())
+}
+
+fn bearer_digest(parts: &Parts) -> Option<String> {
+    bearer_raw(parts).map(digest)
+}
+
+fn reply_response(reply: ColdReply) -> Response<Body> {
+    Reply {
+        status: reply.status,
+        body: reply.body,
+    }
+    .response()
+}
+
+fn writer_failure(error: writer::Failure) -> Response<Body> {
+    Reply::new(
+        error.status,
+        &[
+            ("error", quote("hub busy")),
+            ("reason", quote(error.reason)),
+        ],
+    )
+    .response()
+}
+
+fn reader_timeout() -> Response<Body> {
+    Reply::new(
+        503,
+        &[
+            ("error", quote("hub busy")),
+            ("reason", quote("reader-timeout")),
+        ],
+    )
+    .response()
+}
+
+async fn submit_command<C: writer::Command + 'static>(
+    writer: &writer::Writer,
+    cmd: C,
+    body_len: usize,
+) -> Response<Body> {
+    let submitted = writer
+        .submit(
+            cmd,
+            Budget {
+                events: 1,
+                bytes: body_len.max(1),
+                durable: true,
+                deadline: Instant::now() + Duration::from_secs(10),
+            },
+        )
+        .await;
+    let rx = match submitted {
+        Ok(rx) => rx,
+        Err(err) => return writer_failure(err),
+    };
+    match rx.await {
+        Ok(Ok(val)) => {
+            let status = val["status"].as_u64().unwrap_or(500) as u16;
+            let body = val["body"].as_str().unwrap_or("{}").to_owned();
+            Reply { status, body }.response()
+        }
+        Ok(Err(err)) => writer_failure(err),
+        Err(_) => Reply::new(
+            503,
+            &[
+                ("error", quote("hub busy")),
+                ("reason", quote("writer-closed")),
+            ],
+        )
+        .response(),
+    }
+}
+
+fn dashboard_plain_error(status: u16) -> Box<Response<Body>> {
+    let resp = Response::builder()
+        .status(status)
+        .header("content-type", "text/plain; charset=utf-8")
+        .header("cache-control", "no-store")
+        .header("referrer-policy", "no-referrer")
+        .header("x-content-type-options", "nosniff")
+        .body(Body::from("Dashboard request refused.\n"))
+        .unwrap();
+    Box::new(resp)
+}
+
+fn check_dashboard_post_headers(parts: &Parts) -> Result<(), Box<Response<Body>>> {
+    if parts
+        .headers
+        .get_all("transfer-encoding")
+        .iter()
+        .next()
+        .is_some()
+    {
+        return Err(dashboard_plain_error(400));
+    }
+    let lengths: Vec<_> = parts.headers.get_all("content-length").iter().collect();
+    if lengths.len() != 1 {
+        return Err(dashboard_plain_error(400));
+    }
+    let types: Vec<_> = parts.headers.get_all("content-type").iter().collect();
+    let type_ok = types.len() == 1
+        && types[0].to_str().ok().is_some_and(|t| {
+            t.split(';')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .eq_ignore_ascii_case("application/json")
+        });
+    if !type_ok {
+        return Err(dashboard_plain_error(415));
+    }
+    let len_str = lengths[0].to_str().unwrap_or("");
+    let Ok(length) = len_str.trim().parse::<i64>() else {
+        return Err(dashboard_plain_error(400));
+    };
+    if length > enrollment::BODY_LIMIT as i64 {
+        return Err(dashboard_plain_error(413));
+    }
+    if length <= 0 {
+        return Err(dashboard_plain_error(400));
+    }
+    Ok(())
+}
+
+impl Cold {
+    pub fn route(method: &str, path: &str, query: Option<&str>) -> bool {
+        match (method, path) {
+            ("GET", "/audit")
+            | ("GET", "/mesh/identity")
+            | ("GET", "/preference")
+            | ("PUT", "/preference")
+            | ("GET", "/master-roster")
+            | ("GET", "/dashboard/sessions")
+            | ("POST", "/dashboard/enrollment")
+            | ("POST", "/dashboard/sessions")
+            | ("POST", "/findings") => true,
+            ("GET", "/cloud") => cold::is_cloud_capabilities(query),
+            _ => false,
+        }
+    }
+
+    pub async fn auth(&self, parts: &Parts) -> Result<ColdCaller, Box<Response<Body>>> {
+        let method = parts.method.as_str();
+        let path = parts.uri.path();
+        if method == "GET" && path == "/mesh/identity" {
+            return Ok(ColdCaller::Public);
+        }
+        if method == "GET" && path == "/audit" {
+            let Some(presented) = bearer_digest(parts) else {
+                return Err(Box::new(reply_response(ColdReply::error(
+                    401,
+                    "admin token required",
+                ))));
+            };
+            if !cold::ct_eq(presented.as_bytes(), self.admin.as_bytes()) {
+                return Err(Box::new(reply_response(ColdReply::error(
+                    403,
+                    "admin token required",
+                ))));
+            }
+            return Ok(ColdCaller::Admin);
+        }
+        if matches!(
+            (method, path),
+            ("GET", "/dashboard/sessions")
+                | ("POST", "/dashboard/enrollment")
+                | ("POST", "/dashboard/sessions")
+        ) {
+            let Some(presented) = bearer_digest(parts) else {
+                return Err(Box::new(reply_response(ColdReply::error(
+                    401,
+                    "unauthorized",
+                ))));
+            };
+            if !cold::ct_eq(presented.as_bytes(), self.admin.as_bytes()) {
+                return Err(Box::new(reply_response(ColdReply::error(
+                    403,
+                    "unauthorized",
+                ))));
+            }
+            if method == "POST" {
+                if !parts.uri.query().unwrap_or("").is_empty() {
+                    return Err(Box::new(reply_response(ColdReply::error(
+                        400,
+                        "dashboard request refused",
+                    ))));
+                }
+                check_dashboard_post_headers(parts)?;
+            }
+            return Ok(ColdCaller::Admin);
+        }
+        if method == "POST" && path == "/findings" {
+            let token = bearer_raw(parts).map(str::to_owned);
+            let admin = self.admin.clone();
+            let res = self
+                .lookups
+                .submit(move |c| Ok(findings::authenticate_lookup(c, token.as_deref(), &admin)))
+                .await;
+            return match res {
+                Ok(Ok((is_admin, caller, digest))) => {
+                    if let Some(len) = parts
+                        .headers
+                        .get("content-length")
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|s| s.trim().parse::<usize>().ok())
+                    {
+                        if len > findings::BODY_LIMIT {
+                            return Err(Box::new(reply_response(
+                                findings::FindingError::new(
+                                    "request body exceeds 16384 bytes",
+                                    "finding_invalid",
+                                    413,
+                                )
+                                .to_reply(),
+                            )));
+                        }
+                    }
+                    Ok(ColdCaller::Findings {
+                        admin: is_admin,
+                        caller,
+                        bearer_digest: digest,
+                    })
+                }
+                Ok(Err(err)) => Err(Box::new(reply_response(err.to_reply()))),
+                Err(_) => Err(Box::new(crate::busy("credential-lookup"))),
+            };
+        }
+
+        // Remaining routes: GET /preference, PUT /preference, GET /master-roster, GET /cloud?view=capabilities
+        let Some(key) = bearer_digest(parts) else {
+            return Err(Box::new(reply_response(ColdReply::error(
+                401,
+                "unauthorized",
+            ))));
+        };
+        let admin = self.admin.clone();
+        let caller = match self
+            .lookups
+            .submit(move |c| claims::caller(&ReadConnection(c), &key, &admin, false, false))
+            .await
+        {
+            Ok(Ok(caller)) => caller,
+            Ok(Err(refusal)) => {
+                return Err(Box::new(
+                    Reply {
+                        status: refusal.0,
+                        body: refusal.1,
+                    }
+                    .response(),
+                ));
+            }
+            Err(_) => return Err(Box::new(crate::busy("credential-lookup"))),
+        };
+        match (method, path, caller) {
+            ("PUT", "/preference", Some(_)) => Err(Box::new(reply_response(ColdReply::error(
+                403,
+                "the admin token is required to set run preference",
+            )))),
+            ("GET", "/master-roster", None) => Err(Box::new(reply_response(ColdReply::error(
+                403,
+                "a matching enrolled node identity is required",
+            )))),
+            ("GET", "/master-roster", Some(node)) => {
+                let hdrs: Vec<_> = parts
+                    .headers
+                    .get_all("x-brigade-node-id")
+                    .iter()
+                    .filter_map(|v| v.to_str().ok())
+                    .collect();
+                if hdrs != [node.as_str()] {
+                    return Err(Box::new(reply_response(ColdReply::error(
+                        403,
+                        "a matching enrolled node identity is required",
+                    ))));
+                }
+                Ok(ColdCaller::Node(node))
+            }
+            (_, _, None) => Ok(ColdCaller::Admin),
+            (_, _, Some(node)) => Ok(ColdCaller::Node(node)),
+        }
+    }
+
+    pub async fn handle(
+        &self,
+        parts: &Parts,
+        caller: ColdCaller,
+        body: &[u8],
+    ) -> Option<Response<Body>> {
+        let method = parts.method.as_str();
+        let path = parts.uri.path();
+        let query = parts.uri.query().map(str::to_owned);
+        match (method, path) {
+            ("GET", "/cloud") if cold::is_cloud_capabilities(query.as_deref()) => {
+                Some(reply_response(cold::cloud_capabilities_reply()))
+            }
+            ("GET", "/audit") => {
+                let res = self
+                    .readers
+                    .submit(move |c| Ok(audit::handle_get(c, query.as_deref())))
+                    .await;
+                Some(match res {
+                    Ok(reply) => reply_response(reply),
+                    Err(_) => reader_timeout(),
+                })
+            }
+            ("GET", "/mesh/identity") => {
+                let res = self
+                    .readers
+                    .submit(move |c| Ok(identity::handle_get(c)))
+                    .await;
+                Some(match res {
+                    Ok(reply) => reply_response(reply),
+                    Err(_) => reader_timeout(),
+                })
+            }
+            ("GET", "/preference") => {
+                let res = self
+                    .readers
+                    .submit(move |c| Ok(preference::handle_get(c)))
+                    .await;
+                Some(match res {
+                    Ok(reply) => reply_response(reply),
+                    Err(_) => reader_timeout(),
+                })
+            }
+            ("PUT", "/preference") => {
+                let writer = self.writer.as_ref()?;
+                let fields = match preference::parse_put_body(body) {
+                    Ok(f) => f,
+                    Err(msg) => return Some(reply_response(ColdReply::error(400, &msg))),
+                };
+                let cmd = preference::PutPreferenceCommand {
+                    fields,
+                    clock: self.clock.clone(),
+                };
+                Some(submit_command(writer, cmd, body.len()).await)
+            }
+            ("GET", "/master-roster") => {
+                let ColdCaller::Node(node_id) = caller else {
+                    return Some(reply_response(ColdReply::error(
+                        403,
+                        "a matching enrolled node identity is required",
+                    )));
+                };
+                let res = self
+                    .readers
+                    .submit(move |c| Ok(master_roster::handle_get(c, &node_id)))
+                    .await;
+                Some(match res {
+                    Ok(reply) => reply_response(reply),
+                    Err(_) => reader_timeout(),
+                })
+            }
+            ("GET", "/dashboard/sessions") => {
+                let clock = self.clock.clone();
+                let res = self
+                    .readers
+                    .submit(move |c| {
+                        Ok(enrollment::handle_get_sessions(
+                            c,
+                            query.as_deref(),
+                            clock.as_deref(),
+                        ))
+                    })
+                    .await;
+                Some(match res {
+                    Ok(reply) => reply_response(reply),
+                    Err(_) => reader_timeout(),
+                })
+            }
+            ("POST", "/dashboard/enrollment") => {
+                let writer = self.writer.as_ref()?;
+                let Ok(map) = enrollment::parse_unique_json_object(body) else {
+                    return Some(reply_response(ColdReply::error(
+                        400,
+                        "dashboard request refused",
+                    )));
+                };
+                if map.keys().any(|k| k != "label") {
+                    return Some(reply_response(ColdReply::error(
+                        400,
+                        "dashboard request refused",
+                    )));
+                }
+                let Ok(label) = enrollment::validate_label(map.get("label")) else {
+                    return Some(reply_response(ColdReply::error(
+                        400,
+                        "dashboard request refused",
+                    )));
+                };
+                let cmd = enrollment::MintEnrollmentCommand {
+                    label,
+                    clock: self.clock.clone(),
+                };
+                Some(submit_command(writer, cmd, body.len()).await)
+            }
+            ("POST", "/dashboard/sessions") => {
+                let writer = self.writer.as_ref()?;
+                let Ok(map) = enrollment::parse_unique_json_object(body) else {
+                    return Some(reply_response(ColdReply::error(
+                        400,
+                        "dashboard request refused",
+                    )));
+                };
+                if map.len() != 2 || map.get("action").and_then(|v| v.as_str()) != Some("revoke") {
+                    return Some(reply_response(ColdReply::error(
+                        400,
+                        "dashboard request refused",
+                    )));
+                }
+                let Some(session_id) = map.get("session_id").and_then(|v| v.as_str()) else {
+                    return Some(reply_response(ColdReply::error(
+                        400,
+                        "dashboard request refused",
+                    )));
+                };
+                if !enrollment::valid_session_id(session_id) {
+                    return Some(reply_response(ColdReply::error(
+                        400,
+                        "dashboard request refused",
+                    )));
+                }
+                let cmd = enrollment::RevokeSessionCommand {
+                    session_id: session_id.to_owned(),
+                    clock: self.clock.clone(),
+                };
+                Some(submit_command(writer, cmd, body.len()).await)
+            }
+            ("POST", "/findings") => {
+                let writer = self.writer.as_ref()?;
+                if body.len() > findings::BODY_LIMIT {
+                    return Some(reply_response(
+                        findings::FindingError::new(
+                            "request body exceeds 16384 bytes",
+                            "finding_invalid",
+                            413,
+                        )
+                        .to_reply(),
+                    ));
+                }
+                let ColdCaller::Findings {
+                    admin,
+                    caller,
+                    bearer_digest,
+                } = caller
+                else {
+                    return Some(reply_response(
+                        findings::FindingError::new("unauthorized", "finding_unauthorized", 401)
+                            .to_reply(),
+                    ));
+                };
+                let Ok(raw_str) = std::str::from_utf8(body) else {
+                    return Some(reply_response(
+                        findings::FindingError::invalid("body is not valid JSON").to_reply(),
+                    ));
+                };
+                let Ok(raw) = parse_json(raw_str) else {
+                    return Some(reply_response(
+                        findings::FindingError::invalid("body is not valid JSON").to_reply(),
+                    ));
+                };
+                let cmd = findings::FindingsCommand {
+                    raw,
+                    admin,
+                    caller,
+                    bearer_digest,
+                    clock: self.clock.clone(),
+                };
+                Some(submit_command(writer, cmd, body.len()).await)
+            }
+            _ => None,
+        }
+    }
+}
