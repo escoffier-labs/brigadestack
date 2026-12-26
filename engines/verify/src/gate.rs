@@ -2170,7 +2170,6 @@ struct ServedCasCommand {
     report: CommandReport,
     batch: Batch,
     hit_keys: Vec<String>,
-    served_count: u64,
 }
 
 struct PendingCasWrite<'a> {
@@ -2265,7 +2264,6 @@ fn try_serve_command_from_cas(
         report,
         batch: combined,
         hit_keys,
-        served_count,
     }))
 }
 
@@ -2624,8 +2622,9 @@ pub fn execute_gate(plan: &GatePlan, options: &GateOptions) -> Result<GateReport
     let ids = effective_command_ids(&plan.commands)?;
     let mut reports = Vec::with_capacity(plan.commands.len());
     let mut batch = Batch::default();
-    let mut served_command_counts: Vec<u64> = Vec::new();
-    let mut executed_command_count: usize = 0;
+    let mut served_any_command = false;
+    let mut served_nodeids: BTreeSet<String> = BTreeSet::new();
+    let mut executed_nodeids: BTreeSet<String> = BTreeSet::new();
     let mut pending_cas_writes: Vec<PendingCasWrite<'_>> = Vec::new();
 
     for (index, (spec, id)) in plan.commands.iter().zip(ids.iter()).enumerate() {
@@ -2652,7 +2651,8 @@ pub fn execute_gate(plan: &GatePlan, options: &GateOptions) -> Result<GateReport
             if let Some(served) = serve_result? {
                 batch.events.extend(served.batch.events);
                 batch.metas.extend(served.batch.metas);
-                served_command_counts.push(served.served_count);
+                served_any_command = true;
+                served_nodeids.extend(target_nodeids.iter().cloned());
                 if let Some(summary) = &mut cas_summary {
                     summary.hits.extend(served.hit_keys);
                 }
@@ -2666,7 +2666,6 @@ pub fn execute_gate(plan: &GatePlan, options: &GateOptions) -> Result<GateReport
             }
         }
 
-        executed_command_count += 1;
         let outcome = execute_command(
             &exec_root,
             &scrubbed_env,
@@ -2696,24 +2695,23 @@ pub fn execute_gate(plan: &GatePlan, options: &GateOptions) -> Result<GateReport
             }
         }
         if let Some(parsed) = outcome.batch {
+            executed_nodeids.extend(parsed.aggregate().into_keys());
             batch.events.extend(parsed.events);
             batch.metas.extend(parsed.metas);
         }
         reports.push(outcome.report);
     }
 
-    if !served_command_counts.is_empty() {
-        let include_collected =
-            executed_command_count == 0 || batch.metas.iter().any(|m| m.collected.is_some());
-        for served_count in served_command_counts {
-            batch.metas.push(crate::protocol::Meta {
-                runner_version: Some(expected_serve_plugin_version.to_string()),
-                env_fingerprint: Some(fingerprinted_env.digest.clone()),
-                pid: None,
-                worker_id: None,
-                collected: include_collected.then_some(served_count),
-            });
-        }
+    if served_any_command {
+        let include_collected = batch.metas.iter().any(|m| m.collected.is_some());
+        let served_only_count = served_nodeids.difference(&executed_nodeids).count() as u64;
+        batch.metas.push(crate::protocol::Meta {
+            runner_version: Some(expected_serve_plugin_version.to_string()),
+            env_fingerprint: Some(fingerprinted_env.digest.clone()),
+            pid: None,
+            worker_id: None,
+            collected: include_collected.then_some(served_only_count),
+        });
     }
 
     let dynamic_edges = batch.dynamic_edges();
