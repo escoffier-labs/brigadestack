@@ -333,11 +333,23 @@ impl Policy {
                     Err(e) => Err(e),
                 };
                 Some(match result {
-                    Ok(v) => Reply {
-                        status: v["status"].as_u64().unwrap() as u16,
-                        body: v["body"].as_str().unwrap().into(),
+                    Ok(v) => {
+                        if v["schema_changed"].as_bool() == Some(true) {
+                            if let Some(m) = maintenance {
+                                for _ in 0..3 {
+                                    if m.refresh_schema().await.is_ok() {
+                                        break;
+                                    }
+                                    tokio::time::sleep(Duration::from_millis(5)).await;
+                                }
+                            }
+                        }
+                        Reply {
+                            status: v["status"].as_u64().unwrap() as u16,
+                            body: v["body"].as_str().unwrap().into(),
+                        }
+                        .response()
                     }
-                    .response(),
                     Err(e) => writer_failure(e),
                 })
             }
