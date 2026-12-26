@@ -1194,6 +1194,94 @@ fn narrows_selection(arg: &str) -> bool {
         || (arg.starts_with("-m") && arg.len() > 2)
 }
 
+fn is_blood_run_prefix(prefix: &[String]) -> bool {
+    let len = prefix.len();
+    len >= 2 && prefix[len - 2] == "blood" && prefix[len - 1] == "run"
+}
+
+fn blood_command_files(
+    argv: &[String],
+    entries: &crate::work_plan::TreeEntries,
+) -> BTreeSet<String> {
+    const VALUE_FLAGS: &[&str] = &[
+        "-t",
+        "--target",
+        "--engine",
+        "--blood-bin",
+        "--blood-cc",
+        "--timeout-s",
+        "--events-out",
+        "--plan",
+        "--id",
+        "--head",
+        "--db",
+    ];
+    let mut files = BTreeSet::new();
+    let mut index = 0;
+    while index < argv.len() {
+        let arg = &argv[index];
+        index += 1;
+        if arg == "--json" {
+            continue;
+        }
+        let (opt, inline_val) = match arg.split_once('=') {
+            Some((o, v)) => (o, Some(v)),
+            None => (arg.as_str(), None),
+        };
+        if opt == "--file" || opt == "--nodeid" {
+            let raw = match inline_val {
+                Some(v) => v,
+                None => {
+                    let Some(next) = argv.get(index) else {
+                        return BTreeSet::new();
+                    };
+                    index += 1;
+                    next.as_str()
+                }
+            };
+            let file_part = if opt == "--nodeid" {
+                raw.split_once("::").map_or(raw, |(file, _)| file)
+            } else {
+                raw
+            };
+            let Some(path) = coverage_path(file_part) else {
+                return BTreeSet::new();
+            };
+            let Some(entry) = entries.get(&path) else {
+                return BTreeSet::new();
+            };
+            if !crate::work_plan::regular_mode(&entry.mode) {
+                return BTreeSet::new();
+            }
+            files.insert(path);
+            continue;
+        }
+        if VALUE_FLAGS.contains(&opt) {
+            if inline_val.is_none() {
+                if argv.get(index).is_none() {
+                    return BTreeSet::new();
+                }
+                index += 1;
+            }
+            continue;
+        }
+        if arg.starts_with('-') {
+            return BTreeSet::new();
+        }
+        let Some(path) = coverage_path(arg) else {
+            return BTreeSet::new();
+        };
+        let Some(entry) = entries.get(&path) else {
+            return BTreeSet::new();
+        };
+        if !crate::work_plan::regular_mode(&entry.mode) {
+            return BTreeSet::new();
+        }
+        files.insert(path);
+    }
+    files
+}
+
 fn covered_files(
     receipt: &ReceiptView,
     policy: &GatePolicy,
@@ -1218,6 +1306,7 @@ fn covered_files(
     }
     let mut covered = BTreeSet::new();
     let prefix = &policy.argv_prefix;
+    let blood_prefix = is_blood_run_prefix(prefix);
     for record in &receipt.commands {
         let Some(argv) = &record.argv else {
             continue;
@@ -1244,7 +1333,11 @@ fn covered_files(
             None => !selectors.iter().any(|arg| narrows_selection(arg)),
         };
         if selection_complete {
-            covered.extend(command_files(selectors, entries));
+            if blood_prefix {
+                covered.extend(blood_command_files(selectors, entries));
+            } else {
+                covered.extend(command_files(selectors, entries));
+            }
         }
     }
     covered

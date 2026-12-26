@@ -684,3 +684,71 @@ with open(sys.argv[out_idx], "w", encoding="utf-8") as fh:
     assert_eq!(off_report.rc, 0);
     assert!(off_report.blood_run.is_none());
 }
+
+#[test]
+fn passing_blood_receipt_satisfies_needs_plan_coverage() {
+    let (_tmp, repo) = init_repo_with_origin();
+    write_file(
+        &repo.join("src/math_tests.blood"),
+        "namespace probe.math_tests;\n\ntest \"adds positive numbers\" {\n    assert(1 == 1);\n}\n",
+    );
+    write_file(
+        &repo.join(BLOOD_POLICY_PATH),
+        &serde_json::to_string_pretty(&json!({
+            "schema": BLOOD_POLICY_SCHEMA,
+            "enabled": true,
+            "engine": "vm"
+        }))
+        .unwrap(),
+    );
+    write_file(
+        &repo.join("verify/required-check.json"),
+        &serde_json::to_string_pretty(&json!({
+            "schema": "brigade.verify_required_check.v1",
+            "argv_prefix": ["brigade", "work", "verify", "blood", "run"],
+            "needs_arguments": true,
+            "needs_passed_tests": true,
+            "needs_plan_coverage": true
+        }))
+        .unwrap(),
+    );
+    commit_and_push_main(&repo, "init blood plan coverage repo");
+
+    git(&repo, &["checkout", "-b", "feat/blood-coverage"]);
+    write_file(
+        &repo.join("src/math_tests.blood"),
+        "namespace probe.math_tests;\n\ntest \"adds positive numbers\" {\n    assert(2 == 2);\n}\n",
+    );
+
+    let mut opts = RequiredPlanOptions::new(&repo);
+    opts.worktree = true;
+    let plan = plan_required(&opts);
+    assert_eq!(plan.mode, "selective");
+    assert!(!plan.run_argv.is_empty());
+
+    let mut receipt = brigade_verify_engine::ReceiptView {
+        status: Some("completed".into()),
+        tree_stable: Some(true),
+        tree_fingerprint: plan.tree_id.clone(),
+        commands: vec![brigade_verify_engine::ReceiptCommand {
+            argv: Some(plan.run_argv.clone()),
+            status: Some("completed".into()),
+            exit_code: Some(0),
+            test_outcomes: Some(json!({
+                "passed": 1,
+                "failed": 0,
+                "errors": 0,
+                "skipped": 0,
+                "no_tests_ran": false
+            })),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let gating = brigade_verify_engine::stamp_gating(&repo, &mut receipt);
+    assert_eq!(
+        gating.get("eligible").and_then(|v| v.as_bool()),
+        Some(true),
+        "passing Blood receipt following plan.run_argv must satisfy needs_plan_coverage: {gating:?}"
+    );
+}
