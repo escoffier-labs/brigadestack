@@ -1326,7 +1326,7 @@ events_path.write_text(json.dumps(ev) + '\\n')\n",
         marker.to_string_lossy(),
         nodeid
     );
-    let argv = vec![py.clone(), "-c".into(), script, "{events}".into()];
+    let argv = vec![py.clone(), "-c".into(), script.clone(), "{events}".into()];
     let cmd_spec = json!({
         "id": "unit",
         "argv": argv,
@@ -1521,6 +1521,47 @@ events_path.write_text(json.dumps(ev) + '\\n')\n",
         !marker.exists(),
         "custody-stamped CAS entry must be served when --cas-custody-db validates it"
     );
+
+    // 3. Running `--cas-write` for a command sharing the same key_hex must NOT
+    //    error on the existing custody-stamped row and must preserve custody.
+    let other_cmd_spec = json!({
+        "id": "custody-other-scope",
+        "argv": [&py, "-c", &script, "{events}", "--other-flag"],
+        "nodeids": [nodeid],
+    })
+    .to_string();
+    let out = Command::new(bin())
+        .args([
+            "gate",
+            "run",
+            "--root",
+            fixture.repo.to_str().unwrap(),
+            "--plan",
+            plan_path.to_str().unwrap(),
+            "--hermetic",
+            "--cas-db",
+            cas_db.to_str().unwrap(),
+            "--cas-write",
+            "--command-json",
+            &other_cmd_spec,
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "unsigned --cas-write must skip overwriting custody-stamped row instead of failing gate: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["verdict"], "pass");
+    assert_eq!(
+        report["cas"]["written"]
+            .as_array()
+            .map(Vec::len)
+            .unwrap_or(0),
+        0,
+        "custody-stamped row must not be overwritten by unsigned write"
+    );
 }
 
 #[cfg(unix)]
@@ -1591,5 +1632,238 @@ sys.exit(0)\n",
         !temp_dir.exists(),
         "sealed hermetic snapshot dir {} must be cleaned up on SIGTERM during pipe drain",
         temp_dir.display()
+    );
+}
+
+#[test]
+fn gate_run_hermetic_rejects_per_command_env_and_cas_requires_explicit_nodeids_handles_bom_and_preserves_scope_and_custody()
+ {
+    let py = python();
+    let fixture = BasePinnedRepo::new(&[&py, "-c"], true);
+    let nodeid = "tests/test_app.py::test_ok";
+    let cas_db = fixture._tmp.path().join("cas-pass2.sqlite");
+
+    let plan_path = fixture._tmp.path().join("plan-pass2.json");
+    fs::write(
+        &plan_path,
+        serde_json::to_vec(&json!({
+            "changed_files": ["src/app.py"],
+            "selected": [{
+                "nodeid": nodeid,
+                "source": "dynamic"
+            }],
+            "source_counts": {"dynamic": 1},
+            "gaps": []
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    // 1. Per-command `spec.env` must be refused fail-closed under `--hermetic`
+    //    (even when `--enforce-control-policy` is set and argv matches prefix).
+    let env_spec = json!({
+        "id": "env-bypass",
+        "argv": [&py, "-c", "import sys; sys.exit(0)"],
+        "env": {"PYTEST_ADDOPTS": "--override-ini=foo=bar"},
+    })
+    .to_string();
+    let env_out = Command::new(bin())
+        .args([
+            "gate",
+            "run",
+            "--root",
+            fixture.repo.to_str().unwrap(),
+            "--hermetic",
+            "--require-base-pinned",
+            "--enforce-control-policy",
+            "--command-json",
+            &env_spec,
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !env_out.status.success(),
+        "per-command env must be rejected under --hermetic: {}",
+        String::from_utf8_lossy(&env_out.stdout)
+    );
+    let env_stderr = String::from_utf8_lossy(&env_out.stderr);
+    assert!(
+        env_stderr.contains("per-command env"),
+        "expected per-command env refusal error, got: {env_stderr}"
+    );
+
+    // 2. Command with empty `spec.nodeids` (even when plan.commands.len() == 1
+    //    and plan.plan.selected has 1 nodeid) must NOT write or serve CAS.
+    let bom_script = format!(
+        "import json, pathlib, sys\n\
+out = pathlib.Path(sys.argv[1])\n\
+ev = {{'event': 'pass', 'nodeid': {nodeid:?}, 'retry': 0, 'duration_s': 0.005, 'touched': ['src/app.py']}}\n\
+out.write_text('\\ufeff' + json.dumps(ev) + '\\n', encoding='utf-8')\n"
+    );
+    let empty_nodeids_spec = json!({
+        "id": "discovery-cmd",
+        "argv": [&py, "-c", &bom_script, "{events}"],
+    })
+    .to_string();
+    let empty_write = Command::new(bin())
+        .args([
+            "gate",
+            "run",
+            "--root",
+            fixture.repo.to_str().unwrap(),
+            "--plan",
+            plan_path.to_str().unwrap(),
+            "--hermetic",
+            "--cas-db",
+            cas_db.to_str().unwrap(),
+            "--cas-write",
+            "--command-json",
+            &empty_nodeids_spec,
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        empty_write.status.success(),
+        "empty nodeids command should still pass: {}",
+        String::from_utf8_lossy(&empty_write.stderr)
+    );
+    let empty_write_report: Value = serde_json::from_slice(&empty_write.stdout).unwrap();
+    assert_eq!(empty_write_report["verdict"], "pass");
+    assert_eq!(
+        empty_write_report["cas"]["written"]
+            .as_array()
+            .map(Vec::len)
+            .unwrap_or(0),
+        0,
+        "command with empty spec.nodeids must not write CAS entries"
+    );
+
+    // 3. Explicit `spec.nodeids` + UTF-8 BOM in events.jsonl writes cleanly to CAS.
+    let scope_a_spec = json!({
+        "id": "scope-a",
+        "argv": [&py, "-c", &bom_script, "{events}", "--scope-a"],
+        "nodeids": [nodeid],
+    })
+    .to_string();
+    let write_a = Command::new(bin())
+        .args([
+            "gate",
+            "run",
+            "--root",
+            fixture.repo.to_str().unwrap(),
+            "--plan",
+            plan_path.to_str().unwrap(),
+            "--hermetic",
+            "--cas-db",
+            cas_db.to_str().unwrap(),
+            "--cas-write",
+            "--command-json",
+            &scope_a_spec,
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        write_a.status.success(),
+        "BOM events.jsonl with explicit nodeids must write CAS cleanly: {}",
+        String::from_utf8_lossy(&write_a.stderr)
+    );
+    let write_a_report: Value = serde_json::from_slice(&write_a.stdout).unwrap();
+    assert_eq!(write_a_report["verdict"], "pass");
+    assert_eq!(
+        write_a_report["cas"]["written"]
+            .as_array()
+            .map(Vec::len)
+            .unwrap_or(0),
+        1,
+        "BOM events.jsonl should write 1 CAS entry"
+    );
+
+    // 4. Empty `spec.nodeids` must still MISS on --cas-serve even though CAS has the nodeid.
+    let empty_serve = Command::new(bin())
+        .args([
+            "gate",
+            "run",
+            "--root",
+            fixture.repo.to_str().unwrap(),
+            "--plan",
+            plan_path.to_str().unwrap(),
+            "--hermetic",
+            "--cas-db",
+            cas_db.to_str().unwrap(),
+            "--cas-serve",
+            "--command-json",
+            &empty_nodeids_spec,
+        ])
+        .output()
+        .unwrap();
+    assert!(empty_serve.status.success());
+    let empty_serve_report: Value = serde_json::from_slice(&empty_serve.stdout).unwrap();
+    assert!(
+        !empty_serve_report["commands"][0]["cas_hit"]
+            .as_bool()
+            .unwrap_or(false),
+        "empty spec.nodeids must not hit CAS"
+    );
+
+    // 5. Second command with a DIFFERENT argv (`--scope-b`) sharing the same
+    //    RFC 3.5 key_hex must NOT overwrite scope-a's cached entry.
+    let scope_b_spec = json!({
+        "id": "scope-b",
+        "argv": [&py, "-c", &bom_script, "{events}", "--scope-b"],
+        "nodeids": [nodeid],
+    })
+    .to_string();
+    let write_b = Command::new(bin())
+        .args([
+            "gate",
+            "run",
+            "--root",
+            fixture.repo.to_str().unwrap(),
+            "--plan",
+            plan_path.to_str().unwrap(),
+            "--hermetic",
+            "--cas-db",
+            cas_db.to_str().unwrap(),
+            "--cas-write",
+            "--command-json",
+            &scope_b_spec,
+        ])
+        .output()
+        .unwrap();
+    assert!(write_b.status.success());
+    let write_b_report: Value = serde_json::from_slice(&write_b.stdout).unwrap();
+    assert_eq!(write_b_report["verdict"], "pass");
+    assert_eq!(
+        write_b_report["cas"]["written"]
+            .as_array()
+            .map(Vec::len)
+            .unwrap_or(0),
+        0,
+        "distinct command_scope must not overwrite existing entry for same key_hex"
+    );
+
+    // Verify scope-a STILL hits CAS (not evicted by scope-b).
+    let serve_a = Command::new(bin())
+        .args([
+            "gate",
+            "run",
+            "--root",
+            fixture.repo.to_str().unwrap(),
+            "--plan",
+            plan_path.to_str().unwrap(),
+            "--hermetic",
+            "--cas-db",
+            cas_db.to_str().unwrap(),
+            "--cas-serve",
+            "--command-json",
+            &scope_a_spec,
+        ])
+        .output()
+        .unwrap();
+    assert!(serve_a.status.success());
+    let serve_a_report: Value = serde_json::from_slice(&serve_a.stdout).unwrap();
+    assert_eq!(
+        serve_a_report["commands"][0]["cas_hit"], true,
+        "scope-a must still hit CAS after scope-b ran with --cas-write"
     );
 }

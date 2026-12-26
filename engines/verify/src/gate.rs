@@ -2111,6 +2111,7 @@ fn command_matches_policy_prefix(
 }
 
 fn filter_events_for_nodeid(raw_jsonl: &str, nodeid: &str) -> Result<String> {
+    let raw_jsonl = raw_jsonl.strip_prefix('\u{feff}').unwrap_or(raw_jsonl);
     let mut lines = Vec::new();
     for line in raw_jsonl.lines() {
         let trimmed = line.trim();
@@ -2130,23 +2131,15 @@ fn filter_events_for_nodeid(raw_jsonl: &str, nodeid: &str) -> Result<String> {
     Ok(out)
 }
 
-fn command_target_nodeids<'a>(spec: &'a CommandSpec, plan: &'a GatePlan) -> Vec<String> {
-    let raw: Vec<String> = if !spec.nodeids.is_empty() {
-        spec.nodeids.clone()
-    } else if plan.commands.len() == 1 && !plan.plan.selected.is_empty() {
-        plan.plan
-            .selected
-            .iter()
-            .map(|sel| sel.nodeid.clone())
-            .collect()
-    } else {
-        Vec::new()
-    };
+fn command_target_nodeids(spec: &CommandSpec) -> Vec<String> {
+    if spec.nodeids.is_empty() {
+        return Vec::new();
+    }
     let mut seen = BTreeSet::new();
-    let mut deduped = Vec::with_capacity(raw.len());
-    for nodeid in raw {
+    let mut deduped = Vec::with_capacity(spec.nodeids.len());
+    for nodeid in &spec.nodeids {
         if seen.insert(nodeid.clone()) {
-            deduped.push(nodeid);
+            deduped.push(nodeid.clone());
         }
     }
     deduped
@@ -2323,7 +2316,7 @@ fn write_command_cas_entries(
     let log_digests = vec![
         LogDigest {
             label: "command_scope".to_string(),
-            sha256: scope_digest,
+            sha256: scope_digest.clone(),
         },
         LogDigest {
             label: "stdout".to_string(),
@@ -2377,6 +2370,24 @@ fn write_command_cas_entries(
             fingerprinted_env,
         );
         key_input.plugin_version = plugin_version.clone();
+        let candidate_key = cas_key(&key_input)?;
+        if let Some(existing) = store.get(&candidate_key.key_hex)? {
+            // Never attempt to downgrade a custody-stamped entry with an
+            // unsigned write, and never overwrite an existing entry bound to a
+            // different command_scope (prevents cache thrashing across
+            // distinct commands sharing the same RFC 3.5 key_hex).
+            if existing.custody.is_some() {
+                continue;
+            }
+            let same_scope = existing
+                .result
+                .log_digests
+                .iter()
+                .any(|d| d.label == "command_scope" && d.sha256 == scope_digest);
+            if !same_scope {
+                continue;
+            }
+        }
         let request = CasPutRequest {
             key_input,
             result: CasResult {
@@ -2402,6 +2413,14 @@ fn write_command_cas_entries(
 pub fn execute_gate(plan: &GatePlan, options: &GateOptions) -> Result<GateReport> {
     plan.validate()?;
     validate_gate_options(options)?;
+    if options.hermetic {
+        if let Some(spec) = plan.commands.iter().find(|spec| !spec.env.is_empty()) {
+            bail!(
+                "hermetic gate execution cannot be combined with per-command env overrides (command {:?})",
+                spec.id.as_deref().unwrap_or("<unnamed>")
+            );
+        }
+    }
     let root = fs::canonicalize(&options.root)
         .with_context(|| format!("resolving repository root {}", options.root.display()))?;
     if !root.is_dir() {
@@ -2429,6 +2448,7 @@ pub fn execute_gate(plan: &GatePlan, options: &GateOptions) -> Result<GateReport
 
     let exec_root = if options.hermetic {
         let snapshot_dir = temp.path().join("snapshot");
+        _sealed_guard = Some(SealedDirGuard::new(snapshot_dir.clone()));
         let mut control_files = options.control_files.clone();
         if options.enforce_control_policy
             && !control_files.is_empty()
@@ -2451,7 +2471,6 @@ pub fn execute_gate(plan: &GatePlan, options: &GateOptions) -> Result<GateReport
         }
         let manifest =
             manifest_result.context("materializing Phase 2A hermetic snapshot for gate run")?;
-        _sealed_guard = Some(SealedDirGuard::new(snapshot_dir.clone()));
 
         if options.require_base_pinned || options.cas_serve || options.cas_write {
             let proof = HermeticProof::from_manifest(&manifest).with_context(|| {
@@ -2632,7 +2651,7 @@ pub fn execute_gate(plan: &GatePlan, options: &GateOptions) -> Result<GateReport
             cleanup_snapshot_dir(cleanup_dir);
             signals.reraise_ref(signum);
         }
-        let target_nodeids = command_target_nodeids(spec, plan);
+        let target_nodeids = command_target_nodeids(spec);
         if let (Some(store), Some(proof)) = (&serve_store, &hermetic_proof) {
             let serve_result = try_serve_command_from_cas(
                 store,

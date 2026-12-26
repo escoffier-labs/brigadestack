@@ -39,9 +39,10 @@ preserve shadow/opt-in semantics and backward compatibility):
 - `--hermetic`: materialize a Phase 2A read-only snapshot (`tree/`, `control/`,
   `manifest.json`) in a temporary directory outside the repository, execute
   commands inside `<snapshot>/tree` (never mutating the caller worktree),
-  refuse `--env-file` overrides, and unseal/remove the snapshot on normal exit
-  and signal termination (`SIGINT`/`SIGTERM`/`SIGHUP`, including pipe-drain,
-  reap, and pre/post-command phases). Optional `--snapshot-commit <REF>`,
+  refuse `--env-file` and per-command `env` overrides, and unseal/remove the
+  snapshot on normal exit, partial materialization failure, and signal
+  termination (`SIGINT`/`SIGTERM`/`SIGHUP`, including pipe-drain, reap, and
+  pre/post-command phases). Optional `--snapshot-commit <REF>`,
   `--default-ref <REF>`, and `--control-file <PATH>` require `--hermetic`
   (`--snapshot-commit` cannot be combined with `--derive-static-imports`).
 - `--require-base-pinned` (requires `--hermetic`): fail closed unless snapshot
@@ -62,11 +63,14 @@ preserve shadow/opt-in semantics and backward compatibility):
   environment fingerprint, engine version, plugin version (`--cas-plugin-version`
   or `CAS_PLUGIN_PROTOCOL_VERSION`), canonical command/nodeid scope digest, and
   closure file hashes (and optional `--cas-custody-db <PATH>` receipt custody)
-  are served. Commands without observed dynamic edges (`touched`/`covered`) or
-  whose executed nodeids do not match their declared target scope are never
-  cached; volatile nodeids are never served or written; CAS writes are deferred
-  until final `VerdictKind::Pass`; and corrupt or tampered SQLite CAS rows fail
-  closed.
+  are served. Commands must declare explicit non-empty `nodeids` to be eligible
+  for CAS serving or writing; commands without observed dynamic edges
+  (`touched`/`covered`) or whose executed nodeids do not match their declared
+  target scope are never cached; volatile nodeids are never served or written;
+  CAS writes are deferred until final `VerdictKind::Pass` and skip overwriting
+  custody-stamped rows or entries bound to a different `command_scope` (to
+  preserve RFC 3.5 `key_hex` compatibility without cache thrashing); and corrupt
+  or tampered SQLite CAS rows fail closed.
 
 Phase 3B changed-line coverage (`src/changed_lines.rs`) remains a standalone
 data-only report and is not wired into `GateReport` yet (`ChangedLinesReport`
