@@ -1332,6 +1332,8 @@ fn render_unit(target: &Path, pack_id: &str) -> Result<String, ()> {
          [Service]\n\
          Type=simple\n\
          WorkingDirectory={wd}\n\
+         UnsetEnvironment=PYTHONPATH PYTHONSTARTUP PYTHONINSPECT\n\
+         Environment=PYTHONSAFEPATH=1\n\
          ExecStart={command}\n\
          Restart=on-failure\n\
          RestartSec=5\n\
