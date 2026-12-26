@@ -377,10 +377,10 @@ fn tracked_evidence_ref_missing(target: &Path, ref_str: &str) -> Option<String> 
     {
         return None;
     }
-    if let Some(rest) = cleaned.strip_prefix("miseledger:") {
+    if let Some(rest) = cleaned.strip_prefix("evidence:") {
         let ev_id = rest.trim();
         if ev_id.is_empty() {
-            return Some(format!("missing miseledger evidence ref: {cleaned}"));
+            return Some(format!("missing evidence ref: {cleaned}"));
         }
         return None;
     }
