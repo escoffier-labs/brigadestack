@@ -1577,3 +1577,36 @@ fn handoff_m2_doctor_issues_and_sources_unported_cli() {
     let sources_unported = brigade(&["handoff", "sources", "init", "--target", target]);
     assert_eq!(sources_unported.status.code(), Some(3));
 }
+
+#[test]
+fn handoff_list_limits_rows_preserves_totals_and_rejects_zero() {
+    let tmp = TempDir::new().unwrap();
+    let target = tmp.path().to_str().unwrap();
+    draft_no_card(target, "limit-first");
+    draft_no_card(target, "limit-second");
+
+    let json = brigade(&[
+        "handoff", "list", "--target", target, "--limit", "1", "--json",
+    ]);
+    assert!(json.status.success(), "{}", stderr(&json));
+    let listed: Value = serde_json::from_slice(&json.stdout).unwrap();
+    assert_eq!(listed["counts"]["total"], 2);
+    assert_eq!(listed["drafts"].as_array().unwrap().len(), 1);
+
+    let text = brigade(&["handoff", "list", "--target", target, "--limit", "1"]);
+    assert!(text.status.success(), "{}", stderr(&text));
+    let output = stdout(&text);
+    assert!(output.lines().any(|line| line == "drafts: 2"));
+    assert_eq!(
+        output.lines().filter(|line| line.starts_with("- ")).count(),
+        1
+    );
+
+    let zero = brigade(&["handoff", "list", "--target", target, "--limit", "0"]);
+    assert_eq!(zero.status.code(), Some(2));
+    assert_eq!(
+        stderr(&zero).trim_end(),
+        "error: --limit must be a positive integer"
+    );
+    assert!(zero.stdout.is_empty());
+}
