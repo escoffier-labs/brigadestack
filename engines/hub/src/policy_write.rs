@@ -761,6 +761,9 @@ pub enum PostDecision {
     Preview,
     Save,
     Rollback,
+    Place,
+    WorkNext,
+    RuntimeWrite(crate::policy_runtime::RuntimeAction),
 }
 
 fn reject(error: ApiErr) -> PostDecision {
@@ -854,7 +857,12 @@ pub fn classify_post(
         "preview" => PostDecision::Preview,
         "save" => PostDecision::Save,
         "rollback" => PostDecision::Rollback,
-        _ => PostDecision::Proxy,
+        "place" => PostDecision::Place,
+        "work-next" => PostDecision::WorkNext,
+        other => match crate::policy_runtime::RuntimeAction::from_name(other) {
+            Some(rt) => PostDecision::RuntimeWrite(rt),
+            None => PostDecision::Proxy,
+        },
     }
 }
 
@@ -1842,12 +1850,12 @@ mod tests {
         }
         assert!(matches!(
             classify_post(&resolve, &node, false),
-            PostDecision::Proxy
+            PostDecision::RuntimeWrite(crate::policy_runtime::RuntimeAction::Resolve)
         ));
         let shared = body(r#"{"action":"refresh"}"#);
         assert!(matches!(
             classify_post(&shared, &admin, false),
-            PostDecision::Proxy
+            PostDecision::RuntimeWrite(crate::policy_runtime::RuntimeAction::Refresh)
         ));
         let spoof = body(r#"{"action":"resolve","node_id":"node-b"}"#);
         match classify_post(&spoof, &node, false) {

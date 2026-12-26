@@ -308,6 +308,17 @@ inputs or missing tables. One Python-only edge leaves the request to the
 upstream instead of guessing: an out-of-range history `limit` on `GET /policy`
 (`list_revisions` currently raises an uncaught `FleetHubError` there).
 
+All remaining `POST /policy` runtime actions (`resolve`, `prepare`,
+`acknowledge`, `route`, `work-next`, `place`, `reservation-accept`,
+`reservation-renew`, `reservation-release`, `telemetry-observe`,
+`projects-observe`, `t3-observe`, `delegation-create`, `delegation-show`,
+`refresh`, `quota-ingest`, and `inventory-ingest`) and `GET /owners` also run
+natively under the `policy` family (default native; `--route-mode policy=proxy`
+hands them back to Python). `place`, `work-next`, and `GET /owners` run on the
+query-only reader pool; all mutating runtime actions execute inside the shared
+hub writer transaction, with `/owners` preserving its plain `{"error": "unauthorized"}`
+401 contract and admin-only Grok Bot inclusion.
+
 ### Native Worklore reads and mutations (default native)
 
 The `work` family defaults to `native` and serves Worklore reads,

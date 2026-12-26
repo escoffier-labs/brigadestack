@@ -11,6 +11,7 @@ use axum::{
 use brigade_hub::{
     claims::{self, ReadConnection},
     policy::{self, Outcome},
+    policy_runtime::{self, RuntimeWriteCommand},
     policy_write::{self, BodyFailure, PolicyWriteCommand, PostDecision, WriteAction},
     read::ReaderPool,
     telemetry::{Stage, mark},
@@ -83,16 +84,25 @@ fn writer_failure(error: writer::Failure) -> Response<Body> {
 
 impl Policy {
     pub fn route(method: &str, path: &str) -> bool {
-        (method == "GET" && matches!(path, "/policy" | "/policy/status" | "/policy/inventory"))
+        (method == "GET"
+            && matches!(
+                path,
+                "/policy" | "/policy/status" | "/policy/inventory" | "/owners"
+            ))
             || (method == "POST" && path == "/policy")
     }
     /// `refuse_missing_bearer` then `_caller`: a missing bearer gets the
-    /// policy-shaped 401, any presented token is checked against admin/node
-    /// rows on the lookup pool and gets the generic `_caller` refusal.
+    /// policy-shaped 401 on `/policy*` and the plain 401 on `/owners`; any
+    /// presented token is checked against admin/node rows on the lookup pool
+    /// and gets the generic `_caller` refusal.
     /// `Ok(None)` is the admin token, `Ok(Some(node))` a live node.
     pub async fn auth(&self, parts: &Parts) -> Result<Option<String>, Box<Response<Body>>> {
         let Some(key) = key(parts) else {
-            return Err(Box::new(missing_bearer()));
+            return if parts.uri.path() == "/owners" {
+                Err(Box::new(plain_error(401, "unauthorized")))
+            } else {
+                Err(Box::new(missing_bearer()))
+            };
         };
         let admin = self.admin.clone();
         match self
@@ -130,10 +140,27 @@ impl Policy {
     }
     /// `None` leaves the request to the Python upstream (the Python-only
     /// fallbacks inside the policy read itself, or the handler disabled).
-    pub async fn handle(&self, parts: &Parts) -> Option<Response<Body>> {
+    pub async fn handle(&self, parts: &Parts, caller: Option<String>) -> Option<Response<Body>> {
         let path = parts.uri.path().to_owned();
         let query = parts.uri.query().map(str::to_owned);
         let clock = self.clock.clone();
+        if path == "/owners" {
+            let include_grokbot = caller.is_none();
+            let result = self
+                .readers
+                .submit(move |c| {
+                    Ok(policy_runtime::owners::handle_owners(
+                        c,
+                        include_grokbot,
+                        clock.as_deref(),
+                    ))
+                })
+                .await;
+            return match result {
+                Ok(outcome) => outcome_response(outcome),
+                Err(_) => Some(crate::busy("reader-timeout")),
+            };
+        }
         let mut result = self
             .read_policy(path.clone(), query.clone(), clock.clone())
             .await;
@@ -189,11 +216,24 @@ impl Policy {
     }
     /// Native `POST /policy` dispatch. `None` leaves the request to Python
     /// (unported actions and serde-exotic bodies) with the buffered body intact.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub async fn handle_post(
         &self,
         parts: &Parts,
         caller: Option<String>,
         body: &[u8],
+    ) -> Option<Response<Body>> {
+        self.handle_post_with_maintenance(parts, caller, body, None)
+            .await
+    }
+    /// Native `POST /policy` dispatch with optional maintenance handle so lazy
+    /// schema creation refreshes the hub's schema gate before returning.
+    pub async fn handle_post_with_maintenance(
+        &self,
+        parts: &Parts,
+        caller: Option<String>,
+        body: &[u8],
+        maintenance: Option<&brigade_hub::maintenance::Maintenance>,
     ) -> Option<Response<Body>> {
         let Some(content_length) = parts.headers.get("content-length") else {
             return Some(plain_error(400, "bad Content-Length or Transfer-Encoding"));
@@ -226,6 +266,80 @@ impl Policy {
                     Ok(outcome) => outcome_response(outcome),
                     Err(_) => Some(crate::busy("reader-timeout")),
                 }
+            }
+            PostDecision::Place => {
+                let caller_node = caller.unwrap_or_default();
+                let clock = self.clock.clone();
+                let result = self
+                    .readers
+                    .submit(move |c| {
+                        let fields = parsed.as_object().unwrap_or(&[]);
+                        Ok(policy_runtime::placement::handle_place(
+                            c,
+                            fields,
+                            &caller_node,
+                            clock.as_deref(),
+                        ))
+                    })
+                    .await;
+                match result {
+                    Ok(outcome) => outcome_response(outcome),
+                    Err(_) => Some(crate::busy("reader-timeout")),
+                }
+            }
+            PostDecision::WorkNext => {
+                let caller_node = caller.unwrap_or_default();
+                let clock = self.clock.clone();
+                let result = self
+                    .readers
+                    .submit(move |c| {
+                        let fields = parsed.as_object().unwrap_or(&[]);
+                        Ok(policy_runtime::routing::handle_work_next(
+                            c,
+                            fields,
+                            &caller_node,
+                            clock.as_deref(),
+                        ))
+                    })
+                    .await;
+                match result {
+                    Ok(outcome) => outcome_response(outcome),
+                    Err(_) => Some(crate::busy("reader-timeout")),
+                }
+            }
+            PostDecision::RuntimeWrite(rt_action) => {
+                let writer = self.writer.clone()?;
+                let key = key(parts).expect("authorized before the body was read");
+                let command = RuntimeWriteCommand {
+                    action: rt_action,
+                    body: parsed,
+                    key,
+                    admin: self.admin.clone(),
+                    allow_admin_writes: self.allow_admin_writes,
+                    clock: self.clock.clone(),
+                };
+                let budget = writer::Budget {
+                    events: 1,
+                    bytes: (body.len() + 512 * 1024).min(8 * 1024 * 1024),
+                    durable: true,
+                    deadline: Instant::now() + Duration::from_secs(10),
+                };
+                mark(parts, Stage::Writer);
+                let result = match writer.submit(command, budget).await {
+                    Ok(rx) => rx.await.unwrap_or(Err(writer::Failure {
+                        status: 503,
+                        reason: "writer-stopped",
+                    })),
+                    Err(e) => Err(e),
+                };
+                Some(match result {
+                    Ok(v) => Reply {
+                        status: v["status"].as_u64().unwrap() as u16,
+                        body: v["body"].as_str().unwrap().into(),
+                    }
+                    .response(),
+                    Err(e) => writer_failure(e),
+                })
             }
             PostDecision::Save | PostDecision::Rollback => {
                 let Some(writer) = self.writer.clone() else {
@@ -262,11 +376,23 @@ impl Policy {
                     Err(e) => Err(e),
                 };
                 Some(match result {
-                    Ok(v) => Reply {
-                        status: v["status"].as_u64().unwrap() as u16,
-                        body: v["body"].as_str().unwrap().into(),
+                    Ok(v) => {
+                        if v["schema_changed"].as_bool() == Some(true) {
+                            if let Some(m) = maintenance {
+                                for _ in 0..3 {
+                                    if m.refresh_schema().await.is_ok() {
+                                        break;
+                                    }
+                                    tokio::time::sleep(Duration::from_millis(5)).await;
+                                }
+                            }
+                        }
+                        Reply {
+                            status: v["status"].as_u64().unwrap() as u16,
+                            body: v["body"].as_str().unwrap().into(),
+                        }
+                        .response()
                     }
-                    .response(),
                     Err(e) => Reply::new(
                         e.status,
                         &[("error", quote("hub busy")), ("reason", quote(e.reason))],
@@ -428,8 +554,11 @@ mod tests {
                 .as_deref(),
             Some("node-a")
         );
-        let admin = policy.handle(&read_parts()).await.unwrap();
-        let node = policy.handle(&read_parts()).await.unwrap();
+        let admin = policy.handle(&read_parts(), None).await.unwrap();
+        let node = policy
+            .handle(&read_parts(), Some("node-a".into()))
+            .await
+            .unwrap();
         assert_eq!(admin.status(), StatusCode::OK);
         assert_eq!(node.status(), StatusCode::OK);
         assert_eq!(body_text(admin).await, body_text(node).await);
@@ -460,7 +589,7 @@ mod tests {
         };
         // Without a writer (for example a route test or disabled storage),
         // the read-only path keeps its existing proxy fallback.
-        assert!(reader_only.handle(&inventory_parts()).await.is_none());
+        assert!(reader_only.handle(&inventory_parts(), None).await.is_none());
         let hub_writer = writer::Writer::start(
             writer::Config::new(path.clone()),
             Arc::new(writer::Arbiter::default()),
@@ -474,7 +603,7 @@ mod tests {
             writer: Some(hub_writer),
             allow_admin_writes: false,
         };
-        let response = policy.handle(&inventory_parts()).await.unwrap();
+        let response = policy.handle(&inventory_parts(), None).await.unwrap();
         assert_eq!(response.status(), StatusCode::OK);
         let body = body_text(response).await;
         assert!(
@@ -497,7 +626,7 @@ mod tests {
             .pragma_query_value(None, "schema_version", |row| row.get(0))
             .unwrap();
         drop(conn);
-        let again = policy.handle(&inventory_parts()).await.unwrap();
+        let again = policy.handle(&inventory_parts(), None).await.unwrap();
         assert_eq!(again.status(), StatusCode::OK);
         let conn = rusqlite::Connection::open(&path).unwrap();
         assert_eq!(

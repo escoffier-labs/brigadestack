@@ -1842,5 +1842,738 @@ class PolicyAdminWrites(unittest.TestCase):
                     hc.stop_hub(hub)
 
 
+class PolicyRuntimeActionsAndOwners(unittest.TestCase):
+    """H2 live Python-vs-Rust parity for remaining POST /policy actions and GET /owners."""
+
+    def _compare(self, hubs, tokens, method, path, who, body=None, *, normalize=None):
+        proxy, native = hubs
+        left_token = (
+            proxy.admin_token
+            if who == "admin"
+            else (None if who == "none" else tokens.get(who, "bogus-token"))
+        )
+        right_token = (
+            native.admin_token
+            if who == "admin"
+            else (None if who == "none" else tokens.get(who, "bogus-token"))
+        )
+        payload = json.loads(body.decode("utf-8")) if isinstance(body, bytes) else body
+        left = send(proxy, method, path, left_token, payload)
+        right = send(native, method, path, right_token, payload)
+        self.assertEqual(
+            left.status,
+            right.status,
+            f"{method} {path} ({who}) status mismatch: proxy={left.status} ({left.body!r}) "
+            f"native={right.status} ({right.body!r})",
+        )
+        if normalize is not None:
+            l_obj = normalize(json.loads(left.body.decode("utf-8")))
+            r_obj = normalize(json.loads(right.body.decode("utf-8")))
+            self.assertEqual(
+                l_obj,
+                r_obj,
+                f"{method} {path} ({who}) normalized mismatch:\nproxy ={l_obj!r}\nnative={r_obj!r}",
+            )
+            # Also verify exact key order on top-level object.
+            self.assertEqual(list(l_obj.keys()), list(r_obj.keys()))
+        else:
+            self.assertEqual(
+                left.body,
+                right.body,
+                f"{method} {path} ({who}) byte mismatch:\nproxy ={left.body!r}\nnative={right.body!r}",
+            )
+        return left, right
+
+    def test_owners_and_runtime_actions_parity(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="brigade-policy-h2-") as tmp:
+            work = Path(tmp)
+            template = work / "template.db"
+            clock = work / "clock"
+            clock.write_text(str(START), encoding="utf-8")
+            tokens = fresh_write_template(template)
+            hubs, _states = launch_policy_pair(work, template, clock)
+            try:
+                # 1. GET /owners across all auth states (including missing bearer -> plain 401)
+                for who in ("admin", "node-a", "revoked", "bogus", "none"):
+                    self._compare(hubs, tokens, "GET", "/owners", who)
+
+                # 2. telemetry-observe (node-a)
+                telem_body = json.dumps(
+                    {
+                        "action": "telemetry-observe",
+                        "observed_at": "2026-06-01T11:59:50+00:00",
+                        "ttl_seconds": 90,
+                        "status": "ready",
+                        "load": 0.25,
+                        "usable_seats": ["codex-main"],
+                        "credential_state": "ok",
+                    }
+                ).encode("utf-8")
+                self._compare(
+                    hubs,
+                    tokens,
+                    "POST",
+                    "/policy",
+                    "node-a",
+                    telem_body,
+                    normalize=lambda d: {**d, "observed_id": "<id>"},
+                )
+
+                # 3. projects-observe (node-a)
+                proj_body = json.dumps(
+                    {
+                        "action": "projects-observe",
+                        "environment_id": "env-a",
+                        "observed_at": "2026-06-01T11:59:55+00:00",
+                        "ttl_seconds": 300,
+                        "projects": [
+                            {
+                                "project_id": "proj-1",
+                                "repo_key": "github.com/org/repo",
+                            }
+                        ],
+                    }
+                ).encode("utf-8")
+                self._compare(hubs, tokens, "POST", "/policy", "node-a", proj_body)
+
+                # 4. t3-observe (node-a)
+                t3_body = json.dumps(
+                    {
+                        "action": "t3-observe",
+                        "observed_at": "2026-06-01T11:59:55+00:00",
+                        "status": "ok",
+                        "memory_used": 0.35,
+                    }
+                ).encode("utf-8")
+                self._compare(hubs, tokens, "POST", "/policy", "node-a", t3_body)
+
+                # 5. place (read-only advisory placement)
+                place_body = json.dumps(
+                    {"action": "place", "repo": "github.com/org/repo"}
+                ).encode("utf-8")
+                self._compare(hubs, tokens, "POST", "/policy", "node-a", place_body)
+
+                # 6. work-next (read-only)
+                work_next_body = json.dumps(
+                    {"action": "work-next", "consumer": "brigade-run", "workload": "general"}
+                ).encode("utf-8")
+                self._compare(hubs, tokens, "POST", "/policy", "node-a", work_next_body)
+
+                # 7. resolve -> prepare -> acknowledge -> refresh
+                resolve_body = json.dumps(
+                    {
+                        "action": "resolve",
+                        "consumer": "brigade-run",
+                        "session_id": "sess-h2-1",
+                        "origin": "node-a",
+                    }
+                ).encode("utf-8")
+                self._compare(hubs, tokens, "POST", "/policy", "node-a", resolve_body)
+
+                prepare_body = json.dumps(
+                    {
+                        "action": "prepare",
+                        "consumer": "brigade-run",
+                        "session_id": "sess-h2-1",
+                        "origin": "node-a",
+                    }
+                ).encode("utf-8")
+                self._compare(hubs, tokens, "POST", "/policy", "node-a", prepare_body)
+
+                ack_body = json.dumps(
+                    {
+                        "action": "acknowledge",
+                        "consumer": "brigade-run",
+                        "session_id": "sess-h2-1",
+                        "origin": "node-a",
+                    }
+                ).encode("utf-8")
+                self._compare(hubs, tokens, "POST", "/policy", "node-a", ack_body)
+
+                refresh_body = json.dumps(
+                    {
+                        "action": "refresh",
+                        "consumer": "brigade-run",
+                        "session_id": "sess-h2-1",
+                    }
+                ).encode("utf-8")
+                self._compare(hubs, tokens, "POST", "/policy", "admin", refresh_body)
+
+                # 8. quota-ingest (error parity when pool does not exist)
+                quota_body = json.dumps(
+                    {
+                        "action": "quota-ingest",
+                        "observations": [
+                            {
+                                "pool_id": "nonexistent-pool",
+                                "provider": "openai",
+                                "account_id": "acct-1",
+                                "source": "operator",
+                                "collected_at": "2026-06-01T11:59:50+00:00",
+                                "expires_at": "2026-06-01T13:00:00+00:00",
+                                "status": "current",
+                                "windows": [
+                                    {
+                                        "window_id": "daily",
+                                        "label": "Daily",
+                                        "used": 10,
+                                        "limit": 100,
+                                        "unit": "percent",
+                                    }
+                                ],
+                                "reason": "manual check",
+                            }
+                        ],
+                    }
+                ).encode("utf-8")
+                self._compare(hubs, tokens, "POST", "/policy", "admin", quota_body)
+
+                # 9. inventory-ingest (admin manual-browser)
+                inv_body = json.dumps(
+                    {
+                        "action": "inventory-ingest",
+                        "provider": "openai",
+                        "source_type": "manual-browser",
+                        "collected_at": "2026-06-01T11:59:50+00:00",
+                        "models": [{"model_id": "gpt-5", "status": "active"}],
+                    }
+                ).encode("utf-8")
+                self._compare(
+                    hubs,
+                    tokens,
+                    "POST",
+                    "/policy",
+                    "admin",
+                    inv_body,
+                    normalize=lambda d: {
+                        **d,
+                        "observation_id": "<id>" if "observation_id" in d else None,
+                    },
+                )
+
+                # 10. route (denied or selected) + reservation error parity + delegation error parity
+                route_body = json.dumps(
+                    {
+                        "action": "route",
+                        "consumer": "brigade-run",
+                        "session_id": "sess-route-1",
+                        "origin": "node-a",
+                        "workload": "general",
+                    }
+                ).encode("utf-8")
+                self._compare(
+                    hubs,
+                    tokens,
+                    "POST",
+                    "/policy",
+                    "node-a",
+                    route_body,
+                    normalize=lambda d: {
+                        **d,
+                        "decision_id": "<dec>",
+                        "reservation_id": "<rsv>" if d.get("reservation_id") else None,
+                    },
+                )
+
+                for res_action in ("reservation-accept", "reservation-renew", "reservation-release"):
+                    res_body = json.dumps(
+                        {
+                            "action": res_action,
+                            "reservation_id": "rsv-missing",
+                            "decision_id": "dec-missing",
+                            "session_id": "sess-missing",
+                        }
+                    ).encode("utf-8")
+                    self._compare(hubs, tokens, "POST", "/policy", "node-a", res_body)
+
+                deleg_show = json.dumps(
+                    {"action": "delegation-show", "delegation_id": "del-missing"}
+                ).encode("utf-8")
+                self._compare(hubs, tokens, "POST", "/policy", "node-a", deleg_show)
+
+                deleg_create = json.dumps(
+                    {
+                        "action": "delegation-create",
+                        "consumer": "brigade-run",
+                        "session_id": "sess-del-1",
+                        "decision_id": "dec-missing",
+                        "reservation_id": "rsv-missing",
+                        "target_machine": "mac-a",
+                    }
+                ).encode("utf-8")
+                self._compare(hubs, tokens, "POST", "/policy", "node-a", deleg_create)
+            finally:
+                for hub in hubs:
+                    hc.stop_hub(hub)
+
+            # Dead-upstream proof: GET /owners and runtime POST actions work natively
+            # with unreachable upstream, while --route-mode policy=proxy returns 502.
+            dead_hubs = []
+            try:
+                for name, extra in (
+                    ("dead-h2-native", ""),
+                    ("dead-h2-proxy", " --route-mode policy=proxy"),
+                ):
+                    state = work / name
+                    state.mkdir()
+                    shutil.copyfile(template, state / "hub.db")
+                    cmd = (
+                        f"{BINARY} --host {{host}} --port {{port}} --db {{db}} --token-file {{token_file}} "
+                        f"--test-clock-file {clock} --upstream http://127.0.0.1:1{extra}"
+                    )
+                    dead_hubs.append(
+                        hc.launch_hub(
+                            cmd,
+                            brigade=[sys.executable, "-m", "brigade"],
+                            state_dir=state,
+                            startup_timeout=30,
+                        )
+                    )
+                native_hub, proxy_hub = dead_hubs
+                owners_native = send(native_hub, "GET", "/owners", native_hub.admin_token)
+                self.assertEqual(owners_native.status, 200, owners_native.body)
+                owners_proxied = send(proxy_hub, "GET", "/owners", proxy_hub.admin_token)
+                self.assertEqual(owners_proxied.status, 502, owners_proxied.body)
+
+                wn_body = {"action": "work-next"}
+                wn_native = send(native_hub, "POST", "/policy", tokens["node-a"], wn_body)
+                self.assertEqual(wn_native.status, 200, wn_native.body)
+                wn_proxied = send(proxy_hub, "POST", "/policy", tokens["node-a"], wn_body)
+                self.assertEqual(wn_proxied.status, 502, wn_proxied.body)
+            finally:
+                for hub in dead_hubs:
+                    hc.stop_hub(hub)
+
+    def test_full_routing_reservation_delegation_quota_lifecycle_parity(self) -> None:
+        """Full happy-path lifecycle parity with an active policy document, routing,
+        quota pool, reservations, delegations, placement recommendation, and owners."""
+        with tempfile.TemporaryDirectory(prefix="brigade-policy-h2-life-") as tmp:
+            work = Path(tmp)
+            template = work / "template.db"
+            clock = work / "clock"
+            clock.write_text(str(START), encoding="utf-8")
+            tokens = fresh_write_template(template)
+            hubs, _states = launch_policy_pair(work, template, clock)
+            try:
+                from datetime import datetime, timezone
+
+                obs_iso = datetime.fromtimestamp(START - 5, tz=timezone.utc).isoformat()
+                exp_iso = datetime.fromtimestamp(START + 3600, tz=timezone.utc).isoformat()
+
+                # Save a rich policy with routing enabled, machine mac-a (node-a),
+                # seat codex-main bound to pool-a, and consumer brigade-run.
+                doc = {
+                    "schema": "brigade.fleet_policy.v1",
+                    "defaults": {
+                        "roles": {"impl": "codex-main"},
+                        "data": {"allow_training": False},
+                    },
+                    "machines": {
+                        "mac-a": {
+                            "node_id": "node-a",
+                            "enabled": True,
+                            "draining": False,
+                            "concurrency": 2,
+                            "os": "linux",
+                            "capabilities": ["docker"],
+                            "t3_environment_id": "env-a",
+                        },
+                        "mac-b": {
+                            "node_id": "node-b",
+                            "enabled": True,
+                            "draining": False,
+                            "concurrency": 1,
+                            "os": "macos",
+                        },
+                    },
+                    "seats": {
+                        "codex-main": {
+                            "provider": "openai",
+                            "model": "gpt-5",
+                            "enabled": True,
+                            "concurrency": 2,
+                            "quota_pool": "pool-a",
+                            "eligible_machines": ["mac-a"],
+                            "bindings": {"t3_fleet": {"instance_id": "inst-1"}},
+                        }
+                    },
+                    "consumers": {
+                        "brigade-run": {
+                            "reload": "refreshable",
+                        },
+                        "t3-fleet": {
+                            "reload": "refreshable",
+                        },
+                    },
+                    "repositories": {},
+                    "routing": {
+                        "enabled": True,
+                        "reservation_ttl_seconds": 120,
+                        "telemetry_ttl_seconds": 90,
+                        "workload_requirements": {
+                            "general": {"os": "linux", "capabilities": ["docker"]},
+                        },
+                        "quota_pools": {
+                            "pool-a": {
+                                "provider": "openai",
+                                "account_id": "acct-1",
+                                "reserve_percent": 10,
+                                "collector_node": "node-a",
+                            }
+                        },
+                    },
+                }
+                save_l, save_r = self._compare(
+                    hubs,
+                    tokens,
+                    "POST",
+                    "/policy",
+                    "admin",
+                    {
+                        "action": "save",
+                        "expected_version": 1,
+                        "reason": "seed H2 routing policy",
+                        "document": doc,
+                    },
+                )
+                self.assertEqual(save_l.status, 200, save_l.body)
+
+                # Observe telemetry, projects, and T3 health on node-a.
+                t_l, _ = self._compare(
+                    hubs,
+                    tokens,
+                    "POST",
+                    "/policy",
+                    "node-a",
+                    {
+                        "action": "telemetry-observe",
+                        "node_id": "node-a",
+                        "observed_at": obs_iso,
+                        "ttl_seconds": 90,
+                        "status": "available",
+                        "load": 0.2,
+                        "usable_seats": ["codex-main"],
+                        "credential_state": "ok",
+                    },
+                    normalize=lambda d: {**d, "observed_id": "<id>"},
+                )
+                self.assertEqual(t_l.status, 200, t_l.body)
+
+                p_l, _ = self._compare(
+                    hubs,
+                    tokens,
+                    "POST",
+                    "/policy",
+                    "node-a",
+                    {
+                        "action": "projects-observe",
+                        "node_id": "node-a",
+                        "environment_id": "env-a",
+                        "observed_at": obs_iso,
+                        "ttl_seconds": 300,
+                        "projects": [
+                            {"project_id": "proj-1", "repo_key": "github.com/org/repo"}
+                        ],
+                    },
+                )
+                self.assertEqual(p_l.status, 200, p_l.body)
+
+                t3_l, _ = self._compare(
+                    hubs,
+                    tokens,
+                    "POST",
+                    "/policy",
+                    "node-a",
+                    {
+                        "action": "t3-observe",
+                        "node_id": "node-a",
+                        "ok": True,
+                        "memory_used": 0.25,
+                    },
+                )
+                self.assertEqual(t3_l.status, 200, t3_l.body)
+
+                # Quota ingest for pool-a (collector node).
+                q_l, _ = self._compare(
+                    hubs,
+                    tokens,
+                    "POST",
+                    "/policy",
+                    "node-a",
+                    {
+                        "action": "quota-ingest",
+                        "collected_at": obs_iso,
+                        "observations": [
+                            {
+                                "observation_id": "qobs-1",
+                                "pool_id": "pool-a",
+                                "provider": "openai",
+                                "account_id": "acct-1",
+                                "source": "crossusage-probe",
+                                "collected_at": obs_iso,
+                                "expires_at": exp_iso,
+                                "status": "current",
+                                "windows": [
+                                    {
+                                        "window_id": "daily",
+                                        "label": "Daily",
+                                        "used": 10,
+                                        "limit": 100,
+                                        "unit": "percent",
+                                    }
+                                ],
+                            }
+                        ],
+                    },
+                )
+                self.assertEqual(q_l.status, 200, q_l.body)
+
+                # Place should now recommend mac-a with exact byte parity!
+                pl_l, _ = self._compare(
+                    hubs,
+                    tokens,
+                    "POST",
+                    "/policy",
+                    "node-a",
+                    {"action": "place", "repo": "github.com/org/repo"},
+                )
+                self.assertEqual(pl_l.status, 200, pl_l.body)
+                self.assertEqual(json.loads(pl_l.body)["status"], "recommended")
+
+                # Route from node-b selecting remote mac-a (node-a) / codex-main.
+                rt_l, rt_r = self._compare(
+                    hubs,
+                    tokens,
+                    "POST",
+                    "/policy",
+                    "node-b",
+                    {
+                        "action": "route",
+                        "consumer": "brigade-run",
+                        "session_id": "sess-life-1",
+                        "origin": "mac-b",
+                        "workload": "general",
+                        "repo_identity": "github.com/org/repo",
+                    },
+                    normalize=lambda d: {
+                        **d,
+                        "decision_id": "<dec>",
+                        "reservation_id": "<rsv>",
+                    },
+                )
+                self.assertEqual(rt_l.status, 200, rt_l.body)
+                rt_l_obj = json.loads(rt_l.body)
+                rt_r_obj = json.loads(rt_r.body)
+                self.assertEqual(rt_l_obj["reason"], "selected")
+
+                # Accept, renew, create/show delegation, then release (using each hub's minted ids).
+                proxy_hub, native_hub = hubs
+                for action in ("reservation-accept", "reservation-renew"):
+                    l_res = send(
+                        proxy_hub,
+                        "POST",
+                        "/policy",
+                        tokens["node-a"],
+                        {
+                            "action": action,
+                            "reservation_id": rt_l_obj["reservation_id"],
+                            "decision_id": rt_l_obj["decision_id"],
+                            "session_id": "sess-life-1",
+                        },
+                    )
+                    r_res = send(
+                        native_hub,
+                        "POST",
+                        "/policy",
+                        tokens["node-a"],
+                        {
+                            "action": action,
+                            "reservation_id": rt_r_obj["reservation_id"],
+                            "decision_id": rt_r_obj["decision_id"],
+                            "session_id": "sess-life-1",
+                        },
+                    )
+                    self.assertEqual(l_res.status, 200, l_res.body)
+                    self.assertEqual(r_res.status, 200, r_res.body)
+                    l_d = json.loads(l_res.body)
+                    r_d = json.loads(r_res.body)
+                    self.assertEqual(list(l_d.keys()), list(r_d.keys()))
+                    self.assertEqual(l_d["state"], r_d["state"])
+                    self.assertEqual(l_d["expires_at"], r_d["expires_at"])
+
+                # Delegation create + show (from origin node-b targeting remote mac-a / node-a).
+                dl_l = send(
+                    proxy_hub,
+                    "POST",
+                    "/policy",
+                    tokens["node-b"],
+                    {
+                        "action": "delegation-create",
+                        "parent_request_id": "req-parent-1",
+                        "source_revision": "0123456789abcdef0123456789abcdef01234567",
+                        "decision_id": rt_l_obj["decision_id"],
+                    },
+                )
+                dl_r = send(
+                    native_hub,
+                    "POST",
+                    "/policy",
+                    tokens["node-b"],
+                    {
+                        "action": "delegation-create",
+                        "parent_request_id": "req-parent-1",
+                        "source_revision": "0123456789abcdef0123456789abcdef01234567",
+                        "decision_id": rt_r_obj["decision_id"],
+                    },
+                )
+                self.assertEqual(dl_l.status, 200, dl_l.body)
+                self.assertEqual(dl_r.status, 200, dl_r.body)
+                dl_l_d = json.loads(dl_l.body)
+                dl_r_d = json.loads(dl_r.body)
+                self.assertEqual(list(dl_l_d.keys()), list(dl_r_d.keys()))
+                self.assertEqual(dl_l_d["schema"], dl_r_d["schema"])
+                self.assertEqual(dl_l_d["origin_node"], dl_r_d["origin_node"])
+                self.assertEqual(dl_l_d["target_node"], dl_r_d["target_node"])
+
+                ds_l = send(
+                    proxy_hub,
+                    "POST",
+                    "/policy",
+                    tokens["node-b"],
+                    {"action": "delegation-show", "delegation_id": dl_l_d["delegation_id"]},
+                )
+                ds_r = send(
+                    native_hub,
+                    "POST",
+                    "/policy",
+                    tokens["node-b"],
+                    {"action": "delegation-show", "delegation_id": dl_r_d["delegation_id"]},
+                )
+                self.assertEqual(ds_l.status, 200, ds_l.body)
+                self.assertEqual(ds_r.status, 200, ds_r.body)
+                self.assertEqual(list(json.loads(ds_l.body).keys()), list(json.loads(ds_r.body).keys()))
+
+                # GET /owners now includes the active delegation holding!
+                self._compare(
+                    hubs,
+                    tokens,
+                    "GET",
+                    "/owners",
+                    "admin",
+                    normalize=lambda d: {
+                        **d,
+                        "owners": [
+                            {
+                                **o,
+                                "holdings": [
+                                    {**h, "ref": "<ref>"} for h in o.get("holdings", [])
+                                ],
+                            }
+                            for o in d.get("owners", [])
+                        ],
+                        "unassigned": [
+                            {**h, "ref": "<ref>"} for h in d.get("unassigned", [])
+                        ],
+                    },
+                )
+
+                # Release reservation.
+                rel_l = send(
+                    proxy_hub,
+                    "POST",
+                    "/policy",
+                    tokens["node-a"],
+                    {
+                        "action": "reservation-release",
+                        "reservation_id": rt_l_obj["reservation_id"],
+                        "decision_id": rt_l_obj["decision_id"],
+                        "session_id": "sess-life-1",
+                    },
+                )
+                rel_r = send(
+                    native_hub,
+                    "POST",
+                    "/policy",
+                    tokens["node-a"],
+                    {
+                        "action": "reservation-release",
+                        "reservation_id": rt_r_obj["reservation_id"],
+                        "decision_id": rt_r_obj["decision_id"],
+                        "session_id": "sess-life-1",
+                    },
+                )
+                self.assertEqual(rel_l.status, 200, rel_l.body)
+                self.assertEqual(rel_r.status, 200, rel_r.body)
+                self.assertEqual(json.loads(rel_l.body)["state"], "released")
+                self.assertEqual(json.loads(rel_r.body)["state"], "released")
+
+                # Resolve -> Prepare -> Acknowledge -> Refresh on the active policy.
+                res_l, _ = self._compare(
+                    hubs,
+                    tokens,
+                    "POST",
+                    "/policy",
+                    "node-a",
+                    {
+                        "action": "resolve",
+                        "consumer": "t3-fleet",
+                        "session_id": "sess-life-2",
+                        "origin": "mac-a",
+                    },
+                )
+                self.assertEqual(res_l.status, 200, res_l.body)
+                prep_l, _ = self._compare(
+                    hubs,
+                    tokens,
+                    "POST",
+                    "/policy",
+                    "node-a",
+                    {
+                        "action": "prepare",
+                        "consumer": "t3-fleet",
+                        "session_id": "sess-life-2",
+                        "origin": "mac-a",
+                        "provider": "openai",
+                        "model": "gpt-5",
+                        "instance_id": "inst-1",
+                    },
+                )
+                self.assertEqual(prep_l.status, 200, prep_l.body)
+                prep_obj = json.loads(prep_l.body)
+                ack_l, _ = self._compare(
+                    hubs,
+                    tokens,
+                    "POST",
+                    "/policy",
+                    "node-a",
+                    {
+                        "action": "acknowledge",
+                        "consumer": "t3-fleet",
+                        "session_id": "sess-life-2",
+                        "origin": "mac-a",
+                        "version": prep_obj["version"],
+                        "digest": prep_obj["digest"],
+                        "context_hash": prep_obj["context_hash"],
+                    },
+                )
+                self.assertEqual(ack_l.status, 200, ack_l.body)
+                ref_l, _ = self._compare(
+                    hubs,
+                    tokens,
+                    "POST",
+                    "/policy",
+                    "admin",
+                    {
+                        "action": "refresh",
+                        "consumer": "t3-fleet",
+                        "session_id": "sess-life-2",
+                    },
+                )
+                self.assertEqual(ref_l.status, 200, ref_l.body)
+            finally:
+                for hub in hubs:
+                    hc.stop_hub(hub)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1318,9 +1318,12 @@ async fn handle_inner(State(app): State<App>, req: Request<Body>) -> Response<Bo
     }
     if let Some((route, caller)) = policy {
         let response = if parts.method.as_str() == "GET" {
-            route.handle(&parts).await
+            route.handle(&parts, caller).await
         } else {
-            route.handle_post(&parts, caller, &body).await
+            let maint = app.storage.as_deref();
+            route
+                .handle_post_with_maintenance(&parts, caller, &body, maint)
+                .await
         };
         if let Some(response) = response {
             return response;

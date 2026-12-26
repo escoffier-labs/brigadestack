@@ -70,6 +70,15 @@ impl PyValue {
             _ => None,
         }
     }
+    pub fn as_bool(&self) -> Option<bool> {
+        match self {
+            PyValue::Bool(b) => Some(*b),
+            _ => None,
+        }
+    }
+    pub fn is_object(&self) -> bool {
+        matches!(self, PyValue::Object(_))
+    }
     pub fn as_i64(&self) -> Option<i64> {
         match self {
             PyValue::Int(v) => Some(*v),
