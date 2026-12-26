@@ -292,7 +292,7 @@ fn machine_occupancy<R: SqlRead>(
     if let Some(nid) = node_id {
         let now_epoch = now_us as f64 / 1_000_000.0;
         let claim_rows = match reader.query_rows(
-            "SELECT c.target, c.owner_node, c.owner_conductor, c.role \
+            "SELECT c.target, c.owner_node, c.session \
              FROM claims c LEFT JOIN claim_fences f ON f.target = c.target \
              WHERE c.owner_node=? AND c.expires_at > ?",
             &[SqlValue::Text(nid.to_string()), SqlValue::Real(now_epoch)],
@@ -307,11 +307,12 @@ fn machine_occupancy<R: SqlRead>(
         };
         for r in claim_rows {
             let target = sql_text(&r[0]).unwrap_or_default();
-            let conductor = sql_text(&r[2]).unwrap_or_default();
-            if !conductor.is_empty() && identities.contains(&format!("session:{conductor}")) {
-                continue;
+            let session = sql_text(&r[2]).unwrap_or_default();
+            if !session.is_empty() {
+                identities.insert(format!("session:{session}"));
+            } else {
+                identities.insert(format!("claim:{target}"));
             }
-            identities.insert(format!("claim:{target}"));
         }
     }
     if let Some(t) = telemetry {
