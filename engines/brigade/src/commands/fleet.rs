@@ -663,10 +663,16 @@ fn run_claims_release_session(
     let outcome_arg = args.outcome.clone();
     let labels_for_event = labels.clone();
 
-    let (decision, published) = match run_claim_async(|_env, client_res| async move {
+    let (decision, published, outcome_failed) = match run_claim_async(|_env, client_res| async move {
         let client = match client_res {
             Ok(c) => c,
-            Err(err) => return (ClaimDecision::from_error(&err, Some(&holder_owned)), None),
+            Err(err) => {
+                return (
+                    ClaimDecision::from_error(&err, Some(&holder_owned)),
+                    None,
+                    false,
+                );
+            }
         };
         let decision = client
             .release_claim(
@@ -677,15 +683,20 @@ fn run_claims_release_session(
             )
             .await;
         let mut published = None;
+        let mut outcome_failed = false;
         if decision.granted {
             if let Some(state) = outcome_arg.as_deref() {
-                let _ = client
+                if client
                     .report_external_event(&target_owned, &labels_for_event, state)
-                    .await;
-                published = Some(state.to_string());
+                    .await
+                {
+                    published = Some(state.to_string());
+                } else {
+                    outcome_failed = true;
+                }
             }
         }
-        (decision, published)
+        (decision, published, outcome_failed)
     }) {
         Ok(res) => res,
         Err(out) => return out,
@@ -713,6 +724,11 @@ fn run_claims_release_session(
 
     let stale_err = if args.json && decision.reason == ClaimReason::StaleHolder {
         format_claim_failure(&decision, "release")
+    } else if outcome_failed {
+        Some(format!(
+            "warning: released claim on {} but failed to deliver external outcome event",
+            py_repr(target)
+        ))
     } else {
         None
     };
@@ -725,7 +741,11 @@ fn run_claims_release_session(
                 stderr: stale_err,
             };
         }
-        return CommandOutcome::ok(format!("released claim on {}", py_repr(target)));
+        return CommandOutcome {
+            exit_code: 0,
+            stdout: Some(format!("released claim on {}", py_repr(target))),
+            stderr: stale_err,
+        };
     }
 
     if let Some(out) = json_out {
