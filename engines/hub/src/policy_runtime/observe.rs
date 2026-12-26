@@ -683,36 +683,40 @@ pub fn handle_telemetry_observe(
         existing_observed_at = Some(ex_obs.clone());
 
         if let Some(prev_us) = policy::parse_iso_us(&ex_obs) {
-            if stamp_us < prev_us {
-                ignored = true;
-                stored_load = ex_load;
-            } else if stamp_us == prev_us {
-                let prev_usable: Vec<String> = policy::parse_json(&ex_usable_raw)
-                    .ok()
-                    .and_then(|v| {
-                        v.as_array().map(|a| {
-                            a.iter()
-                                .filter_map(|x| x.as_str().map(str::to_string))
-                                .collect()
-                        })
-                    })
-                    .unwrap_or_default();
-                let prev_center = machine_center_url_tx(tx, &node_id)?;
-                if ex_status != status
-                    || ex_load != load
-                    || prev_usable != usable
-                    || ex_cred != credential_state
-                    || ex_mem != memory_pressure
-                    || ex_swap != swap_pressure
-                    || prev_center != center_url
-                {
-                    return Err(ApiErr::conflict(
-                        "telemetry-conflict: same-instant snapshots for this node disagree",
-                    )
-                    .into());
+            match stamp_us.cmp(&prev_us) {
+                std::cmp::Ordering::Less => {
+                    ignored = true;
+                    stored_load = ex_load;
                 }
-                same_instant = true;
-                observed_id = ex_obs_id;
+                std::cmp::Ordering::Equal => {
+                    let prev_usable: Vec<String> = policy::parse_json(&ex_usable_raw)
+                        .ok()
+                        .and_then(|v| {
+                            v.as_array().map(|a| {
+                                a.iter()
+                                    .filter_map(|x| x.as_str().map(str::to_string))
+                                    .collect()
+                            })
+                        })
+                        .unwrap_or_default();
+                    let prev_center = machine_center_url_tx(tx, &node_id)?;
+                    if ex_status != status
+                        || ex_load != load
+                        || prev_usable != usable
+                        || ex_cred != credential_state
+                        || ex_mem != memory_pressure
+                        || ex_swap != swap_pressure
+                        || prev_center != center_url
+                    {
+                        return Err(ApiErr::conflict(
+                            "telemetry-conflict: same-instant snapshots for this node disagree",
+                        )
+                        .into());
+                    }
+                    same_instant = true;
+                    observed_id = ex_obs_id;
+                }
+                std::cmp::Ordering::Greater => {}
             }
         }
     }
