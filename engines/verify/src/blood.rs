@@ -3222,6 +3222,38 @@ pub fn build_blood_required_run_argv(
     argv
 }
 
+fn deleted_blood_test_paths(root: &Path, changed_files: &[String]) -> BTreeSet<String> {
+    changed_files
+        .iter()
+        .map(|raw| normalize_path(raw))
+        .filter(|norm| {
+            !norm.is_empty()
+                && validate_repo_path(norm).is_ok()
+                && is_blood_test_file(norm)
+                && !root.join(norm).is_file()
+        })
+        .collect()
+}
+
+fn prune_deleted_blood_tests(report: &mut BloodPlanReport, deleted: &BTreeSet<String>) {
+    if deleted.is_empty() {
+        return;
+    }
+    report
+        .selected_nodeids
+        .retain(|nodeid| !deleted.contains(&split_blood_nodeid(nodeid).0));
+    report
+        .selected_files
+        .retain(|file| !deleted.contains(file));
+    report
+        .missing_files
+        .retain(|file| !deleted.contains(file));
+    report
+        .plan
+        .selected
+        .retain(|sel| !deleted.contains(&split_blood_nodeid(&sel.nodeid).0));
+}
+
 /// Compute the optional Blood TIA plan for a repository that declared an
 /// enabled `verify/blood-policy.json`.
 pub fn plan_blood_for_policy(
@@ -3229,13 +3261,15 @@ pub fn plan_blood_for_policy(
     policy: &BloodPolicy,
     changed_files: &[String],
 ) -> Result<BloodRequiredPlan> {
-    let report = plan_blood(&BloodPlanRequest {
+    let deleted = deleted_blood_test_paths(root, changed_files);
+    let mut report = plan_blood(&BloodPlanRequest {
         root: root.to_path_buf(),
         changed_files: changed_files.to_vec(),
         ownership: policy.ownership.clone(),
         canary: CanaryConfig { bps: 0, seed: None },
         ..BloodPlanRequest::default()
     })?;
+    prune_deleted_blood_tests(&mut report, &deleted);
     let mut selected_nodeids = report.selected_nodeids;
     let mut selected_files = report.selected_files;
     let mut missing_files = report.missing_files;
@@ -3293,13 +3327,15 @@ pub fn run_blood_for_policy(
     timeout_override: Option<u64>,
     require_non_empty: bool,
 ) -> Result<Option<BloodRunReport>> {
-    let plan_report = plan_blood(&BloodPlanRequest {
+    let deleted = deleted_blood_test_paths(root, changed_files);
+    let mut plan_report = plan_blood(&BloodPlanRequest {
         root: root.to_path_buf(),
         changed_files: changed_files.to_vec(),
         ownership: policy.ownership.clone(),
         canary: CanaryConfig { bps: 0, seed: None },
         ..BloodPlanRequest::default()
     })?;
+    prune_deleted_blood_tests(&mut plan_report, &deleted);
 
     let mut targets = Vec::new();
     let mut nodeids = Vec::new();

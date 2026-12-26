@@ -1015,3 +1015,43 @@ fn blood_helper_without_tests_does_not_abort_required_planning() {
     );
     assert_eq!(plan.tests, vec!["tests/math_tests.blood".to_string()]);
 }
+
+#[test]
+fn deleting_blood_test_still_triggers_ownership_regression_tests() {
+    let (_tmp, repo) = init_repo_with_origin();
+    write_file(
+        &repo.join("tests/old_tests.blood"),
+        "namespace probe.old_tests;\n\ntest \"legacy\" {\n    assert(1 == 1);\n}\n",
+    );
+    write_file(
+        &repo.join("tests/regression_tests.blood"),
+        "namespace probe.regression_tests;\n\ntest \"stays green\" {\n    assert(1 == 1);\n}\n",
+    );
+    write_file(
+        &repo.join(BLOOD_POLICY_PATH),
+        &serde_json::to_string_pretty(&json!({
+            "schema": BLOOD_POLICY_SCHEMA,
+            "enabled": true,
+            "ownership": [
+                {
+                    "prefix": "tests/",
+                    "nodeids": ["tests/regression_tests.blood::probe.regression_tests.stays green"]
+                }
+            ]
+        }))
+        .unwrap(),
+    );
+    commit_and_push_main(&repo, "init repo with ownership over deleted blood test");
+
+    git(&repo, &["checkout", "-b", "feat/delete-old-blood-test"]);
+    std::fs::remove_file(repo.join("tests/old_tests.blood")).unwrap();
+
+    let mut opts = RequiredPlanOptions::new(&repo);
+    opts.worktree = true;
+    let plan = plan_required(&opts);
+    assert_eq!(
+        plan.mode, "selective",
+        "deleting tests/old_tests.blood should select surviving owned regression tests: {plan:?}"
+    );
+    assert_eq!(plan.tests, vec!["tests/regression_tests.blood".to_string()]);
+}

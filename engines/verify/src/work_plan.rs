@@ -1175,10 +1175,7 @@ fn plan_blood_from_tree(
     if !blood_entries.is_empty() {
         copy_head(git, &blood_entries, temp.path(), true, None)?;
     }
-    let changed: Vec<String> = changed_files_between(git, base, head)?
-        .into_iter()
-        .filter(|rel| !(crate::blood::is_blood_test_file(rel) && !entries.contains_key(rel)))
-        .collect();
+    let changed = changed_files_between(git, base, head)?;
     crate::blood::plan_blood_for_policy(temp.path(), policy, &changed)
 }
 

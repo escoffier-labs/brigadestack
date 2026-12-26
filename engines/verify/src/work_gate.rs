@@ -2282,11 +2282,7 @@ pub fn changed_files_for_work_run(root: &Path, base_commit: Option<&str>) -> Res
     let (tree, _) = worktree_tree(root, &env, None)
         .with_context(|| format!("building worktree tree for {}", root.display()))?;
     let git = Git::new(root, env, None);
-    let changed = crate::work_plan::changed_files_between(&git, base, &tree)?;
-    Ok(changed
-        .into_iter()
-        .filter(|rel| !(crate::blood::is_blood_test_file(rel) && !root.join(rel).is_file()))
-        .collect())
+    crate::work_plan::changed_files_between(&git, base, &tree)
 }
 
 /// Plan or accept a command plan, decide reuse, execute, and stamp gating.
