@@ -203,10 +203,25 @@ fn count_sessions_by_node(
         .ok()?;
     let standalone_rows = c
         .query_rows(
-            "SELECT node_id, COUNT(*) FROM interactive_sessions \
-             WHERE state = 'active' AND expires_at > ? AND harness != 't3' \
-             GROUP BY node_id",
-            &[SqlValue::Real(now_epoch)],
+            "SELECT provider.node_id, COUNT(*) FROM interactive_sessions AS provider \
+             WHERE provider.state = 'active' AND provider.expires_at > ? \
+             AND NOT ( \
+                 coalesce(json_extract(provider.cloud_context_json, '$.version'), 0) = 2 \
+                 AND coalesce(json_extract(provider.cloud_context_json, '$.reported_state'), '') \
+                     IN ('completed', 'failed', 'cancelled') \
+             ) \
+             AND provider.harness != 't3' \
+             AND NOT EXISTS ( \
+                 SELECT 1 FROM interactive_sessions AS observer \
+                 WHERE observer.harness = 't3' AND observer.provider_link_json IS NOT NULL \
+                 AND observer.state = 'active' AND observer.expires_at > ? \
+                 AND observer.node_id = provider.node_id \
+                 AND CAST(json_extract(observer.provider_link_json, '$.harness') AS TEXT) = provider.harness \
+                 AND CAST(json_extract(observer.provider_link_json, '$.session_id') AS TEXT) = provider.session_id \
+                 AND provider.checkout_path = observer.checkout_path \
+             ) \
+             GROUP BY provider.node_id",
+            &[SqlValue::Real(now_epoch), SqlValue::Real(now_epoch)],
         )
         .ok()?;
     let mut live = HashMap::new();
