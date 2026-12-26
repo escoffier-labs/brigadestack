@@ -1308,7 +1308,7 @@ fn has_api_key_assignment(text: &str) -> bool {
             continue;
         };
         if !open_q.is_empty() {
-            if close_q == open_q {
+            if close_q == open_q || raw_val.len() >= 4097 {
                 return true;
             }
             continue;
@@ -1332,7 +1332,7 @@ fn has_api_key_assignment(text: &str) -> bool {
         {
             continue;
         }
-        if raw_val.bytes().any(|b| b.is_ascii_digit()) {
+        if raw_val.len() >= 4097 || raw_val.bytes().any(|b| b.is_ascii_digit()) {
             return true;
         }
     }

@@ -1423,6 +1423,48 @@ fn content_policy_dotall_rules_placeholders_and_emoji_ranges() {
     fs::write(&benign_p, &benign_body).unwrap();
     assert!(stamp_handoff(target, &benign_p, benign_body.as_bytes(), &unknown_origin()).unwrap());
 
+    // 4. >= 4097-char unclosed quoted and unquoted non-digit values must both be flagged.
+    let long_alpha = "a".repeat(4097);
+    let long_unclosed_card =
+        format!("---\ntopic: long-unclosed\ntags: [p]\n---\n\ntoken = \"{long_alpha}\n");
+    let long_unclosed_body = card_handoff(
+        "create-card",
+        "policy-long-unclosed.md",
+        &long_unclosed_card,
+        None,
+    );
+    let long_unclosed_p = inbox.join("20260401-180004-long-unclosed.md");
+    fs::write(&long_unclosed_p, &long_unclosed_body).unwrap();
+    assert!(
+        stamp_handoff(
+            target,
+            &long_unclosed_p,
+            long_unclosed_body.as_bytes(),
+            &unknown_origin()
+        )
+        .unwrap()
+    );
+
+    let long_unquoted_card =
+        format!("---\ntopic: long-unquoted\ntags: [p]\n---\n\nsecret: {long_alpha}\n");
+    let long_unquoted_body = card_handoff(
+        "create-card",
+        "policy-long-unquoted.md",
+        &long_unquoted_card,
+        None,
+    );
+    let long_unquoted_p = inbox.join("20260401-180005-long-unquoted.md");
+    fs::write(&long_unquoted_p, &long_unquoted_body).unwrap();
+    assert!(
+        stamp_handoff(
+            target,
+            &long_unquoted_p,
+            long_unquoted_body.as_bytes(),
+            &unknown_origin()
+        )
+        .unwrap()
+    );
+
     let res = run_ingest(&IngestRequest {
         target,
         owner: None,
@@ -1439,6 +1481,16 @@ fn content_policy_dotall_rules_placeholders_and_emoji_ranges() {
     assert!(
         !target.join("memory/cards/policy-localdomain.md").exists(),
         "localdomain hostname must be held: {:?}",
+        res.stats.actions
+    );
+    assert!(
+        !target.join("memory/cards/policy-long-unclosed.md").exists(),
+        "4097-char unclosed quoted assignment must be held: {:?}",
+        res.stats.actions
+    );
+    assert!(
+        !target.join("memory/cards/policy-long-unquoted.md").exists(),
+        "4097-char unquoted non-digit assignment must be held: {:?}",
         res.stats.actions
     );
     assert!(
