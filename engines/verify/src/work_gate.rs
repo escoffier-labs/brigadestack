@@ -2269,7 +2269,7 @@ pub fn work_run(request: &WorkRunRequest) -> Result<WorkRunReport> {
     }
     if request.hermetic && active_blood_policy.is_some() {
         bail!(
-            "work_run: hermetic execution with an active {} declaration is not supported; pass blood_policy_mode=off or hermetic=false",
+            "work_run: hermetic execution with an active {} declaration is not yet supported",
             crate::blood::BLOOD_POLICY_PATH
         );
     }
