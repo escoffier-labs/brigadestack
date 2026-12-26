@@ -2476,6 +2476,7 @@ pub fn execute_gate(plan: &GatePlan, options: &GateOptions) -> Result<GateReport
     let ids = effective_command_ids(&plan.commands)?;
     let mut reports = Vec::with_capacity(plan.commands.len());
     let mut batch = Batch::default();
+    let mut pending_cas_writes: Vec<(Batch, String, String, String)> = Vec::new();
     let cleanup_dir = options.hermetic.then_some(temp.path());
 
     for (index, (spec, id)) in plan.commands.iter().zip(ids.iter()).enumerate() {
@@ -2520,25 +2521,14 @@ pub fn execute_gate(plan: &GatePlan, options: &GateOptions) -> Result<GateReport
             && spec.env.is_empty()
             && spec.cwd.is_none()
         {
-            if let (Some(cmd_batch), Some(raw_jsonl), Some(manifest), Some(cas_db)) = (
-                &outcome.batch,
-                &outcome.raw_events_jsonl,
-                &hermetic_manifest,
-                options.cas_db.as_deref(),
-            ) {
-                let written = write_command_cas_entries(
-                    cas_db,
-                    manifest,
-                    &manifest_hashes,
-                    &fingerprinted_env,
-                    cmd_batch,
-                    raw_jsonl,
-                    &outcome.report.stdout,
-                    &outcome.report.stderr,
-                )?;
-                if let Some(summary) = &mut cas_summary {
-                    summary.written.extend(written);
-                }
+            if let (Some(cmd_batch), Some(raw_jsonl)) = (&outcome.batch, &outcome.raw_events_jsonl)
+            {
+                pending_cas_writes.push((
+                    cmd_batch.clone(),
+                    raw_jsonl.clone(),
+                    outcome.report.stdout.clone(),
+                    outcome.report.stderr.clone(),
+                ));
             }
         }
         if let Some(parsed) = outcome.batch {
@@ -2606,6 +2596,26 @@ pub fn execute_gate(plan: &GatePlan, options: &GateOptions) -> Result<GateReport
     } else {
         VerdictKind::Pass
     };
+
+    if verdict == VerdictKind::Pass && !pending_cas_writes.is_empty() {
+        if let (Some(manifest), Some(cas_db)) = (&hermetic_manifest, options.cas_db.as_deref()) {
+            for (cmd_batch, raw_jsonl, stdout, stderr) in &pending_cas_writes {
+                let written = write_command_cas_entries(
+                    cas_db,
+                    manifest,
+                    &manifest_hashes,
+                    &fingerprinted_env,
+                    cmd_batch,
+                    raw_jsonl,
+                    stdout,
+                    stderr,
+                )?;
+                if let Some(summary) = &mut cas_summary {
+                    summary.written.extend(written);
+                }
+            }
+        }
+    }
 
     let runner_version = unambiguous_runner_version(&batch);
     let cas_keys = compute_gate_cas_keys(

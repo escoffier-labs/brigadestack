@@ -627,6 +627,32 @@ sys.exit({})\n",
         "failing command must not write CAS entries"
     );
 
+    // 1b. Zero-exit command with incomplete collection evidence (verdict
+    // indeterminate) must NEVER write to CAS.
+    let incomplete_script = format!(
+        "import json, pathlib, sys\n\
+events_path = pathlib.Path(sys.argv[1])\n\
+meta = {{'event': 'meta', 'collected': 2}}\n\
+ev = {{'event': 'pass', 'nodeid': {:?}, 'retry': 0, 'duration_s': 0.005, 'touched': ['src/app.py']}}\n\
+events_path.write_text(json.dumps(meta) + '\\n' + json.dumps(ev) + '\\n')\n",
+        nodeid
+    );
+    let incomplete_spec = json!({
+        "id": "unit",
+        "argv": [&py, "-c", incomplete_script, "{events}"],
+        "nodeids": [nodeid],
+    });
+    let out = run_gate(&incomplete_spec, &["--cas-write"]);
+    assert_eq!(
+        out.status.code(),
+        Some(5),
+        "incomplete collection must be indeterminate"
+    );
+    assert!(
+        !cas_db.exists(),
+        "indeterminate gate verdict must never write CAS entries"
+    );
+
     // 2. Passing command with --cas-write writes one entry.
     let pass_spec = make_cmd_spec("pass", 0);
     let _ = fs::remove_file(&marker);
