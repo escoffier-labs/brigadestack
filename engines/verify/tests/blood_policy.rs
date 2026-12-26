@@ -942,8 +942,28 @@ fn command_only_blood_prefix_accepts_base_pinned_engine_and_rejects_mismatched_e
         "command-only prefix must accept base-pinned --engine vm from planner: {gating_ok:?}"
     );
 
-    // Mismatched engine or spoofed --blood-bin must still be rejected.
+    // Omitting required base-pinned `--engine vm`, using bare positional files,
+    // mismatched engine, or spoofed --blood-bin must all fail coverage.
     for bad_argv in [
+        vec![
+            "brigade".into(),
+            "work".into(),
+            "verify".into(),
+            "blood".into(),
+            "run".into(),
+            "--file".into(),
+            "src/math_tests.blood".into(),
+        ],
+        vec![
+            "brigade".into(),
+            "work".into(),
+            "verify".into(),
+            "blood".into(),
+            "run".into(),
+            "--engine".into(),
+            "vm".into(),
+            "src/math_tests.blood".into(),
+        ],
         vec![
             "brigade".into(),
             "work".into(),
@@ -1088,6 +1108,9 @@ fn parse_blood_policy_accepts_nodeid_prefix_with_double_colon_separator() {
         "C:tests/",
         "../escape.blood::",
         "tests/not_blood.py::",
+        "tests/not_blood.py",
+        "src/lib.rs",
+        "-flag.BLOOD",
         "src/math_tests.blood::probe.math_tests.",
         "src\\math_tests.blood::",
     ] {
@@ -1107,22 +1130,62 @@ fn parse_blood_policy_accepts_nodeid_prefix_with_double_colon_separator() {
         );
     }
 
-    let backslash_nodeid = json!({
-        "schema": BLOOD_POLICY_SCHEMA,
-        "enabled": true,
-        "ownership": [
-            {
-                "prefix": "src/math/",
-                "nodeids": ["src\\math_tests.blood::probe.math_tests.adds"]
-            }
-        ]
-    });
+    for bad_nodeid in [
+        "src\\math_tests.blood::probe.math_tests.adds",
+        "src/math_tests.blood::",
+    ] {
+        let invalid = json!({
+            "schema": BLOOD_POLICY_SCHEMA,
+            "enabled": true,
+            "ownership": [
+                {
+                    "prefix": "src/math/",
+                    "nodeids": [bad_nodeid]
+                }
+            ]
+        });
+        assert!(
+            parse_blood_policy(serde_json::to_vec(&invalid).unwrap().as_slice(), None).is_err(),
+            "invalid nodeid {bad_nodeid:?} must be rejected"
+        );
+    }
+}
+
+#[test]
+fn run_blood_for_policy_fails_closed_on_missing_source_even_with_selected_tests_or_targets() {
+    let (_tmp, repo) = init_repo_with_origin();
+    write_file(
+        &repo.join("src/math_tests.blood"),
+        "namespace probe.math_tests;\n\ntest \"adds\" {\n    assert(1 == 1);\n}\n",
+    );
+    let policy = parse_blood_policy(
+        serde_json::to_vec(&json!({
+            "schema": BLOOD_POLICY_SCHEMA,
+            "enabled": true,
+            "targets": ["src/math_tests.blood"]
+        }))
+        .unwrap()
+        .as_slice(),
+        None,
+    )
+    .unwrap();
+
+    // Deleted Blood source file alongside edited test file + non-empty policy.targets
+    // must fail closed before executing tests.
+    let err = brigade_verify_engine::run_blood_for_policy(
+        &repo,
+        &policy,
+        &[
+            "src/missing_source.blood".to_string(),
+            "src/math_tests.blood".to_string(),
+        ],
+        None,
+        None,
+        true,
+    )
+    .expect_err("missing Blood source file must fail closed in run_blood_for_policy");
     assert!(
-        parse_blood_policy(
-            serde_json::to_vec(&backslash_nodeid).unwrap().as_slice(),
-            None
-        )
-        .is_err(),
-        "Windows backslash nodeid must be rejected"
+        err.to_string().contains("failed closed"),
+        "unexpected error: {err}"
     );
 }

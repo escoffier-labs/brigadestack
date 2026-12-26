@@ -1135,28 +1135,12 @@ pub(crate) fn changed_files_between(
 }
 
 fn blood_plan_fail_closed_reason(plan: &crate::blood::BloodRequiredPlan) -> Option<String> {
-    if !plan.missing_files.is_empty() {
-        return Some(format!("missing files: {}", plan.missing_files.join(", ")));
-    }
-    let all_discovered_selected = !plan.discovered_test_files.is_empty()
-        && plan
-            .discovered_test_files
-            .iter()
-            .all(|f| plan.selected_files.contains(f));
-    let critical_gaps: Vec<&str> = plan
-        .gaps
-        .iter()
-        .filter(|gap| {
-            !gap.starts_with("blood_test_file_without_parsed_tests:")
-                && !(gap.as_str() == "no_code_graph_affected_for_blood_source_changes"
-                    && all_discovered_selected)
-        })
-        .map(String::as_str)
-        .collect();
-    if !critical_gaps.is_empty() {
-        return Some(critical_gaps.join(", "));
-    }
-    None
+    crate::blood::blood_plan_fail_closed_reason(
+        &plan.missing_files,
+        &plan.discovered_test_files,
+        &plan.selected_files,
+        &plan.gaps,
+    )
 }
 
 fn plan_blood_from_tree(

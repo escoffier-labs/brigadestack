@@ -854,14 +854,13 @@ fn fallback_blood_policy(
             return Ok(Some(policy));
         }
     }
-    if let Ok((status, stdout, _)) = git.run_output(&["rev-parse", "--verify", "HEAD^{commit}"]) {
-        if status.success() {
-            let head = String::from_utf8_lossy(&stdout).trim().to_string();
-            if !head.is_empty() {
-                if let Some(mut policy) = committed_blood_policy(&git, &head)? {
-                    policy.fallback_source = Some("head".into());
-                    return Ok(Some(policy));
-                }
+    let (status, stdout, _) = git.run_output(&["rev-parse", "--verify", "HEAD^{commit}"])?;
+    if status.success() {
+        let head = String::from_utf8_lossy(&stdout).trim().to_string();
+        if !head.is_empty() {
+            if let Some(mut policy) = committed_blood_policy(&git, &head)? {
+                policy.fallback_source = Some("head".into());
+                return Ok(Some(policy));
             }
         }
     }
@@ -1252,6 +1251,7 @@ fn blood_command_files(
     allowed_flags: &BTreeMap<String, String>,
 ) -> BTreeSet<String> {
     let mut files = BTreeSet::new();
+    let mut seen_flags = BTreeSet::new();
     let mut index = 0;
     while index < argv.len() {
         let arg = &argv[index];
@@ -1280,6 +1280,7 @@ fn blood_command_files(
             if allowed_flags.get(opt).map(String::as_str) != Some(val) {
                 return BTreeSet::new();
             }
+            seen_flags.insert(opt.to_string());
             continue;
         }
         if opt == "--file" {
@@ -1309,24 +1310,13 @@ fn blood_command_files(
             continue;
         }
         // Any other flag (including --nodeid narrowing, -t/--target, --plan,
-        // or policy flags whose values do not match the base-pinned plan) is
-        // rejected here so it cannot widen or redirect plan coverage.
-        if arg.starts_with('-') {
-            return BTreeSet::new();
-        }
-        let Some(path) = coverage_path(arg) else {
-            return BTreeSet::new();
-        };
-        if !crate::blood::is_blood_file(&path) {
-            return BTreeSet::new();
-        }
-        let Some(entry) = entries.get(&path) else {
-            return BTreeSet::new();
-        };
-        if !crate::work_plan::regular_mode(&entry.mode) {
-            return BTreeSet::new();
-        }
-        files.insert(path);
+        // or policy flags whose values do not match the base-pinned plan) or
+        // bare positional argument (rejected by `brigade work verify blood run`)
+        // fails closed so it cannot widen or redirect plan coverage.
+        return BTreeSet::new();
+    }
+    if allowed_flags.keys().any(|flag| !seen_flags.contains(flag)) {
+        return BTreeSet::new();
     }
     files
 }
@@ -1390,7 +1380,7 @@ fn covered_files(
         if selection_complete {
             if blood_prefix {
                 covered.extend(blood_command_files(
-                    selectors,
+                    &argv[5..],
                     entries,
                     &allowed_blood_flags,
                 ));

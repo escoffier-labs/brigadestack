@@ -3041,10 +3041,17 @@ fn parse_policy_ownership_rules(raw: &Value) -> Result<Vec<OwnershipRule>> {
                     "{BLOOD_POLICY_PATH}: ownership[{idx}].nodeids[{nidx}] must be a non-empty string without control characters"
                 );
             }
-            let raw_file_part = trimmed
-                .split_once("::")
-                .map(|(file, _)| file)
-                .unwrap_or(trimmed);
+            let (raw_file_part, rest) = match trimmed.split_once("::") {
+                Some((file, name)) => (file, Some(name)),
+                None => (trimmed, None),
+            };
+            if let Some(name) = rest {
+                if name.trim().is_empty() {
+                    bail!(
+                        "{BLOOD_POLICY_PATH}: ownership[{idx}].nodeids[{nidx}] cannot have an empty test name after '::'"
+                    );
+                }
+            }
             validate_policy_repo_prefix(
                 &format!("ownership[{idx}].nodeids[{nidx}]"),
                 raw_file_part,
@@ -3070,6 +3077,11 @@ fn parse_policy_ownership_rules(raw: &Value) -> Result<Vec<OwnershipRule>> {
                 &format!("ownership[{idx}].nodeid_prefixes[{pidx}]"),
                 raw_file_part,
             )?;
+            if !is_blood_nodeid_prefix(trimmed) {
+                bail!(
+                    "{BLOOD_POLICY_PATH}: ownership[{idx}].nodeid_prefixes[{pidx}] must target Blood paths or tests"
+                );
+            }
             if let Some(suffix) = rest {
                 if !suffix.is_empty() {
                     bail!(
@@ -3079,7 +3091,7 @@ fn parse_policy_ownership_rules(raw: &Value) -> Result<Vec<OwnershipRule>> {
                 validate_blood_target(raw_file_part).with_context(|| {
                     format!("{BLOOD_POLICY_PATH}: invalid ownership[{idx}].nodeid_prefixes[{pidx}]")
                 })?;
-            } else if raw_file_part.ends_with(".blood") {
+            } else if raw_file_part.to_ascii_lowercase().ends_with(".blood") {
                 validate_blood_target(raw_file_part).with_context(|| {
                     format!("{BLOOD_POLICY_PATH}: invalid ownership[{idx}].nodeid_prefixes[{pidx}]")
                 })?;
@@ -3333,6 +3345,34 @@ pub fn plan_blood_for_policy(
     })
 }
 
+pub(crate) fn blood_plan_fail_closed_reason(
+    missing_files: &[String],
+    discovered_test_files: &[String],
+    selected_files: &[String],
+    gaps: &[String],
+) -> Option<String> {
+    if !missing_files.is_empty() {
+        return Some(format!("missing files: {}", missing_files.join(", ")));
+    }
+    let all_discovered_selected = !discovered_test_files.is_empty()
+        && discovered_test_files
+            .iter()
+            .all(|f| selected_files.contains(f));
+    let critical_gaps: Vec<&str> = gaps
+        .iter()
+        .filter(|gap| {
+            !gap.starts_with("blood_test_file_without_parsed_tests:")
+                && !(gap.as_str() == "no_code_graph_affected_for_blood_source_changes"
+                    && all_discovered_selected)
+        })
+        .map(String::as_str)
+        .collect();
+    if !critical_gaps.is_empty() {
+        return Some(critical_gaps.join(", "));
+    }
+    None
+}
+
 /// Execute the optional Blood runner for an enabled `verify/blood-policy.json`.
 ///
 /// Returns `Ok(None)` only when `require_non_empty` is `false`, `policy.targets`
@@ -3358,6 +3398,15 @@ pub fn run_blood_for_policy(
     })?;
     prune_deleted_blood_tests(&mut plan_report, &deleted);
 
+    if let Some(reason) = blood_plan_fail_closed_reason(
+        &plan_report.missing_files,
+        &plan_report.discovered_test_files,
+        &plan_report.selected_files,
+        &plan_report.gaps,
+    ) {
+        bail!("Blood TIA planning failed closed: {reason}");
+    }
+
     let mut targets = Vec::new();
     let mut nodeids = Vec::new();
     let mut explicit_plan = None;
@@ -3372,21 +3421,6 @@ pub fn run_blood_for_policy(
             }
         }
         targets = policy.targets.clone();
-    } else if plan_report
-        .gaps
-        .iter()
-        .any(|gap| !gap.starts_with("blood_test_file_without_parsed_tests:"))
-    {
-        let critical: Vec<&str> = plan_report
-            .gaps
-            .iter()
-            .filter(|gap| !gap.starts_with("blood_test_file_without_parsed_tests:"))
-            .map(String::as_str)
-            .collect();
-        bail!(
-            "Blood TIA planning failed closed with gap(s): {}",
-            critical.join(", ")
-        );
     } else if require_non_empty {
         if plan_report.discovered_test_files.is_empty() {
             bail!(
