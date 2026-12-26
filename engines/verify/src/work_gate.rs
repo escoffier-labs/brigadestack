@@ -2228,7 +2228,7 @@ pub fn changed_files_for_work_run(root: &Path, base_commit: Option<&str>) -> Vec
     crate::work_plan::changed_files_between(&git, base, &tree)
         .unwrap_or_default()
         .into_iter()
-        .filter(|rel| root.join(rel).is_file())
+        .filter(|rel| !(crate::blood::is_blood_test_file(rel) && !root.join(rel).is_file()))
         .collect()
 }
 
