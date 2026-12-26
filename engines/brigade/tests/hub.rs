@@ -997,6 +997,33 @@ fn hub_connector_isolation_duet_retired_copied_tokens_and_fleet() {
         );
         fs::remove_file(&fleet_toml).unwrap();
         fs::remove_file(&sym_fleet_token).unwrap();
+
+        // Symlinked hub message_token_file must still be rejected by setup
+        let sym_hub_token = secrets_dir.join("hub-msg-link.token");
+        std::os::unix::fs::symlink(&copied_msg_token, &sym_hub_token).unwrap();
+        let mut sym_cloud = cloud_json.clone();
+        sym_cloud["hub"]["message_token_file"] = json!(sym_hub_token.to_str().unwrap());
+        let sym_cloud_rt = secrets_dir.join("cloud-sym-hub-rt.json");
+        write_private(&sym_cloud_rt, &sym_cloud.to_string());
+        let sym_hub_rej = brigade_with_env(
+            &[
+                "hub",
+                "connector",
+                "setup",
+                "--id",
+                "cloud-agent",
+                "--target",
+                target_s,
+                "--runtime-path",
+                sym_cloud_rt.to_str().unwrap(),
+            ],
+            &env,
+        );
+        assert_eq!(
+            sym_hub_rej.status.code(),
+            Some(2),
+            "symlinked hub message_token_file must be rejected"
+        );
     }
 
     // Retired instance (grokbot-memory) sharing state_dir -> rejected

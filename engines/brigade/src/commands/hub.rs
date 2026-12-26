@@ -1452,9 +1452,9 @@ fn require_credential_isolation(
         },
     )
     .map_err(|_| ())?;
-    let mut paths: Vec<PathBuf> = Vec::new();
+    let mut paths: Vec<(PathBuf, bool)> = Vec::new();
     if let Some(htf) = hub_token_file {
-        paths.push(htf.to_path_buf());
+        paths.push((htf.to_path_buf(), false));
     }
     if let Ok(Some(config_path)) = env.fleet_config_path(true) {
         if let Ok(section) = read_fleet_section(&config_path, true) {
@@ -1468,18 +1468,22 @@ fn require_credential_isolation(
                 let trimmed = raw.trim();
                 if !trimmed.is_empty() {
                     let resolved = resolve_token_path(&env, trimmed, &config_path).ok_or(())?;
-                    paths.push(resolved);
+                    paths.push((resolved, true));
                 }
             }
         }
     }
-    for other in paths {
+    for (other, allow_symlink) in paths {
         if same_location(listener, &other) {
             return Err(());
         }
-        if other.exists() {
-            let resolved = fs::canonicalize(&other).map_err(|_| ())?;
-            let mut file = open_nonblocking_nofollow(&resolved).map_err(|_| ())?;
+        if other.exists() || other.is_symlink() {
+            let open_path = if allow_symlink {
+                fs::canonicalize(&other).map_err(|_| ())?
+            } else {
+                other.clone()
+            };
+            let mut file = open_nonblocking_nofollow(&open_path).map_err(|_| ())?;
             let mut buf = Vec::new();
             Read::by_ref(&mut file)
                 .take(4097)
