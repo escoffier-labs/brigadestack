@@ -690,9 +690,18 @@ fn non_unknown_signed_origins_require_review_and_unknown_policy_journals_creates
     let decision: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(entries[0].path().join("decision.json")).unwrap())
             .unwrap();
+    assert!(
+        decision["decision_id"]
+            .as_str()
+            .unwrap()
+            .contains("-inbox-")
+    );
     assert_eq!(decision["status"], "committed");
-    assert_eq!(decision["changes"][0]["existed"], false);
-    assert!(decision["changes"][0]["before_snapshot"].is_null());
+    assert_eq!(decision["before_absent"], serde_json::json!([true]));
+    assert_eq!(
+        decision["paths"],
+        serde_json::json!(["memory/cards/policy-created.md"])
+    );
 }
 
 #[test]
@@ -951,19 +960,16 @@ fn cross_worktree_seen_digests_deduplicates_and_invalid_utf8_held_without_corrup
         &["worktree", "add", "-b", "wt2", wt.to_str().unwrap()],
     );
     fs::create_dir_all(wt.join(".claude/memory-handoffs")).unwrap();
+    write_private_key(&repo);
 
-    // Same handoff bytes in both main repo and linked worktree.
+    // Same signed handoff bytes in both main repo and linked worktree.
     let shared = doc_handoff("workflow", ".learnings/LEARNINGS.md", "- Shared bullet.");
-    fs::write(
-        repo.join(".claude/memory-handoffs/20260401-160001-a.md"),
-        &shared,
-    )
-    .unwrap();
-    fs::write(
-        wt.join(".claude/memory-handoffs/20260401-160001-a.md"),
-        &shared,
-    )
-    .unwrap();
+    let p1 = repo.join(".claude/memory-handoffs/20260401-160001-a.md");
+    let p2 = wt.join(".claude/memory-handoffs/20260401-160001-a.md");
+    fs::write(&p1, &shared).unwrap();
+    fs::write(&p2, &shared).unwrap();
+    assert!(stamp_handoff(&repo, &p1, shared.as_bytes(), &interactive_origin()).unwrap());
+    assert!(stamp_handoff(&repo, &p2, shared.as_bytes(), &interactive_origin()).unwrap());
 
     // Invalid UTF-8 bytes in main repo inbox.
     let bad_bytes: &[u8] = b"# Handoff\n\xff\xfe invalid utf8\n";
@@ -997,15 +1003,18 @@ fn cross_worktree_seen_digests_deduplicates_and_invalid_utf8_held_without_corrup
         "invalid UTF-8 must be held as invalid-encoding: {:?}",
         res.stats.actions
     );
-    // Verify raw invalid UTF-8 bytes were preserved in the review draft.
-    let has_raw = fs::read_dir(repo.join("memory/handoff-inbox"))
-        .unwrap()
-        .filter_map(|e| e.ok().map(|e| fs::read(e.path()).unwrap()))
-        .any(|bytes| bytes.windows(bad_bytes.len()).any(|w| w == bad_bytes));
-    assert!(
-        has_raw,
-        "review draft must preserve raw invalid UTF-8 bytes"
+    // Original invalid-UTF-8 handoff stays pending in place for repair, and a readable note is written.
+    let bad_path = repo.join(".claude/memory-handoffs/20260401-160002-bad.md");
+    assert_eq!(
+        fs::read(&bad_path).unwrap(),
+        bad_bytes,
+        "invalid UTF-8 original must stay pending in place untouched"
     );
+    let has_note = fs::read_dir(repo.join("memory/handoff-inbox"))
+        .unwrap()
+        .filter_map(|e| e.ok().and_then(|e| fs::read_to_string(e.path()).ok()))
+        .any(|s| s.contains("invalid-encoding"));
+    assert!(has_note, "readable pending review note must be written");
 }
 
 #[test]
@@ -1021,6 +1030,20 @@ fn sources_init_rejects_unknown_harness_and_dangling_symlink_and_migrate_preserv
         Some(&["codex".into(), "bogus-harness".into()]),
     );
     assert!(err.is_err(), "unknown harness ID must be rejected");
+
+    // Reader-only harness (openclaw) is accepted and skipped when paired with a writer harness.
+    let reader_ok = sources_init(
+        target,
+        false,
+        None,
+        Some(&["openclaw".into(), "claude".into()]),
+    )
+    .unwrap();
+    assert_eq!(
+        reader_ok.payload["inboxes"],
+        serde_json::json!([".claude/memory-handoffs"])
+    );
+    fs::remove_file(target.join(".brigade/handoff-sources.json")).unwrap();
 
     // Dangling symlink at .brigade/handoff-sources.json must be refused when force == false.
     #[cfg(unix)]
