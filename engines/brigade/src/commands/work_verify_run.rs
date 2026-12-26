@@ -1212,7 +1212,7 @@ fn execute_and_write_receipt(
 
     let mut effective_planned_display = planned_display.to_vec();
     let mut blood_run_json: Option<JsonValue> = None;
-    let mut blood_recorded = false;
+    let blood_only = effective_planned_display.is_empty();
     if let Some(policy) = active_blood_policy {
         let blood_started_sys = SystemTime::now();
         let changed = changed_files_for_work_run(target, policy.base_commit.as_deref());
@@ -1227,52 +1227,56 @@ fn execute_and_write_receipt(
         ) {
             Ok(Some(report)) => {
                 let record = blood_receipt_command(&report);
-                if effective_planned_display.is_empty() {
-                    if let Some(cmd_str) = record.get("command").and_then(JsonValue::as_str) {
-                        effective_planned_display.push(cmd_str.to_string());
-                    }
-                }
                 let blood_rc = blood_report_rc(&report);
                 if blood_rc != 0 && (rc == 0 || blood_rc == 124) {
                     rc = blood_rc;
                 }
-                command_records.push(record);
+                if blood_only {
+                    if let Some(cmd_str) = record.get("command").and_then(JsonValue::as_str) {
+                        effective_planned_display.push(cmd_str.to_string());
+                    }
+                    command_records.push(record);
+                }
                 blood_run_json = serde_json::to_value(&report).ok();
-                blood_recorded = true;
             }
             Ok(None) => {}
             Err(err) => {
-                let index = command_records.len() + 1;
-                let stdout_path = run_dir.join(format!("command-{index}-stdout.log"));
-                let stderr_path = run_dir.join(format!("command-{index}-stderr.log"));
                 let error = format!("Blood policy runner failed: {err}");
                 let blood_display = "brigade work verify blood run";
-                let blood_argv = vec![
-                    "brigade".to_string(),
-                    "work".to_string(),
-                    "verify".to_string(),
-                    "blood".to_string(),
-                    "run".to_string(),
-                ];
-                let record = write_failed_placeholder_record(
-                    blood_display,
-                    &blood_argv,
-                    Vec::new(),
-                    blood_started_sys,
-                    SystemTime::now(),
-                    Some(2),
-                    &error,
-                    &stdout_path,
-                    &stderr_path,
-                )?;
-                if effective_planned_display.is_empty() {
+                if blood_only {
+                    let index = command_records.len() + 1;
+                    let stdout_path = run_dir.join(format!("command-{index}-stdout.log"));
+                    let stderr_path = run_dir.join(format!("command-{index}-stderr.log"));
+                    let blood_argv = vec![
+                        "brigade".to_string(),
+                        "work".to_string(),
+                        "verify".to_string(),
+                        "blood".to_string(),
+                        "run".to_string(),
+                    ];
+                    let record = write_failed_placeholder_record(
+                        blood_display,
+                        &blood_argv,
+                        Vec::new(),
+                        blood_started_sys,
+                        SystemTime::now(),
+                        Some(2),
+                        &error,
+                        &stdout_path,
+                        &stderr_path,
+                    )?;
                     effective_planned_display.push(blood_display.to_string());
+                    command_records.push(record);
                 }
                 if rc == 0 {
                     rc = 2;
                 }
-                command_records.push(record);
-                blood_recorded = true;
+                blood_run_json = Some(json!({
+                    "schema": brigade_verify_engine::BLOOD_RUN_SCHEMA,
+                    "status": "failed",
+                    "exit_code": 2,
+                    "error": error,
+                }));
             }
         }
     }
@@ -1284,8 +1288,7 @@ fn execute_and_write_receipt(
         (Some(before), Some(after)) => Some(same_verification_tree(target, before, after)),
         _ => None,
     };
-    let expected_records = planned_display.len() + usize::from(blood_recorded);
-    let (status, rc) = terminal_status(&command_records, expected_records, rc);
+    let (status, rc) = terminal_status(&command_records, effective_planned_display.len(), rc);
 
     let parsed_commands: Vec<ReceiptCommand> = command_records
         .iter()
