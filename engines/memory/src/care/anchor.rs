@@ -939,22 +939,13 @@ fn replace_card_locked(
         out.write_all(updated)?;
         #[cfg(unix)]
         {
-            use std::os::unix::fs::{MetadataExt, PermissionsExt, lchown};
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
             let temp_meta = out.metadata()?;
-            if temp_meta.uid() != before_uid {
+            if temp_meta.uid() != before_uid || temp_meta.gid() != before_gid {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::PermissionDenied,
-                    "cannot preserve card owner",
+                    "cannot preserve card owner or group",
                 ));
-            }
-            if temp_meta.gid() != before_gid {
-                lchown(&temp_path, None, Some(before_gid))?;
-                if out.metadata()?.gid() != before_gid {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::PermissionDenied,
-                        "cannot preserve card group",
-                    ));
-                }
             }
             out.set_permissions(fs::Permissions::from_mode(before_mode))?;
         }
