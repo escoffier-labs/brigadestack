@@ -13,6 +13,7 @@ use std::time::UNIX_EPOCH;
 
 use brigade_verify_engine::sha256_hex;
 use brigade_work::clock::Timestamp;
+use brigade_work::json::{Value as WorkJsonValue, object as work_json_object, shlex_quote};
 use brigade_work::outcome::{AttributionSource, OutcomeRecord, append_records, load_records};
 use brigade_work::session::{ActivePointer, claude_session_fingerprint, inspect_active_pointer};
 use brigade_work::workspace::Workspace;
@@ -188,7 +189,8 @@ fn is_hex_fingerprint(value: &str) -> bool {
 }
 
 fn hash_session_id(raw: &str) -> String {
-    let digest = sha256_hex(raw.as_bytes());
+    let payload = work_json_object([("claude_session_id", WorkJsonValue::str(raw))]);
+    let digest = sha256_hex(payload.to_compact().as_bytes());
     digest.get(0..16).unwrap_or(&digest).to_string()
 }
 
@@ -614,7 +616,11 @@ pub(super) fn enforce_capture_before_retry(
         .get("run_id")
         .and_then(JsonValue::as_str)
         .unwrap_or("");
-    let message = format!("brigade outcome capture {artifact_id} --run-id {run_id}");
+    let message = format!(
+        "brigade outcome capture {} --run-id {}",
+        shlex_quote(&artifact_id),
+        shlex_quote(run_id)
+    );
     if mode == "block" {
         Err(format!("error: {message}"))
     } else {
