@@ -576,9 +576,10 @@ fn replace_frontmatter_field(text: &str, key: &str, value: &str) -> String {
     let mut replaced = false;
     out.push_str(lines[0]);
     for line in &lines[1..close_idx] {
-        let trimmed = line.trim_start();
         if !replaced
-            && trimmed
+            && !line.starts_with(' ')
+            && !line.starts_with('\t')
+            && line
                 .split_once(':')
                 .is_some_and(|(k, _)| k.trim().eq_ignore_ascii_case(key))
         {
