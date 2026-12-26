@@ -875,8 +875,8 @@ pub fn evaluate_work_item_read<R: SqlRead>(
             Some("not-burn-eligible".to_string()),
         ));
     }
-    if execution_mode != "autonomous" {
-        return Ok((false, Some("work-held"), Some("execution-mode".to_string())));
+    if execution_mode == "manual" {
+        return Ok((false, Some("work-held"), Some("manual-mode".to_string())));
     }
     if attempt_count >= 5 {
         return Ok((false, Some("work-held"), Some("max-attempts".to_string())));
