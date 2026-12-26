@@ -567,11 +567,22 @@ fn admit_pool<R: SqlRead>(
             reasons.push("quota-unknown".to_string());
             continue;
         }
-        // Active operator overrides supersede the observations they target.
+        // Active, non-reset operator overrides supersede the observations they target.
         let mut overridden: HashSet<&str> = HashSet::new();
         let mut active_overrides: Vec<&(PyValue, PyValue, bool)> = Vec::new();
         for e in &entries {
-            if e.0.get("source").and_then(PyValue::as_str) == Some("operator") {
+            if e.0.get("source").and_then(PyValue::as_str) == Some("operator")
+                && e.0.get("status").and_then(PyValue::as_str) == Some("current")
+            {
+                let window_reset = e
+                    .1
+                    .get("resets_at")
+                    .and_then(PyValue::as_str)
+                    .and_then(policy::parse_iso_us)
+                    .is_some_and(|r| r <= now_us);
+                if window_reset {
+                    continue;
+                }
                 if let Some(ov) =
                     e.0.get("overrides_observation_id")
                         .and_then(PyValue::as_str)
