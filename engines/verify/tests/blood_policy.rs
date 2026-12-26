@@ -978,3 +978,40 @@ fn command_only_blood_prefix_accepts_base_pinned_engine_and_rejects_mismatched_e
         );
     }
 }
+
+#[test]
+fn blood_helper_without_tests_does_not_abort_required_planning() {
+    let (_tmp, repo) = init_repo_with_origin();
+    write_file(
+        &repo.join("tests/helpers.blood"),
+        "namespace probe.helpers;\n\npub fn answer() -> i64 { 42i64 }\n",
+    );
+    write_file(
+        &repo.join("tests/math_tests.blood"),
+        "namespace probe.math_tests;\n\ntest \"adds\" {\n    assert(1 == 1);\n}\n",
+    );
+    write_file(
+        &repo.join(BLOOD_POLICY_PATH),
+        &serde_json::to_string_pretty(&json!({
+            "schema": BLOOD_POLICY_SCHEMA,
+            "enabled": true
+        }))
+        .unwrap(),
+    );
+    commit_and_push_main(&repo, "init repo with tests helper blood file");
+
+    git(&repo, &["checkout", "-b", "feat/edit-math-test"]);
+    write_file(
+        &repo.join("tests/math_tests.blood"),
+        "namespace probe.math_tests;\n\ntest \"adds\" {\n    assert(2 == 2);\n}\n",
+    );
+
+    let mut opts = RequiredPlanOptions::new(&repo);
+    opts.worktree = true;
+    let plan = plan_required(&opts);
+    assert_eq!(
+        plan.mode, "selective",
+        "unchanged tests/helpers.blood discovery fallback must not abort planning: {plan:?}"
+    );
+    assert_eq!(plan.tests, vec!["tests/math_tests.blood".to_string()]);
+}

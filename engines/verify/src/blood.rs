@@ -3315,10 +3315,20 @@ pub fn run_blood_for_policy(
             }
         }
         targets = policy.targets.clone();
-    } else if !plan_report.gaps.is_empty() {
+    } else if plan_report
+        .gaps
+        .iter()
+        .any(|gap| !gap.starts_with("blood_test_file_without_parsed_tests:"))
+    {
+        let critical: Vec<&str> = plan_report
+            .gaps
+            .iter()
+            .filter(|gap| !gap.starts_with("blood_test_file_without_parsed_tests:"))
+            .map(String::as_str)
+            .collect();
         bail!(
             "Blood TIA planning failed closed with gap(s): {}",
-            plan_report.gaps.join(", ")
+            critical.join(", ")
         );
     } else if require_non_empty {
         if plan_report.discovered_test_files.is_empty() {
