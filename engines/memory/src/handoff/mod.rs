@@ -1,14 +1,17 @@
-//! Handoff core: draft, lint, list and show, plus the ingest-receipt reads
-//! the draft queue needs (`handoff_cmd/`, `handoff_content.py`,
-//! `handoff_publish.py`, `handoff_ingest_rules.py`).
+//! Handoff core: draft, lint, list, show, archive, closeout, migrate,
+//! reconcile, receipt plan/record, sources init, signed origin sidecars,
+//! and top-level ingest (`ingest.py`, `handoff_origin.py`, `handoff_cmd/`,
+//! `handoff_content.py`, `handoff_publish.py`, `handoff_ingest_rules.py`).
 //!
 //! Drafts are Markdown files in a writer inbox such as
 //! `.codex/memory-handoffs/<YYYYMMDD-HHMMSS>-<slug>.md`. Tooling state lives
-//! under `.brigade/handoffs/`. Ingest itself (promoting cards, routing
-//! documents, writing receipts), archive and closeout are not ported.
+//! under `.brigade/handoffs/`.
 pub mod diagnostics;
 pub mod draft;
+pub mod ingest;
+pub mod lifecycle;
 pub mod lint;
+pub mod origin;
 pub mod queue;
 pub mod readability;
 pub mod rules;
@@ -19,9 +22,26 @@ pub use diagnostics::{
     collect_issues, doctor_checks, format_doctor_text, format_issues_text, inspect, issues_payload,
 };
 pub use draft::{DraftPayload, DraftRequest, build_draft, render_handoff_draft, slugify};
+pub use ingest::{
+    INSPECTION_CEILING, INVALID_SOURCE_CONFIG, IngestRequest, IngestRunResult, IngestStats,
+    NO_HANDOFF_INBOX, run as run_ingest,
+};
+pub use lifecycle::{
+    ArchiveReport, ArchiveRequest, CloseoutReport, CloseoutRequest, MigrateReport, ReceiptReport,
+    ReceiptRequest, ReconcileReport, SourcesInitReport, archive_drafts, closeout_drafts,
+    migrate_handoffs, receipt_plan, receipt_record, reconcile_ingestor,
+    refresh_archive_ingest_outcomes, sources_init,
+};
 pub use lint::{
     LintContext, LintReport, LintReportRow, LintResult, lint_file, lint_handoffs, lint_paths,
     lint_text,
+};
+pub use origin::{
+    Origin, ReadHandoffError, ReviewDraft, SCHEMA as ORIGIN_SCHEMA, SESSION_KINDS, VerifiedOrigin,
+    VerifiedReviewDraft, VerifiedStamp, claim_review_stamp, draft_origin, own_inbox_paths,
+    owns_review_claim, publish_unverified_stamp, read_handoff, remove_stamp,
+    selection_writer_inbox_rels, stamp_handoff, stamp_path, stamp_review_draft, unstamped_origin,
+    verify_handoff, verify_review_draft, workspace_key,
 };
 pub use queue::{
     DraftQueue, HandoffDraft, IngestReceipt, IngestRunDetail, IngestRunsReport, draft_queue,

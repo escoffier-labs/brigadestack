@@ -105,6 +105,7 @@ pub fn run(cli: &Cli) -> CommandOutcome {
         Command::Outcome(args) => commands::outcome::dispatch(args),
         Command::Memory(args) => commands::memory::dispatch(args),
         Command::Handoff(args) => commands::handoff::dispatch(args),
+        Command::Ingest(args) => commands::ingest::dispatch(args),
         Command::Code(args) => commands::code::dispatch(args),
         Command::Evidence(args) => commands::evidence::dispatch(args),
         Command::Node(args) => commands::node::dispatch(args),
