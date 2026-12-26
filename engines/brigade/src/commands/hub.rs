@@ -2236,6 +2236,9 @@ fn resolve_python_serve_prefix(bin_brigade: &Path) -> Result<Vec<String>, ()> {
             "brigade".to_string(),
         ]);
     }
+    if first_name == "node" {
+        return Ok(vec![bin_brigade.to_string_lossy().into_owned()]);
+    }
     if first_name == "env" {
         let mut out = vec![first.to_string()];
         for tok in parts {
@@ -2252,6 +2255,9 @@ fn resolve_python_serve_prefix(bin_brigade: &Path) -> Result<Vec<String>, ()> {
                 out.push("-m".to_string());
                 out.push("brigade".to_string());
                 return Ok(out);
+            }
+            if name == "node" {
+                return Ok(vec![bin_brigade.to_string_lossy().into_owned()]);
             }
             return Err(());
         }

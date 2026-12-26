@@ -1899,6 +1899,34 @@ fn hub_connector_pass2_install_service_binary_wrapper_and_doctor_cards_ancestors
         stdout(&svc_py)
     );
 
+    // Node-shebang npm launcher is also supported and invokes the launcher directly
+    let node_launcher = bin_dir.join("brigade-node");
+    fs::write(&node_launcher, "#!/usr/bin/env node\nconsole.log('npm');\n").unwrap();
+    fs::set_permissions(&node_launcher, fs::Permissions::from_mode(0o755)).unwrap();
+    write_rt(&node_launcher);
+    let svc_node = brigade_with_env(
+        &[
+            "hub",
+            "connector",
+            "install-service",
+            "--id",
+            "cloud-agent",
+            "--target",
+            target.to_str().unwrap(),
+        ],
+        &env,
+    );
+    assert!(svc_node.status.success(), "{}", stderr(&svc_node));
+    assert!(
+        stdout(&svc_node).contains(&format!(
+            "ExecStart={} hub connector serve",
+            node_launcher.display()
+        )),
+        "expected node launcher ExecStart, got:\n{}",
+        stdout(&svc_node)
+    );
+    write_rt(&py_script);
+
     // Finding #7 + #5a: absent state_dir under 0777 parent fails `state`,
     // and unreadable memory/cards fails `local-cards`
     let cards_dir = target.join("memory").join("cards");
