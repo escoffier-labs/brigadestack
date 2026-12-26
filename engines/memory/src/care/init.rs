@@ -258,6 +258,13 @@ pub fn init(target: &Path, force: bool, update_gitignore: bool, with_runbooks: b
             stderr: "error: `brigade memory care init --with-runbooks` requires the Python runbook publisher (not yet ported to Rust)\n".to_string(),
         };
     }
+    if update_gitignore && crate::fsio::is_symlink(&target.join(".gitignore")) {
+        return InitResult {
+            exit_code: 1,
+            stdout: String::new(),
+            stderr: "error: refusing to write symlinked .gitignore\n".to_string(),
+        };
+    }
     if let Some(parent) = path.parent() {
         if let Err(e) = fs::create_dir_all(parent) {
             return InitResult {
