@@ -976,7 +976,21 @@ fn pid_is_active(pid: u64) -> Option<bool> {
                 .unwrap_or(true),
         )
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        let filter = format!("PID eq {pid}");
+        let output = match ProcessCommand::new("tasklist")
+            .args(["/FI", &filter, "/NH", "/FO", "CSV"])
+            .output()
+        {
+            Ok(o) if o.status.success() => o,
+            _ => return None,
+        };
+        let text = String::from_utf8_lossy(&output.stdout);
+        let needle = format!(",\"{pid}\",");
+        Some(text.contains(&needle))
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = pid;
         None
