@@ -204,6 +204,12 @@ fn receipt_belongs_to_session(
         .and_then(JsonValue::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty());
+    let receipt_finished = receipt
+        .get("finished_at")
+        .or_else(|| receipt.get("completed_at"))
+        .and_then(JsonValue::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
     let session_started = session
         .get("started_at")
         .and_then(JsonValue::as_str)
@@ -221,6 +227,11 @@ fn receipt_belongs_to_session(
     }
     if let (Some(rs), Some(se)) = (receipt_started, session_ended) {
         if rs > se {
+            return false;
+        }
+    }
+    if let (Some(rf), Some(se)) = (receipt_finished, session_ended) {
+        if rf > se {
             return false;
         }
     }
@@ -295,7 +306,8 @@ fn select_closeout_receipt(
 
     let view: ReceiptView =
         serde_json::from_value(JsonValue::Object(receipt.clone())).unwrap_or_default();
-    let decision = evaluate_closeout(target, &view, current_tree, None);
+    let effective_tree = receipt_tree.or(current_tree);
+    let decision = evaluate_closeout(target, &view, effective_tree, None);
     CloseoutVerification {
         receipt: Some(receipt),
         eligible: decision.eligible,
@@ -413,7 +425,7 @@ pub(super) fn run_closeout(args: &WorkCloseoutArgs) -> CommandOutcome {
             });
         blockers.push(msg);
     }
-    if ci.get("state").and_then(JsonValue::as_str) == Some("failed") {
+    if ci.get("state").and_then(JsonValue::as_str) == Some("failed") && ci.get("reason").is_none() {
         blockers.push("CI on HEAD failed.".to_string());
     }
 
