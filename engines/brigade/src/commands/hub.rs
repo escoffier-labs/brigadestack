@@ -1354,6 +1354,29 @@ fn run_install_service(
     }))))
 }
 
+fn decode_chunked_body(raw: &str) -> Option<String> {
+    let mut out = String::new();
+    let mut rest = raw;
+    loop {
+        let (size_line, after_size) = rest.split_once("\r\n")?;
+        let hex = size_line.split(';').next()?.trim();
+        let size = usize::from_str_radix(hex, 16).ok()?;
+        if size == 0 {
+            return Some(out);
+        }
+        if after_size.len() < size + 2 {
+            return None;
+        }
+        let chunk = after_size.get(..size)?;
+        let trailer = after_size.get(size..size + 2)?;
+        if trailer != "\r\n" {
+            return None;
+        }
+        out.push_str(chunk);
+        rest = after_size.get(size + 2..)?;
+    }
+}
+
 fn probe_loopback_http(bind: &str, method: &str, path: &str) -> (u16, Option<Value>) {
     let Ok((host, port)) = parse_bind(bind) else {
         return (0, None);
@@ -1375,7 +1398,7 @@ fn probe_loopback_http(bind: &str, method: &str, path: &str) -> (u16, Option<Val
     let _ = stream.set_read_timeout(Some(timeout));
     let _ = stream.set_write_timeout(Some(timeout));
     let req = format!(
-        "{method} {path} HTTP/1.1\r\nHost: {connect_host}:{port}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        "{method} {path} HTTP/1.0\r\nHost: {connect_host}:{port}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
     );
     if stream.write_all(req.as_bytes()).is_err() {
         return (0, None);
@@ -1385,16 +1408,29 @@ fn probe_loopback_http(bind: &str, method: &str, path: &str) -> (u16, Option<Val
         return (0, None);
     }
     let text = String::from_utf8_lossy(&raw);
-    let status = text
+    let (headers, raw_body) = match text.split_once("\r\n\r\n") {
+        Some((h, b)) => (h, Some(b)),
+        None => (text.as_ref(), None),
+    };
+    let status = headers
         .lines()
         .next()
         .and_then(|line| line.split_whitespace().nth(1))
         .and_then(|code| code.parse::<u16>().ok())
         .unwrap_or(0);
-    let body = text
-        .split_once("\r\n\r\n")
-        .map(|(_, b)| b)
-        .and_then(|b| serde_json::from_str::<Value>(b).ok());
+    let is_chunked = headers.lines().any(|line| {
+        line.split_once(':').is_some_and(|(k, v)| {
+            k.trim().eq_ignore_ascii_case("transfer-encoding")
+                && v.to_ascii_lowercase().contains("chunked")
+        })
+    });
+    let body = raw_body.and_then(|b| {
+        if is_chunked {
+            decode_chunked_body(b).and_then(|decoded| serde_json::from_str::<Value>(&decoded).ok())
+        } else {
+            serde_json::from_str::<Value>(b).ok()
+        }
+    });
     (status, body)
 }
 
