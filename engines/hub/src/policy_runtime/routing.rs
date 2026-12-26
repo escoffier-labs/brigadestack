@@ -185,7 +185,7 @@ pub fn load_telemetry<R: SqlRead>(
     });
     Ok(Some(TelemetryRow {
         observed_at: sql_text(&r[2]).unwrap_or_default(),
-        ttl_seconds: sql_i64(&r[3]).unwrap_or(90),
+        ttl_seconds: sql_i64(&r[3]).unwrap_or(super::DEFAULT_TELEMETRY_TTL_SECONDS),
         status: sql_text(&r[4]).unwrap_or_default(),
         load: sql_f64(&r[5]),
         running_sessions,
@@ -216,7 +216,7 @@ fn machine_wide_reasons(
         .get("telemetry_ttl_seconds")
         .and_then(super::py_i64)
         .filter(|n| *n > 0)
-        .unwrap_or(90);
+        .unwrap_or(super::DEFAULT_TELEMETRY_TTL_SECONDS);
     let Some(t) = telemetry else {
         reasons.push("machine-unknown-telemetry".to_string());
         return reasons;
@@ -286,13 +286,17 @@ fn machine_occupancy<R: SqlRead>(
         let exp = sql_text(&r[4]).and_then(|s| policy::parse_iso_us(&s));
         let live = accepted || exp.is_some_and(|e| e > now_us);
         if live {
-            identities.insert(format!("session:{sid}"));
+            if !sid.is_empty() {
+                identities.insert(format!("session:{sid}"));
+            } else {
+                identities.insert(format!("res:{rid}"));
+            }
         }
     }
     if let Some(nid) = node_id {
         let now_epoch = now_us as f64 / 1_000_000.0;
         let claim_rows = match reader.query_rows(
-            "SELECT c.target, c.owner_node, c.session \
+            "SELECT c.target, c.owner_node, c.session, f.generation \
              FROM claims c LEFT JOIN claim_fences f ON f.target = c.target \
              WHERE c.owner_node=? AND c.expires_at > ?",
             &[SqlValue::Text(nid.to_string()), SqlValue::Real(now_epoch)],
@@ -306,6 +310,10 @@ fn machine_occupancy<R: SqlRead>(
             Err(e) => return Err(e.into()),
         };
         for r in claim_rows {
+            let generation = sql_i64(&r[3]);
+            if !generation.is_some_and(|g| (1..i64::MAX).contains(&g)) {
+                return Err(ApiErr::invalid("corrupt claim fence").into());
+            }
             let target = sql_text(&r[0]).unwrap_or_default();
             let session = sql_text(&r[2]).unwrap_or_default();
             if !session.is_empty() {
@@ -445,7 +453,7 @@ fn admit_pool<R: SqlRead>(
         .get("freshness_seconds")
         .and_then(super::py_i64)
         .or_else(|| pool.get("freshness_ttl_seconds").and_then(super::py_i64))
-        .unwrap_or(900);
+        .unwrap_or(super::DEFAULT_TELEMETRY_TTL_SECONDS);
     let reserve_pct = pool
         .get("reserve_percent")
         .and_then(super::py_f64)
@@ -656,10 +664,24 @@ fn admit_pool<R: SqlRead>(
             continue;
         }
         let collected_us = best_ts.unwrap();
-        if !used_override && (now_us - collected_us) as f64 / 1_000_000.0 > ttl as f64 {
-            admitted = false;
-            reasons.push("quota-unknown".to_string());
-            continue;
+        if !used_override {
+            let age = (now_us - collected_us) as f64 / 1_000_000.0;
+            if !(-60.0..=ttl as f64).contains(&age) {
+                admitted = false;
+                reasons.push("quota-unknown".to_string());
+                continue;
+            }
+            if let Some(pt_str) = obs.get("provider_time").and_then(PyValue::as_str) {
+                let pt_ok = policy::parse_iso_us(pt_str).is_some_and(|pt_us| {
+                    let p_age = (now_us - pt_us) as f64 / 1_000_000.0;
+                    (-60.0..=ttl as f64).contains(&p_age)
+                });
+                if !pt_ok {
+                    admitted = false;
+                    reasons.push("quota-unknown".to_string());
+                    continue;
+                }
+            }
         }
         if let Some(exp_us) = obs
             .get("expires_at")
@@ -683,9 +705,9 @@ fn admit_pool<R: SqlRead>(
                 continue;
             }
         }
-        if first_limit <= 0.0 {
+        if first_limit <= 0.0 || !first_limit.is_finite() || !first_used.is_finite() {
             admitted = false;
-            reasons.push("quota-exhausted".to_string());
+            reasons.push("quota-unknown".to_string());
             continue;
         }
         let remaining_pct = ((first_limit - first_used) / first_limit) * 100.0;
@@ -845,8 +867,13 @@ where
     let capacity = machine
         .get("concurrency")
         .and_then(super::py_i64)
-        .unwrap_or(0) as usize;
-    let seat_capacity = seat.get("concurrency").and_then(super::py_i64).unwrap_or(0) as usize;
+        .unwrap_or(0)
+        .max(0) as usize;
+    let seat_capacity = seat
+        .get("concurrency")
+        .and_then(super::py_i64)
+        .unwrap_or(0)
+        .max(0) as usize;
     let seat_used = seat_occupancy(reader, seat_name, now_us, exclude_reservation_id)?;
     if capacity == 0 {
         reasons.push("machine-disabled".to_string());
@@ -867,7 +894,9 @@ where
     {
         let (admitted, q_reasons) = admit_pool(reader, pool_id, routing, now_us)?;
         if !admitted {
-            if q_reasons.iter().any(|r| r == "quota-exhausted") {
+            if q_reasons.iter().any(|r| r == "quota-unknown") {
+                reasons.push("seat-quota-unknown".to_string());
+            } else if q_reasons.iter().any(|r| r == "quota-exhausted") {
                 reasons.push("seat-quota-exhausted".to_string());
             } else {
                 reasons.push("seat-quota-unknown".to_string());
@@ -1470,7 +1499,7 @@ pub fn handle_reservation_renew(
         .get("routing")
         .and_then(|r| r.get("reservation_ttl_seconds"))
         .and_then(super::py_i64)
-        .unwrap_or(120);
+        .unwrap_or(super::DEFAULT_RESERVATION_TTL_SECONDS);
     let new_expiry = wire::iso_us(now_us + ttl * 1_000_000);
     let now_iso = wire::iso_us(now_us);
     tx.execute(
@@ -2277,7 +2306,7 @@ pub fn handle_route(
     let ttl = routing
         .get("reservation_ttl_seconds")
         .and_then(super::py_i64)
-        .unwrap_or(120);
+        .unwrap_or(super::DEFAULT_RESERVATION_TTL_SECONDS);
     let expires_at = wire::iso_us(now_us + ttl * 1_000_000);
     let target_node = node_for_machine(&current.document, &sel.machine).unwrap_or_default();
 
@@ -2445,7 +2474,7 @@ fn preview_route_for_work(
 pub fn handle_work_next(
     c: &Connection,
     payload: &[(String, PyValue)],
-    _caller_node: &str,
+    caller_node: &str,
     clock: Option<&str>,
 ) -> Outcome {
     let unknown = unknown_keys(payload, &["action", "consumer", "workload"]);
@@ -2468,6 +2497,12 @@ pub fn handle_work_next(
     };
 
     let now_us = wire::epoch_us(clock);
+    let caller_opt = if caller_node.is_empty() {
+        None
+    } else {
+        Some(caller_node)
+    };
+    let mut candidate_checks = crate::worklore::WorkNextChecks::new(caller_opt, clock);
     let rows = match c.query_rows(
         "SELECT work_id, title, kind, status, priority, burn_rank \
          FROM work_items \
@@ -2486,7 +2521,16 @@ pub fn handle_work_next(
             Ok(v) => v,
             Err(_) => (false, Some("work-held"), Some("unreadable".to_string())),
         };
-        if ok {
+        let bucket = if ok {
+            match candidate_checks.refusal(c, &work_id) {
+                Ok(None) => None,
+                Ok(Some(refusal)) => Some(refusal.to_string()),
+                Err(()) => Some("unreadable".to_string()),
+            }
+        } else {
+            Some(detail.unwrap_or_else(|| reason.unwrap_or("work-held").to_string()))
+        };
+        if bucket.is_none() {
             let preview = match preview_route_for_work(c, &consumer, &workload, now_us) {
                 Ok(p) => p,
                 Err(super::RTError::Api(e)) => return e.outcome(),
@@ -2517,10 +2561,9 @@ pub fn handle_work_next(
             );
         }
         if considered.len() < WORK_NEXT_CONSIDERED_MAX {
-            let bucket = detail.unwrap_or_else(|| reason.unwrap_or("work-held").to_string());
             considered.push(py_obj(vec![
                 ("work_id", PyValue::s(&work_id)),
-                ("bucket", PyValue::s(&bucket)),
+                ("bucket", PyValue::s(&bucket.unwrap())),
             ]));
         }
     }

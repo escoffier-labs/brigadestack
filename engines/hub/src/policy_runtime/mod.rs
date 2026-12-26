@@ -24,6 +24,11 @@ use rusqlite::types::Value as SqlValue;
 use serde_json::json;
 use std::collections::HashSet;
 
+/// Default telemetry/quota freshness TTL in seconds (`fleet_policy.DEFAULT_TELEMETRY_TTL_SECONDS`).
+pub(crate) const DEFAULT_TELEMETRY_TTL_SECONDS: i64 = 300;
+/// Default reservation TTL in seconds (`fleet_policy.DEFAULT_RESERVATION_TTL_SECONDS`).
+pub(crate) const DEFAULT_RESERVATION_TTL_SECONDS: i64 = 300;
+
 /// All native transactional `POST /policy` runtime write actions.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RuntimeAction {

@@ -29,6 +29,35 @@ const MAX_DETAIL: usize = 512;
 const MAX_ACTOR: usize = 128;
 const MAX_PENDING_JSON: usize = 65_536;
 
+fn is_py_truthy(v: &PyValue) -> bool {
+    match v {
+        PyValue::Null => false,
+        PyValue::Bool(b) => *b,
+        PyValue::Int(i) => *i != 0,
+        PyValue::UInt(u) => *u != 0,
+        PyValue::BigInt(s) => s != "0",
+        PyValue::Float(f) => *f != 0.0,
+        PyValue::Str(s) => !s.is_empty(),
+        PyValue::Array(a) => !a.is_empty(),
+        PyValue::Object(o) => !o.is_empty(),
+    }
+}
+
+/// Mirror Python `payload.get(primary) or payload.get(alias)`: fall through on
+/// absent or falsy (`null`, `""`, `0`, `false`, empty collection).
+fn truthy_alias<'a>(
+    payload: &'a [(String, PyValue)],
+    primary: &str,
+    alias: &str,
+) -> Option<&'a PyValue> {
+    if let Some(v) = get_field(payload, primary) {
+        if is_py_truthy(v) {
+            return Some(v);
+        }
+    }
+    get_field(payload, alias).or_else(|| get_field(payload, primary))
+}
+
 const OPENCODE_MUSE_SPARK_1_3_IDS: [&str; 3] = [
     "muse-spark-1.3-contributor-free",
     "opencode/muse-spark-1.3-contributor-free",
@@ -1204,7 +1233,7 @@ pub fn handle_resolve_or_prepare(
             .get("repo_identity")
             .and_then(PyValue::as_str)
             .unwrap_or("");
-        let body_repo = get_field(payload, "repo_identity").or_else(|| get_field(payload, "repo"));
+        let body_repo = truthy_alias(payload, "repo_identity", "repo");
         if let Some(br) = body_repo {
             if !matches!(br, PyValue::Null) && br.as_str() != Some(del_repo) {
                 return Err(ApiErr::invalid("repository does not match the delegation").into());
@@ -1313,7 +1342,7 @@ pub fn handle_resolve_or_prepare(
             Some(c) => c,
             None => text_field(get_field(payload, "consumer"), "consumer", true)?.unwrap(),
         };
-        let body_repo = get_field(payload, "repo_identity").or_else(|| get_field(payload, "repo"));
+        let body_repo = truthy_alias(payload, "repo_identity", "repo");
         if let Some(br) = body_repo {
             if !matches!(br, PyValue::Null) && br.as_str() != drow.repo_identity.as_deref() {
                 return Err(
@@ -1363,7 +1392,7 @@ pub fn handle_resolve_or_prepare(
         decision_row = Some(drow);
     } else {
         consumer = text_field(get_field(payload, "consumer"), "consumer", true)?.unwrap();
-        let body_repo = get_field(payload, "repo_identity").or_else(|| get_field(payload, "repo"));
+        let body_repo = truthy_alias(payload, "repo_identity", "repo");
         repo = repo_identity_field(body_repo)?;
         session_id = text_field(get_field(payload, "session_id"), "session_id", true)?.unwrap();
         let origin_raw = text_field(get_field(payload, "origin"), "origin", true)?.unwrap();
@@ -1569,7 +1598,7 @@ fn select_seat(
     let model = text_field(get_field(payload, "model"), "model", true)?.unwrap();
     let instance_id = text_field(get_field(payload, "instance_id"), "instance_id", true)?.unwrap();
     let reasoning = text_field(
-        get_field(payload, "reasoning").or_else(|| get_field(payload, "effort")),
+        truthy_alias(payload, "reasoning", "effort"),
         "reasoning",
         false,
     )?;
@@ -1982,11 +2011,9 @@ pub fn handle_acknowledge(
 ) -> RTResult<Outcome> {
     let consumer = text_field(get_field(payload, "consumer"), "consumer", true)?.unwrap();
     let session_id = text_field(get_field(payload, "session_id"), "session_id", true)?.unwrap();
-    let repo = repo_identity_field(
-        get_field(payload, "repo_identity").or_else(|| get_field(payload, "repo")),
-    )?;
+    let repo = repo_identity_field(truthy_alias(payload, "repo_identity", "repo"))?;
     let version = int_field(
-        get_field(payload, "version").or_else(|| get_field(payload, "revision")),
+        truthy_alias(payload, "version", "revision"),
         "version",
         true,
     )?
@@ -1994,11 +2021,7 @@ pub fn handle_acknowledge(
     let digest = text_field(get_field(payload, "digest"), "digest", true)?.unwrap();
     let status = text_field(get_field(payload, "status"), "status", false)?
         .unwrap_or_else(|| "applied".to_string());
-    let reason = text_field(
-        get_field(payload, "reason").or_else(|| get_field(payload, "detail")),
-        "reason",
-        false,
-    )?;
+    let reason = text_field(truthy_alias(payload, "reason", "detail"), "reason", false)?;
     let requested_hash = text_field(get_field(payload, "context_hash"), "context_hash", false)?;
 
     if !matches!(status.as_str(), "applied" | "failed") {
@@ -2395,9 +2418,7 @@ pub fn handle_refresh(
 ) -> RTResult<Outcome> {
     let consumer = text_field(get_field(payload, "consumer"), "consumer", true)?.unwrap();
     let session_id = text_field(get_field(payload, "session_id"), "session_id", true)?.unwrap();
-    let repo = repo_identity_field(
-        get_field(payload, "repo_identity").or_else(|| get_field(payload, "repo")),
-    )?;
+    let repo = repo_identity_field(truthy_alias(payload, "repo_identity", "repo"))?;
     let loaded = find_loaded_session_tx(
         tx,
         &session_id,

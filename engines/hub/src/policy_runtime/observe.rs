@@ -30,7 +30,7 @@ const RUNNER_FUTURE_SKEW_SECONDS: f64 = 5.0;
 const MAX_PROJECTS: usize = 2_000;
 const MAX_ID_CHARS: usize = 512;
 const MAX_PROJECT_ID_CHARS: usize = 128;
-const MAX_ENVIRONMENT_ID_CHARS: usize = 256;
+pub(crate) const MAX_ENVIRONMENT_ID_CHARS: usize = 256;
 
 const T3_FIELDS: [&str; 3] = ["node_id", "ok", "memory_used"];
 
@@ -561,7 +561,7 @@ pub fn handle_telemetry_observe(
         );
     }
     let ttl = match get_field(t_obj, "ttl_seconds") {
-        None => 90i64,
+        None => super::DEFAULT_TELEMETRY_TTL_SECONDS,
         Some(v) if matches!(v, PyValue::Int(_)) => {
             let n = py_i64(v).unwrap();
             if !(1..=policy_doc::MAX_TIMEOUT_SECONDS).contains(&n) {
@@ -799,7 +799,7 @@ pub fn handle_telemetry_observe(
 
 // --- `projects-observe` (`fleet_node_projects.observe_projects`) ---
 
-fn clean_id(raw: Option<&PyValue>, limit: usize) -> Option<String> {
+pub(crate) fn clean_id(raw: Option<&PyValue>, limit: usize) -> Option<String> {
     let s = raw.and_then(PyValue::as_str)?;
     let len = policy_doc::char_len(s);
     if len == 0 || len > limit {
@@ -813,7 +813,7 @@ fn clean_id(raw: Option<&PyValue>, limit: usize) -> Option<String> {
     Some(s.to_string())
 }
 
-fn clean_project_id(raw: Option<&PyValue>) -> Option<String> {
+pub(crate) fn clean_project_id(raw: Option<&PyValue>) -> Option<String> {
     let s = raw.and_then(PyValue::as_str)?;
     let b = s.as_bytes();
     if b.is_empty() || b.len() > MAX_PROJECT_ID_CHARS || s.contains("..") {

@@ -94,7 +94,8 @@ impl LoadInfo {
 }
 
 fn round4(v: f64) -> f64 {
-    (v * 10_000.0).round() / 10_000.0
+    let r = (v * 10_000.0).round_ties_even() / 10_000.0;
+    if r == 0.0 { 0.0 } else { r }
 }
 
 fn session_load_ratio(
@@ -122,7 +123,7 @@ fn telemetry_expiry_us(telemetry: Option<&TelemetryRow>, routing: &PyValue) -> O
         .get("telemetry_ttl_seconds")
         .and_then(super::py_i64)
         .filter(|n| *n > 0)
-        .unwrap_or(90);
+        .unwrap_or(super::DEFAULT_TELEMETRY_TTL_SECONDS);
     let report_ttl = if t.ttl_seconds > 0 {
         t.ttl_seconds
     } else {
@@ -267,7 +268,7 @@ fn t3_health_and_memory(c: &Connection, now_us: i64) -> HealthAndMemory {
             .and_then(|s| policy::parse_iso_us(&s))
             .is_some_and(|s_us| {
                 let age = (now_us - s_us) as f64 / 1_000_000.0;
-                (0.0..T3_STALE_AFTER_SECONDS).contains(&age)
+                age < T3_STALE_AFTER_SECONDS
             });
         health.insert(nid.clone(), fresh);
         if fresh {
@@ -467,7 +468,14 @@ pub fn handle_place(
             .entry(row.machine.clone())
             .or_default()
             .push(row.clone());
-        if row.bound && !row.stale {
+        let valid_ids = super::observe::clean_project_id(Some(&PyValue::s(&row.project_id)))
+            .is_some()
+            && super::observe::clean_id(
+                Some(&PyValue::s(&row.environment_id)),
+                super::observe::MAX_ENVIRONMENT_ID_CHARS,
+            )
+            .is_some();
+        if valid_ids && row.bound && !row.stale {
             usable
                 .entry(row.machine.clone())
                 .or_default()
@@ -625,8 +633,8 @@ pub fn handle_place(
     ) {
         Ok(v) => v,
         Err(super::RTError::Api(e)) => return e.outcome(),
-        Err(super::RTError::Sqlite(e)) => {
-            return ApiErr::invalid(format!("placement-unavailable: {e}")).outcome();
+        Err(super::RTError::Sqlite(_)) => {
+            return ApiErr::invalid("placement-unavailable: OperationalError").outcome();
         }
     };
 
@@ -789,19 +797,18 @@ fn pick_best(
     placeable: &[String],
     loads: &HashMap<String, LoadInfo>,
 ) -> String {
+    let norm = |v: f64| if v == 0.0 { 0.0 } else { v };
     let mut best = placeable[0].clone();
     for cand in &placeable[1..] {
-        let key_best = (
-            rank_machine(document, &best, WORKLOAD),
-            loads[&best].effective_load.unwrap_or(f64::MAX).to_bits(),
-            best.as_str(),
-        );
-        let key_cand = (
-            rank_machine(document, cand, WORKLOAD),
-            loads[cand].effective_load.unwrap_or(f64::MAX).to_bits(),
-            cand.as_str(),
-        );
-        if key_cand < key_best {
+        let best_rank = rank_machine(document, &best, WORKLOAD);
+        let cand_rank = rank_machine(document, cand, WORKLOAD);
+        let best_load = norm(loads[&best].effective_load.unwrap_or(f64::MAX));
+        let cand_load = norm(loads[cand].effective_load.unwrap_or(f64::MAX));
+        let ord = cand_rank
+            .cmp(&best_rank)
+            .then_with(|| cand_load.total_cmp(&best_load))
+            .then_with(|| cand.as_str().cmp(best.as_str()));
+        if ord.is_lt() {
             best = cand.clone();
         }
     }

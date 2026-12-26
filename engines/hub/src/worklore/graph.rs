@@ -664,6 +664,29 @@ impl CandidateChecks {
     }
 }
 
+/// Thin `pub(crate)` facade over `CandidateChecks` so `policy_runtime::routing::handle_work_next`
+/// runs the exact same dependency-graph and campaign-authority checks inside its reader snapshot.
+pub(crate) struct WorkNextChecks {
+    checks: CandidateChecks,
+}
+
+impl WorkNextChecks {
+    pub(crate) fn new(caller_node: Option<&str>, clock: Option<&str>) -> Self {
+        Self {
+            checks: CandidateChecks::new(caller_node, utc_now(clock)),
+        }
+    }
+
+    pub(crate) fn refusal(
+        &mut self,
+        c: &Connection,
+        work_id: &str,
+    ) -> Result<Option<&'static str>, ()> {
+        let item = super::store::get_item(c, work_id).map_err(|_| ())?;
+        self.checks.refusal(c, work_id, &item).map_err(|_| ())
+    }
+}
+
 pub fn burn_queue(
     c: &Connection,
     q: &Query,

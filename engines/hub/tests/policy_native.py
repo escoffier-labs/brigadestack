@@ -2574,6 +2574,437 @@ class PolicyRuntimeActionsAndOwners(unittest.TestCase):
                 for hub in hubs:
                     hc.stop_hub(hub)
 
+    def test_helium_review_regression_parity(self) -> None:
+        """Targeted Python-vs-Rust parity regressions for work-next CandidateChecks,
+        quota provider_time/future-skew/precedence, default 300s TTLs, malformed
+        fleet_node_projects filtering, and falsy alias fallbacks."""
+        from datetime import datetime, timezone
+
+        with tempfile.TemporaryDirectory(prefix="brigade-policy-helium-") as tmp:
+            work = Path(tmp)
+            template = work / "template.db"
+            clock = work / "clock"
+            clock.write_text(str(START), encoding="utf-8")
+            tokens = fresh_write_template(template)
+
+            obs_iso = datetime.fromtimestamp(START - 5, tz=timezone.utc).isoformat()
+            obs_fresh = datetime.fromtimestamp(START - 2, tz=timezone.utc).isoformat()
+            pt_stale = datetime.fromtimestamp(START - 600, tz=timezone.utc).isoformat()
+            exp_iso = datetime.fromtimestamp(START + 3600, tz=timezone.utc).isoformat()
+            now_z = datetime.fromtimestamp(START - 60, tz=timezone.utc).strftime(
+                "%Y-%m-%dT%H:%M:%SZ"
+            )
+
+            # Seed work_items + work_edges (open-blocker dependency) and a malformed
+            # fleet_node_projects row into the shared template DB before starting both hubs.
+            from brigade import fleet_node_projects, worklore_edges
+
+            c = sqlite3.connect(template)
+            try:
+                worklore_edges.ensure_schema(c)
+                fleet_node_projects.ensure_schema(c)
+                for wid, title, status, rank in [
+                    ("w-blocker", "Blocker", "open", 1),
+                    ("w-blocked", "Blocked", "ready", 2),
+                    ("w-ready", "Ready", "ready", 3),
+                ]:
+                    c.execute(
+                        "INSERT INTO work_items "
+                        "(work_id, title, description, kind, scope, status, priority, "
+                        "burn_eligible, burn_rank, token_appetite, execution_mode, "
+                        "acceptance_json, blocker, review_after, spend_by, ready_at, "
+                        "attempt_count, version, created_at, updated_at, archived_at) VALUES "
+                        "(?, ?, 'desc', 'task', NULL, ?, 'p1', 1, ?, 'small', 'autonomous', "
+                        "'[\"done\"]', NULL, NULL, NULL, ?, 0, 1, ?, ?, NULL)",
+                        (wid, title, status, rank, now_z, now_z, now_z),
+                    )
+                c.execute(
+                    "INSERT INTO work_edges (edge_id, source_work_id, target_work_id, edge_type, created_at) "
+                    "VALUES ('e-1','w-blocker','w-blocked','blocks',?)",
+                    (now_z,),
+                )
+                c.execute(
+                    "INSERT INTO fleet_node_projects "
+                    "(node_id, environment_id, project_id, repo_key, observed_at, ttl_seconds, updated_at) "
+                    "VALUES ('node-a','env-a','bad proj id','github.com/org/repo',?,300,?)",
+                    (obs_iso, obs_iso),
+                )
+                c.commit()
+            finally:
+                c.close()
+
+            hubs, _states = launch_policy_pair(work, template, clock)
+            try:
+                # 1) Save policy with 2 quota windows and NO explicit reservation/telemetry TTLs
+                #    so default 300s TTLs are exercised.
+                doc = {
+                    "schema": "brigade.fleet_policy.v1",
+                    "defaults": {
+                        "roles": {"impl": "codex-main"},
+                        "data": {"allow_training": False},
+                    },
+                    "machines": {
+                        "mac-a": {
+                            "node_id": "node-a",
+                            "os": "macos",
+                            "concurrency": 2,
+                            "enabled": True,
+                            "t3_environment_id": "env-a",
+                        }
+                    },
+                    "seats": {
+                        "codex-main": {
+                            "provider": "openai",
+                            "model": "gpt-5",
+                            "effort": "high",
+                            "enabled": True,
+                            "concurrency": 2,
+                            "quota_pool": "pool-a",
+                            "eligible_machines": ["mac-a"],
+                            "bindings": {
+                                "t3_fleet": {
+                                    "instance_id": "inst-1",
+                                }
+                            },
+                        }
+                    },
+                    "consumers": {"t3-fleet": {"reload": "restart-required"}},
+                    "repositories": {
+                        "github.com/org/repo": {"eligible_machines": ["mac-a"]}
+                    },
+                    "routing": {
+                        "enabled": True,
+                        "workload_requirements": {
+                            "general": {"os": "macos"},
+                        },
+                        "quota_pools": {
+                            "pool-a": {
+                                "provider": "openai",
+                                "account_id": "acct-1",
+                                "collector_node": "node-a",
+                            }
+                        },
+                    },
+                }
+                sv_l, _ = self._compare(
+                    hubs,
+                    tokens,
+                    "POST",
+                    "/policy",
+                    "admin",
+                    {
+                        "action": "save",
+                        "expected_version": 1,
+                        "reason": "helium regressions",
+                        "document": doc,
+                    },
+                )
+                self.assertEqual(sv_l.status, 200, sv_l.body)
+
+                self._compare(
+                    hubs,
+                    tokens,
+                    "POST",
+                    "/policy",
+                    "node-a",
+                    {
+                        "action": "telemetry-observe",
+                        "node_id": "node-a",
+                        "observed_at": obs_iso,
+                        "status": "available",
+                        "load": 0.1,
+                        "credential_state": "ok",
+                        "usable_seats": ["codex-main"],
+                    },
+                )
+
+                # 2) work-next with open-blocker dependency edge: blocked item is skipped
+                #    with bucket "open-blockers" and unblocked item is returned.
+                wn_l, wn_r = self._compare(
+                    hubs,
+                    tokens,
+                    "POST",
+                    "/policy",
+                    "node-a",
+                    {"action": "work-next", "consumer": "t3-fleet", "workload": "general"},
+                )
+                self.assertEqual(wn_l.status, 200, wn_l.body)
+                wn_obj = json.loads(wn_l.body)
+                self.assertEqual(wn_obj["work_id"], "w-ready")
+                buckets = {item["work_id"]: item["bucket"] for item in wn_obj["considered"]}
+                self.assertEqual(buckets.get("w-blocked"), "open-blockers")
+                self.assertEqual(wn_l.body, wn_r.body)
+
+                # 3) Mixed quota-exhausted (5h current 99/100) + quota-unknown (7d status=unknown)
+                #    -> seat-quota-unknown takes precedence over seat-quota-exhausted.
+                self._compare(
+                    hubs,
+                    tokens,
+                    "POST",
+                    "/policy",
+                    "node-a",
+                    {
+                        "action": "quota-ingest",
+                        "collected_at": obs_iso,
+                        "observations": [
+                            {
+                                "observation_id": "q-mix-5h",
+                                "pool_id": "pool-a",
+                                "provider": "openai",
+                                "account_id": "acct-1",
+                                "source": "crossusage-probe",
+                                "collected_at": obs_iso,
+                                "expires_at": exp_iso,
+                                "status": "current",
+                                "windows": [
+                                    {
+                                        "window_id": "5h",
+                                        "label": "5h",
+                                        "used": 99,
+                                        "limit": 100,
+                                        "unit": "percent",
+                                    }
+                                ],
+                            },
+                            {
+                                "observation_id": "q-mix-7d",
+                                "pool_id": "pool-a",
+                                "provider": "openai",
+                                "account_id": "acct-1",
+                                "source": "crossusage-probe",
+                                "collected_at": obs_iso,
+                                "expires_at": exp_iso,
+                                "status": "unknown",
+                                "windows": [
+                                    {
+                                        "window_id": "7d",
+                                        "label": "7d",
+                                        "used": 10,
+                                        "limit": 100,
+                                        "unit": "percent",
+                                    }
+                                ],
+                            },
+                        ],
+                    },
+                )
+                norm_route = lambda d: {
+                    **d,
+                    "decision_id": "<dec>",
+                    "reservation_id": "<res>" if d.get("reservation_id") else None,
+                }
+                rt_mix_l, _ = self._compare(
+                    hubs,
+                    tokens,
+                    "POST",
+                    "/policy",
+                    "node-a",
+                    {
+                        "action": "route",
+                        "consumer": "t3-fleet",
+                        "session_id": "sess-h-1",
+                        "origin": "mac-a",
+                        "workload": "general",
+                        "repo_identity": "github.com/org/repo",
+                    },
+                    normalize=norm_route,
+                )
+                self.assertEqual(rt_mix_l.status, 200, rt_mix_l.body)
+                mix_obj = json.loads(rt_mix_l.body)
+                self.assertIsNone(mix_obj["selected"])
+                self.assertTrue(mix_obj["candidates"], mix_obj)
+                self.assertIn(
+                    "seat-quota-unknown",
+                    mix_obj["candidates"][0]["reason"],
+                )
+
+                # 4) Stale provider_time despite fresh collected_at -> seat-quota-unknown.
+                self._compare(
+                    hubs,
+                    tokens,
+                    "POST",
+                    "/policy",
+                    "node-a",
+                    {
+                        "action": "quota-ingest",
+                        "collected_at": obs_fresh,
+                        "observations": [
+                            {
+                                "observation_id": "q-stale-pt",
+                                "pool_id": "pool-a",
+                                "provider": "openai",
+                                "account_id": "acct-1",
+                                "source": "crossusage-probe",
+                                "collected_at": obs_fresh,
+                                "provider_time": pt_stale,
+                                "expires_at": exp_iso,
+                                "status": "current",
+                                "windows": [
+                                    {
+                                        "window_id": "5h",
+                                        "label": "5h",
+                                        "used": 10,
+                                        "limit": 100,
+                                        "unit": "percent",
+                                    },
+                                    {
+                                        "window_id": "7d",
+                                        "label": "7d",
+                                        "used": 10,
+                                        "limit": 100,
+                                        "unit": "percent",
+                                    },
+                                ],
+                            }
+                        ],
+                    },
+                )
+                rt_pt_l, _ = self._compare(
+                    hubs,
+                    tokens,
+                    "POST",
+                    "/policy",
+                    "node-a",
+                    {
+                        "action": "route",
+                        "consumer": "t3-fleet",
+                        "session_id": "sess-h-2",
+                        "origin": "mac-a",
+                        "workload": "general",
+                        "repo_identity": "github.com/org/repo",
+                    },
+                    normalize=norm_route,
+                )
+                self.assertEqual(rt_pt_l.status, 200, rt_pt_l.body)
+                pt_obj = json.loads(rt_pt_l.body)
+                self.assertIsNone(pt_obj["selected"])
+                self.assertTrue(pt_obj["candidates"], pt_obj)
+                self.assertIn(
+                    "seat-quota-unknown",
+                    pt_obj["candidates"][0]["reason"],
+                )
+
+                # 4b) Far-future collected_at (>60s ahead) -> seat-quota-unknown.
+                future_iso = datetime.fromtimestamp(START + 120, tz=timezone.utc).isoformat()
+                self._compare(
+                    hubs,
+                    tokens,
+                    "POST",
+                    "/policy",
+                    "node-a",
+                    {
+                        "action": "quota-ingest",
+                        "collected_at": future_iso,
+                        "observations": [
+                            {
+                                "observation_id": "q-future-1",
+                                "pool_id": "pool-a",
+                                "provider": "openai",
+                                "account_id": "acct-1",
+                                "source": "crossusage-probe",
+                                "collected_at": future_iso,
+                                "expires_at": exp_iso,
+                                "status": "current",
+                                "windows": [
+                                    {
+                                        "window_id": "5h",
+                                        "label": "5h",
+                                        "used": 10,
+                                        "limit": 100,
+                                        "unit": "percent",
+                                    },
+                                ],
+                            }
+                        ],
+                    },
+                )
+                rt_fut_l, _ = self._compare(
+                    hubs,
+                    tokens,
+                    "POST",
+                    "/policy",
+                    "node-a",
+                    {
+                        "action": "route",
+                        "consumer": "t3-fleet",
+                        "session_id": "sess-h-3",
+                        "origin": "mac-a",
+                        "workload": "general",
+                        "repo_identity": "github.com/org/repo",
+                    },
+                    normalize=norm_route,
+                )
+                self.assertEqual(rt_fut_l.status, 200, rt_fut_l.body)
+                fut_obj = json.loads(rt_fut_l.body)
+                self.assertIsNone(fut_obj["selected"])
+                self.assertIn("seat-quota-unknown", fut_obj["candidates"][0]["reason"])
+
+                # 5) Malformed fleet_node_projects row (whitespace in project_id) is rejected
+                #    instead of recommended.
+                pl_bad_l, pl_bad_r = self._compare(
+                    hubs,
+                    tokens,
+                    "POST",
+                    "/policy",
+                    "node-a",
+                    {
+                        "action": "place",
+                        "repo": "github.com/org/repo",
+                    },
+                )
+                self.assertEqual(pl_bad_l.status, 200, pl_bad_l.body)
+                self.assertEqual(json.loads(pl_bad_l.body)["status"], "none")
+                self.assertEqual(pl_bad_l.body, pl_bad_r.body)
+
+                # 6) Falsy primary aliases fall through to secondary aliases (repo, effort, revision).
+                prep_alias_l, prep_alias_r = self._compare(
+                    hubs,
+                    tokens,
+                    "POST",
+                    "/policy",
+                    "node-a",
+                    {
+                        "action": "prepare",
+                        "consumer": "t3-fleet",
+                        "session_id": "sess-alias-1",
+                        "origin": "mac-a",
+                        "repo_identity": "",
+                        "repo": "github.com/org/repo",
+                        "provider": "openai",
+                        "model": "gpt-5",
+                        "instance_id": "inst-1",
+                        "reasoning": "",
+                        "effort": "high",
+                    },
+                )
+                self.assertEqual(prep_alias_l.status, 200, prep_alias_l.body)
+                self.assertEqual(prep_alias_l.body, prep_alias_r.body)
+                prep_a = json.loads(prep_alias_l.body)
+                ack_alias_l, ack_alias_r = self._compare(
+                    hubs,
+                    tokens,
+                    "POST",
+                    "/policy",
+                    "node-a",
+                    {
+                        "action": "acknowledge",
+                        "consumer": "t3-fleet",
+                        "session_id": "sess-alias-1",
+                        "origin": "mac-a",
+                        "repo_identity": "",
+                        "repo": "github.com/org/repo",
+                        "version": 0,
+                        "revision": prep_a["version"],
+                        "digest": prep_a["digest"],
+                        "context_hash": prep_a["context_hash"],
+                    },
+                )
+                self.assertEqual(ack_alias_l.status, 200, ack_alias_l.body)
+                self.assertEqual(ack_alias_l.body, ack_alias_r.body)
+            finally:
+                for hub in hubs:
+                    hc.stop_hub(hub)
+
 
 if __name__ == "__main__":
     unittest.main()
