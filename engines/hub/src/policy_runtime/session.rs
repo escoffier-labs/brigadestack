@@ -1460,6 +1460,7 @@ pub fn handle_resolve_or_prepare(
 
     if source == "prepare" {
         let selected = select_seat(
+            tx,
             &current,
             &resolved,
             payload,
@@ -1554,7 +1555,9 @@ pub fn handle_resolve_or_prepare(
     ))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn select_seat(
+    tx: &dyn WriteTx,
     current: &CurrentPolicy,
     resolved: &PyValue,
     payload: &[(String, PyValue)],
@@ -1627,7 +1630,7 @@ fn select_seat(
         }
         sname
     } else {
-        let matches = matching_seats(
+        let mut matches = matching_seats(
             &current.document,
             Some(consumer),
             &provider,
@@ -1636,11 +1639,23 @@ fn select_seat(
             reasoning.as_deref(),
         );
         if matches.is_empty() {
-            return Err(ApiErr::new(
-                400,
-                "seat-unresolved",
-                "no configured seat binding matches the requested identity",
-            ));
+            let legacy_bootstrap = current
+                .document
+                .get("consumers")
+                .and_then(|c| c.get(consumer))
+                .and_then(|r| r.get("legacy_bootstrap"))
+                .and_then(PyValue::as_bool)
+                .unwrap_or(false);
+            if legacy_bootstrap {
+                matches = legacy_bootstrap_seats_tx(tx, &provider, &model, &instance_id);
+            }
+            if matches.is_empty() {
+                return Err(ApiErr::new(
+                    400,
+                    "seat-unresolved",
+                    "no configured seat binding matches the requested identity",
+                ));
+            }
         }
         if let Some(dec) = decision {
             if let Some(ref dseat) = dec.selected_seat.as_deref().filter(|s| !s.is_empty()) {
@@ -1735,6 +1750,33 @@ fn select_seat(
         fields.push(("launch_model".to_string(), PyValue::s(&model)));
     }
     Ok(PyValue::Object(fields))
+}
+
+fn legacy_bootstrap_seats_tx(
+    tx: &dyn WriteTx,
+    provider: &str,
+    model: &str,
+    instance_id: &str,
+) -> Vec<String> {
+    let Ok(rows) = tx.query(
+        "SELECT seat, provider, model, t3_instance_id FROM model_policy ORDER BY seat",
+        &[],
+    ) else {
+        return Vec::new();
+    };
+    let mut names = Vec::new();
+    for r in rows {
+        let Some(seat) = sql_text(&r[0]).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let prov = sql_text(&r[1]).unwrap_or_default();
+        let mod_ = sql_text(&r[2]).unwrap_or_default();
+        let inst = sql_text(&r[3]).unwrap_or_default();
+        if prov == provider && mod_ == model && inst == instance_id {
+            names.push(seat);
+        }
+    }
+    names
 }
 
 fn is_sha256_digest(s: &str) -> bool {
