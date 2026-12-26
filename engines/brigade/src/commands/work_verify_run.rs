@@ -1212,6 +1212,7 @@ fn execute_and_write_receipt(
 
     let mut effective_planned_display = planned_display.to_vec();
     let mut blood_run_json: Option<JsonValue> = None;
+    let mut blood_failure_rc: Option<i32> = None;
     let blood_only = effective_planned_display.is_empty();
     if let Some(policy) = active_blood_policy {
         let blood_started_sys = SystemTime::now();
@@ -1228,8 +1229,11 @@ fn execute_and_write_receipt(
             Ok(Some(report)) => {
                 let record = blood_receipt_command(&report);
                 let blood_rc = blood_report_rc(&report);
-                if blood_rc != 0 && (rc == 0 || blood_rc == 124) {
-                    rc = blood_rc;
+                if blood_rc != 0 {
+                    blood_failure_rc = Some(blood_rc);
+                    if rc == 0 || rc == BUSY_EXIT_CODE || blood_rc == 124 {
+                        rc = blood_rc;
+                    }
                 }
                 if blood_only {
                     if let Some(cmd_str) = record.get("command").and_then(JsonValue::as_str) {
@@ -1268,7 +1272,8 @@ fn execute_and_write_receipt(
                     effective_planned_display.push(blood_display.to_string());
                     command_records.push(record);
                 }
-                if rc == 0 {
+                blood_failure_rc = Some(2);
+                if rc == 0 || rc == BUSY_EXIT_CODE {
                     rc = 2;
                 }
                 blood_run_json = Some(json!({
@@ -1288,7 +1293,14 @@ fn execute_and_write_receipt(
         (Some(before), Some(after)) => Some(same_verification_tree(target, before, after)),
         _ => None,
     };
-    let (status, rc) = terminal_status(&command_records, effective_planned_display.len(), rc);
+    let (mut status, mut rc) =
+        terminal_status(&command_records, effective_planned_display.len(), rc);
+    if let Some(blood_rc) = blood_failure_rc {
+        status = "failed";
+        if rc == 0 || rc == BUSY_EXIT_CODE || blood_rc == 124 {
+            rc = blood_rc;
+        }
+    }
 
     let parsed_commands: Vec<ReceiptCommand> = command_records
         .iter()
