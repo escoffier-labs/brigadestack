@@ -2597,12 +2597,35 @@ class PolicyRuntimeActionsAndOwners(unittest.TestCase):
 
             # Seed work_items + work_edges (open-blocker dependency) and a malformed
             # fleet_node_projects row into the shared template DB before starting both hubs.
-            from brigade import fleet_node_projects, worklore_edges
+            from brigade import worklore_edges
 
             c = sqlite3.connect(template)
             try:
                 worklore_edges.ensure_schema(c)
-                fleet_node_projects.ensure_schema(c)
+                c.executescript(
+                    """
+                    CREATE TABLE IF NOT EXISTS fleet_node_projects (
+                        node_id TEXT NOT NULL,
+                        environment_id TEXT NOT NULL,
+                        project_id TEXT NOT NULL,
+                        repo_key TEXT NOT NULL,
+                        observed_at TEXT NOT NULL,
+                        ttl_seconds INTEGER NOT NULL,
+                        updated_at TEXT NOT NULL,
+                        bound INTEGER NOT NULL DEFAULT 0,
+                        PRIMARY KEY (node_id, project_id)
+                    );
+                    CREATE TABLE IF NOT EXISTS fleet_node_project_snapshots (
+                        node_id TEXT NOT NULL PRIMARY KEY,
+                        environment_id TEXT NOT NULL,
+                        observed_at TEXT NOT NULL,
+                        ttl_seconds INTEGER NOT NULL,
+                        updated_at TEXT NOT NULL
+                    );
+                    CREATE INDEX IF NOT EXISTS fleet_node_projects_repo
+                        ON fleet_node_projects (repo_key);
+                    """
+                )
                 for wid, title, status, rank in [
                     ("w-blocker", "Blocker", "open", 1),
                     ("w-blocked", "Blocked", "ready", 2),
