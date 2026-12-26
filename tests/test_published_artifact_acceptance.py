@@ -1858,3 +1858,18 @@ def test_cached_inventory_must_match_the_release_manifest(acceptance_module, tmp
             release_dir, version, runner=_signing_runner(OLD_REPOSITORY, calls), env={}
         )
     assert calls == []
+
+
+def test_cached_inventory_rejects_hub_assets_the_manifest_omits(acceptance_module, tmp_path, monkeypatch):
+    release_dir = _materialized_release(
+        acceptance_module,
+        tmp_path,
+        monkeypatch,
+        manifest_repository=OLD_REPOSITORY,
+        version="0.33.0",
+        mutate=lambda manifest: manifest["components"].pop("brigade-hub"),
+    )
+    with pytest.raises(acceptance_module.AcceptanceError, match="invalid cached release inventory"):
+        acceptance_module.smoke_verified_canonical_release(
+            release_dir, "0.33.0", runner=_signing_runner(OLD_REPOSITORY, []), env={}
+        )
