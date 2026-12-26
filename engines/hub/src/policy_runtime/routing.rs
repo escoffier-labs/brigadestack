@@ -1089,13 +1089,40 @@ pub fn evaluate_work_item_read<R: SqlRead>(
     let acceptance_json = sql_text(&r[6]).unwrap_or_default();
     let blocker = sql_text(&r[7]).unwrap_or_default();
 
-    let campaign_excluded = reader
-        .query_rows(
-            "SELECT member_excluded FROM worklore_campaigns WHERE work_id=? AND member_excluded != 0 LIMIT 1",
-            &[SqlValue::Text(work_id.to_string())],
-        )
-        .map(|rows| !rows.is_empty())
-        .unwrap_or(false);
+    let campaign_excluded = match reader.query_rows(
+        "SELECT c.work_id, m.repo FROM work_campaign_members m \
+         JOIN work_campaigns c ON c.campaign_key = m.campaign_key \
+         WHERE m.work_id = ? LIMIT 1",
+        &[SqlValue::Text(work_id.to_string())],
+    ) {
+        Ok(rows) if !rows.is_empty() => {
+            let camp_work_id = sql_text(&rows[0][0]).unwrap_or_default();
+            let member_repo = sql_text(&rows[0][1]).unwrap_or_default();
+            match reader.query_rows(
+                "SELECT detail_json FROM work_events \
+                 WHERE work_id = ? AND event_type = 'campaign-offered' \
+                 ORDER BY seq DESC LIMIT 1",
+                &[SqlValue::Text(camp_work_id)],
+            ) {
+                Ok(ev_rows) if !ev_rows.is_empty() => {
+                    let raw = sql_text(&ev_rows[0][0]).unwrap_or_default();
+                    match policy::parse_json(&raw)
+                        .ok()
+                        .and_then(|v| v.get("offer").cloned())
+                        .and_then(|o| o.get("exclusions").and_then(PyValue::as_array).cloned())
+                    {
+                        Some(exclusions) => exclusions.iter().any(|e| {
+                            e.as_str()
+                                .is_some_and(|s| s.eq_ignore_ascii_case(&member_repo))
+                        }),
+                        None => true,
+                    }
+                }
+                _ => false,
+            }
+        }
+        _ => false,
+    };
 
     if status != "ready" {
         return Ok((false, Some("work-held"), Some("not-ready".to_string())));
