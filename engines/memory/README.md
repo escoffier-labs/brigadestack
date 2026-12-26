@@ -111,9 +111,12 @@ Recall caps the query at 256 characters and the result at 5 matches.
   revisions. (`--include-archived` is ported via `search::search_with_archived`
   / `cards::discover_with_archived`.)
 - Memory care external surfaces: `memory care init --with-runbooks` (Python
-  runbook publisher), `memory care schedule` / `import`, and Python-only `tend`
+  runbook publisher), `memory care schedule` / `import`, Python-only `tend`
   stages (`hub`, `lifecycle`, `retire`, `inbox`, `instructions`, which report
-  explicit `"status": "skipped", "residual": true` in Rust).
+  explicit `"status": "skipped", "residual": true` in Rust), and automatic
+  `missing-reviewed` git/mtime repair in `plan-fixes` (intentionally blocked
+  fail-closed with `requires-current-evidence-review` in Rust; use `backfill`
+  for git/mtime review-date derivation).
 - The MCP server and the hook installers.
 - `handoff ingest`, `closeout`, `archive`, `migrate`, `doctor`, `rescue`,
   worktree sweeps and near-duplicate detection at ingest.

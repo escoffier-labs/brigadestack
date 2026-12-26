@@ -180,9 +180,10 @@ fn match_char_class(p: &[char], c: char) -> Option<(bool, usize)> {
     if negate {
         i += 1;
     }
+    let first = i;
     let mut matched = false;
     while i < p.len() {
-        if p[i] == ']' && i > 1 {
+        if p[i] == ']' && i > first {
             return Some((if negate { !matched } else { matched }, i + 1));
         }
         if i + 2 < p.len() && p[i + 1] == '-' && p[i + 2] != ']' {
@@ -209,6 +210,9 @@ pub fn card_paths(target: &Path, config: &MemoryCareConfig) -> Vec<(PathBuf, Str
     let target = resolve(target);
     let mut found: BTreeMap<PathBuf, String> = BTreeMap::new();
     for root_rel in &config.card_roots {
+        if crate::care::has_symlink_component(&target, root_rel) {
+            continue;
+        }
         let root_path = target.join(root_rel);
         if !root_path.exists() || is_symlink(&root_path) {
             continue;
@@ -400,9 +404,32 @@ fn tracked_evidence_ref_missing(target: &Path, ref_str: &str) -> Option<String> 
         return None;
     }
     if cleaned.starts_with("file:") || cleaned.starts_with("./") || cleaned.starts_with("memory/") {
-        let raw_path = cleaned.strip_prefix("file:").unwrap_or(cleaned);
-        let candidate = target.join(raw_path.trim_start_matches("./"));
-        if !candidate.exists() {
+        let raw_path = cleaned.strip_prefix("file:").unwrap_or(cleaned).trim();
+        let trimmed = raw_path.trim_start_matches("./");
+        if raw_path.starts_with('/')
+            || raw_path.starts_with('\\')
+            || trimmed.is_empty()
+            || Path::new(trimmed).is_absolute()
+            || Path::new(trimmed).components().any(|c| {
+                matches!(
+                    c,
+                    std::path::Component::ParentDir
+                        | std::path::Component::RootDir
+                        | std::path::Component::Prefix(_)
+                )
+            })
+            || crate::care::has_symlink_component(target, trimmed)
+        {
+            return Some(format!("missing evidence path: {cleaned}"));
+        }
+        let candidate = target.join(trimmed);
+        let Ok(resolved_target) = target.canonicalize() else {
+            return Some(format!("missing evidence path: {cleaned}"));
+        };
+        let Ok(resolved_candidate) = candidate.canonicalize() else {
+            return Some(format!("missing evidence path: {cleaned}"));
+        };
+        if !resolved_candidate.starts_with(&resolved_target) {
             return Some(format!("missing evidence path: {cleaned}"));
         }
     }
@@ -814,7 +841,7 @@ pub fn scan_payload(target: &Path, config: &MemoryCareConfig) -> (Value, String)
         let malformed_reviewed = has_malformed_review_date(&meta);
         let fresh_raw = frontmatter_str(&meta, &FRESHNESS_KEYS);
         let fresh_days = fresh_raw.and_then(parse_date);
-        let (derived_fresh, freshness_derivation) = if fresh_days.is_none() {
+        let (derived_fresh, freshness_derivation) = if fresh_raw.is_none() {
             derive_freshness(&meta, config, None, true)
         } else {
             (None, None)
@@ -1107,7 +1134,12 @@ pub fn scan_payload(target: &Path, config: &MemoryCareConfig) -> (Value, String)
     let collision_map: Map<String, Value> =
         collisions.into_iter().map(|(k, v)| (k, json!(v))).collect();
 
-    let past_due = past_due_freshness(&card_rows, today_days);
+    let writable_rows: Vec<Value> = card_rows
+        .iter()
+        .filter(|r| !r.get("read_only").and_then(Value::as_bool).unwrap_or(false))
+        .cloned()
+        .collect();
+    let past_due = past_due_freshness(&writable_rows, today_days);
     let payload = json!({
         "version": 1,
         "target": target.display().to_string(),

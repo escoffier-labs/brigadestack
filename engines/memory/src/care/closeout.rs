@@ -7,7 +7,6 @@ use crate::config::{CHECKS, MemoryCareConfig, config_or_default};
 use crate::fsio::{resolve, write_text_atomic};
 use crate::pytime::utc_now_iso_z;
 use serde_json::{Map, Value, json};
-use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -71,20 +70,29 @@ pub fn latest_closeout(target: &Path) -> Option<Value> {
     if !root.is_dir() {
         return None;
     }
-    let mut dirs: Vec<PathBuf> = fs::read_dir(&root)
-        .ok()?
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| p.is_dir())
-        .collect();
-    dirs.sort();
-    for dir in dirs.into_iter().rev() {
+    let mut receipts: Vec<(String, String, Value)> = Vec::new();
+    for entry in fs::read_dir(&root).ok()?.flatten() {
+        let dir = entry.path();
+        if !dir.is_dir() {
+            continue;
+        }
         let path = dir.join("closeout.json");
         if let Ok(Some(val)) = load_json_object(&path) {
-            return Some(val);
+            let created = val
+                .get("created_at")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let name = dir
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("")
+                .to_string();
+            receipts.push((created, name, val));
         }
     }
-    None
+    receipts.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    receipts.pop().map(|(_, _, val)| val)
 }
 
 /// Returns `(quiet_fingerprints, ignored_reason)`.
@@ -133,25 +141,11 @@ pub fn closeout_quiet_set(closeout: Option<&Value>) -> (HashSet<String>, Option<
     (HashSet::new(), None)
 }
 
-fn closeout_id(now_iso: &str, status: &str, fingerprints: &[String]) -> String {
-    let ts_part: String = now_iso
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric())
-        .collect();
-    let mut hasher = Sha256::new();
-    hasher.update(now_iso.as_bytes());
-    hasher.update(b":");
-    hasher.update(status.as_bytes());
-    for fp in fingerprints {
-        hasher.update(b":");
-        hasher.update(fp.as_bytes());
-    }
-    let hex: String = hasher
-        .finalize()
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
-    format!("closeout-{ts_part}-{}", &hex[..8])
+fn closeout_id(now_iso: &str, _status: &str, _fingerprints: &[String]) -> String {
+    format!(
+        "{}-memory-care-closeout",
+        now_iso.replace(':', "").replace('+', "Z")
+    )
 }
 
 pub fn closeout(
@@ -305,10 +299,24 @@ pub fn closeout(
     }
 
     if let Some(br) = block_reason {
-        return CloseoutResult {
-            exit_code: 2,
-            stdout: String::new(),
-            stderr: format!("error: {br}\n"),
+        let msg = format!("error: {br}");
+        return if json_output {
+            let blocked_payload = json!({
+                "status": "blocked",
+                "error": msg,
+                "candidate_count": candidate_count,
+            });
+            CloseoutResult {
+                exit_code: 1,
+                stdout: format!("{}\n", dumps_pretty(&blocked_payload)),
+                stderr: String::new(),
+            }
+        } else {
+            CloseoutResult {
+                exit_code: 1,
+                stdout: String::new(),
+                stderr: format!("{msg}\n"),
+            }
         };
     }
 
@@ -329,7 +337,22 @@ pub fn closeout(
         "safe_summary": safe_summary,
     });
 
+    let closeouts_rel = ".brigade/memory-care/closeouts";
     let dir = closeouts_root(&target).join(&cid);
+    let receipt_path = dir.join("closeout.json");
+    if crate::care::has_symlink_component(&target, closeouts_rel)
+        || crate::fsio::is_symlink(&dir)
+        || crate::fsio::is_symlink(&receipt_path)
+    {
+        return CloseoutResult {
+            exit_code: 1,
+            stdout: String::new(),
+            stderr: format!(
+                "error: refusing symlink in closeout receipt path: {}\n",
+                receipt_path.display()
+            ),
+        };
+    }
     if let Err(e) = fs::create_dir_all(&dir) {
         return CloseoutResult {
             exit_code: 1,
@@ -337,7 +360,6 @@ pub fn closeout(
             stderr: format!("error: {e}\n"),
         };
     }
-    let receipt_path = dir.join("closeout.json");
     if let Err(e) = write_text_atomic(&receipt_path, &format!("{}\n", dumps_pretty(&receipt))) {
         return CloseoutResult {
             exit_code: 1,

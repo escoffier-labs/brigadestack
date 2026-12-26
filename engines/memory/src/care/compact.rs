@@ -82,19 +82,33 @@ fn has_normalizable(text: &str) -> bool {
     })
 }
 
+fn normalize_target_name(raw: &str) -> String {
+    let without_frag = raw.split('#').next().unwrap_or("").trim();
+    without_frag
+        .strip_prefix("cards/")
+        .unwrap_or(without_frag)
+        .to_string()
+}
+
 fn resolve_card_target(memory_dir: &Path, target_name: &str) -> Result<PathBuf, ()> {
-    let trimmed = target_name.trim();
-    if trimmed.is_empty()
-        || trimmed.starts_with('/')
-        || trimmed.starts_with('\\')
-        || trimmed.starts_with("http://")
-        || trimmed.starts_with("https://")
-        || trimmed.contains("..")
+    if target_name.is_empty()
+        || target_name.trim() != target_name
+        || target_name.starts_with('/')
+        || target_name.starts_with('\\')
+        || target_name.starts_with("http://")
+        || target_name.starts_with("https://")
     {
         return Err(());
     }
-    let clean = trimmed.split('#').next().unwrap_or("").trim();
-    if clean.is_empty() {
+    let clean = target_name.strip_prefix("cards/").unwrap_or(target_name);
+    if clean.is_empty()
+        || clean.split('/').any(|seg| seg == "..")
+        || clean.contains('/')
+        || clean.contains('\\')
+    {
+        return Err(());
+    }
+    if crate::care::has_symlink_component(memory_dir, clean) {
         return Err(());
     }
     let candidate = memory_dir.join(clean);
@@ -137,27 +151,28 @@ fn shorten_hook(hook: &str, max_chars: usize) -> String {
 }
 
 fn flatten_marker(today: &str, flatten: &Flatten) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(flatten.title.as_bytes());
-    hasher.update(b"\n");
-    hasher.update(flatten.bullet_text.as_bytes());
-    hasher.update(b"\n");
-    hasher.update(flatten.detail_lines.join("\n").as_bytes());
-    let hex: String = hasher
-        .finalize()
+    let payload = [
+        flatten.target_name.as_str(),
+        flatten.title.as_str(),
+        flatten.bullet_text.trim(),
+        &flatten.detail_lines.join("\n"),
+    ]
+    .join("|");
+    let hex: String = Sha256::digest(payload.as_bytes())
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect();
-    format!("<!-- compact:flatten:{today}:{} -->", &hex[..12])
+    format!("<!-- compact:{today}:{} -->", &hex[..12])
 }
 
 fn tighten_marker(today: &str, tighten: &Tighten) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(tighten.title.as_bytes());
-    hasher.update(b"\n");
-    hasher.update(tighten.full_hook.as_bytes());
-    let hex: String = hasher
-        .finalize()
+    let payload = [
+        tighten.target_name.as_str(),
+        tighten.title.as_str(),
+        tighten.full_hook.trim(),
+    ]
+    .join("|");
+    let hex: String = Sha256::digest(payload.as_bytes())
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect();
@@ -216,7 +231,8 @@ fn plan_compaction(memory_dir: &Path, max_hook_chars: usize) -> CompactionPlan {
         let line = &lines[i];
         if let Some(caps) = re.captures(line) {
             let title = caps.get(2).map_or("", |m| m.as_str()).to_string();
-            let target_name = caps.get(3).map_or("", |m| m.as_str()).trim().to_string();
+            let raw_target = caps.get(3).map_or("", |m| m.as_str());
+            let target_name = normalize_target_name(raw_target);
             let rest = caps.get(4).map_or("", |m| m.as_str());
 
             // Collect indented continuation lines.
@@ -227,7 +243,7 @@ fn plan_compaction(memory_dir: &Path, max_hook_chars: usize) -> CompactionPlan {
                 let next = &lines[j];
                 if (next.starts_with("  ") || next.starts_with('\t')) && !next.trim().is_empty() {
                     detail_idxs.push(j);
-                    detail_lines.push(next.clone());
+                    detail_lines.push(next.trim().to_string());
                     j += 1;
                 } else {
                     break;
@@ -246,7 +262,7 @@ fn plan_compaction(memory_dir: &Path, max_hook_chars: usize) -> CompactionPlan {
                             flattens.push(Flatten {
                                 title,
                                 target_name,
-                                bullet_text: line.clone(),
+                                bullet_text: rest.to_string(),
                                 detail_line_idxs: detail_idxs,
                                 detail_lines,
                             });
@@ -492,6 +508,18 @@ pub fn run(
         };
     }
 
+    if is_symlink(&index_path) {
+        stderr.push_str(&format!(
+            "error: refusing symlinked MEMORY.md: {}\n",
+            index_path.display()
+        ));
+        return CompactResult {
+            exit_code: 2,
+            stdout,
+            stderr,
+        };
+    }
+
     let plan = plan_compaction(&cfg.memory_dir, max_hook_chars);
     let raw_bytes = fs::read(&index_path).unwrap_or_default();
     let index_text = String::from_utf8_lossy(&raw_bytes);
@@ -660,7 +688,7 @@ pub fn run(
                 let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
                 stderr.push_str(&format!("  - {name} ({st})\n"));
             }
-            stdout.push_str("  fix: review with `git diff`, commit/stash/discard, then retry\n");
+            stderr.push_str("  fix: review with `git diff`, commit/stash/discard, then retry\n");
             return CompactResult {
                 exit_code: 2,
                 stdout,
@@ -758,8 +786,17 @@ pub fn run(
     }
     let line_delta = plan.original_lines as isize - plan.projected_lines as isize;
     let byte_delta = plan.original_bytes as isize - plan.projected_bytes as isize;
+    let fmt_delta = |d: isize| {
+        if d >= 0 {
+            format!("-{d}")
+        } else {
+            format!("+{}", -d)
+        }
+    };
     body_lines.push(format!(
-        "- MEMORY.md (-{line_delta} lines, -{byte_delta} bytes)"
+        "- MEMORY.md ({} lines, {} bytes)",
+        fmt_delta(line_delta),
+        fmt_delta(byte_delta)
     ));
     let message = format!("{subject}\n\n{}", body_lines.join("\n"));
 

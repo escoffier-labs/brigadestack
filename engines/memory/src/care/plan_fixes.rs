@@ -11,13 +11,14 @@ use crate::care::scan::{is_read_only, path_matches, queue_path, scan_path};
 use crate::care::tend::load_tend_config;
 use crate::care::{dumps_pretty, has_symlink_component};
 use crate::config::{MemoryCareConfig, config_or_default};
-use crate::fsio::{is_symlink, resolve, write_text_atomic};
+use crate::fsio::{FileLock, is_symlink, resolve, write_text_atomic};
 use crate::pytime::utc_now_iso_z;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 pub const PLANABLE_METADATA_FIXES: [&str; 2] = ["missing-freshness", "missing-reviewed"];
 
@@ -164,6 +165,78 @@ fn card_within_roots(target: &Path, config: &MemoryCareConfig, rel: &str) -> boo
         && target.join(rel).is_file()
 }
 
+/// Check whether an operator previously undid a fix for `(rel, issue_type)` and the card
+/// is still at the bytes restored by that undo (matching Python `UndoneFixIndex`).
+fn is_undone_fix(target: &Path, rel: &str, issue_type: &str, current_bytes: &[u8]) -> bool {
+    let journal_rel = ".brigade/memory-care/fix-journal";
+    if has_symlink_component(target, journal_rel) {
+        return false;
+    }
+    let journal_dir = target.join(journal_rel);
+    let Ok(entries) = fs::read_dir(&journal_dir) else {
+        return false;
+    };
+    let expected_field = match issue_type {
+        "missing-freshness" => "fresh_until",
+        "missing-reviewed" => "last_reviewed",
+        _ => "",
+    };
+    for entry in entries.flatten() {
+        let dir = entry.path();
+        if !dir.is_dir() || is_symlink(&dir) {
+            continue;
+        }
+        let decision_path = dir.join("decision.json");
+        if is_symlink(&decision_path) {
+            continue;
+        }
+        let Ok(Some(doc)) = load_json_object(&decision_path) else {
+            continue;
+        };
+        let is_undone = doc
+            .get("status")
+            .and_then(Value::as_str)
+            .is_some_and(|s| s == "undone")
+            || doc
+                .get("undone_by")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty());
+        if !is_undone {
+            continue;
+        }
+        let doc_file = doc
+            .get("file")
+            .or_else(|| doc.get("card_file"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if doc_file != rel {
+            continue;
+        }
+        let matches_kind = doc
+            .get("issue_type")
+            .and_then(Value::as_str)
+            .is_some_and(|k| k == issue_type)
+            || (!expected_field.is_empty()
+                && doc
+                    .get("field")
+                    .and_then(Value::as_str)
+                    .is_some_and(|f| f == expected_field));
+        if !matches_kind {
+            continue;
+        }
+        let before_file = dir.join("before.md");
+        if is_symlink(&before_file) {
+            return true;
+        }
+        match fs::read(&before_file) {
+            Ok(restored) if restored == current_bytes => return true,
+            Err(_) => return true,
+            Ok(_) => {}
+        }
+    }
+    false
+}
+
 fn metadata_plan_blockers(
     target: &Path,
     config: &MemoryCareConfig,
@@ -177,8 +250,8 @@ fn metadata_plan_blockers(
     if !PLANABLE_METADATA_FIXES.contains(&issue_type) {
         return (None, vec!["not-auto-fixable".to_string()]);
     }
-    if is_read_only(config, rel) {
-        return (None, vec!["read-only-card".to_string()]);
+    if is_read_only(config, rel) || config.index_paths.iter().any(|p| p == rel) {
+        return (None, vec!["protected".to_string()]);
     }
     if !card_within_roots(target, config, rel) {
         return (None, vec!["outside-card-roots".to_string()]);
@@ -192,6 +265,9 @@ fn metadata_plan_blockers(
     };
     if raw_bytes.len() > config.max_card_bytes as usize {
         return (None, vec!["oversized-card".to_string()]);
+    }
+    if is_undone_fix(target, rel, issue_type, &raw_bytes) {
+        return (None, vec!["undone".to_string()]);
     }
     let Ok(text) = std::str::from_utf8(&raw_bytes) else {
         return (None, vec!["invalid-utf8".to_string()]);
@@ -216,11 +292,12 @@ fn metadata_plan_blockers(
             (None, vec!["requires-current-evidence-review".to_string()])
         }
         "missing-freshness" => {
-            if map_str(&meta, &FRESHNESS_KEYS)
-                .and_then(parse_date)
-                .is_some()
-            {
-                return (None, vec!["already-has-freshness".to_string()]);
+            if let Some(present) = map_str(&meta, &FRESHNESS_KEYS) {
+                return if parse_date(present).is_some() {
+                    (None, vec!["already-has-freshness".to_string()])
+                } else {
+                    (None, vec!["requires-operator-freshness-date".to_string()])
+                };
             }
             let (fresh, source) = derive_freshness_map(&meta, config, None, true);
             if let Some(blocker) = freshness_blocker(fresh.as_deref(), source) {
@@ -343,10 +420,57 @@ pub fn apply_fixes(target: &Path, config: &MemoryCareConfig, scan: &Value) -> Va
         });
     }
     let journal_dir: PathBuf = target.join(journal_rel);
-    let _ = fs::create_dir_all(&journal_dir);
+    if has_symlink_component(&target, journal_rel) {
+        return json!({
+            "target": target.display().to_string(),
+            "applied_count": 0,
+            "skipped_count": items.len(),
+            "blocked_count": plan.get("blocked_count").and_then(Value::as_u64).unwrap_or(0),
+            "block_reasons": plan.get("block_reasons").cloned().unwrap_or_else(|| json!([])),
+            "decision_ids": [],
+            "applied": [],
+            "skipped": items.iter().map(|it| json!({"file": it.get("file").and_then(Value::as_str).unwrap_or(""), "reason": "journal-symlink-refused"})).collect::<Vec<_>>(),
+            "journal_errors": ["refusing symlink in fix-journal directory"],
+            "generated_at": utc_now_iso_z(),
+        });
+    }
+    if let Err(e) = fs::create_dir_all(&journal_dir) {
+        return json!({
+            "target": target.display().to_string(),
+            "applied_count": 0,
+            "skipped_count": items.len(),
+            "blocked_count": plan.get("blocked_count").and_then(Value::as_u64).unwrap_or(0),
+            "block_reasons": plan.get("block_reasons").cloned().unwrap_or_else(|| json!([])),
+            "decision_ids": [],
+            "applied": [],
+            "skipped": items.iter().map(|it| json!({"file": it.get("file").and_then(Value::as_str).unwrap_or(""), "reason": "journal-create-failed"})).collect::<Vec<_>>(),
+            "journal_errors": [format!("failed to create fix-journal directory: {e}")],
+            "generated_at": utc_now_iso_z(),
+        });
+    }
+    let _journal_lock = match FileLock::acquire(&journal_dir.join(".lock"), Duration::from_secs(5))
+    {
+        Ok(lock) => lock,
+        Err(e) => {
+            return json!({
+                "target": target.display().to_string(),
+                "applied_count": 0,
+                "skipped_count": items.len(),
+                "blocked_count": plan.get("blocked_count").and_then(Value::as_u64).unwrap_or(0),
+                "block_reasons": plan.get("block_reasons").cloned().unwrap_or_else(|| json!([])),
+                "decision_ids": [],
+                "applied": [],
+                "skipped": items.iter().map(|it| json!({"file": it.get("file").and_then(Value::as_str).unwrap_or(""), "reason": "journal-lock-failed"})).collect::<Vec<_>>(),
+                "journal_errors": [format!("failed to acquire fix-journal lock: {e}")],
+                "generated_at": utc_now_iso_z(),
+            });
+        }
+    };
+    let mut journal_errors: Vec<String> = Vec::new();
 
     for item in items {
         let rel = item.get("file").and_then(Value::as_str).unwrap_or("");
+        let issue_type = item.get("issue_type").and_then(Value::as_str).unwrap_or("");
         let field = item.get("field").and_then(Value::as_str).unwrap_or("");
         let value = item.get("value").and_then(Value::as_str).unwrap_or("");
         let expected_sha = item
@@ -365,6 +489,10 @@ pub fn apply_fixes(target: &Path, config: &MemoryCareConfig, scan: &Value) -> Va
         let before_sha = sha256_hex(&raw_bytes);
         if before_sha != expected_sha {
             skipped.push(json!({"file": rel, "reason": "content-changed"}));
+            continue;
+        }
+        if is_undone_fix(&target, rel, issue_type, &raw_bytes) {
+            skipped.push(json!({"file": rel, "reason": "undone"}));
             continue;
         }
         let Ok(text) = std::str::from_utf8(&raw_bytes) else {
@@ -393,6 +521,7 @@ pub fn apply_fixes(target: &Path, config: &MemoryCareConfig, scan: &Value) -> Va
             "decision_id": decision_id,
             "status": "committed",
             "file": rel,
+            "issue_type": issue_type,
             "field": field,
             "value": value,
             "before_sha256": before_sha,
@@ -400,10 +529,14 @@ pub fn apply_fixes(target: &Path, config: &MemoryCareConfig, scan: &Value) -> Va
             "before_path": format!("{journal_rel}/{decision_id}/before.md"),
             "applied_at": format_iso_date(today_utc_days()),
         });
-        let _ = write_text_atomic(
+        if let Err(e) = write_text_atomic(
             &decision_dir.join("decision.json"),
             &format!("{}\n", dumps_pretty(&decision_record)),
-        );
+        ) {
+            journal_errors.push(format!(
+                "failed to write decision.json for {decision_id}: {e}"
+            ));
+        }
         decision_ids.push(decision_id.clone());
         applied.push(json!({
             "decision_id": decision_id,
@@ -416,7 +549,7 @@ pub fn apply_fixes(target: &Path, config: &MemoryCareConfig, scan: &Value) -> Va
         }));
     }
 
-    let result = json!({
+    let mut result = json!({
         "target": target.display().to_string(),
         "applied_count": applied.len(),
         "skipped_count": skipped.len(),
@@ -427,10 +560,17 @@ pub fn apply_fixes(target: &Path, config: &MemoryCareConfig, scan: &Value) -> Va
         "skipped": skipped,
         "generated_at": utc_now_iso_z(),
     });
-    let _ = write_text_atomic(
+    if let Err(e) = write_text_atomic(
         &journal_dir.join("latest.json"),
         &format!("{}\n", dumps_pretty(&result)),
-    );
+    ) {
+        journal_errors.push(format!("failed to write fix-journal latest.json: {e}"));
+    }
+    if !journal_errors.is_empty() {
+        if let Some(obj) = result.as_object_mut() {
+            obj.insert("journal_errors".into(), json!(journal_errors));
+        }
+    }
     result
 }
 
@@ -458,7 +598,7 @@ pub fn plan_fixes(target: &Path, json_output: bool, apply: bool) -> PlanFixesRes
         Ok(Some(v)) => v,
         Ok(None) => {
             return PlanFixesResult {
-                exit_code: 1,
+                exit_code: 2,
                 stdout: String::new(),
                 stderr: format!(
                     "error: scan output not found at {}; run `brigade memory care scan` first\n",
@@ -468,7 +608,7 @@ pub fn plan_fixes(target: &Path, json_output: bool, apply: bool) -> PlanFixesRes
         }
         Err(e) => {
             return PlanFixesResult {
-                exit_code: 1,
+                exit_code: 2,
                 stdout: String::new(),
                 stderr: format!("error: invalid scan output at {}: {e}\n", sp.display()),
             };
@@ -477,6 +617,24 @@ pub fn plan_fixes(target: &Path, json_output: bool, apply: bool) -> PlanFixesRes
 
     if apply {
         let applied = apply_fixes(&target, &config, &scan_val);
+        let has_journal_errors = applied
+            .get("journal_errors")
+            .and_then(Value::as_array)
+            .is_some_and(|a| !a.is_empty());
+        let stderr = if has_journal_errors {
+            applied
+                .get("journal_errors")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(|s| format!("error: {s}\n"))
+                        .collect::<String>()
+                })
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
         let stdout = if json_output {
             format!("{}\n", dumps_pretty(&applied))
         } else {
@@ -497,9 +655,9 @@ pub fn plan_fixes(target: &Path, json_output: bool, apply: bool) -> PlanFixesRes
             )
         };
         return PlanFixesResult {
-            exit_code: 0,
+            exit_code: if has_journal_errors { 1 } else { 0 },
             stdout,
-            stderr: String::new(),
+            stderr,
         };
     }
 

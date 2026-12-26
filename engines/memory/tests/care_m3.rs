@@ -127,13 +127,20 @@ fn closeout_fail_closed_and_defer_quiets_queue() {
     let scan_res = scan::scan(&target, true);
     assert_eq!(scan_res.exit_code, 0);
 
-    // Reviewed closeout refuses when unresolved candidates exist.
+    // Reviewed closeout refuses with exit 1 when unresolved candidates exist.
     let refused = closeout::closeout(&target, "", false, false, false);
-    assert_eq!(refused.exit_code, 2);
+    assert_eq!(refused.exit_code, 1);
 
-    // Deferred closeout refuses blank reason.
+    // Blocked --json closeout emits structured JSON status="blocked" and exit 1.
+    let refused_json_res = closeout::closeout(&target, "", false, false, true);
+    assert_eq!(refused_json_res.exit_code, 1);
+    let refused_json: Value = serde_json::from_str(&refused_json_res.stdout).unwrap();
+    assert_eq!(refused_json["status"], "blocked");
+    assert!(refused_json["candidate_count"].as_u64().unwrap() >= 1);
+
+    // Deferred closeout refuses blank reason with exit 1.
     let blank_defer = closeout::closeout(&target, "   ", true, false, false);
-    assert_eq!(blank_defer.exit_code, 2);
+    assert_eq!(blank_defer.exit_code, 1);
 
     // Dry-run always exits 0 and reports would_block.
     let dry = closeout::closeout(&target, "", false, true, true);
@@ -172,11 +179,11 @@ fn backfill_mints_stable_id_and_fingerprint() {
     assert_eq!(applied.exit_code, 0);
     let applied_json: Value = serde_json::from_str(&applied.stdout).unwrap();
     assert_eq!(applied_json["updated_count"], 1);
-    assert!(
-        target
-            .join(".brigade/memory-care/backfill/identity-mapping.json")
-            .is_file()
-    );
+    let receipt_path = applied_json["identity_mapping_path"]
+        .as_str()
+        .expect("receipt path");
+    assert!(receipt_path.contains(".brigade/memory-care/backfills/"));
+    assert!(std::path::Path::new(receipt_path).is_file());
 
     let text = fs::read_to_string(target.join("memory/cards/topic.md")).unwrap();
     assert!(text.contains("id: card-"));
@@ -220,7 +227,8 @@ fn compact_flattens_and_refuses_missing_target() {
     assert!(!index.contains("detail line one"));
     assert!(!index.contains('\u{2014}'));
     let topic = fs::read_to_string(mem_dir.join("topic.md")).unwrap();
-    assert!(topic.contains("compact:flatten:"));
+    assert!(topic.contains("<!-- compact:"));
+    assert!(!topic.contains("compact:flatten:"));
     assert!(topic.contains("detail line one"));
 
     // Missing target refuses with exit 2.
@@ -286,4 +294,233 @@ fn anchor_dry_run_apply_idempotent_and_skips() {
     assert_eq!(unsafe_pat.exit_code, 2);
 
     let _ = fs::remove_dir_all(&target);
+}
+
+#[test]
+fn anchor_matches_python_golden_vectors_and_safety_rules() {
+    // Finding 1: exact byte-for-byte match against Python `memory_proposal_v2_ops.anchor_text`.
+    let card = "---\ntitle: Golden Card\n---\n\nFirst claim line.\n\n- Bullet claim.\n";
+    let (anchored, added) = anchor::anchor_text(card, "memory/cards/golden.md").unwrap();
+    assert_eq!(added, 2);
+    assert_eq!(
+        anchored,
+        "---\ntitle: Golden Card\nclaim_anchor_ids: [\"c-276b3b\", \"c-6176c0\"]\n---\n\nFirst claim line. ^c-276b3b\n\n- Bullet claim. ^c-6176c0\n"
+    );
+
+    // Finding 2: fail-closed `is_withheld` parity with `memory_hub_sync.withheld`.
+    assert!(anchor::is_withheld("---\nvisibility: \"\"\n---\n\nBody.\n"));
+    assert!(anchor::is_withheld(
+        "---\nvisibility: restricted\n---\n\nBody.\n"
+    ));
+    assert!(anchor::is_withheld(
+        "---\n\"visibility\": private\n---\n\nBody.\n"
+    ));
+    assert!(anchor::is_withheld(
+        "---\nvisibility: private\nvisibility: public\n---\n\nBody.\n"
+    ));
+    assert!(anchor::is_withheld(
+        "\n---\nvisibility: public\n---\n\nBody.\n"
+    ));
+    assert!(anchor::is_withheld(
+        "---\nvisibility: public\nBody without closing fence.\n"
+    ));
+    assert!(!anchor::is_withheld(
+        "---\nvisibility: public\n---\n\nBody.\n"
+    ));
+    assert!(!anchor::is_withheld("---\ntitle: Plain\n---\n\nBody.\n"));
+
+    // Findings 3 & 9: unclosed frontmatter, YAML block-list claim_anchor_ids, opaque markdown.
+    assert_eq!(
+        anchor::anchor_text("---\ntitle: Unclosed\nBody line.\n", "memory/cards/u.md"),
+        Err("unsupported-frontmatter")
+    );
+    assert_eq!(
+        anchor::anchor_text(
+            "---\nclaim_anchor_ids:\n  - c-123456\n---\n\nClaim.\n",
+            "memory/cards/b.md"
+        ),
+        Err("unsupported-frontmatter")
+    );
+    assert_eq!(
+        anchor::anchor_text(
+            "---\ntitle: Opaque\n---\n\npreviously old claim\n\n<pre>\nnot a claim\n</pre>\n\nSetext Heading\n==============\n\n    indented code\n\ncol1 | col2\n--- | ---\na | b\n",
+            "memory/cards/o.md"
+        ),
+        Err("opaque")
+    );
+
+    // Finding 4: MAX_CARD_BYTES = 256 KiB and post-anchor size limit check.
+    assert_eq!(anchor::MAX_CARD_BYTES, 256 * 1024);
+    let target = temp_dir("anchor-limit");
+    fs::create_dir_all(target.join("memory/cards")).unwrap();
+    let pad = "a".repeat(anchor::MAX_CARD_BYTES - 10);
+    fs::write(target.join("memory/cards/near_max.md"), format!("{pad}\n")).unwrap();
+    let res = anchor::run(&target, false, &[], None, true);
+    let j: Value = serde_json::from_str(&res.stdout).unwrap();
+    assert_eq!(j["files_skipped"]["too-large"], 1);
+    let _ = fs::remove_dir_all(&target);
+}
+
+#[test]
+fn compact_matches_python_markers_cards_prefix_and_fragments() {
+    let target = temp_dir("compact-parity");
+    let mem_dir = target.join("memory");
+    fs::create_dir_all(&mem_dir).unwrap();
+    fs::write(mem_dir.join("topic-a.md"), "# Topic A\n").unwrap();
+    fs::write(mem_dir.join("topic-b.md"), "# Topic B\n").unwrap();
+    fs::write(
+        mem_dir.join("MEMORY.md"),
+        "# Index\n\n- [Topic A](cards/topic-a.md#sec) short summary\n  detail one\n  detail two\n- [Topic B](topic-b.md) This is a very long hook text that exceeds the limit\n",
+    )
+    .unwrap();
+
+    let cfg = PathConfig {
+        memory_dir: mem_dir.clone(),
+        handoffs_dir: target.join("handoffs"),
+        max_lines: 180,
+        max_bytes: 24_000,
+    };
+
+    let applied = compact::run(&cfg, true, false, None, 40);
+    assert_eq!(applied.exit_code, 0, "stderr: {}", applied.stderr);
+    let topic_a = fs::read_to_string(mem_dir.join("topic-a.md")).unwrap();
+    let topic_b = fs::read_to_string(mem_dir.join("topic-b.md")).unwrap();
+    // Golden SHA-256 prefixes from Python `memory_doctor.compact` (date-independent hash check).
+    assert!(topic_a.contains(":5421e6e7ead8 -->"), "topic_a={topic_a}");
+    assert!(topic_b.contains(":3040dac7861f -->"), "topic_b={topic_b}");
+    let _ = fs::remove_dir_all(&target);
+}
+
+#[test]
+fn backfill_refuses_collisions_and_falls_back_to_mtime() {
+    let target = temp_dir("backfill-collision");
+    fs::create_dir_all(target.join("memory/cards")).unwrap();
+    // Two cards claiming the same explicit id -> collision refuses --apply with exit 2.
+    let dup = "---\nid: card-11111111-1111-4111-8111-111111111111\ntitle: Dup\n---\n\nBody.\n";
+    fs::write(target.join("memory/cards/one.md"), dup).unwrap();
+    fs::write(target.join("memory/cards/two.md"), dup).unwrap();
+
+    let refused = backfill::backfill(&target, true, true);
+    assert_eq!(refused.exit_code, 2);
+    let j: Value = serde_json::from_str(&refused.stdout).unwrap();
+    assert_eq!(j["written_count"], 0);
+    assert_eq!(
+        fs::read_to_string(target.join("memory/cards/one.md")).unwrap(),
+        dup
+    );
+
+    // Outside git, single card falls back to file mtime for last_reviewed.
+    fs::remove_file(target.join("memory/cards/two.md")).unwrap();
+    let res = backfill::backfill(&target, true, true);
+    assert_eq!(res.exit_code, 0);
+    let updated = fs::read_to_string(target.join("memory/cards/one.md")).unwrap();
+    assert!(updated.contains("last_reviewed: "));
+    assert!(updated.contains("fresh_until: "));
+    let _ = fs::remove_dir_all(&target);
+}
+
+#[test]
+fn plan_fixes_blocks_operator_freshness_index_and_undone_and_missing_scan_exit2() {
+    let target = temp_dir("plan-fixes-safety");
+    fs::create_dir_all(target.join("memory/cards")).unwrap();
+    // Missing scan-latest.json exits 2.
+    let missing = plan_fixes::plan_fixes(&target, true, false);
+    assert_eq!(missing.exit_code, 2);
+
+    // Card with operator text `fresh_until: never` blocks with `requires-operator-freshness-date`.
+    fs::write(
+        target.join("memory/cards/never.md"),
+        "---\ntitle: Never\nlast_reviewed: 2026-12-01\nfresh_until: never\nconfidence: high\nevidence: [\"ref:1\"]\n---\n\nBody.\n",
+    )
+    .unwrap();
+    // Card that would normally be fixable, plus an undone fix-journal record.
+    let undone_bytes = "---\ntitle: Undone\nlast_reviewed: 2026-12-01\nconfidence: high\nevidence: [\"ref:1\"]\n---\n\nBody.\n";
+    fs::write(target.join("memory/cards/undone.md"), undone_bytes).unwrap();
+    let jdir = target.join(".brigade/memory-care/fix-journal/fix-deadbeef0001");
+    fs::create_dir_all(&jdir).unwrap();
+    fs::write(jdir.join("before.md"), undone_bytes).unwrap();
+    fs::write(
+        jdir.join("decision.json"),
+        "{\"decision_id\":\"fix-deadbeef0001\",\"status\":\"undone\",\"file\":\"memory/cards/undone.md\",\"issue_type\":\"missing-freshness\",\"field\":\"fresh_until\"}\n",
+    )
+    .unwrap();
+
+    let sc = scan::scan(&target, true);
+    assert_eq!(sc.exit_code, 0);
+    let plan = plan_fixes::plan_fixes(&target, true, false);
+    assert_eq!(plan.exit_code, 0);
+    let pj: Value = serde_json::from_str(&plan.stdout).unwrap();
+    assert_eq!(pj["plan_count"], 0);
+    let reasons: Vec<&str> = pj["block_reasons"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(reasons.contains(&"requires-operator-freshness-date"));
+    assert!(reasons.contains(&"undone"));
+
+    let _ = fs::remove_dir_all(&target);
+}
+
+#[test]
+fn closeout_cross_runtime_ordering_and_scan_confinement_and_glob() {
+    let target = temp_dir("closeout-scan-parity");
+    fs::create_dir_all(target.join("memory/cards")).unwrap();
+
+    // Cross-runtime closeout ordering: newer Python timestamp-leading dir wins over older Rust legacy dir.
+    let old_rust = target.join(".brigade/memory-care/closeouts/closeout-20260101T000000Z-abcdef01");
+    let new_py =
+        target.join(".brigade/memory-care/closeouts/2026-12-20T000000Z-memory-care-closeout");
+    fs::create_dir_all(&old_rust).unwrap();
+    fs::create_dir_all(&new_py).unwrap();
+    fs::write(
+        old_rust.join("closeout.json"),
+        "{\"closeout_id\":\"closeout-20260101T000000Z-abcdef01\",\"created_at\":\"2026-01-01T00:00:00Z\",\"status\":\"reviewed\"}\n",
+    )
+    .unwrap();
+    fs::write(
+        new_py.join("closeout.json"),
+        "{\"closeout_id\":\"2026-12-20T000000Z-memory-care-closeout\",\"created_at\":\"2026-12-20T00:00:00Z\",\"status\":\"deferred\",\"reason\":\"ok\"}\n",
+    )
+    .unwrap();
+    let latest = closeout::latest_closeout(&target).expect("latest closeout");
+    assert_eq!(latest["created_at"], "2026-12-20T00:00:00Z");
+
+    // Finding 13: unconfined `file:/etc/passwd` evidence ref is rejected as missing (does not probe host).
+    fs::write(
+        target.join("memory/cards/escape_ev.md"),
+        "---\ntitle: Escape\nlast_reviewed: 2026-12-01\nfresh_until: 2099-01-01\nconfidence: high\nevidence: [\"file:/etc/passwd\"]\n---\n\nBody.\n",
+    )
+    .unwrap();
+    let sc = scan::scan(&target, true);
+    let sj: Value = serde_json::from_str(&sc.stdout).unwrap();
+    let has_missing_ev = sj["issues"].as_array().unwrap().iter().any(|i| {
+        i["issue_type"] == "missing-evidence-ref" && i["file"] == "memory/cards/escape_ev.md"
+    });
+    assert!(has_missing_ev);
+
+    // Finding 15: negated char class `[!]]` treats leading `]` as literal member.
+    assert!(!scan::glob_match("[!]]", "]"));
+    assert!(scan::glob_match("[!]]", "a"));
+
+    let _ = fs::remove_dir_all(&target);
+}
+
+#[cfg(unix)]
+#[test]
+fn init_refuses_symlinked_gitignore_and_config() {
+    use std::os::unix::fs::symlink;
+    let target = temp_dir("init-symlink");
+    let outside = temp_dir("init-outside");
+    let victim = outside.join("victim.txt");
+    fs::write(&victim, "keep\n").unwrap();
+    symlink(&victim, target.join(".gitignore")).unwrap();
+
+    let res = init::init(&target, false, true, false);
+    assert_eq!(res.exit_code, 1);
+    assert_eq!(fs::read_to_string(&victim).unwrap(), "keep\n");
+
+    let _ = fs::remove_dir_all(&target);
+    let _ = fs::remove_dir_all(&outside);
 }

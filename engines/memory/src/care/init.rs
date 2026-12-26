@@ -200,18 +200,24 @@ fn replace_managed_gitignore_blocks(existing: &str, block: &str) -> (String, boo
 fn apply_gitignore(target: &Path) -> std::io::Result<()> {
     let block = build_default_gitignore_block();
     let gi = target.join(".gitignore");
+    if crate::fsio::is_symlink(&gi) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "refusing to write symlinked .gitignore",
+        ));
+    }
     if !gi.exists() {
-        fs::write(&gi, &block)?;
+        write_text_atomic(&gi, &block)?;
         return Ok(());
     }
     let existing = fs::read_to_string(&gi)?;
     let (new_text, replaced) = replace_managed_gitignore_blocks(&existing, &block);
     if replaced {
-        fs::write(&gi, new_text)?;
+        write_text_atomic(&gi, &new_text)?;
         return Ok(());
     }
     let sep = if existing.ends_with('\n') { "" } else { "\n" };
-    fs::write(&gi, format!("{existing}{sep}\n{block}"))?;
+    write_text_atomic(&gi, &format!("{existing}{sep}\n{block}"))?;
     Ok(())
 }
 
@@ -225,12 +231,22 @@ pub fn init(target: &Path, force: bool, update_gitignore: bool, with_runbooks: b
         };
     }
     let path: PathBuf = target.join(CONFIG_REL_PATH);
-    if path.exists() && !force {
+    if (path.exists() || crate::fsio::is_symlink(&path)) && !force {
         return InitResult {
             exit_code: 1,
             stdout: String::new(),
             stderr: format!(
                 "error: memory-care config already exists: {}\n",
+                path.display()
+            ),
+        };
+    }
+    if crate::care::has_symlink_component(&target, CONFIG_REL_PATH) {
+        return InitResult {
+            exit_code: 1,
+            stdout: String::new(),
+            stderr: format!(
+                "error: refusing symlink in memory-care config path: {}\n",
                 path.display()
             ),
         };
