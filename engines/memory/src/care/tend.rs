@@ -252,12 +252,15 @@ pub fn tend(target: &Path, stages: &[String], dry_run: bool, json_output: bool) 
     });
 
     if !dry_run {
-        let state_dir = target.join(".brigade/memory-care/tend");
-        let _ = fs::create_dir_all(&state_dir);
-        let _ = write_text_atomic(
-            &state_dir.join("latest.json"),
-            &format!("{}\n", dumps_pretty(&payload)),
-        );
+        let state_rel = ".brigade/memory-care/tend";
+        let state_dir = target.join(state_rel);
+        let latest_path = state_dir.join("latest.json");
+        if !crate::care::has_symlink_component(&target, state_rel)
+            && !crate::fsio::is_symlink(&latest_path)
+        {
+            let _ = fs::create_dir_all(&state_dir);
+            let _ = write_text_atomic(&latest_path, &format!("{}\n", dumps_pretty(&payload)));
+        }
     }
 
     let stdout = if json_output {
