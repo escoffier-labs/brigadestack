@@ -957,32 +957,33 @@ enum RunLockVerdict {
     Invalid,
 }
 
-fn pid_is_active(pid: u64) -> bool {
+fn pid_is_active(pid: u64) -> Option<bool> {
     if pid == 0 {
-        return false;
+        return Some(false);
     }
     #[cfg(target_os = "linux")]
     {
-        Path::new("/proc").join(pid.to_string()).exists()
+        Some(Path::new("/proc").join(pid.to_string()).exists())
     }
     #[cfg(all(unix, not(target_os = "linux")))]
     {
-        ProcessCommand::new("kill")
-            .args(["-0", &pid.to_string()])
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(true)
+        Some(
+            ProcessCommand::new("kill")
+                .args(["-0", &pid.to_string()])
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(true),
+        )
     }
     #[cfg(not(unix))]
     {
         let _ = pid;
-        false
+        None
     }
 }
 
-fn inspect_run_lock(workspace: &Path) -> RunLockVerdict {
-    let lock_path = workspace.join(".brigade").join("run.lock");
-    let meta = match std::fs::symlink_metadata(&lock_path) {
+fn inspect_single_run_lock(lock_path: &Path) -> RunLockVerdict {
+    let meta = match std::fs::symlink_metadata(lock_path) {
         Ok(m) => m,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return RunLockVerdict::Absent,
         Err(_) => return RunLockVerdict::Invalid,
@@ -993,7 +994,7 @@ fn inspect_run_lock(workspace: &Path) -> RunLockVerdict {
     let owner_path = if meta.is_dir() {
         lock_path.join("owner.json")
     } else if meta.is_file() {
-        lock_path
+        lock_path.to_path_buf()
     } else {
         return RunLockVerdict::Invalid;
     };
@@ -1008,10 +1009,31 @@ fn inspect_run_lock(workspace: &Path) -> RunLockVerdict {
     let Some(pid) = owner.get("pid").and_then(Value::as_u64) else {
         return RunLockVerdict::Invalid;
     };
-    if pid_is_active(pid) {
-        RunLockVerdict::Live
-    } else {
+    match pid_is_active(pid) {
+        Some(true) => RunLockVerdict::Live,
+        Some(false) => RunLockVerdict::Dead,
+        None => RunLockVerdict::Invalid,
+    }
+}
+
+fn inspect_run_lock(workspace: &Path) -> RunLockVerdict {
+    let mut candidates = vec![workspace.join(".brigade").join("run.lock")];
+    if let (Some(parent), Some(name)) = (workspace.parent(), workspace.file_name()) {
+        candidates.push(parent.join(".run-locks").join(name).join("run.lock"));
+    }
+    let mut saw_dead = false;
+    for path in candidates {
+        match inspect_single_run_lock(&path) {
+            RunLockVerdict::Live => return RunLockVerdict::Live,
+            RunLockVerdict::Invalid => return RunLockVerdict::Invalid,
+            RunLockVerdict::Dead => saw_dead = true,
+            RunLockVerdict::Absent => {}
+        }
+    }
+    if saw_dead {
         RunLockVerdict::Dead
+    } else {
+        RunLockVerdict::Absent
     }
 }
 
