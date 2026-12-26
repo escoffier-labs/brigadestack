@@ -855,25 +855,26 @@ fn skill_bundle_fingerprint(skill_dir: &Path) -> Option<String> {
     if files.is_empty() {
         return None;
     }
-    let mut rel_files: Vec<(String, PathBuf)> = files
+    let mut rel_files: Vec<(Vec<String>, String, PathBuf)> = files
         .into_iter()
         .filter_map(|p| {
             let rel = p.strip_prefix(skill_dir).ok()?;
-            let rel_posix = rel
+            let parts: Vec<String> = rel
                 .components()
                 .map(|c| c.as_os_str().to_string_lossy().into_owned())
-                .collect::<Vec<_>>()
-                .join("/");
-            Some((rel_posix, p))
+                .collect();
+            let rel_posix = parts.join("/");
+            Some((parts, rel_posix, p))
         })
         .collect();
+    // Sort by path-component tuple to match Python's `sorted(Path.rglob("*"))`.
     rel_files.sort_by(|a, b| a.0.cmp(&b.0));
-    if rel_files.len() == 1 && rel_files[0].0 == "SKILL.md" {
-        let bytes = fs::read(&rel_files[0].1).ok()?;
+    if rel_files.len() == 1 && rel_files[0].1 == "SKILL.md" {
+        let bytes = fs::read(&rel_files[0].2).ok()?;
         return Some(sha256_hex(&bytes));
     }
     let mut buf = Vec::new();
-    for (rel_posix, path) in rel_files {
+    for (_, rel_posix, path) in rel_files {
         let bytes = fs::read(&path).ok()?;
         let file_hex = sha256_hex(&bytes);
         buf.extend_from_slice(rel_posix.as_bytes());
