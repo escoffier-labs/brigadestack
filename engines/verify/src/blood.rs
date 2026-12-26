@@ -3055,12 +3055,12 @@ fn parse_policy_ownership_rules(raw: &Value) -> Result<Vec<OwnershipRule>> {
                     "{BLOOD_POLICY_PATH}: ownership[{idx}].nodeid_prefixes[{pidx}] must be a non-empty string without control characters"
                 );
             }
-            let (file_part, rest) = split_blood_nodeid(trimmed);
+            let (file_part, _) = split_blood_nodeid(trimmed);
             validate_policy_repo_prefix(
                 &format!("ownership[{idx}].nodeid_prefixes[{pidx}]"),
                 &file_part,
             )?;
-            if rest.is_some() || file_part.ends_with(".blood") {
+            if trimmed.contains("::") || file_part.ends_with(".blood") {
                 validate_blood_target(&file_part).with_context(|| {
                     format!("{BLOOD_POLICY_PATH}: invalid ownership[{idx}].nodeid_prefixes[{pidx}]")
                 })?;
