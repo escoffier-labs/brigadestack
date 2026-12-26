@@ -899,9 +899,9 @@ impl FindingsCommand {
                     409,
                 ));
             }
-            if !self.admin
-                && !eligible.contains(&self.caller)
-                && !(holder.as_deref() == Some(self.caller.as_str()) && live)
+            if !(self.admin
+                || eligible.contains(&self.caller)
+                || (holder.as_deref() == Some(self.caller.as_str()) && live))
             {
                 return Err(FindingError::new(
                     "finding owner required",

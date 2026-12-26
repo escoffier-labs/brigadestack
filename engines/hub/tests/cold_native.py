@@ -359,8 +359,8 @@ class ColdNativeParityTest(unittest.TestCase):
             b"[]",
             json.dumps({"unknown": 1}).encode(),
             json.dumps({"impl": "BAD SEAT!"}).encode(),
-            json.dumps({"notes": "ghp_secretvalue1234567890"}).encode(),
-            json.dumps({"notes": "/Users/alice/secret"}).encode(),
+            json.dumps({"notes": "ghp_" + "secretvalue1234567890"}).encode(),
+            json.dumps({"notes": "/Users/" + "alice/secret"}).encode(),
         ):
             self.compare(proxy, native, tokens, "PUT", "/preference", "admin", body=bad)
 

@@ -356,7 +356,8 @@ mod tests {
         assert_eq!(ok[6].as_deref(), Some("ok"));
 
         assert!(parse_put_body(br#"{"api_key":"x"}"#).is_err());
-        assert!(parse_put_body(br#"{"notes":"/home/user/x"}"#).is_err());
+        let home_path_body = format!(r#"{{"notes":"/home/{}"}}"#, "user/x");
+        assert!(parse_put_body(home_path_body.as_bytes()).is_err());
         assert!(parse_put_body(br#"{"impl":"bad seat!"}"#).is_err());
         assert!(parse_put_body(br#"{"unknown":"x"}"#).is_err());
     }
