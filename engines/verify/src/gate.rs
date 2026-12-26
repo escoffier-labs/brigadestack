@@ -2313,12 +2313,19 @@ pub fn execute_gate(plan: &GatePlan, options: &GateOptions) -> Result<GateReport
 
     let exec_root = if options.hermetic {
         let snapshot_dir = temp.path().join("snapshot");
+        let mut control_files = options.control_files.clone();
+        if options.enforce_control_policy
+            && !control_files.is_empty()
+            && !control_files.iter().any(|path| path == REQUIRED_CHECK_PATH)
+        {
+            control_files.push(REQUIRED_CHECK_PATH.to_string());
+        }
         let manifest = materialize(&MaterializeOptions {
             root: root.clone(),
             out: snapshot_dir.clone(),
             commit: options.snapshot_commit.clone(),
             default_ref: options.default_ref.clone(),
-            control_files: options.control_files.clone(),
+            control_files,
             env_spec: options.env_spec.clone(),
             caller_env: options.caller_env.clone(),
         })
@@ -2377,6 +2384,11 @@ pub fn execute_gate(plan: &GatePlan, options: &GateOptions) -> Result<GateReport
                     ));
                 }
             }
+        } else if options.enforce_control_policy {
+            bail!(
+                "--enforce-control-policy requires base-pinned {} in materialized control files",
+                REQUIRED_CHECK_PATH
+            );
         }
 
         for file in &manifest.files {

@@ -423,6 +423,32 @@ fn gate_run_enforce_control_policy_reads_base_not_tampered_head_or_worktree() {
         report["reasons"]
     );
 
+    // Passing a custom --control-file list that omits verify/required-check.json
+    // MUST still enforce the base-pinned required-check declaration.
+    let out = Command::new(bin())
+        .args([
+            "gate",
+            "run",
+            "--root",
+            fixture.repo.to_str().unwrap(),
+            "--hermetic",
+            "--require-base-pinned",
+            "--enforce-control-policy",
+            "--control-file",
+            "src/app.py",
+            "--command-json",
+            &bad_cmd.to_string(),
+        ])
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_SYSTEM", "/dev/null")
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(4),
+        "custom --control-file must not bypass --enforce-control-policy"
+    );
+
     // Command matching the base-pinned prefix [&py, "-c", ...] passes, and
     // control_policy_sha256 matches the base commit bytes.
     let good_cmd = json!({
