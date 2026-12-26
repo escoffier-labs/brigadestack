@@ -5,7 +5,9 @@ use crate::care::dumps_pretty;
 use crate::care::scan::{card_paths, glob_match, is_read_only};
 use crate::config::config_or_default;
 use crate::frontmatter::Frontmatter;
-use crate::fsio::{FileLock, is_symlink, random_hex, resolve};
+#[cfg(unix)]
+use crate::fsio::FileLock;
+use crate::fsio::{is_symlink, random_hex, resolve};
 use regex::Regex;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
@@ -14,6 +16,7 @@ use std::fs;
 use std::io::Write;
 use std::path::Path;
 use std::sync::OnceLock;
+#[cfg(unix)]
 use std::time::Duration;
 
 pub const SCHEMA: &str = "brigade.memory-anchor.v1";
@@ -149,13 +152,14 @@ fn strip_quoted_visibility(s: &str) -> Option<&str> {
     } else {
         (None, s)
     };
-    if rest.len() < 10 {
+    if !rest
+        .as_bytes()
+        .get(..10)
+        .is_some_and(|b| b.eq_ignore_ascii_case(b"visibility"))
+    {
         return None;
     }
-    let (word, after_word) = rest.split_at(10);
-    if !word.eq_ignore_ascii_case("visibility") {
-        return None;
-    }
+    let after_word = &rest[10..];
     match quote {
         Some(q) => after_word.strip_prefix(q),
         None => Some(after_word),
@@ -870,6 +874,7 @@ fn replace_card_locked(
             "card must be a regular file",
         ));
     }
+    #[cfg(unix)]
     let _lock = FileLock::acquire(path, Duration::from_secs(0))?;
     if symlinked_between(path, target) {
         return Err(std::io::Error::new(
@@ -885,7 +890,7 @@ fn replace_card_locked(
         ));
     }
     #[cfg(unix)]
-    let (before_dev, before_ino, before_uid, before_mode, before_stamp) = {
+    let (before_dev, before_ino, before_uid, before_gid, before_mode, before_stamp) = {
         use std::os::unix::fs::MetadataExt;
         if before.nlink() != 1 {
             return Err(std::io::Error::new(
@@ -897,6 +902,7 @@ fn replace_card_locked(
             before.dev(),
             before.ino(),
             before.uid(),
+            before.gid(),
             before.mode() & 0o7777,
             (
                 before.size(),
@@ -935,10 +941,10 @@ fn replace_card_locked(
         {
             use std::os::unix::fs::{MetadataExt, PermissionsExt};
             let temp_meta = out.metadata()?;
-            if temp_meta.uid() != before_uid {
+            if temp_meta.uid() != before_uid || temp_meta.gid() != before_gid {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::PermissionDenied,
-                    "cannot preserve card owner",
+                    "cannot preserve card owner or group",
                 ));
             }
             out.set_permissions(fs::Permissions::from_mode(before_mode))?;
