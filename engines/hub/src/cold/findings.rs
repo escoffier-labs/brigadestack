@@ -383,13 +383,13 @@ fn load_or_create_key(tx: &dyn WriteTx) -> Result<[u8; 32], FindingError> {
         }
         let _ = std::fs::remove_file(&pending);
     }
-    if let Ok(dir) = std::fs::OpenOptions::new()
+    let dir = std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
         .open(parent)
-    {
-        let _ = dir.sync_all();
-    }
+        .map_err(|_| FindingError::new("findings unavailable", "finding_unavailable", 503))?;
+    dir.sync_all()
+        .map_err(|_| FindingError::new("findings unavailable", "finding_unavailable", 503))?;
 
     let mut file = std::fs::OpenOptions::new()
         .read(true)
