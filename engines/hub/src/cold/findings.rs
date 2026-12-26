@@ -176,7 +176,8 @@ pub fn canonical_key(kind: &str, key: &str) -> Result<String, FindingError> {
             .map(|(k, v)| format!("{}={}", urlencode_component(&k), urlencode_component(&v)))
             .collect::<Vec<_>>()
             .join("&");
-        let path = raw_url_path(key).trim_end_matches('/');
+        let raw_path = raw_url_path(key).replace(['\t', '\r', '\n'], "");
+        let path = raw_path.trim_end_matches('/');
         let mut out = format!("https://{host_port}{path}");
         if !encoded_query.is_empty() {
             out.push('?');
@@ -1034,6 +1035,10 @@ mod tests {
         assert_eq!(
             canonical_key("job", "https://example.com/café/rôle/?utm_source=x").unwrap(),
             "https://example.com/café/rôle"
+        );
+        assert_eq!(
+            canonical_key("job", "https://example.com/jobs/\n123\t/\r").unwrap(),
+            "https://example.com/jobs/123"
         );
         assert!(canonical_key("job", "ftp://example.com/x").is_err());
         assert!(canonical_key("job", "https://user:pass@example.com/x").is_err());
