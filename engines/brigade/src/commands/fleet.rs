@@ -803,11 +803,13 @@ fn normalize_git_remote_key(remote: &str) -> Option<String> {
     if host.is_empty() || path.is_empty() {
         return None;
     }
-    if host == "github.com" {
-        Some(path)
-    } else {
-        Some(format!("{host}/{path}"))
+    if matches!(
+        host.as_str(),
+        "github.com" | "gist.github.com" | "gitlab.com" | "bitbucket.org"
+    ) {
+        path = path.to_ascii_lowercase();
     }
+    Some(format!("{host}/{path}"))
 }
 
 fn resolve_claim_target_for_workspace(
