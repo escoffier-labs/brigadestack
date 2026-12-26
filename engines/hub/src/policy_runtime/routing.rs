@@ -1109,7 +1109,11 @@ pub fn evaluate_work_item_read<R: SqlRead>(
                     match policy::parse_json(&raw)
                         .ok()
                         .and_then(|v| v.get("offer").cloned())
-                        .and_then(|o| o.get("exclusions").and_then(PyValue::as_array).cloned())
+                        .and_then(|o| {
+                            o.get("exclusions")
+                                .and_then(PyValue::as_array)
+                                .map(<[PyValue]>::to_vec)
+                        })
                     {
                         Some(exclusions) => exclusions.iter().any(|e| {
                             e.as_str()
@@ -1132,12 +1136,14 @@ pub fn evaluate_work_item_read<R: SqlRead>(
     }
 
     // Check links (using stale_at, not stale) for source_policy and inherited acceptance.
+    // Inherited acceptance comes from the oldest eligible source link (even if stale),
+    // matching worklore::store::link_summary.
     let mut has_source_link = false;
     let mut has_eligible_non_stale = false;
     let mut blocking_policy: Option<String> = None;
     let mut link_acceptance: Option<Vec<PyValue>> = None;
     if let Ok(link_rows) = reader.query_rows(
-        "SELECT source_policy, stale_at, source_acceptance_json FROM work_links WHERE work_id=?",
+        "SELECT source_policy, stale_at FROM work_links WHERE work_id=?",
         &[SqlValue::Text(work_id.to_string())],
     ) {
         if !link_rows.is_empty() {
@@ -1147,18 +1153,26 @@ pub fn evaluate_work_item_read<R: SqlRead>(
                 let is_stale = sql_text(&lr[1]).is_some_and(|s| !s.is_empty());
                 if !is_stale && sp == "eligible" {
                     has_eligible_non_stale = true;
-                    if link_acceptance.is_none() {
-                        if let Some(arr) = sql_text(&lr[2])
-                            .and_then(|s| policy::parse_json(&s).ok())
-                            .and_then(|v| v.as_array().map(<[PyValue]>::to_vec))
-                            .filter(|a| !a.is_empty())
-                        {
-                            link_acceptance = Some(arr);
-                        }
-                    }
                 } else if !is_stale && sp != "eligible" && blocking_policy.is_none() {
                     blocking_policy = Some(sp);
                 }
+            }
+        }
+    }
+    if let Ok(auth_rows) = reader.query_rows(
+        "SELECT source_acceptance_json FROM work_links \
+         WHERE work_id = ? AND source_policy = 'eligible' \
+         AND link_type IN ('github-issue', 'github-pr') \
+         ORDER BY synced_at ASC, link_id ASC LIMIT 1",
+        &[SqlValue::Text(work_id.to_string())],
+    ) {
+        if let Some(ar) = auth_rows.first() {
+            if let Some(arr) = sql_text(&ar[0])
+                .and_then(|s| policy::parse_json(&s).ok())
+                .and_then(|v| v.as_array().map(<[PyValue]>::to_vec))
+                .filter(|a| !a.is_empty())
+            {
+                link_acceptance = Some(arr);
             }
         }
     }
