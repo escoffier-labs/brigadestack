@@ -1134,6 +1134,30 @@ pub(crate) fn changed_files_between(
     Ok(files.into_iter().collect())
 }
 
+fn blood_plan_fail_closed_reason(plan: &crate::blood::BloodRequiredPlan) -> Option<String> {
+    if !plan.missing_files.is_empty() {
+        return Some(format!("missing files: {}", plan.missing_files.join(", ")));
+    }
+    let all_discovered_selected = !plan.discovered_test_files.is_empty()
+        && plan
+            .discovered_test_files
+            .iter()
+            .all(|f| plan.selected_files.contains(f));
+    let critical_gaps: Vec<&str> = plan
+        .gaps
+        .iter()
+        .filter(|gap| {
+            !(gap.as_str() == "no_code_graph_affected_for_blood_source_changes"
+                && all_discovered_selected)
+        })
+        .map(String::as_str)
+        .collect();
+    if !critical_gaps.is_empty() {
+        return Some(critical_gaps.join(", "));
+    }
+    None
+}
+
 fn plan_blood_from_tree(
     git: &Git<'_>,
     base: &str,
@@ -1150,7 +1174,10 @@ fn plan_blood_from_tree(
     if !blood_entries.is_empty() {
         copy_head(git, &blood_entries, temp.path(), true, None)?;
     }
-    let changed = changed_files_between(git, base, head)?;
+    let changed: Vec<String> = changed_files_between(git, base, head)?
+        .into_iter()
+        .filter(|rel| !(crate::blood::is_blood_test_file(rel) && !entries.contains_key(rel)))
+        .collect();
     crate::blood::plan_blood_for_policy(temp.path(), policy, &changed)
 }
 
@@ -1177,7 +1204,10 @@ fn plan_at(
         if let Some(bp) = active_blood {
             let entries = tree_entries(&git, head, None, false)?;
             let blood_plan = plan_blood_from_tree(&git, base, head, &bp, &entries)?;
-            if !blood_plan.selected_files.is_empty() && blood_plan.missing_files.is_empty() {
+            if let Some(reason) = blood_plan_fail_closed_reason(&blood_plan) {
+                bail!("Blood policy planning failed closed: {reason}");
+            }
+            if !blood_plan.selected_files.is_empty() {
                 let fields = PlanFields {
                     mode: "selective".into(),
                     tests: blood_plan.selected_files.clone(),
@@ -1192,16 +1222,6 @@ fn plan_at(
                 };
                 remaining(deadline, PLANNER_TIMEOUT_SECS)?;
                 return Ok((fields, None, entries));
-            }
-            if !blood_plan.missing_files.is_empty() || !blood_plan.gaps.is_empty() {
-                bail!(
-                    "Blood policy planning failed closed: {}",
-                    if blood_plan.gaps.is_empty() {
-                        format!("missing files: {}", blood_plan.missing_files.join(", "))
-                    } else {
-                        blood_plan.gaps.join(", ")
-                    }
-                );
             }
             let mut fields = PlanFields::unconfigured(
                 "optional Blood policy selected no Blood tests for this diff",
@@ -1259,6 +1279,9 @@ fn plan_at(
     }
     if let Some(bp) = active_blood {
         let blood_plan = plan_blood_from_tree(&git, base, head, &bp, &entries)?;
+        if let Some(reason) = blood_plan_fail_closed_reason(&blood_plan) {
+            bail!("Blood policy planning failed closed: {reason}");
+        }
         fields.blood = Some(blood_plan);
     }
     remaining(deadline, PLANNER_TIMEOUT_SECS)?;

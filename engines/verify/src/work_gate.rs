@@ -888,10 +888,13 @@ pub fn load_blood_policy(
     }
     let env = planner_env();
     let mut resolver = WorkBaseResolver::new(root, env.clone(), deadline);
-    let base = match resolver.resolve("HEAD") {
-        Ok(base) => base,
-        Err(_) => return fallback_blood_policy(root, deadline, None),
-    };
+    let base = resolver.resolve("HEAD")?;
+    if base.timed_out {
+        bail!(
+            "Git timed out while resolving base for {}",
+            crate::blood::BLOOD_POLICY_PATH
+        );
+    }
     if base.status != "resolved" || base.commit.is_none() {
         return fallback_blood_policy(root, deadline, base.default_branch_tip.as_deref());
     }
@@ -1195,27 +1198,18 @@ fn narrows_selection(arg: &str) -> bool {
 }
 
 fn is_blood_run_prefix(prefix: &[String]) -> bool {
-    let len = prefix.len();
-    len >= 2 && prefix[len - 2] == "blood" && prefix[len - 1] == "run"
+    prefix.len() >= 5
+        && prefix[0] == "brigade"
+        && prefix[1] == "work"
+        && prefix[2] == "verify"
+        && prefix[3] == "blood"
+        && prefix[4] == "run"
 }
 
 fn blood_command_files(
     argv: &[String],
     entries: &crate::work_plan::TreeEntries,
 ) -> BTreeSet<String> {
-    const VALUE_FLAGS: &[&str] = &[
-        "-t",
-        "--target",
-        "--engine",
-        "--blood-bin",
-        "--blood-cc",
-        "--timeout-s",
-        "--events-out",
-        "--plan",
-        "--id",
-        "--head",
-        "--db",
-    ];
     let mut files = BTreeSet::new();
     let mut index = 0;
     while index < argv.len() {
@@ -1228,7 +1222,7 @@ fn blood_command_files(
             Some((o, v)) => (o, Some(v)),
             None => (arg.as_str(), None),
         };
-        if opt == "--file" || opt == "--nodeid" {
+        if opt == "--file" {
             let raw = match inline_val {
                 Some(v) => v,
                 None => {
@@ -1239,14 +1233,12 @@ fn blood_command_files(
                     next.as_str()
                 }
             };
-            let file_part = if opt == "--nodeid" {
-                raw.split_once("::").map_or(raw, |(file, _)| file)
-            } else {
-                raw
-            };
-            let Some(path) = coverage_path(file_part) else {
+            let Some(path) = coverage_path(raw) else {
                 return BTreeSet::new();
             };
+            if !crate::blood::is_blood_file(&path) {
+                return BTreeSet::new();
+            }
             let Some(entry) = entries.get(&path) else {
                 return BTreeSet::new();
             };
@@ -1256,21 +1248,18 @@ fn blood_command_files(
             files.insert(path);
             continue;
         }
-        if VALUE_FLAGS.contains(&opt) {
-            if inline_val.is_none() {
-                if argv.get(index).is_none() {
-                    return BTreeSet::new();
-                }
-                index += 1;
-            }
-            continue;
-        }
+        // Any other flag (including --nodeid narrowing, -t/--target,
+        // --blood-bin, --blood-cc, --engine, --timeout-s, --plan) is
+        // rejected here so it cannot widen or redirect plan coverage.
         if arg.starts_with('-') {
             return BTreeSet::new();
         }
         let Some(path) = coverage_path(arg) else {
             return BTreeSet::new();
         };
+        if !crate::blood::is_blood_file(&path) {
+            return BTreeSet::new();
+        }
         let Some(entry) = entries.get(&path) else {
             return BTreeSet::new();
         };
@@ -2216,20 +2205,22 @@ pub fn blood_report_rc(report: &crate::blood::BloodRunReport) -> i32 {
     }
 }
 
-pub fn changed_files_for_work_run(root: &Path, base_commit: Option<&str>) -> Vec<String> {
+pub fn changed_files_for_work_run(root: &Path, base_commit: Option<&str>) -> Result<Vec<String>> {
     let Some(base) = base_commit else {
-        return Vec::new();
+        bail!(
+            "cannot compute changed files for {}: base commit is unresolved",
+            crate::blood::BLOOD_POLICY_PATH
+        );
     };
     let env = planner_env();
-    let Ok((tree, _)) = worktree_tree(root, &env, None) else {
-        return Vec::new();
-    };
+    let (tree, _) = worktree_tree(root, &env, None)
+        .with_context(|| format!("building worktree tree for {}", root.display()))?;
     let git = Git::new(root, env, None);
-    crate::work_plan::changed_files_between(&git, base, &tree)
-        .unwrap_or_default()
+    let changed = crate::work_plan::changed_files_between(&git, base, &tree)?;
+    Ok(changed
         .into_iter()
         .filter(|rel| !(crate::blood::is_blood_test_file(rel) && !root.join(rel).is_file()))
-        .collect()
+        .collect())
 }
 
 /// Plan or accept a command plan, decide reuse, execute, and stamp gating.
@@ -2376,9 +2367,15 @@ pub fn work_run(request: &WorkRunRequest) -> Result<WorkRunReport> {
 
     let mut blood_run = None;
     if let Some(blood_policy) = &active_blood_policy {
-        let changed = changed_files_for_work_run(&root, blood_policy.base_commit.as_deref());
         let require_non_empty = request.blood_policy_mode == crate::blood::BloodPolicyMode::Require
             || request.commands.is_empty();
+        let changed = if blood_policy.base_commit.is_none()
+            && (require_non_empty || !blood_policy.targets.is_empty())
+        {
+            Vec::new()
+        } else {
+            changed_files_for_work_run(&root, blood_policy.base_commit.as_deref())?
+        };
         if let Some(report) = crate::blood::run_blood_for_policy(
             &root,
             blood_policy,

@@ -2967,6 +2967,9 @@ fn validate_policy_program_string(label: &str, raw: &str) -> Result<PathBuf> {
     if trimmed.is_empty() {
         bail!("{BLOOD_POLICY_PATH}: {label} must be a non-empty string");
     }
+    if trimmed.starts_with('-') {
+        bail!("{BLOOD_POLICY_PATH}: {label} cannot start with '-'");
+    }
     if trimmed.chars().any(|ch| {
         ch == '`' || matches!(ch, '\n' | '\r' | '\u{2028}' | '\u{2029}') || ch.is_control()
     }) {
@@ -2976,13 +2979,95 @@ fn validate_policy_program_string(label: &str, raw: &str) -> Result<PathBuf> {
     }
     let candidate = PathBuf::from(trimmed);
     if !candidate.is_absolute()
-        && (trimmed.contains('/') || trimmed.contains('\\') || trimmed == "." || trimmed == "..")
+        && (trimmed.contains('/')
+            || trimmed.contains('\\')
+            || trimmed.contains(':')
+            || trimmed == "."
+            || trimmed == "..")
     {
         bail!(
-            "{BLOOD_POLICY_PATH}: {label} must be a bare executable name or an absolute path (repository-relative paths are rejected)"
+            "{BLOOD_POLICY_PATH}: {label} must be a bare executable name or an absolute path (repository-relative and drive-relative paths are rejected)"
         );
     }
     Ok(candidate)
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BloodPolicyOwnershipRule {
+    prefix: String,
+    #[serde(default)]
+    nodeids: Vec<String>,
+    #[serde(default)]
+    nodeid_prefixes: Vec<String>,
+}
+
+fn validate_policy_repo_prefix(label: &str, raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        bail!("{BLOOD_POLICY_PATH}: {label} must be a non-empty string");
+    }
+    if trimmed.chars().any(|ch| ch.is_control()) {
+        bail!("{BLOOD_POLICY_PATH}: {label} cannot contain control characters");
+    }
+    if trimmed.starts_with('/') || trimmed.contains('\\') || trimmed.contains(':') {
+        bail!("{BLOOD_POLICY_PATH}: {label} must be a repo-relative POSIX path prefix");
+    }
+    for segment in trimmed.split('/') {
+        if segment == ".." {
+            bail!("{BLOOD_POLICY_PATH}: {label} cannot traverse above repository root");
+        }
+    }
+    Ok(trimmed.to_string())
+}
+
+fn parse_policy_ownership_rules(raw: &Value) -> Result<Vec<OwnershipRule>> {
+    let parsed: Vec<BloodPolicyOwnershipRule> = serde_json::from_value(raw.clone())
+        .with_context(|| format!("{BLOOD_POLICY_PATH}: invalid ownership rules"))?;
+    let mut rules = Vec::with_capacity(parsed.len());
+    for (idx, rule) in parsed.into_iter().enumerate() {
+        let prefix =
+            validate_policy_repo_prefix(&format!("ownership[{idx}].prefix"), &rule.prefix)?;
+        if rule.nodeids.is_empty() && rule.nodeid_prefixes.is_empty() {
+            bail!(
+                "{BLOOD_POLICY_PATH}: ownership[{idx}] must declare at least one entry in nodeids or nodeid_prefixes"
+            );
+        }
+        let mut nodeids = Vec::with_capacity(rule.nodeids.len());
+        for (nidx, raw_nodeid) in rule.nodeids.iter().enumerate() {
+            let trimmed = raw_nodeid.trim();
+            if trimmed.is_empty() || trimmed.chars().any(|ch| ch.is_control()) {
+                bail!(
+                    "{BLOOD_POLICY_PATH}: ownership[{idx}].nodeids[{nidx}] must be a non-empty string without control characters"
+                );
+            }
+            let (file_part, _) = split_blood_nodeid(trimmed);
+            validate_blood_target(&file_part).with_context(|| {
+                format!("{BLOOD_POLICY_PATH}: invalid ownership[{idx}].nodeids[{nidx}]")
+            })?;
+            nodeids.push(trimmed.to_string());
+        }
+        let mut nodeid_prefixes = Vec::with_capacity(rule.nodeid_prefixes.len());
+        for (pidx, raw_pref) in rule.nodeid_prefixes.iter().enumerate() {
+            let trimmed = validate_policy_repo_prefix(
+                &format!("ownership[{idx}].nodeid_prefixes[{pidx}]"),
+                raw_pref,
+            )?;
+            let (file_part, rest) = split_blood_nodeid(&trimmed);
+            if rest.is_some() || file_part.ends_with(".blood") {
+                validate_blood_target(&file_part).with_context(|| {
+                    format!("{BLOOD_POLICY_PATH}: invalid ownership[{idx}].nodeid_prefixes[{pidx}]")
+                })?;
+            }
+            nodeid_prefixes.push(trimmed);
+        }
+        rules.push(OwnershipRule {
+            prefix,
+            nodeids,
+            nodeid_prefixes,
+        });
+    }
+    Ok(rules)
 }
 
 /// Strictly parse a `verify/blood-policy.json` declaration (`brigade.verify_blood_policy.v1`).
@@ -3072,8 +3157,7 @@ pub fn parse_blood_policy(raw: &[u8], commit: Option<&str>) -> Result<BloodPolic
     }
     let ownership: Vec<OwnershipRule> = match map.get("ownership") {
         None | Some(Value::Null) => Vec::new(),
-        Some(Value::Array(_)) => serde_json::from_value(map["ownership"].clone())
-            .with_context(|| format!("{BLOOD_POLICY_PATH}: invalid ownership rules"))?,
+        Some(val @ Value::Array(_)) => parse_policy_ownership_rules(val)?,
         Some(_) => bail!("{BLOOD_POLICY_PATH}: ownership must be an array"),
     };
     Ok(BloodPolicy {
@@ -3124,15 +3208,15 @@ pub fn build_blood_required_run_argv(
         argv.push("--blood-cc".to_string());
         argv.push(cc.to_string_lossy().into_owned());
     }
-    if !selected_nodeids.is_empty() {
-        for nodeid in selected_nodeids {
-            argv.push("--nodeid".to_string());
-            argv.push(nodeid.clone());
-        }
-    } else {
+    if !selected_files.is_empty() {
         for file in selected_files {
             argv.push("--file".to_string());
             argv.push(file.clone());
+        }
+    } else {
+        for nodeid in selected_nodeids {
+            argv.push("--nodeid".to_string());
+            argv.push(nodeid.clone());
         }
     }
     argv

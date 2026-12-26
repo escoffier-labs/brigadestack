@@ -140,7 +140,7 @@ fn parse_blood_policy_validates_strictly_and_fails_closed() {
         "blood_cc": "clang-18",
         "targets": ["tests/b_test.blood", "tests/a_test.blood"],
         "ownership": [
-            { "prefix": "src/math/", "tests": ["tests/a_test.blood::math::test_add"] }
+            { "prefix": "src/math/", "nodeids": ["tests/a_test.blood::math::test_add"] }
         ]
     });
     let parsed = parse_blood_policy(full.to_string().as_bytes(), None).unwrap();
@@ -155,6 +155,10 @@ fn parse_blood_policy_validates_strictly_and_fails_closed() {
         ]
     );
     assert_eq!(parsed.ownership.len(), 1);
+    assert_eq!(
+        parsed.ownership[0].nodeids,
+        vec!["tests/a_test.blood::math::test_add".to_string()]
+    );
 
     // Invalid cases must all fail closed.
     let bad_cases = [
@@ -171,13 +175,44 @@ fn parse_blood_policy_validates_strictly_and_fails_closed() {
             .to_string(),
         json!({"schema": BLOOD_POLICY_SCHEMA, "enabled": true, "blood_bin": "tools/blood"})
             .to_string(),
+        json!({"schema": BLOOD_POLICY_SCHEMA, "enabled": true, "blood_bin": "C:blood.exe"})
+            .to_string(),
+        json!({"schema": BLOOD_POLICY_SCHEMA, "enabled": true, "blood_bin": "-blood"})
+            .to_string(),
         json!({"schema": BLOOD_POLICY_SCHEMA, "enabled": true, "blood_cc": "../clang"}).to_string(),
+        json!({"schema": BLOOD_POLICY_SCHEMA, "enabled": true, "blood_cc": "--evil"}).to_string(),
+        json!({"schema": BLOOD_POLICY_SCHEMA, "enabled": true, "blood_cc": "D:clang.exe"})
+            .to_string(),
         json!({"schema": BLOOD_POLICY_SCHEMA, "enabled": true, "blood_cc": "clang`id`"})
             .to_string(),
         json!({"schema": BLOOD_POLICY_SCHEMA, "enabled": true, "targets": ["../escape.blood"]})
             .to_string(),
         json!({"schema": BLOOD_POLICY_SCHEMA, "enabled": true, "targets": ["tests/not_blood.py"]})
             .to_string(),
+        json!({
+            "schema": BLOOD_POLICY_SCHEMA,
+            "enabled": true,
+            "ownership": [{ "prefix": "src/math/", "tests": ["tests/a_test.blood::math::test_add"] }]
+        })
+        .to_string(),
+        json!({
+            "schema": BLOOD_POLICY_SCHEMA,
+            "enabled": true,
+            "ownership": [{ "prefix": "src/math/" }]
+        })
+        .to_string(),
+        json!({
+            "schema": BLOOD_POLICY_SCHEMA,
+            "enabled": true,
+            "ownership": [{ "prefix": "../escape/", "nodeids": ["tests/a_test.blood::math::test_add"] }]
+        })
+        .to_string(),
+        json!({
+            "schema": BLOOD_POLICY_SCHEMA,
+            "enabled": true,
+            "ownership": [{ "prefix": "src/math/", "nodeids": ["tests/test_math.py::test_add"] }]
+        })
+        .to_string(),
     ];
     for bad in bad_cases {
         assert!(
@@ -710,7 +745,7 @@ fn passing_blood_receipt_satisfies_needs_plan_coverage() {
         &repo.join("verify/required-check.json"),
         &serde_json::to_string_pretty(&json!({
             "schema": "brigade.verify_required_check.v1",
-            "argv_prefix": ["brigade", "work", "verify", "blood", "run"],
+            "argv_prefix": ["brigade", "work", "verify", "blood", "run", "--engine", "vm"],
             "needs_arguments": true,
             "needs_passed_tests": true,
             "needs_plan_coverage": true
@@ -729,14 +764,27 @@ fn passing_blood_receipt_satisfies_needs_plan_coverage() {
     opts.worktree = true;
     let plan = plan_required(&opts);
     assert_eq!(plan.mode, "selective");
-    assert!(!plan.run_argv.is_empty());
+    assert_eq!(
+        plan.run_argv,
+        vec![
+            "brigade",
+            "work",
+            "verify",
+            "blood",
+            "run",
+            "--engine",
+            "vm",
+            "--file",
+            "src/math_tests.blood",
+        ]
+    );
 
-    let mut receipt = brigade_verify_engine::ReceiptView {
+    let make_receipt = |argv: Vec<String>| brigade_verify_engine::ReceiptView {
         status: Some("completed".into()),
         tree_stable: Some(true),
         tree_fingerprint: plan.tree_id.clone(),
         commands: vec![brigade_verify_engine::ReceiptCommand {
-            argv: Some(plan.run_argv.clone()),
+            argv: Some(argv),
             status: Some("completed".into()),
             exit_code: Some(0),
             test_outcomes: Some(json!({
@@ -750,10 +798,76 @@ fn passing_blood_receipt_satisfies_needs_plan_coverage() {
         }],
         ..Default::default()
     };
+
+    let mut receipt = make_receipt(plan.run_argv.clone());
     let gating = brigade_verify_engine::stamp_gating(&repo, &mut receipt);
     assert_eq!(
         gating.get("eligible").and_then(|v| v.as_bool()),
         Some(true),
         "passing Blood receipt following plan.run_argv must satisfy needs_plan_coverage: {gating:?}"
+    );
+
+    // Narrowing (--nodeid) or redirecting (-t, --blood-bin, --blood-cc, --engine, --plan)
+    // must NOT satisfy whole-file needs_plan_coverage.
+    let prefix = [
+        "brigade", "work", "verify", "blood", "run", "--engine", "vm",
+    ];
+    let bypass_attempts: Vec<Vec<&str>> = vec![
+        vec![
+            "--nodeid",
+            "src/math_tests.blood::probe.math_tests::adds positive numbers",
+        ],
+        vec!["-t", "/other/repo", "--file", "src/math_tests.blood"],
+        vec!["--blood-bin", "/bin/fake", "--file", "src/math_tests.blood"],
+        vec!["--blood-cc", "/bin/fake", "--file", "src/math_tests.blood"],
+        vec!["--engine", "native", "--file", "src/math_tests.blood"],
+        vec!["--plan", "fake.json", "--file", "src/math_tests.blood"],
+    ];
+    for extra in bypass_attempts {
+        let argv: Vec<String> = prefix
+            .iter()
+            .chain(extra.iter())
+            .map(|s| (*s).to_string())
+            .collect();
+        let mut bad_receipt = make_receipt(argv);
+        let bad_gating = brigade_verify_engine::stamp_gating(&repo, &mut bad_receipt);
+        assert_eq!(
+            bad_gating.get("eligible").and_then(|v| v.as_bool()),
+            Some(false),
+            "bypass attempt {extra:?} must not satisfy needs_plan_coverage: {bad_gating:?}"
+        );
+    }
+}
+
+#[test]
+fn changed_files_and_plan_gaps_fail_closed() {
+    let (_tmp, repo) = init_repo_with_origin();
+    write_file(
+        &repo.join("src/math_tests.blood"),
+        "namespace probe.math_tests;\n\ntest \"adds\" {\n    assert(1 == 1);\n}\n",
+    );
+    write_file(
+        &repo.join(BLOOD_POLICY_PATH),
+        &serde_json::to_string_pretty(&json!({
+            "schema": BLOOD_POLICY_SCHEMA,
+            "enabled": true,
+            "targets": ["src/missing_target_test.blood"]
+        }))
+        .unwrap(),
+    );
+    commit_and_push_main(&repo, "init repo with missing policy target");
+
+    // changed_files_for_work_run fails closed when base_commit is None.
+    assert!(brigade_verify_engine::changed_files_for_work_run(&repo, None).is_err());
+
+    // Blood-only plan_required fails closed on missing policy target.
+    git(&repo, &["checkout", "-b", "feat/check-gaps"]);
+    write_file(&repo.join("README.md"), "non-blood edit\n");
+    let mut opts = RequiredPlanOptions::new(&repo);
+    opts.worktree = true;
+    let plan = plan_required(&opts);
+    assert_eq!(
+        plan.mode, "error",
+        "expected fail-closed plan on missing target: {plan:?}"
     );
 }
