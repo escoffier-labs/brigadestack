@@ -2225,7 +2225,11 @@ pub fn changed_files_for_work_run(root: &Path, base_commit: Option<&str>) -> Vec
         return Vec::new();
     };
     let git = Git::new(root, env, None);
-    crate::work_plan::changed_files_between(&git, base, &tree).unwrap_or_default()
+    crate::work_plan::changed_files_between(&git, base, &tree)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|rel| root.join(rel).is_file())
+        .collect()
 }
 
 /// Plan or accept a command plan, decide reuse, execute, and stamp gating.
