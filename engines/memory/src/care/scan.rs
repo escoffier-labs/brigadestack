@@ -548,6 +548,7 @@ impl EvidenceLog {
                 unsupported = true;
             } else if let Ok(mut file) = fs::File::open(&log_path) {
                 let mut remaining = file.metadata().map(|m| m.len()).unwrap_or(0);
+                let mut drop_partial_first_line = false;
                 if remaining > EVIDENCE_MAX_SCAN_BYTES {
                     warning_count += 1;
                     let seek_pos = remaining - EVIDENCE_MAX_SCAN_BYTES - 1;
@@ -555,19 +556,14 @@ impl EvidenceLog {
                         let mut b = [0u8; 1];
                         let boundary = file.read_exact(&mut b).is_ok() && b[0] == b'\n';
                         remaining = EVIDENCE_MAX_SCAN_BYTES;
-                        if !boundary {
-                            let mut reader = BufReader::new(&mut file);
-                            let mut skip = Vec::new();
-                            let n = reader
-                                .by_ref()
-                                .take(remaining)
-                                .read_until(b'\n', &mut skip)
-                                .unwrap_or(0) as u64;
-                            remaining = remaining.saturating_sub(n);
-                        }
+                        drop_partial_first_line = !boundary;
                     }
                 }
                 let mut reader = BufReader::new(file.take(remaining));
+                if drop_partial_first_line {
+                    let mut skip = Vec::new();
+                    let _ = reader.read_until(b'\n', &mut skip);
+                }
                 loop {
                     let mut raw_line = Vec::new();
                     let n = match reader.read_until(b'\n', &mut raw_line) {
