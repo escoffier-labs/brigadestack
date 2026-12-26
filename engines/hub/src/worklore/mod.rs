@@ -27,7 +27,7 @@ mod verification;
 mod verification_write;
 pub mod write;
 
-pub(crate) use graph::burn_queue;
+pub(crate) use graph::{WorkNextChecks, burn_queue};
 pub use query::{Cursor, Query};
 pub use verification_write::compare as verification_compare;
 pub use write::{Caller as WorkloreCaller, MutationRoute};

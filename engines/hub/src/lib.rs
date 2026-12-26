@@ -7,6 +7,7 @@ pub mod memory_verifier_generation;
 pub mod platform;
 pub mod policy;
 pub mod policy_doc;
+pub mod policy_runtime;
 pub mod policy_write;
 pub mod read;
 pub mod schema;

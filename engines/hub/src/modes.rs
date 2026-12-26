@@ -105,11 +105,10 @@ pub fn family(method: &str, path: &str, action: &str) -> &'static str {
         ("GET", "/metrics") => "metrics",
         ("POST", "/nodes" | "/message-principals") | ("GET", "/nodes") => "registration",
         (_, "/events" | "/status" | "/sessions") => "heartbeat",
-        (_, "/claims" | "/owners") => "claims",
+        (_, "/claims") => "claims",
         ("POST", "/messages") if !action.starts_with("events_") => "messages",
-        ("GET", "/policy" | "/policy/status" | "/policy/inventory") | ("POST", "/policy") => {
-            "policy"
-        }
+        ("GET", "/policy" | "/policy/status" | "/policy/inventory" | "/owners")
+        | ("POST", "/policy") => "policy",
         (_, "/memory") => "memory",
         (_, path) if path == "/work" || path.starts_with("/work/") => "work",
         _ if path == "/"
