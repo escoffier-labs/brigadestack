@@ -238,8 +238,6 @@ fn run_code_graph_affected(
                 if Instant::now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
-                    let _ = stdout_handle.join();
-                    let _ = stderr_handle.join();
                     return None;
                 }
                 std::thread::sleep(Duration::from_millis(20));
@@ -247,8 +245,6 @@ fn run_code_graph_affected(
             Err(_) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                let _ = stdout_handle.join();
-                let _ = stderr_handle.join();
                 return None;
             }
         }
