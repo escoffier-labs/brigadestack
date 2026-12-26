@@ -2148,7 +2148,7 @@ pub fn blood_receipt_command(report: &crate::blood::BloodRunReport) -> Value {
         "failed"
     };
     let mut record = Map::new();
-    record.insert("command".into(), Value::String(report.argv.join(" ")));
+    record.insert("command".into(), Value::String(shell_join(&report.argv)));
     record.insert(
         "argv".into(),
         Value::Array(report.argv.iter().cloned().map(Value::String).collect()),
@@ -2268,7 +2268,8 @@ pub fn work_run(request: &WorkRunRequest) -> Result<WorkRunReport> {
             crate::blood::BLOOD_POLICY_PATH
         );
     }
-    let planned_display: Vec<String> = request.commands.iter().map(|c| c.display.clone()).collect();
+    let mut planned_display: Vec<String> =
+        request.commands.iter().map(|c| c.display.clone()).collect();
     let mut reuse_reason = None;
     if request.reuse_enabled && active_blood_policy.is_some() {
         reuse_reason = Some("blood_policy_disables_reuse".into());
@@ -2384,6 +2385,7 @@ pub fn work_run(request: &WorkRunRequest) -> Result<WorkRunReport> {
             request.timeout_s,
             require_non_empty,
         )? {
+            planned_display.push(shell_join(&report.argv));
             receipt_commands.push(blood_receipt_command(&report));
             let blood_rc = blood_report_rc(&report);
             if blood_rc != 0 {
@@ -3960,5 +3962,50 @@ mod tests {
                 .and_then(|stamp| stamp.get("eligible")),
             Some(&Value::Bool(true))
         );
+    }
+
+    #[test]
+    fn blood_receipt_command_shell_quotes_apostrophes_for_push_gate() {
+        let report = crate::blood::BloodRunReport {
+            schema: crate::blood::BLOOD_RUN_SCHEMA.into(),
+            root: "/tmp/repo".into(),
+            blood_bin: "blood".into(),
+            engine: crate::blood::BloodEngine::Auto,
+            argv: vec![
+                "blood".into(),
+                "--db".into(),
+                "/tmp/db".into(),
+                "test".into(),
+                "tests/math_tests.blood".into(),
+                "--filter".into(),
+                "probe.math_tests.doesn't fail".into(),
+                "--json".into(),
+            ],
+            targets: vec!["tests/math_tests.blood".into()],
+            status: crate::gate::CommandStatus::Passed,
+            exit_code: Some(0),
+            timed_out: false,
+            duration_ms: 12,
+            summary: None,
+            verdict: crate::evaluate::Verdict {
+                verdict: crate::evaluate::VerdictKind::Pass,
+                reasons: Vec::new(),
+                passed: 1,
+                failed: 0,
+                errors: 0,
+                skipped: 0,
+                missing: Vec::new(),
+                unexpected: Vec::new(),
+            },
+            gaps: Vec::new(),
+            stdout_excerpt: String::new(),
+            stderr_excerpt: String::new(),
+        };
+        let record = blood_receipt_command(&report);
+        let display = record
+            .get("command")
+            .and_then(Value::as_str)
+            .expect("command string");
+        assert_eq!(shlex_split(display), Some(report.argv));
     }
 }

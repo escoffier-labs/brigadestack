@@ -1251,11 +1251,7 @@ fn execute_and_write_receipt(
                         rc = failure_rc;
                     }
                 }
-                let display = record
-                    .get("command")
-                    .and_then(JsonValue::as_str)
-                    .unwrap_or("brigade work verify blood run")
-                    .to_string();
+                let display = shlex_join(&report.argv);
                 effective_planned_display.push(display);
                 command_records.push(record);
                 blood_run_json = serde_json::to_value(&report).ok();
