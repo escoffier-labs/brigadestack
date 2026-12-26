@@ -546,12 +546,58 @@ fn mark_unreviewed(card: &str, unstamped: bool) -> String {
     insert_frontmatter_fields(&rebuilt, &fields)
 }
 
+fn replace_frontmatter_field(text: &str, key: &str, value: &str) -> String {
+    let lines: Vec<&str> = text.split_inclusive('\n').collect();
+    let Some(first) = lines.first() else {
+        return text.to_string();
+    };
+    if first.trim_end_matches(&['\r', '\n'][..]) != "---" {
+        return text.to_string();
+    }
+    let Some(close_idx) = lines
+        .iter()
+        .enumerate()
+        .skip(1)
+        .find(|(_, l)| l.trim_end_matches(&['\r', '\n'][..]) == "---")
+        .map(|(i, _)| i)
+    else {
+        return text.to_string();
+    };
+    let mut out = String::with_capacity(text.len() + value.len() + 8);
+    let mut replaced = false;
+    out.push_str(lines[0]);
+    for line in &lines[1..close_idx] {
+        let trimmed = line.trim_start();
+        if !replaced
+            && trimmed
+                .split_once(':')
+                .is_some_and(|(k, _)| k.trim().eq_ignore_ascii_case(key))
+        {
+            out.push_str(&format!("{key}: {value}\n"));
+            replaced = true;
+        } else {
+            out.push_str(line);
+        }
+    }
+    if !replaced {
+        out.push_str(&format!("{key}: {value}\n"));
+    }
+    for line in &lines[close_idx..] {
+        out.push_str(line);
+    }
+    out
+}
+
 fn build_promoted_card(card_rel: &str, content: &str, existing: Option<&str>) -> String {
     let mut text = format!("{}\n", content.trim());
     let preserved_id = existing.and_then(frontmatter_card_id);
     let card_id = preserved_id
+        .clone()
         .or_else(|| frontmatter_card_id(&text))
         .unwrap_or_else(|| derive_card_id(card_rel));
+    if preserved_id.is_some() {
+        text = replace_frontmatter_field(&text, "id", &card_id);
+    }
     let fp = content_fingerprint(&text);
     text = insert_frontmatter_fields(&text, &[("id", card_id), ("fingerprint", fp)]);
     text
@@ -1247,11 +1293,64 @@ fn quarantine_oversized(
     write_review_draft(inbox_dir, &format!("{stamp}-{stem}"), note.as_bytes())
 }
 
+fn write_policy_undo_journal(
+    owner: &Path,
+    card_rel: &str,
+    before: &[u8],
+    after: &[u8],
+    unstamped: bool,
+) -> std::io::Result<()> {
+    let journal_root = owner.join(".brigade").join("memory-care").join("journal");
+    if [
+        owner.join(".brigade"),
+        owner.join(".brigade/memory-care"),
+        journal_root.clone(),
+    ]
+    .iter()
+    .any(|p| fsio::is_symlink(p))
+    {
+        return Err(std::io::Error::other(
+            "memory-care journal path is a symlink",
+        ));
+    }
+    let decision_id = format!("{}-{}", utc_compact_stamp(), fsio::random_hex(4)?);
+    let decision_dir = journal_root.join(&decision_id);
+    let before_dir = decision_dir.join("before");
+    fs::create_dir_all(&before_dir)?;
+    let snap_path = before_dir.join("0.bin");
+    fs::write(&snap_path, before)?;
+    let record = json!({
+        "decision_id": decision_id,
+        "kind": "inbox",
+        "reason": "card-promoted",
+        "created_at": pytime::utc_now_iso_z(),
+        "status": "committed",
+        "changes": [{
+            "path": card_rel,
+            "before_sha256": sha256_hex(before),
+            "after_sha256": sha256_hex(after),
+            "before_snapshot": "before/0.bin",
+            "existed": true,
+        }],
+        "metadata": {
+            "decision": "content-policy",
+            "unstamped": unstamped,
+        },
+    });
+    fsio::write_text_atomic(
+        &decision_dir.join("decision.json"),
+        &format!("{}\n", pyjson::dumps(&record, Style::Indent2)),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 fn publish_promoted_card(
     owner: &Path,
     dest: &Path,
     card_name: &str,
     content: &str,
+    action: &str,
+    expected_sha: Option<&str>,
     mark_policy: Option<bool>,
     card_ids: &mut CardIdIndex,
 ) -> std::io::Result<()> {
@@ -1264,17 +1363,39 @@ fn publish_promoted_card(
         fs::create_dir_all(parent)?;
     }
     let _lock = fsio::FileLock::acquire(&lock_path, LOCK_TIMEOUT)?;
-    let existing = if dest.is_file() && !fsio::is_symlink(dest) {
-        fsio::read_bounded(dest, fsio::MAX_CARD_BYTES)
-            .ok()
-            .map(|b| fsio::decode_replace(&b))
+    if fsio::is_symlink(dest) {
+        return Err(std::io::Error::other("card destination is a symlink"));
+    }
+    let existing_bytes = if dest.is_file() {
+        Some(
+            fsio::read_bounded(dest, fsio::MAX_CARD_BYTES)
+                .map_err(|_| std::io::Error::other("existing card exceeds size limit"))?,
+        )
     } else {
         None
     };
+    if action == "update-card" {
+        let Some(ref raw) = existing_bytes else {
+            return Err(std::io::Error::other(
+                "target card disappeared before update",
+            ));
+        };
+        if let Some(sha) = expected_sha {
+            if !sha_matches(raw, sha) {
+                return Err(std::io::Error::other("target card changed before update"));
+            }
+        }
+    } else if action == "create-card" && existing_bytes.is_some() {
+        return Err(std::io::Error::other("target card already exists"));
+    }
+    let existing = existing_bytes.as_deref().map(fsio::decode_replace);
     let card_rel = format!("{CARDS_RELATIVE}/{card_name}");
     let mut built = build_promoted_card(&card_rel, content, existing.as_deref());
     if let Some(unstamped) = mark_policy {
         built = mark_unreviewed(&built, unstamped);
+        if let Some(ref before) = existing_bytes {
+            write_policy_undo_journal(owner, &card_rel, before, built.as_bytes(), unstamped)?;
+        }
     }
     fsio::write_text_atomic(dest, &built)?;
     card_ids.register(&card_rel, &built);
@@ -1590,7 +1711,7 @@ pub fn run(req: &IngestRequest<'_>) -> IngestRunResult {
                     dest,
                     card_name,
                     content,
-                    ..
+                    action,
                 } => {
                     if !req.dry_run {
                         let claimed = verified.as_ref().is_some_and(|v| v.stamp.claim());
@@ -1603,6 +1724,9 @@ pub fn run(req: &IngestRequest<'_>) -> IngestRunResult {
                             ));
                             continue;
                         }
+                        let expected_sha = sections
+                            .get(&EXPECTED_SHA_SECTION.to_ascii_lowercase())
+                            .and_then(|s| first_meaningful_line(s));
                         let policy_flag =
                             via_policy.then(|| verified.as_ref().is_some_and(|v| v.unstamped));
                         if publish_promoted_card(
@@ -1610,6 +1734,8 @@ pub fn run(req: &IngestRequest<'_>) -> IngestRunResult {
                             &dest,
                             &card_name,
                             &content,
+                            &action,
+                            expected_sha.as_deref(),
                             policy_flag,
                             &mut card_ids,
                         )
