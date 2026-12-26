@@ -1030,9 +1030,15 @@ async fn handle_inner(State(app): State<App>, req: Request<Body>) -> Response<Bo
     // Native memory answers framing and size refusals itself, each with its
     // memory error code (D21), in `MemoryRoute::admit`.
     let memory_request = app.memory.is_some() && req.uri().path() == "/memory";
-    let cold_request = app.cold.is_some()
-        && cold_route::Cold::route(req.method().as_str(), req.uri().path(), req.uri().query());
-    let skip_preauth_bounds = memory_request || cold_request;
+    let cold_write_request = app.cold.is_some()
+        && matches!(
+            (req.method().as_str(), req.uri().path()),
+            ("PUT", "/preference")
+                | ("POST", "/dashboard/enrollment")
+                | ("POST", "/dashboard/sessions")
+                | ("POST", "/findings")
+        );
+    let skip_preauth_bounds = memory_request || cold_write_request;
     if !skip_preauth_bounds
         && (req.headers().contains_key("transfer-encoding")
             || req.headers().get_all("content-length").iter().count() > 1)
