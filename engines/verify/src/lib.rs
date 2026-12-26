@@ -133,10 +133,10 @@ pub use work_gate::{
     CloseoutDecision, GatePolicy, NO_DECLARATION_COMMAND, PYTEST_OPTION_GUIDANCE, PolicyMode,
     PolicyReport, REQUIRED_TEST_FILES_PLACEHOLDER, ReceiptCommand, ReceiptView, ReuseDecision,
     ReuseRequest, StopEvalReport, StopEvalRequest, StopIneligible, WORK_RUN_SCHEMA, WorkCommand,
-    WorkRunReport, WorkRunRequest, blood_receipt_command, blood_report_rc, evaluate_closeout,
-    evaluate_receipt, evaluate_stop, inspect_policy, inspect_policy_with_display,
-    load_base_pinned_blood_policy, load_blood_policy, load_policy, receipt_is_gating, reuse_gating,
-    select_reuse_receipt, stamp_gating, tests_passed, work_run,
+    WorkRunReport, WorkRunRequest, blood_receipt_command, blood_report_rc,
+    changed_files_for_work_run, evaluate_closeout, evaluate_receipt, evaluate_stop, inspect_policy,
+    inspect_policy_with_display, load_base_pinned_blood_policy, load_blood_policy, load_policy,
+    receipt_is_gating, reuse_gating, select_reuse_receipt, stamp_gating, tests_passed, work_run,
 };
 pub use work_plan::{
     CONFIG_PATH as REQUIRED_TESTS_CONFIG_PATH, PLAN_SCHEMA as REQUIRED_PLAN_SCHEMA, PlanFields,

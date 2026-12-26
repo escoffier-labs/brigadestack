@@ -23,8 +23,8 @@ use brigade_verify_engine::work_plan::{planner_env, worktree_tree};
 use brigade_verify_engine::{
     BLOOD_POLICY_PATH, BloodEngine, BloodPolicy, BloodPolicyMode, ReceiptCommand, ReceiptView,
     ReuseRequest, WorkCommand, WorkRunRequest, blood_receipt_command, blood_report_rc,
-    load_blood_policy, process_env, run_blood_for_policy, select_reuse_receipt, sha256_hex,
-    stamp_gating, work_run,
+    changed_files_for_work_run, load_blood_policy, process_env, run_blood_for_policy,
+    select_reuse_receipt, sha256_hex, stamp_gating, work_run,
 };
 use brigade_work::json::shlex_quote;
 use clap::Args;
@@ -1213,11 +1213,12 @@ fn execute_and_write_receipt(
     let mut effective_planned_display = planned_display.to_vec();
     let mut blood_run_json: Option<JsonValue> = None;
     if let Some(policy) = active_blood_policy {
+        let changed = changed_files_for_work_run(target, policy.base_commit.as_deref());
         let require_non_empty = blood_required || planned.is_empty();
         let blood_result = run_blood_for_policy(
             target,
             policy,
-            &[],
+            &changed,
             blood_engine_override,
             Some(timeout_s),
             require_non_empty,

@@ -2123,7 +2123,7 @@ pub fn blood_report_rc(report: &crate::blood::BloodRunReport) -> i32 {
     }
 }
 
-fn changed_files_for_work_run(root: &Path, base_commit: Option<&str>) -> Vec<String> {
+pub fn changed_files_for_work_run(root: &Path, base_commit: Option<&str>) -> Vec<String> {
     let Some(base) = base_commit else {
         return Vec::new();
     };
