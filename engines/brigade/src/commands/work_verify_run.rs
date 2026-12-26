@@ -1230,9 +1230,14 @@ fn execute_and_write_receipt(
                 let record = blood_receipt_command(&report);
                 let blood_rc = blood_report_rc(&report);
                 if blood_rc != 0 {
-                    blood_failure_rc = Some(blood_rc);
-                    if rc == 0 || rc == BUSY_EXIT_CODE || blood_rc == 124 {
-                        rc = blood_rc;
+                    let failure_rc = if blood_rc == BUSY_EXIT_CODE {
+                        1
+                    } else {
+                        blood_rc
+                    };
+                    blood_failure_rc = Some(failure_rc);
+                    if rc == 0 || rc == BUSY_EXIT_CODE || failure_rc == 124 {
+                        rc = failure_rc;
                     }
                 }
                 if blood_only {
