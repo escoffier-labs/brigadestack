@@ -1254,16 +1254,30 @@ fn systemd_quote(value: &str) -> Result<String, ()> {
     }
 }
 
+fn resolve_python_for_service() -> String {
+    if let Some(paths) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&paths) {
+            let candidate = dir.join("python3");
+            if candidate.is_file() {
+                return candidate.to_string_lossy().into_owned();
+            }
+        }
+    }
+    "/usr/bin/python3".to_string()
+}
+
 fn render_unit(target: &Path, pack_id: &str) -> Result<String, ()> {
     let profile = profile_for(pack_id)?;
     let target_abs = target.canonicalize().map_err(|_| ())?;
     let (instance, _) = load_instance_config(&target_abs, pack_id)?;
     let bind = instance.get("bind").and_then(Value::as_str).ok_or(())?;
-    let exe = std::env::current_exe().map_err(|_| ())?;
+    let python = resolve_python_for_service();
     let cwd = std::env::current_dir().map_err(|_| ())?;
 
     let mut argv = vec![
-        exe.to_string_lossy().into_owned(),
+        python,
+        "-m".to_string(),
+        "brigade".to_string(),
         "hub".to_string(),
         "connector".to_string(),
         "serve".to_string(),
