@@ -697,11 +697,22 @@ fn non_unknown_signed_origins_require_review_and_unknown_policy_journals_creates
             .contains("-inbox-")
     );
     assert_eq!(decision["status"], "committed");
+    assert_eq!(decision["phase"], "committed");
     assert_eq!(decision["before_absent"], serde_json::json!([true]));
     assert_eq!(
         decision["paths"],
         serde_json::json!(["memory/cards/policy-created.md"])
     );
+    assert_eq!(
+        decision["prepared_paths"],
+        serde_json::json!(["memory/cards/policy-created.md"])
+    );
+    assert!(
+        decision["after_bytes"]
+            .as_array()
+            .is_some_and(|a| a.len() == 1 && a[0].is_string())
+    );
+    assert!(decision["modes"]["memory/cards/policy-created.md"].is_u64());
 }
 
 #[test]
@@ -1166,5 +1177,189 @@ fn python_and_rust_signed_sidecar_interoperability() {
         out2.status.success(),
         "python verify of Rust sidecar failed: {}",
         String::from_utf8_lossy(&out2.stderr)
+    );
+}
+
+#[test]
+fn quoted_migration_keys_review_lane_non_dedupe_and_content_policy_rules() {
+    let tmp = tempfile::tempdir().unwrap();
+    let target = tmp.path();
+    fs::create_dir_all(target.join(".claude/memory-handoffs")).unwrap();
+    fs::create_dir_all(target.join("memory/cards")).unwrap();
+    write_private_key(target);
+
+    // 1. Quoted YAML migration key ("supersedes") must be held for review.
+    let quoted_mig = target.join(".claude/memory-handoffs/20260401-170001-quoted.md");
+    let quoted_body = card_handoff(
+        "create-card",
+        "quoted-mig.md",
+        "---\ntopic: q\n\"supersedes\": old-card\n---\n\nQuoted key body.\n",
+        None,
+    );
+    fs::write(&quoted_mig, &quoted_body).unwrap();
+    assert!(
+        stamp_handoff(
+            target,
+            &quoted_mig,
+            quoted_body.as_bytes(),
+            &interactive_origin()
+        )
+        .unwrap()
+    );
+
+    // 2. Two identical handoffs in Review lane (one unverified, one signed worker)
+    // must NOT be deduplicated as duplicate-content.
+    let rev_body = card_handoff(
+        "create-card",
+        "rev-card.md",
+        "---\ntopic: rev\ntags: [rev]\n---\n\nReview lane body.\n",
+        None,
+    );
+    let rev1 = target.join(".claude/memory-handoffs/20260401-170002-rev-a.md");
+    let rev2 = target.join(".claude/memory-handoffs/20260401-170003-rev-b.md");
+    fs::write(&rev1, &rev_body).unwrap();
+    fs::write(&rev2, &rev_body).unwrap();
+    let worker_origin = Origin {
+        harness: "codex".into(),
+        session_kind: "worker".into(),
+        host: "test-host".into(),
+        untrusted_tools: Some(false),
+    };
+    assert!(stamp_handoff(target, &rev1, rev_body.as_bytes(), &worker_origin).unwrap());
+    // rev2 has a tampered/invalid sidecar -> unverified-origin (also Review lane).
+    fs::create_dir_all(target.join(".brigade/handoffs/origins")).unwrap();
+    fs::write(origin::stamp_path(target, &rev2), "not-json").unwrap();
+
+    // 3. Content-policy handoff with memory-rules.json private email must be held,
+    // while an emoji variation selector (⚠️ = U+26A0 + U+FE0F) must NOT be misflagged.
+    let unknown_origin = Origin {
+        harness: "codex".into(),
+        session_kind: "unknown".into(),
+        host: "test-host".into(),
+        untrusted_tools: Some(false),
+    };
+    let email_handoff = target.join(".claude/memory-handoffs/20260401-170004-email.md");
+    let email_body = card_handoff(
+        "create-card",
+        "policy-email.md",
+        "---\ntopic: email\ntags: [p]\n---\n\nContact ops@company.org for access.\n",
+        None,
+    );
+    fs::write(&email_handoff, &email_body).unwrap();
+    assert!(
+        stamp_handoff(
+            target,
+            &email_handoff,
+            email_body.as_bytes(),
+            &unknown_origin
+        )
+        .unwrap()
+    );
+
+    let emoji_handoff = target.join(".claude/memory-handoffs/20260401-170005-emoji.md");
+    let emoji_body = card_handoff(
+        "create-card",
+        "policy-emoji.md",
+        "---\ntopic: emoji\ntags: [p]\n---\n\nCaution \u{26a0}\u{fe0f} verify migrations.\n",
+        None,
+    );
+    fs::write(&emoji_handoff, &emoji_body).unwrap();
+    assert!(
+        stamp_handoff(
+            target,
+            &emoji_handoff,
+            emoji_body.as_bytes(),
+            &unknown_origin
+        )
+        .unwrap()
+    );
+
+    let res = run_ingest(&IngestRequest {
+        target,
+        owner: None,
+        dry_run: false,
+        promote_cards: true,
+        route_documents: false,
+    });
+    assert_eq!(res.exit_code, 0);
+    assert!(
+        res.stats
+            .actions
+            .iter()
+            .any(|a| a.contains("20260401-170001-quoted.md")
+                && a.contains("identity-migration-fields")),
+        "quoted supersedes must be held: {:?}",
+        res.stats.actions
+    );
+    assert!(
+        !target.join("memory/cards/quoted-mig.md").exists(),
+        "quoted migration card must not be created"
+    );
+    assert!(
+        res.stats
+            .actions
+            .iter()
+            .any(|a| a.contains("20260401-170002-rev-a.md") && a.contains("origin-review-required")),
+        "worker copy must be inboxed: {:?}",
+        res.stats.actions
+    );
+    assert!(
+        res.stats
+            .actions
+            .iter()
+            .any(|a| a.contains("20260401-170003-rev-b.md") && a.contains("unverified-origin")),
+        "unverified copy must NOT be deduplicated as duplicate-content: {:?}",
+        res.stats.actions
+    );
+    assert!(
+        res.stats
+            .actions
+            .iter()
+            .any(|a| a.contains("20260401-170004-email.md") && a.contains("handoff-content-signal")),
+        "private email must be flagged by memory-rules.json: {:?}",
+        res.stats.actions
+    );
+    assert!(
+        target.join("memory/cards/policy-emoji.md").is_file(),
+        "emoji variation selector U+FE0F after emoji base must be exempt: {:?}",
+        res.stats.actions
+    );
+
+    // 4. Verify Python memory_care_journal.load accepts the Rust-written policy undo journal.
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap();
+    let venv_py = repo_root.join(".venv/bin/python");
+    let python = if venv_py.is_file() {
+        venv_py
+    } else {
+        std::path::PathBuf::from("python3")
+    };
+    let journal_dir = target.join(".brigade/memory-care/journal");
+    let entries: Vec<_> = fs::read_dir(&journal_dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .collect();
+    assert_eq!(entries.len(), 1);
+    let decision_id = entries[0].file_name().to_string_lossy().into_owned();
+    let py_check = Command::new(&python)
+        .env("PYTHONPATH", repo_root.join("src"))
+        .args([
+            "-c",
+            "import sys; from pathlib import Path; \
+             from brigade import memory_care_journal as mcj; \
+             d = mcj.load(Path(sys.argv[1]), sys.argv[2]); \
+             assert d.decision_id == sys.argv[2] and d.kind == 'inbox'",
+            target.to_str().unwrap(),
+            &decision_id,
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        py_check.status.success(),
+        "Python memory_care_journal.load rejected Rust journal: {}",
+        String::from_utf8_lossy(&py_check.stderr)
     );
 }

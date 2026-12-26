@@ -128,13 +128,27 @@ fn move_file(src: &Path, dst: &Path) -> std::io::Result<()> {
     if fsio::is_symlink(src) || fsio::is_symlink(dst) {
         return Err(std::io::Error::other("refusing to move symlinked file"));
     }
-    if dst.exists() {
-        return Err(std::io::Error::new(
+    #[cfg(unix)]
+    let move_res = match fs::hard_link(src, dst) {
+        Ok(()) => match fs::remove_file(src) {
+            Ok(()) => Ok(()),
+            Err(err) => {
+                let _ = fs::remove_file(dst);
+                Err(err)
+            }
+        },
+        Err(err) => Err(err),
+    };
+    #[cfg(not(unix))]
+    let move_res = if dst.exists() {
+        Err(std::io::Error::new(
             std::io::ErrorKind::AlreadyExists,
             "destination already exists",
-        ));
-    }
-    match fs::rename(src, dst) {
+        ))
+    } else {
+        fs::rename(src, dst)
+    };
+    match move_res {
         Ok(()) => Ok(()),
         Err(err) => {
             #[cfg(unix)]
@@ -1611,15 +1625,30 @@ pub fn migrate_handoffs(target: &Path, inbox: Option<&str>, apply: bool) -> Resu
                         idx += 1;
                     }
                 }
+                #[cfg(unix)]
+                let orig_mode = fs::symlink_metadata(&path).ok().map(|m| {
+                    use std::os::unix::fs::PermissionsExt;
+                    m.permissions().mode() & 0o777
+                });
                 write_raw_atomic(&backup, &raw)?;
                 fsio::write_text_atomic(&path, &rendered)?;
                 let converted = lint_file(&path, &mut LintContext::default());
                 if !converted.valid {
                     write_raw_atomic(&path, &raw)?;
+                    #[cfg(unix)]
+                    if let Some(mode) = orig_mode {
+                        use std::os::unix::fs::PermissionsExt;
+                        let _ = fs::set_permissions(&path, fs::Permissions::from_mode(mode));
+                    }
                     let _ = fs::remove_file(&backup);
                     item.insert("status".into(), json!("unmigratable"));
                     item.insert("missing".into(), json!(converted.errors));
                 } else {
+                    #[cfg(unix)]
+                    if let Some(mode) = orig_mode {
+                        use std::os::unix::fs::PermissionsExt;
+                        let _ = fs::set_permissions(&path, fs::Permissions::from_mode(mode));
+                    }
                     item.insert("status".into(), json!("migrated"));
                     migrated += 1;
                 }

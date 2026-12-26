@@ -104,13 +104,16 @@ Recall caps the query at 256 characters and the result at 5 matches.
   `--content-guard` egress leak scan option of `handoff lint` and the
   `--guard` option of `handoff draft` are wired in `engines/brigade` over
   `brigade-guard` (PCRE2 JIT). In `handoff::ingest` content-policy scanning,
-  `brigade-memory` enforces Unicode Default_Ignorable/bidi detection, secret
-  token patterns, `untrusted::scan_untrusted` prompt-injection heuristics, and
-  `max_card_bytes`; delegating to the full `memory_content_scan` bundle scanner
-  (currently in `brigade-hub`) remains a crate-boundary residual.
+  `brigade-memory` loads `src/brigade/guard/memory-rules.json` (with NFKC and
+  fullwidth folding, lookaround-free `regex` equivalents for PCRE2-only rules,
+  Unicode Default_Ignorable/bidi detection with index-0 BOM and emoji-selector
+  exemptions, `untrusted::scan_untrusted`, and `max_card_bytes`); direct PCRE2
+  delegation to `brigade-guard` remains a crate-boundary residual to avoid
+  adding dependencies to `brigade-memory/Cargo.toml`.
 - Key owner UID verification in `handoff::origin` uses `/proc/self` on Linux
-  and a cached `id -u` fallback on other Unix platforms to keep `origin.rs`
-  free of `unsafe` blocks (outside the Kani-allowlisted `fsio.rs`/`search_log.rs`).
+  and a cached `id -u` fallback on other Unix platforms (fail-closed if
+  unavailable) to keep `origin.rs` free of `unsafe` blocks outside the
+  Kani-allowlisted `fsio.rs`/`search_log.rs`.
 
 ## Not ported
 

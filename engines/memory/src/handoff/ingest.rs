@@ -27,6 +27,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
 use std::time::Duration;
+use unicode_normalization::UnicodeNormalization;
 
 use regex::Regex;
 
@@ -509,7 +510,7 @@ fn identity_migration_fields(text: &str) -> Vec<String> {
     };
     let mut found = Vec::new();
     for (k, _) in fields {
-        let lower = k.to_ascii_lowercase();
+        let lower = k.trim_matches(['"', '\'']).to_ascii_lowercase();
         if IDENTITY_MIGRATION_KEYS.contains(&lower.as_str()) && !found.contains(&lower) {
             found.push(lower);
         }
@@ -1171,10 +1172,62 @@ fn decide(
 // Content policy gate for unknown/unstamped origins
 // ---------------------------------------------------------------------------
 
+fn is_emoji_base(c: char) -> bool {
+    let cp = c as u32;
+    matches!(
+        cp,
+        0x00A9
+            | 0x00AE
+            | 0x203C
+            | 0x2049
+            | 0x2122
+            | 0x2139
+            | 0x2194..=0x2199
+            | 0x21A9..=0x21AA
+            | 0x231A..=0x231B
+            | 0x2328
+            | 0x23CF
+            | 0x23E9..=0x23F3
+            | 0x23F8..=0x23FA
+            | 0x24C2
+            | 0x25AA..=0x25AB
+            | 0x25B6
+            | 0x25C0
+            | 0x25FB..=0x25FE
+            | 0x2600..=0x27BF
+            | 0x2934..=0x2935
+            | 0x2B05..=0x2B07
+            | 0x2B1B..=0x2B1C
+            | 0x2B50
+            | 0x2B55
+            | 0x3030
+            | 0x303D
+            | 0x3297
+            | 0x3299
+            | 0x1F000..=0x1FAFF
+    )
+}
+
 fn has_invisible_or_bidi_char(text: &str) -> bool {
-    text.chars().any(|c| {
+    let chars: Vec<char> = text.chars().collect();
+    for (idx, &c) in chars.iter().enumerate() {
+        if c == '\u{feff}' && idx == 0 {
+            continue;
+        }
+        if matches!(c, '\u{fe0e}' | '\u{fe0f}') && idx > 0 {
+            let prev = chars[idx - 1];
+            if is_emoji_base(prev) {
+                continue;
+            }
+            if c == '\u{fe0f}'
+                && matches!(prev, '#' | '*' | '0'..='9')
+                && chars.get(idx + 1) == Some(&'\u{20e3}')
+            {
+                continue;
+            }
+        }
         let cp = c as u32;
-        matches!(
+        if matches!(
             cp,
             0x00AD
                 | 0x034F
@@ -1193,24 +1246,85 @@ fn has_invisible_or_bidi_char(text: &str) -> bool {
                 | 0x1BCA0..=0x1BCA3
                 | 0x1D173..=0x1D17A
                 | 0xE0000..=0xE0FFF
-        )
+        ) {
+            return true;
+        }
+    }
+    false
+}
+
+fn memory_rules_regexes() -> &'static Vec<Regex> {
+    static RULES: OnceLock<Vec<Regex>> = OnceLock::new();
+    RULES.get_or_init(|| {
+        let mut compiled = Vec::new();
+        let raw = include_str!("../../../../src/brigade/guard/memory-rules.json");
+        if let Ok(bundle) = serde_json::from_str::<Value>(raw) {
+            for group in ["injections", "rules"] {
+                if let Some(items) = bundle.get(group).and_then(|v| v.as_array()) {
+                    for item in items {
+                        let Some(pat) = item.get("pattern").and_then(|v| v.as_str()) else {
+                            continue;
+                        };
+                        let flags = item.get("flags").and_then(|v| v.as_u64()).unwrap_or(0);
+                        let mut prefix = String::new();
+                        if flags & 2 != 0 {
+                            prefix.push_str("(?i)");
+                        }
+                        if flags & 8 != 0 {
+                            prefix.push_str("(?m)");
+                        }
+                        if let Ok(re) = Regex::new(&format!("{prefix}{pat}")) {
+                            compiled.push(re);
+                        }
+                    }
+                }
+            }
+        }
+        // Lookaround-free equivalents for bundle rules the `regex` crate cannot compile.
+        for pat in [
+            r"(?i)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----",
+            r"(?i)\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-(?:proj-|ant-)?[A-Za-z0-9_-]{20,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{10,}|AIza[0-9A-Za-z_-]{35})",
+            r"(?i)(?:^|[^\w.-])localhost(?:$|[^\w.-])",
+            r"(?i)(?:^|[^\w.-])(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+(?:local|internal|lan|corp|home|intranet)(?:$|[^\w.-])",
+            r"(?:^|[^\w.-])/(?:home|Users)/[A-Za-z0-9_-][A-Za-z0-9._-]*",
+            r"(?:^|[^\w.-])/root/[A-Za-z0-9._@+-]+",
+            r"(?i)\b[A-Z]:(?:\\{1,2}|/)Users(?:\\{1,2}|/)[A-Za-z0-9._-]+",
+            r"(?i)\b[A-Z0-9._%+-]{1,256}@[A-Z0-9.-]{1,256}\.[A-Z]{2,63}\b",
+            r"(?:^|\W)(?:\+1[\s.-]?\(?\d{3}\)?[\s.-]?\d{3}[\s.-]?\d{4}|\(\d{3}\)\s*\d{3}[\s.-]?\d{4})(?:$|\W)",
+            r"(?i)\b(?:api[_-]?key|token|secret)\s*[:=]\s*['\x22]?[A-Za-z0-9._~+/=-]{8,}",
+            r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{20,}",
+        ] {
+            if let Ok(re) = Regex::new(pat) {
+                compiled.push(re);
+            }
+        }
+        compiled
     })
 }
 
-fn sensitive_content_regex() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| {
-        Regex::new(
-            r"(?i)(-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-(?:proj-|ant-)?[A-Za-z0-9_-]{20,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{10,}|AIza[0-9A-Za-z_-]{35})",
-        )
-        .expect("sensitive content regex")
-    })
+fn fold_fullwidth(text: &str) -> String {
+    text.chars()
+        .map(|c| match c as u32 {
+            0xFF01..=0xFF5E => char::from_u32(c as u32 - 0xFEE0).unwrap_or(c),
+            0x3000 => ' ',
+            _ => c,
+        })
+        .collect()
 }
 
 fn content_policy_part_flagged(part: &str) -> bool {
-    has_invisible_or_bidi_char(part)
-        || sensitive_content_regex().is_match(part)
-        || scan_untrusted(part).flagged
+    if has_invisible_or_bidi_char(part) || scan_untrusted(part).flagged {
+        return true;
+    }
+    let folded = fold_fullwidth(part);
+    let nfkc: String = part.nfkc().collect();
+    let rules = memory_rules_regexes();
+    for candidate in [part, folded.as_str(), nfkc.as_str()] {
+        if rules.iter().any(|re| re.is_match(candidate)) {
+            return true;
+        }
+    }
+    scan_untrusted(&folded).flagged || scan_untrusted(&nfkc).flagged
 }
 
 fn content_policy_check(
@@ -1390,13 +1504,27 @@ fn safe_move_file(src: &Path, dst: &Path) -> std::io::Result<()> {
     if fsio::is_symlink(src) || fsio::is_symlink(dst) {
         return Err(std::io::Error::other("refusing to move symlinked file"));
     }
-    if dst.exists() {
-        return Err(std::io::Error::new(
+    #[cfg(unix)]
+    let move_res = match fs::hard_link(src, dst) {
+        Ok(()) => match fs::remove_file(src) {
+            Ok(()) => Ok(()),
+            Err(err) => {
+                let _ = fs::remove_file(dst);
+                Err(err)
+            }
+        },
+        Err(err) => Err(err),
+    };
+    #[cfg(not(unix))]
+    let move_res = if dst.exists() {
+        Err(std::io::Error::new(
             std::io::ErrorKind::AlreadyExists,
             "destination already exists",
-        ));
-    }
-    match fs::rename(src, dst) {
+        ))
+    } else {
+        fs::rename(src, dst)
+    };
+    match move_res {
         Ok(()) => Ok(()),
         Err(err) => {
             #[cfg(unix)]
@@ -1437,19 +1565,50 @@ fn safe_move_file(src: &Path, dst: &Path) -> std::io::Result<()> {
     }
 }
 
-fn write_text_atomic_preserving_mode(path: &Path, text: &str) -> std::io::Result<()> {
+fn write_raw_atomic_preserving_mode(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
     #[cfg(unix)]
-    let existing_mode = fs::symlink_metadata(path).ok().map(|m| {
-        use std::os::unix::fs::PermissionsExt;
-        m.permissions().mode() & 0o777
-    });
-    fsio::write_text_atomic(path, text)?;
+    let mode = fs::symlink_metadata(path)
+        .ok()
+        .map(|m| {
+            use std::os::unix::fs::PermissionsExt;
+            m.permissions().mode() & 0o777
+        })
+        .unwrap_or(0o644);
+    let stem = path.file_name().and_then(|n| n.to_str()).unwrap_or("tmp");
+    let tmp = parent.join(format!(".{stem}.tmp.{}", fsio::random_hex(6)?));
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
     #[cfg(unix)]
-    if let Some(mode) = existing_mode {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode));
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(mode);
+    }
+    let write_res = (|| -> std::io::Result<()> {
+        let mut file = opts.open(&tmp)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(fs::Permissions::from_mode(mode))?;
+        }
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+    if let Err(err) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
     }
     Ok(())
+}
+
+fn write_text_atomic_preserving_mode(path: &Path, text: &str) -> std::io::Result<()> {
+    write_raw_atomic_preserving_mode(path, text.as_bytes())
 }
 
 fn archive_handoff(
@@ -1551,8 +1710,33 @@ fn quarantine_oversized(
     Ok(QuarantineOutcome::Quarantined)
 }
 
+fn base64_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = *chunk.get(1).unwrap_or(&0) as u32;
+        let b2 = *chunk.get(2).unwrap_or(&0) as u32;
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((n >> 6) & 63) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(n & 63) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
 fn prepare_policy_undo_journal(
     owner: &Path,
+    dest: &Path,
     card_rel: &str,
     before: Option<&[u8]>,
     after: &[u8],
@@ -1573,6 +1757,22 @@ fn prepare_policy_undo_journal(
     }
     let mut after_map = serde_json::Map::new();
     after_map.insert(card_rel.to_string(), Value::String(sha256_hex(after)));
+    #[cfg(unix)]
+    let mode: u32 = if before.is_some() {
+        fs::symlink_metadata(dest)
+            .ok()
+            .map(|m| {
+                use std::os::unix::fs::PermissionsExt;
+                m.permissions().mode() & 0o777
+            })
+            .unwrap_or(0o644)
+    } else {
+        0o644
+    };
+    #[cfg(not(unix))]
+    let mode: u32 = 0o644;
+    let mut modes_map = serde_json::Map::new();
+    modes_map.insert(card_rel.to_string(), Value::from(mode));
     let pending = json!({
         "decision": "content-policy",
         "unstamped": unstamped,
@@ -1586,13 +1786,18 @@ fn prepare_policy_undo_journal(
         "hub": Value::Null,
         "undoes": Value::Null,
         "undone_by": Value::Null,
-        "status": "pending",
+        "status": "prepared",
+        "phase": "prepared",
         "before_absent": [before.is_none()],
+        "prepared_paths": [card_rel],
+        "modes": Value::Object(modes_map),
+        "after_bytes": [base64_encode(after)],
     });
     let pending_json = format!("{}\n", pyjson::dumps(&pending, Style::Indent2));
     write_private_bytes(&decision_dir.join("decision.json"), pending_json.as_bytes())?;
     let mut committed = pending;
     committed["status"] = Value::String("committed".into());
+    committed["phase"] = Value::String("committed".into());
     Ok((decision_dir, committed))
 }
 
@@ -1703,6 +1908,7 @@ fn publish_promoted_card(
         }
         Some(prepare_policy_undo_journal(
             owner,
+            dest,
             &card_rel,
             existing_bytes.as_deref(),
             built.as_bytes(),
@@ -1726,7 +1932,7 @@ fn publish_promoted_card(
     if let Some((ref dir, ref record)) = prepared_journal {
         if let Err(err) = commit_policy_undo_journal(dir, record) {
             if let Some(ref prev) = existing_bytes {
-                let _ = write_text_atomic_preserving_mode(dest, &fsio::decode_replace(prev));
+                let _ = write_raw_atomic_preserving_mode(dest, prev);
             } else {
                 let _ = fs::remove_file(dest);
             }
@@ -1832,18 +2038,57 @@ fn load_max_card_bytes(owner: &Path) -> usize {
     }
 }
 
-fn is_trusted_overflow_card(text: &str) -> bool {
-    let visibility_ok = frontmatter_scalar(text, "visibility").as_deref() == Some("private");
-    let archive_ok = frontmatter_scalar(text, "archive").as_deref() == Some("never");
-    let source_ok = frontmatter_scalar(text, "source_file").is_some();
-    let tags_ok = frontmatter_scalar(text, "tags").is_some_and(|raw| {
+fn frontmatter_has_tag(text: &str, expected: &str) -> bool {
+    if frontmatter_scalar(text, "tags").is_some_and(|raw| {
         let inner = raw.trim_start_matches('[').trim_end_matches(']');
         inner
             .split(',')
             .map(|t| t.trim().trim_matches('"').trim_matches('\''))
-            .any(|t| t == OVERFLOW_MARKER_TAG)
-    });
+            .any(|t| t == expected)
+    }) {
+        return true;
+    }
+    let lines: Vec<&str> = text.lines().collect();
+    if lines.first().map(|l| py_trim(l)) != Some("---") {
+        return false;
+    }
+    let Some(end) = (1..lines.len()).find(|&i| py_trim(lines[i]) == "---") else {
+        return false;
+    };
+    let mut in_tags = false;
+    for line in &lines[1..end] {
+        let trimmed = line.trim();
+        if !line.starts_with(' ') && !line.starts_with('\t') {
+            in_tags = trimmed
+                .strip_prefix("tags:")
+                .is_some_and(|rest| rest.trim().is_empty());
+            continue;
+        }
+        if in_tags {
+            if let Some(item) = trimmed.strip_prefix('-') {
+                let val = item.trim().trim_matches('"').trim_matches('\'');
+                if val == expected {
+                    return true;
+                }
+            } else if !trimmed.is_empty() && !trimmed.starts_with('#') {
+                in_tags = false;
+            }
+        }
+    }
+    false
+}
+
+fn is_trusted_overflow_card(text: &str) -> bool {
+    let visibility_ok = frontmatter_scalar(text, "visibility").as_deref() == Some("private");
+    let archive_ok = frontmatter_scalar(text, "archive").as_deref() == Some("never");
+    let source_ok = frontmatter_scalar(text, "source_file").is_some();
+    let tags_ok = frontmatter_has_tag(text, OVERFLOW_MARKER_TAG);
     visibility_ok && archive_ok && source_ok && tags_ok
+}
+
+struct DocumentAppendOutcome {
+    code: &'static str,
+    target_label: String,
 }
 
 fn append_document(
@@ -1852,7 +2097,7 @@ fn append_document(
     content: &str,
     sections: &BTreeMap<String, String>,
     stamp: Option<&origin::VerifiedStamp>,
-) -> std::result::Result<(), LockedWriteError> {
+) -> std::result::Result<DocumentAppendOutcome, LockedWriteError> {
     let lock_path = owner
         .join(".brigade")
         .join("memory-care")
@@ -1872,42 +2117,95 @@ fn append_document(
     if fsio::is_symlink(dest) || has_symlinked_ancestors(owner, dest) {
         return Err(std::io::Error::other("document destination is a symlink").into());
     }
-    #[cfg(unix)]
+    if let Some(ov) = check_instruction_overflow(owner, &rel, content, sections) {
+        append_overflow_card_unlocked(owner, &ov, content, stamp)?;
+        return Ok(DocumentAppendOutcome {
+            code: "overflow-card-appended",
+            target_label: ov.card_rel,
+        });
+    }
+    let mut existing_len = 0usize;
+    let mut ends_with_nl = true;
+    let mut existed = false;
     if dest.exists() {
-        use std::os::unix::fs::MetadataExt;
-        if let Ok(meta) = fs::symlink_metadata(dest) {
+        use std::io::Read;
+        let mut opts = OpenOptions::new();
+        opts.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.custom_flags(libc::O_NOFOLLOW);
+        }
+        let mut f = opts.open(dest)?;
+        let meta = f.metadata()?;
+        if !meta.file_type().is_file() {
+            return Err(std::io::Error::other("document destination is not a regular file").into());
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
             if meta.nlink() != 1 {
                 return Err(std::io::Error::other("document destination is hardlinked").into());
             }
         }
+        if meta.len() as usize > INSPECTION_CEILING {
+            return Err(std::io::Error::other("document exceeds size limit").into());
+        }
+        let mut raw = Vec::new();
+        std::io::Read::by_ref(&mut f)
+            .take((INSPECTION_CEILING + 1) as u64)
+            .read_to_end(&mut raw)?;
+        if raw.len() > INSPECTION_CEILING {
+            return Err(std::io::Error::other("document exceeds size limit").into());
+        }
+        existed = true;
+        existing_len = raw.len();
+        ends_with_nl = raw.is_empty() || raw.last() == Some(&b'\n');
     }
-    if let Some(ov) = check_instruction_overflow(owner, &rel, content, sections) {
-        return append_overflow_card_unlocked(owner, &ov, content, stamp);
+    let mut chunk = String::new();
+    if existing_len > 0 {
+        if !ends_with_nl {
+            chunk.push('\n');
+        }
+        chunk.push('\n');
     }
-    let existing = if dest.is_file() {
-        let raw = fsio::read_bounded(dest, INSPECTION_CEILING as u64)
-            .map_err(|_| std::io::Error::other("document exceeds size limit"))?;
-        fsio::decode_replace(&raw)
-    } else {
-        String::new()
-    };
-    let mut updated = existing;
-    if !updated.is_empty() && !updated.ends_with('\n') {
-        updated.push('\n');
-    }
-    if !updated.is_empty() {
-        updated.push('\n');
-    }
-    updated.push_str(content.trim());
-    updated.push('\n');
-    if updated.len() > INSPECTION_CEILING {
+    chunk.push_str(content.trim());
+    chunk.push('\n');
+    if existing_len + chunk.len() > INSPECTION_CEILING {
         return Err(std::io::Error::other("document exceeds inspection ceiling").into());
     }
     if !stamp.is_some_and(|s| s.claim()) {
         return Err(LockedWriteError::ClaimRefused);
     }
-    write_text_atomic_preserving_mode(dest, &updated)?;
-    Ok(())
+    if existed {
+        let mut opts = OpenOptions::new();
+        opts.write(true).append(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.custom_flags(libc::O_NOFOLLOW);
+        }
+        let mut f = opts.open(dest)?;
+        let meta = f.metadata()?;
+        if !meta.file_type().is_file() {
+            return Err(std::io::Error::other("document destination is not a regular file").into());
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if meta.nlink() != 1 {
+                return Err(std::io::Error::other("document destination is hardlinked").into());
+            }
+        }
+        f.write_all(chunk.as_bytes())?;
+        f.sync_all()?;
+    } else {
+        write_raw_atomic_preserving_mode(dest, chunk.as_bytes())?;
+    }
+    Ok(DocumentAppendOutcome {
+        code: "document-appended",
+        target_label: rel,
+    })
 }
 
 fn overflow_card_path_for_index(ov: &OverflowTarget, index: usize) -> (String, PathBuf) {
@@ -2082,6 +2380,16 @@ fn first_evidence_for_reinforcement(
     source: &Path,
     handoff_path: &Path,
 ) -> String {
+    if let (Ok(resolved_path), Ok(resolved_source)) =
+        (fs::canonicalize(handoff_path), fs::canonicalize(source))
+    {
+        if let Ok(rel) = resolved_path.strip_prefix(&resolved_source) {
+            return rel.to_string_lossy().replace('\\', "/");
+        }
+    }
+    if let Ok(rel) = handoff_path.strip_prefix(source) {
+        return rel.to_string_lossy().replace('\\', "/");
+    }
     if let Some(body) = sections.get("evidence") {
         for line in body.lines() {
             let trimmed = line.trim();
@@ -2099,10 +2407,9 @@ fn first_evidence_for_reinforcement(
         }
     }
     handoff_path
-        .strip_prefix(source)
-        .unwrap_or(handoff_path)
-        .to_string_lossy()
-        .replace('\\', "/")
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| handoff_path.to_string_lossy().replace('\\', "/"))
 }
 
 fn record_pending_review(
@@ -2325,8 +2632,12 @@ pub fn run(req: &IngestRequest<'_>) -> IngestRunResult {
                 });
 
             let lane = origin_lane(verified.as_ref());
-            if seen_digests.contains(&(snap_sha.clone(), lane)) {
+            let filing_eligible = matches!(lane, OriginLane::Interactive | OriginLane::Policy);
+            if filing_eligible && seen_digests.contains(&(snap_sha.clone(), lane)) {
                 if !req.dry_run {
+                    if let Some(ref v) = verified {
+                        let _ = v.stamp.claim();
+                    }
                     if archive_handoff(&path, &processed_dir, &snap_sha).is_err() {
                         stats.failed += 1;
                         stats.actions.push(format!(
@@ -2571,7 +2882,7 @@ pub fn run(req: &IngestRequest<'_>) -> IngestRunResult {
                     content,
                     overflow_card,
                 } => {
-                    let (code, target_label) = match &overflow_card {
+                    let (mut code, mut target_label) = match &overflow_card {
                         Some(ov) => ("overflow-card-appended", ov.card_rel.clone()),
                         None => (
                             "document-appended",
@@ -2583,13 +2894,20 @@ pub fn run(req: &IngestRequest<'_>) -> IngestRunResult {
                     };
                     if !req.dry_run {
                         let write_res = match &overflow_card {
-                            Some(ov) => append_overflow_card(&owner, ov, &content, verified_stamp),
+                            Some(ov) => append_overflow_card(&owner, ov, &content, verified_stamp)
+                                .map(|()| DocumentAppendOutcome {
+                                    code: "overflow-card-appended",
+                                    target_label: ov.card_rel.clone(),
+                                }),
                             None => {
                                 append_document(&owner, &dest, &content, &sections, verified_stamp)
                             }
                         };
                         match write_res {
-                            Ok(()) => {}
+                            Ok(outcome) => {
+                                code = outcome.code;
+                                target_label = outcome.target_label;
+                            }
                             Err(LockedWriteError::ClaimRefused) => {
                                 stats.failed += 1;
                                 stats.actions.push(format!(
@@ -2620,7 +2938,9 @@ pub fn run(req: &IngestRequest<'_>) -> IngestRunResult {
                         }
                         origin::remove_stamp(&sidecar_to_remove);
                     }
-                    seen_digests.insert((snap_sha, lane));
+                    if filing_eligible {
+                        seen_digests.insert((snap_sha, lane));
+                    }
                     stats.processed += 1;
                     stats.routed += 1;
                     stats.actions.push(summary_line(
@@ -2630,17 +2950,15 @@ pub fn run(req: &IngestRequest<'_>) -> IngestRunResult {
                         &format!("  -> {target_label}"),
                     ));
                 }
-                DecisionKind::Inboxed { code, reason } => {
+                DecisionKind::Inboxed {
+                    mut code,
+                    mut reason,
+                } => {
                     if !req.dry_run {
                         if let Some(stamp) = verified_stamp {
                             if !stamp.claim() {
-                                stats.failed += 1;
-                                stats.actions.push(format!(
-                                    "{}  in={}",
-                                    summary_line("fail", &name, "origin-claim-refused", ""),
-                                    safe_text(&handoffs_dir.to_string_lossy())
-                                ));
-                                continue;
+                                code = "origin-review-required".into();
+                                reason = "origin-review-required".into();
                             }
                         }
                         let routed_at = utc_compact_stamp();
@@ -2697,7 +3015,9 @@ pub fn run(req: &IngestRequest<'_>) -> IngestRunResult {
                         }
                         origin::remove_stamp(&sidecar_to_remove);
                     }
-                    seen_digests.insert((snap_sha, lane));
+                    if filing_eligible {
+                        seen_digests.insert((snap_sha, lane));
+                    }
                     stats.processed += 1;
                     stats.inboxed += 1;
                     stats.actions.push(summary_line("inbox", &name, &code, ""));

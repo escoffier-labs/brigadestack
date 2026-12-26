@@ -765,14 +765,42 @@ fn sweep_claim_temporaries(parent: &Path) {
     let Ok(entries) = fs::read_dir(&temp_dir) else {
         return;
     };
-    for entry in entries.flatten() {
+    for entry in entries.flatten().take(64) {
         let path = entry.path();
         let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
             continue;
         };
-        if name.starts_with(".claim-") && name.ends_with(".tmp") {
-            let _ = fs::remove_file(&path);
+        let Some(marker_name) = name
+            .strip_prefix(".claim-")
+            .and_then(|rest| rest.strip_suffix(".tmp"))
+        else {
+            continue;
+        };
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.file_type().is_file() {
+            continue;
         }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let nlink = meta.nlink();
+            if nlink == 2 {
+                let Ok(marker_meta) = fs::symlink_metadata(parent.join(marker_name)) else {
+                    continue;
+                };
+                if (marker_meta.dev(), marker_meta.ino()) != (meta.dev(), meta.ino()) {
+                    continue;
+                }
+            } else if nlink != 1 {
+                continue;
+            }
+        }
+        let _ = fs::remove_file(&path);
+    }
+    if let Ok(dir) = fs::File::open(&temp_dir) {
+        let _ = dir.sync_all();
     }
 }
 
@@ -855,12 +883,13 @@ pub fn owns_review_claim(target: &Path, mac: &str, decision_id: &str) -> bool {
         .join("handoffs")
         .join("consumed-stamps");
     let consumed = claims_dir.join(mac);
-    if let Ok(_lock) = fsio::FileLock::acquire(
+    let Ok(_lock) = fsio::FileLock::acquire(
         &claims_dir.join(".claims.lock"),
         std::time::Duration::from_secs(30),
-    ) {
-        sweep_claim_temporaries(&claims_dir);
-    }
+    ) else {
+        return false;
+    };
+    sweep_claim_temporaries(&claims_dir);
     let Ok(meta) = fs::symlink_metadata(&consumed) else {
         return false;
     };
