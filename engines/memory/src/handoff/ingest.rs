@@ -1291,7 +1291,6 @@ fn memory_rules_regexes() -> &'static Vec<Regex> {
             r"(?i)\b[A-Z]:(?:\\{1,2}|/)Users(?:\\{1,2}|/)[A-Za-z0-9._-]+",
             r"(?i)\b[A-Z0-9._%+-]{1,256}@[A-Z0-9.-]{1,256}\.[A-Z]{2,63}\b",
             r"(?:^|\W)(?:\+1[\s.-]?\(?\d{3}\)?[\s.-]?\d{3}[\s.-]?\d{4}|\(\d{3}\)\s*\d{3}[\s.-]?\d{4})(?:$|\W)",
-            r"(?i)\b(?:api[_-]?key|token|secret)\s*[:=]\s*['\x22]?[A-Za-z0-9._~+/=-]{8,}",
             r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{20,}",
         ] {
             if let Ok(re) = Regex::new(pat) {
@@ -1300,6 +1299,29 @@ fn memory_rules_regexes() -> &'static Vec<Regex> {
         }
         compiled
     })
+}
+
+fn has_api_key_assignment(text: &str) -> bool {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| {
+        Regex::new(r"(?i)\b(?:api[_-]?key|token|secret)\s*[:=]\s*['\x22]?([A-Za-z0-9._~+/=-]{8,})")
+            .expect("api key assignment regex")
+    });
+    for cap in re.captures_iter(text) {
+        let Some(val) = cap.get(1).map(|m| m.as_str().to_ascii_lowercase()) else {
+            continue;
+        };
+        if val.starts_with("process.env")
+            || val.starts_with("os.environ")
+            || val.starts_with("os.getenv")
+            || val.starts_with("env.")
+            || val.starts_with("std::env")
+        {
+            continue;
+        }
+        return true;
+    }
+    false
 }
 
 fn fold_fullwidth(text: &str) -> String {
@@ -1320,7 +1342,7 @@ fn content_policy_part_flagged(part: &str) -> bool {
     let nfkc: String = part.nfkc().collect();
     let rules = memory_rules_regexes();
     for candidate in [part, folded.as_str(), nfkc.as_str()] {
-        if rules.iter().any(|re| re.is_match(candidate)) {
+        if rules.iter().any(|re| re.is_match(candidate)) || has_api_key_assignment(candidate) {
             return true;
         }
     }
