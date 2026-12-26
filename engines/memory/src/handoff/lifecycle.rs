@@ -1755,19 +1755,25 @@ fn harness_inboxes(harnesses: &[String]) -> Result<Vec<String>> {
             "--harnesses requires at least one harness id".into(),
         ));
     }
+    const READER_ONLY_HARNESSES: &[&str] = &["openclaw"];
     let mut inboxes = Vec::new();
     let mut unknown = Vec::new();
     for id in &ids {
         if let Some((_, rel)) = WRITER_INBOXES.iter().find(|(h, _)| h == id) {
             inboxes.push((*rel).to_string());
-        } else {
+        } else if !READER_ONLY_HARNESSES.contains(&id.as_str()) {
             unknown.push(id.clone());
         }
     }
     if !unknown.is_empty() {
-        let valid: Vec<&str> = WRITER_INBOXES.iter().map(|(h, _)| *h).collect();
+        let mut valid: Vec<&str> = WRITER_INBOXES
+            .iter()
+            .map(|(h, _)| *h)
+            .chain(READER_ONLY_HARNESSES.iter().copied())
+            .collect();
+        valid.sort();
         return Err(Error::Invalid(format!(
-            "unknown harness id(s): {} (valid: {})",
+            "unknown harness id(s) for --harnesses: {}. Valid ids: {}",
             unknown.join(", "),
             valid.join(", ")
         )));
