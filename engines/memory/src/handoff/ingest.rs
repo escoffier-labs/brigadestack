@@ -1304,19 +1304,29 @@ fn memory_rules_regexes() -> &'static Vec<Regex> {
 fn has_api_key_assignment(text: &str) -> bool {
     static RE: OnceLock<Regex> = OnceLock::new();
     let re = RE.get_or_init(|| {
-        Regex::new(r"(?i)\b(?:api[_-]?key|token|secret)\s*[:=]\s*['\x22]?([A-Za-z0-9._~+/=-]{8,})")
-            .expect("api key assignment regex")
+        Regex::new(
+            r"(?i)\b(?:api[_-]?key|token|secret)\s*[:=]\s*(['\x22]?)([A-Za-z0-9._~+/=:-]{8,})",
+        )
+        .expect("api key assignment regex")
     });
     for cap in re.captures_iter(text) {
-        let Some(val) = cap.get(1).map(|m| m.as_str().to_ascii_lowercase()) else {
+        let quote = cap.get(1).map(|m| m.as_str()).unwrap_or("");
+        let Some(val) = cap.get(2).map(|m| m.as_str().to_ascii_lowercase()) else {
             continue;
         };
-        if val.starts_with("process.env")
-            || val.starts_with("os.environ")
-            || val.starts_with("os.getenv")
-            || val.starts_with("env.")
-            || val.starts_with("std::env")
-        {
+        let is_unquoted_lookup = quote.is_empty()
+            && (val.starts_with("process.env.")
+                || val.starts_with("os.environ")
+                || val.starts_with("os.getenv")
+                || val.starts_with("config.")
+                || val.starts_with("cfg.")
+                || val.starts_with("settings.")
+                || val.starts_with("env.")
+                || val.starts_with("std::env::"))
+            && val
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b':'));
+        if is_unquoted_lookup {
             continue;
         }
         return true;
