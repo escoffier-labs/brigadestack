@@ -517,8 +517,21 @@ class ColdNativeParityTest(unittest.TestCase):
             json.dumps({"impl": "BAD SEAT!"}).encode(),
             json.dumps({"notes": "ghp_" + "secretvalue1234567890"}).encode(),
             json.dumps({"notes": "/Users/" + "alice/secret"}).encode(),
+            json.dumps({"preference": {"impl": "claude-opus"}, "pad": [0] * 1001}).encode(),
         ):
             self.compare(proxy, native, tokens, "PUT", "/preference", "admin", body=bad)
+
+        # Exponent-overflow float in ignored sibling field falls back to Python parity
+        r_exp, _ = self.compare(
+            proxy,
+            native,
+            tokens,
+            "PUT",
+            "/preference",
+            "admin",
+            body=b'{"preference":{"impl":"claude-opus"},"ignored":1e400}',
+        )
+        self.assertEqual(r_exp.status, 200)
 
         # Valid PUT + read-after-write
         r_put, _ = self.compare(proxy, native, tokens, "PUT", "/preference", "admin", body=valid)

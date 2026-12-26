@@ -541,26 +541,25 @@ fn owner_for(
             &[],
         )
         .map_err(|_| FindingError::new("findings unavailable", "finding_unavailable", 503))?;
-    let current_rev = match meta_rows.first().and_then(|r| r.first()) {
-        Some(Value::Integer(rev)) => Some(*rev),
-        _ => None,
+    let Some(Value::Integer(current_rev)) = meta_rows.first().and_then(|r| r.first()) else {
+        return Err(FindingError::new(
+            "findings unavailable",
+            "finding_unavailable",
+            503,
+        ));
     };
-    let rows = match current_rev {
-        Some(rev) => tx
-            .query(
-                "SELECT document FROM fleet_policy_revisions WHERE revision=?1",
-                &[Value::Integer(rev)],
-            )
-            .map_err(|_| FindingError::new("findings unavailable", "finding_unavailable", 503))?,
-        None => tx
-            .query(
-                "SELECT document FROM fleet_policy_revisions ORDER BY revision DESC LIMIT 1",
-                &[],
-            )
-            .map_err(|_| FindingError::new("findings unavailable", "finding_unavailable", 503))?,
-    };
+    let rows = tx
+        .query(
+            "SELECT document FROM fleet_policy_revisions WHERE revision=?1",
+            &[Value::Integer(*current_rev)],
+        )
+        .map_err(|_| FindingError::new("findings unavailable", "finding_unavailable", 503))?;
     let Some(Value::Text(doc_str)) = rows.first().and_then(|r| r.first()) else {
-        return Ok((None, BTreeSet::new()));
+        return Err(FindingError::new(
+            "findings unavailable",
+            "finding_unavailable",
+            503,
+        ));
     };
     let doc = parse_json(doc_str)
         .map_err(|_| FindingError::new("findings unavailable", "finding_unavailable", 503))?;
@@ -1163,5 +1162,53 @@ mod tests {
         assert_eq!(err.status, 503);
         assert_eq!(err.code, "finding_unavailable");
         assert_eq!(err.message, "findings unavailable");
+    }
+
+    struct MockTx(rusqlite::Connection);
+
+    impl crate::writer::ReadTx for MockTx {
+        fn query(&self, sql: &str, params: &[Value]) -> rusqlite::Result<Vec<Vec<Value>>> {
+            let mut stmt = self.0.prepare(sql)?;
+            let cols = stmt.column_count();
+            let mut rows = stmt.query(rusqlite::params_from_iter(params.iter()))?;
+            let mut out = Vec::new();
+            while let Some(row) = rows.next()? {
+                let mut vals = Vec::with_capacity(cols);
+                for i in 0..cols {
+                    vals.push(row.get(i)?);
+                }
+                out.push(vals);
+            }
+            Ok(out)
+        }
+    }
+
+    impl WriteTx for MockTx {
+        fn execute(&self, _sql: &str, _params: &[Value]) -> rusqlite::Result<usize> {
+            Ok(0)
+        }
+    }
+
+    #[test]
+    fn owner_for_fails_closed_when_policy_meta_or_revision_missing() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE fleet_policy_meta (singleton INTEGER PRIMARY KEY, current_revision INTEGER);
+             CREATE TABLE fleet_policy_revisions (revision INTEGER PRIMARY KEY, document TEXT NOT NULL);
+             INSERT INTO fleet_policy_revisions VALUES (1, '{\"owners\":{}}');",
+        )
+        .unwrap();
+        let tx = MockTx(conn);
+        // Missing fleet_policy_meta row -> 503 finding_unavailable (never falls back to ORDER BY DESC).
+        let err = owner_for(&tx, "pull-request").unwrap_err();
+        assert_eq!(err.status, 503);
+        assert_eq!(err.code, "finding_unavailable");
+
+        // Pointing at a nonexistent revision -> 503 finding_unavailable.
+        tx.0.execute("INSERT INTO fleet_policy_meta VALUES (1, 99)", [])
+            .unwrap();
+        let err = owner_for(&tx, "pull-request").unwrap_err();
+        assert_eq!(err.status, 503);
+        assert_eq!(err.code, "finding_unavailable");
     }
 }

@@ -1031,6 +1031,7 @@ async fn handle_inner(State(app): State<App>, req: Request<Body>) -> Response<Bo
     // memory error code (D21), in `MemoryRoute::admit`.
     let memory_request = app.memory.is_some() && req.uri().path() == "/memory";
     let cold_write_request = app.cold.is_some()
+        && !query_names_token(req.uri().query())
         && matches!(
             (req.method().as_str(), req.uri().path()),
             ("PUT", "/preference")
@@ -1362,15 +1363,15 @@ async fn handle_inner(State(app): State<App>, req: Request<Body>) -> Response<Bo
         }
     }
     if let Some((route, caller)) = cold {
-        let nonstandard_py_json = matches!(
+        // The same serde_json gap as registration/claims/heartbeat/messages:
+        // serde_json rejects NaN, Infinity, 1e400, and lone surrogate escapes
+        // that Python's json.loads accepts; let Python answer those bodies.
+        let standard_json = !matches!(
             (parts.method.as_str(), req_path(&parts)),
             ("PUT", "/preference") | ("POST", "/findings")
-        ) && !body.is_empty()
-            && serde_json::from_slice::<serde_json::Value>(&body).is_err()
-            && (body.windows(3).any(|w| w == b"NaN")
-                || body.windows(8).any(|w| w == b"Infinity")
-                || body.windows(2).any(|w| w == b"\\u"));
-        if !nonstandard_py_json {
+        ) || body.is_empty()
+            || serde_json::from_slice::<serde_json::Value>(&body).is_ok();
+        if standard_json {
             if let Some(response) = route.handle(&parts, caller, &body).await {
                 return response;
             }

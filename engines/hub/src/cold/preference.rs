@@ -114,31 +114,21 @@ fn raw_run_preference(conn: &Connection) -> Result<[Option<String>; 7], rusqlite
 }
 
 fn projected_run_preference(conn: &Connection) -> Result<[Option<String>; 7], String> {
-    let current_rev: Option<i64> = match conn.query_row(
-        "SELECT current_revision FROM fleet_policy_meta WHERE singleton=1",
-        [],
-        |r| r.get(0),
-    ) {
-        Ok(v) => v,
-        Err(rusqlite::Error::QueryReturnedNoRows) => None,
-        Err(e) => return Err(e.to_string()),
-    };
-    let doc_raw: String = match current_rev {
-        Some(rev) => conn
-            .query_row(
-                "SELECT document FROM fleet_policy_revisions WHERE revision=?1",
-                [rev],
-                |r| r.get(0),
-            )
-            .map_err(|e| e.to_string())?,
-        None => conn
-            .query_row(
-                "SELECT document FROM fleet_policy_revisions ORDER BY revision DESC LIMIT 1",
-                [],
-                |r| r.get(0),
-            )
-            .map_err(|e| e.to_string())?,
-    };
+    let current_rev: i64 = conn
+        .query_row(
+            "SELECT current_revision FROM fleet_policy_meta WHERE singleton=1",
+            [],
+            |r| r.get::<_, Option<i64>>(0),
+        )
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "fleet policy revision metadata is missing".to_string())?;
+    let doc_raw: String = conn
+        .query_row(
+            "SELECT document FROM fleet_policy_revisions WHERE revision=?1",
+            [current_rev],
+            |r| r.get(0),
+        )
+        .map_err(|e| e.to_string())?;
     let doc = parse_json(&doc_raw)?;
     let roles = doc
         .get("defaults")
@@ -248,6 +238,7 @@ pub fn parse_put_body(body: &[u8]) -> Result<[Option<String>; 7], String> {
     }
     let raw_str = std::str::from_utf8(body).map_err(|_| "body is not valid JSON".to_string())?;
     let parsed = parse_json(raw_str).map_err(|_| "body is not valid JSON".to_string())?;
+    crate::cold::check_decoded_json_bounds(&parsed)?;
     if matches!(parsed, PyValue::Null) {
         return Err("body must be a JSON object or array".to_string());
     }
@@ -410,6 +401,14 @@ mod tests {
                 .unwrap();
         assert_eq!(dup_outer[0].as_deref(), Some("seat-c"));
         assert_eq!(parse_put_body(b"").unwrap_err(), "missing body");
+        let oversize_pad = format!(
+            r#"{{"preference":{{"impl":"seat-a"}},"pad":[{}]}}"#,
+            vec!["0"; 1001].join(",")
+        );
+        assert_eq!(
+            parse_put_body(oversize_pad.as_bytes()).unwrap_err(),
+            "JSON container exceeds 1000 items"
+        );
     }
 
     #[test]
@@ -429,5 +428,15 @@ mod tests {
         assert_eq!(reply.status, 200);
         assert!(reply.body.contains("seat-rev1"), "body: {}", reply.body);
         assert!(!reply.body.contains("seat-rev2"), "body: {}", reply.body);
+
+        // Missing or null fleet_policy_meta row must fail closed with 500 instead of falling back to MAX(revision).
+        conn.execute(
+            "UPDATE fleet_policy_meta SET current_revision = NULL WHERE singleton = 1",
+            [],
+        )
+        .unwrap();
+        assert_eq!(handle_get(&conn).status, 500);
+        conn.execute("DELETE FROM fleet_policy_meta", []).unwrap();
+        assert_eq!(handle_get(&conn).status, 500);
     }
 }
