@@ -3049,17 +3049,23 @@ fn parse_policy_ownership_rules(raw: &Value) -> Result<Vec<OwnershipRule>> {
         }
         let mut nodeid_prefixes = Vec::with_capacity(rule.nodeid_prefixes.len());
         for (pidx, raw_pref) in rule.nodeid_prefixes.iter().enumerate() {
-            let trimmed = validate_policy_repo_prefix(
+            let trimmed = raw_pref.trim();
+            if trimmed.is_empty() || trimmed.chars().any(|ch| ch.is_control()) {
+                bail!(
+                    "{BLOOD_POLICY_PATH}: ownership[{idx}].nodeid_prefixes[{pidx}] must be a non-empty string without control characters"
+                );
+            }
+            let (file_part, rest) = split_blood_nodeid(trimmed);
+            validate_policy_repo_prefix(
                 &format!("ownership[{idx}].nodeid_prefixes[{pidx}]"),
-                raw_pref,
+                &file_part,
             )?;
-            let (file_part, rest) = split_blood_nodeid(&trimmed);
             if rest.is_some() || file_part.ends_with(".blood") {
                 validate_blood_target(&file_part).with_context(|| {
                     format!("{BLOOD_POLICY_PATH}: invalid ownership[{idx}].nodeid_prefixes[{pidx}]")
                 })?;
             }
-            nodeid_prefixes.push(trimmed);
+            nodeid_prefixes.push(trimmed.to_string());
         }
         rules.push(OwnershipRule {
             prefix,

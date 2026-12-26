@@ -1055,3 +1055,49 @@ fn deleting_blood_test_still_triggers_ownership_regression_tests() {
     );
     assert_eq!(plan.tests, vec!["tests/regression_tests.blood".to_string()]);
 }
+
+#[test]
+fn parse_blood_policy_accepts_nodeid_prefix_with_double_colon_separator() {
+    let valid = json!({
+        "schema": BLOOD_POLICY_SCHEMA,
+        "enabled": true,
+        "ownership": [
+            {
+                "prefix": "src/math/",
+                "nodeid_prefixes": [
+                    "src/math_tests.blood::",
+                    "src/math_tests.blood::probe.math_tests.",
+                    "tests/"
+                ]
+            }
+        ]
+    });
+    let parsed = parse_blood_policy(serde_json::to_vec(&valid).unwrap().as_slice(), None)
+        .expect("nodeid_prefixes with :: separator must be accepted");
+    assert_eq!(parsed.ownership.len(), 1);
+    assert_eq!(
+        parsed.ownership[0].nodeid_prefixes,
+        vec![
+            "src/math_tests.blood::".to_string(),
+            "src/math_tests.blood::probe.math_tests.".to_string(),
+            "tests/".to_string(),
+        ]
+    );
+
+    for bad_prefix in ["C:tests/", "../escape.blood::", "tests/not_blood.py::"] {
+        let invalid = json!({
+            "schema": BLOOD_POLICY_SCHEMA,
+            "enabled": true,
+            "ownership": [
+                {
+                    "prefix": "src/math/",
+                    "nodeid_prefixes": [bad_prefix]
+                }
+            ]
+        });
+        assert!(
+            parse_blood_policy(serde_json::to_vec(&invalid).unwrap().as_slice(), None).is_err(),
+            "invalid nodeid_prefix {bad_prefix:?} must be rejected"
+        );
+    }
+}
