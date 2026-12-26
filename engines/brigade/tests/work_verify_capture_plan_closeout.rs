@@ -4,11 +4,21 @@
 //! All tests use isolated temporary directories and temp HOME/XDG env vars.
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 use serde_json::{Value, json};
 use tempfile::TempDir;
+
+fn make_repo() -> (TempDir, PathBuf, PathBuf) {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&repo).unwrap();
+    init_git_repo(&repo);
+    (tmp, home, repo)
+}
 
 fn brigade_bin() -> &'static str {
     env!("CARGO_BIN_EXE_brigade")
@@ -488,6 +498,16 @@ fn work_closeout_evaluates_session_and_writes_packet() {
     assert_eq!(ready_json["verification"]["eligible"], true);
     assert!(Path::new(ready_json["path"].as_str().unwrap()).is_file());
     assert!(Path::new(ready_json["markdown_path"].as_str().unwrap()).is_file());
+    // session.json should be updated with the closeout summary.
+    let session_json_path =
+        Path::new(ready_json["session"]["path"].as_str().unwrap()).join("session.json");
+    let updated_session: Value =
+        serde_json::from_str(&fs::read_to_string(&session_json_path).unwrap()).unwrap();
+    assert_eq!(updated_session["closeout"]["ready"], true);
+    assert_eq!(
+        updated_session["closeout"]["closeout_id"],
+        ready_json["closeout_id"]
+    );
 
     // Editing a tracked file after verification must make closeout incomplete (stale tree).
     fs::write(repo.join("README.md"), "modified after verify\n").unwrap();
@@ -508,4 +528,395 @@ fn work_closeout_evaluates_session_and_writes_packet() {
     assert_eq!(stale_json["status"], "incomplete");
     assert_eq!(stale_json["ready"], false);
     assert_eq!(stale_json["verification"]["reason"], "tree_changed");
+}
+
+#[test]
+fn work_verify_run_capture_fingerprints_bundles_cards_and_uses_receipt_ts() {
+    let (_tmp, home, repo) = make_repo();
+    let skill_dir = repo.join(".claude/skills/bundle-skill");
+    fs::create_dir_all(&skill_dir).unwrap();
+    fs::write(skill_dir.join("SKILL.md"), "# bundle skill\n").unwrap();
+
+    let run1 = run_brigade(
+        &home,
+        &[
+            "work",
+            "verify",
+            "run",
+            "--target",
+            repo.to_str().unwrap(),
+            "--command",
+            "true",
+            "--capture",
+            "bundle-skill",
+            "--json",
+        ],
+        &[],
+    );
+    assert_eq!(run1.status.code(), Some(0));
+    let receipt1: Value = serde_json::from_slice(&run1.stdout).unwrap();
+
+    // Add a helper file to the skill bundle and re-capture; fingerprint must change and be bare 64-char hex.
+    fs::write(skill_dir.join("helper.sh"), "#!/bin/sh\necho hi\n").unwrap();
+    let run2 = run_brigade(
+        &home,
+        &[
+            "work",
+            "verify",
+            "run",
+            "--target",
+            repo.to_str().unwrap(),
+            "--command",
+            "true",
+            "--capture",
+            "bundle-skill",
+            "--json",
+        ],
+        &[],
+    );
+    assert_eq!(run2.status.code(), Some(0));
+
+    // Card with [[linked]] closure.
+    let cards_dir = repo.join("memory/cards");
+    fs::create_dir_all(&cards_dir).unwrap();
+    fs::write(cards_dir.join("root-card.md"), "See [[helper-card]]\n").unwrap();
+    fs::write(cards_dir.join("helper-card.md"), "v1\n").unwrap();
+    let run3 = run_brigade(
+        &home,
+        &[
+            "work",
+            "verify",
+            "run",
+            "--target",
+            repo.to_str().unwrap(),
+            "--command",
+            "true",
+            "--capture",
+            "root-card",
+            "--capture-kind",
+            "card",
+            "--json",
+        ],
+        &[],
+    );
+    assert_eq!(run3.status.code(), Some(0));
+
+    fs::write(cards_dir.join("helper-card.md"), "v2\n").unwrap();
+    let run4 = run_brigade(
+        &home,
+        &[
+            "work",
+            "verify",
+            "run",
+            "--target",
+            repo.to_str().unwrap(),
+            "--command",
+            "true",
+            "--capture",
+            "root-card",
+            "--capture-kind",
+            "card",
+            "--json",
+        ],
+        &[],
+    );
+    assert_eq!(run4.status.code(), Some(0));
+
+    let ledger_raw = fs::read_to_string(repo.join("memory/outcome/records.jsonl")).unwrap();
+    let recs: Vec<Value> = ledger_raw
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(recs.len(), 4);
+
+    let fp1 = recs[0]["content_fingerprint"].as_str().unwrap();
+    let fp2 = recs[1]["content_fingerprint"].as_str().unwrap();
+    let fp3 = recs[2]["content_fingerprint"].as_str().unwrap();
+    let fp4 = recs[3]["content_fingerprint"].as_str().unwrap();
+    for fp in [fp1, fp2, fp3, fp4] {
+        assert_eq!(fp.len(), 64, "expected bare 64-char hex, got {fp}");
+        assert!(fp.bytes().all(|b| b.is_ascii_hexdigit()));
+    }
+    assert_ne!(
+        fp1, fp2,
+        "adding bundle helper must change skill fingerprint"
+    );
+    assert_ne!(
+        fp3, fp4,
+        "editing linked card must change referrer card fingerprint"
+    );
+    assert_eq!(
+        recs[0]["ts"], receipt1["completed_at"],
+        "OutcomeRecord.ts must match receipt completed_at"
+    );
+}
+
+#[test]
+fn work_verify_run_capture_before_retry_quoting_and_config_validation() {
+    let (_tmp, home, repo) = make_repo();
+    fs::create_dir_all(repo.join(".brigade")).unwrap();
+
+    // Boolean code_graph_delta_timeout_seconds must be rejected.
+    fs::write(
+        repo.join(".brigade/config.json"),
+        r#"{"code_graph_delta_timeout_seconds": true}"#,
+    )
+    .unwrap();
+    let bad_bool = run_brigade(
+        &home,
+        &[
+            "work",
+            "verify",
+            "run",
+            "--target",
+            repo.to_str().unwrap(),
+            "--command",
+            "true",
+        ],
+        &[],
+    );
+    assert_eq!(bad_bool.status.code(), Some(2));
+
+    // Quoted command normalization: `echo 'foo'` must match `echo foo` under block mode.
+    fs::write(
+        repo.join(".brigade/config.json"),
+        r#"{"capture_before_retry": "block", "code_graph_delta_timeout_seconds": 1.5}"#,
+    )
+    .unwrap();
+    let fail_quoted = run_brigade(
+        &home,
+        &[
+            "work",
+            "verify",
+            "run",
+            "--target",
+            repo.to_str().unwrap(),
+            "--command",
+            "false 'foo'",
+        ],
+        &[],
+    );
+    assert_ne!(fail_quoted.status.code(), Some(0));
+
+    let blocked_unquoted = run_brigade(
+        &home,
+        &[
+            "work",
+            "verify",
+            "run",
+            "--target",
+            repo.to_str().unwrap(),
+            "--command",
+            "false foo",
+        ],
+        &[],
+    );
+    let blocked_stderr = String::from_utf8_lossy(&blocked_unquoted.stderr);
+    assert_eq!(
+        blocked_unquoted.status.code(),
+        Some(1),
+        "quote normalization must block retry; stderr={blocked_stderr}"
+    );
+    assert!(
+        blocked_stderr.contains("brigade outcome capture"),
+        "expected capture_before_retry block message; stderr={blocked_stderr}"
+    );
+
+    // Off mode allows retry without blocking.
+    fs::write(
+        repo.join(".brigade/config.json"),
+        r#"{"capture_before_retry": "off"}"#,
+    )
+    .unwrap();
+    let off_retry = run_brigade(
+        &home,
+        &[
+            "work",
+            "verify",
+            "run",
+            "--target",
+            repo.to_str().unwrap(),
+            "--command",
+            "false foo",
+        ],
+        &[],
+    );
+    assert_eq!(off_retry.status.code(), Some(1));
+
+    // --capture --json must emit stderr and return non-zero if ledger write fails.
+    fs::create_dir_all(repo.join("memory/outcome/records.jsonl")).unwrap();
+    let ledger_err = run_brigade(
+        &home,
+        &[
+            "work",
+            "verify",
+            "run",
+            "--target",
+            repo.to_str().unwrap(),
+            "--command",
+            "true",
+            "--capture",
+            "brigade-work",
+            "--json",
+        ],
+        &[],
+    );
+    assert_ne!(ledger_err.status.code(), Some(0));
+    assert!(
+        !ledger_err.stderr.is_empty(),
+        "expected error on stderr in --json mode"
+    );
+}
+
+#[test]
+fn work_verify_run_capture_auto_handles_dot_slash_and_rejects_absolute_paths() {
+    let (_tmp, home, repo) = make_repo();
+    for skill in ["rel-skill", "abs-skill"] {
+        let dir = repo.join(".claude/skills").join(skill);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("SKILL.md"), format!("# {skill}\n")).unwrap();
+    }
+    let fp = "abcdef0123456789";
+    let hook_dir = repo.join(".brigade/work/claude-hooks/sessions");
+    fs::create_dir_all(&hook_dir).unwrap();
+    fs::write(
+        hook_dir.join(format!("{fp}.json")),
+        serde_json::to_string_pretty(&json!({
+            "session_fingerprint": fp,
+            "skills_used": [],
+            "read_files": [
+                "./.claude/skills/rel-skill/SKILL.md",
+                "/.claude/skills/abs-skill/SKILL.md"
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let out = run_brigade(
+        &home,
+        &[
+            "work",
+            "verify",
+            "run",
+            "--target",
+            repo.to_str().unwrap(),
+            "--command",
+            "true",
+            "--capture",
+            "auto",
+            "--json",
+        ],
+        &[("BRIGADE_CLAUDE_SESSION", fp)],
+    );
+    assert_eq!(out.status.code(), Some(0));
+    let receipt: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(receipt["outcome_capture"]["artifact_id"], "rel-skill");
+    let ledger_raw = fs::read_to_string(repo.join("memory/outcome/records.jsonl")).unwrap();
+    let ids: Vec<String> = ledger_raw
+        .lines()
+        .map(|l| {
+            serde_json::from_str::<Value>(l).unwrap()["artifact_id"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        })
+        .collect();
+    assert_eq!(ids, vec!["rel-skill".to_string()]);
+}
+
+#[test]
+fn work_closeout_parity_edge_cases() {
+    let (_tmp, home, repo) = make_repo();
+
+    // Create two sessions with a shared prefix to verify ambiguous prefix exits with code 2.
+    let s1 = run_brigade(
+        &home,
+        &["work", "start", "alpha", "--target", repo.to_str().unwrap()],
+        &[],
+    );
+    assert_eq!(s1.status.code(), Some(0));
+    let _ = run_brigade(
+        &home,
+        &["work", "end", "--target", repo.to_str().unwrap()],
+        &[],
+    );
+    let s2 = run_brigade(
+        &home,
+        &["work", "start", "beta", "--target", repo.to_str().unwrap()],
+        &[],
+    );
+    assert_eq!(s2.status.code(), Some(0));
+    let _ = run_brigade(
+        &home,
+        &["work", "end", "--target", repo.to_str().unwrap()],
+        &[],
+    );
+
+    let ambig = run_brigade(
+        &home,
+        &[
+            "work",
+            "closeout",
+            "20",
+            "--target",
+            repo.to_str().unwrap(),
+            "--json",
+        ],
+        &[],
+    );
+    assert_eq!(
+        ambig.status.code(),
+        Some(2),
+        "ambiguous prefix must exit 2; stderr={}",
+        String::from_utf8_lossy(&ambig.stderr)
+    );
+
+    // Non-Git directory must fail closed with reason `tree_unreadable`.
+    let non_git = TempDir::new().unwrap();
+    let ng_start = run_brigade(
+        &home,
+        &[
+            "work",
+            "start",
+            "nongit",
+            "--target",
+            non_git.path().to_str().unwrap(),
+        ],
+        &[],
+    );
+    assert_eq!(ng_start.status.code(), Some(0));
+    let _ = run_brigade(
+        &home,
+        &[
+            "work",
+            "verify",
+            "run",
+            "--target",
+            non_git.path().to_str().unwrap(),
+            "--command",
+            "true",
+        ],
+        &[],
+    );
+    let _ = run_brigade(
+        &home,
+        &["work", "end", "--target", non_git.path().to_str().unwrap()],
+        &[],
+    );
+    let ng_closeout = run_brigade(
+        &home,
+        &[
+            "work",
+            "closeout",
+            "--target",
+            non_git.path().to_str().unwrap(),
+            "--json",
+        ],
+        &[],
+    );
+    assert_eq!(ng_closeout.status.code(), Some(1));
+    let ng_json: Value = serde_json::from_slice(&ng_closeout.stdout).unwrap();
+    assert_eq!(ng_json["ready"], false);
+    assert_eq!(ng_json["verification"]["reason"], "tree_unreadable");
 }

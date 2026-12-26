@@ -13,6 +13,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use brigade_verify_engine::{ReceiptView, evaluate_closeout};
 use brigade_work::brief::collect_sessions;
 use brigade_work::clock::Timestamp;
+use brigade_work::fsio::write_text_atomic;
 use brigade_work::workspace::Workspace;
 use clap::Args;
 use serde_json::{Map as JsonMap, Value as JsonValue, json};
@@ -109,56 +110,59 @@ fn format_closeout_id(now: SystemTime) -> String {
 fn resolve_session(
     target: &Path,
     selector: Option<&str>,
-) -> Result<(PathBuf, JsonMap<String, JsonValue>), String> {
-    let ws = Workspace::open(target).map_err(|e| format!("failed to open workspace: {e}"))?;
+) -> Result<(PathBuf, JsonMap<String, JsonValue>), (u8, String)> {
+    let ws = Workspace::open(target).map_err(|e| (1, format!("failed to open workspace: {e}")))?;
     let (sessions, _) = collect_sessions(&ws);
     if sessions.is_empty() {
-        return Err("no work sessions found".to_string());
+        return Err((1, "no work sessions found".to_string()));
     }
-    let parsed: Vec<(PathBuf, String, JsonMap<String, JsonValue>)> = sessions
+    let parsed: Vec<(PathBuf, String, String, JsonMap<String, JsonValue>)> = sessions
         .into_iter()
         .filter_map(|(path, payload)| {
             let val: JsonValue = serde_json::from_str(&payload.to_pretty()).ok()?;
             let obj = val.as_object()?.clone();
+            let dir_name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
             let id = obj
                 .get("id")
                 .and_then(JsonValue::as_str)
                 .map(str::to_string)
-                .unwrap_or_else(|| {
-                    path.file_name()
-                        .map(|n| n.to_string_lossy().into_owned())
-                        .unwrap_or_default()
-                });
-            Some((path, id, obj))
+                .unwrap_or_else(|| dir_name.clone());
+            Some((path, id, dir_name, obj))
         })
         .collect();
     if parsed.is_empty() {
-        return Err("no work sessions found".to_string());
+        return Err((1, "no work sessions found".to_string()));
     }
     let Some(sel) = selector
         .map(str::trim)
-        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("latest"))
+        .filter(|s| !s.is_empty() && *s != "latest")
     else {
-        let (path, _, obj) = parsed.into_iter().next().unwrap();
+        let (path, _, _, obj) = parsed.into_iter().next().unwrap();
         return Ok((path, obj));
     };
-    if let Some((path, _, obj)) = parsed.iter().find(|(_, id, _)| id == sel) {
+    if let Some((path, _, _, obj)) = parsed
+        .iter()
+        .find(|(_, id, dir_name, _)| id == sel || dir_name == sel)
+    {
         return Ok((path.clone(), obj.clone()));
     }
-    let matches: Vec<&(PathBuf, String, JsonMap<String, JsonValue>)> = parsed
+    let matches: Vec<&(PathBuf, String, String, JsonMap<String, JsonValue>)> = parsed
         .iter()
-        .filter(|(_, id, _)| id.starts_with(sel))
+        .filter(|(_, id, dir_name, _)| id.starts_with(sel) || dir_name.starts_with(sel))
         .collect();
     match matches.len() {
-        0 => Err(format!("work session not found: {sel}")),
-        1 => Ok((matches[0].0.clone(), matches[0].2.clone())),
+        0 => Err((1, format!("work session not found: {sel}"))),
+        1 => Ok((matches[0].0.clone(), matches[0].3.clone())),
         _ => {
             let ids = matches
                 .iter()
-                .map(|(_, id, _)| id.as_str())
+                .map(|(_, id, _, _)| id.as_str())
                 .collect::<Vec<_>>()
                 .join(", ");
-            Err(format!("ambiguous work session prefix: {sel} ({ids})"))
+            Err((2, format!("ambiguous work session prefix: {sel} ({ids})")))
         }
     }
 }
@@ -166,15 +170,11 @@ fn resolve_session(
 fn harness_identity(obj: &JsonMap<String, JsonValue>) -> Option<(String, String)> {
     let hs = obj.get("harness_session")?.as_object()?;
     let harness = hs.get("harness")?.as_str()?.trim();
-    let sid = hs
-        .get("fingerprint")
-        .or_else(|| hs.get("session_id"))
-        .and_then(JsonValue::as_str)?
-        .trim();
-    if harness.is_empty() || sid.is_empty() {
+    let fp = hs.get("fingerprint")?.as_str()?.trim();
+    if harness.is_empty() || fp.is_empty() {
         return None;
     }
-    Some((harness.to_string(), sid.to_string()))
+    Some((harness.to_string(), fp.to_string()))
 }
 
 fn receipt_belongs_to_session(
@@ -199,43 +199,22 @@ fn receipt_belongs_to_session(
     if session_harness != receipt_harness {
         return false;
     }
-    let receipt_started = receipt
-        .get("started_at")
-        .and_then(JsonValue::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    let receipt_finished = receipt
-        .get("finished_at")
-        .or_else(|| receipt.get("completed_at"))
-        .and_then(JsonValue::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    let session_started = session
-        .get("started_at")
-        .and_then(JsonValue::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    let session_ended = session
-        .get("ended_at")
-        .and_then(JsonValue::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    if let (Some(rs), Some(ss)) = (receipt_started, session_started) {
-        if rs < ss {
-            return false;
+    let parse_ts = |obj: &JsonMap<String, JsonValue>, key: &str| -> Option<Timestamp> {
+        let raw = obj.get(key)?.as_str()?.trim();
+        if raw.is_empty() {
+            return None;
         }
-    }
-    if let (Some(rs), Some(se)) = (receipt_started, session_ended) {
-        if rs > se {
-            return false;
-        }
-    }
-    if let (Some(rf), Some(se)) = (receipt_finished, session_ended) {
-        if rf > se {
-            return false;
-        }
-    }
-    true
+        Timestamp::parse_iso(raw)
+    };
+    let (Some(started), Some(ended), Some(receipt_start), Some(receipt_end)) = (
+        parse_ts(session, "started_at"),
+        parse_ts(session, "ended_at"),
+        parse_ts(receipt, "started_at"),
+        parse_ts(receipt, "completed_at"),
+    ) else {
+        return false;
+    };
+    started <= receipt_start && receipt_start <= receipt_end && receipt_end <= ended
 }
 
 struct CloseoutVerification {
@@ -267,12 +246,15 @@ fn select_closeout_receipt(
         };
     }
 
-    // Evaluate only the newest non-busy receipt belonging to this session so an
-    // older pass can never mask a newer failure, and fail closed if the current
-    // worktree no longer matches the receipt's tree fingerprint.
-    let newest = matched
-        .into_iter()
-        .find(|r| r.get("status").and_then(JsonValue::as_str) != Some("busy"));
+    // Evaluate only the newest non-busy, non-canceled receipt belonging to this
+    // session so an older pass can never mask a newer failure, and fail closed
+    // whenever the live worktree fingerprint is unreadable or does not match.
+    let newest = matched.into_iter().find(|r| {
+        !matches!(
+            r.get("status").and_then(JsonValue::as_str),
+            Some("busy" | "canceled")
+        )
+    });
     let Some(receipt) = newest else {
         return CloseoutVerification {
             receipt: None,
@@ -284,16 +266,27 @@ fn select_closeout_receipt(
         };
     };
 
-    let receipt_tree = receipt
-        .get("tree_fingerprint_after")
-        .or_else(|| receipt.get("tree_fingerprint"))
-        .and_then(JsonValue::as_str);
-    let tree_matches = match (current_tree, receipt_tree) {
-        (Some(cur), Some(rec)) => same_verification_tree(target, rec, cur),
-        (None, _) => true,
-        (Some(_), None) => false,
+    let Some(cur_tree) = current_tree else {
+        return CloseoutVerification {
+            receipt: Some(receipt),
+            eligible: false,
+            reason: "tree_unreadable".to_string(),
+            explanation: Some("could not read the current tree fingerprint".to_string()),
+        };
     };
-    if !tree_matches {
+
+    let Some(receipt_tree) = receipt.get("tree_fingerprint").and_then(JsonValue::as_str) else {
+        return CloseoutVerification {
+            receipt: Some(receipt),
+            eligible: false,
+            reason: "missing_tree_fingerprint".to_string(),
+            explanation: Some(
+                "verification receipt for this session has no tree fingerprint".to_string(),
+            ),
+        };
+    };
+
+    if !same_verification_tree(target, receipt_tree, cur_tree) {
         return CloseoutVerification {
             receipt: Some(receipt),
             eligible: false,
@@ -304,10 +297,27 @@ fn select_closeout_receipt(
         };
     }
 
-    let view: ReceiptView =
-        serde_json::from_value(JsonValue::Object(receipt.clone())).unwrap_or_default();
-    let effective_tree = current_tree.and(receipt_tree);
-    let decision = evaluate_closeout(target, &view, effective_tree, None);
+    if receipt.get("tree_stable") == Some(&JsonValue::Bool(false)) {
+        return CloseoutVerification {
+            receipt: Some(receipt),
+            eligible: false,
+            reason: "tree_unstable".to_string(),
+            explanation: Some("tree changed during the verification run".to_string()),
+        };
+    }
+
+    let view: ReceiptView = match serde_json::from_value(JsonValue::Object(receipt.clone())) {
+        Ok(v) => v,
+        Err(err) => {
+            return CloseoutVerification {
+                receipt: Some(receipt),
+                eligible: false,
+                reason: "invalid_receipt".to_string(),
+                explanation: Some(format!("failed to parse verification receipt: {err}")),
+            };
+        }
+    };
+    let decision = evaluate_closeout(target, &view, Some(receipt_tree), None);
     CloseoutVerification {
         receipt: Some(receipt),
         eligible: decision.eligible,
@@ -380,9 +390,9 @@ pub(super) fn run_closeout(args: &WorkCloseoutArgs) -> CommandOutcome {
         }
     };
 
-    let (session_path, session) = match resolve_session(&resolved, args.session_id.as_deref()) {
+    let (session_path, mut session) = match resolve_session(&resolved, args.session_id.as_deref()) {
         Ok(found) => found,
-        Err(err) => return CommandOutcome::err(1, format!("error: {err}")),
+        Err((code, err)) => return CommandOutcome::err(code, format!("error: {err}")),
     };
     let session_id = session
         .get("id")
@@ -407,13 +417,8 @@ pub(super) fn run_closeout(args: &WorkCloseoutArgs) -> CommandOutcome {
     let ci_line = closeout_summary(&ci);
 
     let mut blockers: Vec<String> = Vec::new();
-    let ended = session_status == "ended"
-        || session
-            .get("ended_at")
-            .and_then(JsonValue::as_str)
-            .is_some_and(|s| !s.trim().is_empty());
-    if !ended {
-        blockers.push("Work session has not ended yet.".to_string());
+    if session_status != "ended" {
+        blockers.push(format!("work session is not ended: {session_status}"));
     }
     if !verification.eligible {
         let msg = verification
@@ -503,11 +508,39 @@ pub(super) fn run_closeout(args: &WorkCloseoutArgs) -> CommandOutcome {
     );
 
     let json_text = json_pretty(&JsonValue::Object(payload.clone()));
-    if let Err(err) = fs::write(&json_path, format!("{json_text}\n")) {
+    if let Err(err) = write_text_atomic(&json_path, &format!("{json_text}\n")) {
         return CommandOutcome::err(1, format!("error: failed to write closeout.json: {err}"));
     }
     let md_text = render_closeout_markdown(&payload);
-    let _ = fs::write(&md_path, md_text);
+    if let Err(err) = write_text_atomic(&md_path, &md_text) {
+        return CommandOutcome::err(1, format!("error: failed to write closeout.md: {err}"));
+    }
+    let session_json_path = session_path.join("session.json");
+    if session_json_path.is_file() {
+        let mut closeout_ref = JsonMap::new();
+        closeout_ref.insert("closeout_id".into(), JsonValue::String(closeout_id.clone()));
+        closeout_ref.insert("status".into(), JsonValue::String(status.to_string()));
+        closeout_ref.insert("ready".into(), JsonValue::Bool(ready));
+        closeout_ref.insert(
+            "path".into(),
+            JsonValue::String(json_path.display().to_string()),
+        );
+        closeout_ref.insert(
+            "created_at".into(),
+            payload
+                .get("created_at")
+                .cloned()
+                .unwrap_or(JsonValue::Null),
+        );
+        session.insert("closeout".into(), JsonValue::Object(closeout_ref));
+        let updated_session = json_pretty(&JsonValue::Object(session));
+        if let Err(err) = write_text_atomic(&session_json_path, &format!("{updated_session}\n")) {
+            return CommandOutcome::err(
+                1,
+                format!("error: failed to update session.json with closeout summary: {err}"),
+            );
+        }
+    }
 
     let exit_code = if blockers.is_empty() { 0 } else { 1 };
     if args.json {

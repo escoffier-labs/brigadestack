@@ -348,7 +348,7 @@ pub(super) fn run_verify_run(args: &WorkVerifyRunArgs) -> CommandOutcome {
 fn finish_outcome(
     target: &Path,
     mut receipt: JsonMap<String, JsonValue>,
-    rc: i32,
+    mut rc: i32,
     json_output: bool,
     mut stderr_notes: Vec<String>,
     capture_plan: Option<&CapturePlan>,
@@ -357,6 +357,10 @@ fn finish_outcome(
     if let Some(plan) = capture_plan {
         let scoreability = compute_scoreability_notice(target, &receipt);
         let captured = capture_run_outcomes(target, &receipt, plan);
+        stderr_notes.extend(captured.stderr_lines);
+        if captured.had_error && rc == 0 {
+            rc = 1;
+        }
         if json_output {
             receipt.insert(
                 "outcome_scoreability".into(),
@@ -364,7 +368,6 @@ fn finish_outcome(
             );
         } else {
             extra_stdout_lines.extend(captured.stdout_lines);
-            stderr_notes.extend(captured.stderr_lines);
             extra_stdout_lines.extend(format_scoreability_notice(&scoreability));
         }
     }

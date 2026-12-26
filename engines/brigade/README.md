@@ -204,11 +204,15 @@ back silently.
   `verify_archive_enabled`, `verify_archive_dir`, integrity checks, append-only
   `index.jsonl`, symlink and overlap safety). `run`, `runs` and `show` refuse
   a `.brigade/work/verify-runs` that is a symbolic link, which Python follows.
-  `--code-graph-timeout`, `--capture` (including `--capture auto` with
-  session-observed skill resolution and `brigade-work` fallback),
-  `--capture-kind` (`skill`|`card`), `capture_before_retry` (`warn`|`block`|`off`),
-  `producer_work_session_id` / `outcome_capture` receipt stamping, outcome
-  ledger writes, and scoreability notices are ported.
+  `--code-graph-timeout` (flag + `code_graph_delta_timeout_seconds` config
+  validation/resolution; live before/after `graph-delta.json` execution is
+  deferred), `--capture` (including `--capture auto` with session-observed
+  skill resolution and `brigade-work` fallback), `--capture-kind` (`skill`|`card`),
+  `capture_before_retry` (`warn`|`block`|`off`), `producer_work_session_id` /
+  `outcome_capture` receipt stamping, outcome ledger writes (with bare 64-char
+  hex skill-bundle / linked-card fingerprints), and fail-closed scoreability
+  notices (failing closed with `trial_projection_unported` until full
+  `verify_trial.project_trial` cryptographic projection is ported) are ported.
   Remaining receipt/lifecycle differences from Python:
   - Manifest `verification_contract` declarations are checked only for object
     shape and consequential presence; full contract validation, `budget_use`,

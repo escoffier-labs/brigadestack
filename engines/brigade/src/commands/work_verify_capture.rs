@@ -77,6 +77,7 @@ impl CapturePlan {
 pub(super) struct CaptureOutcomeOutput {
     pub stdout_lines: Vec<String>,
     pub stderr_lines: Vec<String>,
+    pub had_error: bool,
 }
 
 fn read_workspace_config(target: &Path) -> Result<Option<JsonMap<String, JsonValue>>, String> {
@@ -221,8 +222,18 @@ fn session_fingerprint_from_env() -> Option<String> {
 }
 
 fn skill_id_from_read_path(item: &str) -> Option<String> {
+    if item.starts_with('/') || item.starts_with('\\') {
+        return None;
+    }
+    let bytes = item.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return None;
+    }
     let normalized = item.replace('\\', "/");
-    let parts: Vec<&str> = normalized.split('/').filter(|p| !p.is_empty()).collect();
+    let mut parts: Vec<&str> = normalized.split('/').filter(|p| !p.is_empty()).collect();
+    while parts.first() == Some(&".") {
+        parts.remove(0);
+    }
     let folded: Vec<String> = parts.iter().map(|p| p.to_ascii_lowercase()).collect();
     let skill_id = if parts.len() == 4
         && parts[0].starts_with('.')
@@ -486,7 +497,14 @@ pub(super) fn resolve_capture_plan(
 }
 
 fn normalize_command_identity(cmd: &str) -> String {
-    cmd.split_whitespace().collect::<Vec<_>>().join(" ")
+    match super::split_verify_command(cmd) {
+        Ok(parts) if !parts.is_empty() => parts
+            .iter()
+            .map(|tok| shlex_quote(tok))
+            .collect::<Vec<_>>()
+            .join(" "),
+        _ => cmd.trim().to_string(),
+    }
 }
 
 fn receipt_planned_identity(receipt: &JsonMap<String, JsonValue>) -> Option<Vec<String>> {
@@ -703,6 +721,14 @@ fn safe_receipt_id(id: &str) -> bool {
         && !id.bytes().any(|b| b == 0 || b < 0x20 || b == 0x7f)
 }
 
+fn read_confined_regular_file(path: &Path, max_bytes: u64) -> Option<String> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > max_bytes {
+        return None;
+    }
+    fs::read_to_string(path).ok()
+}
+
 fn canonical_verify_receipt_path(
     root: &Path,
     initial_path: &Path,
@@ -724,9 +750,16 @@ fn canonical_verify_receipt_path(
         if !seen.insert(reused.to_string()) || !safe_receipt_id(reused) {
             return current_path;
         }
-        let next_path = verify_root.join(reused).join("receipt.json");
-        let Ok(raw) = fs::read_to_string(&next_path) else {
-            return next_path;
+        let run_dir = verify_root.join(reused);
+        let Ok(dir_meta) = fs::symlink_metadata(&run_dir) else {
+            return run_dir.join("receipt.json");
+        };
+        if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+            return current_path;
+        }
+        let next_path = run_dir.join("receipt.json");
+        let Some(raw) = read_confined_regular_file(&next_path, MAX_STATE_BYTES) else {
+            return current_path;
         };
         let Ok(JsonValue::Object(next_payload)) = serde_json::from_str::<JsonValue>(&raw) else {
             return next_path;
@@ -736,7 +769,19 @@ fn canonical_verify_receipt_path(
     }
 }
 
+fn contained_under(root: &Path, candidate: &Path) -> Option<PathBuf> {
+    let canonical_root = fs::canonicalize(root).ok()?;
+    let resolved = fs::canonicalize(candidate).ok()?;
+    if !resolved.is_file() || !resolved.starts_with(&canonical_root) {
+        return None;
+    }
+    Some(resolved)
+}
+
 fn resolve_artifact_file(root: &Path, kind: CaptureKind, artifact_id: &str) -> Option<PathBuf> {
+    if !safe_receipt_id(artifact_id) {
+        return None;
+    }
     match kind {
         CaptureKind::Skill => {
             let candidates = [
@@ -759,15 +804,184 @@ fn resolve_artifact_file(root: &Path, kind: CaptureKind, artifact_id: &str) -> O
                     .join("SKILL.md"),
                 root.join("skills").join(artifact_id).join("SKILL.md"),
             ];
-            candidates.into_iter().find(|p| p.is_file())
+            candidates
+                .into_iter()
+                .find_map(|p| contained_under(root, &p).map(|_| p))
         }
         CaptureKind::Card => {
             let card = root
                 .join("memory")
                 .join("cards")
                 .join(format!("{artifact_id}.md"));
-            card.is_file().then_some(card)
+            contained_under(root, &card).map(|_| card)
         }
+    }
+}
+
+fn collect_bundle_files(skill_root: &Path, dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if matches!(name_str.as_ref(), ".DS_Store" | "skill.json") {
+            continue;
+        }
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            if let Some(resolved) = contained_under(skill_root, &path) {
+                if resolved.is_file() {
+                    out.push(path);
+                }
+            }
+            continue;
+        }
+        if meta.is_dir() {
+            collect_bundle_files(skill_root, &path, out);
+        } else if meta.is_file() && contained_under(skill_root, &path).is_some() {
+            out.push(path);
+        }
+    }
+}
+
+fn skill_bundle_fingerprint(skill_dir: &Path) -> Option<String> {
+    let skill_root = fs::canonicalize(skill_dir).ok()?;
+    let mut files = Vec::new();
+    collect_bundle_files(&skill_root, skill_dir, &mut files);
+    if files.is_empty() {
+        return None;
+    }
+    let mut rel_files: Vec<(String, PathBuf)> = files
+        .into_iter()
+        .filter_map(|p| {
+            let rel = p.strip_prefix(skill_dir).ok()?;
+            let rel_posix = rel
+                .components()
+                .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+                .join("/");
+            Some((rel_posix, p))
+        })
+        .collect();
+    rel_files.sort_by(|a, b| a.0.cmp(&b.0));
+    if rel_files.len() == 1 && rel_files[0].0 == "SKILL.md" {
+        let bytes = fs::read(&rel_files[0].1).ok()?;
+        return Some(sha256_hex(&bytes));
+    }
+    let mut buf = Vec::new();
+    for (rel_posix, path) in rel_files {
+        let bytes = fs::read(&path).ok()?;
+        let file_hex = sha256_hex(&bytes);
+        buf.extend_from_slice(rel_posix.as_bytes());
+        buf.push(0);
+        buf.extend_from_slice(file_hex.as_bytes());
+        buf.push(0);
+    }
+    Some(sha256_hex(&buf))
+}
+
+fn extract_wiki_link_stems(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i + 3 < bytes.len() {
+        if bytes[i] == b'[' && bytes[i + 1] == b'[' {
+            if let Some(end_rel) = text[i + 2..].find("]]") {
+                let raw = &text[i + 2..i + 2 + end_rel];
+                let body = raw
+                    .split('|')
+                    .next()
+                    .unwrap_or("")
+                    .split('#')
+                    .next()
+                    .unwrap_or("")
+                    .trim();
+                let stripped = body.strip_prefix("cards/").unwrap_or(body);
+                let stem = stripped.strip_suffix(".md").unwrap_or(stripped).trim();
+                if !stem.is_empty() && !stem.contains('/') && !stem.contains('\\') {
+                    out.push(stem.to_ascii_lowercase());
+                }
+                i += 2 + end_rel + 2;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+fn card_fingerprint(card_path: &Path) -> Option<String> {
+    let cards_dir = card_path.parent()?;
+    let cards_root = fs::canonicalize(cards_dir).ok()?;
+    contained_under(&cards_root, card_path)?;
+    let self_bytes = fs::read(card_path).ok()?;
+    let root_stem = card_path.file_stem()?.to_str()?;
+
+    let mut stem_by_lower: std::collections::BTreeMap<String, String> =
+        std::collections::BTreeMap::new();
+    if let Ok(entries) = fs::read_dir(cards_dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.extension().and_then(|e| e.to_str()) == Some("md")
+                && contained_under(&cards_root, &p).is_some()
+            {
+                if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
+                    stem_by_lower.insert(stem.to_ascii_lowercase(), stem.to_string());
+                }
+            }
+        }
+    }
+
+    let mut visited: BTreeSet<String> = BTreeSet::new();
+    visited.insert(root_stem.to_ascii_lowercase());
+    let mut reached: BTreeSet<String> = BTreeSet::new();
+    let mut queue: std::collections::VecDeque<String> = std::collections::VecDeque::new();
+    queue.push_back(root_stem.to_string());
+
+    while let Some(cur_stem) = queue.pop_front() {
+        let cur_path = cards_dir.join(format!("{cur_stem}.md"));
+        let Ok(text) = fs::read_to_string(&cur_path) else {
+            continue;
+        };
+        for slug in extract_wiki_link_stems(&text) {
+            if !visited.insert(slug.clone()) {
+                continue;
+            }
+            if let Some(actual) = stem_by_lower.get(&slug) {
+                reached.insert(actual.clone());
+                queue.push_back(actual.clone());
+            }
+        }
+    }
+
+    if reached.is_empty() {
+        return Some(sha256_hex(&self_bytes));
+    }
+    let mut buf = Vec::new();
+    buf.extend_from_slice(sha256_hex(&self_bytes).as_bytes());
+    buf.push(0);
+    for stem in reached {
+        let linked = cards_dir.join(format!("{stem}.md"));
+        if contained_under(&cards_root, &linked).is_none() {
+            continue;
+        }
+        let linked_bytes = fs::read(&linked).ok()?;
+        buf.extend_from_slice(stem.as_bytes());
+        buf.push(0);
+        buf.extend_from_slice(sha256_hex(&linked_bytes).as_bytes());
+        buf.push(0);
+    }
+    Some(sha256_hex(&buf))
+}
+
+fn artifact_fingerprint(artifact_file: &Path, kind: CaptureKind) -> Option<String> {
+    match kind {
+        CaptureKind::Skill => skill_bundle_fingerprint(artifact_file.parent()?),
+        CaptureKind::Card => card_fingerprint(artifact_file),
     }
 }
 
@@ -786,6 +1000,7 @@ pub(super) fn capture_run_outcomes(
 ) -> CaptureOutcomeOutput {
     let mut stdout_lines = Vec::new();
     let mut stderr_lines = Vec::new();
+    let mut had_error = false;
 
     let workspace = match Workspace::open(target) {
         Ok(ws) => ws,
@@ -794,6 +1009,7 @@ pub(super) fn capture_run_outcomes(
             return CaptureOutcomeOutput {
                 stdout_lines,
                 stderr_lines,
+                had_error: true,
             };
         }
     };
@@ -803,8 +1019,17 @@ pub(super) fn capture_run_outcomes(
         return CaptureOutcomeOutput {
             stdout_lines,
             stderr_lines,
+            had_error: true,
         };
     };
+    let receipt_ts = receipt
+        .get("completed_at")
+        .or_else(|| receipt.get("started_at"))
+        .and_then(JsonValue::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| Timestamp::now().isoformat());
     let receipt_path = PathBuf::from(run_dir).join("receipt.json");
     let status = receipt
         .get("status")
@@ -834,10 +1059,9 @@ pub(super) fn capture_run_outcomes(
         }
         let content_fingerprint = artifact_file
             .as_deref()
-            .and_then(|p| fs::read(p).ok())
-            .map(|bytes| format!("sha256:{}", sha256_hex(&bytes)));
+            .and_then(|p| artifact_fingerprint(p, plan.artifact_kind));
         let record = OutcomeRecord {
-            ts: Timestamp::now().isoformat(),
+            ts: receipt_ts.clone(),
             artifact_kind: plan.artifact_kind.as_str().to_string(),
             artifact_id: artifact_id.clone(),
             task_id: String::new(),
@@ -867,6 +1091,7 @@ pub(super) fn capture_run_outcomes(
                 ));
             }
             Err(err) => {
+                had_error = true;
                 stderr_lines.push(format!("error: {}", err.message));
             }
         }
@@ -875,6 +1100,7 @@ pub(super) fn capture_run_outcomes(
     CaptureOutcomeOutput {
         stdout_lines,
         stderr_lines,
+        had_error,
     }
 }
 
@@ -938,7 +1164,9 @@ pub(super) fn compute_scoreability_notice(
                 } else if !has_digest {
                     (false, "missing_receipt_digest", true)
                 } else {
-                    (true, "eligible", true)
+                    // Fail closed until full verify_trial.project_trial cryptographic
+                    // digest/signature/manifest-binding projection is ported to Rust.
+                    (false, "trial_projection_unported", true)
                 }
             } else if binding_mode == "patch_backed" {
                 let pb_ok = binding_obj
@@ -966,7 +1194,7 @@ pub(super) fn compute_scoreability_notice(
                 } else if !has_digest {
                     (false, "missing_receipt_digest", true)
                 } else {
-                    (true, "eligible", true)
+                    (false, "trial_projection_unported", true)
                 }
             } else {
                 (false, "missing_subject_binding", true)
