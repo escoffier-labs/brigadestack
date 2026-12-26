@@ -5,11 +5,11 @@ from `brigade.station.v1` and `station_manifest.load`.
 
 ## Unified-release components
 
-A unified Brigade release publishes seven native components across 32 native assets
-(six default five-platform components = 30 assets, plus the opt-in Linux-only `brigade-hub` = 2 assets),
-together with `component-manifest-v1.json` and `checksums.txt` for 34 total release files.
-The bundled compatibility manifest on `main` carries `agent-notify` and `brigade-evidence-gitlog`
-with **empty/unpublished** assets until the next release publishes them (`brigade-hub` is opt-in and
+A unified Brigade release publishes eight native components across 37 native assets
+(seven default five-platform components = 35 assets, plus the opt-in Linux-only `brigade-hub` = 2 assets),
+together with `component-manifest-v1.json` and `checksums.txt` for 39 total release files.
+The bundled compatibility manifest on `main` carries `agent-notify`, `brigade-evidence-gitlog`,
+and `brigade-verify` with **empty/unpublished** assets until the next release publishes them (`brigade-hub` is opt-in and
 omitted from default setup unless requested with `--component`). Stable validation
 stays strict and requires every published component to carry its full
 platform matrix with matching digests and provenance.
@@ -21,8 +21,14 @@ platform matrix with matching digests and provenance.
 | `brigade-code-graph-mcp` | `brigade-code-graph-mcp` | 5 platforms; built from the tagged Brigade commit |
 | `brigade-evidence` | `brigade-evidence` | 5 platforms; built from the tagged Brigade commit |
 | `brigade-evidence-gitlog` | `brigade-evidence-gitlog` | 5 platforms; built from the tagged Brigade commit (empty/unpublished in bundled compatibility manifest on `main`) |
+| `brigade-verify` | `brigade-verify` | 5 platforms; built from the tagged Brigade commit (empty/unpublished in bundled compatibility manifest on `main`) |
 | `sessionfind` | `sessionfind` | 5 platforms; built from the tagged Brigade commit |
 | `brigade-hub` | `brigade-hub` | 2 Linux platforms (`linux-amd64`, `linux-arm64`), opt-in (`--component brigade-hub`); built from the tagged Brigade commit |
+
+`brigade-verify` is a default component because `brigade work verify run` delegates to it. A plain
+`brigade setup` installs it, and `BRIGADE_VERIFY_BIN` overrides the managed copy. The Rust `brigade`
+CLI and `brigade-guard` are not release components: the Python CLI does not need either to run, and
+the Rust CLI port is still in progress.
 
 Every component records the immutable 40-character tagged Brigade commit in `component_revision`.
 Every `source.repository` is the release repository (`escoffier-labs/brigadestack`, or `escoffier-labs/brigade`
@@ -64,21 +70,21 @@ The revision must equal the immutable target commit of the resolved Brigade rele
 component ids remain a soft diagnostic. malformed known components are a hard failure.
 
 `scripts/generate_component_manifest.py` derives the release
-manifest in deterministic order from the tag, commit, and all 32 native assets (six five-platform
+manifest in deterministic order from the tag, commit, and all 37 native assets (seven five-platform
 default components plus two Linux `brigade-hub` assets), recording byte sizes and SHA-256 values.
 The bundled compatibility manifest on `main` carries empty/unpublished assets for components not yet
-present in the bundled template (`agent-notify` and `brigade-evidence-gitlog`). The script also writes
-`checksums.txt`, which contains all 32 native assets and `component-manifest-v1.json` (33 entries,
-for 34 total release files including `checksums.txt`).
+present in the bundled template (`agent-notify`, `brigade-evidence-gitlog`, and `brigade-verify`). The script also writes
+`checksums.txt`, which contains all 37 native assets and `component-manifest-v1.json` (38 entries,
+for 39 total release files including `checksums.txt`).
 
 The release gate runs `scripts/verify_component_manifest_provenance.py` after creating the release.
 It requires one accepted repository (`escoffier-labs/brigadestack` or pre-rename `escoffier-labs/brigade`)
-and one tag for all seven components, the complete platform matrix for each component (5 platforms for
-default components, 2 Linux platforms for `brigade-hub`), exactly 32 native assets plus the manifest and
-checksum file (34 release files total; historical v0.31/v0.32 rename-window releases also carried 15 legacy
+and one tag for all eight components, the complete platform matrix for each component (5 platforms for
+default components, 2 Linux platforms for `brigade-hub`), exactly 37 native assets plus the manifest and
+checksum file (39 release files total; historical v0.31/v0.32 rename-window releases also carried 15 legacy
 alias assets), matching release API digests, the complete checksum map, matching fetched `checksums.txt`
 bytes, and a release-page manifest byte-for-byte equal to the packaged manifest. It does not apply to the
-bundled compatibility manifest, whose `agent-notify` and `brigade-evidence-gitlog` assets remain
+bundled compatibility manifest, whose `agent-notify`, `brigade-evidence-gitlog`, and `brigade-verify` assets remain
 empty/unpublished. It uses injected fetchers in unit tests. Attestation verification is deliberately performed by `gh
 attestation verify` in the release workflow rather than represented by an API boolean.
 
@@ -92,7 +98,7 @@ non-yanked `brigadestack==0.33.0.devYYYYMMDD` wheel from PyPI into the existing 
 environment, but reuses the last verified stable component manifest for native bytes, so beta and
 stable cannot install different native assets from two manifests at once.
 
-During a pre-pin window before a newly added component (such as `agent-notify` or `brigade-evidence-gitlog`)
+During a pre-pin window before a newly added component (such as `agent-notify`, `brigade-evidence-gitlog`, or `brigade-verify`)
 first appears on a stable manifest, `main` may list it as a known component with empty assets in the
 bundled compatibility manifest. `brigade setup` on beta skips a component explicitly unpublished on `main`
 until a stable manifest publishes real assets for it. Stable releases never ship with empty asset sets for

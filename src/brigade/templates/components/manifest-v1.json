@@ -22,6 +22,12 @@
       "executable": "brigade-evidence-gitlog",
       "assets": {}
     },
+    "brigade-verify": {
+      "component_revision": "c5557b4a2c699fd693e6f25d4257096287ed8c1d",
+      "source": {"repository": "escoffier-labs/brigadestack"},
+      "executable": "brigade-verify",
+      "assets": {}
+    },
     "graphtrail": {
       "component_revision": "64fcd2f9ec37f33e286708845a92e6cfa4abf3bb",
       "source": {"repository": "escoffier-labs/graphtrail", "release_tag": "v0.4.0"},

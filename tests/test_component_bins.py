@@ -136,6 +136,50 @@ def test_resolve_override_tilde_uses_supplied_home(tmp_path, monkeypatch):
     assert component_bins.resolve("brigade-code-graph", env=env) == str(override_bin)
 
 
+def test_override_tilde_accepts_the_native_separator(tmp_path, monkeypatch):
+    from brigade.work_cmd import verify_engine
+
+    override_bin = _write_executable(tmp_path / "supplied-home" / "tools" / "brigade-verify")
+    set_home(monkeypatch, str(tmp_path / "host-home"))
+    env = _env(tmp_path, BRIGADE_VERIFY_BIN=os.sep.join(("~", "tools", override_bin.name)))
+    env["HOME"] = str(tmp_path / "supplied-home")
+    assert component_bins.resolve("brigade-verify", env=env) == str(override_bin)
+    assert verify_engine.resolve_engine(env=env) == override_bin
+
+
+@pytest.mark.parametrize(
+    ("separator", "alternate", "value", "expands"),
+    [
+        ("\\", "/", "~\\engine.exe", True),
+        ("\\", "/", "~/engine.exe", True),
+        ("/", None, "~/engine.exe", True),
+        ("/", None, "~\\engine.exe", False),
+    ],
+)
+def test_expand_home_follows_platform_separators(tmp_path, monkeypatch, separator, alternate, value, expands):
+    set_home(monkeypatch, str(tmp_path / "host-home"))
+    monkeypatch.setattr(component_bins, "os", SimpleNamespace(sep=separator, altsep=alternate))
+    supplied = tmp_path / "supplied-home"
+    expanded = component_bins.expand_home(value, {"HOME": str(supplied)})
+    assert (expanded == supplied / "engine.exe") is expands
+
+
+def test_override_with_an_unknown_home_is_invalid(tmp_path, monkeypatch):
+    from brigade.work_cmd import verify_engine
+
+    def unknown_home(self):
+        raise RuntimeError("Could not determine home directory.")
+
+    monkeypatch.setattr(Path, "expanduser", unknown_home)
+    checkout = tmp_path / "checkout"
+    planted = _write_executable(checkout / "~no-such-user" / "brigade-verify")
+    monkeypatch.chdir(checkout)
+    env = _env(tmp_path, BRIGADE_VERIFY_BIN=f"~no-such-user/{planted.name}")
+    assert component_bins.resolve("brigade-verify", env=env) is None
+    with pytest.raises(verify_engine.VerifyEngineError, match="invalid explicit executable override"):
+        verify_engine.resolve_engine(env=env)
+
+
 def test_resolve_argv_rewrites_engine_head(tmp_path, monkeypatch):
     managed = _write_executable(tmp_path / "managed" / "brigade-evidence")
     _write_installed_state(tmp_path / "data", {"brigade-evidence": managed})
@@ -369,3 +413,68 @@ def test_evidence_gitlog_resolves_env_override_and_managed_install(tmp_path, mon
     monkeypatch.delenv("BRIGADE_EVIDENCE_GITLOG_BIN", raising=False)
     monkeypatch.delenv("BRIGADE_EVIDENCE_BIN", raising=False)
     assert evidence_cmd._evidence_gitlog_bin(None) == str(managed)
+
+
+def test_verify_engine_prefers_override_then_managed_install_then_path(tmp_path, monkeypatch):
+    from brigade.work_cmd import verify_engine
+
+    env = _env(tmp_path)
+    data_home = Path(env["XDG_DATA_HOME"])
+    managed = _write_executable(data_home / "brigade" / "bin" / "brigade-verify")
+    override = _write_executable(tmp_path / "override" / "brigade-verify")
+    on_path = _write_executable(tmp_path / "path-bin" / "brigade-verify")
+    env["PATH"] = str(on_path.parent)
+    monkeypatch.setattr(verify_engine, "_SOURCE_ROOT", tmp_path / "no-source")
+
+    assert verify_engine.resolve_engine(env=env) == on_path
+    _write_installed_state(data_home, {"brigade-verify": managed})
+    assert component_bins.resolve("brigade-verify", env=env) == str(managed)
+    assert verify_engine.resolve_engine(env=env) == managed
+
+    overridden = {**env, "BRIGADE_VERIFY_BIN": str(override)}
+    assert component_bins.resolve("brigade-verify", env=overridden) == str(override)
+    assert verify_engine.resolve_engine(env=overridden) == override
+    for invalid in ("", str(tmp_path / "missing")):
+        rejected = {**env, "BRIGADE_VERIFY_BIN": invalid}
+        assert component_bins.resolve("brigade-verify", env=rejected) is None
+        with pytest.raises(verify_engine.VerifyEngineError, match="invalid explicit executable override"):
+            verify_engine.resolve_engine(env=rejected)
+
+    managed.unlink()
+    assert verify_engine.resolve_engine(env=env) == on_path
+
+    source = tmp_path / "source"
+    name = verify_engine._executable_name()
+    release_build = _write_executable(source / "target" / "release" / name)
+    debug_build = _write_executable(source / "target" / "debug" / name)
+    monkeypatch.setattr(verify_engine, "_SOURCE_ROOT", source)
+    _write_executable(managed)
+    assert verify_engine.resolve_engine(env=env) == managed
+    managed.unlink()
+    assert verify_engine.resolve_engine(env=env) == on_path
+    on_path.unlink()
+    assert verify_engine.resolve_engine(env=env) == debug_build
+    debug_build.unlink()
+    assert verify_engine.resolve_engine(env=env) == release_build
+    release_build.unlink()
+    assert verify_engine.resolve_engine(env=env) is None
+
+
+def test_verify_engine_override_must_be_a_path(tmp_path, monkeypatch):
+    from brigade.work_cmd import verify_engine
+
+    env = _env(tmp_path)
+    in_home = _write_executable(Path(env["HOME"]) / "engines" / "brigade-verify")
+    assert verify_engine.resolve_engine(env={**env, "BRIGADE_VERIFY_BIN": f"~/engines/{in_home.name}"}) == in_home
+
+    # A relative path is fixed before the engine starts inside the verified repository.
+    checkout = tmp_path / "checkout"
+    local = _write_executable(checkout / "bin" / "brigade-verify")
+    monkeypatch.chdir(checkout)
+    assert verify_engine.resolve_engine(env={**env, "BRIGADE_VERIFY_BIN": f"bin/{local.name}"}) == local
+
+    # A bare name never selects a file from the working directory or PATH.
+    planted = _write_executable(checkout / "brigade-verify")
+    bare = {**env, "BRIGADE_VERIFY_BIN": planted.name, "PATH": str(planted.parent)}
+    with pytest.raises(verify_engine.VerifyEngineError, match="is not a path"):
+        verify_engine.resolve_engine(env=bare)

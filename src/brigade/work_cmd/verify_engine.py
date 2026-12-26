@@ -6,16 +6,17 @@ only locates and launches it; it never re-implements a decision.
 
 Resolution order:
 
-1. ``BRIGADE_VERIFY_BIN`` (invalid explicit overrides raise instead of
-   silently falling back),
-2. ``brigade-verify`` on ``PATH``,
-3. ``target/{debug,release}/brigade-verify`` beside this Brigade source
+1. ``BRIGADE_VERIFY_BIN`` (a path; invalid explicit overrides and bare
+   command names raise instead of silently falling back),
+2. the managed install recorded by ``brigade setup``,
+3. ``brigade-verify`` on ``PATH``,
+4. ``target/{debug,release}/brigade-verify`` beside this Brigade source
    tree (a source checkout that just built the engine). The repository
    being verified is deliberately never searched: an untrusted worktree
    could plant an executable there.
 
 Nothing is built on demand: a missing engine is a clear error naming the
-build command.
+setup and build commands.
 """
 
 from __future__ import annotations
@@ -27,6 +28,8 @@ import signal
 import subprocess
 from pathlib import Path
 from typing import Any, cast
+
+from .. import component_bins
 
 ENGINE_NAME = "brigade-verify"
 ENGINE_ENV = "BRIGADE_VERIFY_BIN"
@@ -54,10 +57,25 @@ def resolve_engine(target: Path | None = None, *, env: dict[str, str] | None = N
     environment = os.environ if env is None else env
     override = environment.get(ENGINE_ENV)
     if override is not None:
-        candidate = Path(override).expanduser()
+        candidate = component_bins.expand_home(override, environment)
+        if candidate is None:
+            raise VerifyEngineError(
+                f"invalid explicit executable override for brigade-verify: {override!r} has an unknown home"
+            )
+        # A bare name would depend on the working directory, and a relative path
+        # would be looked up again inside the repository being verified.
+        if os.path.dirname(override):
+            candidate = Path(os.path.abspath(candidate))
+        else:
+            raise VerifyEngineError(
+                f"invalid explicit executable override for brigade-verify: {override!r} is not a path"
+            )
         if candidate.is_file() and os.access(candidate, os.X_OK):
             return candidate
         raise VerifyEngineError(f"invalid explicit executable override for brigade-verify: {override}")
+    managed = component_bins.managed_path(ENGINE_NAME, env=environment)
+    if managed:
+        return Path(managed)
     found = shutil.which(ENGINE_NAME, path=environment.get("PATH"))
     if found:
         return Path(found)
@@ -72,7 +90,8 @@ def require_engine(target: Path) -> Path:
     engine = resolve_engine(target)
     if engine is None:
         raise VerifyEngineError(
-            f"brigade-verify engine not found; build it with `cargo build -p brigade-verify-engine` or set {ENGINE_ENV}"
+            f"brigade-verify engine not found; run `brigade setup`, build it with "
+            f"`cargo build -p brigade-verify-engine`, or set {ENGINE_ENV}"
         )
     return engine
 

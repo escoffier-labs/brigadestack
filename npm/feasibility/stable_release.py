@@ -170,8 +170,8 @@ def published_release(identity):
         ):
             raise ValueError(f"invalid or duplicate GitHub release asset: {name}")
         assets[name] = {"id": asset["id"], "size": asset["size"], "sha256": checksum.removeprefix("sha256:")}
-    if len(assets) != 34 or not {MANIFEST, CHECKSUMS} <= assets.keys():
-        raise ValueError("published release is missing the exact 34-asset inventory")
+    if len(assets) != 39 or not {MANIFEST, CHECKSUMS} <= assets.keys():
+        raise ValueError("published release is missing the exact 39-asset inventory")
     return {"id": release["id"], "assets": assets}
 
 

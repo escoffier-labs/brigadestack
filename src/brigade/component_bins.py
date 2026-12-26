@@ -1,6 +1,6 @@
 """Resolve executables for the native components ``brigade setup`` manages.
 
-Every consumer of a managed engine (code graph, evidence, sessionfind) goes
+Every consumer of a managed engine (code graph, evidence, sessionfind, verify) goes
 through :func:`resolve` so one resolution order applies everywhere:
 
 1. an explicit env override (``BRIGADE_CODE_GRAPH_BIN``, ``BRIGADE_EVIDENCE_BIN``,
@@ -32,11 +32,12 @@ ENV_OVERRIDES = {
     "brigade-code-graph-mcp": "BRIGADE_CODE_GRAPH_MCP_BIN",
     "brigade-evidence": "BRIGADE_EVIDENCE_BIN",
     "brigade-evidence-gitlog": "BRIGADE_EVIDENCE_GITLOG_BIN",
+    "brigade-verify": "BRIGADE_VERIFY_BIN",
     "sessionfind": "SESSIONFIND_BIN",
 }
 
 _ENGINE_COMMANDS = frozenset(
-    {"brigade-code-graph", "brigade-code-graph-mcp", "brigade-evidence", "brigade-evidence-gitlog"}
+    {"brigade-code-graph", "brigade-code-graph-mcp", "brigade-evidence", "brigade-evidence-gitlog", "brigade-verify"}
 )
 
 # Pre-consolidation install locations for components whose names stayed the same.
@@ -50,15 +51,23 @@ def _is_executable(path: Path) -> bool:
     return path.is_file() and os.access(path, os.X_OK)
 
 
-def _expand_home(value: str, environment: Mapping[str, str]) -> Path:
-    """Expand a leading ``~`` against the supplied environment's HOME."""
+def expand_home(value: str, environment: Mapping[str, str]) -> Path | None:
+    """Expand a leading ``~`` against the supplied environment's HOME.
+
+    None means the home is unknown. The literal ``~user`` path must not be used
+    instead: it is relative, so the current directory could supply it.
+    """
     home = environment.get("HOME")
     if home:
         if value == "~":
             return Path(home)
-        if value.startswith("~/"):
+        # Windows also accepts a backslash; on POSIX it is an ordinary filename character.
+        if value.startswith(tuple(f"~{separator}" for separator in (os.sep, os.altsep) if separator)):
             return Path(home) / value[2:]
-    return Path(value).expanduser()
+    try:
+        return Path(value).expanduser()
+    except RuntimeError:
+        return None
 
 
 def _managed_record(
@@ -161,7 +170,9 @@ def resolve(name: str, *, env: Mapping[str, str] | None = None) -> str | None:
     if override is not None:
         if not override.strip():
             return None
-        candidate = _expand_home(override, environment)
+        candidate = expand_home(override, environment)
+        if candidate is None:
+            return None
         if _is_executable(candidate):
             return str(candidate)
         return shutil.which(override, path=search_path)

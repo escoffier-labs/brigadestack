@@ -1,0 +1,3 @@
+- Ship `brigade-verify` as a default managed native component across all five platforms in releases, manifests, provenance checks, and acceptance scripts, so `brigade work verify run` works after a plain `brigade setup` without building the Rust engine.
+- Resolve the verify engine from `BRIGADE_VERIFY_BIN`, then the managed install, then `PATH`, then a source checkout build.
+- Expand `~/` (and `~\` on Windows) in `BRIGADE_VERIFY_BIN` from the supplied `HOME`, and reject bare command names with a clear error.

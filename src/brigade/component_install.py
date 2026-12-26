@@ -894,7 +894,8 @@ def _smoke_evidence(
         raise ComponentInstallError(f"brigade-evidence smoke failed: {path} version exited {completed.returncode}")
 
 
-def _smoke_evidence_gitlog(
+def _smoke_help(
+    name: str,
     path: Path,
     run: Callable[..., subprocess.CompletedProcess[str]],
 ) -> None:
@@ -902,16 +903,28 @@ def _smoke_evidence_gitlog(
     try:
         completed = _invoke_smoke_runner(run, argv)
     except subprocess.TimeoutExpired as exc:
-        raise ComponentInstallError(f"brigade-evidence-gitlog smoke timed out after {_SMOKE_TIMEOUT_SECONDS}s") from exc
+        raise ComponentInstallError(f"{name} smoke timed out after {_SMOKE_TIMEOUT_SECONDS}s") from exc
     except OSError as exc:
-        raise ComponentInstallError(f"brigade-evidence-gitlog smoke failed to run {path}: {exc}") from exc
+        raise ComponentInstallError(f"{name} smoke failed to run {path}: {exc}") from exc
 
     if completed.returncode != 0:
-        raise ComponentInstallError(
-            f"brigade-evidence-gitlog smoke failed: {path} --help exited {completed.returncode}, expected 0"
-        )
+        raise ComponentInstallError(f"{name} smoke failed: {path} --help exited {completed.returncode}, expected 0")
     if "usage" not in f"{completed.stdout or ''}{completed.stderr or ''}".lower():
-        raise ComponentInstallError(f"brigade-evidence-gitlog smoke failed: {path} --help produced no help text")
+        raise ComponentInstallError(f"{name} smoke failed: {path} --help produced no help text")
+
+
+def _smoke_evidence_gitlog(
+    path: Path,
+    run: Callable[..., subprocess.CompletedProcess[str]],
+) -> None:
+    _smoke_help("brigade-evidence-gitlog", path, run)
+
+
+def _smoke_verify(
+    path: Path,
+    run: Callable[..., subprocess.CompletedProcess[str]],
+) -> None:
+    _smoke_help("brigade-verify", path, run)
 
 
 def _sessionfind_help_is_valid(stdout: str, stderr: str) -> bool:
@@ -996,6 +1009,7 @@ _SMOKE_DISPATCH: dict[
     "brigade-code-graph-mcp": _smoke_code_graph_mcp,
     "brigade-evidence": _smoke_evidence,
     "brigade-evidence-gitlog": _smoke_evidence_gitlog,
+    "brigade-verify": _smoke_verify,
     "sessionfind": _smoke_sessionfind,
 }
 

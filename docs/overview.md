@@ -401,7 +401,7 @@ Evidence log and code map (built in):
 - **Evidence log** (`brigade evidence …`): local-first ledger of runs, crawls, and imports. Rust engine lives at [`engines/evidence/`](https://github.com/escoffier-labs/brigadestack/tree/main/engines/evidence) (the former Go `engines/evidence-ledger` engine is retired). Stores sessions, files, git, and chat in SQLite with FTS5. Archived standalone [brigade-evidence](https://github.com/escoffier-labs/miseledger) is a history mirror only.
 - **Code map** (`brigade code …`): local symbol graph (callers, impact, context). Engine lives under the monorepo engines tree. Archived standalone [brigade-code-graph](https://github.com/escoffier-labs/graphtrail) is a history mirror only.
 - BrigadeStack CLI (process boundary):
-  - `brigade setup` installs the code-map engine, its MCP bridge, the evidence engine, SessionFind, and `agent-notify` (when published on the release manifest) from the exact release manifest
+  - `brigade setup` installs the code-map engine, its MCP bridge, the evidence engine, SessionFind, the verify engine, and `agent-notify` (the last two when published on the release manifest) from the exact release manifest
   - `brigade add evidence` / `brigade add graphtrail` remain one-release compatibility shims
   - `brigade evidence status` / `doctor` - advisory health + next commands
   - `brigade evidence crawl <args...>` / `search <args...>` - engine output and exit code pass through
