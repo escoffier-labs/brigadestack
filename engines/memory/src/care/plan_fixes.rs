@@ -52,6 +52,22 @@ fn write_owner_only_snapshot(
             "refusing symlink in fix-journal snapshot path",
         ));
     }
+    if before_file.exists() {
+        let existing = fs::read(before_file)?;
+        if existing == raw_bytes {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(decision_dir, fs::Permissions::from_mode(0o700));
+                let _ = fs::set_permissions(before_file, fs::Permissions::from_mode(0o600));
+            }
+            return Ok(());
+        }
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "existing fix-journal snapshot has different bytes",
+        ));
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
