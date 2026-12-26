@@ -459,7 +459,6 @@ fn admit_pool<R: SqlRead>(
     let configured_windows = pool
         .get("windows")
         .and_then(PyValue::as_object)
-        .map(Vec::as_slice)
         .unwrap_or(&[]);
     let rows = match reader.query_rows(
         "SELECT observation_id, source, collected_at, expires_at, status, document, overrides_observation_id \
@@ -499,7 +498,7 @@ fn admit_pool<R: SqlRead>(
                 .get("expires_at")
                 .and_then(PyValue::as_str)
                 .and_then(policy::parse_iso_us);
-            if !exp.is_some_and(|e| e > now_us) {
+            if exp.is_none_or(|e| e <= now_us) {
                 continue;
             }
         }
@@ -564,10 +563,9 @@ fn admit_pool<R: SqlRead>(
         let mut active_overrides: Vec<&(PyValue, PyValue, bool)> = Vec::new();
         for e in &entries {
             if e.0.get("source").and_then(PyValue::as_str) == Some("operator") {
-                if let Some(ov) = e
-                    .0
-                    .get("overrides_observation_id")
-                    .and_then(PyValue::as_str)
+                if let Some(ov) =
+                    e.0.get("overrides_observation_id")
+                        .and_then(PyValue::as_str)
                 {
                     overridden.insert(ov);
                 }
@@ -589,11 +587,10 @@ fn admit_pool<R: SqlRead>(
         let mut best_ts: Option<i64> = None;
         let mut latest: Vec<&(PyValue, PyValue, bool)> = Vec::new();
         for e in candidates {
-            let Some(ts) = e
-                .0
-                .get("collected_at")
-                .and_then(PyValue::as_str)
-                .and_then(policy::parse_iso_us)
+            let Some(ts) =
+                e.0.get("collected_at")
+                    .and_then(PyValue::as_str)
+                    .and_then(policy::parse_iso_us)
             else {
                 continue;
             };
