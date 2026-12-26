@@ -2,16 +2,18 @@
 //! `brigade.fleet_client_read_pages` and `fetch_status`, `fetch_sessions`,
 //! `fetch_claims`, the `/nodes` control plane, `/preference` and `/events`.
 use crate::{
+    claims::{ClaimLabels, validate_opaque_label},
     client::{Credential, FleetClient, JsonObject, http_error, object, safe_text},
     error::{FleetError, Result},
     home::Secret,
     transport::{HubRequest, join, query, require_encrypted_or_loopback},
 };
 use hyper::Method;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
 use std::{
     collections::HashSet,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 pub const PAGE_SIZE: usize = 100;
@@ -299,6 +301,99 @@ impl FleetClient {
             }),
         }
     }
+
+    /// Best-effort external harness lifecycle event (`report_external_event`).
+    ///
+    /// Validates opaque labels, computes the canonical SHA-256 digest (including
+    /// `session`, which is omitted from the posted event), and posts one event
+    /// to `POST /events`. Returns `true` on HTTP 200 and `false` on any error.
+    pub async fn report_external_event(
+        &self,
+        target: &str,
+        labels: &ClaimLabels,
+        state: &str,
+    ) -> bool {
+        let Ok(Some(harness)) = validate_opaque_label("harness", labels.harness.as_deref()) else {
+            return false;
+        };
+        let Ok(Some(session)) = validate_opaque_label("session", labels.session.as_deref()) else {
+            return false;
+        };
+        let Ok(role) = validate_opaque_label("role", labels.role.as_deref()) else {
+            return false;
+        };
+        let Ok(job) = validate_opaque_label("job", labels.job.as_deref()) else {
+            return false;
+        };
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default();
+        let ts = format_utc_rfc3339(now);
+        let sequence = u64::try_from(now.as_nanos()).unwrap_or(u64::MAX);
+        let run_id = job.unwrap_or_else(|| session.clone());
+
+        let mut digest_map = Map::new();
+        digest_map.insert("harness".into(), Value::String(harness.clone()));
+        digest_map.insert("repo".into(), Value::String(target.into()));
+        digest_map.insert("run_id".into(), Value::String(run_id.clone()));
+        digest_map.insert(
+            "seat".into(),
+            role.clone().map_or(Value::Null, Value::String),
+        );
+        digest_map.insert("sequence".into(), json!(sequence));
+        digest_map.insert("session".into(), Value::String(session));
+        digest_map.insert("state".into(), Value::String(state.into()));
+        digest_map.insert("ts".into(), Value::String(ts.clone()));
+        let Ok(canonical) = serde_json::to_string(&Value::Object(digest_map)) else {
+            return false;
+        };
+        let digest = hex_lower(&Sha256::digest(canonical.as_bytes()));
+
+        let body = json!({
+            "node_id": self.node_id,
+            "run_id": run_id,
+            "repo": target,
+            "seat": role,
+            "harness": harness,
+            "state": state,
+            "ts": ts,
+            "sequence": sequence,
+            "digest": digest,
+        });
+        self.post_events(&body).await.is_ok()
+    }
+}
+
+fn hex_lower(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn format_utc_rfc3339(since_epoch: Duration) -> String {
+    let secs = since_epoch.as_secs();
+    let micros = since_epoch.subsec_micros();
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let hour = rem / 3600;
+    let minute = (rem % 3600) / 60;
+    let second = rem % 60;
+    // Civil date from Unix days (Howard Hinnant algorithm).
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if month <= 2 { y + 1 } else { y };
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{micros:06}+00:00")
 }
 
 fn collection_noun(collection: &str) -> &str {

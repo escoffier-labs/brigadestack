@@ -25,12 +25,13 @@ Verbs: `init`, `doctor`, `status`, `version`, `operator`, `receipts`,
 | `memory` | `search` (local BM25 + search-log when `[hub] mode = "off"`, including `--include-archived` which always searches locally), `recall`, `status`, `lint`, `topology`, `inventory`, `review` (all read-only diagnostics) | Hub-mode search (`[hub]` mode `read`/`sync` without `--include-archived`), `--repair-citations`, and mutating/care/vault/proposals/hub/archive subcommands |
 | `handoff` | `list`, `show`, `draft` (including `--guard` / `--guard-policy`), `lint` (`[PATHS...]`, `--target`/`-t`, `--workspace`, `--json`, `--strict`, `--content-guard` / `--guard-policy`, including prompt-injection heuristics and `brigade-guard` egress scanning), `runs`, `run-show`, `doctor`, `issues` | `handoff draft --causal-parent`, mutating `handoff sources init`, `handoff archive`, `handoff ingest`, and other unported subcommands/flags |
 | `node` | `node` (`--target`, `--machine`, `--json`) | — |
-| `fleet` | Read-only `status`, `claims` (list only), `sessions`, `nodes list` | `fleet claims --acquire/--heartbeat/--release` (and their write-mode flags), other `fleet nodes` subcommands, and all other `fleet` subcommands |
+| `fleet` | `status`, `claims` (list + `--acquire`/`--heartbeat`/`--release` with `--harness`/`--session`/`--role`/`--job`/`--holder`/`--ttl`/`--outcome`/`--path`/`--node`/`--force`/`--json`), `sessions`, `nodes list` | `fleet sessions --dashboard`, other `fleet nodes` subcommands, and all other `fleet` subcommands |
+| `hub` | `hub connector` (`list`, `show`, `setup`, `update`, `remove`, `install-service`, `doctor`, `canary`) | `hub connector serve` and other `hub` subcommands |
 | `code` | Passthrough to `brigade-code-graph` (`sync`, `digest`, `search`, `neighbors`, `outline`, `callers`, `callees`, `impact`, `context`, `dead-code`, `cycles`, `affected`, `evaluate`, `explain`, `export`, `stats`, `doctor`, `diff`), including `--target <dir>` extraction and `Usage:` rebranding | `code export --json` (Python Center JSON exporter); `init` and `watch` remain unexposed |
 | `evidence` | Passthrough to `brigade-evidence` (`init`, `import`, `status`, `search`, `show`, `explain`, `stats`, `sql`, `mcp`, `doctor`, `trust`, `version`, `crawl`) and `brigade-evidence-gitlog` (`gitlog`) | `evidence crawl plan`, `evidence controls`, `evidence export plan`, `evidence memory audit`, and other Python-only `evidence` subcommands |
 | `guard` | In-process `brigade-guard` (PCRE2 JIT) `scan` and `check` alias (file, markdown directory, or stdin; `--policy`, `--json`, `--scan-frontmatter`, `--skip-code-blocks`, `--no-allow-comments`) | `guard scan --opf`/`--baseline`; `redact`, `diff`, `audit`, `baseline`, `allow`, `git`, `commits`, `publish-check`, `pr`, `pr-prepare`, `n8n-advisory`, `n8n-validate` |
 | `completions` | Static `bash`, `zsh`, and `fish` completion scripts generated from the clap command tree | — |
-| All other verbs | — | `init`, `operator`, `ingest`, `hub`, `security` |
+| All other verbs | — | `init`, `operator`, `ingest`, `security` |
 
 ## Doctor checks
 
