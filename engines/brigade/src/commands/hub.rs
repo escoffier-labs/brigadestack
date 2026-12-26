@@ -84,6 +84,16 @@ const DOT_TOOLS: &[&str] = &[
     "skill_search",
 ];
 
+const DUET_DISPATCH_TOOLS: &[&str] = &[
+    "fleet_capacity",
+    "fleet_followup",
+    "fleet_interrupt",
+    "fleet_recent",
+    "fleet_status",
+    "fleet_submit",
+    "fleet_wait",
+];
+
 const DUET_TOOLS: &[&str] = &[
     "duet_capabilities",
     "fleet_cloud",
@@ -1269,6 +1279,7 @@ fn load_runtime_summary(
     };
 
     validate_optional_notify(obj)?;
+    let duet_grant_tools: Vec<&str>;
     let profile_tools: &[&str] = if is_cloud {
         &[
             "handoff_write",
@@ -1281,7 +1292,12 @@ fn load_runtime_summary(
             "message_status",
         ]
     } else if is_duet {
-        DUET_TOOLS
+        duet_grant_tools = DUET_TOOLS
+            .iter()
+            .chain(DUET_DISPATCH_TOOLS.iter())
+            .copied()
+            .collect();
+        &duet_grant_tools
     } else {
         DOT_TOOLS
     };

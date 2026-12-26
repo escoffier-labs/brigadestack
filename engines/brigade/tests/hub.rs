@@ -835,6 +835,10 @@ fn hub_connector_isolation_duet_retired_copied_tokens_and_fleet() {
         "schema": "brigade.duet.runtime.v1",
         "messaging_enabled": true,
         "digest_pr_repo": "acme/demo",
+        "tool_grants": {
+            "classes": ["read", "messaging", "dispatch"],
+            "deny": ["fleet_submit"]
+        },
         "auth": {
             "team_domain": "team.cloudflareaccess.com",
             "issuer": "https://team.cloudflareaccess.com",
