@@ -506,10 +506,11 @@ fn fleet_claims_operator_release_force_and_live_lock_refusal() {
 
     let run_dir = ws.path().join(".brigade/runs/r1");
     std::fs::create_dir_all(&run_dir).unwrap();
-    // Write a live run.lock with our own PID so operator release without --force refuses
+    // Write a live run.lock/owner.json (runguard directory format) with our own PID
     let live_pid = std::process::id();
+    std::fs::create_dir_all(ws.path().join(".brigade/run.lock")).unwrap();
     std::fs::write(
-        ws.path().join(".brigade/run.lock"),
+        ws.path().join(".brigade/run.lock/owner.json"),
         format!(r#"{{"pid":{live_pid},"run_id":"r1"}}"#),
     )
     .unwrap();
@@ -578,4 +579,310 @@ fn fleet_claims_operator_release_force_and_live_lock_refusal() {
     assert_eq!(rel_body["action"], "release");
     assert_eq!(rel_body["scope"], "force");
     assert_eq!(rel_body["generation"], 7);
+}
+
+#[test]
+fn fleet_claims_operator_release_legacy_file_lock_is_invalid() {
+    let home = TempDir::new().unwrap();
+    let ws = TempDir::new().unwrap();
+    let node_out = brigade_with_env(
+        &["node", "--machine", "--json"],
+        &[("BRIGADE_HOME", home.path().to_str().unwrap())],
+    );
+    assert!(node_out.status.success());
+    let node_id = serde_json::from_str::<Value>(&stdout(&node_out)).unwrap()["node_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let run_dir = ws.path().join(".brigade/runs/r1");
+    std::fs::create_dir_all(&run_dir).unwrap();
+    // A regular-file run.lock is not the runguard format: fail closed.
+    std::fs::write(ws.path().join(".brigade/run.lock"), r#"{"pid":1}"#).unwrap();
+    let claim_json = serde_json::json!({
+        "inspected": true,
+        "generation": 3,
+        "lock_run_dir": run_dir.to_str().unwrap(),
+        "claim": {"target": "demo/repo", "owner_node": node_id, "owner_conductor": "c1",
+                   "acquired_at": "2026-01-01T00:00:00Z", "expires_at": "2026-01-01T01:00:00Z"}
+    })
+    .to_string();
+    let (hub_url, handle) = spawn_scripted_hub(vec![("200 OK", claim_json)]);
+    let env = [
+        ("BRIGADE_HOME", home.path().to_str().unwrap()),
+        ("BRIGADE_FLEET_HUB_URL", hub_url.as_str()),
+        ("BRIGADE_FLEET_TOKEN", "test-token"),
+    ];
+    let refused = brigade_with_env(&["fleet", "claims", "--release", "demo/repo"], &env);
+    assert_eq!(refused.status.code(), Some(1), "{}", stderr(&refused));
+    assert_eq!(handle.join().unwrap().len(), 1);
+}
+
+#[test]
+fn fleet_claims_release_path_uses_github_owner_repo_key() {
+    let home = TempDir::new().unwrap();
+    let repo = TempDir::new().unwrap();
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(repo.path())
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    git(&["init", "-q"]);
+    git(&["remote", "add", "origin", "git@github.com:Acme/Demo.git"]);
+    let node_out = brigade_with_env(
+        &["node", "--machine", "--json"],
+        &[("BRIGADE_HOME", home.path().to_str().unwrap())],
+    );
+    assert!(node_out.status.success());
+    let (hub_url, handle) = spawn_scripted_hub(vec![(
+        "200 OK",
+        r#"{"inspected":true,"claim":null}"#.to_string(),
+    )]);
+    let env = [
+        ("BRIGADE_HOME", home.path().to_str().unwrap()),
+        ("BRIGADE_FLEET_HUB_URL", hub_url.as_str()),
+        ("BRIGADE_FLEET_TOKEN", "test-token"),
+        ("GIT_CONFIG_GLOBAL", "/dev/null"),
+        ("GIT_CONFIG_SYSTEM", "/dev/null"),
+    ];
+    let _ = brigade_with_env(
+        &[
+            "fleet",
+            "claims",
+            "--release",
+            repo.path().to_str().unwrap(),
+            "--path",
+            "--json",
+        ],
+        &env,
+    );
+    let captured = handle.join().unwrap();
+    assert_eq!(captured.len(), 1);
+    let body: Value = serde_json::from_str(&captured[0].2).unwrap();
+    assert_eq!(body["target"], "acme/demo");
+}
+
+#[test]
+fn fleet_claims_release_path_fails_closed_on_broken_git_repo() {
+    let home = TempDir::new().unwrap();
+    let repo = TempDir::new().unwrap();
+    // A `.git` file pointing nowhere: git fails with something other than "not a git repository".
+    std::fs::write(
+        repo.path().join(".git"),
+        "gitdir: /nonexistent/brigade-test-gitdir\n",
+    )
+    .unwrap();
+    let node_out = brigade_with_env(
+        &["node", "--machine", "--json"],
+        &[("BRIGADE_HOME", home.path().to_str().unwrap())],
+    );
+    assert!(node_out.status.success());
+    let out = brigade_with_env(
+        &[
+            "fleet",
+            "claims",
+            "--release",
+            repo.path().to_str().unwrap(),
+            "--path",
+        ],
+        &[
+            ("BRIGADE_HOME", home.path().to_str().unwrap()),
+            ("BRIGADE_FLEET_HUB_URL", "http://127.0.0.1:9"),
+            ("BRIGADE_FLEET_TOKEN", "test-token"),
+        ],
+    );
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        stderr(&out).contains("cannot determine the claim target"),
+        "{}",
+        stderr(&out)
+    );
+}
+
+#[test]
+fn fleet_claims_stale_holder_and_non_force_race() {
+    let home = TempDir::new().unwrap();
+    let node_out = brigade_with_env(
+        &["node", "--machine", "--json"],
+        &[("BRIGADE_HOME", home.path().to_str().unwrap())],
+    );
+    assert!(node_out.status.success());
+    let node_id = serde_json::from_str::<Value>(&stdout(&node_out)).unwrap()["node_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let ws = TempDir::new().unwrap();
+    let run_dir = ws.path().join(".brigade/runs/r-race");
+    std::fs::create_dir_all(&run_dir).unwrap();
+    let responses = vec![
+        // 1. release stale-holder (JSON)
+        (
+            "409 Conflict",
+            r#"{"released":false,"reason":"stale-holder","error":"holder mismatch"}"#.to_string(),
+        ),
+        // 2. release stale-holder (text)
+        (
+            "409 Conflict",
+            r#"{"released":false,"reason":"stale-holder","error":"holder mismatch"}"#.to_string(),
+        ),
+        // 3. operator release inspect -> owned by us, dead/absent run lock
+        (
+            "200 OK",
+            serde_json::json!({
+                "inspected": true,
+                "generation": 4,
+                "lock_run_dir": run_dir.to_str().unwrap(),
+                "claim": {
+                    "target": "demo/repo",
+                    "owner_node": node_id,
+                    "owner_conductor": "c1",
+                    "acquired_at": "2026-01-01T00:00:00Z",
+                    "expires_at": "2026-01-01T01:00:00Z"
+                }
+            })
+            .to_string(),
+        ),
+        // 4. operator release races with a newer holder on same node (409 held)
+        (
+            "409 Conflict",
+            serde_json::json!({
+                "released": false,
+                "reason": "held",
+                "error": "claim reacquired",
+                "owner": {
+                    "target": "demo/repo",
+                    "owner_node": node_id,
+                    "owner_conductor": "c2",
+                    "acquired_at": "2026-01-01T00:05:00Z",
+                    "expires_at": "2026-01-01T01:05:00Z"
+                }
+            })
+            .to_string(),
+        ),
+    ];
+    let (hub_url, handle) = spawn_scripted_hub(responses);
+    let env = [
+        ("BRIGADE_HOME", home.path().to_str().unwrap()),
+        ("BRIGADE_FLEET_HUB_URL", hub_url.as_str()),
+        ("BRIGADE_FLEET_TOKEN", "test-token"),
+    ];
+
+    let stale_json = brigade_with_env(
+        &[
+            "fleet",
+            "claims",
+            "--release",
+            "demo/repo",
+            "--holder",
+            "old-holder",
+            "--json",
+        ],
+        &env,
+    );
+    assert_eq!(stale_json.status.code(), Some(1));
+    let sj: Value = serde_json::from_str(&stdout(&stale_json)).unwrap();
+    assert_eq!(sj["reason"], "stale-holder");
+
+    let stale_text = brigade_with_env(
+        &[
+            "fleet",
+            "claims",
+            "--release",
+            "demo/repo",
+            "--holder",
+            "old-holder",
+        ],
+        &env,
+    );
+    assert_eq!(stale_text.status.code(), Some(1));
+    assert!(
+        stderr(&stale_text).contains("stale") || stdout(&stale_text).contains("stale"),
+        "out={} err={}",
+        stdout(&stale_text),
+        stderr(&stale_text)
+    );
+
+    let race = brigade_with_env(&["fleet", "claims", "--release", "demo/repo"], &env);
+    assert_eq!(race.status.code(), Some(1));
+    assert_eq!(handle.join().unwrap().len(), 4);
+}
+
+#[test]
+fn fleet_claims_release_outcome_non_ascii_digest_matches_python() {
+    let home = TempDir::new().unwrap();
+    let node_out = brigade_with_env(
+        &["node", "--machine", "--json"],
+        &[("BRIGADE_HOME", home.path().to_str().unwrap())],
+    );
+    assert!(node_out.status.success());
+
+    let responses = vec![
+        (
+            "200 OK",
+            r#"{"released":true,"claim":{"target":"café/🚀","owner_node":"node-1","harness":"codex","session":"s1"}}"#.to_string(),
+        ),
+        ("200 OK", r#"{"accepted":1}"#.to_string()),
+    ];
+    let (hub_url, handle) = spawn_scripted_hub(responses);
+    let env = [
+        ("BRIGADE_HOME", home.path().to_str().unwrap()),
+        ("BRIGADE_FLEET_HUB_URL", hub_url.as_str()),
+        ("BRIGADE_FLEET_TOKEN", "test-token"),
+    ];
+    let out = brigade_with_env(
+        &[
+            "fleet",
+            "claims",
+            "--release",
+            "café/🚀",
+            "--holder",
+            "h1",
+            "--harness",
+            "codex",
+            "--session",
+            "s1",
+            "--outcome",
+            "external.completed",
+            "--json",
+        ],
+        &env,
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    let captured = handle.join().unwrap();
+    assert_eq!(captured.len(), 2);
+    let ev: Value = serde_json::from_str(&captured[1].2).unwrap();
+    let expected = brigade_fleet_client::reads::external_event_digest(
+        ev["harness"].as_str().unwrap(),
+        ev["repo"].as_str().unwrap(),
+        ev["run_id"].as_str().unwrap(),
+        ev["seat"].as_str(),
+        ev["sequence"].as_u64().unwrap(),
+        "s1",
+        ev["state"].as_str().unwrap(),
+        ev["ts"].as_str().unwrap(),
+    );
+    assert_eq!(ev["digest"].as_str().unwrap(), expected);
+    // Also cross-check against the exact Python json.dumps(..., ensure_ascii=True) vector.
+    assert_eq!(
+        brigade_fleet_client::reads::external_event_digest(
+            "codex",
+            "café/🚀",
+            "r1",
+            None,
+            0,
+            "s1",
+            "external.completed",
+            "2026-01-01T00:00:00Z",
+        ),
+        "da51397e53459d10468872a053a05149aa6d399ac7bed50f86dade1c28558f2d"
+    );
 }

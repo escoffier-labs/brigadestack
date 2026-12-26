@@ -192,6 +192,18 @@ back silently.
 - `fleet` text tables show raw timestamps for some columns, and the cached
   run-preference fallback and local event-spool warning are not ported. JSON
   payloads are preferred for programmatic use.
+- `hub connector`: `list`, `show`, `setup`, `update`, `remove`,
+  `install-service`, `doctor`, and `canary` are ported with strict private-file
+  (`O_NOFOLLOW | O_NONBLOCK`, `0600`, `nlink == 1`, `0700` parent) checks,
+  duplicate-key rejection, closed runtime schemas, and active/retired/fleet
+  credential isolation. Remaining differences from Python:
+  - `hub connector serve` remains `NotPorted` (exit 3) pending the Rust MCP
+    listener stack; `install-service --apply` refuses writing a systemd unit
+    when `paths.bin.brigade` resolves to the running Rust `brigade` binary so
+    units do not crash-loop on exit 3.
+  - `hub connector doctor` reports the Python `dependency` check and `dot`'s
+    `t3-fleet` check explicitly as `"status": "skipped"` (with reason) rather
+    than silently omitting them.
 - `work verify run` ports direct-command execution (`--command`, `--argv-json`),
   tracked workspace manifest resolution and execution (`--manifest ID|PATH`
   against the trusted Git base/default branch), preflight command/policy

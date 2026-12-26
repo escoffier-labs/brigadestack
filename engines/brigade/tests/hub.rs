@@ -32,9 +32,18 @@ fn stderr(o: &Output) -> String {
     String::from_utf8(o.stderr.clone()).unwrap()
 }
 
+fn mkdir_private(path: &Path) {
+    fs::create_dir_all(path).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+}
+
 fn write_private(path: &Path, content: &str) {
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).unwrap();
+        mkdir_private(parent);
     }
     fs::write(path, content).unwrap();
     #[cfg(unix)]
@@ -159,10 +168,17 @@ fn hub_connector_setup_update_install_service_doctor_canary_and_remove() {
     let tmp = TempDir::new().unwrap();
     let target = tmp.path().join("workspace");
     let state_dir = tmp.path().join("state");
+    let secrets_dir = tmp.path().join("secrets");
     let units_dir = tmp.path().join("units");
     let home = tmp.path().join("home");
-    fs::create_dir_all(&target).unwrap();
-    fs::create_dir_all(&state_dir).unwrap();
+    fs::create_dir_all(target.join(".brigade")).unwrap();
+    fs::write(
+        target.join(".brigade/memory-care.toml"),
+        "[hub]\nmode = \"sync\"\n",
+    )
+    .unwrap();
+    mkdir_private(&state_dir);
+    mkdir_private(&secrets_dir);
     fs::create_dir_all(&units_dir).unwrap();
     fs::create_dir_all(&home).unwrap();
 
@@ -172,16 +188,16 @@ fn hub_connector_setup_update_install_service_doctor_canary_and_remove() {
 
     // Start mock Fleet Hub returning principal identity for POST /messages
     let (hub_bind, hub_handle) =
-        spawn_single_server("200 OK", r#"{"principal":"agent:cloud"}"#.into(), 1);
+        spawn_single_server("200 OK", r#"{"principal":"agent:cloud-agent"}"#.into(), 1);
     let hub_url = format!("http://{hub_bind}");
 
     // Private message token (never printed)
     let msg_token_secret = "msg_token_secret_0123456789abcdefghijklmnopqrstuvwxyz";
-    let msg_token_path = tmp.path().join("hub-message-token");
+    let msg_token_path = secrets_dir.join("hub-message-token");
     write_private(&msg_token_path, msg_token_secret);
 
-    let listener_token_path = tmp.path().join("listener-token");
-    let runtime_path = tmp.path().join("cloud-agent-runtime.json");
+    let listener_token_path = secrets_dir.join("listener-token");
+    let runtime_path = secrets_dir.join("cloud-agent-runtime.json");
     // Omit explicit `auth.mode` to verify cloud-agent defaults to "token".
     let runtime_json = json!({
         "schema": "brigade.cloud-agent.runtime.v1",
@@ -198,8 +214,8 @@ fn hub_connector_setup_update_install_service_doctor_canary_and_remove() {
             },
         },
         "hub": {
-            "principal": "agent:cloud",
-            "node_id": "node-test-1234",
+            "principal": "agent:cloud-agent",
+            "node_id": "11111111-2222-4333-8444-555555555555",
             "message_token_file": msg_token_path.to_str().unwrap(),
             "poll_seconds": 30,
             "recipients": {},
@@ -208,7 +224,7 @@ fn hub_connector_setup_update_install_service_doctor_canary_and_remove() {
     write_private(&runtime_path, &runtime_json.to_string());
 
     // Hosted runtime missing `paths.bin` must be rejected by setup (exit 2).
-    let bad_runtime_path = tmp.path().join("bad-runtime.json");
+    let bad_runtime_path = secrets_dir.join("bad-runtime.json");
     let bad_runtime_json = json!({
         "schema": "brigade.cloud-agent.runtime.v1",
         "auth": {
@@ -219,8 +235,8 @@ fn hub_connector_setup_update_install_service_doctor_canary_and_remove() {
             "workspace": target.to_str().unwrap(),
         },
         "hub": {
-            "principal": "agent:cloud",
-            "node_id": "node-test-1234",
+            "principal": "agent:cloud-agent",
+            "node_id": "11111111-2222-4333-8444-555555555555",
             "message_token_file": msg_token_path.to_str().unwrap(),
         }
     });
@@ -420,7 +436,18 @@ fn hub_connector_setup_update_install_service_doctor_canary_and_remove() {
     assert!(!stdout(&doc).contains(&created_secret));
     let doc_json: Value = serde_json::from_str(&stdout(&doc)).unwrap();
     let checks = doc_json.as_array().unwrap();
-    assert!(checks.iter().all(|c| c["status"] == "ok"), "{checks:?}");
+    assert!(
+        checks.iter().all(
+            |c| c["status"] == "ok" || (c["check"] == "dependency" && c["status"] == "skipped")
+        ),
+        "{checks:?}"
+    );
+    assert!(
+        checks
+            .iter()
+            .any(|c| c["check"] == "hub-memory" && c["status"] == "ok"),
+        "{checks:?}"
+    );
 
     // 6. canary (probes mock /mcp endpoint)
     let can = brigade_with_env(
@@ -488,4 +515,745 @@ fn hub_connector_setup_update_install_service_doctor_canary_and_remove() {
             .join(".brigade/connectors/cloud-agent/instance.json")
             .exists()
     );
+}
+
+#[test]
+fn hub_connector_runtime_safety_schema_and_host_rejections() {
+    let tmp = TempDir::new().unwrap();
+    let target = tmp.path().join("workspace");
+    let state_dir = tmp.path().join("state");
+    let secrets_dir = tmp.path().join("secrets");
+    let home = tmp.path().join("home");
+    fs::create_dir_all(&target).unwrap();
+    mkdir_private(&state_dir);
+    mkdir_private(&secrets_dir);
+    fs::create_dir_all(&home).unwrap();
+
+    let msg_token = secrets_dir.join("msg-token");
+    write_private(
+        &msg_token,
+        "msg_token_secret_abcdefghijklmnopqrstuvwxyz0123456789",
+    );
+    let listener_token = secrets_dir.join("listener-token");
+
+    let valid_runtime = json!({
+        "schema": "brigade.cloud-agent.runtime.v1",
+        "auth": { "mode": "token", "token_file": listener_token.to_str().unwrap() },
+        "paths": {
+            "state_dir": state_dir.to_str().unwrap(),
+            "workspace": target.to_str().unwrap(),
+            "bin": { "brigade": "/usr/local/bin/brigade", "git": "/usr/bin/git", "gh": "/usr/bin/gh" }
+        },
+        "hub": {
+            "principal": "agent:cloud-agent",
+            "node_id": "11111111-2222-4333-8444-555555555555",
+            "message_token_file": msg_token.to_str().unwrap(),
+            "poll_seconds": 30,
+            "recipients": {}
+        }
+    });
+    let env = [("BRIGADE_HOME", home.to_str().unwrap())];
+    let target_s = target.to_str().unwrap();
+
+    // 1. Relative --runtime-path rejected before reading
+    let rel = brigade_with_env(
+        &[
+            "hub",
+            "connector",
+            "setup",
+            "--id",
+            "cloud-agent",
+            "--target",
+            target_s,
+            "--runtime-path",
+            "relative/runtime.json",
+        ],
+        &env,
+    );
+    assert_eq!(rel.status.code(), Some(2));
+
+    // 2. Non-0600 runtime file rejected (Unix)
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let bad_mode = secrets_dir.join("bad-mode.json");
+        write_private(&bad_mode, &valid_runtime.to_string());
+        fs::set_permissions(&bad_mode, fs::Permissions::from_mode(0o644)).unwrap();
+        let out = brigade_with_env(
+            &[
+                "hub",
+                "connector",
+                "setup",
+                "--id",
+                "cloud-agent",
+                "--target",
+                target_s,
+                "--runtime-path",
+                bad_mode.to_str().unwrap(),
+            ],
+            &env,
+        );
+        assert_eq!(out.status.code(), Some(2), "0644 runtime must be rejected");
+
+        // 3. Hardlinked (nlink > 1) runtime file rejected
+        let hl_src = secrets_dir.join("hardlink-src.json");
+        let hl_dst = secrets_dir.join("hardlink-dst.json");
+        write_private(&hl_src, &valid_runtime.to_string());
+        fs::hard_link(&hl_src, &hl_dst).unwrap();
+        let out = brigade_with_env(
+            &[
+                "hub",
+                "connector",
+                "setup",
+                "--id",
+                "cloud-agent",
+                "--target",
+                target_s,
+                "--runtime-path",
+                hl_src.to_str().unwrap(),
+            ],
+            &env,
+        );
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "hardlinked runtime must be rejected"
+        );
+
+        // 4. Symlink runtime file rejected
+        let sym_target = secrets_dir.join("sym-target.json");
+        let sym_link = secrets_dir.join("sym-link.json");
+        write_private(&sym_target, &valid_runtime.to_string());
+        std::os::unix::fs::symlink(&sym_target, &sym_link).unwrap();
+        let out = brigade_with_env(
+            &[
+                "hub",
+                "connector",
+                "setup",
+                "--id",
+                "cloud-agent",
+                "--target",
+                target_s,
+                "--runtime-path",
+                sym_link.to_str().unwrap(),
+            ],
+            &env,
+        );
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "symlink runtime must be rejected"
+        );
+    }
+
+    // 5. Duplicate JSON keys rejected
+    let dup_rt = secrets_dir.join("dup-keys.json");
+    let dup_text = format!(
+        r#"{{"schema":"brigade.cloud-agent.runtime.v1","schema":"brigade.cloud-agent.runtime.v1","auth":{{"mode":"token","token_file":{}}},"paths":{{"state_dir":{},"workspace":{},"bin":{{"brigade":"/usr/local/bin/brigade","git":"/usr/bin/git","gh":"/usr/bin/gh"}}}},"hub":{{"principal":"agent:cloud-agent","node_id":"11111111-2222-4333-8444-555555555555","message_token_file":{},"poll_seconds":30,"recipients":{{}}}}}}"#,
+        json!(listener_token.to_str().unwrap()),
+        json!(state_dir.to_str().unwrap()),
+        json!(target.to_str().unwrap()),
+        json!(msg_token.to_str().unwrap()),
+    );
+    write_private(&dup_rt, &dup_text);
+    let out = brigade_with_env(
+        &[
+            "hub",
+            "connector",
+            "setup",
+            "--id",
+            "cloud-agent",
+            "--target",
+            target_s,
+            "--runtime-path",
+            dup_rt.to_str().unwrap(),
+        ],
+        &env,
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "duplicate JSON keys must be rejected"
+    );
+
+    // 6. Unknown top-level key rejected (closed schema)
+    let mut extra = valid_runtime.clone();
+    extra["unexpected_key"] = json!(true);
+    let extra_rt = secrets_dir.join("extra-key.json");
+    write_private(&extra_rt, &extra.to_string());
+    let out = brigade_with_env(
+        &[
+            "hub",
+            "connector",
+            "setup",
+            "--id",
+            "cloud-agent",
+            "--target",
+            target_s,
+            "--runtime-path",
+            extra_rt.to_str().unwrap(),
+        ],
+        &env,
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "unknown schema key must be rejected"
+    );
+
+    // 7. Non-canonical principal ("agent:cloud") rejected for cloud-agent
+    let mut bad_princ = valid_runtime.clone();
+    bad_princ["hub"]["principal"] = json!("agent:cloud");
+    let princ_rt = secrets_dir.join("bad-princ.json");
+    write_private(&princ_rt, &bad_princ.to_string());
+    let out = brigade_with_env(
+        &[
+            "hub",
+            "connector",
+            "setup",
+            "--id",
+            "cloud-agent",
+            "--target",
+            target_s,
+            "--runtime-path",
+            princ_rt.to_str().unwrap(),
+        ],
+        &env,
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "non-canonical principal must be rejected"
+    );
+
+    // 8. Unsafe --allow-host values rejected
+    let good_rt = secrets_dir.join("good.json");
+    write_private(&good_rt, &valid_runtime.to_string());
+    for bad_host in [
+        "evil host",
+        "a/b",
+        "user@example.com",
+        "host$name",
+        "example.com:0",
+    ] {
+        let out = brigade_with_env(
+            &[
+                "hub",
+                "connector",
+                "setup",
+                "--id",
+                "cloud-agent",
+                "--target",
+                target_s,
+                "--runtime-path",
+                good_rt.to_str().unwrap(),
+                "--allow-host",
+                bad_host,
+            ],
+            &env,
+        );
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "unsafe host {bad_host:?} must be rejected"
+        );
+    }
+}
+
+#[test]
+fn hub_connector_isolation_duet_retired_copied_tokens_and_fleet() {
+    let tmp = TempDir::new().unwrap();
+    let target = tmp.path().join("workspace");
+    let duet_state = tmp.path().join("duet-state");
+    let cloud_state = tmp.path().join("cloud-state");
+    let secrets_dir = tmp.path().join("secrets");
+    let home = tmp.path().join("home");
+    fs::create_dir_all(&target).unwrap();
+    mkdir_private(&duet_state);
+    mkdir_private(&cloud_state);
+    mkdir_private(&secrets_dir);
+    mkdir_private(&home);
+
+    let target_s = target.to_str().unwrap();
+    let env = [("BRIGADE_HOME", home.to_str().unwrap())];
+
+    let duet_msg_token = secrets_dir.join("duet-msg-token");
+    write_private(
+        &duet_msg_token,
+        "shared_secret_value_0123456789abcdefghijklmnopqrstuvwxyz",
+    );
+    let duet_rt = secrets_dir.join("duet-runtime.json");
+    let audience = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let duet_json = json!({
+        "schema": "brigade.duet.runtime.v1",
+        "messaging_enabled": true,
+        "digest_pr_repo": "acme/demo",
+        "auth": {
+            "team_domain": "team.cloudflareaccess.com",
+            "issuer": "https://team.cloudflareaccess.com",
+            "audience": audience,
+            "resource": "https://duet.example.com/mcp",
+            "approved_email": "owner@example.com"
+        },
+        "paths": {
+            "state_dir": duet_state.to_str().unwrap(),
+            "workspace": target_s,
+            "bin": { "brigade": "/usr/local/bin/brigade", "git": "/usr/bin/git", "gh": "/usr/bin/gh" }
+        },
+        "hub": {
+            "principal": "agent:duet",
+            "node_id": "22222222-3333-4444-8555-666666666666",
+            "message_token_file": duet_msg_token.to_str().unwrap(),
+            "poll_seconds": 30,
+            "recipients": {}
+        }
+    });
+    write_private(&duet_rt, &duet_json.to_string());
+
+    // Duet setup succeeds with valid access auth
+    let duet_apply = brigade_with_env(
+        &[
+            "hub",
+            "connector",
+            "setup",
+            "--id",
+            "duet",
+            "--target",
+            target_s,
+            "--runtime-path",
+            duet_rt.to_str().unwrap(),
+            "--apply",
+        ],
+        &env,
+    );
+    assert!(duet_apply.status.success(), "{}", stderr(&duet_apply));
+
+    // Cloud-agent with a DIFFERENT file path that holds the SAME token content as duet must be rejected
+    let copied_msg_token = secrets_dir.join("cloud-msg-token-copy");
+    write_private(
+        &copied_msg_token,
+        "shared_secret_value_0123456789abcdefghijklmnopqrstuvwxyz",
+    );
+    let cloud_listener = secrets_dir.join("cloud-listener-token");
+    write_private(
+        &cloud_listener,
+        "distinct_listener_secret_abcdefghijklmnopqrstuvwxyz012345",
+    );
+    let cloud_rt = secrets_dir.join("cloud-runtime.json");
+    let cloud_json = json!({
+        "schema": "brigade.cloud-agent.runtime.v1",
+        "auth": { "mode": "token", "token_file": cloud_listener.to_str().unwrap() },
+        "paths": {
+            "state_dir": cloud_state.to_str().unwrap(),
+            "workspace": target_s,
+            "bin": { "brigade": "/usr/local/bin/brigade", "git": "/usr/bin/git", "gh": "/usr/bin/gh" }
+        },
+        "hub": {
+            "principal": "agent:cloud-agent",
+            "node_id": "33333333-4444-4555-8666-777777777777",
+            "message_token_file": copied_msg_token.to_str().unwrap(),
+            "poll_seconds": 30,
+            "recipients": {}
+        }
+    });
+    write_private(&cloud_rt, &cloud_json.to_string());
+    let copied_rej = brigade_with_env(
+        &[
+            "hub",
+            "connector",
+            "setup",
+            "--id",
+            "cloud-agent",
+            "--target",
+            target_s,
+            "--runtime-path",
+            cloud_rt.to_str().unwrap(),
+        ],
+        &env,
+    );
+    assert_eq!(
+        copied_rej.status.code(),
+        Some(2),
+        "copied neighbor token content must be rejected"
+    );
+
+    // Distinct message token, but listener token collides with fleet.toml node_token_file -> rejected
+    write_private(
+        &copied_msg_token,
+        "distinct_cloud_msg_token_abcdefghijklmnopqrstuvwxyz012345",
+    );
+    let fleet_node_token = home.join("node.token");
+    write_private(
+        &fleet_node_token,
+        "distinct_listener_secret_abcdefghijklmnopqrstuvwxyz012345",
+    );
+    let fleet_toml = home.join("fleet.toml");
+    write_private(&fleet_toml, "[fleet]\nnode_token_file = \"node.token\"\n");
+    let fleet_rej = brigade_with_env(
+        &[
+            "hub",
+            "connector",
+            "setup",
+            "--id",
+            "cloud-agent",
+            "--target",
+            target_s,
+            "--runtime-path",
+            cloud_rt.to_str().unwrap(),
+        ],
+        &env,
+    );
+    assert_eq!(
+        fleet_rej.status.code(),
+        Some(2),
+        "listener token colliding with fleet.toml must be rejected"
+    );
+    fs::remove_file(&fleet_toml).unwrap();
+    fs::remove_file(&fleet_node_token).unwrap();
+
+    // Retired instance (grokbot-memory) sharing state_dir -> rejected
+    let retired_packs_dir = target.join(".brigade/grokbot/packs");
+    fs::create_dir_all(&retired_packs_dir).unwrap();
+    let retired_msg_token = secrets_dir.join("retired-msg-token");
+    write_private(
+        &retired_msg_token,
+        "retired_secret_0123456789abcdefghijklmnopqrstuvwxyz012345",
+    );
+    let retired_rt = secrets_dir.join("retired-rt.json");
+    write_private(
+        &retired_rt,
+        &json!({
+            "schema": "brigade.grokbot-memory.runtime.v1",
+            "auth": {
+                "audience": "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210",
+                "resource": "https://retired.example.com/mcp"
+            },
+            "paths": { "state_dir": cloud_state.to_str().unwrap() },
+            "hub": {
+                "principal": "agent:grokbot-memory",
+                "message_token_file": retired_msg_token.to_str().unwrap()
+            }
+        })
+        .to_string(),
+    );
+    fs::write(
+        retired_packs_dir.join("grokbot-memory.json"),
+        json!({
+            "schema": "brigade.dot.instance.v1",
+            "pack_id": "grokbot-memory",
+            "runtime_path": retired_rt.to_str().unwrap()
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let retired_rej = brigade_with_env(
+        &[
+            "hub",
+            "connector",
+            "setup",
+            "--id",
+            "cloud-agent",
+            "--target",
+            target_s,
+            "--runtime-path",
+            cloud_rt.to_str().unwrap(),
+        ],
+        &env,
+    );
+    assert_eq!(
+        retired_rej.status.code(),
+        Some(2),
+        "collision with retired grokbot-memory must be rejected"
+    );
+}
+
+#[test]
+fn hub_connector_doctor_state_dir_and_install_service_self_refusal() {
+    let tmp = TempDir::new().unwrap();
+    let target = tmp.path().join("workspace");
+    let state_dir = tmp.path().join("state");
+    let secrets_dir = tmp.path().join("secrets");
+    let units_dir = tmp.path().join("units");
+    let home = tmp.path().join("home");
+    fs::create_dir_all(target.join(".brigade")).unwrap();
+    fs::write(
+        target.join(".brigade/config.toml"),
+        "[memory]\nhub_mode = \"dual\"\n",
+    )
+    .unwrap();
+    mkdir_private(&state_dir);
+    mkdir_private(&secrets_dir);
+    fs::create_dir_all(&units_dir).unwrap();
+    mkdir_private(&home);
+
+    let msg_token = secrets_dir.join("msg-token");
+    write_private(
+        &msg_token,
+        "msg_secret_0123456789abcdefghijklmnopqrstuvwxyz0123456789",
+    );
+    let listener_token = secrets_dir.join("listener-token");
+    // Point paths.bin.brigade at the Rust test binary itself
+    let rust_bin = env!("CARGO_BIN_EXE_brigade");
+    let rt_path = secrets_dir.join("rt.json");
+    write_private(
+        &rt_path,
+        &json!({
+            "schema": "brigade.cloud-agent.runtime.v1",
+            "auth": { "mode": "token", "token_file": listener_token.to_str().unwrap() },
+            "paths": {
+                "state_dir": state_dir.to_str().unwrap(),
+                "workspace": target.to_str().unwrap(),
+                "bin": { "brigade": rust_bin, "git": "/usr/bin/git", "gh": "/usr/bin/gh" }
+            },
+            "hub": {
+                "principal": "agent:cloud-agent",
+                "node_id": "44444444-5555-4666-8777-888888888888",
+                "message_token_file": msg_token.to_str().unwrap(),
+                "poll_seconds": 30,
+                "recipients": {}
+            }
+        })
+        .to_string(),
+    );
+
+    let env = [("BRIGADE_HOME", home.to_str().unwrap())];
+    let target_s = target.to_str().unwrap();
+    let setup = brigade_with_env(
+        &[
+            "hub",
+            "connector",
+            "setup",
+            "--id",
+            "cloud-agent",
+            "--target",
+            target_s,
+            "--runtime-path",
+            rt_path.to_str().unwrap(),
+            "--apply",
+        ],
+        &env,
+    );
+    assert!(setup.status.success(), "{}", stderr(&setup));
+
+    // install-service --apply must refuse when bin.brigade resolves to the unported Rust binary
+    let svc = brigade_with_env(
+        &[
+            "hub",
+            "connector",
+            "install-service",
+            "--id",
+            "cloud-agent",
+            "--target",
+            target_s,
+            "--apply",
+            "--out-dir",
+            units_dir.to_str().unwrap(),
+        ],
+        &env,
+    );
+    assert_eq!(
+        svc.status.code(),
+        Some(2),
+        "install-service --apply must refuse self Rust binary"
+    );
+
+    // World-writable state_dir (0777) must fail doctor's state check
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&state_dir, fs::Permissions::from_mode(0o777)).unwrap();
+        let doc = brigade_with_env(
+            &[
+                "hub",
+                "connector",
+                "doctor",
+                "--id",
+                "cloud-agent",
+                "--target",
+                target_s,
+            ],
+            &env,
+        );
+        assert_eq!(doc.status.code(), Some(1));
+        let checks: Value = serde_json::from_str(&stdout(&doc)).unwrap();
+        let state_check = checks
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["check"] == "state")
+            .unwrap();
+        assert_eq!(
+            state_check["status"], "fail",
+            "0777 state_dir must fail state check"
+        );
+    }
+}
+
+#[test]
+fn hub_connector_loopback_probe_chunked_utf8_post_body_and_oversize() {
+    let tmp = TempDir::new().unwrap();
+    let target = tmp.path().join("workspace");
+    let state_dir = tmp.path().join("state");
+    let secrets_dir = tmp.path().join("secrets");
+    let home = tmp.path().join("home");
+    fs::create_dir_all(&target).unwrap();
+    mkdir_private(&state_dir);
+    mkdir_private(&secrets_dir);
+    mkdir_private(&home);
+
+    // Server 1: verifies POST /mcp sends `{}` with Content-Type: application/json
+    // and replies with a chunked response splitting a 4-byte UTF-8 emoji across chunks.
+    let listener1 = TcpListener::bind("127.0.0.1:0").unwrap();
+    let bind1 = listener1.local_addr().unwrap().to_string();
+    let h1 = thread::spawn(move || {
+        let (mut stream, _) = listener1.accept().unwrap();
+        let mut buf = [0u8; 4096];
+        let n = stream.read(&mut buf).unwrap();
+        let req = String::from_utf8_lossy(&buf[..n]);
+        assert!(req.contains("POST /mcp "), "req={req}");
+        assert!(
+            req.to_ascii_lowercase()
+                .contains("content-type: application/json"),
+            "req={req}"
+        );
+        assert!(
+            req.ends_with("\r\n\r\n{}"),
+            "POST /mcp must send {{}}, got req={req:?}"
+        );
+        // Split "🚀" (F0 9F 9A 80) across two chunks inside JSON body {"msg":"🚀"}
+        let mut resp =
+            b"HTTP/1.1 401 Unauthorized\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+                .to_vec();
+        let part1 = b"{\"msg\":\"\xF0\x9F";
+        let part2 = b"\x9A\x80\"}";
+        resp.extend_from_slice(format!("{:x}\r\n", part1.len()).as_bytes());
+        resp.extend_from_slice(part1);
+        resp.extend_from_slice(b"\r\n");
+        resp.extend_from_slice(format!("{:x}\r\n", part2.len()).as_bytes());
+        resp.extend_from_slice(part2);
+        resp.extend_from_slice(b"\r\n0\r\n\r\n");
+        let _ = stream.write_all(&resp);
+    });
+
+    let msg_token = secrets_dir.join("msg-token");
+    write_private(
+        &msg_token,
+        "msg_secret_0123456789abcdefghijklmnopqrstuvwxyz0123456789",
+    );
+    let listener_token = secrets_dir.join("listener-token");
+    let rt_path = secrets_dir.join("rt.json");
+    write_private(
+        &rt_path,
+        &json!({
+            "schema": "brigade.cloud-agent.runtime.v1",
+            "auth": { "mode": "token", "token_file": listener_token.to_str().unwrap() },
+            "paths": {
+                "state_dir": state_dir.to_str().unwrap(),
+                "workspace": target.to_str().unwrap(),
+                "bin": { "brigade": "/usr/local/bin/brigade", "git": "/usr/bin/git", "gh": "/usr/bin/gh" }
+            },
+            "hub": {
+                "principal": "agent:cloud-agent",
+                "node_id": "55555555-6666-4777-8888-999999999999",
+                "message_token_file": msg_token.to_str().unwrap(),
+                "poll_seconds": 30,
+                "recipients": {}
+            }
+        })
+        .to_string(),
+    );
+
+    let env = [("BRIGADE_HOME", home.to_str().unwrap())];
+    let target_s = target.to_str().unwrap();
+    let setup1 = brigade_with_env(
+        &[
+            "hub",
+            "connector",
+            "setup",
+            "--id",
+            "cloud-agent",
+            "--target",
+            target_s,
+            "--bind",
+            &bind1,
+            "--runtime-path",
+            rt_path.to_str().unwrap(),
+            "--apply",
+        ],
+        &env,
+    );
+    assert!(setup1.status.success(), "{}", stderr(&setup1));
+
+    let can1 = brigade_with_env(
+        &[
+            "hub",
+            "connector",
+            "canary",
+            "--id",
+            "cloud-agent",
+            "--target",
+            target_s,
+        ],
+        &env,
+    );
+    assert!(
+        can1.status.success(),
+        "stdout={} stderr={}",
+        stdout(&can1),
+        stderr(&can1)
+    );
+    h1.join().unwrap();
+
+    // Server 2: sends >65,536-byte body -> canary must fail closed (not truncate silently)
+    let listener2 = TcpListener::bind("127.0.0.1:0").unwrap();
+    let bind2 = listener2.local_addr().unwrap().to_string();
+    let h2 = thread::spawn(move || {
+        let (mut stream, _) = listener2.accept().unwrap();
+        let mut buf = [0u8; 4096];
+        let _ = stream.read(&mut buf);
+        let big = "a".repeat(70_000);
+        let resp = format!(
+            "HTTP/1.1 401 Unauthorized\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{big}",
+            big.len()
+        );
+        let _ = stream.write_all(resp.as_bytes());
+    });
+
+    let setup2 = brigade_with_env(
+        &[
+            "hub",
+            "connector",
+            "setup",
+            "--id",
+            "cloud-agent",
+            "--target",
+            target_s,
+            "--bind",
+            &bind2,
+            "--runtime-path",
+            rt_path.to_str().unwrap(),
+            "--apply",
+        ],
+        &env,
+    );
+    assert!(setup2.status.success(), "{}", stderr(&setup2));
+
+    let can2 = brigade_with_env(
+        &[
+            "hub",
+            "connector",
+            "canary",
+            "--id",
+            "cloud-agent",
+            "--target",
+            target_s,
+        ],
+        &env,
+    );
+    assert_eq!(
+        can2.status.code(),
+        Some(1),
+        "oversized >64KiB body must fail closed"
+    );
+    h2.join().unwrap();
 }

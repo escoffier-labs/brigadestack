@@ -202,6 +202,205 @@ fn missing(error: &std::io::Error) -> bool {
 }
 
 #[cfg(unix)]
+pub fn open_nonblocking_nofollow(path: &Path) -> std::io::Result<File> {
+    open_nonblocking(path, true)
+}
+
+#[cfg(not(unix))]
+pub fn open_nonblocking_nofollow(path: &Path) -> std::io::Result<File> {
+    open_nonblocking(path, true)
+}
+
+#[cfg(unix)]
+pub fn current_effective_uid() -> Option<u32> {
+    Some(effective_uid())
+}
+
+#[cfg(not(unix))]
+pub fn current_effective_uid() -> Option<u32> {
+    None
+}
+
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    use subtle::ConstantTimeEq;
+    a.len() == b.len() && bool::from(a.ct_eq(b))
+}
+
+pub fn resolve_token_path(env: &Env, raw: &str, config_path: &Path) -> Option<PathBuf> {
+    token_path(env, raw, config_path)
+}
+
+#[cfg(unix)]
+fn open_private_dir_fd(dir: &Path) -> std::io::Result<std::os::unix::io::OwnedFd> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
+
+    if !dir.is_absolute() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "directory path must be absolute",
+        ));
+    }
+    let mut parts: Vec<&std::ffi::OsStr> = Vec::new();
+    for comp in dir.components() {
+        match comp {
+            Component::RootDir => {}
+            Component::Normal(s) => parts.push(s),
+            _ => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "unsafe directory path component",
+                ));
+            }
+        }
+    }
+    if parts.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "root directory is not a private directory",
+        ));
+    }
+    let euid = effective_uid();
+    let dir_flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    let root_c = CString::new("/").unwrap();
+    // SAFETY: root_c is a valid NUL-terminated path; return value checked for < 0.
+    let root_raw = unsafe { libc::open(root_c.as_ptr(), dir_flags) };
+    if root_raw < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: root_raw is a valid open file descriptor we now own.
+    let mut current = unsafe { OwnedFd::from_raw_fd(root_raw) };
+
+    for (idx, part) in parts.iter().enumerate() {
+        let last = idx + 1 == parts.len();
+        let name_c = CString::new(part.as_bytes()).map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL byte in path")
+        })?;
+        // SAFETY: current is an open directory fd and name_c is NUL-terminated.
+        let child_raw = unsafe { libc::openat(current.as_raw_fd(), name_c.as_ptr(), dir_flags) };
+        if child_raw < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: child_raw is a valid open file descriptor we now own.
+        current = unsafe { OwnedFd::from_raw_fd(child_raw) };
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: current is an open fd and st is valid writable memory.
+        if unsafe { libc::fstat(current.as_raw_fd(), &mut st) } < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let mode = st.st_mode & 0o7777;
+        if last {
+            if st.st_uid != euid || mode != 0o700 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "private directory must be owned by euid with mode 0700",
+                ));
+            }
+        } else {
+            let safe_owner = st.st_uid == 0 || st.st_uid == euid;
+            let safe_mode = (mode & 0o022) == 0 || (st.st_uid == 0 && (mode & 0o1000) != 0);
+            if !safe_owner || !safe_mode {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "unsafe ancestor directory permissions",
+                ));
+            }
+        }
+    }
+    Ok(current)
+}
+
+/// Verify that `dir` is an owner-private `0700` directory with safe ancestors
+/// via an `O_NOFOLLOW | O_DIRECTORY` descriptor walk (matches `safe_state.private_directory`).
+#[cfg(unix)]
+pub fn verify_private_directory(dir: &Path) -> std::io::Result<()> {
+    let _fd = open_private_dir_fd(dir)?;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+pub fn verify_private_directory(_dir: &Path) -> std::io::Result<()> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "unsupported_on_windows",
+    ))
+}
+
+/// Open and read an owner-private `0600` regular file (`nlink == 1`, `uid == euid`,
+/// `<= max_bytes`) inside a `0700` private directory using `openat(..., O_NOFOLLOW | O_NONBLOCK)`
+/// and `fstat` on the open descriptor before and after reading (matches `runtime_config.load_runtime`).
+#[cfg(unix)]
+pub fn read_private_file_strict(path: &Path, max_bytes: usize) -> std::io::Result<Vec<u8>> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::io::{AsRawFd, FromRawFd};
+
+    let parent = path.parent().ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "missing parent directory")
+    })?;
+    let file_name = path.file_name().ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "missing file name")
+    })?;
+    let dir_fd = open_private_dir_fd(parent)?;
+    let name_c = CString::new(file_name.as_bytes()).map_err(|_| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL byte in file name")
+    })?;
+    let flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
+    // SAFETY: dir_fd is an open directory fd and name_c is NUL-terminated.
+    let raw_fd = unsafe { libc::openat(dir_fd.as_raw_fd(), name_c.as_ptr(), flags) };
+    if raw_fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: raw_fd is a valid open file descriptor we now own.
+    let mut file = unsafe { File::from_raw_fd(raw_fd) };
+    let euid = effective_uid();
+    let check_meta = |meta: &std::fs::Metadata| -> std::io::Result<()> {
+        if !meta.is_file()
+            || meta.uid() != euid
+            || (meta.mode() & 0o7777) != 0o600
+            || meta.nlink() != 1
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "private file must be regular, owned by euid, mode 0600, nlink 1",
+            ));
+        }
+        Ok(())
+    };
+    let meta = file.metadata()?;
+    check_meta(&meta)?;
+    if meta.len() > max_bytes as u64 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "file exceeds maximum allowed size",
+        ));
+    }
+    let mut buf = Vec::new();
+    file.by_ref()
+        .take((max_bytes + 1) as u64)
+        .read_to_end(&mut buf)?;
+    let after = file.metadata()?;
+    check_meta(&after)?;
+    if buf.len() > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "file exceeds maximum allowed size",
+        ));
+    }
+    Ok(buf)
+}
+
+#[cfg(not(unix))]
+pub fn read_private_file_strict(_path: &Path, _max_bytes: usize) -> std::io::Result<Vec<u8>> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "unsupported_on_windows",
+    ))
+}
+
+#[cfg(unix)]
 pub(crate) fn open_nonblocking(path: &Path, nofollow: bool) -> std::io::Result<File> {
     use std::os::unix::fs::OpenOptionsExt;
     let flags = libc::O_NONBLOCK | if nofollow { libc::O_NOFOLLOW } else { 0 };

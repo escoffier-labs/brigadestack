@@ -9,7 +9,7 @@ use crate::{
     transport::{HubRequest, join, query, require_encrypted_or_loopback},
 };
 use hyper::Method;
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashSet,
@@ -332,22 +332,16 @@ impl FleetClient {
         let sequence = u64::try_from(now.as_nanos()).unwrap_or(u64::MAX);
         let run_id = job.unwrap_or_else(|| session.clone());
 
-        let mut digest_map = Map::new();
-        digest_map.insert("harness".into(), Value::String(harness.clone()));
-        digest_map.insert("repo".into(), Value::String(target.into()));
-        digest_map.insert("run_id".into(), Value::String(run_id.clone()));
-        digest_map.insert(
-            "seat".into(),
-            role.clone().map_or(Value::Null, Value::String),
+        let digest = external_event_digest(
+            &harness,
+            target,
+            &run_id,
+            role.as_deref(),
+            sequence,
+            &session,
+            state,
+            &ts,
         );
-        digest_map.insert("sequence".into(), json!(sequence));
-        digest_map.insert("session".into(), Value::String(session));
-        digest_map.insert("state".into(), Value::String(state.into()));
-        digest_map.insert("ts".into(), Value::String(ts.clone()));
-        let Ok(canonical) = serde_json::to_string(&Value::Object(digest_map)) else {
-            return false;
-        };
-        let digest = hex_lower(&Sha256::digest(canonical.as_bytes()));
 
         let body = json!({
             "node_id": self.node_id,
@@ -362,6 +356,73 @@ impl FleetClient {
         });
         self.post_events(&body).await.is_ok()
     }
+}
+
+/// Canonical SHA-256 digest matching Python's
+/// `json.dumps({**event, "session": session}, sort_keys=True, separators=(",", ":"))`
+/// (with Python's default `ensure_ascii=True`).
+#[allow(clippy::too_many_arguments)]
+pub fn external_event_digest(
+    harness: &str,
+    repo: &str,
+    run_id: &str,
+    seat: Option<&str>,
+    sequence: u64,
+    session: &str,
+    state: &str,
+    ts: &str,
+) -> String {
+    let mut out = String::with_capacity(256);
+    out.push('{');
+    out.push_str("\"harness\":");
+    push_py_json_str(&mut out, harness);
+    out.push_str(",\"repo\":");
+    push_py_json_str(&mut out, repo);
+    out.push_str(",\"run_id\":");
+    push_py_json_str(&mut out, run_id);
+    out.push_str(",\"seat\":");
+    match seat {
+        Some(s) => push_py_json_str(&mut out, s),
+        None => out.push_str("null"),
+    }
+    out.push_str(",\"sequence\":");
+    out.push_str(&sequence.to_string());
+    out.push_str(",\"session\":");
+    push_py_json_str(&mut out, session);
+    out.push_str(",\"state\":");
+    push_py_json_str(&mut out, state);
+    out.push_str(",\"ts\":");
+    push_py_json_str(&mut out, ts);
+    out.push('}');
+    hex_lower(&Sha256::digest(out.as_bytes()))
+}
+
+fn push_py_json_str(out: &mut String, s: &str) {
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\u{08}' => out.push_str("\\b"),
+            '\u{0c}' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                use std::fmt::Write;
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c if c.is_ascii() => out.push(c),
+            c => {
+                use std::fmt::Write;
+                let mut units = [0u16; 2];
+                for u in c.encode_utf16(&mut units) {
+                    let _ = write!(out, "\\u{:04x}", u);
+                }
+            }
+        }
+    }
+    out.push('"');
 }
 
 fn hex_lower(bytes: &[u8]) -> String {
@@ -416,4 +477,42 @@ fn preference(mut payload: JsonObject) -> JsonObject {
 pub fn events_batch_is_poison(error: &FleetError) -> bool {
     matches!(error, FleetError::Http { status, .. }
         if (400..500).contains(status) && !matches!(status, 401 | 403 | 408 | 429))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::external_event_digest;
+
+    #[test]
+    fn external_event_digest_matches_python_ascii_and_non_ascii() {
+        let ascii = external_event_digest(
+            "codex",
+            "acme/demo",
+            "job-1",
+            Some("worker"),
+            123_456_789,
+            "sess-1",
+            "done",
+            "2026-01-02T03:04:05.000006+00:00",
+        );
+        assert_eq!(
+            ascii,
+            "eec80f12bff8c4157be72ad9f343ee0d1af937edbc3069d861de2b7f88ba08c8"
+        );
+
+        let non_ascii = external_event_digest(
+            "codex",
+            "org/caf\u{00e9}-\u{1f680}",
+            "job-\u{4e2d}\u{6587}",
+            None,
+            42,
+            "s-\u{00f1}",
+            "done",
+            "2026-01-02T03:04:05.000006+00:00",
+        );
+        assert_eq!(
+            non_ascii,
+            "1fc3b24f8e74a32171a5f95c97000b9c78b507969212c51d4d7cd820805f0eed"
+        );
+    }
 }

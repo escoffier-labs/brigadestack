@@ -14,7 +14,10 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use brigade_fleet_client::FleetClient;
-use brigade_fleet_client::home::{Env, SettingsRequest, load_fleet_settings};
+use brigade_fleet_client::home::{
+    Env, SettingsRequest, constant_time_eq, load_fleet_settings, open_nonblocking_nofollow,
+    read_fleet_section, read_private_file_strict, resolve_token_path, verify_private_directory,
+};
 use brigade_fleet_client::messages::{
     MessageAuthority, MessageCredential, read_message_token_file,
 };
@@ -470,8 +473,64 @@ fn is_loopback(host: &str) -> bool {
     host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
 }
 
+fn valid_dns_hostname(host: &str) -> bool {
+    if host.is_empty() || host.len() > 253 {
+        return false;
+    }
+    host.split('.').all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+    })
+}
+
 fn valid_host(value: &str) -> bool {
-    !value.is_empty() && value.len() <= 253 && value.split('.').all(|part| !part.is_empty())
+    if value.is_empty() || value.len() > 253 {
+        return false;
+    }
+    if !value
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b':' | b'[' | b']' | b'-'))
+    {
+        return false;
+    }
+    let (host_part, port_part) = if let Some(rest) = value.strip_prefix('[') {
+        let Some((ipv6, tail)) = rest.split_once(']') else {
+            return false;
+        };
+        if ipv6.parse::<std::net::Ipv6Addr>().is_err() {
+            return false;
+        }
+        if tail.is_empty() {
+            return true;
+        }
+        let Some(p) = tail.strip_prefix(':') else {
+            return false;
+        };
+        return !p.is_empty()
+            && p.bytes().all(|b| b.is_ascii_digit())
+            && p.parse::<u16>().is_ok_and(|port| port != 0);
+    } else if let Some((h, p)) = value.rsplit_once(':') {
+        if h.contains(':') {
+            return false;
+        }
+        (h, Some(p))
+    } else {
+        (value, None)
+    };
+    if let Some(p) = port_part {
+        if p.is_empty()
+            || !p.bytes().all(|b| b.is_ascii_digit())
+            || !p.parse::<u16>().is_ok_and(|port| port != 0)
+        {
+            return false;
+        }
+    }
+    host_part.parse::<std::net::Ipv4Addr>().is_ok() || valid_dns_hostname(host_part)
 }
 
 fn valid_origin(value: &str) -> bool {
@@ -563,11 +622,11 @@ fn read_regular_text(path: &Path) -> Result<String, ()> {
     if has_symlink_component(path) {
         return Err(());
     }
-    let meta = fs::symlink_metadata(path).map_err(|_| ())?;
-    if !meta.is_file() || meta.file_type().is_symlink() || meta.len() > MAX_CONFIG_BYTES {
+    let mut file = open_nonblocking_nofollow(path).map_err(|_| ())?;
+    let meta = file.metadata().map_err(|_| ())?;
+    if !meta.is_file() || meta.len() > MAX_CONFIG_BYTES {
         return Err(());
     }
-    let mut file = fs::File::open(path).map_err(|_| ())?;
     let mut buf = Vec::new();
     Read::by_ref(&mut file)
         .take(MAX_CONFIG_BYTES + 1)
@@ -579,15 +638,150 @@ fn read_regular_text(path: &Path) -> Result<String, ()> {
     String::from_utf8(buf).map_err(|_| ())
 }
 
-#[cfg(unix)]
-fn is_owner_private(meta: &fs::Metadata) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    meta.mode() & 0o077 == 0
+struct UniqueJsonParser<'a> {
+    src: &'a str,
+    pos: usize,
+    depth: usize,
 }
 
-#[cfg(not(unix))]
-fn is_owner_private(_meta: &fs::Metadata) -> bool {
-    true
+impl<'a> UniqueJsonParser<'a> {
+    fn skip_ws(&mut self) {
+        let bytes = self.src.as_bytes();
+        while self.pos < bytes.len() && matches!(bytes[self.pos], b' ' | b'\t' | b'\r' | b'\n') {
+            self.pos += 1;
+        }
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.src.as_bytes().get(self.pos).copied()
+    }
+
+    fn parse_string(&mut self) -> Result<String, ()> {
+        let bytes = self.src.as_bytes();
+        if self.peek() != Some(b'"') {
+            return Err(());
+        }
+        let start = self.pos;
+        self.pos += 1;
+        while self.pos < bytes.len() {
+            match bytes[self.pos] {
+                b'\\' => {
+                    self.pos += 2;
+                }
+                b'"' => {
+                    self.pos += 1;
+                    return serde_json::from_str::<String>(&self.src[start..self.pos])
+                        .map_err(|_| ());
+                }
+                _ => {
+                    self.pos += 1;
+                }
+            }
+        }
+        Err(())
+    }
+
+    fn parse_value(&mut self) -> Result<Value, ()> {
+        self.skip_ws();
+        if self.depth > 64 {
+            return Err(());
+        }
+        let b = self.peek().ok_or(())?;
+        match b {
+            b'{' => {
+                self.depth += 1;
+                self.pos += 1;
+                let mut map = Map::new();
+                self.skip_ws();
+                if self.peek() == Some(b'}') {
+                    self.pos += 1;
+                    self.depth -= 1;
+                    return Ok(Value::Object(map));
+                }
+                loop {
+                    self.skip_ws();
+                    let key = self.parse_string()?;
+                    if map.contains_key(&key) {
+                        return Err(());
+                    }
+                    self.skip_ws();
+                    if self.peek() != Some(b':') {
+                        return Err(());
+                    }
+                    self.pos += 1;
+                    let val = self.parse_value()?;
+                    map.insert(key, val);
+                    self.skip_ws();
+                    match self.peek() {
+                        Some(b',') => {
+                            self.pos += 1;
+                        }
+                        Some(b'}') => {
+                            self.pos += 1;
+                            self.depth -= 1;
+                            return Ok(Value::Object(map));
+                        }
+                        _ => return Err(()),
+                    }
+                }
+            }
+            b'[' => {
+                self.depth += 1;
+                self.pos += 1;
+                let mut arr = Vec::new();
+                self.skip_ws();
+                if self.peek() == Some(b']') {
+                    self.pos += 1;
+                    self.depth -= 1;
+                    return Ok(Value::Array(arr));
+                }
+                loop {
+                    let val = self.parse_value()?;
+                    arr.push(val);
+                    self.skip_ws();
+                    match self.peek() {
+                        Some(b',') => {
+                            self.pos += 1;
+                        }
+                        Some(b']') => {
+                            self.pos += 1;
+                            self.depth -= 1;
+                            return Ok(Value::Array(arr));
+                        }
+                        _ => return Err(()),
+                    }
+                }
+            }
+            b'"' => Ok(Value::String(self.parse_string()?)),
+            _ => {
+                let start = self.pos;
+                let bytes = self.src.as_bytes();
+                while self.pos < bytes.len()
+                    && !matches!(
+                        bytes[self.pos],
+                        b',' | b']' | b'}' | b' ' | b'\t' | b'\r' | b'\n'
+                    )
+                {
+                    self.pos += 1;
+                }
+                serde_json::from_str::<Value>(&self.src[start..self.pos]).map_err(|_| ())
+            }
+        }
+    }
+}
+
+fn parse_json_unique_keys(text: &str) -> Result<Value, ()> {
+    let mut parser = UniqueJsonParser {
+        src: text,
+        pos: 0,
+        depth: 0,
+    };
+    let val = parser.parse_value()?;
+    parser.skip_ws();
+    if parser.pos != parser.src.len() {
+        return Err(());
+    }
+    Ok(val)
 }
 
 fn write_text_atomic(path: &Path, content: &str, mode: u32) -> Result<(), ()> {
@@ -644,6 +838,283 @@ struct RuntimeSummary {
     hub_message_token_file: PathBuf,
 }
 
+fn check_object_keys(
+    obj: &Map<String, Value>,
+    required: &[&str],
+    optional: &[&str],
+) -> Result<(), ()> {
+    for req in required {
+        if !obj.contains_key(*req) {
+            return Err(());
+        }
+    }
+    for key in obj.keys() {
+        if !required.contains(&key.as_str()) && !optional.contains(&key.as_str()) {
+            return Err(());
+        }
+    }
+    Ok(())
+}
+
+fn non_empty_str(val: Option<&Value>) -> Result<&str, ()> {
+    val.and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or(())
+}
+
+fn absolute_path_value(val: Option<&Value>) -> Result<PathBuf, ()> {
+    let raw = non_empty_str(val)?;
+    let p = PathBuf::from(raw);
+    if !p.is_absolute() {
+        return Err(());
+    }
+    Ok(p)
+}
+
+fn valid_principal(s: &str) -> bool {
+    let Some(rest) = s.strip_prefix("agent:") else {
+        return false;
+    };
+    let bytes = rest.as_bytes();
+    if bytes.is_empty() || bytes.len() > 63 || !bytes[0].is_ascii_lowercase() {
+        return false;
+    }
+    bytes[1..]
+        .iter()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+fn valid_lowercase_uuid(s: &str) -> bool {
+    let b = s.as_bytes();
+    if b.len() != 36 {
+        return false;
+    }
+    for (i, &ch) in b.iter().enumerate() {
+        if matches!(i, 8 | 13 | 18 | 23) {
+            if ch != b'-' {
+                return false;
+            }
+        } else if !(ch.is_ascii_digit() || (b'a'..=b'f').contains(&ch)) {
+            return false;
+        }
+    }
+    true
+}
+
+fn valid_alias(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 64
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+fn valid_recipient(s: &str) -> bool {
+    valid_principal(s)
+        || (s.len() == 36
+            && s.bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b) || b == b'-'))
+}
+
+fn valid_repo_name(s: &str) -> bool {
+    let Some((owner, repo)) = s.split_once('/') else {
+        return false;
+    };
+    if repo.contains('/') || owner.is_empty() || repo.is_empty() {
+        return false;
+    }
+    let ok = |part: &str| {
+        part.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+    };
+    ok(owner) && ok(repo)
+}
+
+fn valid_https_url(raw: &str) -> Result<String, ()> {
+    let Some(rest) = raw.strip_prefix("https://") else {
+        return Err(());
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return Err(());
+    }
+    let (host, port_opt) = match authority.rsplit_once(':') {
+        Some((h, p)) if !h.contains(':') => (h, Some(p)),
+        _ => (authority, None),
+    };
+    if !valid_dns_hostname(host) {
+        return Err(());
+    }
+    if let Some(p) = port_opt {
+        if p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) || p.parse::<u16>().is_err() {
+            return Err(());
+        }
+    }
+    Ok(raw.to_string())
+}
+
+fn valid_email(s: &str) -> bool {
+    let Some((local, domain)) = s.split_once('@') else {
+        return false;
+    };
+    !local.is_empty()
+        && !domain.is_empty()
+        && !domain.contains('@')
+        && !s.chars().any(char::is_whitespace)
+}
+
+fn parse_access_auth(
+    auth: &Map<String, Value>,
+    allow_mode_key: bool,
+) -> Result<(String, String), ()> {
+    let required = [
+        "issuer",
+        "team_domain",
+        "audience",
+        "approved_email",
+        "resource",
+    ];
+    let optional: &[&str] = if allow_mode_key { &["mode"] } else { &[] };
+    check_object_keys(auth, &required, optional)?;
+    let team_domain = non_empty_str(auth.get("team_domain"))?;
+    if !valid_dns_hostname(team_domain) {
+        return Err(());
+    }
+    let issuer = valid_https_url(non_empty_str(auth.get("issuer"))?)?;
+    if issuer != format!("https://{team_domain}") {
+        return Err(());
+    }
+    let audience = non_empty_str(auth.get("audience"))?;
+    if audience.len() != 64
+        || !audience
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return Err(());
+    }
+    let approved_email = non_empty_str(auth.get("approved_email"))?;
+    if !valid_email(approved_email) {
+        return Err(());
+    }
+    let resource = valid_https_url(non_empty_str(auth.get("resource"))?)?;
+    Ok((audience.to_string(), resource))
+}
+
+fn validate_optional_notify(obj: &Map<String, Value>) -> Result<(), ()> {
+    if let Some(val) = obj.get("notify_command") {
+        let arr = val.as_array().filter(|a| !a.is_empty()).ok_or(())?;
+        for (idx, item) in arr.iter().enumerate() {
+            let s = non_empty_str(Some(item))?;
+            if idx == 0 && !Path::new(s).is_absolute() {
+                return Err(());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_optional_tool_grants(
+    obj: &Map<String, Value>,
+    profile_tools: &[&str],
+) -> Result<(), ()> {
+    let Some(val) = obj.get("tool_grants") else {
+        return Ok(());
+    };
+    let policy = val.as_object().ok_or(())?;
+    check_object_keys(policy, &["classes", "deny"], &[])?;
+    let classes = policy
+        .get("classes")
+        .and_then(Value::as_array)
+        .filter(|a| !a.is_empty())
+        .ok_or(())?;
+    let deny = policy.get("deny").and_then(Value::as_array).ok_or(())?;
+    let mut seen_classes = BTreeSet::new();
+    for c in classes {
+        let s = non_empty_str(Some(c))?;
+        if !matches!(s, "read" | "write" | "dispatch") || !seen_classes.insert(s) {
+            return Err(());
+        }
+    }
+    let mut seen_deny = BTreeSet::new();
+    for d in deny {
+        let s = non_empty_str(Some(d))?;
+        if !profile_tools.contains(&s) || !seen_deny.insert(s) {
+            return Err(());
+        }
+    }
+    Ok(())
+}
+
+fn validate_optional_assignments(obj: &Map<String, Value>) -> Result<(), ()> {
+    let Some(val) = obj.get("assignments") else {
+        return Ok(());
+    };
+    let data = val.as_object().ok_or(())?;
+    check_object_keys(data, &["repositories"], &[])?;
+    let repos = data
+        .get("repositories")
+        .and_then(Value::as_array)
+        .filter(|a| a.len() <= 64)
+        .ok_or(())?;
+    let mut seen = BTreeSet::new();
+    for r in repos {
+        let s = non_empty_str(Some(r))?;
+        if !valid_repo_name(s) || !seen.insert(s) {
+            return Err(());
+        }
+    }
+    Ok(())
+}
+
+fn validate_owner_authorization(val: Option<&Value>) -> Result<(), ()> {
+    let data = val.and_then(Value::as_object).ok_or(())?;
+    check_object_keys(data, &["version", "text"], &[])?;
+    let version = non_empty_str(data.get("version"))?;
+    if version.len() > 64 || !version.bytes().all(|b| (0x20..=0x7e).contains(&b)) {
+        return Err(());
+    }
+    let text = non_empty_str(data.get("text"))?;
+    if text.len() > 4096 {
+        return Err(());
+    }
+    Ok(())
+}
+
+fn validate_dispatch_limits(val: &Value) -> Result<(), ()> {
+    let data = val.as_object().ok_or(())?;
+    check_object_keys(
+        data,
+        &[],
+        &[
+            "repositories",
+            "max_open",
+            "daily_limit",
+            "prompt_max_bytes",
+        ],
+    )?;
+    for (key, max_val) in [
+        ("max_open", 20_u64),
+        ("daily_limit", 200_u64),
+        ("prompt_max_bytes", 32_768_u64),
+    ] {
+        if let Some(v) = data.get(key) {
+            let n = v.as_u64().ok_or(())?;
+            if !(1..=max_val).contains(&n) {
+                return Err(());
+            }
+        }
+    }
+    if let Some(v) = data.get("repositories") {
+        let arr = v.as_array().filter(|a| a.len() <= 256).ok_or(())?;
+        for item in arr {
+            let s = non_empty_str(Some(item))?;
+            if !valid_alias(s) {
+                return Err(());
+            }
+        }
+    }
+    Ok(())
+}
+
 fn load_runtime_summary(
     path: &Path,
     expected_schema: &str,
@@ -652,119 +1123,264 @@ fn load_runtime_summary(
     if !path.is_absolute() {
         return Err(());
     }
-    let text = read_regular_text(path)?;
-    let meta = fs::symlink_metadata(path).map_err(|_| ())?;
-    if !is_owner_private(&meta) {
-        return Err(());
-    }
-    let raw: Value = serde_json::from_str(&text).map_err(|_| ())?;
+    let bytes = read_private_file_strict(path, MAX_CONFIG_BYTES as usize).map_err(|_| ())?;
+    let text = String::from_utf8(bytes).map_err(|_| ())?;
+    let raw = parse_json_unique_keys(&text)?;
     let obj = raw.as_object().ok_or(())?;
-    let schema = obj.get("schema").and_then(Value::as_str).ok_or(())?;
+    let schema = non_empty_str(obj.get("schema"))?;
     if schema != expected_schema {
         return Err(());
     }
-    let auth = obj.get("auth").and_then(Value::as_object).ok_or(())?;
-    let default_mode = if expected_schema == "brigade.cloud-agent.runtime.v1" {
-        "token"
+
+    let is_cloud = expected_schema == "brigade.cloud-agent.runtime.v1";
+    let is_dot = expected_schema == "brigade.dot.runtime.v1";
+    let is_duet = expected_schema == "brigade.duet.runtime.v1";
+    if !is_cloud && !is_dot && !is_duet {
+        return Err(());
+    }
+
+    let dispatch_paths_required = if is_cloud {
+        check_object_keys(
+            obj,
+            &["schema", "auth", "paths", "hub"],
+            &["notify_command", "messaging_enabled", "tool_grants"],
+        )?;
+        if let Some(v) = obj.get("messaging_enabled") {
+            v.as_bool().ok_or(())?;
+        }
+        false
+    } else if is_dot {
+        check_object_keys(
+            obj,
+            &[
+                "schema",
+                "auth",
+                "paths",
+                "hub",
+                "dispatch_enabled",
+                "events_enabled",
+                "digest_pr_repo",
+                "callback_hosts",
+                "owner_authorization",
+            ],
+            &[
+                "notify_command",
+                "messaging_enabled",
+                "memory_push",
+                "assignments",
+                "tool_grants",
+                "dispatch_limits",
+            ],
+        )?;
+        obj.get("dispatch_enabled")
+            .and_then(Value::as_bool)
+            .ok_or(())?;
+        obj.get("events_enabled")
+            .and_then(Value::as_bool)
+            .ok_or(())?;
+        if let Some(v) = obj.get("messaging_enabled") {
+            v.as_bool().ok_or(())?;
+        }
+        if let Some(v) = obj.get("memory_push") {
+            v.as_bool().ok_or(())?;
+        }
+        if !valid_repo_name(non_empty_str(obj.get("digest_pr_repo"))?) {
+            return Err(());
+        }
+        let callbacks = obj
+            .get("callback_hosts")
+            .and_then(Value::as_array)
+            .filter(|a| !a.is_empty())
+            .ok_or(())?;
+        for h in callbacks {
+            if !valid_dns_hostname(non_empty_str(Some(h))?) {
+                return Err(());
+            }
+        }
+        validate_owner_authorization(obj.get("owner_authorization"))?;
+        if let Some(dl) = obj.get("dispatch_limits") {
+            validate_dispatch_limits(dl)?;
+        }
+        validate_optional_assignments(obj)?;
+        true
     } else {
-        "access"
+        check_object_keys(
+            obj,
+            &[
+                "schema",
+                "auth",
+                "paths",
+                "hub",
+                "messaging_enabled",
+                "digest_pr_repo",
+            ],
+            &[
+                "notify_command",
+                "skills_deny",
+                "memory_push",
+                "dispatch_enabled",
+                "owner_authorization",
+                "dispatch_limits",
+                "assignments",
+                "tool_grants",
+            ],
+        )?;
+        obj.get("messaging_enabled")
+            .and_then(Value::as_bool)
+            .ok_or(())?;
+        if let Some(v) = obj.get("memory_push") {
+            v.as_bool().ok_or(())?;
+        }
+        if !valid_repo_name(non_empty_str(obj.get("digest_pr_repo"))?) {
+            return Err(());
+        }
+        let enabled = match obj.get("dispatch_enabled") {
+            Some(v) => v.as_bool().ok_or(())?,
+            None => false,
+        };
+        if enabled {
+            validate_owner_authorization(obj.get("owner_authorization"))?;
+            if let Some(dl) = obj.get("dispatch_limits") {
+                validate_dispatch_limits(dl)?;
+            }
+        } else if obj.contains_key("owner_authorization") || obj.contains_key("dispatch_limits") {
+            return Err(());
+        }
+        if let Some(sd) = obj.get("skills_deny") {
+            let arr = sd.as_array().filter(|a| a.len() <= 256).ok_or(())?;
+            let mut seen = BTreeSet::new();
+            for item in arr {
+                let s = non_empty_str(Some(item))?;
+                let b = s.as_bytes();
+                let valid = (3..=64).contains(&b.len())
+                    && (b[0].is_ascii_lowercase() || b[0].is_ascii_digit())
+                    && b[1..]
+                        .iter()
+                        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-');
+                if !valid || !seen.insert(s) {
+                    return Err(());
+                }
+            }
+        }
+        validate_optional_assignments(obj)?;
+        enabled
     };
-    let auth_mode = auth
-        .get("mode")
-        .and_then(Value::as_str)
-        .unwrap_or(default_mode)
-        .to_string();
-    let (auth_token_file, auth_audience, auth_resource) = match auth_mode.as_str() {
-        "token" => {
-            if expected_schema != "brigade.cloud-agent.runtime.v1" {
-                return Err(());
+
+    validate_optional_notify(obj)?;
+    let profile_tools: &[&str] = if is_cloud {
+        &[
+            "handoff_write",
+            "inbox_ack",
+            "inbox_list",
+            "inbox_reply",
+            "memory_card",
+            "memory_search",
+            "message_send",
+            "message_status",
+        ]
+    } else if is_duet {
+        DUET_TOOLS
+    } else {
+        DOT_TOOLS
+    };
+    validate_optional_tool_grants(obj, profile_tools)?;
+
+    let auth = obj.get("auth").and_then(Value::as_object).ok_or(())?;
+    let (auth_mode, auth_token_file, auth_audience, auth_resource) = if is_cloud {
+        let mode = match auth.get("mode") {
+            Some(v) => v.as_str().ok_or(())?,
+            None => "token",
+        };
+        match mode {
+            "token" => {
+                check_object_keys(auth, &["token_file"], &["mode"])?;
+                let tf = absolute_path_value(auth.get("token_file"))?;
+                if !planned_token {
+                    validate_listener_token_file(&tf)?;
+                }
+                ("token".to_string(), Some(tf), None, None)
             }
-            let tf_str = auth.get("token_file").and_then(Value::as_str).ok_or(())?;
-            let tf = PathBuf::from(tf_str);
-            if !tf.is_absolute() {
-                return Err(());
+            "access" => {
+                let (aud, res) = parse_access_auth(auth, true)?;
+                ("access".to_string(), None, Some(aud), Some(res))
             }
-            if !planned_token {
-                validate_listener_token_file(&tf)?;
-            }
-            (Some(tf), None, None)
+            _ => return Err(()),
         }
-        "access" => {
-            let aud = auth
-                .get("audience")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-                .ok_or(())?;
-            let res = auth
-                .get("resource")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-                .ok_or(())?;
-            let _issuer = auth
-                .get("issuer")
-                .and_then(Value::as_str)
-                .filter(|s| s.starts_with("https://"))
-                .ok_or(())?;
-            let _team = auth
-                .get("team_domain")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-                .ok_or(())?;
-            let _email = auth
-                .get("approved_email")
-                .and_then(Value::as_str)
-                .filter(|s| s.contains('@'))
-                .ok_or(())?;
-            (None, Some(aud.to_string()), Some(res.to_string()))
-        }
-        _ => return Err(()),
+    } else {
+        let (aud, res) = parse_access_auth(auth, false)?;
+        ("access".to_string(), None, Some(aud), Some(res))
     };
 
     let paths = obj.get("paths").and_then(Value::as_object).ok_or(())?;
-    let state_dir = PathBuf::from(paths.get("state_dir").and_then(Value::as_str).ok_or(())?);
-    let workspace = PathBuf::from(paths.get("workspace").and_then(Value::as_str).ok_or(())?);
-    if !state_dir.is_absolute() || !workspace.is_absolute() {
-        return Err(());
+    if dispatch_paths_required {
+        check_object_keys(
+            paths,
+            &["state_dir", "workspace", "fleet_config", "bin"],
+            &[],
+        )?;
+        let _ = absolute_path_value(paths.get("fleet_config"))?;
+    } else {
+        check_object_keys(paths, &["state_dir", "workspace", "bin"], &[])?;
     }
+    let state_dir = absolute_path_value(paths.get("state_dir"))?;
+    let workspace = absolute_path_value(paths.get("workspace"))?;
     let bin = paths.get("bin").and_then(Value::as_object).ok_or(())?;
-    let mut bin_brigade = None;
-    for req_bin in ["brigade", "git", "gh"] {
-        let p = PathBuf::from(bin.get(req_bin).and_then(Value::as_str).ok_or(())?);
-        if !p.is_absolute() {
-            return Err(());
-        }
-        if req_bin == "brigade" {
-            bin_brigade = Some(p);
-        }
+    if dispatch_paths_required {
+        check_object_keys(bin, &["t3_fleet", "brigade", "git", "gh"], &["octopool"])?;
+        let _ = absolute_path_value(bin.get("t3_fleet"))?;
+    } else {
+        check_object_keys(bin, &["brigade", "git", "gh"], &["octopool"])?;
     }
-    let bin_brigade = bin_brigade.ok_or(())?;
+    let bin_brigade = absolute_path_value(bin.get("brigade"))?;
+    let _ = absolute_path_value(bin.get("git"))?;
+    let _ = absolute_path_value(bin.get("gh"))?;
     if let Some(octo_val) = bin.get("octopool") {
-        let p = PathBuf::from(octo_val.as_str().ok_or(())?);
-        if !p.is_absolute() {
-            return Err(());
-        }
+        let _ = absolute_path_value(Some(octo_val))?;
     }
 
     let hub = obj.get("hub").and_then(Value::as_object).ok_or(())?;
-    let hub_principal = hub
-        .get("principal")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .ok_or(())?
-        .to_string();
-    let hub_node_id = hub
-        .get("node_id")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .ok_or(())?
-        .to_string();
-    let hub_message_token_file = PathBuf::from(
-        hub.get("message_token_file")
-            .and_then(Value::as_str)
-            .ok_or(())?,
-    );
-    if !hub_message_token_file.is_absolute() {
+    check_object_keys(
+        hub,
+        &[
+            "principal",
+            "node_id",
+            "message_token_file",
+            "poll_seconds",
+            "recipients",
+        ],
+        &[],
+    )?;
+    let hub_principal = non_empty_str(hub.get("principal"))?.to_string();
+    if !valid_principal(&hub_principal) {
         return Err(());
+    }
+    if is_cloud && hub_principal != "agent:cloud-agent" {
+        return Err(());
+    }
+    if is_duet && hub_principal != "agent:duet" {
+        return Err(());
+    }
+    let hub_node_id = non_empty_str(hub.get("node_id"))?.to_string();
+    if !valid_lowercase_uuid(&hub_node_id) {
+        return Err(());
+    }
+    let poll_seconds = hub.get("poll_seconds").and_then(Value::as_u64).ok_or(())?;
+    if !(10..=300).contains(&poll_seconds) {
+        return Err(());
+    }
+    let recipients = hub.get("recipients").and_then(Value::as_object).ok_or(())?;
+    if recipients.len() > 16 {
+        return Err(());
+    }
+    for (alias, recip) in recipients {
+        if !valid_alias(alias) || !valid_recipient(non_empty_str(Some(recip))?) {
+            return Err(());
+        }
+    }
+    let hub_message_token_file = absolute_path_value(hub.get("message_token_file"))?;
+
+    if let Some(ref tf) = auth_token_file {
+        require_credential_isolation(tf, Some(&hub_message_token_file), planned_token)?;
     }
 
     Ok(RuntimeSummary {
@@ -782,9 +1398,9 @@ fn load_runtime_summary(
     })
 }
 
-fn validate_listener_token_file(path: &Path) -> Result<(), ()> {
+fn validate_listener_token_file(path: &Path) -> Result<Vec<u8>, ()> {
     let secret = read_message_token_file(path).map_err(|_| ())?;
-    let bytes = secret.expose().as_bytes();
+    let bytes = secret.expose().as_bytes().to_vec();
     if !(43..=512).contains(&bytes.len()) {
         return Err(());
     }
@@ -794,6 +1410,83 @@ fn validate_listener_token_file(path: &Path) -> Result<(), ()> {
             if bytes.chunks(n).all(|c| c == pattern) {
                 return Err(());
             }
+        }
+    }
+    Ok(bytes)
+}
+
+fn require_credential_isolation(
+    listener: &Path,
+    hub_token_file: Option<&Path>,
+    planned: bool,
+) -> Result<(), ()> {
+    let value = if planned && !listener.exists() && !listener.is_symlink() {
+        None
+    } else {
+        Some(validate_listener_token_file(listener)?)
+    };
+    let env = Env::from_process();
+    let settings = load_fleet_settings(
+        &env,
+        SettingsRequest {
+            strict: true,
+            ..SettingsRequest::default()
+        },
+    )
+    .map_err(|_| ())?;
+    let mut paths: Vec<PathBuf> = Vec::new();
+    if let Some(htf) = hub_token_file {
+        paths.push(htf.to_path_buf());
+    }
+    if let Ok(Some(config_path)) = env.fleet_config_path(true) {
+        if let Ok(section) = read_fleet_section(&config_path, true) {
+            for raw in [
+                section.node_token_file.as_deref(),
+                section.token_file.as_deref(),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                let trimmed = raw.trim();
+                if !trimmed.is_empty() {
+                    let resolved = resolve_token_path(&env, trimmed, &config_path).ok_or(())?;
+                    paths.push(resolved);
+                }
+            }
+        }
+    }
+    for other in paths {
+        if same_location(listener, &other) {
+            return Err(());
+        }
+        if other.exists() {
+            let mut file = open_nonblocking_nofollow(&other).map_err(|_| ())?;
+            let mut buf = Vec::new();
+            Read::by_ref(&mut file)
+                .take(4097)
+                .read_to_end(&mut buf)
+                .map_err(|_| ())?;
+            if buf.len() > 4096 {
+                return Err(());
+            }
+            if let Some(ref listener_bytes) = value {
+                let other_trimmed = String::from_utf8_lossy(&buf).trim().as_bytes().to_vec();
+                if constant_time_eq(listener_bytes, &other_trimmed) {
+                    return Err(());
+                }
+            }
+        }
+    }
+    if let Some(ref listener_bytes) = value {
+        if !settings.node_token.is_empty()
+            && constant_time_eq(listener_bytes, settings.node_token.expose().as_bytes())
+        {
+            return Err(());
+        }
+        if !settings.admin_token.is_empty()
+            && constant_time_eq(listener_bytes, settings.admin_token.expose().as_bytes())
+        {
+            return Err(());
         }
     }
     Ok(())
@@ -947,10 +1640,92 @@ fn bind_port_from_existing_config(path: &Path) -> Result<Option<u16>, ()> {
     Ok(Some(port))
 }
 
-fn same_canonical_path(a: &Path, b: &Path) -> bool {
+fn same_location(a: &Path, b: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let (Ok(ma), Ok(mb)) = (fs::metadata(a), fs::metadata(b)) {
+            return ma.dev() == mb.dev() && ma.ino() == mb.ino();
+        }
+    }
     let ca = a.canonicalize().unwrap_or_else(|_| a.to_path_buf());
     let cb = b.canonicalize().unwrap_or_else(|_| b.to_path_buf());
     ca == cb
+}
+
+fn same_token_content(left: &Path, right: &Path) -> bool {
+    let left_exists = fs::symlink_metadata(left).is_ok();
+    let right_exists = fs::symlink_metadata(right).is_ok();
+    if !left_exists || !right_exists {
+        return false;
+    }
+    let (Ok(a), Ok(b)) = (
+        read_message_token_file(left),
+        read_message_token_file(right),
+    ) else {
+        // Fail closed if an existing token file cannot be read.
+        return true;
+    };
+    constant_time_eq(a.expose().as_bytes(), b.expose().as_bytes())
+}
+
+fn isolated_from_retired(target: &Path, runtime: &RuntimeSummary) -> Result<bool, ()> {
+    for name in RETIRED_PROFILES {
+        let instance_path = target
+            .join(".brigade")
+            .join("grokbot")
+            .join("packs")
+            .join(format!("{name}.json"));
+        if fs::symlink_metadata(&instance_path).is_err() {
+            continue;
+        }
+        let text = read_regular_text(&instance_path)?;
+        let config = parse_json_unique_keys(&text)?;
+        let cfg_obj = config.as_object().ok_or(())?;
+        if cfg_obj.get("pack_id").and_then(Value::as_str) != Some(*name)
+            || cfg_obj.get("schema").and_then(Value::as_str) != Some(INSTANCE_SCHEMA)
+        {
+            return Err(());
+        }
+        let rt_path = absolute_path_value(cfg_obj.get("runtime_path"))?;
+        let raw_bytes =
+            read_private_file_strict(&rt_path, MAX_CONFIG_BYTES as usize).map_err(|_| ())?;
+        let raw_text = String::from_utf8(raw_bytes).map_err(|_| ())?;
+        let raw = parse_json_unique_keys(&raw_text)?;
+        let raw_obj = raw.as_object().ok_or(())?;
+        let expected_retired_schema = format!("brigade.{name}.runtime.v1");
+        if raw_obj.get("schema").and_then(Value::as_str) != Some(expected_retired_schema.as_str()) {
+            return Err(());
+        }
+        let hub = raw_obj.get("hub").and_then(Value::as_object).ok_or(())?;
+        let paths = raw_obj.get("paths").and_then(Value::as_object).ok_or(())?;
+        let auth = raw_obj.get("auth").and_then(Value::as_object).ok_or(())?;
+        let principal = non_empty_str(hub.get("principal"))?;
+        let token = absolute_path_value(hub.get("message_token_file"))?;
+        let state = absolute_path_value(paths.get("state_dir"))?;
+        let audience = auth.get("audience").and_then(Value::as_str).ok_or(())?;
+        let resource = auth.get("resource").and_then(Value::as_str).ok_or(())?;
+
+        let mut our_tokens = vec![runtime.hub_message_token_file.as_path()];
+        if let Some(ref tf) = runtime.auth_token_file {
+            our_tokens.push(tf.as_path());
+        }
+        let token_shared = our_tokens
+            .iter()
+            .any(|t| same_location(t, &token) || same_token_content(t, &token));
+        let access_shared = (runtime.schema != "brigade.cloud-agent.runtime.v1"
+            || runtime.auth_mode == "access")
+            && (runtime.auth_audience.as_deref() == Some(audience)
+                || runtime.auth_resource.as_deref() == Some(resource));
+        if runtime.hub_principal == principal
+            || token_shared
+            || same_location(&runtime.state_dir, &state)
+            || access_shared
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 fn isolated_from_neighbors(target: &Path, runtime: &RuntimeSummary) -> Result<bool, ()> {
@@ -959,20 +1734,23 @@ fn isolated_from_neighbors(target: &Path, runtime: &RuntimeSummary) -> Result<bo
             continue;
         }
         let neighbor_path = instance_config_path(target, other.id)?;
-        if !neighbor_path.exists() && !neighbor_path.is_symlink() {
+        if fs::symlink_metadata(&neighbor_path).is_err() {
             continue;
         }
         let (_, other_rt) = load_instance_config(target, other.id)?;
         if runtime.hub_principal == other_rt.hub_principal {
             return Ok(false);
         }
-        if same_canonical_path(
+        if same_location(
+            &runtime.hub_message_token_file,
+            &other_rt.hub_message_token_file,
+        ) || same_token_content(
             &runtime.hub_message_token_file,
             &other_rt.hub_message_token_file,
         ) {
             return Ok(false);
         }
-        if same_canonical_path(&runtime.state_dir, &other_rt.state_dir) {
+        if same_location(&runtime.state_dir, &other_rt.state_dir) {
             return Ok(false);
         }
         if let (Some(a1), Some(a2)) = (&runtime.auth_audience, &other_rt.auth_audience) {
@@ -986,12 +1764,26 @@ fn isolated_from_neighbors(target: &Path, runtime: &RuntimeSummary) -> Result<bo
             }
         }
         if let (Some(t1), Some(t2)) = (&runtime.auth_token_file, &other_rt.auth_token_file) {
-            if same_canonical_path(t1, t2) {
+            if same_location(t1, t2) || same_token_content(t1, t2) {
+                return Ok(false);
+            }
+        }
+        if let Some(ref t1) = runtime.auth_token_file {
+            if same_location(t1, &other_rt.hub_message_token_file)
+                || same_token_content(t1, &other_rt.hub_message_token_file)
+            {
+                return Ok(false);
+            }
+        }
+        if let Some(ref t2) = other_rt.auth_token_file {
+            if same_location(t2, &runtime.hub_message_token_file)
+                || same_token_content(t2, &runtime.hub_message_token_file)
+            {
                 return Ok(false);
             }
         }
     }
-    Ok(true)
+    isolated_from_retired(target, runtime)
 }
 
 fn ensure_listener_token(path: &Path) -> Result<bool, ()> {
@@ -1032,6 +1824,9 @@ fn ensure_listener_token(path: &Path) -> Result<bool, ()> {
 
 fn run_setup(target: &Path, args: &HubConnectorSetupArgs) -> Result<Value, ()> {
     let profile = profile_for(&args.id)?;
+    if !args.runtime_path.is_absolute() {
+        return Err(());
+    }
     let bind = args
         .bind
         .clone()
@@ -1065,20 +1860,22 @@ fn run_setup(target: &Path, args: &HubConnectorSetupArgs) -> Result<Value, ()> {
 
     let mut generated_token: Option<PathBuf> = None;
     if profile.id == "cloud-agent" {
-        let raw_text = read_regular_text(&args.runtime_path)?;
-        let raw: Value = serde_json::from_str(&raw_text).map_err(|_| ())?;
+        let raw_bytes = read_private_file_strict(&args.runtime_path, MAX_CONFIG_BYTES as usize)
+            .map_err(|_| ())?;
+        let raw_text = String::from_utf8(raw_bytes).map_err(|_| ())?;
+        let raw = parse_json_unique_keys(&raw_text)?;
         let auth = raw
             .as_object()
             .and_then(|m| m.get("auth"))
             .and_then(Value::as_object)
             .ok_or(())?;
-        let mode = auth.get("mode").and_then(Value::as_str).unwrap_or("token");
+        let mode = match auth.get("mode") {
+            Some(v) => v.as_str().ok_or(())?,
+            None => "token",
+        };
         if mode == "token" {
-            let tf = PathBuf::from(auth.get("token_file").and_then(Value::as_str).ok_or(())?);
-            if !tf.is_absolute() {
-                return Err(());
-            }
-            if !tf.exists() {
+            let tf = absolute_path_value(auth.get("token_file"))?;
+            if fs::symlink_metadata(&tf).is_err() {
                 generated_token = Some(tf);
             }
         }
@@ -1134,7 +1931,7 @@ fn run_setup(target: &Path, args: &HubConnectorSetupArgs) -> Result<Value, ()> {
         return Err(());
     }
 
-    if profile.id == "cloud-agent" && !isolated_from_neighbors(target, &runtime)? {
+    if !profile.fleet_dispatch && !isolated_from_neighbors(target, &runtime)? {
         return Err(());
     }
 
@@ -1203,8 +2000,15 @@ fn assert_removable(path: &Path, config_file: bool) -> Result<(), ()> {
     if !meta.is_file() || meta.file_type().is_symlink() {
         return Err(());
     }
-    if config_file && !is_owner_private(&meta) {
-        return Err(());
+    if config_file {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let euid = brigade_fleet_client::home::current_effective_uid().ok_or(())?;
+            if meta.uid() != euid || (meta.mode() & 0o077) != 0 || meta.nlink() != 1 {
+                return Err(());
+            }
+        }
     }
     Ok(())
 }
@@ -1355,6 +2159,14 @@ fn run_install_service(
     if !args.apply {
         return Ok(CommandOutcome::ok(rendered));
     }
+    // Refuse writing a systemd unit whose ExecStart points at this Rust CLI
+    // binary while `hub connector serve` is NotPorted (exit 3).
+    let (_, runtime) = load_instance_config(target, profile.id)?;
+    if let Ok(exe) = std::env::current_exe() {
+        if same_location(&runtime.bin_brigade, &exe) {
+            return Err(());
+        }
+    }
     let Some(out_dir_raw) = args.out_dir.as_deref() else {
         return Err(());
     };
@@ -1372,30 +2184,36 @@ fn run_install_service(
     }))))
 }
 
-fn decode_chunked_body(raw: &str) -> Option<String> {
-    let mut out = String::new();
+fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+fn decode_chunked_bytes(raw: &[u8], max_bytes: usize) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
     let mut rest = raw;
     loop {
-        let (size_line, after_size) = rest.split_once("\r\n")?;
+        let crlf = find_bytes(rest, b"\r\n")?;
+        let size_line = std::str::from_utf8(&rest[..crlf]).ok()?;
         let hex = size_line.split(';').next()?.trim();
         let size = usize::from_str_radix(hex, 16).ok()?;
+        rest = &rest[crlf + 2..];
         if size == 0 {
             return Some(out);
         }
-        if after_size.len() < size + 2 {
+        if out.len().saturating_add(size) > max_bytes {
             return None;
         }
-        let chunk = after_size.get(..size)?;
-        let trailer = after_size.get(size..size + 2)?;
-        if trailer != "\r\n" {
+        if rest.len() < size + 2 || &rest[size..size + 2] != b"\r\n" {
             return None;
         }
-        out.push_str(chunk);
-        rest = after_size.get(size + 2..)?;
+        out.extend_from_slice(&rest[..size]);
+        rest = &rest[size + 2..];
     }
 }
 
 fn probe_loopback_http(bind: &str, method: &str, path: &str) -> (u16, Option<Value>) {
+    const MAX_HEADER_BYTES: usize = 32_768;
+    const MAX_BODY_BYTES: usize = 65_536;
     let Ok((host, port)) = parse_bind(bind) else {
         return (0, None);
     };
@@ -1415,21 +2233,31 @@ fn probe_loopback_http(bind: &str, method: &str, path: &str) -> (u16, Option<Val
     };
     let _ = stream.set_read_timeout(Some(timeout));
     let _ = stream.set_write_timeout(Some(timeout));
-    let req = format!(
-        "{method} {path} HTTP/1.0\r\nHost: {connect_host}:{port}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-    );
+    let req = if method == "POST" {
+        format!(
+            "POST {path} HTTP/1.0\r\nHost: {connect_host}:{port}\r\nUser-Agent: brigade-dot/1\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+        )
+    } else {
+        format!(
+            "{method} {path} HTTP/1.0\r\nHost: {connect_host}:{port}\r\nUser-Agent: brigade-dot/1\r\nConnection: close\r\n\r\n"
+        )
+    };
     if stream.write_all(req.as_bytes()).is_err() {
         return (0, None);
     }
     let mut raw = Vec::new();
-    if stream.take(65_536).read_to_end(&mut raw).is_err() {
+    if stream
+        .take((MAX_HEADER_BYTES + MAX_BODY_BYTES + 2) as u64)
+        .read_to_end(&mut raw)
+        .is_err()
+    {
         return (0, None);
     }
-    let text = String::from_utf8_lossy(&raw);
-    let (headers, raw_body) = match text.split_once("\r\n\r\n") {
-        Some((h, b)) => (h, Some(b)),
-        None => (text.as_ref(), None),
+    let (header_bytes, body_bytes) = match find_bytes(&raw, b"\r\n\r\n") {
+        Some(idx) => (&raw[..idx], Some(&raw[idx + 4..])),
+        None => (raw.as_slice(), None),
     };
+    let headers = String::from_utf8_lossy(header_bytes);
     let status = headers
         .lines()
         .next()
@@ -1442,14 +2270,36 @@ fn probe_loopback_http(bind: &str, method: &str, path: &str) -> (u16, Option<Val
                 && v.to_ascii_lowercase().contains("chunked")
         })
     });
-    let body = raw_body.and_then(|b| {
-        if is_chunked {
-            decode_chunked_body(b).and_then(|decoded| serde_json::from_str::<Value>(&decoded).ok())
-        } else {
-            serde_json::from_str::<Value>(b).ok()
-        }
-    });
+    let body = match body_bytes {
+        None => None,
+        Some(b) if is_chunked => match decode_chunked_bytes(b, MAX_BODY_BYTES) {
+            Some(decoded) => serde_json::from_slice::<Value>(&decoded).ok(),
+            None => return (0, None),
+        },
+        Some(b) if b.len() > MAX_BODY_BYTES => return (0, None),
+        Some(b) => serde_json::from_slice::<Value>(b).ok(),
+    };
     (status, body)
+}
+
+fn check_hub_memory_mode(workspace: &Path) -> bool {
+    let config_path = workspace.join(".brigade").join("memory-care.toml");
+    let text = match fs::read_to_string(&config_path) {
+        Ok(t) => t,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return false,
+        Err(_) => return false,
+    };
+    let trimmed = text.strip_prefix('\u{feff}').unwrap_or(&text);
+    let Ok(doc) = toml::from_str::<toml::Table>(trimmed) else {
+        return false;
+    };
+    let Some(hub_table) = doc.get("hub").and_then(toml::Value::as_table) else {
+        return false;
+    };
+    matches!(
+        hub_table.get("mode").and_then(toml::Value::as_str),
+        Some("read" | "sync")
+    )
 }
 
 fn check_row(name: &str, ok: bool) -> Value {
@@ -1506,17 +2356,23 @@ fn check_hub_identity(runtime: &RuntimeSummary) -> Result<(), String> {
 
 fn run_doctor(target: &Path, pack_id: &str) -> Result<Vec<Value>, ()> {
     let profile = profile_for(pack_id)?;
-    let mut checks = Vec::new();
+    let mut checks = vec![json!({
+        "check": "dependency",
+        "status": "skipped",
+        "reason": "python_runtime_checked_by_listener",
+    })];
     let Ok((config, runtime)) = load_instance_config(target, pack_id) else {
         checks.push(check_row("config", false));
         return Ok(checks);
     };
     checks.push(check_row("config", true));
 
-    let state_ok = !has_symlink_component(&runtime.state_dir)
-        && (runtime.state_dir.is_dir()
-            || (!runtime.state_dir.exists()
-                && runtime.state_dir.parent().is_some_and(Path::is_dir)));
+    let state_ok = if runtime.state_dir.exists() || runtime.state_dir.is_symlink() {
+        verify_private_directory(&runtime.state_dir).is_ok()
+    } else {
+        !has_symlink_component(&runtime.state_dir)
+            && runtime.state_dir.parent().is_some_and(Path::is_dir)
+    };
     checks.push(check_row("state", state_ok));
 
     if profile.id == "cloud-agent" {
@@ -1534,8 +2390,7 @@ fn run_doctor(target: &Path, pack_id: &str) -> Result<Vec<Value>, ()> {
         ));
     } else {
         let token_ok = runtime.auth_token_file.as_deref().is_some_and(|tf| {
-            validate_listener_token_file(tf).is_ok()
-                && !same_canonical_path(tf, &runtime.hub_message_token_file)
+            require_credential_isolation(tf, Some(&runtime.hub_message_token_file), false).is_ok()
         });
         checks.push(check_row("token-config", token_ok));
     }
@@ -1571,12 +2426,22 @@ fn run_doctor(target: &Path, pack_id: &str) -> Result<Vec<Value>, ()> {
         let iso_ok = isolated_from_neighbors(target, &runtime).unwrap_or(false);
         checks.push(check_row("isolation", iso_ok));
         if profile.principal_memory {
+            checks.push(check_row(
+                "hub-memory",
+                check_hub_memory_mode(&runtime.workspace),
+            ));
             let cards_dir = runtime.workspace.join("memory").join("cards");
             checks.push(check_row(
                 "local-cards",
                 !has_local_markdown_cards(&cards_dir),
             ));
         }
+    } else {
+        checks.push(json!({
+            "check": "t3-fleet",
+            "status": "skipped",
+            "reason": "not_ported_in_rust_cli",
+        }));
     }
 
     let bind = config.get("bind").and_then(Value::as_str).unwrap_or("");

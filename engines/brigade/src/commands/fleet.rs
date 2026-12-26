@@ -810,7 +810,110 @@ fn normalize_git_remote_key(remote: &str) -> Option<String> {
     ) {
         path = path.to_ascii_lowercase();
     }
-    Some(format!("{host}/{path}"))
+    if host == "github.com" {
+        Some(path)
+    } else {
+        Some(format!("{host}/{path}"))
+    }
+}
+
+fn git_ceiling_directories() -> Vec<PathBuf> {
+    let mut ceilings = Vec::new();
+    let Some(raw) = std::env::var_os("GIT_CEILING_DIRECTORIES") else {
+        return ceilings;
+    };
+    let mut resolve = true;
+    for entry in std::env::split_paths(&raw) {
+        if entry.as_os_str().is_empty() {
+            resolve = false;
+            continue;
+        }
+        if !entry.is_absolute() {
+            continue;
+        }
+        let path = if resolve {
+            entry.canonicalize().unwrap_or(entry)
+        } else {
+            entry
+        };
+        ceilings.push(path);
+    }
+    ceilings
+}
+
+fn inside_git_checkout(cwd: &Path) -> bool {
+    let start = cwd.canonicalize().unwrap_or_else(|_| cwd.to_path_buf());
+    let ceilings = git_ceiling_directories();
+    let mut cur = Some(start.as_path());
+    while let Some(dir) = cur {
+        if dir != start.as_path() && ceilings.iter().any(|c| c == dir) {
+            return false;
+        }
+        if dir.join(".git").exists() {
+            return true;
+        }
+        cur = dir.parent();
+    }
+    false
+}
+
+fn run_git_with_timeout(
+    cwd: &Path,
+    args: &[&str],
+    timeout: std::time::Duration,
+) -> std::io::Result<std::process::Output> {
+    use std::io::Read;
+    use std::process::Stdio;
+    let mut child = ProcessCommand::new("git")
+        .args(args)
+        .current_dir(cwd)
+        .env("LC_ALL", "C")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let mut stdout_pipe = child.stdout.take();
+    let mut stderr_pipe = child.stderr.take();
+    let out_thread = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(ref mut r) = stdout_pipe {
+            let _ = r.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let err_thread = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(ref mut r) = stderr_pipe {
+            let _ = r.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let deadline = std::time::Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait()? {
+            Some(status) => break status,
+            None => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = out_thread.join();
+                    let _ = err_thread.join();
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "git timed out",
+                    ));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
+    };
+    let stdout = out_thread.join().unwrap_or_default();
+    let stderr = err_thread.join().unwrap_or_default();
+    Ok(std::process::Output {
+        status,
+        stdout,
+        stderr,
+    })
 }
 
 fn resolve_claim_target_for_workspace(
@@ -830,67 +933,96 @@ fn resolve_claim_target_for_workspace(
             }
         }
     }
-    let rev = ProcessCommand::new("git")
-        .args([
+    let timeout = std::time::Duration::from_secs(5);
+    let rev = match run_git_with_timeout(
+        workspace,
+        &[
             "rev-parse",
             "--show-toplevel",
             "--git-dir",
             "--git-common-dir",
-        ])
-        .current_dir(workspace)
-        .env("LC_ALL", "C")
-        .output();
-    if let Ok(out) = rev {
-        if out.status.success() {
+        ],
+        timeout,
+    ) {
+        Ok(out) => Some(out),
+        Err(err)
+            if err.kind() == std::io::ErrorKind::NotFound && !inside_git_checkout(workspace) =>
+        {
+            None
+        }
+        Err(err) => {
+            return Err(format!(
+                "cannot determine the claim target for {}: git failed ({err})",
+                workspace.display()
+            ));
+        }
+    };
+    if let Some(out) = rev {
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            if !stderr.contains("not a git repository") {
+                let detail = stderr.trim();
+                let msg = if detail.is_empty() {
+                    format!("exit {}", out.status.code().unwrap_or(1))
+                } else {
+                    detail.to_string()
+                };
+                return Err(format!(
+                    "cannot determine the claim target for {}: git failed ({msg})",
+                    workspace.display()
+                ));
+            }
+        } else {
             let stdout = String::from_utf8_lossy(&out.stdout);
             let lines: Vec<&str> = stdout.lines().collect();
-            if lines.len() == 3 {
-                let toplevel = PathBuf::from(lines[0]);
-                let git_dir = workspace.join(lines[1]);
-                let common_dir = workspace.join(lines[2]);
-                let linked = git_dir.canonicalize().ok() != common_dir.canonicalize().ok();
-                let top_name = toplevel
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("")
-                    .to_string();
-                let remote_out = ProcessCommand::new("git")
-                    .args(["ls-remote", "--get-url", "origin"])
-                    .current_dir(&toplevel)
-                    .env("LC_ALL", "C")
-                    .output()
+            if lines.len() != 3 {
+                return Err(format!(
+                    "cannot determine the claim target for {}: git failed (unexpected output)",
+                    workspace.display()
+                ));
+            }
+            let toplevel = PathBuf::from(lines[0]);
+            let git_dir = workspace.join(lines[1]);
+            let common_dir = workspace.join(lines[2]);
+            let linked = git_dir.canonicalize().ok() != common_dir.canonicalize().ok();
+            let top_name = toplevel
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_string();
+            let remote_out =
+                run_git_with_timeout(&toplevel, &["ls-remote", "--get-url", "origin"], timeout)
                     .map_err(|e| {
                         format!(
                             "cannot determine the claim target for {}: git failed ({e})",
                             workspace.display()
                         )
                     })?;
-                if !remote_out.status.success() {
-                    return Err(format!(
-                        "cannot determine the claim target for {}: git failed ({})",
-                        workspace.display(),
-                        String::from_utf8_lossy(&remote_out.stderr).trim()
-                    ));
-                }
-                let url = String::from_utf8_lossy(&remote_out.stdout)
-                    .trim()
-                    .to_string();
-                if !url.is_empty() && url != "origin" {
-                    let key = normalize_git_remote_key(&url).ok_or_else(|| {
-                        format!(
-                            "cannot determine the claim target for {}: the origin remote is not usable",
-                            workspace.display()
-                        )
-                    })?;
-                    return Ok(if linked && !top_name.is_empty() {
-                        format!("{key}@{top_name}")
-                    } else {
-                        key
-                    });
-                }
-                if !top_name.is_empty() {
-                    return Ok(top_name);
-                }
+            if !remote_out.status.success() {
+                return Err(format!(
+                    "cannot determine the claim target for {}: git failed ({})",
+                    workspace.display(),
+                    String::from_utf8_lossy(&remote_out.stderr).trim()
+                ));
+            }
+            let url = String::from_utf8_lossy(&remote_out.stdout)
+                .trim()
+                .to_string();
+            if !url.is_empty() && url != "origin" {
+                let key = normalize_git_remote_key(&url).ok_or_else(|| {
+                    format!(
+                        "cannot determine the claim target for {}: the origin remote is not usable",
+                        workspace.display()
+                    )
+                })?;
+                return Ok(if linked && !top_name.is_empty() {
+                    format!("{key}@{top_name}")
+                } else {
+                    key
+                });
+            }
+            if !top_name.is_empty() {
+                return Ok(top_name);
             }
         }
     }
@@ -1003,16 +1135,15 @@ fn inspect_single_run_lock(lock_path: &Path) -> RunLockVerdict {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return RunLockVerdict::Absent,
         Err(_) => return RunLockVerdict::Invalid,
     };
-    if meta.file_type().is_symlink() {
+    if meta.file_type().is_symlink() || !meta.is_dir() {
         return RunLockVerdict::Invalid;
     }
-    let owner_path = if meta.is_dir() {
-        lock_path.join("owner.json")
-    } else if meta.is_file() {
-        lock_path.to_path_buf()
-    } else {
-        return RunLockVerdict::Invalid;
+    let owner_path = lock_path.join("owner.json");
+    let owner_meta = match std::fs::symlink_metadata(&owner_path) {
+        Ok(m) if !m.file_type().is_symlink() && m.is_file() => m,
+        _ => return RunLockVerdict::Invalid,
     };
+    let _ = owner_meta;
     let text = match std::fs::read_to_string(&owner_path) {
         Ok(t) => t,
         Err(_) => return RunLockVerdict::Invalid,
@@ -1031,10 +1162,26 @@ fn inspect_single_run_lock(lock_path: &Path) -> RunLockVerdict {
     }
 }
 
+fn brigade_worktree_root() -> PathBuf {
+    let raw = expand_user(Path::new("~/.cache/brigade/worktrees"));
+    raw.canonicalize().unwrap_or(raw)
+}
+
 fn inspect_run_lock(workspace: &Path) -> RunLockVerdict {
     let mut candidates = vec![workspace.join(".brigade").join("run.lock")];
+    let wt_root = brigade_worktree_root();
     if let (Some(parent), Some(name)) = (workspace.parent(), workspace.file_name()) {
-        candidates.push(parent.join(".run-locks").join(name).join("run.lock"));
+        let resolved_parent = parent
+            .canonicalize()
+            .unwrap_or_else(|_| parent.to_path_buf());
+        if resolved_parent == wt_root {
+            candidates.push(
+                resolved_parent
+                    .join(".run-locks")
+                    .join(name)
+                    .join("run.lock"),
+            );
+        }
     }
     let mut saw_dead = false;
     for path in candidates {
