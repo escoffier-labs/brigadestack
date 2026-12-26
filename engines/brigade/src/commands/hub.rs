@@ -1477,7 +1477,7 @@ fn require_credential_isolation(
         if same_location(listener, &other) {
             return Err(());
         }
-        if other.exists() || other.is_symlink() {
+        if other.exists() || (!allow_symlink && other.is_symlink()) {
             let open_path = if allow_symlink {
                 fs::canonicalize(&other).map_err(|_| ())?
             } else {
