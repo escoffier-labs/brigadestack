@@ -202,6 +202,20 @@ fn render_required_human(payload: &RequiredPlanPayload) -> String {
             ));
         }
     }
+    if let Some(blood) = payload.blood.as_ref() {
+        let blood_cmd = blood
+            .run_argv
+            .iter()
+            .map(|arg| shlex_quote(arg))
+            .collect::<Vec<_>>()
+            .join(" ");
+        lines.push(format!(
+            "Blood policy ({}, engine={}): {} test(s) selected — {blood_cmd}",
+            blood.policy_path,
+            blood.engine.as_flag().unwrap_or("auto"),
+            blood.selected_nodeids.len(),
+        ));
+    }
     if payload.tree_id.is_some() && !payload.covers_worktree {
         lines.push("Uncommitted changes are not covered by this plan.".to_string());
     }

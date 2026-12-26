@@ -1111,10 +1111,17 @@ absolute by normalization and will not match repo-relative edges.
 - **Execution and fail-closed guarantees**:
   - Invokes `blood --db <tmp-db> test [files...] [-k <name>... --exact] [--engine ...] --json` via explicit argv (never a shell), using `build_scrubbed_env` with a disposable temp `--db` and scratch `HOME`/`TMPDIR`, `BLOOD_NO_VERDICT_CACHE=1`, `BLOOD_TEST_TIMEOUT_MS`, bounded stdout/stderr capture with ANSI/control-character sanitization, atomic `--events-out` writes, symlink-escape refusal, and signal-guarded process-group timeout and pipe-hang cleanup.
   - Missing `blood` binary (`CommandStatus::SpawnError`), timeout (`CommandStatus::TimedOut`), malformed/truncated JSON (`CommandStatus::EventsInvalid`), Blood refusals, omitted choices, budget exhaustion, malformed exclusions, contradictory counters, unknown stop states, and non-zero exit codes all fail closed (`VerdictKind::Fail`, exit 4); skipped choices or empty plans evaluate to `VerdictKind::Indeterminate` (exit 5).
-- **Pre-alpha limitations and next steps**:
+- **Opt-in verify-policy declaration (`verify/blood-policy.json`)**:
+  - Repositories opt in to Blood planning and execution inside `brigade work verify required` and `brigade work verify run` by committing `verify/blood-policy.json` with `"schema": "brigade.verify_blood_policy.v1"` and `"enabled": true` (optional fields: `blood_bin`, `engine` (`auto|vm|native`), `timeout_s`, `blood_cc`, `targets`, `ownership`).
+  - Repositories without `verify/blood-policy.json` (or with `"enabled": false`) see no behavior change in `plan_required`, `work_run`, `brigade work verify required`, or `brigade work verify run`.
+  - When declared and enabled:
+    - `brigade work verify required` reads `verify/blood-policy.json` from the base commit and attaches `blood` (`BloodRequiredPlan`) to `brigade.verify_required.v1` (and serves as the primary selective plan for Blood-only repositories without `verify/required-tests.json`).
+    - `brigade work verify run [--blood] [--blood-engine auto|vm|native]` (and `brigade_verify_engine::work_run`) loads the policy (base-pinned via `load_base_pinned_blood_policy` when `require_base_pinned=true`, or `load_blood_policy` matching `verify/required-check.json` fallback semantics), disables worktree receipt reuse (`blood_policy_disables_reuse`), executes Blood via `run_blood_for_policy`, appends the Blood command record to `commands` / `receipt_commands`, and attaches `blood_run` to the report/receipt.
+    - Passing `--blood` (or `BloodPolicyMode::Require`) fails closed if `verify/blood-policy.json` is absent, disabled, or invalid; malformed policy files, missing Blood binaries, malformed `blood test --json` output, timeouts (exit 124), and non-zero exits all fail closed.
+- **Pre-alpha limitations**:
   - Blood v0.0.19 requires Clang 16+ (or `BLOOD_CC`) for native execution (`--engine native` / host-effect `prop` tests); `--engine vm` runs pure Blood tests without Clang.
   - Blood v0.0.19 `blood test --json` does not emit per-test dynamic file or line coverage, so `dynamic_edges` contain only the resolved declaring test file and every run records `blood_no_dynamic_file_or_line_coverage`.
-  - Blood is pre-alpha and is intentionally excluded from auth/crypto/TLS/secret paths and from required CI gates. Next step: wire `blood plan`/`blood run` as an optional runner entry inside `brigade work verify required`/`run` once Blood repos adopt explicit verify-policy declarations.
+  - Blood remains optional and pre-alpha, excluded from auth/crypto/TLS/secret paths and from required CI gates for repositories that do not explicitly declare `verify/blood-policy.json`.
 
 ## Build and test
 

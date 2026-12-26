@@ -605,7 +605,18 @@ pub(super) fn enforce_capture_before_retry(
         if receipt.get("status").and_then(JsonValue::as_str) == Some("busy") {
             continue;
         }
-        if receipt_planned_identity(&receipt).as_ref() != Some(&planned_identity) {
+        let receipt_matches = match receipt_planned_identity(&receipt) {
+            Some(ref prev) if prev == &planned_identity => true,
+            Some(ref prev)
+                if receipt.get("blood_run").is_some()
+                    && prev.len() == planned_identity.len() + 1
+                    && prev[..planned_identity.len()] == planned_identity[..] =>
+            {
+                true
+            }
+            _ => false,
+        };
+        if !receipt_matches {
             continue;
         }
         if receipt.get("status").and_then(JsonValue::as_str) != Some("failed") {
