@@ -109,6 +109,7 @@ pub fn run(cli: &Cli) -> CommandOutcome {
         Command::Evidence(args) => commands::evidence::dispatch(args),
         Command::Node(args) => commands::node::dispatch(args),
         Command::Fleet(args) => commands::fleet::dispatch(args),
+        Command::Hub(args) => commands::hub::dispatch(args),
         Command::Guard(args) => commands::guard::dispatch(args),
         Command::Completions(args) => commands::completions::dispatch(args),
         other => CommandOutcome::not_ported(other.name()),

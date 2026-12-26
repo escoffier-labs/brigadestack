@@ -9,6 +9,7 @@ pub mod fleet;
 pub mod guard;
 pub mod handoff;
 pub(crate) mod handoff_guard;
+pub mod hub;
 pub mod memory;
 pub mod node;
 pub mod outcome;

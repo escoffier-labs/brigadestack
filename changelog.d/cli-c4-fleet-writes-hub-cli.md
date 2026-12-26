@@ -1,0 +1,2 @@
+- Ported `brigade fleet claims` write commands (`--acquire`, `--heartbeat`, `--release` with session holder, `--outcome` external event reporting, and fenced operator release) to the Rust CLI over `brigade-fleet-client`.
+- Ported `brigade hub connector` commands (`list`, `show`, `setup`, `update`, `remove`, `install-service`, `doctor`, `canary`) to the Rust CLI; `hub connector serve` remains NotPorted (exit 3).

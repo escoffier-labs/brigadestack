@@ -14,15 +14,16 @@ use clap::{Args, Parser, Subcommand};
 
 use crate::commands::{
     code::CodeArgs, completions::CompletionsArgs, doctor::DoctorArgs, evidence::EvidenceArgs,
-    fleet::FleetArgs, guard::GuardArgs, handoff::HandoffArgs, memory::MemoryArgs, node::NodeArgs,
-    outcome::OutcomeArgs, receipts::ReceiptsArgs, status::StatusArgs, work::WorkArgs,
+    fleet::FleetArgs, guard::GuardArgs, handoff::HandoffArgs, hub::HubArgs, memory::MemoryArgs,
+    node::NodeArgs, outcome::OutcomeArgs, receipts::ReceiptsArgs, status::StatusArgs,
+    work::WorkArgs,
 };
 
 #[derive(Debug, Parser)]
 #[command(
     name = "brigade",
     version,
-    about = "BrigadeStack control plane (Rust CLI; doctor, status, receipts, work, outcome, memory, handoff, code, evidence, node, fleet, guard, completions wired)"
+    about = "BrigadeStack control plane (Rust CLI; doctor, status, receipts, work, outcome, memory, handoff, code, evidence, node, fleet, hub, guard, completions wired)"
 )]
 pub struct Cli {
     #[command(subcommand)]
@@ -71,8 +72,8 @@ pub enum Command {
     Evidence(EvidenceArgs),
     /// Inspect Fleet Hub runs, claims, sessions and enrolled nodes.
     Fleet(FleetArgs),
-    /// Fleet Hub commands (not ported yet).
-    Hub(Unported),
+    /// Manage hub connectors.
+    Hub(HubArgs),
     /// Show or initialize this machine's Brigade node identity.
     Node(NodeArgs),
     /// Run embedded content-guard scanning (`brigade-guard`).
@@ -108,7 +109,7 @@ impl Command {
     ];
 
     /// Verbs that remain completely unported (every invocation exits with `EXIT_NOT_PORTED`).
-    pub const UNPORTED_NAMES: [&'static str; 5] = ["init", "operator", "ingest", "hub", "security"];
+    pub const UNPORTED_NAMES: [&'static str; 4] = ["init", "operator", "ingest", "security"];
 
     /// The verb as typed on the command line.
     pub fn name(&self) -> &'static str {

@@ -2,6 +2,7 @@
 //! `brigade.fleet_client_read_pages` and `fetch_status`, `fetch_sessions`,
 //! `fetch_claims`, the `/nodes` control plane, `/preference` and `/events`.
 use crate::{
+    claims::{ClaimLabels, validate_opaque_label},
     client::{Credential, FleetClient, JsonObject, http_error, object, safe_text},
     error::{FleetError, Result},
     home::Secret,
@@ -9,9 +10,10 @@ use crate::{
 };
 use hyper::Method;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::{
     collections::HashSet,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 pub const PAGE_SIZE: usize = 100;
@@ -299,6 +301,160 @@ impl FleetClient {
             }),
         }
     }
+
+    /// Best-effort external harness lifecycle event (`report_external_event`).
+    ///
+    /// Validates opaque labels, computes the canonical SHA-256 digest (including
+    /// `session`, which is omitted from the posted event), and posts one event
+    /// to `POST /events`. Returns `true` on HTTP 200 and `false` on any error.
+    pub async fn report_external_event(
+        &self,
+        target: &str,
+        labels: &ClaimLabels,
+        state: &str,
+    ) -> bool {
+        let Ok(Some(harness)) = validate_opaque_label("harness", labels.harness.as_deref()) else {
+            return false;
+        };
+        let Ok(Some(session)) = validate_opaque_label("session", labels.session.as_deref()) else {
+            return false;
+        };
+        let Ok(role) = validate_opaque_label("role", labels.role.as_deref()) else {
+            return false;
+        };
+        let Ok(job) = validate_opaque_label("job", labels.job.as_deref()) else {
+            return false;
+        };
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default();
+        let ts = format_utc_rfc3339(now);
+        let sequence = u64::try_from(now.as_nanos()).unwrap_or(u64::MAX);
+        let run_id = job.unwrap_or_else(|| session.clone());
+
+        let digest = external_event_digest(
+            &harness,
+            target,
+            &run_id,
+            role.as_deref(),
+            sequence,
+            &session,
+            state,
+            &ts,
+        );
+
+        let body = json!({
+            "node_id": self.node_id,
+            "run_id": run_id,
+            "repo": target,
+            "seat": role,
+            "harness": harness,
+            "state": state,
+            "ts": ts,
+            "sequence": sequence,
+            "digest": digest,
+        });
+        self.post_events(&body).await.is_ok()
+    }
+}
+
+/// Canonical SHA-256 digest matching Python's
+/// `json.dumps({**event, "session": session}, sort_keys=True, separators=(",", ":"))`
+/// (with Python's default `ensure_ascii=True`).
+#[allow(clippy::too_many_arguments)]
+pub fn external_event_digest(
+    harness: &str,
+    repo: &str,
+    run_id: &str,
+    seat: Option<&str>,
+    sequence: u64,
+    session: &str,
+    state: &str,
+    ts: &str,
+) -> String {
+    let mut out = String::with_capacity(256);
+    out.push('{');
+    out.push_str("\"harness\":");
+    push_py_json_str(&mut out, harness);
+    out.push_str(",\"repo\":");
+    push_py_json_str(&mut out, repo);
+    out.push_str(",\"run_id\":");
+    push_py_json_str(&mut out, run_id);
+    out.push_str(",\"seat\":");
+    match seat {
+        Some(s) => push_py_json_str(&mut out, s),
+        None => out.push_str("null"),
+    }
+    out.push_str(",\"sequence\":");
+    out.push_str(&sequence.to_string());
+    out.push_str(",\"session\":");
+    push_py_json_str(&mut out, session);
+    out.push_str(",\"state\":");
+    push_py_json_str(&mut out, state);
+    out.push_str(",\"ts\":");
+    push_py_json_str(&mut out, ts);
+    out.push('}');
+    hex_lower(&Sha256::digest(out.as_bytes()))
+}
+
+fn push_py_json_str(out: &mut String, s: &str) {
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\u{08}' => out.push_str("\\b"),
+            '\u{0c}' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                use std::fmt::Write;
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c if c.is_ascii() => out.push(c),
+            c => {
+                use std::fmt::Write;
+                let mut units = [0u16; 2];
+                for u in c.encode_utf16(&mut units) {
+                    let _ = write!(out, "\\u{:04x}", u);
+                }
+            }
+        }
+    }
+    out.push('"');
+}
+
+fn hex_lower(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn format_utc_rfc3339(since_epoch: Duration) -> String {
+    let secs = since_epoch.as_secs();
+    let micros = since_epoch.subsec_micros();
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let hour = rem / 3600;
+    let minute = (rem % 3600) / 60;
+    let second = rem % 60;
+    // Civil date from Unix days (Howard Hinnant algorithm).
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if month <= 2 { y + 1 } else { y };
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{micros:06}+00:00")
 }
 
 fn collection_noun(collection: &str) -> &str {
@@ -321,4 +477,42 @@ fn preference(mut payload: JsonObject) -> JsonObject {
 pub fn events_batch_is_poison(error: &FleetError) -> bool {
     matches!(error, FleetError::Http { status, .. }
         if (400..500).contains(status) && !matches!(status, 401 | 403 | 408 | 429))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::external_event_digest;
+
+    #[test]
+    fn external_event_digest_matches_python_ascii_and_non_ascii() {
+        let ascii = external_event_digest(
+            "codex",
+            "acme/demo",
+            "job-1",
+            Some("worker"),
+            123_456_789,
+            "sess-1",
+            "done",
+            "2026-01-02T03:04:05.000006+00:00",
+        );
+        assert_eq!(
+            ascii,
+            "eec80f12bff8c4157be72ad9f343ee0d1af937edbc3069d861de2b7f88ba08c8"
+        );
+
+        let non_ascii = external_event_digest(
+            "codex",
+            "org/caf\u{00e9}-\u{1f680}",
+            "job-\u{4e2d}\u{6587}",
+            None,
+            42,
+            "s-\u{00f1}",
+            "done",
+            "2026-01-02T03:04:05.000006+00:00",
+        );
+        assert_eq!(
+            non_ascii,
+            "1fc3b24f8e74a32171a5f95c97000b9c78b507969212c51d4d7cd820805f0eed"
+        );
+    }
 }
