@@ -3,7 +3,7 @@
 use crate::care::dates::{format_iso_date, today_utc_days};
 use crate::care::normalize_lexical;
 use crate::doctor::PathConfig;
-use crate::fsio::{is_symlink, write_text_atomic};
+use crate::fsio::{is_symlink, resolve, write_text_atomic};
 use regex::Regex;
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
@@ -391,11 +391,21 @@ fn validate_author_format(author: Option<&str>) -> Option<&'static str> {
 }
 
 fn is_git_repo(dir: &Path) -> bool {
-    Command::new("git")
-        .args(["rev-parse", "--is-inside-work-tree"])
+    let Ok(out) = Command::new("git")
+        .args(["rev-parse", "--show-toplevel"])
         .current_dir(dir)
         .output()
-        .is_ok_and(|o| o.status.success())
+    else {
+        return false;
+    };
+    if !out.status.success() {
+        return false;
+    }
+    let top = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if top.is_empty() {
+        return false;
+    }
+    resolve(Path::new(&top)) == resolve(dir)
 }
 
 fn working_tree_sane(dir: &Path) -> Result<(), &'static str> {
@@ -755,10 +765,14 @@ pub fn run(
 
     let mut commit_cmd = Command::new("git");
     commit_cmd
-        .args(["commit", "-m", &message])
+        .args(["commit", "-m", &message, "--only"])
         .current_dir(&cfg.memory_dir);
     if let Some(a) = commit_author {
         commit_cmd.args(["--author", a]);
+    }
+    commit_cmd.arg("--");
+    for f in &files {
+        commit_cmd.arg(f.strip_prefix(&cfg.memory_dir).unwrap_or(f));
     }
     match commit_cmd.output() {
         Ok(o) if o.status.success() => {
