@@ -1206,9 +1206,49 @@ fn is_blood_run_prefix(prefix: &[String]) -> bool {
         && prefix[4] == "run"
 }
 
+fn allowed_blood_policy_flags(
+    blood_plan: Option<&crate::blood::BloodRequiredPlan>,
+) -> BTreeMap<String, String> {
+    let mut allowed = BTreeMap::new();
+    let Some(plan) = blood_plan else {
+        return allowed;
+    };
+    if !is_blood_run_prefix(&plan.run_argv) {
+        return allowed;
+    }
+    let mut index = 5;
+    while index < plan.run_argv.len() {
+        let arg = &plan.run_argv[index];
+        index += 1;
+        let (opt, inline_val) = match arg.split_once('=') {
+            Some((o, v)) => (o, Some(v)),
+            None => (arg.as_str(), None),
+        };
+        if matches!(opt, "--blood-bin" | "--engine" | "--timeout-s" | "--blood-cc") {
+            let val = match inline_val {
+                Some(v) => v,
+                None => match plan.run_argv.get(index) {
+                    Some(next) => {
+                        index += 1;
+                        next.as_str()
+                    }
+                    None => break,
+                },
+            };
+            allowed.insert(opt.to_string(), val.to_string());
+        } else if matches!(opt, "--file" | "--nodeid") {
+            if inline_val.is_none() {
+                index += 1;
+            }
+        }
+    }
+    allowed
+}
+
 fn blood_command_files(
     argv: &[String],
     entries: &crate::work_plan::TreeEntries,
+    allowed_flags: &BTreeMap<String, String>,
 ) -> BTreeSet<String> {
     let mut files = BTreeSet::new();
     let mut index = 0;
@@ -1222,6 +1262,22 @@ fn blood_command_files(
             Some((o, v)) => (o, Some(v)),
             None => (arg.as_str(), None),
         };
+        if matches!(opt, "--blood-bin" | "--engine" | "--timeout-s" | "--blood-cc") {
+            let val = match inline_val {
+                Some(v) => v,
+                None => {
+                    let Some(next) = argv.get(index) else {
+                        return BTreeSet::new();
+                    };
+                    index += 1;
+                    next.as_str()
+                }
+            };
+            if allowed_flags.get(opt).map(String::as_str) != Some(val) {
+                return BTreeSet::new();
+            }
+            continue;
+        }
         if opt == "--file" {
             let raw = match inline_val {
                 Some(v) => v,
@@ -1248,8 +1304,8 @@ fn blood_command_files(
             files.insert(path);
             continue;
         }
-        // Any other flag (including --nodeid narrowing, -t/--target,
-        // --blood-bin, --blood-cc, --engine, --timeout-s, --plan) is
+        // Any other flag (including --nodeid narrowing, -t/--target, --plan,
+        // or policy flags whose values do not match the base-pinned plan) is
         // rejected here so it cannot widen or redirect plan coverage.
         if arg.starts_with('-') {
             return BTreeSet::new();
@@ -1275,6 +1331,7 @@ fn covered_files(
     receipt: &ReceiptView,
     policy: &GatePolicy,
     entries: &crate::work_plan::TreeEntries,
+    blood_plan: Option<&crate::blood::BloodRequiredPlan>,
 ) -> BTreeSet<String> {
     if let Some(inherited) = receipt
         .inherited_test_env
@@ -1296,6 +1353,11 @@ fn covered_files(
     let mut covered = BTreeSet::new();
     let prefix = &policy.argv_prefix;
     let blood_prefix = is_blood_run_prefix(prefix);
+    let allowed_blood_flags = if blood_prefix {
+        allowed_blood_policy_flags(blood_plan)
+    } else {
+        BTreeMap::new()
+    };
     for record in &receipt.commands {
         let Some(argv) = &record.argv else {
             continue;
@@ -1323,7 +1385,11 @@ fn covered_files(
         };
         if selection_complete {
             if blood_prefix {
-                covered.extend(blood_command_files(selectors, entries));
+                covered.extend(blood_command_files(
+                    selectors,
+                    entries,
+                    &allowed_blood_flags,
+                ));
             } else {
                 covered.extend(command_files(selectors, entries));
             }
@@ -1431,7 +1497,7 @@ fn stamp_plan(
                     stamp.insert("plan".into(), Value::Object(plan));
                     return;
                 }
-                let covered = covered_files(receipt, policy, &entries);
+                let covered = covered_files(receipt, policy, &entries, fields.blood.as_ref());
                 let missing: Vec<String> = required
                     .iter()
                     .filter(|path| !covered.contains(*path))
@@ -3715,7 +3781,7 @@ mod tests {
             }],
             ..Default::default()
         };
-        assert!(covered_files(&short, &policy, &entries).is_empty());
+        assert!(covered_files(&short, &policy, &entries, None).is_empty());
 
         // Rust TestOutcomes has no "deselected": a narrowing option fails closed.
         let mut event_outcomes = ReceiptCommand {
@@ -3731,7 +3797,7 @@ mod tests {
             commands: vec![event_outcomes.clone()],
             ..Default::default()
         };
-        assert!(covered_files(&narrowing, &policy, &entries).is_empty());
+        assert!(covered_files(&narrowing, &policy, &entries, None).is_empty());
 
         event_outcomes.argv = Some(vec![
             "focused".into(),
@@ -3743,7 +3809,7 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            covered_files(&plain, &policy, &entries),
+            covered_files(&plain, &policy, &entries, None),
             BTreeSet::from(["tests/test_a.py".to_string()])
         );
     }

@@ -871,3 +871,110 @@ fn changed_files_and_plan_gaps_fail_closed() {
         "expected fail-closed plan on missing target: {plan:?}"
     );
 }
+
+#[test]
+fn command_only_blood_prefix_accepts_base_pinned_engine_and_rejects_mismatched_engine() {
+    let (_tmp, repo) = init_repo_with_origin();
+    write_file(
+        &repo.join("src/math_tests.blood"),
+        "namespace probe.math_tests;\n\ntest \"adds positive numbers\" {\n    assert(1 == 1);\n}\n",
+    );
+    write_file(
+        &repo.join(BLOOD_POLICY_PATH),
+        &serde_json::to_string_pretty(&json!({
+            "schema": BLOOD_POLICY_SCHEMA,
+            "enabled": true,
+            "engine": "vm"
+        }))
+        .unwrap(),
+    );
+    // Command-only prefix: does NOT bake `--engine vm` into argv_prefix.
+    write_file(
+        &repo.join("verify/required-check.json"),
+        &serde_json::to_string_pretty(&json!({
+            "schema": "brigade.verify_required_check.v1",
+            "argv_prefix": ["brigade", "work", "verify", "blood", "run"],
+            "needs_arguments": true,
+            "needs_passed_tests": true,
+            "needs_plan_coverage": true
+        }))
+        .unwrap(),
+    );
+    commit_and_push_main(&repo, "init command-only blood prefix repo");
+
+    git(&repo, &["checkout", "-b", "feat/blood-cmd-prefix"]);
+    write_file(
+        &repo.join("src/math_tests.blood"),
+        "namespace probe.math_tests;\n\ntest \"adds positive numbers\" {\n    assert(2 == 2);\n}\n",
+    );
+
+    let mut opts = RequiredPlanOptions::new(&repo);
+    opts.worktree = true;
+    let plan = plan_required(&opts);
+    assert_eq!(plan.mode, "selective");
+
+    let make_receipt = |argv: Vec<String>| brigade_verify_engine::ReceiptView {
+        status: Some("completed".into()),
+        tree_stable: Some(true),
+        tree_fingerprint: plan.tree_id.clone(),
+        commands: vec![brigade_verify_engine::ReceiptCommand {
+            argv: Some(argv),
+            status: Some("completed".into()),
+            exit_code: Some(0),
+            test_outcomes: Some(json!({
+                "passed": 1,
+                "failed": 0,
+                "errors": 0,
+                "skipped": 0,
+                "no_tests_ran": false
+            })),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+
+    // Planner's own `--engine vm --file ...` satisfies coverage.
+    let mut matching = make_receipt(plan.run_argv.clone());
+    let gating_ok = brigade_verify_engine::stamp_gating(&repo, &mut matching);
+    assert_eq!(
+        gating_ok.get("eligible").and_then(|v| v.as_bool()),
+        Some(true),
+        "command-only prefix must accept base-pinned --engine vm from planner: {gating_ok:?}"
+    );
+
+    // Mismatched engine or spoofed --blood-bin must still be rejected.
+    for bad_argv in [
+        vec![
+            "brigade".into(),
+            "work".into(),
+            "verify".into(),
+            "blood".into(),
+            "run".into(),
+            "--engine".into(),
+            "native".into(),
+            "--file".into(),
+            "src/math_tests.blood".into(),
+        ],
+        vec![
+            "brigade".into(),
+            "work".into(),
+            "verify".into(),
+            "blood".into(),
+            "run".into(),
+            "--blood-bin".into(),
+            "/bin/fake".into(),
+            "--engine".into(),
+            "vm".into(),
+            "--file".into(),
+            "src/math_tests.blood".into(),
+        ],
+    ] {
+        let mut bad = make_receipt(bad_argv.clone());
+        let gating_bad = brigade_verify_engine::stamp_gating(&repo, &mut bad);
+        assert_eq!(
+            gating_bad.get("eligible").and_then(|v| v.as_bool()),
+            Some(false),
+            "mismatched/spoofed Blood policy flag {bad_argv:?} must fail coverage: {gating_bad:?}"
+        );
+    }
+}
