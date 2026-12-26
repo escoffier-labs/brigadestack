@@ -1,9 +1,11 @@
 //! `brigade handoff` CLI wiring over `brigade-memory::handoff`.
 //!
 //! Implemented subcommands: `list`, `show`, `draft` (including `--guard`),
-//! `lint` (including `--content-guard`), `runs`, `run-show`, `doctor`, and
-//! `issues`. Unported flags (`--causal-parent`) and mutating/unported
-//! subcommands (including `sources init`) return `NotPorted` (exit 3).
+//! `lint` (including `--content-guard`), `archive`, `closeout`, `reconcile`,
+//! `migrate`, `receipt {plan,record}`, `sources init`, `runs`, `run-show`,
+//! `doctor`, and `issues`. Unported flags (`--causal-parent`) and unported
+//! work-ledger subcommands (`import-issues`, `sync-issues`) return `NotPorted`
+//! (exit 3).
 
 use std::ffi::OsString;
 use std::path::PathBuf;
@@ -11,9 +13,11 @@ use std::path::PathBuf;
 use brigade_memory::Error as MemoryError;
 use brigade_memory::handoff::queue::show_json;
 use brigade_memory::handoff::{
-    DEFAULT_DRAFT_DOCUMENT, DraftRequest, build_draft, collect_issues, format_doctor_text,
+    ArchiveRequest, CloseoutRequest, DEFAULT_DRAFT_DOCUMENT, DraftRequest, ReceiptRequest,
+    archive_drafts, build_draft, closeout_drafts, collect_issues, format_doctor_text,
     format_issues_text, inspect, issues_payload, lint_handoffs, list_drafts, list_ingest_runs,
-    show_draft, show_ingest_run,
+    migrate_handoffs, receipt_plan, receipt_record, reconcile_ingestor, show_draft,
+    show_ingest_run, sources_init,
 };
 use clap::{Args, Subcommand, ValueEnum};
 use serde_json::json;
@@ -46,6 +50,18 @@ pub enum HandoffCommand {
     Doctor(HandoffDoctorArgs),
     /// List deduplicated actionable issues from handoff health checks.
     Issues(HandoffIssuesArgs),
+    /// Archive one or all reviewed local Memory Handoff drafts.
+    Archive(HandoffArchiveArgs),
+    /// Record a review/deferral closeout for pending local Memory Handoff drafts.
+    Closeout(HandoffCloseoutArgs),
+    /// Parse ingestor last_run_log into a local ingest receipt and refresh archive records.
+    Reconcile(HandoffReconcileArgs),
+    /// Convert near-miss homegrown handoff notes into the Brigade template.
+    Migrate(HandoffMigrateArgs),
+    /// Plan or record local handoff ingestion receipts.
+    Receipt(HandoffReceiptArgs),
+    /// Manage local .brigade/handoff-sources.json coverage.
+    Sources(HandoffSourcesArgs),
     /// Unported `handoff` subcommands (explicit exit 3).
     #[command(external_subcommand)]
     Unported(Vec<OsString>),
@@ -250,6 +266,214 @@ pub struct HandoffIssuesArgs {
     pub category: Vec<String>,
 }
 
+#[derive(Debug, Args)]
+pub struct HandoffArchiveArgs {
+    /// Draft id, filename, path, or unique prefix.
+    pub draft_id: Option<String>,
+    /// Repo or workspace to update.
+    #[arg(short = 't', long, default_value = ".")]
+    pub target: PathBuf,
+    /// Archive all lint-valid pending drafts.
+    #[arg(long)]
+    pub all_reviewed: bool,
+    /// Review reason recorded in archive.jsonl.
+    #[arg(long)]
+    pub reason: Option<String>,
+    /// Override .brigade/handoff-sources.json.
+    #[arg(long)]
+    pub sources: Option<PathBuf>,
+    /// Print machine-readable JSON.
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct HandoffCloseoutArgs {
+    /// Draft id, filename, path, or unique prefix.
+    pub draft_id: Option<String>,
+    /// Repo or workspace to update.
+    #[arg(short = 't', long, default_value = ".")]
+    pub target: PathBuf,
+    /// Include all pending drafts (default when no draft id is passed).
+    #[arg(long)]
+    pub all: bool,
+    /// Closeout reason recorded in closeout.json.
+    #[arg(long)]
+    pub reason: Option<String>,
+    /// Mark closeout status as deferred instead of reviewed.
+    #[arg(long)]
+    pub defer: bool,
+    /// Override .brigade/handoff-sources.json.
+    #[arg(long)]
+    pub sources: Option<PathBuf>,
+    /// Print machine-readable JSON.
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct HandoffReconcileArgs {
+    /// Repo or workspace to update.
+    #[arg(short = 't', long, default_value = ".")]
+    pub target: PathBuf,
+    /// Override .brigade/handoff-sources.json.
+    #[arg(long)]
+    pub sources: Option<PathBuf>,
+    /// Print machine-readable JSON.
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct HandoffMigrateArgs {
+    /// Repo or workspace to inspect or migrate.
+    #[arg(short = 't', long, default_value = ".")]
+    pub target: PathBuf,
+    /// Restrict migration to a single inbox path or harness alias.
+    #[arg(long)]
+    pub inbox: Option<String>,
+    /// Rewrite convertible notes in place (backs up originals under migrated-originals/).
+    #[arg(long)]
+    pub apply: bool,
+    /// Print machine-readable JSON.
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum ReceiptStatus {
+    Ingested,
+    Skipped,
+    Failed,
+}
+
+impl ReceiptStatus {
+    fn as_str(self) -> &'static str {
+        match self {
+            ReceiptStatus::Ingested => "ingested",
+            ReceiptStatus::Skipped => "skipped",
+            ReceiptStatus::Failed => "failed",
+        }
+    }
+}
+
+#[derive(Debug, Args)]
+pub struct HandoffReceiptArgs {
+    #[command(subcommand)]
+    pub command: HandoffReceiptCommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum HandoffReceiptCommand {
+    /// Preview a local handoff ingestion receipt without writing it.
+    Plan(HandoffReceiptPlanArgs),
+    /// Write a local handoff ingestion receipt and refresh archive records.
+    Record(HandoffReceiptRecordArgs),
+    /// Unported `handoff receipt` subcommands (explicit exit 3).
+    #[command(external_subcommand)]
+    Unported(Vec<OsString>),
+}
+
+#[derive(Debug, Args)]
+pub struct HandoffReceiptPlanArgs {
+    /// Draft ids, filenames, paths, or unique prefixes.
+    pub draft_ids: Vec<String>,
+    /// Repo or workspace to inspect.
+    #[arg(short = 't', long, default_value = ".")]
+    pub target: PathBuf,
+    /// Select all lint-valid pending drafts.
+    #[arg(long)]
+    pub all_reviewed: bool,
+    /// Override .brigade/handoff-sources.json.
+    #[arg(long)]
+    pub sources: Option<PathBuf>,
+    /// Outcome status recorded for selected drafts.
+    #[arg(long, value_enum, default_value_t = ReceiptStatus::Ingested)]
+    pub status: ReceiptStatus,
+    /// Canonical owner label for the receipt.
+    #[arg(long, default_value = "external")]
+    pub owner: String,
+    /// Explicit receipt run id.
+    #[arg(long)]
+    pub run_id: Option<String>,
+    /// Safe summary line stored in the receipt.
+    #[arg(long)]
+    pub safe_summary: Option<String>,
+    /// Optional ingestor log path recorded in the receipt.
+    #[arg(long)]
+    pub log_path: Option<String>,
+    /// Print machine-readable JSON.
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct HandoffReceiptRecordArgs {
+    /// Draft ids, filenames, paths, or unique prefixes.
+    pub draft_ids: Vec<String>,
+    /// Repo or workspace to update.
+    #[arg(short = 't', long, default_value = ".")]
+    pub target: PathBuf,
+    /// Select all lint-valid pending drafts.
+    #[arg(long)]
+    pub all_reviewed: bool,
+    /// Override .brigade/handoff-sources.json.
+    #[arg(long)]
+    pub sources: Option<PathBuf>,
+    /// Outcome status recorded for selected drafts.
+    #[arg(long, value_enum, default_value_t = ReceiptStatus::Ingested)]
+    pub status: ReceiptStatus,
+    /// Canonical owner label for the receipt.
+    #[arg(long, default_value = "external")]
+    pub owner: String,
+    /// Explicit receipt run id.
+    #[arg(long)]
+    pub run_id: Option<String>,
+    /// Safe summary line stored in the receipt.
+    #[arg(long)]
+    pub safe_summary: Option<String>,
+    /// Optional ingestor log path recorded in the receipt.
+    #[arg(long)]
+    pub log_path: Option<String>,
+    /// Overwrite an existing receipt with the same run id.
+    #[arg(long)]
+    pub force: bool,
+    /// Print machine-readable JSON.
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct HandoffSourcesArgs {
+    #[command(subcommand)]
+    pub command: HandoffSourcesCommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum HandoffSourcesCommand {
+    /// Create or merge .brigade/handoff-sources.json.
+    Init(HandoffSourcesInitArgs),
+    /// Unported `handoff sources` subcommands (explicit exit 3).
+    #[command(external_subcommand)]
+    Unported(Vec<OsString>),
+}
+
+#[derive(Debug, Args)]
+pub struct HandoffSourcesInitArgs {
+    /// Repo or workspace to update.
+    #[arg(short = 't', long, default_value = ".")]
+    pub target: PathBuf,
+    /// Overwrite .brigade/handoff-sources.json instead of merging.
+    #[arg(long)]
+    pub force: bool,
+    /// Comma-separated or repeated harness ids to cover.
+    #[arg(long)]
+    pub harnesses: Vec<String>,
+    /// Print machine-readable JSON.
+    #[arg(long)]
+    pub json: bool,
+}
+
 pub fn dispatch(args: &HandoffArgs) -> CommandOutcome {
     match &args.command {
         HandoffCommand::List(a) => run_list(a),
@@ -260,6 +484,12 @@ pub fn dispatch(args: &HandoffArgs) -> CommandOutcome {
         HandoffCommand::RunShow(a) => run_run_show(a),
         HandoffCommand::Doctor(a) => run_doctor(a),
         HandoffCommand::Issues(a) => run_issues(a),
+        HandoffCommand::Archive(a) => run_archive(a),
+        HandoffCommand::Closeout(a) => run_closeout(a),
+        HandoffCommand::Reconcile(a) => run_reconcile(a),
+        HandoffCommand::Migrate(a) => run_migrate(a),
+        HandoffCommand::Receipt(a) => run_receipt(a),
+        HandoffCommand::Sources(a) => run_sources(a),
         HandoffCommand::Unported(rest) => not_ported_subcommand("handoff", rest),
     }
 }
@@ -606,6 +836,152 @@ fn run_run_show(args: &HandoffRunShowArgs) -> CommandOutcome {
         CommandOutcome::ok(detail.to_json_text())
     } else {
         CommandOutcome::ok(detail.to_text())
+    }
+}
+
+fn run_archive(args: &HandoffArchiveArgs) -> CommandOutcome {
+    let target = expand_user(&args.target);
+    let sources = args.sources.as_ref().map(|p| expand_user(p));
+    let report = match archive_drafts(&ArchiveRequest {
+        target: &target,
+        draft_id: args.draft_id.as_deref(),
+        all_reviewed: args.all_reviewed,
+        reason: args.reason.as_deref(),
+        sources: sources.as_deref(),
+    }) {
+        Ok(r) => r,
+        Err(err) => return emit_handoff_error(&err, args.json),
+    };
+    if args.json {
+        CommandOutcome::ok(report.to_json_text())
+    } else {
+        CommandOutcome::ok(report.to_text())
+    }
+}
+
+fn run_closeout(args: &HandoffCloseoutArgs) -> CommandOutcome {
+    let target = expand_user(&args.target);
+    let sources = args.sources.as_ref().map(|p| expand_user(p));
+    let report = match closeout_drafts(&CloseoutRequest {
+        target: &target,
+        draft_id: args.draft_id.as_deref(),
+        all_pending: args.all,
+        reason: args.reason.as_deref(),
+        defer: args.defer,
+        sources: sources.as_deref(),
+    }) {
+        Ok(r) => r,
+        Err(err) => return emit_handoff_error(&err, args.json),
+    };
+    if args.json {
+        CommandOutcome::ok(report.to_json_text())
+    } else {
+        CommandOutcome::ok(report.to_text())
+    }
+}
+
+fn run_reconcile(args: &HandoffReconcileArgs) -> CommandOutcome {
+    let target = expand_user(&args.target);
+    let sources = args.sources.as_ref().map(|p| expand_user(p));
+    let report = match reconcile_ingestor(&target, sources.as_deref()) {
+        Ok(r) => r,
+        Err(err) => return emit_handoff_error(&err, args.json),
+    };
+    if args.json {
+        CommandOutcome::ok(report.to_json_text())
+    } else {
+        CommandOutcome::ok(report.to_text())
+    }
+}
+
+fn run_migrate(args: &HandoffMigrateArgs) -> CommandOutcome {
+    let target = expand_user(&args.target);
+    let report = match migrate_handoffs(&target, args.inbox.as_deref(), args.apply) {
+        Ok(r) => r,
+        Err(err) => return emit_handoff_error(&err, args.json),
+    };
+    if args.json {
+        CommandOutcome::ok(report.to_json_text())
+    } else {
+        CommandOutcome::ok(report.to_text())
+    }
+}
+
+fn run_receipt(args: &HandoffReceiptArgs) -> CommandOutcome {
+    match &args.command {
+        HandoffReceiptCommand::Plan(a) => {
+            let target = expand_user(&a.target);
+            let sources = a.sources.as_ref().map(|p| expand_user(p));
+            let report = match receipt_plan(&ReceiptRequest {
+                target: &target,
+                draft_ids: &a.draft_ids,
+                all_reviewed: a.all_reviewed,
+                sources: sources.as_deref(),
+                status: a.status.as_str(),
+                owner: &a.owner,
+                run_id: a.run_id.as_deref(),
+                safe_summary: a.safe_summary.as_deref(),
+                log_path: a.log_path.as_deref(),
+                force: false,
+            }) {
+                Ok(r) => r,
+                Err(err) => return emit_handoff_error(&err, a.json),
+            };
+            if a.json {
+                CommandOutcome::ok(report.to_json_text())
+            } else {
+                CommandOutcome::ok(report.to_text())
+            }
+        }
+        HandoffReceiptCommand::Record(a) => {
+            let target = expand_user(&a.target);
+            let sources = a.sources.as_ref().map(|p| expand_user(p));
+            let report = match receipt_record(&ReceiptRequest {
+                target: &target,
+                draft_ids: &a.draft_ids,
+                all_reviewed: a.all_reviewed,
+                sources: sources.as_deref(),
+                status: a.status.as_str(),
+                owner: &a.owner,
+                run_id: a.run_id.as_deref(),
+                safe_summary: a.safe_summary.as_deref(),
+                log_path: a.log_path.as_deref(),
+                force: a.force,
+            }) {
+                Ok(r) => r,
+                Err(err) => return emit_handoff_error(&err, a.json),
+            };
+            if a.json {
+                CommandOutcome::ok(report.to_json_text())
+            } else {
+                CommandOutcome::ok(report.to_text())
+            }
+        }
+        HandoffReceiptCommand::Unported(rest) => not_ported_subcommand("handoff receipt", rest),
+    }
+}
+
+fn run_sources(args: &HandoffSourcesArgs) -> CommandOutcome {
+    match &args.command {
+        HandoffSourcesCommand::Init(a) => {
+            let target = expand_user(&a.target);
+            let harnesses = (!a.harnesses.is_empty()).then_some(a.harnesses.as_slice());
+            let report = match sources_init(&target, a.force, None, harnesses) {
+                Ok(r) => r,
+                Err(err) => return emit_handoff_error(&err, a.json),
+            };
+            let stdout = if a.json {
+                report.to_json_text()
+            } else {
+                report.to_text()
+            };
+            CommandOutcome {
+                exit_code: 0,
+                stdout: Some(stdout),
+                stderr: report.stderr_note,
+            }
+        }
+        HandoffSourcesCommand::Unported(rest) => not_ported_subcommand("handoff sources", rest),
     }
 }
 

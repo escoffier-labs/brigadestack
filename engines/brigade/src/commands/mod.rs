@@ -10,6 +10,7 @@ pub mod guard;
 pub mod handoff;
 pub(crate) mod handoff_guard;
 pub mod hub;
+pub mod ingest;
 pub mod memory;
 pub mod node;
 pub mod outcome;

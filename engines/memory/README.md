@@ -37,6 +37,9 @@ Python CLI is unchanged.
 | `handoff lint` | `handoff::lint_text`, `lint_file`, `lint_paths`, `lint_handoffs`, `pending_handoff_paths` | `handoff_cmd/linting.py`, `handoff_card_overlap.py` |
 | `handoff draft` | `handoff::build_draft` | `handoff_cmd/drafts.build_draft`, `handoff_publish.py` |
 | `handoff list`, `show` | `handoff::list_drafts`, `show_draft`, `find_draft` | `handoff_cmd/drafts.py` |
+| `handoff archive`, `closeout`, `migrate`, `reconcile`, `receipt {plan,record}`, `sources init` | `handoff::lifecycle::{archive_drafts,closeout_drafts,migrate_handoffs,reconcile_ingestor,receipt_plan,receipt_record,sources_init}` | `handoff_cmd/{drafts,receipts,migrate_ops,sources,issue_ops}.py` |
+| Signed handoff origins | `handoff::origin::{stamp_handoff,verify_handoff,unstamped_origin,stamp_review_draft,verify_review_draft,read_handoff}` | `handoff_origin.py`, `receipt_signing.py` |
+| `brigade ingest` | `handoff::ingest::run` | `ingest.py`, `ingest_content_policy.py`, `handoff_worktrees.py`, `handoff_quarantine.py`, `instruction_overflow.py` |
 | Ingest receipts | `handoff::ingest_receipts`, `handoff::list_ingest_runs`, `handoff::show_ingest_run` | `drafts._ingest_receipts`, `_normalize_ingest_receipt`, `receipts.runs`, `receipts.run_show` |
 | Source config | `handoff::queue::load_sources` | `handoff_cmd/sources.py` |
 
@@ -96,13 +99,21 @@ Recall caps the query at 256 characters and the result at 5 matches.
   in the local-only slice.
 - `handoff::collect_issues` covers source config, inbox coverage, pending lint,
   and missing/stale ingestor log issues; fine-grained per-line ingestor log
-  warning extraction and mutating `handoff sources init` remain unported.
-- `brigade-memory` itself stays free of regex-engine dependencies: the
+  warning extraction remains unported (`handoff sources init` is ported).
+- `brigade-memory` itself stays free of extra crate dependencies: the
   `--content-guard` egress leak scan option of `handoff lint` and the
   `--guard` option of `handoff draft` are wired in `engines/brigade` over
-  `brigade-guard` (PCRE2 JIT). Prompt-injection heuristics (`untrusted.py`)
-  live in `brigade-memory` and run on default `handoff lint`, on
-  `handoff lint --content-guard`, and on preference replacement checks.
+  `brigade-guard` (PCRE2 JIT). In `handoff::ingest` content-policy scanning,
+  `brigade-memory` loads `src/brigade/guard/memory-rules.json` (with NFKC and
+  fullwidth folding, lookaround-free `regex` equivalents for PCRE2-only rules,
+  Unicode Default_Ignorable/bidi detection with index-0 BOM and emoji-selector
+  exemptions, `untrusted::scan_untrusted`, and `max_card_bytes`); direct PCRE2
+  delegation to `brigade-guard` remains a crate-boundary residual to avoid
+  adding dependencies to `brigade-memory/Cargo.toml`.
+- Key owner UID verification in `handoff::origin` uses `/proc/self` on Linux
+  and a cached `id -u` fallback on other Unix platforms (fail-closed if
+  unavailable) to keep `origin.rs` free of `unsafe` blocks outside the
+  Kani-allowlisted `fsio.rs`/`search_log.rs`.
 
 ## Not ported
 
@@ -118,8 +129,8 @@ Recall caps the query at 256 characters and the result at 5 matches.
   fail-closed with `requires-current-evidence-review` in Rust; use `backfill`
   for git/mtime review-date derivation).
 - The MCP server and the hook installers.
-- `handoff ingest`, `closeout`, `archive`, `migrate`, `doctor`, `rescue`,
-  worktree sweeps and near-duplicate detection at ingest.
+- `handoff import-issues`, `handoff sync-issues`, `handoff draft --causal-parent`,
+  and `handoff rescue` remain `NotPorted` (exit 3).
 
 ## Tests
 

@@ -491,6 +491,12 @@ pub fn build_draft(request: &DraftRequest) -> Result<DraftPayload> {
             Error::Io(error)
         });
     }
+    let _ = super::origin::stamp_handoff(
+        &target,
+        &path,
+        text.as_bytes(),
+        &super::origin::draft_origin(),
+    );
     let lint = lint_file(
         &path,
         &mut LintContext {
