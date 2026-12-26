@@ -1506,10 +1506,31 @@ fn reinforce_card_metadata(owner: &Path, dest: &Path, evidence_rel: &str) -> std
     let mut updated = replace_frontmatter_field(&existing, "last_reviewed", &today);
     updated = replace_frontmatter_field(&updated, "reinforcements", &next_count);
     updated = replace_frontmatter_field(&updated, "last_reinforced", &today);
-    if !evidence_rel.is_empty() && frontmatter_scalar(&updated, "evidence").is_none() {
+    if !evidence_rel.is_empty() && !has_frontmatter_key(&updated, "evidence") {
         updated = replace_frontmatter_field(&updated, "evidence", evidence_rel);
     }
     fsio::write_text_atomic(dest, &updated)
+}
+
+fn has_frontmatter_key(text: &str, key: &str) -> bool {
+    let lines: Vec<&str> = text.lines().collect();
+    if lines.first().map(|l| l.trim()) != Some("---") {
+        return false;
+    }
+    for line in lines.iter().skip(1) {
+        if line.trim() == "---" {
+            break;
+        }
+        if let Some((k, _)) = line.split_once(':') {
+            if !line.starts_with(' ')
+                && !line.starts_with('\t')
+                && k.trim().eq_ignore_ascii_case(key)
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn frontmatter_scalar(text: &str, key: &str) -> Option<String> {
