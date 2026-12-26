@@ -336,9 +336,10 @@ fn seat_occupancy<R: SqlRead>(
     exclude_reservation_id: Option<&str>,
 ) -> RTResult<usize> {
     let mut used = 0usize;
+    let mut seen_executions: HashSet<(String, String, String)> = HashSet::new();
     let res_rows = match reader.query_rows(
-        "SELECT reservation_id, accepted, expires_at FROM fleet_reservations \
-         WHERE seat=? AND state != 'released'",
+        "SELECT reservation_id, decision_id, session_id, node_id, accepted, expires_at \
+         FROM fleet_reservations WHERE seat=? AND state != 'released'",
         &[SqlValue::Text(seat_name.to_string())],
     ) {
         Ok(r) => r,
@@ -352,11 +353,76 @@ fn seat_occupancy<R: SqlRead>(
         if exclude_reservation_id == Some(rid.as_str()) {
             continue;
         }
-        let accepted = sql_i64(&r[1]).unwrap_or(0) != 0;
-        let exp = sql_text(&r[2]).and_then(|s| policy::parse_iso_us(&s));
+        let accepted = sql_i64(&r[4]).unwrap_or(0) != 0;
+        let exp = sql_text(&r[5]).and_then(|s| policy::parse_iso_us(&s));
         if accepted || exp.is_some_and(|e| e > now_us) {
+            let dec = sql_text(&r[1]).unwrap_or_default();
+            let sid = sql_text(&r[2]).unwrap_or_default();
+            let nid = sql_text(&r[3]).unwrap_or_default();
+            if !dec.is_empty() && !sid.is_empty() && !nid.is_empty() {
+                seen_executions.insert((dec, sid, nid));
+            }
             used += 1;
         }
+    }
+    let now_epoch = now_us as f64 / 1_000_000.0;
+    let lease_rows = match reader.query_rows(
+        "SELECT owner_node, expires_at, released_at, provider, model, \
+         decision_id, session_id, consumer, context_hash FROM model_leases WHERE seat=?",
+        &[SqlValue::Text(seat_name.to_string())],
+    ) {
+        Ok(r) => r,
+        Err(rusqlite::Error::SqliteFailure(_, Some(ref msg))) if msg.contains("no such table") => {
+            Vec::new()
+        }
+        Err(e) => return Err(e.into()),
+    };
+    for r in lease_rows {
+        let released = match &r[2] {
+            SqlValue::Null => false,
+            SqlValue::Text(s) => !s.is_empty(),
+            SqlValue::Integer(i) => *i != 0,
+            SqlValue::Real(f) => *f != 0.0,
+            SqlValue::Blob(b) => !b.is_empty(),
+        };
+        if released {
+            continue;
+        }
+        let live = match &r[1] {
+            SqlValue::Real(f) => *f > now_epoch,
+            SqlValue::Integer(i) => (*i as f64) > now_epoch,
+            SqlValue::Text(s) => policy::parse_iso_us(s).is_some_and(|e| e > now_us),
+            _ => false,
+        };
+        if !live {
+            continue;
+        }
+        let nid = sql_text(&r[0]).unwrap_or_default();
+        let prov = sql_text(&r[3]).unwrap_or_default();
+        let model = sql_text(&r[4]).unwrap_or_default();
+        let dec = sql_text(&r[5]).unwrap_or_default();
+        let sid = sql_text(&r[6]).unwrap_or_default();
+        let cons = sql_text(&r[7]).unwrap_or_default();
+        let chash = sql_text(&r[8]).unwrap_or_default();
+        let exec = if !dec.is_empty() && !sid.is_empty() && !nid.is_empty() {
+            Some((dec, sid, nid))
+        } else {
+            None
+        };
+        let linked = exec.is_some()
+            && !prov.is_empty()
+            && !model.is_empty()
+            && !cons.is_empty()
+            && !chash.is_empty();
+        if let Some(ref key) = exec {
+            if linked && seen_executions.contains(key) {
+                continue;
+            }
+            if linked {
+                seen_executions.insert(key.clone());
+            }
+        }
+        used += 1;
     }
     Ok(used)
 }
