@@ -3,10 +3,40 @@ use super::ColdReply;
 use crate::{policy::parse_json, wire};
 use rusqlite::Connection;
 
-/// Serve `GET /master-roster` on a query-only connection in a single snapshot.
-/// Caller must already have been verified as an enrolled node (not admin) with
-/// a matching single `X-Brigade-Node-Id` header.
-pub fn handle_get(conn: &Connection, node_id: &str) -> ColdReply {
+/// Serve `GET /master-roster` on a query-only connection in a single SQLite
+/// `BEGIN` snapshot that re-verifies the node token is still active before
+/// reading the latest published roster (matching `fleet_hub_master_roster.read`).
+pub fn handle_get(conn: &Connection, node_id: &str, bearer_digest: Option<&str>) -> ColdReply {
+    let started_tx = conn.is_autocommit();
+    if started_tx && conn.execute_batch("BEGIN").is_err() {
+        return ColdReply::error(500, "master roster database error");
+    }
+    let reply = handle_get_in_tx(conn, node_id, bearer_digest);
+    if started_tx {
+        let _ = conn.execute_batch("ROLLBACK");
+    }
+    reply
+}
+
+fn handle_get_in_tx(conn: &Connection, node_id: &str, bearer_digest: Option<&str>) -> ColdReply {
+    if let Some(digest) = bearer_digest {
+        match conn.query_row(
+            "SELECT node_id FROM nodes WHERE token_sha256=?1 AND revoked_at IS NULL",
+            [digest],
+            |r| r.get::<_, String>(0),
+        ) {
+            Ok(active_node) if active_node == node_id => {}
+            Ok(_) => {
+                return ColdReply::error(403, "a matching enrolled node identity is required");
+            }
+            Err(rusqlite::Error::QueryReturnedNoRows) => {
+                return ColdReply::error(401, "unauthorized");
+            }
+            Err(_) => {
+                return ColdReply::error(500, "master roster database error");
+            }
+        }
+    }
     let mut stmt = match conn.prepare(
         "SELECT revision, document, digest, published_by, published_at \
          FROM fleet_master_roster_revisions ORDER BY revision DESC LIMIT 1",
@@ -76,7 +106,7 @@ mod tests {
             );",
         )
         .unwrap();
-        let miss = handle_get(&conn, "node-1");
+        let miss = handle_get(&conn, "node-1", None);
         assert_eq!(miss.status, 404);
         assert_eq!(miss.body, r#"{"error": "no master roster published"}"#);
 
@@ -85,11 +115,35 @@ mod tests {
             [],
         )
         .unwrap();
-        let ok = handle_get(&conn, "node-1");
+        let ok = handle_get(&conn, "node-1", None);
         assert_eq!(ok.status, 200);
         assert_eq!(
             ok.body,
             r#"{"revision": 2, "sha256": "sha256:abc", "published_by": "admin", "published_at": "2026-01-01T00:00:00Z", "node_id": "node-1", "document": {"seats": []}}"#
+        );
+
+        // Single-snapshot re-verification rejects revoked node tokens.
+        conn.execute_batch(
+            "CREATE TABLE nodes (
+                node_id TEXT PRIMARY KEY,
+                token_sha256 TEXT NOT NULL,
+                revoked_at TEXT
+            );
+            INSERT INTO nodes VALUES ('node-1', 'digest-active', NULL);
+            INSERT INTO nodes VALUES ('node-2', 'digest-revoked', '2026-01-01T00:00:00Z');",
+        )
+        .unwrap();
+        assert_eq!(
+            handle_get(&conn, "node-1", Some("digest-active")).status,
+            200
+        );
+        assert_eq!(
+            handle_get(&conn, "node-2", Some("digest-revoked")).status,
+            401
+        );
+        assert_eq!(
+            handle_get(&conn, "node-other", Some("digest-active")).status,
+            403
         );
     }
 }

@@ -237,7 +237,12 @@ pub fn handle_get_sessions(
 
     let mut sessions: Vec<(String, String)> = Vec::new();
     let mut has_more = false;
-    while let Ok(Some(row)) = rows.next() {
+    loop {
+        let row = match rows.next() {
+            Ok(Some(r)) => r,
+            Ok(None) => break,
+            Err(_) => return ColdReply::error(500, "hub database error"),
+        };
         if sessions.len() == 100 {
             has_more = true;
             break;

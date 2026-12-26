@@ -18,7 +18,12 @@ pub fn handle_get(conn: &Connection) -> ColdReply {
     };
     let mut identity_raw: Option<String> = None;
     let mut migration_raw: Option<String> = None;
-    while let Ok(Some(row)) = rows.next() {
+    loop {
+        let row = match rows.next() {
+            Ok(Some(r)) => r,
+            Ok(None) => break,
+            Err(_) => return ColdReply::error(500, "hub database error"),
+        };
         let key: String = match row.get(0) {
             Ok(v) => v,
             Err(_) => return ColdReply::error(500, "hub database error"),

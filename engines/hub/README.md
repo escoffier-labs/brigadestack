@@ -205,8 +205,9 @@ for ported API-only cold routes (`GET /audit`, `GET /mesh/identity`,
 `GET /preference`, `PUT /preference`, `GET /master-roster`,
 `GET /cloud?view=capabilities`, `GET /dashboard/sessions`,
 `POST /dashboard/enrollment`, `POST /dashboard/sessions`, and
-`POST /findings`); unported cold routes (including webhook/event delivery and
-`/events` / `/runs`) continue to proxy to the Python upstream. `browser`
+`POST /findings`); unported cold routes (including webhook delivery, `/runs`,
+and `POST /messages` `events_*` actions) continue to proxy to the Python
+upstream. `browser`
 accepts `proxy` only and defaults to it. `health` is the only family
 that has a shadow read audit, so `shadow` is refused for the rest. Selecting an
 unavailable native or shadow handler refuses startup. Long-poll requests

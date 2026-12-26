@@ -308,7 +308,7 @@ fn read_secret_key_file(path: &Path) -> Result<[u8; 32], FindingError> {
 
 #[cfg(unix)]
 fn load_or_create_key(tx: &dyn WriteTx) -> Result<[u8; 32], FindingError> {
-    use std::io::{Read, Write};
+    use std::io::Read;
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 
     if let Ok(explicit) = std::env::var(KEY_FILE_ENV) {
@@ -330,7 +330,46 @@ fn load_or_create_key(tx: &dyn WriteTx) -> Result<[u8; 32], FindingError> {
         }
     };
     let path = PathBuf::from(format!("{db_path}.findings-key"));
-    if !path.exists() {
+    let parent = path
+        .parent()
+        .ok_or_else(|| FindingError::new("unsafe findings key file", "finding_unavailable", 503))?;
+    let key_name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .and_then(|s| std::ffi::CString::new(s).ok())
+        .ok_or_else(|| FindingError::new("unsafe findings key file", "finding_unavailable", 503))?;
+    let pending_name = std::ffi::CString::new(format!("{}.tmp", key_name.to_string_lossy()))
+        .map_err(|_| FindingError::new("unsafe findings key file", "finding_unavailable", 503))?;
+
+    let dir = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(parent)
+        .map_err(|_| FindingError::new("unsafe findings key file", "finding_unavailable", 503))?;
+    let dirfd = std::os::unix::io::AsRawFd::as_raw_fd(&dir);
+
+    let key_exists = |dfd: libc::c_int, name: &std::ffi::CStr| -> Result<bool, FindingError> {
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: dirfd is an open directory fd, name is NUL-terminated, st is valid.
+        let rc = unsafe { libc::fstatat(dfd, name.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) };
+        if rc == 0 {
+            Ok(true)
+        } else {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::ENOENT) {
+                Ok(false)
+            } else {
+                Err(FindingError::new(
+                    "unsafe findings key file",
+                    "finding_unavailable",
+                    503,
+                ))
+            }
+        }
+    };
+
+    let mut exists = key_exists(dirfd, &key_name)?;
+    if !exists {
         let has_rows = tx
             .query("SELECT 1 FROM fleet_findings LIMIT 1", &[])
             .map_err(|_| FindingError::new("findings unavailable", "finding_unavailable", 503))?;
@@ -342,39 +381,54 @@ fn load_or_create_key(tx: &dyn WriteTx) -> Result<[u8; 32], FindingError> {
             ));
         }
     }
-    let pending = PathBuf::from(format!("{db_path}.findings-key.tmp"));
-    let parent = path
-        .parent()
-        .ok_or_else(|| FindingError::new("unsafe findings key file", "finding_unavailable", 503))?;
-    if pending.exists() || pending.is_symlink() {
-        let _ = std::fs::remove_file(&pending);
+    // SAFETY: dirfd is open and pending_name is NUL-terminated; ENOENT is harmless.
+    unsafe {
+        libc::unlinkat(dirfd, pending_name.as_ptr(), 0);
     }
-    if !path.exists() {
+    if !exists {
         let mut raw = [0u8; 32];
         platform::random_bytes(&mut raw)
             .map_err(|_| FindingError::new("findings unavailable", "finding_unavailable", 503))?;
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(&pending)
-            .map_err(|_| {
-                FindingError::new("unsafe findings key file", "finding_unavailable", 503)
-            })?;
-        let write_res = file.write_all(&raw).and_then(|()| file.sync_all());
+        // SAFETY: dirfd is open, pending_name is NUL-terminated; O_CREAT passes mode 0o600.
+        let pfd = unsafe {
+            libc::openat(
+                dirfd,
+                pending_name.as_ptr(),
+                libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                0o600 as libc::c_uint,
+            )
+        };
+        if pfd < 0 {
+            return Err(FindingError::new(
+                "unsafe findings key file",
+                "finding_unavailable",
+                503,
+            ));
+        }
+        // SAFETY: pfd is a freshly opened valid file descriptor.
+        let mut file = unsafe { std::os::unix::io::FromRawFd::from_raw_fd(pfd) };
+        let write_res = std::io::Write::write_all(&mut file, &raw)
+            .and_then(|()| std::fs::File::sync_all(&file));
         drop(file);
         if write_res.is_err() {
-            let _ = std::fs::remove_file(&pending);
+            unsafe {
+                libc::unlinkat(dirfd, pending_name.as_ptr(), 0);
+            }
             return Err(FindingError::new(
                 "findings unavailable",
                 "finding_unavailable",
                 503,
             ));
         }
-        if let Err(e) = std::fs::hard_link(&pending, &path) {
-            if e.kind() != std::io::ErrorKind::AlreadyExists {
-                let _ = std::fs::remove_file(&pending);
+        // SAFETY: dirfd is open and both names are NUL-terminated.
+        let link_rc =
+            unsafe { libc::linkat(dirfd, pending_name.as_ptr(), dirfd, key_name.as_ptr(), 0) };
+        if link_rc != 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() != Some(libc::EEXIST) {
+                unsafe {
+                    libc::unlinkat(dirfd, pending_name.as_ptr(), 0);
+                }
                 return Err(FindingError::new(
                     "unsafe findings key file",
                     "finding_unavailable",
@@ -382,21 +436,32 @@ fn load_or_create_key(tx: &dyn WriteTx) -> Result<[u8; 32], FindingError> {
                 ));
             }
         }
-        let _ = std::fs::remove_file(&pending);
+        unsafe {
+            libc::unlinkat(dirfd, pending_name.as_ptr(), 0);
+        }
+        exists = true;
     }
-    let dir = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
-        .open(parent)
-        .map_err(|_| FindingError::new("findings unavailable", "finding_unavailable", 503))?;
+    let _ = exists;
     dir.sync_all()
         .map_err(|_| FindingError::new("findings unavailable", "finding_unavailable", 503))?;
 
-    let mut file = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(&path)
-        .map_err(|_| FindingError::new("unsafe findings key file", "finding_unavailable", 503))?;
+    // SAFETY: dirfd is open and key_name is NUL-terminated.
+    let kfd = unsafe {
+        libc::openat(
+            dirfd,
+            key_name.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if kfd < 0 {
+        return Err(FindingError::new(
+            "unsafe findings key file",
+            "finding_unavailable",
+            503,
+        ));
+    }
+    // SAFETY: kfd is a freshly opened valid file descriptor.
+    let mut file: std::fs::File = unsafe { std::os::unix::io::FromRawFd::from_raw_fd(kfd) };
     let meta = file
         .metadata()
         .map_err(|_| FindingError::new("unsafe findings key file", "finding_unavailable", 503))?;
@@ -470,18 +535,35 @@ fn owner_for(
     tx: &dyn WriteTx,
     kind: &str,
 ) -> Result<(Option<String>, BTreeSet<String>), FindingError> {
-    let rows = tx
+    let meta_rows = tx
         .query(
-            "SELECT document FROM fleet_policy_revisions ORDER BY revision DESC LIMIT 1",
+            "SELECT current_revision FROM fleet_policy_meta WHERE singleton=1",
             &[],
         )
         .map_err(|_| FindingError::new("findings unavailable", "finding_unavailable", 503))?;
+    let current_rev = match meta_rows.first().and_then(|r| r.first()) {
+        Some(Value::Integer(rev)) => Some(*rev),
+        _ => None,
+    };
+    let rows = match current_rev {
+        Some(rev) => tx
+            .query(
+                "SELECT document FROM fleet_policy_revisions WHERE revision=?1",
+                &[Value::Integer(rev)],
+            )
+            .map_err(|_| FindingError::new("findings unavailable", "finding_unavailable", 503))?,
+        None => tx
+            .query(
+                "SELECT document FROM fleet_policy_revisions ORDER BY revision DESC LIMIT 1",
+                &[],
+            )
+            .map_err(|_| FindingError::new("findings unavailable", "finding_unavailable", 503))?,
+    };
     let Some(Value::Text(doc_str)) = rows.first().and_then(|r| r.first()) else {
         return Ok((None, BTreeSet::new()));
     };
-    let Ok(doc) = parse_json(doc_str) else {
-        return Ok((None, BTreeSet::new()));
-    };
+    let doc = parse_json(doc_str)
+        .map_err(|_| FindingError::new("findings unavailable", "finding_unavailable", 503))?;
     let Some(owners) = doc.get("owners").and_then(PyValue::as_object) else {
         return Ok((None, BTreeSet::new()));
     };
@@ -627,23 +709,39 @@ pub fn authenticate_lookup(
     if ct_eq(digest.as_bytes(), admin_digest.as_bytes()) {
         return Ok((true, "admin".into(), Some(digest)));
     }
-    let node: Option<String> = conn
-        .query_row(
-            "SELECT node_id FROM nodes WHERE token_sha256=?1 AND revoked_at IS NULL",
-            [&digest],
-            |r| r.get(0),
-        )
-        .ok();
+    let node: Option<String> = match conn.query_row(
+        "SELECT node_id FROM nodes WHERE token_sha256=?1 AND revoked_at IS NULL",
+        [&digest],
+        |r| r.get(0),
+    ) {
+        Ok(n) => Some(n),
+        Err(rusqlite::Error::QueryReturnedNoRows) => None,
+        Err(_) => {
+            return Err(FindingError::new(
+                "findings unavailable",
+                "finding_unavailable",
+                503,
+            ));
+        }
+    };
     if let Some(n) = node {
         return Ok((false, n, Some(digest)));
     }
-    let principal: Option<String> = conn
-        .query_row(
-            "SELECT principal_id FROM fleet_message_principals WHERE token_hash=?1 AND revoked_at IS NULL",
-            [&digest],
-            |r| r.get(0),
-        )
-        .ok();
+    let principal: Option<String> = match conn.query_row(
+        "SELECT principal_id FROM fleet_message_principals WHERE token_hash=?1 AND revoked_at IS NULL",
+        [&digest],
+        |r| r.get(0),
+    ) {
+        Ok(p) => Some(p),
+        Err(rusqlite::Error::QueryReturnedNoRows) => None,
+        Err(_) => {
+            return Err(FindingError::new(
+                "findings unavailable",
+                "finding_unavailable",
+                503,
+            ));
+        }
+    };
     let Some(principal) = principal else {
         return Err(FindingError::new(
             "unauthorized",
@@ -651,14 +749,22 @@ pub fn authenticate_lookup(
             401,
         ));
     };
-    let granted: Option<i64> = conn
-        .query_row(
-            "SELECT 1 FROM fleet_finding_grants g JOIN fleet_message_principals p USING(principal_id) \
-             WHERE g.principal_id=?1 AND g.enrollment_epoch=p.authorization_enrollment_epoch",
-            [&principal],
-            |r| r.get(0),
-        )
-        .ok();
+    let granted: Option<i64> = match conn.query_row(
+        "SELECT 1 FROM fleet_finding_grants g JOIN fleet_message_principals p USING(principal_id) \
+         WHERE g.principal_id=?1 AND g.enrollment_epoch=p.authorization_enrollment_epoch",
+        [&principal],
+        |r| r.get(0),
+    ) {
+        Ok(v) => Some(v),
+        Err(rusqlite::Error::QueryReturnedNoRows) => None,
+        Err(_) => {
+            return Err(FindingError::new(
+                "findings unavailable",
+                "finding_unavailable",
+                503,
+            ));
+        }
+    };
     if granted.is_none() {
         return Err(FindingError::new(
             "findings grant required",
@@ -1047,5 +1153,15 @@ mod tests {
             last_get(&dup, "action").and_then(PyValue::as_str),
             Some("resolve")
         );
+    }
+
+    #[test]
+    fn authenticate_lookup_maps_db_error_to_503() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        // Missing `nodes` table triggers a SQLite error rather than QueryReturnedNoRows.
+        let err = authenticate_lookup(&conn, Some("some-node-token"), "admin-secret").unwrap_err();
+        assert_eq!(err.status, 503);
+        assert_eq!(err.code, "finding_unavailable");
+        assert_eq!(err.message, "findings unavailable");
     }
 }

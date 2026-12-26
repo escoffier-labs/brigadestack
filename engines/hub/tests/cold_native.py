@@ -80,7 +80,38 @@ def send(
         conn.close()
 
 
-def seed_db(path: Path, *, with_identity: bool = True, with_roster: bool = True) -> dict:
+def send_raw(hub, raw_request: bytes) -> tuple[int, dict[str, str], bytes]:
+    import socket
+
+    parsed = urlsplit(hub.url)
+    with socket.create_connection((parsed.hostname, parsed.port), timeout=15) as sock:
+        sock.sendall(raw_request)
+        chunks = []
+        while True:
+            data = sock.recv(65536)
+            if not data:
+                break
+            chunks.append(data)
+    raw = b"".join(chunks)
+    head, _, body = raw.partition(b"\r\n\r\n")
+    lines = head.split(b"\r\n")
+    status = int(lines[0].split()[1])
+    headers: dict[str, str] = {}
+    for line in lines[1:]:
+        k, _, v = line.partition(b":")
+        headers[k.decode("latin1").strip().lower()] = v.decode("latin1").strip()
+    return status, headers, body
+
+
+def seed_db(
+    path: Path,
+    *,
+    with_identity: bool = True,
+    with_migration: bool = True,
+    with_roster: bool = True,
+    policy_activated: bool = False,
+    extra_sessions: int = 0,
+) -> dict:
     conn = fleet_hub.init_db(path)
     try:
         tokens: dict[str, str] = {}
@@ -119,20 +150,29 @@ def seed_db(path: Path, *, with_identity: bool = True, with_roster: bool = True)
         # Mesh identity
         if with_identity:
             fleet_hub_identity.ensure_schema(conn)
-            conn.execute(
-                "INSERT OR REPLACE INTO hub_meta (key, value) VALUES ('hub_id', 'h_testidentity1234567890')"
+            id_doc = json.dumps(
+                {
+                    "schema": "brigade.mesh_identity.v1",
+                    "hub_id": "h_testidentity1234567890",
+                    "created_at": iso(5),
+                }
             )
             conn.execute(
-                "INSERT OR REPLACE INTO hub_meta (key, value) VALUES ('hub_id_created_at', ?)",
-                (iso(5),),
+                "INSERT OR REPLACE INTO hub_meta (key, value) VALUES ('identity', ?)",
+                (id_doc,),
             )
-            conn.execute(
-                "INSERT OR REPLACE INTO hub_meta (key, value) VALUES ('hub_id_migrated_from', 'h_oldidentity12345678901')"
-            )
-            conn.execute(
-                "INSERT OR REPLACE INTO hub_meta (key, value) VALUES ('hub_id_migrated_at', ?)",
-                (iso(6),),
-            )
+            if with_migration:
+                mig_doc = json.dumps(
+                    {
+                        "schema": "brigade.mesh_migration.v1",
+                        "from_hub_id": "h_oldidentity12345678901",
+                        "migrated_at": iso(6),
+                    }
+                )
+                conn.execute(
+                    "INSERT OR REPLACE INTO hub_meta (key, value) VALUES ('migration', ?)",
+                    (mig_doc,),
+                )
 
         # Master roster
         if with_roster:
@@ -159,21 +199,62 @@ def seed_db(path: Path, *, with_identity: bool = True, with_roster: bool = True)
             "VALUES ('ds_00000000000000000000000000000002', ?, 'phone', 'read-only', ?, ?, ?)",
             ("b" * 64, float(START + 2), float(START + 86400), float(START + 3)),
         )
+        for idx in range(extra_sessions):
+            sid = f"ds_{idx + 10:032x}"
+            dig = hashlib.sha256(sid.encode()).hexdigest()
+            conn.execute(
+                "INSERT INTO dashboard_sessions "
+                "(session_id, credential_digest, label, scope, created_at, expires_at, revoked_at) "
+                "VALUES (?, ?, ?, 'read-only', ?, ?, NULL)",
+                (sid, dig, f"dev-{idx}", float(START + 10 + idx), float(START + 86400)),
+            )
 
         # Seed a policy revision granting agent:scout ownership of pull-request findings
-        policy_doc = json.dumps(
-            {
-                "schema": "brigade.fleet_policy.v1",
-                "owners": {
-                    "pr-triage": {
-                        "match": {
-                            "findings": ["pull-request"],
-                            "principals": ["agent:scout"],
+        if policy_activated:
+            policy_doc = json.dumps(
+                {
+                    "schema": "brigade.fleet_policy.v1",
+                    "seats": {
+                        "claude-opus": {
+                            "provider": "anthropic",
+                            "model": "claude-opus-4",
+                            "enabled": True,
+                        },
+                        "claude-sonnet": {
+                            "provider": "anthropic",
+                            "model": "claude-sonnet-4",
+                            "enabled": True,
+                        },
+                    },
+                    "defaults": {
+                        "roles": {
+                            "impl": "claude-opus",
+                            "chef": "claude-sonnet",
                         }
-                    }
-                },
-            }
-        )
+                    },
+                }
+            )
+        else:
+            policy_doc = json.dumps(
+                {
+                    "schema": "brigade.fleet_policy.v1",
+                    "defaults": {
+                        "roles": {
+                            "impl": "claude-opus",
+                            "chef": "claude-sonnet",
+                        }
+                    },
+                    "owners": {
+                        "pr-triage": {
+                            "label": "PR triage",
+                            "match": {
+                                "findings": ["pull-request"],
+                                "principals": ["agent:scout"],
+                            },
+                        }
+                    },
+                }
+            )
         policy_digest = "sha256:" + hashlib.sha256(policy_doc.encode("ascii")).hexdigest()
         conn.execute(
             "INSERT OR REPLACE INTO fleet_policy_revisions "
@@ -185,6 +266,17 @@ def seed_db(path: Path, *, with_identity: bool = True, with_roster: bool = True)
             "UPDATE fleet_policy_meta SET current_revision=2, updated_at=? WHERE singleton=1",
             (iso(2),),
         )
+        if policy_activated:
+            from brigade import fleet_policy_migration
+
+            fleet_policy_migration.ensure_schema(conn)
+            conn.execute(
+                "INSERT OR REPLACE INTO fleet_policy_migration "
+                "(singleton, activated, activated_at, activated_by, reason, "
+                "preview_digest, policy_revision, roster_revision) "
+                "VALUES (1, 1, ?, 'admin', 'parity test', 'sha256:00', 2, 1)",
+                (iso(3),),
+            )
 
         # Fixed findings key file beside DB so HMACs match byte-for-byte between proxy and native
         key_path = path.parent / f"{path.name}.findings-key"
@@ -205,9 +297,24 @@ class ColdNativeParityTest(unittest.TestCase):
         self.clock = self.tmp / "clock"
         self.clock.write_text(f"{START + 100}\n", encoding="utf-8")
 
-    def launch_pair(self, *, with_identity: bool = True, with_roster: bool = True):
+    def launch_pair(
+        self,
+        *,
+        with_identity: bool = True,
+        with_migration: bool = True,
+        with_roster: bool = True,
+        policy_activated: bool = False,
+        extra_sessions: int = 0,
+    ):
         seed_path = self.tmp / "seed.db"
-        tokens = seed_db(seed_path, with_identity=with_identity, with_roster=with_roster)
+        tokens = seed_db(
+            seed_path,
+            with_identity=with_identity,
+            with_migration=with_migration,
+            with_roster=with_roster,
+            policy_activated=policy_activated,
+            extra_sessions=extra_sessions,
+        )
         seed_key = seed_path.parent / f"{seed_path.name}.findings-key"
         hubs = []
         for label, native in (("proxy", False), ("native", True)):
@@ -293,12 +400,16 @@ class ColdNativeParityTest(unittest.TestCase):
             "/audit?after_id=-1",
             "/audit?after_id=abc",
             "/audit?limit=1&limit=2",
+            "/audit?after_id=999999999999999999999999999999",
+            "/audit?limit=999999999999999999999999999999",
         ):
             self.compare(proxy, native, tokens, "GET", q, "admin")
 
-        # GET /mesh/identity public
+        # GET /mesh/identity public (with migration) -> 200 parity
         for who in ("none", "node-a", "admin"):
-            self.compare(proxy, native, tokens, "GET", "/mesh/identity", who)
+            r_id, _ = self.compare(proxy, native, tokens, "GET", "/mesh/identity", who)
+            self.assertEqual(r_id.status, 200, r_id.body)
+            self.assertIn("migration", json.loads(r_id.body))
 
         # GET /master-roster auth + header validation
         self.compare(proxy, native, tokens, "GET", "/master-roster", "none")
@@ -324,9 +435,39 @@ class ColdNativeParityTest(unittest.TestCase):
         )
         self.assertEqual(r_proxy.status, 200)
 
+        # Duplicate and non-UTF-8 X-Brigade-Node-Id headers -> 403 parity
+        for raw_hdrs in (
+            f"Authorization: Bearer {tokens['node-a']}\r\n"
+            "X-Brigade-Node-Id: node-a\r\n"
+            "X-Brigade-Node-Id: node-a\r\n".encode(),
+            f"Authorization: Bearer {tokens['node-a']}\r\n"
+            "X-Brigade-Node-Id: node-a\r\n".encode()
+            + b"X-Brigade-Node-Id: \xff\xfe\r\n",
+        ):
+            resps = [
+                send_raw(
+                    hub,
+                    b"GET /master-roster HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                    + raw_hdrs
+                    + b"Connection: close\r\n\r\n",
+                )
+                for hub in (proxy, native)
+            ]
+            self.assertEqual(resps[0][0], 403, resps)
+            self.assertEqual(resps[0][0], resps[1][0], resps)
+            self.assertEqual(resps[0][2], resps[1][2], resps)
+
         # GET /cloud?view=capabilities
         for who in ("none", "bogus", "node-a", "admin"):
             self.compare(proxy, native, tokens, "GET", "/cloud?view=capabilities", who)
+
+    def test_identity_without_migration_parity(self):
+        proxy, native, tokens = self.launch_pair(with_identity=True, with_migration=False)
+        r_id, _ = self.compare(proxy, native, tokens, "GET", "/mesh/identity", "none")
+        self.assertEqual(r_id.status, 200, r_id.body)
+        parsed = json.loads(r_id.body)
+        self.assertEqual(parsed["hub_id"], "h_testidentity1234567890")
+        self.assertNotIn("migration", parsed)
 
     def test_missing_identity_and_empty_roster_parity(self):
         proxy, native, tokens = self.launch_pair(with_identity=False, with_roster=False)
@@ -353,8 +494,9 @@ class ColdNativeParityTest(unittest.TestCase):
         self.compare(proxy, native, tokens, "PUT", "/preference", "none", body=valid)
         self.compare(proxy, native, tokens, "PUT", "/preference", "node-a", body=valid)
 
-        # Malformed / secret-bearing PUTs
+        # Malformed / empty / secret-bearing PUTs
         for bad in (
+            b"",
             b"not-json",
             b"null",
             b"[]",
@@ -369,6 +511,16 @@ class ColdNativeParityTest(unittest.TestCase):
         r_put, _ = self.compare(proxy, native, tokens, "PUT", "/preference", "admin", body=valid)
         self.assertEqual(r_put.status, 200)
         self.compare(proxy, native, tokens, "GET", "/preference", "node-a")
+
+    def test_preference_after_policy_migration_parity(self):
+        proxy, native, tokens = self.launch_pair(policy_activated=True)
+        r_get, _ = self.compare(proxy, native, tokens, "GET", "/preference", "node-a")
+        self.assertEqual(r_get.status, 200)
+        self.assertEqual(json.loads(r_get.body)["preference"]["impl"], "claude-opus")
+        self.assertEqual(json.loads(r_get.body)["preference"]["chef"], "claude-sonnet")
+        valid = json.dumps({"impl": "claude-opus"}).encode()
+        r_put, _ = self.compare(proxy, native, tokens, "PUT", "/preference", "admin", body=valid)
+        self.assertEqual(r_put.status, 400)
 
     def test_dashboard_sessions_and_enrollment_parity(self):
         proxy, native, tokens = self.launch_pair()
@@ -431,6 +583,46 @@ class ColdNativeParityTest(unittest.TestCase):
         r_miss, _ = self.compare(proxy, native, tokens, "POST", "/dashboard/sessions", "admin", body=missing_body)
         self.assertEqual(r_miss.status, 404)
 
+        # Raw framing refusals on dashboard POST (Transfer-Encoding, >i64::MAX Content-Length)
+        # Native cold=native enforces Python's dashboard plain-text refusal + CSP/Vary headers.
+        for hdr_block, expected_status in (
+            (b"Content-Type: application/json\r\nTransfer-Encoding: chunked\r\n", 400),
+            (b"Content-Type: application/json\r\nContent-Length: 10000000000000000000\r\n", 413),
+        ):
+            status, headers, body = send_raw(
+                native,
+                b"POST /dashboard/enrollment HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                + f"Authorization: Bearer {native.admin_token}\r\n".encode()
+                + hdr_block
+                + b"Connection: close\r\n\r\n{}",
+            )
+            self.assertEqual(status, expected_status, (status, headers, body))
+            self.assertIn(b"Dashboard request refused.\n", body)
+            self.assertIn("content-security-policy", headers)
+            self.assertEqual(headers.get("vary"), "Cookie")
+        # Conflicting duplicate Content-Length is rejected with 400 on both.
+        dup_status, _, _ = send_raw(
+            native,
+            b"POST /dashboard/enrollment HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+            + f"Authorization: Bearer {native.admin_token}\r\n".encode()
+            + b"Content-Type: application/json\r\nContent-Length: 2\r\nContent-Length: 3\r\n"
+            + b"Connection: close\r\n\r\n{}",
+        )
+        self.assertEqual(dup_status, 400)
+
+    def test_dashboard_sessions_pagination_over_100_parity(self):
+        proxy, native, tokens = self.launch_pair(extra_sessions=105)
+        r1, _ = self.compare(proxy, native, tokens, "GET", "/dashboard/sessions", "admin")
+        self.assertEqual(r1.status, 200)
+        p1 = json.loads(r1.body)
+        self.assertEqual(len(p1["sessions"]), 100)
+        self.assertIsNotNone(p1["next_after"])
+        r2, _ = self.compare(
+            proxy, native, tokens, "GET", f"/dashboard/sessions?after={p1['next_after']}", "admin"
+        )
+        self.assertEqual(r2.status, 200)
+        self.assertIsNone(json.loads(r2.body)["next_after"])
+
     def test_findings_auth_validation_and_lifecycle_parity(self):
         proxy, native, tokens = self.launch_pair()
         obs = json.dumps(
@@ -446,8 +638,10 @@ class ColdNativeParityTest(unittest.TestCase):
         for who in ("none", "bogus", "revoked", "agent:ungranted"):
             self.compare(proxy, native, tokens, "POST", "/findings", who, body=obs)
 
-        # Oversized & malformed
+        # Oversized, empty, null & malformed
         self.compare(proxy, native, tokens, "POST", "/findings", "admin", body=b" " * 16385)
+        self.compare(proxy, native, tokens, "POST", "/findings", "admin", body=b"")
+        self.compare(proxy, native, tokens, "POST", "/findings", "admin", body=b"null")
         self.compare(proxy, native, tokens, "POST", "/findings", "admin", body=b"not-json")
         self.compare(
             proxy,
@@ -477,12 +671,88 @@ class ColdNativeParityTest(unittest.TestCase):
         self.assertEqual(jp["state"], "open")
         self.assertEqual(jn["state"], "open")
         self.assertEqual(jp["first_seen"], jn["first_seen"])
+        import hmac
+
+        report_hmac_key = hmac.new(bytes(range(32)), b"brigade.findings.report.v1", hashlib.sha256).digest()
+
+        def expected_report_key(finding_id: str) -> str:
+            return hmac.new(report_hmac_key, f"report:{finding_id}".encode("utf-8"), hashlib.sha256).hexdigest()
+
         self.assertEqual(jp["owner"], "pr-triage")
         self.assertEqual(jn["owner"], "pr-triage")
+        self.assertEqual(jp["reservation_expires_at"], jn["reservation_expires_at"])
         self.assertIsNotNone(jp["reservation"])
         self.assertIsNotNone(jn["reservation"])
         self.assertEqual(list(jp["reservation"].keys()), list(jn["reservation"].keys()))
         self.assertEqual(jp["reservation"]["generation"], jn["reservation"]["generation"])
+        self.assertEqual(jp["reservation"]["expires_at"], jn["reservation"]["expires_at"])
+        self.assertEqual(jp["reservation"]["report_key"], expected_report_key(jp["finding_id"]))
+        self.assertEqual(jn["reservation"]["report_key"], expected_report_key(jn["finding_id"]))
+
+        # 409 conflicts: wrong generation on reported + non-holder resolve while live reservation held
+        for hub, j in ((proxy, jp), (native, jn)):
+            bad_rep = json.dumps(
+                {
+                    "action": "reported",
+                    "finding_id": j["finding_id"],
+                    "reservation_id": j["reservation"]["reservation_id"],
+                    "generation": j["reservation"]["generation"] + 99,
+                    "report_ref": "https://github.com/org/repo/pull/42",
+                }
+            ).encode()
+            r_bad_rep = send(hub, "POST", "/findings", token=tokens["agent:scout"], body=bad_rep)
+            self.assertEqual(r_bad_rep.status, 409, r_bad_rep.body)
+
+            live_res = json.dumps({"action": "resolve", "finding_id": j["finding_id"]}).encode()
+            # Non-admin non-holder resolving while agent:scout holds a live reservation -> 409 finding_reserved
+            r_live = send(hub, "POST", "/findings", token=tokens["node-a"], body=live_res)
+            self.assertEqual(r_live.status, 409, r_live.body)
+
+        # Node caller auth + job URL canonicalization + email kind parity
+        job_obs = json.dumps(
+            {
+                "action": "observe",
+                "kind": "job",
+                "key": "http://Example.COM:80/jobs/42/?utm_source=x&b=2&a=1#frag",
+            }
+        ).encode()
+        rp_job = send(proxy, "POST", "/findings", token=tokens["node-a"], body=job_obs)
+        rn_job = send(native, "POST", "/findings", token=tokens["node-a"], body=job_obs)
+        self.assertEqual(rp_job.status, 200, (rp_job.body, rn_job.body))
+        self.assertEqual(rn_job.status, 200, (rp_job.body, rn_job.body))
+        jp_job, jn_job = json.loads(rp_job.body), json.loads(rn_job.body)
+        self.assertEqual(list(jp_job.keys()), list(jn_job.keys()))
+        self.assertEqual(jp_job["state"], jn_job["state"])
+        self.assertEqual(jp_job["owner"], jn_job["owner"])
+        self.assertEqual(jp_job["reservation"], jn_job["reservation"])
+        # Re-observing the canonicalized URL returns the same finding_id on both hubs
+        job_obs_canon = json.dumps(
+            {
+                "action": "observe",
+                "kind": "job",
+                "key": "https://example.com/jobs/42?a=1&b=2",
+            }
+        ).encode()
+        rp_job2 = send(proxy, "POST", "/findings", token=tokens["node-a"], body=job_obs_canon)
+        rn_job2 = send(native, "POST", "/findings", token=tokens["node-a"], body=job_obs_canon)
+        self.assertEqual(json.loads(rp_job2.body)["finding_id"], jp_job["finding_id"])
+        self.assertEqual(json.loads(rn_job2.body)["finding_id"], jn_job["finding_id"])
+
+        email_obs = json.dumps(
+            {
+                "action": "observe",
+                "kind": "email",
+                "key": "msg-abc-123@example.com",
+            }
+        ).encode()
+        rp_em = send(proxy, "POST", "/findings", token=tokens["node-a"], body=email_obs)
+        rn_em = send(native, "POST", "/findings", token=tokens["node-a"], body=email_obs)
+        self.assertEqual(rp_em.status, 200, (rp_em.body, rn_em.body))
+        self.assertEqual(rn_em.status, 200, (rp_em.body, rn_em.body))
+        jp_em, jn_em = json.loads(rp_em.body), json.loads(rn_em.body)
+        self.assertEqual(list(jp_em.keys()), list(jn_em.keys()))
+        self.assertEqual(jp_em["state"], jn_em["state"])
+        self.assertEqual(jp_em["reservation"], jn_em["reservation"])
 
         # Reported using each hub's finding_id + reservation -> compare keys & state
         for hub, j in ((proxy, jp), (native, jn)):
@@ -511,6 +781,13 @@ class ColdNativeParityTest(unittest.TestCase):
         self.assertEqual(jp2["state"], "reported")
         self.assertEqual(jn2["state"], "reported")
         self.assertEqual(jp2["report_ref"], jn2["report_ref"])
+
+        # Advance clock past reservation expiry, then verify 403 resolve by non-owner node caller
+        self.clock.write_text(f"{START + 5000}\n", encoding="utf-8")
+        for hub, j in ((proxy, jp), (native, jn)):
+            res_body = json.dumps({"action": "resolve", "finding_id": j["finding_id"]}).encode()
+            r_forbid = send(hub, "POST", "/findings", token=tokens["node-a"], body=res_body)
+            self.assertEqual(r_forbid.status, 403, r_forbid.body)
 
         # Resolve -> compare keys & state
         for hub, j in ((proxy, jp), (native, jn)):

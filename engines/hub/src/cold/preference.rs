@@ -30,23 +30,27 @@ const AUTHORITY_OWNED_MESSAGE: &str =
     "authority_owned: fleet policy owns model roster and run preference writes after migration";
 
 fn is_activated_conn(conn: &Connection) -> Result<bool, rusqlite::Error> {
-    let exists: Option<i64> = conn
-        .query_row(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='fleet_policy_migration'",
-            [],
-            |r| r.get(0),
-        )
-        .ok();
+    let exists: Option<i64> = match conn.query_row(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='fleet_policy_migration'",
+        [],
+        |r| r.get(0),
+    ) {
+        Ok(v) => Some(v),
+        Err(rusqlite::Error::QueryReturnedNoRows) => None,
+        Err(e) => return Err(e),
+    };
     if exists.is_none() {
         return Ok(false);
     }
-    let activated: Option<i64> = conn
-        .query_row(
-            "SELECT activated FROM fleet_policy_migration WHERE singleton=1",
-            [],
-            |r| r.get(0),
-        )
-        .ok();
+    let activated: Option<i64> = match conn.query_row(
+        "SELECT activated FROM fleet_policy_migration WHERE singleton=1",
+        [],
+        |r| r.get(0),
+    ) {
+        Ok(v) => Some(v),
+        Err(rusqlite::Error::QueryReturnedNoRows) => None,
+        Err(e) => return Err(e),
+    };
     Ok(activated == Some(1))
 }
 
@@ -110,13 +114,31 @@ fn raw_run_preference(conn: &Connection) -> Result<[Option<String>; 7], rusqlite
 }
 
 fn projected_run_preference(conn: &Connection) -> Result<[Option<String>; 7], String> {
-    let doc_raw: String = conn
-        .query_row(
-            "SELECT document FROM fleet_policy_revisions ORDER BY revision DESC LIMIT 1",
-            [],
-            |r| r.get(0),
-        )
-        .map_err(|e| e.to_string())?;
+    let current_rev: Option<i64> = match conn.query_row(
+        "SELECT current_revision FROM fleet_policy_meta WHERE singleton=1",
+        [],
+        |r| r.get(0),
+    ) {
+        Ok(v) => v,
+        Err(rusqlite::Error::QueryReturnedNoRows) => None,
+        Err(e) => return Err(e.to_string()),
+    };
+    let doc_raw: String = match current_rev {
+        Some(rev) => conn
+            .query_row(
+                "SELECT document FROM fleet_policy_revisions WHERE revision=?1",
+                [rev],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())?,
+        None => conn
+            .query_row(
+                "SELECT document FROM fleet_policy_revisions ORDER BY revision DESC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())?,
+    };
     let doc = parse_json(&doc_raw)?;
     let roles = doc
         .get("defaults")
@@ -147,7 +169,14 @@ fn preference_payload(fields: &[Option<String>; 7]) -> String {
     let mut pairs: Vec<(&str, String)> = Vec::new();
     for (name, val) in ALLOWED_FIELDS.iter().zip(fields.iter()) {
         if let Some(s) = val {
-            pairs.push((*name, wire::quote(s)));
+            // Frozen v1 wire spelling (`fleet_hub._v1_preference`): storage uses
+            // `orchestrator`, wire JSON emits `chef`.
+            let wire_name = if *name == "orchestrator" {
+                "chef"
+            } else {
+                *name
+            };
+            pairs.push((wire_name, wire::quote(s)));
         }
     }
     wire::object(&[("preference", wire::object(&pairs))])
@@ -214,6 +243,9 @@ fn is_valid_seat_name(s: &str) -> bool {
 
 /// Parse and validate a `PUT /preference` body matching `run_preference.parse_preference`.
 pub fn parse_put_body(body: &[u8]) -> Result<[Option<String>; 7], String> {
+    if body.is_empty() {
+        return Err("missing body".to_string());
+    }
     let raw_str = std::str::from_utf8(body).map_err(|_| "body is not valid JSON".to_string())?;
     let parsed = parse_json(raw_str).map_err(|_| "body is not valid JSON".to_string())?;
     if matches!(parsed, PyValue::Null) {
@@ -377,5 +409,25 @@ mod tests {
             parse_put_body(br#"{"preference":{"impl":"seat-a"},"preference":{"impl":"seat-c"}}"#)
                 .unwrap();
         assert_eq!(dup_outer[0].as_deref(), Some("seat-c"));
+        assert_eq!(parse_put_body(b"").unwrap_err(), "missing body");
+    }
+
+    #[test]
+    fn projected_preference_uses_policy_meta_current_revision() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE fleet_policy_migration (singleton INTEGER PRIMARY KEY, activated INTEGER NOT NULL);
+             CREATE TABLE fleet_policy_meta (singleton INTEGER PRIMARY KEY, current_revision INTEGER);
+             CREATE TABLE fleet_policy_revisions (revision INTEGER PRIMARY KEY, document TEXT NOT NULL);
+             INSERT INTO fleet_policy_migration VALUES (1, 1);
+             INSERT INTO fleet_policy_meta VALUES (1, 1);
+             INSERT INTO fleet_policy_revisions VALUES (1, '{\"defaults\":{\"roles\":{\"impl\":\"seat-rev1\"}}}');
+             INSERT INTO fleet_policy_revisions VALUES (2, '{\"defaults\":{\"roles\":{\"impl\":\"seat-rev2\"}}}');",
+        )
+        .unwrap();
+        let reply = handle_get(&conn);
+        assert_eq!(reply.status, 200);
+        assert!(reply.body.contains("seat-rev1"), "body: {}", reply.body);
+        assert!(!reply.body.contains("seat-rev2"), "body: {}", reply.body);
     }
 }

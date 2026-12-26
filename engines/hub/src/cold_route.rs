@@ -30,7 +30,10 @@ pub struct Cold {
 pub enum ColdCaller {
     Public,
     Admin,
-    Node(String),
+    Node {
+        id: String,
+        bearer_digest: String,
+    },
     Findings {
         admin: bool,
         caller: String,
@@ -120,15 +123,87 @@ async fn submit_command<C: writer::Command + 'static>(
 }
 
 fn dashboard_plain_error(status: u16) -> Box<Response<Body>> {
+    let mut nonce_raw = [0u8; 16];
+    let nonce = if brigade_hub::platform::random_bytes(&mut nonce_raw).is_ok() {
+        cold::hex_encode(&nonce_raw)
+    } else {
+        "0".repeat(32)
+    };
+    let csp = format!(
+        "default-src 'none'; script-src 'nonce-{nonce}'; script-src-attr 'none'; \
+         style-src 'nonce-{nonce}'; img-src 'self'; manifest-src 'self'; connect-src 'none'; \
+         base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
+    );
     let resp = Response::builder()
         .status(status)
         .header("content-type", "text/plain; charset=utf-8")
-        .header("cache-control", "no-store")
-        .header("referrer-policy", "no-referrer")
+        .header("content-security-policy", csp)
         .header("x-content-type-options", "nosniff")
+        .header("referrer-policy", "no-referrer")
+        .header("cache-control", "no-store")
+        .header("vary", "Cookie")
         .body(Body::from("Dashboard request refused.\n"))
         .unwrap();
     Box::new(resp)
+}
+
+enum ParsedContentLength {
+    Value(i64),
+    PositiveOverflow,
+    NegativeOverflow,
+    Invalid,
+}
+
+fn parse_content_length(raw: &str) -> ParsedContentLength {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return ParsedContentLength::Invalid;
+    }
+    let (neg, digits) = if let Some(rest) = trimmed.strip_prefix('-') {
+        (true, rest)
+    } else if let Some(rest) = trimmed.strip_prefix('+') {
+        (false, rest)
+    } else {
+        (false, trimmed)
+    };
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return ParsedContentLength::Invalid;
+    }
+    match trimmed.parse::<i64>() {
+        Ok(v) => ParsedContentLength::Value(v),
+        Err(_) if neg => ParsedContentLength::NegativeOverflow,
+        Err(_) => ParsedContentLength::PositiveOverflow,
+    }
+}
+
+fn check_api_json_headers(parts: &Parts, limit: usize) -> Result<(), (u16, String)> {
+    let has_te = parts
+        .headers
+        .get_all("transfer-encoding")
+        .iter()
+        .next()
+        .is_some();
+    let lengths: Vec<_> = parts.headers.get_all("content-length").iter().collect();
+    if has_te || lengths.len() != 1 {
+        return Err((400, "bad Content-Length or Transfer-Encoding".into()));
+    }
+    let raw_len = lengths[0].to_str().unwrap_or("");
+    match parse_content_length(raw_len) {
+        ParsedContentLength::Value(length) => {
+            if length > limit as i64 {
+                Err((413, format!("request body exceeds {limit} bytes")))
+            } else if length <= 0 {
+                Err((400, "missing body".into()))
+            } else {
+                Ok(())
+            }
+        }
+        ParsedContentLength::PositiveOverflow => {
+            Err((413, format!("request body exceeds {limit} bytes")))
+        }
+        ParsedContentLength::NegativeOverflow => Err((400, "missing body".into())),
+        ParsedContentLength::Invalid => Err((400, "bad Content-Length".into())),
+    }
 }
 
 fn check_dashboard_post_headers(parts: &Parts) -> Result<(), Box<Response<Body>>> {
@@ -158,14 +233,19 @@ fn check_dashboard_post_headers(parts: &Parts) -> Result<(), Box<Response<Body>>
         return Err(dashboard_plain_error(415));
     }
     let len_str = lengths[0].to_str().unwrap_or("");
-    let Ok(length) = len_str.trim().parse::<i64>() else {
-        return Err(dashboard_plain_error(400));
-    };
-    if length > enrollment::BODY_LIMIT as i64 {
-        return Err(dashboard_plain_error(413));
-    }
-    if length <= 0 {
-        return Err(dashboard_plain_error(400));
+    match parse_content_length(len_str) {
+        ParsedContentLength::Value(length) => {
+            if length > enrollment::BODY_LIMIT as i64 {
+                return Err(dashboard_plain_error(413));
+            }
+            if length <= 0 {
+                return Err(dashboard_plain_error(400));
+            }
+        }
+        ParsedContentLength::PositiveOverflow => return Err(dashboard_plain_error(413)),
+        ParsedContentLength::NegativeOverflow | ParsedContentLength::Invalid => {
+            return Err(dashboard_plain_error(400));
+        }
     }
     Ok(())
 }
@@ -246,22 +326,11 @@ impl Cold {
                 .await;
             return match res {
                 Ok(Ok((is_admin, caller, digest))) => {
-                    if let Some(len) = parts
-                        .headers
-                        .get("content-length")
-                        .and_then(|v| v.to_str().ok())
-                        .and_then(|s| s.trim().parse::<usize>().ok())
+                    if let Err((status, msg)) = check_api_json_headers(parts, findings::BODY_LIMIT)
                     {
-                        if len > findings::BODY_LIMIT {
-                            return Err(Box::new(reply_response(
-                                findings::FindingError::new(
-                                    "request body exceeds 16384 bytes",
-                                    "finding_invalid",
-                                    413,
-                                )
-                                .to_reply(),
-                            )));
-                        }
+                        return Err(Box::new(reply_response(
+                            findings::FindingError::new(msg, "finding_invalid", status).to_reply(),
+                        )));
                     }
                     Ok(ColdCaller::Findings {
                         admin: is_admin,
@@ -282,6 +351,7 @@ impl Cold {
             ))));
         };
         let admin = self.admin.clone();
+        let key_for_caller = key.clone();
         let caller = match self
             .lookups
             .submit(move |c| claims::caller(&ReadConnection(c), &key, &admin, false, false))
@@ -304,27 +374,38 @@ impl Cold {
                 403,
                 "the admin token is required to set run preference",
             )))),
+            ("PUT", "/preference", None) => {
+                if let Err((status, msg)) = check_api_json_headers(parts, crate::BODY_LIMIT) {
+                    return Err(Box::new(reply_response(ColdReply::error(status, &msg))));
+                }
+                Ok(ColdCaller::Admin)
+            }
             ("GET", "/master-roster", None) => Err(Box::new(reply_response(ColdReply::error(
                 403,
                 "a matching enrolled node identity is required",
             )))),
             ("GET", "/master-roster", Some(node)) => {
-                let hdrs: Vec<_> = parts
-                    .headers
-                    .get_all("x-brigade-node-id")
-                    .iter()
-                    .filter_map(|v| v.to_str().ok())
-                    .collect();
-                if hdrs != [node.as_str()] {
+                let mut hdrs = parts.headers.get_all("x-brigade-node-id").iter();
+                let valid_node_hdr = match (hdrs.next(), hdrs.next()) {
+                    (Some(v), None) => v.to_str().ok() == Some(node.as_str()),
+                    _ => false,
+                };
+                if !valid_node_hdr {
                     return Err(Box::new(reply_response(ColdReply::error(
                         403,
                         "a matching enrolled node identity is required",
                     ))));
                 }
-                Ok(ColdCaller::Node(node))
+                Ok(ColdCaller::Node {
+                    id: node,
+                    bearer_digest: key_for_caller,
+                })
             }
             (_, _, None) => Ok(ColdCaller::Admin),
-            (_, _, Some(node)) => Ok(ColdCaller::Node(node)),
+            (_, _, Some(node)) => Ok(ColdCaller::Node {
+                id: node,
+                bearer_digest: key_for_caller,
+            }),
         }
     }
 
@@ -373,6 +454,9 @@ impl Cold {
             }
             ("PUT", "/preference") => {
                 let writer = self.writer.as_ref()?;
+                if let Err(msg) = cold::scan_json_bounds(body) {
+                    return Some(reply_response(ColdReply::error(400, &msg)));
+                }
                 let fields = match preference::parse_put_body(body) {
                     Ok(f) => f,
                     Err(msg) => return Some(reply_response(ColdReply::error(400, &msg))),
@@ -384,7 +468,11 @@ impl Cold {
                 Some(submit_command(writer, cmd, body.len()).await)
             }
             ("GET", "/master-roster") => {
-                let ColdCaller::Node(node_id) = caller else {
+                let ColdCaller::Node {
+                    id: node_id,
+                    bearer_digest,
+                } = caller
+                else {
                     return Some(reply_response(ColdReply::error(
                         403,
                         "a matching enrolled node identity is required",
@@ -392,7 +480,9 @@ impl Cold {
                 };
                 let res = self
                     .readers
-                    .submit(move |c| Ok(master_roster::handle_get(c, &node_id)))
+                    .submit(move |c| {
+                        Ok(master_roster::handle_get(c, &node_id, Some(&bearer_digest)))
+                    })
                     .await;
                 Some(match res {
                     Ok(reply) => reply_response(reply),
@@ -497,6 +587,11 @@ impl Cold {
                             .to_reply(),
                     ));
                 };
+                if let Err(msg) = cold::scan_json_bounds(body) {
+                    return Some(reply_response(
+                        findings::FindingError::invalid(msg).to_reply(),
+                    ));
+                }
                 let Ok(raw_str) = std::str::from_utf8(body) else {
                     return Some(reply_response(
                         findings::FindingError::invalid("body is not valid JSON").to_reply(),
@@ -507,6 +602,17 @@ impl Cold {
                         findings::FindingError::invalid("body is not valid JSON").to_reply(),
                     ));
                 };
+                if let Err(msg) = cold::check_decoded_json_bounds(&raw) {
+                    return Some(reply_response(
+                        findings::FindingError::invalid(msg).to_reply(),
+                    ));
+                }
+                if matches!(raw, brigade_hub::policy::PyValue::Null) {
+                    return Some(reply_response(
+                        findings::FindingError::invalid("body must be a JSON object or array")
+                            .to_reply(),
+                    ));
+                }
                 let cmd = findings::FindingsCommand {
                     raw,
                     admin,

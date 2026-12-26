@@ -142,6 +142,152 @@ pub(crate) fn hex_nibble(b: u8) -> Option<u8> {
     }
 }
 
+pub const MAX_JSON_DEPTH: usize = 32;
+pub const MAX_JSON_CONTAINER_ITEMS: usize = 1000;
+pub const MAX_JSON_CONTAINERS: usize = 32768;
+pub const MAX_JSON_ITEMS: usize = 131072;
+
+/// Pre-parse structural JSON scanner matching `fleet_hub_event_bounds._scan_json`.
+pub fn scan_json_bounds(raw: &[u8]) -> Result<(), String> {
+    // Strip JSON string contents to a single scalar marker `0` so quoted
+    // punctuation and escaped quotes cannot consume structural budgets.
+    let mut structural = Vec::with_capacity(raw.len());
+    let mut i = 0;
+    while i < raw.len() {
+        if raw[i] == b'"' {
+            structural.push(b'0');
+            i += 1;
+            while i < raw.len() {
+                if raw[i] == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if raw[i] == b'"' {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+        } else {
+            structural.push(raw[i]);
+            i += 1;
+        }
+    }
+    let mut empty: Vec<bool> = Vec::new();
+    let mut containers: usize = 0;
+    let mut items: usize = 0;
+    let mut position: usize = 0;
+    for (idx, &byte) in structural.iter().enumerate() {
+        if !matches!(byte, b'[' | b']' | b'{' | b'}' | b',' | b':') {
+            continue;
+        }
+        if empty.last().copied() == Some(true)
+            && structural[position..idx]
+                .iter()
+                .any(|b| !b.is_ascii_whitespace())
+        {
+            items += 1;
+            if let Some(last) = empty.last_mut() {
+                *last = false;
+            }
+        }
+        match byte {
+            b',' => {
+                items += 1;
+                if let Some(last) = empty.last_mut() {
+                    *last = false;
+                }
+            }
+            b'[' | b'{' => {
+                if empty.last().copied() == Some(true) {
+                    items += 1;
+                    if let Some(last) = empty.last_mut() {
+                        *last = false;
+                    }
+                }
+                containers += 1;
+                if containers > MAX_JSON_CONTAINERS {
+                    return Err(format!("JSON containers exceed {MAX_JSON_CONTAINERS}"));
+                }
+                empty.push(true);
+                if empty.len() > MAX_JSON_DEPTH {
+                    return Err(format!("JSON nesting exceeds {MAX_JSON_DEPTH}"));
+                }
+            }
+            b']' | b'}' if !empty.is_empty() => {
+                empty.pop();
+            }
+            _ => {}
+        }
+        if items > MAX_JSON_ITEMS {
+            return Err(format!("JSON aggregate items exceed {MAX_JSON_ITEMS}"));
+        }
+        position = idx + 1;
+    }
+    if empty.last().copied() == Some(true)
+        && structural[position..]
+            .iter()
+            .any(|b| !b.is_ascii_whitespace())
+    {
+        items += 1;
+    }
+    if items > MAX_JSON_ITEMS {
+        return Err(format!("JSON aggregate items exceed {MAX_JSON_ITEMS}"));
+    }
+    Ok(())
+}
+
+/// Post-parse container bounds check matching `fleet_hub_event_bounds.bounded_json_loads`.
+pub fn check_decoded_json_bounds(val: &crate::policy::PyValue) -> Result<(), String> {
+    let mut pending = vec![val];
+    let mut containers: usize = 0;
+    let mut items: usize = 0;
+    while let Some(item) = pending.pop() {
+        match item {
+            crate::policy::PyValue::Array(arr) => {
+                containers += 1;
+                items += arr.len();
+                if containers > MAX_JSON_CONTAINERS {
+                    return Err(format!("JSON containers exceed {MAX_JSON_CONTAINERS}"));
+                }
+                if items > MAX_JSON_ITEMS {
+                    return Err(format!("JSON aggregate items exceed {MAX_JSON_ITEMS}"));
+                }
+                if arr.len() > MAX_JSON_CONTAINER_ITEMS {
+                    return Err(format!(
+                        "JSON container exceeds {MAX_JSON_CONTAINER_ITEMS} items"
+                    ));
+                }
+                pending.extend(arr.iter());
+            }
+            crate::policy::PyValue::Object(entries) => {
+                // Count unique keys to match Python's dict len().
+                let mut seen = std::collections::HashSet::with_capacity(entries.len());
+                for (k, _) in entries {
+                    seen.insert(k.as_str());
+                }
+                let unique_len = seen.len();
+                containers += 1;
+                items += unique_len;
+                if containers > MAX_JSON_CONTAINERS {
+                    return Err(format!("JSON containers exceed {MAX_JSON_CONTAINERS}"));
+                }
+                if items > MAX_JSON_ITEMS {
+                    return Err(format!("JSON aggregate items exceed {MAX_JSON_ITEMS}"));
+                }
+                if unique_len > MAX_JSON_CONTAINER_ITEMS {
+                    return Err(format!(
+                        "JSON container exceeds {MAX_JSON_CONTAINER_ITEMS} items"
+                    ));
+                }
+                pending.extend(entries.iter().map(|(_, v)| v));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 /// Check whether `GET /cloud` requests the fixed-size capabilities preflight.
 pub fn is_cloud_capabilities(query: Option<&str>) -> bool {
     let Some(q) = query else {

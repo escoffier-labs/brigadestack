@@ -82,13 +82,29 @@ fn parse_query(query: &str) -> Result<(i64, i64), String> {
         }
     }
     let after_id = match after_raw {
-        Some(raw) => parse_py_int(&raw)
-            .ok_or_else(|| format!("invalid literal for int() with base 10: {}", py_repr(&raw)))?,
+        Some(raw) => match parse_py_int(&raw) {
+            ParsedInt::Value(v) => v,
+            ParsedInt::Overflow(_) => return Err("invalid audit cursor".into()),
+            ParsedInt::Invalid => {
+                return Err(format!(
+                    "invalid literal for int() with base 10: {}",
+                    py_repr(&raw)
+                ));
+            }
+        },
         None => 0,
     };
     let limit = match limit_raw {
-        Some(raw) => parse_py_int(&raw)
-            .ok_or_else(|| format!("invalid literal for int() with base 10: {}", py_repr(&raw)))?,
+        Some(raw) => match parse_py_int(&raw) {
+            ParsedInt::Value(v) => v,
+            ParsedInt::Overflow(_) => return Err("invalid audit page limit".into()),
+            ParsedInt::Invalid => {
+                return Err(format!(
+                    "invalid literal for int() with base 10: {}",
+                    py_repr(&raw)
+                ));
+            }
+        },
         None => 100,
     };
     if after_id < 0 {
@@ -125,10 +141,17 @@ fn py_repr(s: &str) -> String {
     out
 }
 
-fn parse_py_int(raw: &str) -> Option<i64> {
+#[derive(Debug, PartialEq, Eq)]
+enum ParsedInt {
+    Value(i64),
+    Overflow(bool),
+    Invalid,
+}
+
+fn parse_py_int(raw: &str) -> ParsedInt {
     let trimmed = wire::py_trim(raw);
     if trimmed.is_empty() {
-        return None;
+        return ParsedInt::Invalid;
     }
     let (negative, digits) = if let Some(rest) = trimmed.strip_prefix('+') {
         (false, rest)
@@ -138,7 +161,7 @@ fn parse_py_int(raw: &str) -> Option<i64> {
         (false, trimmed)
     };
     if digits.is_empty() {
-        return None;
+        return ParsedInt::Invalid;
     }
     let mut cleaned = String::with_capacity(digits.len() + 1);
     if negative {
@@ -148,19 +171,24 @@ fn parse_py_int(raw: &str) -> Option<i64> {
     for ch in digits.chars() {
         if ch == '_' {
             if !prev_digit {
-                return None;
+                return ParsedInt::Invalid;
             }
             prev_digit = false;
             continue;
         }
-        let d = decimal_digit(ch)?;
+        let Some(d) = decimal_digit(ch) else {
+            return ParsedInt::Invalid;
+        };
         cleaned.push(char::from(b'0' + d));
         prev_digit = true;
     }
     if !prev_digit {
-        return None;
+        return ParsedInt::Invalid;
     }
-    cleaned.parse::<i64>().ok()
+    match cleaned.parse::<i64>() {
+        Ok(v) => ParsedInt::Value(v),
+        Err(_) => ParsedInt::Overflow(negative),
+    }
 }
 
 fn decimal_digit(c: char) -> Option<u8> {
@@ -460,6 +488,12 @@ mod tests {
             handle_get(&conn, Some("after_id=1_000&limit=１")).status,
             200
         );
-        assert_eq!(parse_py_int("١_٥"), Some(15));
+        assert_eq!(parse_py_int("١_٥"), ParsedInt::Value(15));
+        let ov_after = handle_get(&conn, Some("after_id=999999999999999999999999999999"));
+        assert_eq!(ov_after.status, 400);
+        assert!(ov_after.body.contains("invalid audit cursor"));
+        let ov_limit = handle_get(&conn, Some("limit=999999999999999999999999999999"));
+        assert_eq!(ov_limit.status, 400);
+        assert!(ov_limit.body.contains("invalid audit page limit"));
     }
 }

@@ -1030,7 +1030,10 @@ async fn handle_inner(State(app): State<App>, req: Request<Body>) -> Response<Bo
     // Native memory answers framing and size refusals itself, each with its
     // memory error code (D21), in `MemoryRoute::admit`.
     let memory_request = app.memory.is_some() && req.uri().path() == "/memory";
-    if !memory_request
+    let cold_request = app.cold.is_some()
+        && cold_route::Cold::route(req.method().as_str(), req.uri().path(), req.uri().query());
+    let skip_preauth_bounds = memory_request || cold_request;
+    if !skip_preauth_bounds
         && (req.headers().contains_key("transfer-encoding")
             || req.headers().get_all("content-length").iter().count() > 1)
     {
@@ -1045,7 +1048,7 @@ async fn handle_inner(State(app): State<App>, req: Request<Body>) -> Response<Bo
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.parse::<u64>().ok())
         .unwrap_or(0);
-    if length > BODY_LIMIT as u64 && !memory_request {
+    if length > BODY_LIMIT as u64 && !skip_preauth_bounds {
         return body_too_large();
     }
     if let Some(storage) = &app.storage {
@@ -1353,8 +1356,18 @@ async fn handle_inner(State(app): State<App>, req: Request<Body>) -> Response<Bo
         }
     }
     if let Some((route, caller)) = cold {
-        if let Some(response) = route.handle(&parts, caller, &body).await {
-            return response;
+        let nonstandard_py_json = matches!(
+            (parts.method.as_str(), req_path(&parts)),
+            ("PUT", "/preference") | ("POST", "/findings")
+        ) && !body.is_empty()
+            && serde_json::from_slice::<serde_json::Value>(&body).is_err()
+            && (body.windows(3).any(|w| w == b"NaN")
+                || body.windows(8).any(|w| w == b"Infinity")
+                || body.windows(2).any(|w| w == b"\\u"));
+        if !nonstandard_py_json {
+            if let Some(response) = route.handle(&parts, caller, &body).await {
+                return response;
+            }
         }
     }
     let header_timeout = long_poll_deadline(req_path(&parts), &body);
