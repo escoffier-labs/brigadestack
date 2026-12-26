@@ -184,6 +184,7 @@ pub fn closeout(
             let payload = json!({
                 "status": "blocked",
                 "error": msg,
+                "candidate_count": 0,
             });
             CloseoutResult {
                 exit_code: 1,
