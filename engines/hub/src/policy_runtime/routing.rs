@@ -375,17 +375,25 @@ fn admit_pool<R: SqlRead>(
         return Ok((false, vec!["quota-pool-missing".to_string()]));
     };
     let ttl = pool
-        .get("freshness_ttl_seconds")
+        .get("freshness_seconds")
         .and_then(super::py_i64)
+        .or_else(|| pool.get("freshness_ttl_seconds").and_then(super::py_i64))
         .unwrap_or(900);
     let reserve_pct = pool
         .get("reserve_percent")
         .and_then(super::py_f64)
+        .or_else(|| routing.get("quota_reserve_percent").and_then(super::py_f64))
         .unwrap_or(10.0);
     let account_id = pool
         .get("account_id")
         .and_then(PyValue::as_str)
         .unwrap_or("");
+    let pool_provider = pool.get("provider").and_then(PyValue::as_str);
+    let configured_windows = pool
+        .get("windows")
+        .and_then(PyValue::as_object)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
     let rows = match reader.query_rows(
         "SELECT observation_id, source, collected_at, expires_at, status, document, overrides_observation_id \
          FROM fleet_quota_observations WHERE pool_id=? AND account_id=? ORDER BY collected_at DESC, created_at DESC",
@@ -398,83 +406,217 @@ fn admit_pool<R: SqlRead>(
         Err(rusqlite::Error::SqliteFailure(_, Some(ref msg)))
             if msg.contains("no such table") =>
         {
-            return Ok((false, vec!["quota-missing".to_string()]));
+            return Ok((false, vec!["quota-unknown".to_string()]));
         }
         Err(e) => return Err(e.into()),
     };
     if rows.is_empty() {
-        return Ok((false, vec!["quota-missing".to_string()]));
+        return Ok((false, vec!["quota-unknown".to_string()]));
     }
-    // Check if an active operator override applies to the latest non-operator observation.
-    let mut active_obs: Option<PyValue> = None;
-    let mut overridden: HashSet<String> = HashSet::new();
+
+    // Collect per-window entries across all matching observations, mirroring fleet_quota.admit_pool.
+    let mut by_window: std::collections::BTreeMap<String, Vec<(PyValue, PyValue, bool)>> =
+        std::collections::BTreeMap::new();
     for r in &rows {
-        let src = sql_text(&r[1]).unwrap_or_default();
-        let exp = sql_text(&r[3]).and_then(|s| policy::parse_iso_us(&s));
-        if src == "operator" {
-            if exp.is_some_and(|e| e > now_us) {
-                if let Some(ov) = sql_text(&r[6]) {
-                    overridden.insert(ov);
-                }
-                if active_obs.is_none() {
-                    active_obs = sql_text(&r[5]).and_then(|s| policy::parse_json(&s).ok());
-                }
-            }
-        } else {
-            let oid = sql_text(&r[0]).unwrap_or_default();
-            if overridden.contains(&oid) {
+        let Some(obs) = sql_text(&r[5]).and_then(|s| policy::parse_json(&s).ok()) else {
+            continue;
+        };
+        if let Some(pp) = pool_provider {
+            if obs.get("provider").and_then(PyValue::as_str) != Some(pp) {
                 continue;
             }
-            if active_obs.is_none() {
-                active_obs = sql_text(&r[5]).and_then(|s| policy::parse_json(&s).ok());
+        }
+        let src = obs.get("source").and_then(PyValue::as_str).unwrap_or("");
+        if src == "operator" {
+            let exp = obs
+                .get("expires_at")
+                .and_then(PyValue::as_str)
+                .and_then(policy::parse_iso_us);
+            if !exp.is_some_and(|e| e > now_us) {
+                continue;
             }
-            break;
+        }
+        let Some(windows) = obs.get("windows").and_then(PyValue::as_array) else {
+            continue;
+        };
+        for w in windows {
+            let Some(wid) = w.get("window_id").and_then(PyValue::as_str) else {
+                continue;
+            };
+            let cfg = configured_windows
+                .iter()
+                .find(|(k, _)| k == wid)
+                .map(|(_, v)| v);
+            let mut mismatch = false;
+            if let Some(c) = cfg {
+                if let Some(cu) = c.get("unit").and_then(PyValue::as_str) {
+                    if !cu.is_empty() && w.get("unit").and_then(PyValue::as_str) != Some(cu) {
+                        mismatch = true;
+                    }
+                }
+                if let Some(cl) = c.get("limit").and_then(super::py_f64) {
+                    let wl = w.get("limit").and_then(super::py_f64).unwrap_or(0.0);
+                    if (wl - cl).abs() > f64::EPSILON {
+                        mismatch = true;
+                    }
+                }
+            }
+            by_window
+                .entry(wid.to_string())
+                .or_default()
+                .push((obs.clone(), w.clone(), mismatch));
         }
     }
-    let Some(obs) = active_obs else {
-        return Ok((false, vec!["quota-missing".to_string()]));
+
+    let required: Vec<String> = if !configured_windows.is_empty() {
+        configured_windows.iter().map(|(k, _)| k.clone()).collect()
+    } else {
+        by_window.keys().cloned().collect()
     };
-    let status = obs
-        .get("status")
-        .and_then(PyValue::as_str)
-        .unwrap_or("unknown");
-    if status != "current" {
-        return Ok((false, vec![format!("quota-{status}")]));
-    }
-    let collected_us = obs
-        .get("collected_at")
-        .and_then(PyValue::as_str)
-        .and_then(policy::parse_iso_us);
-    if collected_us.is_none_or(|c| (now_us - c) as f64 / 1_000_000.0 > ttl as f64) {
-        return Ok((false, vec!["quota-stale".to_string()]));
-    }
-    if let Some(exp_us) = obs
-        .get("expires_at")
-        .and_then(PyValue::as_str)
-        .and_then(policy::parse_iso_us)
-    {
-        if exp_us <= now_us {
-            return Ok((false, vec!["quota-stale".to_string()]));
-        }
-    }
-    let Some(windows) = obs.get("windows").and_then(PyValue::as_array) else {
-        return Ok((false, vec!["quota-unknown".to_string()]));
-    };
-    if windows.is_empty() {
+    if required.is_empty() {
         return Ok((false, vec!["quota-unknown".to_string()]));
     }
-    for w in windows {
-        let used = w.get("used").and_then(super::py_f64).unwrap_or(0.0);
-        let limit = w.get("limit").and_then(super::py_f64).unwrap_or(0.0);
-        if limit <= 0.0 {
-            return Ok((false, vec!["quota-exhausted".to_string()]));
+
+    let mut admitted = true;
+    let mut reasons: Vec<String> = Vec::new();
+    for wid in &required {
+        let Some(raw_entries) = by_window.get(wid) else {
+            admitted = false;
+            reasons.push("quota-unknown".to_string());
+            continue;
+        };
+        let entries: Vec<&(PyValue, PyValue, bool)> =
+            raw_entries.iter().filter(|(_, _, m)| !*m).collect();
+        if entries.is_empty() {
+            admitted = false;
+            reasons.push("quota-unknown".to_string());
+            continue;
         }
-        let remaining_pct = ((limit - used) / limit) * 100.0;
+        // Active operator overrides supersede the observations they target.
+        let mut overridden: HashSet<&str> = HashSet::new();
+        let mut active_overrides: Vec<&(PyValue, PyValue, bool)> = Vec::new();
+        for e in &entries {
+            if e.0.get("source").and_then(PyValue::as_str) == Some("operator") {
+                if let Some(ov) = e
+                    .0
+                    .get("overrides_observation_id")
+                    .and_then(PyValue::as_str)
+                {
+                    overridden.insert(ov);
+                }
+                active_overrides.push(*e);
+            }
+        }
+        let candidates: Vec<&(PyValue, PyValue, bool)> = if !active_overrides.is_empty() {
+            active_overrides
+        } else {
+            entries
+                .into_iter()
+                .filter(|e| {
+                    e.0.get("observation_id")
+                        .and_then(PyValue::as_str)
+                        .is_none_or(|oid| !overridden.contains(oid))
+                })
+                .collect()
+        };
+        let mut best_ts: Option<i64> = None;
+        let mut latest: Vec<&(PyValue, PyValue, bool)> = Vec::new();
+        for e in candidates {
+            let Some(ts) = e
+                .0
+                .get("collected_at")
+                .and_then(PyValue::as_str)
+                .and_then(policy::parse_iso_us)
+            else {
+                continue;
+            };
+            match best_ts {
+                None => {
+                    best_ts = Some(ts);
+                    latest.push(e);
+                }
+                Some(b) if ts > b => {
+                    best_ts = Some(ts);
+                    latest.clear();
+                    latest.push(e);
+                }
+                Some(b) if ts == b => latest.push(e),
+                _ => {}
+            }
+        }
+        if latest.is_empty() {
+            admitted = false;
+            reasons.push("quota-unknown".to_string());
+            continue;
+        }
+        // Conflicting current readings at the exact same collected_at fail closed.
+        let first_w = &latest[0].1;
+        let first_used = first_w.get("used").and_then(super::py_f64).unwrap_or(0.0);
+        let first_limit = first_w.get("limit").and_then(super::py_f64).unwrap_or(0.0);
+        let first_unit = first_w.get("unit").and_then(PyValue::as_str);
+        let conflict = latest.iter().skip(1).any(|e| {
+            let u = e.1.get("used").and_then(super::py_f64).unwrap_or(0.0);
+            let l = e.1.get("limit").and_then(super::py_f64).unwrap_or(0.0);
+            let un = e.1.get("unit").and_then(PyValue::as_str);
+            (u - first_used).abs() > f64::EPSILON
+                || (l - first_limit).abs() > f64::EPSILON
+                || un != first_unit
+        });
+        if conflict {
+            admitted = false;
+            reasons.push("quota-unknown".to_string());
+            continue;
+        }
+        let obs = &latest[0].0;
+        let status = obs
+            .get("status")
+            .and_then(PyValue::as_str)
+            .unwrap_or("unknown");
+        if status != "current" {
+            admitted = false;
+            reasons.push("quota-unknown".to_string());
+            continue;
+        }
+        let collected_us = best_ts.unwrap();
+        if (now_us - collected_us) as f64 / 1_000_000.0 > ttl as f64 {
+            admitted = false;
+            reasons.push("quota-unknown".to_string());
+            continue;
+        }
+        if let Some(exp_us) = obs
+            .get("expires_at")
+            .and_then(PyValue::as_str)
+            .and_then(policy::parse_iso_us)
+        {
+            if exp_us <= now_us {
+                admitted = false;
+                reasons.push("quota-unknown".to_string());
+                continue;
+            }
+        }
+        if let Some(reset_us) = first_w
+            .get("resets_at")
+            .and_then(PyValue::as_str)
+            .and_then(policy::parse_iso_us)
+        {
+            if reset_us <= now_us {
+                admitted = false;
+                reasons.push("quota-unknown".to_string());
+                continue;
+            }
+        }
+        if first_limit <= 0.0 {
+            admitted = false;
+            reasons.push("quota-exhausted".to_string());
+            continue;
+        }
+        let remaining_pct = ((first_limit - first_used) / first_limit) * 100.0;
         if remaining_pct <= reserve_pct {
-            return Ok((false, vec!["quota-exhausted".to_string()]));
+            admitted = false;
+            reasons.push("quota-exhausted".to_string());
         }
     }
-    Ok((true, Vec::new()))
+    Ok((admitted, reasons))
 }
 
 #[derive(Clone, Debug)]
