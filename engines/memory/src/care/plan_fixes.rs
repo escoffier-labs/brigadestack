@@ -33,6 +33,40 @@ fn sha256_hex(bytes: &[u8]) -> String {
     digest.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+fn write_owner_only_snapshot(
+    decision_dir: &Path,
+    before_file: &Path,
+    raw_bytes: &[u8],
+) -> std::io::Result<()> {
+    use std::io::Write;
+    fs::create_dir_all(decision_dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let _ = fs::set_permissions(decision_dir, fs::Permissions::from_mode(0o700));
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(before_file)?;
+        f.write_all(raw_bytes)?;
+        f.sync_all()?;
+        let _ = fs::set_permissions(before_file, fs::Permissions::from_mode(0o600));
+    }
+    #[cfg(not(unix))]
+    {
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(before_file)?;
+        f.write_all(raw_bytes)?;
+        f.sync_all()?;
+    }
+    Ok(())
+}
+
 fn frontmatter_archive_refusal(text: &str) -> Option<&'static str> {
     let normalized = text
         .strip_prefix('\u{feff}')
@@ -321,9 +355,7 @@ pub fn apply_fixes(target: &Path, config: &MemoryCareConfig, scan: &Value) -> Va
         let decision_id = format!("fix-{}", &sha256_hex(decision_seed.as_bytes())[..12]);
         let decision_dir = journal_dir.join(&decision_id);
         let before_file = decision_dir.join("before.md");
-        if fs::create_dir_all(&decision_dir).is_err()
-            || fs::write(&before_file, &raw_bytes).is_err()
-        {
+        if write_owner_only_snapshot(&decision_dir, &before_file, &raw_bytes).is_err() {
             skipped.push(json!({"file": rel, "reason": "journal-write-failed"}));
             continue;
         }
