@@ -1513,11 +1513,8 @@ fn reinforce_card_metadata(owner: &Path, dest: &Path, evidence_rel: &str) -> std
     let mut updated = replace_frontmatter_field(&existing, "last_reviewed", &today);
     updated = replace_frontmatter_field(&updated, "reinforcements", &next_count);
     updated = replace_frontmatter_field(&updated, "last_reinforced", &today);
-    if !evidence_rel.is_empty() && !updated.contains(evidence_rel) {
-        if !updated.ends_with('\n') {
-            updated.push('\n');
-        }
-        updated.push_str(&format!("\n<!-- reinforced {today}: {evidence_rel} -->\n"));
+    if !evidence_rel.is_empty() && frontmatter_scalar(&updated, "evidence").is_none() {
+        updated = replace_frontmatter_field(&updated, "evidence", evidence_rel);
     }
     fsio::write_text_atomic(dest, &updated)
 }
