@@ -176,7 +176,7 @@ pub fn canonical_key(kind: &str, key: &str) -> Result<String, FindingError> {
             .map(|(k, v)| format!("{}={}", urlencode_component(&k), urlencode_component(&v)))
             .collect::<Vec<_>>()
             .join("&");
-        let path = parsed.path().trim_end_matches('/');
+        let path = raw_url_path(key).trim_end_matches('/');
         let mut out = format!("https://{host_port}{path}");
         if !encoded_query.is_empty() {
             out.push('?');
@@ -185,6 +185,19 @@ pub fn canonical_key(kind: &str, key: &str) -> Result<String, FindingError> {
         return Ok(out);
     }
     Ok(key.to_owned())
+}
+
+fn raw_url_path(url: &str) -> &str {
+    let Some(idx) = url.find("://") else {
+        return "";
+    };
+    let after_scheme = &url[idx + 3..];
+    let end = after_scheme.find(['?', '#']).unwrap_or(after_scheme.len());
+    let authority_and_path = &after_scheme[..end];
+    match authority_and_path.find('/') {
+        Some(slash) => &authority_and_path[slash..],
+        None => "",
+    }
 }
 
 fn decode_query_component(raw: &str) -> String {
@@ -1010,6 +1023,10 @@ mod tests {
         assert_eq!(
             canonical_key("job", "https://example.com:80/jobs/1/").unwrap(),
             "https://example.com:80/jobs/1"
+        );
+        assert_eq!(
+            canonical_key("job", "https://example.com/café/rôle/?utm_source=x").unwrap(),
+            "https://example.com/café/rôle"
         );
         assert!(canonical_key("job", "ftp://example.com/x").is_err());
         assert!(canonical_key("job", "https://user:pass@example.com/x").is_err());
