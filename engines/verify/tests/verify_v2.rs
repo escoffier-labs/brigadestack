@@ -1,10 +1,21 @@
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use brigade_verify_engine::cas::CasStore;
+use brigade_verify_engine::cas::{
+    CAS_PLUGIN_PROTOCOL_VERSION, CasCustodyStamp, CasKeyInput, CasOutcome, CasPutRequest,
+    CasResult, CasStore, LogDigest,
+};
+use brigade_verify_engine::custody::{PrincipalSideAttestation, enroll_principal};
+use brigade_verify_engine::hermetic::{
+    EnvSpec, MaterializeOptions, build_scrubbed_env, materialize,
+};
+use brigade_verify_engine::receipt_index::ReceiptIndex;
+use brigade_verify_engine::sha256::sha256_hex;
 use brigade_verify_engine::work_gate::{
-    PolicyMode, WorkCommand, WorkRunRequest, load_base_pinned_policy, work_run,
+    PolicyMode, ReceiptCommand, ReceiptView, WorkCommand, WorkRunRequest, load_base_pinned_policy,
+    work_run,
 };
 use rusqlite::Connection;
 use serde_json::{Value, json};
@@ -590,12 +601,29 @@ fn work_gate_load_base_pinned_policy_fails_closed_on_fallback_and_uses_base() {
         Some(brigade_verify_engine::sha256::sha256_hex(&fixture.base_policy_bytes).as_str())
     );
 
-    // 3. Hermetic work_run with reuse_enabled must NOT reuse a worktree receipt.
+    // 3. Hermetic work_run with reuse_enabled must NOT reuse a matching worktree receipt.
+    let display = format!("{py} -c print('hermetic')");
+    let argv = vec![py.clone(), "-c".into(), "print('hermetic')".into()];
+    let matching_candidate = ReceiptView {
+        run_id: Some("20260101-000000-work-verify-abcdef".into()),
+        status: Some("completed".into()),
+        tree_stable: Some(true),
+        tree_fingerprint: Some("fake-tree-fp".into()),
+        planned_commands: Some(vec![display.clone()]),
+        argv_file_hashes: Some(BTreeMap::new()),
+        commands: vec![ReceiptCommand {
+            argv: Some(argv.clone()),
+            status: Some("completed".into()),
+            exit_code: Some(0),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
     let hermetic_req = WorkRunRequest {
         root: fixture.repo.clone(),
         commands: vec![WorkCommand {
-            display: format!("{py} -c print('hermetic')"),
-            argv: vec![py.clone(), "-c".into(), "print('hermetic')".into()],
+            display,
+            argv,
             env: Default::default(),
             nodeids: Vec::new(),
         }],
@@ -605,12 +633,13 @@ fn work_gate_load_base_pinned_policy_fails_closed_on_fallback_and_uses_base() {
         inherited_test_env: None,
         verify_manifest_id: None,
         reuse_enabled: true,
-        reuse_candidates: Vec::new(),
+        reuse_candidates: vec![matching_candidate],
         hermetic: true,
         require_base_pinned: true,
     };
     let report = work_run(&hermetic_req).expect("hermetic work_run should succeed");
     assert_eq!(report.mode, "run");
+    assert_eq!(report.rc, 0, "hermetic work_run command must succeed");
     assert_eq!(
         report.reuse_reason.as_deref(),
         Some("hermetic_disables_worktree_reuse")
@@ -622,6 +651,37 @@ fn work_gate_load_base_pinned_policy_fails_closed_on_fallback_and_uses_base() {
             .and_then(|g| g.hermetic.as_ref())
             .is_some(),
         "hermetic work_run must execute inside a materialized snapshot"
+    );
+
+    // 4. Hermetic + require_base_pinned enforces the base-pinned policy on commands.
+    let unapproved_req = WorkRunRequest {
+        root: fixture.repo.clone(),
+        commands: vec![WorkCommand {
+            display: "tampered".into(),
+            argv: vec!["tampered".into()],
+            env: Default::default(),
+            nodeids: Vec::new(),
+        }],
+        timeout_s: Some(30),
+        env: None,
+        tree_fingerprint: None,
+        inherited_test_env: None,
+        verify_manifest_id: None,
+        reuse_enabled: false,
+        reuse_candidates: Vec::new(),
+        hermetic: true,
+        require_base_pinned: true,
+    };
+    let report =
+        work_run(&unapproved_req).expect("work_run returns fail report on policy mismatch");
+    assert_ne!(report.rc, 0, "unapproved command must fail closed");
+    let gate = report.gate.expect("gate report present");
+    assert!(
+        gate.reasons
+            .iter()
+            .any(|r| r.contains("control_policy_mismatch")),
+        "expected control_policy_mismatch, got: {:?}",
+        gate.reasons
     );
 }
 
@@ -860,5 +920,676 @@ events_path.write_text(json.dumps(meta) + '\\n' + json.dumps(ev) + '\\n')\n",
     assert!(
         stderr.contains("integrity digest mismatch"),
         "expected integrity digest mismatch in stderr, got: {stderr}"
+    );
+}
+
+#[test]
+fn gate_run_enforce_control_policy_requires_all_commands_to_match() {
+    let py = python();
+    let fixture = BasePinnedRepo::new(&[&py, "-c"], true);
+    let marker = fixture._tmp.path().join("ran.marker");
+
+    let good_cmd = json!({
+        "id": "approved",
+        "argv": [&py, "-c", format!("import pathlib; pathlib.Path({:?}).write_text('good')", marker.to_string_lossy())],
+    })
+    .to_string();
+    let bad_cmd = json!({
+        "id": "unapproved",
+        "argv": ["echo", "bypass"],
+    })
+    .to_string();
+
+    let out = Command::new(bin())
+        .args([
+            "gate",
+            "run",
+            "--root",
+            fixture.repo.to_str().unwrap(),
+            "--hermetic",
+            "--require-base-pinned",
+            "--enforce-control-policy",
+            "--command-json",
+            &good_cmd,
+            "--command-json",
+            &bad_cmd,
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(4),
+        "mixed approved + unapproved commands must fail closed: stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        !marker.exists(),
+        "policy mismatch must abort before executing any command"
+    );
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["verdict"], "fail");
+    assert!(
+        report["reasons"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r.as_str().unwrap_or("").contains("control_policy_mismatch"))
+    );
+}
+
+#[test]
+fn gate_run_cas_binds_command_scope_plugin_version_dedup_and_refuses_subset_or_zero_edges() {
+    let py = python();
+    let fixture = BasePinnedRepo::new(&[&py, "-c"], true);
+    let cas_db = fixture._tmp.path().join("cas.db");
+    let marker = fixture._tmp.path().join("ran.marker");
+    let nodeid = "tests/test_app.py::test_ok";
+    let extra_nodeid = "tests/test_app.py::test_extra";
+
+    let run_gate = |cmd_spec: &str, selected: &[&str], extra_args: &[&str]| {
+        let plan_path = fixture._tmp.path().join("plan_scope.json");
+        let selected_json: Vec<Value> = selected
+            .iter()
+            .map(|n| json!({ "nodeid": n, "source": "dynamic" }))
+            .collect();
+        fs::write(
+            &plan_path,
+            serde_json::to_vec_pretty(&json!({
+                "schema": "brigade.verify_gate_plan.v1",
+                "plan": {
+                    "changed_files": ["src/app.py"],
+                    "selected": selected_json,
+                    "source_counts": { "dynamic": selected.len() }
+                },
+                "commands": []
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let mut args: Vec<String> = vec![
+            "gate".into(),
+            "run".into(),
+            "--root".into(),
+            fixture.repo.to_str().unwrap().into(),
+            "--plan".into(),
+            plan_path.to_str().unwrap().into(),
+            "--hermetic".into(),
+            "--cas-db".into(),
+            cas_db.to_str().unwrap().into(),
+            "--command-json".into(),
+            cmd_spec.into(),
+        ];
+        for a in extra_args {
+            args.push((*a).into());
+        }
+        Command::new(bin()).args(&args).output().unwrap()
+    };
+
+    // 1. Zero observed edges (no touched/covered): must NOT write a CAS entry.
+    let zero_edge_script = format!(
+        "import json, pathlib, sys\n\
+events_path = pathlib.Path(sys.argv[1])\n\
+ev = {{'event': 'pass', 'nodeid': {:?}, 'retry': 0, 'duration_s': 0.005}}\n\
+events_path.write_text(json.dumps(ev) + '\\n')\n",
+        nodeid
+    );
+    let zero_edge_spec = json!({
+        "id": "zero-edges",
+        "argv": [&py, "-c", zero_edge_script, "{events}"],
+        "nodeids": [nodeid],
+    })
+    .to_string();
+    let out = run_gate(&zero_edge_spec, &[nodeid], &["--cas-write"]);
+    assert!(
+        out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        report["cas"]
+            .get("written")
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len),
+        0,
+        "command with empty dynamic edges must not be cached"
+    );
+
+    // 2. Subset spec.nodeids (command executes nodeid + extra_nodeid, declares only nodeid):
+    // must NOT write a CAS entry.
+    let subset_script = format!(
+        "import json, pathlib, sys\n\
+events_path = pathlib.Path(sys.argv[1])\n\
+lines = [\n\
+    json.dumps({{'event': 'pass', 'nodeid': {:?}, 'retry': 0, 'duration_s': 0.005, 'touched': ['src/app.py']}}),\n\
+    json.dumps({{'event': 'pass', 'nodeid': {:?}, 'retry': 0, 'duration_s': 0.005, 'touched': ['src/app.py']}}),\n\
+]\n\
+events_path.write_text('\\n'.join(lines) + '\\n')\n",
+        nodeid, extra_nodeid
+    );
+    let subset_spec = json!({
+        "id": "subset",
+        "argv": [&py, "-c", subset_script, "{events}"],
+        "nodeids": [nodeid],
+    })
+    .to_string();
+    let out = run_gate(&subset_spec, &[nodeid], &["--cas-write"]);
+    assert!(
+        out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        report["cas"]
+            .get("written")
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len),
+        0,
+        "command whose spec.nodeids is a strict subset of executed nodeids must not be cached"
+    );
+
+    // 3. Write a valid entry with explicit plugin version "pytest-8.3.0" and duplicate spec.nodeids.
+    let valid_script = format!(
+        "import json, pathlib, sys\n\
+events_path = pathlib.Path(sys.argv[1])\n\
+pathlib.Path({:?}).write_text('ran')\n\
+lines = [\n\
+    json.dumps({{'event': 'meta', 'runner_version': 'pytest-8.3.0', 'collected': 1}}),\n\
+    json.dumps({{'event': 'pass', 'nodeid': {:?}, 'retry': 0, 'duration_s': 0.005, 'touched': ['src/app.py']}}),\n\
+]\n\
+events_path.write_text('\\n'.join(lines) + '\\n')\n",
+        marker.to_string_lossy(),
+        nodeid
+    );
+    let valid_spec = json!({
+        "id": "unit",
+        "argv": [&py, "-c", valid_script, "{events}"],
+        "nodeids": [nodeid, nodeid],
+    })
+    .to_string();
+    let out = run_gate(
+        &valid_spec,
+        &[nodeid],
+        &["--cas-write", "--cas-plugin-version", "pytest-8.3.0"],
+    );
+    assert!(
+        out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["cas"]["written"].as_array().unwrap().len(), 1);
+
+    // 4. Serving with a DIFFERENT plugin_version (or default protocol version) must MISS.
+    let _ = fs::remove_file(&marker);
+    let out = run_gate(
+        &valid_spec,
+        &[nodeid],
+        &["--cas-serve", "--cas-plugin-version", "pytest-8.4.0"],
+    );
+    assert!(out.status.success());
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(!report["commands"][0]["cas_hit"].as_bool().unwrap_or(false));
+    assert!(marker.exists(), "plugin version mismatch must miss CAS");
+
+    // 5. Serving with a DIFFERENT argv (same nodeids, same plugin_version) must MISS.
+    let changed_argv_spec = json!({
+        "id": "unit",
+        "argv": [&py, "-W", "error", "-c", valid_script, "{events}"],
+        "nodeids": [nodeid],
+    })
+    .to_string();
+    let _ = fs::remove_file(&marker);
+    let out = run_gate(
+        &changed_argv_spec,
+        &[nodeid],
+        &["--cas-serve", "--cas-plugin-version", "pytest-8.3.0"],
+    );
+    assert!(out.status.success());
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(!report["commands"][0]["cas_hit"].as_bool().unwrap_or(false));
+    assert!(marker.exists(), "changed argv must miss CAS");
+
+    // 6. Serving with exact matching argv + plugin_version hits once (no duplicate hit keys/events).
+    let _ = fs::remove_file(&marker);
+    let out = run_gate(
+        &valid_spec,
+        &[nodeid],
+        &["--cas-serve", "--cas-plugin-version", "pytest-8.3.0"],
+    );
+    assert!(out.status.success());
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["commands"][0]["cas_hit"], true);
+    assert_eq!(
+        report["commands"][0]["cas_hit_keys"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1,
+        "duplicate spec.nodeids must not produce duplicate hit keys"
+    );
+    assert_eq!(report["commands"][0]["event_count"], 1);
+    assert!(!marker.exists(), "exact CAS hit must not re-run command");
+}
+
+#[test]
+fn gate_run_cas_mixed_hit_and_miss_preserves_meta_collected() {
+    let py = python();
+    let fixture = BasePinnedRepo::new(&[&py, "-c"], true);
+    let cas_db = fixture._tmp.path().join("cas.db");
+    let marker1 = fixture._tmp.path().join("ran1.marker");
+    let marker2 = fixture._tmp.path().join("ran2.marker");
+    let nodeid1 = "tests/test_app.py::test_ok";
+    let nodeid2 = "tests/test_app.py::test_two";
+
+    let make_spec = |id: &str, nodeid: &str, marker: &Path| {
+        let script = format!(
+            "import json, pathlib, sys\n\
+events_path = pathlib.Path(sys.argv[1])\n\
+pathlib.Path({:?}).write_text('ran')\n\
+lines = [\n\
+    json.dumps({{'event': 'meta', 'runner_version': 'pytest-8.3.0', 'collected': 1}}),\n\
+    json.dumps({{'event': 'pass', 'nodeid': {:?}, 'retry': 0, 'duration_s': 0.005, 'touched': ['src/app.py']}}),\n\
+]\n\
+events_path.write_text('\\n'.join(lines) + '\\n')\n",
+            marker.to_string_lossy(),
+            nodeid
+        );
+        json!({
+            "id": id,
+            "argv": [&py, "-c", script, "{events}"],
+            "nodeids": [nodeid],
+        })
+        .to_string()
+    };
+
+    let spec1 = make_spec("cmd1", nodeid1, &marker1);
+    let spec2 = make_spec("cmd2", nodeid2, &marker2);
+
+    let plan1_path = fixture._tmp.path().join("plan1.json");
+    fs::write(
+        &plan1_path,
+        serde_json::to_vec_pretty(&json!({
+            "schema": "brigade.verify_gate_plan.v1",
+            "plan": {
+                "changed_files": ["src/app.py"],
+                "selected": [{ "nodeid": nodeid1, "source": "dynamic" }],
+                "source_counts": { "dynamic": 1 }
+            },
+            "commands": []
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let plan12_path = fixture._tmp.path().join("plan12.json");
+    fs::write(
+        &plan12_path,
+        serde_json::to_vec_pretty(&json!({
+            "schema": "brigade.verify_gate_plan.v1",
+            "plan": {
+                "changed_files": ["src/app.py"],
+                "selected": [
+                    { "nodeid": nodeid1, "source": "dynamic" },
+                    { "nodeid": nodeid2, "source": "dynamic" }
+                ],
+                "source_counts": { "dynamic": 2 }
+            },
+            "commands": []
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    // Populate CAS only for cmd1.
+    let out = Command::new(bin())
+        .args([
+            "gate",
+            "run",
+            "--root",
+            fixture.repo.to_str().unwrap(),
+            "--plan",
+            plan1_path.to_str().unwrap(),
+            "--hermetic",
+            "--cas-db",
+            cas_db.to_str().unwrap(),
+            "--cas-write",
+            "--cas-plugin-version",
+            "pytest-8.3.0",
+            "--command-json",
+            &spec1,
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // Run both cmd1 (CAS hit) and cmd2 (CAS miss with meta.collected=1):
+    // must PASS (exit 0), not Indeterminate collected_mismatch (exit 5).
+    let _ = fs::remove_file(&marker1);
+    let _ = fs::remove_file(&marker2);
+    let out = Command::new(bin())
+        .args([
+            "gate",
+            "run",
+            "--root",
+            fixture.repo.to_str().unwrap(),
+            "--plan",
+            plan12_path.to_str().unwrap(),
+            "--hermetic",
+            "--cas-db",
+            cas_db.to_str().unwrap(),
+            "--cas-serve",
+            "--cas-plugin-version",
+            "pytest-8.3.0",
+            "--command-json",
+            &spec1,
+            "--command-json",
+            &spec2,
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "mixed CAS hit+miss must pass (no collected_mismatch): stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["verdict"], "pass");
+    assert_eq!(report["commands"][0]["cas_hit"], true);
+    assert!(!report["commands"][1]["cas_hit"].as_bool().unwrap_or(false));
+    assert!(!marker1.exists(), "cmd1 must be served from CAS");
+    assert!(marker2.exists(), "cmd2 must execute on CAS miss");
+}
+
+#[test]
+fn gate_run_cas_custody_db_enforces_custody_stamp() {
+    let py = python();
+    let fixture = BasePinnedRepo::new(&[&py, "-c"], true);
+    let cas_db = fixture._tmp.path().join("cas.db");
+    let receipt_db = fixture._tmp.path().join("receipts.db");
+    let custody_dir = fixture._tmp.path().join("custody");
+    let marker = fixture._tmp.path().join("ran.marker");
+    let nodeid = "tests/test_app.py::test_ok";
+
+    let script = format!(
+        "import json, pathlib, sys\n\
+events_path = pathlib.Path(sys.argv[1])\n\
+pathlib.Path({:?}).write_text('ran')\n\
+ev = {{'event': 'pass', 'nodeid': {:?}, 'retry': 0, 'duration_s': 0.005, 'touched': ['src/app.py']}}\n\
+events_path.write_text(json.dumps(ev) + '\\n')\n",
+        marker.to_string_lossy(),
+        nodeid
+    );
+    let argv = vec![py.clone(), "-c".into(), script, "{events}".into()];
+    let cmd_spec = json!({
+        "id": "unit",
+        "argv": argv,
+        "nodeids": [nodeid],
+    })
+    .to_string();
+
+    // Enroll a Phase 2B verifier principal in receipt_db.
+    let att = PrincipalSideAttestation::attest("admin").unwrap();
+    let stamp = {
+        let index = ReceiptIndex::open(&receipt_db).unwrap();
+        let (record, policy) = enroll_principal(
+            &index,
+            &custody_dir,
+            None,
+            &att,
+            "verifier-gate-cas",
+            "policy-gate-cas",
+            10,
+            Some([77u8; 32]),
+        )
+        .unwrap();
+        CasCustodyStamp {
+            principal_id: record.principal_id,
+            key_id: record.key_id,
+            generation: policy.generation,
+            policy_digest: policy.policy_digest,
+        }
+    };
+
+    let plan_path = fixture._tmp.path().join("plan_custody.json");
+    fs::write(
+        &plan_path,
+        serde_json::to_vec_pretty(&json!({
+            "schema": "brigade.verify_gate_plan.v1",
+            "plan": {
+                "changed_files": ["src/app.py"],
+                "selected": [{ "nodeid": nodeid, "source": "dynamic" }],
+                "source_counts": { "dynamic": 1 }
+            },
+            "commands": []
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    // 1. Write an unsigned entry via --cas-write; serving with --cas-custody-db must MISS.
+    let out = Command::new(bin())
+        .args([
+            "gate",
+            "run",
+            "--root",
+            fixture.repo.to_str().unwrap(),
+            "--plan",
+            plan_path.to_str().unwrap(),
+            "--hermetic",
+            "--cas-db",
+            cas_db.to_str().unwrap(),
+            "--cas-write",
+            "--command-json",
+            &cmd_spec,
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let _ = fs::remove_file(&marker);
+    let out = Command::new(bin())
+        .args([
+            "gate",
+            "run",
+            "--root",
+            fixture.repo.to_str().unwrap(),
+            "--plan",
+            plan_path.to_str().unwrap(),
+            "--hermetic",
+            "--cas-db",
+            cas_db.to_str().unwrap(),
+            "--cas-serve",
+            "--cas-custody-db",
+            receipt_db.to_str().unwrap(),
+            "--command-json",
+            &cmd_spec,
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(
+        !report["commands"][0]["cas_hit"].as_bool().unwrap_or(false),
+        "unsigned CAS entry must not be served when --cas-custody-db is set"
+    );
+    assert!(marker.exists());
+
+    // 2. Replace the entry with a custody-stamped entry; serving with --cas-custody-db must HIT.
+    let snap_tmp = tempfile::tempdir().unwrap();
+    let caller_env = brigade_verify_engine::hermetic::process_env();
+    let manifest = materialize(&MaterializeOptions {
+        root: fixture.repo.clone(),
+        out: snap_tmp.path().join("snap"),
+        commit: None,
+        default_ref: None,
+        control_files: Vec::new(),
+        env_spec: EnvSpec::default(),
+        caller_env: caller_env.clone(),
+    })
+    .unwrap();
+    let scrubbed = build_scrubbed_env(&EnvSpec::default(), &caller_env);
+    let file_hashes: BTreeMap<String, String> = manifest
+        .files
+        .iter()
+        .map(|f| (f.path.clone(), f.sha256.clone()))
+        .collect();
+    let scope_payload = serde_json::to_vec(&json!({
+        "schema": "brigade.verify.cas_command_scope.v1",
+        "argv": argv,
+        "nodeids": [nodeid],
+    }))
+    .unwrap();
+    let scope_digest = sha256_hex(&scope_payload);
+    let ev_line = format!(
+        "{}\n",
+        json!({
+            "event": "pass",
+            "nodeid": nodeid,
+            "retry": 0,
+            "duration_s": 0.005,
+            "touched": ["src/app.py"],
+        })
+    );
+    let mut key_input = CasKeyInput::with_current_versions(
+        nodeid,
+        vec!["src/app.py".into()],
+        file_hashes,
+        &scrubbed,
+    );
+    key_input.plugin_version = CAS_PLUGIN_PROTOCOL_VERSION.to_string();
+    let stamped_req = CasPutRequest {
+        key_input,
+        result: CasResult {
+            outcome: CasOutcome::Pass,
+            events_jsonl: ev_line,
+            log_digests: vec![LogDigest {
+                label: "command_scope".into(),
+                sha256: scope_digest,
+            }],
+        },
+        manifest,
+        custody: Some(stamp),
+        created_at_unix: None,
+    };
+    {
+        let _ = fs::remove_file(&cas_db);
+        let store = CasStore::open(&cas_db).unwrap();
+        let index = ReceiptIndex::open_read_only(&receipt_db).unwrap();
+        store.put_with_custody(&stamped_req, &index).unwrap();
+    }
+    let _ = brigade_verify_engine::hermetic::unseal_writable(&snap_tmp.path().join("snap"));
+
+    let _ = fs::remove_file(&marker);
+    let out = Command::new(bin())
+        .args([
+            "gate",
+            "run",
+            "--root",
+            fixture.repo.to_str().unwrap(),
+            "--plan",
+            plan_path.to_str().unwrap(),
+            "--hermetic",
+            "--cas-db",
+            cas_db.to_str().unwrap(),
+            "--cas-serve",
+            "--cas-custody-db",
+            receipt_db.to_str().unwrap(),
+            "--command-json",
+            &cmd_spec,
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["commands"][0]["cas_hit"], true);
+    assert!(
+        !marker.exists(),
+        "custody-stamped CAS entry must be served when --cas-custody-db validates it"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn gate_run_hermetic_signal_during_pipe_drain_cleans_up_snapshot() {
+    use std::os::unix::process::ExitStatusExt;
+    use std::time::{Duration, Instant};
+
+    let py = python();
+    let fixture = BasePinnedRepo::new(&[&py, "-c"], true);
+    let ready_file = fixture._tmp.path().join("ready.txt");
+    let snap_path_file = fixture._tmp.path().join("snap_path.txt");
+
+    // Child records its snapshot parent temp dir, spawns a detached pipe-holder
+    // grandchild that keeps stdout open, writes ready_file, and exits immediately
+    // so gate run enters collect_reader (pipe-drain phase).
+    let script = format!(
+        "import os, pathlib, subprocess, sys\n\
+snap_tree = pathlib.Path.cwd()\n\
+pathlib.Path({:?}).write_text(str(snap_tree.parent.parent))\n\
+subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'], close_fds=False)\n\
+pathlib.Path({:?}).write_text('ready')\n\
+sys.exit(0)\n",
+        snap_path_file.to_string_lossy(),
+        ready_file.to_string_lossy()
+    );
+    let cmd_spec = json!({
+        "id": "pipe-drain-sig",
+        "argv": [&py, "-c", script],
+    })
+    .to_string();
+
+    let mut child = Command::new(bin())
+        .args([
+            "gate",
+            "run",
+            "--root",
+            fixture.repo.to_str().unwrap(),
+            "--hermetic",
+            "--command-json",
+            &cmd_spec,
+        ])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !ready_file.exists() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(ready_file.exists(), "child did not reach pipe-drain phase");
+    // Give the direct child a moment to exit so gate run is in collect_reader.
+    std::thread::sleep(Duration::from_millis(150));
+
+    let gate_pid = child.id() as libc::pid_t;
+    unsafe {
+        libc::kill(gate_pid, libc::SIGTERM);
+    }
+    let status = child.wait().unwrap();
+    assert_eq!(
+        status.signal(),
+        Some(libc::SIGTERM),
+        "gate run should re-raise SIGTERM during pipe drain"
+    );
+    let temp_dir = PathBuf::from(fs::read_to_string(&snap_path_file).unwrap().trim());
+    assert!(
+        !temp_dir.exists(),
+        "sealed hermetic snapshot dir {} must be cleaned up on SIGTERM during pipe drain",
+        temp_dir.display()
     );
 }

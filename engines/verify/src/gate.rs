@@ -224,6 +224,9 @@ pub struct GateOptions {
     /// Optional Phase 2B receipt index path; when set with `cas_serve`, only
     /// custody-validated CAS entries are eligible to serve.
     pub cas_custody_db: Option<PathBuf>,
+    /// Explicit plugin/runner version required when serving or writing CAS
+    /// entries. When `None`, serving requires `CAS_PLUGIN_PROTOCOL_VERSION`.
+    pub cas_plugin_version: Option<String>,
 }
 
 impl GateOptions {
@@ -244,6 +247,7 @@ impl GateOptions {
             cas_serve: false,
             cas_write: false,
             cas_custody_db: None,
+            cas_plugin_version: None,
         }
     }
 }
@@ -1045,6 +1049,10 @@ impl SignalGuard {
     /// Restore the default disposition and re-deliver the signal so the
     /// engine's own exit status still reports the interruption.
     pub(crate) fn reraise(mut self, signum: libc::c_int) -> ! {
+        self.reraise_ref(signum)
+    }
+
+    pub(crate) fn reraise_ref(&mut self, signum: libc::c_int) -> ! {
         if let Some(pos) = self.previous.iter().position(|(s, _)| *s == signum) {
             let (signal, previous) = self.previous.remove(pos);
             // SAFETY: restoring the handler captured by install.
@@ -1094,6 +1102,17 @@ impl SignalGuard {
     pub(crate) fn reraise(self, signum: i32) -> ! {
         std::process::exit(128 + signum)
     }
+
+    pub(crate) fn reraise_ref(&mut self, signum: i32) -> ! {
+        std::process::exit(128 + signum)
+    }
+}
+
+fn cleanup_snapshot_dir(cleanup_dir: Option<&Path>) {
+    if let Some(dir) = cleanup_dir {
+        let _ = unseal_writable(dir);
+        let _ = fs::remove_dir_all(dir);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1105,6 +1124,7 @@ fn execute_command(
     effective_id: &str,
     index: usize,
     spec: &CommandSpec,
+    signals: &mut SignalGuard,
     cleanup_dir: Option<&Path>,
 ) -> CommandOutcome {
     let (reported_argv, secrets) = sanitize_argv(&spec.argv);
@@ -1229,7 +1249,6 @@ fn execute_command(
         }
     };
     let pid = child.id();
-    let signals = SignalGuard::install();
     let stdout_reader = child.stdout.take().map(|stdout| {
         let (tx, rx) = mpsc::channel();
         let handle = thread::spawn(move || {
@@ -1259,11 +1278,8 @@ fn execute_command(
             kill_process_group(pid);
             let _ = child.kill();
             let _ = child.wait();
-            if let Some(dir) = cleanup_dir {
-                let _ = unseal_writable(dir);
-                let _ = fs::remove_dir_all(dir);
-            }
-            signals.reraise(signum);
+            cleanup_snapshot_dir(cleanup_dir);
+            signals.reraise_ref(signum);
         }
         // On Linux, detect exit without reaping so the child's PID (and
         // process group id) stays reserved while descendants may still
@@ -1321,9 +1337,9 @@ fn execute_command(
     let duration_ms = elapsed_ms(started);
     let can_kill_group = !child_reaped;
     let (stdout_capture, stdout_error) =
-        collect_reader(stdout_reader, pid, can_kill_group, &signals);
+        collect_reader(stdout_reader, pid, can_kill_group, signals);
     let (stderr_capture, stderr_error) =
-        collect_reader(stderr_reader, pid, can_kill_group, &signals);
+        collect_reader(stderr_reader, pid, can_kill_group, signals);
     // A signal that arrived during output pipe drain still owns cleanup while
     // the child PID is reserved (unreaped on Linux).
     if let Some(signum) = signals.received() {
@@ -1332,7 +1348,8 @@ fn execute_command(
             let _ = child.kill();
             let _ = child.wait();
         }
-        signals.reraise(signum);
+        cleanup_snapshot_dir(cleanup_dir);
+        signals.reraise_ref(signum);
     }
     #[cfg(target_os = "linux")]
     if !child_reaped {
@@ -1347,7 +1364,8 @@ fn execute_command(
     }
     // A signal that arrived during final reap still reports a signal exit.
     if let Some(signum) = signals.received() {
-        signals.reraise(signum);
+        cleanup_snapshot_dir(cleanup_dir);
+        signals.reraise_ref(signum);
     }
     let output_error = stdout_error.is_some() || stderr_error.is_some();
     let (stdout_truncated, stderr_truncated) = (stdout_capture.truncated, stderr_capture.truncated);
@@ -2059,6 +2077,19 @@ fn validate_gate_options(options: &GateOptions) -> Result<()> {
     if options.cas_custody_db.is_some() && !options.cas_serve {
         bail!("--cas-custody-db requires --cas-serve");
     }
+    if let Some(plugin_ver) = &options.cas_plugin_version {
+        if !options.cas_serve && !options.cas_write {
+            bail!("--cas-plugin-version requires --cas-serve or --cas-write");
+        }
+        if plugin_ver.trim().is_empty()
+            || plugin_ver.trim() != plugin_ver
+            || plugin_ver.chars().any(|c| c.is_control())
+        {
+            bail!(
+                "--cas-plugin-version must be a non-empty string without surrounding whitespace or control characters"
+            );
+        }
+    }
     Ok(())
 }
 
@@ -2100,29 +2131,68 @@ fn filter_events_for_nodeid(raw_jsonl: &str, nodeid: &str) -> Result<String> {
 }
 
 fn command_target_nodeids<'a>(spec: &'a CommandSpec, plan: &'a GatePlan) -> Vec<String> {
-    if !spec.nodeids.is_empty() {
-        return spec.nodeids.clone();
-    }
-    if plan.commands.len() == 1 && !plan.plan.selected.is_empty() {
-        return plan
-            .plan
+    let raw: Vec<String> = if !spec.nodeids.is_empty() {
+        spec.nodeids.clone()
+    } else if plan.commands.len() == 1 && !plan.plan.selected.is_empty() {
+        plan.plan
             .selected
             .iter()
             .map(|sel| sel.nodeid.clone())
-            .collect();
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let mut seen = BTreeSet::new();
+    let mut deduped = Vec::with_capacity(raw.len());
+    for nodeid in raw {
+        if seen.insert(nodeid.clone()) {
+            deduped.push(nodeid);
+        }
     }
-    Vec::new()
+    deduped
 }
 
+/// Canonical digest binding a CAS entry to the exact command argv (with
+/// `{events}` placeholder preserved) and the exact sorted set of target
+/// nodeids the command is scoped to run.
+fn command_scope_digest(argv: &[String], target_nodeids: &[String]) -> String {
+    let sorted_nodeids: BTreeSet<&str> = target_nodeids.iter().map(String::as_str).collect();
+    let payload = serde_json::json!({
+        "schema": "brigade.verify.cas_command_scope.v1",
+        "argv": argv,
+        "nodeids": sorted_nodeids.into_iter().collect::<Vec<_>>(),
+    });
+    let canonical = serde_json::to_vec(&payload).expect("command scope JSON serializes");
+    sha256_hex(&canonical)
+}
+
+struct ServedCasCommand {
+    report: CommandReport,
+    batch: Batch,
+    hit_keys: Vec<String>,
+    served_count: u64,
+}
+
+struct PendingCasWrite<'a> {
+    spec: &'a CommandSpec,
+    target_nodeids: Vec<String>,
+    cmd_batch: Batch,
+    raw_jsonl: String,
+    stdout: String,
+    stderr: String,
+}
+
+#[allow(clippy::too_many_arguments)]
 fn try_serve_command_from_cas(
     store: &CasStore,
     proof: &HermeticProof,
     manifest_hashes: &BTreeMap<String, String>,
+    expected_plugin_version: &str,
     custody_index: Option<&ReceiptIndex>,
     effective_id: &str,
     spec: &CommandSpec,
     target_nodeids: &[String],
-) -> Result<Option<(CommandReport, Batch, Vec<String>)>> {
+) -> Result<Option<ServedCasCommand>> {
     if !spec.emits_events()
         || !spec.env.is_empty()
         || spec.cwd.is_some()
@@ -2130,10 +2200,17 @@ fn try_serve_command_from_cas(
     {
         return Ok(None);
     }
+    let scope_digest = command_scope_digest(&spec.argv, target_nodeids);
     let mut matched = Vec::with_capacity(target_nodeids.len());
     for nodeid in target_nodeids {
-        let Some(entry) =
-            store.lookup_servable_pass(nodeid, proof, manifest_hashes, None, custody_index)?
+        let Some(entry) = store.lookup_servable_pass(
+            nodeid,
+            proof,
+            manifest_hashes,
+            Some(expected_plugin_version),
+            Some(&scope_digest),
+            custody_index,
+        )?
         else {
             return Ok(None);
         };
@@ -2155,6 +2232,10 @@ fn try_serve_command_from_cas(
         combined.events.extend(parsed.events);
         combined.metas.extend(parsed.metas);
         hit_keys.push(entry.key.key_hex.clone());
+    }
+    let served_count = combined.aggregate().len() as u64;
+    if served_count != target_nodeids.len() as u64 {
+        return Ok(None);
     }
     let (reported_argv, _) = sanitize_argv(&spec.argv);
     let event_count = combined.events.len();
@@ -2180,7 +2261,12 @@ fn try_serve_command_from_cas(
         cas_hit_keys: hit_keys.clone(),
         error: None,
     };
-    Ok(Some((report, combined, hit_keys)))
+    Ok(Some(ServedCasCommand {
+        report,
+        batch: combined,
+        hit_keys,
+        served_count,
+    }))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2189,18 +2275,31 @@ fn write_command_cas_entries(
     manifest: &crate::hermetic::HermeticManifest,
     manifest_hashes: &BTreeMap<String, String>,
     fingerprinted_env: &ScrubbedEnv,
+    spec: &CommandSpec,
+    target_nodeids: &[String],
+    expected_plugin_version: Option<&str>,
     cmd_batch: &Batch,
     raw_events_jsonl: &str,
     stdout: &str,
     stderr: &str,
 ) -> Result<Vec<String>> {
+    if target_nodeids.is_empty() {
+        return Ok(Vec::new());
+    }
     let aggregated = cmd_batch.aggregate();
+    let target_set: BTreeSet<&str> = target_nodeids.iter().map(String::as_str).collect();
+    let executed_set: BTreeSet<&str> = aggregated.keys().map(String::as_str).collect();
+    // Only cache commands whose declared target scope matches the exact set
+    // of nodeids that executed; never cache a strict subset of a command.
+    if executed_set != target_set {
+        return Ok(Vec::new());
+    }
     let passing_nodeids: Vec<String> = aggregated
         .iter()
         .filter(|(_, outcome)| !outcome.conflict && outcome.outcome == TerminalOutcome::Pass)
         .map(|(nodeid, _)| nodeid.clone())
         .collect();
-    if passing_nodeids.is_empty() {
+    if passing_nodeids.len() != target_set.len() {
         return Ok(Vec::new());
     }
     let mut observed_by_nodeid: BTreeMap<String, Vec<String>> = BTreeMap::new();
@@ -2213,9 +2312,21 @@ fn write_command_cas_entries(
                 .extend(files);
         }
     }
-    let plugin_version = unambiguous_runner_version(cmd_batch)
-        .unwrap_or_else(|| CAS_PLUGIN_PROTOCOL_VERSION.to_string());
+    let observed_runner_version = unambiguous_runner_version(cmd_batch);
+    let plugin_version = match (expected_plugin_version, observed_runner_version) {
+        (Some(expected), Some(observed)) if expected != observed => {
+            return Ok(Vec::new());
+        }
+        (Some(expected), _) => expected.to_string(),
+        (None, Some(observed)) => observed,
+        (None, None) => CAS_PLUGIN_PROTOCOL_VERSION.to_string(),
+    };
+    let scope_digest = command_scope_digest(&spec.argv, target_nodeids);
     let log_digests = vec![
+        LogDigest {
+            label: "command_scope".to_string(),
+            sha256: scope_digest,
+        },
         LogDigest {
             label: "stdout".to_string(),
             sha256: sha256_hex(stdout.as_bytes()),
@@ -2244,6 +2355,11 @@ fn write_command_cas_entries(
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect();
+        // Refuse to write degenerate test-file-only closures when the runner
+        // reported no dynamic dependency edges (`touched`/`covered`).
+        if observed_files.is_empty() {
+            continue;
+        }
         let mut closure_paths: BTreeSet<String> = observed_files.iter().cloned().collect();
         closure_paths.insert(test_file);
         if !closure_paths
@@ -2310,6 +2426,8 @@ pub fn execute_gate(plan: &GatePlan, options: &GateOptions) -> Result<GateReport
     let mut manifest_hashes: BTreeMap<String, String> = BTreeMap::new();
     let mut hermetic_summary: Option<GateHermeticSummary> = None;
     let mut policy_mismatch_reason: Option<String> = None;
+    let cleanup_dir = options.hermetic.then_some(temp.path());
+    let mut signals = SignalGuard::install();
 
     let exec_root = if options.hermetic {
         let snapshot_dir = temp.path().join("snapshot");
@@ -2320,7 +2438,7 @@ pub fn execute_gate(plan: &GatePlan, options: &GateOptions) -> Result<GateReport
         {
             control_files.push(REQUIRED_CHECK_PATH.to_string());
         }
-        let manifest = materialize(&MaterializeOptions {
+        let manifest_result = materialize(&MaterializeOptions {
             root: root.clone(),
             out: snapshot_dir.clone(),
             commit: options.snapshot_commit.clone(),
@@ -2328,8 +2446,13 @@ pub fn execute_gate(plan: &GatePlan, options: &GateOptions) -> Result<GateReport
             control_files,
             env_spec: options.env_spec.clone(),
             caller_env: options.caller_env.clone(),
-        })
-        .context("materializing Phase 2A hermetic snapshot for gate run")?;
+        });
+        if let Some(signum) = signals.received() {
+            cleanup_snapshot_dir(cleanup_dir);
+            signals.reraise_ref(signum);
+        }
+        let manifest =
+            manifest_result.context("materializing Phase 2A hermetic snapshot for gate run")?;
         _sealed_guard = Some(SealedDirGuard::new(snapshot_dir.clone()));
 
         if options.require_base_pinned || options.cas_serve || options.cas_write {
@@ -2370,14 +2493,15 @@ pub fn execute_gate(plan: &GatePlan, options: &GateOptions) -> Result<GateReport
             }
             control_policy_sha256 = policy.declaration_sha256.clone();
             if options.enforce_control_policy && policy.mode == PolicyMode::RequiredCheck {
-                let any_match = plan.commands.iter().any(|spec| {
-                    command_matches_policy_prefix(
-                        &spec.argv,
-                        &policy.argv_prefix,
-                        policy.needs_arguments,
-                    )
-                });
-                if !any_match {
+                let all_match = !plan.commands.is_empty()
+                    && plan.commands.iter().all(|spec| {
+                        command_matches_policy_prefix(
+                            &spec.argv,
+                            &policy.argv_prefix,
+                            policy.needs_arguments,
+                        )
+                    });
+                if !all_match {
                     policy_mismatch_reason = Some(format!(
                         "control_policy_mismatch:expected_prefix={}",
                         policy.argv_prefix.join(" ")
@@ -2484,31 +2608,51 @@ pub fn execute_gate(plan: &GatePlan, options: &GateOptions) -> Result<GateReport
         ),
         None => None,
     };
+    if let Some(signum) = signals.received() {
+        cleanup_snapshot_dir(cleanup_dir);
+        signals.reraise_ref(signum);
+    }
 
+    let expected_serve_plugin_version = options
+        .cas_plugin_version
+        .as_deref()
+        .unwrap_or(CAS_PLUGIN_PROTOCOL_VERSION);
     let ids = effective_command_ids(&plan.commands)?;
     let mut reports = Vec::with_capacity(plan.commands.len());
     let mut batch = Batch::default();
-    let mut pending_cas_writes: Vec<(Batch, String, String, String)> = Vec::new();
-    let cleanup_dir = options.hermetic.then_some(temp.path());
+    let mut served_command_counts: Vec<u64> = Vec::new();
+    let mut executed_command_count: usize = 0;
+    let mut pending_cas_writes: Vec<PendingCasWrite<'_>> = Vec::new();
 
     for (index, (spec, id)) in plan.commands.iter().zip(ids.iter()).enumerate() {
+        if let Some(signum) = signals.received() {
+            cleanup_snapshot_dir(cleanup_dir);
+            signals.reraise_ref(signum);
+        }
+        let target_nodeids = command_target_nodeids(spec, plan);
         if let (Some(store), Some(proof)) = (&serve_store, &hermetic_proof) {
-            let target_nodeids = command_target_nodeids(spec, plan);
-            if let Some((report, served_batch, hit_keys)) = try_serve_command_from_cas(
+            let serve_result = try_serve_command_from_cas(
                 store,
                 proof,
                 &manifest_hashes,
+                expected_serve_plugin_version,
                 custody_index.as_ref(),
                 id,
                 spec,
                 &target_nodeids,
-            )? {
-                batch.events.extend(served_batch.events);
-                batch.metas.extend(served_batch.metas);
+            );
+            if let Some(signum) = signals.received() {
+                cleanup_snapshot_dir(cleanup_dir);
+                signals.reraise_ref(signum);
+            }
+            if let Some(served) = serve_result? {
+                batch.events.extend(served.batch.events);
+                batch.metas.extend(served.batch.metas);
+                served_command_counts.push(served.served_count);
                 if let Some(summary) = &mut cas_summary {
-                    summary.hits.extend(hit_keys);
+                    summary.hits.extend(served.hit_keys);
                 }
-                reports.push(report);
+                reports.push(served.report);
                 continue;
             }
         }
@@ -2518,6 +2662,7 @@ pub fn execute_gate(plan: &GatePlan, options: &GateOptions) -> Result<GateReport
             }
         }
 
+        executed_command_count += 1;
         let outcome = execute_command(
             &exec_root,
             &scrubbed_env,
@@ -2526,6 +2671,7 @@ pub fn execute_gate(plan: &GatePlan, options: &GateOptions) -> Result<GateReport
             id,
             index,
             spec,
+            &mut signals,
             cleanup_dir,
         );
         if options.cas_write
@@ -2535,12 +2681,14 @@ pub fn execute_gate(plan: &GatePlan, options: &GateOptions) -> Result<GateReport
         {
             if let (Some(cmd_batch), Some(raw_jsonl)) = (&outcome.batch, &outcome.raw_events_jsonl)
             {
-                pending_cas_writes.push((
-                    cmd_batch.clone(),
-                    raw_jsonl.clone(),
-                    outcome.report.stdout.clone(),
-                    outcome.report.stderr.clone(),
-                ));
+                pending_cas_writes.push(PendingCasWrite {
+                    spec,
+                    target_nodeids,
+                    cmd_batch: cmd_batch.clone(),
+                    raw_jsonl: raw_jsonl.clone(),
+                    stdout: outcome.report.stdout.clone(),
+                    stderr: outcome.report.stderr.clone(),
+                });
             }
         }
         if let Some(parsed) = outcome.batch {
@@ -2548,6 +2696,20 @@ pub fn execute_gate(plan: &GatePlan, options: &GateOptions) -> Result<GateReport
             batch.metas.extend(parsed.metas);
         }
         reports.push(outcome.report);
+    }
+
+    if !served_command_counts.is_empty() {
+        let include_collected =
+            executed_command_count == 0 || batch.metas.iter().any(|m| m.collected.is_some());
+        for served_count in served_command_counts {
+            batch.metas.push(crate::protocol::Meta {
+                runner_version: Some(expected_serve_plugin_version.to_string()),
+                env_fingerprint: Some(fingerprinted_env.digest.clone()),
+                pid: None,
+                worker_id: None,
+                collected: include_collected.then_some(served_count),
+            });
+        }
     }
 
     let dynamic_edges = batch.dynamic_edges();
@@ -2611,17 +2773,29 @@ pub fn execute_gate(plan: &GatePlan, options: &GateOptions) -> Result<GateReport
 
     if verdict == VerdictKind::Pass && !pending_cas_writes.is_empty() {
         if let (Some(manifest), Some(cas_db)) = (&hermetic_manifest, options.cas_db.as_deref()) {
-            for (cmd_batch, raw_jsonl, stdout, stderr) in &pending_cas_writes {
-                let written = write_command_cas_entries(
+            for pending in &pending_cas_writes {
+                if let Some(signum) = signals.received() {
+                    cleanup_snapshot_dir(cleanup_dir);
+                    signals.reraise_ref(signum);
+                }
+                let write_result = write_command_cas_entries(
                     cas_db,
                     manifest,
                     &manifest_hashes,
                     &fingerprinted_env,
-                    cmd_batch,
-                    raw_jsonl,
-                    stdout,
-                    stderr,
-                )?;
+                    pending.spec,
+                    &pending.target_nodeids,
+                    options.cas_plugin_version.as_deref(),
+                    &pending.cmd_batch,
+                    &pending.raw_jsonl,
+                    &pending.stdout,
+                    &pending.stderr,
+                );
+                if let Some(signum) = signals.received() {
+                    cleanup_snapshot_dir(cleanup_dir);
+                    signals.reraise_ref(signum);
+                }
+                let written = write_result?;
                 if let Some(summary) = &mut cas_summary {
                     summary.written.extend(written);
                 }

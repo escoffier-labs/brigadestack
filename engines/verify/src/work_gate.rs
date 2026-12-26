@@ -1829,6 +1829,9 @@ fn receipt_status(reports: &[crate::gate::CommandReport]) -> String {
 }
 
 fn receipt_rc(reports: &[crate::gate::CommandReport]) -> i32 {
+    if reports.is_empty() {
+        return 1;
+    }
     if reports
         .iter()
         .all(|report| matches!(report.status, crate::gate::CommandStatus::Passed) && !report.busy)
@@ -1858,11 +1861,8 @@ pub fn work_run(request: &WorkRunRequest) -> Result<WorkRunReport> {
     if request.commands.is_empty() {
         bail!("no verification commands found");
     }
-    if request.require_base_pinned {
-        let pinned = load_base_pinned_policy(&root, None);
-        if pinned.mode == PolicyMode::Unresolved {
-            bail!("{}", pinned.policy_error());
-        }
+    if request.require_base_pinned && !request.hermetic {
+        bail!("work_run: require_base_pinned requires hermetic=true");
     }
     let planned_display: Vec<String> = request.commands.iter().map(|c| c.display.clone()).collect();
     let mut reuse_reason = None;
@@ -1924,6 +1924,7 @@ pub fn work_run(request: &WorkRunRequest) -> Result<WorkRunReport> {
     options.env_override = request.env.clone();
     options.hermetic = request.hermetic;
     options.require_base_pinned = request.hermetic && request.require_base_pinned;
+    options.enforce_control_policy = request.hermetic && request.require_base_pinned;
     let gate = crate::gate::execute_gate(&gate_plan, &options)?;
     let display_by_id: BTreeMap<String, String> = {
         let ids = gate

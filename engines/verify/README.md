@@ -40,25 +40,33 @@ preserve shadow/opt-in semantics and backward compatibility):
   `manifest.json`) in a temporary directory outside the repository, execute
   commands inside `<snapshot>/tree` (never mutating the caller worktree),
   refuse `--env-file` overrides, and unseal/remove the snapshot on normal exit
-  and signal termination (`SIGINT`/`SIGTERM`/`SIGHUP`). Optional
-  `--snapshot-commit <REF>`, `--default-ref <REF>`, and `--control-file <PATH>`
-  require `--hermetic`.
+  and signal termination (`SIGINT`/`SIGTERM`/`SIGHUP`, including pipe-drain,
+  reap, and pre/post-command phases). Optional `--snapshot-commit <REF>`,
+  `--default-ref <REF>`, and `--control-file <PATH>` require `--hermetic`
+  (`--snapshot-commit` cannot be combined with `--derive-static-imports`).
 - `--require-base-pinned` (requires `--hermetic`): fail closed unless snapshot
   custody is `base_pinned` (`merge_base`) and every control file was read from
   the resolved base commit (never falling back to mutable `HEAD` or worktree).
   `--enforce-control-policy` (requires `--hermetic` and `--require-base-pinned`)
-  validates gate commands against the base-pinned `control/verify/required-check.json`
-  `argv_prefix` before executing any command. `work_gate::load_base_pinned_policy`
-  and `WorkRunRequest::{hermetic, require_base_pinned}` expose the same
-  fail-closed base-pinning contract to `work_gate`.
+  validates that every gate command matches the base-pinned
+  `control/verify/required-check.json` `argv_prefix` before executing any
+  command. `work_gate::load_base_pinned_policy` and
+  `WorkRunRequest::{hermetic, require_base_pinned}` expose the same fail-closed
+  base-pinning contract to `work_gate` (`require_base_pinned` requires
+  `hermetic=true`, enforces the base-pinned policy, and disables worktree
+  receipt reuse).
 - `--cas-db <PATH>` with `--cas-serve` and/or `--cas-write` (requires
   `--hermetic`): opt-in local Phase 3A CAS hit serving and passing-command
   writing. Keys use deterministic closure hashes and scrubbed environment
   fingerprints; only `Pass` entries matching current base-pinned control files,
-  environment fingerprint, engine version, and closure file hashes (and optional
-  `--cas-custody-db <PATH>` receipt custody) are served. Volatile nodeids are
-  never served or written, failing commands never write entries, and corrupt or
-  tampered SQLite CAS rows fail closed.
+  environment fingerprint, engine version, plugin version (`--cas-plugin-version`
+  or `CAS_PLUGIN_PROTOCOL_VERSION`), canonical command/nodeid scope digest, and
+  closure file hashes (and optional `--cas-custody-db <PATH>` receipt custody)
+  are served. Commands without observed dynamic edges (`touched`/`covered`) or
+  whose executed nodeids do not match their declared target scope are never
+  cached; volatile nodeids are never served or written; CAS writes are deferred
+  until final `VerdictKind::Pass`; and corrupt or tampered SQLite CAS rows fail
+  closed.
 
 Phase 3B changed-line coverage (`src/changed_lines.rs`) remains a standalone
 data-only report and is not wired into `GateReport` yet (`ChangedLinesReport`

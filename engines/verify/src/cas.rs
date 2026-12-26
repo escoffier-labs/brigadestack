@@ -1302,6 +1302,7 @@ impl CasStore {
         current_proof: &HermeticProof,
         current_file_hashes: &BTreeMap<String, String>,
         plugin_version: Option<&str>,
+        expected_command_digest: Option<&str>,
         custody_index: Option<&ReceiptIndex>,
     ) -> Result<Option<CasEntry>> {
         validate_nodeid(nodeid)?;
@@ -1336,6 +1337,16 @@ impl CasStore {
             }
             if let Some(expected_plugin) = plugin_version {
                 if entry.key.plugin_version != expected_plugin {
+                    continue;
+                }
+            }
+            if let Some(expected_cmd) = expected_command_digest {
+                let cmd_matches = entry
+                    .result
+                    .log_digests
+                    .iter()
+                    .any(|d| d.label == "command_scope" && d.sha256 == expected_cmd);
+                if !cmd_matches {
                     continue;
                 }
             }

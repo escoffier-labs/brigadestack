@@ -1055,6 +1055,10 @@ struct GateRunArgs {
     /// custody-validated CAS entries are eligible to serve.
     #[arg(long = "cas-custody-db", value_name = "PATH")]
     cas_custody_db: Option<PathBuf>,
+    /// Explicit plugin/runner version required when serving or writing CAS
+    /// entries (defaults to the engine's CAS protocol version when serving).
+    #[arg(long = "cas-plugin-version", value_name = "VERSION")]
+    cas_plugin_version: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -1339,6 +1343,7 @@ fn gate_action(action: &GateAction) -> Result<()> {
                 cas_serve: args.cas_serve,
                 cas_write: args.cas_write,
                 cas_custody_db: args.cas_custody_db.clone(),
+                cas_plugin_version: args.cas_plugin_version.clone(),
             };
             let report = brigade_verify_engine::execute_gate(&gate_plan, &options)?;
             if let (Some(id), Some(head)) = (&args.id, &args.head) {
