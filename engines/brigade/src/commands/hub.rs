@@ -1030,7 +1030,9 @@ fn validate_optional_tool_grants(
     let mut seen_classes = BTreeSet::new();
     for c in classes {
         let s = non_empty_str(Some(c))?;
-        if !matches!(s, "read" | "write" | "dispatch") || !seen_classes.insert(s) {
+        if !matches!(s, "read" | "messaging" | "dispatch" | "memory_write")
+            || !seen_classes.insert(s)
+        {
             return Err(());
         }
     }

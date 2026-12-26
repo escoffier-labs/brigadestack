@@ -758,6 +758,53 @@ fn hub_connector_runtime_safety_schema_and_host_rejections() {
             "unsafe host {bad_host:?} must be rejected"
         );
     }
+
+    // 9. Documented tool_grants classes ("messaging", "memory_write") accepted; bogus "write" rejected
+    let mut grants_ok = valid_runtime.clone();
+    grants_ok["tool_grants"] = json!({
+        "classes": ["read", "messaging", "memory_write"],
+        "deny": ["handoff_write"]
+    });
+    let grants_ok_rt = secrets_dir.join("grants-ok.json");
+    write_private(&grants_ok_rt, &grants_ok.to_string());
+    let out = brigade_with_env(
+        &[
+            "hub",
+            "connector",
+            "setup",
+            "--id",
+            "cloud-agent",
+            "--target",
+            target_s,
+            "--runtime-path",
+            grants_ok_rt.to_str().unwrap(),
+        ],
+        &env,
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+
+    let mut grants_bad = valid_runtime.clone();
+    grants_bad["tool_grants"] = json!({
+        "classes": ["write"],
+        "deny": []
+    });
+    let grants_bad_rt = secrets_dir.join("grants-bad.json");
+    write_private(&grants_bad_rt, &grants_bad.to_string());
+    let out = brigade_with_env(
+        &[
+            "hub",
+            "connector",
+            "setup",
+            "--id",
+            "cloud-agent",
+            "--target",
+            target_s,
+            "--runtime-path",
+            grants_bad_rt.to_str().unwrap(),
+        ],
+        &env,
+    );
+    assert_eq!(out.status.code(), Some(2));
 }
 
 #[test]
