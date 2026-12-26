@@ -449,8 +449,17 @@ fn admit_pool<R: SqlRead>(
     let reserve_pct = pool
         .get("reserve_percent")
         .and_then(super::py_f64)
-        .or_else(|| routing.get("quota_reserve_percent").and_then(super::py_f64))
-        .unwrap_or(10.0);
+        .unwrap_or_else(|| {
+            let global = routing
+                .get("quota_reserve_percent")
+                .and_then(super::py_f64)
+                .unwrap_or(0.0);
+            if global == 0.0 {
+                4.0
+            } else {
+                global
+            }
+        });
     let account_id = pool
         .get("account_id")
         .and_then(PyValue::as_str)
