@@ -168,6 +168,8 @@ fn card_within_roots(target: &Path, config: &MemoryCareConfig, rel: &str) -> boo
 /// Check whether an operator previously undid a fix for `(rel, issue_type)` and the card
 /// is still at the bytes restored by that undo (matching Python `UndoneFixIndex` across
 /// both `.brigade/memory-care/journal` and `.brigade/memory-care/fix-journal`).
+/// Fails closed (returns `true`) if a journal directory, decision directory, or
+/// `decision.json` is symlinked, unreadable, or malformed JSON.
 fn is_undone_fix(target: &Path, rel: &str, issue_type: &str, current_bytes: &[u8]) -> bool {
     let expected_field = match issue_type {
         "missing-freshness" => "fresh_until",
@@ -180,23 +182,34 @@ fn is_undone_fix(target: &Path, rel: &str, issue_type: &str, current_bytes: &[u8
         ".brigade/memory-care/fix-journal",
     ] {
         if has_symlink_component(target, journal_rel) {
-            continue;
+            return true;
         }
         let journal_dir = target.join(journal_rel);
-        let Ok(entries) = fs::read_dir(&journal_dir) else {
-            continue;
+        let entries = match fs::read_dir(&journal_dir) {
+            Ok(e) => e,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return true,
         };
-        for entry in entries.flatten() {
+        for entry_res in entries {
+            let Ok(entry) = entry_res else {
+                return true;
+            };
             let dir = entry.path();
-            if !dir.is_dir() || is_symlink(&dir) {
+            if is_symlink(&dir) {
+                return true;
+            }
+            if !dir.is_dir() {
                 continue;
             }
             let decision_path = dir.join("decision.json");
             if is_symlink(&decision_path) {
+                return true;
+            }
+            if !decision_path.exists() {
                 continue;
             }
             let Ok(Some(doc)) = load_json_object(&decision_path) else {
-                continue;
+                return true;
             };
             let is_undone = doc
                 .get("status")
@@ -209,15 +222,16 @@ fn is_undone_fix(target: &Path, rel: &str, issue_type: &str, current_bytes: &[u8
             if !is_undone {
                 continue;
             }
+            let path_index = doc
+                .get("paths")
+                .and_then(Value::as_array)
+                .and_then(|arr| arr.iter().position(|v| v.as_str() == Some(rel)));
             let matches_file = doc
                 .get("file")
                 .or_else(|| doc.get("card_file"))
                 .and_then(Value::as_str)
                 .is_some_and(|f| f == rel)
-                || doc
-                    .get("paths")
-                    .and_then(Value::as_array)
-                    .is_some_and(|arr| arr.iter().any(|v| v.as_str() == Some(rel)));
+                || path_index.is_some();
             if !matches_file {
                 continue;
             }
@@ -249,26 +263,29 @@ fn is_undone_fix(target: &Path, rel: &str, issue_type: &str, current_bytes: &[u8
                     Ok(_) => continue,
                 }
             }
-            // Python `memory_care_journal` stores before-state snapshots under `before/`.
-            let before_dir = dir.join("before");
-            if before_dir.is_dir() && !is_symlink(&before_dir) {
-                if let Ok(b_entries) = fs::read_dir(&before_dir) {
-                    let mut matched_any = false;
-                    for b_entry in b_entries.flatten() {
-                        let bp = b_entry.path();
-                        if is_symlink(&bp) {
-                            return true;
-                        }
-                        if bp.is_file() {
-                            matched_any = true;
-                            if fs::read(&bp).is_ok_and(|b| b == current_bytes) {
-                                return true;
-                            }
-                        }
-                    }
-                    if matched_any {
-                        continue;
-                    }
+            // Python `memory_care_journal` stores indexed snapshots at `before/{index}.bin`.
+            if let Some(idx) = path_index {
+                let was_absent = doc
+                    .get("before_absent")
+                    .and_then(Value::as_array)
+                    .and_then(|arr| arr.get(idx))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                if was_absent {
+                    continue;
+                }
+                let before_dir = dir.join("before");
+                if is_symlink(&before_dir) {
+                    return true;
+                }
+                let indexed = before_dir.join(format!("{idx}.bin"));
+                if is_symlink(&indexed) {
+                    return true;
+                }
+                match fs::read(&indexed) {
+                    Ok(restored) if restored == current_bytes => return true,
+                    Err(_) => return true,
+                    Ok(_) => continue,
                 }
             }
             // Fail closed when an undone decision's before-bytes cannot be read.
@@ -445,9 +462,11 @@ pub fn apply_fixes(target: &Path, config: &MemoryCareConfig, scan: &Value) -> Va
     let mut skipped: Vec<Value> = Vec::new();
     let mut decision_ids: Vec<String> = Vec::new();
 
-    // Prepare journal directory for auditability and undo support.
+    // Prepare journal directory and shared cross-runtime care lock.
     let journal_rel = ".brigade/memory-care/fix-journal";
-    if has_symlink_component(&target, journal_rel) {
+    let care_lock_rel = ".brigade/memory-care/care.lock";
+    if has_symlink_component(&target, journal_rel) || has_symlink_component(&target, care_lock_rel)
+    {
         return json!({
             "target": target.display().to_string(),
             "applied_count": 0,
@@ -456,25 +475,12 @@ pub fn apply_fixes(target: &Path, config: &MemoryCareConfig, scan: &Value) -> Va
             "block_reasons": ["symlink-refused"],
             "decision_ids": [],
             "applied": [],
-            "skipped": [{"file": journal_rel, "reason": "symlink-refused"}],
+            "skipped": items.iter().map(|it| json!({"file": it.get("file").and_then(Value::as_str).unwrap_or(""), "reason": "journal-symlink-refused"})).collect::<Vec<_>>(),
+            "journal_errors": ["refusing symlink in memory-care journal/lock path"],
             "generated_at": utc_now_iso_z(),
         });
     }
     let journal_dir: PathBuf = target.join(journal_rel);
-    if has_symlink_component(&target, journal_rel) {
-        return json!({
-            "target": target.display().to_string(),
-            "applied_count": 0,
-            "skipped_count": items.len(),
-            "blocked_count": plan.get("blocked_count").and_then(Value::as_u64).unwrap_or(0),
-            "block_reasons": plan.get("block_reasons").cloned().unwrap_or_else(|| json!([])),
-            "decision_ids": [],
-            "applied": [],
-            "skipped": items.iter().map(|it| json!({"file": it.get("file").and_then(Value::as_str).unwrap_or(""), "reason": "journal-symlink-refused"})).collect::<Vec<_>>(),
-            "journal_errors": ["refusing symlink in fix-journal directory"],
-            "generated_at": utc_now_iso_z(),
-        });
-    }
     if let Err(e) = fs::create_dir_all(&journal_dir) {
         return json!({
             "target": target.display().to_string(),
@@ -489,8 +495,7 @@ pub fn apply_fixes(target: &Path, config: &MemoryCareConfig, scan: &Value) -> Va
             "generated_at": utc_now_iso_z(),
         });
     }
-    let _journal_lock = match FileLock::acquire(&journal_dir.join(".lock"), Duration::from_secs(5))
-    {
+    let _care_lock = match FileLock::acquire(&target.join(care_lock_rel), Duration::from_secs(5)) {
         Ok(lock) => lock,
         Err(e) => {
             return json!({
@@ -502,7 +507,7 @@ pub fn apply_fixes(target: &Path, config: &MemoryCareConfig, scan: &Value) -> Va
                 "decision_ids": [],
                 "applied": [],
                 "skipped": items.iter().map(|it| json!({"file": it.get("file").and_then(Value::as_str).unwrap_or(""), "reason": "journal-lock-failed"})).collect::<Vec<_>>(),
-                "journal_errors": [format!("failed to acquire fix-journal lock: {e}")],
+                "journal_errors": [format!("failed to acquire memory-care lock: {e}")],
                 "generated_at": utc_now_iso_z(),
             });
         }
@@ -552,13 +557,39 @@ pub fn apply_fixes(target: &Path, config: &MemoryCareConfig, scan: &Value) -> Va
         let before_file = decision_dir.join("before.md");
         if write_owner_only_snapshot(&decision_dir, &before_file, &raw_bytes).is_err() {
             skipped.push(json!({"file": rel, "reason": "journal-write-failed"}));
+            journal_errors.push(format!("failed to write before snapshot for {decision_id}"));
+            continue;
+        }
+        let applied_at = format_iso_date(today_utc_days());
+        let decision_path = decision_dir.join("decision.json");
+        let pending_record = json!({
+            "decision_id": decision_id,
+            "status": "pending",
+            "file": rel,
+            "issue_type": issue_type,
+            "field": field,
+            "value": value,
+            "before_sha256": before_sha,
+            "after_sha256": after_sha,
+            "before_path": format!("{journal_rel}/{decision_id}/before.md"),
+            "applied_at": applied_at,
+        });
+        if let Err(e) = write_text_atomic(
+            &decision_path,
+            &format!("{}\n", dumps_pretty(&pending_record)),
+        ) {
+            skipped.push(json!({"file": rel, "reason": "journal-write-failed"}));
+            journal_errors.push(format!(
+                "failed to write pending decision.json for {decision_id}: {e}"
+            ));
             continue;
         }
         if let Err(e) = write_text_atomic(&path, &updated) {
             skipped.push(json!({"file": rel, "reason": format!("write-failed: {e}")}));
+            journal_errors.push(format!("failed to write card {rel}: {e}"));
             continue;
         }
-        let decision_record = json!({
+        let committed_record = json!({
             "decision_id": decision_id,
             "status": "committed",
             "file": rel,
@@ -568,14 +599,14 @@ pub fn apply_fixes(target: &Path, config: &MemoryCareConfig, scan: &Value) -> Va
             "before_sha256": before_sha,
             "after_sha256": after_sha,
             "before_path": format!("{journal_rel}/{decision_id}/before.md"),
-            "applied_at": format_iso_date(today_utc_days()),
+            "applied_at": applied_at,
         });
         if let Err(e) = write_text_atomic(
-            &decision_dir.join("decision.json"),
-            &format!("{}\n", dumps_pretty(&decision_record)),
+            &decision_path,
+            &format!("{}\n", dumps_pretty(&committed_record)),
         ) {
             journal_errors.push(format!(
-                "failed to write decision.json for {decision_id}: {e}"
+                "failed to commit decision.json for {decision_id}: {e}"
             ));
         }
         decision_ids.push(decision_id.clone());

@@ -165,22 +165,16 @@ pub fn derive_freshness_map(
     if strict && has_malformed_review_date_map(meta) {
         return (None, None);
     }
-    if let Some(reviewed) = first_review_date_map(meta) {
+    if let Some(reviewed) = first_review_date_map(meta).or(fallback_reviewed) {
         return (
             derived_fresh_until(reviewed, config.stale_after_days),
             Some(FRESHNESS_DERIVATION),
         );
     }
     if let Some(created) = meta.get("created").and_then(|s| parse_date(s)) {
-        let fresh = derived_fresh_until(created, config.created_only_fresh_days);
-        if fresh.is_some() || fallback_reviewed.is_none() {
-            return (fresh, Some(CREATED_ONLY_DERIVATION));
-        }
-    }
-    if let Some(fallback) = fallback_reviewed {
         return (
-            derived_fresh_until(fallback, config.stale_after_days),
-            Some(FRESHNESS_DERIVATION),
+            derived_fresh_until(created, config.created_only_fresh_days),
+            Some(CREATED_ONLY_DERIVATION),
         );
     }
     (None, None)

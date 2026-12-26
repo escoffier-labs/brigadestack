@@ -13,11 +13,9 @@ use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::sync::OnceLock;
-#[cfg(unix)]
-use std::time::Duration;
 
 pub const SCHEMA: &str = "brigade.memory-anchor.v1";
 pub const MAX_CARD_BYTES: usize = 256 * 1024;
@@ -855,6 +853,20 @@ fn symlinked_between(path: &Path, target: &Path) -> bool {
 }
 
 /// Safe locked atomic replacement matching `memory_anchor_cmd._replace`.
+fn read_bounded_from_file(file: &fs::File, limit: usize) -> std::io::Result<Vec<u8>> {
+    let mut reader = file;
+    reader.seek(SeekFrom::Start(0))?;
+    let mut buf = Vec::new();
+    reader.take((limit as u64) + 1).read_to_end(&mut buf)?;
+    if buf.len() > limit {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "card exceeds maximum byte limit",
+        ));
+    }
+    Ok(buf)
+}
+
 fn replace_card_locked(
     path: &Path,
     target: &Path,
@@ -867,22 +879,20 @@ fn replace_card_locked(
             "card path contains a symlink",
         ));
     }
-    let pre = fs::symlink_metadata(path)?;
-    if !pre.file_type().is_file() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "card must be a regular file",
-        ));
-    }
     #[cfg(unix)]
-    let _lock = FileLock::acquire(path, Duration::from_secs(0))?;
+    let lock = FileLock::lock_existing_readonly(path)?;
+    #[cfg(unix)]
+    let card_file = lock.file();
+    #[cfg(not(unix))]
+    let card_file = &fs::File::open(path)?;
+
     if symlinked_between(path, target) {
         return Err(std::io::Error::new(
             std::io::ErrorKind::PermissionDenied,
             "card path contains a symlink",
         ));
     }
-    let before = fs::symlink_metadata(path)?;
+    let before = card_file.metadata()?;
     if !before.file_type().is_file() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -896,6 +906,14 @@ fn replace_card_locked(
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 "card must be a regular single-link file",
+            ));
+        }
+        let lstat = fs::symlink_metadata(path)?;
+        if !lstat.file_type().is_file()
+            || (lstat.dev(), lstat.ino()) != (before.dev(), before.ino())
+        {
+            return Err(std::io::Error::other(
+                "card was replaced since it was opened",
             ));
         }
         (
@@ -913,7 +931,7 @@ fn replace_card_locked(
             ),
         )
     };
-    if fs::read(path)? != original {
+    if read_bounded_from_file(card_file, MAX_CARD_BYTES)? != original {
         return Err(std::io::Error::other("card changed since it was scanned"));
     }
 
@@ -978,10 +996,14 @@ fn replace_card_locked(
                 return Err(std::io::Error::other("card changed since it was scanned"));
             }
         }
-        if fs::read(path)? != original {
+        if read_bounded_from_file(card_file, MAX_CARD_BYTES)? != original {
             return Err(std::io::Error::other("card changed since it was scanned"));
         }
         fs::rename(&temp_path, path)?;
+        #[cfg(unix)]
+        if let Ok(dir) = fs::File::open(parent) {
+            let _ = dir.sync_all();
+        }
         Ok(())
     })();
 

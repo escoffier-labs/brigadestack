@@ -202,7 +202,7 @@ fn rewrite_index_lines(
         if let Some(t) = tighten_map.get(&idx) {
             if let Some(caps) = bullet_link_re().captures(line) {
                 let prefix = caps.get(1).map_or("", |m| m.as_str());
-                let rewritten = format!("{prefix} - {}", t.short_hook);
+                let rewritten = format!("{prefix} {}", t.short_hook);
                 out.push(normalize_unicode(&rewritten));
                 continue;
             }
@@ -273,10 +273,7 @@ fn plan_compaction(memory_dir: &Path, max_hook_chars: usize) -> CompactionPlan {
                 continue;
             }
 
-            let hook = rest
-                .trim_start()
-                .trim_start_matches(['-', '\u{2014}', '\u{2013}', ':'])
-                .trim();
+            let hook = normalize_unicode(rest.trim());
             if hook.chars().count() > max_hook_chars {
                 match resolve_card_target(memory_dir, &target_name) {
                     Err(()) => {
@@ -284,12 +281,12 @@ fn plan_compaction(memory_dir: &Path, max_hook_chars: usize) -> CompactionPlan {
                     }
                     Ok(target_path) => {
                         if target_path.exists() {
-                            let short = shorten_hook(hook, max_hook_chars);
+                            let short = shorten_hook(&hook, max_hook_chars);
                             tightens.push(Tighten {
                                 line_idx: i,
                                 title,
                                 target_name,
-                                full_hook: hook.to_string(),
+                                full_hook: hook,
                                 short_hook: short,
                             });
                         }
@@ -496,18 +493,6 @@ pub fn run(
     }
 
     let index_path = cfg.memory_dir.join("MEMORY.md");
-    if !index_path.exists() {
-        stdout.push_str(&format!(
-            "brigade memory compact: {} does not exist\n",
-            index_path.display()
-        ));
-        return CompactResult {
-            exit_code: 0,
-            stdout,
-            stderr,
-        };
-    }
-
     if is_symlink(&index_path) {
         stderr.push_str(&format!(
             "error: refusing symlinked MEMORY.md: {}\n",
@@ -515,6 +500,18 @@ pub fn run(
         ));
         return CompactResult {
             exit_code: 2,
+            stdout,
+            stderr,
+        };
+    }
+
+    if !index_path.exists() {
+        stdout.push_str(&format!(
+            "brigade memory compact: {} does not exist\n",
+            index_path.display()
+        ));
+        return CompactResult {
+            exit_code: 0,
             stdout,
             stderr,
         };

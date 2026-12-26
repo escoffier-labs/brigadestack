@@ -66,17 +66,23 @@ pub fn validate_queue(payload: &Value, path: &Path) -> Vec<String> {
 }
 
 pub fn latest_closeout(target: &Path) -> Option<Value> {
+    if crate::care::has_symlink_component(target, ".brigade/memory-care/closeouts") {
+        return None;
+    }
     let root = closeouts_root(target);
-    if !root.is_dir() {
+    if !root.is_dir() || crate::fsio::is_symlink(&root) {
         return None;
     }
     let mut receipts: Vec<(String, String, Value)> = Vec::new();
     for entry in fs::read_dir(&root).ok()?.flatten() {
         let dir = entry.path();
-        if !dir.is_dir() {
+        if !dir.is_dir() || crate::fsio::is_symlink(&dir) {
             continue;
         }
         let path = dir.join("closeout.json");
+        if crate::fsio::is_symlink(&path) {
+            continue;
+        }
         if let Ok(Some(val)) = load_json_object(&path) {
             let created = val
                 .get("created_at")
@@ -173,38 +179,45 @@ pub fn closeout(
             };
         }
     };
+    let blocked_queue = |msg: String| -> CloseoutResult {
+        if json_output {
+            let payload = json!({
+                "status": "blocked",
+                "error": msg,
+            });
+            CloseoutResult {
+                exit_code: 1,
+                stdout: format!("{}\n", dumps_pretty(&payload)),
+                stderr: String::new(),
+            }
+        } else {
+            CloseoutResult {
+                exit_code: 1,
+                stdout: String::new(),
+                stderr: format!("error: {msg}\n"),
+            }
+        }
+    };
     let qp = queue_path(&target, &config);
     let queue_val = match load_json_object(&qp) {
         Ok(Some(v)) => v,
         Ok(None) => {
-            return CloseoutResult {
-                exit_code: 1,
-                stdout: String::new(),
-                stderr: format!(
-                    "error: refresh queue not found at {}; run `brigade memory care scan` first\n",
-                    qp.display()
-                ),
-            };
+            return blocked_queue(format!(
+                "refresh queue not found at {}; run `brigade memory care scan` first",
+                qp.display()
+            ));
         }
         Err(e) => {
-            return CloseoutResult {
-                exit_code: 1,
-                stdout: String::new(),
-                stderr: format!("error: invalid refresh queue at {}: {e}\n", qp.display()),
-            };
+            return blocked_queue(format!("invalid refresh queue at {}: {e}", qp.display()));
         }
     };
     let errors = validate_queue(&queue_val, &qp);
     if !errors.is_empty() {
-        return CloseoutResult {
-            exit_code: 1,
-            stdout: String::new(),
-            stderr: format!(
-                "error: invalid refresh queue at {}: {}\n",
-                qp.display(),
-                errors.join("; ")
-            ),
-        };
+        return blocked_queue(format!(
+            "invalid refresh queue at {}: {}",
+            qp.display(),
+            errors.join("; ")
+        ));
     }
 
     let cards = queue_val

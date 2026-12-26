@@ -841,7 +841,8 @@ pub fn scan_payload(target: &Path, config: &MemoryCareConfig) -> (Value, String)
         let malformed_reviewed = has_malformed_review_date(&meta);
         let fresh_raw = frontmatter_str(&meta, &FRESHNESS_KEYS);
         let fresh_days = fresh_raw.and_then(parse_date);
-        let (derived_fresh, freshness_derivation) = if fresh_raw.is_none() {
+        let has_freshness_key = FRESHNESS_KEYS.iter().any(|k| meta.get(k).is_some());
+        let (derived_fresh, freshness_derivation) = if !has_freshness_key {
             derive_freshness(&meta, config, None, true)
         } else {
             (None, None)
@@ -872,6 +873,10 @@ pub fn scan_payload(target: &Path, config: &MemoryCareConfig) -> (Value, String)
             .map(|s| py_lower(py_trim(s)))
             .unwrap_or_else(|| "unknown".to_string());
 
+        if read_only {
+            continue;
+        }
+
         card_rows.push(json!({
             "file": rel,
             "card_id": identity.card_id,
@@ -888,10 +893,6 @@ pub fn scan_payload(target: &Path, config: &MemoryCareConfig) -> (Value, String)
             "has_evidence": card_has_evidence,
             "indexed": linked.contains(rel),
         }));
-
-        if read_only {
-            continue;
-        }
 
         if !has_fm {
             if enabled.contains("missing-frontmatter") {

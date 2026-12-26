@@ -520,7 +520,173 @@ fn init_refuses_symlinked_gitignore_and_config() {
     let res = init::init(&target, false, true, false);
     assert_eq!(res.exit_code, 1);
     assert_eq!(fs::read_to_string(&victim).unwrap(), "keep\n");
+    assert!(
+        !target.join(".brigade/memory-care.toml").exists(),
+        "must not partially create config when .gitignore is a symlink"
+    );
+
+    // Symlinked .brigade directory also refuses cleanly.
+    let target2 = temp_dir("init-symlink-dir");
+    symlink(&outside, target2.join(".brigade")).unwrap();
+    let res2 = init::init(&target2, false, false, false);
+    assert_eq!(res2.exit_code, 1);
 
     let _ = fs::remove_dir_all(&target);
+    let _ = fs::remove_dir_all(&target2);
     let _ = fs::remove_dir_all(&outside);
+}
+
+#[cfg(unix)]
+#[test]
+fn anchor_readonly_hardlink_and_utf8_visibility_edges() {
+    use std::os::unix::fs::PermissionsExt;
+
+    // Multi-byte UTF-8 character straddling byte 10 in frontmatter does not panic.
+    assert!(!anchor::is_withheld(
+        "---\ntitle: \"caf\u{00e9} \u{2014} na\u{00ef}ve\"\n---\n\nBody.\n"
+    ));
+
+    // Read-only (0o444) card can be locked and replaced with mode preserved; hard-linked (nlink > 1) card fails closed.
+    let target = temp_dir("anchor-fd-edges");
+    fs::create_dir_all(target.join("memory/cards")).unwrap();
+    let ro_path = target.join("memory/cards/ro.md");
+    fs::write(&ro_path, "---\ntitle: RO\n---\n\nRead-only claim.\n").unwrap();
+    fs::set_permissions(&ro_path, fs::Permissions::from_mode(0o444)).unwrap();
+
+    let applied = anchor::run(&target, true, &[], None, true);
+    assert_eq!(applied.exit_code, 0, "stderr: {}", applied.stderr);
+    let mode = fs::symlink_metadata(&ro_path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o444);
+    assert!(fs::read_to_string(&ro_path).unwrap().contains("^c-"));
+
+    // Restore writable mode for cleanup and test hard-linked card refusal.
+    fs::set_permissions(&ro_path, fs::Permissions::from_mode(0o644)).unwrap();
+    let hl_path = target.join("memory/cards/hl.md");
+    let hl_alias = target.join("hl-alias.md");
+    fs::write(&hl_path, "---\ntitle: HL\n---\n\nHardlink claim.\n").unwrap();
+    fs::hard_link(&hl_path, &hl_alias).unwrap();
+
+    let hl_res = anchor::run(
+        &target,
+        true,
+        &["memory/cards/hl.md".to_string()],
+        None,
+        true,
+    );
+    assert_eq!(hl_res.exit_code, 1);
+    assert!(!fs::read_to_string(&hl_path).unwrap().contains("^c-"));
+
+    let _ = fs::remove_dir_all(&target);
+}
+
+#[test]
+fn plan_fixes_journal_fail_closed_python_before_idx_and_care_lock() {
+    let target = temp_dir("plan-fixes-journal-edges");
+    fs::create_dir_all(target.join("memory/cards")).unwrap();
+    let card_a = "---\ntitle: A\nlast_reviewed: 2026-12-01\nconfidence: high\nevidence: [\"ref:1\"]\n---\n\nBody A.\n";
+    let card_b = "---\ntitle: B\nlast_reviewed: 2026-12-01\nconfidence: high\nevidence: [\"ref:1\"]\n---\n\nBody B.\n";
+    fs::write(target.join("memory/cards/a.md"), card_a).unwrap();
+    fs::write(target.join("memory/cards/b.md"), card_b).unwrap();
+
+    // Multi-path Python journal decision: only index 0 (a.md) matches before/0.bin; b.md has different before/1.bin.
+    let py_jdir = target.join(".brigade/memory-care/journal/20261220T000000Z-fix-0001");
+    fs::create_dir_all(py_jdir.join("before")).unwrap();
+    fs::write(py_jdir.join("before/0.bin"), card_a).unwrap();
+    fs::write(py_jdir.join("before/1.bin"), "different bytes\n").unwrap();
+    fs::write(
+        py_jdir.join("decision.json"),
+        "{\"decision_id\":\"20261220T000000Z-fix-0001\",\"kind\":\"fix\",\"status\":\"committed\",\"undone_by\":\"undo-1\",\"reason\":\"missing-freshness: backfill\",\"paths\":[\"memory/cards/a.md\",\"memory/cards/b.md\"]}\n",
+    )
+    .unwrap();
+
+    assert_eq!(scan::scan(&target, true).exit_code, 0);
+    let plan = plan_fixes::plan_fixes(&target, true, false);
+    assert_eq!(plan.exit_code, 0);
+    let pj: Value = serde_json::from_str(&plan.stdout).unwrap();
+    // a.md is blocked as undone; b.md is planned!
+    assert_eq!(pj["plan_count"], 1);
+    assert_eq!(pj["items"][0]["file"], "memory/cards/b.md");
+
+    // Apply uses shared `.brigade/memory-care/care.lock` and commits decision.json.
+    let applied = plan_fixes::plan_fixes(&target, true, true);
+    assert_eq!(applied.exit_code, 0);
+    assert!(target.join(".brigade/memory-care/care.lock").exists());
+
+    // Corrupt decision.json in Python journal fails closed (blocks remaining fixable card).
+    fs::write(
+        target.join("memory/cards/c.md"),
+        "---\ntitle: C\nlast_reviewed: 2026-12-01\nconfidence: high\nevidence: [\"ref:1\"]\n---\n\nBody C.\n",
+    )
+    .unwrap();
+    let bad_dir = target.join(".brigade/memory-care/journal/20261221T000000Z-bad");
+    fs::create_dir_all(&bad_dir).unwrap();
+    fs::write(bad_dir.join("decision.json"), "{not valid json").unwrap();
+    assert_eq!(scan::scan(&target, true).exit_code, 0);
+    let blocked = plan_fixes::plan_fixes(&target, true, false);
+    let bj: Value = serde_json::from_str(&blocked.stdout).unwrap();
+    assert_eq!(bj["plan_count"], 0);
+
+    let _ = fs::remove_dir_all(&target);
+}
+
+#[test]
+fn compact_tighten_separator_unicode_dangling_symlink_and_closeout_missing_queue_json() {
+    let target = temp_dir("compact-unicode-edges");
+    let mem_dir = target.join("memory");
+    fs::create_dir_all(&mem_dir).unwrap();
+    fs::write(mem_dir.join("topic-u.md"), "# Topic U\n").unwrap();
+    fs::write(
+        mem_dir.join("MEMORY.md"),
+        "# Index\n\n- [Topic U](topic-u.md) \u{2014} Flow A \u{2192} Flow B is a long hook that exceeds forty characters\n",
+    )
+    .unwrap();
+
+    let cfg = PathConfig {
+        memory_dir: mem_dir.clone(),
+        handoffs_dir: target.join("handoffs"),
+        max_lines: 180,
+        max_bytes: 24_000,
+    };
+    let applied = compact::run(&cfg, true, false, None, 40);
+    assert_eq!(applied.exit_code, 0, "stderr: {}", applied.stderr);
+    let topic_u = fs::read_to_string(mem_dir.join("topic-u.md")).unwrap();
+    // Exact Python golden marker for separator + Unicode-normalized tighten hook.
+    assert!(topic_u.contains(":55de48788186 -->"), "topic_u={topic_u}");
+    let index = fs::read_to_string(mem_dir.join("MEMORY.md")).unwrap();
+    assert!(
+        index.contains("- [Topic U](topic-u.md) - Flow A ->"),
+        "index={index}"
+    );
+    assert!(!index.contains("- -"), "must not double separator: {index}");
+
+    // Dangling symlinked MEMORY.md refuses with exit 2.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let target2 = temp_dir("compact-dangling");
+        let mem_dir2 = target2.join("memory");
+        fs::create_dir_all(&mem_dir2).unwrap();
+        symlink(
+            target2.join("does-not-exist.md"),
+            mem_dir2.join("MEMORY.md"),
+        )
+        .unwrap();
+        let cfg2 = PathConfig {
+            memory_dir: mem_dir2,
+            handoffs_dir: target2.join("handoffs"),
+            max_lines: 180,
+            max_bytes: 24_000,
+        };
+        let res2 = compact::run(&cfg2, false, false, None, 40);
+        assert_eq!(res2.exit_code, 2);
+        let _ = fs::remove_dir_all(&target2);
+    }
+
+    // Missing queue with --json on closeout returns exit 1 and JSON status="blocked".
+    let c = closeout::closeout(&target, "", false, false, true);
+    assert_eq!(c.exit_code, 1);
+    let cj: Value = serde_json::from_str(&c.stdout).unwrap();
+    assert_eq!(cj["status"], "blocked");
+
+    let _ = fs::remove_dir_all(&target);
 }
