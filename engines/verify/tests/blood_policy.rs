@@ -1235,3 +1235,109 @@ fn run_blood_for_policy_ignores_gitignored_invalid_blood_files() {
     .expect("selected Blood tests should run");
     assert_eq!(report.exit_code, Some(0));
 }
+
+#[test]
+fn explicit_default_blood_policy_flags_in_prefix_satisfy_coverage() {
+    let (_tmp, repo) = init_repo_with_origin();
+    write_file(
+        &repo.join("src/math_tests.blood"),
+        "namespace probe.math_tests;\n\ntest \"adds positive numbers\" {\n    assert(1 == 1);\n}\n",
+    );
+    write_file(
+        &repo.join("verify/required-check.json"),
+        &serde_json::to_string_pretty(&json!({
+            "schema": "brigade.verify_required_check.v1",
+            "argv_prefix": ["brigade", "work", "verify", "blood", "run", "--engine", "auto"],
+            "needs_arguments": true,
+            "needs_passed_tests": true,
+            "needs_plan_coverage": true
+        }))
+        .unwrap(),
+    );
+    write_file(
+        &repo.join(BLOOD_POLICY_PATH),
+        &serde_json::to_string_pretty(&json!({
+            "schema": BLOOD_POLICY_SCHEMA,
+            "enabled": true,
+            "engine": "auto"
+        }))
+        .unwrap(),
+    );
+    commit_and_push_main(&repo, "init explicit default blood prefix repo");
+
+    git(&repo, &["checkout", "-b", "feat/blood-explicit-auto"]);
+    write_file(
+        &repo.join("src/math_tests.blood"),
+        "namespace probe.math_tests;\n\ntest \"adds positive numbers\" {\n    assert(2 == 2);\n}\n",
+    );
+
+    let mut opts = RequiredPlanOptions::new(&repo);
+    opts.worktree = true;
+    let plan = plan_required(&opts);
+    assert_eq!(plan.mode, "selective");
+
+    let make_receipt = |argv: Vec<String>| brigade_verify_engine::ReceiptView {
+        status: Some("completed".into()),
+        tree_stable: Some(true),
+        tree_fingerprint: plan.tree_id.clone(),
+        commands: vec![brigade_verify_engine::ReceiptCommand {
+            argv: Some(argv),
+            status: Some("completed".into()),
+            exit_code: Some(0),
+            test_outcomes: Some(json!({
+                "passed": 1,
+                "failed": 0,
+                "errors": 0,
+                "skipped": 0,
+                "no_tests_ran": false
+            })),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+
+    // Explicit `--engine auto` (plus default `--blood-bin blood --timeout-s 900`)
+    // matches the auto-engine policy and must satisfy needs_plan_coverage.
+    let mut explicit_defaults = make_receipt(vec![
+        "brigade".into(),
+        "work".into(),
+        "verify".into(),
+        "blood".into(),
+        "run".into(),
+        "--engine".into(),
+        "auto".into(),
+        "--blood-bin".into(),
+        "blood".into(),
+        "--timeout-s".into(),
+        brigade_verify_engine::DEFAULT_COMMAND_TIMEOUT_SECS.to_string(),
+        "--file".into(),
+        "src/math_tests.blood".into(),
+    ]);
+    let gating_ok = brigade_verify_engine::stamp_gating(&repo, &mut explicit_defaults);
+    assert_eq!(
+        gating_ok.get("eligible").and_then(|v| v.as_bool()),
+        Some(true),
+        "explicit default Blood flags must satisfy coverage under auto policy: {gating_ok:?}"
+    );
+
+    // Non-default `--timeout-s 10` under a default-timeout policy must still be rejected.
+    let mut bad_timeout = make_receipt(vec![
+        "brigade".into(),
+        "work".into(),
+        "verify".into(),
+        "blood".into(),
+        "run".into(),
+        "--engine".into(),
+        "auto".into(),
+        "--timeout-s".into(),
+        "10".into(),
+        "--file".into(),
+        "src/math_tests.blood".into(),
+    ]);
+    let gating_bad = brigade_verify_engine::stamp_gating(&repo, &mut bad_timeout);
+    assert_eq!(
+        gating_bad.get("eligible").and_then(|v| v.as_bool()),
+        Some(false),
+        "non-default --timeout-s must fail coverage: {gating_bad:?}"
+    );
+}

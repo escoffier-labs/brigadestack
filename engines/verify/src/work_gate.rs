@@ -1245,6 +1245,15 @@ fn allowed_blood_policy_flags(
     allowed
 }
 
+fn is_default_blood_policy_flag(opt: &str, val: &str) -> bool {
+    match opt {
+        "--engine" => val == "auto",
+        "--blood-bin" => val == "blood",
+        "--timeout-s" => val.parse::<u64>().ok() == Some(crate::gate::DEFAULT_COMMAND_TIMEOUT_SECS),
+        _ => false,
+    }
+}
+
 fn blood_command_files(
     argv: &[String],
     entries: &crate::work_plan::TreeEntries,
@@ -1277,10 +1286,13 @@ fn blood_command_files(
                     next.as_str()
                 }
             };
-            if allowed_flags.get(opt).map(String::as_str) != Some(val) {
-                return BTreeSet::new();
+            match allowed_flags.get(opt).map(String::as_str) {
+                Some(expected) if expected == val => {
+                    seen_flags.insert(opt.to_string());
+                }
+                None if is_default_blood_policy_flag(opt, val) => {}
+                _ => return BTreeSet::new(),
             }
-            seen_flags.insert(opt.to_string());
             continue;
         }
         if opt == "--file" {
@@ -1379,8 +1391,13 @@ fn covered_files(
         };
         if selection_complete {
             if blood_prefix {
+                let blood_args = if blood_plan.is_some() {
+                    &argv[5..]
+                } else {
+                    selectors
+                };
                 covered.extend(blood_command_files(
-                    &argv[5..],
+                    blood_args,
                     entries,
                     &allowed_blood_flags,
                 ));
