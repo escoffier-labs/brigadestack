@@ -1011,22 +1011,12 @@ fn decide(
         } else {
             String::new()
         };
-        let overflow_existing = overflow
-            .as_ref()
-            .and_then(|ov| {
-                (ov.card_path.is_file() && !fsio::is_symlink(&ov.card_path))
-                    .then(|| {
-                        fsio::read_bounded(&ov.card_path, INSPECTION_CEILING as u64)
-                            .ok()
-                            .map(|b| fsio::decode_replace(&b))
-                    })
-                    .flatten()
-            })
-            .unwrap_or_default();
         let norm_suggested = normalize_for_dedupe(content);
         if !norm_suggested.is_empty()
             && (normalize_for_dedupe(&existing).contains(&norm_suggested)
-                || normalize_for_dedupe(&overflow_existing).contains(&norm_suggested))
+                || overflow
+                    .as_ref()
+                    .is_some_and(|ov| overflow_chain_contains(ov, &norm_suggested)))
         {
             return DecisionKind::Inboxed {
                 code: "document-content-present".into(),
@@ -1592,13 +1582,34 @@ fn overflow_card_path_for_index(ov: &OverflowTarget, index: usize) -> (String, P
     (next_rel, next_path)
 }
 
+fn overflow_chain_contains(ov: &OverflowTarget, norm_suggested: &str) -> bool {
+    const MAX_OVERFLOW_CARDS: usize = 1000;
+    for index in 1..=MAX_OVERFLOW_CARDS {
+        let (_, card_path) = overflow_card_path_for_index(ov, index);
+        if !card_path.exists() {
+            break;
+        }
+        if !card_path.is_file() || fsio::is_symlink(&card_path) {
+            continue;
+        }
+        if let Ok(raw) = fsio::read_bounded(&card_path, INSPECTION_CEILING as u64) {
+            let text = fsio::decode_replace(&raw);
+            if normalize_for_dedupe(&text).contains(norm_suggested) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn new_overflow_card_text(ov: &OverflowTarget, card_rel: &str, today: &str, body: &str) -> String {
     let card_id = derive_card_id(card_rel);
     format!(
-        "---\nid: {card_id}\ntitle: \"Overflow from {} ({})\"\ncategory: instructions\nvisibility: private\ntags: [{OVERFLOW_MARKER_TAG}, {}]\ncreated: {today}\nupdated: {today}\nsource_instruction: {}\n---\n\n{}\n",
+        "---\nid: {card_id}\ntitle: \"Overflow from {} ({})\"\ncategory: instructions\nvisibility: private\narchive: never\ntags: [{OVERFLOW_MARKER_TAG}, {}]\ncreated: {today}\nupdated: {today}\nsource_file: {}\nsource_instruction: {}\n---\n\n{}\n",
         ov.source_doc,
         ov.handoff_type,
         ov.handoff_type,
+        ov.source_doc,
         ov.source_doc,
         body.trim()
     )
