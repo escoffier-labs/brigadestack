@@ -1386,7 +1386,7 @@ fn write_policy_undo_journal(
     let before_dir = decision_dir.join("before");
     fs::create_dir_all(&before_dir)?;
     let snap_path = before_dir.join("0.bin");
-    fs::write(&snap_path, before)?;
+    write_private_bytes(&snap_path, before)?;
     let record = json!({
         "decision_id": decision_id,
         "kind": "inbox",
@@ -1405,10 +1405,29 @@ fn write_policy_undo_journal(
             "unstamped": unstamped,
         },
     });
-    fsio::write_text_atomic(
+    let decision_json = format!("{}\n", pyjson::dumps(&record, Style::Indent2));
+    write_private_bytes(
         &decision_dir.join("decision.json"),
-        &format!("{}\n", pyjson::dumps(&record, Style::Indent2)),
+        decision_json.as_bytes(),
     )
+}
+
+fn write_private_bytes(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut opts = OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
+    }
+    file.write_all(bytes)?;
+    file.sync_all()
 }
 
 #[allow(clippy::too_many_arguments)]
