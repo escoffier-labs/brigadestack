@@ -814,7 +814,7 @@ enum GateAction {
     /// Execute commands, evaluate evidence fail-closed, print the gate
     /// report, and optionally store a gate receipt. Exit codes: 0 pass,
     /// 4 fail, 5 indeterminate, 1 invalid input/receipt error.
-    Run(GateRunArgs),
+    Run(Box<GateRunArgs>),
     /// Work-verify cutover commands: Rust-authoritative required-test
     /// planning and run orchestration for `brigade work verify`.
     Work(WorkGateArgs),
@@ -1013,6 +1013,48 @@ struct GateRunArgs {
     /// compatibility path until the hermetic cutover.
     #[arg(long = "env-file", value_name = "PATH")]
     env_file: Option<PathBuf>,
+    /// Execute commands inside a materialized Phase 2A read-only hermetic
+    /// snapshot instead of the caller worktree.
+    #[arg(long)]
+    hermetic: bool,
+    /// Git commit/tree-ish to materialize instead of the working tree
+    /// (requires --hermetic).
+    #[arg(long = "snapshot-commit", value_name = "COMMIT")]
+    snapshot_commit: Option<String>,
+    /// Remote-tracking ref (`refs/remotes/...`) override for base resolution
+    /// (requires --hermetic).
+    #[arg(long = "default-ref", value_name = "REF")]
+    default_ref: Option<String>,
+    /// Repo-relative control file(s) pinned from the resolved base into
+    /// `control/` (default `verify/required-check.json`; requires --hermetic).
+    #[arg(long = "control-file", value_name = "PATH")]
+    control_files: Vec<PathBuf>,
+    /// Fail closed unless the snapshot achieved `base_pinned` custody
+    /// (`merge_base` with control files read strictly from the resolved base;
+    /// requires --hermetic).
+    #[arg(long = "require-base-pinned")]
+    require_base_pinned: bool,
+    /// Enforce the base-pinned `verify/required-check.json` `argv_prefix`
+    /// against gate commands before execution (requires --hermetic and
+    /// --require-base-pinned).
+    #[arg(long = "enforce-control-policy")]
+    enforce_control_policy: bool,
+    /// Local Phase 3A SQLite CAS store path (used with --cas-serve and/or
+    /// --cas-write).
+    #[arg(long = "cas-db", value_name = "PATH")]
+    cas_db: Option<PathBuf>,
+    /// Opt-in: serve verified passing local CAS hits for eligible hermetic
+    /// gate commands (requires --hermetic and --cas-db).
+    #[arg(long = "cas-serve")]
+    cas_serve: bool,
+    /// Opt-in: write local CAS entries for passing hermetic gate commands
+    /// (requires --hermetic and --cas-db).
+    #[arg(long = "cas-write")]
+    cas_write: bool,
+    /// Optional Phase 2B receipt index path; when set with --cas-serve, only
+    /// custody-validated CAS entries are eligible to serve.
+    #[arg(long = "cas-custody-db", value_name = "PATH")]
+    cas_custody_db: Option<PathBuf>,
 }
 
 #[derive(Debug, Args)]
@@ -1278,6 +1320,20 @@ fn gate_action(action: &GateAction) -> Result<()> {
                 },
                 caller_env: brigade_verify_engine::process_env(),
                 env_override,
+                hermetic: args.hermetic,
+                snapshot_commit: args.snapshot_commit.clone(),
+                default_ref: args.default_ref.clone(),
+                control_files: args
+                    .control_files
+                    .iter()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .collect(),
+                require_base_pinned: args.require_base_pinned,
+                enforce_control_policy: args.enforce_control_policy,
+                cas_db: args.cas_db.clone(),
+                cas_serve: args.cas_serve,
+                cas_write: args.cas_write,
+                cas_custody_db: args.cas_custody_db.clone(),
             };
             let report = brigade_verify_engine::execute_gate(&gate_plan, &options)?;
             if let (Some(id), Some(head)) = (&args.id, &args.head) {

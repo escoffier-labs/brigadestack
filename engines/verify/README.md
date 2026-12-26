@@ -32,10 +32,38 @@ executes only explicit argv commands supplied by the caller (never through
 a shell, never a daemon), applies the Phase 2A scrubbed environment and
 per-command timeouts, ingests per-nodeid JSONL through the shared parser,
 evaluates fail-closed through the shared `evaluate` core, and can store a
-`gate_<verdict>` receipt in the existing receipt index. It does not yet
-run commands inside a materialized hermetic snapshot, enforce base-pinned
-control files, serve CAS hits, write CAS entries, or replace any Python
-selector.
+`gate_<verdict>` receipt in the existing receipt index.
+
+Opt-in V2 hardening flags on `gate run` (all default to `false` / unset to
+preserve shadow/opt-in semantics and backward compatibility):
+- `--hermetic`: materialize a Phase 2A read-only snapshot (`tree/`, `control/`,
+  `manifest.json`) in a temporary directory outside the repository, execute
+  commands inside `<snapshot>/tree` (never mutating the caller worktree),
+  refuse `--env-file` overrides, and unseal/remove the snapshot on normal exit
+  and signal termination (`SIGINT`/`SIGTERM`/`SIGHUP`). Optional
+  `--snapshot-commit <REF>`, `--default-ref <REF>`, and `--control-file <PATH>`
+  require `--hermetic`.
+- `--require-base-pinned` (requires `--hermetic`): fail closed unless snapshot
+  custody is `base_pinned` (`merge_base`) and every control file was read from
+  the resolved base commit (never falling back to mutable `HEAD` or worktree).
+  `--enforce-control-policy` (requires `--hermetic` and `--require-base-pinned`)
+  validates gate commands against the base-pinned `control/verify/required-check.json`
+  `argv_prefix` before executing any command. `work_gate::load_base_pinned_policy`
+  and `WorkRunRequest::{hermetic, require_base_pinned}` expose the same
+  fail-closed base-pinning contract to `work_gate`.
+- `--cas-db <PATH>` with `--cas-serve` and/or `--cas-write` (requires
+  `--hermetic`): opt-in local Phase 3A CAS hit serving and passing-command
+  writing. Keys use deterministic closure hashes and scrubbed environment
+  fingerprints; only `Pass` entries matching current base-pinned control files,
+  environment fingerprint, engine version, and closure file hashes (and optional
+  `--cas-custody-db <PATH>` receipt custody) are served. Volatile nodeids are
+  never served or written, failing commands never write entries, and corrupt or
+  tampered SQLite CAS rows fail closed.
+
+Phase 3B changed-line coverage (`src/changed_lines.rs`) remains a standalone
+data-only report and is not wired into `GateReport` yet (`ChangedLinesReport`
+is `Serialize`-only and `gate run` does not take diff/waiver inputs). Legacy CI
+selection scripts (`scripts/ci_*`) remain unchanged.
 
 The `gate work` subcommands are the production cutover of the Python
 work-verify gate. `gate work required` is the base-pinned required-test
