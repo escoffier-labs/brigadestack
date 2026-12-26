@@ -226,51 +226,56 @@ fn contained_inbox(worktree: &Path, rel: &str) -> Option<PathBuf> {
     cur.is_dir().then(|| fsio::resolve(&cur))
 }
 
-fn has_git_ancestor(dir: &Path) -> bool {
+fn git_ancestors(dir: &Path) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
     let mut cur = Some(dir);
     while let Some(p) = cur {
         let dot_git = p.join(".git");
         if dot_git.exists() || fsio::is_symlink(&dot_git) {
-            return true;
+            roots.push(p.to_path_buf());
         }
         cur = p.parent();
     }
-    false
+    roots
 }
 
-/// Return tracked file names inside `directory`, `Some(empty)` if not in a git
-/// repo, or `None` if inside a git repo and git cannot verify tracking
-/// (fail-closed!).
+/// Return tracked file names inside `directory` across every enclosing Git
+/// repository (including nested repos), `Some(empty)` if not in any git repo,
+/// or `None` if inside a git repo and git cannot verify tracking (fail-closed!).
 fn git_tracked_names(directory: &Path) -> Option<BTreeSet<String>> {
-    if !has_git_ancestor(directory) {
+    let resolved_dir = fsio::resolve(directory);
+    let ancestors = git_ancestors(&resolved_dir);
+    if ancestors.is_empty() {
         return Some(BTreeSet::new());
     }
-    let top = git_toplevel(directory)?;
-    let rel_dir = directory.strip_prefix(&top).ok()?;
-    let rel_arg = if rel_dir.as_os_str().is_empty() {
-        ".".to_string()
-    } else {
-        rel_dir.to_string_lossy().replace('\\', "/")
-    };
-    let out = git_command(&top)
-        .args(["ls-files", "-z", "--", &rel_arg])
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
     let mut tracked = BTreeSet::new();
-    for entry in out.stdout.split(|&b| b == 0) {
-        if entry.is_empty() {
-            continue;
-        }
-        let Ok(rel_str) = std::str::from_utf8(entry) else {
-            return None;
+    for ancestor in ancestors {
+        let top = git_toplevel(&ancestor)?;
+        let rel_dir = resolved_dir.strip_prefix(&top).ok()?;
+        let rel_arg = if rel_dir.as_os_str().is_empty() {
+            ".".to_string()
+        } else {
+            rel_dir.to_string_lossy().replace('\\', "/")
         };
-        let full = top.join(rel_str);
-        if full.parent() == Some(directory) {
-            if let Some(name) = full.file_name().and_then(|n| n.to_str()) {
-                tracked.insert(name.to_string());
+        let out = git_command(&top)
+            .args(["ls-files", "-z", "--", &rel_arg])
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        for entry in out.stdout.split(|&b| b == 0) {
+            if entry.is_empty() {
+                continue;
+            }
+            let Ok(rel_str) = std::str::from_utf8(entry) else {
+                return None;
+            };
+            let full = top.join(rel_str);
+            if full.parent() == Some(resolved_dir.as_path()) {
+                if let Some(name) = full.file_name().and_then(|n| n.to_str()) {
+                    tracked.insert(name.to_string());
+                }
             }
         }
     }
