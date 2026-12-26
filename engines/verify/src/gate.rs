@@ -27,16 +27,24 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::cas::{CasKey, CasKeyInput, cas_key, test_file_for_nodeid};
+use crate::cas::{
+    CAS_PLUGIN_PROTOCOL_VERSION, CasKey, CasKeyInput, CasOutcome, CasPutRequest, CasResult,
+    CasStore, HermeticProof, LogDigest, cas_key, test_file_for_nodeid,
+};
 use crate::evaluate::{Verdict, VerdictKind, evaluate};
-use crate::hermetic::{EnvSpec, ScrubbedEnv, build_scrubbed_env, validate_repo_path};
+use crate::hermetic::{
+    BaseSourceKind, ControlFileRecord, ControlSource, CustodyClass, EnvSpec, MaterializeOptions,
+    REQUIRED_CHECK_PATH, ScrubbedEnv, build_scrubbed_env, materialize, unseal_writable,
+    validate_repo_path,
+};
 use crate::planner::{
     CanaryConfig, Edge, OwnershipRule, Plan, PlanInput, Selection, SelectionSource, normalize_path,
     plan_with_canary,
 };
-use crate::protocol::{Batch, parse_batch};
+use crate::protocol::{Batch, TerminalOutcome, parse_batch};
 use crate::receipt_index::{Receipt, ReceiptIndex};
 use crate::sha256::sha256_hex;
+use crate::work_gate::{PolicyMode, parse_declaration};
 
 pub const GATE_PLAN_SCHEMA: &str = "brigade.verify_gate_plan.v1";
 pub const GATE_REPORT_SCHEMA: &str = "brigade.verify_gate.v1";
@@ -182,6 +190,43 @@ pub struct GateOptions {
     /// mode until the hermetic cutover). The report records the resulting
     /// fingerprint. `None` keeps the scrubbed allowlist.
     pub env_override: Option<BTreeMap<String, String>>,
+    /// Materialize a Phase 2A read-only hermetic snapshot in a temporary
+    /// directory and execute commands inside its `tree/` root instead of the
+    /// caller worktree.
+    pub hermetic: bool,
+    /// Optional git commit/tree-ish to materialize instead of the working
+    /// tree (requires `hermetic = true`).
+    pub snapshot_commit: Option<String>,
+    /// Optional remote-tracking ref (`refs/remotes/...`) override for base
+    /// resolution (requires `hermetic = true`).
+    pub default_ref: Option<String>,
+    /// Repo-relative control files pinned from the resolved base into
+    /// `control/` (empty uses `verify/required-check.json`; requires
+    /// `hermetic = true`).
+    pub control_files: Vec<String>,
+    /// Fail closed unless the materialized snapshot achieved full
+    /// `base_pinned` custody (`merge_base` with every control file read from
+    /// the resolved base, never from mutable head/worktree). Requires
+    /// `hermetic = true`.
+    pub require_base_pinned: bool,
+    /// Enforce the base-pinned `control/verify/required-check.json`
+    /// `argv_prefix` (and `needs_arguments`) against gate commands before
+    /// execution. Requires `hermetic = true` and `require_base_pinned = true`.
+    pub enforce_control_policy: bool,
+    /// Local Phase 3A SQLite CAS store path (required for `cas_serve` or
+    /// `cas_write`).
+    pub cas_db: Option<PathBuf>,
+    /// Opt-in: serve verified passing local CAS hits for eligible hermetic
+    /// gate commands. Fails closed on corrupt/tampered entries.
+    pub cas_serve: bool,
+    /// Opt-in: write local CAS entries for passing hermetic gate commands.
+    pub cas_write: bool,
+    /// Optional Phase 2B receipt index path; when set with `cas_serve`, only
+    /// custody-validated CAS entries are eligible to serve.
+    pub cas_custody_db: Option<PathBuf>,
+    /// Explicit plugin/runner version required when serving or writing CAS
+    /// entries. When `None`, serving requires `CAS_PLUGIN_PROTOCOL_VERSION`.
+    pub cas_plugin_version: Option<String>,
 }
 
 impl GateOptions {
@@ -192,6 +237,17 @@ impl GateOptions {
             env_spec: EnvSpec::default(),
             caller_env: crate::hermetic::process_env(),
             env_override: None,
+            hermetic: false,
+            snapshot_commit: None,
+            default_ref: None,
+            control_files: Vec::new(),
+            require_base_pinned: false,
+            enforce_control_policy: false,
+            cas_db: None,
+            cas_serve: false,
+            cas_write: false,
+            cas_custody_db: None,
+            cas_plugin_version: None,
         }
     }
 }
@@ -416,8 +472,44 @@ pub struct CommandReport {
     pub stdout_truncated: bool,
     pub stderr: String,
     pub stderr_truncated: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cas_hit: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cas_hit_keys: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+}
+
+/// Summary of the Phase 2A hermetic snapshot materialized for a gate run.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GateHermeticSummary {
+    pub snapshot_digest: String,
+    pub tree_kind: String,
+    pub source_kind: String,
+    pub custody_class: CustodyClass,
+    pub custody_downgraded: bool,
+    pub base_source: BaseSourceKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_commit: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_source: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub control_files: Vec<ControlFileRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub control_policy_sha256: Option<String>,
+}
+
+/// Summary of Phase 3A local CAS serving and writing during a gate run.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct GateCasSummary {
+    pub serve_enabled: bool,
+    pub write_enabled: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hits: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub misses: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub written: Vec<String>,
 }
 
 /// Gate verdict report printed by `gate run` and stored as a receipt
@@ -440,6 +532,10 @@ pub struct GateReport {
     pub env_fingerprint: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cas_keys: Vec<CasKey>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hermetic: Option<GateHermeticSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cas: Option<GateCasSummary>,
 }
 
 /// Parse a gate plan document or an existing `brigade-verify plan` JSON
@@ -889,6 +985,25 @@ fn effective_command_ids(commands: &[CommandSpec]) -> Result<Vec<String>> {
 struct CommandOutcome {
     report: CommandReport,
     batch: Option<Batch>,
+    raw_events_jsonl: Option<String>,
+}
+
+/// Unseals a read-only Phase 2A hermetic snapshot directory on drop so the
+/// owning `TempDir` can remove it cleanly on both Unix and Windows.
+struct SealedDirGuard {
+    dir: PathBuf,
+}
+
+impl SealedDirGuard {
+    fn new(dir: PathBuf) -> Self {
+        Self { dir }
+    }
+}
+
+impl Drop for SealedDirGuard {
+    fn drop(&mut self) {
+        let _ = unseal_writable(&self.dir);
+    }
 }
 
 /// Records termination signals so the wait loop can kill the command's whole
@@ -934,6 +1049,10 @@ impl SignalGuard {
     /// Restore the default disposition and re-deliver the signal so the
     /// engine's own exit status still reports the interruption.
     pub(crate) fn reraise(mut self, signum: libc::c_int) -> ! {
+        self.reraise_ref(signum)
+    }
+
+    pub(crate) fn reraise_ref(&mut self, signum: libc::c_int) -> ! {
         if let Some(pos) = self.previous.iter().position(|(s, _)| *s == signum) {
             let (signal, previous) = self.previous.remove(pos);
             // SAFETY: restoring the handler captured by install.
@@ -983,8 +1102,20 @@ impl SignalGuard {
     pub(crate) fn reraise(self, signum: i32) -> ! {
         std::process::exit(128 + signum)
     }
+
+    pub(crate) fn reraise_ref(&mut self, signum: i32) -> ! {
+        std::process::exit(128 + signum)
+    }
 }
 
+fn cleanup_snapshot_dir(cleanup_dir: Option<&Path>) {
+    if let Some(dir) = cleanup_dir {
+        let _ = unseal_writable(dir);
+        let _ = fs::remove_dir_all(dir);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn execute_command(
     root: &Path,
     env: &ScrubbedEnv,
@@ -993,6 +1124,8 @@ fn execute_command(
     effective_id: &str,
     index: usize,
     spec: &CommandSpec,
+    signals: &mut SignalGuard,
+    cleanup_dir: Option<&Path>,
 ) -> CommandOutcome {
     let (reported_argv, secrets) = sanitize_argv(&spec.argv);
     let emits_events = spec.emits_events();
@@ -1042,6 +1175,8 @@ fn execute_command(
             stdout_truncated,
             stderr,
             stderr_truncated,
+            cas_hit: false,
+            cas_hit_keys: Vec::new(),
             error,
         }
     };
@@ -1065,6 +1200,7 @@ fn execute_command(
                     Some(message),
                 ),
                 batch: None,
+                raw_events_jsonl: None,
             };
         }
     };
@@ -1108,11 +1244,11 @@ fn execute_command(
                     Some(message),
                 ),
                 batch: None,
+                raw_events_jsonl: None,
             };
         }
     };
     let pid = child.id();
-    let signals = SignalGuard::install();
     let stdout_reader = child.stdout.take().map(|stdout| {
         let (tx, rx) = mpsc::channel();
         let handle = thread::spawn(move || {
@@ -1138,11 +1274,12 @@ fn execute_command(
     loop {
         if let Some(signum) = signals.received() {
             // Kill the command's process group and descendants first, then
-            // report the interruption like a signal-driven exit.
+            // clean up any materialized hermetic snapshot before re-raising.
             kill_process_group(pid);
             let _ = child.kill();
             let _ = child.wait();
-            signals.reraise(signum);
+            cleanup_snapshot_dir(cleanup_dir);
+            signals.reraise_ref(signum);
         }
         // On Linux, detect exit without reaping so the child's PID (and
         // process group id) stays reserved while descendants may still
@@ -1200,9 +1337,9 @@ fn execute_command(
     let duration_ms = elapsed_ms(started);
     let can_kill_group = !child_reaped;
     let (stdout_capture, stdout_error) =
-        collect_reader(stdout_reader, pid, can_kill_group, &signals);
+        collect_reader(stdout_reader, pid, can_kill_group, signals);
     let (stderr_capture, stderr_error) =
-        collect_reader(stderr_reader, pid, can_kill_group, &signals);
+        collect_reader(stderr_reader, pid, can_kill_group, signals);
     // A signal that arrived during output pipe drain still owns cleanup while
     // the child PID is reserved (unreaped on Linux).
     if let Some(signum) = signals.received() {
@@ -1211,7 +1348,8 @@ fn execute_command(
             let _ = child.kill();
             let _ = child.wait();
         }
-        signals.reraise(signum);
+        cleanup_snapshot_dir(cleanup_dir);
+        signals.reraise_ref(signum);
     }
     #[cfg(target_os = "linux")]
     if !child_reaped {
@@ -1226,7 +1364,8 @@ fn execute_command(
     }
     // A signal that arrived during final reap still reports a signal exit.
     if let Some(signum) = signals.received() {
-        signals.reraise(signum);
+        cleanup_snapshot_dir(cleanup_dir);
+        signals.reraise_ref(signum);
     }
     let output_error = stdout_error.is_some() || stderr_error.is_some();
     let (stdout_truncated, stderr_truncated) = (stdout_capture.truncated, stderr_capture.truncated);
@@ -1257,6 +1396,7 @@ fn execute_command(
                 error,
             ),
             batch: None,
+            raw_events_jsonl: None,
         };
     }
     if let Some(exited) = status {
@@ -1276,6 +1416,7 @@ fn execute_command(
                     error,
                 ),
                 batch: None,
+                raw_events_jsonl: None,
             };
         }
     } else {
@@ -1297,6 +1438,7 @@ fn execute_command(
                 error,
             ),
             batch: None,
+            raw_events_jsonl: None,
         };
     }
     if output_error {
@@ -1315,6 +1457,7 @@ fn execute_command(
                 error,
             ),
             batch: None,
+            raw_events_jsonl: None,
         };
     }
 
@@ -1334,11 +1477,12 @@ fn execute_command(
                 error,
             ),
             batch: None,
+            raw_events_jsonl: None,
         };
     }
 
-    let parsed_events = match fs::read_to_string(&events_path) {
-        Ok(text) => parse_batch(&text, &format!("{effective_id} events.jsonl")),
+    let raw_events = match fs::read_to_string(&events_path) {
+        Ok(text) => text,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             let message = redact_secrets(
                 &format!("command did not write its events file for {effective_id}"),
@@ -1359,6 +1503,7 @@ fn execute_command(
                     Some(message),
                 ),
                 batch: None,
+                raw_events_jsonl: None,
             };
         }
         Err(err) => {
@@ -1381,9 +1526,11 @@ fn execute_command(
                     Some(message),
                 ),
                 batch: None,
+                raw_events_jsonl: None,
             };
         }
     };
+    let parsed_events = parse_batch(&raw_events, &format!("{effective_id} events.jsonl"));
     match parsed_events {
         Err(err) => {
             let message = redact_secrets(&sanitize_text(&format!("{err:#}"), false), &secrets);
@@ -1402,6 +1549,7 @@ fn execute_command(
                     Some(message),
                 ),
                 batch: None,
+                raw_events_jsonl: None,
             }
         }
         Ok(batch) if batch.events.is_empty() => CommandOutcome {
@@ -1419,6 +1567,7 @@ fn execute_command(
                 Some("events file contained no events".to_string()),
             ),
             batch: None,
+            raw_events_jsonl: None,
         },
         Ok(batch) => {
             let event_count = batch.events.len();
@@ -1439,6 +1588,7 @@ fn execute_command(
             CommandOutcome {
                 report,
                 batch: Some(batch),
+                raw_events_jsonl: Some(raw_events),
             }
         }
     }
@@ -1900,13 +2050,376 @@ fn redact_secrets(text: &str, secrets: &[String]) -> String {
     out
 }
 
-/// Execute all commands in `plan` against `options.root`, ingest any
-/// per-nodeid JSONL evidence through the shared protocol/evaluate core,
-/// and return a fail-closed gate report.
-pub fn execute_gate(plan: &GatePlan, options: &GateOptions) -> Result<GateReport> {
-    plan.validate()?;
+fn validate_gate_options(options: &GateOptions) -> Result<()> {
     if options.default_timeout_s == 0 {
         bail!("default command timeout must be positive");
+    }
+    if options.hermetic && options.env_override.is_some() {
+        bail!("hermetic gate execution cannot be combined with env_override / --env-file");
+    }
+    if !options.hermetic
+        && (options.snapshot_commit.is_some()
+            || options.default_ref.is_some()
+            || !options.control_files.is_empty()
+            || options.require_base_pinned
+            || options.enforce_control_policy)
+    {
+        bail!(
+            "hermetic snapshot/base-pinning options (--snapshot-commit, --default-ref, --control-file, --require-base-pinned, --enforce-control-policy) require --hermetic"
+        );
+    }
+    if options.enforce_control_policy && !options.require_base_pinned {
+        bail!("--enforce-control-policy requires --require-base-pinned");
+    }
+    if (options.cas_serve || options.cas_write) && (!options.hermetic || options.cas_db.is_none()) {
+        bail!("CAS serving/writing (--cas-serve / --cas-write) requires --hermetic and --cas-db");
+    }
+    if options.cas_custody_db.is_some() && !options.cas_serve {
+        bail!("--cas-custody-db requires --cas-serve");
+    }
+    if let Some(plugin_ver) = &options.cas_plugin_version {
+        if !options.cas_serve && !options.cas_write {
+            bail!("--cas-plugin-version requires --cas-serve or --cas-write");
+        }
+        if plugin_ver.trim().is_empty()
+            || plugin_ver.trim() != plugin_ver
+            || plugin_ver.chars().any(|c| c.is_control())
+        {
+            bail!(
+                "--cas-plugin-version must be a non-empty string without surrounding whitespace or control characters"
+            );
+        }
+    }
+    Ok(())
+}
+
+fn command_matches_policy_prefix(
+    argv: &[String],
+    prefix: &[String],
+    needs_arguments: bool,
+) -> bool {
+    if argv.len() < prefix.len() {
+        return false;
+    }
+    if argv[..prefix.len()] != *prefix {
+        return false;
+    }
+    if needs_arguments && argv.len() <= prefix.len() {
+        return false;
+    }
+    true
+}
+
+fn filter_events_for_nodeid(raw_jsonl: &str, nodeid: &str) -> Result<String> {
+    let raw_jsonl = raw_jsonl.strip_prefix('\u{feff}').unwrap_or(raw_jsonl);
+    let mut lines = Vec::new();
+    for line in raw_jsonl.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let value: Value =
+            serde_json::from_str(trimmed).context("parsing events.jsonl line for CAS write")?;
+        if value.get("nodeid").and_then(Value::as_str) == Some(nodeid) {
+            lines.push(trimmed.to_string());
+        }
+    }
+    let mut out = lines.join("\n");
+    if !out.is_empty() {
+        out.push('\n');
+    }
+    Ok(out)
+}
+
+fn command_target_nodeids(spec: &CommandSpec) -> Vec<String> {
+    if spec.nodeids.is_empty() {
+        return Vec::new();
+    }
+    let mut seen = BTreeSet::new();
+    let mut deduped = Vec::with_capacity(spec.nodeids.len());
+    for nodeid in &spec.nodeids {
+        if seen.insert(nodeid.clone()) {
+            deduped.push(nodeid.clone());
+        }
+    }
+    deduped
+}
+
+/// Canonical digest binding a CAS entry to the exact command argv (with
+/// `{events}` placeholder preserved) and the exact sorted set of target
+/// nodeids the command is scoped to run.
+fn command_scope_digest(argv: &[String], target_nodeids: &[String]) -> String {
+    let sorted_nodeids: BTreeSet<&str> = target_nodeids.iter().map(String::as_str).collect();
+    let payload = serde_json::json!({
+        "schema": "brigade.verify.cas_command_scope.v1",
+        "argv": argv,
+        "nodeids": sorted_nodeids.into_iter().collect::<Vec<_>>(),
+    });
+    let canonical = serde_json::to_vec(&payload).expect("command scope JSON serializes");
+    sha256_hex(&canonical)
+}
+
+struct ServedCasCommand {
+    report: CommandReport,
+    batch: Batch,
+    hit_keys: Vec<String>,
+}
+
+struct PendingCasWrite<'a> {
+    spec: &'a CommandSpec,
+    target_nodeids: Vec<String>,
+    cmd_batch: Batch,
+    raw_jsonl: String,
+    stdout: String,
+    stderr: String,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_serve_command_from_cas(
+    store: &CasStore,
+    proof: &HermeticProof,
+    manifest_hashes: &BTreeMap<String, String>,
+    expected_plugin_version: &str,
+    custody_index: Option<&ReceiptIndex>,
+    effective_id: &str,
+    spec: &CommandSpec,
+    target_nodeids: &[String],
+) -> Result<Option<ServedCasCommand>> {
+    if !spec.emits_events()
+        || !spec.env.is_empty()
+        || spec.cwd.is_some()
+        || target_nodeids.is_empty()
+    {
+        return Ok(None);
+    }
+    let scope_digest = command_scope_digest(&spec.argv, target_nodeids);
+    let mut matched = Vec::with_capacity(target_nodeids.len());
+    for nodeid in target_nodeids {
+        let Some(entry) = store.lookup_servable_pass(
+            nodeid,
+            proof,
+            manifest_hashes,
+            Some(expected_plugin_version),
+            Some(&scope_digest),
+            custody_index,
+        )?
+        else {
+            return Ok(None);
+        };
+        matched.push(entry);
+    }
+    let mut combined = Batch::default();
+    let mut hit_keys = Vec::with_capacity(matched.len());
+    for entry in &matched {
+        let parsed = parse_batch(
+            &entry.result.events_jsonl,
+            &format!("cas:{}", entry.key.key_hex),
+        )
+        .with_context(|| {
+            format!(
+                "parsing served CAS events_jsonl for key {}",
+                entry.key.key_hex
+            )
+        })?;
+        combined.events.extend(parsed.events);
+        combined.metas.extend(parsed.metas);
+        hit_keys.push(entry.key.key_hex.clone());
+    }
+    let served_count = combined.aggregate().len() as u64;
+    if served_count != target_nodeids.len() as u64 {
+        return Ok(None);
+    }
+    let (reported_argv, _) = sanitize_argv(&spec.argv);
+    let event_count = combined.events.len();
+    let report = CommandReport {
+        id: effective_id.to_string(),
+        argv: reported_argv,
+        env_names: spec.env.keys().cloned().collect(),
+        nodeids: spec.nodeids.clone(),
+        status: CommandStatus::Passed,
+        exit_code: Some(0),
+        signal: None,
+        timed_out: false,
+        busy: false,
+        emits_events: true,
+        event_count: Some(event_count),
+        test_outcomes: Some(TestOutcomes::from_batch(&combined)),
+        duration_ms: 0,
+        stdout: String::new(),
+        stdout_truncated: false,
+        stderr: String::new(),
+        stderr_truncated: false,
+        cas_hit: true,
+        cas_hit_keys: hit_keys.clone(),
+        error: None,
+    };
+    Ok(Some(ServedCasCommand {
+        report,
+        batch: combined,
+        hit_keys,
+    }))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_command_cas_entries(
+    cas_db: &Path,
+    manifest: &crate::hermetic::HermeticManifest,
+    manifest_hashes: &BTreeMap<String, String>,
+    fingerprinted_env: &ScrubbedEnv,
+    spec: &CommandSpec,
+    target_nodeids: &[String],
+    expected_plugin_version: Option<&str>,
+    cmd_batch: &Batch,
+    raw_events_jsonl: &str,
+    stdout: &str,
+    stderr: &str,
+) -> Result<Vec<String>> {
+    if target_nodeids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let aggregated = cmd_batch.aggregate();
+    let target_set: BTreeSet<&str> = target_nodeids.iter().map(String::as_str).collect();
+    let executed_set: BTreeSet<&str> = aggregated.keys().map(String::as_str).collect();
+    // Only cache commands whose declared target scope matches the exact set
+    // of nodeids that executed; never cache a strict subset of a command.
+    if executed_set != target_set {
+        return Ok(Vec::new());
+    }
+    let passing_nodeids: Vec<String> = aggregated
+        .iter()
+        .filter(|(_, outcome)| !outcome.conflict && outcome.outcome == TerminalOutcome::Pass)
+        .map(|(nodeid, _)| nodeid.clone())
+        .collect();
+    if passing_nodeids.len() != target_set.len() {
+        return Ok(Vec::new());
+    }
+    let mut observed_by_nodeid: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for edge in cmd_batch.dynamic_edges() {
+        let files: Vec<String> = edge.all_files().into_iter().collect();
+        if !files.is_empty() {
+            observed_by_nodeid
+                .entry(edge.nodeid)
+                .or_default()
+                .extend(files);
+        }
+    }
+    let observed_runner_version = unambiguous_runner_version(cmd_batch);
+    let plugin_version = match (expected_plugin_version, observed_runner_version) {
+        (Some(expected), Some(observed)) if expected != observed => {
+            return Ok(Vec::new());
+        }
+        (Some(expected), _) => expected.to_string(),
+        (None, Some(observed)) => observed,
+        (None, None) => CAS_PLUGIN_PROTOCOL_VERSION.to_string(),
+    };
+    let scope_digest = command_scope_digest(&spec.argv, target_nodeids);
+    let log_digests = vec![
+        LogDigest {
+            label: "command_scope".to_string(),
+            sha256: scope_digest.clone(),
+        },
+        LogDigest {
+            label: "stdout".to_string(),
+            sha256: sha256_hex(stdout.as_bytes()),
+        },
+        LogDigest {
+            label: "stderr".to_string(),
+            sha256: sha256_hex(stderr.as_bytes()),
+        },
+    ];
+
+    let store = CasStore::open(cas_db)
+        .with_context(|| format!("opening CAS store {}", cas_db.display()))?;
+    let mut written = Vec::new();
+    for nodeid in passing_nodeids {
+        if store.is_volatile(&nodeid)? {
+            continue;
+        }
+        let Ok(test_file) = test_file_for_nodeid(&nodeid) else {
+            continue;
+        };
+        let observed_files: Vec<String> = observed_by_nodeid
+            .get(&nodeid)
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        // Refuse to write degenerate test-file-only closures when the runner
+        // reported no dynamic dependency edges (`touched`/`covered`).
+        if observed_files.is_empty() {
+            continue;
+        }
+        let mut closure_paths: BTreeSet<String> = observed_files.iter().cloned().collect();
+        closure_paths.insert(test_file);
+        if !closure_paths
+            .iter()
+            .all(|path| manifest_hashes.contains_key(path))
+        {
+            continue;
+        }
+        let node_jsonl = filter_events_for_nodeid(raw_events_jsonl, &nodeid)?;
+        if node_jsonl.trim().is_empty() {
+            continue;
+        }
+        let mut key_input = CasKeyInput::with_current_versions(
+            nodeid,
+            observed_files,
+            manifest_hashes.clone(),
+            fingerprinted_env,
+        );
+        key_input.plugin_version = plugin_version.clone();
+        let candidate_key = cas_key(&key_input)?;
+        if let Some(existing) = store.get(&candidate_key.key_hex)? {
+            // Never attempt to downgrade a custody-stamped entry with an
+            // unsigned write, and never overwrite an existing entry bound to a
+            // different command_scope (prevents cache thrashing across
+            // distinct commands sharing the same RFC 3.5 key_hex).
+            if existing.custody.is_some() {
+                continue;
+            }
+            let same_scope = existing
+                .result
+                .log_digests
+                .iter()
+                .any(|d| d.label == "command_scope" && d.sha256 == scope_digest);
+            if !same_scope {
+                continue;
+            }
+        }
+        let request = CasPutRequest {
+            key_input,
+            result: CasResult {
+                outcome: CasOutcome::Pass,
+                events_jsonl: node_jsonl,
+                log_digests: log_digests.clone(),
+            },
+            manifest: manifest.clone(),
+            custody: None,
+            created_at_unix: None,
+        };
+        let entry = store.put(&request)?;
+        written.push(entry.key.key_hex);
+    }
+    Ok(written)
+}
+
+/// Execute all commands in `plan` against `options.root` (or a materialized
+/// Phase 2A hermetic snapshot when `options.hermetic` is set), ingest any
+/// per-nodeid JSONL evidence through the shared protocol/evaluate core,
+/// optionally serve/write Phase 3A local CAS entries, and return a fail-closed
+/// gate report.
+pub fn execute_gate(plan: &GatePlan, options: &GateOptions) -> Result<GateReport> {
+    plan.validate()?;
+    validate_gate_options(options)?;
+    if options.hermetic {
+        if let Some(spec) = plan.commands.iter().find(|spec| !spec.env.is_empty()) {
+            bail!(
+                "hermetic gate execution cannot be combined with per-command env overrides (command {:?})",
+                spec.id.as_deref().unwrap_or("<unnamed>")
+            );
+        }
     }
     let root = fs::canonicalize(&options.root)
         .with_context(|| format!("resolving repository root {}", options.root.display()))?;
@@ -1924,6 +2437,124 @@ pub fn execute_gate(plan: &GatePlan, options: &GateOptions) -> Result<GateReport
     fs::create_dir_all(&events_dir)
         .with_context(|| format!("creating events directory {}", events_dir.display()))?;
 
+    let mut _sealed_guard: Option<SealedDirGuard> = None;
+    let mut hermetic_manifest: Option<crate::hermetic::HermeticManifest> = None;
+    let mut hermetic_proof: Option<HermeticProof> = None;
+    let mut manifest_hashes: BTreeMap<String, String> = BTreeMap::new();
+    let mut hermetic_summary: Option<GateHermeticSummary> = None;
+    let mut policy_mismatch_reason: Option<String> = None;
+    let cleanup_dir = options.hermetic.then_some(temp.path());
+    let mut signals = SignalGuard::install();
+
+    let exec_root = if options.hermetic {
+        let snapshot_dir = temp.path().join("snapshot");
+        _sealed_guard = Some(SealedDirGuard::new(snapshot_dir.clone()));
+        let mut control_files = options.control_files.clone();
+        if options.enforce_control_policy
+            && !control_files.is_empty()
+            && !control_files.iter().any(|path| path == REQUIRED_CHECK_PATH)
+        {
+            control_files.push(REQUIRED_CHECK_PATH.to_string());
+        }
+        let manifest_result = materialize(&MaterializeOptions {
+            root: root.clone(),
+            out: snapshot_dir.clone(),
+            commit: options.snapshot_commit.clone(),
+            default_ref: options.default_ref.clone(),
+            control_files,
+            env_spec: options.env_spec.clone(),
+            caller_env: options.caller_env.clone(),
+        });
+        if let Some(signum) = signals.received() {
+            cleanup_snapshot_dir(cleanup_dir);
+            signals.reraise_ref(signum);
+        }
+        let manifest =
+            manifest_result.context("materializing Phase 2A hermetic snapshot for gate run")?;
+
+        if options.require_base_pinned || options.cas_serve || options.cas_write {
+            let proof = HermeticProof::from_manifest(&manifest).with_context(|| {
+                format!(
+                    "base-pinned hermetic custody required (got custody_class={:?}, base_source={:?})",
+                    manifest.custody_class, manifest.base.source
+                )
+            })?;
+            hermetic_proof = Some(proof);
+        }
+
+        let mut control_policy_sha256 = None;
+        if let Some(ctrl_rec) = manifest
+            .control_files
+            .iter()
+            .find(|rec| rec.path == REQUIRED_CHECK_PATH && rec.source == ControlSource::Base)
+        {
+            let ctrl_path = snapshot_dir.join("control").join(REQUIRED_CHECK_PATH);
+            let raw = fs::read(&ctrl_path).with_context(|| {
+                format!("reading base-pinned control file {}", ctrl_path.display())
+            })?;
+            let actual_sha = sha256_hex(&raw);
+            if ctrl_rec.sha256.as_deref() != Some(actual_sha.as_str()) {
+                bail!(
+                    "base-pinned control file {} digest mismatch (manifest={:?}, disk={actual_sha})",
+                    REQUIRED_CHECK_PATH,
+                    ctrl_rec.sha256
+                );
+            }
+            let policy = parse_declaration(&raw, manifest.base.commit.as_deref());
+            if options.require_base_pinned && policy.mode == PolicyMode::Unresolved {
+                bail!(
+                    "base-pinned {} is invalid: {}",
+                    REQUIRED_CHECK_PATH,
+                    policy.policy_error()
+                );
+            }
+            control_policy_sha256 = policy.declaration_sha256.clone();
+            if options.enforce_control_policy && policy.mode == PolicyMode::RequiredCheck {
+                let all_match = !plan.commands.is_empty()
+                    && plan.commands.iter().all(|spec| {
+                        command_matches_policy_prefix(
+                            &spec.argv,
+                            &policy.argv_prefix,
+                            policy.needs_arguments,
+                        )
+                    });
+                if !all_match {
+                    policy_mismatch_reason = Some(format!(
+                        "control_policy_mismatch:expected_prefix={}",
+                        policy.argv_prefix.join(" ")
+                    ));
+                }
+            }
+        } else if options.enforce_control_policy {
+            bail!(
+                "--enforce-control-policy requires base-pinned {} in materialized control files",
+                REQUIRED_CHECK_PATH
+            );
+        }
+
+        for file in &manifest.files {
+            manifest_hashes.insert(file.path.clone(), file.sha256.clone());
+        }
+        hermetic_summary = Some(GateHermeticSummary {
+            snapshot_digest: manifest.snapshot_digest.clone(),
+            tree_kind: manifest.tree_kind.clone(),
+            source_kind: manifest.source.kind.clone(),
+            custody_class: manifest.custody_class,
+            custody_downgraded: manifest.custody_downgraded,
+            base_source: manifest.base.source,
+            base_commit: manifest.base.commit.clone(),
+            fallback_source: manifest.base.fallback_source.clone(),
+            control_files: manifest.control_files.clone(),
+            control_policy_sha256,
+        });
+        let tree_root = fs::canonicalize(snapshot_dir.join("tree"))
+            .context("resolving materialized hermetic snapshot tree")?;
+        hermetic_manifest = Some(manifest);
+        tree_root
+    } else {
+        root.clone()
+    };
+
     let fingerprinted_env = match &options.env_override {
         Some(vars) => ScrubbedEnv::from_caller_vars(vars.clone()),
         None => build_scrubbed_env(&options.env_spec, &options.caller_env),
@@ -1937,24 +2568,169 @@ pub fn execute_gate(plan: &GatePlan, options: &GateOptions) -> Result<GateReport
         }
     };
 
+    let selected: Vec<String> = plan
+        .plan
+        .selected
+        .iter()
+        .map(|s| s.nodeid.clone())
+        .collect();
+
+    let cas_enabled = options.cas_serve || options.cas_write;
+    let mut cas_summary = cas_enabled.then_some(GateCasSummary {
+        serve_enabled: options.cas_serve,
+        write_enabled: options.cas_write,
+        ..Default::default()
+    });
+
+    if let Some(reason) = policy_mismatch_reason {
+        if let Some(signum) = signals.received() {
+            cleanup_snapshot_dir(cleanup_dir);
+            signals.reraise_ref(signum);
+        }
+        return Ok(GateReport {
+            schema: GATE_REPORT_SCHEMA.to_string(),
+            mode: GATE_MODE.to_string(),
+            verdict: VerdictKind::Fail,
+            reasons: vec![reason],
+            changed_files: plan.plan.changed_files.clone(),
+            selected,
+            selected_sources: plan.plan.selected.clone(),
+            source_counts: plan.plan.source_counts.clone(),
+            commands: Vec::new(),
+            event_verdict: None,
+            dynamic_edges: Vec::new(),
+            env_fingerprint: fingerprinted_env.digest.clone(),
+            cas_keys: Vec::new(),
+            hermetic: hermetic_summary,
+            cas: cas_summary,
+        });
+    }
+
+    let serve_store = if options.cas_serve {
+        let cas_db = options
+            .cas_db
+            .as_deref()
+            .expect("validated cas_db present when cas_serve is true");
+        if cas_db.exists() {
+            Some(
+                CasStore::open_read_only(cas_db)
+                    .with_context(|| format!("opening CAS store {}", cas_db.display()))?,
+            )
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let custody_index = match &options.cas_custody_db {
+        Some(path) => Some(
+            ReceiptIndex::open_read_only(path)
+                .with_context(|| format!("opening custody receipt index {}", path.display()))?,
+        ),
+        None => None,
+    };
+    if let Some(signum) = signals.received() {
+        cleanup_snapshot_dir(cleanup_dir);
+        signals.reraise_ref(signum);
+    }
+
+    let expected_serve_plugin_version = options
+        .cas_plugin_version
+        .as_deref()
+        .unwrap_or(CAS_PLUGIN_PROTOCOL_VERSION);
     let ids = effective_command_ids(&plan.commands)?;
     let mut reports = Vec::with_capacity(plan.commands.len());
     let mut batch = Batch::default();
+    let mut served_any_command = false;
+    let mut served_nodeids: BTreeSet<String> = BTreeSet::new();
+    let mut executed_nodeids: BTreeSet<String> = BTreeSet::new();
+    let mut pending_cas_writes: Vec<PendingCasWrite<'_>> = Vec::new();
+
     for (index, (spec, id)) in plan.commands.iter().zip(ids.iter()).enumerate() {
+        if let Some(signum) = signals.received() {
+            cleanup_snapshot_dir(cleanup_dir);
+            signals.reraise_ref(signum);
+        }
+        let target_nodeids = command_target_nodeids(spec);
+        if let (Some(store), Some(proof)) = (&serve_store, &hermetic_proof) {
+            let serve_result = try_serve_command_from_cas(
+                store,
+                proof,
+                &manifest_hashes,
+                expected_serve_plugin_version,
+                custody_index.as_ref(),
+                id,
+                spec,
+                &target_nodeids,
+            );
+            if let Some(signum) = signals.received() {
+                cleanup_snapshot_dir(cleanup_dir);
+                signals.reraise_ref(signum);
+            }
+            if let Some(served) = serve_result? {
+                batch.events.extend(served.batch.events);
+                batch.metas.extend(served.batch.metas);
+                served_any_command = true;
+                served_nodeids.extend(target_nodeids.iter().cloned());
+                if let Some(summary) = &mut cas_summary {
+                    summary.hits.extend(served.hit_keys);
+                }
+                reports.push(served.report);
+                continue;
+            }
+        }
+        if options.cas_serve {
+            if let Some(summary) = &mut cas_summary {
+                summary.misses.push(id.clone());
+            }
+        }
+
         let outcome = execute_command(
-            &root,
+            &exec_root,
             &scrubbed_env,
             &events_dir,
             options.default_timeout_s,
             id,
             index,
             spec,
+            &mut signals,
+            cleanup_dir,
         );
+        if options.cas_write
+            && outcome.report.status == CommandStatus::Passed
+            && spec.env.is_empty()
+            && spec.cwd.is_none()
+        {
+            if let (Some(cmd_batch), Some(raw_jsonl)) = (&outcome.batch, &outcome.raw_events_jsonl)
+            {
+                pending_cas_writes.push(PendingCasWrite {
+                    spec,
+                    target_nodeids,
+                    cmd_batch: cmd_batch.clone(),
+                    raw_jsonl: raw_jsonl.clone(),
+                    stdout: outcome.report.stdout.clone(),
+                    stderr: outcome.report.stderr.clone(),
+                });
+            }
+        }
         if let Some(parsed) = outcome.batch {
+            executed_nodeids.extend(parsed.aggregate().into_keys());
             batch.events.extend(parsed.events);
             batch.metas.extend(parsed.metas);
         }
         reports.push(outcome.report);
+    }
+
+    if served_any_command {
+        let include_collected = batch.metas.iter().any(|m| m.collected.is_some());
+        let served_only_count = served_nodeids.difference(&executed_nodeids).count() as u64;
+        batch.metas.push(crate::protocol::Meta {
+            runner_version: Some(expected_serve_plugin_version.to_string()),
+            env_fingerprint: Some(fingerprinted_env.digest.clone()),
+            pid: None,
+            worker_id: None,
+            collected: include_collected.then_some(served_only_count),
+        });
     }
 
     let dynamic_edges = batch.dynamic_edges();
@@ -2016,20 +2792,55 @@ pub fn execute_gate(plan: &GatePlan, options: &GateOptions) -> Result<GateReport
         VerdictKind::Pass
     };
 
+    if let Some(signum) = signals.received() {
+        cleanup_snapshot_dir(cleanup_dir);
+        signals.reraise_ref(signum);
+    }
+
+    if verdict == VerdictKind::Pass && !pending_cas_writes.is_empty() {
+        if let (Some(manifest), Some(cas_db)) = (&hermetic_manifest, options.cas_db.as_deref()) {
+            for pending in &pending_cas_writes {
+                if let Some(signum) = signals.received() {
+                    cleanup_snapshot_dir(cleanup_dir);
+                    signals.reraise_ref(signum);
+                }
+                let write_result = write_command_cas_entries(
+                    cas_db,
+                    manifest,
+                    &manifest_hashes,
+                    &fingerprinted_env,
+                    pending.spec,
+                    &pending.target_nodeids,
+                    options.cas_plugin_version.as_deref(),
+                    &pending.cmd_batch,
+                    &pending.raw_jsonl,
+                    &pending.stdout,
+                    &pending.stderr,
+                );
+                if let Some(signum) = signals.received() {
+                    cleanup_snapshot_dir(cleanup_dir);
+                    signals.reraise_ref(signum);
+                }
+                let written = write_result?;
+                if let Some(summary) = &mut cas_summary {
+                    summary.written.extend(written);
+                }
+            }
+        }
+    }
+
     let runner_version = unambiguous_runner_version(&batch);
     let cas_keys = compute_gate_cas_keys(
-        &root,
+        &exec_root,
         &plan.plan,
         &dynamic_edges,
         &fingerprinted_env,
         runner_version.as_deref(),
     );
-    let selected: Vec<String> = plan
-        .plan
-        .selected
-        .iter()
-        .map(|s| s.nodeid.clone())
-        .collect();
+    if let Some(signum) = signals.received() {
+        cleanup_snapshot_dir(cleanup_dir);
+        signals.reraise_ref(signum);
+    }
     Ok(GateReport {
         schema: GATE_REPORT_SCHEMA.to_string(),
         mode: GATE_MODE.to_string(),
@@ -2044,6 +2855,8 @@ pub fn execute_gate(plan: &GatePlan, options: &GateOptions) -> Result<GateReport
         dynamic_edges,
         env_fingerprint: fingerprinted_env.digest.clone(),
         cas_keys,
+        hermetic: hermetic_summary,
+        cas: cas_summary,
     })
 }
 

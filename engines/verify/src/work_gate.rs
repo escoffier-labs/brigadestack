@@ -200,7 +200,7 @@ impl GatePolicy {
     }
 }
 
-fn parse_declaration(raw: &[u8], commit: Option<&str>) -> GatePolicy {
+pub(crate) fn parse_declaration(raw: &[u8], commit: Option<&str>) -> GatePolicy {
     let payload: Value = match serde_json::from_slice(raw) {
         Ok(value) => value,
         Err(err) => {
@@ -679,6 +679,69 @@ pub fn load_policy(root: &Path, deadline: Option<Instant>) -> GatePolicy {
     match committed_policy(&git, &commit) {
         Ok(Some(policy)) => policy,
         Ok(None) => GatePolicy::new(PolicyMode::AuditOnly, "audit_only"),
+        Err(err) if is_timeout_error(&err) => {
+            GatePolicy::new(PolicyMode::Unresolved, "policy_timeout")
+        }
+        Err(err) => unreadable(err.to_string()),
+    }
+}
+
+/// Strictly load `verify/required-check.json` from the resolved merge-base with
+/// the fetched remote default branch (`source == "default_branch"`).
+///
+/// Fail-closed: never falls back to `no_remote`, `default_branch_tip`, `HEAD`,
+/// or the mutable working tree. When the base cannot be pinned to a remote
+/// merge-base, returns `PolicyMode::Unresolved` with reason `"base_not_pinned"`
+/// (or `"policy_timeout"` on deadline expiration).
+pub fn load_base_pinned_policy(root: &Path, deadline: Option<Instant>) -> GatePolicy {
+    if let Some(d) = deadline {
+        if Instant::now() >= d {
+            return GatePolicy::new(PolicyMode::Unresolved, "policy_timeout");
+        }
+    }
+    let env = planner_env();
+    let mut resolver = WorkBaseResolver::new(root, env.clone(), deadline);
+    let base = match resolver.resolve("HEAD") {
+        Ok(base) => base,
+        Err(err) if is_timeout_error(&err) => {
+            let mut policy = GatePolicy::new(PolicyMode::Unresolved, "policy_timeout");
+            policy.error = Some("Git timed out while resolving the base.".into());
+            return policy;
+        }
+        Err(err) => {
+            let mut policy = GatePolicy::new(PolicyMode::Unresolved, "base_not_pinned");
+            policy.error = Some(err.to_string());
+            return policy;
+        }
+    };
+    if base.timed_out {
+        let mut policy = GatePolicy::new(PolicyMode::Unresolved, "policy_timeout");
+        policy.base_message = base.message;
+        return policy;
+    }
+    if base.status != "resolved"
+        || base.source.as_deref() != Some("default_branch")
+        || base.commit.is_none()
+    {
+        let mut policy = GatePolicy::new(PolicyMode::Unresolved, "base_not_pinned");
+        policy.base_message = base.message.clone();
+        policy.error = Some(base.message.unwrap_or_else(|| {
+            format!(
+                "base-pinned control policy requires a merge-base with a fetched remote default branch (got status={}, source={:?})",
+                base.status, base.source
+            )
+        }));
+        return policy;
+    }
+    let commit = base.commit.unwrap();
+    let git = Git::new(root, env, deadline);
+    match committed_policy(&git, &commit) {
+        Ok(Some(policy)) => policy,
+        Ok(None) => {
+            let mut policy = GatePolicy::new(PolicyMode::AuditOnly, "audit_only");
+            policy.base_commit = Some(commit);
+            policy
+        }
         Err(err) if is_timeout_error(&err) => {
             GatePolicy::new(PolicyMode::Unresolved, "policy_timeout")
         }
@@ -1644,6 +1707,14 @@ pub struct WorkRunRequest {
     /// Candidate receipts newest first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reuse_candidates: Vec<ReceiptView>,
+    /// Execute commands inside a materialized Phase 2A hermetic snapshot
+    /// instead of the caller worktree.
+    #[serde(default)]
+    pub hermetic: bool,
+    /// Fail closed unless control files (`verify/required-check.json`) are
+    /// read from a resolved remote merge-base (no fallback to HEAD/worktree).
+    #[serde(default)]
+    pub require_base_pinned: bool,
 }
 
 /// The Rust decision returned to the thin Python receipt writer.
@@ -1758,6 +1829,9 @@ fn receipt_status(reports: &[crate::gate::CommandReport]) -> String {
 }
 
 fn receipt_rc(reports: &[crate::gate::CommandReport]) -> i32 {
+    if reports.is_empty() {
+        return 1;
+    }
     if reports
         .iter()
         .all(|report| matches!(report.status, crate::gate::CommandStatus::Passed) && !report.busy)
@@ -1787,9 +1861,14 @@ pub fn work_run(request: &WorkRunRequest) -> Result<WorkRunReport> {
     if request.commands.is_empty() {
         bail!("no verification commands found");
     }
+    if request.require_base_pinned && !request.hermetic {
+        bail!("work_run: require_base_pinned requires hermetic=true");
+    }
     let planned_display: Vec<String> = request.commands.iter().map(|c| c.display.clone()).collect();
     let mut reuse_reason = None;
-    if request.reuse_enabled {
+    if request.reuse_enabled && request.hermetic {
+        reuse_reason = Some("hermetic_disables_worktree_reuse".into());
+    } else if request.reuse_enabled {
         let decision = select_reuse_receipt(&ReuseRequest {
             root: root.clone(),
             tree_fingerprint: request.tree_fingerprint.clone(),
@@ -1838,15 +1917,14 @@ pub fn work_run(request: &WorkRunRequest) -> Result<WorkRunReport> {
         },
         specs,
     );
-    let options = crate::gate::GateOptions {
-        root: root.clone(),
-        default_timeout_s: request
-            .timeout_s
-            .unwrap_or(crate::gate::DEFAULT_COMMAND_TIMEOUT_SECS),
-        env_spec: crate::hermetic::EnvSpec::default(),
-        caller_env: crate::hermetic::process_env(),
-        env_override: request.env.clone(),
-    };
+    let mut options = crate::gate::GateOptions::new(root.clone());
+    options.default_timeout_s = request
+        .timeout_s
+        .unwrap_or(crate::gate::DEFAULT_COMMAND_TIMEOUT_SECS);
+    options.env_override = request.env.clone();
+    options.hermetic = request.hermetic;
+    options.require_base_pinned = request.hermetic && request.require_base_pinned;
+    options.enforce_control_policy = request.hermetic && request.require_base_pinned;
     let gate = crate::gate::execute_gate(&gate_plan, &options)?;
     let display_by_id: BTreeMap<String, String> = {
         let ids = gate
@@ -2901,6 +2979,8 @@ mod tests {
             verify_manifest_id: None,
             reuse_enabled: false,
             reuse_candidates: Vec::new(),
+            hermetic: false,
+            require_base_pinned: false,
         }
     }
 

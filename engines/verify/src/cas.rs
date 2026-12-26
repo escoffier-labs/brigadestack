@@ -1283,6 +1283,115 @@ impl CasStore {
         self.get(&key.key_hex)
     }
 
+    /// Look up the newest verified passing CAS entry for `nodeid` that is safe
+    /// to serve against `current_proof` and `current_file_hashes`.
+    ///
+    /// Fail-closed invariants:
+    /// - Volatile nodeids are never served (`Ok(None)`).
+    /// - Any corrupt or tampered candidate row fails with `Err(...)` instead of
+    ///   being silently ignored.
+    /// - Only `CasOutcome::Pass` entries whose `hermetic.control_files`,
+    ///   `hermetic.env_fingerprint`, `engine_version`, optional `plugin_version`,
+    ///   and full `closure_files` hashes match the current hermetic snapshot
+    ///   (and whose recomputed `cas_key` equals the stored `key_hex`) can hit.
+    /// - When `custody_index` is provided, only entries passing
+    ///   [`validate_entry_custody`] are servable.
+    pub fn lookup_servable_pass(
+        &self,
+        nodeid: &str,
+        current_proof: &HermeticProof,
+        current_file_hashes: &BTreeMap<String, String>,
+        plugin_version: Option<&str>,
+        expected_command_digest: Option<&str>,
+        custody_index: Option<&ReceiptIndex>,
+    ) -> Result<Option<CasEntry>> {
+        validate_nodeid(nodeid)?;
+        let test_file = test_file_for_nodeid(nodeid)?;
+        current_proof.validate_stored()?;
+        if self.is_volatile(nodeid)? {
+            return Ok(None);
+        }
+        let mut stmt = self.conn.prepare(
+            "SELECT key_hex, nodeid, closure_hash, env_fingerprint, engine_version, plugin_version,
+                    closure_files_json, outcome, events_jsonl, log_digests_json, hermetic_json,
+                    custody_json, created_at_unix, entry_digest
+             FROM cas_entries
+             WHERE nodeid = ?1 AND env_fingerprint = ?2 AND engine_version = ?3
+             ORDER BY created_at_unix DESC, key_hex DESC",
+        )?;
+        let rows = stmt.query_map(
+            params![nodeid, current_proof.env_fingerprint, CAS_ENGINE_VERSION],
+            Self::row_to_entry,
+        )?;
+        for row in rows {
+            let (entry, stored_digest) = row?;
+            validate_entry_integrity(&entry)?;
+            if entry_integrity_digest(&entry)? != stored_digest {
+                bail!(
+                    "stored CAS entry integrity digest mismatch for key {}; refusing corrupted or edited row",
+                    entry.key.key_hex
+                );
+            }
+            if entry.result.outcome != CasOutcome::Pass {
+                continue;
+            }
+            if let Some(expected_plugin) = plugin_version {
+                if entry.key.plugin_version != expected_plugin {
+                    continue;
+                }
+            }
+            if let Some(expected_cmd) = expected_command_digest {
+                let cmd_matches = entry
+                    .result
+                    .log_digests
+                    .iter()
+                    .any(|d| d.label == "command_scope" && d.sha256 == expected_cmd);
+                if !cmd_matches {
+                    continue;
+                }
+            }
+            if entry.hermetic.env_fingerprint != current_proof.env_fingerprint
+                || entry.hermetic.control_files != current_proof.control_files
+            {
+                continue;
+            }
+            let mut has_test_file = false;
+            let mut closure_matches = true;
+            let mut observed_files = Vec::with_capacity(entry.key.closure_files.len());
+            for cf in &entry.key.closure_files {
+                if cf.path == test_file {
+                    has_test_file = true;
+                }
+                if current_file_hashes.get(&cf.path) != Some(&cf.content_hash) {
+                    closure_matches = false;
+                    break;
+                }
+                observed_files.push(cf.path.clone());
+            }
+            if !has_test_file || !closure_matches {
+                continue;
+            }
+            let recomputed = cas_key(&CasKeyInput {
+                nodeid: nodeid.to_string(),
+                observed_files,
+                file_hashes: current_file_hashes.clone(),
+                env_fingerprint: current_proof.env_fingerprint.clone(),
+                engine_version: CAS_ENGINE_VERSION.to_string(),
+                plugin_version: entry.key.plugin_version.clone(),
+            })?;
+            if recomputed.key_hex != entry.key.key_hex {
+                continue;
+            }
+            if let Some(index) = custody_index {
+                if validate_entry_custody(index, &entry).is_err() {
+                    continue;
+                }
+            }
+            return Ok(Some(entry));
+        }
+        Ok(None)
+    }
+
     pub fn stats(&self) -> Result<CasStats> {
         let entries: i64 = self
             .conn

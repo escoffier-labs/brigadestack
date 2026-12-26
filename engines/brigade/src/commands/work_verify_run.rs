@@ -1017,6 +1017,8 @@ fn execute_and_write_receipt(
                     verify_manifest_id: None,
                     reuse_enabled: false,
                     reuse_candidates: Vec::new(),
+                    hermetic: false,
+                    require_base_pinned: false,
                 };
                 let report = work_run(&req);
                 let completed_sys = SystemTime::now();
