@@ -267,9 +267,22 @@ def seed_db(
             (iso(2),),
         )
         if policy_activated:
-            from brigade import fleet_policy_migration
-
-            fleet_policy_migration.ensure_schema(conn)
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS fleet_policy_migration (
+                    singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+                    activated INTEGER NOT NULL CHECK (activated IN (0, 1)),
+                    activated_at TEXT,
+                    activated_by TEXT,
+                    reason TEXT,
+                    preview_digest TEXT NOT NULL,
+                    policy_revision INTEGER NOT NULL,
+                    roster_revision INTEGER NOT NULL,
+                    preference_digest TEXT,
+                    candidate_digest TEXT
+                )
+                """
+            )
             conn.execute(
                 "INSERT OR REPLACE INTO fleet_policy_migration "
                 "(singleton, activated, activated_at, activated_by, reason, "
