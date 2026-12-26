@@ -565,6 +565,40 @@ fn work_gate_load_base_pinned_policy_fails_closed_on_fallback_and_uses_base() {
         pinned.declaration_sha256.as_deref(),
         Some(brigade_verify_engine::sha256::sha256_hex(&fixture.base_policy_bytes).as_str())
     );
+
+    // 3. Hermetic work_run with reuse_enabled must NOT reuse a worktree receipt.
+    let hermetic_req = WorkRunRequest {
+        root: fixture.repo.clone(),
+        commands: vec![WorkCommand {
+            display: format!("{py} -c print('hermetic')"),
+            argv: vec![py.clone(), "-c".into(), "print('hermetic')".into()],
+            env: Default::default(),
+            nodeids: Vec::new(),
+        }],
+        timeout_s: Some(30),
+        env: None,
+        tree_fingerprint: Some("fake-tree-fp".into()),
+        inherited_test_env: None,
+        verify_manifest_id: None,
+        reuse_enabled: true,
+        reuse_candidates: Vec::new(),
+        hermetic: true,
+        require_base_pinned: true,
+    };
+    let report = work_run(&hermetic_req).expect("hermetic work_run should succeed");
+    assert_eq!(report.mode, "run");
+    assert_eq!(
+        report.reuse_reason.as_deref(),
+        Some("hermetic_disables_worktree_reuse")
+    );
+    assert!(
+        report
+            .gate
+            .as_ref()
+            .and_then(|g| g.hermetic.as_ref())
+            .is_some(),
+        "hermetic work_run must execute inside a materialized snapshot"
+    );
 }
 
 #[test]

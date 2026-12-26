@@ -1866,7 +1866,9 @@ pub fn work_run(request: &WorkRunRequest) -> Result<WorkRunReport> {
     }
     let planned_display: Vec<String> = request.commands.iter().map(|c| c.display.clone()).collect();
     let mut reuse_reason = None;
-    if request.reuse_enabled {
+    if request.reuse_enabled && request.hermetic {
+        reuse_reason = Some("hermetic_disables_worktree_reuse".into());
+    } else if request.reuse_enabled {
         let decision = select_reuse_receipt(&ReuseRequest {
             root: root.clone(),
             tree_fingerprint: request.tree_fingerprint.clone(),
