@@ -187,6 +187,11 @@ fn count_sessions_by_node(
              FROM interactive_sessions AS observer \
              WHERE observer.state = 'active' AND observer.expires_at > ? \
              AND NOT ( \
+                 observer.schema_version = 2 \
+                 AND observer.execution_target = 'cloud' \
+                 AND observer.lifecycle_state IN ('completed', 'failed', 'cancelled') \
+             ) \
+             AND NOT ( \
                  observer.harness = 't3' AND observer.provider_link_json IS NOT NULL \
                  AND EXISTS ( \
                      SELECT 1 FROM interactive_sessions AS provider \
