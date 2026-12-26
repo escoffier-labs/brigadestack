@@ -94,7 +94,10 @@ impl LoadInfo {
 }
 
 fn round4(v: f64) -> f64 {
-    let r = (v * 10_000.0).round_ties_even() / 10_000.0;
+    if !v.is_finite() {
+        return v;
+    }
+    let r = format!("{v:.4}").parse::<f64>().unwrap_or(v);
     if r == 0.0 { 0.0 } else { r }
 }
 
@@ -833,4 +836,28 @@ fn read_current_policy(c: &Connection) -> Result<(i64, String, PyValue), String>
     let doc = policy_write::parse_stored_json(&doc_text)
         .map_err(|_| "placement-unavailable: ValueError".to_string())?;
     Ok((rev, digest, doc))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::round4;
+
+    #[test]
+    fn round4_matches_python_double_round() {
+        let cases = [
+            (0.41025, 0.4103),
+            (0.41024, 0.4102),
+            (0.00005, 0.0001),
+            (0.00015, 0.0001),
+            (0.00025, 0.0003),
+            (0.00035, 0.0003),
+            (1.00005, 1.0001),
+            (0.12345, 0.1235),
+            (-0.41025, -0.4103),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(round4(input), expected, "round4({input})");
+        }
+        assert_eq!(round4(-0.0).to_bits(), 0.0_f64.to_bits());
+    }
 }
