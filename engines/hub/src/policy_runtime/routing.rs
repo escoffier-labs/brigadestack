@@ -1051,8 +1051,8 @@ pub fn evaluate_work_item_read<R: SqlRead>(
     now_us: i64,
 ) -> RTResult<(bool, Option<&'static str>, Option<String>)> {
     let rows = match reader.query_rows(
-        "SELECT status, burn_eligible, execution_mode, attempt_count, review_after, spend_by \
-         FROM work_items WHERE work_id=?",
+        "SELECT status, burn_eligible, execution_mode, attempt_count, review_after, spend_by, \
+         acceptance_json, blocker FROM work_items WHERE work_id=?",
         &[SqlValue::Text(work_id.to_string())],
     ) {
         Ok(r) => r,
@@ -1070,22 +1070,80 @@ pub fn evaluate_work_item_read<R: SqlRead>(
     let attempt_count = sql_i64(&r[3]).unwrap_or(0);
     let review_after = sql_text(&r[4]);
     let spend_by = sql_text(&r[5]);
+    let acceptance_json = sql_text(&r[6]).unwrap_or_default();
+    let blocker = sql_text(&r[7]).unwrap_or_default();
+
+    let campaign_excluded = reader
+        .query_rows(
+            "SELECT member_excluded FROM worklore_campaigns WHERE work_id=? AND member_excluded != 0 LIMIT 1",
+            &[SqlValue::Text(work_id.to_string())],
+        )
+        .map(|rows| !rows.is_empty())
+        .unwrap_or(false);
 
     if status != "ready" {
-        return Ok((false, Some("work-held"), Some(format!("status-{status}"))));
+        return Ok((false, Some("work-held"), Some("not-ready".to_string())));
     }
-    if !burn_eligible {
+    if campaign_excluded || !burn_eligible {
+        return Ok((false, Some("work-held"), Some("not-eligible".to_string())));
+    }
+
+    // Check links (using stale_at, not stale) for source_policy and inherited acceptance.
+    let mut has_source_link = false;
+    let mut has_eligible_non_stale = false;
+    let mut blocking_policy: Option<String> = None;
+    let mut link_acceptance: Option<Vec<PyValue>> = None;
+    if let Ok(link_rows) = reader.query_rows(
+        "SELECT source_policy, stale_at, source_acceptance_json FROM work_links WHERE work_id=?",
+        &[SqlValue::Text(work_id.to_string())],
+    ) {
+        if !link_rows.is_empty() {
+            has_source_link = true;
+            for lr in &link_rows {
+                let sp = sql_text(&lr[0]).unwrap_or_default();
+                let is_stale = sql_text(&lr[1]).is_some_and(|s| !s.is_empty());
+                if !is_stale && sp == "eligible" {
+                    has_eligible_non_stale = true;
+                    if link_acceptance.is_none() {
+                        if let Some(arr) = sql_text(&lr[2])
+                            .and_then(|s| policy::parse_json(&s).ok())
+                            .and_then(|v| v.as_array().cloned())
+                            .filter(|a| !a.is_empty())
+                        {
+                            link_acceptance = Some(arr);
+                        }
+                    }
+                } else if !is_stale && sp != "eligible" && blocking_policy.is_none() {
+                    blocking_policy = Some(sp);
+                }
+            }
+        }
+    }
+
+    let item_acceptance = policy::parse_json(&acceptance_json)
+        .ok()
+        .and_then(|v| v.as_array().cloned())
+        .unwrap_or_default();
+    let effective_acceptance = if !item_acceptance.is_empty() {
+        item_acceptance
+    } else {
+        link_acceptance.unwrap_or_default()
+    };
+    if effective_acceptance.is_empty() || effective_acceptance.len() > 20 {
         return Ok((
             false,
             Some("work-held"),
-            Some("not-burn-eligible".to_string()),
+            Some("acceptance-required".to_string()),
         ));
     }
     if execution_mode == "manual" {
         return Ok((false, Some("work-held"), Some("manual-mode".to_string())));
     }
-    if attempt_count >= 5 {
-        return Ok((false, Some("work-held"), Some("max-attempts".to_string())));
+    if !blocker.is_empty() {
+        return Ok((false, Some("work-held"), Some("blocker".to_string())));
+    }
+    if attempt_count >= 2 {
+        return Ok((false, Some("work-held"), Some("attempt-limit".to_string())));
     }
     if let Some(ra) = review_after.as_deref() {
         if let Some(ra_us) = policy::parse_iso_us(ra) {
@@ -1101,27 +1159,8 @@ pub fn evaluate_work_item_read<R: SqlRead>(
             }
         }
     }
-    // Check blocking links / source policies if work_links exists.
-    if let Ok(link_rows) = reader.query_rows(
-        "SELECT source_policy, stale FROM work_links WHERE work_id=?",
-        &[SqlValue::Text(work_id.to_string())],
-    ) {
-        if !link_rows.is_empty() {
-            let mut has_eligible_non_stale = false;
-            for lr in &link_rows {
-                let sp = sql_text(&lr[0]).unwrap_or_default();
-                let stale = sql_i64(&lr[1]).unwrap_or(0) != 0;
-                if sp == "block" || sp == "hold" {
-                    return Ok((false, Some("work-held"), Some(sp)));
-                }
-                if !stale {
-                    has_eligible_non_stale = true;
-                }
-            }
-            if !has_eligible_non_stale {
-                return Ok((false, Some("work-held"), Some("stale-source".to_string())));
-            }
-        }
+    if has_source_link && (!has_eligible_non_stale || blocking_policy.is_some()) {
+        return Ok((false, Some("work-held"), Some("source-policy".to_string())));
     }
     Ok((true, None, None))
 }
