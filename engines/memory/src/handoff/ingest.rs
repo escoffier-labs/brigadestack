@@ -1127,6 +1127,12 @@ fn content_policy_check(
 // Publication & archiving helpers
 // ---------------------------------------------------------------------------
 
+fn utc_compact_stamp() -> String {
+    let iso = pytime::utc_now_iso_z();
+    // "YYYY-MM-DDTHH:MM:SSZ" -> "YYYYMMDDTHHMMSSZ"
+    iso.chars().filter(|c| *c != '-' && *c != ':').collect()
+}
+
 fn write_review_draft(inbox_dir: &Path, base: &str, bytes: &[u8]) -> std::io::Result<PathBuf> {
     fs::create_dir_all(inbox_dir)?;
     for index in 0..MAX_DRAFT_SUFFIX {
@@ -1136,7 +1142,14 @@ fn write_review_draft(inbox_dir: &Path, base: &str, bytes: &[u8]) -> std::io::Re
             format!("{base}-{index}.md")
         };
         let dest = inbox_dir.join(&name);
-        match OpenOptions::new().write(true).create_new(true).open(&dest) {
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        match opts.open(&dest) {
             Ok(mut file) => {
                 file.write_all(bytes)?;
                 file.sync_all()?;
@@ -1219,8 +1232,9 @@ fn quarantine_oversized(
         "held_path": held_path.to_string_lossy(),
         "original_name": name,
     });
+    let routed_at = utc_compact_stamp();
     let note = format!(
-        "<!-- routed from oversized-handoff\n     reason: oversized-handoff -->\n\n\
+        "<!-- routed from oversized-handoff\n     reason: oversized-handoff\n     routed-at: {routed_at} -->\n\n\
          This handoff exceeded the automatic inspection limit ({size} > {INSPECTION_CEILING} bytes) \
          and was quarantined for manual review.\n\n```json\n{}\n```\n",
         pyjson::dumps(&meta, Style::Indent2)
@@ -1712,8 +1726,9 @@ pub fn run(req: &IngestRequest<'_>) -> IngestRunResult {
                 }
                 DecisionKind::Inboxed { code, reason } => {
                     if !req.dry_run {
+                        let routed_at = utc_compact_stamp();
                         let header = format!(
-                            "<!-- routed from {}\n     reason: {} -->\n\n",
+                            "<!-- routed from {}\n     reason: {}\n     routed-at: {routed_at} -->\n\n",
                             safe_text(&name),
                             safe_text(&reason)
                         );
