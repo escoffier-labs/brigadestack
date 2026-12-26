@@ -2566,6 +2566,10 @@ pub fn execute_gate(plan: &GatePlan, options: &GateOptions) -> Result<GateReport
     });
 
     if let Some(reason) = policy_mismatch_reason {
+        if let Some(signum) = signals.received() {
+            cleanup_snapshot_dir(cleanup_dir);
+            signals.reraise_ref(signum);
+        }
         return Ok(GateReport {
             schema: GATE_REPORT_SCHEMA.to_string(),
             mode: GATE_MODE.to_string(),
@@ -2771,6 +2775,11 @@ pub fn execute_gate(plan: &GatePlan, options: &GateOptions) -> Result<GateReport
         VerdictKind::Pass
     };
 
+    if let Some(signum) = signals.received() {
+        cleanup_snapshot_dir(cleanup_dir);
+        signals.reraise_ref(signum);
+    }
+
     if verdict == VerdictKind::Pass && !pending_cas_writes.is_empty() {
         if let (Some(manifest), Some(cas_db)) = (&hermetic_manifest, options.cas_db.as_deref()) {
             for pending in &pending_cas_writes {
@@ -2811,6 +2820,10 @@ pub fn execute_gate(plan: &GatePlan, options: &GateOptions) -> Result<GateReport
         &fingerprinted_env,
         runner_version.as_deref(),
     );
+    if let Some(signum) = signals.received() {
+        cleanup_snapshot_dir(cleanup_dir);
+        signals.reraise_ref(signum);
+    }
     Ok(GateReport {
         schema: GATE_REPORT_SCHEMA.to_string(),
         mode: GATE_MODE.to_string(),
