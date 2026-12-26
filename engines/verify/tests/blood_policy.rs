@@ -1066,25 +1066,31 @@ fn parse_blood_policy_accepts_nodeid_prefix_with_double_colon_separator() {
                 "prefix": "src/math/",
                 "nodeid_prefixes": [
                     "src/math_tests.blood::",
-                    "src/math_tests.blood::probe.math_tests.",
+                    "src/math_tests.blood",
                     "tests/"
                 ]
             }
         ]
     });
     let parsed = parse_blood_policy(serde_json::to_vec(&valid).unwrap().as_slice(), None)
-        .expect("nodeid_prefixes with :: separator must be accepted");
+        .expect("nodeid_prefixes at path or :: boundary must be accepted");
     assert_eq!(parsed.ownership.len(), 1);
     assert_eq!(
         parsed.ownership[0].nodeid_prefixes,
         vec![
             "src/math_tests.blood::".to_string(),
-            "src/math_tests.blood::probe.math_tests.".to_string(),
+            "src/math_tests.blood".to_string(),
             "tests/".to_string(),
         ]
     );
 
-    for bad_prefix in ["C:tests/", "../escape.blood::", "tests/not_blood.py::"] {
+    for bad_prefix in [
+        "C:tests/",
+        "../escape.blood::",
+        "tests/not_blood.py::",
+        "src/math_tests.blood::probe.math_tests.",
+        "src\\math_tests.blood::",
+    ] {
         let invalid = json!({
             "schema": BLOOD_POLICY_SCHEMA,
             "enabled": true,
@@ -1100,4 +1106,23 @@ fn parse_blood_policy_accepts_nodeid_prefix_with_double_colon_separator() {
             "invalid nodeid_prefix {bad_prefix:?} must be rejected"
         );
     }
+
+    let backslash_nodeid = json!({
+        "schema": BLOOD_POLICY_SCHEMA,
+        "enabled": true,
+        "ownership": [
+            {
+                "prefix": "src/math/",
+                "nodeids": ["src\\math_tests.blood::probe.math_tests.adds"]
+            }
+        ]
+    });
+    assert!(
+        parse_blood_policy(
+            serde_json::to_vec(&backslash_nodeid).unwrap().as_slice(),
+            None
+        )
+        .is_err(),
+        "Windows backslash nodeid must be rejected"
+    );
 }

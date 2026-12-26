@@ -3041,8 +3041,15 @@ fn parse_policy_ownership_rules(raw: &Value) -> Result<Vec<OwnershipRule>> {
                     "{BLOOD_POLICY_PATH}: ownership[{idx}].nodeids[{nidx}] must be a non-empty string without control characters"
                 );
             }
-            let (file_part, _) = split_blood_nodeid(trimmed);
-            validate_blood_target(&file_part).with_context(|| {
+            let raw_file_part = trimmed
+                .split_once("::")
+                .map(|(file, _)| file)
+                .unwrap_or(trimmed);
+            validate_policy_repo_prefix(
+                &format!("ownership[{idx}].nodeids[{nidx}]"),
+                raw_file_part,
+            )?;
+            validate_blood_target(raw_file_part).with_context(|| {
                 format!("{BLOOD_POLICY_PATH}: invalid ownership[{idx}].nodeids[{nidx}]")
             })?;
             nodeids.push(trimmed.to_string());
@@ -3055,13 +3062,25 @@ fn parse_policy_ownership_rules(raw: &Value) -> Result<Vec<OwnershipRule>> {
                     "{BLOOD_POLICY_PATH}: ownership[{idx}].nodeid_prefixes[{pidx}] must be a non-empty string without control characters"
                 );
             }
-            let (file_part, _) = split_blood_nodeid(trimmed);
+            let (raw_file_part, rest) = match trimmed.split_once("::") {
+                Some((file, rest)) => (file, Some(rest)),
+                None => (trimmed, None),
+            };
             validate_policy_repo_prefix(
                 &format!("ownership[{idx}].nodeid_prefixes[{pidx}]"),
-                &file_part,
+                raw_file_part,
             )?;
-            if trimmed.contains("::") || file_part.ends_with(".blood") {
-                validate_blood_target(&file_part).with_context(|| {
+            if let Some(suffix) = rest {
+                if !suffix.is_empty() {
+                    bail!(
+                        "{BLOOD_POLICY_PATH}: ownership[{idx}].nodeid_prefixes[{pidx}] cannot include a partial test name after '::' (use 'file.blood::' for all tests in a file or declare exact names in nodeids)"
+                    );
+                }
+                validate_blood_target(raw_file_part).with_context(|| {
+                    format!("{BLOOD_POLICY_PATH}: invalid ownership[{idx}].nodeid_prefixes[{pidx}]")
+                })?;
+            } else if raw_file_part.ends_with(".blood") {
+                validate_blood_target(raw_file_part).with_context(|| {
                     format!("{BLOOD_POLICY_PATH}: invalid ownership[{idx}].nodeid_prefixes[{pidx}]")
                 })?;
             }
