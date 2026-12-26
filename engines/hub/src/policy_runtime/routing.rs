@@ -1159,7 +1159,7 @@ pub fn evaluate_work_item_read<R: SqlRead>(
     if let Ok(auth_rows) = reader.query_rows(
         "SELECT source_acceptance_json FROM work_links \
          WHERE work_id = ? AND source_policy = 'eligible' \
-         AND link_type IN ('github-issue', 'github-pr') \
+         AND link_type IN ('github', 'brigade') \
          ORDER BY synced_at ASC, link_id ASC LIMIT 1",
         &[SqlValue::Text(work_id.to_string())],
     ) {
