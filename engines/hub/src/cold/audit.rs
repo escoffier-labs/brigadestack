@@ -81,38 +81,38 @@ fn parse_query(query: &str) -> Result<(i64, i64), String> {
             _ => return Err("invalid audit query".into()),
         }
     }
-    let after_id = match after_raw {
+    let after_parsed = match after_raw {
         Some(raw) => match parse_py_int(&raw) {
-            ParsedInt::Value(v) => v,
-            ParsedInt::Overflow(_) => return Err("invalid audit cursor".into()),
             ParsedInt::Invalid => {
                 return Err(format!(
                     "invalid literal for int() with base 10: {}",
                     py_repr(&raw)
                 ));
             }
+            other => other,
         },
-        None => 0,
+        None => ParsedInt::Value(0),
     };
-    let limit = match limit_raw {
+    let limit_parsed = match limit_raw {
         Some(raw) => match parse_py_int(&raw) {
-            ParsedInt::Value(v) => v,
-            ParsedInt::Overflow(_) => return Err("invalid audit page limit".into()),
             ParsedInt::Invalid => {
                 return Err(format!(
                     "invalid literal for int() with base 10: {}",
                     py_repr(&raw)
                 ));
             }
+            other => other,
         },
-        None => 100,
+        None => ParsedInt::Value(100),
     };
-    if after_id < 0 {
-        return Err("invalid audit cursor".into());
-    }
-    if !(1..=500).contains(&limit) {
-        return Err("invalid audit page limit".into());
-    }
+    let after_id = match after_parsed {
+        ParsedInt::Value(v) if v >= 0 => v,
+        _ => return Err("invalid audit cursor".into()),
+    };
+    let limit = match limit_parsed {
+        ParsedInt::Value(v) if (1..=500).contains(&v) => v,
+        _ => return Err("invalid audit page limit".into()),
+    };
     Ok((after_id, limit))
 }
 
@@ -495,5 +495,11 @@ mod tests {
         let ov_limit = handle_get(&conn, Some("limit=999999999999999999999999999999"));
         assert_eq!(ov_limit.status, 400);
         assert!(ov_limit.body.contains("invalid audit page limit"));
+        let neg_and_ov = handle_get(
+            &conn,
+            Some("after_id=-1&limit=999999999999999999999999999999"),
+        );
+        assert_eq!(neg_and_ov.status, 400);
+        assert!(neg_and_ov.body.contains("invalid audit cursor"));
     }
 }
