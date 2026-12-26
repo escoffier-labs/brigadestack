@@ -20,7 +20,7 @@ At the start of a work session, before deciding what to do:
 ```bash
 brigade work brief --target .        # pending work, imports, warnings, suggested next command
 ```
-In a memory/operator workspace, `brigade work status --target .` is the quick dashboard for branch state, dogfood readiness, paths, latest run, and extracted next step. Read it first.
+In a memory/operator workspace, `brigade work status --target .` is the quick dashboard for branch state, stale claims, and (when dogfood is configured) dogfood readiness, paths, latest run, and extracted next step. Read it first.
 
 ### 2. Check the workspace mode before verifying
 
@@ -81,9 +81,9 @@ brigade operator checkup --target .   # doctors + graph ok / ledger ok / last br
 At session end, write a Memory Handoff only for knowledge a later session cannot get from the repo, git history or an existing card: a root cause, a decision with its reason, a new operational fact, or a stated preference. Run `brigade memory search` first, update that card where one exists, and write it with `brigade handoff draft`. If nothing qualifies, end with one line, `Nothing durable: <reason>`, and write no file. A code or config edit alone is not a reason. The ratchet then closes itself, on a schedule or by hand:
 ```bash
 brigade outcome rank --target .            # most-proven skills first (and brief_hit when present)
-brigade outcome reconcile --target .       # dry-run; --apply records promotion or demotion status and route policy only
+brigade outcome reconcile --target .       # dry-run; --apply records promotion or demotion status (stamps route_policy on promotion, drops it on demotion) only
 ```
-`reconcile --apply` records promotion or demotion status and route policy for a skill that lives in the registry; it never installs or rolls back a skill file, and it lists the operator commands for any pending physical change. The ledger id must match the registry slug.
+`reconcile --apply` records promotion or demotion status (stamping `route_policy` on promotion and dropping it on demotion); it never installs or rolls back a skill file, and it lists operator commands for pending physical changes. Pending install commands require a matching registry slug.
 
 ## Rules
 - Follow the workspace mode and any repository-specific check requirements.

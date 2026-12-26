@@ -865,10 +865,10 @@
         "sha256": "b2cf1874706813d40114192884450c374589b2b26fdb819f44aedd5008166970"
       },
       {
-        "byte_size": 8325,
+        "byte_size": 8431,
         "dst": "skills/brigade-work/SKILL.md",
         "rendered": true,
-        "sha256": "006c0cf777b8de5c32659b1780237c80b1b5450b6d03d0aefb9c1b11f60235d6"
+        "sha256": "d69b4d246cddc1a88594be37eac7e4d96e685c0e467631614cb702c5f4665228"
       },
       {
         "byte_size": 5347,
