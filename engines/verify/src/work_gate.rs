@@ -749,6 +749,198 @@ pub fn load_base_pinned_policy(root: &Path, deadline: Option<Instant>) -> GatePo
     }
 }
 
+fn committed_blood_policy(
+    git: &Git<'_>,
+    commit: &str,
+) -> Result<Option<crate::blood::BloodPolicy>> {
+    let (status, raw, _stderr) = git.run_output(&[
+        "ls-tree",
+        "--full-tree",
+        "-l",
+        "-z",
+        commit,
+        "--",
+        crate::blood::BLOOD_POLICY_PATH,
+    ])?;
+    if !status.success() {
+        bail!(
+            "Git could not read {}'s tree entry",
+            crate::blood::BLOOD_POLICY_PATH
+        );
+    }
+    if raw.is_empty() {
+        return Ok(None);
+    }
+    let record = raw
+        .split(|b| *b == 0)
+        .find(|part| !part.is_empty())
+        .unwrap_or(b"");
+    let Some(tab) = record.iter().position(|b| *b == b'\t') else {
+        bail!(
+            "Git could not read {}'s tree entry",
+            crate::blood::BLOOD_POLICY_PATH
+        );
+    };
+    let metadata: Vec<&[u8]> = record[..tab]
+        .split(|b| *b == b' ')
+        .filter(|field| !field.is_empty())
+        .collect();
+    if metadata.len() != 4
+        || !matches!(metadata[0], b"100644" | b"100755")
+        || metadata[1] != b"blob"
+    {
+        bail!("{} must be a regular file", crate::blood::BLOOD_POLICY_PATH);
+    }
+    let size = std::str::from_utf8(metadata[3])
+        .unwrap_or("")
+        .parse::<usize>()
+        .with_context(|| {
+            format!(
+                "{} exceeds the size limit or Git could not determine its size",
+                crate::blood::BLOOD_POLICY_PATH
+            )
+        })?;
+    if size > crate::blood::MAX_BLOOD_POLICY_BYTES {
+        bail!(
+            "{} exceeds the size limit ({} bytes)",
+            crate::blood::BLOOD_POLICY_PATH,
+            crate::blood::MAX_BLOOD_POLICY_BYTES
+        );
+    }
+    let oid = String::from_utf8_lossy(metadata[2]).into_owned();
+    let (blob_status, blob, _blob_stderr) = git.run_output(&["cat-file", "blob", &oid])?;
+    if !blob_status.success() {
+        bail!(
+            "Git could not read {}'s contents",
+            crate::blood::BLOOD_POLICY_PATH
+        );
+    }
+    let policy = crate::blood::parse_blood_policy(&blob, Some(commit))?;
+    Ok(Some(policy))
+}
+
+fn worktree_blood_policy(root: &Path) -> Result<Option<crate::blood::BloodPolicy>> {
+    let path = root.join(crate::blood::BLOOD_POLICY_PATH);
+    let mut file = match fs::symlink_metadata(&path) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            return Err(err).with_context(|| format!("reading {}", path.display()));
+        }
+        Ok(metadata) if !metadata.is_file() => {
+            bail!("{} must be a regular file", crate::blood::BLOOD_POLICY_PATH);
+        }
+        Ok(_) => fs::File::open(&path).with_context(|| format!("opening {}", path.display()))?,
+    };
+    let mut raw = Vec::new();
+    use std::io::Read;
+    file.by_ref()
+        .take(crate::blood::MAX_BLOOD_POLICY_BYTES as u64 + 1)
+        .read_to_end(&mut raw)
+        .with_context(|| format!("reading {}", path.display()))?;
+    let mut policy = crate::blood::parse_blood_policy(&raw, None)?;
+    policy.fallback_source = Some("worktree".into());
+    Ok(Some(policy))
+}
+
+fn fallback_blood_policy(
+    root: &Path,
+    deadline: Option<Instant>,
+    default_branch_tip: Option<&str>,
+) -> Result<Option<crate::blood::BloodPolicy>> {
+    let git = Git::new(root, planner_env(), deadline);
+    if let Some(tip) = default_branch_tip {
+        if let Some(mut policy) = committed_blood_policy(&git, tip)? {
+            policy.fallback_source = Some("default_branch_tip".into());
+            return Ok(Some(policy));
+        }
+    }
+    if let Ok((status, stdout, _)) = git.run_output(&["rev-parse", "--verify", "HEAD^{commit}"]) {
+        if status.success() {
+            let head = String::from_utf8_lossy(&stdout).trim().to_string();
+            if !head.is_empty() {
+                if let Some(mut policy) = committed_blood_policy(&git, &head)? {
+                    policy.fallback_source = Some("head".into());
+                    return Ok(Some(policy));
+                }
+            }
+        }
+    }
+    worktree_blood_policy(root)
+}
+
+/// Load `verify/blood-policy.json` from the resolved base commit, falling back
+/// to default-branch tip -> HEAD -> worktree only when the base is unresolved
+/// (matching [`load_policy`] for `verify/required-check.json`).
+///
+/// Returns `Ok(None)` when the repository does not declare `verify/blood-policy.json`.
+/// Fails closed (`Err`) when a declaration exists but is unreadable or invalid.
+pub fn load_blood_policy(
+    root: &Path,
+    deadline: Option<Instant>,
+) -> Result<Option<crate::blood::BloodPolicy>> {
+    if let Some(d) = deadline {
+        if Instant::now() >= d {
+            bail!(
+                "timed out before reading {}",
+                crate::blood::BLOOD_POLICY_PATH
+            );
+        }
+    }
+    let env = planner_env();
+    let mut resolver = WorkBaseResolver::new(root, env.clone(), deadline);
+    let base = match resolver.resolve("HEAD") {
+        Ok(base) => base,
+        Err(_) => return fallback_blood_policy(root, deadline, None),
+    };
+    if base.status != "resolved" || base.commit.is_none() {
+        return fallback_blood_policy(root, deadline, base.default_branch_tip.as_deref());
+    }
+    let commit = base.commit.unwrap();
+    let git = Git::new(root, env, deadline);
+    committed_blood_policy(&git, &commit)
+}
+
+/// Strictly load `verify/blood-policy.json` from the resolved merge-base with
+/// the fetched remote default branch (`source == "default_branch"`).
+///
+/// Fail-closed: never falls back to `no_remote`, `default_branch_tip`, `HEAD`,
+/// or the mutable working tree.
+pub fn load_base_pinned_blood_policy(
+    root: &Path,
+    deadline: Option<Instant>,
+) -> Result<Option<crate::blood::BloodPolicy>> {
+    if let Some(d) = deadline {
+        if Instant::now() >= d {
+            bail!(
+                "timed out before reading {}",
+                crate::blood::BLOOD_POLICY_PATH
+            );
+        }
+    }
+    let env = planner_env();
+    let mut resolver = WorkBaseResolver::new(root, env.clone(), deadline);
+    let base = resolver.resolve("HEAD")?;
+    if base.timed_out {
+        bail!(
+            "Git timed out while resolving base for {}",
+            crate::blood::BLOOD_POLICY_PATH
+        );
+    }
+    if base.status != "resolved"
+        || base.source.as_deref() != Some("default_branch")
+        || base.commit.is_none()
+    {
+        bail!(
+            "base-pinned Blood policy requires a merge-base with a fetched remote default branch (got status={}, source={:?})",
+            base.status,
+            base.source
+        );
+    }
+    let commit = base.commit.unwrap();
+    let git = Git::new(root, env, deadline);
+    committed_blood_policy(&git, &commit)
+}
+
 /// One recorded command in a verify receipt.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ReceiptCommand {
@@ -1002,6 +1194,94 @@ fn narrows_selection(arg: &str) -> bool {
         || (arg.starts_with("-m") && arg.len() > 2)
 }
 
+fn is_blood_run_prefix(prefix: &[String]) -> bool {
+    let len = prefix.len();
+    len >= 2 && prefix[len - 2] == "blood" && prefix[len - 1] == "run"
+}
+
+fn blood_command_files(
+    argv: &[String],
+    entries: &crate::work_plan::TreeEntries,
+) -> BTreeSet<String> {
+    const VALUE_FLAGS: &[&str] = &[
+        "-t",
+        "--target",
+        "--engine",
+        "--blood-bin",
+        "--blood-cc",
+        "--timeout-s",
+        "--events-out",
+        "--plan",
+        "--id",
+        "--head",
+        "--db",
+    ];
+    let mut files = BTreeSet::new();
+    let mut index = 0;
+    while index < argv.len() {
+        let arg = &argv[index];
+        index += 1;
+        if arg == "--json" {
+            continue;
+        }
+        let (opt, inline_val) = match arg.split_once('=') {
+            Some((o, v)) => (o, Some(v)),
+            None => (arg.as_str(), None),
+        };
+        if opt == "--file" || opt == "--nodeid" {
+            let raw = match inline_val {
+                Some(v) => v,
+                None => {
+                    let Some(next) = argv.get(index) else {
+                        return BTreeSet::new();
+                    };
+                    index += 1;
+                    next.as_str()
+                }
+            };
+            let file_part = if opt == "--nodeid" {
+                raw.split_once("::").map_or(raw, |(file, _)| file)
+            } else {
+                raw
+            };
+            let Some(path) = coverage_path(file_part) else {
+                return BTreeSet::new();
+            };
+            let Some(entry) = entries.get(&path) else {
+                return BTreeSet::new();
+            };
+            if !crate::work_plan::regular_mode(&entry.mode) {
+                return BTreeSet::new();
+            }
+            files.insert(path);
+            continue;
+        }
+        if VALUE_FLAGS.contains(&opt) {
+            if inline_val.is_none() {
+                if argv.get(index).is_none() {
+                    return BTreeSet::new();
+                }
+                index += 1;
+            }
+            continue;
+        }
+        if arg.starts_with('-') {
+            return BTreeSet::new();
+        }
+        let Some(path) = coverage_path(arg) else {
+            return BTreeSet::new();
+        };
+        let Some(entry) = entries.get(&path) else {
+            return BTreeSet::new();
+        };
+        if !crate::work_plan::regular_mode(&entry.mode) {
+            return BTreeSet::new();
+        }
+        files.insert(path);
+    }
+    files
+}
+
 fn covered_files(
     receipt: &ReceiptView,
     policy: &GatePolicy,
@@ -1026,6 +1306,7 @@ fn covered_files(
     }
     let mut covered = BTreeSet::new();
     let prefix = &policy.argv_prefix;
+    let blood_prefix = is_blood_run_prefix(prefix);
     for record in &receipt.commands {
         let Some(argv) = &record.argv else {
             continue;
@@ -1052,7 +1333,11 @@ fn covered_files(
             None => !selectors.iter().any(|arg| narrows_selection(arg)),
         };
         if selection_complete {
-            covered.extend(command_files(selectors, entries));
+            if blood_prefix {
+                covered.extend(blood_command_files(selectors, entries));
+            } else {
+                covered.extend(command_files(selectors, entries));
+            }
         }
     }
     covered
@@ -1715,6 +2000,13 @@ pub struct WorkRunRequest {
     /// read from a resolved remote merge-base (no fallback to HEAD/worktree).
     #[serde(default)]
     pub require_base_pinned: bool,
+    /// How `work_run` evaluates `verify/blood-policy.json` (`auto` default,
+    /// `require` for explicit `--blood`, `off` to skip).
+    #[serde(default)]
+    pub blood_policy_mode: crate::blood::BloodPolicyMode,
+    /// Optional explicit override for the Blood execution engine (`auto|vm|native`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blood_engine: Option<crate::blood::BloodEngine>,
 }
 
 /// The Rust decision returned to the thin Python receipt writer.
@@ -1732,6 +2024,8 @@ pub struct WorkRunReport {
     pub gating: Option<Map<String, Value>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gate: Option<crate::gate::GateReport>,
+    #[serde(default, skip_serializing_if = "Option::is_none", skip_deserializing)]
+    pub blood_run: Option<crate::blood::BloodRunReport>,
     /// Receipt-shaped command records for the Python receipt writer.
     #[serde(default)]
     pub receipt_commands: Vec<Value>,
@@ -1854,19 +2148,140 @@ fn receipt_rc(reports: &[crate::gate::CommandReport]) -> i32 {
         .unwrap_or(1)
 }
 
+/// Build a receipt-shaped command record for a [`crate::blood::BloodRunReport`].
+pub fn blood_receipt_command(report: &crate::blood::BloodRunReport) -> Value {
+    let passed = report.verdict.verdict == crate::evaluate::VerdictKind::Pass;
+    let status = if passed {
+        "completed"
+    } else if report.timed_out || matches!(report.status, crate::gate::CommandStatus::TimedOut) {
+        "timed_out"
+    } else {
+        "failed"
+    };
+    let mut record = Map::new();
+    record.insert("command".into(), Value::String(report.argv.join(" ")));
+    record.insert(
+        "argv".into(),
+        Value::Array(report.argv.iter().cloned().map(Value::String).collect()),
+    );
+    record.insert("status".into(), Value::String(status.into()));
+    record.insert("exit_code".into(), Value::from(blood_report_rc(report)));
+    record.insert(
+        "duration_seconds".into(),
+        Value::from(report.duration_ms as f64 / 1000.0),
+    );
+    let test_outcomes = report.summary.as_ref().map(|summary| {
+        let passed = summary.passed_nodeids.len();
+        let failed = summary.failed_nodeids.len();
+        let errors = summary.error_nodeids.len();
+        let skipped = summary.skipped_nodeids.len();
+        serde_json::json!({
+            "passed": passed,
+            "failed": failed,
+            "errors": errors,
+            "skipped": skipped,
+            "no_tests_ran": passed == 0 && failed == 0 && errors == 0,
+        })
+    });
+    record.insert("test_outcomes".into(), test_outcomes.unwrap_or(Value::Null));
+    record.insert(
+        "blood_verdict".into(),
+        Value::String(report.verdict.verdict.label().to_string()),
+    );
+    if !report.gaps.is_empty() {
+        record.insert(
+            "blood_gaps".into(),
+            Value::Array(report.gaps.iter().cloned().map(Value::String).collect()),
+        );
+    }
+    Value::Object(record)
+}
+
+/// Process exit code for a [`crate::blood::BloodRunReport`], failing closed on
+/// timeout, non-Pass verdict, or runner error.
+pub fn blood_report_rc(report: &crate::blood::BloodRunReport) -> i32 {
+    if report.verdict.verdict == crate::evaluate::VerdictKind::Pass {
+        return 0;
+    }
+    if report.timed_out || matches!(report.status, crate::gate::CommandStatus::TimedOut) {
+        return 124;
+    }
+    if let Some(code) = report.exit_code.filter(|c| *c != 0) {
+        return code;
+    }
+    match report.verdict.verdict {
+        crate::evaluate::VerdictKind::Pass => 0,
+        crate::evaluate::VerdictKind::Fail => 4,
+        crate::evaluate::VerdictKind::Indeterminate => 5,
+    }
+}
+
+pub fn changed_files_for_work_run(root: &Path, base_commit: Option<&str>) -> Vec<String> {
+    let Some(base) = base_commit else {
+        return Vec::new();
+    };
+    let env = planner_env();
+    let Ok((tree, _)) = worktree_tree(root, &env, None) else {
+        return Vec::new();
+    };
+    let git = Git::new(root, env, None);
+    crate::work_plan::changed_files_between(&git, base, &tree)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|rel| !(crate::blood::is_blood_test_file(rel) && !root.join(rel).is_file()))
+        .collect()
+}
+
 /// Plan or accept a command plan, decide reuse, execute, and stamp gating.
 pub fn work_run(request: &WorkRunRequest) -> Result<WorkRunReport> {
     let root = fs::canonicalize(&request.root)
         .with_context(|| format!("resolving {}", request.root.display()))?;
-    if request.commands.is_empty() {
-        bail!("no verification commands found");
-    }
     if request.require_base_pinned && !request.hermetic {
         bail!("work_run: require_base_pinned requires hermetic=true");
     }
+    let active_blood_policy = match request.blood_policy_mode {
+        crate::blood::BloodPolicyMode::Off => None,
+        crate::blood::BloodPolicyMode::Auto => {
+            let loaded = if request.require_base_pinned {
+                load_base_pinned_blood_policy(&root, None)?
+            } else {
+                load_blood_policy(&root, None)?
+            };
+            loaded.filter(|p| p.enabled)
+        }
+        crate::blood::BloodPolicyMode::Require => {
+            let loaded = if request.require_base_pinned {
+                load_base_pinned_blood_policy(&root, None)?
+            } else {
+                load_blood_policy(&root, None)?
+            };
+            match loaded {
+                None => bail!(
+                    "Blood runner requested, but {} does not exist",
+                    crate::blood::BLOOD_POLICY_PATH
+                ),
+                Some(p) if !p.enabled => bail!(
+                    "Blood runner requested, but {} has enabled=false",
+                    crate::blood::BLOOD_POLICY_PATH
+                ),
+                Some(p) => Some(p),
+            }
+        }
+    };
+    if request.commands.is_empty() && active_blood_policy.is_none() {
+        bail!("no verification commands found");
+    }
+    if request.hermetic && active_blood_policy.is_some() {
+        bail!(
+            "work_run: hermetic execution with an active {} declaration is not yet supported",
+            crate::blood::BLOOD_POLICY_PATH
+        );
+    }
     let planned_display: Vec<String> = request.commands.iter().map(|c| c.display.clone()).collect();
     let mut reuse_reason = None;
-    if request.reuse_enabled && request.hermetic {
+    if request.reuse_enabled && active_blood_policy.is_some() {
+        reuse_reason = Some("blood_policy_disables_reuse".into());
+    } else if request.reuse_enabled && request.hermetic {
         reuse_reason = Some("hermetic_disables_worktree_reuse".into());
     } else if request.reuse_enabled {
         let decision = select_reuse_receipt(&ReuseRequest {
@@ -1886,6 +2301,7 @@ pub fn work_run(request: &WorkRunRequest) -> Result<WorkRunReport> {
                 reused_run_id: receipt.run_id,
                 gating: Some(gating),
                 gate: None,
+                blood_run: None,
                 receipt_commands: Vec::new(),
                 receipt_status: "completed".into(),
                 tree_fingerprint: request.tree_fingerprint.clone(),
@@ -1896,60 +2312,93 @@ pub fn work_run(request: &WorkRunRequest) -> Result<WorkRunReport> {
             });
         }
     }
-    let specs: Vec<crate::gate::CommandSpec> = request
-        .commands
-        .iter()
-        .map(|command| crate::gate::CommandSpec {
-            id: None,
-            argv: command.argv.clone(),
-            env: command.env.clone(),
-            nodeids: command.nodeids.clone(),
-            timeout_s: None,
-            cwd: None,
-        })
-        .collect();
-    let gate_plan = crate::gate::build_gate_plan(
-        Plan {
-            changed_files: Vec::new(),
-            selected: Vec::new(),
-            source_counts: BTreeMap::new(),
-            gaps: Vec::new(),
-        },
-        specs,
-    );
-    let mut options = crate::gate::GateOptions::new(root.clone());
-    options.default_timeout_s = request
-        .timeout_s
-        .unwrap_or(crate::gate::DEFAULT_COMMAND_TIMEOUT_SECS);
-    options.env_override = request.env.clone();
-    options.hermetic = request.hermetic;
-    options.require_base_pinned = request.hermetic && request.require_base_pinned;
-    options.enforce_control_policy = request.hermetic && request.require_base_pinned;
-    let gate = crate::gate::execute_gate(&gate_plan, &options)?;
-    let display_by_id: BTreeMap<String, String> = {
-        let ids = gate
+    let (gate, mut receipt_commands, mut rc, mut status) = if request.commands.is_empty() {
+        (None, Vec::new(), 0i32, "completed".to_string())
+    } else {
+        let specs: Vec<crate::gate::CommandSpec> = request
             .commands
             .iter()
-            .map(|report| report.id.clone())
-            .collect::<Vec<_>>();
-        planned_display
-            .iter()
-            .cloned()
-            .zip(ids)
-            .map(|(display, id)| (id, display))
-            .collect()
-    };
-    let receipt_commands: Vec<Value> = gate
-        .commands
-        .iter()
-        .map(|report| {
-            let display = display_by_id
-                .get(&report.id)
+            .map(|command| crate::gate::CommandSpec {
+                id: None,
+                argv: command.argv.clone(),
+                env: command.env.clone(),
+                nodeids: command.nodeids.clone(),
+                timeout_s: None,
+                cwd: None,
+            })
+            .collect();
+        let gate_plan = crate::gate::build_gate_plan(
+            Plan {
+                changed_files: Vec::new(),
+                selected: Vec::new(),
+                source_counts: BTreeMap::new(),
+                gaps: Vec::new(),
+            },
+            specs,
+        );
+        let mut options = crate::gate::GateOptions::new(root.clone());
+        options.default_timeout_s = request
+            .timeout_s
+            .unwrap_or(crate::gate::DEFAULT_COMMAND_TIMEOUT_SECS);
+        options.env_override = request.env.clone();
+        options.hermetic = request.hermetic;
+        options.require_base_pinned = request.hermetic && request.require_base_pinned;
+        options.enforce_control_policy = request.hermetic && request.require_base_pinned;
+        let gate = crate::gate::execute_gate(&gate_plan, &options)?;
+        let display_by_id: BTreeMap<String, String> = {
+            let ids = gate
+                .commands
+                .iter()
+                .map(|report| report.id.clone())
+                .collect::<Vec<_>>();
+            planned_display
+                .iter()
                 .cloned()
-                .unwrap_or_else(|| report.argv.join(" "));
-            receipt_command(report, &display)
-        })
-        .collect();
+                .zip(ids)
+                .map(|(display, id)| (id, display))
+                .collect()
+        };
+        let cmds: Vec<Value> = gate
+            .commands
+            .iter()
+            .map(|report| {
+                let display = display_by_id
+                    .get(&report.id)
+                    .cloned()
+                    .unwrap_or_else(|| report.argv.join(" "));
+                receipt_command(report, &display)
+            })
+            .collect();
+        let rc = receipt_rc(&gate.commands);
+        let status = receipt_status(&gate.commands);
+        (Some(gate), cmds, rc, status)
+    };
+
+    let mut blood_run = None;
+    if let Some(blood_policy) = &active_blood_policy {
+        let changed = changed_files_for_work_run(&root, blood_policy.base_commit.as_deref());
+        let require_non_empty = request.blood_policy_mode == crate::blood::BloodPolicyMode::Require
+            || request.commands.is_empty();
+        if let Some(report) = crate::blood::run_blood_for_policy(
+            &root,
+            blood_policy,
+            &changed,
+            request.blood_engine,
+            request.timeout_s,
+            require_non_empty,
+        )? {
+            receipt_commands.push(blood_receipt_command(&report));
+            let blood_rc = blood_report_rc(&report);
+            if blood_rc != 0 {
+                if rc == 0 || blood_rc == 124 {
+                    rc = blood_rc;
+                }
+                status = "failed".into();
+            }
+            blood_run = Some(report);
+        }
+    }
+
     let after = worktree_tree(&root, &planner_env(), None)
         .ok()
         .map(|(tree, _)| tree);
@@ -1957,7 +2406,6 @@ pub fn work_run(request: &WorkRunRequest) -> Result<WorkRunReport> {
         (Some(before), Some(after)) => Some(before == after),
         _ => None,
     };
-    let status = receipt_status(&gate.commands);
     let parsed_commands: Vec<ReceiptCommand> = receipt_commands
         .iter()
         .filter_map(|value| serde_json::from_value(value.clone()).ok())
@@ -1982,11 +2430,12 @@ pub fn work_run(request: &WorkRunRequest) -> Result<WorkRunReport> {
     Ok(WorkRunReport {
         schema: WORK_RUN_SCHEMA.into(),
         mode: "run".into(),
-        rc: receipt_rc(&gate.commands),
+        rc,
         reuse_reason,
         reused_run_id: None,
         gating: Some(gating),
-        gate: Some(gate),
+        gate,
+        blood_run,
         receipt_commands,
         receipt_status: status,
         tree_fingerprint: request.tree_fingerprint.clone(),
@@ -2981,6 +3430,8 @@ mod tests {
             reuse_candidates: Vec::new(),
             hermetic: false,
             require_base_pinned: false,
+            blood_policy_mode: crate::blood::BloodPolicyMode::Auto,
+            blood_engine: None,
         }
     }
 

@@ -35,14 +35,16 @@ pub mod work_plan;
 pub mod work_push;
 
 pub use blood::{
-    BLOOD_PLAN_SCHEMA, BLOOD_RUN_SCHEMA, BLOOD_RUNNER_VERSION, BloodChoice, BloodConversion,
-    BloodDiscovery, BloodEngine, BloodEventOptions, BloodObservation, BloodPlanReport,
-    BloodPlanRequest, BloodRefusal, BloodReportSummary, BloodRunOptions, BloodRunReport,
-    BloodTestKind, BloodTestReport, BloodTestSymbol, MAX_BLOOD_STDOUT_BYTES, blood_nodeid,
-    blood_report_to_jsonl, build_blood_argv, clear_blood_events_out, discover_blood_tests,
-    discover_blood_tests_in_str, is_blood_file, is_blood_test_file, parse_blood_test_json,
-    plan_blood, run_blood_tests, split_blood_nodeid, store_blood_receipt,
-    write_blood_events_atomic,
+    BLOOD_PLAN_SCHEMA, BLOOD_POLICY_PATH, BLOOD_POLICY_SCHEMA, BLOOD_RUN_SCHEMA,
+    BLOOD_RUNNER_VERSION, BloodChoice, BloodConversion, BloodDiscovery, BloodEngine,
+    BloodEventOptions, BloodObservation, BloodPlanReport, BloodPlanRequest, BloodPolicy,
+    BloodPolicyMode, BloodRefusal, BloodReportSummary, BloodRequiredPlan, BloodRunOptions,
+    BloodRunReport, BloodTestKind, BloodTestReport, BloodTestSymbol, MAX_BLOOD_POLICY_BYTES,
+    MAX_BLOOD_STDOUT_BYTES, blood_nodeid, blood_report_to_jsonl, build_blood_argv,
+    build_blood_required_run_argv, clear_blood_events_out, discover_blood_tests,
+    discover_blood_tests_in_str, is_blood_file, is_blood_test_file, parse_blood_policy,
+    parse_blood_test_json, plan_blood, plan_blood_for_policy, run_blood_for_policy,
+    run_blood_tests, split_blood_nodeid, store_blood_receipt, write_blood_events_atomic,
 };
 pub use cas::{
     CAS_ENGINE_VERSION, CAS_PLUGIN_PROTOCOL_VERSION, CAS_SCHEMA_VERSION, CasCustodyStamp, CasEntry,
@@ -131,9 +133,10 @@ pub use work_gate::{
     CloseoutDecision, GatePolicy, NO_DECLARATION_COMMAND, PYTEST_OPTION_GUIDANCE, PolicyMode,
     PolicyReport, REQUIRED_TEST_FILES_PLACEHOLDER, ReceiptCommand, ReceiptView, ReuseDecision,
     ReuseRequest, StopEvalReport, StopEvalRequest, StopIneligible, WORK_RUN_SCHEMA, WorkCommand,
-    WorkRunReport, WorkRunRequest, evaluate_closeout, evaluate_receipt, evaluate_stop,
-    inspect_policy, inspect_policy_with_display, load_policy, receipt_is_gating, reuse_gating,
-    select_reuse_receipt, stamp_gating, tests_passed, work_run,
+    WorkRunReport, WorkRunRequest, blood_receipt_command, blood_report_rc,
+    changed_files_for_work_run, evaluate_closeout, evaluate_receipt, evaluate_stop, inspect_policy,
+    inspect_policy_with_display, load_base_pinned_blood_policy, load_blood_policy, load_policy,
+    receipt_is_gating, reuse_gating, select_reuse_receipt, stamp_gating, tests_passed, work_run,
 };
 pub use work_plan::{
     CONFIG_PATH as REQUIRED_TESTS_CONFIG_PATH, PLAN_SCHEMA as REQUIRED_PLAN_SCHEMA, PlanFields,
