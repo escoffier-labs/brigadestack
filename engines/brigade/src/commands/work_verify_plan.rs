@@ -46,7 +46,7 @@ pub struct WorkVerifyPlanArgs {
     /// Registered verifier manifest id. Selects scoreable checks; mutually exclusive with --command.
     #[arg(long = "manifest", value_name = "ID")]
     pub manifest: Option<String>,
-    /// Repo-relative changed file for GraphTrail affected-test ranking (repeatable).
+    /// Repo-relative changed file for code-graph affected-test ranking (repeatable).
     #[arg(long = "file", action = clap::ArgAction::Append)]
     pub file: Vec<String>,
     /// Print machine-readable JSON.
@@ -191,7 +191,7 @@ fn resolve_code_graph_db(target: &Path) -> PathBuf {
     target.join(CODE_GRAPH_DB_REL)
 }
 
-fn run_graphtrail_affected(
+fn run_code_graph_affected(
     target: &Path,
     binary: &Path,
     db_path: &Path,
@@ -387,11 +387,11 @@ fn rank_verification_candidates(
 ) -> JsonMap<String, JsonValue> {
     let changed = collect_changed_files(target, explicit_files);
     let Ok(binary) = resolve_engine_bin("brigade-code-graph", "BRIGADE_CODE_GRAPH_BIN", &[]) else {
-        return degraded_ranking("graphtrail binary not found", &changed);
+        return degraded_ranking("code-graph binary not found", &changed);
     };
     let db_path = resolve_code_graph_db(target);
     if !db_path.is_file() {
-        return degraded_ranking("graphtrail index not found", &changed);
+        return degraded_ranking("code-graph index not found", &changed);
     }
     if changed.is_empty() {
         let mut map = JsonMap::new();
@@ -413,9 +413,9 @@ fn rank_verification_candidates(
     }
 
     let Some(report) =
-        run_graphtrail_affected(target, &binary, &db_path, &changed, DEFAULT_AFFECTED_DEPTH)
+        run_code_graph_affected(target, &binary, &db_path, &changed, DEFAULT_AFFECTED_DEPTH)
     else {
-        return degraded_ranking("graphtrail affected returned no usable report", &changed);
+        return degraded_ranking("code-graph affected returned no usable report", &changed);
     };
 
     let changed_files: Vec<String> = report
@@ -498,7 +498,7 @@ fn rank_verification_candidates(
                     "file_path": path,
                     "min_hops": hops,
                     "via": via,
-                    "source": "graphtrail.affected",
+                    "source": "code-graph.affected",
                 },
             });
             let item = RankedItem {
@@ -699,7 +699,7 @@ fn format_graph_impact_lines(ranking: &JsonMap<String, JsonValue>) -> Vec<String
             .get("degraded_reason")
             .and_then(JsonValue::as_str)
             .filter(|s| !s.is_empty())
-            .unwrap_or("graphtrail unavailable");
+            .unwrap_or("code-graph unavailable");
         lines.push(format!("graph_impact: degraded ({reason})"));
         return lines;
     }
