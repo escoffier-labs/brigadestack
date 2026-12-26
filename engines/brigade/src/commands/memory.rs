@@ -2,15 +2,21 @@
 //!
 //! Implemented subcommands: `search` (local BM25 + search-log in `[hub] mode =
 //! "off"`, plus `--include-archived` local-only search), `recall` (bounded
-//! session-start recall), `status`, `lint`, `topology`, `inventory`, and
-//! `review` (all read-only diagnostics). Unported flags (`--repair-citations`),
-//! hub-mode search, and mutating/care/vault/proposal/hub subcommands return
-//! `NotPorted` (exit 3).
+//! session-start recall), `status`, `lint`, `topology`, `inventory`, `review`,
+//! `care` (`init`, `scan`, `status`, `doctor`, `backfill`, `plan-fixes`,
+//! `closeout`, `tend`), `compact`, and `anchor`. Unported flags
+//! (`--repair-citations`), hub-mode search, and remaining vault/proposal/hub
+//! subcommands return `NotPorted` (exit 3).
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 use brigade_memory::Error as MemoryError;
+use brigade_memory::care::{
+    anchor as care_anchor, backfill as care_backfill, closeout as care_closeout,
+    compact as care_compact, init as care_init, plan_fixes as care_plan_fixes, scan as care_scan,
+    status as care_status, tend as care_tend,
+};
 use brigade_memory::doctor::{DoctorOptions, collect_status, lint as doctor_lint, resolve_paths};
 use brigade_memory::operations::{
     INVENTORY_DEFAULT_LIMIT, InventoryOptions, format_inventory_text, format_topology_text,
@@ -46,9 +52,195 @@ pub enum MemoryCommand {
     Inventory(MemoryInventoryArgs),
     /// List unreviewed cards ranked by observed interactive opens (read-only, offline).
     Review(MemoryReviewArgs),
+    /// Manage local memory-care scanning, plans, backfill, closeout, and tend.
+    Care(MemoryCareArgs),
+    /// Flatten or tighten oversized MEMORY.md entries into topic cards (dry-run by default).
+    Compact(MemoryCompactArgs),
+    /// Mint deterministic ^c-xxxxxx claim anchors on local memory cards (dry-run by default).
+    Anchor(MemoryAnchorArgs),
     /// Unported `memory` subcommands (explicit exit 3).
     #[command(external_subcommand)]
     Unported(Vec<OsString>),
+}
+
+#[derive(Debug, Args)]
+pub struct MemoryCareArgs {
+    #[command(subcommand)]
+    pub command: MemoryCareCommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum MemoryCareCommand {
+    /// Initialize .brigade/memory-care.toml for local card decay scanning.
+    Init(MemoryCareInitArgs),
+    /// Scan local memory cards for decay and metadata issues.
+    Scan(MemoryCareScanArgs),
+    /// Show memory-care status summary and health checks.
+    Status(MemoryCareTargetJsonArgs),
+    /// Run memory-care health checks.
+    Doctor(MemoryCareTargetJsonArgs),
+    /// Backfill missing card IDs, fingerprints, review dates, and freshness dates.
+    Backfill(MemoryCareBackfillArgs),
+    /// Plan or apply fail-closed metadata fixes from the latest scan.
+    #[command(name = "plan-fixes")]
+    PlanFixes(MemoryCarePlanFixesArgs),
+    /// Record a reviewed or deferred closeout receipt for the current refresh queue.
+    Closeout(MemoryCareCloseoutArgs),
+    /// Run memory-care tend stages (dry-run or apply).
+    Tend(MemoryCareTendArgs),
+    /// Unported `memory care` subcommands (explicit exit 3).
+    #[command(external_subcommand)]
+    Unported(Vec<OsString>),
+}
+
+#[derive(Debug, Args)]
+pub struct MemoryCareInitArgs {
+    /// Repo or workspace to initialize.
+    #[arg(short = 't', long, default_value = ".")]
+    pub target: PathBuf,
+    /// Overwrite an existing .brigade/memory-care.toml.
+    #[arg(long)]
+    pub force: bool,
+    /// Also publish shipped memory-care runbook templates.
+    #[arg(long)]
+    pub with_runbooks: bool,
+    /// Do not update .gitignore.
+    #[arg(long)]
+    pub no_gitignore: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct MemoryCareScanArgs {
+    /// Repo or workspace to scan.
+    #[arg(short = 't', long, default_value = ".")]
+    pub target: PathBuf,
+    /// Print machine-readable JSON.
+    #[arg(long)]
+    pub json: bool,
+    /// Deprecated no-op flag retained for CLI compatibility.
+    #[arg(long)]
+    pub no_tend: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct MemoryCareTargetJsonArgs {
+    /// Repo or workspace to inspect.
+    #[arg(short = 't', long, default_value = ".")]
+    pub target: PathBuf,
+    /// Print machine-readable JSON.
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct MemoryCareBackfillArgs {
+    /// Repo or workspace to backfill.
+    #[arg(short = 't', long, default_value = ".")]
+    pub target: PathBuf,
+    /// Write backfilled metadata to cards (default: dry-run).
+    #[arg(long)]
+    pub apply: bool,
+    /// Print machine-readable JSON.
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct MemoryCarePlanFixesArgs {
+    /// Repo or workspace to inspect or fix.
+    #[arg(short = 't', long, default_value = ".")]
+    pub target: PathBuf,
+    /// Apply planned metadata fixes atomically (default: dry-run plan).
+    #[arg(long)]
+    pub apply: bool,
+    /// Print machine-readable JSON.
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct MemoryCareCloseoutArgs {
+    /// Repo or workspace to close out.
+    #[arg(short = 't', long, default_value = ".")]
+    pub target: PathBuf,
+    /// Operator reason (required when --defer is set).
+    #[arg(long, default_value = "")]
+    pub reason: String,
+    /// Defer unresolved queue candidates with a required --reason.
+    #[arg(long)]
+    pub defer: bool,
+    /// Preview closeout without writing receipts.
+    #[arg(long)]
+    pub dry_run: bool,
+    /// Print machine-readable JSON.
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct MemoryCareTendArgs {
+    /// Repo or workspace to tend.
+    #[arg(short = 't', long, default_value = ".")]
+    pub target: PathBuf,
+    /// Stage(s) to run (hub, fixes, lifecycle, retire, inbox, instructions). May be repeated.
+    #[arg(long)]
+    pub stage: Vec<String>,
+    /// Preview tend stages without mutating files.
+    #[arg(long)]
+    pub dry_run: bool,
+    /// Print machine-readable JSON.
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct MemoryCompactArgs {
+    /// Repo or workspace whose memory/ directory to compact.
+    #[arg(short = 't', long)]
+    pub target: Option<PathBuf>,
+    /// Memory directory override (or MEMORY_DOCTOR_MEMORY_DIR).
+    #[arg(long)]
+    pub memory_dir: Option<String>,
+    /// Handoffs directory override (or MEMORY_DOCTOR_HANDOFFS_DIR).
+    #[arg(long)]
+    pub handoffs_dir: Option<String>,
+    /// MEMORY.md line threshold (default 180).
+    #[arg(long)]
+    pub max_lines: Option<i64>,
+    /// MEMORY.md byte threshold (default 24000).
+    #[arg(long)]
+    pub max_bytes: Option<i64>,
+    /// Write changes (default: dry-run).
+    #[arg(long)]
+    pub apply: bool,
+    /// Commit after --apply when the memory dir is a git repo.
+    #[arg(long)]
+    pub commit: bool,
+    /// Never commit even if MEMORY_DOCTOR_COMMIT=1.
+    #[arg(long)]
+    pub no_commit: bool,
+    /// Commit author "Name <email>".
+    #[arg(long)]
+    pub commit_author: Option<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct MemoryAnchorArgs {
+    /// Repo or workspace to scan for claim anchors.
+    #[arg(short = 't', long, default_value = ".")]
+    pub target: PathBuf,
+    /// Write anchors to cards (default: dry-run).
+    #[arg(long)]
+    pub apply: bool,
+    /// Filter card relative paths by glob pattern. May be repeated.
+    #[arg(long)]
+    pub path: Vec<String>,
+    /// Maximum number of files to change in one run.
+    #[arg(long)]
+    pub limit: Option<i64>,
+    /// Print machine-readable JSON.
+    #[arg(long)]
+    pub json: bool,
 }
 
 #[derive(Debug, Args)]
@@ -201,6 +393,9 @@ pub fn dispatch(args: &MemoryArgs) -> CommandOutcome {
         MemoryCommand::Topology(a) => run_topology(a),
         MemoryCommand::Inventory(a) => run_inventory(a),
         MemoryCommand::Review(a) => run_review(a),
+        MemoryCommand::Care(a) => run_care(a),
+        MemoryCommand::Compact(a) => run_compact(a),
+        MemoryCommand::Anchor(a) => run_anchor(a),
         MemoryCommand::Unported(rest) => not_ported_subcommand("memory", rest),
     }
 }
@@ -389,4 +584,102 @@ fn run_recall(args: &MemoryRecallArgs) -> CommandOutcome {
     } else {
         CommandOutcome::ok(text)
     }
+}
+
+fn outcome_from_parts(exit_code: i32, stdout: String, stderr: String) -> CommandOutcome {
+    let stdout = if stdout.is_empty() {
+        None
+    } else {
+        Some(stdout.trim_end_matches('\n').to_string())
+    };
+    let stderr = if stderr.is_empty() {
+        None
+    } else {
+        Some(stderr.trim_end_matches('\n').to_string())
+    };
+    CommandOutcome {
+        exit_code: u8::try_from(exit_code).unwrap_or(1),
+        stdout,
+        stderr,
+    }
+}
+
+fn run_care(args: &MemoryCareArgs) -> CommandOutcome {
+    match &args.command {
+        MemoryCareCommand::Init(a) => {
+            let target = expand_user(&a.target);
+            let res = care_init::init(&target, a.force, !a.no_gitignore, a.with_runbooks);
+            outcome_from_parts(res.exit_code, res.stdout, res.stderr)
+        }
+        MemoryCareCommand::Scan(a) => {
+            let _ = a.no_tend;
+            let target = expand_user(&a.target);
+            let res = care_scan::scan(&target, a.json);
+            outcome_from_parts(res.exit_code, res.stdout, res.stderr)
+        }
+        MemoryCareCommand::Status(a) => {
+            let target = expand_user(&a.target);
+            let res = care_status::status(&target, a.json);
+            outcome_from_parts(res.exit_code, res.stdout, res.stderr)
+        }
+        MemoryCareCommand::Doctor(a) => {
+            let target = expand_user(&a.target);
+            let res = care_status::doctor(&target, a.json);
+            outcome_from_parts(res.exit_code, res.stdout, res.stderr)
+        }
+        MemoryCareCommand::Backfill(a) => {
+            let target = expand_user(&a.target);
+            let res = care_backfill::backfill(&target, a.apply, a.json);
+            outcome_from_parts(res.exit_code, res.stdout, res.stderr)
+        }
+        MemoryCareCommand::PlanFixes(a) => {
+            let target = expand_user(&a.target);
+            let res = care_plan_fixes::plan_fixes(&target, a.json, a.apply);
+            outcome_from_parts(res.exit_code, res.stdout, res.stderr)
+        }
+        MemoryCareCommand::Closeout(a) => {
+            let target = expand_user(&a.target);
+            let res = care_closeout::closeout(&target, &a.reason, a.defer, a.dry_run, a.json);
+            outcome_from_parts(res.exit_code, res.stdout, res.stderr)
+        }
+        MemoryCareCommand::Tend(a) => {
+            let target = expand_user(&a.target);
+            let res = care_tend::tend(&target, &a.stage, a.dry_run, a.json);
+            outcome_from_parts(res.exit_code, res.stdout, res.stderr)
+        }
+        MemoryCareCommand::Unported(rest) => not_ported_subcommand("memory care", rest),
+    }
+}
+
+fn run_compact(args: &MemoryCompactArgs) -> CommandOutcome {
+    let target = args.target.as_deref().map(expand_user);
+    let cfg = match resolve_paths(&DoctorOptions {
+        memory_dir: args.memory_dir.as_deref(),
+        handoffs_dir: args.handoffs_dir.as_deref(),
+        max_lines: args.max_lines,
+        max_bytes: args.max_bytes,
+        target: target.as_deref(),
+        require_handoffs: false,
+    }) {
+        Ok(c) => c,
+        Err(err) => return emit_doctor_error(&err),
+    };
+    let env_commit = std::env::var("MEMORY_DOCTOR_COMMIT")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_lowercase().as_str(), "1" | "true" | "yes"));
+    let commit = !args.no_commit && (args.commit || env_commit);
+    let res = care_compact::run(
+        &cfg,
+        args.apply,
+        commit,
+        args.commit_author.as_deref(),
+        care_compact::DEFAULT_MAX_HOOK_CHARS,
+    );
+    outcome_from_parts(res.exit_code, res.stdout, res.stderr)
+}
+
+fn run_anchor(args: &MemoryAnchorArgs) -> CommandOutcome {
+    let target = expand_user(&args.target);
+    let res = care_anchor::run(&target, args.apply, &args.path, args.limit, args.json);
+    outcome_from_parts(res.exit_code, res.stdout, res.stderr)
 }

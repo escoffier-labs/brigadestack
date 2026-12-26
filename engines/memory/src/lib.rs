@@ -13,6 +13,7 @@
 mod anchors;
 pub mod bm25;
 pub mod cards;
+pub mod care;
 pub mod citations;
 pub mod config;
 pub mod doctor;

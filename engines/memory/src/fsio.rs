@@ -263,6 +263,30 @@ impl FileLock {
             std::thread::sleep(Duration::from_millis(20));
         }
     }
+
+    /// Open an existing file read-only (`O_NOFOLLOW | O_NONBLOCK` on Unix) and
+    /// take a non-blocking exclusive advisory lock on that descriptor.
+    #[cfg(unix)]
+    pub fn lock_existing_readonly(path: &Path) -> io::Result<FileLock> {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut options = OpenOptions::new();
+        options
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        let file = options.open(path)?;
+        if !try_lock(&file)? {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                format!("lock stayed busy: {}", path.display()),
+            ));
+        }
+        Ok(FileLock { _file: file })
+    }
+
+    /// Borrow the locked file descriptor (for `fstat` and bounded reads).
+    pub fn file(&self) -> &File {
+        &self._file
+    }
 }
 #[cfg(unix)]
 fn try_lock(file: &File) -> io::Result<bool> {
