@@ -2974,7 +2974,15 @@ fn validate_policy_program_string(label: &str, raw: &str) -> Result<PathBuf> {
             "{BLOOD_POLICY_PATH}: {label} cannot contain backticks, line breaks, or control characters"
         );
     }
-    Ok(PathBuf::from(trimmed))
+    let candidate = PathBuf::from(trimmed);
+    if !candidate.is_absolute()
+        && (trimmed.contains('/') || trimmed.contains('\\') || trimmed == "." || trimmed == "..")
+    {
+        bail!(
+            "{BLOOD_POLICY_PATH}: {label} must be a bare executable name or an absolute path (repository-relative paths are rejected)"
+        );
+    }
+    Ok(candidate)
 }
 
 /// Strictly parse a `verify/blood-policy.json` declaration (`brigade.verify_blood_policy.v1`).

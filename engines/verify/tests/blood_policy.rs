@@ -162,6 +162,11 @@ fn parse_blood_policy_validates_strictly_and_fails_closed() {
         json!({"schema": BLOOD_POLICY_SCHEMA, "enabled": true, "timeout_s": 0}).to_string(),
         json!({"schema": BLOOD_POLICY_SCHEMA, "enabled": true, "blood_bin": "blood\nrm -rf /"})
             .to_string(),
+        json!({"schema": BLOOD_POLICY_SCHEMA, "enabled": true, "blood_bin": "./scripts/blood"})
+            .to_string(),
+        json!({"schema": BLOOD_POLICY_SCHEMA, "enabled": true, "blood_bin": "tools/blood"})
+            .to_string(),
+        json!({"schema": BLOOD_POLICY_SCHEMA, "enabled": true, "blood_cc": "../clang"}).to_string(),
         json!({"schema": BLOOD_POLICY_SCHEMA, "enabled": true, "blood_cc": "clang`id`"})
             .to_string(),
         json!({"schema": BLOOD_POLICY_SCHEMA, "enabled": true, "targets": ["../escape.blood"]})
