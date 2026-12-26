@@ -287,6 +287,9 @@ fn ingest_promotes_reinforces_routes_overflows_and_enforces_safety() {
     assert_eq!(res2.stats.reinforced, 1);
     assert_eq!(res2.stats.inboxed, 1);
     assert!(!target.join("memory/cards/backups-copy.md").exists());
+    let reinforced_card = fs::read_to_string(target.join("memory/cards/backups.md")).unwrap();
+    assert!(reinforced_card.contains("reinforcements: 1"));
+    assert!(reinforced_card.contains("last_reviewed:"));
 
     // 6. Instruction-overflow routing: USER.md over act_at_bytes -> memory/cards/instructions/user-md--overflow-preference.md.
     fs::write(

@@ -127,6 +127,7 @@ enum DecisionKind {
         action: String,
     },
     Reinforced {
+        dest: PathBuf,
         card_name: String,
     },
     Routed {
@@ -925,6 +926,7 @@ fn decide(
                         .map(|n| n.to_string_lossy().into_owned())
                         .unwrap_or_else(|| card.to_string());
                     return DecisionKind::Reinforced {
+                        dest: matched_path,
                         card_name: matched_name,
                     };
                 }
@@ -1407,6 +1409,60 @@ fn publish_promoted_card(
     Ok(())
 }
 
+fn reinforce_card_metadata(owner: &Path, dest: &Path, evidence_rel: &str) -> std::io::Result<()> {
+    let lock_path = owner
+        .join(".brigade")
+        .join("memory")
+        .join("proposals")
+        .join("proposal.lock");
+    if let Some(parent) = lock_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let _lock = fsio::FileLock::acquire(&lock_path, LOCK_TIMEOUT)?;
+    if fsio::is_symlink(dest) || !dest.is_file() {
+        return Err(std::io::Error::other("matched card is not a regular file"));
+    }
+    let raw = fsio::read_bounded(dest, fsio::MAX_CARD_BYTES)
+        .map_err(|_| std::io::Error::other("matched card exceeds size limit"))?;
+    let existing = fsio::decode_replace(&raw);
+    let today = pytime::iso_offset_from_seconds(pytime::now_seconds())[..10].to_string();
+    let current_count: u64 = frontmatter_scalar(&existing, "reinforcements")
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(0);
+    let next_count = current_count.saturating_add(1).to_string();
+    let mut updated = replace_frontmatter_field(&existing, "last_reviewed", &today);
+    updated = replace_frontmatter_field(&updated, "reinforcements", &next_count);
+    updated = replace_frontmatter_field(&updated, "last_reinforced", &today);
+    if !evidence_rel.is_empty() && !updated.contains(evidence_rel) {
+        if !updated.ends_with('\n') {
+            updated.push('\n');
+        }
+        updated.push_str(&format!("\n<!-- reinforced {today}: {evidence_rel} -->\n"));
+    }
+    fsio::write_text_atomic(dest, &updated)
+}
+
+fn frontmatter_scalar(text: &str, key: &str) -> Option<String> {
+    let lines: Vec<&str> = text.lines().collect();
+    if lines.first().map(|l| l.trim()) != Some("---") {
+        return None;
+    }
+    for line in lines.iter().skip(1) {
+        if line.trim() == "---" {
+            break;
+        }
+        if let Some((k, v)) = line.split_once(':') {
+            if k.trim().eq_ignore_ascii_case(key) {
+                let val = v.trim().trim_matches('"').trim_matches('\'');
+                if !val.is_empty() {
+                    return Some(val.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
 fn append_document(owner: &Path, dest: &Path, content: &str) -> std::io::Result<()> {
     let lock_path = owner
         .join(".brigade")
@@ -1774,8 +1830,76 @@ pub fn run(req: &IngestRequest<'_>) -> IngestRunResult {
                         &format!("  -> {card_name}"),
                     ));
                 }
-                DecisionKind::Reinforced { card_name } => {
+                DecisionKind::Reinforced { dest, card_name } => {
                     if !req.dry_run {
+                        let claimed = verified.as_ref().is_some_and(|v| v.stamp.claim());
+                        if !claimed {
+                            stats.failed += 1;
+                            stats.actions.push(format!(
+                                "{}  in={}",
+                                summary_line("fail", &name, "origin-claim-refused", ""),
+                                safe_text(&handoffs_dir.to_string_lossy())
+                            ));
+                            continue;
+                        }
+                        let routed_at = utc_compact_stamp();
+                        let receipt_header = format!(
+                            "<!-- routed from {}\n     reason: card-reinforced -> {}\n     routed-at: {routed_at} -->\n\n\
+                             <!-- reinforcement receipt: card-reinforced -> {} -->\n\n\
+                             ## Memory proposal notification\nExact match already reinforced. Retained for review.\n\n",
+                            safe_text(&name),
+                            safe_text(&card_name),
+                            safe_text(&card_name),
+                        );
+                        let mut receipt_bytes = receipt_header.into_bytes();
+                        receipt_bytes.extend_from_slice(&snapshot);
+                        let stamp = pytime::compact_stamp_from_seconds(pytime::now_seconds());
+                        let stem = path
+                            .file_stem()
+                            .map(|s| super::draft::slugify(&s.to_string_lossy()))
+                            .unwrap_or_else(|| "reinforce".into());
+                        let receipt_path = match write_review_draft(
+                            &inbox_dir,
+                            &format!("{stamp}-{stem}"),
+                            &receipt_bytes,
+                        ) {
+                            Ok(p) => p,
+                            Err(_) => {
+                                stats.failed += 1;
+                                stats.actions.push(format!(
+                                    "{}  in={}",
+                                    summary_line("fail", &name, "reinforce-receipt-failed", ""),
+                                    safe_text(&handoffs_dir.to_string_lossy())
+                                ));
+                                continue;
+                            }
+                        };
+                        let _ = origin::stamp_review_draft(
+                            &owner,
+                            &receipt_path,
+                            &receipt_bytes,
+                            &ReviewDraft {
+                                code: "card-reinforced".into(),
+                                promote_cards: req.promote_cards,
+                                route_documents: req.route_documents,
+                            },
+                        );
+                        let evidence_rel = receipt_path
+                            .strip_prefix(&owner)
+                            .unwrap_or(&receipt_path)
+                            .to_string_lossy()
+                            .replace('\\', "/");
+                        if reinforce_card_metadata(&owner, &dest, &evidence_rel).is_err() {
+                            let _ = fs::remove_file(&receipt_path);
+                            origin::remove_stamp(&origin::stamp_path(&owner, &receipt_path));
+                            stats.failed += 1;
+                            stats.actions.push(format!(
+                                "{}  in={}",
+                                summary_line("fail", &name, "reinforce-write-failed", ""),
+                                safe_text(&handoffs_dir.to_string_lossy())
+                            ));
+                            continue;
+                        }
                         if archive_handoff(&path, &processed_dir, &snap_sha).is_err() {
                             stats.failed += 1;
                             stats.actions.push(format!(
