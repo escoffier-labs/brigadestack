@@ -171,7 +171,10 @@ def test_override_with_an_unknown_home_is_invalid(tmp_path, monkeypatch):
         raise RuntimeError("Could not determine home directory.")
 
     monkeypatch.setattr(Path, "expanduser", unknown_home)
-    env = _env(tmp_path, BRIGADE_VERIFY_BIN="~no-such-user/brigade-verify")
+    checkout = tmp_path / "checkout"
+    planted = _write_executable(checkout / "~no-such-user" / "brigade-verify")
+    monkeypatch.chdir(checkout)
+    env = _env(tmp_path, BRIGADE_VERIFY_BIN=f"~no-such-user/{planted.name}")
     assert component_bins.resolve("brigade-verify", env=env) is None
     with pytest.raises(verify_engine.VerifyEngineError, match="invalid explicit executable override"):
         verify_engine.resolve_engine(env=env)

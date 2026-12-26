@@ -58,6 +58,10 @@ def resolve_engine(target: Path | None = None, *, env: dict[str, str] | None = N
     override = environment.get(ENGINE_ENV)
     if override is not None:
         candidate = component_bins.expand_home(override, environment)
+        if candidate is None:
+            raise VerifyEngineError(
+                f"invalid explicit executable override for brigade-verify: {override!r} has an unknown home"
+            )
         # A bare name would depend on the working directory, and a relative path
         # would be looked up again inside the repository being verified.
         if os.path.dirname(override):

@@ -51,8 +51,12 @@ def _is_executable(path: Path) -> bool:
     return path.is_file() and os.access(path, os.X_OK)
 
 
-def expand_home(value: str, environment: Mapping[str, str]) -> Path:
-    """Expand a leading ``~`` against the supplied environment's HOME."""
+def expand_home(value: str, environment: Mapping[str, str]) -> Path | None:
+    """Expand a leading ``~`` against the supplied environment's HOME.
+
+    None means the home is unknown. The literal ``~user`` path must not be used
+    instead: it is relative, so the current directory could supply it.
+    """
     home = environment.get("HOME")
     if home:
         if value == "~":
@@ -62,8 +66,8 @@ def expand_home(value: str, environment: Mapping[str, str]) -> Path:
             return Path(home) / value[2:]
     try:
         return Path(value).expanduser()
-    except RuntimeError:  # unknown user: leave it unexpanded so callers report an invalid override
-        return Path(value)
+    except RuntimeError:
+        return None
 
 
 def _managed_record(
@@ -167,6 +171,8 @@ def resolve(name: str, *, env: Mapping[str, str] | None = None) -> str | None:
         if not override.strip():
             return None
         candidate = expand_home(override, environment)
+        if candidate is None:
+            return None
         if _is_executable(candidate):
             return str(candidate)
         return shutil.which(override, path=search_path)
