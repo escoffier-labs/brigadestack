@@ -156,7 +156,20 @@ impl Command for RuntimeWriteCommand {
         };
         let outcome = match res {
             Ok(o) => o,
-            Err(RTError::Api(e)) => e.outcome(),
+            Err(RTError::Api(e)) => {
+                return match e.outcome() {
+                    Outcome::Json(status, body) => Err(writer::ApplyError::Refused(json!({
+                        "status": status,
+                        "body": body.to_json(),
+                        "schema_changed": false,
+                    }))),
+                    Outcome::Proxy => Err(writer::ApplyError::Refused(json!({
+                        "status": 500,
+                        "body": r#"{"error": "unexpected proxy outcome"}"#,
+                        "schema_changed": false,
+                    }))),
+                };
+            }
             Err(RTError::Sqlite(e)) => return Err(writer::ApplyError::from(e)),
         };
         let schema_after = tx
