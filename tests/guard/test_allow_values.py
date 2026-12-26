@@ -10,6 +10,7 @@ import json
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from typing import SupportsIndex
 
 from brigade.guard.engine import scan_text
 from brigade.guard.policy import Policy, load_policy
@@ -160,3 +161,16 @@ class AllowValuesFromMergeTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_quote_scan_avoids_copying_line_suffixes() -> None:
+    from brigade.guard.engine import _quote_at
+
+    class UnsliceableLine(str):
+        def __getitem__(self, index: SupportsIndex | slice) -> str:
+            if isinstance(index, slice) and index.stop is None:
+                raise AssertionError("copied the remaining line")
+            return super().__getitem__(index)
+
+    line = UnsliceableLine("x" * 4096 + "-- '")
+    assert _quote_at(line, len(line), None) is None
