@@ -454,11 +454,7 @@ fn admit_pool<R: SqlRead>(
                 .get("quota_reserve_percent")
                 .and_then(super::py_f64)
                 .unwrap_or(0.0);
-            if global == 0.0 {
-                4.0
-            } else {
-                global
-            }
+            if global == 0.0 { 4.0 } else { global }
         });
     let account_id = pool
         .get("account_id")
@@ -574,12 +570,11 @@ fn admit_pool<R: SqlRead>(
             if e.0.get("source").and_then(PyValue::as_str) == Some("operator")
                 && e.0.get("status").and_then(PyValue::as_str) == Some("current")
             {
-                let window_reset = e
-                    .1
-                    .get("resets_at")
-                    .and_then(PyValue::as_str)
-                    .and_then(policy::parse_iso_us)
-                    .is_some_and(|r| r <= now_us);
+                let window_reset =
+                    e.1.get("resets_at")
+                        .and_then(PyValue::as_str)
+                        .and_then(policy::parse_iso_us)
+                        .is_some_and(|r| r <= now_us);
                 if window_reset {
                     continue;
                 }
@@ -592,7 +587,8 @@ fn admit_pool<R: SqlRead>(
                 active_overrides.push(*e);
             }
         }
-        let candidates: Vec<&(PyValue, PyValue, bool)> = if !active_overrides.is_empty() {
+        let used_override = !active_overrides.is_empty();
+        let candidates: Vec<&(PyValue, PyValue, bool)> = if used_override {
             active_overrides
         } else {
             entries
@@ -662,7 +658,7 @@ fn admit_pool<R: SqlRead>(
             continue;
         }
         let collected_us = best_ts.unwrap();
-        if (now_us - collected_us) as f64 / 1_000_000.0 > ttl as f64 {
+        if !used_override && (now_us - collected_us) as f64 / 1_000_000.0 > ttl as f64 {
             admitted = false;
             reasons.push("quota-unknown".to_string());
             continue;
