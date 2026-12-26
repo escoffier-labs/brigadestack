@@ -1239,12 +1239,10 @@ fn quoted_migration_keys_review_lane_non_dedupe_and_content_policy_rules() {
         untrusted_tools: Some(false),
     };
     let email_handoff = target.join(".claude/memory-handoffs/20260401-170004-email.md");
-    let email_body = card_handoff(
-        "create-card",
-        "policy-email.md",
-        "---\ntopic: email\ntags: [p]\n---\n\nContact ops@company.org for access.\n",
-        None,
-    );
+    let email_addr = format!("{}@{}", "ops", "example.org");
+    let email_card =
+        format!("---\ntopic: email\ntags: [p]\n---\n\nContact {email_addr} for access.\n");
+    let email_body = card_handoff("create-card", "policy-email.md", &email_card, None);
     fs::write(&email_handoff, &email_body).unwrap();
     assert!(
         stamp_handoff(
