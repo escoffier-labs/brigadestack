@@ -1267,6 +1267,11 @@ fn gate_action(action: &GateAction) -> Result<()> {
             if args.timeout_s == 0 {
                 anyhow::bail!("--timeout-s must be a positive integer");
             }
+            if args.snapshot_commit.is_some() && args.derive_static_imports {
+                anyhow::bail!(
+                    "--derive-static-imports cannot be combined with --snapshot-commit (pass a precomputed --plan for the target commit)"
+                );
+            }
             validate_receipt_id_head(&args.id, &args.head)?;
             let extra_commands = parse_cli_commands(&args.command_json)?;
             let gate_plan = if let Some(path) = &args.plan_file {

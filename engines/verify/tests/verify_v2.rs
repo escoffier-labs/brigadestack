@@ -309,6 +309,30 @@ fn gate_run_hermetic_rejects_env_override_and_missing_hermetic_flag() {
         .output()
         .unwrap();
     assert!(!out.status.success());
+
+    // --snapshot-commit + --derive-static-imports must fail closed instead of
+    // reading static imports from the live worktree.
+    let out = Command::new(bin())
+        .args([
+            "gate",
+            "run",
+            "--root",
+            fixture.repo.to_str().unwrap(),
+            "--hermetic",
+            "--snapshot-commit",
+            &fixture.base_commit,
+            "--derive-static-imports",
+            "--command-json",
+            &cmd_spec,
+        ])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("--derive-static-imports") && stderr.contains("--snapshot-commit"),
+        "unexpected stderr: {stderr}"
+    );
 }
 
 #[test]
