@@ -1232,9 +1232,12 @@ fn content_policy_check(
 // ---------------------------------------------------------------------------
 
 fn utc_compact_stamp() -> String {
-    let iso = pytime::utc_now_iso_z();
-    // "YYYY-MM-DDTHH:MM:SSZ" -> "YYYYMMDDTHHMMSSZ"
-    iso.chars().filter(|c| *c != '-' && *c != ':').collect()
+    let iso = pytime::iso_offset_from_seconds(pytime::now_seconds());
+    // "YYYY-MM-DDTHH:MM:SS+00:00" -> "YYYYMMDDTHHMMSSZ" (no fractional seconds)
+    let base = iso.strip_suffix("+00:00").unwrap_or(&iso);
+    let mut compact: String = base.chars().filter(|c| *c != '-' && *c != ':').collect();
+    compact.push('Z');
+    compact
 }
 
 fn write_review_draft(inbox_dir: &Path, base: &str, bytes: &[u8]) -> std::io::Result<PathBuf> {
