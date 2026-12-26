@@ -1302,8 +1302,8 @@ function Assert-AllComponentsHealthy {
         $Report,
         [string[]]$Skippable = @()
     )
-    if ($Report.components.Count -ne 6) {
-        throw "expected 6 components, got $($Report.components.Count)"
+    if ($Report.components.Count -ne 7) {
+        throw "expected 7 components, got $($Report.components.Count)"
     }
     $skippableSet = @{}
     foreach ($id in $Skippable) { $skippableSet[$id] = $true }

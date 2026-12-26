@@ -1684,6 +1684,9 @@ def test_windows_native_acceptance_source_mode_skips_only_bundled_unpublished_co
     assert "Assert-AllComponentsHealthy -Report $report -Skippable $unpublishedIds" in main
 
     healthy_fn = _extract_powershell_function(script, "Assert-AllComponentsHealthy")
+    from brigade import component_manifest
+
+    assert f"$Report.components.Count -ne {len(component_manifest.DEFAULT_COMPONENT_IDS)}" in healthy_fn
     assert "[string[]]$Skippable = @()" in healthy_fn
     assert "$skippableSet" in healthy_fn
     assert 'if ($component.status -ne "unsupported")' in healthy_fn
