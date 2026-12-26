@@ -663,44 +663,45 @@ fn run_claims_release_session(
     let outcome_arg = args.outcome.clone();
     let labels_for_event = labels.clone();
 
-    let (decision, published, outcome_failed) = match run_claim_async(|_env, client_res| async move {
-        let client = match client_res {
-            Ok(c) => c,
-            Err(err) => {
-                return (
-                    ClaimDecision::from_error(&err, Some(&holder_owned)),
-                    None,
+    let (decision, published, outcome_failed) =
+        match run_claim_async(|_env, client_res| async move {
+            let client = match client_res {
+                Ok(c) => c,
+                Err(err) => {
+                    return (
+                        ClaimDecision::from_error(&err, Some(&holder_owned)),
+                        None,
+                        false,
+                    );
+                }
+            };
+            let decision = client
+                .release_claim(
+                    &target_owned,
+                    Some(&holder_owned),
                     false,
-                );
-            }
-        };
-        let decision = client
-            .release_claim(
-                &target_owned,
-                Some(&holder_owned),
-                false,
-                &ClaimOptions::default(),
-            )
-            .await;
-        let mut published = None;
-        let mut outcome_failed = false;
-        if decision.granted {
-            if let Some(state) = outcome_arg.as_deref() {
-                if client
-                    .report_external_event(&target_owned, &labels_for_event, state)
-                    .await
-                {
-                    published = Some(state.to_string());
-                } else {
-                    outcome_failed = true;
+                    &ClaimOptions::default(),
+                )
+                .await;
+            let mut published = None;
+            let mut outcome_failed = false;
+            if decision.granted {
+                if let Some(state) = outcome_arg.as_deref() {
+                    if client
+                        .report_external_event(&target_owned, &labels_for_event, state)
+                        .await
+                    {
+                        published = Some(state.to_string());
+                    } else {
+                        outcome_failed = true;
+                    }
                 }
             }
-        }
-        (decision, published, outcome_failed)
-    }) {
-        Ok(res) => res,
-        Err(out) => return out,
-    };
+            (decision, published, outcome_failed)
+        }) {
+            Ok(res) => res,
+            Err(out) => return out,
+        };
 
     if !(args.json && decision.reason == ClaimReason::StaleHolder) {
         if let Some(msg) = format_claim_failure(&decision, "release") {
