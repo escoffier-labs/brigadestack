@@ -2105,7 +2105,25 @@ fn first_evidence_for_reinforcement(
         .replace('\\', "/")
 }
 
-fn record_pending_review(inbox_dir: &Path, name: &str, reason: &str, req: &IngestRequest<'_>) {
+fn record_pending_review(
+    inbox_dir: &Path,
+    handoff_path: &Path,
+    name: &str,
+    reason: &str,
+    req: &IngestRequest<'_>,
+) {
+    let digest = &sha256_hex(handoff_path.to_string_lossy().as_bytes())[..12];
+    let stem = Path::new(name)
+        .file_stem()
+        .map(|s| super::draft::slugify(&s.to_string_lossy()))
+        .unwrap_or_else(|| "unreadable".into());
+    let dest = inbox_dir.join(format!("pending-{digest}-{stem}.md"));
+    if dest.exists() || fsio::is_symlink(&dest) {
+        return;
+    }
+    if fs::create_dir_all(inbox_dir).is_err() || fsio::is_symlink(inbox_dir) {
+        return;
+    }
     let routed_at = utc_compact_stamp();
     let note = format!(
         "<!-- routed from {}\n     reason: {}\n     routed-at: {routed_at}\n     retry-flags: promote={} route={} -->\n\n\
@@ -2115,12 +2133,17 @@ fn record_pending_review(inbox_dir: &Path, name: &str, reason: &str, req: &Inges
         req.promote_cards,
         req.route_documents,
     );
-    let stamp = pytime::compact_stamp_from_seconds(pytime::now_seconds());
-    let stem = Path::new(name)
-        .file_stem()
-        .map(|s| super::draft::slugify(&s.to_string_lossy()))
-        .unwrap_or_else(|| "unreadable".into());
-    let _ = write_review_draft(inbox_dir, &format!("{stamp}-{stem}"), note.as_bytes());
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    if let Ok(mut file) = opts.open(&dest) {
+        let _ = file.write_all(note.as_bytes());
+        let _ = file.sync_all();
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
@@ -2269,7 +2292,7 @@ pub fn run(req: &IngestRequest<'_>) -> IngestRunResult {
                 }
                 Err(ReadHandoffError::Io(_)) => {
                     if !req.dry_run {
-                        record_pending_review(&inbox_dir, &name, "io-error", req);
+                        record_pending_review(&inbox_dir, &path, &name, "io-error", req);
                     }
                     stats.failed += 1;
                     stats.actions.push(format!(
@@ -2326,7 +2349,7 @@ pub fn run(req: &IngestRequest<'_>) -> IngestRunResult {
                 Ok(t) => t,
                 Err(_) => {
                     if !req.dry_run {
-                        record_pending_review(&inbox_dir, &name, "invalid-encoding", req);
+                        record_pending_review(&inbox_dir, &path, &name, "invalid-encoding", req);
                     }
                     stats.failed += 1;
                     stats.actions.push(format!(
