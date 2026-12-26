@@ -23,6 +23,8 @@ use std::sync::OnceLock;
 
 pub const LEGACY_OUTPUT_PATH: &str = "memory/cards/decay";
 pub const EVIDENCE_LOG_PATH: &str = ".brigade/memory/reflect/evidence-log.jsonl";
+const EVIDENCE_MAX_SCAN_BYTES: u64 = 4 * 1024 * 1024;
+const EVIDENCE_MAX_LINE_BYTES: usize = 4096;
 
 #[derive(Debug, Clone)]
 pub struct ScanResult {
@@ -490,35 +492,117 @@ struct EvidenceLog {
     warning_stderr: Option<String>,
 }
 
+fn is_retraction_row(val: &Value) -> Option<&str> {
+    let obj = val.as_object()?;
+    if obj.len() != 1 {
+        return None;
+    }
+    let sha = obj.get("retract_sha256")?.as_str()?;
+    if sha.len() == 64 && sha.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        Some(sha)
+    } else {
+        None
+    }
+}
+
+fn local_utc_offset_micros() -> i64 {
+    let Ok(out) = std::process::Command::new("date").arg("+%z").output() else {
+        return 0;
+    };
+    if !out.status.success() {
+        return 0;
+    }
+    let s = String::from_utf8_lossy(&out.stdout);
+    let trimmed = s.trim();
+    if trimmed.len() != 5 {
+        return 0;
+    }
+    let sign: i64 = match trimmed.as_bytes()[0] {
+        b'+' => 1,
+        b'-' => -1,
+        _ => return 0,
+    };
+    let Ok(hours) = trimmed[1..3].parse::<i64>() else {
+        return 0;
+    };
+    let Ok(mins) = trimmed[3..5].parse::<i64>() else {
+        return 0;
+    };
+    sign * (hours * 3600 + mins * 60) * 1_000_000
+}
+
 impl EvidenceLog {
     fn load(target: &Path) -> Self {
+        use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
+
         let log_path = target.join(EVIDENCE_LOG_PATH);
-        let mut rows: Vec<Value> = Vec::new();
+        let mut parsed_rows: Vec<(Value, Vec<u8>)> = Vec::new();
         let mut warning_count = 0usize;
         let mut unsupported = false;
         if log_path.exists() {
-            if is_symlink(&log_path) || !log_path.is_file() {
+            if is_symlink(&log_path)
+                || has_symlink_component(target, EVIDENCE_LOG_PATH)
+                || !log_path.is_file()
+            {
                 warning_count += 1;
                 unsupported = true;
-            } else if let Ok(text) = fs::read_to_string(&log_path) {
-                for line in text.lines() {
-                    let trimmed = line.trim();
+            } else if let Ok(mut file) = fs::File::open(&log_path) {
+                let mut remaining = file.metadata().map(|m| m.len()).unwrap_or(0);
+                if remaining > EVIDENCE_MAX_SCAN_BYTES {
+                    warning_count += 1;
+                    let seek_pos = remaining - EVIDENCE_MAX_SCAN_BYTES - 1;
+                    if file.seek(SeekFrom::Start(seek_pos)).is_ok() {
+                        let mut b = [0u8; 1];
+                        let boundary = file.read_exact(&mut b).is_ok() && b[0] == b'\n';
+                        remaining = EVIDENCE_MAX_SCAN_BYTES;
+                        if !boundary {
+                            let mut reader = BufReader::new(&mut file);
+                            let mut skip = Vec::new();
+                            let n = reader
+                                .by_ref()
+                                .take(remaining)
+                                .read_until(b'\n', &mut skip)
+                                .unwrap_or(0) as u64;
+                            remaining = remaining.saturating_sub(n);
+                        }
+                    }
+                }
+                let mut reader = BufReader::new(file.take(remaining));
+                loop {
+                    let mut raw_line = Vec::new();
+                    let n = match reader.read_until(b'\n', &mut raw_line) {
+                        Ok(0) => break,
+                        Ok(n) => n,
+                        Err(_) => {
+                            warning_count += 1;
+                            break;
+                        }
+                    };
+                    if n > EVIDENCE_MAX_LINE_BYTES || !raw_line.ends_with(b"\n") {
+                        warning_count += 1;
+                        continue;
+                    }
+                    let Ok(line_str) = std::str::from_utf8(&raw_line) else {
+                        warning_count += 1;
+                        continue;
+                    };
+                    let trimmed = line_str.trim();
                     if trimmed.is_empty() {
                         continue;
                     }
                     match serde_json::from_str::<Value>(trimmed) {
-                        Ok(Value::Object(obj)) => {
-                            let val = Value::Object(obj);
-                            if val.get("evidence_id").and_then(Value::as_str).is_some()
+                        Ok(val) if is_retraction_row(&val).is_some() => {
+                            parsed_rows.push((val, raw_line));
+                        }
+                        Ok(val)
+                            if val.is_object()
+                                && val.get("evidence_id").and_then(Value::as_str).is_some()
                                 && val.get("ts").and_then(Value::as_str).is_some()
                                 && val.get("kind").and_then(Value::as_str).is_some()
                                 && (val.get("card_id").and_then(Value::as_str).is_some()
-                                    || val.get("card_path").and_then(Value::as_str).is_some())
-                            {
-                                rows.push(val);
-                            } else {
-                                warning_count += 1;
-                            }
+                                    || val.get("card_path").and_then(Value::as_str).is_some()) =>
+                        {
+                            parsed_rows.push((val, raw_line));
                         }
                         _ => warning_count += 1,
                     }
@@ -527,6 +611,25 @@ impl EvidenceLog {
                 warning_count += 1;
             }
         }
+        let retracted: HashSet<String> = parsed_rows
+            .iter()
+            .filter_map(|(val, _)| is_retraction_row(val).map(str::to_string))
+            .collect();
+        let rows: Vec<Value> = parsed_rows
+            .into_iter()
+            .filter_map(|(val, raw)| {
+                if is_retraction_row(&val).is_some() {
+                    return None;
+                }
+                let digest = Sha256::digest(&raw);
+                let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+                if retracted.contains(&hex) {
+                    None
+                } else {
+                    Some(val)
+                }
+            })
+            .collect();
         let mut by_identity: HashMap<String, Vec<Value>> = HashMap::new();
         for row in &rows {
             let key = row
@@ -611,14 +714,24 @@ impl EvidenceLog {
                 }
             }
         }
+        let local_offset = if date_only
+            && !consolidated
+            && matching_rows
+                .iter()
+                .any(|(r, _)| r.get("kind").and_then(Value::as_str) == Some("reinforced"))
+        {
+            local_utc_offset_micros()
+        } else {
+            0
+        };
         let machine_review = !consolidated
             && matching_rows.iter().any(|(row, ts)| {
                 if row.get("kind").and_then(Value::as_str) != Some("reinforced") {
                     return false;
                 }
                 if date_only {
-                    let row_days = ts.div_euclid(86_400_000_000);
-                    ref_days.is_some_and(|rd| row_days >= rd)
+                    let row_local_days = ts.saturating_add(local_offset).div_euclid(86_400_000_000);
+                    ref_days.is_some_and(|rd| row_local_days >= rd)
                 } else {
                     *ts >= ref_micros
                 }
