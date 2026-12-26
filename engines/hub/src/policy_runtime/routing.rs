@@ -567,9 +567,7 @@ fn admit_pool<R: SqlRead>(
         let mut overridden: HashSet<&str> = HashSet::new();
         let mut active_overrides: Vec<&(PyValue, PyValue, bool)> = Vec::new();
         for e in &entries {
-            if e.0.get("source").and_then(PyValue::as_str) == Some("operator")
-                && e.0.get("status").and_then(PyValue::as_str) == Some("current")
-            {
+            if e.0.get("source").and_then(PyValue::as_str) == Some("operator") {
                 let window_reset =
                     e.1.get("resets_at")
                         .and_then(PyValue::as_str)
@@ -652,7 +650,7 @@ fn admit_pool<R: SqlRead>(
             .get("status")
             .and_then(PyValue::as_str)
             .unwrap_or("unknown");
-        if status != "current" {
+        if !used_override && status != "current" {
             admitted = false;
             reasons.push("quota-unknown".to_string());
             continue;
@@ -1113,8 +1111,7 @@ pub fn evaluate_work_item_read<R: SqlRead>(
                             o.get("exclusions")
                                 .and_then(PyValue::as_array)
                                 .map(<[PyValue]>::to_vec)
-                        })
-                    {
+                        }) {
                         Some(exclusions) => exclusions.iter().any(|e| {
                             e.as_str()
                                 .is_some_and(|s| s.eq_ignore_ascii_case(&member_repo))
