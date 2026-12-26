@@ -1224,7 +1224,10 @@ fn allowed_blood_policy_flags(
             Some((o, v)) => (o, Some(v)),
             None => (arg.as_str(), None),
         };
-        if matches!(opt, "--blood-bin" | "--engine" | "--timeout-s" | "--blood-cc") {
+        if matches!(
+            opt,
+            "--blood-bin" | "--engine" | "--timeout-s" | "--blood-cc"
+        ) {
             let val = match inline_val {
                 Some(v) => v,
                 None => match plan.run_argv.get(index) {
@@ -1236,10 +1239,8 @@ fn allowed_blood_policy_flags(
                 },
             };
             allowed.insert(opt.to_string(), val.to_string());
-        } else if matches!(opt, "--file" | "--nodeid") {
-            if inline_val.is_none() {
-                index += 1;
-            }
+        } else if matches!(opt, "--file" | "--nodeid") && inline_val.is_none() {
+            index += 1;
         }
     }
     allowed
@@ -1262,7 +1263,10 @@ fn blood_command_files(
             Some((o, v)) => (o, Some(v)),
             None => (arg.as_str(), None),
         };
-        if matches!(opt, "--blood-bin" | "--engine" | "--timeout-s" | "--blood-cc") {
+        if matches!(
+            opt,
+            "--blood-bin" | "--engine" | "--timeout-s" | "--blood-cc"
+        ) {
             let val = match inline_val {
                 Some(v) => v,
                 None => {
@@ -4030,9 +4034,11 @@ mod tests {
     fn blood_receipt_command_shell_quotes_apostrophes_for_push_gate() {
         let report = crate::blood::BloodRunReport {
             schema: crate::blood::BLOOD_RUN_SCHEMA.into(),
-            root: "/tmp/repo".into(),
-            blood_bin: "blood".into(),
-            engine: crate::blood::BloodEngine::Auto,
+            status: crate::gate::CommandStatus::Passed,
+            exit_code: Some(0),
+            signal: None,
+            timed_out: false,
+            duration_ms: 12,
             argv: vec![
                 "blood".into(),
                 "--db".into(),
@@ -4043,25 +4049,34 @@ mod tests {
                 "probe.math_tests.doesn't fail".into(),
                 "--json".into(),
             ],
-            targets: vec!["tests/math_tests.blood".into()],
-            status: crate::gate::CommandStatus::Passed,
-            exit_code: Some(0),
-            timed_out: false,
-            duration_ms: 12,
+            env_fingerprint: String::new(),
+            blood_report: None,
+            events_out: None,
+            event_count: 1,
             summary: None,
             verdict: crate::evaluate::Verdict {
                 verdict: crate::evaluate::VerdictKind::Pass,
+                selected_count: 1,
+                passed_nodeids: vec![
+                    "tests/math_tests.blood::probe.math_tests.doesn't fail".into(),
+                ],
+                failed_nodeids: Vec::new(),
+                error_nodeids: Vec::new(),
+                skipped_nodeids: Vec::new(),
+                missing_nodeids: Vec::new(),
+                unexpected_nodeids: Vec::new(),
+                unexpected_failed_nodeids: Vec::new(),
+                recovered_on_retry_nodeids: Vec::new(),
+                conflicted_nodeids: Vec::new(),
                 reasons: Vec::new(),
-                passed: 1,
-                failed: 0,
-                errors: 0,
-                skipped: 0,
-                missing: Vec::new(),
-                unexpected: Vec::new(),
             },
+            dynamic_edges: Vec::new(),
+            unmapped_nodeids: Vec::new(),
             gaps: Vec::new(),
-            stdout_excerpt: String::new(),
-            stderr_excerpt: String::new(),
+            stdout_truncated: false,
+            stderr: String::new(),
+            stderr_truncated: false,
+            error: None,
         };
         let record = blood_receipt_command(&report);
         let display = record

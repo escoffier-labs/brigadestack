@@ -3248,12 +3248,8 @@ fn prune_deleted_blood_tests(report: &mut BloodPlanReport, deleted: &BTreeSet<St
     report
         .selected_nodeids
         .retain(|nodeid| !deleted.contains(&split_blood_nodeid(nodeid).0));
-    report
-        .selected_files
-        .retain(|file| !deleted.contains(file));
-    report
-        .missing_files
-        .retain(|file| !deleted.contains(file));
+    report.selected_files.retain(|file| !deleted.contains(file));
+    report.missing_files.retain(|file| !deleted.contains(file));
     report
         .plan
         .selected
