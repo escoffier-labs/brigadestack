@@ -32,3 +32,23 @@ pub(crate) fn normalize_lexical(path: &Path) -> PathBuf {
     }
     out
 }
+
+/// Returns true if any component along `rel` under `root` is a symlink (or if `rel` attempts
+/// traversal outside `root`). Checks only the relative segments beneath `root`, so symlinks in
+/// `root`'s own host prefix (such as `/var` -> `/private/var`) are unaffected.
+pub(crate) fn has_symlink_component(root: &Path, rel: &str) -> bool {
+    let mut cur = root.to_path_buf();
+    for comp in Path::new(rel).components() {
+        match comp {
+            Component::CurDir => continue,
+            Component::Normal(seg) => {
+                cur.push(seg);
+                if crate::fsio::is_symlink(&cur) {
+                    return true;
+                }
+            }
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => return true,
+        }
+    }
+    false
+}

@@ -5,9 +5,8 @@ use crate::care::dates::{
     FRESHNESS_KEYS, derive_freshness, first_review_date, format_iso_date, frontmatter_str,
     has_malformed_review_date, parse_date, past_due_freshness, today_utc_days,
 };
-use crate::care::dumps_pretty;
 use crate::care::frontmatter::{care_frontmatter, identity_collision_aliases};
-use crate::care::normalize_lexical;
+use crate::care::{dumps_pretty, has_symlink_component, normalize_lexical};
 use crate::config::{DEFAULT_OUTPUT_PATH, MemoryCareConfig, config_or_default};
 use crate::frontmatter::Frontmatter;
 use crate::fsio::{is_symlink, posix_relative, resolve, write_text_atomic};
@@ -23,7 +22,7 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 pub const LEGACY_OUTPUT_PATH: &str = "memory/cards/decay";
-pub const EVIDENCE_LOG_PATH: &str = ".brigade/memory-care/evidence.jsonl";
+pub const EVIDENCE_LOG_PATH: &str = ".brigade/memory/reflect/evidence-log.jsonl";
 
 #[derive(Debug, Clone)]
 pub struct ScanResult {
@@ -63,18 +62,32 @@ fn stable_hash(value: &Value) -> String {
     hex[..16].to_string()
 }
 
+fn clean_relative(value: &str) -> String {
+    let mut clean = value.replace('\\', "/").trim().to_string();
+    while let Some(rest) = clean.strip_prefix("./") {
+        clean = rest.to_string();
+    }
+    clean.trim_end_matches('/').to_string()
+}
+
 /// Match `memory_paths.read_only_pattern` / `memory_cmd._path_matches`.
 pub fn path_matches(path: &str, patterns: &[String]) -> bool {
+    let clean_path = clean_relative(path);
+    if clean_path.is_empty() {
+        return false;
+    }
+    let parts: Vec<&str> = clean_path.split('/').collect();
+    let candidates: Vec<String> = (1..=parts.len()).map(|n| parts[..n].join("/")).collect();
     for pattern in patterns {
-        let pat = pattern.trim().trim_end_matches('/');
+        let pat = clean_relative(pattern);
         if pat.is_empty() {
             continue;
         }
-        if has_glob_magic(pat) {
-            if glob_match(pat, path) {
+        if has_glob_magic(&pat) {
+            if candidates.iter().any(|cand| glob_match(&pat, cand)) {
                 return true;
             }
-        } else if path == pat || path.starts_with(&format!("{pat}/")) {
+        } else if clean_path == pat || clean_path.starts_with(&format!("{pat}/")) {
             return true;
         }
     }
@@ -406,10 +419,11 @@ fn confidence_rank(label: &str) -> i32 {
 
 fn safe_summary(text: &str) -> String {
     let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    if collapsed.len() <= 200 {
+    if collapsed.chars().count() <= 200 {
         collapsed
     } else {
-        format!("{}...", &collapsed[..197])
+        let prefix: String = collapsed.chars().take(197).collect();
+        format!("{prefix}...")
     }
 }
 
@@ -1028,10 +1042,26 @@ pub fn write_scan_outputs(
     config: &MemoryCareConfig,
     payload: &Value,
 ) -> std::io::Result<(PathBuf, PathBuf)> {
-    let out = output_dir(target, config);
+    let resolved_target = resolve(target);
+    if has_symlink_component(&resolved_target, &config.output_path) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "refusing symlink component in output_path: {}",
+                config.output_path
+            ),
+        ));
+    }
+    let out = resolved_target.join(&config.output_path);
     fs::create_dir_all(&out)?;
     let sp = out.join("scan-latest.json");
     let qp = out.join("refresh-queue.json");
+    if is_symlink(&sp) || is_symlink(&qp) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "refusing symlink scan output target",
+        ));
+    }
     write_text_atomic(&sp, &format!("{}\n", dumps_pretty(payload)))?;
     let queue = queue_payload(payload);
     write_text_atomic(&qp, &format!("{}\n", dumps_pretty(&queue)))?;
