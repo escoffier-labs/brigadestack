@@ -3374,24 +3374,21 @@ pub(crate) fn blood_plan_fail_closed_reason(
 }
 
 fn materialize_git_blood_files(root: &Path) -> Result<Option<tempfile::TempDir>> {
-    let output = Command::new("git")
-        .args([
-            "ls-files",
-            "-z",
-            "--cached",
-            "--others",
-            "--exclude-standard",
-        ])
-        .current_dir(root)
-        .output();
-    let Ok(output) = output else {
-        return Ok(None);
-    };
-    if !output.status.success() {
+    let git = crate::work_plan::Git::new(root, crate::work_plan::planner_env(), None);
+    let (status, stdout, _) = git.run_output(&[
+        "ls-files",
+        "-z",
+        "--cached",
+        "--others",
+        "--exclude-standard",
+    ])?;
+    if !status.success() {
         return Ok(None);
     }
+    let canonical_root =
+        fs::canonicalize(root).with_context(|| format!("resolving root {}", root.display()))?;
     let temp = tempfile::tempdir().context("creating Blood policy planning directory")?;
-    for raw in output.stdout.split(|b| *b == 0) {
+    for raw in stdout.split(|b| *b == 0) {
         if raw.is_empty() {
             continue;
         }
@@ -3409,7 +3406,10 @@ fn materialize_git_blood_files(root: &Path) -> Result<Option<tempfile::TempDir>>
         {
             continue;
         }
-        let src = root.join(&norm);
+        if ensure_blood_target_within_root(&canonical_root, &norm).is_err() {
+            continue;
+        }
+        let src = canonical_root.join(&norm);
         let Ok(meta) = fs::symlink_metadata(&src) else {
             continue;
         };
