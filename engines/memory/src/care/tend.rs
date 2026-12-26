@@ -190,7 +190,39 @@ pub fn tend(target: &Path, stages: &[String], dry_run: bool, json_output: bool) 
                     let applied = apply_fixes(&target, &care_cfg, &scan);
                     let (rescanned, warn2) = scan_payload(&target, &care_cfg);
                     stderr.push_str(&warn2);
-                    let _ = write_scan_outputs(&target, &care_cfg, &rescanned);
+                    if let Err(e) = write_scan_outputs(&target, &care_cfg, &rescanned) {
+                        stderr.push_str(&format!(
+                            "error: failed to publish post-repair scan outputs: {e}\n"
+                        ));
+                        results.insert(
+                            "fixes".into(),
+                            json!({
+                                "status": "error",
+                                "dry_run": false,
+                                "error": format!("failed to publish post-repair scan outputs: {e}"),
+                                "applied_count": applied.get("applied_count").and_then(Value::as_u64).unwrap_or(0),
+                                "skipped_count": applied.get("skipped_count").and_then(Value::as_u64).unwrap_or(0),
+                                "blocked_count": applied.get("blocked_count").and_then(Value::as_u64).unwrap_or(0),
+                            }),
+                        );
+                        let payload = json!({
+                            "enabled": true,
+                            "dry_run": dry_run,
+                            "stages": selected,
+                            "results": results,
+                            "generated_at": utc_now_iso_z(),
+                        });
+                        let stdout = if json_output {
+                            format!("{}\n", dumps_pretty(&payload))
+                        } else {
+                            format!("memory care tend: failed publishing scan outputs ({e})\n")
+                        };
+                        return TendResult {
+                            exit_code: 1,
+                            stdout,
+                            stderr,
+                        };
+                    }
                     results.insert(
                         "fixes".into(),
                         json!({
