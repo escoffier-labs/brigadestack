@@ -1299,7 +1299,7 @@ fn infer_harness_and_skill_id(rel_dst: &str) -> (String, String) {
         .and_then(|n| n.to_str())
         .unwrap_or("")
         .to_string();
-    (String::new(), skill_id)
+    ("workspace".to_string(), skill_id)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
