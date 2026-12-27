@@ -33,6 +33,7 @@ pub mod review;
 pub mod search;
 pub mod search_log;
 pub mod untrusted;
+pub mod vault;
 
 pub use anchors::{anchor as is_anchor_id, strip_anchors};
 

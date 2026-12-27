@@ -1,0 +1,1 @@
+- Port `brigade memory project-vault`, `vault-index`, `vault-search`, `vault-show`, `vault-doctor`, and `vault-propose` to Rust (`brigade-memory` + `brigade-cli`) with symlink-safe containment, owner-only index/staging permissions, transaction-backed additive inbox proposals and Obsidian projection conflict copies, and `brigade-guard` output redaction.

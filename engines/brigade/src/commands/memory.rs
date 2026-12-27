@@ -6,8 +6,9 @@
 //! and `--repair-citations` pinned source citations), `recall` (bounded
 //! session-start recall), `status`, `lint`, `topology`, `inventory`, `review`,
 //! `care` (`init`, `scan`, `status`, `doctor`, `backfill`, `plan-fixes`,
-//! `closeout`, `tend`), `compact`, and `anchor`. Remaining vault/proposal/hub
-//! subcommands return `NotPorted` (exit 3).
+//! `closeout`, `tend`), `compact`, `anchor`, `project-vault`, `vault-index`,
+//! `vault-search`, `vault-show`, `vault-doctor`, and `vault-propose`.
+//! Remaining unported subcommands return `NotPorted` (exit 3).
 
 use std::ffi::OsString;
 use std::io::Read as _;
@@ -43,9 +44,13 @@ use brigade_memory::recall::recall;
 use brigade_memory::review::{format_review_text, review_payload};
 use brigade_memory::search::{DEFAULT_LIMIT, search_with_options};
 use brigade_memory::search_log;
+use brigade_memory::vault::{
+    project as vault_project, propose as vault_propose, read as vault_read, redact as vault_redact,
+};
 use clap::{Args, Subcommand};
 
 use crate::CommandOutcome;
+use crate::commands::handoff_guard::{Policy, ScanOptions, scan_text};
 use crate::commands::{expand_user, json_pretty, not_ported_subcommand};
 
 #[derive(Debug, Args)]
@@ -76,6 +81,24 @@ pub enum MemoryCommand {
     Compact(MemoryCompactArgs),
     /// Mint deterministic ^c-xxxxxx claim anchors on local memory cards (dry-run by default).
     Anchor(MemoryAnchorArgs),
+    /// Project canonical memory one-way into an Obsidian vault (Brigade Memory/).
+    #[command(name = "project-vault")]
+    ProjectVault(MemoryProjectVaultArgs),
+    /// Build the derived read-only index of allowlisted operator-vault roots.
+    #[command(name = "vault-index")]
+    VaultIndex(MemoryVaultIndexArgs),
+    /// Search allowlisted operator-vault roots (read-only, untrusted hits).
+    #[command(name = "vault-search")]
+    VaultSearch(MemoryVaultSearchArgs),
+    /// Show one operator-vault note by stable id, alias, or vault-relative path.
+    #[command(name = "vault-show")]
+    VaultShow(MemoryVaultShowArgs),
+    /// Check operator-vault read-path config, roots, and derived index.
+    #[command(name = "vault-doctor")]
+    VaultDoctor(MemoryVaultDoctorArgs),
+    /// Write an additive proposal note into an allowlisted operator-vault inbox.
+    #[command(name = "vault-propose")]
+    VaultPropose(MemoryVaultProposeArgs),
     /// Unported `memory` subcommands (explicit exit 3).
     #[command(external_subcommand)]
     Unported(Vec<OsString>),
@@ -402,6 +425,100 @@ pub struct MemoryRecallArgs {
     pub json: bool,
 }
 
+#[derive(Debug, Args)]
+pub struct MemoryProjectVaultArgs {
+    /// Repo or workspace whose canonical memory to project.
+    #[arg(short = 't', long, default_value = ".")]
+    pub target: PathBuf,
+    /// Existing Obsidian vault directory to project into.
+    #[arg(long)]
+    pub vault: PathBuf,
+    /// Maximum related wikilinks to emit per note.
+    #[arg(long, default_value_t = vault_project::DEFAULT_MAX_RELATED as i64)]
+    pub max_related: i64,
+    /// Print machine-readable JSON.
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct MemoryVaultIndexArgs {
+    /// Repo or workspace with .brigade/vault.toml.
+    #[arg(short = 't', long, default_value = ".")]
+    pub target: PathBuf,
+    /// Print machine-readable JSON.
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct MemoryVaultSearchArgs {
+    /// Search terms (matched against title, tags, path, and body).
+    pub query: String,
+    /// Repo or workspace with .brigade/vault.toml.
+    #[arg(short = 't', long, default_value = ".")]
+    pub target: PathBuf,
+    /// Restrict search to one configured root scope.
+    #[arg(long)]
+    pub scope: Option<String>,
+    /// Maximum hits to return (1-100).
+    #[arg(long, default_value_t = vault_read::DEFAULT_LIMIT as i64)]
+    pub limit: i64,
+    /// Include notes marked archived or under archive/.
+    #[arg(long)]
+    pub include_archived: bool,
+    /// Print machine-readable JSON.
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct MemoryVaultShowArgs {
+    /// Stable note id, alias, or vault-relative path.
+    #[arg(value_name = "NOTE_ID")]
+    pub note_id: String,
+    /// Repo or workspace with .brigade/vault.toml.
+    #[arg(short = 't', long, default_value = ".")]
+    pub target: PathBuf,
+    /// Print machine-readable JSON.
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct MemoryVaultDoctorArgs {
+    /// Repo or workspace with .brigade/vault.toml.
+    #[arg(short = 't', long, default_value = ".")]
+    pub target: PathBuf,
+    /// Print machine-readable JSON.
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct MemoryVaultProposeArgs {
+    /// Proposal note title (used as frontmatter title and filename slug).
+    pub title: String,
+    /// Repo or workspace with .brigade/vault.toml.
+    #[arg(short = 't', long, default_value = ".")]
+    pub target: PathBuf,
+    /// Configured root scope to write the proposal into.
+    #[arg(long)]
+    pub scope: String,
+    /// Proposal markdown body text.
+    #[arg(long)]
+    pub body: Option<String>,
+    /// Read proposal markdown body from a file (or '-' for stdin).
+    #[arg(long)]
+    pub body_file: Option<String>,
+    /// Render the proposal and verify containment without writing to the vault.
+    #[arg(long)]
+    pub dry_run: bool,
+    /// Print machine-readable JSON.
+    #[arg(long)]
+    pub json: bool,
+}
+
 pub fn dispatch(args: &MemoryArgs) -> CommandOutcome {
     match &args.command {
         MemoryCommand::Search(a) => run_search(a),
@@ -414,6 +531,12 @@ pub fn dispatch(args: &MemoryArgs) -> CommandOutcome {
         MemoryCommand::Care(a) => run_care(a),
         MemoryCommand::Compact(a) => run_compact(a),
         MemoryCommand::Anchor(a) => run_anchor(a),
+        MemoryCommand::ProjectVault(a) => run_project_vault(a),
+        MemoryCommand::VaultIndex(a) => run_vault_index(a),
+        MemoryCommand::VaultSearch(a) => run_vault_search(a),
+        MemoryCommand::VaultShow(a) => run_vault_show(a),
+        MemoryCommand::VaultDoctor(a) => run_vault_doctor(a),
+        MemoryCommand::VaultPropose(a) => run_vault_propose(a),
         MemoryCommand::Unported(rest) => not_ported_subcommand("memory", rest),
     }
 }
@@ -1066,4 +1189,200 @@ fn run_anchor(args: &MemoryAnchorArgs) -> CommandOutcome {
     let target = expand_user(&args.target);
     let res = care_anchor::run(&target, args.apply, &args.path, args.limit, args.json);
     outcome_from_parts(res.exit_code, res.stdout, res.stderr)
+}
+
+fn guard_redact_text(text: &str) -> String {
+    if text.is_empty() {
+        return String::new();
+    }
+    let options = ScanOptions {
+        scan_frontmatter: true,
+        scan_code_blocks: true,
+        honor_allow_comments: true,
+    };
+    let Ok(result) = scan_text(text, &Policy::default(), &options) else {
+        return vault_redact::default_redact(text);
+    };
+    let mut spans: Vec<_> = result
+        .findings
+        .iter()
+        .filter(|f| matches!(f.action, "redact" | "block") && f.start < f.end)
+        .collect();
+    if spans.is_empty() {
+        return text.to_string();
+    }
+    spans.sort_by_key(|f| (f.start, std::cmp::Reverse(f.end)));
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0usize;
+    for finding in spans {
+        if finding.start < cursor || finding.end > text.len() {
+            continue;
+        }
+        if !text.is_char_boundary(finding.start) || !text.is_char_boundary(finding.end) {
+            continue;
+        }
+        out.push_str(&text[cursor..finding.start]);
+        out.push_str(&finding.replacement);
+        cursor = finding.end;
+    }
+    out.push_str(&text[cursor..]);
+    out
+}
+
+fn run_project_vault(args: &MemoryProjectVaultArgs) -> CommandOutcome {
+    let target = expand_user(&args.target);
+    let vault = expand_user(&args.vault);
+    let payload =
+        match vault_project::project_payload(&target, &vault, args.max_related, &guard_redact_text)
+        {
+            Ok(p) => p,
+            Err(err) => {
+                return CommandOutcome::err(2, format!("brigade memory project-vault: {err}"));
+            }
+        };
+    let terminal = payload
+        .get("receipt")
+        .and_then(|r| r.get("terminal_state"))
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
+    let exit_code = if matches!(terminal, "committed" | "unchanged") {
+        0
+    } else {
+        1
+    };
+    let stdout = if args.json {
+        json_pretty(&payload)
+    } else {
+        vault_project::format_project_text(&payload)
+    };
+    CommandOutcome {
+        exit_code,
+        stdout: Some(stdout),
+        stderr: None,
+    }
+}
+
+fn run_vault_index(args: &MemoryVaultIndexArgs) -> CommandOutcome {
+    let target = expand_user(&args.target);
+    let payload = match vault_read::build_index(&target) {
+        Ok(p) => p,
+        Err(err) => {
+            return CommandOutcome::err(2, format!("brigade memory vault-index: {err}"));
+        }
+    };
+    if args.json {
+        CommandOutcome::ok(json_pretty(&payload))
+    } else {
+        CommandOutcome::ok(vault_read::format_index_text(&payload))
+    }
+}
+
+fn run_vault_search(args: &MemoryVaultSearchArgs) -> CommandOutcome {
+    let target = expand_user(&args.target);
+    let payload = match vault_read::search_payload(
+        &target,
+        &args.query,
+        args.scope.as_deref(),
+        args.limit,
+        args.include_archived,
+        &guard_redact_text,
+    ) {
+        Ok(p) => p,
+        Err(err) => {
+            return CommandOutcome::err(2, format!("brigade memory vault-search: {err}"));
+        }
+    };
+    if args.json {
+        CommandOutcome::ok(json_pretty(&payload))
+    } else {
+        CommandOutcome::ok(vault_read::format_search_text(&payload))
+    }
+}
+
+fn run_vault_show(args: &MemoryVaultShowArgs) -> CommandOutcome {
+    let target = expand_user(&args.target);
+    let payload = match vault_read::show_payload(&target, &args.note_id, &guard_redact_text) {
+        Ok(p) => p,
+        Err(err) => {
+            return CommandOutcome::err(2, format!("brigade memory vault-show: {err}"));
+        }
+    };
+    if args.json {
+        CommandOutcome::ok(json_pretty(&payload))
+    } else {
+        CommandOutcome::ok(vault_read::format_show_text(&payload))
+    }
+}
+
+fn run_vault_doctor(args: &MemoryVaultDoctorArgs) -> CommandOutcome {
+    let target = expand_user(&args.target);
+    let payload = vault_read::doctor_payload(&target);
+    let valid = payload
+        .get("valid")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    let stdout = if args.json {
+        json_pretty(&payload)
+    } else {
+        vault_read::format_doctor_text(&payload)
+    };
+    CommandOutcome {
+        exit_code: if valid { 0 } else { 1 },
+        stdout: Some(stdout),
+        stderr: None,
+    }
+}
+
+fn run_vault_propose(args: &MemoryVaultProposeArgs) -> CommandOutcome {
+    if args.body.is_some() && args.body_file.is_some() {
+        return CommandOutcome::err(
+            2,
+            "brigade memory vault-propose: pass either --body or --body-file, not both",
+        );
+    }
+    let body = if let Some(ref body_file) = args.body_file {
+        if body_file == "-" {
+            let mut buf = String::new();
+            if let Err(err) = std::io::stdin().read_to_string(&mut buf) {
+                return CommandOutcome::err(
+                    2,
+                    format!("brigade memory vault-propose: unreadable stdin: {err}"),
+                );
+            }
+            buf
+        } else {
+            let path = expand_user(Path::new(body_file));
+            match std::fs::read_to_string(&path) {
+                Ok(text) => text,
+                Err(err) => {
+                    return CommandOutcome::err(
+                        2,
+                        format!("brigade memory vault-propose: unreadable --body-file: {err}"),
+                    );
+                }
+            }
+        }
+    } else {
+        args.body.clone().unwrap_or_default()
+    };
+
+    let target = expand_user(&args.target);
+    let payload = match vault_propose::propose_payload(
+        &target,
+        &args.title,
+        &args.scope,
+        &body,
+        args.dry_run,
+        &guard_redact_text,
+    ) {
+        Ok(p) => p,
+        Err(err) => {
+            return CommandOutcome::err(2, format!("brigade memory vault-propose: {err}"));
+        }
+    };
+    if args.json {
+        CommandOutcome::ok(json_pretty(&payload))
+    } else {
+        CommandOutcome::ok(vault_propose::format_propose_text(&payload))
+    }
 }

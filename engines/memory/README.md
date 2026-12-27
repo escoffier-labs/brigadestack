@@ -27,6 +27,8 @@ Python CLI is unchanged.
 | `memory care` (`init`, `scan`, `status`, `doctor`, `backfill`, `plan-fixes`, `closeout`, `tend`) | `care::{init,scan,status,backfill,plan_fixes,closeout,tend}` | `memory_cmd.py`, `memory_care_{dates,frontmatter,plan,fixes,backfill,closeout,status,tend}.py` |
 | `memory compact` | `care::compact::run` | `memory_doctor/{compact,safety,git}.py` |
 | `memory anchor` | `care::anchor::run`, `care::anchor::anchor_text` | `memory_anchor_cmd.py`, `memory_proposal_v2_ops.anchor_text` |
+| `memory project-vault` | `vault::project::project_payload`, `vault::project::format_project_text`, `vault::project::status_payload` | `obsidian_vault.py`, `projection_kernel.py` |
+| `memory vault-index`, `vault-search`, `vault-show`, `vault-doctor`, `vault-propose` | `vault::config`, `vault::fs`, `vault::kernel`, `vault::read::{build_index,search_payload,show_payload,doctor_payload}`, `vault::propose::propose_payload` | `memory_vault.py` |
 | `handoff doctor`, `issues` | `handoff::inspect`, `handoff::doctor_checks`, `handoff::collect_issues`, `handoff::issues_payload` | `handoff_cmd/{models,sources,inspect_ops,issue_ops}.py` |
 | Citation repair | `citations::load_manifest`, `citations::repair`, `citations::python_declarations` | `memory_citations.py` |
 | Anchor stripping | `strip_anchors`, `is_anchor_id` | `memory_claim_blocks.py` |
@@ -60,6 +62,11 @@ prints text, `to_text()`. Errors are `Error::Invalid` (exit 2 in Python),
 | `.brigade/handoff-sources.json` | JSON | read |
 | `.brigade/handoffs/ingest-runs/*.json` | JSON | read |
 | `.brigade/handoffs/archive.jsonl` | JSONL | read |
+| `.brigade/vault.toml` | TOML (`schema_version = 1`) | read |
+| `.brigade/vault-index/index.json` | JSON (mode 0600 in 0700 dir) | read, write |
+| `.brigade/vault-propose/*.md` | Markdown staging (mode 0600 in 0700 dir) | create, remove |
+| `.brigade/memory-vault/<hash>.json` | JSON projection ledger (mode 0600) | read, write |
+| `.brigade/projection/operations/<id>/*` | Transaction journal, before-images, receipt | create, read, write |
 
 Local search keeps no index: like Python, it rebuilds BM25 in memory on each
 call. Nothing here uses SQLite.
