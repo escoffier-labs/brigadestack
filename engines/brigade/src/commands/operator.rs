@@ -637,28 +637,49 @@ fn content_guard_hook_status(target: &Path) -> Value {
 }
 
 fn security_health_summary(target: &Path) -> Value {
-    let evidence_path = target.join(".brigade/security/latest.json");
-    if evidence_path.is_file() {
-        json!({
-            "issue_count": 0,
-            "top_issue": Value::Null,
-            "evidence": {
-                "path": evidence_path.to_string_lossy(),
-                "exists": true,
-            },
-        })
+    let evidence_dir = target.join(".brigade/security/latest");
+    let json_path = evidence_dir.join("security-report.json");
+    let markdown_path = evidence_dir.join("security-report.md");
+    let reason: Option<&str> = if !evidence_dir.is_dir() {
+        Some("missing")
+    } else if !json_path.is_file() || !markdown_path.is_file() {
+        Some("missing security report bundle files")
     } else {
+        match fs::read_to_string(&json_path)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        {
+            Some(Value::Object(map))
+                if map.get("findings").is_some_and(Value::is_array) =>
+            {
+                None
+            }
+            _ => Some("security-report.json is invalid"),
+        }
+    };
+
+    if let Some(detail) = reason {
         let top = json!({
             "status": "warn",
             "name": "security_evidence",
-            "detail": "missing",
+            "detail": detail,
         });
         json!({
             "issue_count": 1,
             "top_issue": top,
             "evidence": {
-                "path": evidence_path.to_string_lossy(),
-                "exists": false,
+                "path": evidence_dir.to_string_lossy(),
+                "ready": false,
+                "reason": detail,
+            },
+        })
+    } else {
+        json!({
+            "issue_count": 0,
+            "top_issue": Value::Null,
+            "evidence": {
+                "path": evidence_dir.to_string_lossy(),
+                "ready": true,
             },
         })
     }
