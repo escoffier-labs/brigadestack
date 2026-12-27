@@ -272,6 +272,32 @@ fn outcome_list_and_status() {
     };
     append_records(&ws, &[rec1, rec2]).unwrap();
 
+    for (limit, expected) in [
+        ("0", &[][..]),
+        ("1", &["art-beta"][..]),
+        ("3", &["art-alpha", "art-beta"][..]),
+    ] {
+        let output = brigade(&[
+            "outcome", "list", "--target", target, "--limit", limit, "--json",
+        ]);
+        assert!(output.status.success(), "{}", stderr(&output));
+        let list: Value = serde_json::from_str(&stdout(&output)).unwrap();
+        assert_eq!(list["total_count"], 2);
+        assert_eq!(list["count"], expected.len());
+        let records = list["records"].as_array().unwrap();
+        assert_eq!(records.len(), expected.len());
+        for (record, id) in records.iter().zip(expected) {
+            assert_eq!(record["artifact_id"], *id);
+        }
+    }
+
+    let limited = brigade(&["outcome", "list", "--target", target, "--limit", "1"]);
+    assert!(limited.status.success(), "{}", stderr(&limited));
+    let text = stdout(&limited);
+    assert!(text.lines().any(|line| line == "count: 1 (total: 2)"));
+    assert_eq!(text.matches("art-beta").count(), 1);
+    assert!(!text.contains("art-alpha"));
+
     // `outcome list` with filter and `--json`
     let list_all = brigade(&["outcome", "list", "--target", target, "--json"]);
     assert!(list_all.status.success(), "{}", stderr(&list_all));

@@ -3361,9 +3361,9 @@ pub(crate) fn blood_plan_fail_closed_reason(
     let critical_gaps: Vec<&str> = gaps
         .iter()
         .filter(|gap| {
-            !gap.starts_with("blood_test_file_without_parsed_tests:")
-                && !(gap.as_str() == "no_code_graph_affected_for_blood_source_changes"
-                    && all_discovered_selected)
+            !(gap.starts_with("blood_test_file_without_parsed_tests:")
+                || (gap.as_str() == "no_code_graph_affected_for_blood_source_changes"
+                    && all_discovered_selected))
         })
         .map(String::as_str)
         .collect();
