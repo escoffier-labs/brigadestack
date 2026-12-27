@@ -1318,7 +1318,7 @@ pub fn fuse(
         .into_iter()
         .take(limit)
         .map(|mut entry| {
-            let rounded = (entry.rrf * 1_000_000.0).round_ties_even() / 1_000_000.0;
+            let rounded = round_py_6(entry.rrf);
             entry
                 .data
                 .insert("source".to_string(), Value::String(entry.source));
@@ -1329,6 +1329,12 @@ pub fn fuse(
             entry.data
         })
         .collect()
+}
+
+/// Match Python's `round(value, 6)` decimal round-half-to-even without
+/// binary64 pre-scaling drift (e.g. `1/80 + 1/128` -> `0.020313`).
+fn round_py_6(value: f64) -> f64 {
+    format!("{value:.6}").parse::<f64>().unwrap_or(value)
 }
 
 /// Merge per-scope hub replies (`memory_hub_search._merge_scope_replies`).

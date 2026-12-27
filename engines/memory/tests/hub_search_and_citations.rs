@@ -683,3 +683,46 @@ fn hub_search_rejects_symlinked_replica_directory_and_private_files() {
         "got: {err:?}"
     );
 }
+
+#[test]
+fn fuse_rounds_midpoint_scores_like_python() {
+    use brigade_memory::hub_search::fuse;
+    use serde_json::Map;
+
+    let make_item = |id: &str| -> Map<String, serde_json::Value> {
+        let mut m = Map::new();
+        m.insert("card_id".into(), json!(id));
+        m.insert("title".into(), json!(id));
+        m
+    };
+
+    // Card ranked 20th remotely and 68th locally has exact binary64 RRF
+    // 1/80 + 1/128 = 0.02031250000000000069..., which Python round(x, 6)
+    // rounds to 0.020313 (not 0.020312 from pre-scaled round_ties_even).
+    let mut hub_hits: Vec<Map<String, serde_json::Value>> =
+        (1..20).map(|i| make_item(&format!("h-{i}"))).collect();
+    let mut target_hub = make_item("shared-card");
+    target_hub.insert("scope".into(), json!("repo:a/b"));
+    target_hub.insert("content_hash".into(), json!("hash-shared"));
+    hub_hits.push(target_hub);
+
+    let mut local_hits: Vec<Map<String, serde_json::Value>> =
+        (1..68).map(|i| make_item(&format!("l-{i}"))).collect();
+    let mut target_local = Map::new();
+    target_local.insert("id".into(), json!("shared-card"));
+    target_local.insert("card_id".into(), json!("shared-card"));
+    target_local.insert("content_hash".into(), json!("hash-shared"));
+    target_local.insert("title".into(), json!("shared-card"));
+    local_hits.push(target_local);
+
+    let mut by_source = std::collections::BTreeMap::new();
+    by_source.insert("hub", hub_hits);
+    by_source.insert("local", local_hits);
+
+    let fused = fuse(&by_source, 100, Some("repo:a/b"));
+    let shared = fused
+        .iter()
+        .find(|m| m.get("card_id").and_then(|v| v.as_str()) == Some("shared-card"))
+        .expect("shared card present");
+    assert_eq!(shared.get("score").and_then(|v| v.as_f64()), Some(0.020313));
+}
