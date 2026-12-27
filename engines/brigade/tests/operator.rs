@@ -1007,38 +1007,214 @@ fn operator_doctor_unignored_config_suppressed_security_hooks_and_suffixed_secre
     assert!(scoped_stdout.contains("blocking_surfaces:"));
 
     // Suffixed password key is rejected in surfaces review --reason, while short benign label passes.
-    let cap = run_brigade(
-        home.path(),
-        &["operator", "surfaces", "capture", "--target", t, "--json"],
-        &[],
-    );
-    assert_eq!(cap.status.code(), Some(0));
-    let latest: Value = serde_json::from_str(
-        &fs::read_to_string(target.path().join(".brigade/operator/surfaces/latest.json")).unwrap(),
-    )
-    .unwrap();
-    let fp = latest["records"]
-        .as_array()
-        .and_then(|a| a.first())
-        .and_then(|r| r["source_fingerprint"].as_str())
-        .unwrap_or("fp-test-0001")
-        .to_string();
-    let bad_reason = run_brigade(
-        home.path(),
-        &[
-            "operator",
-            "surfaces",
-            "review",
-            "--target",
-            t,
-            "--fingerprint",
-            &fp,
-            "--disposition",
-            "keep-external",
-            "--reason",
-            "db_password_old: mysecret123",
-        ],
-        &[],
-    );
-    assert_eq!(bad_reason.status.code(), Some(2));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let cron_bin = TempDir::new().unwrap();
+        let mock_cron = cron_bin.path().join("crontab");
+        fs::write(&mock_cron, "#!/bin/sh\necho '0 * * * * /bin/true'\n").unwrap();
+        fs::set_permissions(&mock_cron, fs::Permissions::from_mode(0o755)).unwrap();
+        let cap = run_brigade(
+            home.path(),
+            &["operator", "surfaces", "capture", "--target", t, "--json"],
+            &[("PATH", cron_bin.path().to_str().unwrap())],
+        );
+        assert_eq!(cap.status.code(), Some(0));
+        let bad_reason = run_brigade(
+            home.path(),
+            &[
+                "operator",
+                "surfaces",
+                "review",
+                "--target",
+                t,
+                "--surface",
+                "shell_crontab",
+                "--status",
+                "external-ok",
+                "--all",
+                "--reason",
+                "db_password_old: mysecret123",
+            ],
+            &[],
+        );
+        assert_eq!(bad_reason.status.code(), Some(2));
+        assert!(
+            stderr(&bad_reason).contains("secret"),
+            "expected secret rejection, got stderr={}",
+            stderr(&bad_reason)
+        );
+
+        let benign_reason = run_brigade(
+            home.path(),
+            &[
+                "operator",
+                "surfaces",
+                "review",
+                "--target",
+                t,
+                "--surface",
+                "shell_crontab",
+                "--status",
+                "external-ok",
+                "--all",
+                "--reason",
+                "token: rotated",
+            ],
+            &[],
+        );
+        assert_eq!(
+            benign_reason.status.code(),
+            Some(0),
+            "stderr={}",
+            stderr(&benign_reason)
+        );
+    }
+
+    // Tilde-expanded core.hooksPath, local missing hook suggestions, and linked worktree git-dir.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let sys_path = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".to_string());
+
+        // 1. Tilde-expanded core.hooksPath under temp HOME.
+        let tilde_hooks = home.path().join("my-hooks");
+        fs::create_dir_all(&tilde_hooks).unwrap();
+        let pre_push = tilde_hooks.join("pre-push");
+        fs::write(&pre_push, "#!/bin/sh\n# brigade scrub\nexit 0\n").unwrap();
+        fs::set_permissions(&pre_push, fs::Permissions::from_mode(0o755)).unwrap();
+        let set_local = Command::new("git")
+            .args(["config", "--local", "core.hooksPath", "~/my-hooks"])
+            .current_dir(target.path())
+            .status()
+            .unwrap();
+        assert!(set_local.success());
+        let tilde_out = run_brigade(
+            home.path(),
+            &[
+                "operator",
+                "status",
+                "--target",
+                t,
+                "--profile",
+                "internal-dogfood",
+                "--json",
+            ],
+            &[("PATH", sys_path.as_str())],
+        );
+        let tilde_json: Value = serde_json::from_str(&stdout(&tilde_out)).unwrap();
+        assert_eq!(tilde_json["content_guard"]["pre_push_hook_enabled"], true);
+        assert_eq!(
+            tilde_json["content_guard"]["pre_push_hook_mode"],
+            "configured-hooks-path"
+        );
+
+        // 2. Local core.hooksPath pointing to missing hook still populates suggested_commands.
+        let set_missing = Command::new("git")
+            .args(["config", "--local", "core.hooksPath", "missing-hooks"])
+            .current_dir(target.path())
+            .status()
+            .unwrap();
+        assert!(set_missing.success());
+        let missing_out = run_brigade(
+            home.path(),
+            &[
+                "operator",
+                "status",
+                "--target",
+                t,
+                "--profile",
+                "internal-dogfood",
+                "--json",
+            ],
+            &[("PATH", sys_path.as_str())],
+        );
+        let missing_json: Value = serde_json::from_str(&stdout(&missing_out)).unwrap();
+        assert_eq!(
+            missing_json["content_guard"]["pre_push_hook_enabled"],
+            false
+        );
+        assert_eq!(
+            missing_json["content_guard"]["suggested_commands"][0],
+            "brigade init --target . --depth repo"
+        );
+
+        // 3. Linked git worktree resolves hooks via `git rev-parse --git-dir`.
+        let unset = Command::new("git")
+            .args(["config", "--local", "--unset", "core.hooksPath"])
+            .current_dir(target.path())
+            .status()
+            .unwrap();
+        assert!(unset.success());
+        fs::write(target.path().join("README.md"), "hi\n").unwrap();
+        assert!(
+            Command::new("git")
+                .args(["add", "README.md"])
+                .current_dir(target.path())
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            Command::new("git")
+                .args([
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@example.com",
+                    "commit",
+                    "-q",
+                    "-m",
+                    "init",
+                ])
+                .current_dir(target.path())
+                .status()
+                .unwrap()
+                .success()
+        );
+        let wt_parent = TempDir::new().unwrap();
+        let wt_dir = wt_parent.path().join("wt");
+        assert!(
+            Command::new("git")
+                .args(["worktree", "add", "-q", wt_dir.to_str().unwrap(), "HEAD"])
+                .current_dir(target.path())
+                .status()
+                .unwrap()
+                .success()
+        );
+        let wt_git_dir_out = Command::new("git")
+            .args(["-C", wt_dir.to_str().unwrap(), "rev-parse", "--git-dir"])
+            .output()
+            .unwrap();
+        let wt_git_dir = Path::new(
+            String::from_utf8_lossy(&wt_git_dir_out.stdout)
+                .trim()
+                .to_string()
+                .as_str(),
+        )
+        .to_path_buf();
+        let wt_hook_dir = wt_git_dir.join("hooks");
+        fs::create_dir_all(&wt_hook_dir).unwrap();
+        let wt_hook = wt_hook_dir.join("pre-push");
+        fs::write(&wt_hook, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&wt_hook, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let wt_out = run_brigade(
+            home.path(),
+            &[
+                "operator",
+                "status",
+                "--target",
+                wt_dir.to_str().unwrap(),
+                "--profile",
+                "internal-dogfood",
+                "--json",
+            ],
+            &[("PATH", sys_path.as_str())],
+        );
+        let wt_json: Value = serde_json::from_str(&stdout(&wt_out)).unwrap();
+        assert_eq!(wt_json["content_guard"]["git_pre_push_hook_exists"], true);
+        assert_eq!(wt_json["content_guard"]["pre_push_hook_enabled"], true);
+        assert_eq!(wt_json["content_guard"]["pre_push_hook_mode"], "git-hooks");
+    }
 }

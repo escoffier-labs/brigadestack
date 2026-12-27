@@ -613,19 +613,44 @@ fn hook_runs_content_guard(path: &Path) -> bool {
         || text.contains("brigade scrub")
 }
 
+fn resolve_git_dir(target: &Path) -> Option<PathBuf> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(target)
+        .args(["rev-parse", "--git-dir"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+        .ok()
+        .filter(|o| o.status.success())?;
+    let raw = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if raw.is_empty() {
+        return None;
+    }
+    let path = PathBuf::from(raw);
+    Some(if path.is_absolute() {
+        path
+    } else {
+        target.join(path)
+    })
+}
+
 fn content_guard_hook_status(target: &Path) -> Value {
     let hooks_path = git_config_get(target, "core.hooksPath", false);
     let local_hooks_path = git_config_get(target, "core.hooksPath", true);
     let repo_hook = target.join("hooks/pre-push");
     let configured_hook_path = hooks_path.as_deref().map(|p| {
-        let candidate = Path::new(p);
+        let candidate = expand_user(Path::new(p));
         if candidate.is_absolute() {
             candidate.join("pre-push")
         } else {
             target.join(candidate).join("pre-push")
         }
     });
-    let git_hook_path = target.join(".git/hooks/pre-push");
+    let git_hook_path = resolve_git_dir(target)
+        .unwrap_or_else(|| target.join(".git"))
+        .join("hooks/pre-push");
     let active_hook_path = configured_hook_path
         .as_deref()
         .unwrap_or(git_hook_path.as_path());
@@ -667,12 +692,10 @@ fn content_guard_hook_status(target: &Path) -> Value {
             "name": "content_guard_hook_not_enabled",
             "detail": "no executable pre-push hook found in the active Git hooks path",
         }));
-        if local_hooks_path.is_none() {
-            if repo_hook.is_file() {
-                suggested_commands.push("git config core.hooksPath hooks".to_string());
-            } else {
-                suggested_commands.push("brigade init --target . --depth repo".to_string());
-            }
+        if repo_hook.is_file() {
+            suggested_commands.push("git config core.hooksPath hooks".to_string());
+        } else {
+            suggested_commands.push("brigade init --target . --depth repo".to_string());
         }
     }
     json!({

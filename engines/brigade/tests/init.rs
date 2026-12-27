@@ -539,7 +539,7 @@ fn init_profile_no_wire_no_gitignore_git_exclude_and_antigravity_warning() {
 }
 
 #[test]
-fn init_hooks_cursor_mode_0644_symlinked_reflect_policy_and_identical_wired_json() {
+fn init_hooks_cursor_mode_0644_and_identical_wired_json_not_rewritten() {
     let home = TempDir::new().unwrap();
     let target = TempDir::new().unwrap();
     let t = target.path().to_str().unwrap();
@@ -569,7 +569,7 @@ fn init_hooks_cursor_mode_0644_symlinked_reflect_policy_and_identical_wired_json
         assert_eq!(mode, 0o644, "expected .cursor/hooks.json mode 0644");
     }
 
-    // 2. Identical SKILL.md on re-init must not rewrite existing wired.json record.
+    // 2. Identical SKILL.md on re-init (and --no-wire) must not rewrite wired.json at all.
     let wired_path = target.path().join(".brigade/skills/wired.json");
     let mut wired: Value = serde_json::from_str(&fs::read_to_string(&wired_path).unwrap()).unwrap();
     let first_key = wired["skills"]
@@ -580,7 +580,9 @@ fn init_hooks_cursor_mode_0644_symlinked_reflect_policy_and_identical_wired_json
         .unwrap()
         .clone();
     wired["skills"][&first_key]["brigade_version"] = Value::String("0.0.1-preserved".to_string());
-    fs::write(&wired_path, serde_json::to_string_pretty(&wired).unwrap()).unwrap();
+    wired["custom_extra"] = Value::Bool(true);
+    let custom_raw = serde_json::to_string(&wired).unwrap();
+    fs::write(&wired_path, &custom_raw).unwrap();
 
     let out2 = run_brigade(
         home.path(),
@@ -596,10 +598,30 @@ fn init_hooks_cursor_mode_0644_symlinked_reflect_policy_and_identical_wired_json
         ],
     );
     assert_eq!(out2.status.code(), Some(0), "stderr={}", stderr(&out2));
-    let wired_after: Value =
-        serde_json::from_str(&fs::read_to_string(&wired_path).unwrap()).unwrap();
     assert_eq!(
-        wired_after["skills"][&first_key]["brigade_version"],
-        "0.0.1-preserved"
+        fs::read_to_string(&wired_path).unwrap(),
+        custom_raw,
+        "wired.json must not be rewritten when all SKILL.md files are identical"
+    );
+
+    let out3 = run_brigade(
+        home.path(),
+        &[
+            "init",
+            "--target",
+            t,
+            "--depth",
+            "repo",
+            "--harnesses",
+            "claude,cursor",
+            "--no-wire",
+            "--no-care",
+        ],
+    );
+    assert_eq!(out3.status.code(), Some(0), "stderr={}", stderr(&out3));
+    assert_eq!(
+        fs::read_to_string(&wired_path).unwrap(),
+        custom_raw,
+        "wired.json must not be rewritten on --no-wire"
     );
 }

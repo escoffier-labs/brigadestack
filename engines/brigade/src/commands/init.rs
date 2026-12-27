@@ -1630,9 +1630,10 @@ fn install_selection(
     };
 
     let mut wired_skills: Vec<(String, String)> = Vec::new();
+    let mut wired_changed = false;
     for (rel_dst, rendered) in deferred_skills {
         let (harness, skill_id) = infer_harness_and_skill_id(&rel_dst);
-        let _ = wire_skill_file(
+        let status = wire_skill_file(
             target,
             &rel_dst,
             &harness,
@@ -1641,6 +1642,9 @@ fn install_selection(
             &mut wired_records,
             stderr,
         );
+        if status == WireOutcome::Written {
+            wired_changed = true;
+        }
     }
 
     if !args.no_wire {
@@ -1673,6 +1677,9 @@ fn install_selection(
                     &mut wired_records,
                     stderr,
                 );
+                if status == WireOutcome::Written {
+                    wired_changed = true;
+                }
                 if !matches!(status, WireOutcome::Symlinked | WireOutcome::Blocked) {
                     wired_skills.push((harness.clone(), skill_id.to_string()));
                 }
@@ -1680,7 +1687,7 @@ fn install_selection(
         }
     }
 
-    if !wired_records.is_empty() {
+    if wired_changed {
         let wired_rel = Path::new(".brigade/skills/wired.json");
         if !has_symlink_component(target, wired_rel) {
             let wired_payload = json!({
