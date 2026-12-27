@@ -753,28 +753,49 @@ fn kernel_create_leaf_symlink_recovery_required_and_receipt_redaction() {
     use brigade_memory::vault::kernel::{self, MutationKind, MutationSpec, Receipt};
     use std::collections::BTreeMap;
 
-    // 1. Receipt::to_json must redact trailing `Authorization:` values without breaking JSON or falling back unredacted.
+    // 1. Receipt::to_json must redact trailing `Authorization:` values (including Bearer/Basic schemes)
+    // without breaking JSON or falling back unredacted.
     let fake_secret = format!("{}{}", "secret-tok-", "9988776655");
+    let fake_bearer = format!("{}{}", "bearer-tok-", "1122334455");
+    let fake_basic = format!("{}{}", "basic-cred-", "5566778899");
     let receipt = Receipt {
         schema_version: 1,
         operation_id: "op-redact".to_string(),
         projector: "test".to_string(),
         source_digest: "abc".to_string(),
-        destinations: vec![serde_json::json!({
-            "display_path": format!("Authorization: {fake_secret}"),
-            "mutation": "create",
-        })],
+        destinations: vec![
+            serde_json::json!({
+                "display_path": format!("Authorization: {fake_secret}"),
+                "mutation": "create",
+            }),
+            serde_json::json!({
+                "display_path": format!("Authorization: Bearer {fake_bearer}"),
+                "mutation": "create",
+            }),
+            serde_json::json!({
+                "display_path": format!("Authorization: Basic {fake_basic}"),
+                "mutation": "create",
+            }),
+        ],
         validator_results: vec![],
         mutation_counts: BTreeMap::new(),
         terminal_state: "committed".to_string(),
         recovery_command: None,
     };
     let rendered = receipt.to_json();
-    let display = rendered["destinations"][0]["display_path"]
-        .as_str()
-        .unwrap();
-    assert!(!display.contains(&fake_secret), "secret leaked: {display}");
-    assert!(display.contains("[redacted]"), "missing marker: {display}");
+    for (idx, leaked) in [(0, &fake_secret), (1, &fake_bearer), (2, &fake_basic)] {
+        let display = rendered["destinations"][idx]["display_path"]
+            .as_str()
+            .unwrap();
+        assert!(
+            !display.contains(leaked.as_str()),
+            "secret leaked at idx {idx}: {display}"
+        );
+        assert!(
+            display.contains("[redacted]"),
+            "missing marker at idx {idx}: {display}"
+        );
+    }
 
     #[cfg(unix)]
     {

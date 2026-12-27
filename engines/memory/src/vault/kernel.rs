@@ -22,8 +22,10 @@ pub const RECEIPT_SCHEMA: &str = "brigade.projection.receipt.v1";
 const UNFINISHED_STATUSES: &[&str] = &["prepared", "committing", "restoring", "recovery-required"];
 
 static HOME_TOKEN_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)(Authorization\s*:\s*[^\s]+)|(\bBearer\s+[A-Za-z0-9._\-+=/]+)")
-        .expect("static regex")
+    Regex::new(
+        r"(?i)(Authorization\s*:\s*(?:(?:Bearer|Basic|Token)\s+)?[^\s]+)|(\bBearer\s+[A-Za-z0-9._\-+=/]+)",
+    )
+    .expect("static regex")
 });
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -217,7 +219,7 @@ pub fn build_plan(
     let mut normalized = Vec::with_capacity(physical.len());
     for (spec, dest) in physical {
         if let Some(ref root) = spec.containment_root {
-            if !vfs::is_within(&dest, root) {
+            if !is_within_canonical_root(&dest, root) {
                 return Err(ProjectionError::new(
                     "destination escapes vault containment",
                 ));
@@ -251,7 +253,7 @@ pub fn execute(plan: &Plan, target: &Path) -> Result<Receipt, ProjectionError> {
     for spec in &plan.mutations {
         reject_parent_symlink(&spec.destination)?;
         if let Some(ref root) = spec.containment_root {
-            if !vfs::is_within(&spec.destination, root) {
+            if !is_within_canonical_root(&spec.destination, root) {
                 return Err(ProjectionError::new(
                     "destination escapes vault containment",
                 ));
@@ -369,7 +371,7 @@ fn prepare_and_commit(
 fn apply_one(spec: &MutationSpec) -> Result<(), ProjectionError> {
     reject_parent_symlink(&spec.destination)?;
     if let Some(ref root) = spec.containment_root {
-        if !vfs::is_within(&spec.destination, root) {
+        if !is_within_canonical_root(&spec.destination, root) {
             return Err(ProjectionError::new(
                 "destination escapes vault containment",
             ));
@@ -858,6 +860,10 @@ fn is_parent_child(a: &Path, b: &Path) -> bool {
     a != b && (a.starts_with(b) || b.starts_with(a))
 }
 
+fn is_within_canonical_root(path: &Path, canonical_root: &Path) -> bool {
+    fsio::resolve(path).starts_with(canonical_root)
+}
+
 fn redact_kernel_text(text: &str) -> String {
     let mut out = HOME_TOKEN_RE.replace_all(text, "[redacted]").into_owned();
     if let Some(home_os) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
@@ -877,4 +883,91 @@ fn redact_kernel_text(text: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn restore_after_failure_transitions_to_recovery_required_and_preserves_before_images() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let target = tmp.path().join("target");
+        let work_dir = target.join("notes");
+        fs::create_dir_all(&work_dir).unwrap();
+        let a_path = work_dir.join("a.md");
+        fs::write(&a_path, b"before-bytes\n").unwrap();
+
+        let op_id = "op-recovery-req-real";
+        let plan = build_plan(
+            op_id.to_string(),
+            "test".to_string(),
+            "src".to_string(),
+            vec![MutationSpec {
+                destination: a_path.clone(),
+                display_path: "notes/a.md".to_string(),
+                mutation: MutationKind::Replace,
+                expected_before: content_digest(Some(b"before-bytes\n")),
+                desired_after: content_digest(Some(b"after-bytes\n")),
+                staged_bytes: Some(b"after-bytes\n".to_vec()),
+                mode: Some(0o600),
+                propagate_error: false,
+                containment_root: None,
+            }],
+            &target,
+        )
+        .unwrap();
+
+        let op_dir = operation_dir(&target, op_id).unwrap();
+        let before_dir = op_dir.join("before");
+        fs::create_dir_all(&before_dir).unwrap();
+        capture_before(&before_dir, 0, &plan.mutations[0]).unwrap();
+        apply_one(&plan.mutations[0]).unwrap();
+
+        // Force restore_one to fail by making the destination's parent directory read-only
+        // (or removing before/0.bin on non-Unix).
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&work_dir, fs::Permissions::from_mode(0o500)).unwrap();
+        }
+        #[cfg(not(unix))]
+        {
+            fs::remove_file(before_dir.join("0.bin")).unwrap();
+        }
+
+        let mut journal = json!({
+            "schema": JOURNAL_SCHEMA,
+            "schema_version": SCHEMA_VERSION,
+            "operation_id": op_id,
+            "projector": "test",
+            "status": "committing",
+            "committed_indices": [0],
+            "destinations": [{"destination": posix_path(&a_path), "mutation": "replace"}],
+        });
+        let receipt =
+            restore_after_failure(&plan, &op_dir, &plan.mutations, &[0], &mut journal).unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&work_dir, fs::Permissions::from_mode(0o700));
+        }
+
+        assert_eq!(receipt.terminal_state, "recovery-required");
+        assert_eq!(
+            receipt.recovery_command.as_deref(),
+            Some("brigade projection recover op-recovery-req-real")
+        );
+        let saved_journal: Value =
+            serde_json::from_str(&fs::read_to_string(op_dir.join("journal.json")).unwrap())
+                .unwrap();
+        assert_eq!(saved_journal["status"], "recovery-required");
+        assert!(before_dir.join("0.meta.json").is_file());
+        #[cfg(unix)]
+        assert_eq!(
+            fs::read(before_dir.join("0.bin")).unwrap(),
+            b"before-bytes\n"
+        );
+    }
 }
