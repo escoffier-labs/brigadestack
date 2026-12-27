@@ -176,6 +176,7 @@ pub fn project_payload(
             staged_bytes: Some(content.clone()),
             mode: Some(0o644),
             propagate_error: false,
+            containment_root: None,
         });
         actual_files.insert(relative, desired_digest);
     }
@@ -202,6 +203,7 @@ pub fn project_payload(
             staged_bytes: None,
             mode: None,
             propagate_error: false,
+            containment_root: None,
         });
         actual_files.remove(relative);
     }
@@ -270,6 +272,7 @@ pub fn project_payload(
         staged_bytes: Some(receipt_bytes),
         mode: Some(0o600),
         propagate_error: false,
+        containment_root: None,
     });
 
     let plan = match kernel::build_plan(

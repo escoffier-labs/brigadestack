@@ -53,6 +53,7 @@ pub struct MutationSpec {
     pub staged_bytes: Option<Vec<u8>>,
     pub mode: Option<u32>,
     pub propagate_error: bool,
+    pub containment_root: Option<PathBuf>,
 }
 
 #[derive(Clone, Debug)]
@@ -257,16 +258,23 @@ pub fn execute(plan: &Plan, target: &Path) -> Result<Receipt, ProjectionError> {
         .map_err(|e| ProjectionError::new(format!("could not create operation dir: {e}")))?;
     let _ = vfs::set_mode(&op_dir, 0o700);
 
-    match prepare_and_commit(plan, &op_dir) {
+    let mut committed_any = false;
+    match prepare_and_commit(plan, &op_dir, &mut committed_any) {
         Ok(receipt) => Ok(receipt),
         Err(err) => {
-            let _ = fs::remove_dir_all(&op_dir);
+            if !committed_any {
+                let _ = fs::remove_dir_all(&op_dir);
+            }
             Err(err)
         }
     }
 }
 
-fn prepare_and_commit(plan: &Plan, op_dir: &Path) -> Result<Receipt, ProjectionError> {
+fn prepare_and_commit(
+    plan: &Plan,
+    op_dir: &Path,
+    committed_any: &mut bool,
+) -> Result<Receipt, ProjectionError> {
     let before_dir = op_dir.join("before");
     let staged_dir = op_dir.join("staged");
     fs::create_dir_all(&before_dir)
@@ -293,6 +301,7 @@ fn prepare_and_commit(plan: &Plan, op_dir: &Path) -> Result<Receipt, ProjectionE
     for (index, spec) in ordered.iter().enumerate() {
         match apply_one(spec) {
             Ok(()) => {
+                *committed_any = true;
                 committed.push(index);
                 set_journal_status(&mut journal, "committing", &committed);
                 if let Err(e) = write_journal(op_dir, &journal) {
@@ -317,7 +326,16 @@ fn prepare_and_commit(plan: &Plan, op_dir: &Path) -> Result<Receipt, ProjectionE
 
     let receipt = build_receipt(plan, "committed");
     set_journal_status(&mut journal, "committed", &committed);
-    persist_receipt(op_dir, &receipt, &journal, false)?;
+    if let Err(err) = persist_receipt(op_dir, &receipt, &journal, false) {
+        let rollback_receipt =
+            restore_after_failure(plan, op_dir, &ordered, &committed, &mut journal)?;
+        if rollback_receipt.terminal_state == "restored"
+            && ordered.iter().any(|s| s.propagate_error)
+        {
+            return Err(err);
+        }
+        return Ok(rollback_receipt);
+    }
     Ok(receipt)
 }
 
@@ -328,8 +346,18 @@ fn apply_one(spec: &MutationSpec) -> Result<(), ProjectionError> {
     }
     reject_parent_symlink(&spec.destination)?;
     reject_symlink_and_type(&spec.destination, spec.mutation)?;
+    if let Some(ref root) = spec.containment_root {
+        if !vfs::is_within(&spec.destination, root) {
+            return Err(ProjectionError::new(
+                "destination escapes vault containment",
+            ));
+        }
+    }
     match spec.mutation {
         MutationKind::Remove => {
+            if live_digest(&spec.destination)? != spec.expected_before {
+                return Err(ProjectionError::new("destination drift before remove"));
+            }
             fs::remove_file(&spec.destination)
                 .map_err(|e| ProjectionError::new(format!("remove failed: {e}")))?;
         }
@@ -340,11 +368,27 @@ fn apply_one(spec: &MutationSpec) -> Result<(), ProjectionError> {
             }
             vfs::create_new_nofollow(&spec.destination, bytes, spec.mode.unwrap_or(0o644))
                 .map_err(|e| ProjectionError::new(format!("create failed: {e}")))?;
+            if let Some(ref root) = spec.containment_root {
+                let opened = vfs::open_file_nofollow(&spec.destination).map_err(|e| {
+                    let _ = fs::remove_file(&spec.destination);
+                    ProjectionError::new(format!("create verification failed: {e}"))
+                })?;
+                if let Err(e) = vfs::verify_open_file_within(&opened, &spec.destination, root) {
+                    drop(opened);
+                    let _ = fs::remove_file(&spec.destination);
+                    return Err(ProjectionError::new(format!(
+                        "destination escaped vault containment: {e}"
+                    )));
+                }
+            }
         }
         MutationKind::Replace => {
             let bytes = spec.staged_bytes.as_deref().unwrap_or(&[]);
             if let Some(parent) = spec.destination.parent() {
                 create_dirs_nofollow(parent)?;
+            }
+            if live_digest(&spec.destination)? != spec.expected_before {
+                return Err(ProjectionError::new("destination drift before replace"));
             }
             write_bytes_atomic(&spec.destination, bytes, spec.mode)
                 .map_err(|e| ProjectionError::new(format!("replace failed: {e}")))?;

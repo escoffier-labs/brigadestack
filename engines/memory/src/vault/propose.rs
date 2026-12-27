@@ -375,6 +375,7 @@ fn deliver_proposal(
                 staged_bytes: Some(delivered.clone()),
                 mode: Some(0o644),
                 propagate_error: true,
+                containment_root: Some(config.vault.clone()),
             }],
             target,
         )
