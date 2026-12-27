@@ -318,6 +318,7 @@ class ColdNativeParityTest(unittest.TestCase):
         with_roster: bool = True,
         policy_activated: bool = False,
         extra_sessions: int = 0,
+        env_overrides: dict[str, str] | None = None,
     ):
         seed_path = self.tmp / "seed.db"
         tokens = seed_db(
@@ -343,15 +344,15 @@ class ColdNativeParityTest(unittest.TestCase):
                 f"--token-file {{token}} --test-clock-file {self.clock} "
                 f"--route-mode cold={'native' if native else 'proxy'}"
             )
-            overrides = None
+            overrides = dict(env_overrides or {})
             if os.environ.get("BRIGADE_HUB_PYTHON"):
-                overrides = {"BRIGADE_HUB_PYTHON": os.environ["BRIGADE_HUB_PYTHON"]}
+                overrides["BRIGADE_HUB_PYTHON"] = os.environ["BRIGADE_HUB_PYTHON"]
             hub = hc.launch_hub(
                 template,
                 brigade=[sys.executable, "-m", "brigade"],
                 state_dir=state,
                 startup_timeout=30,
-                env_overrides=overrides,
+                env_overrides=overrides or None,
             )
             self.addCleanup(hc.stop_hub, hub)
             hubs.append(hub)
@@ -834,6 +835,873 @@ class ColdNativeParityTest(unittest.TestCase):
             proxy, native, tokens, "POST", "/findings", "admin", body=revoke_grant
         )
         self.assertEqual(r_rev_grant.status, 200)
+
+    def test_master_roster_post_parity(self) -> None:
+        proxy, native, tokens = self.launch_pair(with_roster=False)
+        doc1 = json.dumps(
+            {
+                "schema": "brigade.fleet_master_roster.v1",
+                "revision": 1,
+                "seats": [
+                    {
+                        "name": "planner",
+                        "cli": "claude",
+                        "model": "claude-opus-4-6",
+                        "purpose": "planning",
+                        "caveats": [],
+                        "fallbacks": [],
+                        "enabled": True,
+                    },
+                    {
+                        "name": "worker",
+                        "cli": "codex",
+                        "model": "gpt-5",
+                        "purpose": "implementation",
+                        "caveats": ["focused-verification"],
+                        "fallbacks": ["planner"],
+                        "enabled": True,
+                    },
+                ],
+            }
+        )
+        valid_body = json.dumps({"expected_revision": 0, "document": doc1}).encode()
+
+        # Auth denials (including auth-before-framing checks)
+        for who in ("none", "bogus", "revoked", "node-a"):
+            self.compare(proxy, native, tokens, "POST", "/master-roster", who, body=valid_body)
+        self.compare(
+            proxy,
+            native,
+            tokens,
+            "POST",
+            "/master-roster",
+            "node-a",
+            body=b"{bad",
+            include_content_type=False,
+        )
+
+        # Malformed inputs
+        for bad in (
+            b"",
+            b"{bad",
+            b"[]",
+            b"{}",
+            json.dumps({"expected_revision": True, "document": doc1}).encode(),
+            json.dumps({"expected_revision": -1, "document": doc1}).encode(),
+            json.dumps({"expected_revision": 0, "document": doc1, "extra": 1}).encode(),
+            json.dumps({"expected_revision": 0, "document": 123}).encode(),
+            json.dumps({"expected_revision": 0, "document": "{bad"}).encode(),
+            json.dumps(
+                {
+                    "expected_revision": 0,
+                    "document": '{"schema":"brigade.fleet_master_roster.v1","revision":1,"revision":1,"seats":[]}',
+                }
+            ).encode(),
+            json.dumps(
+                {
+                    "expected_revision": 0,
+                    "document": json.dumps(
+                        {
+                            "schema": "brigade.fleet_master_roster.v1",
+                            "revision": 1,
+                            "seats": [
+                                {
+                                    "name": "a",
+                                    "cli": "claude",
+                                    "model": "m",
+                                    "purpose": "implementation",
+                                    "caveats": [],
+                                    "fallbacks": ["missing"],
+                                    "enabled": True,
+                                }
+                            ],
+                        }
+                    ),
+                }
+            ).encode(),
+            # Non-standard JSON accepted by Python json.loads (NaN, 1e400, lone surrogate)
+            b'{"expected_revision": 0, "document": "{}", "extra": NaN}',
+            b'{"expected_revision": 0, "document": "{}", "extra": 1e400}',
+            b'{"expected_revision": 0, "document": "{\\"note\\": \\"\\ud800\\"}"}',
+            # Cf (\u200b), Zl (\u2028), Zp (\u2029) chars in seat purpose/caveat + fallback chaining
+            *(
+                json.dumps(
+                    {
+                        "expected_revision": 0,
+                        "document": json.dumps(
+                            {
+                                "schema": "brigade.fleet_master_roster.v1",
+                                "revision": 1,
+                                "seats": [
+                                    {
+                                        "name": "a",
+                                        "cli": "claude",
+                                        "model": "claude-sonnet-4-6[200k]",
+                                        "purpose": f"impl{bad_ch}",
+                                        "caveats": [],
+                                        "fallbacks": [],
+                                        "enabled": True,
+                                    }
+                                ],
+                            }
+                        ),
+                    }
+                ).encode()
+                for bad_ch in ("\u200b", "\u2028", "\u2029")
+            ),
+            json.dumps(
+                {
+                    "expected_revision": 0,
+                    "document": json.dumps(
+                        {
+                            "schema": "brigade.fleet_master_roster.v1",
+                            "revision": 1,
+                            "seats": [
+                                {
+                                    "name": "a",
+                                    "cli": "claude",
+                                    "model": "claude-sonnet-4-6",
+                                    "purpose": "implementation",
+                                    "caveats": [],
+                                    "fallbacks": ["b"],
+                                    "enabled": True,
+                                },
+                                {
+                                    "name": "b",
+                                    "cli": "codex",
+                                    "model": "gpt-5",
+                                    "purpose": "implementation",
+                                    "caveats": [],
+                                    "fallbacks": ["c"],
+                                    "enabled": True,
+                                },
+                                {
+                                    "name": "c",
+                                    "cli": "codex",
+                                    "model": "gpt-5",
+                                    "purpose": "implementation",
+                                    "caveats": [],
+                                    "fallbacks": [],
+                                    "enabled": True,
+                                },
+                            ],
+                        }
+                    ),
+                }
+            ).encode(),
+        ):
+            r, _ = self.compare(proxy, native, tokens, "POST", "/master-roster", "admin", body=bad)
+            self.assertEqual(r.status, 400, (bad, r.body))
+
+        # Publish revision 0 -> 1
+        r1, _ = self.compare(
+            proxy, native, tokens, "POST", "/master-roster", "admin", body=valid_body
+        )
+        self.assertEqual(r1.status, 200, r1.body)
+        self.compare(proxy, native, tokens, "GET", "/master-roster", "admin")
+
+        # Exact duplicate replay at expected_revision=0 returns 200
+        r_dup, _ = self.compare(
+            proxy, native, tokens, "POST", "/master-roster", "admin", body=valid_body
+        )
+        self.assertEqual(r_dup.status, 200, r_dup.body)
+
+        # Different document at stale expected_revision=0 -> 409 conflict
+        doc2 = json.dumps(
+            {
+                "schema": "brigade.fleet_master_roster.v1",
+                "revision": 2,
+                "seats": [
+                    {
+                        "name": "planner",
+                        "cli": "claude",
+                        "model": "claude-sonnet-4-6",
+                        "purpose": "planning",
+                        "caveats": [],
+                        "fallbacks": [],
+                        "enabled": True,
+                    }
+                ],
+            }
+        )
+        conflict_body = json.dumps({"expected_revision": 0, "document": doc2}).encode()
+        r_conf, _ = self.compare(
+            proxy, native, tokens, "POST", "/master-roster", "admin", body=conflict_body
+        )
+        self.assertEqual(r_conf.status, 409, r_conf.body)
+
+        # Publish revision 1 -> 2 with model [200k] suffix
+        doc2_suffix = json.dumps(
+            {
+                "schema": "brigade.fleet_master_roster.v1",
+                "revision": 2,
+                "seats": [
+                    {
+                        "name": "planner",
+                        "cli": "claude",
+                        "model": "claude-sonnet-4-6[200k]",
+                        "purpose": "planning",
+                        "caveats": [],
+                        "fallbacks": [],
+                        "enabled": True,
+                    }
+                ],
+            }
+        )
+        # revision > current with stale expected_revision -> 409
+        doc_future = json.dumps(
+            {
+                "schema": "brigade.fleet_master_roster.v1",
+                "revision": 5,
+                "seats": [],
+            }
+        )
+        r_future_stale, _ = self.compare(
+            proxy,
+            native,
+            tokens,
+            "POST",
+            "/master-roster",
+            "admin",
+            body=json.dumps({"expected_revision": 0, "document": doc_future}).encode(),
+        )
+        self.assertEqual(r_future_stale.status, 409, r_future_stale.body)
+
+        update_body = json.dumps({"expected_revision": 1, "document": doc2_suffix}).encode()
+        r2, _ = self.compare(
+            proxy, native, tokens, "POST", "/master-roster", "admin", body=update_body
+        )
+        self.assertEqual(r2.status, 200, r2.body)
+        self.compare(proxy, native, tokens, "GET", "/master-roster", "node-a")
+
+    def test_mesh_identity_and_statements_post_parity(self) -> None:
+        import base64
+
+        proxy, native, tokens = self.launch_pair(with_identity=False, with_roster=False)
+        pub_raw = b"\x11" * 32
+        pub_key = base64.urlsafe_b64encode(pub_raw).rstrip(b"=").decode("ascii")
+        hub_id = (
+            "h_"
+            + base64.urlsafe_b64encode(
+                hashlib.sha256(b"brigade-mesh/v1/hub-id\0" + pub_raw).digest()[:16]
+            )
+            .rstrip(b"=")
+            .decode("ascii")
+        )
+        sig_bytes = base64.urlsafe_b64encode(b"\x22" * 64).rstrip(b"=").decode("ascii")
+        id_v1 = {
+            "v": 1,
+            "hub_id": hub_id,
+            "seq": 1,
+            "backend": "full",
+            "capabilities": ["claims", "messages"],
+            "endpoint": "https://hub2.example.com:8443",
+            "hub_sig_pub": pub_key,
+            "sig": sig_bytes,
+        }
+        id_body = json.dumps({"identity": id_v1}).encode()
+
+        # Auth denials for both POST /mesh/identity and POST /mesh/statements
+        for path in ("/mesh/identity", "/mesh/statements"):
+            for who in ("none", "bogus", "revoked", "node-a"):
+                self.compare(proxy, native, tokens, "POST", path, who, body=id_body)
+
+        # Malformed POST /mesh/identity
+        for bad in (
+            b"",
+            b"{bad",
+            b"[]",
+            b"{}",
+            json.dumps({"identity": "not-an-object"}).encode(),
+            json.dumps({"identity": {**id_v1, "seq": -1}}).encode(),
+            json.dumps({"identity": {**id_v1, "require_sealed": True}}).encode(),
+            json.dumps({"identity": id_v1, "migration": "bad"}).encode(),
+        ):
+            r, _ = self.compare(proxy, native, tokens, "POST", "/mesh/identity", "admin", body=bad)
+            self.assertEqual(r.status, 400, (bad, r.body))
+
+        # Initial install + GET /mesh/identity parity
+        r_init, _ = self.compare(
+            proxy, native, tokens, "POST", "/mesh/identity", "admin", body=id_body
+        )
+        self.assertEqual(r_init.status, 200, r_init.body)
+        self.compare(proxy, native, tokens, "GET", "/mesh/identity", "none")
+
+        # Update with seq=2 and valid migration metadata
+        id_v2 = {**id_v1, "seq": 2}
+        id_v2_canon = json.dumps(id_v2, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+        id_v2_sha = base64.urlsafe_b64encode(hashlib.sha256(id_v2_canon).digest()).rstrip(b"=").decode("ascii")
+        old_hub_id = "h_" + base64.urlsafe_b64encode(b"\x99" * 16).rstrip(b"=").decode("ascii")
+        mig = {
+            "v": 1,
+            "old_hub_id": old_hub_id,
+            "new_hub_id": hub_id,
+            "new_hub_sig_pub": pub_key,
+            "new_identity_seq": 2,
+            "new_identity_sha256": id_v2_sha,
+            "endpoint": "https://hub2.example.com:8443",
+            "created_at": "2026-06-01T00:00:00Z",
+            "seq": 1,
+            "sig": sig_bytes,
+        }
+        r_v2, _ = self.compare(
+            proxy,
+            native,
+            tokens,
+            "POST",
+            "/mesh/identity",
+            "admin",
+            body=json.dumps({"identity": id_v2, "migration": mig}).encode(),
+        )
+        self.assertEqual(r_v2.status, 200, r_v2.body)
+        self.compare(proxy, native, tokens, "GET", "/mesh/identity", "none")
+
+        # Stale seq=1 -> 409 conflict; different hub_id -> 409 conflict
+        r_stale, _ = self.compare(
+            proxy, native, tokens, "POST", "/mesh/identity", "admin", body=id_body
+        )
+        self.assertEqual(r_stale.status, 409, r_stale.body)
+        other_pub_raw = b"\x33" * 32
+        other_pub = base64.urlsafe_b64encode(other_pub_raw).rstrip(b"=").decode("ascii")
+        other_hub_id = (
+            "h_"
+            + base64.urlsafe_b64encode(
+                hashlib.sha256(b"brigade-mesh/v1/hub-id\0" + other_pub_raw).digest()[:16]
+            )
+            .rstrip(b"=")
+            .decode("ascii")
+        )
+        r_hub, _ = self.compare(
+            proxy,
+            native,
+            tokens,
+            "POST",
+            "/mesh/identity",
+            "admin",
+            body=json.dumps(
+                {"identity": {**id_v2, "hub_id": other_hub_id, "hub_sig_pub": other_pub, "seq": 3}}
+            ).encode(),
+        )
+        self.assertEqual(r_hub.status, 200, r_hub.body)
+        # Equivocation at same seq=3 with different capabilities -> 409 conflict
+        r_equiv, _ = self.compare(
+            proxy,
+            native,
+            tokens,
+            "POST",
+            "/mesh/identity",
+            "admin",
+            body=json.dumps(
+                {
+                    "identity": {
+                        **id_v2,
+                        "hub_id": other_hub_id,
+                        "hub_sig_pub": other_pub,
+                        "capabilities": ["messages"],
+                        "seq": 3,
+                    }
+                }
+            ).encode(),
+        )
+        self.assertEqual(r_equiv.status, 409, r_equiv.body)
+
+        # Historical exact replay of an older seq for the same signer -> 409
+        r_hist, _ = self.compare(
+            proxy,
+            native,
+            tokens,
+            "POST",
+            "/mesh/identity",
+            "admin",
+            body=json.dumps({"identity": id_v1}).encode(),
+        )
+        self.assertEqual(r_hist.status, 409, r_hist.body)
+
+        # Identity upload with an oversized integer in an opaque field must
+        # round-trip exact digits on GET and must not block subsequent updates.
+        big_id_int = 10**30 + 987654321
+        id_v3_big = {**id_v2, "seq": 3, "opaque_big": big_id_int}
+        r_id_big, _ = self.compare(
+            proxy,
+            native,
+            tokens,
+            "POST",
+            "/mesh/identity",
+            "admin",
+            body=json.dumps({"identity": id_v3_big}).encode(),
+        )
+        self.assertEqual(r_id_big.status, 200, r_id_big.body)
+        r_get_big, _ = self.compare(proxy, native, tokens, "GET", "/mesh/identity", "none")
+        self.assertEqual(r_get_big.status, 200, r_get_big.body)
+        self.assertIn(str(big_id_int).encode(), r_get_big.body)
+        id_v4 = {**id_v2, "seq": 4}
+        r_id_v4, _ = self.compare(
+            proxy,
+            native,
+            tokens,
+            "POST",
+            "/mesh/identity",
+            "admin",
+            body=json.dumps({"identity": id_v4}).encode(),
+        )
+        self.assertEqual(r_id_v4.status, 200, r_id_v4.body)
+
+        # Non-standard JSON (NaN, 1e400, lone surrogate) on POST /mesh/identity
+        for raw_nonstd in (
+            b'{"identity": {"v": 1, "bad": NaN}}',
+            b'{"identity": {"v": 1, "bad": 1e400}}',
+            b'{"identity": {"v": 1, "bad": "\\ud800"}}',
+        ):
+            r_ns, _ = self.compare(
+                proxy, native, tokens, "POST", "/mesh/identity", "admin", body=raw_nonstd
+            )
+            self.assertEqual(r_ns.status, 400, (raw_nonstd, r_ns.body))
+
+        # Non-canonical compact hub_meta.identity with oversized int formats identically to Python
+        compact_big = (
+            json.dumps(id_v3_big, separators=(",", ":"))
+        )
+        for label in ("proxy", "native"):
+            conn = sqlite3.connect(self.tmp / label / "fleet-hub.db")
+            conn.execute("UPDATE hub_meta SET value=? WHERE key='identity'", (compact_big,))
+            conn.commit()
+            conn.close()
+        r_compact, _ = self.compare(proxy, native, tokens, "GET", "/mesh/identity", "none")
+        self.assertEqual(r_compact.status, 200, r_compact.body)
+        self.assertIn(b": ", r_compact.body)
+
+        # Corrupt hub_meta.identity containing an oversized int token must return 500, never 200
+        for label in ("proxy", "native"):
+            conn = sqlite3.connect(self.tmp / label / "fleet-hub.db")
+            conn.execute(
+                "UPDATE hub_meta SET value=? WHERE key='identity'",
+                ("broken 999999999999999999999999",),
+            )
+            conn.commit()
+            conn.close()
+        r_corrupt, _ = self.compare(proxy, native, tokens, "GET", "/mesh/identity", "none")
+        self.assertNotEqual(r_corrupt.status, 200, r_corrupt.body)
+
+        # POST /mesh/statements malformed inputs (including NaN and 1e400)
+        for bad in (
+            b"",
+            b"{bad",
+            b"[]",
+            b"{}",
+            b'{"kind": "membership", "statement": {"seq": 1, "bad": NaN}}',
+            b'{"kind": "membership", "statement": {"seq": 1, "bad": 1e400}}',
+            json.dumps({"kind": "bogus", "statement": {"seq": 1}}).encode(),
+            json.dumps({"kind": "membership", "statement": "nope"}).encode(),
+            json.dumps({"kind": "membership", "statement": {"seq": True}}).encode(),
+            json.dumps({"kind": "membership", "statement": {"seq": -1}}).encode(),
+        ):
+            r, _ = self.compare(
+                proxy, native, tokens, "POST", "/mesh/statements", "admin", body=bad
+            )
+            self.assertEqual(r.status, 400, (bad, r.body))
+
+        # Escaped lone surrogate in opaque statement field is accepted by Python (200 parity)
+        r_surr, _ = self.compare(
+            proxy,
+            native,
+            tokens,
+            "POST",
+            "/mesh/statements",
+            "admin",
+            body=b'{"kind": "membership", "statement": {"seq": 0, "note": "\\ud800"}}',
+        )
+        self.assertEqual(r_surr.status, 200, r_surr.body)
+
+        # Valid statements for all three kinds + seq monotonicity
+        for kind in ("membership", "manifest", "revocation"):
+            stmt1 = json.dumps({"kind": kind, "statement": {"seq": 1, "items": [kind]}}).encode()
+            rs1, _ = self.compare(
+                proxy, native, tokens, "POST", "/mesh/statements", "admin", body=stmt1
+            )
+            self.assertEqual(rs1.status, 200, rs1.body)
+            # Same seq -> exact parity with Python
+            self.compare(proxy, native, tokens, "POST", "/mesh/statements", "admin", body=stmt1)
+            # Higher seq -> 200
+            stmt2 = json.dumps({"kind": kind, "statement": {"seq": 2, "items": [kind, "v2"]}}).encode()
+            rs2, _ = self.compare(
+                proxy, native, tokens, "POST", "/mesh/statements", "admin", body=stmt2
+            )
+            self.assertEqual(rs2.status, 200, rs2.body)
+
+        # Oversized integer in opaque statement field preserves exact digits (no float rounding)
+        big_int = 10**30 + 123456789
+        stmt_big = (
+            f'{{"kind":"membership","statement":{{"seq":3,"opaque_big":{big_int}}}}}'
+        ).encode("ascii")
+        rs_big, _ = self.compare(
+            proxy, native, tokens, "POST", "/mesh/statements", "admin", body=stmt_big
+        )
+        self.assertEqual(rs_big.status, 200, rs_big.body)
+        for label in ("proxy", "native"):
+            conn = sqlite3.connect(self.tmp / label / "fleet-hub.db")
+            stored = conn.execute(
+                "SELECT statement FROM fleet_mesh_statements WHERE kind='membership'"
+            ).fetchone()[0]
+            conn.close()
+            self.assertIn(str(big_int), stored, label)
+
+        # Existing stored statement containing an escaped lone surrogate must not block other kinds
+        for label in ("proxy", "native"):
+            conn = sqlite3.connect(self.tmp / label / "fleet-hub.db")
+            conn.execute(
+                "UPDATE fleet_mesh_statements SET statement=? WHERE kind='revocation'",
+                (r'{"seq": 2, "note": "\ud800"}',),
+            )
+            conn.commit()
+            conn.close()
+        stmt_after = json.dumps({"kind": "manifest", "statement": {"seq": 3, "ok": True}}).encode()
+        rs_after, _ = self.compare(
+            proxy, native, tokens, "POST", "/mesh/statements", "admin", body=stmt_after
+        )
+        self.assertEqual(rs_after.status, 200, rs_after.body)
+
+        # Oversized-int sibling statement near 8 MiB response size limit must not undercount
+        big_pad = "1" + ("0" * 4000)
+        huge_existing = '{"seq": 3, "big": ' + big_pad + ', "pad": "' + ("x" * (8 * 1024 * 1024 - 4500)) + '"}'
+        for label in ("proxy", "native"):
+            conn = sqlite3.connect(self.tmp / label / "fleet-hub.db")
+            conn.execute(
+                "UPDATE fleet_mesh_statements SET statement=? WHERE kind='membership'",
+                (huge_existing,),
+            )
+            conn.commit()
+            conn.close()
+        stmt_over = json.dumps({"kind": "manifest", "statement": {"seq": 4, "pad": "y" * 2000}}).encode()
+        rs_over, _ = self.compare(
+            proxy, native, tokens, "POST", "/mesh/statements", "admin", body=stmt_over
+        )
+        self.assertEqual(rs_over.status, 400, rs_over.body)
+
+    def test_events_messages_disabled_parity(self) -> None:
+        proxy, native, tokens = self.launch_pair()
+        for payload in (
+            {"action": "events_list"},
+            {"action": "events_unsubscribe", "id": "sub_abc"},
+            {"action": "events_subscribe", "name": "message.created"},
+            {"action": "events_bogus"},
+        ):
+            raw = json.dumps(payload).encode()
+            # Unauthenticated -> 401
+            r401, _ = self.compare(proxy, native, tokens, "POST", "/messages", "none", body=raw)
+            self.assertEqual(r401.status, 401)
+            # Admin token -> 403 a node principal is required
+            r403, _ = self.compare(proxy, native, tokens, "POST", "/messages", "admin", body=raw)
+            self.assertEqual(r403.status, 403)
+            # Node token -> 404 events_disabled
+            r404, _ = self.compare(proxy, native, tokens, "POST", "/messages", "node-a", body=raw)
+            self.assertEqual(r404.status, 404)
+
+        # Non-events POST /messages action still works identically when cold=native, messages=proxy
+        r_list, _ = self.compare(
+            proxy,
+            native,
+            tokens,
+            "POST",
+            "/messages",
+            "node-a",
+            body=json.dumps({"action": "list"}).encode(),
+        )
+        self.assertEqual(r_list.status, 200)
+
+    def test_events_messages_enabled_parity(self) -> None:
+        proxy, native, tokens = self.launch_pair(
+            env_overrides={"BRIGADE_FLEET_EVENTS_CALLBACK_HOSTS": "example.com"}
+        )
+
+        # Seed identical subscriptions & deliveries in both hub DBs
+        sub_a_id = "sub_node_a_manual"
+        sub_b_id = "sub_node_b_manual"
+        tuple_canonical = '{"recipient":"node-a"}'
+        tuple_list = json.dumps(
+            ["node-a", "https://example.com/hook", "message.created", tuple_canonical]
+        )
+        tuple_sid = "sub_" + hashlib.sha256(tuple_list.encode("utf-8")).hexdigest()
+        claim_sid = (
+            "sub_"
+            + hashlib.sha256(
+                json.dumps(
+                    [
+                        "node-a",
+                        "https://example.com/hook",
+                        "claim.expired",
+                        '{"owner_node":"node-a"}',
+                    ]
+                ).encode("utf-8")
+            ).hexdigest()
+        )
+        run_sid = (
+            "sub_"
+            + hashlib.sha256(
+                json.dumps(
+                    [
+                        "node-a",
+                        "https://example.com/hook",
+                        "run.failed",
+                        '{"node_id":"node-a"}',
+                    ]
+                ).encode("utf-8")
+            ).hexdigest()
+        )
+        for label in ("proxy", "native"):
+            conn = sqlite3.connect(self.tmp / label / "fleet-hub.db")
+            for sid, owner, ev_name, ev_args in (
+                (sub_a_id, "node-a", "message.created", '{"recipient":"node-a"}'),
+                (tuple_sid, "node-a", "message.created", '{"recipient":"node-a"}'),
+                (claim_sid, "node-a", "claim.expired", '{"owner_node":"node-a"}'),
+                (run_sid, "node-a", "run.failed", '{"node_id":"node-a"}'),
+                (sub_b_id, "node-b", "message.created", '{"recipient":"node-b"}'),
+            ):
+                conn.execute(
+                    "INSERT INTO fleet_event_subscriptions "
+                    "(id, principal_id, name, arguments, filter_value, url, secret, "
+                    "created_at, expires_at, cursor_seq, failures, generation) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 'g1')",
+                    (
+                        sid,
+                        owner,
+                        ev_name,
+                        ev_args,
+                        owner,
+                        "https://example.com/hook",
+                        "s" * 32,
+                        float(START + 1),
+                        float(START + 86400),
+                    ),
+                )
+                conn.execute(
+                    "INSERT INTO fleet_event_deliveries "
+                    "(seq, subscription_id, state, attempts, next_attempt) "
+                    "VALUES (1, ?, 'pending', 0, ?)",
+                    (sid, float(START + 9999)),
+                )
+            conn.commit()
+            conn.close()
+
+        # events_list happy path + extra arg refusal + auth denials
+        r_list, _ = self.compare(
+            proxy,
+            native,
+            tokens,
+            "POST",
+            "/messages",
+            "node-a",
+            body=json.dumps({"action": "events_list"}).encode(),
+        )
+        self.assertEqual(r_list.status, 200)
+        self.compare(
+            proxy,
+            native,
+            tokens,
+            "POST",
+            "/messages",
+            "node-a",
+            body=json.dumps({"action": "events_list", "extra": 1}).encode(),
+        )
+        self.compare(
+            proxy,
+            native,
+            tokens,
+            "POST",
+            "/messages",
+            "admin",
+            body=json.dumps({"action": "events_list"}).encode(),
+        )
+        self.compare(
+            proxy,
+            native,
+            tokens,
+            "POST",
+            "/messages",
+            "revoked",
+            body=json.dumps({"action": "events_list"}).encode(),
+        )
+
+        # Revoked token on events_unsubscribe -> 401 unauthorized: node token revoked
+        r_rev_unsub, _ = self.compare(
+            proxy,
+            native,
+            tokens,
+            "POST",
+            "/messages",
+            "revoked",
+            body=json.dumps({"action": "events_unsubscribe", "id": sub_a_id}).encode(),
+        )
+        self.assertEqual(r_rev_unsub.status, 401, r_rev_unsub.body)
+
+        # Valid tuple unsubscribe deletion for claim.expired and run.failed
+        for ok_tuple in (
+            {
+                "action": "events_unsubscribe",
+                "name": "claim.expired",
+                "arguments": {"owner_node": "node-a"},
+                "delivery": {"mode": "webhook", "url": "https://example.com/hook"},
+            },
+            {
+                "action": "events_unsubscribe",
+                "name": "run.failed",
+                "arguments": {"node_id": "node-a"},
+                "delivery": {"mode": "webhook", "url": "https://example.com/hook"},
+            },
+        ):
+            r_ok, _ = self.compare(
+                proxy,
+                native,
+                tokens,
+                "POST",
+                "/messages",
+                "node-a",
+                body=json.dumps(ok_tuple).encode(),
+            )
+            self.assertEqual(r_ok.status, 200, (ok_tuple, r_ok.body))
+            self.assertEqual(r_ok.body, b"{}", (ok_tuple, r_ok.body))
+        for label in ("proxy", "native"):
+            conn = sqlite3.connect(self.tmp / label / "fleet-hub.db")
+            remaining = {
+                row[0]
+                for row in conn.execute(
+                    "SELECT id FROM fleet_event_subscriptions WHERE id IN (?, ?)",
+                    (claim_sid, run_sid),
+                ).fetchall()
+            }
+            conn.close()
+            self.assertEqual(remaining, set(), (label, remaining))
+
+        # Isolated validation checks: arguments: null (with valid delivery) and delivery.secret
+        for extra_bad in (
+            {
+                "action": "events_unsubscribe",
+                "name": "claim.expired",
+                "arguments": None,
+                "delivery": {"mode": "webhook", "url": "https://example.com/hook"},
+            },
+            {
+                "action": "events_unsubscribe",
+                "name": "run.failed",
+                "arguments": {"node_id": "node-a"},
+                "delivery": {
+                    "mode": "webhook",
+                    "url": "https://example.com/hook",
+                    "secret": "s" * 32,
+                },
+            },
+        ):
+            r_eb, _ = self.compare(
+                proxy,
+                native,
+                tokens,
+                "POST",
+                "/messages",
+                "node-a",
+                body=json.dumps(extra_bad).encode(),
+            )
+            self.assertEqual(r_eb.status, 400, (extra_bad, r_eb.body))
+
+        # Unknown events_* action -> 400
+        r_unk, _ = self.compare(
+            proxy,
+            native,
+            tokens,
+            "POST",
+            "/messages",
+            "node-a",
+            body=json.dumps({"action": "events_bogus"}).encode(),
+        )
+        self.assertEqual(r_unk.status, 400)
+
+        # events_unsubscribe validation errors + forbidden recipient
+        for bad in (
+            {"action": "events_unsubscribe"},
+            {"action": "events_unsubscribe", "id": 123},
+            {"action": "events_unsubscribe", "name": "unknown.event"},
+            {
+                "action": "events_unsubscribe",
+                "name": "message.created",
+                "arguments": {"recipient": "node-b"},
+                "delivery": {"mode": "webhook", "url": "https://example.com/hook"},
+            },
+            {
+                "action": "events_unsubscribe",
+                "name": "message.created",
+                "delivery": {"mode": "email", "url": "https://example.com/hook"},
+            },
+        ):
+            self.compare(
+                proxy, native, tokens, "POST", "/messages", "node-a", body=json.dumps(bad).encode()
+            )
+
+        # events_unsubscribe by id (caller's own + attempt on node-b's id)
+        r_u1, _ = self.compare(
+            proxy,
+            native,
+            tokens,
+            "POST",
+            "/messages",
+            "node-a",
+            body=json.dumps({"action": "events_unsubscribe", "id": sub_a_id}).encode(),
+        )
+        self.assertEqual(r_u1.status, 200)
+        self.compare(
+            proxy,
+            native,
+            tokens,
+            "POST",
+            "/messages",
+            "node-a",
+            body=json.dumps({"action": "events_unsubscribe", "id": sub_b_id}).encode(),
+        )
+
+        # events_unsubscribe by tuple
+        r_u2, _ = self.compare(
+            proxy,
+            native,
+            tokens,
+            "POST",
+            "/messages",
+            "node-a",
+            body=json.dumps(
+                {
+                    "action": "events_unsubscribe",
+                    "name": "message.created",
+                    "delivery": {"mode": "webhook", "url": "https://example.com/hook"},
+                }
+            ).encode(),
+        )
+        self.assertEqual(r_u2.status, 200)
+
+        # Verify both DBs have the exact same remaining subscriptions and deliveries (only node-b left)
+        for label in ("proxy", "native"):
+            conn = sqlite3.connect(self.tmp / label / "fleet-hub.db")
+            subs = [
+                r[0]
+                for r in conn.execute(
+                    "SELECT id FROM fleet_event_subscriptions ORDER BY id"
+                ).fetchall()
+            ]
+            dels = [
+                r[0]
+                for r in conn.execute(
+                    "SELECT subscription_id FROM fleet_event_deliveries ORDER BY subscription_id"
+                ).fetchall()
+            ]
+            conn.close()
+            self.assertEqual(subs, [sub_b_id], label)
+            self.assertEqual(dels, [sub_b_id], label)
+
+        # events_subscribe stays proxied to Python and matches byte-for-byte
+        self.compare(
+            proxy,
+            native,
+            tokens,
+            "POST",
+            "/messages",
+            "node-a",
+            body=json.dumps({"action": "events_subscribe", "name": "message.created"}).encode(),
+        )
 
 
 if __name__ == "__main__":

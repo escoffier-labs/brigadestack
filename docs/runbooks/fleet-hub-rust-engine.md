@@ -314,11 +314,14 @@ valid unless pinning against an earlier `proxy`. To stage a cutover one family
 at a time or roll a single family back, pass `--route-mode <family>=proxy`.
 `memory` stays opt-in with `--route-mode memory=native`. `cold` defaults to
 `proxy` and accepts opt-in `--route-mode cold=native` for ported API-only cold
-routes (`GET /audit`, `GET /mesh/identity`, `GET /preference`,
-`PUT /preference`, `GET /master-roster`, `GET /cloud?view=capabilities`,
+routes (`GET /audit`, `GET /mesh/identity`, `POST /mesh/identity`,
+`POST /mesh/statements`, `GET /preference`, `PUT /preference`,
+`GET /master-roster`, `POST /master-roster`, `GET /cloud?view=capabilities`,
 `GET /dashboard/sessions`, `POST /dashboard/enrollment`,
-`POST /dashboard/sessions`, and `POST /findings`); unported cold routes and
-`/deck/*` browser UI remain Python-owned. Under native `policy`,
+`POST /dashboard/sessions`, `POST /findings`, and API-only `POST /messages`
+`events_*` actions: `events_list`, `events_unsubscribe`, unknown `events_*`,
+and disabled-events refusals); `events_subscribe` outbound webhook callback
+verification, webhook delivery, and `/deck/*` browser UI remain Python-owned. Under native `policy`,
 `GET /policy`, `GET /policy/status` (including native Worklore burn queue
 projection whether `work_items` is empty or non-empty, exposing
 `eligible_count`/`queued_count` only when the bounded scan is complete and

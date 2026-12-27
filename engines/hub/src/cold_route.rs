@@ -10,8 +10,11 @@ use axum::{
 };
 use brigade_hub::{
     claims::{self, ReadConnection},
-    cold::{self, ColdReply, audit, enrollment, findings, identity, master_roster, preference},
-    policy::parse_json,
+    cold::{
+        self, ColdReply, audit, enrollment, events, findings, identity, master_roster, preference,
+    },
+    messages,
+    policy::{PyValue, parse_json},
     read::ReaderPool,
     writer::{self, Budget},
 };
@@ -25,6 +28,9 @@ pub struct Cold {
     pub writer: Option<writer::Writer>,
     pub admin: String,
     pub clock: Option<String>,
+    pub allow_admin_writes: bool,
+    pub events: bool,
+    pub storage_policy: messages::Policy,
 }
 
 pub enum ColdCaller {
@@ -38,6 +44,9 @@ pub enum ColdCaller {
         admin: bool,
         caller: String,
         bearer_digest: Option<String>,
+    },
+    Messages {
+        caller: Option<String>,
     },
 }
 
@@ -84,11 +93,11 @@ fn reader_timeout() -> Response<Body> {
     .response()
 }
 
-async fn submit_command<C: writer::Command + 'static>(
+async fn submit_command_or_python<C: writer::Command + 'static>(
     writer: &writer::Writer,
     cmd: C,
     body_len: usize,
-) -> Response<Body> {
+) -> Option<Response<Body>> {
     let submitted = writer
         .submit(
             cmd,
@@ -102,24 +111,39 @@ async fn submit_command<C: writer::Command + 'static>(
         .await;
     let rx = match submitted {
         Ok(rx) => rx,
-        Err(err) => return writer_failure(err),
+        Err(err) => return Some(writer_failure(err)),
     };
     match rx.await {
         Ok(Ok(val)) => {
+            if val.get("fallback_python").and_then(|v| v.as_bool()) == Some(true) {
+                return None;
+            }
             let status = val["status"].as_u64().unwrap_or(500) as u16;
             let body = val["body"].as_str().unwrap_or("{}").to_owned();
-            Reply { status, body }.response()
+            Some(Reply { status, body }.response())
         }
-        Ok(Err(err)) => writer_failure(err),
-        Err(_) => Reply::new(
-            503,
-            &[
-                ("error", quote("hub busy")),
-                ("reason", quote("writer-closed")),
-            ],
-        )
-        .response(),
+        Ok(Err(err)) => Some(writer_failure(err)),
+        Err(_) => Some(
+            Reply::new(
+                503,
+                &[
+                    ("error", quote("hub busy")),
+                    ("reason", quote("writer-closed")),
+                ],
+            )
+            .response(),
+        ),
     }
+}
+
+async fn submit_command<C: writer::Command + 'static>(
+    writer: &writer::Writer,
+    cmd: C,
+    body_len: usize,
+) -> Response<Body> {
+    submit_command_or_python(writer, cmd, body_len)
+        .await
+        .unwrap_or_else(|| reply_response(ColdReply::error(500, "hub database error")))
 }
 
 fn dashboard_plain_error(status: u16) -> Box<Response<Body>> {
@@ -255,13 +279,17 @@ impl Cold {
         match (method, path) {
             ("GET", "/audit")
             | ("GET", "/mesh/identity")
+            | ("POST", "/mesh/identity")
+            | ("POST", "/mesh/statements")
             | ("GET", "/preference")
             | ("PUT", "/preference")
             | ("GET", "/master-roster")
+            | ("POST", "/master-roster")
             | ("GET", "/dashboard/sessions")
             | ("POST", "/dashboard/enrollment")
             | ("POST", "/dashboard/sessions")
-            | ("POST", "/findings") => true,
+            | ("POST", "/findings")
+            | ("POST", "/messages") => true,
             ("GET", "/cloud") => cold::is_cloud_capabilities(query),
             _ => false,
         }
@@ -343,7 +371,28 @@ impl Cold {
             };
         }
 
-        // Remaining routes: GET /preference, PUT /preference, GET /master-roster, GET /cloud?view=capabilities
+        if method == "POST" && path == "/messages" {
+            let Some(key) = bearer_digest(parts) else {
+                return Err(Box::new(reply_response(ColdReply::error(
+                    401,
+                    "unauthorized",
+                ))));
+            };
+            let (admin, allow) = (self.admin.clone(), self.allow_admin_writes);
+            return match self
+                .lookups
+                .submit(move |c| messages::authenticate(&ReadConnection(c), &key, &admin, allow))
+                .await
+            {
+                Ok(Ok(caller)) => Ok(ColdCaller::Messages { caller }),
+                Ok(Err((status, body))) => Err(Box::new(Reply { status, body }.response())),
+                Err(_) => Err(Box::new(crate::busy("credential-lookup"))),
+            };
+        }
+
+        // Remaining routes: GET /preference, PUT /preference, GET /master-roster,
+        // POST /master-roster, POST /mesh/identity, POST /mesh/statements,
+        // GET /cloud?view=capabilities
         let Some(key) = bearer_digest(parts) else {
             return Err(Box::new(reply_response(ColdReply::error(
                 401,
@@ -374,7 +423,18 @@ impl Cold {
                 403,
                 "the admin token is required to set run preference",
             )))),
-            ("PUT", "/preference", None) => {
+            ("POST", "/master-roster", Some(_)) => Err(Box::new(reply_response(ColdReply::error(
+                403,
+                "the admin token is required to publish the master roster",
+            )))),
+            ("POST", "/mesh/identity" | "/mesh/statements", Some(_)) => {
+                Err(Box::new(reply_response(ColdReply::error(
+                    403,
+                    "the admin token is required for mesh uploads",
+                ))))
+            }
+            ("PUT", "/preference", None)
+            | ("POST", "/master-roster" | "/mesh/identity" | "/mesh/statements", None) => {
                 if let Err((status, msg)) = check_api_json_headers(parts, crate::BODY_LIMIT) {
                     return Err(Box::new(reply_response(ColdReply::error(status, &msg))));
                 }
@@ -435,12 +495,13 @@ impl Cold {
             ("GET", "/mesh/identity") => {
                 let res = self
                     .readers
-                    .submit(move |c| Ok(identity::handle_get(c)))
+                    .submit(move |c| Ok(identity::handle_get_native(c)))
                     .await;
-                Some(match res {
-                    Ok(reply) => reply_response(reply),
-                    Err(_) => reader_timeout(),
-                })
+                match res {
+                    Ok(Some(reply)) => Some(reply_response(reply)),
+                    Ok(None) => None,
+                    Err(_) => Some(reader_timeout()),
+                }
             }
             ("GET", "/preference") => {
                 let res = self
@@ -621,6 +682,101 @@ impl Cold {
                     clock: self.clock.clone(),
                 };
                 Some(submit_command(writer, cmd, body.len()).await)
+            }
+            ("POST", "/master-roster") => {
+                let writer = self.writer.as_ref()?;
+                let parsed = match cold::parse_api_json_body(body) {
+                    Ok(v) => v,
+                    Err(msg) => return Some(reply_response(ColdReply::error(400, &msg))),
+                };
+                let pub_req = match master_roster::parse_publish_body(&parsed) {
+                    Ok(p) => p,
+                    Err(reply) => return Some(reply_response(reply)),
+                };
+                let cmd = master_roster::PublishMasterRosterCommand {
+                    parsed: pub_req,
+                    clock: self.clock.clone(),
+                };
+                Some(submit_command(writer, cmd, body.len()).await)
+            }
+            ("POST", "/mesh/identity") => {
+                if cold::contains_oversized_int(body) {
+                    return None;
+                }
+                let writer = self.writer.as_ref()?;
+                let parsed = match cold::parse_api_json_body(body) {
+                    Ok(v) => v,
+                    Err(msg) => return Some(reply_response(ColdReply::error(400, &msg))),
+                };
+                let cmd = match identity::parse_upload_identity(&parsed, &self.storage_policy) {
+                    Ok(c) => c,
+                    Err(reply) => return Some(reply_response(reply)),
+                };
+                submit_command_or_python(writer, cmd, body.len()).await
+            }
+            ("POST", "/mesh/statements") => {
+                if cold::contains_oversized_int(body) {
+                    return None;
+                }
+                let writer = self.writer.as_ref()?;
+                let parsed = match cold::parse_api_json_body(body) {
+                    Ok(v) => v,
+                    Err(msg) => return Some(reply_response(ColdReply::error(400, &msg))),
+                };
+                let cmd = match identity::parse_upload_statement(&parsed, self.clock.clone()) {
+                    Ok(c) => c,
+                    Err(reply) => return Some(reply_response(reply)),
+                };
+                submit_command_or_python(writer, cmd, body.len()).await
+            }
+            ("POST", "/messages") => {
+                if !parts.headers.contains_key("content-length") {
+                    return None;
+                }
+                let Ok(parsed) = cold::parse_api_json_body(body) else {
+                    return None;
+                };
+                let deduped = cold::dedup_pyvalue(&parsed);
+                let action = deduped
+                    .as_object()
+                    .and_then(|entries| entries.iter().find(|(k, _)| k == "action"))
+                    .and_then(|(_, v)| match v {
+                        PyValue::Str(s) => Some(s.as_str()),
+                        _ => None,
+                    })?;
+                if !action.starts_with("events_") {
+                    return None;
+                }
+                let ColdCaller::Messages { caller } = caller else {
+                    return None;
+                };
+                let Some(principal) = caller else {
+                    return Some(reply_response(ColdReply::error(
+                        403,
+                        "a node principal is required",
+                    )));
+                };
+                if !self.events {
+                    return Some(reply_response(events::handle_disabled()));
+                }
+                match action {
+                    "events_list" => Some(reply_response(events::handle_events_list(&deduped))),
+                    "events_unsubscribe" => {
+                        let writer = self.writer.as_ref()?;
+                        let sid = match events::parse_unsubscribe(&deduped, &principal) {
+                            Ok(s) => s,
+                            Err(reply) => return Some(reply_response(reply)),
+                        };
+                        let cmd = events::UnsubscribeCommand {
+                            caller: principal,
+                            sid,
+                        };
+                        Some(submit_command(writer, cmd, body.len()).await)
+                    }
+                    // Outbound webhook callback verification stays on the Python upstream.
+                    "events_subscribe" => None,
+                    _ => Some(reply_response(events::handle_unknown_action())),
+                }
             }
             _ => None,
         }

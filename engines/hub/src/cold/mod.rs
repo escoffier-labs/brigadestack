@@ -5,6 +5,7 @@
 //! Python upstream unchanged.
 pub mod audit;
 pub mod enrollment;
+pub mod events;
 pub mod findings;
 pub mod identity;
 pub mod master_roster;
@@ -288,6 +289,187 @@ pub fn check_decoded_json_bounds(val: &crate::policy::PyValue) -> Result<(), Str
     Ok(())
 }
 
+/// Extract an exact JSON integer as `i64` (accepting `PyValue::Int` and `PyValue::UInt <= i64::MAX`,
+/// rejecting booleans, floats, and out-of-range integers).
+pub fn py_int_i64(val: &crate::policy::PyValue) -> Option<i64> {
+    match val {
+        crate::policy::PyValue::Int(n) => Some(*n),
+        crate::policy::PyValue::UInt(u) => i64::try_from(*u).ok(),
+        _ => None,
+    }
+}
+
+/// Deduplicate object keys recursively with Python `dict` semantics:
+/// first-seen key position is preserved, and the last value wins.
+pub fn dedup_pyvalue(val: &crate::policy::PyValue) -> crate::policy::PyValue {
+    use crate::policy::PyValue;
+    match val {
+        PyValue::Array(items) => PyValue::Array(items.iter().map(dedup_pyvalue).collect()),
+        PyValue::Object(entries) => {
+            let mut out: Vec<(String, PyValue)> = Vec::with_capacity(entries.len());
+            for (k, v) in entries {
+                let dv = dedup_pyvalue(v);
+                if let Some((_, existing)) = out.iter_mut().find(|(ek, _)| ek == k) {
+                    *existing = dv;
+                } else {
+                    out.push((k.clone(), dv));
+                }
+            }
+            PyValue::Object(out)
+        }
+        other => other.clone(),
+    }
+}
+
+/// Serialize a `PyValue` matching Python `json.dumps(val, allow_nan=False)` (default separators
+/// `", "` and `": "`, `ensure_ascii=True`, deduplicated object keys).
+pub fn python_json_strict(val: &crate::policy::PyValue) -> Result<String, &'static str> {
+    let deduped = dedup_pyvalue(val);
+    if has_non_finite_float(&deduped) {
+        return Err("non-finite float");
+    }
+    Ok(deduped.to_json())
+}
+
+/// Serialize a `PyValue` matching Python
+/// `json.dumps(val, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False)`.
+pub fn canonical_json(val: &crate::policy::PyValue) -> Result<String, &'static str> {
+    let deduped = dedup_pyvalue(val);
+    if has_non_finite_float(&deduped) {
+        return Err("non-finite float");
+    }
+    let mut out = String::new();
+    write_canonical_json(&deduped, &mut out);
+    Ok(out)
+}
+
+fn has_non_finite_float(val: &crate::policy::PyValue) -> bool {
+    use crate::policy::PyValue;
+    match val {
+        PyValue::Float(f) => !f.is_finite(),
+        PyValue::Array(items) => items.iter().any(has_non_finite_float),
+        PyValue::Object(entries) => entries.iter().any(|(_, v)| has_non_finite_float(v)),
+        _ => false,
+    }
+}
+
+fn write_canonical_json(val: &crate::policy::PyValue, out: &mut String) {
+    use crate::policy::PyValue;
+    match val {
+        PyValue::Null => out.push_str("null"),
+        PyValue::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+        PyValue::Int(v) => out.push_str(&v.to_string()),
+        PyValue::UInt(v) => out.push_str(&v.to_string()),
+        PyValue::BigInt(v) => out.push_str(v),
+        PyValue::Float(v) => out.push_str(&wire::py_float(*v)),
+        PyValue::Str(s) => out.push_str(&wire::quote(s)),
+        PyValue::Array(items) => {
+            out.push('[');
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                write_canonical_json(item, out);
+            }
+            out.push(']');
+        }
+        PyValue::Object(entries) => {
+            let mut sorted: Vec<&(String, PyValue)> = entries.iter().collect();
+            sorted.sort_by(|(a, _), (b, _)| a.cmp(b));
+            out.push('{');
+            for (i, (k, v)) in sorted.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                out.push_str(&wire::quote(k));
+                out.push(':');
+                write_canonical_json(v, out);
+            }
+            out.push('}');
+        }
+    }
+}
+
+/// Return true if a raw JSON payload contains any unquoted integer token
+/// outside `[i64::MIN, u64::MAX]`, which `serde_json` would silently round to
+/// `f64` instead of preserving exact Python arbitrary-precision digits.
+pub fn contains_oversized_int(raw: &[u8]) -> bool {
+    let mut i = 0;
+    let n = raw.len();
+    while i < n {
+        match raw[i] {
+            b'"' => {
+                i += 1;
+                while i < n {
+                    if raw[i] == b'\\' {
+                        i += 2;
+                    } else if raw[i] == b'"' {
+                        i += 1;
+                        break;
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            b'-' | b'0'..=b'9' => {
+                let start = i;
+                if raw[i] == b'-' {
+                    i += 1;
+                }
+                while i < n && raw[i].is_ascii_digit() {
+                    i += 1;
+                }
+                let mut is_float = false;
+                if i < n && raw[i] == b'.' {
+                    is_float = true;
+                    i += 1;
+                    while i < n && raw[i].is_ascii_digit() {
+                        i += 1;
+                    }
+                }
+                if i < n && matches!(raw[i], b'e' | b'E') {
+                    is_float = true;
+                    i += 1;
+                    if i < n && matches!(raw[i], b'+' | b'-') {
+                        i += 1;
+                    }
+                    while i < n && raw[i].is_ascii_digit() {
+                        i += 1;
+                    }
+                }
+                if !is_float && i > start {
+                    if let Ok(tok) = std::str::from_utf8(&raw[start..i]) {
+                        if tok != "-" && tok.parse::<i64>().is_err() && tok.parse::<u64>().is_err()
+                        {
+                            return true;
+                        }
+                    }
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    false
+}
+
+/// Bounded JSON body parse matching `fleet_hub_event_bounds.read_json_body`
+/// (pre-parse structural bounds, UTF-8 + `parse_json`, post-parse container bounds,
+/// and bare `null` rejection).
+pub fn parse_api_json_body(body: &[u8]) -> Result<crate::policy::PyValue, String> {
+    if body.is_empty() {
+        return Err("missing body".into());
+    }
+    scan_json_bounds(body)?;
+    let raw_str = std::str::from_utf8(body).map_err(|_| "body is not valid JSON".to_string())?;
+    let parsed =
+        crate::policy::parse_json(raw_str).map_err(|_| "body is not valid JSON".to_string())?;
+    check_decoded_json_bounds(&parsed)?;
+    if matches!(parsed, crate::policy::PyValue::Null) {
+        return Err("body must be a JSON object or array".into());
+    }
+    Ok(parsed)
+}
+
 /// Check whether `GET /cloud` requests the fixed-size capabilities preflight.
 pub fn is_cloud_capabilities(query: Option<&str>) -> bool {
     let Some(q) = query else {
@@ -332,5 +514,16 @@ mod tests {
             cloud_capabilities_reply().body,
             r#"{"schema": "brigade.fleet_cloud.v1"}"#
         );
+    }
+
+    #[test]
+    fn oversized_int_detection_ignores_strings_and_floats() {
+        assert!(!contains_oversized_int(br#"{"seq": 18446744073709551615}"#));
+        assert!(!contains_oversized_int(br#"{"neg": -9223372036854775808}"#));
+        assert!(!contains_oversized_int(
+            br#"{"s": "999999999999999999999999999999", "f": 1e30}"#
+        ));
+        assert!(contains_oversized_int(br#"{"big": 18446744073709551616}"#));
+        assert!(contains_oversized_int(br#"{"big": -9223372036854775809}"#));
     }
 }
