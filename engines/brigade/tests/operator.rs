@@ -239,6 +239,7 @@ fn operator_checkup_surfaces_presets_and_validation() {
     assert_eq!(list.status.code(), Some(0));
     let list_json: Value = serde_json::from_str(&stdout(&list)).unwrap();
     assert!(list_json["surfaces"].as_array().unwrap().len() >= 10);
+    assert!(list_json["presets"]["evidence-loop"].is_array());
     assert!(list_json["presets"]["fast"].is_array());
 
     let conflict = run_brigade(
@@ -249,7 +250,7 @@ fn operator_checkup_surfaces_presets_and_validation() {
             "--target",
             t,
             "--preset",
-            "fast",
+            "evidence-loop",
             "--surface",
             "doctor",
         ],
@@ -264,6 +265,7 @@ fn operator_checkup_surfaces_presets_and_validation() {
     );
     assert_eq!(unknown.status.code(), Some(2));
 
+    // Fresh workspace with no verify receipts fails closed on `--surface work`.
     let run = run_brigade(
         home.path(),
         &[
@@ -277,10 +279,30 @@ fn operator_checkup_surfaces_presets_and_validation() {
         ],
         &[],
     );
-    assert_eq!(run.status.code(), Some(0));
+    assert_eq!(run.status.code(), Some(1));
     let run_json: Value = serde_json::from_str(&stdout(&run)).unwrap();
     assert_eq!(run_json["surface_count"], 1);
     assert_eq!(run_json["surfaces"][0]["name"], "work");
+    assert_eq!(run_json["surfaces"][0]["ready"], false);
+
+    // Unported surfaces (tools/skills/security) report exit_code 3, not a false pass.
+    let unported = run_brigade(
+        home.path(),
+        &[
+            "operator",
+            "checkup",
+            "--target",
+            t,
+            "--surface",
+            "tools",
+            "--json",
+        ],
+        &[],
+    );
+    assert_eq!(unported.status.code(), Some(1));
+    let unported_json: Value = serde_json::from_str(&stdout(&unported)).unwrap();
+    assert_eq!(unported_json["surfaces"][0]["ready"], false);
+    assert_eq!(unported_json["surfaces"][0]["exit_code"], 3);
 }
 
 #[test]

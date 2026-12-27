@@ -1377,71 +1377,52 @@ fn run_single_checkup_surface(target: &Path, profile: OperatorProfile, surface: 
                 Some(err.to_string()),
             ),
         },
-        "tools" => {
-            let present = target.join(".brigade/tools.toml").is_file();
-            (
-                "brigade tools doctor --target <target> --json",
-                true,
-                0,
-                usize::from(!present),
-                Some(if present {
-                    ".brigade/tools.toml present".to_string()
-                } else {
-                    ".brigade/tools.toml not configured".to_string()
-                }),
-            )
-        }
-        "skills" => {
-            let mut wired = 0usize;
-            for h in KNOWN_HARNESSES {
-                let dir = harness_skill_root(target, h);
-                if let Ok(entries) = fs::read_dir(&dir) {
-                    wired += entries
-                        .filter_map(Result::ok)
-                        .filter(|e| e.path().join("SKILL.md").is_file())
-                        .count();
-                }
-            }
-            (
-                "brigade skills doctor --target <target> --json",
-                true,
-                0,
-                0,
-                Some(format!("{wired} wired SKILL.md file(s)")),
-            )
-        }
-        "security" => {
-            let present = target.join(".brigade/security.toml").is_file();
-            (
-                "brigade security doctor --target <target> --json",
-                true,
-                0,
-                usize::from(!present),
-                Some(if present {
-                    ".brigade/security.toml present".to_string()
-                } else {
-                    ".brigade/security.toml not configured".to_string()
-                }),
-            )
-        }
+        "tools" | "skills" | "security" => (
+            match surface {
+                "tools" => "brigade tools doctor --target <target> --json",
+                "skills" => "brigade skills doctor --target <target> --json",
+                _ => "brigade security doctor --target <target> --json",
+            },
+            false,
+            crate::EXIT_NOT_PORTED,
+            1,
+            Some(format!(
+                "brigade {surface} doctor is not ported to the Rust CLI yet"
+            )),
+        ),
         "work" => {
-            let (tasks, imports) = count_work_tasks_and_imports(target);
+            let verify_dir = target.join(".brigade/work/verify-runs");
+            let receipt_count = fs::read_dir(&verify_dir)
+                .ok()
+                .map(|entries| {
+                    entries
+                        .filter_map(Result::ok)
+                        .filter(|e| e.path().join("receipt.json").is_file())
+                        .count()
+                })
+                .unwrap_or(0);
+            let ready = receipt_count > 0;
             (
-                "brigade work brief --target <target> --json",
-                true,
-                0,
-                0,
-                Some(format!("pending_tasks={tasks} pending_imports={imports}")),
+                "brigade receipts verify --target <target> --json",
+                ready,
+                if ready { 0 } else { 1 },
+                usize::from(!ready),
+                Some(if ready {
+                    format!("verify_receipts={receipt_count}")
+                } else {
+                    "no work verify receipts found".to_string()
+                }),
             )
         }
         "graph" => {
             let bin = find_on_path("brigade-code-graph").is_some();
             let db = target.join(".brigade/code-graph/code-graph.db").is_file();
             let issues = usize::from(!bin) + usize::from(!db);
+            let ready = bin && db;
             (
                 "brigade-code-graph status",
-                true,
-                0,
+                ready,
+                if ready { 0 } else { 1 },
                 issues,
                 Some(format!(
                     "binary={} index={}",
@@ -1459,8 +1440,8 @@ fn run_single_checkup_surface(target: &Path, profile: OperatorProfile, surface: 
                 .unwrap_or(0);
             (
                 "brigade-evidence status",
-                true,
-                0,
+                bin,
+                if bin { 0 } else { 1 },
                 usize::from(!bin),
                 Some(format!(
                     "binary={} runs={run_count}",
@@ -1493,7 +1474,8 @@ fn run_single_checkup_surface(target: &Path, profile: OperatorProfile, surface: 
                     }
                 }
             }
-            let summary = if hit_rates.is_empty() && precisions.is_empty() {
+            let has_metrics = !hit_rates.is_empty() || !precisions.is_empty();
+            let summary = if !has_metrics {
                 "no context_eval run metrics yet".to_string()
             } else {
                 let avg_hr = if hit_rates.is_empty() {
@@ -1511,7 +1493,13 @@ fn run_single_checkup_surface(target: &Path, profile: OperatorProfile, surface: 
                     hit_rates.len().max(precisions.len())
                 )
             };
-            ("brigade outcome summary", true, 0, 0, Some(summary))
+            (
+                "brigade outcome summary",
+                has_metrics,
+                if has_metrics { 0 } else { 1 },
+                usize::from(!has_metrics),
+                Some(summary),
+            )
         }
         _ => ("unknown", false, 2, 1, Some("unknown surface".to_string())),
     };
