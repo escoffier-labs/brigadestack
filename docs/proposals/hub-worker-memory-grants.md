@@ -46,10 +46,12 @@ checklist, maintainer decision gates, and a five-PR implementation sequence.
   - `engines/hub/src/main.rs` runs a pre-route `Authorization` header guard at
     the top of `handle_inner` (after the existing `GET`/`POST` `?token=` `401`
     check at `main.rs:907-925`, before early-return routes `/health`,
-    `/metrics`, and `/ready` at `main.rs:927-1029`). The guard matches the
-    `Bearer` scheme ASCII case-insensitively per RFC 6750 with whitespace
-    trimming (unlike `memory_route.rs:117`'s case-sensitive `Bearer ` check) so
-    `bearer brw.*` cannot bypass it, and refuses `brw.*` tokens with
+    `/metrics`, and `/ready` at `main.rs:927-1029`). The guard inspects every
+    `Authorization` header via `req.headers().get_all("authorization")` (and
+    rejects duplicate `Authorization` headers), matches the `Bearer` scheme
+    ASCII case-insensitively per RFC 6750 with whitespace trimming (unlike
+    `memory_route.rs:117`'s case-sensitive `Bearer ` check) so `bearer brw.*`
+    or a duplicate header cannot bypass it, and refuses `brw.*` tokens with
     `403 {"code": "worker_memory_refused"}` on every non-`/memory` path and on
     `/memory` whenever `app.memory` is `None` or `--worker-grants=off`.
     Non-`GET`/`POST` requests carrying `?token=brw.*` bypass `:907` and still
@@ -130,8 +132,12 @@ immutable:
   re-enrollment).
 - `node_generation`: `nodes.token_sha256` at admission time (fences node token
   rotation).
-- `repo`: Canonical `repo_identity` string, validated with
-  `ids::valid_scope(&format!("repo:{repo}"))`.
+- `repo`: Exact case-sensitive `memory.db` repository scope identity (matching
+  `memory_cards.scope = "repo:<repo>"`, which `memory/mod.rs:2412` queries with
+  exact binary equality), validated with `ids::valid_scope(&format!("repo:{repo}"))`.
+  Policy delegation lookups compare `normalize_repository_key(repo)` against
+  the node's `memory.local_worker_reads.<node_id>.repositories` list so
+  casefolding / `.git` normalization never causes `memory.db` scope misses.
 - `policy_version`: `fleet_policy_meta.current_revision` at admission time.
 - `run_id`, `seat`, `attempt_id`: Run and attempt identity
   (`attempt_id` formatted as `<seat>:<positive-integer>`).
@@ -357,7 +363,8 @@ This design restores strict separation:
      the only native family and `Writer::start` fails at startup
      (`main.rs:2123-2127`), `writer` is `None`; worker grant mutations
      (`admit`, `issue`, `revoke`) must fail closed with `503`
-     (`writer-unavailable`), matching `read_stats`.
+     (`memory_action_unavailable`, matching `read_stats` at
+     `engines/hub/src/memory/mod.rs:1860-1865`).
    - `admit`, `issue`, `revoke`: `Budget { durable: true, ... }` (uses the
      512-slot durable reserve; returns `504 writer-timeout` on deadline expiry).
    - `sweep`: submitted via `Writer::sweeps` (`durable: false`, 250 ms budget).
@@ -379,22 +386,32 @@ This design restores strict separation:
      credential admission from `503 credential-lookup` starvation.
    - **Step 1b (Monotonic policy-revision fence on `hub` `ReaderPool`)**:
      Read `fleet_policy_meta.current_revision` on `Store::hub` (not `lookups`).
-     To avoid re-scanning `[policy_version, current_revision]` on every
-     unrelated policy commit, use either:
-     - **Preferred**: a monotonic per-`(node_id, repo)` revocation revision
-       watermark (`last_revoked_rev`) maintained on policy commit (and
-       bootstrapped lazily from `fleet_policy_revisions`), so liveness is an
-       `O(1)` check (`policy_version > last_revoked_rev` and `current_revision`
-       delegates `repo`), or
-     - a bounded per-`(node_id, repo, policy_version)` cache entry storing
-       `(verified_through_rev, still_valid)` so advancing `current_revision`
-       only parses the incremental delta `(verified_through_rev, current_revision]`
-       on `Store::hub`.
-     Whenever scanning revisions on `Store::hub`, if
-     `current_revision < policy_version`, if any revision in the range is
-     missing/gapped, if any JSON document fails to parse, or if any revision
-     omits `repo` from `memory.local_worker_reads.<node_id>.repositories`, fail
-     closed (`403 worker_memory_refused`).
+     Because both Rust (`policy_write.rs`) and Python (`fleet_hub_policy.py`,
+     via `--route-mode policy=proxy` or proxied admin `POST /policy` actions)
+     insert into `fleet_policy_revisions`, any in-memory cache **must** detect
+     new revisions by reading `current_revision` from `hub.db` rather than
+     relying on Rust-only commit hooks. To avoid re-scanning
+     `[policy_version, current_revision]` on every unrelated policy commit,
+     use either:
+     - **Option 1 (Preferred)**: a bounded per-`(node_id, repo)` entry storing
+       `(scanned_through_rev, last_revoked_rev)`. Whenever
+       `current_revision > scanned_through_rev` (or on cache miss/eviction,
+       re-bootstrapping from `fleet_policy_revisions`), scan only
+       `(scanned_through_rev, current_revision]` on `Store::hub`, advancing
+       `last_revoked_rev` on any revision that omits `repo`, is missing/gapped,
+       or fails JSON parsing, then advance `scanned_through_rev = current_revision`.
+       Liveness is then `O(1)`: `policy_version > last_revoked_rev` and
+       `current_revision` delegates `repo`.
+     - **Option 2**: a bounded per-`(node_id, repo, policy_version)` cache
+       entry storing `(verified_through_rev, still_valid)` that scans only the
+       incremental delta `(verified_through_rev, current_revision]` on
+       `Store::hub`.
+     In both options, if `current_revision < policy_version`, if any revision
+     in the scanned range is missing/gapped, if any JSON document fails to
+     parse, or if any revision omits `repo` (matched via
+     `normalize_repository_key`) from
+     `memory.local_worker_reads.<node_id>.repositories`, fail closed
+     (`403 worker_memory_refused`).
    - **Step 2 (Memory read on memory `ReaderPool`)**: Pin a read-only
      `memory.db` snapshot with a 2 s SQLite progress handler, run
      `verifier::check` and `auth::has_right` for the delegating node on
@@ -686,18 +703,24 @@ Activation requires **all three** gates (all default to off):
        absent so older policy digests do not change).
      - When present, it is a mapping of at most `MAX_RECORDS` (`256`)
        `<node_id>` keys, each matching `NAME_PATTERN`
-       (`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`, sorted by key).
+       (`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`) and excluding `"unknown"`
+       (matching `wire::valid_node` at `engines/hub/src/wire.rs:62-69` and
+       `registration.rs:132`), sorted by key.
      - Each node entry is a closed mapping whose only allowed key is
        `repositories`, a list of at most `MAX_LIST_ITEMS` (`64`) strings.
      - Each repository string must match `IDENTITY_PATTERN`
        (`^[A-Za-z0-9][A-Za-z0-9._/@:-]{0,255}$`) with `len <= 200` (which
        guarantees every accepted entry also satisfies Rust's
        `ids::valid_scope("repo:<repo>")`, since `IDENTITY_PATTERN` excludes
-       `*`, `"`, `\`, and non-graphic bytes). Entries are normalized with
-       `normalize_repository_key` (casefold + strip one trailing `.git`),
-       rejected if empty after normalization, deduplicated, and sorted
-       canonically so policy entries and admission requests always compare on
-       the same key.
+       `*`, `"`, `\`, and non-graphic bytes). Matching `fleet_policy.py:936-958`,
+       canonical JSON preserves the original repository identity strings
+       (sorted) and **rejects** entries that are empty after
+       `normalize_repository_key` or collide with another entry in the same
+       node's list after `normalize_repository_key` (rather than silently
+       rewriting or deduplicating them). Policy delegation checks compare
+       `normalize_repository_key(grant.repo)` against the node's list, while
+       `worker_memory_grants.repo` retains the exact case-sensitive `memory.db`
+       scope identity.
 2. **Hub mode flag**: `--worker-grants=off|shadow|enforce` (default `off` in
    initial PRs; `shadow` runs admission/revocation telemetry and logs would-be
    refusals while supervisors keep standalone behavior; `enforce` enables live
@@ -733,12 +756,14 @@ Activation requires **all three** gates (all default to off):
       side and re-validate every returned row's `scope`.
 - [ ] **Retrieval-history and read-count isolation**: `Credential::Worker`
       cannot write `memory_retrieval_history` or distort `memory_read_days`.
-- [ ] **Non-`/memory` hard block**: `main.rs` refuses `Authorization: Bearer brw.*`
-      (case-insensitive RFC 6750 scheme with whitespace trimming) at the top of
-      `handle_inner` (before `/health`, `/metrics`, and `/ready`) with `403` on
-      all non-`/memory` routes and on `/memory` when `app.memory` is `None` or
-      `--worker-grants=off`; `GET`/`POST` `?token=brw.*` continues to return
-      `401` and non-`GET`/`POST` `?token=brw.*` never authenticates.
+- [ ] **Non-`/memory` hard block**: `main.rs` inspects all `Authorization`
+      headers via `get_all("authorization")` (rejecting duplicate headers) and
+      refuses `Bearer brw.*` (case-insensitive RFC 6750 scheme with whitespace
+      trimming) at the top of `handle_inner` (before `/health`, `/metrics`, and
+      `/ready`) with `403` on all non-`/memory` routes and on `/memory` when
+      `app.memory` is `None` or `--worker-grants=off`; `GET`/`POST`
+      `?token=brw.*` continues to return `401` and non-`GET`/`POST`
+      `?token=brw.*` never authenticates.
 - [ ] **Env scrubbing**: `BRIGADE_FLEET_*`, `BRIGADE_MEMORY_*`, and
       `BRIGADE_MESSAGES_*` stripped from worker child environment (matching
       `src/brigade/dot/process.py`).
