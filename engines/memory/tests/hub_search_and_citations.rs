@@ -626,4 +626,12 @@ def plain():
 
     let dedent_incomplete = b"def run():\ndef other():\n    return 2\n";
     assert!(python_declarations(dedent_incomplete).is_empty());
+
+    // Empty PEP 695 type parameter list is a SyntaxError in Python and must fail closed.
+    let empty_type_params = b"def identity[]():\n    return 1\n";
+    assert!(python_declarations(empty_type_params).is_empty());
+
+    // Form-feed before indentation resets column count per Python's lexer.
+    let form_feed = b"def paged():\n\x0c    return 1\n";
+    assert_eq!(python_declarations(form_feed).get("paged"), Some(&1));
 }

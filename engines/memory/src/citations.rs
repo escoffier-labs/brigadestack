@@ -371,6 +371,12 @@ fn split_logical_lines(source: &[u8]) -> Option<Vec<LogicalLine>> {
                 i += 1;
                 continue;
             }
+            if b == 0x0c {
+                // Python resets the column count on a leading form feed (\f).
+                indent_width = 0;
+                i += 1;
+                continue;
+            }
             if b == b'\r' {
                 i += 1;
                 if i < len && bytes[i] == b'\n' {
@@ -671,6 +677,9 @@ fn skip_optional_type_params(s: &str) -> Option<&str> {
             b']' => {
                 depth = depth.saturating_sub(1);
                 if depth == 0 {
+                    if trimmed[1..i].trim().is_empty() {
+                        return None;
+                    }
                     return Some(trimmed[i + 1..].trim_start());
                 }
             }
