@@ -43,30 +43,39 @@ checklist, maintainer decision gates, and a five-PR implementation sequence.
 - **Single-disclosure issuance**: the raw bearer is returned once on issuance
   and never stored, logged, or journaled on either Hub or supervisor.
 - **Strict server-side confinement**:
-  - `engines/hub/src/main.rs` refuses `brw.*` tokens on every non-`/memory` path
-    with `403 {"code": "worker_memory_refused"}`.
+  - `engines/hub/src/main.rs` runs a pre-route `Authorization: Bearer brw.*`
+    guard at the top of `handle_inner` (after the existing `?token=` `401`
+    check at `main.rs:907-925`, before early-return routes `/health`,
+    `/metrics`, and `/ready` at `main.rs:927-1029`) that refuses `brw.*` tokens
+    with `403 {"code": "worker_memory_refused"}` on every non-`/memory` path
+    and on `/memory` whenever `app.memory` is `None` or `--worker-grants=off`.
   - `/memory` allows only `search` and `card`, validates a closed parameter
     allowlist, forces the scope to `repo:<admitted_repo>`, and re-validates
     every returned card/match scope before replying.
 - **Monotonic policy-revision fencing**: a grant remains live only if every
   policy revision from admission (`policy_version`) through
-  `fleet_policy_meta.current_revision` delegates the repository to the node
-  under `memory.local_worker_reads.<node_id>.repositories`. Temporarily removing
-  and re-adding a repository permanently invalidates prior grants.
+  `fleet_policy_meta.current_revision` exists without gaps and delegates the
+  repository to the node under
+  `memory.local_worker_reads.<node_id>.repositories`. Temporarily removing and
+  re-adding a repository permanently invalidates prior grants. Both
+  `engines/hub/src/policy_doc.rs` and `src/brigade/fleet_policy.py` must be
+  extended to accept `memory.local_worker_reads` under their closed `memory`
+  allowlists (see Section 9).
 - **Node generation and verifier fencing**: token rotation
   (`nodes.token_sha256`), re-enrollment (`nodes.created_at`), node revocation
   (`nodes.revoked_at`), or verifier-flag mismatch (`verifier::check`)
   immediately invalidates active grants.
 - **Hard TTL cap**: `min(deadline_ms, issued_ms + 3_600_000)` (1 hour max).
 - **Worker environment scrubbing**: supervisor strips `BRIGADE_FLEET_*`,
-  `BRIGADE_MEMORY_HUB_*`, and `BRIGADE_MESSAGES_*` from the child process
-  environment so the worker does not inherit node/admin credentials.
+  `BRIGADE_MEMORY_*`, and `BRIGADE_MESSAGES_*` from the child process
+  environment (matching `src/brigade/dot/process.py`) so the worker cannot
+  inherit node, replica-principal, verify-eval, or admin credentials.
 
 ### 2.3 What Must Change from PR #3224
 
 | Area | PR #3224 Behavior | Problem on Current `main` (`e22b72de`) | Required Change |
 | --- | --- | --- | --- |
-| Hub SQLite locking | `worker_grant.rs` opened a raw `SQLITE_OPEN_READ_WRITE` connection in `spawn_blocking`, took `BEGIN IMMEDIATE`, and held it across a 2 s `memory.db` read. | Violates D23/S4a (`engines/hub/src/writer/mod.rs`, `arbiter.rs`, `memory/writer.rs`): bypasses `Writer` group commit and `Arbiter` metering, and stalls heartbeats/claims/writes during worker reads. | Route all grant mutations through the shared Hub `Writer` (`writer::Command`); execute worker reads on `ReaderPool` + `lookups` with pre/post liveness checks and zero Hub write locks. |
+| Hub SQLite locking | `worker_grant.rs` opened a raw `SQLITE_OPEN_READ_WRITE` connection in `spawn_blocking`, took `BEGIN IMMEDIATE`, and held it across a 2 s `memory.db` read. | Violates D23/S4a (`engines/hub/src/writer/mod.rs`, `arbiter.rs`, `memory/writer.rs`): bypasses `Writer` group commit and `Arbiter` metering, and stalls heartbeats/claims/writes during worker reads. | Route all grant mutations through the shared Hub `Writer` (`writer::Command`); execute worker reads on `memory`, `lookups`, and `hub` `ReaderPool`s with pre/post liveness checks and zero Hub write locks. |
 | Transport coupling | Bound to `fleet_t3_transport.SourceTransport` and `run_resume.py`. | Both modules were removed in #3646 (`96f140e7`); `run_transport.dispatch(remote_transport=...)` has no supplier on `main`. | Bind directly to `src/brigade/run_transport.py` local direct-worker dispatch (and future Rust transport successor). |
 | State encoding | `ended_ms` sign bit (`< 0` = admin/trusted recovery proof, `> 0` = node cleanup); no `state` column or expiry sweep. | Fragile, opaque to operators, no bounded cleanup of stale rows. | Explicit `state`, `ended_reason`, and `ended_by_class` columns; positive `ended_ms`; bounded `maintenance::Sweep` retention. |
 | Concurrency per run | `prebind` rejected any second active admission for `(run_id, node_id)`; supervisor locked `run_dir` globally. | Breaks parallel worker waves in `brigade run` and `run_batch`. | Key grants by `(node_id, run_id, seat, attempt_id)` with per-node and per-run active caps. |
@@ -129,7 +138,12 @@ immutable:
   `fleet_reservations` when dispatched through fleet routing (see Open Question
   1).
 - `deadline_ms`: Upper bound on grant validity (reservation expiry if bound,
-  otherwise `created_ms + requested_ttl_ms`, clamped to `<= created_ms + 3_600_000`).
+  otherwise `created_ms + requested_ttl_ms`, clamped to
+  `<= created_ms + 3_600_000`). Because `fleet_reservations.expires_at` is an
+  ISO-8601 `TEXT` timestamp (`engines/hub/schema/fresh-v51.sql`), admission
+  must parse it strictly as UTC (requiring an explicit `Z` or numeric UTC
+  offset) and fail closed (`403 worker_memory_refused`) if it is malformed or
+  already expired.
 
 ### 3.4 Issuance, Consumption, and Rotation Semantics
 
@@ -197,9 +211,18 @@ same `(seat, attempt)`:
 
 ### 3.6 Background Cleanup (`maintenance::Sweep`)
 
-Add a bounded sweep variant (e.g., `Sweep::WorkerGrants`) scheduled through
-`Writer::sweeps` (`engines/hub/src/writer/mod.rs`, `durable: false`, 250 ms
-budget, `<= 256` rows per tick):
+Add a bounded sweep variant (`Sweep::WorkerGrants`) to
+`engines/hub/src/maintenance/mod.rs` (`400-403`) and wire it into
+`HubSweeps::schedule` (`engines/hub/src/main.rs:2386-2412`) via `Writer::sweeps`
+(`engines/hub/src/writer/mod.rs`, `durable: false`, 250 ms budget, `<= 256`
+rows per tick):
+
+- Register the `WorkerGrants` sweep command in `main.rs` whenever
+  `native("memory")` is enabled and `--worker-grants != off`, **independently**
+  of `if native("messages")` (`main.rs:2160-2179`).
+- Pause `Sweep::WorkerGrants` when `brigade_hub::schema::audit::enabled()` is
+  true (matching `Sweep::HubRetention`), so read-only audit mode does not
+  mutate overdue rows.
 
 1. Transition expired rows (`state IN ('admitted', 'active')` where
    `deadline_ms <= now_ms` or (`expires_ms IS NOT NULL AND expires_ms <= now_ms`))
@@ -215,7 +238,7 @@ budget, `<= 256` rows per tick):
 
 | Action / Route | `Admin` | `Node` (delegated) | `Principal` (message/agent) | `Worker` (`brw.*`) |
 | --- | --- | --- | --- | --- |
-| Non-`/memory` routes (`/policy`, `/messages`, `/claims`, `/events`, `/worklore`, `/health`) | Existing | Existing | Existing | **403 `worker_memory_refused`** |
+| Non-`/memory` routes (`/health`, `/ready`, `/metrics`, `/policy`, `/messages`, `/claims`, `/events`, `/worklore`) | Existing | Existing | Existing | **403 `worker_memory_refused`** (pre-route guard before `/health`; `?token=brw.*` already `401`) |
 | `POST /memory` `worker_grant_admit` | Refused (node-only) | Allowed (own `node_id`, delegated `repo`) | Refused | Refused |
 | `POST /memory` `worker_grant_issue` | Refused (node-only) | Allowed (same `node_id`, `enrolled_at`, `node_generation`) | Refused | Refused |
 | `POST /memory` `worker_grant_revoke` | Allowed (any grant, or bulk by `node_id`/`run_id`) | Allowed (own `node_id`) | Refused | Refused |
@@ -284,10 +307,13 @@ zero network hops while introducing signing-key lifecycle risk.
   rejected at admission and never accepted on read.
 - **Parameter allowlists**:
   - `search`: only `action`, `query`, `limit` (clamped `<= 20`), and optional
-    `scopes` (must equal `["repo:<repo>"]` if provided). `include_archived`,
-    `session_id`, `session_kind`, `query_source`, and `eval` are rejected.
+    `scopes` (must equal `["repo:<repo>"]` if provided). `search::parse`
+    already rejects unknown fields (such as `include_archived`); the worker
+    allowlist additionally rejects `mode`, `query_source`, `session_id`,
+    `session_kind`, `sources`, `min_seq`, `ranking`, and `eval`.
   - `card`: only `action`, `card_id`, `scope` (must equal `"repo:<repo>"` if
-    provided), `revision`, and `offset`.
+    provided), `revision`, and `offset` (`push` is rejected on worker input;
+    see Section 5.3 for server-side scanner policy).
 - **Per-response re-validation**: Before returning `200`, the Hub asserts every
   returned search match and card payload has `scope == "repo:<repo>"`; any
   mismatch fails closed with `403 worker_memory_refused`.
@@ -306,6 +332,13 @@ This design restores strict separation:
 
 1. **Grant mutations (`admit`, `issue`, `revoke`, `sweep`)** execute as
    replayable `writer::Command`s on the shared Hub `Writer`:
+   - **Ownership**: `memory::Store` (`engines/hub/src/memory/mod.rs:174-200`)
+     does not currently hold a Hub `writer::Writer` handle or a
+     `maintenance` refresh hook. Keep `memory::Store` focused on `memory.db`
+     and `hub`/`lookups` reader pools, and attach the Hub `writer::Writer` and
+     `maintenance` handle to `MemoryRoute` (or a `WorkerGrantService` owned by
+     `MemoryRoute`) so grant mutations and lazy-schema refreshes stay outside
+     `Store`.
    - `admit`, `issue`, `revoke`: `Budget { durable: true, ... }` (uses the
      512-slot durable reserve; returns `504 writer-timeout` on deadline expiry).
    - `sweep`: submitted via `Writer::sweeps` (`durable: false`, 250 ms budget).
@@ -315,32 +348,49 @@ This design restores strict separation:
      submitting the `Command`. A replay executes the same deterministic SQL
      with the same digest; `issue` uses an idempotent CAS check so a retry
      after an aborted commit succeeds cleanly without minting a second bearer.
-2. **Worker reads (`search`, `card`)** **never acquire a Hub write lock**:
-   - **Step 1 (Admission on `lookups` `ReaderPool`)**: Hash the `brw.*` token,
-     resolve `worker_memory_grants` by `grant_digest` in constant time, and
-     evaluate the full liveness predicate (state=`active`, `now_ms < expires_ms`
-     and `deadline_ms`, `nodes` row live with matching `enrolled_at` and
-     `token_sha256`, `fleet_reservations.state = 'active'` if `reservation_id`
-     is non-null, and monotonic `fleet_policy_revisions` check).
+2. **Worker reads (`search`, `card`)** **never acquire a Hub write lock**, and
+   **never parse policy JSON on `lookups`**:
+   - **Step 1a (Credential lookup on `lookups` `ReaderPool`)**: Hash the
+     `brw.*` token, resolve `worker_memory_grants` by `grant_digest` in
+     constant time, and check the indexed row predicates (`state = 'active'`,
+     `now_ms < expires_ms` and `deadline_ms`, `nodes` row live with matching
+     `enrolled_at` and `token_sha256`, and `fleet_reservations.state = 'active'`
+     with strict UTC `expires_at > now_ms` if `reservation_id` is non-null).
+     Keeping `lookups` strictly to indexed row lookups protects Hub-wide
+     credential admission from `503 credential-lookup` starvation.
+   - **Step 1b (Monotonic policy-revision fence on `hub` `ReaderPool`)**:
+     Read `fleet_policy_meta.current_revision` on `Store::hub` (not `lookups`).
+     Check an in-memory bounded cache keyed by
+     `(node_id, repo, policy_version, current_revision) -> bool` (safe because
+     committed `fleet_policy_revisions` rows are immutable; alternatively,
+     maintain a monotonic per-`(node_id, repo)` revocation revision watermark
+     updated on policy commit). On cache miss, scan `fleet_policy_revisions` on
+     `Store::hub` across `[policy_version, current_revision]`: if
+     `current_revision < policy_version`, if any revision in the range is
+     missing/gapped, if any JSON document fails to parse, or if any revision
+     omits `repo` from `memory.local_worker_reads.<node_id>.repositories`, fail
+     closed (`403 worker_memory_refused`).
    - **Step 2 (Memory read on memory `ReaderPool`)**: Pin a read-only
      `memory.db` snapshot with a 2 s SQLite progress handler, run
      `verifier::check` and `auth::has_right` for the delegating node on
      `repo:<repo>`, execute `search::run` or `reads(..., "card", ...)`, and
      re-validate all returned scopes.
-   - **Step 3 (Post-read liveness fence on `lookups` `ReaderPool`)**: Re-run
-     the indexed liveness query by `grant_id` at `clock.now_ms()` before
-     emitting `200`. If the grant was revoked, expired, or policy-fenced while
-     the read executed, discard the result and return `403 worker_memory_refused`.
+   - **Step 3 (Post-read liveness fence on `lookups` + `hub` `ReaderPool`s)**:
+     Re-run the indexed liveness check by `grant_id` on `lookups` and the
+     cached monotonic policy check on `hub` at `clock.now_ms()` before emitting
+     `200`. If the grant was revoked, expired, or policy-fenced while the read
+     executed, discard the result and return `403 worker_memory_refused`.
 
 **Trade-off analysis (pre/post read fence vs Hub write lock):** Holding
 `BEGIN IMMEDIATE` on `hub.db` during a memory search blocks every fleet
 heartbeat, claim lease, policy write, and memory authority batch for up to 2 s
 per worker request, creating a self-inflicted DoS. A pre-read + post-read check
-on the `lookups` WAL reader pool adds ~0.2 ms of indexed read latency, never
-stalls `hub-writer`, and ensures any revocation committed before the response
-is sent blocks delivery. The only remaining window is a revocation committed
-after Step 3 while response bytes flush over TCP, which is inherent to HTTP
-and matches how `Node` and `Principal` reads already behave.
+using indexed `lookups` queries plus cached monotonic policy verdicts on the
+`hub` WAL reader pool avoids holding any Hub write lock, keeps `lookups` free
+of JSON parsing, and ensures any revocation committed before the response is
+sent blocks delivery. The only remaining window is a revocation committed after
+Step 3 while response bytes flush over TCP, which is inherent to HTTP and
+matches how `Node` and `Principal` reads already behave.
 
 ### 5.2 Multiple Workers and Concurrent Runs
 
@@ -366,8 +416,20 @@ and matches how `Node` and `Principal` reads already behave.
   **not** increment `ReadCounts` in v1 (see Open Question 3). This prevents a
   prompt-injected or runaway worker loop from inflating card access frequency
   and distorting D2 access-weighted memory care cadence.
-- **Content-guard scanner**: Worker `search` and `card` reads still pass
-  through the Hub's configured `Scanner` identically to node reads.
+- **Content-guard scanner**: On current `main`, `engines/hub/src/memory/search.rs`
+  runs `scan::prompt_hit` **only** when `request.prompt` is true (`query_source`
+  in `{"prompt", "push", "connector"}`), and `engines/hub/src/memory/mod.rs`
+  checks stored `memory_scans` clean receipts on `card` **only** when `push` is
+  true. Ordinary `search` and `card` reads are unscanned. Because worker
+  requests reject client-supplied `query_source` and `push`, the worker handler
+  must make an explicit server-side choice:
+  - **Recommended for v1**: Force `request.prompt = true` (with `request.push = false`)
+    server-side inside the worker `search` handler so search hits pass through
+    `scan::prompt_hit` before entering a worker's prompt context, and document
+    that worker `card` reads are unscanned local reads (matching ordinary node
+    `card` reads) unless maintainers opt into `push` clean-receipt gating
+    (requiring live-head-only `card` reads with current `memory_scans` clean
+    receipts).
 - **Audit and telemetry**:
   - Emit Prometheus counters on `/metrics`:
     `brigade_hub_worker_grants_total{event="admitted|issued|revoked|expired|refused"}`
@@ -413,6 +475,11 @@ CREATE TABLE IF NOT EXISTS worker_memory_grants (
     ended_ms INTEGER CHECK(ended_ms IS NULL OR ended_ms > 0),
     ended_reason TEXT,
     ended_by_class TEXT CHECK(ended_by_class IS NULL OR ended_by_class IN ('node', 'admin', 'sweep')),
+    CHECK(
+        (state = 'admitted' AND grant_digest IS NULL AND issued_ms IS NULL AND expires_ms IS NULL AND ended_ms IS NULL AND ended_reason IS NULL AND ended_by_class IS NULL)
+        OR (state = 'active' AND grant_digest IS NOT NULL AND issued_ms IS NOT NULL AND expires_ms IS NOT NULL AND ended_ms IS NULL AND ended_reason IS NULL AND ended_by_class IS NULL)
+        OR (state IN ('revoked', 'expired') AND ended_ms IS NOT NULL AND ended_reason IS NOT NULL AND ended_by_class IS NOT NULL)
+    ),
     UNIQUE (node_id, run_id, seat, attempt_id)
 );
 
@@ -439,10 +506,15 @@ with two additive patterns:
    - Fresh v51 hubs leave `worker_memory_grants` absent until the first
      `worker_grant_admit` (or `ensure_schema` call).
    - Rust's native `/memory` route ensures the `worker_memory_grants` family
-     through the audited shared `Writer` on first use (matching `work_edges`
-     and `fleet_model_inventory`), and Python retains an identical
-     `ensure_schema(conn)` helper for `--engine python` rollback and direct
-     library/test callers.
+     through the audited shared `Writer` (`lazy::EnsureCommand`) on first use
+     (matching `work_edges` and `fleet_model_inventory`), and **must** call
+     `maintenance.refresh_schema().await` whenever `EnsureCommand` returns
+     `changed == true` (matching `engines/hub/src/main.rs:492-502`). Without
+     `refresh_schema()`, the SQLite `DataVersion` change flips
+     `storage.schema.ready()` to `false` and fails all subsequent non-GET Hub
+     requests with `503 schema-changed` (`main.rs:1065-1067`). Python retains
+     an identical `ensure_schema(conn)` helper for `--engine python` rollback
+     and direct library/test callers.
    - Read/lookup paths (`authenticate`, `worker_grant_status`, `sweep`) treat
      an absent `worker_memory_grants` table as "no grants exist" (zero DDL on
      read paths, zero startup cost on hubs that never enable worker grants).
@@ -458,11 +530,14 @@ with two additive patterns:
 
 When implementing PR 1 (schema slice):
 
-- Add the `worker_memory_grants` family to Python's schema module and wire it
-  into `engines/hub/schema/lockstep.py`.
+- Add the `worker_memory_grants` family to Python's schema module, wire it
+  into `engines/hub/schema/lockstep.py`, and add `"worker_memory_grants"` to
+  the expected family list in `engines/hub/src/schema/lazy.rs`
+  (`catalog_covers_expected_families`).
 - Regenerate `engines/hub/schema/required.json`, `lazy-v51.json`,
-  `migrate-v51.json`, `repair-v51.json`, and `variant-inventory.json` via
-  `lockstep.py --generate`.
+  `migrate-v51.json`, and `repair-v51.json` via `lockstep.py --generate`, and
+  regenerate `engines/hub/schema/variant-inventory.json` via
+  `engines/hub/schema/inventory.py`.
 - If the eager alternative is chosen instead of `lazy-v51.json`, also update
   `registry/skills/verify-brigade/storage-parity-golden.json`.
 - Verify rollback parity: a database initialized by Rust `ensure-schema` or
@@ -521,11 +596,15 @@ unaffected on Linux, macOS, and Windows.
   - Interactive `Credential::Node` `search` + `retrieval_use` continues to
     record history unchanged.
 - **Route & scope confinement**: `brw.*` token rejected with `403` on `/health`,
-  `/policy`, `/messages`, `/claims`, `/events`, `/worklore`; cross-repo,
+  `/ready`, `/metrics`, `/policy`, `/messages`, `/claims`, `/events`,
+  `/worklore` (and on `/memory` when `app.memory` is `None` or
+  `--worker-grants=off`), while `?token=brw.*` returns `401`; cross-repo,
   `fleet`, `principal:*`, `collection:*`, and wildcard scopes rejected.
 - **Authority fencing**: node revocation, node token rotation, node
-  re-enrollment, verifier flagging (`verifier::set`), and monotonic policy
-  revision removal (`v+1` removes repo, `v+2` re-adds repo -> still refused).
+  re-enrollment, verifier flagging (`verifier::set`), malformed/expired
+  `fleet_reservations.expires_at`, missing/gapped policy revisions, and
+  monotonic policy revision removal (`v+1` removes repo, `v+2` re-adds repo ->
+  still refused).
 - **Concurrency & writer safety**: parallel worker reads across 16 concurrent
   grants while `hub-writer` commits heartbeats/claims and `memory/writer`
   commits card writes; verify zero `SQLITE_BUSY` starvation and clean
@@ -534,7 +613,8 @@ unaffected on Linux, macOS, and Windows.
 
 ### 8.2 Schema & Parity Tests
 
-- `python3 engines/hub/schema/lockstep.py --check`
+- `pytest tests/test_hub_schema_lockstep.py`
+- `cargo test --locked --manifest-path engines/hub/Cargo.toml schema::lazy`
 - `tests/test_verify_brigade_storage_parity.py`
 - Rollback test: Rust lazy-created `worker_memory_grants` opened by Python
   `fleet_hub.init_db` and queried cleanly under `--engine python`.
@@ -558,6 +638,15 @@ Activation requires **all three** gates (all default to off):
 1. **Hub policy allowlist**:
    `memory.local_worker_reads.<node_id>.repositories = ["<repo_identity>"]` in
    fleet policy (absent/empty by default).
+   - **Validation contract** (must be implemented identically in
+     `engines/hub/src/policy_doc.rs::parse_memory` and
+     `src/brigade/fleet_policy.py::parse_memory`, both of which use closed
+     `reject_unknown` allowlists): `local_worker_reads` is optional (omitted
+     from canonical output when absent so older policy digests do not change);
+     when present it must be a mapping of non-empty `<node_id>` strings to
+     mappings whose only allowed key is `repositories` (a bounded list of
+     unique canonical `repo_identity` strings satisfying
+     `ids::valid_scope("repo:<repo>")`, sorted canonically).
 2. **Hub mode flag**: `--worker-grants=off|shadow|enforce` (default `off` in
    initial PRs; `shadow` runs admission/revocation telemetry and logs would-be
    refusals while supervisors keep standalone behavior; `enforce` enables live
@@ -570,6 +659,11 @@ Activation requires **all three** gates (all default to off):
   policy (monotonic revision fencing immediately invalidates every active grant)
   or pass `--worker-grants=off`.
 - Per-machine rollback: set roster `worker_memory = "off"`.
+- **Binary downgrade requirement**: Before downgrading to a pre-grant Hub
+  binary (Rust or Python), operators **must** publish a policy revision that
+  removes `memory.local_worker_reads`, because older binaries enforce a closed
+  `memory` allowlist and will reject policy parsing if that key remains in the
+  current revision.
 - Engine rollback: `--engine python` remains schema-compatible with v51.
 
 ## 10. Security Review Checklist
@@ -588,10 +682,13 @@ Activation requires **all three** gates (all default to off):
       side and re-validate every returned row's `scope`.
 - [ ] **Retrieval-history and read-count isolation**: `Credential::Worker`
       cannot write `memory_retrieval_history` or distort `memory_read_days`.
-- [ ] **Non-`/memory` hard block**: `main.rs` refuses `brw.*` on all other
-      routes with `403` before proxying to Python.
-- [ ] **Env scrubbing**: `BRIGADE_FLEET_*`, `BRIGADE_MEMORY_HUB_*`, and
-      `BRIGADE_MESSAGES_*` stripped from worker child environment.
+- [ ] **Non-`/memory` hard block**: `main.rs` refuses `Authorization: Bearer brw.*`
+      at the top of `handle_inner` (before `/health`, `/metrics`, and `/ready`)
+      with `403` on all non-`/memory` routes and on `/memory` when `app.memory`
+      is `None` or `--worker-grants=off`; `?token=brw.*` continues to return `401`.
+- [ ] **Env scrubbing**: `BRIGADE_FLEET_*`, `BRIGADE_MEMORY_*`, and
+      `BRIGADE_MESSAGES_*` stripped from worker child environment (matching
+      `src/brigade/dot/process.py`).
 - [ ] **Fail-closed on every error**: DB busy, missing policy, verifier flag
       mismatch, expired reservation, delivery check failure, or unsupported OS
       never falls back to node credentials.
@@ -610,10 +707,11 @@ Activation requires **all three** gates (all default to off):
    - *Option B (Recommended)*: Make `decision_id` and `reservation_id` optional
      (nullable) on `worker_memory_grants`. When present, the Hub enforces
      `fleet_reservations.state = 'active'` and clamps `deadline_ms` to
-     `reservation.expires_at`; when absent (local direct CLI worker on an
-     enrolled node), the Hub enforces `policy_version`, node liveness, and the
-     1 h TTL cap. This unblocks local `brigade run` workers immediately without
-     waiting for a fleet routing transport.
+     strictly parsed UTC `reservation.expires_at` (failing closed if malformed or
+     expired); when absent (local direct CLI worker on an enrolled node), the
+     Hub enforces `policy_version`, node liveness, and the 1 h TTL cap. This
+     unblocks local `brigade run` workers immediately without waiting for a
+     fleet routing transport.
 2. **Schema placement (`lazy-v51.json` vs eager v51)**:
    - Confirm `lazy-v51.json` first-use creation (recommended) vs eager startup
      table in `fleet_hub.init_db` + `storage-parity-golden.json`.
@@ -637,8 +735,8 @@ Activation requires **all three** gates (all default to off):
 
 | PR | Scope | Owned Surfaces | Gate / Verification |
 | --- | --- | --- | --- |
-| **PR 1: Schema & Lockstep** | Add `worker_memory_grants` as a `lazy-v51.json` family with Python `ensure_schema` parity. | `engines/hub/schema/{lockstep.py,required.json,lazy-v51.json,migrate-v51.json,repair-v51.json,variant-inventory.json}`, Python schema module, lockstep tests. | `lockstep.py --check`, `test_verify_brigade_storage_parity.py`, Python/Rust rollback test. |
-| **PR 2: Hub Rust Core** | `Credential::Worker`, `engines/hub/src/memory/worker_grant.rs` + tests, `Writer` commands (`admit`, `issue`, `revoke`, `sweep`), `ReaderPool` `search`/`card` with pre/post liveness fence, `main.rs` non-`/memory` 403 guard, `/metrics`, `--worker-grants` flag. | `engines/hub/src/{main.rs,memory/**,maintenance/**}`. | `cargo test --locked --manifest-path engines/hub/Cargo.toml`, `writer_front` concurrency tests, Issue #2615 isolation tests. |
-| **PR 3: Linux Delivery & Supervisor** | `run_grant_delivery.py` (Linux `tmpfs`), `run_worker_memory.py` + recovery journal wired into `run_transport.py` direct workers, env scrubbing, roster opt-in (default `off`). | `src/brigade/{run_grant_delivery.py,run_worker_memory.py,run_transport.py,roster.py}`, cross-platform + Linux-only pytest suites. | Focused pytest on Linux + Windows CI verification of cross-platform contract tests. |
-| **PR 4: Worker CLI & Operator Docs** | Wire `brigade memory search` / `brigade memory hub card` to `BRIGADE_WORKER_GRANT_PATH`, end-to-end Issue #2615 test, update `docs/technical-guide.md`, `docs/memory-operations.md`, and `changelog.d/`. | `src/brigade/cli/memory.py`, end-to-end tests, `docs/`, `changelog.d/`. | End-to-end Hub + CLI test, `test_docs_index_links.py`, `content-guard`. |
+| **PR 1: Schema & Lockstep** | Add `worker_memory_grants` as a `lazy-v51.json` family with Python `ensure_schema` parity and `lazy.rs` catalog update. | `engines/hub/schema/{lockstep.py,inventory.py,required.json,lazy-v51.json,migrate-v51.json,repair-v51.json,variant-inventory.json}`, `engines/hub/src/schema/lazy.rs`, Python schema module, lockstep tests. | `pytest tests/test_hub_schema_lockstep.py`, `cargo test ... schema::lazy`, `test_verify_brigade_storage_parity.py`, Python/Rust rollback test. |
+| **PR 2: Hub Rust Core & Policy** | `memory.local_worker_reads` policy validation (Rust + Python parity), `Credential::Worker`, `engines/hub/src/memory/worker_grant.rs` + tests, `Writer` commands (`admit`, `issue`, `revoke`, `sweep`) + `maintenance.refresh_schema()` wiring, `lookups` + `hub` `ReaderPool` `search`/`card` with cached monotonic policy fence, pre-route `brw.*` 403 guard in `main.rs`, `Sweep::WorkerGrants`, `/metrics`, `--worker-grants` flag. | `engines/hub/src/{main.rs,policy_doc.rs,memory_route.rs,memory/**,maintenance/**}`, `src/brigade/fleet_policy.py`, policy parity tests. | `cargo test --locked --manifest-path engines/hub/Cargo.toml`, policy parity pytest, `writer_front` concurrency tests, Issue #2615 isolation tests. |
+| **PR 3: Linux Delivery & Supervisor** | `run_grant_delivery.py` (Linux `tmpfs`), `run_worker_memory.py` + recovery journal wired into `run_transport.py` direct workers, `BRIGADE_MEMORY_*` env scrubbing, roster opt-in (default `off`). | `src/brigade/{run_grant_delivery.py,run_worker_memory.py,run_transport.py,roster.py}`, cross-platform + Linux-only pytest suites. | Focused pytest on Linux + Windows CI verification of cross-platform contract tests. |
+| **PR 4: Worker CLI & Operator Docs** | Wire `brigade memory search` / `brigade memory hub card` to `BRIGADE_WORKER_GRANT_PATH`, end-to-end Issue #2615 test, update `docs/technical-guide.md`, `docs/memory-operations.md`, and `changelog.d/`. | `src/brigade/{cli/memory.py,memory_hub_cmd.py,memory_hub_client.py}`, end-to-end tests, `docs/`, `changelog.d/`. | End-to-end Hub + CLI test, `test_docs_index_links.py`, `content-guard`. |
 | **PR 5: macOS/Windows Portability & Shadow Rollout** | Add macOS/Windows delivery backends (or pipe transport), shadow-mode telemetry validation, and overload soak tests. | `src/brigade/run_grant_delivery*.py`, platform tests, runbook notes. | macOS + Windows CI delivery tests, shadow telemetry soak. |
