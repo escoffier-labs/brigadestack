@@ -892,7 +892,19 @@ pub fn replica_snapshot_missing(target: &Path) -> Result<bool, HubSearchError> {
         return Ok(false);
     }
     let path = heads_path(&directory, &meta)?;
-    Ok(!path.is_file())
+    match fs::symlink_metadata(&path) {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(true),
+        Err(err) => Err(HubSearchError::Store(format!(
+            "could not inspect replica heads snapshot: {err}"
+        ))),
+        Ok(meta) if meta.file_type().is_symlink() => Err(HubSearchError::Store(
+            "refusing symlinked replica heads snapshot".into(),
+        )),
+        Ok(meta) if !meta.file_type().is_file() => Err(HubSearchError::Store(
+            "replica heads snapshot must be a regular file".into(),
+        )),
+        Ok(_) => Ok(false),
+    }
 }
 
 fn replica_principal_allowed(recorded: Option<&str>) -> bool {

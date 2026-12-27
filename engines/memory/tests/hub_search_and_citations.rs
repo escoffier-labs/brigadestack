@@ -649,6 +649,10 @@ def plain():
     // Inline compound declaration under a control header is a SyntaxError in Python and must fail closed.
     let inline_compound = b"def ok():\n    return 1\nif True: def bad(): pass\n";
     assert!(python_declarations(inline_compound).is_empty());
+
+    // Inline compound declaration inside a function body is also a SyntaxError and must fail closed.
+    let inline_in_func = b"def f():\n    if True: def g(): pass\n";
+    assert!(python_declarations(inline_in_func).is_empty());
 }
 
 #[cfg(unix)]
@@ -681,6 +685,33 @@ fn hub_search_rejects_symlinked_replica_directory_and_private_files() {
     assert!(
         matches!(err, brigade_memory::hub_search::HubSearchError::Store(_)),
         "got: {err:?}"
+    );
+
+    // Replace replica with a real directory whose heads snapshot is a symlink:
+    // replica_snapshot_missing must also fail closed on symlinked heads-<digest>.json.
+    fs::remove_file(hub_dir.join("replica")).unwrap();
+    let replica_dir = hub_dir.join("replica");
+    fs::create_dir_all(&replica_dir).unwrap();
+    let digest = "a".repeat(64);
+    fs::write(
+        replica_dir.join("meta.json"),
+        json!({"hub": "http://127.0.0.1:9999", "seq": 1, "heads_sha256": digest}).to_string(),
+    )
+    .unwrap();
+    let outside_heads = outside.path().join("outside-heads.json");
+    fs::write(&outside_heads, "{}").unwrap();
+    symlink(
+        &outside_heads,
+        replica_dir.join(format!("heads-{digest}.json")),
+    )
+    .unwrap();
+    let snap_err = brigade_memory::hub_search::replica_snapshot_missing(tmp.path()).unwrap_err();
+    assert!(
+        matches!(
+            snap_err,
+            brigade_memory::hub_search::HubSearchError::Store(_)
+        ),
+        "got: {snap_err:?}"
     );
 }
 

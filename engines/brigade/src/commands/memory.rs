@@ -644,16 +644,18 @@ fn same_file(a: &Path, b: &Path) -> bool {
     ra == rb
 }
 
-fn fleet_token_paths(env: &FleetEnv, config_path: &Path) -> Vec<PathBuf> {
-    let Ok(Some(text)) = read_fleet_toml_bounded(config_path) else {
-        return Vec::new();
+fn fleet_token_paths(
+    env: &FleetEnv,
+    config_path: &Path,
+) -> std::result::Result<Vec<PathBuf>, String> {
+    let Some(text) = read_fleet_toml_bounded(config_path)? else {
+        return Ok(Vec::new());
     };
     let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
-    let Ok(table) = toml::from_str::<toml::Table>(text) else {
-        return Vec::new();
-    };
+    let table = toml::from_str::<toml::Table>(text)
+        .map_err(|err| format!("invalid fleet config: {err}"))?;
     let Some(toml::Value::Table(fleet)) = table.get("fleet") else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
     let mut out = Vec::new();
     for key in ["node_token_file", "token_file"] {
@@ -663,7 +665,7 @@ fn fleet_token_paths(env: &FleetEnv, config_path: &Path) -> Vec<PathBuf> {
             }
         }
     }
-    out
+    Ok(out)
 }
 
 fn refuse_fleet_credential(
@@ -676,7 +678,7 @@ fn refuse_fleet_credential(
     fleet_admin: Option<&FleetSettings>,
 ) -> std::result::Result<(), String> {
     if let Some(cfg) = config_path {
-        for fleet_path in fleet_token_paths(env, cfg) {
+        for fleet_path in fleet_token_paths(env, cfg)? {
             if same_file(token_path, &fleet_path) {
                 return Err(format!(
                     "{label} must not reuse the fleet node_token_file; mint a dedicated memory-hub credential"

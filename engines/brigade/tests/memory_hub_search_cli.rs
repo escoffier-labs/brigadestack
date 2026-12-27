@@ -1087,7 +1087,7 @@ fn cli_hub_search_fail_closed_invalid_node_token_hardlink_tilde_and_url_query_at
         stderr(&url_out)
     );
 
-    // 5. Symlinked fleet.toml must remain readable (matching fleet-client read_fleet_section).
+    // 5. Symlinked fleet.toml with [memory_hub] must remain readable through read_fleet_toml_bounded.
     #[cfg(unix)]
     {
         use std::os::unix::fs::symlink;
@@ -1100,8 +1100,10 @@ fn cli_hub_search_fail_closed_invalid_node_token_hardlink_tilde_and_url_query_at
         fs::write(
             &real_fleet,
             format!(
-                "[fleet]\nhub_url = \"http://{addr2}\"\nnode_token_file = \"{}\"\n",
-                node_token_file.display()
+                "[fleet]\nhub_url = \"http://127.0.0.1:1\"\nnode_token_file = \"{}\"\n\n\
+                 [memory_hub]\nhub_url = \"http://{addr2}\"\nnode_token_file = \"{}\"\n",
+                node_token_file.display(),
+                dedicated_file.display()
             ),
         )
         .unwrap();
@@ -1124,8 +1126,38 @@ fn cli_hub_search_fail_closed_invalid_node_token_hardlink_tilde_and_url_query_at
         let _ = handle2.join();
         assert!(
             sym_out.status.success(),
-            "symlinked fleet.toml should work: {}",
+            "symlinked fleet.toml with [memory_hub] should work: {}",
             stderr(&sym_out)
         );
     }
+
+    // 6. Malformed fleet.toml must fail closed (exit 2) during env-override fleet reuse check.
+    let bad_fleet_path = bhome.join("fleet.toml");
+    let _ = fs::remove_file(&bad_fleet_path);
+    fs::write(&bad_fleet_path, "not = [valid toml\n").unwrap();
+    let bad_fleet_out = run_brigade(
+        &[
+            "memory",
+            "search",
+            "guard",
+            "--target",
+            ws.to_str().unwrap(),
+            "--json",
+        ],
+        &home,
+        &[
+            ("BRIGADE_HOME", bhome.to_str().unwrap()),
+            ("BRIGADE_MEMORY_HUB_URL", "https://hub.example"),
+            (
+                "BRIGADE_MEMORY_HUB_TOKEN_FILE",
+                dedicated_file.to_str().unwrap(),
+            ),
+        ],
+    );
+    assert_eq!(
+        bad_fleet_out.status.code(),
+        Some(2),
+        "malformed fleet.toml should fail closed: {}",
+        stderr(&bad_fleet_out)
+    );
 }

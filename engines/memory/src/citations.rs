@@ -753,6 +753,15 @@ pub fn python_declarations(source: &[u8]) -> BTreeMap<String, u64> {
                             kind: ScopeKind::Function,
                             has_body: false,
                         });
+                    } else if parse_keyword_ident(inline_suite, "class").is_some()
+                        || parse_keyword_ident(inline_suite, "def").is_some()
+                        || inline_suite
+                            .strip_prefix("async")
+                            .filter(|r| r.starts_with(|c: char| c.is_ascii_whitespace()))
+                            .and_then(|r| parse_keyword_ident(r.trim_start(), "def"))
+                            .is_some()
+                    {
+                        return BTreeMap::new();
                     }
                 }
             }
