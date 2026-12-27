@@ -655,11 +655,7 @@ fn security_health_summary(target: &Path) -> Value {
             .ok()
             .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
         {
-            Some(Value::Object(map))
-                if map.get("findings").is_some_and(Value::is_array) =>
-            {
-                None
-            }
+            Some(Value::Object(map)) if map.get("findings").is_some_and(Value::is_array) => None,
             _ => Some("security-report.json is invalid"),
         }
     };
