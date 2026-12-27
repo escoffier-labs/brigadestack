@@ -1,0 +1,2 @@
+- Report a controlled error instead of a traceback when the active work session's `session.json` contains invalid UTF-8, for both `brigade work note` and `brigade work end`.
+- Report a controlled conflict instead of a traceback when restarting a work session with the same title within the same second, preserving the ended session.

@@ -356,6 +356,27 @@ def test_work_start_refuses_existing_session_without_force(tmp_path, monkeypatch
     assert "already active" in capsys.readouterr().err
 
 
+def test_work_start_same_second_restart_reports_conflict_and_preserves_ended_session(tmp_path, monkeypatch, capsys):
+    _init_git_repo(tmp_path)
+    frozen = datetime(2026, 5, 26, 12, 0, 0, tzinfo=timezone.utc)
+    monkeypatch.setattr(work_cmd.helpers, "_now", lambda: frozen)
+
+    assert work_cmd.start(target=tmp_path, title="Sample") == 0
+    assert work_cmd.end(target=tmp_path, note="done for now") == 0
+    capsys.readouterr()
+
+    assert work_cmd.start(target=tmp_path, title="Sample") == 2
+    captured = capsys.readouterr()
+    assert "work session directory already exists" in captured.err
+    assert "Traceback" not in captured.err
+
+    session_dir = tmp_path / ".brigade" / "work" / "20260526-120000-sample"
+    payload = json.loads((session_dir / "session.json").read_text())
+    assert payload["status"] == "ended"
+    assert payload["note"] == "done for now"
+    assert not (tmp_path / ".brigade" / "work" / "current").exists()
+
+
 def test_work_note_appends_to_active_session(tmp_path, monkeypatch, capsys):
     _init_git_repo(tmp_path)
     times = iter(
@@ -398,6 +419,27 @@ def test_work_note_rejects_empty_note(tmp_path, capsys):
 
     assert work_cmd.note(target=tmp_path, text="  ") == 2
     assert "note text is required" in capsys.readouterr().err
+
+
+def test_work_note_reports_invalid_utf8_active_session(tmp_path, monkeypatch, capsys):
+    _init_git_repo(tmp_path)
+    monkeypatch.setattr(
+        work_cmd.helpers,
+        "_now",
+        lambda: datetime(2026, 5, 26, 12, 0, 0, tzinfo=timezone.utc),
+    )
+    assert work_cmd.start(target=tmp_path, title="Sample") == 0
+    capsys.readouterr()
+
+    session_id = (tmp_path / ".brigade" / "work" / "current").read_text().strip()
+    session_json = tmp_path / ".brigade" / "work" / session_id / "session.json"
+    session_json.write_bytes(b"\xff")
+
+    assert work_cmd.note(target=tmp_path, text="checkpoint") == 2
+    captured = capsys.readouterr()
+    assert "invalid active work session" in captured.err
+    assert "Traceback" not in captured.err
+    assert session_json.read_bytes() == b"\xff"
 
 
 def test_work_end_closes_active_session(tmp_path, monkeypatch, capsys):
@@ -472,6 +514,28 @@ def test_work_end_reports_no_active_session(tmp_path, capsys):
 
     assert work_cmd.end(target=tmp_path) == 1
     assert "no active work session" in capsys.readouterr().err
+
+
+def test_work_end_reports_invalid_utf8_active_session(tmp_path, monkeypatch, capsys):
+    _init_git_repo(tmp_path)
+    monkeypatch.setattr(
+        work_cmd.helpers,
+        "_now",
+        lambda: datetime(2026, 5, 26, 12, 0, 0, tzinfo=timezone.utc),
+    )
+    assert work_cmd.start(target=tmp_path, title="Sample") == 0
+    capsys.readouterr()
+
+    session_id = (tmp_path / ".brigade" / "work" / "current").read_text().strip()
+    session_json = tmp_path / ".brigade" / "work" / session_id / "session.json"
+    session_json.write_bytes(b"\xff")
+
+    assert work_cmd.end(target=tmp_path, note="done for now") == 2
+    captured = capsys.readouterr()
+    assert "invalid active work session" in captured.err
+    assert "Traceback" not in captured.err
+    assert session_json.read_bytes() == b"\xff"
+    assert (tmp_path / ".brigade" / "work" / "current").exists()
 
 
 def test_work_list_prints_recent_sessions(tmp_path, monkeypatch, capsys):

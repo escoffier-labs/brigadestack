@@ -390,7 +390,11 @@ def start(
     started = helpers._now()
     session_id = f"{started.strftime('%Y%m%d-%H%M%S')}-{helpers._slug(title or 'work-session')}"
     session_dir = root / session_id
-    session_dir.mkdir(parents=True, exist_ok=False)
+    try:
+        session_dir.mkdir(parents=True, exist_ok=False)
+    except FileExistsError:
+        print(f"error: work session directory already exists: {session_dir}", file=sys.stderr)
+        return 2
     payload: dict[str, Any] = {
         "id": session_id,
         "title": title,
@@ -425,8 +429,8 @@ def end(*, target: Path, note: str | None = None, handoff: bool = False, handoff
     session_dir = helpers._work_root(target) / session_id
     session_json = session_dir / "session.json"
     try:
-        payload = json.loads(session_json.read_text())
-    except (OSError, json.JSONDecodeError) as exc:
+        payload = json.loads(session_json.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         print(f"error: invalid active work session: {exc}", file=sys.stderr)
         return 2
     if not isinstance(payload, dict):
@@ -470,8 +474,8 @@ def note(*, target: Path, text: str) -> int:
     session_dir = helpers._work_root(target) / session_id
     session_json = session_dir / "session.json"
     try:
-        payload = json.loads(session_json.read_text())
-    except (OSError, json.JSONDecodeError) as exc:
+        payload = json.loads(session_json.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         print(f"error: invalid active work session: {exc}", file=sys.stderr)
         return 2
     if not isinstance(payload, dict):
