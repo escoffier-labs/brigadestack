@@ -1086,4 +1086,46 @@ fn cli_hub_search_fail_closed_invalid_node_token_hardlink_tilde_and_url_query_at
         "URL with @ in query was rejected: {}",
         stderr(&url_out)
     );
+
+    // 5. Symlinked fleet.toml must remain readable (matching fleet-client read_fleet_section).
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let real_fleet = tmp.path().join("real-fleet.toml");
+        let (addr2, _rx2, handle2) = start_mock_hub(
+            200,
+            json!({"matches": [], "retrieval": {"mode": "lexical", "stale": false}}).to_string(),
+            Duration::ZERO,
+        );
+        fs::write(
+            &real_fleet,
+            format!(
+                "[fleet]\nhub_url = \"http://{addr2}\"\nnode_token_file = \"{}\"\n",
+                node_token_file.display()
+            ),
+        )
+        .unwrap();
+        let fleet_path = bhome.join("fleet.toml");
+        let _ = fs::remove_file(&fleet_path);
+        symlink(&real_fleet, &fleet_path).unwrap();
+
+        let sym_out = run_brigade(
+            &[
+                "memory",
+                "search",
+                "guard",
+                "--target",
+                ws.to_str().unwrap(),
+                "--json",
+            ],
+            &home,
+            &[("BRIGADE_HOME", bhome.to_str().unwrap())],
+        );
+        let _ = handle2.join();
+        assert!(
+            sym_out.status.success(),
+            "symlinked fleet.toml should work: {}",
+            stderr(&sym_out)
+        );
+    }
 }

@@ -603,7 +603,12 @@ fn validate_override_url(raw: &str, label: &str) -> std::result::Result<String, 
 
 fn read_fleet_toml_bounded(config_path: &Path) -> std::result::Result<Option<String>, String> {
     const MAX_FLEET_TOML_BYTES: u64 = 1024 * 1024;
-    let file = match open_nonblocking_nofollow(config_path) {
+    let resolved = match std::fs::canonicalize(config_path) {
+        Ok(p) => p,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(format!("could not read fleet config: {err}")),
+    };
+    let file = match open_nonblocking_nofollow(&resolved) {
         Ok(f) => f,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(err) => return Err(format!("could not read fleet config: {err}")),
