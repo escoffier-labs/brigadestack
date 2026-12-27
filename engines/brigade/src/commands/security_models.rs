@@ -1357,7 +1357,7 @@ fn redact_urls(input: &str) -> String {
     out
 }
 
-fn redact_tokens(input: &str) -> String {
+pub fn redact_tokens(input: &str) -> String {
     let prefixes = [
         "github_pat_",
         "ghp_",

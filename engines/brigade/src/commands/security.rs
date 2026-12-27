@@ -15,9 +15,10 @@ use crate::commands::security_models::{
     ENRICHMENT_MARKDOWN_END, ENRICHMENT_MARKDOWN_START, check_git_ignored, clean_reason,
     closeouts_root, config_path, config_payload, default_artifacts_dir, enrichment_health,
     inspect_evidence_bundle, is_valid_fingerprint, load_config, load_config_or_default,
-    read_closeouts, read_fingerprint_migration_map, resolve_target, sanitize_finding_for_output,
-    sanitize_finding_text, severity_rank, utc_now_iso_z, workspace_state_path_is_safe,
-    write_config, write_default_config, write_json_atomic, write_text_atomic,
+    read_closeouts, read_fingerprint_migration_map, redact_tokens, resolve_target,
+    sanitize_finding_for_output, sanitize_finding_text, severity_rank, utc_now_iso_z,
+    workspace_state_path_is_safe, write_config, write_default_config, write_json_atomic,
+    write_text_atomic,
 };
 use crate::commands::security_scan::{
     ScanOptions, run_scan, sarif_report, suppression_health, template_privacy_payload,
@@ -1199,7 +1200,7 @@ fn extract_enrichment_indicators(report: &Value) -> Vec<Value> {
             .or_else(|| finding.get("detail"))
             .and_then(Value::as_str)
             .unwrap_or("");
-        let evidence = sanitize_finding_text(raw_evidence);
+        let evidence = redact_tokens(raw_evidence);
         let title = finding.get("title").and_then(Value::as_str).unwrap_or("");
 
         for scheme in ["https://", "http://"] {
@@ -1210,7 +1211,7 @@ fn extract_enrichment_indicators(report: &Value) -> Vec<Value> {
                     .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | ')'))
                     .unwrap_or(tail.len());
                 let raw_url = &tail[..end];
-                // Drop query/fragment and any remaining userinfo so credentials are never republished.
+                // Drop query/fragment and any userinfo so credentials are never republished.
                 let without_query = raw_url.split(&['?', '#'][..]).next().unwrap_or(raw_url);
                 let after_scheme = &without_query[scheme.len()..];
                 let clean_after_scheme = match after_scheme.split_once('@') {
