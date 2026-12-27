@@ -1790,10 +1790,10 @@ fn run_install(
         return 2;
     }
     stderr.push(
-        "error: interactive prompt is not ported to the Rust CLI yet; pass --depth/--harnesses or --profile"
+        "brigade: `brigade init` interactive prompt is not ported yet: pass --depth/--harnesses or --profile"
             .to_string(),
     );
-    2
+    crate::EXIT_NOT_PORTED
 }
 
 pub fn dispatch(args: &InitArgs) -> CommandOutcome {
