@@ -494,19 +494,42 @@ def _validate_lock_descriptor(fd: int) -> None:
         raise OSError("import inbox lock is not a single-link regular file")
 
 
+def _open_lock_file_posix(
+    parent: int,
+    name: str,
+    key: str,
+    deadline: float,
+    requested_seconds: float,
+) -> int:
+    """Open (or create) the lock file under an already-open parent dirfd.
+
+    macOS can transiently fail an O_CREAT open with ENOENT during concurrent
+    lock-file creation (#3763). The parent descriptor was already opened (and
+    any missing parent components created) by ``_open_lock_parent_posix()``, so
+    an ENOENT here is not a missing-parent condition. Retry until the same
+    bounded acquisition deadline; other errors propagate unchanged.
+    """
+    flags = (
+        os.O_RDWR
+        | os.O_CREAT
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    while True:
+        try:
+            return os.open(name, flags, 0o600, dir_fd=parent)
+        except FileNotFoundError:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise
+            time.sleep(min(_LOCK_RETRY_INTERVAL_SECONDS, remaining))
+
+
 def _acquire_posix(key: str, deadline: float, requested_seconds: float) -> tuple[int, str, int]:
     parent, name = _open_lock_parent_posix(Path(key))
     try:
-        fd = os.open(
-            name,
-            os.O_RDWR
-            | os.O_CREAT
-            | getattr(os, "O_NOFOLLOW", 0)
-            | getattr(os, "O_NONBLOCK", 0)
-            | getattr(os, "O_CLOEXEC", 0),
-            0o600,
-            dir_fd=parent,
-        )
+        fd = _open_lock_file_posix(parent, name, key, deadline, requested_seconds)
         try:
             _validate_lock_descriptor(fd)
             if fcntl is None:  # pragma: no cover - POSIX without flock.

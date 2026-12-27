@@ -5767,6 +5767,111 @@ def test_import_dismiss_returns_bounded_error_on_inbox_lock_timeout(tmp_path, mo
     assert "Traceback" not in captured.err
 
 
+def test_acquire_posix_retries_transient_enoent_on_lock_open(tmp_path, monkeypatch):
+    """#3763: macOS can raise transient ENOENT for O_CREAT lock opens; retry boundedly."""
+    import errno
+    import os
+    import time
+
+    from brigade.work_cmd import inbox_lock as inbox_lock_mod
+
+    if os.name != "posix" or os.open not in getattr(os, "supports_dir_fd", set()):
+        pytest.skip("POSIX dirfd lock path only")
+
+    key = str(inbox_lock_mod.inbox_writer_lock_path(tmp_path))
+    real_open = os.open
+    attempts = {"count": 0}
+
+    def flaky_open(path, flags, mode=0o777, *args, **kwargs):
+        # Only fail the lock-file create/open (dir_fd used, O_CREAT, not O_DIRECTORY).
+        if (
+            kwargs.get("dir_fd") is not None
+            and flags & os.O_CREAT
+            and not (flags & getattr(os, "O_DIRECTORY", 0))
+        ):
+            attempts["count"] += 1
+            if attempts["count"] <= 2:
+                raise FileNotFoundError(errno.ENOENT, "simulated transient ENOENT", path)
+        return real_open(path, flags, mode, *args, **kwargs)
+
+    monkeypatch.setattr(inbox_lock_mod.os, "open", flaky_open)
+    parent, name, fd = inbox_lock_mod._acquire_posix(key, time.monotonic() + 5, 5.0)
+    try:
+        assert attempts["count"] == 3
+        metadata = os.fstat(fd)
+        assert metadata.st_nlink == 1
+    finally:
+        os.close(fd)
+        os.close(parent)
+
+
+def test_acquire_posix_persistent_enoent_respects_deadline(tmp_path, monkeypatch):
+    """#3763: persistent ENOENT must not retry forever; deadline bounds the failure."""
+    import errno
+    import os
+    import time
+
+    from brigade.work_cmd import inbox_lock as inbox_lock_mod
+
+    if os.name != "posix" or os.open not in getattr(os, "supports_dir_fd", set()):
+        pytest.skip("POSIX dirfd lock path only")
+
+    key = str(inbox_lock_mod.inbox_writer_lock_path(tmp_path))
+    real_open = os.open
+    attempts = {"count": 0}
+
+    def always_enoent(path, flags, mode=0o777, *args, **kwargs):
+        if (
+            kwargs.get("dir_fd") is not None
+            and flags & os.O_CREAT
+            and not (flags & getattr(os, "O_DIRECTORY", 0))
+        ):
+            attempts["count"] += 1
+            raise FileNotFoundError(errno.ENOENT, "simulated persistent ENOENT", path)
+        return real_open(path, flags, mode, *args, **kwargs)
+
+    monkeypatch.setattr(inbox_lock_mod.os, "open", always_enoent)
+    deadline = time.monotonic() + 0.2
+    started = time.monotonic()
+    with pytest.raises(FileNotFoundError):
+        inbox_lock_mod._acquire_posix(key, deadline, 0.2)
+    elapsed = time.monotonic() - started
+    assert attempts["count"] >= 2  # at least one retry happened
+    assert elapsed >= 0.15
+    assert elapsed < 5
+
+
+def test_acquire_posix_does_not_retry_non_enoent_open_errors(tmp_path, monkeypatch):
+    """#3763: only transient ENOENT is retried; other open errors propagate."""
+    import errno
+    import os
+    import time
+
+    from brigade.work_cmd import inbox_lock as inbox_lock_mod
+
+    if os.name != "posix" or os.open not in getattr(os, "supports_dir_fd", set()):
+        pytest.skip("POSIX dirfd lock path only")
+
+    key = str(inbox_lock_mod.inbox_writer_lock_path(tmp_path))
+    real_open = os.open
+    attempts = {"count": 0}
+
+    def permission_denied(path, flags, mode=0o777, *args, **kwargs):
+        if (
+            kwargs.get("dir_fd") is not None
+            and flags & os.O_CREAT
+            and not (flags & getattr(os, "O_DIRECTORY", 0))
+        ):
+            attempts["count"] += 1
+            raise PermissionError(errno.EACCES, "simulated permission error", path)
+        return real_open(path, flags, mode, *args, **kwargs)
+
+    monkeypatch.setattr(inbox_lock_mod.os, "open", permission_denied)
+    with pytest.raises(PermissionError):
+        inbox_lock_mod._acquire_posix(key, time.monotonic() + 5, 5.0)
+    assert attempts["count"] == 1
+
+
 @pytest.mark.parametrize("json_output", [False, True])
 def test_work_import_ingest_rejects_invalid_utf8_before_appending(tmp_path, capsys, json_output):
     import_file = tmp_path / "invalid-utf8.jsonl"
