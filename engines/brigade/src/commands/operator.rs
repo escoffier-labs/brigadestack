@@ -648,23 +648,10 @@ fn count_work_tasks_and_imports(target: &Path) -> (usize, usize) {
         })
         .unwrap_or(0);
 
-    let imports_path = target.join(".brigade/work/imports.json");
-    let pending_imports = fs::read_to_string(&imports_path)
-        .ok()
-        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
-        .and_then(|val| {
-            val.as_array()
-                .cloned()
-                .or_else(|| val.get("imports").and_then(Value::as_array).cloned())
-        })
-        .map(|arr| {
-            arr.iter()
-                .filter(|i| {
-                    i.get("status").and_then(Value::as_str).unwrap_or("pending") == "pending"
-                })
-                .count()
-        })
-        .unwrap_or(0);
+    let pending_imports = read_work_inbox_imports(target)
+        .iter()
+        .filter(|i| i.get("status").and_then(Value::as_str).unwrap_or("pending") == "pending")
+        .count();
 
     (pending_tasks, pending_imports)
 }
