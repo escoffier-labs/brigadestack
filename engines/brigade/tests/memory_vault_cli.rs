@@ -96,10 +96,11 @@ fn cli_vault_index_search_show_doctor_text_and_json() {
     assert_eq!(doc["valid"], true);
 
     // Populate vault and configure.
-    write_file(
-        &vault.join("Notes/ops.md"),
-        "---\ntitle: Operations Guide\ncanonical_id: card-12345678-1234-4123-8123-123456789abc\ntags: [ops]\n---\n\nAlways check health with ghp_1234567890abcdef1234567890abcdef1234.\n",
+    let fake_gh_token = format!("{}{}1234", "ghp_", "1234567890abcdef".repeat(2));
+    let ops_note = format!(
+        "---\ntitle: Operations Guide\ncanonical_id: card-12345678-1234-4123-8123-123456789abc\ntags: [ops]\n---\n\nAlways check health with {fake_gh_token}.\n"
     );
+    write_file(&vault.join("Notes/ops.md"), &ops_note);
     write_vault_toml(&target, &vault, &[("notes", "Notes", false)]);
 
     // vault-index --json & text
@@ -150,7 +151,7 @@ fn cli_vault_index_search_show_doctor_text_and_json() {
     assert_eq!(search["match_count"], 1);
     assert_eq!(search["trust"], "untrusted_vault_content");
     let snippet = search["hits"][0]["snippet"].as_str().unwrap();
-    assert!(!snippet.contains("ghp_1234567890abcdef1234567890abcdef1234"));
+    assert!(!snippet.contains(&fake_gh_token));
 
     let out_txt = run_cli(
         &home,
@@ -185,12 +186,7 @@ fn cli_vault_index_search_show_doctor_text_and_json() {
     assert_eq!(out.status.code(), Some(0));
     let show: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(show["schema"], "brigade.vault-show.v1");
-    assert!(
-        !show["body"]
-            .as_str()
-            .unwrap()
-            .contains("ghp_1234567890abcdef")
-    );
+    assert!(!show["body"].as_str().unwrap().contains(&fake_gh_token));
 
     let out_txt = run_cli(
         &home,

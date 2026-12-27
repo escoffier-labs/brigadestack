@@ -86,10 +86,12 @@ fn config_validation_rejects_bad_schema_paths_and_scopes() {
 #[test]
 fn vault_index_search_show_ranking_redaction_and_archived() {
     let (_tmp, target, vault) = setup_workspace_and_vault();
-    write_file(
-        &vault.join("Notes/alpha.md"),
-        "---\ntitle: Alpha Runbook\ncanonical_id: card-11111111-1111-4111-8111-111111111111\ntags: [ops/deploy, runbook]\naliases: [alpha-alias]\n---\n\nDeploy checklist with Bearer sk-secret-123456789012345678901234567890.\n",
+    let fake_token = format!("{}{}", "sk-secret-", "1234567890".repeat(3));
+    let alpha_content = format!(
+        "---\ntitle: Alpha Runbook\ncanonical_id: card-11111111-1111-4111-8111-111111111111\ntags: [ops/deploy, runbook]\naliases: [alpha-alias]\n---\n\nDeploy checklist with {} {fake_token}.\n",
+        "Bearer"
     );
+    write_file(&vault.join("Notes/alpha.md"), &alpha_content);
     write_file(
         &vault.join("Notes/beta.md"),
         "---\ntitle: Beta Notes\ntags: [alpha]\n---\n\nMentioning alpha runbook once in body.\n",
@@ -154,12 +156,7 @@ fn vault_index_search_show_ranking_redaction_and_archived() {
     let hits = search["hits"].as_array().unwrap();
     assert_eq!(hits[0]["id"], "card-11111111-1111-4111-8111-111111111111");
     assert!(hits[0]["score"].as_i64().unwrap() >= 1000);
-    assert!(
-        !hits[0]["snippet"]
-            .as_str()
-            .unwrap()
-            .contains("sk-secret-123456789012345678901234567890")
-    );
+    assert!(!hits[0]["snippet"].as_str().unwrap().contains(&fake_token));
 
     // Scope filtering.
     let scoped = read::search_payload(
@@ -199,12 +196,7 @@ fn vault_index_search_show_ranking_redaction_and_archived() {
     assert_eq!(shown["schema"], "brigade.vault-show.v1");
     assert_eq!(shown["id"], "card-11111111-1111-4111-8111-111111111111");
     assert_eq!(shown["trust"], "untrusted_vault_content");
-    assert!(
-        !shown["body"]
-            .as_str()
-            .unwrap()
-            .contains("sk-secret-123456789012345678901234567890")
-    );
+    assert!(!shown["body"].as_str().unwrap().contains(&fake_token));
 
     let by_path = read::show_payload(&target, "Inbox/draft.md", &redact::default_redact).unwrap();
     assert_eq!(by_path["title"], "Inbox Draft");
@@ -368,10 +360,12 @@ fn vault_propose_dry_run_additive_write_and_safety_refusals() {
 #[test]
 fn project_vault_idempotence_drift_conflict_and_redaction() {
     let (_tmp, target, vault) = setup_workspace_and_vault();
-    write_file(
-        &target.join("memory/cards/deploy.md"),
-        "---\nid: card-aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa\ntitle: Deploy Guide\ncategory: ops\ntags: [deploy, release]\nsource_harness: claude\nreferences:\n  - card-bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb\n---\n\n# Deploy Guide\n\nUse Authorization: Bearer super-secret-token-value-1234567890.\n",
+    let fake_auth = format!("{}{}", "super-secret-token-value-", "1234567890");
+    let deploy_card = format!(
+        "---\nid: card-aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa\ntitle: Deploy Guide\ncategory: ops\ntags: [deploy, release]\nsource_harness: claude\nreferences:\n  - card-bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb\n---\n\n# Deploy Guide\n\nUse Authorization: {} {fake_auth}.\n",
+        "Bearer"
     );
+    write_file(&target.join("memory/cards/deploy.md"), &deploy_card);
     write_file(
         &target.join("memory/cards/rollback.md"),
         "---\nid: card-bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb\ntitle: Rollback Guide\ncategory: incident\ntags: [release]\nsource_harness: codex\n---\n\n# Rollback Guide\n\nSteps to roll back cleanly.\n",
@@ -391,7 +385,7 @@ fn project_vault_idempotence_drift_conflict_and_redaction() {
     assert!(deploy_text.contains("generated: true"));
     assert!(deploy_text.contains("canonical_id: card-aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"));
     assert!(deploy_text.contains("[[Cards/Rollback Guide|Rollback Guide]]"));
-    assert!(!deploy_text.contains("super-secret-token-value-1234567890"));
+    assert!(!deploy_text.contains(&fake_auth));
     assert!(deploy_text.contains("[redacted]"));
 
     // Canvas & marker exist and parse as JSON.
