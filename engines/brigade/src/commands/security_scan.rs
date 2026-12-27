@@ -630,6 +630,10 @@ fn detect_secret_on_line(line: &str) -> Option<&'static str> {
             if key_lower.ends_with("_file")
                 || key_lower.ends_with("_path")
                 || key_lower.ends_with("_filepath")
+                || key_lower.ends_with("_env")
+                || key_lower.ends_with("_env_var")
+                || key_lower.ends_with("_var")
+                || key_lower.ends_with("_name")
             {
                 return None;
             }
@@ -964,7 +968,8 @@ fn scan_github_actions(rel_path: &str, content: &str) -> Vec<Finding> {
             .strip_prefix("uses:")
             .or_else(|| trimmed.strip_prefix("- uses:"))
         {
-            let spec = rest.trim().trim_matches(&['"', '\''][..]);
+            let before_comment = rest.split('#').next().unwrap_or(rest).trim();
+            let spec = before_comment.trim_matches(&['"', '\''][..]);
             if !spec.is_empty() && !spec.starts_with("./") && !spec.starts_with("docker://") {
                 match spec.split_once('@') {
                     None => {
@@ -980,8 +985,12 @@ fn scan_github_actions(rel_path: &str, content: &str) -> Vec<Finding> {
                             "Pin third-party GitHub Actions to a full 40-character commit SHA.",
                         ));
                     }
-                    Some((_, ref_part)) => {
-                        let ref_clean = ref_part.split_whitespace().next().unwrap_or("");
+                    Some((action_name, ref_part)) => {
+                        let ref_clean = ref_part
+                            .split_whitespace()
+                            .next()
+                            .unwrap_or("")
+                            .trim_matches(&['"', '\''][..]);
                         let ref_lower = ref_clean.to_ascii_lowercase();
                         let is_full_sha = ref_clean.len() == 40
                             && ref_clean.bytes().all(|b| b.is_ascii_hexdigit());
@@ -992,7 +1001,7 @@ fn scan_github_actions(rel_path: &str, content: &str) -> Vec<Finding> {
                                 "high",
                                 "GitHub Action pinned to floating branch/tag",
                                 &format!(
-                                    "Workflow uses mutable ref '@{ref_clean}' in {rel_path}:{line_no}"
+                                    "Workflow uses mutable ref '{action_name}@{ref_clean}' in {rel_path}:{line_no}"
                                 ),
                                 rel_path,
                                 Some(line_no),
