@@ -684,6 +684,9 @@ impl Cold {
                 Some(submit_command(writer, cmd, body.len()).await)
             }
             ("POST", "/mesh/identity") => {
+                if cold::contains_oversized_int(body) {
+                    return None;
+                }
                 let writer = self.writer.as_ref()?;
                 let parsed = match cold::parse_api_json_body(body) {
                     Ok(v) => v,
@@ -696,6 +699,9 @@ impl Cold {
                 Some(submit_command(writer, cmd, body.len()).await)
             }
             ("POST", "/mesh/statements") => {
+                if cold::contains_oversized_int(body) {
+                    return None;
+                }
                 let writer = self.writer.as_ref()?;
                 let parsed = match cold::parse_api_json_body(body) {
                     Ok(v) => v,

@@ -390,6 +390,68 @@ fn write_canonical_json(val: &crate::policy::PyValue, out: &mut String) {
     }
 }
 
+/// Return true if a raw JSON payload contains any unquoted integer token
+/// outside `[i64::MIN, u64::MAX]`, which `serde_json` would silently round to
+/// `f64` instead of preserving exact Python arbitrary-precision digits.
+pub fn contains_oversized_int(raw: &[u8]) -> bool {
+    let mut i = 0;
+    let n = raw.len();
+    while i < n {
+        match raw[i] {
+            b'"' => {
+                i += 1;
+                while i < n {
+                    if raw[i] == b'\\' {
+                        i += 2;
+                    } else if raw[i] == b'"' {
+                        i += 1;
+                        break;
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            b'-' | b'0'..=b'9' => {
+                let start = i;
+                if raw[i] == b'-' {
+                    i += 1;
+                }
+                while i < n && raw[i].is_ascii_digit() {
+                    i += 1;
+                }
+                let mut is_float = false;
+                if i < n && raw[i] == b'.' {
+                    is_float = true;
+                    i += 1;
+                    while i < n && raw[i].is_ascii_digit() {
+                        i += 1;
+                    }
+                }
+                if i < n && matches!(raw[i], b'e' | b'E') {
+                    is_float = true;
+                    i += 1;
+                    if i < n && matches!(raw[i], b'+' | b'-') {
+                        i += 1;
+                    }
+                    while i < n && raw[i].is_ascii_digit() {
+                        i += 1;
+                    }
+                }
+                if !is_float && i > start {
+                    if let Ok(tok) = std::str::from_utf8(&raw[start..i]) {
+                        if tok != "-" && tok.parse::<i64>().is_err() && tok.parse::<u64>().is_err()
+                        {
+                            return true;
+                        }
+                    }
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    false
+}
+
 /// Bounded JSON body parse matching `fleet_hub_event_bounds.read_json_body`
 /// (pre-parse structural bounds, UTF-8 + `parse_json`, post-parse container bounds,
 /// and bare `null` rejection).
@@ -452,5 +514,16 @@ mod tests {
             cloud_capabilities_reply().body,
             r#"{"schema": "brigade.fleet_cloud.v1"}"#
         );
+    }
+
+    #[test]
+    fn oversized_int_detection_ignores_strings_and_floats() {
+        assert!(!contains_oversized_int(br#"{"seq": 18446744073709551615}"#));
+        assert!(!contains_oversized_int(br#"{"neg": -9223372036854775808}"#));
+        assert!(!contains_oversized_int(
+            br#"{"s": "999999999999999999999999999999", "f": 1e30}"#
+        ));
+        assert!(contains_oversized_int(br#"{"big": 18446744073709551616}"#));
+        assert!(contains_oversized_int(br#"{"big": -9223372036854775809}"#));
     }
 }
