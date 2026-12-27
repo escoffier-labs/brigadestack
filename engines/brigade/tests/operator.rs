@@ -842,3 +842,203 @@ fn operator_surfaces_probe_enforces_8s_timeout() {
         "command timed out"
     );
 }
+
+#[test]
+fn operator_doctor_unignored_config_suppressed_security_hooks_and_suffixed_secret() {
+    let home = TempDir::new().unwrap();
+    let target = TempDir::new().unwrap();
+    let t = target.path().to_str().unwrap();
+
+    // Initialize a git repo with an un-gitignored local operator config.
+    let git_init = Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(target.path())
+        .status()
+        .unwrap();
+    assert!(git_init.success());
+    fs::create_dir_all(target.path().join(".brigade/security/latest")).unwrap();
+    fs::write(target.path().join(".brigade/handoff-sources.json"), "{}\n").unwrap();
+
+    // Security bundle with only a suppressed finding should report 0 issues.
+    fs::write(
+        target
+            .path()
+            .join(".brigade/security/latest/security-report.json"),
+        r#"{"findings":[{"id":"F1","status":"suppressed"}],"suppressed_findings":[]}"#,
+    )
+    .unwrap();
+    fs::write(
+        target
+            .path()
+            .join(".brigade/security/latest/security-report.md"),
+        "# report\n",
+    )
+    .unwrap();
+
+    let status_out = run_brigade(
+        home.path(),
+        &[
+            "operator",
+            "status",
+            "--target",
+            t,
+            "--profile",
+            "local-operator",
+            "--json",
+        ],
+        &[],
+    );
+    assert_eq!(
+        status_out.status.code(),
+        Some(0),
+        "stdout={} stderr={}",
+        stdout(&status_out),
+        stderr(&status_out)
+    );
+    let status_json: Value = serde_json::from_str(&stdout(&status_out)).unwrap();
+    assert_eq!(status_json["security"]["issue_count"], 0);
+    assert_eq!(
+        status_json["content_guard"]["suggested_commands"][0],
+        "brigade init --target . --depth repo"
+    );
+
+    // Doctor under local-operator must agree with status (exit 0) even with un-gitignored config.
+    let doctor_out = run_brigade(
+        home.path(),
+        &[
+            "operator",
+            "doctor",
+            "--target",
+            t,
+            "--profile",
+            "local-operator",
+            "--json",
+        ],
+        &[],
+    );
+    assert_eq!(
+        doctor_out.status.code(),
+        Some(0),
+        "stdout={} stderr={}",
+        stdout(&doctor_out),
+        stderr(&doctor_out)
+    );
+    let doctor_json: Value = serde_json::from_str(&stdout(&doctor_out)).unwrap();
+    assert_eq!(doctor_json["ready"], true);
+
+    // Inherited global core.hooksPath without content-guard reports external-hooks-path.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let global_hooks = TempDir::new().unwrap();
+        let pre_push = global_hooks.path().join("pre-push");
+        fs::write(&pre_push, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&pre_push, fs::Permissions::from_mode(0o755)).unwrap();
+        let git_cfg = home.path().join("global.gitconfig");
+        fs::write(
+            &git_cfg,
+            format!("[core]\n\thooksPath = {}\n", global_hooks.path().display()),
+        )
+        .unwrap();
+        let inherited_path = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".to_string());
+        let inherited = run_brigade(
+            home.path(),
+            &[
+                "operator",
+                "status",
+                "--target",
+                t,
+                "--profile",
+                "internal-dogfood",
+                "--json",
+            ],
+            &[
+                ("PATH", inherited_path.as_str()),
+                ("GIT_CONFIG_GLOBAL", git_cfg.to_str().unwrap()),
+            ],
+        );
+        let inherited_json: Value = serde_json::from_str(&stdout(&inherited)).unwrap();
+        assert_eq!(
+            inherited_json["content_guard"]["pre_push_hook_mode"],
+            "external-hooks-path"
+        );
+        assert_eq!(
+            inherited_json["content_guard"]["pre_push_hook_enabled"],
+            false
+        );
+        assert_eq!(
+            inherited_json["content_guard"]["checks"][0]["name"],
+            "content_guard_hook_unrelated"
+        );
+    }
+
+    // Empty segment in --surface fails with exit 2; scoped text output matches Python labels.
+    let empty_seg = run_brigade(
+        home.path(),
+        &[
+            "operator",
+            "checkup",
+            "--target",
+            t,
+            "--surface",
+            "doctor,,operator",
+        ],
+        &[],
+    );
+    assert_eq!(empty_seg.status.code(), Some(2));
+
+    let scoped_text = run_brigade(
+        home.path(),
+        &[
+            "operator",
+            "checkup",
+            "--target",
+            t,
+            "--profile",
+            "local-operator",
+            "--surface",
+            "doctor",
+        ],
+        &[],
+    );
+    let scoped_stdout = stdout(&scoped_text);
+    assert!(scoped_stdout.contains("selected_ready:"));
+    assert!(scoped_stdout.contains("overall_ready: not evaluated"));
+    assert!(scoped_stdout.contains("blocking_surfaces:"));
+
+    // Suffixed password key is rejected in surfaces review --reason, while short benign label passes.
+    let cap = run_brigade(
+        home.path(),
+        &["operator", "surfaces", "capture", "--target", t, "--json"],
+        &[],
+    );
+    assert_eq!(cap.status.code(), Some(0));
+    let latest: Value = serde_json::from_str(
+        &fs::read_to_string(target.path().join(".brigade/operator/surfaces/latest.json")).unwrap(),
+    )
+    .unwrap();
+    let fp = latest["records"]
+        .as_array()
+        .and_then(|a| a.first())
+        .and_then(|r| r["source_fingerprint"].as_str())
+        .unwrap_or("fp-test-0001")
+        .to_string();
+    let bad_reason = run_brigade(
+        home.path(),
+        &[
+            "operator",
+            "surfaces",
+            "review",
+            "--target",
+            t,
+            "--fingerprint",
+            &fp,
+            "--disposition",
+            "keep-external",
+            "--reason",
+            "db_password_old: mysecret123",
+        ],
+        &[],
+    );
+    assert_eq!(bad_reason.status.code(), Some(2));
+}

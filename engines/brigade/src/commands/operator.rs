@@ -585,11 +585,14 @@ fn run_guide(profile: OperatorProfile, json_output: bool) -> CommandOutcome {
     CommandOutcome::ok(lines.join("\n"))
 }
 
-fn content_guard_hook_status(target: &Path) -> Value {
-    let hooks_path = Command::new("git")
-        .arg("-C")
-        .arg(target)
-        .args(["config", "--get", "core.hooksPath"])
+fn git_config_get(target: &Path, key: &str, local_only: bool) -> Option<String> {
+    let mut cmd = Command::new("git");
+    cmd.arg("-C").arg(target).arg("config");
+    if local_only {
+        cmd.arg("--local");
+    }
+    cmd.arg("--get")
+        .arg(key)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -597,35 +600,79 @@ fn content_guard_hook_status(target: &Path) -> Value {
         .ok()
         .filter(|o| o.status.success())
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .filter(|s| !s.is_empty());
-    let configured_hook = hooks_path
-        .as_deref()
-        .map(|p| {
-            let candidate = Path::new(p);
-            if candidate.is_absolute() {
-                candidate.join("pre-push")
-            } else {
-                target.join(candidate).join("pre-push")
-            }
-        })
-        .is_some_and(|p| is_executable_file(&p));
-    let git_hook = is_executable_file(&target.join(".git/hooks/pre-push"));
-    let enabled = if hooks_path.is_some() {
-        configured_hook
-    } else {
-        git_hook
+        .filter(|s| !s.is_empty())
+}
+
+fn hook_runs_content_guard(path: &Path) -> bool {
+    let Ok(bytes) = fs::read(path) else {
+        return false;
     };
-    let mode = if enabled { "enabled" } else { "not-enabled" };
+    let text = String::from_utf8_lossy(&bytes);
+    text.contains("content-guard")
+        || text.contains("content_guard")
+        || text.contains("brigade scrub")
+}
+
+fn content_guard_hook_status(target: &Path) -> Value {
+    let hooks_path = git_config_get(target, "core.hooksPath", false);
+    let local_hooks_path = git_config_get(target, "core.hooksPath", true);
+    let repo_hook = target.join("hooks/pre-push");
+    let configured_hook_path = hooks_path.as_deref().map(|p| {
+        let candidate = Path::new(p);
+        if candidate.is_absolute() {
+            candidate.join("pre-push")
+        } else {
+            target.join(candidate).join("pre-push")
+        }
+    });
+    let git_hook_path = target.join(".git/hooks/pre-push");
+    let active_hook_path = configured_hook_path
+        .as_deref()
+        .unwrap_or(git_hook_path.as_path());
+    let managed_enabled = hooks_path.as_deref() == Some("hooks") && is_executable_file(&repo_hook);
+    let active_enabled = is_executable_file(active_hook_path);
+    let mut enabled = managed_enabled || active_enabled;
+    let mut mode = if enabled && managed_enabled {
+        "managed-hooks-path"
+    } else if enabled && hooks_path.is_some() {
+        "configured-hooks-path"
+    } else if enabled {
+        "git-hooks"
+    } else {
+        "not-enabled"
+    };
+    let hook_inherited = hooks_path.is_some() && local_hooks_path.is_none();
+    if mode == "configured-hooks-path"
+        && hook_inherited
+        && !hook_runs_content_guard(active_hook_path)
+    {
+        mode = "external-hooks-path";
+        enabled = false;
+    }
+
     let mut checks = Vec::new();
     let mut suggested_commands = Vec::new();
-    if !enabled {
+    if mode == "external-hooks-path" {
+        checks.push(json!({
+            "status": "warn",
+            "name": "content_guard_hook_unrelated",
+            "detail": "the active pre-push comes from a global core.hooksPath outside this repo and does not run content-guard; the repo's hook is not active",
+        }));
+        if repo_hook.is_file() {
+            suggested_commands.push("git config core.hooksPath hooks".to_string());
+        }
+    } else if !enabled {
         checks.push(json!({
             "status": "warn",
             "name": "content_guard_hook_not_enabled",
-            "detail": "pre-push content guard hook is not enabled",
+            "detail": "no executable pre-push hook found in the active Git hooks path",
         }));
-        if hooks_path.is_none() {
-            suggested_commands.push("git config core.hooksPath hooks".to_string());
+        if local_hooks_path.is_none() {
+            if repo_hook.is_file() {
+                suggested_commands.push("git config core.hooksPath hooks".to_string());
+            } else {
+                suggested_commands.push("brigade init --target . --depth repo".to_string());
+            }
         }
     }
     json!({
@@ -633,8 +680,8 @@ fn content_guard_hook_status(target: &Path) -> Value {
         "scanner_dir": Value::Null,
         "policy": "public-repo",
         "hooks_path": hooks_path,
-        "configured_pre_push_hook_exists": configured_hook,
-        "git_pre_push_hook_exists": git_hook,
+        "configured_pre_push_hook_exists": configured_hook_path.as_deref().is_some_and(Path::is_file),
+        "git_pre_push_hook_exists": git_hook_path.is_file(),
         "pre_push_hook_enabled": enabled,
         "pre_push_hook_mode": mode,
         "checks": checks,
@@ -663,7 +710,13 @@ fn security_health_summary(target: &Path) -> Value {
                 });
                 match findings {
                     Some(list) if list.iter().all(Value::is_object) && suppressed_ok => {
-                        Ok(list.len())
+                        let open = list
+                            .iter()
+                            .filter(|item| {
+                                item.get("status").and_then(Value::as_str) != Some("suppressed")
+                            })
+                            .count();
+                        Ok(open)
                     }
                     _ => Err("security-report.json findings or suppressed_findings are invalid"),
                 }
@@ -988,7 +1041,7 @@ fn run_status(target_raw: &Path, profile: OperatorProfile, json_output: bool) ->
 
 fn doctor_payload(target: &Path, profile: OperatorProfile) -> (Value, u8) {
     let status = status_payload(target, profile);
-    let mut blockers: Vec<Value> = status
+    let blockers: Vec<Value> = status
         .get("checks")
         .and_then(Value::as_array)
         .cloned()
@@ -1009,19 +1062,6 @@ fn doctor_payload(target: &Path, profile: OperatorProfile) -> (Value, u8) {
         "tool_count": tool_count,
         "top_issue": Value::Null,
     });
-
-    if status
-        .pointer("/repo/not_gitignored_count")
-        .and_then(Value::as_u64)
-        .unwrap_or(0)
-        > 0
-    {
-        blockers.push(json!({
-            "status": "warn",
-            "name": "repo_configs_not_gitignored",
-            "detail": "one or more local operator configs are not gitignored",
-        }));
-    }
 
     let ready = blockers.is_empty();
     let next_command = if !ready {
@@ -1848,7 +1888,10 @@ fn run_checkup(args: &OperatorCheckupArgs) -> CommandOutcome {
             for part in raw.split(',') {
                 let name = part.trim();
                 if name.is_empty() {
-                    continue;
+                    return CommandOutcome::err(
+                        2,
+                        "error: --surface contains an empty surface name",
+                    );
                 }
                 if !valid_names.contains(name) {
                     return CommandOutcome::err(
@@ -1971,17 +2014,44 @@ fn run_checkup(args: &OperatorCheckupArgs) -> CommandOutcome {
             lines.push("loop:".to_string());
             for key in ["graph", "ledger", "context_eval"] {
                 if let Some(row) = loop_obj.get(key).and_then(Value::as_object) {
-                    let status = row.get("status").and_then(Value::as_str).unwrap_or("");
-                    let detail = row.get("detail").and_then(Value::as_str).unwrap_or("");
-                    lines.push(format!("  [{status}] {key}: {detail}"));
+                    let mark = if row.get("ok").and_then(Value::as_bool).unwrap_or(false) {
+                        "ok"
+                    } else {
+                        "warn"
+                    };
+                    let detail = row
+                        .get("detail")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| row.get("status").and_then(Value::as_str))
+                        .unwrap_or("");
+                    let label = if key == "context_eval" {
+                        "brief_hit_rate"
+                    } else {
+                        key
+                    };
+                    lines.push(format!("  [{mark}] {label}: {detail}"));
                 }
             }
         }
     }
-    lines.push(format!(
-        "ready: {}",
-        if selected_ready { "yes" } else { "no" }
-    ));
+    if payload.get("overall_ready").is_none_or(Value::is_null) {
+        lines.push(format!(
+            "selected_ready: {}",
+            if selected_ready { "yes" } else { "no" }
+        ));
+        lines.push("overall_ready: not evaluated".to_string());
+    } else {
+        lines.push(format!(
+            "ready: {}",
+            if selected_ready { "yes" } else { "no" }
+        ));
+    }
+    let blocking_count = payload
+        .get("blocking_surface_count")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    lines.push(format!("blocking_surfaces: {blocking_count}"));
     if let Some(next) = payload.get("next_command").and_then(Value::as_str) {
         lines.push(format!("next: {next}"));
     }

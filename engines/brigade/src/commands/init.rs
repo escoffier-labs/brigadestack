@@ -19,7 +19,7 @@ use serde_json::{Map, Value, json};
 use crate::CommandOutcome;
 use crate::commands::expand_user;
 use crate::commands::work_verify_push_gate_hook::py_repr;
-use crate::hooks::install::{HooksScope, hooks_install, load_workspace_config, write_text_atomic};
+use crate::hooks::install::{HooksScope, hooks_install, load_workspace_config};
 use crate::work_mode::canonical_mode;
 
 pub(crate) const KNOWN_DEPTHS: [&str; 2] = ["repo", "workspace"];
@@ -1339,16 +1339,6 @@ fn wire_skill_file(
         };
         let existing_norm = existing.replace("\r\n", "\n");
         if existing_norm == normalized {
-            wired_records.insert(
-                rel_dst.to_string(),
-                json!({
-                    "harness": harness,
-                    "skill_id": skill_id,
-                    "sha256": digest,
-                    "brigade_version": crate::VERSION,
-                    "template_sha256": digest,
-                }),
-            );
             return WireOutcome::Identical;
         }
         stderr.push(format!(
@@ -1424,7 +1414,7 @@ fn install_cursor_project_presence_hooks(target: &Path) -> Result<(), String> {
     }
 
     let rendered = format!("{}\n", pyjson::dumps(&Value::Object(root), Style::Indent2));
-    write_text_atomic(&hooks_path, &rendered).map_err(|err| err.to_string())
+    write_repo_text_atomic(&hooks_path, &rendered).map_err(|err| err.to_string())
 }
 
 fn install_selection(
@@ -1620,7 +1610,8 @@ fn install_selection(
 
     if new_workspace {
         if let Err(err) = seed_new_workspace_reflect_policy(target) {
-            stderr.push(format!("warning: {err}"));
+            stderr.push(format!("error: {err}"));
+            return 1;
         }
     }
 
@@ -2015,5 +2006,27 @@ pub fn dispatch(args: &InitArgs) -> CommandOutcome {
         exit_code: rc,
         stdout: (!install_out.is_empty()).then(|| install_out.join("\n")),
         stderr: (!install_err.is_empty()).then(|| install_err.join("\n")),
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn seed_new_workspace_reflect_policy_refuses_symlinked_policy() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let outside_file = outside.path().join("policy.json");
+        fs::write(&outside_file, "{}").unwrap();
+        fs::create_dir_all(dir.path().join(".brigade/memory/reflect")).unwrap();
+        symlink(
+            &outside_file,
+            dir.path().join(".brigade/memory/reflect/policy.json"),
+        )
+        .unwrap();
+        let err = seed_new_workspace_reflect_policy(dir.path()).unwrap_err();
+        assert!(err.contains("symlink"), "unexpected error: {err}");
     }
 }

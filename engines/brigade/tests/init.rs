@@ -537,3 +537,69 @@ fn init_profile_no_wire_no_gitignore_git_exclude_and_antigravity_warning() {
         stderr(&out2)
     );
 }
+
+#[test]
+fn init_hooks_cursor_mode_0644_symlinked_reflect_policy_and_identical_wired_json() {
+    let home = TempDir::new().unwrap();
+    let target = TempDir::new().unwrap();
+    let t = target.path().to_str().unwrap();
+
+    // 1. Wire claude + cursor hooks and verify .cursor/hooks.json mode 0o644 on Unix.
+    let out1 = run_brigade(
+        home.path(),
+        &[
+            "init",
+            "--target",
+            t,
+            "--depth",
+            "repo",
+            "--harnesses",
+            "claude,cursor",
+            "--no-care",
+        ],
+    );
+    assert_eq!(out1.status.code(), Some(0), "stderr={}", stderr(&out1));
+    let cursor_hooks = target.path().join(".cursor/hooks.json");
+    assert!(cursor_hooks.is_file());
+    assert!(target.path().join(".claude/settings.json").is_file());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&cursor_hooks).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o644, "expected .cursor/hooks.json mode 0644");
+    }
+
+    // 2. Identical SKILL.md on re-init must not rewrite existing wired.json record.
+    let wired_path = target.path().join(".brigade/skills/wired.json");
+    let mut wired: Value = serde_json::from_str(&fs::read_to_string(&wired_path).unwrap()).unwrap();
+    let first_key = wired["skills"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .next()
+        .unwrap()
+        .clone();
+    wired["skills"][&first_key]["brigade_version"] = Value::String("0.0.1-preserved".to_string());
+    fs::write(&wired_path, serde_json::to_string_pretty(&wired).unwrap()).unwrap();
+
+    let out2 = run_brigade(
+        home.path(),
+        &[
+            "init",
+            "--target",
+            t,
+            "--depth",
+            "repo",
+            "--harnesses",
+            "claude,cursor",
+            "--no-care",
+        ],
+    );
+    assert_eq!(out2.status.code(), Some(0), "stderr={}", stderr(&out2));
+    let wired_after: Value =
+        serde_json::from_str(&fs::read_to_string(&wired_path).unwrap()).unwrap();
+    assert_eq!(
+        wired_after["skills"][&first_key]["brigade_version"],
+        "0.0.1-preserved"
+    );
+}

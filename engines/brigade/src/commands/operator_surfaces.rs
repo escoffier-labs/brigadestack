@@ -125,30 +125,33 @@ fn run_read_only_command(argv: &[&str]) -> CmdResult {
         buf
     });
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(PROBE_TIMEOUT_SECS);
-    let status = loop {
+    let status: Result<std::process::ExitStatus, &'static str> = loop {
         match child.try_wait() {
-            Ok(Some(status)) => break Some(status),
+            Ok(Some(status)) => break Ok(status),
             Ok(None) => {
                 if std::time::Instant::now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
-                    break None;
+                    break Err("command timed out");
                 }
                 std::thread::sleep(std::time::Duration::from_millis(20));
             }
             Err(_) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                break None;
+                break Err("command wait failed");
             }
         }
     };
-    let Some(st) = status else {
-        return CmdResult {
-            ok: false,
-            stdout: String::new(),
-            error: Some("command timed out".to_string()),
-        };
+    let st = match status {
+        Ok(st) => st,
+        Err(reason) => {
+            return CmdResult {
+                ok: false,
+                stdout: String::new(),
+                error: Some(reason.to_string()),
+            };
+        }
     };
     let stdout_bytes = reader.join().unwrap_or_default();
     if st.success() {
@@ -1367,16 +1370,9 @@ pub(crate) fn run_surfaces_doctor(
 }
 
 fn contains_secret_assignment(lower: &str) -> bool {
+    let password_keys = ["password", "passwd", "pwd", "passphrase"];
     let secret_keys = [
-        "api_key",
-        "api-key",
-        "apikey",
-        "secret",
-        "token",
-        "password",
-        "passwd",
-        "pwd",
-        "passphrase",
+        "api_key", "api-key", "apikey", "secret", "token", "password", "passwd", "pwd",
     ];
     for (idx, ch) in lower.char_indices() {
         if ch != ':' && ch != '=' {
@@ -1387,7 +1383,8 @@ fn contains_secret_assignment(lower: &str) -> bool {
         let right_token = right
             .split(|c: char| c.is_whitespace() || c == ',' || c == ';')
             .next()
-            .unwrap_or("");
+            .unwrap_or("")
+            .trim_matches(|c| c == '\'' || c == '"');
         if right_token.is_empty() {
             continue;
         }
@@ -1395,9 +1392,13 @@ fn contains_secret_assignment(lower: &str) -> bool {
             .rsplit(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'))
             .next()
             .unwrap_or("");
+        if password_keys.iter().any(|k| key_token.contains(k)) && right_token.len() >= 8 {
+            return true;
+        }
         if secret_keys
             .iter()
             .any(|k| key_token == *k || key_token.ends_with(k))
+            && right_token.len() >= 16
         {
             return true;
         }
