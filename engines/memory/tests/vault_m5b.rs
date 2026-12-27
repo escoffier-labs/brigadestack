@@ -81,6 +81,12 @@ fn config_validation_rejects_bad_schema_paths_and_scopes() {
     );
     let err = config::load_config(&target).unwrap_err().to_string();
     assert!(err.contains("duplicate root scope"), "{err}");
+
+    // Dot-prefixed relative root (./Notes) is accepted and indexed cleanly.
+    write_file(&vault.join("Notes/dot.md"), "# Dot Root\n\nBody.\n");
+    write_vault_toml(&target, &vault, &[("notes", "./Notes", false)]);
+    let receipt = read::build_index(&target).unwrap();
+    assert_eq!(receipt["indexed"], 1);
 }
 
 #[test]

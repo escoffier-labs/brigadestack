@@ -13,20 +13,54 @@ pub fn containment_primitives_available() -> bool {
 }
 
 /// Split a vault-relative POSIX path into safe path components.
+/// Matches Python `PurePosixPath(relative).parts`: harmless `.` segments are
+/// normalized away while leading `/`, `..`, and empty results are rejected.
 pub fn relative_parts(relative: &str) -> Option<Vec<String>> {
     let normalized = relative.replace('\\', "/");
     if normalized.starts_with('/') {
         return None;
     }
-    let parts: Vec<String> = normalized
-        .split('/')
-        .filter(|p| !p.is_empty())
-        .map(ToString::to_string)
-        .collect();
-    if parts.is_empty() || parts.iter().any(|p| p == "." || p == "..") {
+    let mut parts = Vec::new();
+    for segment in normalized.split('/') {
+        if segment.is_empty() || segment == "." {
+            continue;
+        }
+        if segment == ".." {
+            return None;
+        }
+        parts.push(segment.to_string());
+    }
+    if parts.is_empty() {
         return None;
     }
     Some(parts)
+}
+
+/// Verify that an already-open file descriptor resolves inside `vault`.
+/// On Linux, inspects `/proc/self/fd/<fd>` (zero `unsafe`) to defeat ancestor
+/// directory-swap races after open; on other platforms verifies `is_within`.
+pub fn verify_open_file_within(file: &File, path: &Path, vault: &Path) -> io::Result<()> {
+    let canonical_vault = fs::canonicalize(vault)?;
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::io::AsRawFd;
+        let fd_path = format!("/proc/self/fd/{}", file.as_raw_fd());
+        let resolved = fs::read_link(&fd_path)?;
+        if !resolved.starts_with(&canonical_vault) {
+            return Err(io::Error::other("opened file escapes the vault"));
+        }
+        let _ = path;
+        Ok(())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = file;
+        let resolved = fs::canonicalize(path)?;
+        if !resolved.starts_with(&canonical_vault) {
+            return Err(io::Error::other("opened file escapes the vault"));
+        }
+        Ok(())
+    }
 }
 
 /// Return true if `path` resolves inside (or equal to) `root`.
@@ -193,9 +227,7 @@ pub fn read_contained_file(vault: &Path, relative: &str) -> io::Result<(Vec<u8>,
         }
     }
     let mut file = open_file_nofollow(&current)?;
-    if !is_within(&current, vault) {
-        return Err(io::Error::other("path escapes the vault"));
-    }
+    verify_open_file_within(&file, &current, vault)?;
     let mut data = Vec::new();
     file.read_to_end(&mut data)?;
     let mtime = mtime_seconds(&file.metadata()?);
@@ -208,11 +240,17 @@ pub fn iter_contained_markdown(
     root_rel: &str,
 ) -> io::Result<Vec<(String, Vec<u8>, f64)>> {
     let root_dir = verify_contained_dir(vault, root_rel)?;
+    let normalized_root_rel = relative_parts(root_rel)
+        .map(|parts| parts.join("/"))
+        .unwrap_or_default();
     let mut found: Vec<(String, Vec<u8>, f64)> = Vec::new();
-    let mut stack: Vec<(PathBuf, String)> = vec![(root_dir, root_rel.to_string())];
+    let mut stack: Vec<(PathBuf, String)> = vec![(root_dir, normalized_root_rel)];
 
     while let Some((current_dir, current_rel)) = stack.pop() {
-        if open_dir_nofollow(&current_dir).is_err() {
+        let Ok(dir_handle) = open_dir_nofollow(&current_dir) else {
+            continue;
+        };
+        if verify_open_file_within(&dir_handle, &current_dir, vault).is_err() {
             continue;
         }
         let Ok(entries) = fs::read_dir(&current_dir) else {
@@ -239,8 +277,10 @@ pub fn iter_contained_markdown(
                 format!("{current_rel}/{name}")
             };
             if ft.is_dir() {
-                if open_dir_nofollow(&child_path).is_ok() {
-                    stack.push((child_path, child_rel));
+                if let Ok(sub_handle) = open_dir_nofollow(&child_path) {
+                    if verify_open_file_within(&sub_handle, &child_path, vault).is_ok() {
+                        stack.push((child_path, child_rel));
+                    }
                 }
                 continue;
             }
@@ -250,6 +290,9 @@ pub fn iter_contained_markdown(
             let Ok(mut file) = open_file_nofollow(&child_path) else {
                 continue;
             };
+            if verify_open_file_within(&file, &child_path, vault).is_err() {
+                continue;
+            }
             let mut data = Vec::new();
             if file.read_to_end(&mut data).is_err() {
                 continue;
@@ -277,12 +320,10 @@ pub fn write_owner_only(path: &Path, data: &str) -> io::Result<()> {
 }
 
 /// Create a brand-new regular file without following symlinks (`O_CREAT | O_EXCL | O_NOFOLLOW`).
+/// Cleans up the created file if writing or syncing fails (e.g. ENOSPC).
 pub fn create_new_nofollow(path: &Path, data: &[u8], mode: u32) -> io::Result<()> {
-    if !containment_primitives_available() {
-        return Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "vault containment checks are unavailable on this platform",
-        ));
+    if fsio::is_symlink(path) {
+        return Err(io::Error::other("refusing to follow symlink destination"));
     }
     let mut opts = OpenOptions::new();
     opts.write(true).create_new(true);
@@ -294,8 +335,11 @@ pub fn create_new_nofollow(path: &Path, data: &[u8], mode: u32) -> io::Result<()
     #[cfg(not(unix))]
     let _ = mode;
     let mut file = opts.open(path)?;
-    file.write_all(data)?;
-    file.sync_all()?;
+    if let Err(err) = file.write_all(data).and_then(|()| file.sync_all()) {
+        drop(file);
+        let _ = fs::remove_file(path);
+        return Err(err);
+    }
     Ok(())
 }
 
