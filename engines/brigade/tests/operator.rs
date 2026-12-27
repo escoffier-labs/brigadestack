@@ -353,6 +353,41 @@ fn operator_adopt_surfaces_and_migration_flow() {
         &[],
     );
     assert_eq!(mdoc_after.status.code(), Some(0));
+
+    // Pending JSONL work imports in .brigade/work/imports/inbox.jsonl are counted.
+    let inbox_path = target.path().join(".brigade/work/imports/inbox.jsonl");
+    fs::create_dir_all(inbox_path.parent().unwrap()).unwrap();
+    fs::write(
+        &inbox_path,
+        "{\"id\":\"imp-1\",\"source\":\"operator-migration\",\"status\":\"pending\",\"metadata\":{\"surface\":\"shell_crontab\"}}\n",
+    )
+    .unwrap();
+    let mstatus_pending = run_brigade(
+        home.path(),
+        &["operator", "migration", "status", "--target", t, "--json"],
+        &[],
+    );
+    assert_eq!(mstatus_pending.status.code(), Some(0));
+    let msp_json: Value = serde_json::from_str(&stdout(&mstatus_pending)).unwrap();
+    assert_eq!(msp_json["status"], "in-progress");
+    assert_eq!(msp_json["work"]["pending_import_count"], 1);
+
+    let st_pending = run_brigade(
+        home.path(),
+        &[
+            "operator",
+            "status",
+            "--target",
+            t,
+            "--profile",
+            "local-operator",
+            "--json",
+        ],
+        &[],
+    );
+    assert_eq!(st_pending.status.code(), Some(0));
+    let stp_json: Value = serde_json::from_str(&stdout(&st_pending)).unwrap();
+    assert_eq!(stp_json["work"]["pending_import_count"], 1);
 }
 
 #[cfg(unix)]

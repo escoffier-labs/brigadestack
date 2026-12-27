@@ -1554,6 +1554,28 @@ pub(crate) fn run_surfaces_reviews(
     CommandOutcome::ok(out.join("\n"))
 }
 
+pub(crate) fn read_work_inbox_imports(target: &Path) -> Vec<Value> {
+    let rel = Path::new(".brigade/work/imports/inbox.jsonl");
+    if has_symlink_under(target, rel) {
+        return Vec::new();
+    }
+    let imports_path = target.join(rel);
+    let Ok(raw) = fs::read_to_string(&imports_path) else {
+        return Vec::new();
+    };
+    let mut items = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Ok(val @ Value::Object(_)) = serde_json::from_str::<Value>(trimmed) {
+            items.push(val);
+        }
+    }
+    items
+}
+
 fn read_pending_operator_imports(target: &Path) -> Value {
     let sources = [
         "operator-adoption",
@@ -1561,16 +1583,7 @@ fn read_pending_operator_imports(target: &Path) -> Value {
         "operator-surface-review",
         "operator-migration",
     ];
-    let imports_path = target.join(".brigade/work/imports.json");
-    let items: Vec<Value> = fs::read_to_string(&imports_path)
-        .ok()
-        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
-        .and_then(|val| {
-            val.as_array()
-                .cloned()
-                .or_else(|| val.get("imports").and_then(Value::as_array).cloned())
-        })
-        .unwrap_or_default();
+    let items = read_work_inbox_imports(target);
 
     let mut pending_count = 0usize;
     let mut by_source: BTreeMap<String, usize> = BTreeMap::new();

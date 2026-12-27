@@ -26,9 +26,9 @@ use crate::CommandOutcome;
 use crate::commands::doctor::{DoctorArgs, DoctorHarness, dispatch as doctor_dispatch};
 use crate::commands::init::{DepthChoice, KNOWN_HARNESSES, writer_inbox};
 use crate::commands::operator_surfaces::{
-    local_operator_config_paths, run_adopt_capture, run_adopt_plan, run_migration_doctor,
-    run_migration_status, run_surfaces_capture, run_surfaces_doctor, run_surfaces_list,
-    run_surfaces_review, run_surfaces_reviews,
+    local_operator_config_paths, read_work_inbox_imports, run_adopt_capture, run_adopt_plan,
+    run_migration_doctor, run_migration_status, run_surfaces_capture, run_surfaces_doctor,
+    run_surfaces_list, run_surfaces_review, run_surfaces_reviews,
 };
 use crate::commands::{expand_user, json_pretty, not_ported_subcommand};
 use crate::hooks::install::load_workspace_config;
