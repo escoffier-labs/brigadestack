@@ -1,6 +1,9 @@
 //! Native `GET /mesh/identity`, `POST /mesh/identity`, and `POST /mesh/statements`
 //! handlers matching `fleet_hub_http._serve_mesh_identity` and `fleet_hub_identity`.
-use super::{ColdReply, canonical_json, dedup_pyvalue, py_int_i64, python_json_strict, sha256_hex};
+use super::{
+    ColdReply, canonical_json, contains_oversized_int, dedup_pyvalue, py_int_i64,
+    python_json_strict, sha256_hex,
+};
 use crate::{
     messages::Policy as StoragePolicy,
     policy::{PyValue, parse_json},
@@ -69,26 +72,48 @@ pub fn handle_get(conn: &Connection) -> ColdReply {
     format_identity_reply(identity_raw.as_deref(), migration_raw.as_deref())
 }
 
+/// Return true if the currently installed identity row in SQLite contains an
+/// oversized integer or non-serde JSON (e.g. escaped lone surrogate) that
+/// `serde_json` cannot round-trip without altering its canonical digest.
+pub fn installed_identity_needs_python(conn: &Connection) -> bool {
+    let raw: Option<String> = conn
+        .query_row(
+            "SELECT value FROM hub_meta WHERE key = 'identity'",
+            [],
+            |row| row.get(0),
+        )
+        .ok();
+    raw.as_deref()
+        .is_some_and(|s| contains_oversized_int(s.as_bytes()) || parse_json(s).is_err())
+}
+
 fn format_identity_reply(identity_raw: Option<&str>, migration_raw: Option<&str>) -> ColdReply {
     let Some(identity_str) = identity_raw else {
         return ColdReply::error(404, "identity not found");
     };
-    let Ok(identity_val) = parse_json(identity_str) else {
-        return ColdReply::error(500, "hub database error");
+    let identity_json = if contains_oversized_int(identity_str.as_bytes()) {
+        identity_str.to_owned()
+    } else {
+        let Ok(identity_val) = parse_json(identity_str) else {
+            return ColdReply::error(500, "hub database error");
+        };
+        identity_val.to_json()
     };
     if let Some(migration_str) = migration_raw {
-        let Ok(migration_val) = parse_json(migration_str) else {
-            return ColdReply::error(500, "hub database error");
+        let migration_json = if contains_oversized_int(migration_str.as_bytes()) {
+            migration_str.to_owned()
+        } else {
+            let Ok(migration_val) = parse_json(migration_str) else {
+                return ColdReply::error(500, "hub database error");
+            };
+            migration_val.to_json()
         };
         ColdReply::new(
             200,
-            wire::object(&[
-                ("identity", identity_val.to_json()),
-                ("migration", migration_val.to_json()),
-            ]),
+            wire::object(&[("identity", identity_json), ("migration", migration_json)]),
         )
     } else {
-        ColdReply::new(200, identity_val.to_json())
+        ColdReply::new(200, identity_json)
     }
 }
 

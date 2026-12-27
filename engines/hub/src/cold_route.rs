@@ -687,6 +687,14 @@ impl Cold {
                 if cold::contains_oversized_int(body) {
                     return None;
                 }
+                if self
+                    .readers
+                    .submit(|c| Ok(identity::installed_identity_needs_python(c)))
+                    .await
+                    .unwrap_or(false)
+                {
+                    return None;
+                }
                 let writer = self.writer.as_ref()?;
                 let parsed = match cold::parse_api_json_body(body) {
                     Ok(v) => v,

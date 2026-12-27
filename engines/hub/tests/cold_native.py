@@ -1099,6 +1099,35 @@ class ColdNativeParityTest(unittest.TestCase):
         )
         self.assertEqual(r_equiv.status, 409, r_equiv.body)
 
+        # Identity upload with an oversized integer in an opaque field must
+        # round-trip exact digits on GET and must not block subsequent updates.
+        big_id_int = 10**30 + 987654321
+        id_v3_big = {**id_v2, "seq": 3, "opaque_big": big_id_int}
+        r_id_big, _ = self.compare(
+            proxy,
+            native,
+            tokens,
+            "POST",
+            "/mesh/identity",
+            "admin",
+            body=json.dumps({"identity": id_v3_big}).encode(),
+        )
+        self.assertEqual(r_id_big.status, 200, r_id_big.body)
+        r_get_big, _ = self.compare(proxy, native, tokens, "GET", "/mesh/identity", "none")
+        self.assertEqual(r_get_big.status, 200, r_get_big.body)
+        self.assertIn(str(big_id_int).encode(), r_get_big.body)
+        id_v4 = {**id_v2, "seq": 4}
+        r_id_v4, _ = self.compare(
+            proxy,
+            native,
+            tokens,
+            "POST",
+            "/mesh/identity",
+            "admin",
+            body=json.dumps({"identity": id_v4}).encode(),
+        )
+        self.assertEqual(r_id_v4.status, 200, r_id_v4.body)
+
         # POST /mesh/statements malformed inputs
         for bad in (
             b"",
