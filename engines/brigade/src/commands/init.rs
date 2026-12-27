@@ -457,15 +457,6 @@ fn resolve_templates_root() -> Result<PathBuf, String> {
         }
     }
 
-    if let Ok(cwd) = env::current_dir() {
-        for ancestor in cwd.ancestors() {
-            let candidate = ancestor.join("src/brigade/templates");
-            if candidate.is_dir() {
-                return Ok(resolve(&candidate));
-            }
-        }
-    }
-
     let manifest_fallback =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../src/brigade/templates");
     if manifest_fallback.is_dir() {
