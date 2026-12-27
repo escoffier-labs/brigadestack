@@ -1131,6 +1131,38 @@ class ColdNativeParityTest(unittest.TestCase):
             )
             self.assertEqual(rs2.status, 200, rs2.body)
 
+        # Oversized integer in opaque statement field preserves exact digits (no float rounding)
+        big_int = 10**30 + 123456789
+        stmt_big = (
+            f'{{"kind":"membership","statement":{{"seq":3,"opaque_big":{big_int}}}}}'
+        ).encode("ascii")
+        rs_big, _ = self.compare(
+            proxy, native, tokens, "POST", "/mesh/statements", "admin", body=stmt_big
+        )
+        self.assertEqual(rs_big.status, 200, rs_big.body)
+        for label in ("proxy", "native"):
+            conn = sqlite3.connect(self.tmp / label / "fleet-hub.db")
+            stored = conn.execute(
+                "SELECT statement FROM fleet_mesh_statements WHERE kind='membership'"
+            ).fetchone()[0]
+            conn.close()
+            self.assertIn(str(big_int), stored, label)
+
+        # Existing stored statement containing an escaped lone surrogate must not block other kinds
+        for label in ("proxy", "native"):
+            conn = sqlite3.connect(self.tmp / label / "fleet-hub.db")
+            conn.execute(
+                "UPDATE fleet_mesh_statements SET statement=? WHERE kind='revocation'",
+                (r'{"seq": 2, "note": "\ud800"}',),
+            )
+            conn.commit()
+            conn.close()
+        stmt_after = json.dumps({"kind": "manifest", "statement": {"seq": 3, "ok": True}}).encode()
+        rs_after, _ = self.compare(
+            proxy, native, tokens, "POST", "/mesh/statements", "admin", body=stmt_after
+        )
+        self.assertEqual(rs_after.status, 200, rs_after.body)
+
     def test_events_messages_disabled_parity(self) -> None:
         proxy, native, tokens = self.launch_pair()
         for payload in (

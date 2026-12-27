@@ -927,13 +927,14 @@ impl Command for UploadStatementCommand {
             if row.len() >= 2 {
                 let k = wire::string(&row[0]).to_owned();
                 let s = wire::string(&row[1]);
-                let parsed = parse_json(s).map_err(|_| {
-                    ApplyError::Refused(json!({
-                        "status": 500,
-                        "body": ColdReply::error(500, "hub database error").body,
-                    }))
-                })?;
-                fields.push((k, dedup_pyvalue(&parsed).to_json()));
+                let rendered = match parse_json(s) {
+                    Ok(parsed) => dedup_pyvalue(&parsed).to_json(),
+                    // Stored statements written by Python may contain escaped
+                    // lone surrogates or oversized integers; reuse the stored
+                    // Python-serialized JSON text for the response-size check.
+                    Err(_) => s.to_owned(),
+                };
+                fields.push((k, rendered));
             }
         }
         let refs: Vec<(&str, String)> = fields
