@@ -1078,7 +1078,10 @@ def _validate_import_record(
 def _parse_import_jsonl(text: str) -> tuple[list[dict[str, Any]], list[str]]:
     records: list[dict[str, Any]] = []
     errors: list[str] = []
-    for line_number, line in enumerate(text.splitlines(), start=1):
+    # Split only on LF: str.splitlines() also breaks at literal U+2028/U+2029/U+0085
+    # (and VT/FF) inside quoted JSON strings, tearing one record into invalid lines.
+    for line_number, raw_line in enumerate(text.split("\n"), start=1):
+        line = raw_line.removesuffix("\r")
         if not line.strip():
             continue
         label = f"line {line_number}"
