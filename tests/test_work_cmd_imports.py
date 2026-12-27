@@ -5872,6 +5872,89 @@ def test_acquire_posix_does_not_retry_non_enoent_open_errors(tmp_path, monkeypat
     assert attempts["count"] == 1
 
 
+def test_acquire_posix_unlinked_parent_fails_fast(tmp_path, monkeypatch):
+    """#3763 review: unlinked parent dirfd must not be retried until deadline."""
+    import errno
+    import os
+    import time
+
+    from brigade.work_cmd import inbox_lock as inbox_lock_mod
+
+    if os.name != "posix" or os.open not in getattr(os, "supports_dir_fd", set()):
+        pytest.skip("POSIX dirfd lock path only")
+
+    parent_path = tmp_path / "unlinked-parent"
+    parent_path.mkdir()
+    parent_fd = os.open(str(parent_path), os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    try:
+        parent_path.rmdir()
+        assert os.fstat(parent_fd).st_nlink == 0
+
+        attempts = {"count": 0}
+        sleep_calls: list[float] = []
+        real_open = os.open
+
+        def enoent_on_unlinked(path, flags, mode=0o777, *args, **kwargs):
+            if (
+                kwargs.get("dir_fd") == parent_fd
+                and flags & os.O_CREAT
+                and not (flags & getattr(os, "O_DIRECTORY", 0))
+            ):
+                attempts["count"] += 1
+                raise FileNotFoundError(errno.ENOENT, "simulated ENOENT on unlinked parent", path)
+            return real_open(path, flags, mode, *args, **kwargs)
+
+        monkeypatch.setattr(inbox_lock_mod.os, "open", enoent_on_unlinked)
+        monkeypatch.setattr(inbox_lock_mod.time, "sleep", lambda seconds: sleep_calls.append(seconds))
+
+        started = time.monotonic()
+        with pytest.raises(FileNotFoundError):
+            inbox_lock_mod._open_lock_file_posix(parent_fd, "inbox.jsonl.writer.lock", time.monotonic() + 5.0)
+        elapsed = time.monotonic() - started
+
+        assert attempts["count"] == 1
+        assert sleep_calls == []
+        assert elapsed < 1.0
+    finally:
+        os.close(parent_fd)
+
+
+def test_acquire_posix_expired_deadline_fails_without_sleep(tmp_path, monkeypatch):
+    """#3763 review: expired deadline should do one attempt then stop without sleeping."""
+    import errno
+    import os
+    import time
+
+    from brigade.work_cmd import inbox_lock as inbox_lock_mod
+
+    if os.name != "posix" or os.open not in getattr(os, "supports_dir_fd", set()):
+        pytest.skip("POSIX dirfd lock path only")
+
+    key = str(inbox_lock_mod.inbox_writer_lock_path(tmp_path))
+    real_open = os.open
+    attempts = {"count": 0}
+    sleep_calls: list[float] = []
+
+    def always_enoent(path, flags, mode=0o777, *args, **kwargs):
+        if (
+            kwargs.get("dir_fd") is not None
+            and flags & os.O_CREAT
+            and not (flags & getattr(os, "O_DIRECTORY", 0))
+        ):
+            attempts["count"] += 1
+            raise FileNotFoundError(errno.ENOENT, "simulated persistent ENOENT", path)
+        return real_open(path, flags, mode, *args, **kwargs)
+
+    monkeypatch.setattr(inbox_lock_mod.os, "open", always_enoent)
+    monkeypatch.setattr(inbox_lock_mod.time, "sleep", lambda seconds: sleep_calls.append(seconds))
+
+    with pytest.raises(FileNotFoundError):
+        inbox_lock_mod._acquire_posix(key, time.monotonic() - 1.0, 0.0)
+
+    assert attempts["count"] == 1
+    assert sleep_calls == []
+
+
 @pytest.mark.parametrize("json_output", [False, True])
 def test_work_import_ingest_rejects_invalid_utf8_before_appending(tmp_path, capsys, json_output):
     import_file = tmp_path / "invalid-utf8.jsonl"
