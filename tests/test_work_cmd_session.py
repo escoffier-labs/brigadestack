@@ -737,6 +737,15 @@ def test_work_resume_suggests_work_run_from_latest_next(tmp_path, monkeypatch, c
     assert "suggested_command: brigade work run 'Build resume.'" in out
 
 
+@pytest.mark.parametrize("limit", ["0", "-1"])
+@pytest.mark.parametrize("mode", [[], ["--json"]], ids=["text", "json"])
+def test_work_brief_rejects_non_positive_limit(tmp_path, capsys, limit, mode):
+    assert cli.main(["work", "brief", "--target", str(tmp_path), "--limit", limit, *mode]) == 2
+    captured = capsys.readouterr()
+    assert captured.err == "error: --limit must be a positive integer\n"
+    assert captured.out == ""
+
+
 def test_work_brief_reports_morning_entrypoint(tmp_path, monkeypatch, capsys):
     _init_git_repo(tmp_path)
     dogfood_cmd.init(target=tmp_path)
