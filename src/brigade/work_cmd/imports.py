@@ -521,7 +521,7 @@ def import_chat_sweep(
         print(f"error: chat memory sweep not found: {sweep_path}", file=sys.stderr)
         return 2
     try:
-        payload = json.loads(sweep_path.read_text())
+        payload = json.loads(sweep_path.read_text(encoding="utf-8"))
     except (json.JSONDecodeError, OSError, UnicodeError) as exc:
         print(f"error: invalid chat memory sweep JSON: {exc}", file=sys.stderr)
         return 2

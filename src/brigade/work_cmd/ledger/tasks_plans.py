@@ -797,7 +797,7 @@ def _load_plan_receipt(target: Path, task_id: str, kind: str = "plan") -> dict[s
     if not json_path.is_file():
         return None
     try:
-        data = json.loads(json_path.read_text())
+        data = json.loads(json_path.read_text(encoding="utf-8"))
     except (json.JSONDecodeError, OSError, UnicodeError) as exc:
         raise PlanDecisionError(
             f"plan receipt is corrupt or unreadable: {json_path}",
@@ -961,7 +961,7 @@ def _read_plan_receipt(target: Path, task_id: str, kind: str = "plan") -> dict[s
     if not json_path.is_file():
         return None
     try:
-        data = json.loads(json_path.read_text())
+        data = json.loads(json_path.read_text(encoding="utf-8"))
     except (json.JSONDecodeError, OSError, UnicodeError):
         return None
     if not isinstance(data, dict):
