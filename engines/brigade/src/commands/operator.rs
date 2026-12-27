@@ -995,7 +995,7 @@ fn doctor_payload(target: &Path, profile: OperatorProfile) -> (Value, u8) {
             "status": "warn",
             "name": "repo_configs_not_gitignored",
             "detail": "one or more local operator configs are not gitignored",
-            "suggested_next_command": "brigade init --target .",
+            "suggested_next_command": "brigade init --target . --depth repo --harnesses codex",
         }));
     }
 
