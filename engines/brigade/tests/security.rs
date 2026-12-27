@@ -662,7 +662,8 @@ fn helium_rereview_regressions_url_authority_sanitization_secrets_and_parity() {
              const {key_lower} = \"{val3}\";\n\
              self.password = \"supersecret2\";\n\
              password: my(secret123!\n\
-             token = config.get(\"token\", \"\")\n"
+             token = config.get(\"token\", \"\")\n\
+             token = current_listener_token(cfg)\n"
         ),
     );
     let scan = f.sec(&["scan", "--json", "--fail-on", "none"]);

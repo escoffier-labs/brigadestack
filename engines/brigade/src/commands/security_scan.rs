@@ -630,16 +630,7 @@ fn extract_assignment_value(rhs: &str) -> (&str, bool) {
 
 fn looks_like_runtime_secret_expr(val: &str) -> bool {
     let lower = val.to_ascii_lowercase();
-    let is_dotted_call = val.split_once('(').is_some_and(|(callee, rest)| {
-        !callee.is_empty()
-            && callee.contains('.')
-            && callee
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b':'))
-            && (rest.contains('"') || rest.contains('\'') || rest.ends_with(')'))
-    });
-    is_dotted_call
-        || lower.starts_with("os.environ")
+    lower.starts_with("os.environ")
         || lower.starts_with("os.getenv")
         || lower.starts_with("std::env")
         || lower.starts_with("process.env")
@@ -723,9 +714,19 @@ fn detect_secret_on_line(line: &str) -> Option<&'static str> {
                 || key_lower.contains("token")
                 || key_lower.contains("private_key");
             let min_len = if is_password_key { 8 } else { 12 };
+            // Match Python SECRET_VALUE_RE: unquoted non-password values must be token-like
+            // ([A-Za-z0-9_./+=:-]) so runtime calls like `current_listener_token(...)` or
+            // `config.get("token", "")` are not misclassified as hardcoded secrets.
+            let valid_unquoted_token = is_password_key
+                || is_quoted
+                || val.bytes().all(|b| {
+                    b.is_ascii_alphanumeric()
+                        || matches!(b, b'_' | b'.' | b'/' | b'+' | b'=' | b':' | b'-')
+                });
             if is_secret_key
                 && val.len() >= min_len
                 && !val.contains(' ')
+                && valid_unquoted_token
                 && (is_quoted || !looks_like_runtime_secret_expr(val))
                 && !is_placeholder_value(val)
             {
