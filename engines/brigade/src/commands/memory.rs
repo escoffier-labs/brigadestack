@@ -10,13 +10,14 @@
 //! subcommands return `NotPorted` (exit 3).
 
 use std::ffi::OsString;
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use brigade_fleet_client::FleetError;
 use brigade_fleet_client::home::{
     Env as FleetEnv, FleetSettings, Secret, SettingsRequest, constant_time_eq, load_fleet_settings,
-    resolve_token_path,
+    open_nonblocking_nofollow, resolve_token_path,
 };
 use brigade_fleet_client::messages::read_message_token_file;
 use brigade_fleet_client::transport::{
@@ -590,7 +591,7 @@ fn validate_override_url(raw: &str, label: &str) -> std::result::Result<String, 
         .split_once("://")
         .map(|(_, r)| r)
         .ok_or_else(|| format!("{label} must be a valid URL"))?;
-    let authority = rest.split('/').next().unwrap_or("");
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
     if authority.contains('@') {
         return Err(format!("{label} must not embed credentials"));
     }
@@ -600,8 +601,46 @@ fn validate_override_url(raw: &str, label: &str) -> std::result::Result<String, 
     Ok(url)
 }
 
+fn read_fleet_toml_bounded(config_path: &Path) -> std::result::Result<Option<String>, String> {
+    const MAX_FLEET_TOML_BYTES: u64 = 1024 * 1024;
+    let file = match open_nonblocking_nofollow(config_path) {
+        Ok(f) => f,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(format!("could not read fleet config: {err}")),
+    };
+    let meta = file
+        .metadata()
+        .map_err(|err| format!("could not stat fleet config: {err}"))?;
+    if !meta.is_file() {
+        return Err("fleet config must be a regular file".into());
+    }
+    let mut buf = Vec::new();
+    file.take(MAX_FLEET_TOML_BYTES + 1)
+        .read_to_end(&mut buf)
+        .map_err(|err| format!("could not read fleet config: {err}"))?;
+    if buf.len() as u64 > MAX_FLEET_TOML_BYTES {
+        return Err("fleet config exceeds maximum size".into());
+    }
+    let text =
+        String::from_utf8(buf).map_err(|err| format!("fleet config is not valid UTF-8: {err}"))?;
+    Ok(Some(text))
+}
+
+fn same_file(a: &Path, b: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let (Ok(ma), Ok(mb)) = (std::fs::metadata(a), std::fs::metadata(b)) {
+            return ma.dev() == mb.dev() && ma.ino() == mb.ino();
+        }
+    }
+    let ra = std::fs::canonicalize(a).unwrap_or_else(|_| a.to_path_buf());
+    let rb = std::fs::canonicalize(b).unwrap_or_else(|_| b.to_path_buf());
+    ra == rb
+}
+
 fn fleet_token_paths(env: &FleetEnv, config_path: &Path) -> Vec<PathBuf> {
-    let Ok(text) = std::fs::read_to_string(config_path) else {
+    let Ok(Some(text)) = read_fleet_toml_bounded(config_path) else {
         return Vec::new();
     };
     let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
@@ -632,11 +671,8 @@ fn refuse_fleet_credential(
     fleet_admin: Option<&FleetSettings>,
 ) -> std::result::Result<(), String> {
     if let Some(cfg) = config_path {
-        let resolved =
-            std::fs::canonicalize(token_path).unwrap_or_else(|_| token_path.to_path_buf());
         for fleet_path in fleet_token_paths(env, cfg) {
-            let other = std::fs::canonicalize(&fleet_path).unwrap_or(fleet_path);
-            if other == resolved {
+            if same_file(token_path, &fleet_path) {
                 return Err(format!(
                     "{label} must not reuse the fleet node_token_file; mint a dedicated memory-hub credential"
                 ));
@@ -658,25 +694,32 @@ fn refuse_fleet_credential(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn load_dedicated_token(
     raw_path: &str,
     label: &str,
+    expand_tilde: bool,
     env: &FleetEnv,
     config_path: Option<&Path>,
     fleet_node: Option<&FleetSettings>,
     fleet_admin: Option<&FleetSettings>,
 ) -> std::result::Result<String, String> {
-    let expanded = expand_user(Path::new(raw_path.trim()));
-    if !expanded.is_absolute() {
+    let trimmed = Path::new(raw_path.trim());
+    let resolved = if expand_tilde {
+        expand_user(trimmed)
+    } else {
+        trimmed.to_path_buf()
+    };
+    if !resolved.is_absolute() {
         return Err(format!("{label} must be an absolute path"));
     }
-    let token = read_message_token_file(&expanded)
+    let token = read_message_token_file(&resolved)
         .map_err(|e| format!("{label}: {e}"))?
         .expose()
         .to_string();
     refuse_fleet_credential(
         &token,
-        &expanded,
+        &resolved,
         label,
         env,
         config_path,
@@ -689,10 +732,8 @@ fn load_dedicated_token(
 fn read_memory_hub_table(
     config_path: &Path,
 ) -> std::result::Result<Option<(String, String)>, String> {
-    let text = match std::fs::read_to_string(config_path) {
-        Ok(t) => t,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(err) => return Err(format!("could not read fleet config: {err}")),
+    let Some(text) = read_fleet_toml_bounded(config_path)? else {
+        return Ok(None);
     };
     let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
     let table: toml::Table =
@@ -746,8 +787,7 @@ fn resolve_hub_settings(target: &Path) -> std::result::Result<HubSettings, Strin
             include_admin: false,
             optional_admin: true,
         },
-    )
-    .ok();
+    );
     let fleet_admin = load_fleet_settings(
         &env,
         SettingsRequest {
@@ -775,12 +815,16 @@ fn resolve_hub_settings(target: &Path) -> std::result::Result<HubSettings, Strin
             ));
         };
         let hub_url = validate_override_url(&raw_url, ENV_HUB_URL)?;
+        let fleet_node_ref = fleet_node
+            .as_ref()
+            .map_err(|e| format!("could not load fleet node credential for reuse check: {e}"))?;
         let token = load_dedicated_token(
             &raw_token_file,
             ENV_HUB_TOKEN_FILE,
+            false,
             &env,
             config_path.as_deref(),
-            fleet_node.as_ref(),
+            Some(fleet_node_ref),
             fleet_admin.as_ref(),
         )?;
         settings.hub_url = hub_url;
@@ -792,12 +836,16 @@ fn resolve_hub_settings(target: &Path) -> std::result::Result<HubSettings, Strin
     if let Some(cfg_path) = config_path.as_deref() {
         if let Some((raw_url, raw_token_file)) = read_memory_hub_table(cfg_path)? {
             let hub_url = validate_override_url(&raw_url, "[memory_hub].hub_url")?;
+            let fleet_node_ref = fleet_node.as_ref().map_err(|e| {
+                format!("could not load fleet node credential for reuse check: {e}")
+            })?;
             let token = load_dedicated_token(
                 &raw_token_file,
                 "[memory_hub].node_token_file",
+                true,
                 &env,
                 Some(cfg_path),
-                fleet_node.as_ref(),
+                Some(fleet_node_ref),
                 fleet_admin.as_ref(),
             )?;
             settings.hub_url = hub_url;
@@ -807,10 +855,9 @@ fn resolve_hub_settings(target: &Path) -> std::result::Result<HubSettings, Strin
         }
     }
 
-    if let Some(f) = fleet_node {
-        settings.hub_url = f.hub_url.trim().trim_end_matches('/').to_string();
-        settings.token = f.node_token.expose().to_string();
-    }
+    let f = fleet_node.map_err(|e| e.to_string())?;
+    settings.hub_url = f.hub_url.trim().trim_end_matches('/').to_string();
+    settings.token = f.node_token.expose().to_string();
     settings.source = SOURCE_FLEET.into();
     Ok(settings)
 }

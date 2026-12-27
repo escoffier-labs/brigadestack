@@ -634,4 +634,52 @@ def plain():
     // Form-feed before indentation resets column count per Python's lexer.
     let form_feed = b"def paged():\n\x0c    return 1\n";
     assert_eq!(python_declarations(form_feed).get("paged"), Some(&1));
+
+    // Triple-quoted string inside PEP 695 type parameters must not leave quote state open.
+    let triple_in_generic =
+        b"def gen[T: \"\"\"doc\"\"\"](x: T) -> T:\n    return x\n\ndef after():\n    return 2\n";
+    let g_decls = python_declarations(triple_in_generic);
+    assert_eq!(g_decls.get("gen"), Some(&1));
+    assert_eq!(g_decls.get("after"), Some(&4));
+
+    // Empty nested block inside a function body is an IndentationError in Python and must fail closed.
+    let nested_empty = b"def good():\n    if True:\ndef bad():\n    return 1\n";
+    assert!(python_declarations(nested_empty).is_empty());
+
+    // Inline compound declaration under a control header is a SyntaxError in Python and must fail closed.
+    let inline_compound = b"def ok():\n    return 1\nif True: def bad(): pass\n";
+    assert!(python_declarations(inline_compound).is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn hub_search_rejects_symlinked_replica_directory_and_private_files() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = TempDir::new().unwrap();
+    write_card(
+        tmp.path(),
+        "local.md",
+        "---\nid: local-1\ntitle: Local\nsummary: symlink guard\n---\n\nsymlink guard\n",
+    );
+    let outside = TempDir::new().unwrap();
+    let hub_dir = tmp.path().join(".brigade/memory/hub");
+    fs::create_dir_all(&hub_dir).unwrap();
+    symlink(outside.path(), hub_dir.join("replica")).unwrap();
+
+    let settings = HubSettings {
+        mode: "read".into(),
+        scope: Some("repo:a/b".into()),
+        read_scopes: vec!["repo:a/b".into()],
+        hub_url: "http://127.0.0.1:9999".into(),
+        token: fake_token(),
+        ..HubSettings::default()
+    };
+    let transport = ScriptedTransport::new(vec![Ok((503, Some(json!({"error": "busy"}))))]);
+    let err =
+        search_payload(tmp.path(), "symlink", 20, "explicit", &settings, &transport).unwrap_err();
+    assert!(
+        matches!(err, brigade_memory::hub_search::HubSearchError::Store(_)),
+        "got: {err:?}"
+    );
 }

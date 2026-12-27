@@ -204,9 +204,11 @@ const GIT_STRIP_ENV: &[&str] = &[
     "GIT_DIR",
     "GIT_WORK_TREE",
     "GIT_COMMON_DIR",
+    "GIT_CEILING_DIRECTORIES",
     "GIT_INDEX_FILE",
     "GIT_OBJECT_DIRECTORY",
     "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_CONFIG_SYSTEM",
     "GIT_CONFIG_PARAMETERS",
     "GIT_CONFIG_COUNT",
     "GIT_REPLACE_REFS",
@@ -657,22 +659,40 @@ fn skip_optional_type_params(s: &str) -> Option<&str> {
     let bytes = trimmed.as_bytes();
     let mut i = 0;
     let mut depth = 0usize;
-    let mut in_quote: Option<u8> = None;
+    let mut in_quote: Option<(u8, bool)> = None;
     while i < bytes.len() {
         let b = bytes[i];
-        if let Some(q) = in_quote {
+        if let Some((q, triple)) = in_quote {
             if b == b'\\' {
                 i += 2;
                 continue;
             }
-            if b == q {
+            if triple {
+                if i + 2 < bytes.len() && bytes[i] == q && bytes[i + 1] == q && bytes[i + 2] == q {
+                    in_quote = None;
+                    i += 3;
+                    continue;
+                }
+            } else if b == q {
                 in_quote = None;
             }
             i += 1;
             continue;
         }
         match b {
-            b'\'' | b'"' => in_quote = Some(b),
+            b'\'' | b'"' => {
+                // `split_logical_lines` normalizes triple-quoted string literals to a standalone `"""` placeholder.
+                if i + 2 < bytes.len() && bytes[i + 1] == b && bytes[i + 2] == b {
+                    if b == b'"' {
+                        i += 3;
+                        continue;
+                    }
+                    in_quote = Some((b, true));
+                    i += 3;
+                    continue;
+                }
+                in_quote = Some((b, false));
+            }
             b'[' => depth += 1,
             b']' => {
                 depth = depth.saturating_sub(1);
@@ -713,8 +733,29 @@ pub fn python_declarations(source: &[u8]) -> BTreeMap<String, u64> {
         // Any logical line nested inside the current scope satisfies its required body.
         stack.last_mut().unwrap().has_body = true;
 
-        // If inside a Function scope, ignore all nested statements.
+        // If inside a Function scope, ignore declarations but still track nested block headers
+        // so empty suites (IndentationError in Python) fail closed.
         if stack.iter().any(|s| matches!(s.kind, ScopeKind::Function)) {
+            let text = line.text.as_str();
+            let nested_header = parse_keyword_ident(text, "class").is_some()
+                || parse_keyword_ident(text, "def").is_some()
+                || text
+                    .strip_prefix("async")
+                    .filter(|r| r.starts_with(|c: char| c.is_ascii_whitespace()))
+                    .and_then(|r| parse_keyword_ident(r.trim_start(), "def"))
+                    .is_some()
+                || is_control_header(text);
+            if nested_header {
+                if let Some((_hdr, inline_suite)) = split_header_colon(text) {
+                    if inline_suite.is_empty() {
+                        stack.push(Scope {
+                            header_indent: line.indent,
+                            kind: ScopeKind::Function,
+                            has_body: false,
+                        });
+                    }
+                }
+            }
             continue;
         }
 
@@ -804,7 +845,7 @@ pub fn python_declarations(source: &[u8]) -> BTreeMap<String, u64> {
                         has_body: false,
                     });
                 } else {
-                    // Inline conditional suite e.g. `if cond: def f(): pass`
+                    // Inline compound statements (`if cond: def f(): pass`) are SyntaxErrors in Python.
                     let inline_decl = parse_keyword_ident(inline_suite, "class")
                         .or_else(|| parse_keyword_ident(inline_suite, "def"))
                         .or_else(|| {
@@ -813,9 +854,8 @@ pub fn python_declarations(source: &[u8]) -> BTreeMap<String, u64> {
                                 .filter(|r| r.starts_with(|c: char| c.is_ascii_whitespace()))
                                 .and_then(|r| parse_keyword_ident(r.trim_start(), "def"))
                         });
-                    if let Some((name, _)) = inline_decl {
-                        let full = format!("{current_prefix}{name}");
-                        definitions.entry(full).or_default().push(None);
+                    if inline_decl.is_some() {
+                        return BTreeMap::new();
                     }
                 }
             }

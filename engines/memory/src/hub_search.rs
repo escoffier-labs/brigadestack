@@ -26,6 +26,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io;
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -756,17 +757,28 @@ fn read_private_file(
     path: &Path,
     max_bytes: Option<u64>,
 ) -> Result<Option<String>, HubSearchError> {
-    if fsio::is_symlink(path) {
-        return Err(HubSearchError::Store(format!(
-            "{} is a symlink",
-            path.display()
-        )));
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
-    let meta = match fs::symlink_metadata(path) {
-        Ok(m) => m,
+    let mut file = match opts.open(path) {
+        Ok(f) => f,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        #[cfg(unix)]
+        Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
+            return Err(HubSearchError::Store(format!(
+                "{} is a symlink",
+                path.display()
+            )));
+        }
         Err(e) => return Err(HubSearchError::Store(format!("{}: {e}", path.display()))),
     };
+    let meta = file
+        .metadata()
+        .map_err(|e| HubSearchError::Store(format!("{}: {e}", path.display())))?;
     if !meta.file_type().is_file() {
         return Err(HubSearchError::Store(format!(
             "{} is not a regular file",
@@ -779,24 +791,40 @@ fn read_private_file(
                 "hub reflect replica metadata limit exceeded".to_string(),
             ));
         }
-        match fsio::read_bounded(path, limit) {
-            Ok(bytes) => String::from_utf8(bytes)
-                .map(Some)
-                .map_err(|e| HubSearchError::Store(format!("{}: {e}", path.display()))),
-            Err(fsio::ReadError::TooLarge) => Err(HubSearchError::Store(
+        let mut bytes = Vec::new();
+        io::Read::take(file, limit.saturating_add(1))
+            .read_to_end(&mut bytes)
+            .map_err(|e| HubSearchError::Store(format!("{}: {e}", path.display())))?;
+        if bytes.len() as u64 > limit {
+            return Err(HubSearchError::Store(
                 "hub reflect replica metadata limit exceeded".to_string(),
-            )),
-            Err(fsio::ReadError::Io(e)) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(fsio::ReadError::Io(e)) => {
-                Err(HubSearchError::Store(format!("{}: {e}", path.display())))
+            ));
+        }
+        String::from_utf8(bytes)
+            .map(Some)
+            .map_err(|e| HubSearchError::Store(format!("{}: {e}", path.display())))
+    } else {
+        let mut text = String::new();
+        file.read_to_string(&mut text)
+            .map_err(|e| HubSearchError::Store(format!("{}: {e}", path.display())))?;
+        Ok(Some(text))
+    }
+}
+
+fn is_real_dir(path: &Path) -> Result<bool, HubSearchError> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                Err(HubSearchError::Store(format!(
+                    "{} is a symlink",
+                    path.display()
+                )))
+            } else {
+                Ok(meta.file_type().is_dir())
             }
         }
-    } else {
-        match fs::read_to_string(path) {
-            Ok(s) => Ok(Some(s)),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(HubSearchError::Store(format!("{}: {e}", path.display()))),
-        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(HubSearchError::Store(format!("{}: {e}", path.display()))),
     }
 }
 
@@ -847,8 +875,12 @@ fn heads_path(directory: &Path, meta: &Map<String, Value>) -> Result<PathBuf, Hu
 
 /// Whether the live replica's `meta.json` names a heads snapshot that is gone.
 pub fn replica_snapshot_missing(target: &Path) -> Result<bool, HubSearchError> {
-    let directory = hub_root(target).join(REPLICA_DIR);
-    if !directory.is_dir() {
+    let hub = hub_root(target);
+    if !is_real_dir(&hub)? {
+        return Ok(false);
+    }
+    let directory = hub.join(REPLICA_DIR);
+    if !is_real_dir(&directory)? {
         return Ok(false);
     }
     let Some(Value::Object(meta)) =
@@ -875,11 +907,12 @@ fn replica_matches(
     hub: &str,
     settings: &HubSettings,
 ) -> Result<(Vec<Map<String, Value>>, bool), HubSearchError> {
-    let directory = hub_root(target).join(REPLICA_DIR);
+    let hub_dir = hub_root(target);
+    let directory = hub_dir.join(REPLICA_DIR);
     let mut meta = Map::new();
     let mut heads: Option<Map<String, Value>> = None;
     for _ in 0..2 {
-        meta = if directory.is_dir() {
+        meta = if is_real_dir(&hub_dir)? && is_real_dir(&directory)? {
             match read_private_json(&directory.join("meta.json"), Some(MAX_META_BYTES))? {
                 Some(Value::Object(m)) => m,
                 _ => Map::new(),
@@ -1285,7 +1318,7 @@ pub fn fuse(
         .into_iter()
         .take(limit)
         .map(|mut entry| {
-            let rounded = (entry.rrf * 1_000_000.0).round() / 1_000_000.0;
+            let rounded = (entry.rrf * 1_000_000.0).round_ties_even() / 1_000_000.0;
             entry
                 .data
                 .insert("source".to_string(), Value::String(entry.source));

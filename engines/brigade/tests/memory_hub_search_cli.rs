@@ -275,15 +275,22 @@ fn cli_hub_search_fuses_mock_hub_keeps_query_private_and_never_leaks_token() {
     assert_eq!(req_body["query"], "secretphrase");
     assert_eq!(req_body["scopes"], json!(["repo:org/app", "fleet"]));
 
-    // Search log must NOT contain the plaintext query!
+    // Search log must exist with HMAC digest and MUST NOT contain the plaintext query!
     let log_path = brigade_memory::search_log::search_log_path(&ws);
-    if log_path.exists() {
-        let log_text = fs::read_to_string(&log_path).unwrap();
-        assert!(
-            !log_text.contains("secretphrase"),
-            "plaintext query leaked to search-log.jsonl: {log_text}"
-        );
-    }
+    assert!(
+        log_path.exists(),
+        "expected private recall log at {}",
+        log_path.display()
+    );
+    let log_text = fs::read_to_string(&log_path).unwrap();
+    assert!(
+        log_text.contains("\"query_hmac\""),
+        "expected query_hmac in search-log.jsonl: {log_text}"
+    );
+    assert!(
+        !log_text.contains("secretphrase"),
+        "plaintext query leaked to search-log.jsonl: {log_text}"
+    );
 }
 
 #[test]
@@ -376,6 +383,50 @@ fn cli_hub_search_timeout_and_refusal_and_replica_fallback() {
     assert_eq!(json_401["retrieval"]["fallback"], json!(["local"]));
     assert_eq!(json_401["match_count"], 1);
     assert_eq!(json_401["matches"][0]["card_id"], "local-card");
+
+    // 3. 503 unavailable with matching replica -> CLI degrades to local + replica and returns replica card
+    let (addr_503, _, h_503) =
+        start_mock_hub(503, json!({"error": "busy"}).to_string(), Duration::ZERO);
+    let hub_url_503 = format!("http://{addr_503}");
+    seed_fleet_toml(&home, &hub_url_503, "");
+    write_private_file(
+        &replica_dir.join("meta.json"),
+        &json!({
+            "hub": hub_identity(&hub_url_503),
+            "seq": 1,
+            "principal": "node-test",
+            "read_scopes": ["repo:org/app", "fleet"]
+        })
+        .to_string(),
+    );
+    let out_503 = run_brigade(
+        &[
+            "memory",
+            "search",
+            "failover",
+            "--target",
+            ws.to_str().unwrap(),
+            "--json",
+        ],
+        &home,
+        &[],
+    );
+    h_503.join().unwrap();
+    assert!(out_503.status.success(), "stderr: {}", stderr(&out_503));
+    let json_503: Value = serde_json::from_str(&stdout(&out_503)).unwrap();
+    assert_eq!(json_503["retrieval"]["hub"], "unavailable");
+    assert_eq!(
+        json_503["retrieval"]["fallback"],
+        json!(["local", "replica"])
+    );
+    let ids: Vec<&str> = json_503["matches"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|m| m["card_id"].as_str())
+        .collect();
+    assert!(ids.contains(&"local-card"));
+    assert!(ids.contains(&"replica-only"));
 }
 
 #[test]
@@ -684,8 +735,37 @@ fn cli_hub_search_and_repair_citations_match_python_parity() {
                 break;
             };
             let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-            let mut buf = [0u8; 4096];
-            let _ = stream.read(&mut buf);
+            let mut raw = Vec::new();
+            let mut chunk = [0u8; 4096];
+            let mut header_end: Option<usize> = None;
+            let mut content_len: usize = 0;
+            loop {
+                match stream.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        raw.extend_from_slice(&chunk[..n]);
+                        if header_end.is_none() {
+                            if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                                header_end = Some(pos + 4);
+                                let hdr_str = String::from_utf8_lossy(&raw[..pos]);
+                                for line in hdr_str.lines().skip(1) {
+                                    if let Some((k, v)) = line.split_once(':') {
+                                        if k.eq_ignore_ascii_case("content-length") {
+                                            content_len = v.trim().parse().unwrap_or(0);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(he) = header_end {
+                            if raw.len() >= he + content_len {
+                                break;
+                            }
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
             let http = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                 resp_clone.len(),
@@ -832,5 +912,178 @@ fn unusable_admin_token_file_preserves_node_search_and_reuse_guard() {
         stderr(&reuse).contains("must not reuse the fleet credential"),
         "stderr: {}",
         stderr(&reuse)
+    );
+}
+
+#[test]
+fn cli_hub_search_fail_closed_invalid_node_token_hardlink_tilde_and_url_query_at() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    let ws = tmp.path().join("ws");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&ws).unwrap();
+
+    seed_card(
+        &ws,
+        "local.md",
+        "---\nid: local-1\ntitle: Local\nsummary: guard check\n---\n\nguard check\n",
+    );
+    seed_hub_config(&ws, "read", "repo:org/app", &["repo:org/app"]);
+
+    let bhome = home.join(".brigade-home");
+    fs::create_dir_all(&bhome).unwrap();
+    let node_token_file = bhome.join("node.token");
+    write_private_file(&node_token_file, TEST_FLEET_TOKEN);
+
+    // 1. BRIGADE_MEMORY_HUB_TOKEN_FILE with `~/` must be rejected as non-absolute (unlike [memory_hub]).
+    let tilde_out = run_brigade(
+        &[
+            "memory",
+            "search",
+            "guard",
+            "--target",
+            ws.to_str().unwrap(),
+            "--json",
+        ],
+        &home,
+        &[
+            ("BRIGADE_MEMORY_HUB_URL", "https://hub.example"),
+            ("BRIGADE_MEMORY_HUB_TOKEN_FILE", "~/.brigade-home/mem.token"),
+        ],
+    );
+    assert_eq!(tilde_out.status.code(), Some(2));
+    assert!(
+        stderr(&tilde_out).contains("must be an absolute path"),
+        "stderr: {}",
+        stderr(&tilde_out)
+    );
+
+    // 2. Hardlinked fleet node_token_file must be refused by refuse_fleet_credential.
+    let hardlink_path = bhome.join("hardlinked-fleet.token");
+    fs::hard_link(&node_token_file, &hardlink_path).unwrap();
+    fs::write(
+        bhome.join("fleet.toml"),
+        format!(
+            "[fleet]\nhub_url = \"https://fleet.example\"\nnode_token_file = \"{}\"\n",
+            node_token_file.display()
+        ),
+    )
+    .unwrap();
+    let hardlink_out = run_brigade(
+        &[
+            "memory",
+            "search",
+            "guard",
+            "--target",
+            ws.to_str().unwrap(),
+            "--json",
+        ],
+        &home,
+        &[
+            ("BRIGADE_MEMORY_HUB_URL", "https://mem.example"),
+            (
+                "BRIGADE_MEMORY_HUB_TOKEN_FILE",
+                hardlink_path.to_str().unwrap(),
+            ),
+        ],
+    );
+    assert_eq!(hardlink_out.status.code(), Some(2));
+    assert!(
+        stderr(&hardlink_out).contains("must not reuse the fleet"),
+        "stderr: {}",
+        stderr(&hardlink_out)
+    );
+
+    // 3. Invalid [fleet] node_token_file (mode 0644) must fail closed (exit 2) in BOTH
+    //    [fleet] mode and override mode.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&node_token_file, fs::Permissions::from_mode(0o644)).unwrap();
+
+        let bad_fleet_out = run_brigade(
+            &[
+                "memory",
+                "search",
+                "guard",
+                "--target",
+                ws.to_str().unwrap(),
+                "--json",
+            ],
+            &home,
+            &[],
+        );
+        assert_eq!(
+            bad_fleet_out.status.code(),
+            Some(2),
+            "stdout: {} stderr: {}",
+            stdout(&bad_fleet_out),
+            stderr(&bad_fleet_out)
+        );
+
+        let dedicated_file = bhome.join("dedicated.token");
+        write_private_file(&dedicated_file, TEST_MEM_TOKEN);
+        let bad_override_out = run_brigade(
+            &[
+                "memory",
+                "search",
+                "guard",
+                "--target",
+                ws.to_str().unwrap(),
+                "--json",
+            ],
+            &home,
+            &[
+                ("BRIGADE_MEMORY_HUB_URL", "https://mem.example"),
+                (
+                    "BRIGADE_MEMORY_HUB_TOKEN_FILE",
+                    dedicated_file.to_str().unwrap(),
+                ),
+            ],
+        );
+        assert_eq!(
+            bad_override_out.status.code(),
+            Some(2),
+            "stderr: {}",
+            stderr(&bad_override_out)
+        );
+
+        // Restore 0600 on node_token_file for test 4.
+        fs::set_permissions(&node_token_file, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    // 4. URL with `@` only in query string (`http://127.0.0.1:<port>?a=b@c`) must NOT be
+    //    falsely rejected as embedded credentials.
+    let dedicated_file = bhome.join("dedicated2.token");
+    write_private_file(&dedicated_file, TEST_MEM_TOKEN);
+    let (addr, _rx, handle) = start_mock_hub(
+        200,
+        json!({"matches": [], "retrieval": {"mode": "lexical", "stale": false}}).to_string(),
+        Duration::ZERO,
+    );
+    let query_at_url = format!("http://{addr}?a=b@c");
+    let url_out = run_brigade(
+        &[
+            "memory",
+            "search",
+            "guard",
+            "--target",
+            ws.to_str().unwrap(),
+            "--json",
+        ],
+        &home,
+        &[
+            ("BRIGADE_MEMORY_HUB_URL", &query_at_url),
+            (
+                "BRIGADE_MEMORY_HUB_TOKEN_FILE",
+                dedicated_file.to_str().unwrap(),
+            ),
+        ],
+    );
+    let _ = handle.join();
+    assert!(
+        url_out.status.success(),
+        "URL with @ in query was rejected: {}",
+        stderr(&url_out)
     );
 }
