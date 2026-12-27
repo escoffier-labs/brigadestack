@@ -20,6 +20,7 @@ pub mod doctor;
 pub mod frontmatter;
 pub mod fsio;
 pub mod handoff;
+pub mod hub_search;
 pub mod identity;
 pub mod kani_proofs;
 pub mod operations;

@@ -18,7 +18,7 @@ Python CLI is unchanged.
 | Card id and aliases | `identity::card_identity` | `card_identity.py` |
 | Care config | `config::load_config` | `memory_cmd.load_config`, `MemoryCareConfig` |
 | BM25 | `bm25::rank`, `bm25::card_text`, `pytext::ranking_text` | `memory_bm25.py` |
-| `memory search` | `search::search_cards`, `search::search_cards_with_archived` (pure), `search::search`, `search::search_with_archived` (also logs) | `memory_cmd.search_cards_payload`, `search` |
+| `memory search` | `search::search_cards`, `search::search_cards_with_options`, `search::search`, `search::search_with_options` (local BM25 + `--include-archived` + `--repair-citations`), `hub_search::search_payload` (hub-mode fused RRF search + replica fallback) | `memory_cmd.search_cards_payload`, `search`, `memory_hub_search.py`, `memory_hub_client.py`, `memory_hub_store.py` |
 | Search log and follow-up rate | `search_log::record_search`, `record_recall`, `search_recall_status` | `memory_cmd` search log, `memory_recall_log.py`, `memory_search_diagnostics.py` |
 | `memory recall` | `recall::recall_cards`, `recall::recall` | `memory_hooks.recall_cards_payload` |
 | `memory status`, `lint` | `doctor::resolve_paths`, `doctor::collect_status`, `doctor::lint`, `doctor::scan_dead_links` | `memory_doctor_cmd.status`, `memory_doctor_cmd.lint`, `memory_doctor/{paths,status,lint,parsing}.py` |
@@ -28,7 +28,7 @@ Python CLI is unchanged.
 | `memory compact` | `care::compact::run` | `memory_doctor/{compact,safety,git}.py` |
 | `memory anchor` | `care::anchor::run`, `care::anchor::anchor_text` | `memory_anchor_cmd.py`, `memory_proposal_v2_ops.anchor_text` |
 | `handoff doctor`, `issues` | `handoff::inspect`, `handoff::doctor_checks`, `handoff::collect_issues`, `handoff::issues_payload` | `handoff_cmd/{models,sources,inspect_ops,issue_ops}.py` |
-| Citation manifest | `citations::load_manifest` | `memory_citations` manifest validation |
+| Citation repair | `citations::load_manifest`, `citations::repair`, `citations::python_declarations` | `memory_citations.py` |
 | Anchor stripping | `strip_anchors`, `is_anchor_id` | `memory_claim_blocks.py` |
 | Handoff sections | `handoff::sections` | `handoff_cmd/issue_ops.py`, `handoff_content.py` |
 | Content rules | `handoff::rules` | `handoff_ingest_rules.py`, `memory_hub_import.derive_card_id` |
@@ -117,10 +117,7 @@ Recall caps the query at 256 characters and the result at 5 matches.
 
 ## Not ported
 
-- Hub-hosted memory and the hub mirror, embeddings and hybrid search.
-- `memory search --repair-citations`, and citation verification against git
-  revisions. (`--include-archived` is ported via `search::search_with_archived`
-  / `cards::discover_with_archived`.)
+- Hub-hosted memory mirror push/pull/sync (`memory hub *`), embeddings and hub-side hybrid indexing. (`memory search` in `[hub] mode = "read" | "sync"` with RRF fusion, replica fallback, refused-scope caching, and `--repair-citations` against pinned git revisions are ported.)
 - Memory care external surfaces: `memory care init --with-runbooks` (Python
   runbook publisher), `memory care schedule` / `import`, Python-only `tend`
   stages (`hub`, `lifecycle`, `retire`, `inbox`, `instructions`, which report

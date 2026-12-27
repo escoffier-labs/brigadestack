@@ -4,7 +4,6 @@ use std::fs;
 use std::path::Path;
 use std::process::{Command, Output};
 
-use brigade_cli::EXIT_NOT_PORTED;
 use serde_json::Value;
 use tempfile::TempDir;
 
@@ -88,7 +87,8 @@ fn memory_search_logs_and_returns_parity_json() {
         Some(1)
     );
 
-    // Unported flags return exit 3
+    // `--repair-citations` with a missing manifest fails closed without
+    // disturbing lexical search results.
     let repair = brigade(&[
         "memory",
         "search",
@@ -97,12 +97,16 @@ fn memory_search_logs_and_returns_parity_json() {
         target,
         "--repair-citations",
         "manifest.json",
+        "--json",
     ]);
-    assert_eq!(repair.status.code(), Some(i32::from(EXIT_NOT_PORTED)));
+    assert!(repair.status.success(), "{}", stderr(&repair));
+    let repair_json: Value = serde_json::from_str(&stdout(&repair)).unwrap();
+    assert_eq!(repair_json["match_count"], 1);
+    assert!(repair_json["matches"][0].get("citation").is_none());
 }
 
 #[test]
-fn memory_search_hub_mode_stays_not_ported_and_never_logs_locally() {
+fn memory_search_hub_mode_validates_config_and_never_logs_plaintext_locally() {
     let tmp = TempDir::new().unwrap();
     let target = tmp.path().to_str().unwrap();
     seed_memory_card(
@@ -118,10 +122,11 @@ fn memory_search_hub_mode_stays_not_ported_and_never_logs_locally() {
     )
     .unwrap();
 
+    // `[hub] mode = "read"` without `scope` fails closed with exit 2 and never
+    // writes to the plaintext local search log.
     let out = brigade(&["memory", "search", "hub", "--target", target, "--json"]);
-    assert_eq!(out.status.code(), Some(i32::from(EXIT_NOT_PORTED)));
-    assert!(stderr(&out).contains("not ported"));
-    // The local path would have written the query to this plaintext log.
+    assert_eq!(out.status.code(), Some(2));
+    assert!(stderr(&out).contains("needs a scope or read_scopes"));
     assert!(!brigade_memory::search_log::search_log_path(tmp.path()).exists());
 }
 
