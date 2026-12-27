@@ -164,6 +164,7 @@ fn same_version_additive_repairs_and_backfills_match_python() {
             "ALTER TABLE fleet_read_snapshots DROP COLUMN last_access",
             "ALTER TABLE fleet_events DROP COLUMN producer",
             "ALTER TABLE fleet_event_subscriptions DROP COLUMN generation",
+            "ALTER TABLE fleet_event_deliveries DROP COLUMN message_id",
             // Old-shape data for the backfills and repair paths.
             "CREATE TRIGGER fleet_questions_reply AFTER INSERT ON fleet_messages BEGIN SELECT 1; END",
             "CREATE TRIGGER fleet_read_visibility_nodes_insert AFTER INSERT ON nodes BEGIN SELECT 1; END",
@@ -191,6 +192,12 @@ fn same_version_additive_repairs_and_backfills_match_python() {
             "INSERT INTO fleet_event_subscriptions \
              (id,principal_id,name,arguments,url,secret,created_at) \
              VALUES ('sub1','agent:alice','message.created','{}','http://example.invalid','s',1)",
+            "INSERT INTO fleet_event_deliveries \
+             (seq,subscription_id,state,attempts,next_attempt) \
+             VALUES (1,'sub1','pending',0,0)",
+            "INSERT INTO fleet_event_deliveries \
+             (seq,subscription_id,state,attempts,next_attempt) \
+             VALUES (2,'sub1','pending',0,0)",
             "INSERT INTO events (node_id,run_id,sequence,digest,state,ts,received_at) \
              VALUES ('node-a','run-1',1,'d1','run.started','2026-01-01','2026-01-01')",
         ],
@@ -221,6 +228,8 @@ fn same_version_additive_repairs_and_backfills_match_python() {
          FROM fleet_questions ORDER BY question_id",
         "SELECT snapshot_id,expires_at,last_access FROM fleet_read_snapshots ORDER BY snapshot_id",
         "SELECT id,generation FROM fleet_event_subscriptions ORDER BY id",
+        "SELECT seq,subscription_id,state,attempts,next_attempt,attempted_at \
+         FROM fleet_event_deliveries ORDER BY seq,subscription_id",
         "SELECT scope_key,node_id,run_id,sequence,digest,received_at FROM fleet_latest_status \
          ORDER BY scope_key,run_id",
         "SELECT type,name FROM sqlite_schema WHERE name IN \
@@ -265,6 +274,84 @@ fn same_version_additive_repairs_and_backfills_match_python() {
         row_values(&rust_conn, "SELECT COUNT(*) FROM fleet_latest_status"),
         vec![vec!["1"]]
     );
+    let mut rust_delivery_ids = Vec::new();
+    for (label, conn) in [("rust", &rust_conn), ("python", &python_conn)] {
+        let ids: Vec<String> = row_values(
+            conn,
+            "SELECT message_id FROM fleet_event_deliveries ORDER BY seq, subscription_id",
+        )
+        .into_iter()
+        .map(|mut row| row.remove(0))
+        .collect();
+        assert_eq!(ids.len(), 2, "{label}: expected 2 queued delivery rows");
+        assert!(
+            ids.iter()
+                .all(|id| id.starts_with("msg_") && id.len() == 36),
+            "{label}: unexpected backfilled message_ids: {ids:?}"
+        );
+        assert_ne!(
+            ids[0], ids[1],
+            "{label}: backfilled message_ids must be distinct"
+        );
+        if label == "rust" {
+            rust_delivery_ids = ids;
+        }
+    }
+    drop(rust_conn);
+    drop(python_conn);
+    // Reopening the Rust-repaired DB in Python preserves the backfilled ids.
+    python_init_db(&rust_path);
+    let reopened = Connection::open(&rust_path).unwrap();
+    let reopened_ids: Vec<String> = row_values(
+        &reopened,
+        "SELECT message_id FROM fleet_event_deliveries ORDER BY seq, subscription_id",
+    )
+    .into_iter()
+    .map(|mut row| row.remove(0))
+    .collect();
+    assert_eq!(reopened_ids, rust_delivery_ids);
+    drop(reopened);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn ensure_events_backfills_empty_message_ids_when_column_exists() {
+    let dir = temp_dir("empty-message-ids");
+    let path = dir.join("hub.db");
+    fresh(&path);
+    apply_damage(
+        &path,
+        &[
+            "DROP INDEX fleet_events_producer",
+            "INSERT INTO fleet_event_deliveries \
+             (seq,subscription_id,state,attempts,next_attempt,message_id) \
+             VALUES (1,'sub1','pending',0,0,'')",
+            "INSERT INTO fleet_event_deliveries \
+             (seq,subscription_id,state,attempts,next_attempt,message_id) \
+             VALUES (2,'sub1','pending',0,0,'')",
+            "INSERT INTO fleet_event_deliveries \
+             (seq,subscription_id,state,attempts,next_attempt,message_id) \
+             VALUES (3,'sub1','pending',0,0,'msg_existing')",
+        ],
+    );
+    assert_eq!(
+        ownership::ensure(&path, None).unwrap(),
+        ownership::Ensured::Repaired
+    );
+    let conn = Connection::open(&path).unwrap();
+    let ids: Vec<String> = row_values(
+        &conn,
+        "SELECT message_id FROM fleet_event_deliveries ORDER BY seq, subscription_id",
+    )
+    .into_iter()
+    .map(|mut row| row.remove(0))
+    .collect();
+    assert_eq!(ids.len(), 3);
+    assert!(ids[0].starts_with("msg_") && ids[0].len() == 36);
+    assert!(ids[1].starts_with("msg_") && ids[1].len() == 36);
+    assert_ne!(ids[0], ids[1]);
+    assert_eq!(ids[2], "msg_existing");
+    drop(conn);
     std::fs::remove_dir_all(dir).unwrap();
 }
 

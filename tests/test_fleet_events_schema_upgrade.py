@@ -171,3 +171,98 @@ def test_every_events_object_is_repaired_at_the_current_version(tmp_path: Path) 
         assert "generation" in {r[1] for r in conn.execute("PRAGMA table_info(fleet_event_subscriptions)")}
     finally:
         conn.close()
+
+
+def test_pre_message_id_hub_is_repaired_and_backfilled_on_init_db(tmp_path: Path) -> None:
+    """A v51 hub without fleet_event_deliveries.message_id gets the column and distinct msg_ ids."""
+    db = tmp_path / "hub.sqlite"
+    fleet_hub.init_db(db).close()
+    conn = sqlite3.connect(db)
+    try:
+        conn.execute("ALTER TABLE fleet_event_deliveries DROP COLUMN message_id")
+        conn.executemany(
+            "INSERT INTO fleet_event_deliveries(seq, subscription_id, state, attempts, next_attempt) "
+            "VALUES (?, ?, 'pending', 0, 0)",
+            [(1, "sub_a"), (1, "sub_b"), (2, "sub_a")],
+        )
+        conn.commit()
+        assert "message_id" not in {r[1] for r in conn.execute("PRAGMA table_info(fleet_event_deliveries)")}
+    finally:
+        conn.close()
+
+    conn = fleet_hub.init_db(db)
+    try:
+        assert "message_id" in {r[1] for r in conn.execute("PRAGMA table_info(fleet_event_deliveries)")}
+        ids = [
+            row[0]
+            for row in conn.execute(
+                "SELECT message_id FROM fleet_event_deliveries ORDER BY seq, subscription_id"
+            ).fetchall()
+        ]
+        assert len(ids) == 3
+        assert all(value.startswith("msg_") and len(value) == 36 for value in ids)
+        assert len(set(ids)) == 3
+    finally:
+        conn.close()
+
+    # Reopening is a no-op and preserves the backfilled ids.
+    again = fleet_hub.init_db(db)
+    try:
+        reopened = [
+            row[0]
+            for row in again.execute(
+                "SELECT message_id FROM fleet_event_deliveries ORDER BY seq, subscription_id"
+            ).fetchall()
+        ]
+        assert reopened == ids
+    finally:
+        again.close()
+
+
+def test_rust_repair_contract_backfills_message_ids_before_python_reopen(tmp_path: Path) -> None:
+    """Applying Rust's repair-v51.json events contract backfills message_id so Python init_db sees valid ids."""
+    contract_path = Path(__file__).resolve().parents[1] / "engines/hub/schema/repair-v51.json"
+    contract = json.loads(contract_path.read_text(encoding="utf-8"))
+    events_contract = contract["events"]
+
+    db = tmp_path / "hub.sqlite"
+    fleet_hub.init_db(db).close()
+    conn = sqlite3.connect(db)
+    try:
+        conn.execute("ALTER TABLE fleet_event_deliveries DROP COLUMN message_id")
+        conn.executemany(
+            "INSERT INTO fleet_event_deliveries(seq, subscription_id, state, attempts, next_attempt) "
+            "VALUES (?, ?, 'pending', 0, 0)",
+            [(1, "sub_a"), (1, "sub_b")],
+        )
+        # Mirror Rust repair_current + ensure_events from repair-v51.json.
+        conn.execute(events_contract["message_id_column_ddl"])
+        conn.execute(
+            f"UPDATE fleet_event_deliveries SET message_id={events_contract['new_message_id_sql']} WHERE message_id=''"
+        )
+        conn.commit()
+        repaired_ids = [
+            row[0]
+            for row in conn.execute(
+                "SELECT message_id FROM fleet_event_deliveries ORDER BY seq, subscription_id"
+            ).fetchall()
+        ]
+    finally:
+        conn.close()
+
+    assert len(repaired_ids) == 2
+    assert all(value.startswith("msg_") and len(value) == 36 for value in repaired_ids)
+    assert len(set(repaired_ids)) == 2
+
+    # Python init_db takes the fast path when message_id already exists and preserves Rust's backfilled ids.
+    reopened = fleet_hub.init_db(db)
+    try:
+        after = [
+            row[0]
+            for row in reopened.execute(
+                "SELECT message_id FROM fleet_event_deliveries ORDER BY seq, subscription_id"
+            ).fetchall()
+        ]
+        assert after == repaired_ids
+    finally:
+        reopened.close()
