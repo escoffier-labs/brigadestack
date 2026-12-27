@@ -356,9 +356,7 @@ def test_work_start_refuses_existing_session_without_force(tmp_path, monkeypatch
     assert "already active" in capsys.readouterr().err
 
 
-def test_work_start_same_second_restart_reports_conflict_and_preserves_ended_session(
-    tmp_path, monkeypatch, capsys
-):
+def test_work_start_same_second_restart_reports_conflict_and_preserves_ended_session(tmp_path, monkeypatch, capsys):
     _init_git_repo(tmp_path)
     frozen = datetime(2026, 5, 26, 12, 0, 0, tzinfo=timezone.utc)
     monkeypatch.setattr(work_cmd.helpers, "_now", lambda: frozen)

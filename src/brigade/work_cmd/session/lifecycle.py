@@ -429,7 +429,7 @@ def end(*, target: Path, note: str | None = None, handoff: bool = False, handoff
     session_dir = helpers._work_root(target) / session_id
     session_json = session_dir / "session.json"
     try:
-        payload = json.loads(session_json.read_text())
+        payload = json.loads(session_json.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         print(f"error: invalid active work session: {exc}", file=sys.stderr)
         return 2
@@ -474,7 +474,7 @@ def note(*, target: Path, text: str) -> int:
     session_dir = helpers._work_root(target) / session_id
     session_json = session_dir / "session.json"
     try:
-        payload = json.loads(session_json.read_text())
+        payload = json.loads(session_json.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         print(f"error: invalid active work session: {exc}", file=sys.stderr)
         return 2
