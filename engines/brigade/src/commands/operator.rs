@@ -881,18 +881,19 @@ fn doctor_payload(target: &Path, profile: OperatorProfile) -> (Value, u8) {
 
     if profile == OperatorProfile::InternalDogfood {
         let dogfood_path = target.join(".brigade/dogfood.toml");
-        if dogfood_path.is_file() {
+        let codex_present = find_on_path("codex").is_some();
+        if dogfood_path.is_file() && codex_present {
             push_check(
-                "dogfood_config",
+                "dogfood_not_ready",
                 "ok",
-                ".brigade/dogfood.toml is present".to_string(),
+                ".brigade/dogfood.toml and codex binary are present".to_string(),
                 None,
             );
         } else {
             push_check(
-                "dogfood_config",
-                "warn",
-                ".brigade/dogfood.toml is missing for internal-dogfood profile".to_string(),
+                "dogfood_not_ready",
+                "fail",
+                "dogfood config or codex binary missing".to_string(),
                 Some("brigade dogfood init --target ."),
             );
         }
