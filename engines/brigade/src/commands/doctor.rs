@@ -45,10 +45,7 @@ pub struct DoctorArgs {
 fn find_project_root(start: &std::path::Path) -> PathBuf {
     let mut cur = Some(start);
     while let Some(dir) = cur {
-        if dir.join(".brigade").join("config.json").is_file()
-            || dir.join(".brigade").is_dir()
-            || dir.join(".git").exists()
-        {
+        if dir.join(".brigade").join("config.json").is_file() || dir.join(".git").exists() {
             return dir.to_path_buf();
         }
         cur = dir.parent();

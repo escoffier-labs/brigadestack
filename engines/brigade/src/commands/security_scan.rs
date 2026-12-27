@@ -421,11 +421,24 @@ fn legacy_fingerprint_for(
     sha256_hex(stable.as_bytes())[..16].to_string()
 }
 
+fn strip_line_prefix(detail: &str) -> &str {
+    let trimmed = detail.trim_start();
+    if let Some(rest) = trimmed.strip_prefix("Line ") {
+        if let Some(colon_idx) = rest.find(':') {
+            let digits = &rest[..colon_idx];
+            if !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit()) {
+                return rest[colon_idx + 1..].trim_start();
+            }
+        }
+    }
+    trimmed
+}
+
 fn assign_fingerprints(findings: &mut [Finding]) {
     let mut groups: BTreeMap<(String, String, String), Vec<usize>> = BTreeMap::new();
     for (idx, f) in findings.iter().enumerate() {
         let rule_id = rule_id_for(&f.category, &f.title);
-        let matched_content = fold_whitespace(&f.detail);
+        let matched_content = fold_whitespace(strip_line_prefix(&f.detail));
         groups
             .entry((rule_id, f.path.clone(), matched_content))
             .or_default()
@@ -1334,14 +1347,33 @@ pub fn run_scan(target: &Path, opts: &ScanOptions<'_>) -> Result<Value, String> 
 }
 
 fn import_findings_to_work(target: &Path, report: &Value) -> Result<Value, String> {
-    let inbox_path = target
-        .join(".brigade")
-        .join("work")
-        .join("imports")
-        .join("inbox.jsonl");
+    let imports_dir = target.join(".brigade").join("work").join("imports");
+    let inbox_path = imports_dir.join("inbox.jsonl");
     if !workspace_state_path_is_safe(target, &inbox_path) {
         return Err(format!("unsafe imports path: {}", inbox_path.display()));
     }
+    fs::create_dir_all(&imports_dir)
+        .map_err(|e| format!("failed to create {}: {e}", imports_dir.display()))?;
+
+    // Hold canonical inbox locks across read-modify-write matching src/brigade/inbox_lock.py:
+    // outside a scanner run take run lock (`inbox.jsonl.lock`) then writer lock
+    // (`inbox.jsonl.writer.lock`); inside a run take only the writer lock.
+    #[cfg(unix)]
+    let _inbox_locks = {
+        let anchored = crate::hooks::unix_io::AnchoredDir::open_chain(
+            target,
+            &[".brigade", "work", "imports"],
+        )?
+        .ok_or_else(|| format!("missing imports directory: {}", imports_dir.display()))?;
+        let mut held = Vec::new();
+        let inside_run = std::env::var_os("BRIGADE_SCANNER_RUN_ID").is_some_and(|v| !v.is_empty());
+        if !inside_run {
+            held.push(anchored.lock_exclusive("inbox.jsonl.lock")?);
+        }
+        held.push(anchored.lock_exclusive("inbox.jsonl.writer.lock")?);
+        held
+    };
+
     let mut existing_lines: Vec<String> = Vec::new();
     let mut existing_keys: BTreeSet<(String, String)> = BTreeSet::new();
     if inbox_path.is_file() {
@@ -1432,7 +1464,7 @@ fn import_findings_to_work(target: &Path, report: &Value) -> Result<Value, Strin
         );
         let record = json!({
             "id": record_id,
-            "status": "open",
+            "status": "pending",
             "created_at": created_at,
             "text": format!("Review security finding [{severity}] {category} in {path}:{line}: {title} [{fp}]"),
             "kind": kind,

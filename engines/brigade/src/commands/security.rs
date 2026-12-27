@@ -964,13 +964,22 @@ fn cmd_show(args: &SecurityShowArgs) -> CommandOutcome {
         .and_then(Value::as_array)
         .unwrap_or(&empty);
     let query = args.finding_id.trim();
+    let normalized_query = query.strip_prefix("security-").unwrap_or(query);
 
     let found = findings
         .iter()
         .find(|f| {
-            f.get("fingerprint")
+            f.get("id")
                 .and_then(Value::as_str)
-                .is_some_and(|fp| fp == query || fp.starts_with(query))
+                .is_some_and(|id| id == query || id.starts_with(query))
+                || f.get("fingerprint")
+                    .and_then(Value::as_str)
+                    .is_some_and(|fp| {
+                        fp == query
+                            || fp.starts_with(query)
+                            || fp == normalized_query
+                            || fp.starts_with(normalized_query)
+                    })
         })
         .or_else(|| {
             query
@@ -1143,7 +1152,11 @@ fn cmd_suppress(args: &SecuritySuppressArgs) -> CommandOutcome {
         Ok(t) => t,
         Err(e) => return e,
     };
-    let fp = args.fingerprint.trim().to_ascii_lowercase();
+    let raw_fp = args.fingerprint.trim().to_ascii_lowercase();
+    let fp = raw_fp
+        .strip_prefix("security-")
+        .unwrap_or(&raw_fp)
+        .to_string();
     if !is_valid_fingerprint(&fp) {
         return CommandOutcome::err(
             EXIT_USAGE,
@@ -1192,7 +1205,11 @@ fn cmd_unsuppress(args: &SecurityUnsuppressArgs) -> CommandOutcome {
         Ok(t) => t,
         Err(e) => return e,
     };
-    let fp = args.fingerprint.trim().to_ascii_lowercase();
+    let raw_fp = args.fingerprint.trim().to_ascii_lowercase();
+    let fp = raw_fp
+        .strip_prefix("security-")
+        .unwrap_or(&raw_fp)
+        .to_string();
     if !is_valid_fingerprint(&fp) {
         return CommandOutcome::err(
             EXIT_USAGE,
@@ -1294,17 +1311,21 @@ fn cmd_closeout(args: &SecurityCloseoutArgs) -> CommandOutcome {
         .get("fail_on")
         .and_then(Value::as_str)
         .unwrap_or("high");
-    let fail_rank = crate::commands::security_models::severity_rank(fail_on);
-    let blocker_count = opened
-        .iter()
-        .filter(|item| {
-            let sev = item
-                .get("severity")
-                .and_then(Value::as_str)
-                .unwrap_or("info");
-            crate::commands::security_models::severity_rank(sev) >= fail_rank
-        })
-        .count();
+    let blocker_count = if fail_on == "none" {
+        0
+    } else {
+        let fail_rank = crate::commands::security_models::severity_rank(fail_on);
+        opened
+            .iter()
+            .filter(|item| {
+                let sev = item
+                    .get("severity")
+                    .and_then(Value::as_str)
+                    .unwrap_or("info");
+                crate::commands::security_models::severity_rank(sev) >= fail_rank
+            })
+            .count()
+    };
     let warning_count = opened.len().saturating_sub(blocker_count);
     let source_fingerprints: Vec<String> = opened
         .iter()
@@ -1315,12 +1336,11 @@ fn cmd_closeout(args: &SecurityCloseoutArgs) -> CommandOutcome {
         })
         .collect();
     let mut finding_records = Vec::new();
-    for item in opened.iter().chain(suppressed.iter()) {
-        let item_status = if item.get("suppression_reason").is_some() {
-            "suppressed"
-        } else {
-            "open"
-        };
+    for (item, item_status) in opened
+        .iter()
+        .map(|i| (i, "open"))
+        .chain(suppressed.iter().map(|i| (i, "suppressed")))
+    {
         finding_records.push(json!({
             "id": item.get("id").cloned().unwrap_or(Value::Null),
             "fingerprint": item.get("fingerprint").cloned().unwrap_or(Value::Null),
