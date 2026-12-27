@@ -630,10 +630,6 @@ fn detect_secret_on_line(line: &str) -> Option<&'static str> {
             if key_lower.ends_with("_file")
                 || key_lower.ends_with("_path")
                 || key_lower.ends_with("_filepath")
-                || key_lower.ends_with("_env")
-                || key_lower.ends_with("_env_var")
-                || key_lower.ends_with("_var")
-                || key_lower.ends_with("_name")
             {
                 return None;
             }
@@ -643,6 +639,13 @@ fn detect_secret_on_line(line: &str) -> Option<&'static str> {
                 || key_lower == "pwd"
                 || key_lower.ends_with("_pwd")
                 || key_lower.ends_with("-pwd");
+            let is_env_name_key = key_lower.ends_with("_env")
+                || key_lower.ends_with("_env_var")
+                || key_lower.ends_with("_var")
+                || key_lower.ends_with("_name");
+            if is_env_name_key && !is_password_key {
+                return None;
+            }
             let is_secret_key = is_password_key
                 || key_lower == "secret"
                 || key_lower == "token"
@@ -968,8 +971,18 @@ fn scan_github_actions(rel_path: &str, content: &str) -> Vec<Finding> {
             .strip_prefix("uses:")
             .or_else(|| trimmed.strip_prefix("- uses:"))
         {
-            let before_comment = rest.split('#').next().unwrap_or(rest).trim();
-            let spec = before_comment.trim_matches(&['"', '\''][..]);
+            let rest_trimmed = rest.trim();
+            let spec = if let Some(inner) = rest_trimmed.strip_prefix('"') {
+                inner.split('"').next().unwrap_or(inner).trim()
+            } else if let Some(inner) = rest_trimmed.strip_prefix('\'') {
+                inner.split('\'').next().unwrap_or(inner).trim()
+            } else {
+                rest_trimmed
+                    .split('#')
+                    .next()
+                    .unwrap_or(rest_trimmed)
+                    .trim()
+            };
             if !spec.is_empty() && !spec.starts_with("./") && !spec.starts_with("docker://") {
                 match spec.split_once('@') {
                     None => {
