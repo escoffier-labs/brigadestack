@@ -75,6 +75,8 @@ impl SurfaceReviewStatus {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum CheckupPreset {
+    #[value(name = "evidence-loop")]
+    EvidenceLoop,
     #[value(name = "fast")]
     Fast,
     #[value(name = "core")]
@@ -90,6 +92,7 @@ pub enum CheckupPreset {
 impl CheckupPreset {
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::EvidenceLoop => "evidence-loop",
             Self::Fast => "fast",
             Self::Core => "core",
             Self::Full => "full",
@@ -1277,8 +1280,14 @@ const CHECKUP_SURFACES: [(&str, &str); 10] = [
     ("outcome", "Recent run context-eval hit rate and precision"),
 ];
 
+const CHECKUP_DEFAULT_SURFACES: [&str; 6] = [
+    "doctor", "operator", "handoff", "tools", "skills", "security",
+];
+const CHECKUP_OPTIONAL_SURFACES: [&str; 4] = ["work", "graph", "ledger", "outcome"];
+
 fn preset_surfaces(preset: CheckupPreset) -> &'static [&'static str] {
     match preset {
+        CheckupPreset::EvidenceLoop => &["work", "graph", "ledger"],
         CheckupPreset::Fast => &["doctor", "operator"],
         CheckupPreset::Core => &["doctor", "operator", "handoff", "work"],
         CheckupPreset::Full => &[
@@ -1532,6 +1541,7 @@ fn run_checkup(args: &OperatorCheckupArgs) -> CommandOutcome {
             .collect();
         let mut presets = BTreeMap::new();
         for p in [
+            CheckupPreset::EvidenceLoop,
             CheckupPreset::Fast,
             CheckupPreset::Core,
             CheckupPreset::Full,
@@ -1540,7 +1550,11 @@ fn run_checkup(args: &OperatorCheckupArgs) -> CommandOutcome {
         ] {
             presets.insert(p.as_str(), preset_surfaces(p));
         }
+        let surface_names: Vec<&str> = CHECKUP_SURFACES.iter().map(|(n, _)| *n).collect();
         let payload = json!({
+            "surface_names": surface_names,
+            "default_surfaces": CHECKUP_DEFAULT_SURFACES,
+            "optional_surfaces": CHECKUP_OPTIONAL_SURFACES,
             "surfaces": surfaces,
             "presets": presets,
         });
@@ -1591,9 +1605,13 @@ fn run_checkup(args: &OperatorCheckupArgs) -> CommandOutcome {
             }
         }
         out
-    } else {
-        let preset = args.preset.unwrap_or(CheckupPreset::Core);
+    } else if let Some(preset) = args.preset {
         preset_surfaces(preset)
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect()
+    } else {
+        CHECKUP_DEFAULT_SURFACES
             .iter()
             .map(|s| (*s).to_string())
             .collect()
