@@ -456,4 +456,25 @@ fn operator_surfaces_capture_redacts_raw_crontab_and_supports_review() {
     let rv_json: Value = serde_json::from_str(&stdout(&reviews)).unwrap();
     assert_eq!(rv_json["reviewed_count"], 1);
     assert_eq!(rv_json["unreviewed_count"], 0);
+
+    // A failing probe (e.g. `no crontab for <user>`) must never leak stderr into captures.
+    fs::write(
+        &mock_crontab,
+        "#!/bin/sh\necho 'no crontab for secret-local-account' >&2\nexit 1\n",
+    )
+    .unwrap();
+    let fail_cap = run_brigade(
+        home.path(),
+        &["operator", "surfaces", "capture", "--target", t, "--json"],
+        &[
+            ("BRIGADE_OPERATOR_DISABLE_SURFACE_PROBES", "0"),
+            ("PATH", bin_dir.path().to_str().unwrap()),
+        ],
+    );
+    assert_eq!(fail_cap.status.code(), Some(0));
+    let fail_stdout = stdout(&fail_cap);
+    let fail_latest =
+        fs::read_to_string(target.path().join(".brigade/operator/surfaces/latest.json")).unwrap();
+    assert!(!fail_stdout.contains("secret-local-account"));
+    assert!(!fail_latest.contains("secret-local-account"));
 }

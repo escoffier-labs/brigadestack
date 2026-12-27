@@ -116,18 +116,14 @@ fn run_read_only_command(argv: &[&str]) -> CmdResult {
             stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
             error: None,
         },
-        Ok(out) => {
-            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-            CmdResult {
-                ok: false,
-                stdout: String::new(),
-                error: Some(if err.is_empty() {
-                    format!("exited with {}", out.status)
-                } else {
-                    err.lines().next().unwrap_or("command failed").to_string()
-                }),
-            }
-        }
+        Ok(out) => CmdResult {
+            ok: false,
+            stdout: String::new(),
+            error: Some(match out.status.code() {
+                Some(code) => format!("exited with status {code}"),
+                None => "terminated by signal".to_string(),
+            }),
+        },
         Err(_) => CmdResult {
             ok: false,
             stdout: String::new(),
