@@ -741,3 +741,93 @@ fn cli_hub_search_and_repair_citations_match_python_parity() {
     let py_hub_val: Value = serde_json::from_str(&stdout(&py_hub)).unwrap();
     assert_eq!(rs_hub_val, py_hub_val);
 }
+
+#[test]
+fn unusable_admin_token_file_preserves_node_search_and_reuse_guard() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    let ws = tmp.path().join("ws");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&ws).unwrap();
+
+    seed_card(
+        &ws,
+        "local.md",
+        "---\nid: local-1\ntitle: Local Card\nsummary: widget note\n---\n\nwidget body\n",
+    );
+    seed_hub_config(&ws, "read", "repo:org/app", &["repo:org/app"]);
+
+    let hub_resp = json!({
+        "matches": [
+            {
+                "scope": "repo:org/app",
+                "card_id": "hub-1",
+                "content_hash": "deadbeef",
+                "title": "Hub Card",
+                "summary": "widget from hub",
+                "score": 9.0
+            }
+        ],
+        "retrieval": {"mode": "lexical", "stale": false}
+    })
+    .to_string();
+    let (addr, _rx, handle) = start_mock_hub(200, hub_resp, Duration::ZERO);
+    let url = format!("http://{addr}");
+
+    let bhome = home.join(".brigade-home");
+    fs::create_dir_all(&bhome).unwrap();
+    let node_token_file = bhome.join("node.token");
+    write_private_file(&node_token_file, TEST_FLEET_TOKEN);
+    let missing_admin_file = bhome.join("does-not-exist-admin.token");
+    let fleet_toml = format!(
+        "[fleet]\nhub_url = \"{url}\"\nnode_token_file = \"{}\"\ntoken_file = \"{}\"\n",
+        node_token_file.display(),
+        missing_admin_file.display(),
+    );
+    fs::write(bhome.join("fleet.toml"), fleet_toml).unwrap();
+
+    // 1. Unusable admin token_file must NOT disable [fleet] node search.
+    let out = run_brigade(
+        &[
+            "memory",
+            "search",
+            "widget",
+            "--target",
+            ws.to_str().unwrap(),
+            "--json",
+        ],
+        &home,
+        &[],
+    );
+    handle.join().unwrap();
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    let val: Value = serde_json::from_str(&stdout(&out)).unwrap();
+    assert_eq!(val["retrieval"]["hub"], "ok");
+    assert_eq!(val["retrieval"]["degraded"], false);
+
+    // 2. Unusable admin token_file must NOT bypass refusal when a dedicated memory-hub
+    //    token file contains a copy of the fleet node token.
+    let copied_file = bhome.join("copied-fleet.token");
+    write_private_file(&copied_file, TEST_FLEET_TOKEN);
+    let reuse = run_brigade(
+        &[
+            "memory",
+            "search",
+            "widget",
+            "--target",
+            ws.to_str().unwrap(),
+            "--json",
+        ],
+        &home,
+        &[
+            ("BRIGADE_MEMORY_HUB_URL", &url),
+            ("BRIGADE_MEMORY_HUB_TOKEN_FILE", copied_file.to_str().unwrap()),
+        ],
+    );
+    assert_eq!(reuse.status.code(), Some(2));
+    assert!(
+        stderr(&reuse).contains("must not reuse the fleet credential"),
+        "stderr: {}",
+        stderr(&reuse)
+    );
+}

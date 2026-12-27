@@ -628,7 +628,8 @@ fn refuse_fleet_credential(
     label: &str,
     env: &FleetEnv,
     config_path: Option<&Path>,
-    fleet: Option<&FleetSettings>,
+    fleet_node: Option<&FleetSettings>,
+    fleet_admin: Option<&FleetSettings>,
 ) -> std::result::Result<(), String> {
     if let Some(cfg) = config_path {
         let resolved =
@@ -642,14 +643,16 @@ fn refuse_fleet_credential(
             }
         }
     }
-    if let Some(f) = fleet {
-        for candidate in [&f.node_token, &f.admin_token] {
-            let exposed = candidate.expose();
-            if !exposed.is_empty() && constant_time_eq(exposed.as_bytes(), token.as_bytes()) {
-                return Err(format!(
-                    "{label} must not reuse the fleet credential; mint a dedicated memory-hub credential"
-                ));
-            }
+    let candidates = [
+        fleet_node.map(|f| &f.node_token),
+        fleet_admin.map(|f| &f.admin_token),
+    ];
+    for candidate in candidates.into_iter().flatten() {
+        let exposed = candidate.expose();
+        if !exposed.is_empty() && constant_time_eq(exposed.as_bytes(), token.as_bytes()) {
+            return Err(format!(
+                "{label} must not reuse the fleet credential; mint a dedicated memory-hub credential"
+            ));
         }
     }
     Ok(())
@@ -660,7 +663,8 @@ fn load_dedicated_token(
     label: &str,
     env: &FleetEnv,
     config_path: Option<&Path>,
-    fleet: Option<&FleetSettings>,
+    fleet_node: Option<&FleetSettings>,
+    fleet_admin: Option<&FleetSettings>,
 ) -> std::result::Result<String, String> {
     let expanded = expand_user(Path::new(raw_path.trim()));
     if !expanded.is_absolute() {
@@ -670,7 +674,15 @@ fn load_dedicated_token(
         .map_err(|e| format!("{label}: {e}"))?
         .expose()
         .to_string();
-    refuse_fleet_credential(&token, &expanded, label, env, config_path, fleet)?;
+    refuse_fleet_credential(
+        &token,
+        &expanded,
+        label,
+        env,
+        config_path,
+        fleet_node,
+        fleet_admin,
+    )?;
     Ok(token)
 }
 
@@ -726,7 +738,26 @@ fn resolve_hub_settings(target: &Path) -> std::result::Result<HubSettings, Strin
 
     let env = FleetEnv::from_process();
     let config_path = env.fleet_config_path(false).ok().flatten();
-    let fleet = load_fleet_settings(&env, SettingsRequest::default()).ok();
+    let fleet_node = load_fleet_settings(
+        &env,
+        SettingsRequest {
+            strict: false,
+            include_node: true,
+            include_admin: false,
+            optional_admin: true,
+        },
+    )
+    .ok();
+    let fleet_admin = load_fleet_settings(
+        &env,
+        SettingsRequest {
+            strict: false,
+            include_node: false,
+            include_admin: true,
+            optional_admin: false,
+        },
+    )
+    .ok();
 
     let env_url = std::env::var(ENV_HUB_URL)
         .ok()
@@ -749,7 +780,8 @@ fn resolve_hub_settings(target: &Path) -> std::result::Result<HubSettings, Strin
             ENV_HUB_TOKEN_FILE,
             &env,
             config_path.as_deref(),
-            fleet.as_ref(),
+            fleet_node.as_ref(),
+            fleet_admin.as_ref(),
         )?;
         settings.hub_url = hub_url;
         settings.token = token;
@@ -765,7 +797,8 @@ fn resolve_hub_settings(target: &Path) -> std::result::Result<HubSettings, Strin
                 "[memory_hub].node_token_file",
                 &env,
                 Some(cfg_path),
-                fleet.as_ref(),
+                fleet_node.as_ref(),
+                fleet_admin.as_ref(),
             )?;
             settings.hub_url = hub_url;
             settings.token = token;
@@ -774,7 +807,7 @@ fn resolve_hub_settings(target: &Path) -> std::result::Result<HubSettings, Strin
         }
     }
 
-    if let Some(f) = fleet {
+    if let Some(f) = fleet_node {
         settings.hub_url = f.hub_url.trim().trim_end_matches('/').to_string();
         settings.token = f.node_token.expose().to_string();
     }
