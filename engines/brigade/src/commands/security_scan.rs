@@ -630,7 +630,15 @@ fn extract_assignment_value(rhs: &str) -> (&str, bool) {
 
 fn looks_like_runtime_secret_expr(val: &str) -> bool {
     let lower = val.to_ascii_lowercase();
-    val.contains('(')
+    let is_dotted_call = val.split_once('(').is_some_and(|(callee, rest)| {
+        !callee.is_empty()
+            && callee.contains('.')
+            && callee
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b':'))
+            && (rest.contains('"') || rest.contains('\'') || rest.ends_with(')'))
+    });
+    is_dotted_call
         || lower.starts_with("os.environ")
         || lower.starts_with("os.getenv")
         || lower.starts_with("std::env")
