@@ -608,9 +608,13 @@ fn content_guard_hook_status(target: &Path) -> Value {
                 target.join(candidate).join("pre-push")
             }
         })
-        .is_some_and(|p| p.is_file());
-    let git_hook = target.join(".git/hooks/pre-push").is_file();
-    let enabled = configured_hook || git_hook;
+        .is_some_and(|p| is_executable_file(&p));
+    let git_hook = is_executable_file(&target.join(".git/hooks/pre-push"));
+    let enabled = if hooks_path.is_some() {
+        configured_hook
+    } else {
+        git_hook
+    };
     let mode = if enabled { "enabled" } else { "not-enabled" };
     let mut checks = Vec::new();
     let mut suggested_commands = Vec::new();
@@ -620,7 +624,9 @@ fn content_guard_hook_status(target: &Path) -> Value {
             "name": "content_guard_hook_not_enabled",
             "detail": "pre-push content guard hook is not enabled",
         }));
-        suggested_commands.push("git config core.hooksPath hooks".to_string());
+        if hooks_path.is_none() {
+            suggested_commands.push("git config core.hooksPath hooks".to_string());
+        }
     }
     json!({
         "available": true,
