@@ -883,9 +883,9 @@ fn doctor_payload(target: &Path, profile: OperatorProfile) -> (Value, u8) {
     }
 
     if profile == OperatorProfile::InternalDogfood {
-        let dogfood_path = target.join(".brigade/dogfood.toml");
+        let dogfood_present = target.join(".brigade/dogfood.toml").is_file();
         let codex_present = find_on_path("codex").is_some();
-        if dogfood_path.is_file() && codex_present {
+        if dogfood_present && codex_present {
             push_check(
                 "dogfood_not_ready",
                 "ok",
@@ -893,11 +893,17 @@ fn doctor_payload(target: &Path, profile: OperatorProfile) -> (Value, u8) {
                 None,
             );
         } else {
+            let detail = match (dogfood_present, codex_present) {
+                (false, false) => "dogfood config and codex binary missing",
+                (false, true) => ".brigade/dogfood.toml is missing for internal-dogfood profile",
+                (true, false) => "codex binary not found on PATH for internal-dogfood profile",
+                (true, true) => unreachable!(),
+            };
             push_check(
                 "dogfood_not_ready",
                 "fail",
-                "dogfood config or codex binary missing".to_string(),
-                Some("brigade dogfood init --target ."),
+                detail.to_string(),
+                Some("brigade operator status --profile internal-dogfood --target ."),
             );
         }
     }
