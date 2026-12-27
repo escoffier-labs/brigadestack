@@ -476,11 +476,16 @@ fn cmd_config(args: &SecurityTargetJsonArgs) -> CommandOutcome {
         .and_then(Value::as_str)
         .unwrap_or("");
     if !configured {
+        let target_str = target.display().to_string();
+        let quoted_target = if target_str.chars().any(char::is_whitespace) {
+            format!("'{}'", target_str.replace('\'', "'\"'\"'"))
+        } else {
+            target_str
+        };
         return CommandOutcome {
             exit_code: 1,
             stdout: Some(format!(
-                "security config: {cfg_path}\nstatus: missing\nnext_command: brigade security init --target {}",
-                target.display()
+                "security config: {cfg_path}\nstatus: missing\nnext_command: brigade security init --target {quoted_target}",
             )),
             stderr: None,
         };
@@ -1189,24 +1194,32 @@ fn extract_enrichment_indicators(report: &Value) -> Vec<Value> {
         if !finding.is_object() {
             continue;
         }
-        let evidence = finding
+        let raw_evidence = finding
             .get("evidence")
             .or_else(|| finding.get("detail"))
             .and_then(Value::as_str)
             .unwrap_or("");
+        let evidence = sanitize_finding_text(raw_evidence);
         let title = finding.get("title").and_then(Value::as_str).unwrap_or("");
 
         for scheme in ["https://", "http://"] {
-            let mut rest = evidence;
+            let mut rest = evidence.as_str();
             while let Some(pos) = rest.find(scheme) {
                 let tail = &rest[pos..];
                 let end = tail
                     .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | ')'))
                     .unwrap_or(tail.len());
-                let url = &tail[..end];
-                add_indicator(&mut indicators, &mut seen, "url", url, finding);
-                let after_scheme = &url[scheme.len()..];
-                let host = after_scheme
+                let raw_url = &tail[..end];
+                // Drop query/fragment and any remaining userinfo so credentials are never republished.
+                let without_query = raw_url.split(&['?', '#'][..]).next().unwrap_or(raw_url);
+                let after_scheme = &without_query[scheme.len()..];
+                let clean_after_scheme = match after_scheme.split_once('@') {
+                    Some((_, host_and_path)) => host_and_path,
+                    None => after_scheme,
+                };
+                let url = format!("{scheme}{clean_after_scheme}");
+                add_indicator(&mut indicators, &mut seen, "url", &url, finding);
+                let host = clean_after_scheme
                     .split(&['/', ':', '?', '#'][..])
                     .next()
                     .unwrap_or("")
