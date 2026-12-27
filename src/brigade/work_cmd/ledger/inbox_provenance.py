@@ -1099,7 +1099,10 @@ def _parse_import_jsonl(text: str) -> tuple[list[dict[str, Any]], list[str]]:
 
 def _load_import_jsonl(path: Path) -> tuple[list[dict[str, Any]], list[str]]:
     try:
-        text = path.read_text(encoding="utf-8")
+        # newline="" keeps raw line endings so _parse_import_jsonl sees the same text
+        # as the scanner path, which decodes raw bytes without newline translation.
+        with path.open(encoding="utf-8", newline="") as handle:
+            text = handle.read()
     except UnicodeDecodeError as exc:
         return [], [f"{path}: invalid UTF-8 encoding: {exc}"]
     except OSError as exc:
