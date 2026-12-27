@@ -547,10 +547,21 @@ fn iter_assignments(line: &str) -> Vec<(&str, &str)> {
             continue;
         }
         if b == b'"' || b == b'\'' {
-            let prev = i.checked_sub(1).and_then(|p| bytes.get(p)).copied();
-            if b == b'\'' && prev.is_some_and(|p| p.is_ascii_alphanumeric()) {
-                i += 1;
-                continue;
+            if b == b'\'' {
+                let mut w_start = i;
+                while w_start > 0 && bytes[w_start - 1].is_ascii_alphanumeric() {
+                    w_start -= 1;
+                }
+                let word = &line[w_start..i];
+                let is_py_str_prefix = matches!(
+                    word.to_ascii_lowercase().as_str(),
+                    "r" | "b" | "f" | "u" | "rb" | "br" | "rf" | "fr"
+                );
+                let next_is_alpha = bytes.get(i + 1).is_some_and(u8::is_ascii_alphabetic);
+                if !word.is_empty() && !is_py_str_prefix && next_is_alpha {
+                    i += 1;
+                    continue;
+                }
             }
             in_quote = Some(b);
             i += 1;

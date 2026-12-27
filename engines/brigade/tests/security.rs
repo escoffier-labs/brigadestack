@@ -666,6 +666,7 @@ fn helium_rereview_regressions_url_authority_sanitization_secrets_and_parity() {
              connect({key_lower}={val2})\n\
              # {key_lower} = \"{val4}\"\n\
              // don't use password = \"supersecret3\"\n\
+             x = r'foo!', password = \"supersecret4\"\n\
              token = config.get(\"token\", \"\")\n\
              token = current_listener_token(cfg)\n"
         ),
@@ -679,7 +680,10 @@ fn helium_rereview_regressions_url_authority_sanitization_secrets_and_parity() {
         .iter()
         .filter(|i| i["path"] == "secrets_edges.txt" && i["category"] == "secrets")
         .count();
-    assert_eq!(edge_secrets, 9, "expected all 9 secret edge cases detected");
+    assert_eq!(
+        edge_secrets, 10,
+        "expected all 10 secret edge cases detected"
+    );
 
     // 4. show prefers unique 2-digit prefix `12` over 1-based index
     let show_12 = f.sec(&[
