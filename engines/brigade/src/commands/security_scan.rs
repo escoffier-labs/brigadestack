@@ -547,12 +547,21 @@ fn iter_assignments(line: &str) -> Vec<(&str, &str)> {
             continue;
         }
         if b == b'"' || b == b'\'' {
+            let prev = i.checked_sub(1).and_then(|p| bytes.get(p)).copied();
+            if b == b'\'' && prev.is_some_and(|p| p.is_ascii_alphanumeric()) {
+                i += 1;
+                continue;
+            }
             in_quote = Some(b);
             i += 1;
             continue;
         }
         if b == b'#' {
-            break;
+            // Do not stop scanning commented-out secrets (matches Python);
+            // inline `#` comments on RHS are still stripped by `extract_assignment_value`.
+            seg_start = i + 1;
+            i += 1;
+            continue;
         }
         if b == b',' || b == b';' || b == b'{' {
             seg_start = i + 1;
@@ -714,21 +723,27 @@ fn detect_secret_on_line(line: &str) -> Option<&'static str> {
                 || key_lower.contains("token")
                 || key_lower.contains("private_key");
             let min_len = if is_password_key { 8 } else { 12 };
-            // Match Python SECRET_VALUE_RE: unquoted non-password values must be token-like
-            // ([A-Za-z0-9_./+=:-]) so runtime calls like `current_listener_token(...)` or
-            // `config.get("token", "")` are not misclassified as hardcoded secrets.
+            // For unquoted non-password values, trim trailing `)` from call sites such as
+            // `connect(api_key=...)` and match Python SECRET_VALUE_RE token characters
+            // ([A-Za-z0-9_./+=:-]) so runtime calls (`current_listener_token(...)`,
+            // `config.get("token", "")`) are skipped while call-site literals stay flagged.
+            let check_val = if !is_password_key && !is_quoted {
+                val.trim_end_matches(')')
+            } else {
+                val
+            };
             let valid_unquoted_token = is_password_key
                 || is_quoted
-                || val.bytes().all(|b| {
+                || check_val.bytes().all(|b| {
                     b.is_ascii_alphanumeric()
                         || matches!(b, b'_' | b'.' | b'/' | b'+' | b'=' | b':' | b'-')
                 });
             if is_secret_key
-                && val.len() >= min_len
-                && !val.contains(' ')
+                && check_val.len() >= min_len
+                && !check_val.contains(' ')
                 && valid_unquoted_token
-                && (is_quoted || !looks_like_runtime_secret_expr(val))
-                && !is_placeholder_value(val)
+                && (is_quoted || !looks_like_runtime_secret_expr(check_val))
+                && !is_placeholder_value(check_val)
             {
                 return Some(if is_password_key {
                     "Plaintext password"

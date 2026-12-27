@@ -653,6 +653,7 @@ fn helium_rereview_regressions_url_authority_sanitization_secrets_and_parity() {
     let val1 = format!("{}{}", "real_secret_", "value_12345");
     let val2 = format!("{}{}", "real_secret_", "value_123456");
     let val3 = format!("{}{}", "real_secret_", "value_789012");
+    let val4 = format!("{}{}", "real_secret_", "value_654321");
     f.write(
         "secrets_edges.txt",
         &format!(
@@ -662,6 +663,9 @@ fn helium_rereview_regressions_url_authority_sanitization_secrets_and_parity() {
              const {key_lower} = \"{val3}\";\n\
              self.password = \"supersecret2\";\n\
              password: my(secret123!\n\
+             connect({key_lower}={val2})\n\
+             # {key_lower} = \"{val4}\"\n\
+             // don't use password = \"supersecret3\"\n\
              token = config.get(\"token\", \"\")\n\
              token = current_listener_token(cfg)\n"
         ),
@@ -675,7 +679,7 @@ fn helium_rereview_regressions_url_authority_sanitization_secrets_and_parity() {
         .iter()
         .filter(|i| i["path"] == "secrets_edges.txt" && i["category"] == "secrets")
         .count();
-    assert_eq!(edge_secrets, 6, "expected all 6 secret edge cases detected");
+    assert_eq!(edge_secrets, 9, "expected all 9 secret edge cases detected");
 
     // 4. show prefers unique 2-digit prefix `12` over 1-based index
     let show_12 = f.sec(&[
@@ -747,26 +751,30 @@ fn helium_rereview_regressions_url_authority_sanitization_secrets_and_parity() {
     assert_eq!(ddv["new_count"], 1);
     assert_eq!(ddv["persisting_count"], 1);
 
-    // 5c. suppress updates reason in place when only a legacy alias is stored in config
+    // 5c. suppress updates reason in place when a legacy or sibling legacy alias is stored
     f.write(
         ".brigade/security.toml",
         "[suppressions]\nfingerprints = [\"99bbbbbbbbbbbbbb\"]\n\n[suppression_reasons]\n\"99bbbbbbbbbbbbbb\" = \"old reason\"\n",
     );
     f.write(
-        ".brigade/security/fingerprint-migration.json",
-        "{\"99bbbbbbbbbbbbbb\": \"12aaaaaaaaaaaaaa\"}\n",
+        ".brigade/security/fingerprint-migration-map.json",
+        "{\"schema\": \"brigade.security.fingerprint-migration-map.v1\", \"migrations\": {\"99bbbbbbbbbbbbbb\": \"12aaaaaaaaaaaaaa\", \"88dddddddddddddd\": \"12aaaaaaaaaaaaaa\"}}\n",
     );
     let sup_upd = f.sec(&[
         "suppress",
-        "99bbbbbbbbbbbbbb",
+        "88dddddddddddddd",
         "--reason",
-        "updated legacy reason",
+        "updated sibling legacy reason",
         "--json",
     ]);
     assert_eq!(sup_upd.status.code(), Some(0));
+    let sup_v: Value = serde_json::from_slice(&sup_upd.stdout).unwrap();
+    assert_eq!(sup_v["added"], false);
+    assert_eq!(sup_v["suppression_count"], 1);
+    assert_eq!(sup_v["fingerprint"], "99bbbbbbbbbbbbbb");
     let updated_cfg = fs::read_to_string(f.target.join(".brigade/security.toml")).unwrap();
     assert!(
-        updated_cfg.contains("updated legacy reason"),
+        updated_cfg.contains("updated sibling legacy reason"),
         "expected updated suppression reason in config, got: {updated_cfg}"
     );
 

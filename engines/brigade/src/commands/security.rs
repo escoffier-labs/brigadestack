@@ -1653,14 +1653,32 @@ fn cmd_suppress(args: &SecuritySuppressArgs) -> CommandOutcome {
         .get(&fp)
         .cloned()
         .unwrap_or_else(|| fp.clone());
-    let already = config.suppressions.contains(&canonical_fp) || config.suppressions.contains(&fp);
-    let stored_fp = if config.suppressions.contains(&canonical_fp) {
-        canonical_fp.clone()
+    let mut related = BTreeSet::new();
+    related.insert(fp.clone());
+    related.insert(canonical_fp.clone());
+    for (legacy, primary) in &migration_map {
+        if primary == &canonical_fp {
+            related.insert(legacy.clone());
+        }
+    }
+    let existing_fp = if config.suppressions.contains(&canonical_fp) {
+        Some(canonical_fp.clone())
     } else if config.suppressions.contains(&fp) {
-        fp.clone()
+        Some(fp.clone())
     } else {
-        config.suppressions.push(canonical_fp.clone());
-        canonical_fp.clone()
+        config
+            .suppressions
+            .iter()
+            .find(|s| related.contains(s.as_str()))
+            .cloned()
+    };
+    let already = existing_fp.is_some();
+    let stored_fp = match existing_fp {
+        Some(existing) => existing,
+        None => {
+            config.suppressions.push(canonical_fp.clone());
+            canonical_fp.clone()
+        }
     };
     config
         .suppression_reasons
