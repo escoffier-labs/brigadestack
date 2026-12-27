@@ -368,6 +368,29 @@ def test_task_plan_read_view_without_artifact_is_null_and_unchanged(tmp_path, ca
     assert payload["acceptance"] == ["Plan is written", "Plan is reviewed"]
 
 
+def test_task_plan_non_utf8_receipt_is_corrupt_for_read_and_write(tmp_path, capsys):
+    """#3767: invalid UTF-8 receipt uses the corrupt path (exit 2), file preserved."""
+    _init_git_repo(tmp_path)
+    task_id = _plan_task_id(tmp_path, capsys)
+    assert work_cmd.task_plan(target=tmp_path, task_id=task_id[:12], write=True) == 0
+    capsys.readouterr()
+
+    json_path, _ = work_cmd._plan_paths(tmp_path, task_id)
+    json_path.write_bytes(b"\xff")
+
+    assert work_cmd.task_plan(target=tmp_path, task_id=task_id[:12], json_output=True) == 2
+    captured = capsys.readouterr()
+    assert "plan receipt is corrupt or unreadable" in captured.err
+    assert "Traceback" not in captured.err
+    assert json_path.read_bytes() == b"\xff"
+
+    assert work_cmd.task_plan(target=tmp_path, task_id=task_id[:12], write=True, json_output=True) == 2
+    captured = capsys.readouterr()
+    assert "plan receipt is corrupt or unreadable" in captured.err
+    assert "Traceback" not in captured.err
+    assert json_path.read_bytes() == b"\xff"
+
+
 def test_task_plan_write_unknown_task_exits_1(tmp_path, capsys):
     _init_git_repo(tmp_path)
     assert work_cmd.task_plan(target=tmp_path, task_id="nope", write=True) == 1

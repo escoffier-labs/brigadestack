@@ -522,7 +522,7 @@ def import_chat_sweep(
         return 2
     try:
         payload = json.loads(sweep_path.read_text())
-    except json.JSONDecodeError as exc:
+    except (json.JSONDecodeError, OSError, UnicodeError) as exc:
         print(f"error: invalid chat memory sweep JSON: {exc}", file=sys.stderr)
         return 2
     if not isinstance(payload, dict):
