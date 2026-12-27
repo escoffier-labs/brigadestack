@@ -232,15 +232,19 @@ def test_terminal_run_linked_by_another_node_is_ignored(ledger):
     assert (snapshot["liveness"], snapshot["liveness_basis"]) == ("unknown", "none")
 
 
-def test_previous_owners_terminal_run_does_not_make_the_new_owner_terminal(ledger):
+@pytest.mark.parametrize("next_owner", ["node-b", "node-a"], ids=["different-node", "same-node"])
+def test_terminal_run_is_scoped_to_the_current_ownership_generation(ledger, next_owner):
     conn, work_id = ledger
-    owned(conn, work_id)
+    checkpointed(conn, work_id)
     finish_run(conn, work_id)
+    snapshot = read(conn, work_id)
+    assert (snapshot["liveness"], snapshot["liveness_basis"]) == ("terminal-execution", "run")
+
     ownership.ownership_action(
         conn,
         work_id,
         {"action": "release", "generation": 1},
-        expected_revision=2,
+        expected_revision=3,
         idempotency_key="release",
         actor_id="node-a",
         actor_type="node",
@@ -249,9 +253,9 @@ def test_previous_owners_terminal_run_does_not_make_the_new_owner_terminal(ledge
     ownership.ownership_action(
         conn,
         work_id,
-        OFFER | {"target_node": "node-b"},
-        expected_revision=3,
-        idempotency_key="offer-b",
+        OFFER | {"target_node": next_owner},
+        expected_revision=4,
+        idempotency_key="offer-again",
         actor_id="admin",
         actor_type="operator",
         is_admin=True,
@@ -260,15 +264,30 @@ def test_previous_owners_terminal_run_does_not_make_the_new_owner_terminal(ledge
         conn,
         work_id,
         {"action": "accept", "generation": 1},
-        expected_revision=4,
-        idempotency_key="accept-b",
-        actor_id="node-b",
+        expected_revision=5,
+        idempotency_key="accept-again",
+        actor_id=next_owner,
+        actor_type="node",
+        holder_nonce=NONCE_B,
+    )
+    # Release clears the repository. Without a checkpoint even a current run reads as unknown.
+    ownership.ownership_action(
+        conn,
+        work_id,
+        CHECKPOINT | {"generation": 2},
+        expected_revision=6,
+        idempotency_key="checkpoint-again",
+        actor_id=next_owner,
         actor_type="node",
         holder_nonce=NONCE_B,
     )
     snapshot = read(conn, work_id)
-    assert snapshot["owner_node"] == "node-b" and snapshot["generation"] == 2
+    assert snapshot["owner_node"] == next_owner and snapshot["generation"] == 2
     assert (snapshot["liveness"], snapshot["liveness_basis"]) == ("unknown", "none")
+
+    finish_run(conn, work_id, node=next_owner, run="run-2")
+    snapshot = read(conn, work_id)
+    assert (snapshot["liveness"], snapshot["liveness_basis"]) == ("terminal-execution", "run")
 
 
 @pytest.mark.parametrize(
