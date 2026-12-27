@@ -42,12 +42,32 @@ pub struct DoctorArgs {
     pub agent: bool,
 }
 
+fn find_project_root(start: &std::path::Path) -> PathBuf {
+    let mut cur = Some(start);
+    while let Some(dir) = cur {
+        if dir.join(".brigade").join("config.json").is_file()
+            || dir.join(".brigade").is_dir()
+            || dir.join(".git").exists()
+        {
+            return dir.to_path_buf();
+        }
+        cur = dir.parent();
+    }
+    start.to_path_buf()
+}
+
 pub fn dispatch(args: &DoctorArgs) -> CommandOutcome {
-    let target = args
-        .target
-        .clone()
-        .or_else(|| args.cwd.clone())
-        .unwrap_or_else(|| PathBuf::from("."));
+    let target = match &args.target {
+        Some(t) => t.clone(),
+        None => {
+            if args.cwd.is_some() {
+                let launch = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+                find_project_root(&launch)
+            } else {
+                PathBuf::from(".")
+            }
+        }
+    };
     doctor::run_with_options(&DoctorOptions {
         target,
         cwd: args.cwd.clone(),

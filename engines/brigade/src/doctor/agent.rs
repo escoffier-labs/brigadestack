@@ -16,6 +16,21 @@ fn severity_for(status: CheckStatus) -> &'static str {
     }
 }
 
+fn is_safe_remediation_command(snippet: &str) -> bool {
+    if !snippet.starts_with("brigade ") && !snippet.starts_with("git ") {
+        return false;
+    }
+    // Reject shell metacharacters, newlines, or control characters so untrusted
+    // diagnostic text can never inject arbitrary commands into remediation lists.
+    !snippet.chars().any(|c| {
+        c.is_control()
+            || matches!(
+                c,
+                ';' | '|' | '&' | '$' | '`' | '>' | '<' | '(' | ')' | '\n' | '\r'
+            )
+    })
+}
+
 fn extract_backtick_commands(detail: &str) -> Vec<String> {
     let mut commands = Vec::new();
     let mut rest = detail;
@@ -25,7 +40,7 @@ fn extract_backtick_commands(detail: &str) -> Vec<String> {
             break;
         };
         let snippet = after[..end].trim();
-        if snippet.starts_with("brigade ") || snippet.starts_with("git ") {
+        if is_safe_remediation_command(snippet) {
             commands.push(snippet.to_string());
         }
         rest = &after[end + 1..];

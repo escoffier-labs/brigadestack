@@ -432,36 +432,77 @@ fn path_contained_in(path: &Path, root: &Path) -> bool {
     resolved_path.starts_with(&resolved_root)
 }
 
+fn open_unique_temp_file(path: &Path) -> Result<(PathBuf, fs::File), String> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "refusing to write through symlink: {}",
+                path.display()
+            ));
+        }
+    }
+    let parent = path
+        .parent()
+        .ok_or_else(|| format!("missing parent directory for {}", path.display()))?;
+    fs::create_dir_all(parent)
+        .map_err(|e| format!("failed to create directory {}: {e}", parent.display()))?;
+    if let Ok(meta) = fs::symlink_metadata(parent) {
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "refusing to write inside symlinked directory: {}",
+                parent.display()
+            ));
+        }
+    }
+
+    let base = path.file_name().and_then(|n| n.to_str()).unwrap_or("tmp");
+    let pid = std::process::id();
+    for _ in 0..64 {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let tmp = parent.join(format!(".{base}.{pid}.{nanos}.{seq}.tmp"));
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        match opts.open(&tmp) {
+            Ok(file) => return Ok((tmp, file)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("failed to create temp file {}: {e}", tmp.display())),
+        }
+    }
+    Err(format!(
+        "failed to allocate unique temp file for {}",
+        path.display()
+    ))
+}
+
 pub fn write_json_atomic(path: &Path, value: &Value) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("failed to create directory {}: {e}", parent.display()))?;
-    }
     let rendered = format!("{}\n", json_pretty(value));
-    let tmp = path.with_file_name(format!(
-        ".{}.{}.tmp",
-        path.file_name().and_then(|n| n.to_str()).unwrap_or("tmp"),
-        std::process::id()
-    ));
-    fs::write(&tmp, rendered).map_err(|e| format!("failed to write {}: {e}", tmp.display()))?;
-    if let Err(e) = fs::rename(&tmp, path) {
-        let _ = fs::remove_file(&tmp);
-        return Err(format!("failed to replace {}: {e}", path.display()));
-    }
-    Ok(())
+    write_text_atomic(path, &rendered)
 }
 
 pub fn write_text_atomic(path: &Path, text: &str) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("failed to create directory {}: {e}", parent.display()))?;
+    use std::io::Write;
+    let (tmp, mut file) = open_unique_temp_file(path)?;
+    if let Err(e) = file
+        .write_all(text.as_bytes())
+        .and_then(|()| file.sync_all())
+    {
+        drop(file);
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("failed to write {}: {e}", tmp.display()));
     }
-    let tmp = path.with_file_name(format!(
-        ".{}.{}.tmp",
-        path.file_name().and_then(|n| n.to_str()).unwrap_or("tmp"),
-        std::process::id()
-    ));
-    fs::write(&tmp, text).map_err(|e| format!("failed to write {}: {e}", tmp.display()))?;
+    drop(file);
     if let Err(e) = fs::rename(&tmp, path) {
         let _ = fs::remove_file(&tmp);
         return Err(format!("failed to replace {}: {e}", path.display()));

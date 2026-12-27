@@ -414,7 +414,7 @@ fn cmd_init(args: &SecurityInitArgs) -> CommandOutcome {
         Ok(path) => CommandOutcome::ok(format!("wrote {}", path.display())),
         Err((true, existing)) => CommandOutcome::err(
             1,
-            format!("security config already exists at {existing}; pass --force to overwrite"),
+            format!("error: security config already exists: {existing}"),
         ),
         Err((false, err)) => CommandOutcome::err(EXIT_USAGE, format!("error: {err}")),
     }
@@ -870,6 +870,7 @@ fn cmd_diff(args: &SecurityDiffArgs) -> CommandOutcome {
         .collect();
     let persistent_count = against_fps.intersection(&base_fps).count();
 
+    let exit_code = if new_findings.is_empty() { 0 } else { 1 };
     let payload = json!({
         "base": base_report_path.display().to_string(),
         "against": against_report_path.display().to_string(),
@@ -880,7 +881,11 @@ fn cmd_diff(args: &SecurityDiffArgs) -> CommandOutcome {
         "resolved_findings": resolved_findings,
     });
     if args.json {
-        return CommandOutcome::ok(json_pretty(&payload));
+        return CommandOutcome {
+            exit_code,
+            stdout: Some(json_pretty(&payload)),
+            stderr: None,
+        };
     }
     let mut lines = vec![format!(
         "security diff: +{} new, -{} resolved, {} persistent",
@@ -908,7 +913,11 @@ fn cmd_diff(args: &SecurityDiffArgs) -> CommandOutcome {
             ));
         }
     }
-    CommandOutcome::ok(lines.join("\n"))
+    CommandOutcome {
+        exit_code,
+        stdout: Some(lines.join("\n")),
+        stderr: None,
+    }
 }
 
 fn cmd_sarif(args: &SecuritySarifArgs) -> CommandOutcome {
@@ -1233,6 +1242,15 @@ fn cmd_closeout(args: &SecurityCloseoutArgs) -> CommandOutcome {
         Err(e) => return CommandOutcome::err(1, format!("error: {e}")),
     };
 
+    let empty_vec = Vec::new();
+    let opened = report
+        .get("findings")
+        .and_then(Value::as_array)
+        .unwrap_or(&empty_vec);
+    let suppressed = report
+        .get("suppressed_findings")
+        .and_then(Value::as_array)
+        .unwrap_or(&empty_vec);
     let threshold_exceeded = report
         .get("threshold_exceeded")
         .and_then(Value::as_bool)
@@ -1240,7 +1258,7 @@ fn cmd_closeout(args: &SecurityCloseoutArgs) -> CommandOutcome {
     if threshold_exceeded && !args.accept_risk {
         return CommandOutcome::err(
             1,
-            "error: open findings exceed fail_on threshold; fix findings or pass --accept-risk with --reason",
+            "error: open findings exceed fail_on threshold; remediate or suppress findings before closeout",
         );
     }
     let reason = args.reason.as_deref().map(clean_reason).unwrap_or_default();
@@ -1252,7 +1270,10 @@ fn cmd_closeout(args: &SecurityCloseoutArgs) -> CommandOutcome {
     }
 
     let created_at = utc_now_iso_z();
-    let closeout_id = created_at.replace([':', '-'], "");
+    let closeout_id = format!(
+        "{}-security-closeout",
+        created_at.replace([':', '.', 'Z'], "")
+    );
     let root = closeouts_root(&target);
     let closeout_dir = root.join(&closeout_id);
     let receipt_path = closeout_dir.join("closeout.json");
@@ -1260,17 +1281,93 @@ fn cmd_closeout(args: &SecurityCloseoutArgs) -> CommandOutcome {
         return CommandOutcome::err(EXIT_USAGE, "error: unsafe closeout path (symlink rejected)");
     }
 
+    let status = if args.accept_risk && !opened.is_empty() {
+        "accepted-risk"
+    } else {
+        "reviewed"
+    };
+    let policy_name = report
+        .get("policy")
+        .and_then(Value::as_str)
+        .unwrap_or("personal");
+    let fail_on = report
+        .get("fail_on")
+        .and_then(Value::as_str)
+        .unwrap_or("high");
+    let fail_rank = crate::commands::security_models::severity_rank(fail_on);
+    let blocker_count = opened
+        .iter()
+        .filter(|item| {
+            let sev = item
+                .get("severity")
+                .and_then(Value::as_str)
+                .unwrap_or("info");
+            crate::commands::security_models::severity_rank(sev) >= fail_rank
+        })
+        .count();
+    let warning_count = opened.len().saturating_sub(blocker_count);
+    let source_fingerprints: Vec<String> = opened
+        .iter()
+        .filter_map(|item| {
+            item.get("fingerprint")
+                .and_then(Value::as_str)
+                .map(String::from)
+        })
+        .collect();
+    let mut finding_records = Vec::new();
+    for item in opened.iter().chain(suppressed.iter()) {
+        let item_status = if item.get("suppression_reason").is_some() {
+            "suppressed"
+        } else {
+            "open"
+        };
+        finding_records.push(json!({
+            "id": item.get("id").cloned().unwrap_or(Value::Null),
+            "fingerprint": item.get("fingerprint").cloned().unwrap_or(Value::Null),
+            "status": item_status,
+            "severity": item.get("severity").cloned().unwrap_or(Value::Null),
+            "category": item.get("category").cloned().unwrap_or(Value::Null),
+            "path": item.get("path").cloned().unwrap_or(Value::Null),
+            "line": item.get("line").cloned().unwrap_or(Value::Null),
+            "reason": item.get("suppression_reason").cloned().unwrap_or(Value::Null),
+        }));
+    }
+    let final_reason = if reason.is_empty() {
+        if args.accept_risk {
+            "open findings accepted as local risk".to_string()
+        } else {
+            "security findings reviewed".to_string()
+        }
+    } else {
+        reason
+    };
+
     let receipt = json!({
         "closeout_id": closeout_id,
         "created_at": created_at,
         "target": target.display().to_string(),
+        "status": status,
+        "reason": final_reason,
+        "artifacts": bundle_dir.display().to_string(),
         "report_path": report_path.display().to_string(),
+        "generated_at": report.get("generated_at").cloned().unwrap_or(Value::Null),
         "candidate_commit": report.get("candidate_commit").cloned().unwrap_or(Value::Null),
-        "policy": report.get("policy").cloned().unwrap_or(json!("personal")),
-        "finding_count": report.get("finding_count").cloned().unwrap_or(json!(0)),
+        "policy": policy_name,
+        "policy_pack": {
+            "name": policy_name,
+            "fail_on": fail_on,
+            "include_templates": report.get("include_templates").cloned().unwrap_or(json!(false)),
+            "blocker_count": blocker_count,
+            "warning_count": warning_count,
+            "accepted_risk": args.accept_risk && !opened.is_empty(),
+        },
+        "finding_count": finding_records.len(),
+        "open_count": opened.len(),
+        "suppressed_count": suppressed.len(),
+        "source_fingerprints": source_fingerprints,
+        "findings": finding_records,
         "threshold_exceeded": threshold_exceeded,
         "accept_risk": args.accept_risk,
-        "reason": if reason.is_empty() { Value::Null } else { json!(reason) },
         "path": receipt_path.display().to_string(),
     });
     if let Err(e) = write_json_atomic(&receipt_path, &receipt) {
@@ -1297,9 +1394,9 @@ fn cmd_scan(args: &SecurityScanArgs) -> CommandOutcome {
     };
     let resolved_out = args.output_dir.as_deref().map(|p| {
         if p.is_absolute() {
-            resolve_target(p)
+            p.to_path_buf()
         } else {
-            resolve_target(&target.join(p))
+            target.join(p)
         }
     });
     let report = match run_scan(
@@ -1310,6 +1407,7 @@ fn cmd_scan(args: &SecurityScanArgs) -> CommandOutcome {
             include_templates,
             output_dir: resolved_out.as_deref(),
             import_findings: args.import_findings,
+            readonly: false,
         },
     ) {
         Ok(r) => r,

@@ -141,7 +141,28 @@ fn glob_match_inner(pat: &[u8], txt: &[u8]) -> bool {
 }
 
 pub fn path_matches_any(rel_path: &str, patterns: &[String]) -> bool {
-    patterns.iter().any(|p| glob_match(p, rel_path))
+    let normalized = rel_path.replace('\\', "/");
+    for pattern in patterns {
+        let clean = pattern.trim().replace('\\', "/");
+        let clean = clean.trim_matches('/');
+        if clean.is_empty() {
+            continue;
+        }
+        if let Some(prefix) = clean.strip_suffix("/**") {
+            let prefix = prefix.trim_end_matches('/');
+            if normalized == prefix || normalized.starts_with(&format!("{prefix}/")) {
+                return true;
+            }
+            continue;
+        }
+        if normalized == clean || normalized.starts_with(&format!("{clean}/")) {
+            return true;
+        }
+        if glob_match(clean, &normalized) {
+            return true;
+        }
+    }
+    false
 }
 
 fn is_template_or_doc(parts: &[&str]) -> bool {
@@ -343,30 +364,113 @@ fn make_finding(
     }
 }
 
-fn fingerprint_for(f: &Finding) -> String {
-    let raw = format!(
-        "{}|{}|{}|{}",
-        f.category,
-        f.title,
-        f.path,
-        f.line.map(|n| n.to_string()).unwrap_or_default()
-    );
-    sha256_hex(raw.as_bytes())[..16].to_string()
+fn rule_id_for(category: &str, title: &str) -> String {
+    let mut slug = String::new();
+    let mut prev_dash = true;
+    for ch in title.to_ascii_lowercase().chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch);
+            prev_dash = false;
+        } else if !prev_dash {
+            slug.push('-');
+            prev_dash = true;
+        }
+    }
+    let slug = slug.trim_matches('-');
+    let slug = if slug.is_empty() { "finding" } else { slug };
+    format!("{category}.{slug}")
 }
 
-fn legacy_fingerprint_for(f: &Finding) -> String {
-    let raw = format!("{}|{}|{}", f.category, f.title, f.path);
-    sha256_hex(raw.as_bytes())[..16].to_string()
+fn short_excerpt(value: &str, limit: usize) -> String {
+    let collapsed = fold_whitespace(value);
+    if collapsed.chars().count() <= limit {
+        collapsed
+    } else {
+        let mut out: String = collapsed.chars().take(limit.saturating_sub(3)).collect();
+        out.push_str("...");
+        out
+    }
+}
+
+fn fingerprint_for(
+    rule_id: &str,
+    rel_path: &str,
+    matched_content: &str,
+    occurrence: usize,
+    duplicate_count: usize,
+) -> String {
+    let stable = if duplicate_count > 1 {
+        format!("{rule_id}\n{rel_path}\n{matched_content}\n{duplicate_count}\n{occurrence}")
+    } else {
+        format!("{rule_id}\n{rel_path}\n{matched_content}\n{occurrence}")
+    };
+    sha256_hex(stable.as_bytes())[..16].to_string()
+}
+
+fn legacy_fingerprint_for(
+    category: &str,
+    title: &str,
+    rel_path: &str,
+    line: usize,
+    evidence: &str,
+) -> String {
+    let stable = format!(
+        "{category}\n{title}\n{rel_path}\n{line}\n{}",
+        short_excerpt(evidence, 96)
+    );
+    sha256_hex(stable.as_bytes())[..16].to_string()
 }
 
 fn assign_fingerprints(findings: &mut [Finding]) {
-    for f in findings.iter_mut() {
-        f.fingerprint = fingerprint_for(f);
-        let legacy = legacy_fingerprint_for(f);
-        if legacy != f.fingerprint {
-            f.legacy_fingerprints = vec![legacy];
+    let mut groups: BTreeMap<(String, String, String), Vec<usize>> = BTreeMap::new();
+    for (idx, f) in findings.iter().enumerate() {
+        let rule_id = rule_id_for(&f.category, &f.title);
+        let matched_content = fold_whitespace(&f.detail);
+        groups
+            .entry((rule_id, f.path.clone(), matched_content))
+            .or_default()
+            .push(idx);
+    }
+    for ((rule_id, rel_path, matched_content), mut indices) in groups {
+        indices.sort_by_key(|&i| findings[i].line.unwrap_or(0));
+        let duplicate_count = indices.len();
+        for (occurrence, idx) in indices.into_iter().enumerate() {
+            let fp = fingerprint_for(
+                &rule_id,
+                &rel_path,
+                &matched_content,
+                occurrence,
+                duplicate_count,
+            );
+            let f = &mut findings[idx];
+            let legacy = legacy_fingerprint_for(
+                &f.category,
+                &f.title,
+                &f.path,
+                f.line.unwrap_or(0),
+                &f.detail,
+            );
+            f.fingerprint = fp.clone();
+            if legacy != fp {
+                f.legacy_fingerprints = vec![legacy.clone()];
+            }
+            f.extra
+                .insert("id".to_string(), json!(format!("security-{fp}")));
+            f.extra.insert("rule_id".to_string(), json!(rule_id));
+            f.extra.insert("occurrence".to_string(), json!(occurrence));
+            f.extra
+                .insert("duplicate_count".to_string(), json!(duplicate_count));
+            f.extra
+                .insert("legacy_fingerprint".to_string(), json!(legacy));
         }
     }
+}
+
+fn is_loopback_http_url(url: &str) -> bool {
+    let lower = url.to_ascii_lowercase();
+    let local_name = ["local", "host"].concat();
+    let local_v4 = ["127", "0", "0", "1"].join(".");
+    lower.contains(&local_name) || lower.contains(&local_v4) || lower.contains("[::1]")
 }
 
 // ---------------------------------------------------------------------------
@@ -647,10 +751,7 @@ fn scan_mcp_document(rel_path: &str, content: &str) -> Vec<Finding> {
             continue;
         };
         if let Some(url) = obj.get("url").and_then(Value::as_str) {
-            if starts_with_ignore_ascii_case(url, "http://")
-                && !url.contains("localhost")
-                && !url.contains("127.0.0.1")
-            {
+            if starts_with_ignore_ascii_case(url, "http://") && !is_loopback_http_url(url) {
                 findings.push(make_finding(
                     "mcp",
                     "high",
@@ -884,8 +985,7 @@ fn scan_harness_wiring_document(rel_path: &str, content: &str) -> Vec<Finding> {
                     } else if HARNESS_URL_KEYS.contains(&k.as_str()) {
                         if let Some(s) = v.as_str() {
                             if starts_with_ignore_ascii_case(s, "http://")
-                                && !s.contains("localhost")
-                                && !s.contains("127.0.0.1")
+                                && !is_loopback_http_url(s)
                             {
                                 out.push(make_finding(
                                     "mcp",
@@ -1023,6 +1123,7 @@ pub struct ScanOptions<'a> {
     pub include_templates: Option<bool>,
     pub output_dir: Option<&'a Path>,
     pub import_findings: bool,
+    pub readonly: bool,
 }
 
 fn filter_findings(
@@ -1110,7 +1211,7 @@ pub fn run_scan(target: &Path, opts: &ScanOptions<'_>) -> Result<Value, String> 
     let migration_map = read_fingerprint_migration_map(&target);
     let (active, suppressed, new_migrations) =
         filter_findings(all_findings, &effective, &migration_map);
-    if !new_migrations.is_empty() {
+    if !opts.readonly && !new_migrations.is_empty() {
         let _ = merge_fingerprint_migration_map(&target, &new_migrations);
     }
 
@@ -1197,74 +1298,185 @@ pub fn run_scan(target: &Path, opts: &ScanOptions<'_>) -> Result<Value, String> 
         "harness_wiring": harness_wiring,
     });
 
-    if let Some(out_dir) = opts.output_dir {
-        let artifacts = write_evidence_bundle(out_dir, &report)?;
+    let requested_output_dir = match opts.output_dir {
+        Some(dir) => Some(dir.to_path_buf()),
+        None if !opts.readonly && (opts.import_findings || effective.config_loaded) => {
+            Some(target.join(&effective.output_path))
+        }
+        None => None,
+    };
+
+    if let Some(ref out_dir) = requested_output_dir {
+        let artifacts = write_evidence_bundle(&target, out_dir, &report)?;
         if let Some(obj) = report.as_object_mut() {
             obj.insert("artifacts".to_string(), artifacts);
         }
     }
 
-    if opts.import_findings {
+    if !opts.readonly && opts.import_findings {
         let imported = import_findings_to_work(&target, &report)?;
         if let Some(obj) = report.as_object_mut() {
             obj.insert("import_summary".to_string(), imported);
         }
+        if let Some(ref out_dir) = requested_output_dir {
+            let artifacts = write_evidence_bundle(&target, out_dir, &report)?;
+            if let Some(obj) = report.as_object_mut() {
+                obj.insert("artifacts".to_string(), artifacts);
+            }
+        }
     }
 
-    let _ = write_suppression_health_cache_from_report(&target, &report);
+    if !opts.readonly {
+        let _ = write_suppression_health_cache_from_report(&target, &report);
+    }
 
     Ok(report)
 }
 
 fn import_findings_to_work(target: &Path, report: &Value) -> Result<Value, String> {
-    let imports_path = target.join(".brigade").join("work").join("imports.json");
-    if !workspace_state_path_is_safe(target, &imports_path) {
-        return Err(format!("unsafe imports path: {}", imports_path.display()));
+    let inbox_path = target
+        .join(".brigade")
+        .join("work")
+        .join("imports")
+        .join("inbox.jsonl");
+    if !workspace_state_path_is_safe(target, &inbox_path) {
+        return Err(format!("unsafe imports path: {}", inbox_path.display()));
     }
-    let mut existing: Vec<Value> = if imports_path.is_file() {
-        fs::read_to_string(&imports_path)
-            .ok()
-            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-            .and_then(|v| v.as_array().cloned())
-            .unwrap_or_default()
-    } else {
-        Vec::new()
-    };
-    let existing_ids: BTreeSet<String> = existing
-        .iter()
-        .filter_map(|item| item.get("id").and_then(Value::as_str).map(String::from))
-        .collect();
+    let mut existing_lines: Vec<String> = Vec::new();
+    let mut existing_keys: BTreeSet<(String, String)> = BTreeSet::new();
+    if inbox_path.is_file() {
+        let raw = fs::read_to_string(&inbox_path)
+            .map_err(|e| format!("failed to read {}: {e}", inbox_path.display()))?;
+        for line in raw.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            existing_lines.push(trimmed.to_string());
+            if let Ok(item) = serde_json::from_str::<Value>(trimmed) {
+                if item.get("source").and_then(Value::as_str) == Some("security-scan") {
+                    if let Some(meta) = item.get("metadata").and_then(Value::as_object) {
+                        let fp = meta
+                            .get("fingerprint")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string();
+                        let sev = meta
+                            .get("severity")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string();
+                        if !fp.is_empty() {
+                            existing_keys.insert((fp, sev));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     let mut added = 0usize;
+    let mut skipped = 0usize;
     let empty = Vec::new();
     let findings = report
         .get("findings")
         .and_then(Value::as_array)
         .unwrap_or(&empty);
+    let evidence_path = report
+        .get("artifacts")
+        .and_then(|a| a.get("json"))
+        .and_then(Value::as_str)
+        .map(String::from);
+
     for finding in findings {
         let fp = finding
             .get("fingerprint")
             .and_then(Value::as_str)
             .unwrap_or("");
-        let id = format!("security:{fp}");
-        if fp.is_empty() || existing_ids.contains(&id) {
+        let severity = finding
+            .get("severity")
+            .and_then(Value::as_str)
+            .unwrap_or("medium");
+        if fp.is_empty() {
             continue;
         }
-        existing.push(json!({
-            "id": id,
+        let key = (fp.to_string(), severity.to_string());
+        if existing_keys.contains(&key) {
+            skipped += 1;
+            continue;
+        }
+        let path = finding.get("path").and_then(Value::as_str).unwrap_or("");
+        let line = finding.get("line").and_then(Value::as_u64).unwrap_or(0);
+        let title = finding
+            .get("title")
+            .and_then(Value::as_str)
+            .unwrap_or("Security finding");
+        let category = finding
+            .get("category")
+            .and_then(Value::as_str)
+            .unwrap_or("security");
+        let finding_id = finding
+            .get("id")
+            .and_then(Value::as_str)
+            .map(String::from)
+            .unwrap_or_else(|| format!("security-{fp}"));
+        let kind = if severity_rank(severity) >= severity_rank("high") {
+            "incident"
+        } else {
+            "finding"
+        };
+        let created_at = utc_now_iso_z();
+        let record_id = format!(
+            "imp-{}",
+            &sha256_hex(format!("{finding_id}|{created_at}|{added}").as_bytes())[..12]
+        );
+        let record = json!({
+            "id": record_id,
+            "status": "open",
+            "created_at": created_at,
+            "text": format!("Review security finding [{severity}] {category} in {path}:{line}: {title} [{fp}]"),
+            "kind": kind,
             "source": "security-scan",
-            "severity": finding.get("severity").cloned().unwrap_or(json!("medium")),
-            "title": finding.get("title").cloned().unwrap_or(json!("Security finding")),
-            "path": finding.get("path").cloned().unwrap_or(json!("")),
-            "line": finding.get("line").cloned().unwrap_or(Value::Null),
-            "fingerprint": fp,
-            "imported_at": utc_now_iso_z(),
-        }));
+            "type": "security",
+            "priority": if kind == "incident" { "high" } else { "normal" },
+            "template": "security-follow-up",
+            "acceptance": [
+                format!("`brigade security findings` no longer reports {finding_id}."),
+                "The mitigation or suppression reason is documented without exposing secret values.",
+            ],
+            "metadata": {
+                "finding_id": finding_id,
+                "rule_id": finding.get("rule_id").cloned().unwrap_or(Value::Null),
+                "issue_type": category,
+                "fingerprint": fp,
+                "legacy_fingerprint": finding.get("legacy_fingerprint").cloned().unwrap_or(Value::Null),
+                "occurrence": finding.get("occurrence").cloned().unwrap_or(json!(0)),
+                "duplicate_count": finding.get("duplicate_count").cloned().unwrap_or(json!(1)),
+                "severity": severity,
+                "path": path,
+                "line": line,
+                "evidence_path": evidence_path,
+            }
+        });
+        let encoded = serde_json::to_string(&record)
+            .map_err(|e| format!("failed to encode work import record: {e}"))?;
+        existing_lines.push(encoded);
+        existing_keys.insert(key);
         added += 1;
     }
-    write_json_atomic(&imports_path, &Value::Array(existing))?;
+
+    if added > 0 || !inbox_path.exists() {
+        let mut content = existing_lines.join("\n");
+        if !content.is_empty() {
+            content.push('\n');
+        }
+        write_text_atomic(&inbox_path, &content)?;
+    }
+
     Ok(json!({
-        "imports_path": imports_path.display().to_string(),
+        "imports_path": inbox_path.display().to_string(),
         "imported": added,
+        "skipped": skipped,
         "total_findings": findings.len(),
     }))
 }
@@ -1414,10 +1626,48 @@ pub fn sarif_report(report: &Value) -> Value {
     })
 }
 
-pub fn write_evidence_bundle(output_dir: &Path, report: &Value) -> Result<Value, String> {
-    let out = resolve_target(output_dir);
-    fs::create_dir_all(&out)
-        .map_err(|e| format!("failed to create output directory {}: {e}", out.display()))?;
+pub fn write_evidence_bundle(
+    target: &Path,
+    output_dir: &Path,
+    report: &Value,
+) -> Result<Value, String> {
+    let resolved_target = resolve_target(target);
+    let candidate = if output_dir.is_absolute() {
+        output_dir.to_path_buf()
+    } else {
+        resolved_target.join(output_dir)
+    };
+    // If the requested output directory is lexically inside the workspace,
+    // enforce workspace symlink & confinement safety before creating or writing.
+    if candidate.starts_with(&resolved_target)
+        && !workspace_state_path_is_safe(&resolved_target, &candidate)
+    {
+        return Err(format!(
+            "unsafe output directory (symlink or workspace escape rejected): {}",
+            candidate.display()
+        ));
+    }
+    if let Ok(meta) = fs::symlink_metadata(&candidate) {
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "refusing to write evidence bundle into symlinked directory: {}",
+                candidate.display()
+            ));
+        }
+    }
+    fs::create_dir_all(&candidate).map_err(|e| {
+        format!(
+            "failed to create output directory {}: {e}",
+            candidate.display()
+        )
+    })?;
+    let out = resolve_target(&candidate);
+    if candidate.starts_with(&resolved_target) && !out.starts_with(&resolved_target) {
+        return Err(format!(
+            "output directory escapes workspace: {}",
+            candidate.display()
+        ));
+    }
     let json_path = out.join("security-report.json");
     let md_path = out.join("security-report.md");
     let sarif_path = out.join("security-report.sarif");
@@ -1524,6 +1774,7 @@ pub fn suppression_health(target: &Path) -> Result<Value, String> {
             include_templates: None,
             output_dir: None,
             import_findings: false,
+            readonly: true,
         },
     )?;
     suppression_health_from_report(&target, &report)

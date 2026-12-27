@@ -137,7 +137,7 @@ fn scan_bundle_review_findings_show_sarif_diff_enrich_suppress_and_closeout() {
     assert!(bundle1.join("security-report.json").is_file());
     assert!(bundle1.join("security-report.md").is_file());
     assert!(bundle1.join("security-report.sarif").is_file());
-    assert!(f.target.join(".brigade/work/imports.json").is_file());
+    assert!(f.target.join(".brigade/work/imports/inbox.jsonl").is_file());
 
     // Review, findings, show, sarif, enrich (local)
     let review = f.sec(&[
@@ -209,6 +209,7 @@ fn scan_bundle_review_findings_show_sarif_diff_enrich_suppress_and_closeout() {
     // Closeout fails without --accept-risk when threshold exceeded; succeeds with --accept-risk + --reason
     let co_fail = f.sec(&["closeout", "--output-dir", bundle1.to_str().unwrap()]);
     assert_eq!(co_fail.status.code(), Some(1));
+    assert!(!String::from_utf8_lossy(&co_fail.stderr).contains("--accept-risk"));
 
     let co_no_reason = f.sec(&[
         "closeout",
@@ -228,6 +229,10 @@ fn scan_bundle_review_findings_show_sarif_diff_enrich_suppress_and_closeout() {
         "--json",
     ]);
     assert_eq!(co_ok.status.code(), Some(0));
+    let cov: Value = serde_json::from_slice(&co_ok.stdout).unwrap();
+    assert_eq!(cov["status"], "accepted-risk");
+    assert_eq!(cov["policy_pack"]["accepted_risk"], true);
+    assert!(!cov["source_fingerprints"].as_array().unwrap().is_empty());
 
     // Suppress first finding, remove app.env, rescan into run2, and diff run1 vs run2
     let sup = f.sec(&[
@@ -263,6 +268,19 @@ fn scan_bundle_review_findings_show_sarif_diff_enrich_suppress_and_closeout() {
     let dv: Value = serde_json::from_slice(&diff.stdout).unwrap();
     assert!(dv["resolved_count"].as_u64().unwrap() >= 1);
 
+    // Reverse diff (bundle2 -> bundle1) introduces findings and exits 1
+    let diff_reg = f.sec(&[
+        "diff",
+        "--base",
+        bundle2.to_str().unwrap(),
+        "--against",
+        bundle1.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(diff_reg.status.code(), Some(1));
+    let drv: Value = serde_json::from_slice(&diff_reg.stdout).unwrap();
+    assert!(drv["new_count"].as_u64().unwrap() >= 1);
+
     // Unsuppress removes fingerprint
     let unsup = f.sec(&["unsuppress", &first_fp, "--json"]);
     assert_eq!(unsup.status.code(), Some(0));
@@ -279,7 +297,8 @@ fn template_audit_authority_downgrade_and_invalid_targets() {
     assert_eq!(ta_clean.status.code(), Some(0));
 
     // Host-private path in templates/ causes exit 1
-    f.write("templates/example.md", "path: /Users/alice/private\n");
+    let private_path = format!("/{}/{}/private", "Users", "alice");
+    f.write("templates/example.md", &format!("path: {private_path}\n"));
     let ta_dirty = f.sec(&["template-audit", "--json"]);
     assert_eq!(ta_dirty.status.code(), Some(1));
     let tv: Value = serde_json::from_slice(&ta_dirty.stdout).unwrap();

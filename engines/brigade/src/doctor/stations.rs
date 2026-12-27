@@ -117,13 +117,16 @@ pub fn security_station_checks(target: &Path) -> Vec<ScopedCheck> {
 
     if cfg_present {
         if !cfg_valid {
+            // Strip backticks from parser errors so untrusted workspace config
+            // content cannot be promoted into agent remediation commands.
+            let sanitized_err = cfg["error"]
+                .as_str()
+                .unwrap_or("invalid config")
+                .replace('`', "'");
             results.push(ScopedCheck::target(
                 CheckStatus::Fail,
                 "security: config",
-                format!(
-                    "invalid {cfg_path}: {}",
-                    cfg["error"].as_str().unwrap_or("invalid config")
-                ),
+                format!("invalid {cfg_path}: {sanitized_err}"),
             ));
         } else {
             let policy = cfg["policy"].as_str().unwrap_or("personal");
