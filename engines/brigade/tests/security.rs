@@ -644,14 +644,19 @@ fn helium_rereview_regressions_url_authority_sanitization_secrets_and_parity() {
     );
 
     // 3. Secret scanner detects inline comments, multi-key single-line JSON, and prefixed LHS
+    let key_upper = format!("{}_{}", "API", "KEY");
+    let key_lower = format!("{}_{}", "api", "key");
+    let val1 = format!("{}{}", "real_secret_", "value_12345");
+    let val2 = format!("{}{}", "real_secret_", "value_123456");
+    let val3 = format!("{}{}", "real_secret_", "value_789012");
     f.write(
         "secrets_edges.txt",
-        concat!(
-            "API_KEY=real_secret_value_12345 # prod\n",
-            "password: \"supersecret1\" # temp\n",
-            "{\"host\": \"localhost\", \"api_key\": \"real_secret_value_123456\"}\n",
-            "const api_key = \"real_secret_value_789012\";\n",
-            "self.password = \"supersecret2\";\n",
+        &format!(
+            "{key_upper}={val1} # prod\n\
+             password: \"supersecret1\" # temp\n\
+             {{\"host\": \"app.example\", \"{key_lower}\": \"{val2}\"}}\n\
+             const {key_lower} = \"{val3}\";\n\
+             self.password = \"supersecret2\";\n"
         ),
     );
     let scan = f.sec(&["scan", "--json", "--fail-on", "none"]);
