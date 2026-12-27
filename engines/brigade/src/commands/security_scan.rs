@@ -1358,6 +1358,7 @@ fn import_findings_to_work(target: &Path, report: &Value) -> Result<Value, Strin
     // Hold canonical inbox locks across read-modify-write matching src/brigade/inbox_lock.py:
     // outside a scanner run take run lock (`inbox.jsonl.lock`) then writer lock
     // (`inbox.jsonl.writer.lock`); inside a run take only the writer lock.
+    // Retry lock contention up to 30 seconds to match Python inbox_lock.py's deadline.
     #[cfg(unix)]
     let _inbox_locks = {
         let anchored = crate::hooks::unix_io::AnchoredDir::open_chain(
@@ -1365,12 +1366,24 @@ fn import_findings_to_work(target: &Path, report: &Value) -> Result<Value, Strin
             &[".brigade", "work", "imports"],
         )?
         .ok_or_else(|| format!("missing imports directory: {}", imports_dir.display()))?;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let acquire = |name: &str| -> Result<fs::File, String> {
+            loop {
+                match anchored.lock_exclusive(name) {
+                    Ok(file) => return Ok(file),
+                    Err(err) if err.contains("busy") && std::time::Instant::now() < deadline => {
+                        std::thread::sleep(std::time::Duration::from_millis(25));
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+        };
         let mut held = Vec::new();
         let inside_run = std::env::var_os("BRIGADE_SCANNER_RUN_ID").is_some_and(|v| !v.is_empty());
         if !inside_run {
-            held.push(anchored.lock_exclusive("inbox.jsonl.lock")?);
+            held.push(acquire("inbox.jsonl.lock")?);
         }
-        held.push(anchored.lock_exclusive("inbox.jsonl.writer.lock")?);
+        held.push(acquire("inbox.jsonl.writer.lock")?);
         held
     };
 

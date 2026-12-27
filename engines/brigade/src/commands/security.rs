@@ -966,27 +966,40 @@ fn cmd_show(args: &SecurityShowArgs) -> CommandOutcome {
     let query = args.finding_id.trim();
     let normalized_query = query.strip_prefix("security-").unwrap_or(query);
 
-    let found = findings
-        .iter()
-        .find(|f| {
-            f.get("id")
+    let exact = findings.iter().find(|f| {
+        f.get("id").and_then(Value::as_str) == Some(query)
+            || f.get("fingerprint")
                 .and_then(Value::as_str)
-                .is_some_and(|id| id == query || id.starts_with(query))
-                || f.get("fingerprint")
+                .is_some_and(|fp| fp == query || fp == normalized_query)
+    });
+
+    let found = if let Some(hit) = exact {
+        Some(hit)
+    } else {
+        let prefix_matches: Vec<&Value> = findings
+            .iter()
+            .filter(|f| {
+                f.get("id")
                     .and_then(Value::as_str)
-                    .is_some_and(|fp| {
-                        fp == query
-                            || fp.starts_with(query)
-                            || fp == normalized_query
-                            || fp.starts_with(normalized_query)
-                    })
-        })
-        .or_else(|| {
+                    .is_some_and(|id| id.starts_with(query))
+                    || f.get("fingerprint")
+                        .and_then(Value::as_str)
+                        .is_some_and(|fp| fp.starts_with(query) || fp.starts_with(normalized_query))
+            })
+            .collect();
+        if prefix_matches.len() > 1 {
+            return CommandOutcome::err(
+                EXIT_USAGE,
+                format!("error: ambiguous finding id: {query}"),
+            );
+        }
+        prefix_matches.into_iter().next().or_else(|| {
             query
                 .parse::<usize>()
                 .ok()
                 .and_then(|idx| idx.checked_sub(1).and_then(|i| findings.get(i)))
-        });
+        })
+    };
 
     let Some(finding) = found else {
         return CommandOutcome::err(1, format!("error: finding not found: {query}"));
