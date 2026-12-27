@@ -528,15 +528,37 @@ pub fn hermes_checks(target: &Path) -> Vec<ScopedCheck> {
         }
     }
 
-    let gitignore_path = target.join(".gitignore");
-    let ignored = fs::read_to_string(&gitignore_path)
-        .map(|s| {
-            s.lines().any(|l| {
-                let t = l.trim().trim_end_matches('/');
-                t == ".hermes/memory-handoffs" || t == ".hermes" || t == ".hermes/*"
-            })
-        })
-        .unwrap_or(false);
+    let inbox_path = target.join(inbox_rel);
+    let ignored =
+        match crate::commands::security_models::check_git_ignored(target, &inbox_path).as_str() {
+            "yes" => true,
+            "no" => false,
+            _ => {
+                let gitignore_path = target.join(".gitignore");
+                let mut state = false;
+                if let Ok(raw) = fs::read_to_string(&gitignore_path) {
+                    for line in raw.lines() {
+                        let trimmed = line.trim();
+                        if trimmed.is_empty() || trimmed.starts_with('#') {
+                            continue;
+                        }
+                        let (negated, pat) = match trimmed.strip_prefix('!') {
+                            Some(rest) => (true, rest.trim()),
+                            None => (false, trimmed),
+                        };
+                        let norm = pat.trim_start_matches('/').trim_end_matches('/');
+                        if norm == inbox_rel.trim_end_matches('/')
+                            || norm == ".hermes/memory-handoffs"
+                            || norm == ".hermes"
+                            || norm == ".hermes/*"
+                        {
+                            state = !negated;
+                        }
+                    }
+                }
+                state
+            }
+        };
     results.push(ScopedCheck::target(
         if ignored {
             CheckStatus::Ok
