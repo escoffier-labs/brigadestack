@@ -3586,6 +3586,15 @@ def test_work_import_triage_limit_applies_per_source_group(tmp_path, capsys):
     assert sorted(item["id"] for item in groups["beta"]["task"]) == ["beta-1", "beta-2"]
 
 
+@pytest.mark.parametrize("limit", ["0", "-1"])
+@pytest.mark.parametrize("mode", [[], ["--json"]], ids=["text", "json"])
+def test_work_import_triage_rejects_non_positive_limit(tmp_path, capsys, limit, mode):
+    assert cli.main(["work", "import", "triage", "--target", str(tmp_path), "--limit", limit, *mode]) == 2
+    captured = capsys.readouterr()
+    assert captured.err == "error: --limit must be a positive integer\n"
+    assert captured.out == ""
+
+
 def test_work_import_list_cli_filters_context_records(tmp_path, capsys):
     context = {"id": "context-1", "kind": "context", "status": "pending", "text": "Review imported context"}
     task = {"id": "task-1", "kind": "task", "status": "pending", "text": "Review pending task"}
