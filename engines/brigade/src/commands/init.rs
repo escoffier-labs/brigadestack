@@ -1027,6 +1027,76 @@ fn replace_managed_gitignore_blocks(existing: &str, block: &str) -> (String, boo
     (output, true)
 }
 
+fn write_repo_bytes_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let parent = path.parent().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "destination has no parent directory",
+        )
+    })?;
+    fs::create_dir_all(parent)?;
+    let existing_mode: Option<u32> = {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::symlink_metadata(path)
+                .ok()
+                .filter(|m| !m.file_type().is_symlink())
+                .map(|m| m.permissions().mode() & 0o7777)
+        }
+        #[cfg(not(unix))]
+        {
+            None
+        }
+    };
+    let pid = std::process::id();
+    let base_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("brigade");
+    let mut attempt = 0u32;
+    let (mut file, tmp_path) = loop {
+        let candidate = parent.join(format!(".{base_name}.tmp.{pid}.{attempt}"));
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(f) => break (f, candidate),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists && attempt < 128 => {
+                attempt += 1;
+            }
+            Err(err) => return Err(err),
+        }
+    };
+    use std::io::Write;
+    let write_res = (|| -> std::io::Result<()> {
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = existing_mode.unwrap_or(0o644);
+            fs::set_permissions(&tmp_path, fs::Permissions::from_mode(mode))?;
+        }
+        Ok(())
+    })();
+    drop(file);
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    if let Err(err) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    Ok(())
+}
+
+fn write_repo_text_atomic(path: &Path, text: &str) -> std::io::Result<()> {
+    write_repo_bytes_atomic(path, text.as_bytes())
+}
+
 fn apply_gitignore(
     target: &Path,
     selection: &Selection,
@@ -1034,19 +1104,53 @@ fn apply_gitignore(
 ) -> Result<String, String> {
     let block = build_gitignore_block(selection);
     let exclude_dir = if use_git_exclude {
+        let git_path = target.join(".git");
+        if is_symlink(&git_path) {
+            return Err(format!(
+                "refusing to write git info/exclude through symlink: {}",
+                git_path.display()
+            ));
+        }
         git_info_dir(target)
     } else {
         None
     };
     let (gi_path, location) = if let Some(dir) = exclude_dir {
+        if is_symlink(&dir) {
+            return Err(format!(
+                "refusing to write git info/exclude through symlink: {}",
+                dir.display()
+            ));
+        }
         fs::create_dir_all(&dir)
             .map_err(|err| format!("failed to create {}: {err}", dir.display()))?;
-        (dir.join("exclude"), "git info/exclude")
+        let exclude_path = dir.join("exclude");
+        if is_symlink(&exclude_path) {
+            return Err(format!(
+                "refusing to write git info/exclude through symlink: {}",
+                exclude_path.display()
+            ));
+        }
+        let resolved_dir = resolve(&dir);
+        let resolved_exclude = resolve(&exclude_path);
+        if !resolved_exclude.starts_with(&resolved_dir) {
+            return Err(format!(
+                "refusing to write git info/exclude outside gitdir: {}",
+                exclude_path.display()
+            ));
+        }
+        (exclude_path, "git info/exclude")
     } else {
+        if has_symlink_component(target, Path::new(".gitignore")) {
+            return Err(format!(
+                "refusing to write .gitignore through symlink: {}",
+                target.join(".gitignore").display()
+            ));
+        }
         (target.join(".gitignore"), ".gitignore")
     };
     if !gi_path.exists() {
-        write_text_atomic(&gi_path, &block)
+        write_repo_text_atomic(&gi_path, &block)
             .map_err(|err| format!("failed to write {}: {err}", gi_path.display()))?;
         return Ok(format!("created ({location})"));
     }
@@ -1059,7 +1163,7 @@ fn apply_gitignore(
         let sep = if existing.ends_with('\n') { "" } else { "\n" };
         format!("{existing}{sep}\n{block}")
     };
-    write_text_atomic(&gi_path, &final_text)
+    write_repo_text_atomic(&gi_path, &final_text)
         .map_err(|err| format!("failed to write {}: {err}", gi_path.display()))?;
     Ok(format!("updated ({location})"))
 }
@@ -1135,12 +1239,12 @@ fn write_merged_config(
         ));
     }
     let rendered = format!("{}\n", pyjson::dumps(&Value::Object(obj), Style::Indent2));
-    write_text_atomic(&cfg_path, &rendered)
+    write_repo_text_atomic(&cfg_path, &rendered)
         .map_err(|err| format!("failed to write {}: {err}", cfg_path.display()))?;
     Ok(final_mode)
 }
 
-fn seed_new_workspace_reflect_policy(target: &Path) {
+fn seed_new_workspace_reflect_policy(target: &Path) -> Result<(), String> {
     let seed_files = [
         (
             ".brigade/new-workspace.v1.json",
@@ -1161,12 +1265,41 @@ fn seed_new_workspace_reflect_policy(target: &Path) {
     for (rel, value) in seed_files {
         let rel_path = Path::new(rel);
         let path = target.join(rel_path);
-        if path.exists() || is_symlink(&path) || has_symlink_component(target, rel_path) {
+        if is_symlink(&path) || has_symlink_component(target, rel_path) {
+            return Err(format!(
+                "refusing to write reflect policy through symlink: {}",
+                path.display()
+            ));
+        }
+        if path.exists() {
             continue;
         }
         let rendered = format!("{}\n", pyjson::dumps(&value, Style::Indent2));
-        let _ = write_text_atomic(&path, &rendered);
+        write_repo_text_atomic(&path, &rendered)
+            .map_err(|err| format!("failed to write {}: {err}", path.display()))?;
     }
+    Ok(())
+}
+
+fn infer_harness_and_skill_id(rel_dst: &str) -> (String, String) {
+    let normalized = rel_dst.replace('\\', "/");
+    for harness in KNOWN_HARNESSES {
+        if let Some(base) = harness_skill_base(harness) {
+            let prefix = format!("{base}/");
+            if let Some(rest) = normalized.strip_prefix(&prefix) {
+                if let Some(skill_id) = rest.strip_suffix("/SKILL.md") {
+                    return ((*harness).to_string(), skill_id.to_string());
+                }
+            }
+        }
+    }
+    let skill_id = Path::new(&normalized)
+        .parent()
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .to_string();
+    (String::new(), skill_id)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1181,6 +1314,8 @@ enum WireOutcome {
 fn wire_skill_file(
     target: &Path,
     rel_dst: &str,
+    harness: &str,
+    skill_id: &str,
     content: &str,
     wired_records: &mut Map<String, Value>,
     stderr: &mut Vec<String>,
@@ -1207,8 +1342,11 @@ fn wire_skill_file(
             wired_records.insert(
                 rel_dst.to_string(),
                 json!({
+                    "harness": harness,
+                    "skill_id": skill_id,
                     "sha256": digest,
                     "brigade_version": crate::VERSION,
+                    "template_sha256": digest,
                 }),
             );
             return WireOutcome::Identical;
@@ -1218,15 +1356,18 @@ fn wire_skill_file(
         ));
         return WireOutcome::Edited;
     }
-    if let Err(err) = write_text_atomic(&dst, &normalized) {
+    if let Err(err) = write_repo_text_atomic(&dst, &normalized) {
         stderr.push(format!("warning: unable to write skill {rel_dst}: {err}"));
         return WireOutcome::Blocked;
     }
     wired_records.insert(
         rel_dst.to_string(),
         json!({
+            "harness": harness,
+            "skill_id": skill_id,
             "sha256": digest,
             "brigade_version": crate::VERSION,
+            "template_sha256": digest,
         }),
     );
     WireOutcome::Written
@@ -1411,16 +1552,16 @@ fn install_selection(
             deferred_skills.push((entry.dst.clone(), render_template(&raw, &context)));
             continue;
         }
-        if dst.exists() && !args.force {
-            kept_files += 1;
-            continue;
-        }
         if has_symlink_component(target, Path::new(&entry.dst)) {
             stderr.push(format!(
                 "error: refusing to write template through symlink: {}",
                 entry.dst
             ));
             return 2;
+        }
+        if dst.exists() && !args.force {
+            kept_files += 1;
+            continue;
         }
         if let Some(parent) = dst.parent() {
             if let Err(err) = fs::create_dir_all(parent) {
@@ -1437,7 +1578,7 @@ fn install_selection(
                 return 4;
             };
             let rendered = render_template(&raw, &context);
-            if let Err(err) = write_text_atomic(&dst, &rendered) {
+            if let Err(err) = write_repo_text_atomic(&dst, &rendered) {
                 stderr.push(format!("error: unable to write {}: {err}", dst.display()));
                 return 1;
             }
@@ -1449,7 +1590,7 @@ fn install_selection(
                     return 4;
                 }
             };
-            if let Err(err) = fs::write(&dst, bytes) {
+            if let Err(err) = write_repo_bytes_atomic(&dst, &bytes) {
                 stderr.push(format!("error: unable to write {}: {err}", dst.display()));
                 return 1;
             }
@@ -1478,21 +1619,37 @@ fn install_selection(
     };
 
     if new_workspace {
-        seed_new_workspace_reflect_policy(target);
+        if let Err(err) = seed_new_workspace_reflect_policy(target) {
+            stderr.push(format!("warning: {err}"));
+        }
     }
 
     let mut wired_records: Map<String, Value> = {
-        let wired_path = target.join(".brigade/skills/wired.json");
-        fs::read_to_string(&wired_path)
-            .ok()
-            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
-            .and_then(|val| val.get("files").and_then(Value::as_object).cloned())
-            .unwrap_or_default()
+        let wired_rel = Path::new(".brigade/skills/wired.json");
+        if has_symlink_component(target, wired_rel) {
+            Map::new()
+        } else {
+            let wired_path = target.join(wired_rel);
+            fs::read_to_string(&wired_path)
+                .ok()
+                .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+                .and_then(|val| val.get("skills").and_then(Value::as_object).cloned())
+                .unwrap_or_default()
+        }
     };
 
     let mut wired_skills: Vec<(String, String)> = Vec::new();
     for (rel_dst, rendered) in deferred_skills {
-        let _ = wire_skill_file(target, &rel_dst, &rendered, &mut wired_records, stderr);
+        let (harness, skill_id) = infer_harness_and_skill_id(&rel_dst);
+        let _ = wire_skill_file(
+            target,
+            &rel_dst,
+            &harness,
+            &skill_id,
+            &rendered,
+            &mut wired_records,
+            stderr,
+        );
     }
 
     if !args.no_wire {
@@ -1516,8 +1673,15 @@ fn install_selection(
                     continue;
                 }
                 let rel_dst = format!("{rel_dir}/SKILL.md");
-                let status =
-                    wire_skill_file(target, &rel_dst, &skill_text, &mut wired_records, stderr);
+                let status = wire_skill_file(
+                    target,
+                    &rel_dst,
+                    harness,
+                    skill_id,
+                    &skill_text,
+                    &mut wired_records,
+                    stderr,
+                );
                 if !matches!(status, WireOutcome::Symlinked | WireOutcome::Blocked) {
                     wired_skills.push((harness.clone(), skill_id.to_string()));
                 }
@@ -1530,10 +1694,14 @@ fn install_selection(
         if !has_symlink_component(target, wired_rel) {
             let wired_payload = json!({
                 "version": 1,
-                "files": Value::Object(wired_records),
+                "skills": Value::Object(wired_records),
             });
             let rendered = format!("{}\n", pyjson::dumps(&wired_payload, Style::Indent2));
-            let _ = write_text_atomic(&target.join(wired_rel), &rendered);
+            if let Err(err) = write_repo_text_atomic(&target.join(wired_rel), &rendered) {
+                stderr.push(format!(
+                    "warning: could not record wired skills in .brigade/skills/wired.json: {err}"
+                ));
+            }
         }
     }
 
@@ -1553,6 +1721,13 @@ fn install_selection(
                 "warning: unable to wire project-scoped Cursor presence hooks; check .cursor/hooks.json ({err})"
             ));
         }
+    }
+
+    if !args.no_wire && selection.harnesses.iter().any(|h| h == "antigravity") {
+        stderr.push(
+            "warning: Antigravity presence hook installation and legacy .antigravity/ migration are not ported to the Rust CLI yet"
+                .to_string(),
+        );
     }
 
     if !args.no_gitignore {

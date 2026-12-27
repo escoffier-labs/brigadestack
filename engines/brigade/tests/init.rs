@@ -328,3 +328,212 @@ fn init_refuses_symlinked_brigade_dir() {
     assert_ne!(out.status.code(), Some(0));
     assert!(!outside.path().join("config.json").exists());
 }
+
+#[test]
+fn init_wired_json_uses_python_skills_schema_and_preserves_existing_records() {
+    let home = TempDir::new().unwrap();
+    let target = TempDir::new().unwrap();
+    let t = target.path().to_str().unwrap();
+
+    // Pre-populate a Python-written wired.json record and ensure Rust preserves it.
+    let wired_path = target.path().join(".brigade/skills/wired.json");
+    fs::create_dir_all(wired_path.parent().unwrap()).unwrap();
+    fs::write(
+        &wired_path,
+        serde_json::json!({
+            "version": 1,
+            "skills": {
+                ".claude/skills/existing-skill/SKILL.md": {
+                    "harness": "claude",
+                    "skill_id": "existing-skill",
+                    "sha256": "deadbeef",
+                    "brigade_version": "0.9.0",
+                    "template_sha256": "deadbeef"
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let out = run_brigade(
+        home.path(),
+        &[
+            "init",
+            "--target",
+            t,
+            "--depth",
+            "repo",
+            "--harnesses",
+            "codex",
+            "--no-care",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(0), "stderr={}", stderr(&out));
+
+    let wired: Value = serde_json::from_str(&fs::read_to_string(&wired_path).unwrap()).unwrap();
+    assert!(
+        wired.get("files").is_none(),
+        "wired.json must not use legacy 'files' key"
+    );
+    let skills = wired["skills"].as_object().expect("wired.json skills map");
+    assert!(
+        skills.contains_key(".claude/skills/existing-skill/SKILL.md"),
+        "re-init must preserve existing Python wired.json records"
+    );
+    let codex_entry = skills
+        .iter()
+        .find(|(k, _)| k.starts_with(".codex/skills/") && k.ends_with("/SKILL.md"))
+        .map(|(_, v)| v)
+        .expect("at least one codex skill wired");
+    assert_eq!(codex_entry["harness"], "codex");
+    assert!(
+        codex_entry["skill_id"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty())
+    );
+    assert!(
+        codex_entry["sha256"]
+            .as_str()
+            .is_some_and(|s| s.len() == 64)
+    );
+    assert!(
+        codex_entry["template_sha256"]
+            .as_str()
+            .is_some_and(|s| s.len() == 64)
+    );
+    assert!(
+        codex_entry["brigade_version"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty())
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn init_tracked_repo_files_use_0644_and_refuse_symlinked_gitignore_or_exclude() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let home = TempDir::new().unwrap();
+    let target = TempDir::new().unwrap();
+    let t = target.path().to_str().unwrap();
+
+    let out = run_brigade(
+        home.path(),
+        &[
+            "init",
+            "--target",
+            t,
+            "--depth",
+            "repo",
+            "--harnesses",
+            "codex",
+            "--no-care",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(0), "stderr={}", stderr(&out));
+
+    for rel in [".gitignore", ".brigade/config.json"] {
+        let mode = fs::metadata(target.path().join(rel))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o644, "expected 0644 on {rel}, got {mode:o}");
+    }
+
+    // Symlinked .gitignore must be refused.
+    let target_sym = TempDir::new().unwrap();
+    let outside = TempDir::new().unwrap();
+    let outside_file = outside.path().join("outside-gitignore");
+    fs::write(&outside_file, "original\n").unwrap();
+    symlink(&outside_file, target_sym.path().join(".gitignore")).unwrap();
+    let sym_out = run_brigade(
+        home.path(),
+        &[
+            "init",
+            "--target",
+            target_sym.path().to_str().unwrap(),
+            "--depth",
+            "repo",
+            "--harnesses",
+            "none",
+            "--no-care",
+        ],
+    );
+    assert_ne!(sym_out.status.code(), Some(0));
+    assert_eq!(fs::read_to_string(&outside_file).unwrap(), "original\n");
+
+    // Symlinked .git/info/exclude must be refused under --git-exclude.
+    let target_ex = TempDir::new().unwrap();
+    fs::create_dir_all(target_ex.path().join(".git/info")).unwrap();
+    let outside_ex = outside.path().join("outside-exclude");
+    fs::write(&outside_ex, "original-ex\n").unwrap();
+    symlink(&outside_ex, target_ex.path().join(".git/info/exclude")).unwrap();
+    let ex_out = run_brigade(
+        home.path(),
+        &[
+            "init",
+            "--target",
+            target_ex.path().to_str().unwrap(),
+            "--depth",
+            "repo",
+            "--harnesses",
+            "none",
+            "--git-exclude",
+            "--no-care",
+        ],
+    );
+    assert_ne!(ex_out.status.code(), Some(0));
+    assert_eq!(fs::read_to_string(&outside_ex).unwrap(), "original-ex\n");
+}
+
+#[test]
+fn init_profile_no_wire_no_gitignore_git_exclude_and_antigravity_warning() {
+    let home = TempDir::new().unwrap();
+
+    // --profile repo-claude + --no-gitignore + --no-wire
+    let t1 = TempDir::new().unwrap();
+    let out1 = run_brigade(
+        home.path(),
+        &[
+            "init",
+            "--target",
+            t1.path().to_str().unwrap(),
+            "--profile",
+            "repo-claude",
+            "--no-gitignore",
+            "--no-wire",
+            "--no-care",
+        ],
+    );
+    assert_eq!(out1.status.code(), Some(0), "stderr={}", stderr(&out1));
+    assert!(!t1.path().join(".gitignore").exists());
+    assert!(!t1.path().join(".brigade/skills/wired.json").exists());
+
+    // --git-exclude writes .git/info/exclude instead of .gitignore
+    let t2 = TempDir::new().unwrap();
+    fs::create_dir_all(t2.path().join(".git/info")).unwrap();
+    let out2 = run_brigade(
+        home.path(),
+        &[
+            "init",
+            "--target",
+            t2.path().to_str().unwrap(),
+            "--depth",
+            "repo",
+            "--harnesses",
+            "antigravity",
+            "--git-exclude",
+            "--no-care",
+        ],
+    );
+    assert_eq!(out2.status.code(), Some(0), "stderr={}", stderr(&out2));
+    assert!(!t2.path().join(".gitignore").exists());
+    assert!(t2.path().join(".git/info/exclude").is_file());
+    assert!(
+        stderr(&out2).contains("Antigravity presence hook"),
+        "expected Antigravity warning, got stderr={}",
+        stderr(&out2)
+    );
+}
