@@ -16,9 +16,11 @@ Verbs: `init`, `doctor`, `status`, `version`, `operator`, `receipts`,
 
 | Verb | Implemented in Rust | Still NotPorted (exit 3) |
 |---|---|---|
+| `init` | Materialize a selection into a target directory (`--target`/`-t`, `--force`, `--allow-home`, `--no-gitignore`, `--no-wire`, `--git-exclude`, `--dry-run`, `--no-care`, `--json`, `--profile`, `--depth`, `--harnesses`, `--owner`, `--include`, `--full`, `--off`/`--yolo`, `--strict`/`--engineer`, `--observe`) | Care schedule installation reports a fail-open warning (init still exits 0) until care scheduler install is ported |
 | `version` | `version`, `--version`, `-V` | — |
 | `doctor` | Read-only target checks (`--target`/`-t`, `--full`, `--json`, `--harness generic`); see [Doctor checks](#doctor-checks) | `--cwd`, `--operator`, `--agent`, `--harness openclaw\|hermes\|codex` |
 | `status` | Read-only workspace and station health summary (`--target`/`-t`, `--json`) | — |
+| `operator` | `guide`, `status`, `doctor`, `verify-harness`, `checkup` (`--surface`, `--preset`, `--list-surfaces`), `adopt` (`plan`, `capture`), `surfaces` (`capture`, `list`, `doctor`, `review`, `reviews`), `migration` (`status`, `doctor`) | `sync-tools`, `sync-mcp`, `quickstart`, `adopt import-issues`, `surfaces import-issues`, `migration import-issues`, `migration consolidate` |
 | `receipts` | `verify` (`--target`/`-t`, `--json`), `export evidence` (`--target`/`-t`, `--out`, `--limit`, `--new-only`, `--import`, `--json`) | `receipts verify --commit`, `receipts verify --strict-approvals`, `receipts export evidence --fleet`, and other `receipts` subcommands (`list`, `show`, `tail`, `prune`, `sign`, ...) |
 | `work` | `start` (`[TITLE...]`, `--target`/`-t`, `--force`), `note` (`TEXT...`, `--target`/`-t`), `end` (`--target`/`-t`, `--note`, `--handoff`, `--handoff-inbox`), `show` (`SESSION`, `--target`/`-t`), `list` (`--target`/`-t`, `--limit`), `latest` (`--target`/`-t`), `recap` (`--target`/`-t`, `--limit`, `--since`), `tasks`, `task add` (text, `--from-next`, `--type`, `--priority`, `--acceptance`, `--template`, `--deps`, `--symbol`, `--file`, `--seat-class`, `--spend-by`, `--graph`, `--dry-run`, `--json`), `task done` (`--force`, `--json`), `task edge remove` (`--id`, `--type`, `--source`, `--edge-target`, `--json`), `ready` (without `--campaign`/`--parallel-safe`), `next`, `claim`, `release`, `reassign`, `brief`, `mode` (`show`, `set`), `rails` (`show`, `on`, `off`, `check`), `status`, `resume`, `hooks` (`install`, `update`, `status`, `uninstall`), `hook-run` / `brigade-hook` (all 9 managed Claude hook events: `SessionStart`, `PostModelSwitch`, `UserPromptSubmit`, `PreToolUse`, `PostToolUse`, `PostToolUseFailure`, `PreCompact`, `Stop`, `SessionEnd`), `verify required`, `verify plan` (`--target`/`-t`, `--command`, `--manifest`, `--file`, `--json`), `verify run` (direct `--command` / `--argv-json`, `--manifest`, `--code-graph-timeout`, `--capture`, `--capture-kind`, `capture_before_retry`, reuse, identity/patch, `summary.md`, `digests`/signing, prune/archive), `verify runs`, `verify show`, `verify ci`, `verify push-check`, `verify push-gate` (`run`, `install`, `status`, `uninstall`, `report`, `prune`), `closeout` (`[SESSION_ID|latest]`, `--target`/`-t`, `--json`) | `work task add --from-issue`, `work task plan`, other `work task` / `work task edge` subcommands, other `work` subcommands (`doctor`, `run`, `loop`, ...), and unported flags |
 | `outcome` | `list`, `status`, `doctor` (receipt digests, completed ledger integrity, status projection drift), `capture` (`ARTIFACT_ID`, `--kind`, `--task-id`, `--run-id`, `--run-receipt`, `--target`/`-t`, `--json`), `score` (`[ARTIFACT_ID]`, `--target`/`-t`, `--json`) | `outcome capture auto` and remaining `outcome` subcommands (`record`, `reconcile`, `repair`, ...) |
@@ -31,7 +33,7 @@ Verbs: `init`, `doctor`, `status`, `version`, `operator`, `receipts`,
 | `evidence` | Passthrough to `brigade-evidence` (`init`, `import`, `status`, `search`, `show`, `explain`, `stats`, `sql`, `mcp`, `doctor`, `trust`, `version`, `crawl`) and `brigade-evidence-gitlog` (`gitlog`) | `evidence crawl plan`, `evidence controls`, `evidence export plan`, `evidence memory audit`, and other Python-only `evidence` subcommands |
 | `guard` | In-process `brigade-guard` (PCRE2 JIT) `scan` and `check` alias (file, markdown directory, or stdin; `--policy`, `--json`, `--scan-frontmatter`, `--skip-code-blocks`, `--no-allow-comments`) | `guard scan --opf`/`--baseline`; `redact`, `diff`, `audit`, `baseline`, `allow`, `git`, `commits`, `publish-check`, `pr`, `pr-prepare`, `n8n-advisory`, `n8n-validate` |
 | `completions` | Static `bash`, `zsh`, and `fish` completion scripts generated from the clap command tree | — |
-| All other verbs | — | `init`, `operator`, `ingest`, `security` |
+| All other verbs | — | `security` |
 
 ## Doctor checks
 
@@ -77,6 +79,20 @@ Python remains the working CLI; these gaps are why entry points are not
 switched yet. Unported verbs, subcommands, and flags exit 3 rather than falling
 back silently.
 
+- `init` materializes bundled templates, `.brigade/config.json`, `.gitignore` /
+  `.git/info/exclude` managed blocks, workspace reflection policy seeds,
+  never-overwrite wired skills, and Claude/Cursor project hooks while enforcing
+  `$HOME` refusal without `--allow-home`, template-root path confinement, and
+  symlink refusal. Care schedule installation is fail-open and reports a
+  non-fatal warning when `--no-care` and `--dry-run` are not set.
+- `operator` ports `guide`, `status`, `doctor`, `verify-harness`, `checkup`,
+  `adopt` (`plan`, `capture`), `surfaces` (`capture`, `list`, `doctor`,
+  `review`, `reviews`), and `migration` (`status`, `doctor`) with strictly
+  redacted external surface counts and fingerprints (omitting raw scheduler
+  lines, job/process names, command paths, env values, and host details).
+  `sync-tools`, `sync-mcp`, `quickstart`, `adopt import-issues`,
+  `surfaces import-issues`, `migration import-issues`, and
+  `migration consolidate` preserve exact clap flags and exit 3 (`NotPorted`).
 - `code` and `evidence` are thin process-boundary passthrough facades over
   `brigade-code-graph`, `brigade-evidence`, and `brigade-evidence-gitlog`.
   Binary resolution checks the explicit environment override first
