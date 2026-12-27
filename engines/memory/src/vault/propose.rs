@@ -63,10 +63,13 @@ pub fn propose_payload(
 
     let slug = proposal_slug(cleaned_title)?;
     let filename = format!("{slug}.md");
-    let relative_path = if root.path.is_empty() {
+    let normalized_root = vfs::relative_parts(&root.path)
+        .map(|parts| parts.join("/"))
+        .unwrap_or_else(|| root.path.trim_end_matches('/').to_string());
+    let relative_path = if normalized_root.is_empty() {
         filename.clone()
     } else {
-        format!("{}/{filename}", root.path.trim_end_matches('/'))
+        format!("{normalized_root}/{filename}")
     };
     if path_has_projection_folder(&relative_path) {
         return Err(Error::Invalid(
@@ -375,7 +378,7 @@ fn deliver_proposal(
                 staged_bytes: Some(delivered.clone()),
                 mode: Some(0o644),
                 propagate_error: true,
-                containment_root: Some(config.vault.clone()),
+                containment_root: Some(inbox_dir.to_path_buf()),
             }],
             target,
         )

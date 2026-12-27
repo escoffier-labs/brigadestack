@@ -401,3 +401,49 @@ fn cli_project_vault_end_to_end_and_validation() {
     );
     assert_eq!(bad.status.code(), Some(2));
 }
+
+#[test]
+fn cli_vault_show_redacts_secret_after_multibyte_utf8_prefix() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    let target = tmp.path().join("target");
+    let vault = tmp.path().join("vault");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&target).unwrap();
+    fs::create_dir_all(vault.join("Notes")).unwrap();
+
+    // Runtime-constructed fake GitHub token preceded by multi-byte UTF-8 characters.
+    let fake_gh_token = format!("{}{}9876", "ghp_", "abcdef1234567890".repeat(2));
+    let prefix = "Café 日本語 — secret follows: ";
+    write_file(
+        &vault.join("Notes/utf8-secret.md"),
+        &format!("# UTF-8 Secret\n\n{prefix}{fake_gh_token} end.\n"),
+    );
+    write_vault_toml(&target, &vault, &[("notes", "Notes", false)]);
+
+    let idx = run_cli(
+        &home,
+        &["memory", "vault-index", "-t", target.to_str().unwrap()],
+        None,
+    );
+    assert_eq!(idx.status.code(), Some(0));
+
+    let show = run_cli(
+        &home,
+        &[
+            "memory",
+            "vault-show",
+            "Notes/utf8-secret.md",
+            "-t",
+            target.to_str().unwrap(),
+            "--json",
+        ],
+        None,
+    );
+    assert_eq!(show.status.code(), Some(0));
+    let payload: Value = serde_json::from_slice(&show.stdout).unwrap();
+    let body = payload["body"].as_str().unwrap();
+    assert!(!body.contains(&fake_gh_token), "token leaked: {body}");
+    assert!(body.contains(prefix), "UTF-8 prefix corrupted: {body}");
+    assert!(body.contains(" end."), "suffix corrupted: {body}");
+}

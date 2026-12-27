@@ -1207,20 +1207,26 @@ fn guard_redact_text(text: &str) -> String {
         return text.to_string();
     }
     spans.sort_by_key(|f| (f.start, std::cmp::Reverse(f.end)));
+    // `ScanFinding.start` / `end` are Unicode scalar (char) offsets, not byte indices.
+    let char_to_byte: Vec<usize> = text
+        .char_indices()
+        .map(|(byte_idx, _)| byte_idx)
+        .chain(std::iter::once(text.len()))
+        .collect();
+    let char_len = char_to_byte.len() - 1;
     let mut out = String::with_capacity(text.len());
-    let mut cursor = 0usize;
+    let mut cursor_char = 0usize;
     for finding in spans {
-        if finding.start < cursor || finding.end > text.len() {
+        if finding.start < cursor_char || finding.end > char_len {
             continue;
         }
-        if !text.is_char_boundary(finding.start) || !text.is_char_boundary(finding.end) {
-            continue;
-        }
-        out.push_str(&text[cursor..finding.start]);
+        let byte_cursor = char_to_byte[cursor_char];
+        let byte_start = char_to_byte[finding.start];
+        out.push_str(&text[byte_cursor..byte_start]);
         out.push_str(&finding.replacement);
-        cursor = finding.end;
+        cursor_char = finding.end;
     }
-    out.push_str(&text[cursor..]);
+    out.push_str(&text[char_to_byte[cursor_char]..]);
     out
 }
 

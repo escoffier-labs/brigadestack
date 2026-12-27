@@ -1,6 +1,6 @@
 //! Integration tests for `brigade_memory::vault` (M5b vault slice).
 
-use brigade_memory::vault::{config, project, propose, read, redact};
+use brigade_memory::vault::{config, fs as vfs, project, propose, read, redact};
 use serde_json::Value;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -530,5 +530,186 @@ fn vault_propose_enforces_body_bound_and_rejects_symlink_staging() {
         .unwrap_err()
         .to_string();
         assert!(err.contains("staging directory"), "{err}");
+    }
+}
+
+#[test]
+fn vault_fingerprint_matches_python_compact_json_and_raw_root_path() {
+    let (_tmp, target, vault) = setup_workspace_and_vault();
+    write_vault_toml(
+        &target,
+        &vault,
+        &[("notes", "./Notes", false), ("inbox", "Inbox", true)],
+    );
+    let cfg = config::load_config(&target).unwrap().unwrap();
+    // Exact Python memory_vault.py:1080-1085 format:
+    // json.dumps({"roots": [...], "vault": str(config.vault)}, sort_keys=True, separators=(",", ":"))
+    let expected_json = format!(
+        r#"{{"roots":[{{"optional":true,"path":"Inbox","scope":"inbox"}},{{"optional":false,"path":"./Notes","scope":"notes"}}],"vault":"{}"}}"#,
+        cfg.vault.to_string_lossy()
+    );
+    let expected_hash = vfs::sha256_hex(expected_json.as_bytes());
+    assert_eq!(config::vault_fingerprint(&cfg), expected_hash);
+}
+
+#[test]
+fn kernel_refuses_leaf_symlink_and_preserves_original_mode_on_rollback() {
+    use brigade_memory::vault::kernel::{self, MutationKind, MutationSpec};
+
+    let tmp = TempDir::new().unwrap();
+    let target = tmp.path().join("target");
+    fs::create_dir_all(&target).unwrap();
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+
+        // 1. Leaf symlink pointing to an existing outside file must be refused by build_plan.
+        let outside = tmp.path().join("outside-secret.txt");
+        write_file(&outside, "do not touch\n");
+        let leaf_link = target.join("linked.md");
+        symlink(&outside, &leaf_link).unwrap();
+        let outside_digest = kernel::content_digest(Some(b"do not touch\n"));
+
+        for kind in [MutationKind::Replace, MutationKind::Remove] {
+            let err = kernel::build_plan(
+                "op-leaf-symlink".to_string(),
+                "test".to_string(),
+                "src".to_string(),
+                vec![MutationSpec {
+                    destination: leaf_link.clone(),
+                    display_path: "linked.md".to_string(),
+                    mutation: kind,
+                    expected_before: outside_digest.clone(),
+                    desired_after: if kind == MutationKind::Remove {
+                        kernel::ABSENT.to_string()
+                    } else {
+                        kernel::content_digest(Some(b"mutated\n"))
+                    },
+                    staged_bytes: if kind == MutationKind::Remove {
+                        None
+                    } else {
+                        Some(b"mutated\n".to_vec())
+                    },
+                    mode: Some(0o644),
+                    propagate_error: false,
+                    containment_root: None,
+                }],
+                &target,
+            )
+            .unwrap_err()
+            .diagnostic;
+            assert!(
+                err.contains("symlink"),
+                "expected symlink refusal for {kind:?}, got: {err}"
+            );
+        }
+        assert_eq!(fs::read_to_string(&outside).unwrap(), "do not touch\n");
+
+        // 2. Rollback preserves original 0o600 mode (not replacement spec.mode 0o644) and writes before/0.meta.json.
+        let a_path = target.join("a-private.md");
+        write_file(&a_path, "original private\n");
+        vfs::set_mode(&a_path, 0o600).unwrap();
+
+        let ro_dir = target.join("z-ro");
+        fs::create_dir_all(&ro_dir).unwrap();
+        let ro_file = ro_dir.join("target.md");
+        write_file(&ro_file, "before ro\n");
+        let plan_ro = kernel::build_plan(
+            "op-rollback-mode-ro".to_string(),
+            "test".to_string(),
+            "src".to_string(),
+            vec![
+                MutationSpec {
+                    destination: a_path.clone(),
+                    display_path: "a-private.md".to_string(),
+                    mutation: MutationKind::Replace,
+                    expected_before: kernel::content_digest(Some(b"original private\n")),
+                    desired_after: kernel::content_digest(Some(b"updated\n")),
+                    staged_bytes: Some(b"updated\n".to_vec()),
+                    mode: Some(0o644),
+                    propagate_error: false,
+                    containment_root: None,
+                },
+                MutationSpec {
+                    destination: ro_file.clone(),
+                    display_path: "z-ro/target.md".to_string(),
+                    mutation: MutationKind::Replace,
+                    expected_before: kernel::content_digest(Some(b"before ro\n")),
+                    desired_after: kernel::content_digest(Some(b"after ro\n")),
+                    staged_bytes: Some(b"after ro\n".to_vec()),
+                    mode: Some(0o644),
+                    propagate_error: false,
+                    containment_root: None,
+                },
+            ],
+            &target,
+        )
+        .unwrap();
+        vfs::set_mode(&ro_dir, 0o500).unwrap();
+        let receipt = kernel::execute(&plan_ro, &target).unwrap();
+        vfs::set_mode(&ro_dir, 0o700).unwrap();
+
+        assert_eq!(receipt.terminal_state, "restored");
+        assert_eq!(fs::read_to_string(&a_path).unwrap(), "original private\n");
+        assert_eq!(vfs::file_mode(&a_path).unwrap() & 0o777, 0o600);
+        assert!(
+            target
+                .join(".brigade/projection/operations/op-rollback-mode-ro/before/0.meta.json")
+                .is_file()
+        );
+    }
+}
+
+#[test]
+fn vault_propose_refuses_symlinked_inbox_and_symlink_destination() {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+
+        let (tmp, target, vault) = setup_workspace_and_vault();
+        let outside_dir = tmp.path().join("outside-inbox");
+        fs::create_dir_all(&outside_dir).unwrap();
+
+        // Symlinked inbox directory refused.
+        symlink(&outside_dir, vault.join("Inbox")).unwrap();
+        write_vault_toml(&target, &vault, &[("inbox", "Inbox", false)]);
+        let err = propose::propose_payload(
+            &target,
+            "Symlink Inbox",
+            "inbox",
+            "body",
+            false,
+            &redact::default_redact,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("symlink") || err.contains("escapes") || err.contains("cannot be opened"),
+            "{err}"
+        );
+
+        // Real inbox directory with an existing symlink destination refused without touching target.
+        fs::remove_file(vault.join("Inbox")).unwrap();
+        fs::create_dir_all(vault.join("Inbox")).unwrap();
+        let outside_file = tmp.path().join("outside-note.md");
+        write_file(&outside_file, "untouched\n");
+        symlink(&outside_file, vault.join("Inbox/link-note.md")).unwrap();
+
+        let err2 = propose::propose_payload(
+            &target,
+            "Link Note",
+            "inbox",
+            "new body",
+            false,
+            &redact::default_redact,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err2.contains("existing") || err2.contains("symlink"),
+            "{err2}"
+        );
+        assert_eq!(fs::read_to_string(&outside_file).unwrap(), "untouched\n");
     }
 }

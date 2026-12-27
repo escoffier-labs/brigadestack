@@ -11,7 +11,7 @@ use regex::Regex;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
@@ -230,6 +230,7 @@ pub fn build_plan(
 pub fn execute(plan: &Plan, target: &Path) -> Result<Receipt, ProjectionError> {
     let target_resolved = fsio::resolve(&fsio::expand_user(target));
     for spec in &plan.mutations {
+        reject_parent_symlink(&spec.destination)?;
         if live_digest(&spec.destination)? != spec.expected_before {
             return Err(ProjectionError::new(
                 "destination drift between plan and prepare",
@@ -340,12 +341,12 @@ fn prepare_and_commit(
 }
 
 fn apply_one(spec: &MutationSpec) -> Result<(), ProjectionError> {
+    reject_parent_symlink(&spec.destination)?;
+    reject_symlink_and_type(&spec.destination, spec.mutation)?;
     let live = live_digest(&spec.destination)?;
     if live != spec.expected_before {
         return Err(ProjectionError::new("destination drift before commit"));
     }
-    reject_parent_symlink(&spec.destination)?;
-    reject_symlink_and_type(&spec.destination, spec.mutation)?;
     if let Some(ref root) = spec.containment_root {
         if !vfs::is_within(&spec.destination, root) {
             return Err(ProjectionError::new(
@@ -423,18 +424,27 @@ fn restore_after_failure(
 }
 
 fn restore_one(before_dir: &Path, index: usize, spec: &MutationSpec) -> io::Result<()> {
+    reject_parent_symlink(&spec.destination).map_err(|e| io::Error::other(e.diagnostic))?;
     let before_path = before_dir.join(format!("{index}.bin"));
-    if spec.expected_before == ABSENT {
+    let absent_path = before_dir.join(format!("{index}.absent"));
+    if absent_path.exists() || spec.expected_before == ABSENT {
         if spec.destination.exists() && !fsio::is_symlink(&spec.destination) {
             fs::remove_file(&spec.destination)?;
         }
         return Ok(());
     }
     let data = fs::read(&before_path)?;
+    let meta_path = before_dir.join(format!("{index}.meta.json"));
+    let saved_mode = fs::read_to_string(&meta_path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .and_then(|v| v.get("mode").and_then(Value::as_u64))
+        .map(|m| m as u32)
+        .or(spec.mode);
     if let Some(parent) = spec.destination.parent() {
-        fs::create_dir_all(parent)?;
+        create_dirs_nofollow(parent).map_err(|e| io::Error::other(e.diagnostic))?;
     }
-    write_bytes_atomic(&spec.destination, &data, spec.mode)
+    write_bytes_atomic(&spec.destination, &data, saved_mode)
 }
 
 fn capture_before(
@@ -442,15 +452,49 @@ fn capture_before(
     index: usize,
     spec: &MutationSpec,
 ) -> Result<(), ProjectionError> {
+    reject_parent_symlink(&spec.destination)?;
+    let meta_path = before_dir.join(format!("{index}.meta.json"));
     if spec.expected_before == ABSENT {
+        if live_digest(&spec.destination)? != ABSENT {
+            return Err(ProjectionError::new(
+                "destination appeared during capture_before",
+            ));
+        }
+        let absent_path = before_dir.join(format!("{index}.absent"));
+        fs::write(&absent_path, b"")
+            .map_err(|e| ProjectionError::new(format!("write before absent marker failed: {e}")))?;
+        let _ = vfs::set_mode(&absent_path, 0o600);
+        let meta = pyjson::dumps(
+            &json!({"absent": true, "mode": Value::Null}),
+            Style::Indent2,
+        );
+        fs::write(&meta_path, format!("{meta}\n"))
+            .map_err(|e| ProjectionError::new(format!("write before meta failed: {e}")))?;
+        let _ = vfs::set_mode(&meta_path, 0o600);
         return Ok(());
     }
-    let data = fs::read(&spec.destination)
+    let mut file = vfs::open_file_nofollow(&spec.destination)
         .map_err(|e| ProjectionError::new(format!("capture before failed: {e}")))?;
+    let saved_mode = vfs::open_file_mode(&file);
+    let mut data = Vec::new();
+    file.read_to_end(&mut data)
+        .map_err(|e| ProjectionError::new(format!("capture before read failed: {e}")))?;
+    if content_digest(Some(&data)) != spec.expected_before {
+        return Err(ProjectionError::new(
+            "destination drift during capture_before",
+        ));
+    }
     let path = before_dir.join(format!("{index}.bin"));
     fs::write(&path, data)
         .map_err(|e| ProjectionError::new(format!("write before image failed: {e}")))?;
     let _ = vfs::set_mode(&path, 0o600);
+    let meta = pyjson::dumps(
+        &json!({"absent": false, "mode": saved_mode}),
+        Style::Indent2,
+    );
+    fs::write(&meta_path, format!("{meta}\n"))
+        .map_err(|e| ProjectionError::new(format!("write before meta failed: {e}")))?;
+    let _ = vfs::set_mode(&meta_path, 0o600);
     Ok(())
 }
 
@@ -682,8 +726,11 @@ fn live_digest(path: &Path) -> Result<String, ProjectionError> {
             if meta.file_type().is_symlink() || !meta.is_file() {
                 return Err(ProjectionError::new("unsafe symlink destination"));
             }
-            let data =
-                fs::read(path).map_err(|e| ProjectionError::new(format!("read failed: {e}")))?;
+            let mut file = vfs::open_file_nofollow(path)
+                .map_err(|e| ProjectionError::new(format!("read failed: {e}")))?;
+            let mut data = Vec::new();
+            file.read_to_end(&mut data)
+                .map_err(|e| ProjectionError::new(format!("read failed: {e}")))?;
             Ok(content_digest(Some(&data)))
         }
     }
@@ -743,8 +790,15 @@ fn write_bytes_atomic(path: &Path, data: &[u8], mode: Option<u32>) -> io::Result
     Ok(())
 }
 
+/// Resolve only `path.parent()` and re-attach `path.file_name()`, keeping any
+/// leaf symlink unresolved so `reject_symlink_and_type` always catches it.
 fn physical_path(path: &Path) -> PathBuf {
-    fsio::resolve(path)
+    match (path.parent(), path.file_name()) {
+        (Some(parent), Some(name)) if !parent.as_os_str().is_empty() => {
+            fsio::resolve(parent).join(name)
+        }
+        _ => fsio::resolve(path),
+    }
 }
 
 fn posix_path(path: &Path) -> String {
@@ -756,5 +810,14 @@ fn is_parent_child(a: &Path, b: &Path) -> bool {
 }
 
 fn redact_kernel_text(text: &str) -> String {
-    HOME_TOKEN_RE.replace_all(text, "[redacted]").into_owned()
+    let mut out = HOME_TOKEN_RE.replace_all(text, "[redacted]").into_owned();
+    if let Some(home_os) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
+        let home = fsio::resolve(Path::new(&home_os))
+            .to_string_lossy()
+            .into_owned();
+        if !home.is_empty() && home != "/" {
+            out = out.replace(&home, "~");
+        }
+    }
+    out
 }

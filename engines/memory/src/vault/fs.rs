@@ -254,13 +254,13 @@ pub fn iter_contained_markdown(
         .map(|parts| parts.join("/"))
         .unwrap_or_default();
     let mut found: Vec<(String, Vec<u8>, f64)> = Vec::new();
-    let mut stack: Vec<(PathBuf, String)> = vec![(root_dir, normalized_root_rel)];
+    let mut stack: Vec<(PathBuf, String)> = vec![(root_dir.clone(), normalized_root_rel)];
 
     while let Some((current_dir, current_rel)) = stack.pop() {
         let Ok(dir_handle) = open_dir_nofollow(&current_dir) else {
             continue;
         };
-        if verify_open_file_within(&dir_handle, &current_dir, vault).is_err() {
+        if verify_open_file_within(&dir_handle, &current_dir, &root_dir).is_err() {
             continue;
         }
         let Ok(entries) = fs::read_dir(&current_dir) else {
@@ -288,7 +288,7 @@ pub fn iter_contained_markdown(
             };
             if ft.is_dir() {
                 if let Ok(sub_handle) = open_dir_nofollow(&child_path) {
-                    if verify_open_file_within(&sub_handle, &child_path, vault).is_ok() {
+                    if verify_open_file_within(&sub_handle, &child_path, &root_dir).is_ok() {
                         stack.push((child_path, child_rel));
                     }
                 }
@@ -300,7 +300,7 @@ pub fn iter_contained_markdown(
             let Ok(mut file) = open_file_nofollow(&child_path) else {
                 continue;
             };
-            if verify_open_file_within(&file, &child_path, vault).is_err() {
+            if verify_open_file_within(&file, &child_path, &root_dir).is_err() {
                 continue;
             }
             let mut data = Vec::new();

@@ -130,9 +130,6 @@ pub fn load_config(target: &Path) -> Result<Option<VaultConfig>> {
             }
         };
         validate_root_path(&rel, &format!("{label}.path"))?;
-        let normalized = vfs::relative_parts(&rel)
-            .map(|parts| parts.join("/"))
-            .ok_or_else(|| Error::Invalid(format!("{label}.path must be a relative vault path")))?;
         let optional = match root_table.get("optional") {
             None => false,
             Some(toml::Value::Boolean(b)) => *b,
@@ -144,7 +141,7 @@ pub fn load_config(target: &Path) -> Result<Option<VaultConfig>> {
         };
         roots.push(VaultRoot {
             scope,
-            path: normalized,
+            path: rel,
             optional,
         });
     }
@@ -217,7 +214,7 @@ pub fn vault_fingerprint(config: &VaultConfig) -> String {
             "roots": roots,
             "vault": config.vault.to_string_lossy().as_ref(),
         }),
-        Style::Default,
+        Style::Compact,
     );
     vfs::sha256_hex(payload.as_bytes())
 }
