@@ -5,7 +5,6 @@
 //! to counts, statuses, and SHA-256 fingerprints.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -69,11 +68,17 @@ fn write_json_confined(target: &Path, rel: &Path, value: &Value) -> Result<PathB
     Ok(path)
 }
 
-fn read_json_object(path: &Path) -> Option<Map<String, Value>> {
-    if !path.is_file() || is_symlink(path) {
+const PROBE_TIMEOUT_SECS: u64 = 8;
+
+fn read_json_object_under(target: &Path, rel: &Path) -> Option<Map<String, Value>> {
+    if has_symlink_under(target, rel) {
         return None;
     }
-    let raw = fs::read_to_string(path).ok()?;
+    let path = target.join(rel);
+    if !path.is_file() || is_symlink(&path) {
+        return None;
+    }
+    let raw = fs::read_to_string(&path).ok()?;
     match serde_json::from_str(&raw).ok()? {
         Value::Object(map) => Some(map),
         _ => None,
@@ -87,16 +92,6 @@ struct CmdResult {
 }
 
 fn run_read_only_command(argv: &[&str]) -> CmdResult {
-    if env::var("BRIGADE_OPERATOR_DISABLE_SURFACE_PROBES")
-        .ok()
-        .is_some_and(|v| matches!(v.as_str(), "1" | "true" | "yes"))
-    {
-        return CmdResult {
-            ok: false,
-            stdout: String::new(),
-            error: Some("surface probes disabled".to_string()),
-        };
-    }
     let Some((program, args)) = argv.split_first() else {
         return CmdResult {
             ok: false,
@@ -104,31 +99,73 @@ fn run_read_only_command(argv: &[&str]) -> CmdResult {
             error: Some("empty command".to_string()),
         };
     };
-    match Command::new(program)
+    let mut child = match Command::new(program)
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
+        .stderr(Stdio::null())
+        .spawn()
     {
-        Ok(out) if out.status.success() => CmdResult {
-            ok: true,
-            stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
-            error: None,
-        },
-        Ok(out) => CmdResult {
+        Ok(child) => child,
+        Err(_) => {
+            return CmdResult {
+                ok: false,
+                stdout: String::new(),
+                error: Some("command not found".to_string()),
+            };
+        }
+    };
+    let stdout_pipe = child.stdout.take();
+    let reader = std::thread::spawn(move || {
+        use std::io::Read;
+        let mut buf = Vec::new();
+        if let Some(mut pipe) = stdout_pipe {
+            let _ = pipe.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(PROBE_TIMEOUT_SECS);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+        }
+    };
+    let Some(st) = status else {
+        return CmdResult {
             ok: false,
             stdout: String::new(),
-            error: Some(match out.status.code() {
-                Some(code) => format!("exited with status {code}"),
+            error: Some("command timed out".to_string()),
+        };
+    };
+    let stdout_bytes = reader.join().unwrap_or_default();
+    if st.success() {
+        CmdResult {
+            ok: true,
+            stdout: String::from_utf8_lossy(&stdout_bytes).into_owned(),
+            error: None,
+        }
+    } else {
+        CmdResult {
+            ok: false,
+            stdout: String::new(),
+            error: Some(match st.code() {
+                Some(code) => format!("exit {code}"),
                 None => "terminated by signal".to_string(),
             }),
-        },
-        Err(_) => CmdResult {
-            ok: false,
-            stdout: String::new(),
-            error: Some("command not found".to_string()),
-        },
+        }
     }
 }
 
@@ -790,24 +827,31 @@ fn surfaces_latest_path(target: &Path) -> PathBuf {
 }
 
 fn read_latest_surfaces_capture(target: &Path) -> Option<Map<String, Value>> {
-    read_json_object(&surfaces_latest_path(target))
+    read_json_object_under(target, Path::new(".brigade/operator/surfaces/latest.json"))
 }
 
 fn read_surface_review_state(target: &Path) -> BTreeMap<(String, String), Map<String, Value>> {
-    let reviews_dir = target.join(".brigade/operator/surfaces/reviews");
+    let reviews_rel = Path::new(".brigade/operator/surfaces/reviews");
     let mut state: BTreeMap<(String, String), Map<String, Value>> = BTreeMap::new();
+    if has_symlink_under(target, reviews_rel) {
+        return state;
+    }
+    let reviews_dir = target.join(reviews_rel);
     let Ok(entries) = fs::read_dir(&reviews_dir) else {
         return state;
     };
-    let mut paths: Vec<PathBuf> = entries
+    let mut file_names: Vec<String> = entries
         .filter_map(Result::ok)
-        .map(|e| e.path())
-        .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("json"))
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            name.ends_with(".json").then_some(name)
+        })
         .collect();
-    paths.sort();
+    file_names.sort();
 
-    for path in paths {
-        let Some(review) = read_json_object(&path) else {
+    for name in file_names {
+        let rel = reviews_rel.join(&name);
+        let Some(review) = read_json_object_under(target, &rel) else {
             continue;
         };
         let reviewed_at = review
@@ -860,7 +904,10 @@ fn read_surface_review_state(target: &Path) -> BTreeMap<(String, String), Map<St
             item.insert("reason".to_string(), json!(reason));
             item.insert("reviewed_at".to_string(), json!(reviewed_at));
             item.insert("review_fingerprint".to_string(), json!(review_fp));
-            item.insert("review_path".to_string(), json!(path.to_string_lossy()));
+            item.insert(
+                "review_path".to_string(),
+                json!(target.join(&rel).to_string_lossy()),
+            );
             item.insert(
                 "reviewed_source_fingerprint".to_string(),
                 rec_obj
@@ -1319,6 +1366,45 @@ pub(crate) fn run_surfaces_doctor(
     }
 }
 
+fn contains_secret_assignment(lower: &str) -> bool {
+    let secret_keys = [
+        "api_key",
+        "api-key",
+        "apikey",
+        "secret",
+        "token",
+        "password",
+        "passwd",
+        "pwd",
+        "passphrase",
+    ];
+    for (idx, ch) in lower.char_indices() {
+        if ch != ':' && ch != '=' {
+            continue;
+        }
+        let left = lower[..idx].trim_end();
+        let right = lower[idx + 1..].trim_start();
+        let right_token = right
+            .split(|c: char| c.is_whitespace() || c == ',' || c == ';')
+            .next()
+            .unwrap_or("");
+        if right_token.is_empty() {
+            continue;
+        }
+        let key_token = left
+            .rsplit(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'))
+            .next()
+            .unwrap_or("");
+        if secret_keys
+            .iter()
+            .any(|k| key_token == *k || key_token.ends_with(k))
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn validate_safe_review_reason(raw: &str) -> Result<String, String> {
     let value = raw.trim();
     if value.is_empty() {
@@ -1334,12 +1420,13 @@ fn validate_safe_review_reason(raw: &str) -> Result<String, String> {
         return Err("--reason must not include paths".to_string());
     }
     let lower = value.to_ascii_lowercase();
-    if lower.contains("password=")
-        || lower.contains("token=")
-        || lower.contains("secret=")
-        || lower.contains("api_key=")
+    if contains_secret_assignment(&lower)
         || lower.contains("sk-")
         || lower.contains("ghp_")
+        || lower.contains("gho_")
+        || lower.contains("github_pat_")
+        || lower.contains("xoxb-")
+        || lower.contains("xoxp-")
         || lower.contains("akia")
     {
         return Err("--reason must not include secret-looking values".to_string());
@@ -1630,12 +1717,16 @@ fn read_pending_operator_tasks(target: &Path) -> Value {
         "import:operator-surface-review",
         "import:operator-migration",
     ];
-    let tasks_path = target.join(".brigade/work/tasks.json");
-    let tasks: Vec<Value> = fs::read_to_string(&tasks_path)
-        .ok()
-        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
-        .and_then(|val| val.get("tasks").and_then(Value::as_array).cloned())
-        .unwrap_or_default();
+    let tasks_rel = Path::new(".brigade/work/tasks.json");
+    let tasks: Vec<Value> = if has_symlink_under(target, tasks_rel) {
+        Vec::new()
+    } else {
+        fs::read_to_string(target.join(tasks_rel))
+            .ok()
+            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+            .and_then(|val| val.get("tasks").and_then(Value::as_array).cloned())
+            .unwrap_or_default()
+    };
 
     let mut pending_count = 0usize;
     let mut by_source: BTreeMap<String, usize> = BTreeMap::new();
