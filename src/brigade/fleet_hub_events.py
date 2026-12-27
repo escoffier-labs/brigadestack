@@ -36,6 +36,7 @@ from typing import Any
 from uuid import uuid4
 
 from .mcp_events import (
+    NEW_MESSAGE_ID_SQL,
     CallbackPolicy,
     canonical_arguments,
     parse_callback,
@@ -82,7 +83,7 @@ _SCHEMA = (
     """CREATE TABLE IF NOT EXISTS fleet_event_deliveries (
         seq INTEGER NOT NULL, subscription_id TEXT NOT NULL, state TEXT NOT NULL,
         attempts INTEGER NOT NULL DEFAULT 0, next_attempt REAL NOT NULL, attempted_at REAL,
-        PRIMARY KEY (seq, subscription_id))""",
+        message_id TEXT NOT NULL DEFAULT '', PRIMARY KEY (seq, subscription_id))""",
     "CREATE INDEX IF NOT EXISTS fleet_event_deliveries_due ON fleet_event_deliveries (state, next_attempt)",
     # One row per webhook request, so the hourly ceiling counts requests and retries cannot slip under it. Rows
     # are keyed by subscription id, not generation: re-creating a subscription does not reset its budget.
@@ -103,6 +104,9 @@ PRODUCER_COLUMN_DDL = "ALTER TABLE fleet_events ADD COLUMN producer TEXT NOT NUL
 # Each creation of a subscription row gets a fresh generation, so a delivery outcome can tell the subscription it
 # was sent for from a later one that reuses the same deterministic id. Rows from before the column read ''.
 GENERATION_COLUMN_DDL = "ALTER TABLE fleet_event_subscriptions ADD COLUMN generation TEXT NOT NULL DEFAULT ''"
+# Each delivery is signed with its own message id (MCP Events: webhook-id must not be derived from eventId). Rows
+# from before the column read '' and get an id from ensure_schema.
+MESSAGE_ID_COLUMN_DDL = "ALTER TABLE fleet_event_deliveries ADD COLUMN message_id TEXT NOT NULL DEFAULT ''"
 PRODUCER_INDEX_DDL = "CREATE INDEX IF NOT EXISTS fleet_events_producer ON fleet_events (name, producer, created_at)"
 
 _OBJECT_RE = re.compile(r"CREATE (TABLE|INDEX) IF NOT EXISTS (\w+)")
@@ -142,6 +146,9 @@ def ensure_schema(conn: sqlite3.Connection) -> None:
         conn.execute(PRODUCER_COLUMN_DDL)
     if "generation" not in {row[1] for row in conn.execute("PRAGMA table_info(fleet_event_subscriptions)")}:
         conn.execute(GENERATION_COLUMN_DDL)
+    if "message_id" not in {row[1] for row in conn.execute("PRAGMA table_info(fleet_event_deliveries)")}:
+        conn.execute(MESSAGE_ID_COLUMN_DDL)
+    conn.execute(f"UPDATE fleet_event_deliveries SET message_id={NEW_MESSAGE_ID_SQL} WHERE message_id=''")
     backfill_producer(conn)
     conn.execute(PRODUCER_INDEX_DDL)
 

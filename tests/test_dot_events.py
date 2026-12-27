@@ -297,6 +297,34 @@ class EventIntegrationChecks(EventFixture):
         asyncio.run(scenario())
 
     @requires_local_state
+    def test_each_subscription_gets_its_own_webhook_id(self):
+        async def scenario():
+            await self.subscribe()
+            await self.events.rpc(
+                OWNER,
+                "events/subscribe",
+                dict(
+                    name="fleet.inbox.message",
+                    arguments={},
+                    delivery={
+                        "mode": "webhook",
+                        "url": "https://connectors.api.openai.com/second",
+                        "secret": self.secret,
+                    },
+                ),
+            )
+            self.notify("agent", "urgent", priority="urgent")
+            await self.events.deliver(time.time())
+            self.assertEqual(len(self.deliveries), 2)
+            event_ids = {payload["eventId"] for payload, _headers in self.deliveries}
+            webhook_ids = {headers["webhook-id"] for _payload, headers in self.deliveries}
+            self.assertEqual(len(event_ids), 1)
+            self.assertEqual(len(webhook_ids), 2)
+            self.assertTrue(event_ids.isdisjoint(webhook_ids))
+
+        asyncio.run(scenario())
+
+    @requires_local_state
     def test_410_and_413_not_retried_transient_keeps_event_id(self):
         async def scenario():
             await self.subscribe()

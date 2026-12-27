@@ -13,7 +13,8 @@
    "subscription_id": "subscription"
   },
   "fleet_event_deliveries": {
-   "subscription_id": "subscription"
+   "subscription_id": "subscription",
+   "message_id": "delivery-message"
   },
   "fleet_event_subscriptions": {
    "id": "subscription",

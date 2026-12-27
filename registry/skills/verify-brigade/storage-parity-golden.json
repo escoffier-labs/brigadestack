@@ -2,7 +2,7 @@
  "parity_version": 1,
  "profiles": {
   "defaults": {
-   "digest": "457d7af7fc87c48aeb6e8d003584d5c339836cc803b34313abf8a331238e364e",
+   "digest": "0516eebb17a5e86b18a23dc5ca680afee54375bc2776642d6fbcba75ae1b293d",
    "tables": {
     "action_broker_grants": {
      "columns": [
@@ -429,6 +429,7 @@
      "columns": [
       "attempted_at",
       "attempts",
+      "message_id",
       "next_attempt",
       "seq",
       "state",
@@ -1860,7 +1861,7 @@
    }
   },
   "migrated-v22": {
-   "digest": "b0acbd71daa3857814b800f2b5f979df344fd07b60266639bad1aa90365b714f",
+   "digest": "e8f2bb5bfbbe5dc00e5b0657d3302275365f99c63858254f3c512b142f463a9a",
    "tables": {
     "action_broker_grants": {
      "columns": [
@@ -2287,6 +2288,7 @@
      "columns": [
       "attempted_at",
       "attempts",
+      "message_id",
       "next_attempt",
       "seq",
       "state",
@@ -3718,7 +3720,7 @@
    }
   },
   "migrated-v34": {
-   "digest": "b0acbd71daa3857814b800f2b5f979df344fd07b60266639bad1aa90365b714f",
+   "digest": "e8f2bb5bfbbe5dc00e5b0657d3302275365f99c63858254f3c512b142f463a9a",
    "tables": {
     "action_broker_grants": {
      "columns": [
@@ -4145,6 +4147,7 @@
      "columns": [
       "attempted_at",
       "attempts",
+      "message_id",
       "next_attempt",
       "seq",
       "state",
@@ -5576,7 +5579,7 @@
    }
   },
   "outbox": {
-   "digest": "fbd0a1d1f1d0d7b8e394b0705c9544c2a152956337646e792eeb2aedf694bdf5",
+   "digest": "9c3422faac89b73bda704ebd47fa973d891ab67235d610577cca0c3a55e83da7",
    "tables": {
     "action_broker_grants": {
      "columns": [
@@ -6008,6 +6011,7 @@
      "columns": [
       "attempted_at",
       "attempts",
+      "message_id",
       "next_attempt",
       "seq",
       "state",
@@ -6017,6 +6021,7 @@
       [
        "r:<E+7862404.75>",
        "i:1",
+       "t:<delivery-message#1>",
        "r:0.0",
        "i:14",
        "t:delivered",

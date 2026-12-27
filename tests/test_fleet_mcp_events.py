@@ -718,7 +718,8 @@ def test_subscribed_recipient_gets_one_signed_thin_webhook(stations, receiver, h
     [delivery] = receiver.events
     assert delivery["signed"], "the receiver verified the Standard Webhooks signature"
     headers, payload = delivery["headers"], delivery["payload"]
-    assert headers["X-MCP-Subscription-Id"] == sub and headers["webhook-id"] == payload["eventId"]
+    assert headers["X-MCP-Subscription-Id"] == sub and headers["webhook-id"].startswith("msg_")
+    assert headers["webhook-id"] != payload["eventId"], "webhook-id must not be derived from eventId"
     assert payload["name"] == "message.created" and payload["cursor"] is None
     assert set(payload) == {"eventId", "name", "timestamp", "data", "cursor"}
     data = payload["data"]
@@ -836,9 +837,39 @@ def test_retry_keeps_the_event_id_and_resigns(stations, receiver, hub) -> None:
     assert tick(db, clock=lambda: start + 60) == 1
     first, second = receiver.events
     assert first["payload"]["eventId"] == second["payload"]["eventId"]
+    assert first["headers"]["webhook-id"] == second["headers"]["webhook-id"], "a retry is the same message"
     assert first["headers"]["webhook-timestamp"] != second["headers"]["webhook-timestamp"]
     assert first["signed"] is True and second["signed"] is True
     assert rows(db, "SELECT state, attempts FROM fleet_event_deliveries") == [("delivered", 2)]
+
+
+def test_each_subscription_gets_its_own_webhook_id(stations, receiver, hub) -> None:
+    _base, _ta, _tb, db = hub
+    subscribe(stations[1], receiver.url)
+    subscribe(stations[1], receiver.url + "second")
+    send(stations[0], NODE_B)
+    assert tick(db) == 2
+    event_ids = {event["payload"]["eventId"] for event in receiver.events}
+    webhook_ids = {event["headers"]["webhook-id"] for event in receiver.events}
+    assert len(event_ids) == 1, "one event reached both subscriptions"
+    assert len(webhook_ids) == 2, "a receiver deduplicating on webhook-id keeps both deliveries"
+    assert event_ids.isdisjoint(webhook_ids)
+
+
+def test_deliveries_queued_before_message_ids_get_one(tmp_path) -> None:
+    conn = sqlite3.connect(tmp_path / "hub.db")
+    conn.execute(
+        "CREATE TABLE fleet_event_deliveries (seq INTEGER NOT NULL, subscription_id TEXT NOT NULL, "
+        "state TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, next_attempt REAL NOT NULL, attempted_at REAL, "
+        "PRIMARY KEY (seq, subscription_id))"
+    )
+    conn.executemany(
+        "INSERT INTO fleet_event_deliveries(seq, subscription_id, state, next_attempt) VALUES(1, ?, 'pending', 0)",
+        [("sub_a",), ("sub_b",)],
+    )
+    fleet_hub_events.ensure_schema(conn)
+    ids = [row[0] for row in conn.execute("SELECT message_id FROM fleet_event_deliveries")]
+    assert all(value.startswith("msg_") for value in ids) and len(set(ids)) == 2
 
 
 def test_gone_and_permanent_failures_are_not_retried(stations, receiver, hub) -> None:

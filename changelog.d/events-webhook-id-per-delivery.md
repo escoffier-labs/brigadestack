@@ -1,0 +1,1 @@
+- MCP Events webhook deliveries now carry a `webhook-id` of their own for each subscription, kept across that delivery's retries, instead of the event's `eventId`. A receiver holding two subscriptions that match the same event no longer drops the second delivery as a duplicate.

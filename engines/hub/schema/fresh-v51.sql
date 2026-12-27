@@ -124,7 +124,7 @@ CREATE TABLE fleet_event_attempts (
 CREATE TABLE fleet_event_deliveries (
         seq INTEGER NOT NULL, subscription_id TEXT NOT NULL, state TEXT NOT NULL,
         attempts INTEGER NOT NULL DEFAULT 0, next_attempt REAL NOT NULL, attempted_at REAL,
-        PRIMARY KEY (seq, subscription_id));
+        message_id TEXT NOT NULL DEFAULT '', PRIMARY KEY (seq, subscription_id));
 CREATE TABLE fleet_event_subscriptions (
         id TEXT NOT NULL PRIMARY KEY, principal_id TEXT NOT NULL, name TEXT NOT NULL, arguments TEXT NOT NULL,
         filter_value TEXT, url TEXT NOT NULL, secret TEXT NOT NULL, previous_secret TEXT, rotate_until REAL,

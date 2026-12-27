@@ -19,7 +19,7 @@ from brigade.fleet_client_message_credentials import MessageAuthority
 from .contracts import DotError
 from .event_app import EventError, EventsApp as EventsApp, IDENTITY as IDENTITY
 from .state import BridgeState
-from brigade.mcp_events import canonical_arguments, subscription_id
+from brigade.mcp_events import NEW_MESSAGE_ID_SQL, canonical_arguments, subscription_id
 from .webhooks import callback_url, secret_key, signed_headers, webhook_post
 
 EVENT_NAMES = ("fleet.inbox.message", "fleet.request.completed")
@@ -292,7 +292,8 @@ class EventService:
             c.execute("DELETE FROM subscriptions WHERE expires IS NOT NULL AND expires <= ?", (now,))
             c.execute("DELETE FROM wake_attempts WHERE timestamp < ?", (now - 3600,))
             c.execute(
-                """INSERT OR IGNORE INTO event_deliveries(event_id,subscription_id,state) SELECT q.id,s.id,'pending'
+                f"""INSERT OR IGNORE INTO event_deliveries(event_id,subscription_id,state,message_id)
+                SELECT q.id,s.id,'pending',{NEW_MESSAGE_ID_SQL}
                 FROM event_queue q JOIN subscriptions s ON q.name=s.name WHERE q.created>=s.created AND
                 (q.priority='urgent' OR json_extract(s.arguments,'$.min_priority') IS NOT 'urgent')"""
             )
@@ -360,7 +361,7 @@ class EventService:
             previous = row["previous_secret"] if row["rotate_until"] and row["rotate_until"] > now else None
             try:
                 headers = signed_headers(
-                    row["secret"], row["event_id"], body, row["subscription_id"], now=now, previous=previous
+                    row["secret"], row["message_id"], body, row["subscription_id"], now=now, previous=previous
                 )
                 if hub_scope is not None:
                     assert self.hub is not None and authority is not None
