@@ -919,6 +919,73 @@ class ColdNativeParityTest(unittest.TestCase):
                     ),
                 }
             ).encode(),
+            # Non-standard JSON accepted by Python json.loads (NaN, 1e400, lone surrogate)
+            b'{"expected_revision": 0, "document": "{}", "extra": NaN}',
+            b'{"expected_revision": 0, "document": "{}", "extra": 1e400}',
+            b'{"expected_revision": 0, "document": "{\\"note\\": \\"\\ud800\\"}"}',
+            # Cf invisible format char in seat purpose/caveat + fallback chaining
+            json.dumps(
+                {
+                    "expected_revision": 0,
+                    "document": json.dumps(
+                        {
+                            "schema": "brigade.fleet_master_roster.v1",
+                            "revision": 1,
+                            "seats": [
+                                {
+                                    "name": "a",
+                                    "cli": "claude",
+                                    "model": "claude-sonnet-4-6[200k]",
+                                    "purpose": "impl\u200b",
+                                    "caveats": [],
+                                    "fallbacks": [],
+                                    "enabled": True,
+                                }
+                            ],
+                        }
+                    ),
+                }
+            ).encode(),
+            json.dumps(
+                {
+                    "expected_revision": 0,
+                    "document": json.dumps(
+                        {
+                            "schema": "brigade.fleet_master_roster.v1",
+                            "revision": 1,
+                            "seats": [
+                                {
+                                    "name": "a",
+                                    "cli": "claude",
+                                    "model": "claude-sonnet-4-6",
+                                    "purpose": "implementation",
+                                    "caveats": [],
+                                    "fallbacks": ["b"],
+                                    "enabled": True,
+                                },
+                                {
+                                    "name": "b",
+                                    "cli": "codex",
+                                    "model": "gpt-5",
+                                    "purpose": "implementation",
+                                    "caveats": [],
+                                    "fallbacks": ["c"],
+                                    "enabled": True,
+                                },
+                                {
+                                    "name": "c",
+                                    "cli": "codex",
+                                    "model": "gpt-5",
+                                    "purpose": "implementation",
+                                    "caveats": [],
+                                    "fallbacks": [],
+                                    "enabled": True,
+                                },
+                            ],
+                        }
+                    ),
+                }
+            ).encode(),
         ):
             r, _ = self.compare(proxy, native, tokens, "POST", "/master-roster", "admin", body=bad)
             self.assertEqual(r.status, 400, (bad, r.body))
@@ -960,8 +1027,25 @@ class ColdNativeParityTest(unittest.TestCase):
         )
         self.assertEqual(r_conf.status, 409, r_conf.body)
 
-        # Publish revision 1 -> 2
-        update_body = json.dumps({"expected_revision": 1, "document": doc2}).encode()
+        # Publish revision 1 -> 2 with model [200k] suffix
+        doc2_suffix = json.dumps(
+            {
+                "schema": "brigade.fleet_master_roster.v1",
+                "revision": 2,
+                "seats": [
+                    {
+                        "name": "planner",
+                        "cli": "claude",
+                        "model": "claude-sonnet-4-6[200k]",
+                        "purpose": "planning",
+                        "caveats": [],
+                        "fallbacks": [],
+                        "enabled": True,
+                    }
+                ],
+            }
+        )
+        update_body = json.dumps({"expected_revision": 1, "document": doc2_suffix}).encode()
         r2, _ = self.compare(
             proxy, native, tokens, "POST", "/master-roster", "admin", body=update_body
         )
@@ -1128,12 +1212,50 @@ class ColdNativeParityTest(unittest.TestCase):
         )
         self.assertEqual(r_id_v4.status, 200, r_id_v4.body)
 
-        # POST /mesh/statements malformed inputs
+        # Non-standard JSON (NaN, 1e400, lone surrogate) on POST /mesh/identity
+        for raw_nonstd in (
+            b'{"identity": {"v": 1, "bad": NaN}}',
+            b'{"identity": {"v": 1, "bad": 1e400}}',
+            b'{"identity": {"v": 1, "bad": "\\ud800"}}',
+        ):
+            r_ns, _ = self.compare(
+                proxy, native, tokens, "POST", "/mesh/identity", "admin", body=raw_nonstd
+            )
+            self.assertEqual(r_ns.status, 400, (raw_nonstd, r_ns.body))
+
+        # Non-canonical compact hub_meta.identity with oversized int formats identically to Python
+        compact_big = (
+            json.dumps(id_v3_big, separators=(",", ":"))
+        )
+        for label in ("proxy", "native"):
+            conn = sqlite3.connect(self.tmp / label / "fleet-hub.db")
+            conn.execute("UPDATE hub_meta SET value=? WHERE key='identity'", (compact_big,))
+            conn.commit()
+            conn.close()
+        r_compact, _ = self.compare(proxy, native, tokens, "GET", "/mesh/identity", "none")
+        self.assertEqual(r_compact.status, 200, r_compact.body)
+        self.assertIn(b": ", r_compact.body)
+
+        # Corrupt hub_meta.identity containing an oversized int token must return 500, never 200
+        for label in ("proxy", "native"):
+            conn = sqlite3.connect(self.tmp / label / "fleet-hub.db")
+            conn.execute(
+                "UPDATE hub_meta SET value=? WHERE key='identity'",
+                ("broken 999999999999999999999999",),
+            )
+            conn.commit()
+            conn.close()
+        r_corrupt, _ = self.compare(proxy, native, tokens, "GET", "/mesh/identity", "none")
+        self.assertNotEqual(r_corrupt.status, 200, r_corrupt.body)
+
+        # POST /mesh/statements malformed inputs (including NaN and 1e400)
         for bad in (
             b"",
             b"{bad",
             b"[]",
             b"{}",
+            b'{"kind": "membership", "statement": {"seq": 1, "bad": NaN}}',
+            b'{"kind": "membership", "statement": {"seq": 1, "bad": 1e400}}',
             json.dumps({"kind": "bogus", "statement": {"seq": 1}}).encode(),
             json.dumps({"kind": "membership", "statement": "nope"}).encode(),
             json.dumps({"kind": "membership", "statement": {"seq": True}}).encode(),
@@ -1143,6 +1265,18 @@ class ColdNativeParityTest(unittest.TestCase):
                 proxy, native, tokens, "POST", "/mesh/statements", "admin", body=bad
             )
             self.assertEqual(r.status, 400, (bad, r.body))
+
+        # Escaped lone surrogate in opaque statement field is accepted by Python (200 parity)
+        r_surr, _ = self.compare(
+            proxy,
+            native,
+            tokens,
+            "POST",
+            "/mesh/statements",
+            "admin",
+            body=b'{"kind": "membership", "statement": {"seq": 0, "note": "\\ud800"}}',
+        )
+        self.assertEqual(r_surr.status, 200, r_surr.body)
 
         # Valid statements for all three kinds + seq monotonicity
         for kind in ("membership", "manifest", "revocation"):
@@ -1191,6 +1325,23 @@ class ColdNativeParityTest(unittest.TestCase):
             proxy, native, tokens, "POST", "/mesh/statements", "admin", body=stmt_after
         )
         self.assertEqual(rs_after.status, 200, rs_after.body)
+
+        # Oversized-int sibling statement near 8 MiB response size limit must not undercount
+        big_pad = "1" + ("0" * 4000)
+        huge_existing = '{"seq": 3, "big": ' + big_pad + ', "pad": "' + ("x" * (8 * 1024 * 1024 - 4500)) + '"}'
+        for label in ("proxy", "native"):
+            conn = sqlite3.connect(self.tmp / label / "fleet-hub.db")
+            conn.execute(
+                "UPDATE fleet_mesh_statements SET statement=? WHERE kind='membership'",
+                (huge_existing,),
+            )
+            conn.commit()
+            conn.close()
+        stmt_over = json.dumps({"kind": "manifest", "statement": {"seq": 4, "pad": "y" * 2000}}).encode()
+        rs_over, _ = self.compare(
+            proxy, native, tokens, "POST", "/mesh/statements", "admin", body=stmt_over
+        )
+        self.assertEqual(rs_over.status, 400, rs_over.body)
 
     def test_events_messages_disabled_parity(self) -> None:
         proxy, native, tokens = self.launch_pair()
@@ -1307,6 +1458,43 @@ class ColdNativeParityTest(unittest.TestCase):
             "revoked",
             body=json.dumps({"action": "events_list"}).encode(),
         )
+
+        # Revoked token on events_unsubscribe -> 401 unauthorized: node token revoked
+        r_rev_unsub, _ = self.compare(
+            proxy,
+            native,
+            tokens,
+            "POST",
+            "/messages",
+            "revoked",
+            body=json.dumps({"action": "events_unsubscribe", "id": sub_a_id}).encode(),
+        )
+        self.assertEqual(r_rev_unsub.status, 401, r_rev_unsub.body)
+
+        # Tuple unsubscribe for claim.expired / run.failed, arguments: null, and delivery with secret
+        for extra_payload in (
+            {
+                "action": "events_unsubscribe",
+                "name": "claim.expired",
+                "arguments": None,
+                "delivery": {"url": "https://example.com/hook"},
+            },
+            {
+                "action": "events_unsubscribe",
+                "name": "run.failed",
+                "arguments": {"repo": "brigadestack"},
+                "delivery": {"url": "https://example.com/hook", "secret": "s" * 32},
+            },
+        ):
+            self.compare(
+                proxy,
+                native,
+                tokens,
+                "POST",
+                "/messages",
+                "node-a",
+                body=json.dumps(extra_payload).encode(),
+            )
 
         # Unknown events_* action -> 400
         r_unk, _ = self.compare(

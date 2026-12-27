@@ -93,11 +93,11 @@ fn reader_timeout() -> Response<Body> {
     .response()
 }
 
-async fn submit_command<C: writer::Command + 'static>(
+async fn submit_command_or_python<C: writer::Command + 'static>(
     writer: &writer::Writer,
     cmd: C,
     body_len: usize,
-) -> Response<Body> {
+) -> Option<Response<Body>> {
     let submitted = writer
         .submit(
             cmd,
@@ -111,24 +111,39 @@ async fn submit_command<C: writer::Command + 'static>(
         .await;
     let rx = match submitted {
         Ok(rx) => rx,
-        Err(err) => return writer_failure(err),
+        Err(err) => return Some(writer_failure(err)),
     };
     match rx.await {
         Ok(Ok(val)) => {
+            if val.get("fallback_python").and_then(|v| v.as_bool()) == Some(true) {
+                return None;
+            }
             let status = val["status"].as_u64().unwrap_or(500) as u16;
             let body = val["body"].as_str().unwrap_or("{}").to_owned();
-            Reply { status, body }.response()
+            Some(Reply { status, body }.response())
         }
-        Ok(Err(err)) => writer_failure(err),
-        Err(_) => Reply::new(
-            503,
-            &[
-                ("error", quote("hub busy")),
-                ("reason", quote("writer-closed")),
-            ],
-        )
-        .response(),
+        Ok(Err(err)) => Some(writer_failure(err)),
+        Err(_) => Some(
+            Reply::new(
+                503,
+                &[
+                    ("error", quote("hub busy")),
+                    ("reason", quote("writer-closed")),
+                ],
+            )
+            .response(),
+        ),
     }
+}
+
+async fn submit_command<C: writer::Command + 'static>(
+    writer: &writer::Writer,
+    cmd: C,
+    body_len: usize,
+) -> Response<Body> {
+    submit_command_or_python(writer, cmd, body_len)
+        .await
+        .unwrap_or_else(|| reply_response(ColdReply::error(500, "hub database error")))
 }
 
 fn dashboard_plain_error(status: u16) -> Box<Response<Body>> {
@@ -480,12 +495,13 @@ impl Cold {
             ("GET", "/mesh/identity") => {
                 let res = self
                     .readers
-                    .submit(move |c| Ok(identity::handle_get(c)))
+                    .submit(move |c| Ok(identity::handle_get_native(c)))
                     .await;
-                Some(match res {
-                    Ok(reply) => reply_response(reply),
-                    Err(_) => reader_timeout(),
-                })
+                match res {
+                    Ok(Some(reply)) => Some(reply_response(reply)),
+                    Ok(None) => None,
+                    Err(_) => Some(reader_timeout()),
+                }
             }
             ("GET", "/preference") => {
                 let res = self
@@ -687,14 +703,6 @@ impl Cold {
                 if cold::contains_oversized_int(body) {
                     return None;
                 }
-                if self
-                    .readers
-                    .submit(|c| Ok(identity::installed_identity_needs_python(c)))
-                    .await
-                    .unwrap_or(false)
-                {
-                    return None;
-                }
                 let writer = self.writer.as_ref()?;
                 let parsed = match cold::parse_api_json_body(body) {
                     Ok(v) => v,
@@ -704,7 +712,7 @@ impl Cold {
                     Ok(c) => c,
                     Err(reply) => return Some(reply_response(reply)),
                 };
-                Some(submit_command(writer, cmd, body.len()).await)
+                submit_command_or_python(writer, cmd, body.len()).await
             }
             ("POST", "/mesh/statements") => {
                 if cold::contains_oversized_int(body) {
@@ -719,7 +727,7 @@ impl Cold {
                     Ok(c) => c,
                     Err(reply) => return Some(reply_response(reply)),
                 };
-                Some(submit_command(writer, cmd, body.len()).await)
+                submit_command_or_python(writer, cmd, body.len()).await
             }
             ("POST", "/messages") => {
                 if !parts.headers.contains_key("content-length") {

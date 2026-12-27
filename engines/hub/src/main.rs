@@ -1196,30 +1196,6 @@ async fn handle_inner(State(app): State<App>, req: Request<Body>) -> Response<Bo
         },
         None => None,
     };
-    let cold = app
-        .cold
-        .as_ref()
-        .filter(|_| {
-            cold_route::Cold::route(parts.method.as_str(), parts.uri.path(), parts.uri.query())
-        })
-        .filter(|_| !query_names_token(parts.uri.query()));
-    let cold = match cold {
-        Some(route) => match route.auth(&parts).await {
-            Ok(caller) => Some((route, caller)),
-            Err(refusal) => return *refusal,
-        },
-        None => None,
-    };
-    let heartbeat = app
-        .heartbeat
-        .as_ref()
-        .filter(|_| heartbeat::Heartbeat::route(parts.method.as_str(), parts.uri.path()))
-        .filter(|_| !query_names_token(parts.uri.query()));
-    if let Some(route) = heartbeat {
-        if let Some(refusal) = route.auth(&parts).await {
-            return refusal;
-        }
-    }
     let messages = app
         .messages
         .as_ref()
@@ -1232,6 +1208,41 @@ async fn handle_inner(State(app): State<App>, req: Request<Body>) -> Response<Bo
         },
         None => None,
     };
+    let cold = app
+        .cold
+        .as_ref()
+        .filter(|_| {
+            cold_route::Cold::route(parts.method.as_str(), parts.uri.path(), parts.uri.query())
+        })
+        .filter(|_| !query_names_token(parts.uri.query()));
+    let cold = match cold {
+        Some(route) => {
+            if let Some((_, ref msg_caller)) = messages {
+                Some((
+                    route,
+                    cold_route::ColdCaller::Messages {
+                        caller: msg_caller.clone(),
+                    },
+                ))
+            } else {
+                match route.auth(&parts).await {
+                    Ok(caller) => Some((route, caller)),
+                    Err(refusal) => return *refusal,
+                }
+            }
+        }
+        None => None,
+    };
+    let heartbeat = app
+        .heartbeat
+        .as_ref()
+        .filter(|_| heartbeat::Heartbeat::route(parts.method.as_str(), parts.uri.path()))
+        .filter(|_| !query_names_token(parts.uri.query()));
+    if let Some(route) = heartbeat {
+        if let Some(refusal) = route.auth(&parts).await {
+            return refusal;
+        }
+    }
     // Native memory authenticates and checks size before any body byte is read.
     let memory = match app
         .memory
@@ -1371,7 +1382,12 @@ async fn handle_inner(State(app): State<App>, req: Request<Body>) -> Response<Bo
         // that Python's json.loads accepts; let Python answer those bodies.
         let standard_json = !matches!(
             (parts.method.as_str(), req_path(&parts)),
-            ("PUT", "/preference") | ("POST", "/findings") | ("POST", "/messages")
+            ("PUT", "/preference")
+                | ("POST", "/findings")
+                | ("POST", "/messages")
+                | ("POST", "/master-roster")
+                | ("POST", "/mesh/identity")
+                | ("POST", "/mesh/statements")
         ) || body.is_empty()
             || serde_json::from_slice::<serde_json::Value>(&body).is_ok();
         if standard_json {

@@ -36,16 +36,18 @@ const CAPABILITIES: &[&str] = &[
 ];
 
 /// Public (unauthenticated) read of `hub_meta` (`identity` and optional `migration`).
-pub fn handle_get(conn: &Connection) -> ColdReply {
+/// Returns `None` when a stored row contains an oversized integer or non-serde
+/// JSON so the caller can hand off to Python for exact formatting/error parity.
+pub fn handle_get_native(conn: &Connection) -> Option<ColdReply> {
     let mut stmt = match conn
         .prepare("SELECT key, value FROM hub_meta WHERE key IN ('identity', 'migration')")
     {
         Ok(s) => s,
-        Err(_) => return ColdReply::error(500, "hub database error"),
+        Err(_) => return Some(ColdReply::error(500, "hub database error")),
     };
     let mut rows = match stmt.query([]) {
         Ok(r) => r,
-        Err(_) => return ColdReply::error(500, "hub database error"),
+        Err(_) => return Some(ColdReply::error(500, "hub database error")),
     };
     let mut identity_raw: Option<String> = None;
     let mut migration_raw: Option<String> = None;
@@ -53,15 +55,15 @@ pub fn handle_get(conn: &Connection) -> ColdReply {
         let row = match rows.next() {
             Ok(Some(r)) => r,
             Ok(None) => break,
-            Err(_) => return ColdReply::error(500, "hub database error"),
+            Err(_) => return Some(ColdReply::error(500, "hub database error")),
         };
         let key: String = match row.get(0) {
             Ok(v) => v,
-            Err(_) => return ColdReply::error(500, "hub database error"),
+            Err(_) => return Some(ColdReply::error(500, "hub database error")),
         };
         let val: String = match row.get(1) {
             Ok(v) => v,
-            Err(_) => return ColdReply::error(500, "hub database error"),
+            Err(_) => return Some(ColdReply::error(500, "hub database error")),
         };
         if key == "identity" {
             identity_raw = Some(val);
@@ -69,51 +71,46 @@ pub fn handle_get(conn: &Connection) -> ColdReply {
             migration_raw = Some(val);
         }
     }
-    format_identity_reply(identity_raw.as_deref(), migration_raw.as_deref())
+    if identity_raw
+        .as_deref()
+        .is_some_and(|s| contains_oversized_int(s.as_bytes()) || parse_json(s).is_err())
+        || migration_raw
+            .as_deref()
+            .is_some_and(|s| contains_oversized_int(s.as_bytes()) || parse_json(s).is_err())
+    {
+        return None;
+    }
+    Some(format_identity_reply(
+        identity_raw.as_deref(),
+        migration_raw.as_deref(),
+    ))
 }
 
-/// Return true if the currently installed identity row in SQLite contains an
-/// oversized integer or non-serde JSON (e.g. escaped lone surrogate) that
-/// `serde_json` cannot round-trip without altering its canonical digest.
-pub fn installed_identity_needs_python(conn: &Connection) -> bool {
-    let raw: Option<String> = conn
-        .query_row(
-            "SELECT value FROM hub_meta WHERE key = 'identity'",
-            [],
-            |row| row.get(0),
-        )
-        .ok();
-    raw.as_deref()
-        .is_some_and(|s| contains_oversized_int(s.as_bytes()) || parse_json(s).is_err())
+#[cfg(test)]
+pub fn handle_get(conn: &Connection) -> ColdReply {
+    handle_get_native(conn).unwrap_or_else(|| ColdReply::error(500, "hub database error"))
 }
 
 fn format_identity_reply(identity_raw: Option<&str>, migration_raw: Option<&str>) -> ColdReply {
     let Some(identity_str) = identity_raw else {
         return ColdReply::error(404, "identity not found");
     };
-    let identity_json = if contains_oversized_int(identity_str.as_bytes()) {
-        identity_str.to_owned()
-    } else {
-        let Ok(identity_val) = parse_json(identity_str) else {
-            return ColdReply::error(500, "hub database error");
-        };
-        identity_val.to_json()
+    let Ok(identity_val) = parse_json(identity_str) else {
+        return ColdReply::error(500, "hub database error");
     };
     if let Some(migration_str) = migration_raw {
-        let migration_json = if contains_oversized_int(migration_str.as_bytes()) {
-            migration_str.to_owned()
-        } else {
-            let Ok(migration_val) = parse_json(migration_str) else {
-                return ColdReply::error(500, "hub database error");
-            };
-            migration_val.to_json()
+        let Ok(migration_val) = parse_json(migration_str) else {
+            return ColdReply::error(500, "hub database error");
         };
         ColdReply::new(
             200,
-            wire::object(&[("identity", identity_json), ("migration", migration_json)]),
+            wire::object(&[
+                ("identity", identity_val.to_json()),
+                ("migration", migration_val.to_json()),
+            ]),
         )
     } else {
-        ColdReply::new(200, identity_json)
+        ColdReply::new(200, identity_val.to_json())
     }
 }
 
@@ -610,6 +607,7 @@ fn load_installed(tx: &dyn WriteTx) -> Result<InstalledIdentity, ApplyError> {
     )?;
     let mut identity_raw: Option<String> = None;
     let mut marks_raw: Option<String> = None;
+    let mut migration_raw: Option<String> = None;
     let mut has_other = false;
     for row in rows {
         if row.len() < 2 {
@@ -623,7 +621,10 @@ fn load_installed(tx: &dyn WriteTx) -> Result<InstalledIdentity, ApplyError> {
                 has_other = true;
                 marks_raw = Some(v.to_owned());
             }
-            "migration" => has_other = true,
+            "migration" => {
+                has_other = true;
+                migration_raw = Some(v.to_owned());
+            }
             _ => {}
         }
     }
@@ -633,6 +634,14 @@ fn load_installed(tx: &dyn WriteTx) -> Result<InstalledIdentity, ApplyError> {
         }
         return Ok((None, Vec::new()));
     };
+    if contains_oversized_int(id_str.as_bytes())
+        || parse_json(&id_str).is_err()
+        || migration_raw
+            .as_deref()
+            .is_some_and(|s| contains_oversized_int(s.as_bytes()) || parse_json(s).is_err())
+    {
+        return Err(ApplyError::Refused(json!({ "fallback_python": true })));
+    }
     let value = dedup_pyvalue(&parse_json(&id_str).map_err(|_| invalid())?);
     validate_identity(&value).map_err(|_| invalid())?;
     let (signer, mark) = compute_mark(&value).map_err(|_| invalid())?;
@@ -952,14 +961,13 @@ impl Command for UploadStatementCommand {
             if row.len() >= 2 {
                 let k = wire::string(&row[0]).to_owned();
                 let s = wire::string(&row[1]);
-                let rendered = match parse_json(s) {
-                    Ok(parsed) => dedup_pyvalue(&parsed).to_json(),
-                    // Stored statements written by Python may contain escaped
-                    // lone surrogates or oversized integers; reuse the stored
-                    // Python-serialized JSON text for the response-size check.
-                    Err(_) => s.to_owned(),
+                if contains_oversized_int(s.as_bytes()) {
+                    return Err(ApplyError::Refused(json!({ "fallback_python": true })));
+                }
+                let Ok(parsed) = parse_json(s) else {
+                    return Err(ApplyError::Refused(json!({ "fallback_python": true })));
                 };
-                fields.push((k, rendered));
+                fields.push((k, dedup_pyvalue(&parsed).to_json()));
             }
         }
         let refs: Vec<(&str, String)> = fields
