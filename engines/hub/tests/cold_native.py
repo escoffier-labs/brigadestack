@@ -923,29 +923,32 @@ class ColdNativeParityTest(unittest.TestCase):
             b'{"expected_revision": 0, "document": "{}", "extra": NaN}',
             b'{"expected_revision": 0, "document": "{}", "extra": 1e400}',
             b'{"expected_revision": 0, "document": "{\\"note\\": \\"\\ud800\\"}"}',
-            # Cf invisible format char in seat purpose/caveat + fallback chaining
-            json.dumps(
-                {
-                    "expected_revision": 0,
-                    "document": json.dumps(
-                        {
-                            "schema": "brigade.fleet_master_roster.v1",
-                            "revision": 1,
-                            "seats": [
-                                {
-                                    "name": "a",
-                                    "cli": "claude",
-                                    "model": "claude-sonnet-4-6[200k]",
-                                    "purpose": "impl\u200b",
-                                    "caveats": [],
-                                    "fallbacks": [],
-                                    "enabled": True,
-                                }
-                            ],
-                        }
-                    ),
-                }
-            ).encode(),
+            # Cf (\u200b), Zl (\u2028), Zp (\u2029) chars in seat purpose/caveat + fallback chaining
+            *(
+                json.dumps(
+                    {
+                        "expected_revision": 0,
+                        "document": json.dumps(
+                            {
+                                "schema": "brigade.fleet_master_roster.v1",
+                                "revision": 1,
+                                "seats": [
+                                    {
+                                        "name": "a",
+                                        "cli": "claude",
+                                        "model": "claude-sonnet-4-6[200k]",
+                                        "purpose": f"impl{bad_ch}",
+                                        "caveats": [],
+                                        "fallbacks": [],
+                                        "enabled": True,
+                                    }
+                                ],
+                            }
+                        ),
+                    }
+                ).encode()
+                for bad_ch in ("\u200b", "\u2028", "\u2029")
+            ),
             json.dumps(
                 {
                     "expected_revision": 0,
@@ -1045,6 +1048,25 @@ class ColdNativeParityTest(unittest.TestCase):
                 ],
             }
         )
+        # revision > current with stale expected_revision -> 409
+        doc_future = json.dumps(
+            {
+                "schema": "brigade.fleet_master_roster.v1",
+                "revision": 5,
+                "seats": [],
+            }
+        )
+        r_future_stale, _ = self.compare(
+            proxy,
+            native,
+            tokens,
+            "POST",
+            "/master-roster",
+            "admin",
+            body=json.dumps({"expected_revision": 0, "document": doc_future}).encode(),
+        )
+        self.assertEqual(r_future_stale.status, 409, r_future_stale.body)
+
         update_body = json.dumps({"expected_revision": 1, "document": doc2_suffix}).encode()
         r2, _ = self.compare(
             proxy, native, tokens, "POST", "/master-roster", "admin", body=update_body
@@ -1182,6 +1204,18 @@ class ColdNativeParityTest(unittest.TestCase):
             ).encode(),
         )
         self.assertEqual(r_equiv.status, 409, r_equiv.body)
+
+        # Historical exact replay of an older seq for the same signer -> 409
+        r_hist, _ = self.compare(
+            proxy,
+            native,
+            tokens,
+            "POST",
+            "/mesh/identity",
+            "admin",
+            body=json.dumps({"identity": id_v1}).encode(),
+        )
+        self.assertEqual(r_hist.status, 409, r_hist.body)
 
         # Identity upload with an oversized integer in an opaque field must
         # round-trip exact digits on GET and must not block subsequent updates.
@@ -1387,12 +1421,40 @@ class ColdNativeParityTest(unittest.TestCase):
             ["node-a", "https://example.com/hook", "message.created", tuple_canonical]
         )
         tuple_sid = "sub_" + hashlib.sha256(tuple_list.encode("utf-8")).hexdigest()
+        claim_sid = (
+            "sub_"
+            + hashlib.sha256(
+                json.dumps(
+                    [
+                        "node-a",
+                        "https://example.com/hook",
+                        "claim.expired",
+                        '{"owner_node":"node-a"}',
+                    ]
+                ).encode("utf-8")
+            ).hexdigest()
+        )
+        run_sid = (
+            "sub_"
+            + hashlib.sha256(
+                json.dumps(
+                    [
+                        "node-a",
+                        "https://example.com/hook",
+                        "run.failed",
+                        '{"node_id":"node-a"}',
+                    ]
+                ).encode("utf-8")
+            ).hexdigest()
+        )
         for label in ("proxy", "native"):
             conn = sqlite3.connect(self.tmp / label / "fleet-hub.db")
-            for sid, owner in (
-                (sub_a_id, "node-a"),
-                (tuple_sid, "node-a"),
-                (sub_b_id, "node-b"),
+            for sid, owner, ev_name, ev_args in (
+                (sub_a_id, "node-a", "message.created", '{"recipient":"node-a"}'),
+                (tuple_sid, "node-a", "message.created", '{"recipient":"node-a"}'),
+                (claim_sid, "node-a", "claim.expired", '{"owner_node":"node-a"}'),
+                (run_sid, "node-a", "run.failed", '{"node_id":"node-a"}'),
+                (sub_b_id, "node-b", "message.created", '{"recipient":"node-b"}'),
             ):
                 conn.execute(
                     "INSERT INTO fleet_event_subscriptions "
@@ -1402,8 +1464,8 @@ class ColdNativeParityTest(unittest.TestCase):
                     (
                         sid,
                         owner,
-                        "message.created",
-                        f'{{"recipient":"{owner}"}}',
+                        ev_name,
+                        ev_args,
                         owner,
                         "https://example.com/hook",
                         "s" * 32,
@@ -1471,30 +1533,73 @@ class ColdNativeParityTest(unittest.TestCase):
         )
         self.assertEqual(r_rev_unsub.status, 401, r_rev_unsub.body)
 
-        # Tuple unsubscribe for claim.expired / run.failed, arguments: null, and delivery with secret
-        for extra_payload in (
+        # Valid tuple unsubscribe deletion for claim.expired and run.failed
+        for ok_tuple in (
             {
                 "action": "events_unsubscribe",
                 "name": "claim.expired",
-                "arguments": None,
-                "delivery": {"url": "https://example.com/hook"},
+                "arguments": {"owner_node": "node-a"},
+                "delivery": {"mode": "webhook", "url": "https://example.com/hook"},
             },
             {
                 "action": "events_unsubscribe",
                 "name": "run.failed",
-                "arguments": {"repo": "brigadestack"},
-                "delivery": {"url": "https://example.com/hook", "secret": "s" * 32},
+                "arguments": {"node_id": "node-a"},
+                "delivery": {"mode": "webhook", "url": "https://example.com/hook"},
             },
         ):
-            self.compare(
+            r_ok, _ = self.compare(
                 proxy,
                 native,
                 tokens,
                 "POST",
                 "/messages",
                 "node-a",
-                body=json.dumps(extra_payload).encode(),
+                body=json.dumps(ok_tuple).encode(),
             )
+            self.assertEqual(r_ok.status, 200, (ok_tuple, r_ok.body))
+            self.assertEqual(r_ok.body, b"{}", (ok_tuple, r_ok.body))
+        for label in ("proxy", "native"):
+            conn = sqlite3.connect(self.tmp / label / "fleet-hub.db")
+            remaining = {
+                row[0]
+                for row in conn.execute(
+                    "SELECT id FROM fleet_event_subscriptions WHERE id IN (?, ?)",
+                    (claim_sid, run_sid),
+                ).fetchall()
+            }
+            conn.close()
+            self.assertEqual(remaining, set(), (label, remaining))
+
+        # Isolated validation checks: arguments: null (with valid delivery) and delivery.secret
+        for extra_bad in (
+            {
+                "action": "events_unsubscribe",
+                "name": "claim.expired",
+                "arguments": None,
+                "delivery": {"mode": "webhook", "url": "https://example.com/hook"},
+            },
+            {
+                "action": "events_unsubscribe",
+                "name": "run.failed",
+                "arguments": {"node_id": "node-a"},
+                "delivery": {
+                    "mode": "webhook",
+                    "url": "https://example.com/hook",
+                    "secret": "s" * 32,
+                },
+            },
+        ):
+            r_eb, _ = self.compare(
+                proxy,
+                native,
+                tokens,
+                "POST",
+                "/messages",
+                "node-a",
+                body=json.dumps(extra_bad).encode(),
+            )
+            self.assertEqual(r_eb.status, 400, (extra_bad, r_eb.body))
 
         # Unknown events_* action -> 400
         r_unk, _ = self.compare(
