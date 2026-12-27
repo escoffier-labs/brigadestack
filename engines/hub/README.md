@@ -202,12 +202,15 @@ accepts `native` only. `registration`, `heartbeat`, `claims`, `messages`,
 rollback override that hands that family back to the Python upstream. `memory` accepts `native` or `proxy` and stays opt-in (see below). `cold`
 defaults to `proxy` and accepts `native` opt-in (`--route-mode cold=native`)
 for ported API-only cold routes (`GET /audit`, `GET /mesh/identity`,
-`GET /preference`, `PUT /preference`, `GET /master-roster`,
+`POST /mesh/identity`, `POST /mesh/statements`, `GET /preference`,
+`PUT /preference`, `GET /master-roster`, `POST /master-roster`,
 `GET /cloud?view=capabilities`, `GET /dashboard/sessions`,
-`POST /dashboard/enrollment`, `POST /dashboard/sessions`, and
-`POST /findings`); unported cold routes (including webhook delivery, `/runs`,
-and `POST /messages` `events_*` actions) continue to proxy to the Python
-upstream. `browser`
+`POST /dashboard/enrollment`, `POST /dashboard/sessions`, `POST /findings`,
+and API-only `POST /messages` `events_*` actions: `events_list`,
+`events_unsubscribe`, unknown `events_*`, and disabled-events refusals);
+remaining cold routes (including `events_subscribe` outbound webhook callback
+verification, webhook delivery, and `/deck/*` browser UI) continue to proxy to
+the Python upstream. `browser`
 accepts `proxy` only and defaults to it. `health` is the only family
 that has a shadow read audit, so `shadow` is refused for the rest. Selecting an
 unavailable native or shadow handler refuses startup. Long-poll requests
