@@ -3150,6 +3150,27 @@ def test_work_import_chat_sweep_reports_precise_errors(tmp_path, capsys):
     assert len(payload["errors"]) == 4
 
 
+def test_work_import_chat_sweep_non_utf8_input_is_controlled_error(tmp_path, capsys):
+    """#3768: invalid UTF-8 must match malformed JSON (exit 2, no traceback)."""
+    _init_git_repo(tmp_path)
+    sweep = tmp_path / "sweep.json"
+
+    sweep.write_bytes(b"\xff")
+    assert work_cmd.import_chat_sweep(target=tmp_path, input_path=sweep, dry_run=True, json_output=True) == 2
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err.startswith("error: invalid chat memory sweep JSON:")
+    assert "Traceback" not in captured.err
+
+    # Parity with malformed JSON: same controlled stderr shape and exit code.
+    sweep.write_text("{")
+    assert work_cmd.import_chat_sweep(target=tmp_path, input_path=sweep, dry_run=True, json_output=True) == 2
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err.startswith("error: invalid chat memory sweep JSON:")
+    assert "Traceback" not in captured.err
+
+
 def test_chat_surfaces_config_commands_text_and_json(tmp_path, capsys):
     _init_git_repo(tmp_path)
 

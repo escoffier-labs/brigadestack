@@ -1,0 +1,1 @@
+- Report non-UTF-8 chat sweep inputs and plan receipts as controlled input/corrupt errors (exit 2) instead of crashing with a traceback.
