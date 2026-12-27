@@ -1099,19 +1099,86 @@ fn run_verify_harness(target_raw: &Path, harness: &str, json_output: bool) -> Co
     }
 
     if let Some(inbox_rel) = writer_inbox(harness) {
-        let inbox = target.join(inbox_rel);
-        if inbox.is_dir() {
-            push_check(
-                "handoff_inbox",
-                "ok",
-                format!("handoff inbox exists at {inbox_rel}"),
-            );
-        } else {
-            push_check(
-                "handoff_inbox",
-                "warn",
-                format!("handoff inbox missing at {inbox_rel}"),
-            );
+        let inbox_path = target.join(inbox_rel);
+        match handoff_inspect(&target, None) {
+            Ok(health) => {
+                let inbox_health = health.inboxes.iter().find(|item| item.inbox == inbox_rel);
+                match inbox_health {
+                    None => push_check(
+                        "handoff_inbox_known",
+                        "fail",
+                        format!("{inbox_rel} was not inspected"),
+                    ),
+                    Some(ih) if !ih.exists => push_check(
+                        "handoff_inbox_exists",
+                        "fail",
+                        format!("{} does not exist", inbox_path.display()),
+                    ),
+                    Some(ih) => {
+                        push_check(
+                            "handoff_inbox_exists",
+                            "ok",
+                            format!(
+                                "{} exists with {} pending handoff(s)",
+                                inbox_path.display(),
+                                ih.pending
+                            ),
+                        );
+                        if ih.watched {
+                            push_check(
+                                "handoff_source_coverage",
+                                "ok",
+                                format!("{inbox_rel} is watched"),
+                            );
+                        } else {
+                            push_check(
+                                "handoff_source_coverage",
+                                "fail",
+                                format!(
+                                    "{inbox_rel} is not watched by .brigade/handoff-sources.json"
+                                ),
+                            );
+                        }
+                    }
+                }
+                let resolved_inbox = resolve(&inbox_path);
+                let lint_results: Vec<_> = health
+                    .lint
+                    .iter()
+                    .filter(|r| resolve(Path::new(&r.path)).starts_with(&resolved_inbox))
+                    .collect();
+                let invalid_count = lint_results.iter().filter(|r| !r.valid).count();
+                if invalid_count > 0 {
+                    push_check(
+                        "handoff_lint",
+                        "fail",
+                        format!(
+                            "{invalid_count} invalid of {} pending {harness} handoff(s)",
+                            lint_results.len()
+                        ),
+                    );
+                } else if !lint_results.is_empty() {
+                    push_check(
+                        "handoff_lint",
+                        "ok",
+                        format!(
+                            "{} pending {harness} handoff(s) lint clean",
+                            lint_results.len()
+                        ),
+                    );
+                } else {
+                    push_check(
+                        "handoff_lint",
+                        "ok",
+                        format!("no pending {harness} handoffs"),
+                    );
+                }
+            }
+            Err(err) => push_check(
+                "handoff_inbox_known",
+                "fail",
+                format!("unable to inspect handoffs: {err}"),
+            ),
         }
     }
 

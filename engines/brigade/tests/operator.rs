@@ -162,6 +162,36 @@ fn operator_status_doctor_and_verify_harness_lifecycle() {
     let doc_after_json: Value = serde_json::from_str(&stdout(&doc_after)).unwrap();
     assert_eq!(doc_after_json["ready"], true);
 
+    // Before handoff-sources watches the codex inbox, verify-harness fails closed (exit 1).
+    let vh_unwatched = run_brigade(
+        home.path(),
+        &[
+            "operator",
+            "verify-harness",
+            "--target",
+            t,
+            "--harness",
+            "codex",
+            "--json",
+        ],
+        &[],
+    );
+    assert_eq!(vh_unwatched.status.code(), Some(1));
+    let vhu_json: Value = serde_json::from_str(&stdout(&vh_unwatched)).unwrap();
+    assert_eq!(vhu_json["ready"], false);
+
+    // Watch the codex inbox via handoff-sources.json and ensure inbox exists.
+    fs::create_dir_all(target.path().join(".codex/memory-handoffs")).unwrap();
+    fs::write(
+        target.path().join(".brigade/handoff-sources.json"),
+        serde_json::json!({
+            "version": 1,
+            "sources": [{"path": ".codex/memory-handoffs", "harness": "codex"}]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
     let vh = run_brigade(
         home.path(),
         &[
@@ -175,7 +205,7 @@ fn operator_status_doctor_and_verify_harness_lifecycle() {
         ],
         &[],
     );
-    assert_eq!(vh.status.code(), Some(0));
+    assert_eq!(vh.status.code(), Some(0), "stdout={}", stdout(&vh));
     let vh_json: Value = serde_json::from_str(&stdout(&vh)).unwrap();
     assert_eq!(vh_json["harness"], "codex");
     assert_eq!(vh_json["ready"], true);
