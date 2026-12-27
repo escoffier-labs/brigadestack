@@ -1,0 +1,1 @@
+- Retry a transient `ENOENT` when creating the import inbox writer lock file so concurrent self-imports do not fail intermittently on macOS.
