@@ -36,41 +36,45 @@ pub fn relative_parts(relative: &str) -> Option<Vec<String>> {
     Some(parts)
 }
 
-/// Verify that an already-open file descriptor resolves inside `vault`.
+/// Resolve the canonical path of an already-open file descriptor.
 /// On Linux, inspects `/proc/self/fd/<fd>` (zero `unsafe`) to defeat ancestor
-/// directory-swap races after open; on other platforms verifies `is_within`.
-pub fn verify_open_file_within(file: &File, path: &Path, vault: &Path) -> io::Result<()> {
-    let canonical_vault = fs::canonicalize(vault)?;
+/// directory-swap races after open; falls back to `fs::canonicalize(path)` if
+/// procfs is unavailable or on non-Linux platforms.
+fn canonical_open_path(file: &File, path: &Path) -> io::Result<PathBuf> {
     #[cfg(target_os = "linux")]
     {
         use std::os::unix::io::AsRawFd;
         let fd_path = format!("/proc/self/fd/{}", file.as_raw_fd());
-        let resolved = match fs::read_link(&fd_path) {
-            Ok(p) => p,
+        match fs::read_link(&fd_path) {
+            Ok(p) => Ok(p),
             Err(err)
                 if matches!(
                     err.kind(),
                     io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied
                 ) =>
             {
-                fs::canonicalize(path)?
+                fs::canonicalize(path)
             }
-            Err(err) => return Err(err),
-        };
-        if !resolved.starts_with(&canonical_vault) {
-            return Err(io::Error::other("opened file escapes the vault"));
+            Err(err) => Err(err),
         }
-        Ok(())
     }
     #[cfg(not(target_os = "linux"))]
     {
         let _ = file;
-        let resolved = fs::canonicalize(path)?;
-        if !resolved.starts_with(&canonical_vault) {
-            return Err(io::Error::other("opened file escapes the vault"));
-        }
-        Ok(())
+        fs::canonicalize(path)
     }
+}
+
+/// Verify that an already-open file descriptor resolves inside `canonical_root`.
+/// `canonical_root` must already be a canonicalized path (e.g. returned by
+/// `verify_contained_dir` or `verify_vault_dir`) so a subsequent directory swap
+/// on the root itself cannot bypass containment.
+pub fn verify_open_file_within(file: &File, path: &Path, canonical_root: &Path) -> io::Result<()> {
+    let resolved = canonical_open_path(file, path)?;
+    if !resolved.starts_with(canonical_root) {
+        return Err(io::Error::other("opened file escapes the vault"));
+    }
+    Ok(())
 }
 
 /// Return true if `path` resolves inside (or equal to) `root`.
@@ -188,8 +192,9 @@ pub fn open_file_nofollow(path: &Path) -> io::Result<File> {
     Ok(file)
 }
 
-/// Verify the vault itself is a real directory (not a symlink).
-pub fn verify_vault_dir(vault: &Path) -> io::Result<()> {
+/// Verify the vault itself is a real directory (not a symlink) and return its
+/// canonical path captured from the verified open directory handle.
+pub fn verify_vault_dir(vault: &Path) -> io::Result<PathBuf> {
     if !containment_primitives_available() {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
@@ -204,40 +209,49 @@ pub fn verify_vault_dir(vault: &Path) -> io::Result<()> {
             "configured vault must be a real directory",
         ));
     }
-    let _ = open_dir_nofollow(vault)?;
-    Ok(())
+    let handle = open_dir_nofollow(vault)?;
+    canonical_open_path(&handle, vault)
 }
 
-/// Walk `relative` under `vault` rejecting every symlink component and confirming directory type.
+/// Walk `relative` under `vault` rejecting every symlink component, confirming
+/// directory type, and returning the fixed canonical path of the verified directory.
 pub fn verify_contained_dir(vault: &Path, relative: &str) -> io::Result<PathBuf> {
     let parts = relative_parts(relative).ok_or_else(|| io::Error::other("path is unsafe"))?;
-    verify_vault_dir(vault)?;
-    let mut current = vault.to_path_buf();
+    let canonical_vault = verify_vault_dir(vault)?;
+    let mut current = canonical_vault.clone();
+    let mut last_handle: Option<File> = None;
     for part in parts {
         current.push(part);
-        let _ = open_dir_nofollow(&current)?;
+        let handle = open_dir_nofollow(&current)?;
+        verify_open_file_within(&handle, &current, &canonical_vault)?;
+        last_handle = Some(handle);
     }
-    if !is_within(&current, vault) {
+    let canonical_dir = match last_handle {
+        Some(handle) => canonical_open_path(&handle, &current)?,
+        None => canonical_vault.clone(),
+    };
+    if !canonical_dir.starts_with(&canonical_vault) {
         return Err(io::Error::other("path escapes the vault"));
     }
-    Ok(current)
+    Ok(canonical_dir)
 }
 
 /// Walk `relative` under `vault`, open the regular file without following any symlink,
 /// and return `(bytes, mtime_seconds)`.
 pub fn read_contained_file(vault: &Path, relative: &str) -> io::Result<(Vec<u8>, f64)> {
     let parts = relative_parts(relative).ok_or_else(|| io::Error::other("path is unsafe"))?;
-    verify_vault_dir(vault)?;
-    let mut current = vault.to_path_buf();
+    let canonical_vault = verify_vault_dir(vault)?;
+    let mut current = canonical_vault.clone();
     let last = parts.len() - 1;
     for (idx, part) in parts.iter().enumerate() {
         current.push(part);
         if idx < last {
-            let _ = open_dir_nofollow(&current)?;
+            let dir_handle = open_dir_nofollow(&current)?;
+            verify_open_file_within(&dir_handle, &current, &canonical_vault)?;
         }
     }
     let mut file = open_file_nofollow(&current)?;
-    verify_open_file_within(&file, &current, vault)?;
+    verify_open_file_within(&file, &current, &canonical_vault)?;
     let mut data = Vec::new();
     file.read_to_end(&mut data)?;
     let mtime = mtime_seconds(&file.metadata()?);

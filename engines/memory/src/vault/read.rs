@@ -152,6 +152,10 @@ pub fn search_payload(
 }
 
 /// Show one vault note by stable id, alias, or vault-relative path.
+///
+/// Residual: Python `_record_projected_reads` (`memory_card_reads.record_content`,
+/// signed `.brigade/memory/card-reads.json` / read-coverage HMAC ledger) is not
+/// yet ported to `brigade-memory` (see `engines/memory/README.md`).
 pub fn show_payload(target: &Path, note_id: &str, redactor: Redactor<'_>) -> Result<Value> {
     let target_resolved = fsio::resolve(&fsio::expand_user(target));
     if note_id.trim().is_empty() {

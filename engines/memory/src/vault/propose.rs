@@ -253,13 +253,32 @@ fn prepare_staging_dir(target: &Path, vault: &Path) -> Result<PathBuf> {
             "vault containment checks are unavailable on this platform".into(),
         ));
     }
-    let staging = target.join(STAGING_REL_PATH);
-    if let Ok(meta) = fs::symlink_metadata(&staging) {
-        if meta.file_type().is_symlink() || !meta.is_dir() {
-            return Err(Error::Invalid(
-                "staging directory must be a real owner-only directory".into(),
-            ));
+    // Reject symlinked ancestors (.brigade, .brigade/vault-propose) and any
+    // path resolving inside the vault BEFORE creating or chmodding directories.
+    let mut cur = target.to_path_buf();
+    for comp in Path::new(STAGING_REL_PATH).components() {
+        cur.push(comp);
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return Err(Error::Invalid(
+                        "staging directory must be a real owner-only directory".into(),
+                    ));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(Error::Invalid(format!(
+                    "could not inspect staging directory: {e}"
+                )));
+            }
         }
+    }
+    let staging = target.join(STAGING_REL_PATH);
+    if vfs::is_within(&staging, vault) {
+        return Err(Error::Invalid(
+            "staging directory resolves inside the vault".into(),
+        ));
     }
     fs::create_dir_all(&staging)
         .map_err(|e| Error::Invalid(format!("could not create staging directory: {e}")))?;

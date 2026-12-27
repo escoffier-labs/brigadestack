@@ -711,5 +711,123 @@ fn vault_propose_refuses_symlinked_inbox_and_symlink_destination() {
             "{err2}"
         );
         assert_eq!(fs::read_to_string(&outside_file).unwrap(), "untouched\n");
+
+        // Symlinked .brigade ancestor pointing inside the vault must be rejected BEFORE create_dir_all.
+        let tmp2 = TempDir::new().unwrap();
+        let target2 = tmp2.path().join("target");
+        let vault2 = tmp2.path().join("vault");
+        fs::create_dir_all(&target2).unwrap();
+        fs::create_dir_all(vault2.join("Inbox")).unwrap();
+        fs::create_dir_all(vault2.join("BrigadeData")).unwrap();
+        symlink(vault2.join("BrigadeData"), target2.join(".brigade")).unwrap();
+        write_file(
+            &vault2.join("BrigadeData/vault.toml"),
+            &format!(
+                "schema_version = 1\nvault = \"{}\"\n\n[[roots]]\nscope = \"inbox\"\npath = \"Inbox\"\n",
+                vault2.to_string_lossy().replace('\\', "\\\\")
+            ),
+        );
+        let err3 = propose::propose_payload(
+            &target2,
+            "Symlink Ancestor",
+            "inbox",
+            "body",
+            false,
+            &redact::default_redact,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err3.contains("staging directory"),
+            "expected staging symlink rejection, got: {err3}"
+        );
+        assert!(
+            !vault2.join("BrigadeData/vault-propose").exists(),
+            "prepare_staging_dir must not create vault-propose inside vault via symlinked .brigade"
+        );
+    }
+}
+
+#[test]
+fn kernel_create_leaf_symlink_recovery_required_and_receipt_redaction() {
+    use brigade_memory::vault::kernel::{self, MutationKind, MutationSpec, Receipt};
+    use std::collections::BTreeMap;
+
+    // 1. Receipt::to_json must redact trailing `Authorization:` values without breaking JSON or falling back unredacted.
+    let fake_secret = format!("{}{}", "secret-tok-", "9988776655");
+    let receipt = Receipt {
+        schema_version: 1,
+        operation_id: "op-redact".to_string(),
+        projector: "test".to_string(),
+        source_digest: "abc".to_string(),
+        destinations: vec![serde_json::json!({
+            "display_path": format!("Authorization: {fake_secret}"),
+            "mutation": "create",
+        })],
+        validator_results: vec![],
+        mutation_counts: BTreeMap::new(),
+        terminal_state: "committed".to_string(),
+        recovery_command: None,
+    };
+    let rendered = receipt.to_json();
+    let display = rendered["destinations"][0]["display_path"]
+        .as_str()
+        .unwrap();
+    assert!(!display.contains(&fake_secret), "secret leaked: {display}");
+    assert!(display.contains("[redacted]"), "missing marker: {display}");
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+
+        let tmp = TempDir::new().unwrap();
+        let target = tmp.path().join("target");
+        fs::create_dir_all(&target).unwrap();
+
+        // 2. Create with an existing leaf symlink destination must be refused.
+        let outside = tmp.path().join("outside-target.md");
+        write_file(&outside, "outside\n");
+        let leaf_link = target.join("new-link.md");
+        symlink(&outside, &leaf_link).unwrap();
+        let err = kernel::build_plan(
+            "op-create-leaf-link".to_string(),
+            "test".to_string(),
+            "src".to_string(),
+            vec![MutationSpec {
+                destination: leaf_link,
+                display_path: "new-link.md".to_string(),
+                mutation: MutationKind::Create,
+                expected_before: kernel::ABSENT.to_string(),
+                desired_after: kernel::content_digest(Some(b"hello\n")),
+                staged_bytes: Some(b"hello\n".to_vec()),
+                mode: Some(0o644),
+                propagate_error: false,
+                containment_root: None,
+            }],
+            &target,
+        )
+        .unwrap_err()
+        .diagnostic;
+        assert!(err.contains("symlink"), "{err}");
+        assert_eq!(fs::read_to_string(&outside).unwrap(), "outside\n");
+
+        // 3. Receipt::to_json preserves recovery-required state and recovery_command.
+        let rec_req = Receipt {
+            schema_version: 1,
+            operation_id: "op-rec-req".to_string(),
+            projector: "test".to_string(),
+            source_digest: "abc".to_string(),
+            destinations: vec![],
+            validator_results: vec![],
+            mutation_counts: BTreeMap::new(),
+            terminal_state: "recovery-required".to_string(),
+            recovery_command: Some("brigade projection recover op-rec-req".to_string()),
+        };
+        let rec_json = rec_req.to_json();
+        assert_eq!(rec_json["terminal_state"], "recovery-required");
+        assert_eq!(
+            rec_json["recovery_command"],
+            "brigade projection recover op-rec-req"
+        );
     }
 }

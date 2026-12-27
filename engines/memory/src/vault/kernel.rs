@@ -95,8 +95,20 @@ impl Receipt {
             "terminal_state": self.terminal_state,
             "recovery_command": self.recovery_command,
         });
-        let redacted = redact_kernel_text(&pyjson::dumps(&payload, Style::Default));
-        serde_json::from_str(&redacted).unwrap_or(payload)
+        redact_json_value(payload)
+    }
+}
+
+fn redact_json_value(value: Value) -> Value {
+    match value {
+        Value::String(s) => Value::String(redact_kernel_text(&s)),
+        Value::Array(items) => Value::Array(items.into_iter().map(redact_json_value).collect()),
+        Value::Object(map) => Value::Object(
+            map.into_iter()
+                .map(|(k, v)| (k, redact_json_value(v)))
+                .collect(),
+        ),
+        other => other,
     }
 }
 
@@ -204,6 +216,13 @@ pub fn build_plan(
     }
     let mut normalized = Vec::with_capacity(physical.len());
     for (spec, dest) in physical {
+        if let Some(ref root) = spec.containment_root {
+            if !vfs::is_within(&dest, root) {
+                return Err(ProjectionError::new(
+                    "destination escapes vault containment",
+                ));
+            }
+        }
         reject_symlink_and_type(&dest, spec.mutation)?;
         validate_mutation_bytes(&spec)?;
         let live = live_digest(&dest)?;
@@ -231,6 +250,13 @@ pub fn execute(plan: &Plan, target: &Path) -> Result<Receipt, ProjectionError> {
     let target_resolved = fsio::resolve(&fsio::expand_user(target));
     for spec in &plan.mutations {
         reject_parent_symlink(&spec.destination)?;
+        if let Some(ref root) = spec.containment_root {
+            if !vfs::is_within(&spec.destination, root) {
+                return Err(ProjectionError::new(
+                    "destination escapes vault containment",
+                ));
+            }
+        }
         if live_digest(&spec.destination)? != spec.expected_before {
             return Err(ProjectionError::new(
                 "destination drift between plan and prepare",
@@ -342,17 +368,17 @@ fn prepare_and_commit(
 
 fn apply_one(spec: &MutationSpec) -> Result<(), ProjectionError> {
     reject_parent_symlink(&spec.destination)?;
-    reject_symlink_and_type(&spec.destination, spec.mutation)?;
-    let live = live_digest(&spec.destination)?;
-    if live != spec.expected_before {
-        return Err(ProjectionError::new("destination drift before commit"));
-    }
     if let Some(ref root) = spec.containment_root {
         if !vfs::is_within(&spec.destination, root) {
             return Err(ProjectionError::new(
                 "destination escapes vault containment",
             ));
         }
+    }
+    reject_symlink_and_type(&spec.destination, spec.mutation)?;
+    let live = live_digest(&spec.destination)?;
+    if live != spec.expected_before {
+        return Err(ProjectionError::new("destination drift before commit"));
     }
     match spec.mutation {
         MutationKind::Remove => {
@@ -461,7 +487,7 @@ fn capture_before(
             ));
         }
         let absent_path = before_dir.join(format!("{index}.absent"));
-        fs::write(&absent_path, b"")
+        fs::write(&absent_path, b"absent\n")
             .map_err(|e| ProjectionError::new(format!("write before absent marker failed: {e}")))?;
         let _ = vfs::set_mode(&absent_path, 0o600);
         let meta = pyjson::dumps(
@@ -475,7 +501,7 @@ fn capture_before(
     }
     let mut file = open_regular_for_kernel(&spec.destination)
         .map_err(|e| ProjectionError::new(format!("capture before failed: {e}")))?;
-    let saved_mode = vfs::open_file_mode(&file);
+    let saved_mode = vfs::open_file_mode(&file).map(|m| m & 0o777);
     let mut data = Vec::new();
     file.read_to_end(&mut data)
         .map_err(|e| ProjectionError::new(format!("capture before read failed: {e}")))?;
@@ -760,7 +786,6 @@ fn create_dirs_nofollow(dir: &Path) -> Result<(), ProjectionError> {
 
 fn write_bytes_atomic(path: &Path, data: &[u8], mode: Option<u32>) -> io::Result<()> {
     let parent = path.parent().unwrap_or(Path::new("."));
-    fs::create_dir_all(parent)?;
     let name = path.file_name().unwrap_or_default().to_string_lossy();
     let tmp = parent.join(format!(".{name}.{}.tmp", fsio::random_hex(4)?));
     let mut opts = OpenOptions::new();
@@ -817,6 +842,10 @@ fn physical_path(path: &Path) -> PathBuf {
         (Some(parent), Some(name)) if !parent.as_os_str().is_empty() => {
             fsio::resolve(parent).join(name)
         }
+        (Some(_), Some(name)) => {
+            let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+            fsio::resolve(&cwd).join(name)
+        }
         _ => fsio::resolve(path),
     }
 }
@@ -832,11 +861,19 @@ fn is_parent_child(a: &Path, b: &Path) -> bool {
 fn redact_kernel_text(text: &str) -> String {
     let mut out = HOME_TOKEN_RE.replace_all(text, "[redacted]").into_owned();
     if let Some(home_os) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
-        let home = fsio::resolve(Path::new(&home_os))
+        let raw_home = Path::new(&home_os).to_string_lossy().into_owned();
+        let resolved_home = fsio::resolve(Path::new(&home_os))
             .to_string_lossy()
             .into_owned();
-        if !home.is_empty() && home != "/" {
-            out = out.replace(&home, "~");
+        let mut homes: Vec<String> = Vec::new();
+        for h in [resolved_home, raw_home] {
+            if !h.is_empty() && h != "/" && !homes.contains(&h) {
+                homes.push(h);
+            }
+        }
+        homes.sort_by_key(|h| std::cmp::Reverse(h.len()));
+        for h in homes {
+            out = out.replace(&h, "~");
         }
     }
     out

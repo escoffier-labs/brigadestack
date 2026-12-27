@@ -121,6 +121,17 @@ Recall caps the query at 256 characters and the result at 5 matches.
   and a cached `id -u` fallback on other Unix platforms (fail-closed if
   unavailable) to keep `origin.rs` free of `unsafe` blocks outside the
   Kani-allowlisted `fsio.rs`/`search_log.rs`.
+- `vault::read::show_payload` (`brigade memory vault-show`) does not yet record
+  projected-card opens through `memory_card_reads.record_content` (signed
+  `.brigade/memory/card-reads.json` / read-coverage HMAC ledger). The
+  read-recorder writer is an unported follow-up slice (existing Rust
+  `search`/`recall`/`review` modules only read `card-reads.json`); until it
+  lands, `memory care` unused-card retirement cannot see Rust `vault-show`
+  opens.
+- Vault read/proposal containment uses `O_NOFOLLOW` plus post-open
+  `/proc/self/fd` verification against fixed canonicalized `root_dir` /
+  `inbox_dir` handles (rather than `unsafe` `openat`/`fdopendir` FFI) to stay
+  within the Kani `unsafe` allowlist (`fsio.rs`/`search_log.rs`).
 
 ## Not ported
 
