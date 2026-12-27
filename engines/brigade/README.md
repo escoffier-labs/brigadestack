@@ -18,7 +18,7 @@ Verbs: `init`, `doctor`, `status`, `version`, `operator`, `receipts`,
 |---|---|---|
 | `init` | Materialize a selection into a target directory (`--target`/`-t`, `--force`, `--allow-home`, `--no-gitignore`, `--no-wire`, `--git-exclude`, `--dry-run`, `--no-care`, `--json`, `--profile`, `--depth`, `--harnesses`, `--owner`, `--include`, `--full`, `--off`/`--yolo`, `--strict`/`--engineer`, `--observe`) | Interactive TTY prompts (exit 3); care schedule installation, Antigravity presence hooks / legacy `.antigravity/` migration, and past-release `SKILL.md` pristine refresh / skills inbox proposals (emit non-fatal warnings or keep existing files untouched until ported) |
 | `version` | `version`, `--version`, `-V` | — |
-| `doctor` | Read-only target checks (`--target`/`-t`, `--full`, `--json`, `--harness generic`); see [Doctor checks](#doctor-checks) | `--cwd`, `--operator`, `--agent`, `--harness openclaw\|hermes\|codex` |
+| `doctor` | Read-only target, harness, operator, and agent checks (`--target`/`-t`, `--cwd`, `--harness generic\|openclaw\|hermes\|codex`, `--operator`, `--full`, `--json`, `--agent`); see [Doctor checks](#doctor-checks) | Remaining Python-only target checks listed in `not_ported` |
 | `status` | Read-only workspace and station health summary (`--target`/`-t`, `--json`) | — |
 | `operator` | `guide`, `status`, `doctor`, `verify-harness`, `checkup` (`--surface`, `--preset`, `--list-surfaces`), `adopt` (`plan`, `capture`), `surfaces` (`capture`, `list`, `doctor`, `review`, `reviews`), `migration` (`status`, `doctor`) | `sync-tools`, `sync-mcp`, `quickstart`, `adopt import-issues`, `surfaces import-issues`, `migration import-issues`, `migration consolidate`, `verify-harness --harness hermes`, and unported `checkup` surfaces (`tools`, `skills`, `security`, `work`, `graph`, `ledger`, `outcome` report `exit_code: 3`); in `status`/`doctor`, `tool_health`/`tool_projection_health` (`tools_cmd.health`), `legacy_cloud_rows` (`cloud_tracker`), and non-bundle `security` checks (config/suppressions/wiring/closeouts) remain unported stubs until those subsystems are ported |
 | `receipts` | `verify` (`--target`/`-t`, `--json`), `export evidence` (`--target`/`-t`, `--out`, `--limit`, `--new-only`, `--import`, `--json`) | `receipts verify --commit`, `receipts verify --strict-approvals`, `receipts export evidence --fleet`, and other `receipts` subcommands (`list`, `show`, `tail`, `prune`, `sign`, ...) |
@@ -32,8 +32,8 @@ Verbs: `init`, `doctor`, `status`, `version`, `operator`, `receipts`,
 | `code` | Passthrough to `brigade-code-graph` (`sync`, `digest`, `search`, `neighbors`, `outline`, `callers`, `callees`, `impact`, `context`, `dead-code`, `cycles`, `affected`, `evaluate`, `explain`, `export`, `stats`, `doctor`, `diff`), including `--target <dir>` extraction and `Usage:` rebranding | `code export --json` (Python Center JSON exporter); `init` and `watch` remain unexposed |
 | `evidence` | Passthrough to `brigade-evidence` (`init`, `import`, `status`, `search`, `show`, `explain`, `stats`, `sql`, `mcp`, `doctor`, `trust`, `version`, `crawl`) and `brigade-evidence-gitlog` (`gitlog`) | `evidence crawl plan`, `evidence controls`, `evidence export plan`, `evidence memory audit`, and other Python-only `evidence` subcommands |
 | `guard` | In-process `brigade-guard` (PCRE2 JIT) `scan` and `check` alias (file, markdown directory, or stdin; `--policy`, `--json`, `--scan-frontmatter`, `--skip-code-blocks`, `--no-allow-comments`) | `guard scan --opf`/`--baseline`; `redact`, `diff`, `audit`, `baseline`, `allow`, `git`, `commits`, `publish-check`, `pr`, `pr-prepare`, `n8n-advisory`, `n8n-validate` |
+| `security` | `init`, `config`, `doctor`, `template-audit`, `fix`, `review`, `findings`, `diff`, `sarif`, `show`, `enrich` (`--provider local`), `suppress`, `unsuppress`, `closeout`, `scan` (`--policy`, `--fail-on`, `--include-templates`/`--no-include-templates`, `--output-dir`, `--import-findings`, `--json`) | `security enrich --provider misp` (outbound MISP lookup), `security authority downgrade --confirm` (HMAC authority-store downgrade) |
 | `completions` | Static `bash`, `zsh`, and `fish` completion scripts generated from the clap command tree | — |
-| All other verbs | — | `security` |
 
 ## Doctor checks
 
@@ -43,27 +43,27 @@ check fails (warnings do not change the exit code), 1 when any check fails and
 
 | Area | Rows |
 |---|---|
-| Config | `config: .brigade/config.json` (Rust only: validity, depth, harnesses, owner, includes, `work.mode`) |
-| Bootstrap | `bootstrap: *` files, `agents-quality: AGENTS.md`, default wired skills, orphan inboxes |
+| Config | `config: .brigade/config.json` (Rust only: validity, depth, harnesses, owner, includes, `work.mode`), `unknown config key` |
+| Bootstrap | `bootstrap: *` files, `agents-quality: AGENTS.md`, `bootstrap-budget: *`, default wired skills, orphan inboxes |
+| Harnesses | `instruction-chain: codex` (`--harness codex` / `--cwd`), `hermes: *` fragment and inbox checks (`--harness hermes`), `openclaw: *` host checks (`--harness openclaw --operator`) |
 | Hooks | `claude work loop` (settings errors, missing or stale package, legacy handlers, `@AGENTS.md` import, `brigade-work` skill), recall audience, timeout latch |
 | Work loop | `work mode`, `work.mode`, `work.rails`, `safety rails`, `outcome loop: dormant`, `outcome loop: ledger stale` |
 | Tasks | `work: task ledger`, `work: readiness`, `work: brief` (Rust only) |
-| Memory | handoff inboxes, `memory: cards/`, card size budget and empty cards, `MEMORY.md` card links |
+| Memory | handoff inboxes, `handoff: sources`, `memory: cards/`, card size budget and empty cards, `MEMORY.md` card links |
+| Security & MCP | `security: built-in scanner`, `security: config`, `security: enrichment`, `security: suppressions` / stale / reasons, `security: evidence bundle`, `security: evidence ignored`, `mcp: catalog`, `receipts: verify` |
+| Operator | `operator: user directory`, `operator: git`, `openclaw: *` (only with `--operator`) |
 | Git | `verify push gate`, `verify run retention`, `publish: hooks/pre-push`, `git: worktree` (Rust only) |
 | Version | `cli: version` (Rust only) |
 
-These Python target checks are not ported. Every report names them in an
+These Python checks are not ported yet. Every report names them in an
 `INFO` row called `not checked by the Rust CLI`, and `--json` lists them in
 `not_ported`, a key Python does not emit:
 
-- legacy code graph index and config key
 - Claude work-loop dormancy and session integrity, observed-check recording
-- Codex instruction chain, instruction budgets, Hermes adapter
 - run recovery, lock, journal and lineage; `outcome loop: half-fed` and the dormant receipt-audit condition
 - directory authority, proof policy and toolchain
-- handoff sources; memory care, its schedule and the read recorder
-- fleet tokens, security scanner, MCP catalog
-- receipt verification, bundled skill templates, component versions
+- memory care, its schedule and the read recorder
+- fleet tokens, bundled skill templates, component versions
 
 `safety rails` says the scans run when Git is configured to use
 `hooks/pre-push`, because installing that file does not activate it; Python

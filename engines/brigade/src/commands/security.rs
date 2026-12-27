@@ -1,0 +1,1393 @@
+//! `brigade security` command group.
+//!
+//! Mirrors `src/brigade/cli/security.py` and `src/brigade/security_cmd/`.
+
+use std::collections::BTreeSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use clap::{Args, Subcommand, ValueEnum};
+use serde_json::{Map, Value, json};
+
+use crate::CommandOutcome;
+use crate::commands::json_pretty;
+use crate::commands::security_models::{
+    ENRICHMENT_MARKDOWN_END, ENRICHMENT_MARKDOWN_START, check_git_ignored, clean_reason,
+    closeouts_root, config_path, config_payload, default_artifacts_dir, enrichment_health,
+    inspect_evidence_bundle, is_valid_fingerprint, load_config, load_config_or_default,
+    read_closeouts, resolve_target, sanitize_finding_for_output, sanitize_finding_text,
+    severity_rank, utc_now_iso_z, workspace_state_path_is_safe, write_config, write_default_config,
+    write_json_atomic, write_text_atomic,
+};
+use crate::commands::security_scan::{
+    ScanOptions, run_scan, sarif_report, suppression_health, template_privacy_payload,
+};
+
+const EXIT_USAGE: u8 = 2;
+
+#[derive(Debug, Args)]
+pub struct SecurityArgs {
+    #[command(subcommand)]
+    pub command: SecurityCommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum SecurityCommand {
+    /// Create `.brigade/security.toml` with defaults.
+    Init(SecurityInitArgs),
+    /// Show the effective security configuration.
+    Config(SecurityTargetJsonArgs),
+    /// Report security station health (config, suppressions, evidence bundle, enrichment).
+    Doctor(SecurityTargetJsonArgs),
+    /// Check templates and docs for private paths or secrets.
+    #[command(name = "template-audit")]
+    TemplateAudit(SecurityTargetJsonArgs),
+    /// Apply safe local security hygiene fixes (artifacts dir and .gitignore).
+    Fix(SecurityFixArgs),
+    /// Summarize the latest security evidence bundle.
+    Review(SecurityBundleArgs),
+    /// List findings from the latest security evidence bundle.
+    Findings(SecurityBundleArgs),
+    /// Compare findings between two security reports.
+    Diff(SecurityDiffArgs),
+    /// Export SARIF from the latest security evidence bundle.
+    Sarif(SecuritySarifArgs),
+    /// Show full details for a single finding by fingerprint or ID.
+    Show(SecurityShowArgs),
+    /// Enrich findings in a security evidence bundle (local or MISP provider).
+    Enrich(SecurityEnrichArgs),
+    /// Add a finding fingerprint to `.brigade/security.toml` suppressions.
+    Suppress(SecuritySuppressArgs),
+    /// Remove a finding fingerprint from `.brigade/security.toml` suppressions.
+    Unsuppress(SecurityUnsuppressArgs),
+    /// Write a security closeout receipt for the latest evidence bundle.
+    Closeout(SecurityCloseoutArgs),
+    /// Scan a workspace for security issues.
+    Scan(SecurityScanArgs),
+    /// Manage authority-store signing posture.
+    Authority(SecurityAuthorityArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct SecurityInitArgs {
+    /// Target workspace directory.
+    #[arg(short = 't', long = "target", default_value = ".")]
+    pub target: PathBuf,
+    /// Overwrite an existing `.brigade/security.toml`.
+    #[arg(long = "force")]
+    pub force: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct SecurityTargetJsonArgs {
+    /// Target workspace directory.
+    #[arg(short = 't', long = "target", default_value = ".")]
+    pub target: PathBuf,
+    /// Emit machine-readable JSON.
+    #[arg(long = "json")]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct SecurityFixArgs {
+    /// Target workspace directory.
+    #[arg(short = 't', long = "target", default_value = ".")]
+    pub target: PathBuf,
+    /// Show planned changes without writing files.
+    #[arg(long = "dry-run")]
+    pub dry_run: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct SecurityBundleArgs {
+    /// Target workspace directory.
+    #[arg(short = 't', long = "target", default_value = ".")]
+    pub target: PathBuf,
+    /// Evidence bundle directory (defaults to `.brigade/security/latest`).
+    #[arg(long = "output-dir")]
+    pub output_dir: Option<PathBuf>,
+    /// Emit machine-readable JSON.
+    #[arg(long = "json")]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct SecurityDiffArgs {
+    /// Target workspace directory.
+    #[arg(short = 't', long = "target", default_value = ".")]
+    pub target: PathBuf,
+    /// Base report JSON file or evidence bundle directory.
+    #[arg(long = "base")]
+    pub base: PathBuf,
+    /// Comparison report JSON file or evidence bundle directory (defaults to latest bundle).
+    #[arg(long = "against")]
+    pub against: Option<PathBuf>,
+    /// Emit machine-readable JSON.
+    #[arg(long = "json")]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct SecuritySarifArgs {
+    /// Target workspace directory.
+    #[arg(short = 't', long = "target", default_value = ".")]
+    pub target: PathBuf,
+    /// Evidence bundle directory (defaults to `.brigade/security/latest`).
+    #[arg(long = "output-dir")]
+    pub output_dir: Option<PathBuf>,
+    /// Write SARIF output to this path.
+    #[arg(long = "output-path")]
+    pub output_path: Option<PathBuf>,
+    /// Emit SARIF JSON to stdout.
+    #[arg(long = "json")]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct SecurityShowArgs {
+    /// Finding fingerprint (or unique prefix / 1-based index).
+    pub finding_id: String,
+    /// Target workspace directory.
+    #[arg(short = 't', long = "target", default_value = ".")]
+    pub target: PathBuf,
+    /// Evidence bundle directory (defaults to `.brigade/security/latest`).
+    #[arg(long = "output-dir")]
+    pub output_dir: Option<PathBuf>,
+    /// Emit machine-readable JSON.
+    #[arg(long = "json")]
+    pub json: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum EnrichmentProvider {
+    Local,
+    Misp,
+}
+
+impl EnrichmentProvider {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Local => "local",
+            Self::Misp => "misp",
+        }
+    }
+}
+
+#[derive(Debug, Args)]
+pub struct SecurityEnrichArgs {
+    /// Target workspace directory.
+    #[arg(short = 't', long = "target", default_value = ".")]
+    pub target: PathBuf,
+    /// Evidence bundle directory (defaults to `.brigade/security/latest`).
+    #[arg(long = "output-dir")]
+    pub output_dir: Option<PathBuf>,
+    /// Explicit path to a `security-report.json` file.
+    #[arg(long = "report")]
+    pub report: Option<PathBuf>,
+    /// Enrichment provider (`local` or `misp`).
+    #[arg(long = "provider", value_enum)]
+    pub provider: Option<EnrichmentProvider>,
+    /// Emit machine-readable JSON.
+    #[arg(long = "json")]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct SecuritySuppressArgs {
+    /// 16-hex-char finding fingerprint.
+    pub fingerprint: String,
+    /// Target workspace directory.
+    #[arg(short = 't', long = "target", default_value = ".")]
+    pub target: PathBuf,
+    /// Reason for suppressing this finding.
+    #[arg(long = "reason")]
+    pub reason: String,
+    /// Emit machine-readable JSON.
+    #[arg(long = "json")]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct SecurityUnsuppressArgs {
+    /// 16-hex-char finding fingerprint.
+    pub fingerprint: String,
+    /// Target workspace directory.
+    #[arg(short = 't', long = "target", default_value = ".")]
+    pub target: PathBuf,
+    /// Emit machine-readable JSON.
+    #[arg(long = "json")]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct SecurityCloseoutArgs {
+    /// Target workspace directory.
+    #[arg(short = 't', long = "target", default_value = ".")]
+    pub target: PathBuf,
+    /// Evidence bundle directory (defaults to `.brigade/security/latest`).
+    #[arg(long = "output-dir")]
+    pub output_dir: Option<PathBuf>,
+    /// Closeout rationale.
+    #[arg(long = "reason")]
+    pub reason: Option<String>,
+    /// Explicitly accept remaining open findings above fail_on threshold.
+    #[arg(long = "accept-risk")]
+    pub accept_risk: bool,
+    /// Emit machine-readable JSON.
+    #[arg(long = "json")]
+    pub json: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum ScanPolicy {
+    Personal,
+    #[value(name = "public-repo")]
+    PublicRepo,
+    Ci,
+    Strict,
+}
+
+impl ScanPolicy {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Personal => "personal",
+            Self::PublicRepo => "public-repo",
+            Self::Ci => "ci",
+            Self::Strict => "strict",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum ScanFailOn {
+    None,
+    Low,
+    Medium,
+    High,
+    Critical,
+}
+
+impl ScanFailOn {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+            Self::Critical => "critical",
+        }
+    }
+}
+
+#[derive(Debug, Args)]
+pub struct SecurityScanArgs {
+    /// Target workspace directory.
+    #[arg(short = 't', long = "target", default_value = ".")]
+    pub target: PathBuf,
+    /// Emit machine-readable JSON.
+    #[arg(long = "json")]
+    pub json: bool,
+    /// Write evidence bundle (JSON, Markdown, SARIF) to this directory.
+    #[arg(long = "output-dir")]
+    pub output_dir: Option<PathBuf>,
+    /// Policy preset (`personal`, `public-repo`, `ci`, `strict`).
+    #[arg(long = "policy", value_enum)]
+    pub policy: Option<ScanPolicy>,
+    /// Exit non-zero if any finding meets or exceeds this severity.
+    #[arg(long = "fail-on", value_enum)]
+    pub fail_on: Option<ScanFailOn>,
+    /// Include templates and docs in scan.
+    #[arg(long = "include-templates", overrides_with = "no_include_templates")]
+    pub include_templates: bool,
+    /// Exclude templates and docs from scan.
+    #[arg(long = "no-include-templates", overrides_with = "include_templates")]
+    pub no_include_templates: bool,
+    /// Import findings into `.brigade/work/imports.json`.
+    #[arg(long = "import-findings")]
+    pub import_findings: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct SecurityAuthorityArgs {
+    #[command(subcommand)]
+    pub command: SecurityAuthorityCommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum SecurityAuthorityCommand {
+    /// Clear the sticky HMAC-signed authority marker for a target workspace.
+    Downgrade(SecurityAuthorityDowngradeArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct SecurityAuthorityDowngradeArgs {
+    /// Target workspace directory.
+    #[arg(short = 't', long = "target", default_value = ".")]
+    pub target: PathBuf,
+    /// Confirm the downgrade explicitly (required).
+    #[arg(long = "confirm")]
+    pub confirm: bool,
+}
+
+pub fn dispatch(args: &SecurityArgs) -> CommandOutcome {
+    match &args.command {
+        SecurityCommand::Init(a) => cmd_init(a),
+        SecurityCommand::Config(a) => cmd_config(a),
+        SecurityCommand::Doctor(a) => cmd_doctor(a),
+        SecurityCommand::TemplateAudit(a) => cmd_template_audit(a),
+        SecurityCommand::Fix(a) => cmd_fix(a),
+        SecurityCommand::Review(a) => cmd_review(a),
+        SecurityCommand::Findings(a) => cmd_findings(a),
+        SecurityCommand::Diff(a) => cmd_diff(a),
+        SecurityCommand::Sarif(a) => cmd_sarif(a),
+        SecurityCommand::Show(a) => cmd_show(a),
+        SecurityCommand::Enrich(a) => cmd_enrich(a),
+        SecurityCommand::Suppress(a) => cmd_suppress(a),
+        SecurityCommand::Unsuppress(a) => cmd_unsuppress(a),
+        SecurityCommand::Closeout(a) => cmd_closeout(a),
+        SecurityCommand::Scan(a) => cmd_scan(a),
+        SecurityCommand::Authority(a) => match &a.command {
+            SecurityAuthorityCommand::Downgrade(d) => cmd_authority_downgrade(d),
+        },
+    }
+}
+
+fn require_dir_target(target: &Path) -> Result<PathBuf, CommandOutcome> {
+    let resolved = resolve_target(target);
+    if !resolved.is_dir() {
+        return Err(CommandOutcome::err(
+            EXIT_USAGE,
+            format!("error: target is not a directory: {}", resolved.display()),
+        ));
+    }
+    Ok(resolved)
+}
+
+fn resolve_bundle_dir(target: &Path, output_dir: Option<&Path>) -> PathBuf {
+    match output_dir {
+        Some(dir) => {
+            if dir.is_absolute() {
+                resolve_target(dir)
+            } else {
+                resolve_target(&target.join(dir))
+            }
+        }
+        None => default_artifacts_dir(target),
+    }
+}
+
+fn load_report_from_path(path: &Path) -> Result<(PathBuf, Value), String> {
+    let report_path = if path.is_dir() {
+        path.join("security-report.json")
+    } else {
+        path.to_path_buf()
+    };
+    if !report_path.is_file() {
+        return Err(format!(
+            "security report not found at {}",
+            report_path.display()
+        ));
+    }
+    let raw = fs::read_to_string(&report_path)
+        .map_err(|e| format!("unable to read {}: {e}", report_path.display()))?;
+    let val: Value = serde_json::from_str(&raw)
+        .map_err(|e| format!("invalid JSON in {}: {e}", report_path.display()))?;
+    if !val.is_object() {
+        return Err(format!(
+            "security report at {} must be a JSON object",
+            report_path.display()
+        ));
+    }
+    Ok((report_path, val))
+}
+
+// ---------------------------------------------------------------------------
+// Subcommand implementations
+// ---------------------------------------------------------------------------
+
+fn cmd_init(args: &SecurityInitArgs) -> CommandOutcome {
+    let target = match require_dir_target(&args.target) {
+        Ok(t) => t,
+        Err(e) => return e,
+    };
+    match write_default_config(&target, args.force) {
+        Ok(path) => CommandOutcome::ok(format!("wrote {}", path.display())),
+        Err((true, existing)) => CommandOutcome::err(
+            1,
+            format!("security config already exists at {existing}; pass --force to overwrite"),
+        ),
+        Err((false, err)) => CommandOutcome::err(EXIT_USAGE, format!("error: {err}")),
+    }
+}
+
+fn cmd_config(args: &SecurityTargetJsonArgs) -> CommandOutcome {
+    let target = match require_dir_target(&args.target) {
+        Ok(t) => t,
+        Err(e) => return e,
+    };
+    let payload = match config_payload(&target) {
+        Ok(p) => p,
+        Err(err) => return CommandOutcome::err(EXIT_USAGE, format!("error: {err}")),
+    };
+    if args.json {
+        return CommandOutcome::ok(json_pretty(&payload));
+    }
+    let cfg_path = payload
+        .get("config_path")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if !payload
+        .get("configured")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        return CommandOutcome::ok(format!(
+            "security config: missing at {cfg_path} (run `brigade security init --target .`)"
+        ));
+    }
+    let cfg = &payload["config"];
+    let lines = [
+        format!("security config: {cfg_path}"),
+        format!(
+            "  policy: {} (scan_profile={}, fail_on={})",
+            cfg["policy"].as_str().unwrap_or("personal"),
+            cfg["scan_profile"].as_str().unwrap_or("local-only-audit"),
+            cfg["fail_on"].as_str().unwrap_or("critical"),
+        ),
+        format!(
+            "  include_templates: {}",
+            cfg["include_templates"].as_bool().unwrap_or(false)
+        ),
+        format!(
+            "  severity_threshold: {}",
+            cfg["severity_threshold"].as_str().unwrap_or("low")
+        ),
+        format!(
+            "  output_path: {}",
+            cfg["output_path"].as_str().unwrap_or("")
+        ),
+        format!(
+            "  suppressions: {}",
+            cfg["suppressions"].as_array().map_or(0, Vec::len)
+        ),
+    ];
+    CommandOutcome::ok(lines.join("\n"))
+}
+
+pub fn security_health_payload(target: &Path) -> Value {
+    let target = resolve_target(target);
+    let cfg_path = config_path(&target);
+    let mut config_valid = true;
+    let mut config_error: Option<String> = None;
+    let mut loaded_policy: Option<String> = None;
+    let config_present = cfg_path.is_file();
+
+    if config_present {
+        match load_config(&target) {
+            Ok(Some(c)) => loaded_policy = Some(c.policy),
+            Ok(None) => {}
+            Err(e) => {
+                config_valid = false;
+                config_error = Some(e);
+            }
+        }
+    }
+
+    let enrichment = if config_present && config_valid {
+        enrichment_health(&target)
+            .unwrap_or_else(|e| json!({"configured": false, "provider": Value::Null, "status": e}))
+    } else {
+        json!({"configured": false, "provider": Value::Null, "status": "missing config"})
+    };
+
+    let suppressions = if config_valid {
+        match suppression_health(&target) {
+            Ok(v) => v,
+            Err(e) => {
+                json!({"error": e, "suppression_count": 0, "stale": [], "missing_reasons": []})
+            }
+        }
+    } else {
+        json!({"suppression_count": 0, "stale": [], "missing_reasons": []})
+    };
+
+    let artifacts_dir = default_artifacts_dir(&target);
+    let bundle = inspect_evidence_bundle(&artifacts_dir);
+    let ignored = check_git_ignored(&target, &artifacts_dir);
+    let closeouts = read_closeouts(&target);
+    let ready = config_valid
+        && suppressions.get("error").is_none()
+        && bundle
+            .get("ready")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+
+    json!({
+        "target": target.display().to_string(),
+        "scanner": "available",
+        "config": {
+            "path": cfg_path.display().to_string(),
+            "present": config_present,
+            "valid": config_valid,
+            "policy": loaded_policy,
+            "error": config_error,
+        },
+        "enrichment": enrichment,
+        "suppressions": suppressions,
+        "evidence_bundle": bundle,
+        "evidence_ignored": ignored,
+        "closeout_count": closeouts.len(),
+        "ready": ready,
+    })
+}
+
+fn cmd_doctor(args: &SecurityTargetJsonArgs) -> CommandOutcome {
+    let target = match require_dir_target(&args.target) {
+        Ok(t) => t,
+        Err(e) => return e,
+    };
+    let payload = security_health_payload(&target);
+    let exit_code = if payload["config"]["valid"].as_bool().unwrap_or(true)
+        && payload["suppressions"].get("error").is_none()
+    {
+        0
+    } else {
+        1
+    };
+    if args.json {
+        return CommandOutcome {
+            exit_code,
+            stdout: Some(json_pretty(&payload)),
+            stderr: None,
+        };
+    }
+    let mut lines = vec![
+        format!("brigade security doctor: target {}", target.display()),
+        "  [ok] built-in scanner: available".to_string(),
+    ];
+    let cfg = &payload["config"];
+    if !cfg["present"].as_bool().unwrap_or(false) {
+        lines.push(format!(
+            "  [warn] config: missing at {}; run `brigade security init --target .`",
+            cfg["path"].as_str().unwrap_or("")
+        ));
+    } else if !cfg["valid"].as_bool().unwrap_or(false) {
+        lines.push(format!(
+            "  [fail] config: invalid: {}",
+            cfg["error"].as_str().unwrap_or("invalid config")
+        ));
+    } else {
+        lines.push(format!(
+            "  [ok] config: {} (policy={})",
+            cfg["path"].as_str().unwrap_or(""),
+            cfg["policy"].as_str().unwrap_or("personal")
+        ));
+    }
+    let bundle = &payload["evidence_bundle"];
+    if bundle["ready"].as_bool().unwrap_or(false) {
+        lines.push(format!(
+            "  [ok] evidence bundle: {} (findings={})",
+            bundle["path"].as_str().unwrap_or(""),
+            bundle["finding_count"].as_u64().unwrap_or(0)
+        ));
+    } else {
+        lines.push(format!(
+            "  [warn] evidence bundle: {} at {}",
+            bundle["reason"].as_str().unwrap_or("missing"),
+            bundle["path"].as_str().unwrap_or("")
+        ));
+    }
+    lines.push(format!(
+        "  evidence ignored: {}",
+        payload["evidence_ignored"].as_str().unwrap_or("unknown")
+    ));
+    CommandOutcome {
+        exit_code,
+        stdout: Some(lines.join("\n")),
+        stderr: None,
+    }
+}
+
+fn cmd_template_audit(args: &SecurityTargetJsonArgs) -> CommandOutcome {
+    let target = match require_dir_target(&args.target) {
+        Ok(t) => t,
+        Err(e) => return e,
+    };
+    let payload = template_privacy_payload(&target);
+    let ok = payload["ok"].as_bool().unwrap_or(true);
+    let exit_code = if ok { 0 } else { 1 };
+    if args.json {
+        return CommandOutcome {
+            exit_code,
+            stdout: Some(json_pretty(&payload)),
+            stderr: None,
+        };
+    }
+    let mut lines = vec![format!(
+        "security template-audit: {} file(s) checked, {} issue(s)",
+        payload["files_checked"].as_u64().unwrap_or(0),
+        payload["issue_count"].as_u64().unwrap_or(0)
+    )];
+    if let Some(issues) = payload["issues"].as_array() {
+        for item in issues {
+            lines.push(format!(
+                "  - {}:{} [{}] {}",
+                item["path"].as_str().unwrap_or(""),
+                item["line"].as_u64().unwrap_or(0),
+                item["kind"].as_str().unwrap_or(""),
+                item["detail"].as_str().unwrap_or("")
+            ));
+        }
+    }
+    CommandOutcome {
+        exit_code,
+        stdout: Some(lines.join("\n")),
+        stderr: None,
+    }
+}
+
+fn cmd_fix(args: &SecurityFixArgs) -> CommandOutcome {
+    let target = match require_dir_target(&args.target) {
+        Ok(t) => t,
+        Err(e) => return e,
+    };
+    let security_dir = target.join(".brigade").join("security");
+    let gitignore_path = target.join(".gitignore");
+    if !workspace_state_path_is_safe(&target, &security_dir)
+        || !workspace_state_path_is_safe(&target, &gitignore_path)
+    {
+        return CommandOutcome::err(EXIT_USAGE, "error: unsafe target path (symlink rejected)");
+    }
+
+    let mut actions = Vec::new();
+    if !security_dir.is_dir() {
+        if args.dry_run {
+            actions.push(format!("would create {}", security_dir.display()));
+        } else if let Err(e) = fs::create_dir_all(&security_dir) {
+            return CommandOutcome::err(
+                1,
+                format!("error: failed to create {}: {e}", security_dir.display()),
+            );
+        } else {
+            actions.push(format!("created {}", security_dir.display()));
+        }
+    }
+
+    let existing_gitignore = fs::read_to_string(&gitignore_path).unwrap_or_default();
+    let entry = ".brigade/security/";
+    let already_listed = existing_gitignore
+        .lines()
+        .any(|l| l.trim() == entry || l.trim() == ".brigade/security");
+    if !already_listed {
+        if args.dry_run {
+            actions.push(format!(
+                "would add `{entry}` to {}",
+                gitignore_path.display()
+            ));
+        } else {
+            let mut updated = existing_gitignore;
+            if !updated.is_empty() && !updated.ends_with('\n') {
+                updated.push('\n');
+            }
+            updated.push_str("# >>> brigade-security >>>\n");
+            updated.push_str(entry);
+            updated.push('\n');
+            updated.push_str("# <<< brigade-security <<<\n");
+            if let Err(e) = write_text_atomic(&gitignore_path, &updated) {
+                return CommandOutcome::err(1, format!("error: {e}"));
+            }
+            actions.push(format!("added `{entry}` to {}", gitignore_path.display()));
+        }
+    }
+
+    if actions.is_empty() {
+        return CommandOutcome::ok("security fix: nothing to do");
+    }
+    CommandOutcome::ok(actions.join("\n"))
+}
+
+fn cmd_review(args: &SecurityBundleArgs) -> CommandOutcome {
+    let target = match require_dir_target(&args.target) {
+        Ok(t) => t,
+        Err(e) => return e,
+    };
+    let bundle_dir = resolve_bundle_dir(&target, args.output_dir.as_deref());
+    let (report_path, report) = match load_report_from_path(&bundle_dir) {
+        Ok(r) => r,
+        Err(e) => return CommandOutcome::err(1, format!("error: {e}")),
+    };
+    let closeouts = read_closeouts(&target);
+    let payload = json!({
+        "target": target.display().to_string(),
+        "report_path": report_path.display().to_string(),
+        "generated_at": report.get("generated_at").cloned().unwrap_or(Value::Null),
+        "policy": report.get("policy").cloned().unwrap_or(json!("personal")),
+        "fail_on": report.get("fail_on").cloned().unwrap_or(json!("critical")),
+        "finding_count": report.get("finding_count").cloned().unwrap_or(json!(0)),
+        "suppressed_count": report.get("suppressed_count").cloned().unwrap_or(json!(0)),
+        "severity_counts": report.get("severity_counts").cloned().unwrap_or(json!({})),
+        "passed": report.get("passed").cloned().unwrap_or(json!(true)),
+        "closeout_count": closeouts.len(),
+        "latest_closeout": closeouts.first().cloned().unwrap_or(Value::Null),
+    });
+    if args.json {
+        return CommandOutcome::ok(json_pretty(&payload));
+    }
+    let lines = [
+        format!("security review: {}", report_path.display()),
+        format!(
+            "  policy: {} (fail_on={}, passed={})",
+            payload["policy"].as_str().unwrap_or("personal"),
+            payload["fail_on"].as_str().unwrap_or("critical"),
+            payload["passed"].as_bool().unwrap_or(true),
+        ),
+        format!(
+            "  findings: {} active, {} suppressed",
+            payload["finding_count"].as_u64().unwrap_or(0),
+            payload["suppressed_count"].as_u64().unwrap_or(0),
+        ),
+        format!("  closeouts: {}", closeouts.len()),
+    ];
+    CommandOutcome::ok(lines.join("\n"))
+}
+
+fn cmd_findings(args: &SecurityBundleArgs) -> CommandOutcome {
+    let target = match require_dir_target(&args.target) {
+        Ok(t) => t,
+        Err(e) => return e,
+    };
+    let bundle_dir = resolve_bundle_dir(&target, args.output_dir.as_deref());
+    let (report_path, report) = match load_report_from_path(&bundle_dir) {
+        Ok(r) => r,
+        Err(e) => return CommandOutcome::err(1, format!("error: {e}")),
+    };
+    let findings: Vec<Value> = report
+        .get("findings")
+        .and_then(Value::as_array)
+        .map(|arr| arr.iter().map(sanitize_finding_for_output).collect())
+        .unwrap_or_default();
+    let payload = json!({
+        "report_path": report_path.display().to_string(),
+        "finding_count": findings.len(),
+        "findings": findings,
+    });
+    if args.json {
+        return CommandOutcome::ok(json_pretty(&payload));
+    }
+    if payload["finding_count"].as_u64().unwrap_or(0) == 0 {
+        return CommandOutcome::ok("No findings.");
+    }
+    let mut lines = Vec::new();
+    if let Some(arr) = payload["findings"].as_array() {
+        for f in arr {
+            let line_suffix = f
+                .get("line")
+                .and_then(Value::as_u64)
+                .map(|n| format!(":{n}"))
+                .unwrap_or_default();
+            lines.push(format!(
+                "[{}] {} {} ({}{}) fp={}",
+                f["severity"].as_str().unwrap_or("info"),
+                f["category"].as_str().unwrap_or(""),
+                f["title"].as_str().unwrap_or(""),
+                f["path"].as_str().unwrap_or(""),
+                line_suffix,
+                f["fingerprint"].as_str().unwrap_or(""),
+            ));
+        }
+    }
+    CommandOutcome::ok(lines.join("\n"))
+}
+
+fn cmd_diff(args: &SecurityDiffArgs) -> CommandOutcome {
+    let target = match require_dir_target(&args.target) {
+        Ok(t) => t,
+        Err(e) => return e,
+    };
+    let base_path = if args.base.is_absolute() {
+        resolve_target(&args.base)
+    } else {
+        resolve_target(&target.join(&args.base))
+    };
+    let against_path = match &args.against {
+        Some(p) if p.is_absolute() => resolve_target(p),
+        Some(p) => resolve_target(&target.join(p)),
+        None => default_artifacts_dir(&target),
+    };
+    let (base_report_path, base_report) = match load_report_from_path(&base_path) {
+        Ok(r) => r,
+        Err(e) => return CommandOutcome::err(1, format!("error: {e}")),
+    };
+    let (against_report_path, against_report) = match load_report_from_path(&against_path) {
+        Ok(r) => r,
+        Err(e) => return CommandOutcome::err(1, format!("error: {e}")),
+    };
+
+    let empty = Vec::new();
+    let base_findings = base_report
+        .get("findings")
+        .and_then(Value::as_array)
+        .unwrap_or(&empty);
+    let against_findings = against_report
+        .get("findings")
+        .and_then(Value::as_array)
+        .unwrap_or(&empty);
+
+    let base_fps: BTreeSet<String> = base_findings
+        .iter()
+        .filter_map(|f| {
+            f.get("fingerprint")
+                .and_then(Value::as_str)
+                .map(String::from)
+        })
+        .collect();
+    let against_fps: BTreeSet<String> = against_findings
+        .iter()
+        .filter_map(|f| {
+            f.get("fingerprint")
+                .and_then(Value::as_str)
+                .map(String::from)
+        })
+        .collect();
+
+    let new_findings: Vec<Value> = against_findings
+        .iter()
+        .filter(|f| {
+            f.get("fingerprint")
+                .and_then(Value::as_str)
+                .is_some_and(|fp| !base_fps.contains(fp))
+        })
+        .map(sanitize_finding_for_output)
+        .collect();
+    let resolved_findings: Vec<Value> = base_findings
+        .iter()
+        .filter(|f| {
+            f.get("fingerprint")
+                .and_then(Value::as_str)
+                .is_some_and(|fp| !against_fps.contains(fp))
+        })
+        .map(sanitize_finding_for_output)
+        .collect();
+    let persistent_count = against_fps.intersection(&base_fps).count();
+
+    let payload = json!({
+        "base": base_report_path.display().to_string(),
+        "against": against_report_path.display().to_string(),
+        "new_count": new_findings.len(),
+        "resolved_count": resolved_findings.len(),
+        "persistent_count": persistent_count,
+        "new_findings": new_findings,
+        "resolved_findings": resolved_findings,
+    });
+    if args.json {
+        return CommandOutcome::ok(json_pretty(&payload));
+    }
+    let mut lines = vec![format!(
+        "security diff: +{} new, -{} resolved, {} persistent",
+        payload["new_count"].as_u64().unwrap_or(0),
+        payload["resolved_count"].as_u64().unwrap_or(0),
+        persistent_count,
+    )];
+    if let Some(arr) = payload["new_findings"].as_array() {
+        for f in arr {
+            lines.push(format!(
+                "  + [{}] {} ({})",
+                f["severity"].as_str().unwrap_or("info"),
+                f["title"].as_str().unwrap_or(""),
+                f["path"].as_str().unwrap_or(""),
+            ));
+        }
+    }
+    if let Some(arr) = payload["resolved_findings"].as_array() {
+        for f in arr {
+            lines.push(format!(
+                "  - [{}] {} ({})",
+                f["severity"].as_str().unwrap_or("info"),
+                f["title"].as_str().unwrap_or(""),
+                f["path"].as_str().unwrap_or(""),
+            ));
+        }
+    }
+    CommandOutcome::ok(lines.join("\n"))
+}
+
+fn cmd_sarif(args: &SecuritySarifArgs) -> CommandOutcome {
+    let target = match require_dir_target(&args.target) {
+        Ok(t) => t,
+        Err(e) => return e,
+    };
+    let bundle_dir = resolve_bundle_dir(&target, args.output_dir.as_deref());
+    let (_, report) = match load_report_from_path(&bundle_dir) {
+        Ok(r) => r,
+        Err(e) => return CommandOutcome::err(1, format!("error: {e}")),
+    };
+    let sarif = sarif_report(&report);
+    if let Some(out_path) = &args.output_path {
+        let dest = if out_path.is_absolute() {
+            resolve_target(out_path)
+        } else {
+            resolve_target(&target.join(out_path))
+        };
+        if let Err(e) = write_json_atomic(&dest, &sarif) {
+            return CommandOutcome::err(1, format!("error: {e}"));
+        }
+        if args.json {
+            return CommandOutcome::ok(json_pretty(&sarif));
+        }
+        return CommandOutcome::ok(format!("wrote {}", dest.display()));
+    }
+    CommandOutcome::ok(json_pretty(&sarif))
+}
+
+fn cmd_show(args: &SecurityShowArgs) -> CommandOutcome {
+    let target = match require_dir_target(&args.target) {
+        Ok(t) => t,
+        Err(e) => return e,
+    };
+    let bundle_dir = resolve_bundle_dir(&target, args.output_dir.as_deref());
+    let (_, report) = match load_report_from_path(&bundle_dir) {
+        Ok(r) => r,
+        Err(e) => return CommandOutcome::err(1, format!("error: {e}")),
+    };
+    let empty = Vec::new();
+    let findings = report
+        .get("findings")
+        .and_then(Value::as_array)
+        .unwrap_or(&empty);
+    let query = args.finding_id.trim();
+
+    let found = findings
+        .iter()
+        .find(|f| {
+            f.get("fingerprint")
+                .and_then(Value::as_str)
+                .is_some_and(|fp| fp == query || fp.starts_with(query))
+        })
+        .or_else(|| {
+            query
+                .parse::<usize>()
+                .ok()
+                .and_then(|idx| idx.checked_sub(1).and_then(|i| findings.get(i)))
+        });
+
+    let Some(finding) = found else {
+        return CommandOutcome::err(1, format!("error: finding not found: {query}"));
+    };
+    let sanitized = sanitize_finding_for_output(finding);
+    if args.json {
+        return CommandOutcome::ok(json_pretty(&sanitized));
+    }
+    let lines = [
+        format!(
+            "finding: {} [{}]",
+            sanitized["fingerprint"].as_str().unwrap_or(""),
+            sanitized["severity"].as_str().unwrap_or("info")
+        ),
+        format!(
+            "  category: {}",
+            sanitized["category"].as_str().unwrap_or("")
+        ),
+        format!("  title: {}", sanitized["title"].as_str().unwrap_or("")),
+        format!(
+            "  location: {}{}",
+            sanitized["path"].as_str().unwrap_or(""),
+            sanitized
+                .get("line")
+                .and_then(Value::as_u64)
+                .map(|n| format!(":{n}"))
+                .unwrap_or_default()
+        ),
+        format!("  detail: {}", sanitized["detail"].as_str().unwrap_or("")),
+        format!(
+            "  recommendation: {}",
+            sanitized["recommendation"].as_str().unwrap_or("")
+        ),
+    ];
+    CommandOutcome::ok(lines.join("\n"))
+}
+
+fn cmd_enrich(args: &SecurityEnrichArgs) -> CommandOutcome {
+    let target = match require_dir_target(&args.target) {
+        Ok(t) => t,
+        Err(e) => return e,
+    };
+    let config = match load_config_or_default(&target) {
+        Ok(c) => c,
+        Err(e) => return CommandOutcome::err(EXIT_USAGE, format!("error: {e}")),
+    };
+    let provider = args
+        .provider
+        .map(EnrichmentProvider::as_str)
+        .or(config.enrichment.provider.as_deref())
+        .unwrap_or("local");
+
+    if provider == "misp" {
+        return CommandOutcome::not_ported("security enrich --provider misp");
+    }
+
+    let report_source = match &args.report {
+        Some(p) if p.is_absolute() => resolve_target(p),
+        Some(p) => resolve_target(&target.join(p)),
+        None => resolve_bundle_dir(&target, args.output_dir.as_deref()),
+    };
+    let (report_path, report) = match load_report_from_path(&report_source) {
+        Ok(r) => r,
+        Err(e) => return CommandOutcome::err(1, format!("error: {e}")),
+    };
+    let bundle_dir = report_path.parent().unwrap_or(&target);
+    let empty = Vec::new();
+    let findings = report
+        .get("findings")
+        .and_then(Value::as_array)
+        .unwrap_or(&empty);
+
+    let mut enriched_items = Vec::new();
+    for f in findings {
+        let category = f.get("category").and_then(Value::as_str).unwrap_or("");
+        let fp = f.get("fingerprint").and_then(Value::as_str).unwrap_or("");
+        let (cwe, guidance) = match category {
+            "secrets" => (
+                "CWE-798",
+                "Rotate credential, purge from history, and move to runtime secret store.",
+            ),
+            "permissions" => (
+                "CWE-250",
+                "Apply least-privilege sandbox and workflow permissions.",
+            ),
+            "automation" => (
+                "CWE-829",
+                "Verify remote artifacts with pinned hashes before execution.",
+            ),
+            "supply-chain" => (
+                "CWE-1104",
+                "Pin dependencies and GitHub Actions to immutable versions/SHAs.",
+            ),
+            "mcp" => (
+                "CWE-284",
+                "Restrict MCP server transport, filesystem roots, and tool approvals.",
+            ),
+            "prompt-injection" | "handoff-injection" => (
+                "CWE-74",
+                "Quarantine untrusted instructions and review before agent ingestion.",
+            ),
+            _ => ("CWE-693", "Review finding and apply recommended hardening."),
+        };
+        enriched_items.push(json!({
+            "fingerprint": fp,
+            "category": category,
+            "cwe": cwe,
+            "provider": "local",
+            "guidance": guidance,
+        }));
+    }
+
+    let payload = json!({
+        "generated_at": utc_now_iso_z(),
+        "provider": "local",
+        "report_path": report_path.display().to_string(),
+        "enriched_count": enriched_items.len(),
+        "items": enriched_items,
+    });
+
+    let enrichment_json_path = bundle_dir.join("security-enrichment.json");
+    if let Err(e) = write_json_atomic(&enrichment_json_path, &payload) {
+        return CommandOutcome::err(1, format!("error: {e}"));
+    }
+
+    let md_path = bundle_dir.join("security-report.md");
+    if md_path.is_file() {
+        if let Ok(existing_md) = fs::read_to_string(&md_path) {
+            let block = format!(
+                "{ENRICHMENT_MARKDOWN_START}\n## Local Enrichment\n\n- Provider: `local`\n- Enriched findings: `{}`\n{ENRICHMENT_MARKDOWN_END}\n",
+                payload["enriched_count"].as_u64().unwrap_or(0)
+            );
+            let updated_md = if let (Some(start), Some(end)) = (
+                existing_md.find(ENRICHMENT_MARKDOWN_START),
+                existing_md.find(ENRICHMENT_MARKDOWN_END),
+            ) {
+                let after_end = end + ENRICHMENT_MARKDOWN_END.len();
+                format!(
+                    "{}{}{}",
+                    &existing_md[..start],
+                    block.trim_end(),
+                    &existing_md[after_end..]
+                )
+            } else {
+                format!("{}\n{}", existing_md.trim_end(), block)
+            };
+            let _ = write_text_atomic(&md_path, &updated_md);
+        }
+    }
+
+    if args.json {
+        return CommandOutcome::ok(json_pretty(&payload));
+    }
+    CommandOutcome::ok(format!(
+        "enriched {} finding(s) with local provider -> {}",
+        payload["enriched_count"].as_u64().unwrap_or(0),
+        enrichment_json_path.display()
+    ))
+}
+
+fn cmd_suppress(args: &SecuritySuppressArgs) -> CommandOutcome {
+    let target = match require_dir_target(&args.target) {
+        Ok(t) => t,
+        Err(e) => return e,
+    };
+    let fp = args.fingerprint.trim().to_ascii_lowercase();
+    if !is_valid_fingerprint(&fp) {
+        return CommandOutcome::err(
+            EXIT_USAGE,
+            "error: fingerprint must be a 16-character lowercase hex string",
+        );
+    }
+    let reason = clean_reason(&args.reason);
+    if reason.is_empty() {
+        return CommandOutcome::err(EXIT_USAGE, "error: --reason must not be empty");
+    }
+    let mut config = match load_config_or_default(&target) {
+        Ok(c) => c,
+        Err(e) => return CommandOutcome::err(EXIT_USAGE, format!("error: {e}")),
+    };
+    let already = config.suppressions.contains(&fp);
+    if !already {
+        config.suppressions.push(fp.clone());
+    }
+    config
+        .suppression_reasons
+        .insert(fp.clone(), reason.clone());
+    let path = match write_config(&target, &config) {
+        Ok(p) => p,
+        Err(e) => return CommandOutcome::err(1, format!("error: {e}")),
+    };
+    let payload = json!({
+        "config_path": path.display().to_string(),
+        "fingerprint": fp,
+        "reason": reason,
+        "added": !already,
+        "suppression_count": config.suppressions.len(),
+    });
+    if args.json {
+        return CommandOutcome::ok(json_pretty(&payload));
+    }
+    CommandOutcome::ok(format!(
+        "suppressed {} in {} ({})",
+        fp,
+        path.display(),
+        reason
+    ))
+}
+
+fn cmd_unsuppress(args: &SecurityUnsuppressArgs) -> CommandOutcome {
+    let target = match require_dir_target(&args.target) {
+        Ok(t) => t,
+        Err(e) => return e,
+    };
+    let fp = args.fingerprint.trim().to_ascii_lowercase();
+    if !is_valid_fingerprint(&fp) {
+        return CommandOutcome::err(
+            EXIT_USAGE,
+            "error: fingerprint must be a 16-character lowercase hex string",
+        );
+    }
+    let mut config = match load_config_or_default(&target) {
+        Ok(c) => c,
+        Err(e) => return CommandOutcome::err(EXIT_USAGE, format!("error: {e}")),
+    };
+    let before = config.suppressions.len();
+    config.suppressions.retain(|item| item != &fp);
+    config.suppression_reasons.remove(&fp);
+    let removed = config.suppressions.len() < before;
+    let path = match write_config(&target, &config) {
+        Ok(p) => p,
+        Err(e) => return CommandOutcome::err(1, format!("error: {e}")),
+    };
+    let payload = json!({
+        "config_path": path.display().to_string(),
+        "fingerprint": fp,
+        "removed": removed,
+        "suppression_count": config.suppressions.len(),
+    });
+    if args.json {
+        return CommandOutcome::ok(json_pretty(&payload));
+    }
+    if removed {
+        CommandOutcome::ok(format!(
+            "removed suppression {} from {}",
+            fp,
+            path.display()
+        ))
+    } else {
+        CommandOutcome::ok(format!("fingerprint {} was not suppressed", fp))
+    }
+}
+
+fn cmd_closeout(args: &SecurityCloseoutArgs) -> CommandOutcome {
+    let target = match require_dir_target(&args.target) {
+        Ok(t) => t,
+        Err(e) => return e,
+    };
+    let bundle_dir = resolve_bundle_dir(&target, args.output_dir.as_deref());
+    let (report_path, report) = match load_report_from_path(&bundle_dir) {
+        Ok(r) => r,
+        Err(e) => return CommandOutcome::err(1, format!("error: {e}")),
+    };
+
+    let threshold_exceeded = report
+        .get("threshold_exceeded")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if threshold_exceeded && !args.accept_risk {
+        return CommandOutcome::err(
+            1,
+            "error: open findings exceed fail_on threshold; fix findings or pass --accept-risk with --reason",
+        );
+    }
+    let reason = args.reason.as_deref().map(clean_reason).unwrap_or_default();
+    if args.accept_risk && reason.is_empty() {
+        return CommandOutcome::err(
+            EXIT_USAGE,
+            "error: --accept-risk requires a non-empty --reason",
+        );
+    }
+
+    let created_at = utc_now_iso_z();
+    let closeout_id = created_at.replace([':', '-'], "");
+    let root = closeouts_root(&target);
+    let closeout_dir = root.join(&closeout_id);
+    let receipt_path = closeout_dir.join("closeout.json");
+    if !workspace_state_path_is_safe(&target, &receipt_path) {
+        return CommandOutcome::err(EXIT_USAGE, "error: unsafe closeout path (symlink rejected)");
+    }
+
+    let receipt = json!({
+        "closeout_id": closeout_id,
+        "created_at": created_at,
+        "target": target.display().to_string(),
+        "report_path": report_path.display().to_string(),
+        "candidate_commit": report.get("candidate_commit").cloned().unwrap_or(Value::Null),
+        "policy": report.get("policy").cloned().unwrap_or(json!("personal")),
+        "finding_count": report.get("finding_count").cloned().unwrap_or(json!(0)),
+        "threshold_exceeded": threshold_exceeded,
+        "accept_risk": args.accept_risk,
+        "reason": if reason.is_empty() { Value::Null } else { json!(reason) },
+        "path": receipt_path.display().to_string(),
+    });
+    if let Err(e) = write_json_atomic(&receipt_path, &receipt) {
+        return CommandOutcome::err(1, format!("error: {e}"));
+    }
+
+    if args.json {
+        return CommandOutcome::ok(json_pretty(&receipt));
+    }
+    CommandOutcome::ok(format!("wrote closeout receipt {}", receipt_path.display()))
+}
+
+fn cmd_scan(args: &SecurityScanArgs) -> CommandOutcome {
+    let target = match require_dir_target(&args.target) {
+        Ok(t) => t,
+        Err(e) => return e,
+    };
+    let include_templates = if args.include_templates {
+        Some(true)
+    } else if args.no_include_templates {
+        Some(false)
+    } else {
+        None
+    };
+    let resolved_out = args.output_dir.as_deref().map(|p| {
+        if p.is_absolute() {
+            resolve_target(p)
+        } else {
+            resolve_target(&target.join(p))
+        }
+    });
+    let report = match run_scan(
+        &target,
+        &ScanOptions {
+            policy: args.policy.map(ScanPolicy::as_str),
+            fail_on: args.fail_on.map(ScanFailOn::as_str),
+            include_templates,
+            output_dir: resolved_out.as_deref(),
+            import_findings: args.import_findings,
+        },
+    ) {
+        Ok(r) => r,
+        Err(e) => return CommandOutcome::err(EXIT_USAGE, format!("error: {e}")),
+    };
+
+    let exit_code = if report["threshold_exceeded"].as_bool().unwrap_or(false) {
+        1
+    } else {
+        0
+    };
+    if args.json {
+        return CommandOutcome {
+            exit_code,
+            stdout: Some(json_pretty(&report)),
+            stderr: None,
+        };
+    }
+
+    let mut lines = vec![
+        format!(
+            "brigade security scan: target {} (policy={}, fail_on={})",
+            report["target"].as_str().unwrap_or(""),
+            report["policy"].as_str().unwrap_or("personal"),
+            report["fail_on"].as_str().unwrap_or("critical"),
+        ),
+        format!(
+            "  files scanned: {}  findings: {}  suppressed: {}",
+            report["files_scanned"].as_u64().unwrap_or(0),
+            report["finding_count"].as_u64().unwrap_or(0),
+            report["suppressed_count"].as_u64().unwrap_or(0),
+        ),
+    ];
+    if let Some(findings) = report["findings"].as_array() {
+        let mut sorted: Vec<&Value> = findings.iter().collect();
+        sorted.sort_by(|a, b| {
+            let sa = severity_rank(a["severity"].as_str().unwrap_or("info"));
+            let sb = severity_rank(b["severity"].as_str().unwrap_or("info"));
+            sb.cmp(&sa)
+        });
+        for f in sorted {
+            let line_suffix = f
+                .get("line")
+                .and_then(Value::as_u64)
+                .map(|n| format!(":{n}"))
+                .unwrap_or_default();
+            lines.push(format!(
+                "  [{}] ({}) {} — {}{} [fp:{}]",
+                f["severity"].as_str().unwrap_or("info"),
+                f["category"].as_str().unwrap_or(""),
+                sanitize_finding_text(f["title"].as_str().unwrap_or("")),
+                f["path"].as_str().unwrap_or(""),
+                line_suffix,
+                f["fingerprint"].as_str().unwrap_or(""),
+            ));
+        }
+    }
+    if let Some(Map { .. }) = report.get("artifacts").and_then(Value::as_object) {
+        if let Some(out) = report["artifacts"]["output_dir"].as_str() {
+            lines.push(format!("  evidence bundle: {out}"));
+        }
+    }
+    CommandOutcome {
+        exit_code,
+        stdout: Some(lines.join("\n")),
+        stderr: None,
+    }
+}
+
+fn cmd_authority_downgrade(args: &SecurityAuthorityDowngradeArgs) -> CommandOutcome {
+    if let Err(e) = require_dir_target(&args.target) {
+        return e;
+    }
+    if !args.confirm {
+        return CommandOutcome::err(
+            EXIT_USAGE,
+            "error: `brigade security authority downgrade` requires --confirm",
+        );
+    }
+    CommandOutcome::not_ported("security authority downgrade")
+}
