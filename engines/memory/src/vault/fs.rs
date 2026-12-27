@@ -45,11 +45,21 @@ pub fn verify_open_file_within(file: &File, path: &Path, vault: &Path) -> io::Re
     {
         use std::os::unix::io::AsRawFd;
         let fd_path = format!("/proc/self/fd/{}", file.as_raw_fd());
-        let resolved = fs::read_link(&fd_path)?;
+        let resolved = match fs::read_link(&fd_path) {
+            Ok(p) => p,
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied
+                ) =>
+            {
+                fs::canonicalize(path)?
+            }
+            Err(err) => return Err(err),
+        };
         if !resolved.starts_with(&canonical_vault) {
             return Err(io::Error::other("opened file escapes the vault"));
         }
-        let _ = path;
         Ok(())
     }
     #[cfg(not(target_os = "linux"))]
