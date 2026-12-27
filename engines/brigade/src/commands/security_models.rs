@@ -1361,6 +1361,9 @@ fn redact_tokens(input: &str) -> String {
     let prefixes = [
         "github_pat_",
         "ghp_",
+        "gho_",
+        "ghu_",
+        "ghs_",
         "xoxb-",
         "xoxa-",
         "xoxp-",

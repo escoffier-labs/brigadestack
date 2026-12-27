@@ -58,9 +58,9 @@ impl Fixture {
 fn init_config_doctor_and_fix_lifecycle() {
     let f = Fixture::new();
 
-    // Missing config initially
+    // Missing config initially exits 1 (matching Python security config)
     let cfg_missing = f.sec(&["config", "--json"]);
-    assert_eq!(cfg_missing.status.code(), Some(0));
+    assert_eq!(cfg_missing.status.code(), Some(1));
     let v: Value = serde_json::from_slice(&cfg_missing.stdout).unwrap();
     assert_eq!(v["configured"], false);
 
@@ -172,7 +172,7 @@ fn scan_bundle_review_findings_show_sarif_diff_enrich_suppress_and_closeout() {
     ]);
     assert_eq!(show_out.status.code(), Some(0));
     let sv: Value = serde_json::from_slice(&show_out.stdout).unwrap();
-    assert_eq!(sv["fingerprint"], first_fp);
+    assert_eq!(sv["finding"]["fingerprint"], first_fp);
 
     let sarif_dest = f.target.join("out.sarif");
     let sarif_out = f.sec(&[
@@ -181,9 +181,13 @@ fn scan_bundle_review_findings_show_sarif_diff_enrich_suppress_and_closeout() {
         bundle1.to_str().unwrap(),
         "--output-path",
         sarif_dest.to_str().unwrap(),
+        "--json",
     ]);
     assert_eq!(sarif_out.status.code(), Some(0));
     assert!(sarif_dest.is_file());
+    let sarif_v: Value = serde_json::from_slice(&sarif_out.stdout).unwrap();
+    assert!(sarif_v["result_count"].as_u64().unwrap() >= 2);
+    assert!(sarif_v["sarif"]["runs"].is_array());
 
     let enrich_local = f.sec(&[
         "enrich",
@@ -195,6 +199,11 @@ fn scan_bundle_review_findings_show_sarif_diff_enrich_suppress_and_closeout() {
     ]);
     assert_eq!(enrich_local.status.code(), Some(0));
     assert!(bundle1.join("security-enrichment.json").is_file());
+    assert!(bundle1.join("security-enrichment.md").is_file());
+    let ev: Value = serde_json::from_slice(&enrich_local.stdout).unwrap();
+    assert_eq!(ev["provider"], "local");
+    assert!(ev["indicators"].is_array());
+    assert!(ev["results"].is_array());
 
     // Enrich --provider misp is explicitly not ported (exit 3)
     let enrich_misp = f.sec(&[
@@ -296,14 +305,15 @@ fn template_audit_authority_downgrade_and_invalid_targets() {
     let ta_clean = f.sec(&["template-audit", "--json"]);
     assert_eq!(ta_clean.status.code(), Some(0));
 
-    // Host-private path in templates/ causes exit 1
+    // Host-private path in templates/ exits 0 with finding_count=1 (Python parity)
     let private_path = format!("/{}/{}/private", "Users", "alice");
     f.write("templates/example.md", &format!("path: {private_path}\n"));
     let ta_dirty = f.sec(&["template-audit", "--json"]);
-    assert_eq!(ta_dirty.status.code(), Some(1));
+    assert_eq!(ta_dirty.status.code(), Some(0));
     let tv: Value = serde_json::from_slice(&ta_dirty.stdout).unwrap();
     assert_eq!(tv["ok"], false);
-    assert_eq!(tv["issue_count"], 1);
+    assert_eq!(tv["finding_count"], 1);
+    assert_eq!(tv["status"], "findings");
 
     // Authority downgrade requires --confirm (exit 2 without, exit 3 with)
     let auth_no_confirm = f.sec(&["authority", "downgrade"]);
@@ -360,5 +370,186 @@ fn document_detectors_handoff_injection_and_symlink_safety() {
         symlink(&outside, f.target.join(".brigade/security.toml")).unwrap();
         let sym_init = f.sec(&["init", "--force"]);
         assert_eq!(sym_init.status.code(), Some(2));
+    }
+}
+
+#[test]
+fn helium_review_regressions_security_safety_detectors_and_parity() {
+    let f = Fixture::new();
+
+    // 1. Colon-separated secrets, >5 secrets per file, env dump, and destructive git reset
+    let mut lines = Vec::new();
+    for i in 1..=7 {
+        lines.push(format!("password_{i}: supersecretvalue{i:04}"));
+    }
+    lines.push(r#""api_key": "quoted_secret_value_123456""#.to_string());
+    lines.push("env > /tmp/leak.txt".to_string());
+    lines.push("git reset --hard HEAD~1".to_string());
+    f.write("config.yaml", &format!("{}\n", lines.join("\n")));
+
+    let scan = f.sec(&["scan", "--json", "--fail-on", "none"]);
+    assert_eq!(scan.status.code(), Some(0));
+    let sv: Value = serde_json::from_slice(&scan.stdout).unwrap();
+    let findings = sv["findings"].as_array().unwrap();
+    let secret_count = findings
+        .iter()
+        .filter(|item| item["category"] == "secrets")
+        .count();
+    assert!(
+        secret_count >= 9,
+        "expected >=9 secret findings (7 passwords + api_key + env dump), got {secret_count}"
+    );
+    assert!(
+        findings.iter().any(|item| item["category"] == "automation"),
+        "expected destructive git reset finding"
+    );
+
+    // 2. Unsuppress absent fingerprint exits 1 without creating .brigade/security.toml
+    let unsup_missing = f.sec(&["unsuppress", "0123456789abcdef"]);
+    assert_eq!(unsup_missing.status.code(), Some(1));
+    assert!(!f.target.join(".brigade/security.toml").exists());
+
+    // 3. Enrich without configured or explicit provider exits 2
+    let bundle = f.target.join(".brigade/security/latest");
+    fs::create_dir_all(&bundle).unwrap();
+    let raw_gho = format!("{}{}", "gho_", "Z9y8X7w6V5u4T3s2R1q0P9o8N7m6L5k4");
+    let synthetic_report = serde_json::json!({
+        "findings": [
+            {
+                "id": "security-0001aaaaaaaaaaaa",
+                "fingerprint": "0001aaaaaaaaaaaa",
+                "severity": "high",
+                "category": "secrets",
+                "title": "Leaked token",
+                "detail": format!("token {raw_gho} found"),
+                "path": "a.txt",
+                "line": 1,
+                "recommendation": "rotate",
+            },
+            {
+                "id": "security-ffffbbbbbbbbbbbb",
+                "fingerprint": "ffffbbbbbbbbbbbb",
+                "severity": "low",
+                "category": "automation",
+                "title": "Other",
+                "detail": "plain",
+                "path": "b.txt",
+                "line": 2,
+                "recommendation": "check",
+            }
+        ],
+        "suppressed_findings": [],
+        "threshold_exceeded": false,
+        "fail_on": "none",
+    });
+    fs::write(
+        bundle.join("security-report.json"),
+        serde_json::to_string_pretty(&synthetic_report).unwrap(),
+    )
+    .unwrap();
+    let enrich_no_prov = f.sec(&["enrich", "--output-dir", bundle.to_str().unwrap()]);
+    assert_eq!(enrich_no_prov.status.code(), Some(2));
+
+    // 4. Reversed enrichment markers in security-report.md do not duplicate content
+    let reversed_md = "# Report\n\n<!-- brigade-security-enrichment:end -->\nMIDDLE\n<!-- brigade-security-enrichment:start -->\n";
+    fs::write(bundle.join("security-report.md"), reversed_md).unwrap();
+    let enrich_ok = f.sec(&[
+        "enrich",
+        "--output-dir",
+        bundle.to_str().unwrap(),
+        "--provider",
+        "local",
+        "--json",
+    ]);
+    assert_eq!(enrich_ok.status.code(), Some(0));
+    let updated_md = fs::read_to_string(bundle.join("security-report.md")).unwrap();
+    assert_eq!(
+        updated_md.matches("MIDDLE").count(),
+        1,
+        "reversed markers must not duplicate intervening content"
+    );
+
+    // 5. SARIF and closeout sanitize gho_ tokens from imported reports
+    let sarif_out = f.sec(&["sarif", "--output-dir", bundle.to_str().unwrap(), "--json"]);
+    assert_eq!(sarif_out.status.code(), Some(0));
+    let sarif_txt = String::from_utf8_lossy(&sarif_out.stdout);
+    assert!(!sarif_txt.contains(&raw_gho), "SARIF leaked raw gho_ token");
+
+    let co_out = f.sec(&[
+        "closeout",
+        "--output-dir",
+        bundle.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(co_out.status.code(), Some(0));
+    let co_txt = String::from_utf8_lossy(&co_out.stdout);
+    assert!(!co_txt.contains(&raw_gho), "closeout leaked raw gho_ token");
+
+    // 6. All-digit zero-padded prefix `0001` resolves to fingerprint `0001aaaaaaaaaaaa`
+    let show_0001 = f.sec(&[
+        "show",
+        "0001",
+        "--output-dir",
+        bundle.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(show_0001.status.code(), Some(0));
+    let s0001: Value = serde_json::from_slice(&show_0001.stdout).unwrap();
+    assert_eq!(s0001["finding"]["fingerprint"], "0001aaaaaaaaaaaa");
+
+    // 7. enabled_checks filters out disabled categories in workflows & explicit mcp.json exclude works
+    f.write(
+        ".brigade/security.toml",
+        "policy = \"personal\"\nenabled_checks = [\"secrets\"]\nexclude_paths = [\".brigade/mcp.json\"]\n",
+    );
+    f.write(
+        ".github/workflows/ci.yml",
+        "permissions: write-all\nsteps:\n  - uses: actions/checkout@main\n",
+    );
+    f.write(
+        ".brigade/mcp.json",
+        r#"{"mcpServers":{"bad":{"url":"http://example.invalid/mcp","command":"bash","args":["/"]}}}"#,
+    );
+    let filtered = f.sec(&["scan", "--json", "--fail-on", "none"]);
+    assert_eq!(filtered.status.code(), Some(0));
+    let fv: Value = serde_json::from_slice(&filtered.stdout).unwrap();
+    for item in fv["findings"].as_array().unwrap() {
+        assert_eq!(
+            item["category"], "secrets",
+            "disabled category leaked: {item}"
+        );
+    }
+
+    // 8. Symlink write escape blocked on sarif --output-path and enrich --output-dir
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let outside_dir = f.root.path().join("outside_dir");
+        fs::create_dir_all(&outside_dir).unwrap();
+        let sym_out = f.target.join("escape.sarif");
+        symlink(outside_dir.join("pwn.sarif"), &sym_out).unwrap();
+        let sarif_esc = f.sec(&[
+            "sarif",
+            "--output-dir",
+            bundle.to_str().unwrap(),
+            "--output-path",
+            "escape.sarif",
+        ]);
+        assert_eq!(sarif_esc.status.code(), Some(2));
+        assert!(!outside_dir.join("pwn.sarif").exists());
+
+        let sym_bundle = f.target.join(".brigade/security/escaped");
+        symlink(&outside_dir, &sym_bundle).unwrap();
+        let enrich_esc = f.sec(&[
+            "enrich",
+            "--output-dir",
+            ".brigade/security/escaped",
+            "--report",
+            bundle.join("security-report.json").to_str().unwrap(),
+            "--provider",
+            "local",
+        ]);
+        assert_eq!(enrich_esc.status.code(), Some(2));
+        assert!(!outside_dir.join("security-enrichment.json").exists());
     }
 }

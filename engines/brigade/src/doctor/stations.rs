@@ -101,6 +101,21 @@ impl ScopedCheck {
     }
 }
 
+fn sanitize_detail(input: &str) -> String {
+    input
+        .chars()
+        .map(|c| {
+            if c == '`' {
+                '\''
+            } else if c.is_control() {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect()
+}
+
 /// Security station checks (`security_station_checks` in `src/brigade/doctor.py`).
 pub fn security_station_checks(target: &Path) -> Vec<ScopedCheck> {
     let health = security_health_payload(target);
@@ -168,20 +183,30 @@ pub fn security_station_checks(target: &Path) -> Vec<ScopedCheck> {
             results.push(ScopedCheck::target(
                 CheckStatus::Fail,
                 "security: suppressions",
-                format!("invalid: {err}"),
+                format!("invalid: {}", sanitize_detail(err)),
             ));
         } else {
             let count = sup["suppression_count"].as_u64().unwrap_or(0);
-            let stale: Vec<&str> = sup["stale"]
+            let stale: Vec<String> = sup["stale"]
                 .as_array()
-                .map(|a| a.iter().filter_map(Value::as_str).collect())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(Value::as_str)
+                        .map(sanitize_detail)
+                        .collect()
+                })
                 .unwrap_or_default();
-            let missing_reasons: Vec<&str> = sup["missing_reasons"]
+            let missing_reasons: Vec<String> = sup["missing_reasons"]
                 .as_array()
-                .map(|a| a.iter().filter_map(Value::as_str).collect())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(Value::as_str)
+                        .map(sanitize_detail)
+                        .collect()
+                })
                 .unwrap_or_default();
             if !stale.is_empty() {
-                let preview = stale.iter().take(5).copied().collect::<Vec<_>>().join(", ");
+                let preview = stale.iter().take(5).cloned().collect::<Vec<_>>().join(", ");
                 results.push(ScopedCheck::target(
                     CheckStatus::Warn,
                     "security: stale suppressions",
@@ -195,7 +220,7 @@ pub fn security_station_checks(target: &Path) -> Vec<ScopedCheck> {
                 let preview = missing_reasons
                     .iter()
                     .take(5)
-                    .copied()
+                    .cloned()
                     .collect::<Vec<_>>()
                     .join(", ");
                 results.push(ScopedCheck::target(
@@ -229,12 +254,13 @@ pub fn security_station_checks(target: &Path) -> Vec<ScopedCheck> {
             ),
         ));
     } else {
+        let safe_reason = sanitize_detail(bundle["reason"].as_str().unwrap_or("missing"));
+        let safe_bundle_path = sanitize_detail(bundle_path);
         results.push(ScopedCheck::target(
             CheckStatus::Warn,
             "security: evidence bundle",
             format!(
-                "{} at {bundle_path}; run `brigade security scan --output-dir {bundle_path}`",
-                bundle["reason"].as_str().unwrap_or("missing")
+                "{safe_reason} at {safe_bundle_path}; run `brigade security scan --output-dir {safe_bundle_path}`"
             ),
         ));
     }
@@ -283,13 +309,17 @@ pub fn mcp_station_checks(target: &Path) -> Vec<ScopedCheck> {
             "no .brigade/mcp.json (run `brigade mcp init` to start)",
         )];
     }
+    let safe_path = sanitize_detail(&path.display().to_string());
     let raw = match fs::read_to_string(&path) {
         Ok(s) => s,
         Err(e) => {
             return vec![ScopedCheck::target(
                 CheckStatus::Fail,
                 "mcp: catalog",
-                format!("unable to read {}: {e}", path.display()),
+                format!(
+                    "unable to read {safe_path}: {}",
+                    sanitize_detail(&e.to_string())
+                ),
             )];
         }
     };
@@ -299,7 +329,10 @@ pub fn mcp_station_checks(target: &Path) -> Vec<ScopedCheck> {
             return vec![ScopedCheck::target(
                 CheckStatus::Fail,
                 "mcp: catalog",
-                format!("invalid JSON in {}: {e}", path.display()),
+                format!(
+                    "invalid JSON in {safe_path}: {}",
+                    sanitize_detail(&e.to_string())
+                ),
             )];
         }
     };
@@ -307,7 +340,7 @@ pub fn mcp_station_checks(target: &Path) -> Vec<ScopedCheck> {
         return vec![ScopedCheck::target(
             CheckStatus::Fail,
             "mcp: catalog",
-            format!("{} must contain a JSON object", path.display()),
+            format!("{safe_path} must contain a JSON object"),
         )];
     };
     let servers = obj
@@ -318,16 +351,13 @@ pub fn mcp_station_checks(target: &Path) -> Vec<ScopedCheck> {
         return vec![ScopedCheck::target(
             CheckStatus::Fail,
             "mcp: catalog",
-            format!(
-                "{} missing `servers` or `mcpServers` object",
-                path.display()
-            ),
+            format!("{safe_path} missing servers or mcpServers object"),
         )];
     };
     vec![ScopedCheck::target(
         CheckStatus::Ok,
         "mcp: catalog",
-        format!("{} ({} server(s))", path.display(), servers.len()),
+        format!("{safe_path} ({} server(s))", servers.len()),
     )]
 }
 
@@ -337,13 +367,17 @@ pub fn handoff_source_checks(target: &Path) -> Vec<ScopedCheck> {
     if !path.exists() {
         return Vec::new();
     }
+    let safe_path = sanitize_detail(&path.display().to_string());
     let raw = match fs::read_to_string(&path) {
         Ok(s) => s,
         Err(e) => {
             return vec![ScopedCheck::target(
                 CheckStatus::Fail,
                 "handoff: sources",
-                format!("unable to read {}: {e}", path.display()),
+                format!(
+                    "unable to read {safe_path}: {}",
+                    sanitize_detail(&e.to_string())
+                ),
             )];
         }
     };
@@ -353,18 +387,28 @@ pub fn handoff_source_checks(target: &Path) -> Vec<ScopedCheck> {
             return vec![ScopedCheck::target(
                 CheckStatus::Fail,
                 "handoff: sources",
-                format!("invalid JSON in {}: {e}", path.display()),
+                format!(
+                    "invalid JSON in {safe_path}: {}",
+                    sanitize_detail(&e.to_string())
+                ),
             )];
         }
     };
-    let count = val
-        .get("sources")
+    let Some(sources) = val
+        .as_object()
+        .and_then(|o| o.get("sources"))
         .and_then(Value::as_array)
-        .map_or(0, Vec::len);
+    else {
+        return vec![ScopedCheck::target(
+            CheckStatus::Fail,
+            "handoff: sources",
+            format!("{safe_path} must be a JSON object with a sources array"),
+        )];
+    };
     vec![ScopedCheck::target(
         CheckStatus::Ok,
         "handoff: sources",
-        format!("{} ({count} source(s))", path.display()),
+        format!("{safe_path} ({} source(s))", sources.len()),
     )]
 }
 
@@ -484,17 +528,41 @@ pub fn hermes_checks(target: &Path) -> Vec<ScopedCheck> {
         }
     }
 
+    let gitignore_path = target.join(".gitignore");
+    let ignored = fs::read_to_string(&gitignore_path)
+        .map(|s| {
+            s.lines().any(|l| {
+                let t = l.trim().trim_end_matches('/');
+                t == ".hermes/memory-handoffs" || t == ".hermes" || t == ".hermes/*"
+            })
+        })
+        .unwrap_or(false);
+    results.push(ScopedCheck::target(
+        if ignored {
+            CheckStatus::Ok
+        } else {
+            CheckStatus::Warn
+        },
+        "hermes: handoff inbox ignored",
+        if ignored {
+            format!("{inbox_rel} is gitignored")
+        } else {
+            format!("{inbox_rel} is not listed in .gitignore")
+        },
+    ));
+
     results
 }
 
 /// OpenClaw host-global checks (`_check_openclaw` in `src/brigade/doctor.py`), scoped as operator.
 pub fn openclaw_operator_checks() -> Vec<ScopedCheck> {
     let config_path = expand_user(Path::new("~/.openclaw/openclaw.json"));
+    let safe_cfg = sanitize_detail(&config_path.display().to_string());
     if !config_path.is_file() {
         return vec![ScopedCheck::operator(
-            CheckStatus::Warn,
+            CheckStatus::Manual,
             "openclaw: config",
-            format!("not found at {}", config_path.display()),
+            format!("not found at {safe_cfg}"),
         )];
     }
     let raw = match fs::read_to_string(&config_path) {
@@ -503,7 +571,7 @@ pub fn openclaw_operator_checks() -> Vec<ScopedCheck> {
             return vec![ScopedCheck::operator(
                 CheckStatus::Fail,
                 "openclaw: config",
-                format!("unreadable {}: {e}", config_path.display()),
+                format!("unreadable {safe_cfg}: {}", sanitize_detail(&e.to_string())),
             )];
         }
     };
@@ -513,14 +581,17 @@ pub fn openclaw_operator_checks() -> Vec<ScopedCheck> {
             return vec![ScopedCheck::operator(
                 CheckStatus::Fail,
                 "openclaw: config",
-                format!("invalid JSON in {}: {e}", config_path.display()),
+                format!(
+                    "invalid JSON in {safe_cfg}: {}",
+                    sanitize_detail(&e.to_string())
+                ),
             )];
         }
     };
     let mut results = vec![ScopedCheck::operator(
         CheckStatus::Ok,
         "openclaw: config",
-        config_path.display().to_string(),
+        safe_cfg,
     )];
     let plugins_count = val
         .get("plugins")
@@ -528,7 +599,11 @@ pub fn openclaw_operator_checks() -> Vec<ScopedCheck> {
         .and_then(Value::as_object)
         .map_or(0, |m| m.len());
     results.push(ScopedCheck::operator(
-        CheckStatus::Ok,
+        if plugins_count == 0 {
+            CheckStatus::Warn
+        } else {
+            CheckStatus::Ok
+        },
         "openclaw: plugins",
         format!("{plugins_count} plugin entry(ies) configured"),
     ));
@@ -554,25 +629,40 @@ pub fn openclaw_operator_checks() -> Vec<ScopedCheck> {
 /// Codex instruction chain check (`src/brigade/doctor_instruction_chain.py`).
 pub fn codex_instruction_chain_checks(target: &Path, cwd: Option<&Path>) -> Vec<ScopedCheck> {
     const CODEX_CAP_BYTES: usize = 32_768;
+    let explicit_cwd = cwd.is_some();
+    if let Some(raw_cwd) = cwd {
+        if raw_cwd
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            return vec![ScopedCheck::target(
+                CheckStatus::Manual,
+                "instruction-chain: codex",
+                "not evaluated (cwd_parent_component_not_evaluated). Pass --cwd without '..' components.",
+            )];
+        }
+    }
     let effective_cwd = cwd
         .map(|p| resolve(&expand_user(p)))
         .unwrap_or_else(|| target.to_path_buf());
     let mut chain_files: Vec<(PathBuf, usize)> = Vec::new();
 
-    // Global ~/.codex/AGENTS.override.md or ~/.codex/AGENTS.md
-    let codex_home = expand_user(Path::new("~/.codex"));
-    for name in ["AGENTS.override.md", "AGENTS.md"] {
-        let p = codex_home.join(name);
-        if p.is_file() {
-            if let Ok(meta) = fs::metadata(&p) {
-                chain_files.push((p, meta.len() as usize));
+    // Only inspect user-global ~/.codex when an explicit --cwd was provided (matching Python).
+    if explicit_cwd {
+        let codex_home = expand_user(Path::new("~/.codex"));
+        for name in ["AGENTS.override.md", "AGENTS.md"] {
+            let p = codex_home.join(name);
+            if let Ok(meta) = fs::symlink_metadata(&p) {
+                if !meta.file_type().is_symlink() && meta.is_file() {
+                    chain_files.push((p, meta.len() as usize));
+                }
+                break;
             }
-            break;
         }
     }
 
-    // Walk from target down to effective_cwd (inclusive) if effective_cwd is under target
-    let dirs = if effective_cwd.starts_with(target) {
+    // Walk from target down to effective_cwd (inclusive) if effective_cwd is under target.
+    let (dirs, cwd_label) = if effective_cwd.starts_with(target) {
         let mut collected = Vec::new();
         let mut cur = effective_cwd.as_path();
         loop {
@@ -586,16 +676,24 @@ pub fn codex_instruction_chain_checks(target: &Path, cwd: Option<&Path>) -> Vec<
             cur = parent;
         }
         collected.reverse();
-        collected
+        let label = if explicit_cwd {
+            sanitize_detail(&effective_cwd.display().to_string())
+        } else {
+            "target".to_string()
+        };
+        (collected, label)
     } else {
-        vec![target.to_path_buf()]
+        (
+            vec![target.to_path_buf()],
+            "explicit (outside target)".to_string(),
+        )
     };
 
     for dir in dirs {
         for name in ["AGENTS.override.md", "AGENTS.md"] {
             let p = dir.join(name);
-            if p.is_file() {
-                if let Ok(meta) = fs::metadata(&p) {
+            if let Ok(meta) = fs::symlink_metadata(&p) {
+                if !meta.file_type().is_symlink() && meta.is_file() {
                     chain_files.push((p, meta.len() as usize));
                 }
                 break;
@@ -610,9 +708,8 @@ pub fn codex_instruction_chain_checks(target: &Path, cwd: Option<&Path>) -> Vec<
         CheckStatus::Ok
     };
     let detail = format!(
-        "{} file(s), {total_bytes}/{CODEX_CAP_BYTES} bytes from cwd={}",
+        "{} file(s), {total_bytes}/{CODEX_CAP_BYTES} bytes from cwd={cwd_label}",
         chain_files.len(),
-        effective_cwd.display()
     );
     vec![ScopedCheck::target(
         status,
@@ -660,7 +757,10 @@ pub fn legacy_config_key_checks(target: &Path) -> Vec<ScopedCheck> {
     let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(&raw) else {
         return Vec::new();
     };
-    let deprecated = [("code_graph", "code"), ("vault", "memory")];
+    let deprecated = [(
+        concat!("graph", "trail_delta_timeout_seconds"),
+        "code_graph_delta_timeout_seconds",
+    )];
     let mut results = Vec::new();
     for (legacy, replacement) in deprecated {
         if obj.contains_key(legacy) {

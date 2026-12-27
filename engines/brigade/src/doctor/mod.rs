@@ -27,7 +27,7 @@ use crate::hooks::state::resolve_memory_recall_target;
 use stations::{CheckScope, CheckStatus, ScopedCheck};
 
 /// Python's checks that remain unported in the Rust CLI.
-pub const DEFERRED: [&str; 10] = [
+pub const DEFERRED: [&str; 15] = [
     "claude work loop dormancy and session integrity",
     "observed-check recording",
     "run recovery, lock, journal and lineage",
@@ -38,6 +38,11 @@ pub const DEFERRED: [&str; 10] = [
     "fleet tokens",
     "bundled skill templates",
     "component versions",
+    "openclaw jq and cron schedule checks",
+    "mcp server entry validation and recovery records",
+    "security scanner isolation and authority store checks",
+    "instruction budget config overrides and loader totals",
+    "codex user-base config project_doc_max_bytes cap parsing",
 ];
 
 pub(crate) const DEFERRED_CHECK_NAME: &str = "not checked by the Rust CLI";
@@ -124,7 +129,7 @@ fn gather(ctx: &Context, operator: bool) -> Vec<ScopedCheck> {
                 .map(ScopedCheck::from_doctor),
         );
     }
-    if ctx.harnesses().iter().any(|h| h == "openclaw") {
+    if operator && ctx.harnesses().iter().any(|h| h == "openclaw") {
         checks.extend(stations::openclaw_operator_checks());
     }
     if ctx.harnesses().iter().any(|h| h == "hermes") {

@@ -64,6 +64,8 @@ These Python checks are not ported yet. Every report names them in an
 - directory authority, proof policy and toolchain
 - memory care, its schedule and the read recorder
 - fleet tokens, bundled skill templates, component versions
+- OpenClaw `jq` and cron schedule checks, MCP server entry validation and recovery records
+- security scanner isolation and authority store checks, instruction budget config overrides and loader totals, Codex user-base `project_doc_max_bytes` cap parsing
 
 `safety rails` says the scans run when Git is configured to use
 `hooks/pre-push`, because installing that file does not activate it; Python

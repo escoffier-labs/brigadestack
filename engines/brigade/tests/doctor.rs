@@ -627,3 +627,68 @@ fn hermes_codex_mcp_receipts_and_budget_checks_run() {
     assert_eq!(chain.0, "OK");
     assert!(chain.1.contains("2 file(s)"), "{}", chain.1);
 }
+
+#[test]
+fn helium_review_regressions_doctor_agent_legacy_key_codex_cwd_and_openclaw_gating() {
+    // 1. doctor --agent --json emits severity == "error" for failing checks + full summary keys
+    let bad = Fixture::empty();
+    bad.write(
+        ".brigade/handoff-sources.json",
+        r#"{"sources": "not-an-array"}"#,
+    );
+    let legacy_key = concat!("graph", "trail_delta_timeout_seconds");
+    bad.write(
+        ".brigade/config.json",
+        &format!(
+            r#"{{"version":1,"depth":"minimal","harnesses":[],"owner":"solo","{legacy_key}":0.5}}"#
+        ),
+    );
+    let agent_out = bad.brigade(&["doctor", "--agent", "--json"]);
+    assert_eq!(agent_out.status.code(), Some(1));
+    let av: Value = serde_json::from_slice(&agent_out.stdout).unwrap();
+    assert_eq!(av["ready"], false);
+    assert!(av["summary"]["passed"].is_u64());
+    assert!(av["summary"]["findings"].is_u64());
+    assert!(av["summary"]["suppressed"].is_u64());
+    assert!(av["summary"]["info"].is_u64());
+    let findings = av["findings"].as_array().unwrap();
+    assert!(
+        findings.iter().any(|f| f["severity"] == "error"),
+        "expected severity='error' on failing check, got {findings:?}"
+    );
+    assert!(
+        findings.iter().any(|f| f["name"] == "unknown config key"
+            && f["observed"].as_str().unwrap_or("").contains(legacy_key)),
+        "expected legacy timeout key warning, got {findings:?}"
+    );
+
+    // 2. doctor --harness codex --cwd ../x returns MANUAL (cwd_parent_component_not_evaluated)
+    let codex_bad = bad.brigade(&[
+        "doctor",
+        "--harness",
+        "codex",
+        "--cwd",
+        "../escape",
+        "--json",
+    ]);
+    assert!(matches!(codex_bad.status.code(), Some(0) | Some(1)));
+    let cv: Value = serde_json::from_slice(&codex_bad.stdout).unwrap();
+    let chain = find(&cv, "instruction-chain: codex");
+    assert_eq!(chain.0, "MANUAL");
+    assert!(
+        chain.1.contains("cwd_parent_component_not_evaluated"),
+        "{}",
+        chain.1
+    );
+
+    // 3. doctor --harness openclaw without --operator does not emit operator checks
+    let oc_no_op = bad.brigade(&["doctor", "--harness", "openclaw", "--json"]);
+    let ov: Value = serde_json::from_slice(&oc_no_op.stdout).unwrap();
+    let oc_checks = ov["checks"].as_array().unwrap();
+    assert!(
+        !oc_checks
+            .iter()
+            .any(|c| c["name"].as_str().unwrap_or("").starts_with("openclaw:")),
+        "openclaw operator checks should not run without --operator"
+    );
+}

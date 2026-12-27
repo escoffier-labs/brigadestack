@@ -2,7 +2,7 @@
 //!
 //! Mirrors `src/brigade/cli/security.py` and `src/brigade/security_cmd/`.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -15,9 +15,9 @@ use crate::commands::security_models::{
     ENRICHMENT_MARKDOWN_END, ENRICHMENT_MARKDOWN_START, check_git_ignored, clean_reason,
     closeouts_root, config_path, config_payload, default_artifacts_dir, enrichment_health,
     inspect_evidence_bundle, is_valid_fingerprint, load_config, load_config_or_default,
-    read_closeouts, resolve_target, sanitize_finding_for_output, sanitize_finding_text,
-    severity_rank, utc_now_iso_z, workspace_state_path_is_safe, write_config, write_default_config,
-    write_json_atomic, write_text_atomic,
+    read_closeouts, read_fingerprint_migration_map, resolve_target, sanitize_finding_for_output,
+    sanitize_finding_text, severity_rank, utc_now_iso_z, workspace_state_path_is_safe,
+    write_config, write_default_config, write_json_atomic, write_text_atomic,
 };
 use crate::commands::security_scan::{
     ScanOptions, run_scan, sarif_report, suppression_health, template_privacy_payload,
@@ -363,6 +363,36 @@ fn require_dir_target(target: &Path) -> Result<PathBuf, CommandOutcome> {
     Ok(resolved)
 }
 
+fn validate_safe_workspace_path(
+    target: &Path,
+    raw: &Path,
+    label: &str,
+) -> Result<PathBuf, CommandOutcome> {
+    let candidate = if raw.is_absolute() {
+        raw.to_path_buf()
+    } else {
+        target.join(raw)
+    };
+    if candidate.starts_with(target) && !workspace_state_path_is_safe(target, &candidate) {
+        return Err(CommandOutcome::err(
+            EXIT_USAGE,
+            format!("error: unsafe {label} path (symlink or workspace escape rejected)"),
+        ));
+    }
+    Ok(candidate)
+}
+
+fn resolve_bundle_dir_safe(
+    target: &Path,
+    output_dir: Option<&Path>,
+) -> Result<PathBuf, CommandOutcome> {
+    let raw = match output_dir {
+        Some(dir) => dir.to_path_buf(),
+        None => default_artifacts_dir(target),
+    };
+    validate_safe_workspace_path(target, &raw, "output directory")
+}
+
 fn resolve_bundle_dir(target: &Path, output_dir: Option<&Path>) -> PathBuf {
     match output_dir {
         Some(dir) => {
@@ -429,21 +459,31 @@ fn cmd_config(args: &SecurityTargetJsonArgs) -> CommandOutcome {
         Ok(p) => p,
         Err(err) => return CommandOutcome::err(EXIT_USAGE, format!("error: {err}")),
     };
+    let configured = payload
+        .get("configured")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let exit_code = if configured { 0 } else { 1 };
     if args.json {
-        return CommandOutcome::ok(json_pretty(&payload));
+        return CommandOutcome {
+            exit_code,
+            stdout: Some(json_pretty(&payload)),
+            stderr: None,
+        };
     }
     let cfg_path = payload
         .get("config_path")
         .and_then(Value::as_str)
         .unwrap_or("");
-    if !payload
-        .get("configured")
-        .and_then(Value::as_bool)
-        .unwrap_or(false)
-    {
-        return CommandOutcome::ok(format!(
-            "security config: missing at {cfg_path} (run `brigade security init --target .`)"
-        ));
+    if !configured {
+        return CommandOutcome {
+            exit_code: 1,
+            stdout: Some(format!(
+                "security config: {cfg_path}\nstatus: missing\nnext_command: brigade security init --target {}",
+                target.display()
+            )),
+            stderr: None,
+        };
     }
     let cfg = &payload["config"];
     let lines = [
@@ -614,22 +654,16 @@ fn cmd_template_audit(args: &SecurityTargetJsonArgs) -> CommandOutcome {
         Err(e) => return e,
     };
     let payload = template_privacy_payload(&target);
-    let ok = payload["ok"].as_bool().unwrap_or(true);
-    let exit_code = if ok { 0 } else { 1 };
     if args.json {
-        return CommandOutcome {
-            exit_code,
-            stdout: Some(json_pretty(&payload)),
-            stderr: None,
-        };
+        return CommandOutcome::ok(json_pretty(&payload));
     }
     let mut lines = vec![format!(
-        "security template-audit: {} file(s) checked, {} issue(s)",
-        payload["files_checked"].as_u64().unwrap_or(0),
-        payload["issue_count"].as_u64().unwrap_or(0)
+        "security template-audit: {} file(s) scanned, {} finding(s)",
+        payload["scanned_file_count"].as_u64().unwrap_or(0),
+        payload["finding_count"].as_u64().unwrap_or(0)
     )];
-    if let Some(issues) = payload["issues"].as_array() {
-        for item in issues {
+    if let Some(findings) = payload["findings"].as_array() {
+        for item in findings {
             lines.push(format!(
                 "  - {}:{} [{}] {}",
                 item["path"].as_str().unwrap_or(""),
@@ -639,11 +673,7 @@ fn cmd_template_audit(args: &SecurityTargetJsonArgs) -> CommandOutcome {
             ));
         }
     }
-    CommandOutcome {
-        exit_code,
-        stdout: Some(lines.join("\n")),
-        stderr: None,
-    }
+    CommandOutcome::ok(lines.join("\n"))
 }
 
 fn cmd_fix(args: &SecurityFixArgs) -> CommandOutcome {
@@ -714,7 +744,7 @@ fn cmd_review(args: &SecurityBundleArgs) -> CommandOutcome {
     let bundle_dir = resolve_bundle_dir(&target, args.output_dir.as_deref());
     let (report_path, report) = match load_report_from_path(&bundle_dir) {
         Ok(r) => r,
-        Err(e) => return CommandOutcome::err(1, format!("error: {e}")),
+        Err(e) => return CommandOutcome::err(EXIT_USAGE, format!("error: {e}")),
     };
     let closeouts = read_closeouts(&target);
     let payload = json!({
@@ -759,7 +789,7 @@ fn cmd_findings(args: &SecurityBundleArgs) -> CommandOutcome {
     let bundle_dir = resolve_bundle_dir(&target, args.output_dir.as_deref());
     let (report_path, report) = match load_report_from_path(&bundle_dir) {
         Ok(r) => r,
-        Err(e) => return CommandOutcome::err(1, format!("error: {e}")),
+        Err(e) => return CommandOutcome::err(EXIT_USAGE, format!("error: {e}")),
     };
     let findings: Vec<Value> = report
         .get("findings")
@@ -816,11 +846,11 @@ fn cmd_diff(args: &SecurityDiffArgs) -> CommandOutcome {
     };
     let (base_report_path, base_report) = match load_report_from_path(&base_path) {
         Ok(r) => r,
-        Err(e) => return CommandOutcome::err(1, format!("error: {e}")),
+        Err(e) => return CommandOutcome::err(EXIT_USAGE, format!("error: {e}")),
     };
     let (against_report_path, against_report) = match load_report_from_path(&against_path) {
         Ok(r) => r,
-        Err(e) => return CommandOutcome::err(1, format!("error: {e}")),
+        Err(e) => return CommandOutcome::err(EXIT_USAGE, format!("error: {e}")),
     };
 
     let empty = Vec::new();
@@ -832,43 +862,53 @@ fn cmd_diff(args: &SecurityDiffArgs) -> CommandOutcome {
         .get("findings")
         .and_then(Value::as_array)
         .unwrap_or(&empty);
+    let migration_map = read_fingerprint_migration_map(&target);
 
-    let base_fps: BTreeSet<String> = base_findings
-        .iter()
-        .filter_map(|f| {
-            f.get("fingerprint")
-                .and_then(Value::as_str)
-                .map(String::from)
-        })
-        .collect();
-    let against_fps: BTreeSet<String> = against_findings
-        .iter()
-        .filter_map(|f| {
-            f.get("fingerprint")
-                .and_then(Value::as_str)
-                .map(String::from)
-        })
-        .collect();
+    let canonical_key = |f: &Value| -> String {
+        if let Some(fp) = f
+            .get("fingerprint")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            return migration_map
+                .get(fp)
+                .cloned()
+                .unwrap_or_else(|| fp.to_string());
+        }
+        if let Some(id) = f
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            return id.to_string();
+        }
+        format!(
+            "{}:{}:{}",
+            f.get("path").and_then(Value::as_str).unwrap_or(""),
+            f.get("line").and_then(Value::as_u64).unwrap_or(0),
+            f.get("title").and_then(Value::as_str).unwrap_or("")
+        )
+    };
+
+    let base_keys: BTreeSet<String> = base_findings.iter().map(&canonical_key).collect();
+    let against_keys: BTreeSet<String> = against_findings.iter().map(&canonical_key).collect();
 
     let new_findings: Vec<Value> = against_findings
         .iter()
-        .filter(|f| {
-            f.get("fingerprint")
-                .and_then(Value::as_str)
-                .is_some_and(|fp| !base_fps.contains(fp))
-        })
+        .filter(|f| !base_keys.contains(&canonical_key(f)))
         .map(sanitize_finding_for_output)
         .collect();
     let resolved_findings: Vec<Value> = base_findings
         .iter()
-        .filter(|f| {
-            f.get("fingerprint")
-                .and_then(Value::as_str)
-                .is_some_and(|fp| !against_fps.contains(fp))
-        })
+        .filter(|f| !against_keys.contains(&canonical_key(f)))
         .map(sanitize_finding_for_output)
         .collect();
-    let persistent_count = against_fps.intersection(&base_fps).count();
+    let persisting: Vec<Value> = against_findings
+        .iter()
+        .filter(|f| base_keys.contains(&canonical_key(f)))
+        .map(sanitize_finding_for_output)
+        .collect();
+    let persisting_count = persisting.len();
 
     let exit_code = if new_findings.is_empty() { 0 } else { 1 };
     let payload = json!({
@@ -876,9 +916,10 @@ fn cmd_diff(args: &SecurityDiffArgs) -> CommandOutcome {
         "against": against_report_path.display().to_string(),
         "new_count": new_findings.len(),
         "resolved_count": resolved_findings.len(),
-        "persistent_count": persistent_count,
-        "new_findings": new_findings,
-        "resolved_findings": resolved_findings,
+        "persisting_count": persisting_count,
+        "new": new_findings,
+        "resolved": resolved_findings,
+        "persisting": persisting,
     });
     if args.json {
         return CommandOutcome {
@@ -888,12 +929,12 @@ fn cmd_diff(args: &SecurityDiffArgs) -> CommandOutcome {
         };
     }
     let mut lines = vec![format!(
-        "security diff: +{} new, -{} resolved, {} persistent",
+        "security diff: +{} new, -{} resolved, {} persisting",
         payload["new_count"].as_u64().unwrap_or(0),
         payload["resolved_count"].as_u64().unwrap_or(0),
-        persistent_count,
+        persisting_count,
     )];
-    if let Some(arr) = payload["new_findings"].as_array() {
+    if let Some(arr) = payload["new"].as_array() {
         for f in arr {
             lines.push(format!(
                 "  + [{}] {} ({})",
@@ -903,7 +944,7 @@ fn cmd_diff(args: &SecurityDiffArgs) -> CommandOutcome {
             ));
         }
     }
-    if let Some(arr) = payload["resolved_findings"].as_array() {
+    if let Some(arr) = payload["resolved"].as_array() {
         for f in arr {
             lines.push(format!(
                 "  - [{}] {} ({})",
@@ -925,27 +966,40 @@ fn cmd_sarif(args: &SecuritySarifArgs) -> CommandOutcome {
         Ok(t) => t,
         Err(e) => return e,
     };
-    let bundle_dir = resolve_bundle_dir(&target, args.output_dir.as_deref());
+    let bundle_dir = match resolve_bundle_dir_safe(&target, args.output_dir.as_deref()) {
+        Ok(d) => d,
+        Err(e) => return e,
+    };
     let (_, report) = match load_report_from_path(&bundle_dir) {
         Ok(r) => r,
-        Err(e) => return CommandOutcome::err(1, format!("error: {e}")),
+        Err(e) => return CommandOutcome::err(EXIT_USAGE, format!("error: {e}")),
     };
     let sarif = sarif_report(&report);
-    if let Some(out_path) = &args.output_path {
-        let dest = if out_path.is_absolute() {
-            resolve_target(out_path)
-        } else {
-            resolve_target(&target.join(out_path))
-        };
-        if let Err(e) = write_json_atomic(&dest, &sarif) {
-            return CommandOutcome::err(1, format!("error: {e}"));
-        }
-        if args.json {
-            return CommandOutcome::ok(json_pretty(&sarif));
-        }
-        return CommandOutcome::ok(format!("wrote {}", dest.display()));
+    let raw_dest = args
+        .output_path
+        .clone()
+        .unwrap_or_else(|| bundle_dir.join("security-report.sarif"));
+    let dest = match validate_safe_workspace_path(&target, &raw_dest, "SARIF output") {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
+    if let Err(e) = write_json_atomic(&dest, &sarif) {
+        return CommandOutcome::err(1, format!("error: {e}"));
     }
-    CommandOutcome::ok(json_pretty(&sarif))
+    let result_count = sarif["runs"][0]["results"].as_array().map_or(0, Vec::len);
+    if args.json {
+        let output = json!({
+            "target": target.display().to_string(),
+            "path": dest.display().to_string(),
+            "result_count": result_count,
+            "sarif": sarif,
+        });
+        return CommandOutcome::ok(json_pretty(&output));
+    }
+    CommandOutcome::ok(format!(
+        "security sarif: {}\nresults: {result_count}",
+        dest.display()
+    ))
 }
 
 fn cmd_show(args: &SecurityShowArgs) -> CommandOutcome {
@@ -956,49 +1010,92 @@ fn cmd_show(args: &SecurityShowArgs) -> CommandOutcome {
     let bundle_dir = resolve_bundle_dir(&target, args.output_dir.as_deref());
     let (_, report) = match load_report_from_path(&bundle_dir) {
         Ok(r) => r,
-        Err(e) => return CommandOutcome::err(1, format!("error: {e}")),
+        Err(e) => return CommandOutcome::err(EXIT_USAGE, format!("error: {e}")),
     };
     let empty = Vec::new();
-    let findings = report
+    let active = report
         .get("findings")
         .and_then(Value::as_array)
         .unwrap_or(&empty);
+    let suppressed = report
+        .get("suppressed_findings")
+        .and_then(Value::as_array)
+        .unwrap_or(&empty);
+    let all_records: Vec<&Value> = active.iter().chain(suppressed.iter()).collect();
+    let migration_map = read_fingerprint_migration_map(&target);
     let query = args.finding_id.trim();
     let normalized_query = query.strip_prefix("security-").unwrap_or(query);
+    let migrated_query = migration_map
+        .get(normalized_query)
+        .map(String::as_str)
+        .unwrap_or(normalized_query);
 
-    let exact = findings.iter().find(|f| {
+    let exact = all_records.iter().copied().find(|f| {
         f.get("id").and_then(Value::as_str) == Some(query)
             || f.get("fingerprint")
                 .and_then(Value::as_str)
+                .is_some_and(|fp| fp == query || fp == normalized_query || fp == migrated_query)
+            || f.get("legacy_fingerprint")
+                .and_then(Value::as_str)
                 .is_some_and(|fp| fp == query || fp == normalized_query)
+            || f.get("legacy_fingerprints")
+                .and_then(Value::as_array)
+                .is_some_and(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .any(|fp| fp == query || fp == normalized_query)
+                })
     });
 
-    let by_index = query
-        .parse::<usize>()
-        .ok()
-        .and_then(|idx| idx.checked_sub(1).and_then(|i| findings.get(i)));
+    // Treat short non-zero-padded decimal numbers (e.g. `1`, `2`, `12`) as 1-based indexes
+    // only when they don't look like zero-padded hex prefixes (e.g. `0001`).
+    let is_short_index = !query.is_empty()
+        && !query.starts_with('0')
+        && query.len() <= 3
+        && query.bytes().all(|b| b.is_ascii_digit());
+    let by_index = if is_short_index {
+        query
+            .parse::<usize>()
+            .ok()
+            .and_then(|idx| idx.checked_sub(1).and_then(|i| active.get(i)))
+    } else {
+        None
+    };
 
-    let found = if let Some(hit) = exact.or(by_index) {
+    let found = if let Some(hit) = exact {
         Some(hit)
     } else {
-        let prefix_matches: Vec<&Value> = findings
+        let prefix_matches: Vec<&Value> = all_records
             .iter()
+            .copied()
             .filter(|f| {
                 f.get("id")
                     .and_then(Value::as_str)
                     .is_some_and(|id| id.starts_with(query))
                     || f.get("fingerprint")
                         .and_then(Value::as_str)
+                        .is_some_and(|fp| {
+                            fp.starts_with(query)
+                                || fp.starts_with(normalized_query)
+                                || fp.starts_with(migrated_query)
+                        })
+                    || f.get("legacy_fingerprint")
+                        .and_then(Value::as_str)
                         .is_some_and(|fp| fp.starts_with(query) || fp.starts_with(normalized_query))
             })
             .collect();
-        if prefix_matches.len() > 1 {
+        if prefix_matches.len() == 1 && !is_short_index {
+            Some(prefix_matches[0])
+        } else if let Some(idx_hit) = by_index {
+            Some(idx_hit)
+        } else if prefix_matches.len() > 1 {
             return CommandOutcome::err(
                 EXIT_USAGE,
                 format!("error: ambiguous finding id: {query}"),
             );
+        } else {
+            prefix_matches.into_iter().next()
         }
-        prefix_matches.into_iter().next()
     };
 
     let Some(finding) = found else {
@@ -1006,7 +1103,7 @@ fn cmd_show(args: &SecurityShowArgs) -> CommandOutcome {
     };
     let sanitized = sanitize_finding_for_output(finding);
     if args.json {
-        return CommandOutcome::ok(json_pretty(&sanitized));
+        return CommandOutcome::ok(json_pretty(&json!({"finding": sanitized})));
     }
     let lines = [
         format!(
@@ -1037,127 +1134,339 @@ fn cmd_show(args: &SecurityShowArgs) -> CommandOutcome {
     CommandOutcome::ok(lines.join("\n"))
 }
 
-fn cmd_enrich(args: &SecurityEnrichArgs) -> CommandOutcome {
-    let target = match require_dir_target(&args.target) {
-        Ok(t) => t,
-        Err(e) => return e,
-    };
-    let config = match load_config_or_default(&target) {
-        Ok(c) => c,
-        Err(e) => return CommandOutcome::err(EXIT_USAGE, format!("error: {e}")),
-    };
-    let provider = args
-        .provider
-        .map(EnrichmentProvider::as_str)
-        .or(config.enrichment.provider.as_deref())
-        .unwrap_or("local");
-
-    if provider == "misp" {
-        return CommandOutcome::not_ported("security enrich --provider misp");
-    }
-
-    let report_source = match &args.report {
-        Some(p) if p.is_absolute() => resolve_target(p),
-        Some(p) => resolve_target(&target.join(p)),
-        None => resolve_bundle_dir(&target, args.output_dir.as_deref()),
-    };
-    let (report_path, report) = match load_report_from_path(&report_source) {
-        Ok(r) => r,
-        Err(e) => return CommandOutcome::err(1, format!("error: {e}")),
-    };
-    let bundle_dir = report_path.parent().unwrap_or(&target);
+fn extract_enrichment_indicators(report: &Value) -> Vec<Value> {
     let empty = Vec::new();
     let findings = report
         .get("findings")
         .and_then(Value::as_array)
         .unwrap_or(&empty);
+    let suppressed = report
+        .get("suppressed_findings")
+        .and_then(Value::as_array)
+        .unwrap_or(&empty);
 
-    let mut enriched_items = Vec::new();
-    for f in findings {
-        let category = f.get("category").and_then(Value::as_str).unwrap_or("");
-        let fp = f.get("fingerprint").and_then(Value::as_str).unwrap_or("");
-        let (cwe, guidance) = match category {
-            "secrets" => (
-                "CWE-798",
-                "Rotate credential, purge from history, and move to runtime secret store.",
-            ),
-            "permissions" => (
-                "CWE-250",
-                "Apply least-privilege sandbox and workflow permissions.",
-            ),
-            "automation" => (
-                "CWE-829",
-                "Verify remote artifacts with pinned hashes before execution.",
-            ),
-            "supply-chain" => (
-                "CWE-1104",
-                "Pin dependencies and GitHub Actions to immutable versions/SHAs.",
-            ),
-            "mcp" => (
-                "CWE-284",
-                "Restrict MCP server transport, filesystem roots, and tool approvals.",
-            ),
-            "prompt-injection" | "handoff-injection" => (
-                "CWE-74",
-                "Quarantine untrusted instructions and review before agent ingestion.",
-            ),
-            _ => ("CWE-693", "Review finding and apply recommended hardening."),
-        };
-        enriched_items.push(json!({
-            "fingerprint": fp,
-            "category": category,
-            "cwe": cwe,
-            "provider": "local",
-            "guidance": guidance,
+    let mut indicators: Vec<Value> = Vec::new();
+    let mut seen: BTreeMap<(String, String), usize> = BTreeMap::new();
+
+    let add_indicator = |indicators: &mut Vec<Value>,
+                         seen: &mut BTreeMap<(String, String), usize>,
+                         kind: &str,
+                         raw_value: &str,
+                         finding: &Value| {
+        let value = raw_value
+            .trim()
+            .trim_matches(&['.', ',', ')', ';', ']'][..]);
+        if value.is_empty() {
+            return;
+        }
+        let source = json!({
+            "fingerprint": finding.get("fingerprint").cloned().unwrap_or(Value::Null),
+            "title": finding.get("title").cloned().unwrap_or(Value::Null),
+            "path": finding.get("path").cloned().unwrap_or(Value::Null),
+            "line": finding.get("line").cloned().unwrap_or(Value::Null),
+            "category": finding.get("category").cloned().unwrap_or(Value::Null),
+        });
+        let key = (kind.to_string(), value.to_ascii_lowercase());
+        if let Some(&idx) = seen.get(&key) {
+            if let Some(arr) = indicators[idx]
+                .get_mut("sources")
+                .and_then(Value::as_array_mut)
+            {
+                arr.push(source);
+            }
+            return;
+        }
+        let idx = indicators.len();
+        seen.insert(key, idx);
+        indicators.push(json!({
+            "type": kind,
+            "value": value,
+            "sources": [source],
         }));
+    };
+
+    for finding in findings.iter().chain(suppressed.iter()) {
+        if !finding.is_object() {
+            continue;
+        }
+        let evidence = finding
+            .get("evidence")
+            .or_else(|| finding.get("detail"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let title = finding.get("title").and_then(Value::as_str).unwrap_or("");
+
+        for scheme in ["https://", "http://"] {
+            let mut rest = evidence;
+            while let Some(pos) = rest.find(scheme) {
+                let tail = &rest[pos..];
+                let end = tail
+                    .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | ')'))
+                    .unwrap_or(tail.len());
+                let url = &tail[..end];
+                add_indicator(&mut indicators, &mut seen, "url", url, finding);
+                let after_scheme = &url[scheme.len()..];
+                let host = after_scheme
+                    .split(&['/', ':', '?', '#'][..])
+                    .next()
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if !host.is_empty() {
+                    add_indicator(&mut indicators, &mut seen, "domain", &host, finding);
+                }
+                rest = &tail[end..];
+            }
+        }
+
+        for needle in ["npx -y ", "npx --yes "] {
+            if let Some(pos) = evidence.find(needle) {
+                let pkg = evidence[pos + needle.len()..]
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or("");
+                if !pkg.is_empty() {
+                    add_indicator(&mut indicators, &mut seen, "npm-package", pkg, finding);
+                }
+            }
+        }
+
+        if title.contains("GitHub Action") {
+            for token in evidence.split_whitespace() {
+                let clean = token.trim_matches(&['\'', '"', '`', ',', ';'][..]);
+                if clean.contains('/') && clean.contains('@') && !clean.starts_with("http") {
+                    add_indicator(&mut indicators, &mut seen, "github-action", clean, finding);
+                    break;
+                }
+            }
+        }
+    }
+    indicators
+}
+
+fn render_enrichment_markdown(payload: &Value) -> String {
+    let mut lines = vec![
+        "# Brigade Security Enrichment".to_string(),
+        String::new(),
+        format!(
+            "- provider: `{}`",
+            payload["provider"].as_str().unwrap_or("")
+        ),
+        format!(
+            "- generated_at: `{}`",
+            payload["generated_at"].as_str().unwrap_or("")
+        ),
+        format!("- report: `{}`", payload["report"].as_str().unwrap_or("")),
+        format!(
+            "- indicators: `{}`",
+            payload["indicator_count"].as_u64().unwrap_or(0)
+        ),
+        format!("- hits: `{}`", payload["hit_count"].as_u64().unwrap_or(0)),
+        format!(
+            "- errors: `{}`",
+            payload["error_count"].as_u64().unwrap_or(0)
+        ),
+        String::new(),
+        "## Results".to_string(),
+        String::new(),
+    ];
+    let results = payload["results"].as_array();
+    if results.is_none_or(Vec::is_empty) {
+        lines.push("No enrichment indicators were extracted.".to_string());
+    } else if let Some(arr) = results {
+        for r in arr {
+            lines.push(format!(
+                "### {} - {}",
+                r["type"].as_str().unwrap_or(""),
+                r["value"].as_str().unwrap_or("")
+            ));
+            lines.push(String::new());
+            lines.push(format!(
+                "- status: `{}`",
+                r["status"].as_str().unwrap_or("")
+            ));
+            lines.push(format!(
+                "- matches: `{}`",
+                r["match_count"].as_u64().unwrap_or(0)
+            ));
+            lines.push(format!(
+                "- cache_hit: `{}`",
+                r["cache_hit"].as_bool().unwrap_or(false)
+            ));
+            lines.push(format!(
+                "- summary: {}",
+                r["summary"].as_str().unwrap_or("")
+            ));
+            lines.push(String::new());
+        }
+    }
+    let mut out = lines.join("\n").trim_end().to_string();
+    out.push('\n');
+    out
+}
+
+fn cmd_enrich(args: &SecurityEnrichArgs) -> CommandOutcome {
+    let target = match require_dir_target(&args.target) {
+        Ok(t) => t,
+        Err(e) => return e,
+    };
+    let loaded = match load_config(&target) {
+        Ok(c) => c,
+        Err(e) => {
+            return CommandOutcome::err(EXIT_USAGE, format!("error: invalid security config: {e}"));
+        }
+    };
+    let configured_provider = loaded
+        .as_ref()
+        .and_then(|c| c.enrichment.provider.as_deref());
+    let Some(provider) = args
+        .provider
+        .map(EnrichmentProvider::as_str)
+        .or(configured_provider)
+    else {
+        return CommandOutcome::err(
+            EXIT_USAGE,
+            "error: security enrichment provider is not configured; run `brigade security init` or pass `--provider local`",
+        );
+    };
+
+    if provider == "misp" {
+        return CommandOutcome::not_ported("security enrich --provider misp");
     }
 
+    let bundle_dir = match resolve_bundle_dir_safe(&target, args.output_dir.as_deref()) {
+        Ok(d) => d,
+        Err(e) => return e,
+    };
+    let report_source = match &args.report {
+        Some(p) => match validate_safe_workspace_path(&target, p, "report") {
+            Ok(v) => v,
+            Err(e) => return e,
+        },
+        None => bundle_dir.clone(),
+    };
+    let (report_path, report) = match load_report_from_path(&report_source) {
+        Ok(r) => r,
+        Err(e) => return CommandOutcome::err(EXIT_USAGE, format!("error: {e}")),
+    };
+
+    let indicators = extract_enrichment_indicators(&report);
+    let results: Vec<Value> = indicators
+        .iter()
+        .map(|ind| {
+            let source_fps: Vec<String> = ind["sources"]
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|s| {
+                            s.get("fingerprint")
+                                .and_then(Value::as_str)
+                                .map(String::from)
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            json!({
+                "provider": "local",
+                "type": ind["type"].clone(),
+                "value": ind["value"].clone(),
+                "status": "observed",
+                "match_count": 0,
+                "cache_hit": false,
+                "summary": "Observed in the local security report; no external lookup was performed.",
+                "source_fingerprints": source_fps,
+            })
+        })
+        .collect();
+
+    let hit_count = results
+        .iter()
+        .filter(|r| r.get("status").and_then(Value::as_str) == Some("hit"))
+        .count();
+    let error_count = results
+        .iter()
+        .filter(|r| r.get("status").and_then(Value::as_str) == Some("error"))
+        .count();
+
     let payload = json!({
-        "generated_at": utc_now_iso_z(),
+        "target": target.display().to_string(),
+        "report": report_path.display().to_string(),
         "provider": "local",
-        "report_path": report_path.display().to_string(),
-        "enriched_count": enriched_items.len(),
-        "items": enriched_items,
+        "generated_at": utc_now_iso_z(),
+        "indicator_count": indicators.len(),
+        "result_count": results.len(),
+        "hit_count": hit_count,
+        "error_count": error_count,
+        "indicators": indicators,
+        "results": results,
+        "artifacts": bundle_dir.display().to_string(),
     });
 
     let enrichment_json_path = bundle_dir.join("security-enrichment.json");
     if let Err(e) = write_json_atomic(&enrichment_json_path, &payload) {
         return CommandOutcome::err(1, format!("error: {e}"));
     }
+    let enrichment_md_path = bundle_dir.join("security-enrichment.md");
+    if let Err(e) = write_text_atomic(&enrichment_md_path, &render_enrichment_markdown(&payload)) {
+        return CommandOutcome::err(1, format!("error: {e}"));
+    }
 
     let md_path = bundle_dir.join("security-report.md");
     if md_path.is_file() {
-        if let Ok(existing_md) = fs::read_to_string(&md_path) {
-            let block = format!(
-                "{ENRICHMENT_MARKDOWN_START}\n## Local Enrichment\n\n- Provider: `local`\n- Enriched findings: `{}`\n{ENRICHMENT_MARKDOWN_END}\n",
-                payload["enriched_count"].as_u64().unwrap_or(0)
-            );
-            let updated_md = if let (Some(start), Some(end)) = (
-                existing_md.find(ENRICHMENT_MARKDOWN_START),
-                existing_md.find(ENRICHMENT_MARKDOWN_END),
-            ) {
+        let existing_md = match fs::read_to_string(&md_path) {
+            Ok(s) => s,
+            Err(e) => {
+                return CommandOutcome::err(
+                    1,
+                    format!("error: unable to read {}: {e}", md_path.display()),
+                );
+            }
+        };
+        let block = format!(
+            "{ENRICHMENT_MARKDOWN_START}\n## Enrichment\n\n- provider: `local`\n- generated_at: `{}`\n- indicators: `{}`\n- hits: `{}`\n- errors: `{}`\n- details: `security-enrichment.md`\n{ENRICHMENT_MARKDOWN_END}\n",
+            payload["generated_at"].as_str().unwrap_or(""),
+            payload["indicator_count"].as_u64().unwrap_or(0),
+            hit_count,
+            error_count,
+        );
+        let updated_md = match (
+            existing_md.find(ENRICHMENT_MARKDOWN_START),
+            existing_md.find(ENRICHMENT_MARKDOWN_END),
+        ) {
+            (Some(start), Some(end)) if end > start => {
                 let after_end = end + ENRICHMENT_MARKDOWN_END.len();
                 format!(
-                    "{}{}{}",
-                    &existing_md[..start],
-                    block.trim_end(),
-                    &existing_md[after_end..]
+                    "{}\n\n{}{}",
+                    existing_md[..start].trim_end(),
+                    block,
+                    existing_md[after_end..].trim_start()
                 )
-            } else {
-                format!("{}\n{}", existing_md.trim_end(), block)
-            };
-            let _ = write_text_atomic(&md_path, &updated_md);
+            }
+            _ => format!("{}\n\n{}", existing_md.trim_end(), block),
+        };
+        if let Err(e) = write_text_atomic(&md_path, &updated_md) {
+            return CommandOutcome::err(1, format!("error: {e}"));
         }
     }
 
+    let exit_code = if error_count > 0 { 1 } else { 0 };
     if args.json {
-        return CommandOutcome::ok(json_pretty(&payload));
+        return CommandOutcome {
+            exit_code,
+            stdout: Some(json_pretty(&payload)),
+            stderr: None,
+        };
     }
-    CommandOutcome::ok(format!(
-        "enriched {} finding(s) with local provider -> {}",
-        payload["enriched_count"].as_u64().unwrap_or(0),
-        enrichment_json_path.display()
-    ))
+    CommandOutcome {
+        exit_code,
+        stdout: Some(format!(
+            "security enrich: {}\nprovider: local\nreport: {}\nartifacts: {}\nindicators: {}\nhits: {hit_count}\nerrors: {error_count}",
+            target.display(),
+            report_path.display(),
+            bundle_dir.display(),
+            payload["indicator_count"].as_u64().unwrap_or(0),
+        )),
+        stderr: None,
+    }
 }
 
 fn cmd_suppress(args: &SecuritySuppressArgs) -> CommandOutcome {
@@ -1233,32 +1542,48 @@ fn cmd_unsuppress(args: &SecurityUnsuppressArgs) -> CommandOutcome {
         Ok(c) => c,
         Err(e) => return CommandOutcome::err(EXIT_USAGE, format!("error: {e}")),
     };
+    let migration_map = read_fingerprint_migration_map(&target);
+    let mut related: BTreeSet<String> = BTreeSet::new();
+    related.insert(fp.clone());
+    if let Some(primary) = migration_map.get(&fp) {
+        related.insert(primary.clone());
+    }
+    for (legacy, primary) in &migration_map {
+        if primary == &fp {
+            related.insert(legacy.clone());
+        }
+    }
     let before = config.suppressions.len();
-    config.suppressions.retain(|item| item != &fp);
-    config.suppression_reasons.remove(&fp);
-    let removed = config.suppressions.len() < before;
+    let had_reason = related
+        .iter()
+        .any(|alias| config.suppression_reasons.contains_key(alias));
+    config.suppressions.retain(|item| !related.contains(item));
+    for alias in &related {
+        config.suppression_reasons.remove(alias);
+    }
+    let removed = config.suppressions.len() < before || had_reason;
+    if !removed {
+        return CommandOutcome::err(1, format!("error: suppression not found: {fp}"));
+    }
     let path = match write_config(&target, &config) {
         Ok(p) => p,
         Err(e) => return CommandOutcome::err(1, format!("error: {e}")),
     };
     let payload = json!({
+        "config": path.display().to_string(),
         "config_path": path.display().to_string(),
         "fingerprint": fp,
-        "removed": removed,
+        "removed": true,
+        "suppressed_count": config.suppressions.len(),
         "suppression_count": config.suppressions.len(),
     });
     if args.json {
         return CommandOutcome::ok(json_pretty(&payload));
     }
-    if removed {
-        CommandOutcome::ok(format!(
-            "removed suppression {} from {}",
-            fp,
-            path.display()
-        ))
-    } else {
-        CommandOutcome::ok(format!("fingerprint {} was not suppressed", fp))
-    }
+    CommandOutcome::ok(format!(
+        "security_config: {}\nunsuppressed: {fp}",
+        path.display()
+    ))
 }
 
 fn cmd_closeout(args: &SecurityCloseoutArgs) -> CommandOutcome {
@@ -1269,7 +1594,7 @@ fn cmd_closeout(args: &SecurityCloseoutArgs) -> CommandOutcome {
     let bundle_dir = resolve_bundle_dir(&target, args.output_dir.as_deref());
     let (report_path, report) = match load_report_from_path(&bundle_dir) {
         Ok(r) => r,
-        Err(e) => return CommandOutcome::err(1, format!("error: {e}")),
+        Err(e) => return CommandOutcome::err(EXIT_USAGE, format!("error: {e}")),
     };
 
     let empty_vec = Vec::new();
@@ -1349,11 +1674,17 @@ fn cmd_closeout(args: &SecurityCloseoutArgs) -> CommandOutcome {
         })
         .collect();
     let mut finding_records = Vec::new();
-    for (item, item_status) in opened
+    for (raw_item, item_status) in opened
         .iter()
         .map(|i| (i, "open"))
         .chain(suppressed.iter().map(|i| (i, "suppressed")))
     {
+        let item = sanitize_finding_for_output(raw_item);
+        let sanitized_reason = item
+            .get("suppression_reason")
+            .and_then(Value::as_str)
+            .map(|r| Value::String(sanitize_finding_text(r)))
+            .unwrap_or(Value::Null);
         finding_records.push(json!({
             "id": item.get("id").cloned().unwrap_or(Value::Null),
             "fingerprint": item.get("fingerprint").cloned().unwrap_or(Value::Null),
@@ -1362,7 +1693,7 @@ fn cmd_closeout(args: &SecurityCloseoutArgs) -> CommandOutcome {
             "category": item.get("category").cloned().unwrap_or(Value::Null),
             "path": item.get("path").cloned().unwrap_or(Value::Null),
             "line": item.get("line").cloned().unwrap_or(Value::Null),
-            "reason": item.get("suppression_reason").cloned().unwrap_or(Value::Null),
+            "reason": sanitized_reason,
         }));
     }
     let final_reason = if reason.is_empty() {

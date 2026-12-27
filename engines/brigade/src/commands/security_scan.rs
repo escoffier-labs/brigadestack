@@ -308,11 +308,14 @@ fn walk_dir_files(
             if !include_paths.is_empty() && !path_matches_any(&rel, include_paths) {
                 continue;
             }
-            if !exclude_paths.is_empty()
-                && path_matches_any(&rel, exclude_paths)
-                && rel != ".brigade/mcp.json"
-            {
-                continue;
+            if !exclude_paths.is_empty() && path_matches_any(&rel, exclude_paths) {
+                let explicitly_excluded = exclude_paths.iter().any(|pat| {
+                    let trimmed = pat.trim();
+                    trimmed != ".brigade/**" && path_matches_any(&rel, &[trimmed.to_string()])
+                });
+                if rel != ".brigade/mcp.json" || explicitly_excluded {
+                    continue;
+                }
             }
             out.push(path);
         }
@@ -522,6 +525,52 @@ fn is_placeholder_value(val: &str) -> bool {
     markers.iter().any(|m| lower.contains(m))
 }
 
+fn split_assignment(line: &str) -> Option<(&str, &str)> {
+    // Support both KEY=VALUE and YAML/JSON/TOML KEY: VALUE assignments.
+    // Prefer whichever delimiter appears first outside quotes (skipping `://`).
+    let bytes = line.as_bytes();
+    let mut in_quote: Option<u8> = None;
+    for (i, &b) in bytes.iter().enumerate() {
+        if let Some(q) = in_quote {
+            if b == q {
+                in_quote = None;
+            }
+            continue;
+        }
+        if b == b'"' || b == b'\'' {
+            in_quote = Some(b);
+            continue;
+        }
+        if b == b'=' {
+            return Some((&line[..i], &line[i + 1..]));
+        }
+        if b == b':' {
+            // Skip URL schemes like http:// or https://
+            if bytes.get(i + 1) == Some(&b'/') && bytes.get(i + 2) == Some(&b'/') {
+                continue;
+            }
+            // Handle `:=` as a single delimiter
+            let rhs_start = if bytes.get(i + 1) == Some(&b'=') {
+                i + 2
+            } else {
+                i + 1
+            };
+            return Some((&line[..i], &line[rhs_start..]));
+        }
+    }
+    None
+}
+
+fn looks_like_runtime_secret_expr(val: &str) -> bool {
+    let lower = val.to_ascii_lowercase();
+    lower.starts_with("os.environ")
+        || lower.starts_with("os.getenv")
+        || lower.starts_with("std::env")
+        || lower.starts_with("process.env")
+        || lower.starts_with("secrets.")
+        || lower.contains("_from_env")
+}
+
 fn detect_secret_on_line(line: &str) -> Option<&'static str> {
     if line.contains("BEGIN RSA PRIVATE KEY")
         || line.contains("BEGIN EC PRIVATE KEY")
@@ -556,46 +605,81 @@ fn detect_secret_on_line(line: &str) -> Option<&'static str> {
             }
         }
     }
-    // Check KEY=VALUE env assignments for secret names
-    if let Some((lhs, rhs)) = line.split_once('=') {
+    // Check KEY=VALUE and KEY: VALUE assignments for secret/password names
+    if let Some((lhs, rhs)) = split_assignment(line) {
         let key = lhs
             .trim()
             .trim_start_matches("export ")
+            .trim_start_matches("- ")
             .trim()
             .trim_matches(&['"', '\''][..]);
-        let val = rhs.trim().trim_matches(&['"', '\'', ';', ','][..]);
+        let rhs_trimmed = rhs.trim().trim_end_matches(&[';', ','][..]).trim();
+        let is_quoted =
+            (rhs_trimmed.starts_with('"') && rhs_trimmed.ends_with('"') && rhs_trimmed.len() >= 2)
+                || (rhs_trimmed.starts_with('\'')
+                    && rhs_trimmed.ends_with('\'')
+                    && rhs_trimmed.len() >= 2);
+        let val = rhs_trimmed.trim_matches(&['"', '\''][..]);
         if !key.is_empty()
             && key
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
         {
             let key_lower = key.to_ascii_lowercase();
-            let looks_secret = key_lower.contains("api_key")
-                || key_lower.contains("secret_key")
-                || key_lower.contains("access_token")
-                || key_lower.contains("auth_token")
-                || key_lower.contains("private_key")
-                || key_lower.ends_with("_secret")
-                || key_lower.ends_with("_password")
-                || key_lower == "password";
-            if looks_secret
-                && val.len() >= 12
+            // Skip *_file / *_path / *_filepath variable names (#1025).
+            if key_lower.ends_with("_file")
+                || key_lower.ends_with("_path")
+                || key_lower.ends_with("_filepath")
+            {
+                return None;
+            }
+            let is_password_key = key_lower.contains("password")
+                || key_lower.contains("passwd")
+                || key_lower.contains("passphrase")
+                || key_lower == "pwd"
+                || key_lower.ends_with("_pwd")
+                || key_lower.ends_with("-pwd");
+            let is_secret_key = is_password_key
+                || key_lower == "secret"
+                || key_lower == "token"
+                || key_lower == "api_key"
+                || key_lower == "api-key"
+                || key_lower == "apikey"
+                || key_lower.contains("api_key")
+                || key_lower.contains("api-key")
+                || key_lower.contains("secret")
+                || key_lower.contains("token")
+                || key_lower.contains("private_key");
+            let min_len = if is_password_key { 8 } else { 12 };
+            if is_secret_key
+                && val.len() >= min_len
                 && !val.contains(' ')
-                && !val.contains("os.environ")
-                && !val.contains("std::env")
-                && !val.contains("process.env")
+                && (is_quoted || !looks_like_runtime_secret_expr(val))
                 && !is_placeholder_value(val)
             {
-                return Some("Plaintext secret assignment detected");
+                return Some(if is_password_key {
+                    "Plaintext password"
+                } else {
+                    "Plaintext secret assignment detected"
+                });
             }
         }
     }
     None
 }
 
+fn is_env_dump_line(lower: &str) -> bool {
+    let has_env_cmd = lower.starts_with("env ")
+        || lower.starts_with("printenv")
+        || lower.contains(" env ")
+        || lower.contains(";env ")
+        || lower.contains("|env ")
+        || lower.contains(" printenv");
+    has_env_cmd && (lower.contains('>') || lower.contains('|'))
+}
+
 fn scan_lines(rel_path: &str, content: &str, enabled: &BTreeSet<String>) -> Vec<Finding> {
     let mut findings = Vec::new();
-    let mut secret_lines = 0usize;
     for (idx, raw_line) in content.lines().enumerate() {
         let line_no = idx + 1;
         let line = raw_line.trim();
@@ -604,9 +688,8 @@ fn scan_lines(rel_path: &str, content: &str, enabled: &BTreeSet<String>) -> Vec<
         }
         let lower = line.to_ascii_lowercase();
 
-        if enabled.contains("secrets") && secret_lines < 5 {
+        if enabled.contains("secrets") {
             if let Some(title) = detect_secret_on_line(line) {
-                secret_lines += 1;
                 findings.push(make_finding(
                     "secrets",
                     "critical",
@@ -615,6 +698,17 @@ fn scan_lines(rel_path: &str, content: &str, enabled: &BTreeSet<String>) -> Vec<
                     rel_path,
                     Some(line_no),
                     "Rotate the credential immediately, remove it from tracked files, and load it from an environment variable or secret manager.",
+                ));
+            }
+            if is_env_dump_line(&lower) {
+                findings.push(make_finding(
+                    "secrets",
+                    "high",
+                    "Environment dump or exfiltration pattern",
+                    &format!("Environment dump/redirection pattern found in {rel_path}:{line_no}"),
+                    rel_path,
+                    Some(line_no),
+                    "Avoid dumping environment variables near file redirection or network commands.",
                 ));
             }
         }
@@ -663,15 +757,18 @@ fn scan_lines(rel_path: &str, content: &str, enabled: &BTreeSet<String>) -> Vec<
             if lower.contains("rm -rf /")
                 || lower.contains("rm -rf ~")
                 || lower.contains("rm -rf $home")
+                || lower.contains("git reset --hard")
+                || lower.contains("git clean -fdx")
+                || lower.contains("chmod 777")
             {
                 findings.push(make_finding(
                     "automation",
-                    "critical",
-                    "Destructive recursive delete command",
-                    &format!("Destructive rm -rf target in {rel_path}:{line_no}"),
+                    "medium",
+                    "Destructive command pattern",
+                    &format!("Destructive command pattern in {rel_path}:{line_no}"),
                     rel_path,
                     Some(line_no),
-                    "Avoid destructive recursive deletes targeting root or home directories.",
+                    "Gate destructive commands behind explicit operator approval and document recovery steps.",
                 ));
             }
         }
@@ -868,21 +965,41 @@ fn scan_github_actions(rel_path: &str, content: &str) -> Vec<Finding> {
             .or_else(|| trimmed.strip_prefix("- uses:"))
         {
             let spec = rest.trim().trim_matches(&['"', '\''][..]);
-            if let Some((_, ref_part)) = spec.split_once('@') {
-                let ref_clean = ref_part.split_whitespace().next().unwrap_or("");
-                let ref_lower = ref_clean.to_ascii_lowercase();
-                if GITHUB_ACTION_FLOATING_REFS.contains(&ref_lower.as_str()) {
-                    findings.push(make_finding(
-                        "supply-chain",
-                        "high",
-                        "GitHub Action pinned to floating branch/tag",
-                        &format!(
-                            "Workflow uses floating ref '@{ref_clean}' in {rel_path}:{line_no}"
-                        ),
-                        rel_path,
-                        Some(line_no),
-                        "Pin third-party GitHub Actions to a full 40-character commit SHA.",
-                    ));
+            if !spec.is_empty() && !spec.starts_with("./") && !spec.starts_with("docker://") {
+                match spec.split_once('@') {
+                    None => {
+                        findings.push(make_finding(
+                            "supply-chain",
+                            "high",
+                            "GitHub Action without version pin",
+                            &format!(
+                                "Workflow uses unpinned action '{spec}' in {rel_path}:{line_no}"
+                            ),
+                            rel_path,
+                            Some(line_no),
+                            "Pin third-party GitHub Actions to a full 40-character commit SHA.",
+                        ));
+                    }
+                    Some((_, ref_part)) => {
+                        let ref_clean = ref_part.split_whitespace().next().unwrap_or("");
+                        let ref_lower = ref_clean.to_ascii_lowercase();
+                        let is_full_sha = ref_clean.len() == 40
+                            && ref_clean.bytes().all(|b| b.is_ascii_hexdigit());
+                        if GITHUB_ACTION_FLOATING_REFS.contains(&ref_lower.as_str()) || !is_full_sha
+                        {
+                            findings.push(make_finding(
+                                "supply-chain",
+                                "high",
+                                "GitHub Action pinned to floating branch/tag",
+                                &format!(
+                                    "Workflow uses mutable ref '@{ref_clean}' in {rel_path}:{line_no}"
+                                ),
+                                rel_path,
+                                Some(line_no),
+                                "Pin third-party GitHub Actions to a full 40-character commit SHA.",
+                            ));
+                        }
+                    }
                 }
             }
         }
@@ -924,7 +1041,12 @@ fn scan_python_project(rel_path: &str, content: &str) -> Vec<Finding> {
     findings
 }
 
-fn scan_handoff_inboxes(target: &Path, enabled: &BTreeSet<String>) -> Vec<Finding> {
+fn scan_handoff_inboxes(
+    target: &Path,
+    enabled: &BTreeSet<String>,
+    include_paths: &[String],
+    exclude_paths: &[String],
+) -> Vec<Finding> {
     if !enabled.contains("handoff-injection") {
         return Vec::new();
     }
@@ -946,10 +1068,19 @@ fn scan_handoff_inboxes(target: &Path, enabled: &BTreeSet<String>) -> Vec<Findin
             if meta.file_type().is_symlink() || !meta.is_file() {
                 continue;
             }
+            if path.file_name().and_then(|n| n.to_str()) == Some("TEMPLATE.md") {
+                continue;
+            }
+            let rel = rel_posix(target, &path);
+            if !include_paths.is_empty() && !path_matches_any(&rel, include_paths) {
+                continue;
+            }
+            if !exclude_paths.is_empty() && path_matches_any(&rel, exclude_paths) {
+                continue;
+            }
             let Ok(content) = fs::read_to_string(&path) else {
                 continue;
             };
-            let rel = rel_posix(target, &path);
             let hits = scan_handoff_injection_heuristics(&content);
             let signal = signal_from_hits(&hits);
             if signal.flagged {
@@ -1046,10 +1177,45 @@ fn scan_harness_wiring_document(rel_path: &str, content: &str) -> Vec<Finding> {
 // Template audit & harness wiring payloads
 // ---------------------------------------------------------------------------
 
+fn is_template_allowlisted(line: &str) -> bool {
+    let lower = line.to_ascii_lowercase();
+    lower.contains("example.com")
+        || lower.contains("example.org")
+        || lower.contains("example.net")
+        || (line.contains('<') && line.contains('>'))
+        || (line.contains("{{") && line.contains("}}"))
+        || line.contains("$ENV")
+        || line.contains("${")
+}
+
+fn has_private_template_url(line: &str) -> bool {
+    let lower = line.to_ascii_lowercase();
+    for scheme in ["http://", "https://"] {
+        let mut rest = lower.as_str();
+        while let Some(idx) = rest.find(scheme) {
+            let after = &rest[idx + scheme.len()..];
+            let host = after
+                .split(&['/', ':', ' ', '\t', '"', '\'', ')', ']'][..])
+                .next()
+                .unwrap_or("");
+            if host.ends_with(".lan")
+                || host.ends_with(".local")
+                || host.ends_with(".internal")
+                || host.ends_with(".private")
+            {
+                return true;
+            }
+            rest = after;
+        }
+    }
+    false
+}
+
 pub fn template_privacy_payload(target: &Path) -> Value {
     let target = resolve_target(target);
-    let mut files_checked = 0usize;
-    let mut issues: Vec<Value> = Vec::new();
+    let mut scanned_file_count = 0usize;
+    let mut findings: Vec<Value> = Vec::new();
+    let mut roots: Vec<String> = Vec::new();
     let private_prefixes = ["/home/", "/Users/", "/Volumes/", "/mnt/"];
 
     for root_rel in TEMPLATE_AUDIT_ROOTS {
@@ -1057,28 +1223,42 @@ pub fn template_privacy_payload(target: &Path) -> Value {
         if !root.is_dir() {
             continue;
         }
+        roots.push((*root_rel).to_string());
         let mut files = Vec::new();
         walk_dir_files(&root, &target, &mut files, true, &[], &[]);
         for path in files {
             let Ok(content) = fs::read_to_string(&path) else {
                 continue;
             };
-            files_checked += 1;
+            scanned_file_count += 1;
             let rel = rel_posix(&target, &path);
             for (idx, line) in content.lines().enumerate() {
+                if is_template_allowlisted(line) {
+                    continue;
+                }
+                let mut flagged = false;
                 for pfx in private_prefixes {
                     if line.contains(pfx) {
-                        issues.push(json!({
+                        findings.push(json!({
                             "path": rel,
                             "line": idx + 1,
                             "kind": "private-path",
                             "detail": sanitize_finding_text(&format!("Host-private path prefix ({pfx}) in template/doc")),
                         }));
+                        flagged = true;
                         break;
                     }
                 }
+                if !flagged && has_private_template_url(line) {
+                    findings.push(json!({
+                        "path": rel,
+                        "line": idx + 1,
+                        "kind": "private-url",
+                        "detail": sanitize_finding_text("Private/local network URL in template/doc"),
+                    }));
+                }
                 if let Some(title) = detect_secret_on_line(line) {
-                    issues.push(json!({
+                    findings.push(json!({
                         "path": rel,
                         "line": idx + 1,
                         "kind": "secret",
@@ -1089,12 +1269,17 @@ pub fn template_privacy_payload(target: &Path) -> Value {
         }
     }
 
-    let ok = issues.is_empty();
+    let ok = findings.is_empty();
+    let status = if ok { "ok" } else { "findings" };
+    let top_finding = findings.first().cloned().unwrap_or(Value::Null);
     json!({
         "target": target.display().to_string(),
-        "files_checked": files_checked,
-        "issue_count": issues.len(),
-        "issues": issues,
+        "roots": roots,
+        "scanned_file_count": scanned_file_count,
+        "finding_count": findings.len(),
+        "findings": findings,
+        "status": status,
+        "top_finding": top_finding,
         "ok": ok,
     })
 }
@@ -1146,6 +1331,7 @@ fn filter_findings(
 ) -> (Vec<Finding>, Vec<Finding>, Vec<(String, String)>) {
     let raw_suppressions: BTreeSet<String> = effective.suppressions.iter().cloned().collect();
     let expanded = expand_suppression_fingerprints(&raw_suppressions, migration_map);
+    let enabled: BTreeSet<String> = effective.enabled_checks.iter().cloned().collect();
     let min_rank = severity_rank(&effective.severity_threshold);
 
     let mut active = Vec::new();
@@ -1153,6 +1339,9 @@ fn filter_findings(
     let mut new_migrations = Vec::new();
 
     for f in all_findings {
+        if !enabled.is_empty() && !enabled.contains(&f.category) {
+            continue;
+        }
         if severity_rank(&f.severity) < min_rank {
             continue;
         }
@@ -1218,7 +1407,12 @@ pub fn run_scan(target: &Path, opts: &ScanOptions<'_>) -> Result<Value, String> 
         }
     }
 
-    all_findings.extend(scan_handoff_inboxes(&target, &enabled));
+    all_findings.extend(scan_handoff_inboxes(
+        &target,
+        &enabled,
+        &effective.include_paths,
+        &effective.exclude_paths,
+    ));
     assign_fingerprints(&mut all_findings);
 
     let migration_map = read_fingerprint_migration_map(&target);
@@ -1612,7 +1806,8 @@ pub fn sarif_report(report: &Value) -> Value {
     let mut rules_map: BTreeMap<String, Value> = BTreeMap::new();
     let mut results = Vec::new();
 
-    for f in findings {
+    for raw_f in findings {
+        let f = sanitize_finding_for_output(raw_f);
         let category = f
             .get("category")
             .and_then(Value::as_str)
@@ -1628,22 +1823,32 @@ pub fn sarif_report(report: &Value) -> Value {
             "medium" => "warning",
             _ => "note",
         };
+        let help_text = f
+            .get("recommendation")
+            .or_else(|| f.get("suggestion"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
         rules_map.entry(rule_id.clone()).or_insert_with(|| {
             json!({
                 "id": rule_id,
                 "name": title,
                 "shortDescription": {"text": title},
-                "help": {"text": f.get("recommendation").and_then(Value::as_str).unwrap_or("")},
+                "help": {"text": help_text},
                 "properties": {"category": category, "severity": sev},
             })
         });
         let path = f.get("path").and_then(Value::as_str).unwrap_or("");
         let line = f.get("line").and_then(Value::as_u64).unwrap_or(1).max(1);
         let fp = f.get("fingerprint").and_then(Value::as_str).unwrap_or("");
+        let msg_text = f
+            .get("detail")
+            .or_else(|| f.get("evidence"))
+            .and_then(Value::as_str)
+            .unwrap_or(title);
         results.push(json!({
             "ruleId": rule_id,
             "level": level,
-            "message": {"text": f.get("detail").and_then(Value::as_str).unwrap_or(title)},
+            "message": {"text": msg_text},
             "partialFingerprints": {"brigadeFingerprint": fp},
             "locations": [{
                 "physicalLocation": {
