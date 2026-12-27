@@ -1,0 +1,2 @@
+- Ported hub-mode fused `memory search` (`[hub] mode = "read" | "sync"`) over `brigade-fleet-client` with RRF fusion, replica fallback, refused-scope caching, dedicated `[memory_hub]` / env credential precedence, and private HMAC search logging while keeping `[hub] mode = "off"` local-only search unchanged.
+- Ported `memory search --repair-citations` to resolve pinned Python source declarations from Git blobs under bounded time and byte budgets.

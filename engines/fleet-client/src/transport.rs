@@ -57,6 +57,9 @@ impl<'a> HubRequest<'a> {
             limit: DEFAULT_MAX_RESPONSE_BYTES,
         }
     }
+    pub fn post(url: String, token: &'a Secret, timeout: Duration) -> Self {
+        Self::new(Method::POST, url, token, timeout)
+    }
     pub fn json(mut self, body: &impl serde::Serialize) -> Result<Self> {
         self.body = Some(serde_json::to_vec(body).map_err(|_| {
             FleetError::InvalidArgument("request body is not JSON serializable".into())

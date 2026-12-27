@@ -1,16 +1,28 @@
 //! `brigade memory` CLI wiring over `brigade-memory`.
 //!
 //! Implemented subcommands: `search` (local BM25 + search-log in `[hub] mode =
-//! "off"`, plus `--include-archived` local-only search), `recall` (bounded
+//! "off"`, hub-mode fused search + replica fallback in `[hub] mode = "read" |
+//! "sync"` over `brigade-fleet-client`, `--include-archived` local-only search,
+//! and `--repair-citations` pinned source citations), `recall` (bounded
 //! session-start recall), `status`, `lint`, `topology`, `inventory`, `review`,
 //! `care` (`init`, `scan`, `status`, `doctor`, `backfill`, `plan-fixes`,
-//! `closeout`, `tend`), `compact`, and `anchor`. Unported flags
-//! (`--repair-citations`), hub-mode search, and remaining vault/proposal/hub
+//! `closeout`, `tend`), `compact`, and `anchor`. Remaining vault/proposal/hub
 //! subcommands return `NotPorted` (exit 3).
 
 use std::ffi::OsString;
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
+use brigade_fleet_client::FleetError;
+use brigade_fleet_client::home::{
+    Env as FleetEnv, FleetSettings, Secret, SettingsRequest, constant_time_eq, load_fleet_settings,
+    open_nonblocking_nofollow, resolve_token_path,
+};
+use brigade_fleet_client::messages::read_message_token_file;
+use brigade_fleet_client::transport::{
+    HubRequest, Transport as FleetTransport, require_encrypted_or_loopback,
+};
 use brigade_memory::Error as MemoryError;
 use brigade_memory::care::{
     anchor as care_anchor, backfill as care_backfill, closeout as care_closeout,
@@ -18,13 +30,19 @@ use brigade_memory::care::{
     status as care_status, tend as care_tend,
 };
 use brigade_memory::doctor::{DoctorOptions, collect_status, lint as doctor_lint, resolve_paths};
+use brigade_memory::fsio as memory_fsio;
+use brigade_memory::hub_search::{
+    self, ENV_HUB_TOKEN_FILE, ENV_HUB_URL, HubSearchError, HubSettings, HubTransport, SOURCE_ENV,
+    SOURCE_FLEET, SOURCE_TABLE, TransportError,
+};
 use brigade_memory::operations::{
     INVENTORY_DEFAULT_LIMIT, InventoryOptions, format_inventory_text, format_topology_text,
     inventory_payload, topology_payload,
 };
 use brigade_memory::recall::recall;
 use brigade_memory::review::{format_review_text, review_payload};
-use brigade_memory::search::{DEFAULT_LIMIT, search_with_archived};
+use brigade_memory::search::{DEFAULT_LIMIT, search_with_options};
+use brigade_memory::search_log;
 use clap::{Args, Subcommand};
 
 use crate::CommandOutcome;
@@ -357,7 +375,7 @@ pub struct MemorySearchArgs {
     /// Search retained local archives too.
     #[arg(long)]
     pub include_archived: bool,
-    /// Attach pinned Python source citations from a JSON manifest (not ported yet).
+    /// Attach pinned Python source citations from a JSON manifest.
     #[arg(long, value_name = "MANIFEST")]
     pub repair_citations: Option<PathBuf>,
     /// Print machine-readable JSON.
@@ -516,44 +534,410 @@ fn emit_memory_error(err: &MemoryError) -> CommandOutcome {
     CommandOutcome::err(code, format!("error: {err}"))
 }
 
-/// `memory_hub_search.enabled`: whether `memory search` must use the hub path.
-/// In Python a readable `[hub]` table whose mode is not `off` (including an
-/// invalid mode) routes there; a missing or unparseable config stays local.
-fn memory_hub_mode_active(target: &Path) -> bool {
-    let config = target.join(".brigade/memory-care.toml");
-    let Ok(text) = std::fs::read_to_string(config) else {
-        return false;
+struct FleetHubTransport {
+    rt: tokio::runtime::Runtime,
+    transport: FleetTransport,
+}
+
+impl FleetHubTransport {
+    fn new() -> std::result::Result<Self, String> {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| format!("could not build HTTP runtime: {e}"))?;
+        Ok(Self {
+            rt,
+            transport: FleetTransport::new(),
+        })
+    }
+}
+
+impl HubTransport for FleetHubTransport {
+    fn post_json(
+        &self,
+        url: &str,
+        token: &str,
+        body: &serde_json::Value,
+        timeout: Duration,
+    ) -> std::result::Result<(u16, Option<serde_json::Value>), TransportError> {
+        if let Err(err) = require_encrypted_or_loopback(url) {
+            return Err(TransportError::Config(err.to_string()));
+        }
+        let secret = Secret::new(token);
+        let req = HubRequest::post(url.to_string(), &secret, timeout)
+            .json(body)
+            .map_err(|e| TransportError::Config(e.to_string()))?;
+        match self.rt.block_on(self.transport.send(req)) {
+            Ok(resp) => Ok((resp.status, resp.json())),
+            Err(FleetError::Timeout { .. }) => Err(TransportError::Timeout),
+            Err(FleetError::ResponseTooLarge { .. }) => Err(TransportError::ResponseBudget),
+            Err(FleetError::InsecureHub) | Err(FleetError::Config(_)) => {
+                Err(TransportError::Config("hub url or config invalid".into()))
+            }
+            Err(_) => Err(TransportError::Unreachable),
+        }
+    }
+}
+
+fn validate_override_url(raw: &str, label: &str) -> std::result::Result<String, String> {
+    let url = raw.trim().trim_end_matches('/').to_string();
+    if url.is_empty() {
+        return Err(format!("{label} must be a non-empty URL"));
+    }
+    if let Err(err) = require_encrypted_or_loopback(&url) {
+        return Err(format!("{label}: {err}"));
+    }
+    let rest = url
+        .split_once("://")
+        .map(|(_, r)| r)
+        .ok_or_else(|| format!("{label} must be a valid URL"))?;
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.contains('@') {
+        return Err(format!("{label} must not embed credentials"));
+    }
+    if authority.is_empty() {
+        return Err(format!("{label} must include a host"));
+    }
+    Ok(url)
+}
+
+fn read_fleet_toml_bounded(config_path: &Path) -> std::result::Result<Option<String>, String> {
+    const MAX_FLEET_TOML_BYTES: u64 = 1024 * 1024;
+    let resolved = match std::fs::canonicalize(config_path) {
+        Ok(p) => p,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(format!("could not read fleet config: {err}")),
+    };
+    let file = match open_nonblocking_nofollow(&resolved) {
+        Ok(f) => f,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(format!("could not read fleet config: {err}")),
+    };
+    let meta = file
+        .metadata()
+        .map_err(|err| format!("could not stat fleet config: {err}"))?;
+    if !meta.is_file() {
+        return Err("fleet config must be a regular file".into());
+    }
+    let mut buf = Vec::new();
+    file.take(MAX_FLEET_TOML_BYTES + 1)
+        .read_to_end(&mut buf)
+        .map_err(|err| format!("could not read fleet config: {err}"))?;
+    if buf.len() as u64 > MAX_FLEET_TOML_BYTES {
+        return Err("fleet config exceeds maximum size".into());
+    }
+    let text =
+        String::from_utf8(buf).map_err(|err| format!("fleet config is not valid UTF-8: {err}"))?;
+    Ok(Some(text))
+}
+
+fn same_file(a: &Path, b: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let (Ok(ma), Ok(mb)) = (std::fs::metadata(a), std::fs::metadata(b)) {
+            return ma.dev() == mb.dev() && ma.ino() == mb.ino();
+        }
+    }
+    let ra = std::fs::canonicalize(a).unwrap_or_else(|_| a.to_path_buf());
+    let rb = std::fs::canonicalize(b).unwrap_or_else(|_| b.to_path_buf());
+    ra == rb
+}
+
+fn fleet_token_paths(
+    env: &FleetEnv,
+    config_path: &Path,
+) -> std::result::Result<Vec<PathBuf>, String> {
+    let Some(text) = read_fleet_toml_bounded(config_path)? else {
+        return Ok(Vec::new());
     };
     let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
-    let Ok(table) = toml::from_str::<toml::Table>(text) else {
-        return false;
+    let table = toml::from_str::<toml::Table>(text)
+        .map_err(|err| format!("invalid fleet config: {err}"))?;
+    let Some(toml::Value::Table(fleet)) = table.get("fleet") else {
+        return Ok(Vec::new());
     };
-    match table.get("hub") {
-        None => false,
-        Some(toml::Value::Table(hub)) => match hub.get("mode") {
-            None => false,
-            Some(toml::Value::String(mode)) if mode == "off" => false,
-            Some(_) => true,
+    let mut out = Vec::new();
+    for key in ["node_token_file", "token_file"] {
+        if let Some(toml::Value::String(raw)) = fleet.get(key) {
+            if let Some(path) = resolve_token_path(env, raw, config_path) {
+                out.push(path);
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn refuse_fleet_credential(
+    token: &str,
+    token_path: &Path,
+    label: &str,
+    env: &FleetEnv,
+    config_path: Option<&Path>,
+    fleet_node: Option<&FleetSettings>,
+    fleet_admin: Option<&FleetSettings>,
+) -> std::result::Result<(), String> {
+    if let Some(cfg) = config_path {
+        for fleet_path in fleet_token_paths(env, cfg)? {
+            if same_file(token_path, &fleet_path) {
+                return Err(format!(
+                    "{label} must not reuse the fleet node_token_file; mint a dedicated memory-hub credential"
+                ));
+            }
+        }
+    }
+    let candidates = [
+        fleet_node.map(|f| &f.node_token),
+        fleet_admin.map(|f| &f.admin_token),
+    ];
+    for candidate in candidates.into_iter().flatten() {
+        let exposed = candidate.expose();
+        if !exposed.is_empty() && constant_time_eq(exposed.as_bytes(), token.as_bytes()) {
+            return Err(format!(
+                "{label} must not reuse the fleet credential; mint a dedicated memory-hub credential"
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn load_dedicated_token(
+    raw_path: &str,
+    label: &str,
+    expand_tilde: bool,
+    env: &FleetEnv,
+    config_path: Option<&Path>,
+    fleet_node: Option<&FleetSettings>,
+    fleet_admin: Option<&FleetSettings>,
+) -> std::result::Result<String, String> {
+    let trimmed = Path::new(raw_path.trim());
+    let resolved = if expand_tilde {
+        expand_user(trimmed)
+    } else {
+        trimmed.to_path_buf()
+    };
+    if !resolved.is_absolute() {
+        return Err(format!("{label} must be an absolute path"));
+    }
+    let token = read_message_token_file(&resolved)
+        .map_err(|e| format!("{label}: {e}"))?
+        .expose()
+        .to_string();
+    refuse_fleet_credential(
+        &token,
+        &resolved,
+        label,
+        env,
+        config_path,
+        fleet_node,
+        fleet_admin,
+    )?;
+    Ok(token)
+}
+
+fn read_memory_hub_table(
+    config_path: &Path,
+) -> std::result::Result<Option<(String, String)>, String> {
+    let Some(text) = read_fleet_toml_bounded(config_path)? else {
+        return Ok(None);
+    };
+    let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+    let table: toml::Table =
+        toml::from_str(text).map_err(|e| format!("invalid fleet.toml: {e}"))?;
+    let Some(section) = table.get("memory_hub") else {
+        return Ok(None);
+    };
+    let toml::Value::Table(hub) = section else {
+        return Err("[memory_hub] must be a table".into());
+    };
+    let mut unknown: Vec<&str> = hub
+        .keys()
+        .map(String::as_str)
+        .filter(|k| !matches!(*k, "hub_url" | "node_token_file"))
+        .collect();
+    unknown.sort_unstable();
+    if !unknown.is_empty() {
+        return Err(format!("unknown [memory_hub] keys: {}", unknown.join(", ")));
+    }
+    let url = match hub.get("hub_url") {
+        None => None,
+        Some(toml::Value::String(s)) if !s.trim().is_empty() => Some(s.trim().to_string()),
+        Some(_) => return Err("[memory_hub].hub_url must be a non-empty string".into()),
+    };
+    let token_file = match hub.get("node_token_file") {
+        None => None,
+        Some(toml::Value::String(s)) if !s.trim().is_empty() => Some(s.trim().to_string()),
+        Some(_) => {
+            return Err("[memory_hub].node_token_file must be a non-empty string".into());
+        }
+    };
+    match (url, token_file) {
+        (None, None) => Ok(None),
+        (Some(u), Some(t)) => Ok(Some((u, t))),
+        _ => Err("[memory_hub] must set both hub_url and node_token_file together".into()),
+    }
+}
+
+fn resolve_hub_settings(target: &Path) -> std::result::Result<HubSettings, String> {
+    let mut settings = hub_search::load_workspace_hub_settings(target).map_err(|e| match e {
+        HubSearchError::Config(msg) | HubSearchError::Store(msg) => msg,
+    })?;
+
+    let env = FleetEnv::from_process();
+    let config_path = env.fleet_config_path(false).ok().flatten();
+    let fleet_node = load_fleet_settings(
+        &env,
+        SettingsRequest {
+            strict: false,
+            include_node: true,
+            include_admin: false,
+            optional_admin: true,
         },
-        Some(_) => true,
+    );
+    let fleet_admin = load_fleet_settings(
+        &env,
+        SettingsRequest {
+            strict: false,
+            include_node: false,
+            include_admin: true,
+            optional_admin: false,
+        },
+    )
+    .ok();
+
+    let env_url = std::env::var(ENV_HUB_URL)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let env_token_file = std::env::var(ENV_HUB_TOKEN_FILE)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    if env_url.is_some() || env_token_file.is_some() {
+        let (Some(raw_url), Some(raw_token_file)) = (env_url, env_token_file) else {
+            return Err(format!(
+                "{ENV_HUB_URL} and {ENV_HUB_TOKEN_FILE} must be set together"
+            ));
+        };
+        let hub_url = validate_override_url(&raw_url, ENV_HUB_URL)?;
+        let fleet_node_ref = fleet_node
+            .as_ref()
+            .map_err(|e| format!("could not load fleet node credential for reuse check: {e}"))?;
+        let token = load_dedicated_token(
+            &raw_token_file,
+            ENV_HUB_TOKEN_FILE,
+            false,
+            &env,
+            config_path.as_deref(),
+            Some(fleet_node_ref),
+            fleet_admin.as_ref(),
+        )?;
+        settings.hub_url = hub_url;
+        settings.token = token;
+        settings.source = SOURCE_ENV.into();
+        return Ok(settings);
+    }
+
+    if let Some(cfg_path) = config_path.as_deref() {
+        if let Some((raw_url, raw_token_file)) = read_memory_hub_table(cfg_path)? {
+            let hub_url = validate_override_url(&raw_url, "[memory_hub].hub_url")?;
+            let fleet_node_ref = fleet_node.as_ref().map_err(|e| {
+                format!("could not load fleet node credential for reuse check: {e}")
+            })?;
+            let token = load_dedicated_token(
+                &raw_token_file,
+                "[memory_hub].node_token_file",
+                true,
+                &env,
+                Some(cfg_path),
+                Some(fleet_node_ref),
+                fleet_admin.as_ref(),
+            )?;
+            settings.hub_url = hub_url;
+            settings.token = token;
+            settings.source = SOURCE_TABLE.into();
+            return Ok(settings);
+        }
+    }
+
+    let f = fleet_node.map_err(|e| e.to_string())?;
+    settings.hub_url = f.hub_url.trim().trim_end_matches('/').to_string();
+    settings.token = f.node_token.expose().to_string();
+    settings.source = SOURCE_FLEET.into();
+    Ok(settings)
+}
+
+fn run_hub_search(
+    target: &Path,
+    args: &MemorySearchArgs,
+    repair_warning: Option<String>,
+) -> CommandOutcome {
+    let settings = match resolve_hub_settings(target) {
+        Ok(s) => s,
+        Err(msg) => {
+            return CommandOutcome::err(2, format!("error: invalid memory-care config: {msg}"));
+        }
+    };
+    let transport = match FleetHubTransport::new() {
+        Ok(t) => t,
+        Err(msg) => return CommandOutcome::err(1, format!("error: {msg}")),
+    };
+    let payload = match hub_search::search_payload(
+        target,
+        &args.query,
+        args.limit,
+        "explicit",
+        &settings,
+        &transport,
+    ) {
+        Ok(p) => p,
+        Err(HubSearchError::Config(msg)) => {
+            return CommandOutcome::err(2, format!("error: invalid memory-care config: {msg}"));
+        }
+        Err(HubSearchError::Store(msg)) => {
+            return CommandOutcome::err(
+                2,
+                format!("error: hub memory state under .brigade/memory/hub is unusable: {msg}"),
+            );
+        }
+    };
+    let resolved_target = memory_fsio::resolve(target);
+    let logged = payload.logged_matches();
+    search_log::record_recall(&resolved_target, &args.query, "explicit", &logged, None);
+    let stdout = if args.json {
+        payload.to_json_text()
+    } else {
+        payload.to_text()
+    };
+    CommandOutcome {
+        exit_code: 0,
+        stdout: Some(stdout),
+        stderr: repair_warning,
     }
 }
 
 fn run_search(args: &MemorySearchArgs) -> CommandOutcome {
-    if args.repair_citations.is_some() {
-        return CommandOutcome::not_ported("memory search --repair-citations");
-    }
     let target = expand_user(&args.target);
-    if !args.include_archived && memory_hub_mode_active(&target) {
-        // Python fuses hub/replica matches and keeps the query off disk here;
-        // local BM25 would drop matches and write the query to search-log.jsonl.
-        return CommandOutcome::not_ported("memory search (hub mode)");
+    if !args.include_archived && hub_search::enabled(&target) {
+        let repair_warning = args
+            .repair_citations
+            .as_ref()
+            .map(|_| "memory search: --repair-citations applies to local search only".to_string());
+        return run_hub_search(&target, args, repair_warning);
     }
-    let payload =
-        match search_with_archived(&target, &args.query, args.limit, args.include_archived) {
-            Ok(p) => p,
-            Err(err) => return emit_memory_error(&err),
-        };
+    let repair_path = args.repair_citations.as_deref().map(expand_user);
+    let payload = match search_with_options(
+        &target,
+        &args.query,
+        args.limit,
+        args.include_archived,
+        repair_path.as_deref(),
+    ) {
+        Ok(p) => p,
+        Err(err) => return emit_memory_error(&err),
+    };
     let stdout = if args.json {
         payload.to_json_text()
     } else {

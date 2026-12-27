@@ -147,6 +147,19 @@ pub fn search_cards_with_archived(
     config: Option<&MemoryCareConfig>,
     include_archived: bool,
 ) -> Result<SearchPayload> {
+    search_cards_with_options(target, query, limit, config, include_archived, None)
+}
+
+/// Search active cards (and optionally archives), optionally attaching pinned
+/// source citations from `repair_citations`. Pure: it writes nothing.
+pub fn search_cards_with_options(
+    target: &Path,
+    query: &str,
+    limit: usize,
+    config: Option<&MemoryCareConfig>,
+    include_archived: bool,
+    repair_citations: Option<&Path>,
+) -> Result<SearchPayload> {
     let target = fsio::resolve(&fsio::expand_user(target));
     let loaded;
     let config = match config {
@@ -160,6 +173,14 @@ pub fn search_cards_with_archived(
     let mut matches = rank_cards(&found.cards, query);
     let match_count = matches.len();
     matches.truncate(limit);
+    if let Some(manifest) = repair_citations {
+        crate::citations::repair(
+            &target,
+            manifest,
+            &mut matches,
+            found.cards.iter().map(|c| c.card_id.as_str()),
+        );
+    }
     Ok(SearchPayload {
         target: target.to_string_lossy().into_owned(),
         query: query.to_string(),
@@ -183,7 +204,25 @@ pub fn search_with_archived(
     limit: usize,
     include_archived: bool,
 ) -> Result<SearchPayload> {
-    let mut payload = search_cards_with_archived(target, query, limit, None, include_archived)?;
+    search_with_options(target, query, limit, include_archived, None)
+}
+
+/// `memory search` with optional `--include-archived` and `--repair-citations`.
+pub fn search_with_options(
+    target: &Path,
+    query: &str,
+    limit: usize,
+    include_archived: bool,
+    repair_citations: Option<&Path>,
+) -> Result<SearchPayload> {
+    let mut payload = search_cards_with_options(
+        target,
+        query,
+        limit,
+        None,
+        include_archived,
+        repair_citations,
+    )?;
     if include_archived {
         payload.search_scope = Some("local-only".to_string());
     }
