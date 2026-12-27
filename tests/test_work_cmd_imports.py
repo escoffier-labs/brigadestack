@@ -5784,11 +5784,7 @@ def test_acquire_posix_retries_transient_enoent_on_lock_open(tmp_path, monkeypat
 
     def flaky_open(path, flags, mode=0o777, *args, **kwargs):
         # Only fail the lock-file create/open (dir_fd used, O_CREAT, not O_DIRECTORY).
-        if (
-            kwargs.get("dir_fd") is not None
-            and flags & os.O_CREAT
-            and not (flags & getattr(os, "O_DIRECTORY", 0))
-        ):
+        if kwargs.get("dir_fd") is not None and flags & os.O_CREAT and not (flags & getattr(os, "O_DIRECTORY", 0)):
             attempts["count"] += 1
             if attempts["count"] <= 2:
                 raise FileNotFoundError(errno.ENOENT, "simulated transient ENOENT", path)
@@ -5821,11 +5817,7 @@ def test_acquire_posix_persistent_enoent_respects_deadline(tmp_path, monkeypatch
     attempts = {"count": 0}
 
     def always_enoent(path, flags, mode=0o777, *args, **kwargs):
-        if (
-            kwargs.get("dir_fd") is not None
-            and flags & os.O_CREAT
-            and not (flags & getattr(os, "O_DIRECTORY", 0))
-        ):
+        if kwargs.get("dir_fd") is not None and flags & os.O_CREAT and not (flags & getattr(os, "O_DIRECTORY", 0)):
             attempts["count"] += 1
             raise FileNotFoundError(errno.ENOENT, "simulated persistent ENOENT", path)
         return real_open(path, flags, mode, *args, **kwargs)
@@ -5857,11 +5849,7 @@ def test_acquire_posix_does_not_retry_non_enoent_open_errors(tmp_path, monkeypat
     attempts = {"count": 0}
 
     def permission_denied(path, flags, mode=0o777, *args, **kwargs):
-        if (
-            kwargs.get("dir_fd") is not None
-            and flags & os.O_CREAT
-            and not (flags & getattr(os, "O_DIRECTORY", 0))
-        ):
+        if kwargs.get("dir_fd") is not None and flags & os.O_CREAT and not (flags & getattr(os, "O_DIRECTORY", 0)):
             attempts["count"] += 1
             raise PermissionError(errno.EACCES, "simulated permission error", path)
         return real_open(path, flags, mode, *args, **kwargs)
@@ -5895,11 +5883,7 @@ def test_acquire_posix_unlinked_parent_fails_fast(tmp_path, monkeypatch):
         real_open = os.open
 
         def enoent_on_unlinked(path, flags, mode=0o777, *args, **kwargs):
-            if (
-                kwargs.get("dir_fd") == parent_fd
-                and flags & os.O_CREAT
-                and not (flags & getattr(os, "O_DIRECTORY", 0))
-            ):
+            if kwargs.get("dir_fd") == parent_fd and flags & os.O_CREAT and not (flags & getattr(os, "O_DIRECTORY", 0)):
                 attempts["count"] += 1
                 raise FileNotFoundError(errno.ENOENT, "simulated ENOENT on unlinked parent", path)
             return real_open(path, flags, mode, *args, **kwargs)
@@ -5936,11 +5920,7 @@ def test_acquire_posix_expired_deadline_fails_without_sleep(tmp_path, monkeypatc
     sleep_calls: list[float] = []
 
     def always_enoent(path, flags, mode=0o777, *args, **kwargs):
-        if (
-            kwargs.get("dir_fd") is not None
-            and flags & os.O_CREAT
-            and not (flags & getattr(os, "O_DIRECTORY", 0))
-        ):
+        if kwargs.get("dir_fd") is not None and flags & os.O_CREAT and not (flags & getattr(os, "O_DIRECTORY", 0)):
             attempts["count"] += 1
             raise FileNotFoundError(errno.ENOENT, "simulated persistent ENOENT", path)
         return real_open(path, flags, mode, *args, **kwargs)
