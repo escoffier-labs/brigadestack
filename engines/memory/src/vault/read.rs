@@ -971,11 +971,13 @@ fn resolve_note<'a>(notes: &'a [Value], note_id: &str) -> Result<&'a Value> {
             .iter()
             .any(|&k| !k.is_empty() && (k == wanted || k.to_lowercase() == wanted_folded));
         if hit {
-            let path = note
+            let raw_path = note
                 .get("relative_path")
                 .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
+                .unwrap_or("");
+            let path = vfs::relative_parts(raw_path)
+                .map(|parts| parts.join("/"))
+                .unwrap_or_else(|| raw_path.to_string());
             if seen_paths.insert(path) {
                 matches.push(note);
             }
