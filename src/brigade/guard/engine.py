@@ -1388,10 +1388,9 @@ def _step_quote(text: str, index: int, quote: str | None, escape: bool) -> tuple
 
 
 def _is_line_comment_start(text: str, index: int) -> bool:
-    rest = text[index:]
-    if rest.startswith("//") or rest.startswith("#"):
+    if text.startswith(("//", "#"), index):
         return True
-    return bool(rest.startswith("--") and (len(rest) == 2 or rest[2].isspace()))
+    return text.startswith("--", index) and (index + 2 == len(text) or text[index + 2].isspace())
 
 
 def _quote_at(line: str, until: int, open_quote: str | None) -> str | None:
