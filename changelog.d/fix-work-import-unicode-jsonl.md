@@ -1,0 +1,1 @@
+- Fix `brigade work import validate` and `brigade work import ingest` splitting a single JSONL record that contains a literal U+2028, U+2029, or U+0085 character inside a JSON string; records are now split only on LF, with an optional trailing CR.
