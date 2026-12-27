@@ -16,14 +16,15 @@ use crate::commands::{
     code::CodeArgs, completions::CompletionsArgs, doctor::DoctorArgs, evidence::EvidenceArgs,
     fleet::FleetArgs, guard::GuardArgs, handoff::HandoffArgs, hub::HubArgs, ingest::IngestArgs,
     init::InitArgs, memory::MemoryArgs, node::NodeArgs, operator::OperatorArgs,
-    outcome::OutcomeArgs, receipts::ReceiptsArgs, status::StatusArgs, work::WorkArgs,
+    outcome::OutcomeArgs, receipts::ReceiptsArgs, security::SecurityArgs, status::StatusArgs,
+    work::WorkArgs,
 };
 
 #[derive(Debug, Parser)]
 #[command(
     name = "brigade",
     version,
-    about = "BrigadeStack control plane (Rust CLI; init, doctor, status, operator, receipts, work, outcome, memory, handoff, ingest, code, evidence, node, fleet, hub, guard, completions wired)"
+    about = "BrigadeStack control plane (Rust CLI; all 19 kept verbs wired)"
 )]
 pub struct Cli {
     #[command(subcommand)]
@@ -46,7 +47,7 @@ pub struct Unported {
 pub enum Command {
     /// Materialize a selection into a target directory.
     Init(InitArgs),
-    /// Check workspace health, read-only (core target checks; others are listed as not ported).
+    /// Check workspace health, read-only (target workspace, harness, operator, and agent checks).
     Doctor(DoctorArgs),
     /// Show read-only workspace and station health status.
     Status(StatusArgs),
@@ -78,8 +79,8 @@ pub enum Command {
     Node(NodeArgs),
     /// Run embedded content-guard scanning (`brigade-guard`).
     Guard(GuardArgs),
-    /// Security scan commands (not ported yet).
-    Security(Unported),
+    /// Security scanning, evidence bundles, suppressions, and closeout commands.
+    Security(SecurityArgs),
     /// Print a static shell completion script (bash, zsh, or fish).
     Completions(CompletionsArgs),
 }
@@ -109,7 +110,7 @@ impl Command {
     ];
 
     /// Verbs that remain completely unported (every invocation exits with `EXIT_NOT_PORTED`).
-    pub const UNPORTED_NAMES: [&'static str; 1] = ["security"];
+    pub const UNPORTED_NAMES: [&'static str; 0] = [];
 
     /// The verb as typed on the command line.
     pub fn name(&self) -> &'static str {
@@ -171,12 +172,17 @@ mod tests {
     }
 
     #[test]
-    fn unported_verbs_accept_any_trailing_arguments() {
-        let cli = Cli::try_parse_from(["brigade", "security", "--target", ".", "--json"]).unwrap();
-        let Command::Security(rest) = cli.command else {
+    fn security_subcommands_parse() {
+        use crate::commands::security::SecurityCommand;
+
+        let cli = Cli::try_parse_from([
+            "brigade", "security", "scan", "--target", ".", "--policy", "ci", "--json",
+        ])
+        .unwrap();
+        let Command::Security(sec) = cli.command else {
             panic!("expected security");
         };
-        assert_eq!(rest.args, ["--target", ".", "--json"]);
+        assert!(matches!(sec.command, SecurityCommand::Scan(_)));
     }
 
     #[test]

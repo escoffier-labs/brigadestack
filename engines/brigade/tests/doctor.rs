@@ -166,7 +166,14 @@ fn healthy_workspace_exits_0_and_writes_nothing() {
     assert_eq!(code, Some(0), "{report:#}");
     assert_eq!(text.status.code(), Some(0));
     assert_eq!(with_status(&report, "FAIL"), [""; 0]);
-    assert_eq!(with_status(&report, "WARN"), [""; 0]);
+    assert_eq!(
+        with_status(&report, "WARN"),
+        [
+            "security: config",
+            "security: evidence bundle",
+            "security: evidence ignored",
+        ]
+    );
     assert_eq!(
         find(&report, "config: .brigade/config.json"),
         (
@@ -243,7 +250,7 @@ fn text_report_condenses_to_actionable_checks_unless_full() {
     )));
     assert!(short.contains("\nwarnings:\n  [warn] bootstrap: USER.md "));
     assert!(short.contains("not checked by the Rust CLI"));
-    assert!(short.contains("showing 1 actionable checks; run `brigade doctor --full`"));
+    assert!(short.contains("showing 4 actionable checks; run `brigade doctor --full`"));
     assert!(short.ends_with(" checks, 0 failed, 0 manual\n"));
     assert!(!short.contains("\nok:\n"));
 
@@ -499,27 +506,213 @@ fn a_translated_git_still_reports_a_missing_repository() {
 }
 
 #[test]
-fn unported_flags_exit_3_and_unknown_flags_exit_2() {
+fn ported_flags_work_and_unknown_flags_exit_2() {
     let fixture = Fixture::wired();
     for flags in [
         &["--operator"][..],
         &["--agent"],
+        &["--agent", "--json"],
         &["--cwd", "."],
         &["--harness", "codex"],
         &["--harness", "openclaw"],
         &["--harness", "hermes"],
+        &["--harness", "generic"],
     ] {
         let output = fixture.brigade(&[&["doctor"], flags].concat());
-        assert_eq!(output.status.code(), Some(3), "{flags:?}");
-        assert!(output.stdout.is_empty());
-        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
-        assert!(stderr.contains("is not ported yet"), "{stderr}");
-        assert!(stderr.contains(flags[0]), "{stderr}");
+        let code = output.status.code();
+        assert!(
+            matches!(code, Some(0) | Some(1)),
+            "{flags:?}: exit={code:?} stderr={}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(output.stderr.is_empty(), "{flags:?}");
+        assert!(!output.stdout.is_empty(), "{flags:?}");
     }
     for flags in [&["--bogus"][..], &["--harness", "claude"]] {
         let output = fixture.brigade(&[&["doctor"], flags].concat());
         assert_eq!(output.status.code(), Some(2), "{flags:?}");
     }
-    let generic = fixture.brigade(&["doctor", "--harness", "generic"]);
-    assert_eq!(generic.status.code(), Some(0));
+}
+
+#[test]
+fn operator_flag_includes_host_global_checks_and_openclaw_config() {
+    let fixture = Fixture::empty();
+    fixture.write("AGENTS.md", "# Project\n\n## Commands\n\n- test\n");
+    let openclaw_dir = fixture.home.join(".openclaw");
+    fs::create_dir_all(&openclaw_dir).unwrap();
+    fs::write(
+        openclaw_dir.join("openclaw.json"),
+        r#"{"plugins":{"entries":{"a":{}}},"agents":{"defaults":{"model":{"primary":"test-model"}}}}"#,
+    )
+    .unwrap();
+
+    let output = fixture.brigade(&["doctor", "--harness", "openclaw", "--operator", "--json"]);
+    assert_eq!(output.status.code(), Some(0));
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["operator"], true);
+    assert_eq!(find(&report, "openclaw: config").0, "OK");
+    assert_eq!(find(&report, "openclaw: primary model").1, "test-model");
+    assert!(
+        report["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["scope"] == "operator")
+    );
+}
+
+#[test]
+fn agent_mode_emits_structured_json_and_text() {
+    let fixture = Fixture::wired();
+    let json_out = fixture.brigade(&["doctor", "--agent", "--json"]);
+    assert_eq!(json_out.status.code(), Some(0));
+    let report: Value = serde_json::from_slice(&json_out.stdout).unwrap();
+    assert_eq!(report["mode"], "agent");
+    assert_eq!(report["ready"], true);
+    assert!(report["summary"]["line"].is_string());
+    assert!(report["findings"].is_array());
+
+    let text_out = fixture.brigade(&["doctor", "--agent"]);
+    assert_eq!(text_out.status.code(), Some(0));
+    let text = String::from_utf8(text_out.stdout).unwrap();
+    assert!(text.contains("brigade doctor --agent: target "));
+    assert!(text.contains("summary:"));
+}
+
+#[test]
+fn hermes_codex_mcp_receipts_and_budget_checks_run() {
+    let fixture = Fixture::empty();
+    fixture.write("AGENTS.md", "# Project\n\n## Commands\n\n- test\n");
+    fixture.write(
+        ".brigade/mcp.json",
+        r#"{"mcpServers":{"local":{"command":"echo"}}}"#,
+    );
+    fixture.write(".brigade/handoff-sources.json", r#"{"sources":["claude"]}"#);
+    fixture.write(
+        ".brigade/hermes/workspace.harness.json",
+        r#"{"workspace":{"handoff_inbox":".hermes/memory-handoffs"}}"#,
+    );
+    fixture.write(
+        ".brigade/hermes/memory-handoff.harness.json",
+        r#"{"memory_handoff":{"inbox_dir":".hermes/memory-handoffs","processed_dir":".hermes/memory-handoffs/processed"}}"#,
+    );
+    fixture.write(".brigade/hermes/model-lanes.harness.json", "{}");
+    fixture.write(".brigade/hermes/README.md", "# Hermes\n");
+
+    let hermes_out = fixture.brigade(&["doctor", "--harness", "hermes", "--json"]);
+    assert!(matches!(hermes_out.status.code(), Some(0) | Some(1)));
+    let hermes: Value = serde_json::from_slice(&hermes_out.stdout).unwrap();
+    assert_eq!(find(&hermes, "hermes: workspace handoff inbox").0, "OK");
+    assert_eq!(find(&hermes, "hermes: memory handoff inbox").0, "OK");
+    assert_eq!(find(&hermes, "hermes: processed handoff inbox").0, "OK");
+    assert_eq!(find(&hermes, "mcp: catalog").0, "OK");
+    assert_eq!(find(&hermes, "handoff: sources").0, "OK");
+    assert_eq!(find(&hermes, "receipts: verify").0, "OK");
+    assert_eq!(find(&hermes, "bootstrap-budget: AGENTS.md").0, "OK");
+
+    let sub = fixture.target.join("nested");
+    fs::create_dir_all(&sub).unwrap();
+    fs::write(sub.join("AGENTS.md"), "# Nested\n").unwrap();
+    let codex_out = fixture.brigade(&[
+        "doctor",
+        "--harness",
+        "codex",
+        "--cwd",
+        sub.to_str().unwrap(),
+        "--json",
+    ]);
+    assert!(matches!(codex_out.status.code(), Some(0) | Some(1)));
+    let codex: Value = serde_json::from_slice(&codex_out.stdout).unwrap();
+    let chain = find(&codex, "instruction-chain: codex");
+    assert_eq!(chain.0, "OK");
+    assert!(chain.1.contains("2 file(s)"), "{}", chain.1);
+}
+
+#[test]
+fn helium_review_regressions_doctor_agent_legacy_key_codex_cwd_and_openclaw_gating() {
+    // 1. doctor --agent --json emits severity == "error" for failing checks + full summary keys
+    let bad = Fixture::empty();
+    bad.write(
+        ".brigade/handoff-sources.json",
+        r#"{"sources": "not-an-array"}"#,
+    );
+    let legacy_key = concat!("graph", "trail_delta_timeout_seconds");
+    bad.write(
+        ".brigade/config.json",
+        &format!(
+            r#"{{"version":1,"depth":"minimal","harnesses":[],"owner":"solo","{legacy_key}":0.5}}"#
+        ),
+    );
+    let agent_out = bad.brigade(&["doctor", "--agent", "--json"]);
+    assert_eq!(agent_out.status.code(), Some(1));
+    let av: Value = serde_json::from_slice(&agent_out.stdout).unwrap();
+    assert_eq!(av["ready"], false);
+    assert!(av["summary"]["passed"].is_u64());
+    assert!(av["summary"]["findings"].is_u64());
+    assert!(av["summary"]["suppressed"].is_u64());
+    assert!(av["summary"]["info"].is_u64());
+    let findings = av["findings"].as_array().unwrap();
+    assert!(
+        findings.iter().any(|f| f["severity"] == "error"),
+        "expected severity='error' on failing check, got {findings:?}"
+    );
+    assert!(
+        findings.iter().any(|f| f["name"] == "unknown config key"
+            && f["observed"].as_str().unwrap_or("").contains(legacy_key)),
+        "expected legacy timeout key warning, got {findings:?}"
+    );
+
+    // 2. doctor --harness codex --cwd ../x returns MANUAL (cwd_parent_component_not_evaluated)
+    let codex_bad = bad.brigade(&[
+        "doctor",
+        "--harness",
+        "codex",
+        "--cwd",
+        "../escape",
+        "--json",
+    ]);
+    assert!(matches!(codex_bad.status.code(), Some(0) | Some(1)));
+    let cv: Value = serde_json::from_slice(&codex_bad.stdout).unwrap();
+    let chain = find(&cv, "instruction-chain: codex");
+    assert_eq!(chain.0, "MANUAL");
+    assert!(
+        chain.1.contains("cwd_parent_component_not_evaluated"),
+        "{}",
+        chain.1
+    );
+
+    // 3. doctor --harness openclaw without --operator does not emit operator checks
+    let oc_no_op = bad.brigade(&["doctor", "--harness", "openclaw", "--json"]);
+    let ov: Value = serde_json::from_slice(&oc_no_op.stdout).unwrap();
+    let oc_checks = ov["checks"].as_array().unwrap();
+    assert!(
+        !oc_checks
+            .iter()
+            .any(|c| c["name"].as_str().unwrap_or("").starts_with("openclaw:")),
+        "openclaw operator checks should not run without --operator"
+    );
+
+    // 4. hermes: handoff inbox ignored is OK in a git repo when .gitignore has trailing slash
+    //    and .hermes/memory-handoffs does not yet exist on disk.
+    let hermes_git = Fixture::empty();
+    let init = std::process::Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(&hermes_git.target)
+        .status()
+        .unwrap();
+    assert!(init.success());
+    hermes_git.write(".gitignore", ".hermes/memory-handoffs/\n");
+    hermes_git.write(
+        ".brigade/hermes/workspace.harness.json",
+        r#"{"workspace":{"handoff_inbox":".hermes/memory-handoffs"}}"#,
+    );
+    hermes_git.write(
+        ".brigade/hermes/memory-handoff.harness.json",
+        r#"{"memory_handoff":{"inbox_dir":".hermes/memory-handoffs","processed_dir":".hermes/memory-handoffs/processed"}}"#,
+    );
+    hermes_git.write(".brigade/hermes/model-lanes.harness.json", "{}");
+    hermes_git.write(".brigade/hermes/README.md", "# Hermes\n");
+    let hg_out = hermes_git.brigade(&["doctor", "--harness", "hermes", "--json"]);
+    let hgv: Value = serde_json::from_slice(&hg_out.stdout).unwrap();
+    assert_eq!(find(&hgv, "hermes: handoff inbox ignored").0, "OK");
 }
