@@ -15,15 +15,15 @@ use clap::{Args, Parser, Subcommand};
 use crate::commands::{
     code::CodeArgs, completions::CompletionsArgs, doctor::DoctorArgs, evidence::EvidenceArgs,
     fleet::FleetArgs, guard::GuardArgs, handoff::HandoffArgs, hub::HubArgs, ingest::IngestArgs,
-    memory::MemoryArgs, node::NodeArgs, outcome::OutcomeArgs, receipts::ReceiptsArgs,
-    status::StatusArgs, work::WorkArgs,
+    init::InitArgs, memory::MemoryArgs, node::NodeArgs, operator::OperatorArgs,
+    outcome::OutcomeArgs, receipts::ReceiptsArgs, status::StatusArgs, work::WorkArgs,
 };
 
 #[derive(Debug, Parser)]
 #[command(
     name = "brigade",
     version,
-    about = "BrigadeStack control plane (Rust CLI; doctor, status, receipts, work, outcome, memory, handoff, code, evidence, node, fleet, hub, guard, completions wired)"
+    about = "BrigadeStack control plane (Rust CLI; init, doctor, status, operator, receipts, work, outcome, memory, handoff, ingest, code, evidence, node, fleet, hub, guard, completions wired)"
 )]
 pub struct Cli {
     #[command(subcommand)]
@@ -44,16 +44,16 @@ pub struct Unported {
 
 #[derive(Debug, Subcommand)]
 pub enum Command {
-    /// Set up a workspace (not ported yet).
-    Init(Unported),
+    /// Materialize a selection into a target directory.
+    Init(InitArgs),
     /// Check workspace health, read-only (core target checks; others are listed as not ported).
     Doctor(DoctorArgs),
     /// Show read-only workspace and station health status.
     Status(StatusArgs),
     /// Print the version.
     Version,
-    /// Operator workspace commands (not ported yet).
-    Operator(Unported),
+    /// Read-only operator guides, adoption/migration checks, and explicit sync/quickstart commands.
+    Operator(OperatorArgs),
     /// Verify receipt digest chains and export receipts for evidence ingest.
     Receipts(ReceiptsArgs),
     /// Draft, lint and inspect memory handoffs.
@@ -109,7 +109,7 @@ impl Command {
     ];
 
     /// Verbs that remain completely unported (every invocation exits with `EXIT_NOT_PORTED`).
-    pub const UNPORTED_NAMES: [&'static str; 3] = ["init", "operator", "security"];
+    pub const UNPORTED_NAMES: [&'static str; 1] = ["security"];
 
     /// The verb as typed on the command line.
     pub fn name(&self) -> &'static str {
@@ -172,9 +172,9 @@ mod tests {
 
     #[test]
     fn unported_verbs_accept_any_trailing_arguments() {
-        let cli = Cli::try_parse_from(["brigade", "operator", "--target", ".", "--json"]).unwrap();
-        let Command::Operator(rest) = cli.command else {
-            panic!("expected operator");
+        let cli = Cli::try_parse_from(["brigade", "security", "--target", ".", "--json"]).unwrap();
+        let Command::Security(rest) = cli.command else {
+            panic!("expected security");
         };
         assert_eq!(rest.args, ["--target", ".", "--json"]);
     }

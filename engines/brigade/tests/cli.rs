@@ -97,6 +97,26 @@ fn unported_subcommands_under_partially_ported_verbs_exit_3() {
             &["hub", "connector", "serve", "--id", "dot"],
             "hub connector serve",
         ),
+        (&["operator", "sync-tools"], "operator sync-tools"),
+        (&["operator", "sync-mcp"], "operator sync-mcp"),
+        (&["operator", "quickstart"], "operator quickstart"),
+        (
+            &["operator", "adopt", "import-issues"],
+            "operator adopt import-issues",
+        ),
+        (
+            &["operator", "surfaces", "import-issues"],
+            "operator surfaces import-issues",
+        ),
+        (
+            &["operator", "migration", "import-issues"],
+            "operator migration import-issues",
+        ),
+        (
+            &["operator", "migration", "consolidate"],
+            "operator migration consolidate",
+        ),
+        (&["operator", "future-subcmd"], "operator future-subcmd"),
     ];
     for (args, expected_label) in cases {
         let output = brigade(args);

@@ -98,8 +98,10 @@ impl CommandOutcome {
 pub fn run(cli: &Cli) -> CommandOutcome {
     match &cli.command {
         Command::Version => CommandOutcome::ok(version_line()),
+        Command::Init(args) => commands::init::dispatch(args),
         Command::Doctor(args) => commands::doctor::dispatch(args),
         Command::Status(args) => commands::status::dispatch(args),
+        Command::Operator(args) => commands::operator::dispatch(args),
         Command::Receipts(args) => commands::receipts::dispatch(args),
         Command::Work(args) => commands::work::dispatch(args),
         Command::Outcome(args) => commands::outcome::dispatch(args),
