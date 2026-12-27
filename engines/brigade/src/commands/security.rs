@@ -478,7 +478,11 @@ fn cmd_config(args: &SecurityTargetJsonArgs) -> CommandOutcome {
         .unwrap_or("");
     if !configured {
         let target_str = target.display().to_string();
-        let quoted_target = if target_str.chars().any(char::is_whitespace) {
+        let needs_quoting = target_str.is_empty()
+            || !target_str.bytes().all(|b| {
+                b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'/' | b':' | b'-')
+            });
+        let quoted_target = if needs_quoting {
             format!("'{}'", target_str.replace('\'', "'\"'\"'"))
         } else {
             target_str
@@ -870,48 +874,75 @@ fn cmd_diff(args: &SecurityDiffArgs) -> CommandOutcome {
         .unwrap_or(&empty);
     let migration_map = read_fingerprint_migration_map(&target);
 
-    let canonical_key = |f: &Value| -> String {
+    let all_keys = |f: &Value| -> Vec<String> {
+        let mut keys = Vec::new();
         if let Some(fp) = f
             .get("fingerprint")
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
         {
-            return migration_map
-                .get(fp)
-                .cloned()
-                .unwrap_or_else(|| fp.to_string());
+            keys.push(fp.to_string());
+            if let Some(mapped) = migration_map.get(fp) {
+                keys.push(mapped.clone());
+            }
         }
-        if let Some(id) = f
-            .get("id")
+        if let Some(lfp) = f
+            .get("legacy_fingerprint")
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
         {
-            return id.to_string();
+            keys.push(lfp.to_string());
+            if let Some(mapped) = migration_map.get(lfp) {
+                keys.push(mapped.clone());
+            }
         }
-        format!(
-            "{}:{}:{}",
-            f.get("path").and_then(Value::as_str).unwrap_or(""),
-            f.get("line").and_then(Value::as_u64).unwrap_or(0),
-            f.get("title").and_then(Value::as_str).unwrap_or("")
-        )
+        if let Some(arr) = f.get("legacy_fingerprints").and_then(Value::as_array) {
+            for item in arr
+                .iter()
+                .filter_map(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                keys.push(item.to_string());
+                if let Some(mapped) = migration_map.get(item) {
+                    keys.push(mapped.clone());
+                }
+            }
+        }
+        if keys.is_empty() {
+            if let Some(id) = f
+                .get("id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                keys.push(id.to_string());
+            } else {
+                keys.push(format!(
+                    "{}:{}:{}",
+                    f.get("path").and_then(Value::as_str).unwrap_or(""),
+                    f.get("line").and_then(Value::as_u64).unwrap_or(0),
+                    f.get("title").and_then(Value::as_str).unwrap_or("")
+                ));
+            }
+        }
+        keys
     };
 
-    let base_keys: BTreeSet<String> = base_findings.iter().map(&canonical_key).collect();
-    let against_keys: BTreeSet<String> = against_findings.iter().map(&canonical_key).collect();
+    let base_keys: BTreeSet<String> = base_findings.iter().flat_map(&all_keys).collect();
+    let against_keys: BTreeSet<String> = against_findings.iter().flat_map(&all_keys).collect();
 
     let new_findings: Vec<Value> = against_findings
         .iter()
-        .filter(|f| !base_keys.contains(&canonical_key(f)))
+        .filter(|f| !all_keys(f).iter().any(|k| base_keys.contains(k)))
         .map(sanitize_finding_for_output)
         .collect();
     let resolved_findings: Vec<Value> = base_findings
         .iter()
-        .filter(|f| !against_keys.contains(&canonical_key(f)))
+        .filter(|f| !all_keys(f).iter().any(|k| against_keys.contains(k)))
         .map(sanitize_finding_for_output)
         .collect();
     let persisting: Vec<Value> = against_findings
         .iter()
-        .filter(|f| base_keys.contains(&canonical_key(f)))
+        .filter(|f| all_keys(f).iter().any(|k| base_keys.contains(k)))
         .map(sanitize_finding_for_output)
         .collect();
     let persisting_count = persisting.len();
@@ -1088,9 +1119,16 @@ fn cmd_show(args: &SecurityShowArgs) -> CommandOutcome {
                     || f.get("legacy_fingerprint")
                         .and_then(Value::as_str)
                         .is_some_and(|fp| fp.starts_with(query) || fp.starts_with(normalized_query))
+                    || f.get("legacy_fingerprints")
+                        .and_then(Value::as_array)
+                        .is_some_and(|arr| {
+                            arr.iter()
+                                .filter_map(Value::as_str)
+                                .any(|fp| fp.starts_with(query) || fp.starts_with(normalized_query))
+                        })
             })
             .collect();
-        if prefix_matches.len() == 1 && !is_short_index {
+        if prefix_matches.len() == 1 {
             Some(prefix_matches[0])
         } else if let Some(idx_hit) = by_index {
             Some(idx_hit)
@@ -1158,19 +1196,22 @@ fn extract_enrichment_indicators(report: &Value) -> Vec<Value> {
                          seen: &mut BTreeMap<(String, String), usize>,
                          kind: &str,
                          raw_value: &str,
-                         finding: &Value| {
+                         sanitized_finding: &Value| {
         let value = raw_value
             .trim()
-            .trim_matches(&['.', ',', ')', ';', ']'][..]);
+            .trim_matches(&['.', ',', ')', ';', ']', '"', '\'', '`'][..])
+            .chars()
+            .filter(|c| !c.is_control())
+            .collect::<String>();
         if value.is_empty() {
             return;
         }
         let source = json!({
-            "fingerprint": finding.get("fingerprint").cloned().unwrap_or(Value::Null),
-            "title": finding.get("title").cloned().unwrap_or(Value::Null),
-            "path": finding.get("path").cloned().unwrap_or(Value::Null),
-            "line": finding.get("line").cloned().unwrap_or(Value::Null),
-            "category": finding.get("category").cloned().unwrap_or(Value::Null),
+            "fingerprint": sanitized_finding.get("fingerprint").cloned().unwrap_or(Value::Null),
+            "title": sanitized_finding.get("title").cloned().unwrap_or(Value::Null),
+            "path": sanitized_finding.get("path").cloned().unwrap_or(Value::Null),
+            "line": sanitized_finding.get("line").cloned().unwrap_or(Value::Null),
+            "category": sanitized_finding.get("category").cloned().unwrap_or(Value::Null),
         });
         let key = (kind.to_string(), value.to_ascii_lowercase());
         if let Some(&idx) = seen.get(&key) {
@@ -1195,62 +1236,127 @@ fn extract_enrichment_indicators(report: &Value) -> Vec<Value> {
         if !finding.is_object() {
             continue;
         }
+        let sanitized_finding = sanitize_finding_for_output(finding);
         let raw_evidence = finding
             .get("evidence")
             .or_else(|| finding.get("detail"))
             .and_then(Value::as_str)
             .unwrap_or("");
         let evidence = redact_tokens(raw_evidence);
-        let title = finding.get("title").and_then(Value::as_str).unwrap_or("");
+        let title = sanitized_finding
+            .get("title")
+            .and_then(Value::as_str)
+            .unwrap_or("");
 
-        for scheme in ["https://", "http://"] {
-            let mut rest = evidence.as_str();
-            while let Some(pos) = rest.find(scheme) {
-                let tail = &rest[pos..];
+        // Case-insensitive URL extraction with authority-only userinfo stripping.
+        let bytes = evidence.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            let scheme_match = if bytes[i..].len() >= 8
+                && bytes[i..i + 8].eq_ignore_ascii_case(b"https://")
+            {
+                Some(("https://", 8usize))
+            } else if bytes[i..].len() >= 7 && bytes[i..i + 7].eq_ignore_ascii_case(b"http://") {
+                Some(("http://", 7usize))
+            } else {
+                None
+            };
+            if let Some((scheme_lower, scheme_len)) = scheme_match {
+                let tail = &evidence[i..];
                 let end = tail
-                    .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | ')'))
+                    .find(|c: char| {
+                        c.is_whitespace()
+                            || c.is_control()
+                            || matches!(c, '"' | '\'' | '<' | '>' | ')')
+                    })
                     .unwrap_or(tail.len());
                 let raw_url = &tail[..end];
-                // Drop query/fragment and any userinfo so credentials are never republished.
                 let without_query = raw_url.split(&['?', '#'][..]).next().unwrap_or(raw_url);
-                let after_scheme = &without_query[scheme.len()..];
-                let clean_after_scheme = match after_scheme.split_once('@') {
-                    Some((_, host_and_path)) => host_and_path,
-                    None => after_scheme,
+                let after_scheme = &without_query[scheme_len..];
+                let (authority, path_rest) = match after_scheme.find('/') {
+                    Some(slash) => (&after_scheme[..slash], &after_scheme[slash..]),
+                    None => (after_scheme, ""),
                 };
-                let url = format!("{scheme}{clean_after_scheme}");
-                add_indicator(&mut indicators, &mut seen, "url", &url, finding);
-                let host = clean_after_scheme
-                    .split(&['/', ':', '?', '#'][..])
+                let clean_authority = match authority.rsplit_once('@') {
+                    Some((_, host_part)) => host_part,
+                    None => authority,
+                };
+                let host = clean_authority
+                    .split(':')
                     .next()
                     .unwrap_or("")
                     .to_ascii_lowercase();
                 if !host.is_empty() {
-                    add_indicator(&mut indicators, &mut seen, "domain", &host, finding);
+                    let url = format!("{scheme_lower}{clean_authority}{path_rest}");
+                    add_indicator(&mut indicators, &mut seen, "url", &url, &sanitized_finding);
+                    add_indicator(
+                        &mut indicators,
+                        &mut seen,
+                        "domain",
+                        &host,
+                        &sanitized_finding,
+                    );
                 }
-                rest = &tail[end..];
+                i += end.max(scheme_len);
+            } else {
+                i += 1;
             }
         }
 
+        let sanitized_evidence = sanitize_finding_text(raw_evidence);
         for needle in ["npx -y ", "npx --yes "] {
-            if let Some(pos) = evidence.find(needle) {
-                let pkg = evidence[pos + needle.len()..]
+            let mut rest = sanitized_evidence.as_str();
+            while let Some(pos) = rest.find(needle) {
+                let after = &rest[pos + needle.len()..];
+                let pkg = after
                     .split_whitespace()
                     .next()
-                    .unwrap_or("");
+                    .unwrap_or("")
+                    .trim_matches(&['\'', '"', '`', ',', ';', ')'][..]);
                 if !pkg.is_empty() {
-                    add_indicator(&mut indicators, &mut seen, "npm-package", pkg, finding);
+                    add_indicator(
+                        &mut indicators,
+                        &mut seen,
+                        "npm-package",
+                        pkg,
+                        &sanitized_finding,
+                    );
                 }
+                rest = after;
             }
         }
 
         if title.contains("GitHub Action") {
-            for token in evidence.split_whitespace() {
-                let clean = token.trim_matches(&['\'', '"', '`', ',', ';'][..]);
-                if clean.contains('/') && clean.contains('@') && !clean.starts_with("http") {
-                    add_indicator(&mut indicators, &mut seen, "github-action", clean, finding);
-                    break;
+            let mut extracted_action: Option<&str> = None;
+            for marker in ["unpinned action '", "mutable ref '"] {
+                if let Some(pos) = sanitized_evidence.find(marker) {
+                    let after = &sanitized_evidence[pos + marker.len()..];
+                    if let Some(end) = after.find('\'') {
+                        let cand = after[..end].trim();
+                        if !cand.is_empty() && cand.contains('/') {
+                            extracted_action = Some(cand);
+                            break;
+                        }
+                    }
                 }
+            }
+            if extracted_action.is_none() {
+                for token in sanitized_evidence.split_whitespace() {
+                    let clean = token.trim_matches(&['\'', '"', '`', ',', ';'][..]);
+                    if clean.contains('/') && clean.contains('@') && !clean.starts_with("http") {
+                        extracted_action = Some(clean);
+                        break;
+                    }
+                }
+            }
+            if let Some(action) = extracted_action {
+                add_indicator(
+                    &mut indicators,
+                    &mut seen,
+                    "github-action",
+                    action,
+                    &sanitized_finding,
+                );
             }
         }
     }
@@ -1284,19 +1390,24 @@ fn render_enrichment_markdown(payload: &Value) -> String {
         String::new(),
     ];
     let results = payload["results"].as_array();
+    let clean_md = |s: &str| -> String {
+        s.chars()
+            .map(|c| if c.is_control() { ' ' } else { c })
+            .collect()
+    };
     if results.is_none_or(Vec::is_empty) {
         lines.push("No enrichment indicators were extracted.".to_string());
     } else if let Some(arr) = results {
         for r in arr {
             lines.push(format!(
                 "### {} - {}",
-                r["type"].as_str().unwrap_or(""),
-                r["value"].as_str().unwrap_or("")
+                clean_md(r["type"].as_str().unwrap_or("")),
+                clean_md(r["value"].as_str().unwrap_or(""))
             ));
             lines.push(String::new());
             lines.push(format!(
                 "- status: `{}`",
-                r["status"].as_str().unwrap_or("")
+                clean_md(r["status"].as_str().unwrap_or(""))
             ));
             lines.push(format!(
                 "- matches: `{}`",
@@ -1308,7 +1419,7 @@ fn render_enrichment_markdown(payload: &Value) -> String {
             ));
             lines.push(format!(
                 "- summary: {}",
-                r["summary"].as_str().unwrap_or("")
+                clean_md(r["summary"].as_str().unwrap_or(""))
             ));
             lines.push(String::new());
         }
@@ -1507,13 +1618,19 @@ fn cmd_suppress(args: &SecuritySuppressArgs) -> CommandOutcome {
         Ok(c) => c,
         Err(e) => return CommandOutcome::err(EXIT_USAGE, format!("error: {e}")),
     };
-    let already = config.suppressions.contains(&fp);
+    let migration_map = read_fingerprint_migration_map(&target);
+    let canonical_fp = migration_map
+        .get(&fp)
+        .cloned()
+        .unwrap_or_else(|| fp.clone());
+    let already = config.suppressions.contains(&canonical_fp) || config.suppressions.contains(&fp);
     if !already {
-        config.suppressions.push(fp.clone());
+        config.suppressions.push(canonical_fp.clone());
     }
     config
         .suppression_reasons
-        .insert(fp.clone(), reason.clone());
+        .insert(canonical_fp.clone(), reason.clone());
+    let fp = canonical_fp;
     let path = match write_config(&target, &config) {
         Ok(p) => p,
         Err(e) => return CommandOutcome::err(1, format!("error: {e}")),
@@ -1557,13 +1674,15 @@ fn cmd_unsuppress(args: &SecurityUnsuppressArgs) -> CommandOutcome {
         Err(e) => return CommandOutcome::err(EXIT_USAGE, format!("error: {e}")),
     };
     let migration_map = read_fingerprint_migration_map(&target);
+    let canonical_primary = migration_map
+        .get(&fp)
+        .cloned()
+        .unwrap_or_else(|| fp.clone());
     let mut related: BTreeSet<String> = BTreeSet::new();
     related.insert(fp.clone());
-    if let Some(primary) = migration_map.get(&fp) {
-        related.insert(primary.clone());
-    }
+    related.insert(canonical_primary.clone());
     for (legacy, primary) in &migration_map {
-        if primary == &fp {
+        if primary == &canonical_primary || primary == &fp {
             related.insert(legacy.clone());
         }
     }
@@ -1679,14 +1798,6 @@ fn cmd_closeout(args: &SecurityCloseoutArgs) -> CommandOutcome {
             .count()
     };
     let warning_count = opened.len().saturating_sub(blocker_count);
-    let source_fingerprints: Vec<String> = opened
-        .iter()
-        .filter_map(|item| {
-            item.get("fingerprint")
-                .and_then(Value::as_str)
-                .map(String::from)
-        })
-        .collect();
     let mut finding_records = Vec::new();
     for (raw_item, item_status) in opened
         .iter()
@@ -1710,6 +1821,15 @@ fn cmd_closeout(args: &SecurityCloseoutArgs) -> CommandOutcome {
             "reason": sanitized_reason,
         }));
     }
+    let source_fingerprints: Vec<String> = finding_records
+        .iter()
+        .filter(|rec| rec.get("status").and_then(Value::as_str) == Some("open"))
+        .filter_map(|rec| {
+            rec.get("fingerprint")
+                .and_then(Value::as_str)
+                .map(String::from)
+        })
+        .collect();
     let final_reason = if reason.is_empty() {
         if args.accept_risk {
             "open findings accepted as local risk".to_string()

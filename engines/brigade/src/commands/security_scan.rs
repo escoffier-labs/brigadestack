@@ -525,40 +525,107 @@ fn is_placeholder_value(val: &str) -> bool {
     markers.iter().any(|m| lower.contains(m))
 }
 
-fn split_assignment(line: &str) -> Option<(&str, &str)> {
-    // Support both KEY=VALUE and YAML/JSON/TOML KEY: VALUE assignments.
-    // Prefer whichever delimiter appears first outside quotes (skipping `://`).
+fn iter_assignments(line: &str) -> Vec<(&str, &str)> {
+    // Extract all KEY=VALUE and YAML/JSON/TOML KEY: VALUE pairs outside quotes (skipping `://`).
     let bytes = line.as_bytes();
+    let mut pairs = Vec::new();
     let mut in_quote: Option<u8> = None;
-    for (i, &b) in bytes.iter().enumerate() {
+    let mut escaped = false;
+    let mut seg_start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
         if let Some(q) = in_quote {
-            if b == q {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == q {
                 in_quote = None;
             }
+            i += 1;
             continue;
         }
         if b == b'"' || b == b'\'' {
             in_quote = Some(b);
+            i += 1;
+            continue;
+        }
+        if b == b'#' {
+            break;
+        }
+        if b == b',' || b == b';' || b == b'{' {
+            seg_start = i + 1;
+            i += 1;
             continue;
         }
         if b == b'=' {
-            return Some((&line[..i], &line[i + 1..]));
+            // Skip `==`, `!=`, `<=`, `>=`
+            let prev = i.checked_sub(1).and_then(|p| bytes.get(p)).copied();
+            let next = bytes.get(i + 1).copied();
+            if matches!(prev, Some(b'=' | b'!' | b'<' | b'>')) || next == Some(b'=') {
+                i += 1;
+                continue;
+            }
+            pairs.push((&line[seg_start..i], &line[i + 1..]));
+            seg_start = i + 1;
+            i += 1;
+            continue;
         }
         if b == b':' {
             // Skip URL schemes like http:// or https://
             if bytes.get(i + 1) == Some(&b'/') && bytes.get(i + 2) == Some(&b'/') {
+                i += 3;
                 continue;
             }
-            // Handle `:=` as a single delimiter
             let rhs_start = if bytes.get(i + 1) == Some(&b'=') {
                 i + 2
             } else {
                 i + 1
             };
-            return Some((&line[..i], &line[rhs_start..]));
+            pairs.push((&line[seg_start..i], &line[rhs_start..]));
+            seg_start = rhs_start;
+            i = rhs_start;
+            continue;
         }
+        i += 1;
     }
-    None
+    pairs
+}
+
+fn extract_assignment_key(lhs: &str) -> &str {
+    let trimmed = lhs.trim().trim_end_matches(&['"', '\''][..]);
+    let token = trimmed
+        .rsplit(|c: char| c.is_whitespace() || matches!(c, '.' | '{' | '[' | '(' | ',' | ';'))
+        .next()
+        .unwrap_or("");
+    token.trim_matches(&['"', '\'', '{', '}', '[', ']'][..])
+}
+
+fn extract_assignment_value(rhs: &str) -> (&str, bool) {
+    let s = rhs.trim_start();
+    let bytes = s.as_bytes();
+    if let Some(&q @ (b'"' | b'\'')) = bytes.first() {
+        let mut escaped = false;
+        for (idx, &b) in bytes.iter().enumerate().skip(1) {
+            if escaped {
+                escaped = false;
+                continue;
+            }
+            if b == b'\\' {
+                escaped = true;
+                continue;
+            }
+            if b == q {
+                return (&s[1..idx], true);
+            }
+        }
+        return (&s[1..], false);
+    }
+    let end = s
+        .find(|c: char| c.is_whitespace() || matches!(c, '#' | ',' | ';' | '}' | ']'))
+        .unwrap_or(s.len());
+    (&s[..end], false)
 }
 
 fn looks_like_runtime_secret_expr(val: &str) -> bool {
@@ -605,21 +672,10 @@ fn detect_secret_on_line(line: &str) -> Option<&'static str> {
             }
         }
     }
-    // Check KEY=VALUE and KEY: VALUE assignments for secret/password names
-    if let Some((lhs, rhs)) = split_assignment(line) {
-        let key = lhs
-            .trim()
-            .trim_start_matches("export ")
-            .trim_start_matches("- ")
-            .trim()
-            .trim_matches(&['"', '\''][..]);
-        let rhs_trimmed = rhs.trim().trim_end_matches(&[';', ','][..]).trim();
-        let is_quoted =
-            (rhs_trimmed.starts_with('"') && rhs_trimmed.ends_with('"') && rhs_trimmed.len() >= 2)
-                || (rhs_trimmed.starts_with('\'')
-                    && rhs_trimmed.ends_with('\'')
-                    && rhs_trimmed.len() >= 2);
-        let val = rhs_trimmed.trim_matches(&['"', '\''][..]);
+    // Check all KEY=VALUE and KEY: VALUE assignments on the line for secret/password names
+    for (lhs, rhs) in iter_assignments(line) {
+        let key = extract_assignment_key(lhs);
+        let (val, is_quoted) = extract_assignment_value(rhs);
         if !key.is_empty()
             && key
                 .bytes()
@@ -631,7 +687,7 @@ fn detect_secret_on_line(line: &str) -> Option<&'static str> {
                 || key_lower.ends_with("_path")
                 || key_lower.ends_with("_filepath")
             {
-                return None;
+                continue;
             }
             let is_password_key = key_lower.contains("password")
                 || key_lower.contains("passwd")
@@ -644,7 +700,7 @@ fn detect_secret_on_line(line: &str) -> Option<&'static str> {
                 || key_lower.ends_with("_var")
                 || key_lower.ends_with("_name");
             if is_env_name_key && !is_password_key {
-                return None;
+                continue;
             }
             let is_secret_key = is_password_key
                 || key_lower == "secret"

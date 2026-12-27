@@ -553,3 +553,176 @@ fn helium_review_regressions_security_safety_detectors_and_parity() {
         assert!(!outside_dir.join("security-enrichment.json").exists());
     }
 }
+
+#[test]
+fn helium_rereview_regressions_url_authority_sanitization_secrets_and_parity() {
+    let f = Fixture::new();
+
+    // 1. Enrichment preserves @ in URL path, strips userinfo with @, handles uppercase scheme,
+    //    sanitizes sources, extracts multiple npx packages, and extracts unpinned GitHub Actions.
+    let bundle = f.target.join(".brigade/security/rereview");
+    fs::create_dir_all(&bundle).unwrap();
+    let raw_ghp = format!("{}{}", "ghp_", "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6");
+    let report = serde_json::json!({
+        "findings": [
+            {
+                "id": "security-12aaaaaaaaaaaaaa",
+                "fingerprint": "12aaaaaaaaaaaaaa",
+                "legacy_fingerprints": ["99bbbbbbbbbbbbbb"],
+                "severity": "high",
+                "category": "supply-chain",
+                "title": format!("Supply chain {raw_ghp}"),
+                "detail": "Fetch https://registry.npmjs.org/@scope/pkg and HTTPS://user:p@ss@evil.example/x?k=1 plus npx -y pkg-one, npx --yes \"pkg-two\"",
+                "path": "a.txt",
+                "line": 1,
+                "recommendation": "check",
+            },
+            {
+                "id": "security-34cccccccccccccc",
+                "fingerprint": format!("fp-{raw_ghp}"),
+                "severity": "high",
+                "category": "supply-chain",
+                "title": "GitHub Action without version pin",
+                "detail": "Workflow uses unpinned action 'actions/checkout' in .github/workflows/ci.yml:3",
+                "path": ".github/workflows/ci.yml",
+                "line": 3,
+                "recommendation": "pin",
+            }
+        ],
+        "suppressed_findings": [],
+        "threshold_exceeded": false,
+        "fail_on": "none",
+    });
+    fs::write(
+        bundle.join("security-report.json"),
+        serde_json::to_string_pretty(&report).unwrap(),
+    )
+    .unwrap();
+
+    let enrich = f.sec(&[
+        "enrich",
+        "--output-dir",
+        bundle.to_str().unwrap(),
+        "--provider",
+        "local",
+        "--json",
+    ]);
+    assert_eq!(enrich.status.code(), Some(0));
+    let ev_txt = String::from_utf8_lossy(&enrich.stdout);
+    assert!(!ev_txt.contains(&raw_ghp), "enrichment leaked raw token");
+    assert!(!ev_txt.contains("p@ss"), "enrichment leaked URL userinfo");
+    let ev: Value = serde_json::from_slice(&enrich.stdout).unwrap();
+    let inds = ev["indicators"].as_array().unwrap();
+    let has_ind =
+        |kind: &str, val: &str| inds.iter().any(|i| i["type"] == kind && i["value"] == val);
+    assert!(
+        has_ind("url", "https://registry.npmjs.org/@scope/pkg"),
+        "inds={inds:?}"
+    );
+    assert!(has_ind("domain", "registry.npmjs.org"), "inds={inds:?}");
+    assert!(has_ind("url", "https://evil.example/x"), "inds={inds:?}");
+    assert!(has_ind("domain", "evil.example"), "inds={inds:?}");
+    assert!(has_ind("npm-package", "pkg-one"), "inds={inds:?}");
+    assert!(has_ind("npm-package", "pkg-two"), "inds={inds:?}");
+    assert!(
+        has_ind("github-action", "actions/checkout"),
+        "inds={inds:?}"
+    );
+
+    // 2. Closeout source_fingerprints uses sanitized records (no raw token leaked)
+    let co = f.sec(&[
+        "closeout",
+        "--output-dir",
+        bundle.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(co.status.code(), Some(0));
+    let co_txt = String::from_utf8_lossy(&co.stdout);
+    assert!(
+        !co_txt.contains(&raw_ghp),
+        "closeout source_fingerprints leaked raw token"
+    );
+
+    // 3. Secret scanner detects inline comments, multi-key single-line JSON, and prefixed LHS
+    f.write(
+        "secrets_edges.txt",
+        concat!(
+            "API_KEY=real_secret_value_12345 # prod\n",
+            "password: \"supersecret1\" # temp\n",
+            "{\"host\": \"localhost\", \"api_key\": \"real_secret_value_123456\"}\n",
+            "const api_key = \"real_secret_value_789012\";\n",
+            "self.password = \"supersecret2\";\n",
+        ),
+    );
+    let scan = f.sec(&["scan", "--json", "--fail-on", "none"]);
+    assert_eq!(scan.status.code(), Some(0));
+    let sv: Value = serde_json::from_slice(&scan.stdout).unwrap();
+    let edge_secrets = sv["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|i| i["path"] == "secrets_edges.txt" && i["category"] == "secrets")
+        .count();
+    assert_eq!(edge_secrets, 5, "expected all 5 secret edge cases detected");
+
+    // 4. show prefers unique 2-digit prefix `12` over 1-based index
+    let show_12 = f.sec(&[
+        "show",
+        "12",
+        "--output-dir",
+        bundle.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(show_12.status.code(), Some(0));
+    let s12: Value = serde_json::from_slice(&show_12.stdout).unwrap();
+    assert_eq!(s12["finding"]["fingerprint"], "12aaaaaaaaaaaaaa");
+
+    // 5. diff matches legacy_fingerprints without a migration_map file
+    let base_file = f.target.join("base.json");
+    let against_file = f.target.join("against.json");
+    fs::write(
+        &base_file,
+        serde_json::to_string(&serde_json::json!({
+            "findings": [{"fingerprint": "99bbbbbbbbbbbbbb", "severity": "high", "title": "t"}]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        &against_file,
+        serde_json::to_string(&serde_json::json!({
+            "findings": [{"fingerprint": "12aaaaaaaaaaaaaa", "legacy_fingerprints": ["99bbbbbbbbbbbbbb"], "severity": "high", "title": "t"}]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let diff = f.sec(&[
+        "diff",
+        "--base",
+        base_file.to_str().unwrap(),
+        "--against",
+        against_file.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(diff.status.code(), Some(0));
+    let dv: Value = serde_json::from_slice(&diff.stdout).unwrap();
+    assert_eq!(dv["new_count"], 0);
+    assert_eq!(dv["resolved_count"], 0);
+    assert_eq!(dv["persisting_count"], 1);
+
+    // 6. cmd_config quotes non-whitespace shell metacharacters in next_command
+    let special_dir = f.root.path().join("ws$meta");
+    fs::create_dir_all(&special_dir).unwrap();
+    let cfg_meta = f.brigade(&[
+        "security",
+        "config",
+        "--target",
+        special_dir.to_str().unwrap(),
+    ]);
+    assert_eq!(cfg_meta.status.code(), Some(1));
+    let cfg_txt = String::from_utf8_lossy(&cfg_meta.stdout);
+    assert!(
+        cfg_txt.contains(&format!("--target '{}'", special_dir.display())),
+        "expected quoted target in next_command, got: {cfg_txt}"
+    );
+}

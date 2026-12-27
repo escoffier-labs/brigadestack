@@ -691,4 +691,28 @@ fn helium_review_regressions_doctor_agent_legacy_key_codex_cwd_and_openclaw_gati
             .any(|c| c["name"].as_str().unwrap_or("").starts_with("openclaw:")),
         "openclaw operator checks should not run without --operator"
     );
+
+    // 4. hermes: handoff inbox ignored is OK in a git repo when .gitignore has trailing slash
+    //    and .hermes/memory-handoffs does not yet exist on disk.
+    let hermes_git = Fixture::empty();
+    let init = std::process::Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(&hermes_git.target)
+        .status()
+        .unwrap();
+    assert!(init.success());
+    hermes_git.write(".gitignore", ".hermes/memory-handoffs/\n");
+    hermes_git.write(
+        ".brigade/hermes/workspace.harness.json",
+        r#"{"workspace":{"handoff_inbox":".hermes/memory-handoffs"}}"#,
+    );
+    hermes_git.write(
+        ".brigade/hermes/memory-handoff.harness.json",
+        r#"{"memory_handoff":{"inbox_dir":".hermes/memory-handoffs","processed_dir":".hermes/memory-handoffs/processed"}}"#,
+    );
+    hermes_git.write(".brigade/hermes/model-lanes.harness.json", "{}");
+    hermes_git.write(".brigade/hermes/README.md", "# Hermes\n");
+    let hg_out = hermes_git.brigade(&["doctor", "--harness", "hermes", "--json"]);
+    let hgv: Value = serde_json::from_slice(&hg_out.stdout).unwrap();
+    assert_eq!(find(&hgv, "hermes: handoff inbox ignored").0, "OK");
 }
