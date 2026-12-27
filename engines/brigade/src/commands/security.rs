@@ -973,7 +973,12 @@ fn cmd_show(args: &SecurityShowArgs) -> CommandOutcome {
                 .is_some_and(|fp| fp == query || fp == normalized_query)
     });
 
-    let found = if let Some(hit) = exact {
+    let by_index = query
+        .parse::<usize>()
+        .ok()
+        .and_then(|idx| idx.checked_sub(1).and_then(|i| findings.get(i)));
+
+    let found = if let Some(hit) = exact.or(by_index) {
         Some(hit)
     } else {
         let prefix_matches: Vec<&Value> = findings
@@ -993,12 +998,7 @@ fn cmd_show(args: &SecurityShowArgs) -> CommandOutcome {
                 format!("error: ambiguous finding id: {query}"),
             );
         }
-        prefix_matches.into_iter().next().or_else(|| {
-            query
-                .parse::<usize>()
-                .ok()
-                .and_then(|idx| idx.checked_sub(1).and_then(|i| findings.get(i)))
-        })
+        prefix_matches.into_iter().next()
     };
 
     let Some(finding) = found else {
