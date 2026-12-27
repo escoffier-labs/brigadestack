@@ -821,7 +821,10 @@ fn unusable_admin_token_file_preserves_node_search_and_reuse_guard() {
         &home,
         &[
             ("BRIGADE_MEMORY_HUB_URL", &url),
-            ("BRIGADE_MEMORY_HUB_TOKEN_FILE", copied_file.to_str().unwrap()),
+            (
+                "BRIGADE_MEMORY_HUB_TOKEN_FILE",
+                copied_file.to_str().unwrap(),
+            ),
         ],
     );
     assert_eq!(reuse.status.code(), Some(2));
