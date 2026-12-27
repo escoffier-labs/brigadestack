@@ -43,12 +43,17 @@ checklist, maintainer decision gates, and a five-PR implementation sequence.
 - **Single-disclosure issuance**: the raw bearer is returned once on issuance
   and never stored, logged, or journaled on either Hub or supervisor.
 - **Strict server-side confinement**:
-  - `engines/hub/src/main.rs` runs a pre-route `Authorization: Bearer brw.*`
-    guard at the top of `handle_inner` (after the existing `?token=` `401`
+  - `engines/hub/src/main.rs` runs a pre-route `Authorization` header guard at
+    the top of `handle_inner` (after the existing `GET`/`POST` `?token=` `401`
     check at `main.rs:907-925`, before early-return routes `/health`,
-    `/metrics`, and `/ready` at `main.rs:927-1029`) that refuses `brw.*` tokens
-    with `403 {"code": "worker_memory_refused"}` on every non-`/memory` path
-    and on `/memory` whenever `app.memory` is `None` or `--worker-grants=off`.
+    `/metrics`, and `/ready` at `main.rs:927-1029`). The guard matches the
+    `Bearer` scheme ASCII case-insensitively per RFC 6750 with whitespace
+    trimming (unlike `memory_route.rs:117`'s case-sensitive `Bearer ` check) so
+    `bearer brw.*` cannot bypass it, and refuses `brw.*` tokens with
+    `403 {"code": "worker_memory_refused"}` on every non-`/memory` path and on
+    `/memory` whenever `app.memory` is `None` or `--worker-grants=off`.
+    Non-`GET`/`POST` requests carrying `?token=brw.*` bypass `:907` and still
+    fail closed at downstream auth (and never authenticate a `brw.*` token).
   - `/memory` allows only `search` and `card`, validates a closed parameter
     allowlist, forces the scope to `repo:<admitted_repo>`, and re-validates
     every returned card/match scope before replying.
@@ -220,6 +225,10 @@ rows per tick):
 - Register the `WorkerGrants` sweep command in `main.rs` whenever
   `native("memory")` is enabled and `--worker-grants != off`, **independently**
   of `if native("messages")` (`main.rs:2160-2179`).
+- Give `Sweep::WorkerGrants` its own cadence field on `HubSweeps`
+  (`main.rs:2381-2385`, e.g., `last_worker_grants: Mutex<Option<Instant>>` at a
+  60 s interval) rather than sharing `last` with `Sweep::HubRetention` or
+  running on every 1 s tick of `maintenance/mod.rs:398-409`.
 - Pause `Sweep::WorkerGrants` when `brigade_hub::schema::audit::enabled()` is
   true (matching `Sweep::HubRetention`), so read-only audit mode does not
   mutate overdue rows.
@@ -238,7 +247,7 @@ rows per tick):
 
 | Action / Route | `Admin` | `Node` (delegated) | `Principal` (message/agent) | `Worker` (`brw.*`) |
 | --- | --- | --- | --- | --- |
-| Non-`/memory` routes (`/health`, `/ready`, `/metrics`, `/policy`, `/messages`, `/claims`, `/events`, `/worklore`) | Existing | Existing | Existing | **403 `worker_memory_refused`** (pre-route guard before `/health`; `?token=brw.*` already `401`) |
+| Non-`/memory` routes (`/health`, `/ready`, `/metrics`, `/policy`, `/messages`, `/claims`, `/events`, `/worklore`) | Existing | Existing | Existing | **403 `worker_memory_refused`** (case-insensitive RFC 6750 pre-route guard before `/health`; `GET`/`POST` `?token=brw.*` already `401`) |
 | `POST /memory` `worker_grant_admit` | Refused (node-only) | Allowed (own `node_id`, delegated `repo`) | Refused | Refused |
 | `POST /memory` `worker_grant_issue` | Refused (node-only) | Allowed (same `node_id`, `enrolled_at`, `node_generation`) | Refused | Refused |
 | `POST /memory` `worker_grant_revoke` | Allowed (any grant, or bulk by `node_id`/`run_id`) | Allowed (own `node_id`) | Refused | Refused |
@@ -315,8 +324,14 @@ zero network hops while introducing signing-key lifecycle risk.
     provided), `revision`, and `offset` (`push` is rejected on worker input;
     see Section 5.3 for server-side scanner policy).
 - **Per-response re-validation**: Before returning `200`, the Hub asserts every
-  returned search match and card payload has `scope == "repo:<repo>"`; any
-  mismatch fails closed with `403 worker_memory_refused`.
+  unblocked search match and every `card` payload has `scope == "repo:<repo>"`.
+  Blocked placeholder objects emitted when `request.prompt = true` (containing
+  only `card_id`, `blocked`, and optional `code`, per `search.rs:487-492` and
+  `scan.rs:161,166`, after `search::run` has already filtered to `allowed`
+  scopes) are exempted from the `scope` field check so a blocked hit or
+  `scan::Unavailable` Hub does not fail the entire response with `403`. Any
+  other shape or mismatched `scope` fails closed with
+  `403 worker_memory_refused`.
 
 ## 5. Concurrency and Failure Semantics
 
@@ -332,13 +347,17 @@ This design restores strict separation:
 
 1. **Grant mutations (`admit`, `issue`, `revoke`, `sweep`)** execute as
    replayable `writer::Command`s on the shared Hub `Writer`:
-   - **Ownership**: `memory::Store` (`engines/hub/src/memory/mod.rs:174-200`)
-     does not currently hold a Hub `writer::Writer` handle or a
-     `maintenance` refresh hook. Keep `memory::Store` focused on `memory.db`
-     and `hub`/`lookups` reader pools, and attach the Hub `writer::Writer` and
-     `maintenance` handle to `MemoryRoute` (or a `WorkerGrantService` owned by
-     `MemoryRoute`) so grant mutations and lazy-schema refreshes stay outside
-     `Store`.
+   - **Ownership & unavailable writer**: `memory::Store`
+     (`engines/hub/src/memory/mod.rs:174-200`) does not currently hold a Hub
+     `writer::Writer` handle or a `maintenance` refresh hook. Keep
+     `memory::Store` focused on `memory.db` and `hub`/`lookups` reader pools,
+     and attach the Hub `writer::Writer` and `maintenance` handle to
+     `MemoryRoute` (or a `WorkerGrantService` owned by `MemoryRoute`) so grant
+     mutations and lazy-schema refreshes stay outside `Store`. When `memory` is
+     the only native family and `Writer::start` fails at startup
+     (`main.rs:2123-2127`), `writer` is `None`; worker grant mutations
+     (`admit`, `issue`, `revoke`) must fail closed with `503`
+     (`writer-unavailable`), matching `read_stats`.
    - `admit`, `issue`, `revoke`: `Budget { durable: true, ... }` (uses the
      512-slot durable reserve; returns `504 writer-timeout` on deadline expiry).
    - `sweep`: submitted via `Writer::sweeps` (`durable: false`, 250 ms budget).
@@ -360,12 +379,18 @@ This design restores strict separation:
      credential admission from `503 credential-lookup` starvation.
    - **Step 1b (Monotonic policy-revision fence on `hub` `ReaderPool`)**:
      Read `fleet_policy_meta.current_revision` on `Store::hub` (not `lookups`).
-     Check an in-memory bounded cache keyed by
-     `(node_id, repo, policy_version, current_revision) -> bool` (safe because
-     committed `fleet_policy_revisions` rows are immutable; alternatively,
-     maintain a monotonic per-`(node_id, repo)` revocation revision watermark
-     updated on policy commit). On cache miss, scan `fleet_policy_revisions` on
-     `Store::hub` across `[policy_version, current_revision]`: if
+     To avoid re-scanning `[policy_version, current_revision]` on every
+     unrelated policy commit, use either:
+     - **Preferred**: a monotonic per-`(node_id, repo)` revocation revision
+       watermark (`last_revoked_rev`) maintained on policy commit (and
+       bootstrapped lazily from `fleet_policy_revisions`), so liveness is an
+       `O(1)` check (`policy_version > last_revoked_rev` and `current_revision`
+       delegates `repo`), or
+     - a bounded per-`(node_id, repo, policy_version)` cache entry storing
+       `(verified_through_rev, still_valid)` so advancing `current_revision`
+       only parses the incremental delta `(verified_through_rev, current_revision]`
+       on `Store::hub`.
+     Whenever scanning revisions on `Store::hub`, if
      `current_revision < policy_version`, if any revision in the range is
      missing/gapped, if any JSON document fails to parse, or if any revision
      omits `repo` from `memory.local_worker_reads.<node_id>.repositories`, fail
@@ -425,8 +450,12 @@ matches how `Node` and `Principal` reads already behave.
   must make an explicit server-side choice:
   - **Recommended for v1**: Force `request.prompt = true` (with `request.push = false`)
     server-side inside the worker `search` handler so search hits pass through
-    `scan::prompt_hit` before entering a worker's prompt context, and document
-    that worker `card` reads are unscanned local reads (matching ordinary node
+    `scan::prompt_hit` before entering a worker's prompt context. Note that
+    with `request.push = false`, `scan::prompt_hit` blocks non-private rules
+    and strips `U+034F`/`U+200C` (`engines/hub/src/memory/scan.rs:156-179`)
+    while allowing `Scan::Private` text through (matching local prompt loads on
+    the same host; remote egress blocking requires `request.push = true`).
+    Worker `card` reads remain unscanned local reads (matching ordinary node
     `card` reads) unless maintainers opt into `push` clean-receipt gating
     (requiring live-head-only `card` reads with current `memory_scans` clean
     receipts).
@@ -475,10 +504,21 @@ CREATE TABLE IF NOT EXISTS worker_memory_grants (
     ended_ms INTEGER CHECK(ended_ms IS NULL OR ended_ms > 0),
     ended_reason TEXT,
     ended_by_class TEXT CHECK(ended_by_class IS NULL OR ended_by_class IN ('node', 'admin', 'sweep')),
+    CHECK(deadline_ms >= created_ms),
+    CHECK(expires_ms IS NULL OR expires_ms <= deadline_ms),
     CHECK(
         (state = 'admitted' AND grant_digest IS NULL AND issued_ms IS NULL AND expires_ms IS NULL AND ended_ms IS NULL AND ended_reason IS NULL AND ended_by_class IS NULL)
         OR (state = 'active' AND grant_digest IS NOT NULL AND issued_ms IS NOT NULL AND expires_ms IS NOT NULL AND ended_ms IS NULL AND ended_reason IS NULL AND ended_by_class IS NULL)
-        OR (state IN ('revoked', 'expired') AND ended_ms IS NOT NULL AND ended_reason IS NOT NULL AND ended_by_class IS NOT NULL)
+        OR (
+            state IN ('revoked', 'expired')
+            AND ended_ms IS NOT NULL
+            AND ended_reason IS NOT NULL
+            AND ended_by_class IS NOT NULL
+            AND (
+                (grant_digest IS NULL AND issued_ms IS NULL AND expires_ms IS NULL)
+                OR (grant_digest IS NOT NULL AND issued_ms IS NOT NULL AND expires_ms IS NOT NULL)
+            )
+        )
     ),
     UNIQUE (node_id, run_id, seat, attempt_id)
 );
@@ -641,12 +681,23 @@ Activation requires **all three** gates (all default to off):
    - **Validation contract** (must be implemented identically in
      `engines/hub/src/policy_doc.rs::parse_memory` and
      `src/brigade/fleet_policy.py::parse_memory`, both of which use closed
-     `reject_unknown` allowlists): `local_worker_reads` is optional (omitted
-     from canonical output when absent so older policy digests do not change);
-     when present it must be a mapping of non-empty `<node_id>` strings to
-     mappings whose only allowed key is `repositories` (a bounded list of
-     unique canonical `repo_identity` strings satisfying
-     `ids::valid_scope("repo:<repo>")`, sorted canonically).
+     `reject_unknown` allowlists and shared constants):
+     - `local_worker_reads` is optional (omitted from canonical output when
+       absent so older policy digests do not change).
+     - When present, it is a mapping of at most `MAX_RECORDS` (`256`)
+       `<node_id>` keys, each matching `NAME_PATTERN`
+       (`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`, sorted by key).
+     - Each node entry is a closed mapping whose only allowed key is
+       `repositories`, a list of at most `MAX_LIST_ITEMS` (`64`) strings.
+     - Each repository string must match `IDENTITY_PATTERN`
+       (`^[A-Za-z0-9][A-Za-z0-9._/@:-]{0,255}$`) with `len <= 200` (which
+       guarantees every accepted entry also satisfies Rust's
+       `ids::valid_scope("repo:<repo>")`, since `IDENTITY_PATTERN` excludes
+       `*`, `"`, `\`, and non-graphic bytes). Entries are normalized with
+       `normalize_repository_key` (casefold + strip one trailing `.git`),
+       rejected if empty after normalization, deduplicated, and sorted
+       canonically so policy entries and admission requests always compare on
+       the same key.
 2. **Hub mode flag**: `--worker-grants=off|shadow|enforce` (default `off` in
    initial PRs; `shadow` runs admission/revocation telemetry and logs would-be
    refusals while supervisors keep standalone behavior; `enforce` enables live
@@ -683,9 +734,11 @@ Activation requires **all three** gates (all default to off):
 - [ ] **Retrieval-history and read-count isolation**: `Credential::Worker`
       cannot write `memory_retrieval_history` or distort `memory_read_days`.
 - [ ] **Non-`/memory` hard block**: `main.rs` refuses `Authorization: Bearer brw.*`
-      at the top of `handle_inner` (before `/health`, `/metrics`, and `/ready`)
-      with `403` on all non-`/memory` routes and on `/memory` when `app.memory`
-      is `None` or `--worker-grants=off`; `?token=brw.*` continues to return `401`.
+      (case-insensitive RFC 6750 scheme with whitespace trimming) at the top of
+      `handle_inner` (before `/health`, `/metrics`, and `/ready`) with `403` on
+      all non-`/memory` routes and on `/memory` when `app.memory` is `None` or
+      `--worker-grants=off`; `GET`/`POST` `?token=brw.*` continues to return
+      `401` and non-`GET`/`POST` `?token=brw.*` never authenticates.
 - [ ] **Env scrubbing**: `BRIGADE_FLEET_*`, `BRIGADE_MEMORY_*`, and
       `BRIGADE_MESSAGES_*` stripped from worker child environment (matching
       `src/brigade/dot/process.py`).
