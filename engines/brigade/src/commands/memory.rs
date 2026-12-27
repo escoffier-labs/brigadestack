@@ -497,21 +497,16 @@ pub struct MemoryVaultDoctorArgs {
 
 #[derive(Debug, Args)]
 pub struct MemoryVaultProposeArgs {
-    /// Proposal note title (used as frontmatter title and filename slug).
-    pub title: String,
     /// Repo or workspace with .brigade/vault.toml.
     #[arg(short = 't', long, default_value = ".")]
     pub target: PathBuf,
-    /// Configured root scope to write the proposal into.
+    /// Note title (used for frontmatter title and inbox filename).
+    #[arg(long)]
+    pub title: String,
+    /// Configured inbox root name (not a filesystem path). Unknown scopes error.
     #[arg(long)]
     pub scope: String,
-    /// Proposal markdown body text.
-    #[arg(long)]
-    pub body: Option<String>,
-    /// Read proposal markdown body from a file (or '-' for stdin).
-    #[arg(long)]
-    pub body_file: Option<String>,
-    /// Render the proposal and verify containment without writing to the vault.
+    /// Report the destination and rendered bytes without writing the vault.
     #[arg(long)]
     pub dry_run: bool,
     /// Print machine-readable JSON.
@@ -1334,37 +1329,13 @@ fn run_vault_doctor(args: &MemoryVaultDoctorArgs) -> CommandOutcome {
 }
 
 fn run_vault_propose(args: &MemoryVaultProposeArgs) -> CommandOutcome {
-    if args.body.is_some() && args.body_file.is_some() {
+    let mut body = String::new();
+    if let Err(err) = std::io::stdin().read_to_string(&mut body) {
         return CommandOutcome::err(
             2,
-            "brigade memory vault-propose: pass either --body or --body-file, not both",
+            format!("brigade memory vault-propose: unreadable stdin: {err}"),
         );
     }
-    let body = if let Some(ref body_file) = args.body_file {
-        if body_file == "-" {
-            let mut buf = String::new();
-            if let Err(err) = std::io::stdin().read_to_string(&mut buf) {
-                return CommandOutcome::err(
-                    2,
-                    format!("brigade memory vault-propose: unreadable stdin: {err}"),
-                );
-            }
-            buf
-        } else {
-            let path = expand_user(Path::new(body_file));
-            match std::fs::read_to_string(&path) {
-                Ok(text) => text,
-                Err(err) => {
-                    return CommandOutcome::err(
-                        2,
-                        format!("brigade memory vault-propose: unreadable --body-file: {err}"),
-                    );
-                }
-            }
-        }
-    } else {
-        args.body.clone().unwrap_or_default()
-    };
 
     let target = expand_user(&args.target);
     let payload = match vault_propose::propose_payload(

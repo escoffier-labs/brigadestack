@@ -255,6 +255,7 @@ fn cli_vault_flag_rejection_and_propose_stdin_and_body_file() {
         vec![
             "memory",
             "vault-propose",
+            "--title",
             "Title",
             "--scope",
             "inbox",
@@ -282,39 +283,18 @@ fn cli_vault_flag_rejection_and_propose_stdin_and_body_file() {
     );
     assert_eq!(bad_limit.status.code(), Some(2));
 
-    // Passing both --body and --body-file rejected with exit 2.
-    let conflict = run_cli(
-        &home,
-        &[
-            "memory",
-            "vault-propose",
-            "Conflict Test",
-            "-t",
-            target.to_str().unwrap(),
-            "--scope",
-            "inbox",
-            "--body",
-            "inline",
-            "--body-file",
-            "-",
-        ],
-        Some("stdin"),
-    );
-    assert_eq!(conflict.status.code(), Some(2));
-
-    // --body-file - reads stdin and writes proposal.
+    // --title + piped stdin writes proposal.
     let out = run_cli(
         &home,
         &[
             "memory",
             "vault-propose",
+            "--title",
             "Stdin Note",
             "-t",
             target.to_str().unwrap(),
             "--scope",
             "inbox",
-            "--body-file",
-            "-",
             "--json",
         ],
         Some("Body from stdin.\n"),
@@ -329,30 +309,27 @@ fn cli_vault_flag_rejection_and_propose_stdin_and_body_file() {
             .contains("Body from stdin.")
     );
 
-    // --body-file <path> with --dry-run text output.
-    let body_path = tmp.path().join("body.md");
-    write_file(&body_path, "From file body.\n");
+    // --dry-run text output with piped stdin does not write to vault.
     let dry = run_cli(
         &home,
         &[
             "memory",
             "vault-propose",
-            "File Note",
+            "--title",
+            "Dry Note",
             "-t",
             target.to_str().unwrap(),
             "--scope",
             "inbox",
-            "--body-file",
-            body_path.to_str().unwrap(),
             "--dry-run",
         ],
-        None,
+        Some("Dry run body.\n"),
     );
     assert_eq!(dry.status.code(), Some(0));
     let txt = String::from_utf8_lossy(&dry.stdout);
-    assert!(txt.contains("memory vault-propose dry-run: Inbox/file-note.md"));
-    assert!(txt.contains("From file body."));
-    assert!(!vault.join("Inbox/file-note.md").exists());
+    assert!(txt.contains("memory vault-propose dry-run: Inbox/dry-note.md"));
+    assert!(txt.contains("Dry run body."));
+    assert!(!vault.join("Inbox/dry-note.md").exists());
 }
 
 #[test]
