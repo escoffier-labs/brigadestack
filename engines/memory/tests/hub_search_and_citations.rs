@@ -596,3 +596,34 @@ fn hub_search_partial_grant_probes_per_scope_and_caches_refused_scope() {
     assert_eq!(t2.calls()[0].2["scopes"], json!(["repo:a/b"]));
     assert_eq!(p2.value["retrieval"]["skipped_scopes"], json!(["fleet"]));
 }
+
+#[test]
+fn citations_python_declarations_handles_pep695_generics_and_rejects_incomplete_defs() {
+    use brigade_memory::citations::python_declarations;
+
+    // PEP 695 generic functions and classes (Python 3.12+) must parse cleanly
+    // without wiping out other declarations in the file.
+    let generic_src = b"\
+def identity[T](x: T) -> T:
+    return x
+
+class Box[T]:
+    def get[U](self, default: U) -> T | U:
+        return default
+
+def plain():
+    return 1
+";
+    let decls = python_declarations(generic_src);
+    assert_eq!(decls.get("identity"), Some(&1));
+    assert_eq!(decls.get("Box"), Some(&4));
+    assert_eq!(decls.get("Box.get"), Some(&5));
+    assert_eq!(decls.get("plain"), Some(&8));
+
+    // Incomplete definitions (missing body at EOF or before dedent) must fail closed.
+    let eof_incomplete = b"def ok():\n    return 1\n\ndef run():\n";
+    assert!(python_declarations(eof_incomplete).is_empty());
+
+    let dedent_incomplete = b"def run():\ndef other():\n    return 2\n";
+    assert!(python_declarations(dedent_incomplete).is_empty());
+}

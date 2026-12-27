@@ -639,6 +639,46 @@ enum ScopeKind {
 struct Scope {
     header_indent: usize,
     kind: ScopeKind,
+    has_body: bool,
+}
+
+/// Skip optional PEP 695 type parameters (`[T, U: int]`) after a `def` or `class` name.
+fn skip_optional_type_params(s: &str) -> Option<&str> {
+    let trimmed = s.trim_start();
+    if !trimmed.starts_with('[') {
+        return Some(trimmed);
+    }
+    let bytes = trimmed.as_bytes();
+    let mut i = 0;
+    let mut depth = 0usize;
+    let mut in_quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = in_quote {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                in_quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'\'' | b'"' => in_quote = Some(b),
+            b'[' => depth += 1,
+            b']' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(trimmed[i + 1..].trim_start());
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
 }
 
 /// Extract unique direct top-level and class-nested Python declarations (`memory_citations._declarations`).
@@ -650,13 +690,20 @@ pub fn python_declarations(source: &[u8]) -> BTreeMap<String, u64> {
     let mut stack: Vec<Scope> = vec![Scope {
         header_indent: 0,
         kind: ScopeKind::Module,
+        has_body: true,
     }];
 
     for line in &lines {
         // Pop scopes whose header_indent >= line.indent (except Module at stack[0]).
         while stack.len() > 1 && line.indent <= stack.last().unwrap().header_indent {
-            stack.pop();
+            let popped = stack.pop().unwrap();
+            if !popped.has_body {
+                return BTreeMap::new();
+            }
         }
+        // Any logical line nested inside the current scope satisfies its required body.
+        stack.last_mut().unwrap().has_body = true;
+
         // If inside a Function scope, ignore all nested statements.
         if stack.iter().any(|s| matches!(s.kind, ScopeKind::Function)) {
             continue;
@@ -681,9 +728,12 @@ pub fn python_declarations(source: &[u8]) -> BTreeMap<String, u64> {
             })
             .unwrap_or("");
 
-        // Handle `class <name>(...):`
+        // Handle `class <name>[T](...):`
         if let Some((name, after_name)) = parse_keyword_ident(text, "class") {
-            let Some((_hdr, inline_suite)) = split_header_colon(after_name) else {
+            let Some(after_params) = skip_optional_type_params(after_name) else {
+                return BTreeMap::new();
+            };
+            let Some((_hdr, inline_suite)) = split_header_colon(after_params) else {
                 return BTreeMap::new();
             };
             let full = format!("{current_prefix}{name}");
@@ -698,22 +748,26 @@ pub fn python_declarations(source: &[u8]) -> BTreeMap<String, u64> {
                         prefix: format!("{full}."),
                         direct: current_direct,
                     },
+                    has_body: false,
                 });
             }
             continue;
         }
 
-        // Handle `def <name>(...):` or `async def <name>(...):`
+        // Handle `def <name>[T](...):` or `async def <name>[T](...):`
         let def_match = parse_keyword_ident(text, "def").or_else(|| {
             text.strip_prefix("async")
                 .filter(|r| r.starts_with(|c: char| c.is_ascii_whitespace()))
                 .and_then(|r| parse_keyword_ident(r.trim_start(), "def"))
         });
         if let Some((name, after_name)) = def_match {
-            if !after_name.starts_with('(') {
+            let Some(after_params) = skip_optional_type_params(after_name) else {
+                return BTreeMap::new();
+            };
+            if !after_params.starts_with('(') {
                 return BTreeMap::new();
             }
-            let Some((_hdr, inline_suite)) = split_header_colon(after_name) else {
+            let Some((_hdr, inline_suite)) = split_header_colon(after_params) else {
                 return BTreeMap::new();
             };
             let full = format!("{current_prefix}{name}");
@@ -725,6 +779,7 @@ pub fn python_declarations(source: &[u8]) -> BTreeMap<String, u64> {
                 stack.push(Scope {
                     header_indent: line.indent,
                     kind: ScopeKind::Function,
+                    has_body: false,
                 });
             }
             continue;
@@ -737,6 +792,7 @@ pub fn python_declarations(source: &[u8]) -> BTreeMap<String, u64> {
                     stack.push(Scope {
                         header_indent: line.indent,
                         kind: ScopeKind::Control,
+                        has_body: false,
                     });
                 } else {
                     // Inline conditional suite e.g. `if cond: def f(): pass`
@@ -755,6 +811,10 @@ pub fn python_declarations(source: &[u8]) -> BTreeMap<String, u64> {
                 }
             }
         }
+    }
+
+    if stack.iter().any(|s| !s.has_body) {
+        return BTreeMap::new();
     }
 
     let unique: BTreeMap<String, u64> = definitions
