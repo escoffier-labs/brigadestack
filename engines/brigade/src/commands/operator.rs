@@ -646,44 +646,73 @@ fn security_health_summary(target: &Path) -> Value {
     let evidence_dir = target.join(".brigade/security/latest");
     let json_path = evidence_dir.join("security-report.json");
     let markdown_path = evidence_dir.join("security-report.md");
-    let reason: Option<&str> = if !evidence_dir.is_dir() {
-        Some("missing")
+    let inspected: Result<usize, &'static str> = if !evidence_dir.is_dir() {
+        Err("missing")
     } else if !json_path.is_file() || !markdown_path.is_file() {
-        Some("missing security report bundle files")
+        Err("missing security report bundle files")
     } else {
         match fs::read_to_string(&json_path)
             .ok()
             .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
         {
-            Some(Value::Object(map)) if map.get("findings").is_some_and(Value::is_array) => None,
-            _ => Some("security-report.json is invalid"),
+            Some(Value::Object(map)) => {
+                let findings = map.get("findings").and_then(Value::as_array);
+                let suppressed_ok = map.get("suppressed_findings").is_none_or(|v| {
+                    v.as_array()
+                        .is_some_and(|arr| arr.iter().all(Value::is_object))
+                });
+                match findings {
+                    Some(list) if list.iter().all(Value::is_object) && suppressed_ok => {
+                        Ok(list.len())
+                    }
+                    _ => Err("security-report.json findings or suppressed_findings are invalid"),
+                }
+            }
+            _ => Err("security-report.json is invalid"),
         }
     };
 
-    if let Some(detail) = reason {
-        let top = json!({
-            "status": "warn",
-            "name": "security_evidence",
-            "detail": detail,
-        });
-        json!({
-            "issue_count": 1,
-            "top_issue": top,
-            "evidence": {
-                "path": evidence_dir.to_string_lossy(),
-                "ready": false,
-                "reason": detail,
-            },
-        })
-    } else {
-        json!({
+    match inspected {
+        Err(detail) => {
+            let top = json!({
+                "status": "warn",
+                "name": "security_evidence",
+                "detail": detail,
+            });
+            json!({
+                "issue_count": 1,
+                "top_issue": top,
+                "evidence": {
+                    "path": evidence_dir.to_string_lossy(),
+                    "ready": false,
+                    "reason": detail,
+                },
+            })
+        }
+        Ok(open_count) if open_count > 0 => {
+            let detail = format!("{open_count} unresolved security finding(s)");
+            let top = json!({
+                "status": "warn",
+                "name": "security_findings",
+                "detail": detail,
+            });
+            json!({
+                "issue_count": open_count,
+                "top_issue": top,
+                "evidence": {
+                    "path": evidence_dir.to_string_lossy(),
+                    "ready": true,
+                },
+            })
+        }
+        Ok(_) => json!({
             "issue_count": 0,
             "top_issue": Value::Null,
             "evidence": {
                 "path": evidence_dir.to_string_lossy(),
                 "ready": true,
             },
-        })
+        }),
     }
 }
 
