@@ -572,7 +572,10 @@ fn helium_rereview_regressions_url_authority_sanitization_secrets_and_parity() {
                 "severity": "high",
                 "category": "supply-chain",
                 "title": format!("Supply chain {raw_ghp}"),
-                "detail": "Fetch https://registry.npmjs.org/@scope/pkg and HTTPS://user:p@ss@evil.example/x?k=1 plus npx -y pkg-one, npx --yes \"pkg-two\"",
+                "detail": format!(
+                    "Fetch https://registry.npmjs.org/@scope/pkg and HTTPS://{}:{}@{}/x?k=1 plus npx -y pkg-one, npx --yes \"pkg-two\"",
+                    "user", "p@ss", "evil.example"
+                ),
                 "path": "a.txt",
                 "line": 1,
                 "recommendation": "check",
@@ -643,7 +646,8 @@ fn helium_rereview_regressions_url_authority_sanitization_secrets_and_parity() {
         "closeout source_fingerprints leaked raw token"
     );
 
-    // 3. Secret scanner detects inline comments, multi-key single-line JSON, and prefixed LHS
+    // 3. Secret scanner detects inline comments, multi-key single-line JSON, and prefixed LHS,
+    //    while skipping runtime function-call lookups like `config.get("token", "")`.
     let key_upper = format!("{}_{}", "API", "KEY");
     let key_lower = format!("{}_{}", "api", "key");
     let val1 = format!("{}{}", "real_secret_", "value_12345");
@@ -656,7 +660,8 @@ fn helium_rereview_regressions_url_authority_sanitization_secrets_and_parity() {
              password: \"supersecret1\" # temp\n\
              {{\"host\": \"app.example\", \"{key_lower}\": \"{val2}\"}}\n\
              const {key_lower} = \"{val3}\";\n\
-             self.password = \"supersecret2\";\n"
+             self.password = \"supersecret2\";\n\
+             token = config.get(\"token\", \"\")\n"
         ),
     );
     let scan = f.sec(&["scan", "--json", "--fail-on", "none"]);
@@ -714,6 +719,54 @@ fn helium_rereview_regressions_url_authority_sanitization_secrets_and_parity() {
     assert_eq!(dv["new_count"], 0);
     assert_eq!(dv["resolved_count"], 0);
     assert_eq!(dv["persisting_count"], 1);
+
+    // 5b. diff matches 1-to-1 so a second finding sharing a legacy_fingerprint is reported as new
+    fs::write(
+        &against_file,
+        serde_json::to_string(&serde_json::json!({
+            "findings": [
+                {"fingerprint": "12aaaaaaaaaaaaaa", "legacy_fingerprints": ["99bbbbbbbbbbbbbb"], "severity": "high", "title": "t"},
+                {"fingerprint": "34cccccccccccccc", "legacy_fingerprints": ["99bbbbbbbbbbbbbb"], "severity": "high", "title": "t"}
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let diff_dup = f.sec(&[
+        "diff",
+        "--base",
+        base_file.to_str().unwrap(),
+        "--against",
+        against_file.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(diff_dup.status.code(), Some(1));
+    let ddv: Value = serde_json::from_slice(&diff_dup.stdout).unwrap();
+    assert_eq!(ddv["new_count"], 1);
+    assert_eq!(ddv["persisting_count"], 1);
+
+    // 5c. suppress updates reason in place when only a legacy alias is stored in config
+    f.write(
+        ".brigade/security.toml",
+        "[suppressions]\nfingerprints = [\"99bbbbbbbbbbbbbb\"]\n\n[suppression_reasons]\n\"99bbbbbbbbbbbbbb\" = \"old reason\"\n",
+    );
+    f.write(
+        ".brigade/security/fingerprint-migration.json",
+        "{\"99bbbbbbbbbbbbbb\": \"12aaaaaaaaaaaaaa\"}\n",
+    );
+    let sup_upd = f.sec(&[
+        "suppress",
+        "99bbbbbbbbbbbbbb",
+        "--reason",
+        "updated legacy reason",
+        "--json",
+    ]);
+    assert_eq!(sup_upd.status.code(), Some(0));
+    let updated_cfg = fs::read_to_string(f.target.join(".brigade/security.toml")).unwrap();
+    assert!(
+        updated_cfg.contains("updated legacy reason"),
+        "expected updated suppression reason in config, got: {updated_cfg}"
+    );
 
     // 6. cmd_config quotes non-whitespace shell metacharacters in next_command
     let special_dir = f.root.path().join("ws$meta");

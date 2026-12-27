@@ -630,7 +630,8 @@ fn extract_assignment_value(rhs: &str) -> (&str, bool) {
 
 fn looks_like_runtime_secret_expr(val: &str) -> bool {
     let lower = val.to_ascii_lowercase();
-    lower.starts_with("os.environ")
+    val.contains('(')
+        || lower.starts_with("os.environ")
         || lower.starts_with("os.getenv")
         || lower.starts_with("std::env")
         || lower.starts_with("process.env")

@@ -927,23 +927,53 @@ fn cmd_diff(args: &SecurityDiffArgs) -> CommandOutcome {
         keys
     };
 
-    let base_keys: BTreeSet<String> = base_findings.iter().flat_map(&all_keys).collect();
-    let against_keys: BTreeSet<String> = against_findings.iter().flat_map(&all_keys).collect();
-
-    let new_findings: Vec<Value> = against_findings
+    let base_key_sets: Vec<BTreeSet<String>> = base_findings
         .iter()
-        .filter(|f| !all_keys(f).iter().any(|k| base_keys.contains(k)))
-        .map(sanitize_finding_for_output)
+        .map(|f| all_keys(f).into_iter().collect())
         .collect();
+    let mut matched_base = vec![false; base_findings.len()];
+    let mut matched_against = vec![false; against_findings.len()];
+    // Pass 1: exact primary fingerprint matches first so legacy aliases cannot steal them.
+    for (ai, f) in against_findings.iter().enumerate() {
+        if let Some(fp) = f["fingerprint"].as_str().filter(|s| !s.is_empty()) {
+            if let Some(bi) = base_findings.iter().enumerate().find_map(|(idx, bf)| {
+                (!matched_base[idx] && bf["fingerprint"].as_str() == Some(fp)).then_some(idx)
+            }) {
+                matched_base[bi] = true;
+                matched_against[ai] = true;
+            }
+        }
+    }
+    // Pass 2: 1-to-1 alias/legacy key matching for remaining findings.
+    for (ai, f) in against_findings.iter().enumerate() {
+        if matched_against[ai] {
+            continue;
+        }
+        let f_keys = all_keys(f);
+        if let Some(bi) = base_key_sets
+            .iter()
+            .enumerate()
+            .find(|(idx, bkeys)| !matched_base[*idx] && f_keys.iter().any(|k| bkeys.contains(k)))
+            .map(|(idx, _)| idx)
+        {
+            matched_base[bi] = true;
+            matched_against[ai] = true;
+        }
+    }
+    let mut new_findings = Vec::new();
+    let mut persisting = Vec::new();
+    for (ai, f) in against_findings.iter().enumerate() {
+        if matched_against[ai] {
+            persisting.push(sanitize_finding_for_output(f));
+        } else {
+            new_findings.push(sanitize_finding_for_output(f));
+        }
+    }
     let resolved_findings: Vec<Value> = base_findings
         .iter()
-        .filter(|f| !all_keys(f).iter().any(|k| against_keys.contains(k)))
-        .map(sanitize_finding_for_output)
-        .collect();
-    let persisting: Vec<Value> = against_findings
-        .iter()
-        .filter(|f| all_keys(f).iter().any(|k| base_keys.contains(k)))
-        .map(sanitize_finding_for_output)
+        .enumerate()
+        .filter(|(idx, _)| !matched_base[*idx])
+        .map(|(_, f)| sanitize_finding_for_output(f))
         .collect();
     let persisting_count = persisting.len();
 
@@ -1624,13 +1654,18 @@ fn cmd_suppress(args: &SecuritySuppressArgs) -> CommandOutcome {
         .cloned()
         .unwrap_or_else(|| fp.clone());
     let already = config.suppressions.contains(&canonical_fp) || config.suppressions.contains(&fp);
-    if !already {
+    let stored_fp = if config.suppressions.contains(&canonical_fp) {
+        canonical_fp.clone()
+    } else if config.suppressions.contains(&fp) {
+        fp.clone()
+    } else {
         config.suppressions.push(canonical_fp.clone());
-    }
+        canonical_fp.clone()
+    };
     config
         .suppression_reasons
-        .insert(canonical_fp.clone(), reason.clone());
-    let fp = canonical_fp;
+        .insert(stored_fp.clone(), reason.clone());
+    let fp = stored_fp;
     let path = match write_config(&target, &config) {
         Ok(p) => p,
         Err(e) => return CommandOutcome::err(1, format!("error: {e}")),
