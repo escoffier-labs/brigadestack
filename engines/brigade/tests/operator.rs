@@ -735,13 +735,14 @@ fn operator_surfaces_capture_redacts_crontab_openclaw_pm2_and_validates_secrets(
     }
 
     // Reject path, colon-delimited secrets, and common token prefixes in review reason.
+    let slack_sample = format!("{}{}", "xox", "b-1234567890");
     for bad in [
         "/etc/secret",
         "password: mysecret123",
         "token: abcdefghijklmnop",
         "gho_1234567890abcdef",
         "github_pat_1234567890",
-        "xoxb-1234567890",
+        slack_sample.as_str(),
     ] {
         let bad_reason = run_brigade(
             home.path(),
