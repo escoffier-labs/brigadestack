@@ -73,15 +73,17 @@ unless a subscription exists.
 
 ## Delivery contract
 
-Webhooks follow Standard Webhooks: `webhook-id` equals the body's `eventId`,
+Webhooks follow Standard Webhooks: `webhook-id` is a random per-delivery `msg_`
+id (distinct from the body's `eventId`, reused across retries of that delivery),
 `webhook-timestamp` is Unix seconds, and `webhook-signature` is
-`v1,<base64 HMAC-SHA256>` over `eventId.timestamp.body` with the subscription
-secret (`whsec_` plus 24 to 64 base64 bytes). `X-MCP-Subscription-Id` names the
+`v1,<base64 HMAC-SHA256>` over `webhook-id.webhook-timestamp.body` with the
+subscription secret (`whsec_` plus 24 to 64 base64 bytes). `X-MCP-Subscription-Id` names the
 subscription. A secret rotation signs with the old and new key for five minutes; the retired key
 is erased from the hub once that window closes.
 
 A `2xx` acknowledges. Failures retry with exponential backoff and a fresh
-timestamp and signature, keeping the same event id, up to eight attempts. `410`
+timestamp and signature, keeping the same `webhook-id` and `eventId`, up to
+eight attempts. `410`
 deletes the subscription. Other `4xx` responses (except `408` and `429`),
 redirects and `413` are permanent for that event. Ten permanent failures in a row
 drop the subscription. A subscription receives at most 120 deliveries an hour;
@@ -116,8 +118,8 @@ network position, and the principal credentials.
   at connection time.
 * **Forged or replayed callbacks.** The challenge is single use, random and
   signed, and compared in constant time before anything is stored. Receivers can
-  reject stale timestamps; the signature covers the event id, timestamp and exact
-  body bytes.
+  reject stale timestamps; the signature covers `webhook-id.webhook-timestamp.body`
+  (the per-delivery message id, timestamp and exact body bytes).
 * **Secret at rest.** The signing secret has to be recoverable to sign, so the
   hub stores it in its SQLite file, as the dot pack does. Protect that file like
   the hub token store. Secrets never appear in responses, logs or errors.

@@ -23,7 +23,7 @@ from pathlib import Path
 from typing import Any
 
 from . import fleet_hub_events as events
-from .mcp_events import CallbackPolicy, post_webhook, signed_headers
+from .mcp_events import NEW_MESSAGE_ID_SQL, CallbackPolicy, post_webhook, signed_headers
 
 Post = Callable[[str, bytes, Mapping[str, str], CallbackPolicy], "tuple[int, bytes]"]
 
@@ -173,8 +173,8 @@ def _materialize(conn: sqlite3.Connection, now: float) -> None:
                 last_seen = newest
                 break
         conn.executemany(
-            "INSERT OR IGNORE INTO fleet_event_deliveries(seq,subscription_id,state,next_attempt) "
-            "VALUES(?,?,'pending',0)",
+            "INSERT OR IGNORE INTO fleet_event_deliveries(seq,subscription_id,state,next_attempt,message_id) "
+            f"VALUES(?,?,'pending',0,{NEW_MESSAGE_ID_SQL})",
             [(seq, sid) for seq in seqs],
         )
         pending[principal] = held + len(seqs)
@@ -234,11 +234,11 @@ def _fan_out(conn: sqlite3.Connection, now: float) -> list[dict[str, Any]]:
     # uses on the way in, so one principal's older backlog cannot fill every batch.
     rows = conn.execute(
         "SELECT seq, subscription_id, attempts, event_id, name, subject, data, created_at, principal_id, url, "
-        "secret, previous_secret, rotate_until, generation FROM ("
+        "secret, previous_secret, rotate_until, generation, message_id FROM ("
         "SELECT d.seq AS seq, d.subscription_id AS subscription_id, d.attempts AS attempts, e.event_id AS event_id, "
         "e.name AS name, e.subject AS subject, e.data AS data, e.created_at AS created_at, "
         "s.principal_id AS principal_id, s.url AS url, s.secret AS secret, s.previous_secret AS previous_secret, "
-        "s.rotate_until AS rotate_until, s.generation AS generation, "
+        "s.rotate_until AS rotate_until, s.generation AS generation, d.message_id AS message_id, "
         "ROW_NUMBER() OVER (PARTITION BY s.principal_id ORDER BY d.seq, d.subscription_id) AS turn "
         "FROM fleet_event_deliveries d JOIN fleet_events e ON e.seq=d.seq "
         "JOIN fleet_event_subscriptions s ON s.id=d.subscription_id "
@@ -247,7 +247,7 @@ def _fan_out(conn: sqlite3.Connection, now: float) -> list[dict[str, Any]]:
     ).fetchall()
     columns = (
         "seq subscription_id attempts event_id name subject data created_at principal url secret previous rotate_until "
-        "generation"
+        "generation message_id"
     ).split()
     return [dict(zip(columns, row, strict=True)) for row in rows]
 
@@ -342,7 +342,7 @@ class Dispatcher:
                     body = _body(row)
                     previous = row["previous"] if row["rotate_until"] and row["rotate_until"] > now else None
                     headers = signed_headers(
-                        row["secret"], row["event_id"], body, row["subscription_id"], now=now, previous=previous
+                        row["secret"], row["message_id"], body, row["subscription_id"], now=now, previous=previous
                     )
                     conn.execute(
                         "INSERT INTO fleet_event_attempts(subscription_id, attempted_at) VALUES(?,?)",

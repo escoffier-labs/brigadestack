@@ -78,15 +78,25 @@ def _signature(secret: str, signed: bytes) -> str:
     return "v1," + base64.b64encode(hmac.new(secret_key(secret), signed, hashlib.sha256).digest()).decode()
 
 
+# A delivery row's message id: random, so it is unique per (event, subscription) and not derived from the event id.
+NEW_MESSAGE_ID_SQL = "'msg_' || lower(hex(randomblob(16)))"
+
+
 def signed_headers(
-    secret: str, event_id: str, body: bytes, subscription_id: str, now: float | None = None, previous: str | None = None
+    secret: str,
+    message_id: str,
+    body: bytes,
+    subscription_id: str,
+    now: float | None = None,
+    previous: str | None = None,
 ) -> dict[str, str]:
+    """Sign one webhook message. ``message_id`` stays the same across that message's retries."""
     timestamp = str(int(time.time() if now is None else now))
-    signed = event_id.encode() + b"." + timestamp.encode() + b"." + body
+    signed = message_id.encode() + b"." + timestamp.encode() + b"." + body
     signatures = [_signature(value, signed) for value in (secret, previous) if value]
     return {
         "Content-Type": "application/json",
-        "webhook-id": event_id,
+        "webhook-id": message_id,
         "webhook-timestamp": timestamp,
         "webhook-signature": " ".join(signatures),
         "X-MCP-Subscription-Id": subscription_id,

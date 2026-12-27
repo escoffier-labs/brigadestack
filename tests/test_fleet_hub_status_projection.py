@@ -6,7 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from brigade import fleet_hub, fleet_hub_api_http, fleet_hub_status
+from brigade import fleet_hub, fleet_hub_api_http, fleet_hub_events, fleet_hub_status
 
 
 def _event(node: str, run: str, sequence: int, digest: str, *, harness: str | None = None) -> dict:
@@ -249,6 +249,8 @@ def test_rust_first_upgrade_and_rollback_preserve_the_previous_contract(tmp_path
         # Rolling back the projection preserves the Rex column and the roster table.
         reference.execute("ALTER TABLE interactive_sessions ADD COLUMN rex_metadata_json TEXT")
         reference.executescript((schema / "roster-compat-v51.sql").read_text(encoding="utf-8"))
+        # Each event delivery's own webhook message id, added at v51 after this fixture (#3752).
+        reference.execute(fleet_hub_events.MESSAGE_ID_COLUMN_DDL)
         expected_without_projection = snapshot(reference)
 
     path = tmp_path / "hub.db"

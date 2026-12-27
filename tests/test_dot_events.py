@@ -297,6 +297,34 @@ class EventIntegrationChecks(EventFixture):
         asyncio.run(scenario())
 
     @requires_local_state
+    def test_each_subscription_gets_its_own_webhook_id(self):
+        async def scenario():
+            await self.subscribe()
+            await self.events.rpc(
+                OWNER,
+                "events/subscribe",
+                dict(
+                    name="fleet.inbox.message",
+                    arguments={},
+                    delivery={
+                        "mode": "webhook",
+                        "url": "https://connectors.api.openai.com/second",
+                        "secret": self.secret,
+                    },
+                ),
+            )
+            self.notify("agent", "urgent", priority="urgent")
+            await self.events.deliver(time.time())
+            self.assertEqual(len(self.deliveries), 2)
+            event_ids = {payload["eventId"] for payload, _headers in self.deliveries}
+            webhook_ids = {headers["webhook-id"] for _payload, headers in self.deliveries}
+            self.assertEqual(len(event_ids), 1)
+            self.assertEqual(len(webhook_ids), 2)
+            self.assertTrue(event_ids.isdisjoint(webhook_ids))
+
+        asyncio.run(scenario())
+
+    @requires_local_state
     def test_410_and_413_not_retried_transient_keeps_event_id(self):
         async def scenario():
             await self.subscribe()
@@ -606,3 +634,41 @@ def test_events_app_result_type_follows_the_declared_protocol_version(
     assert ("resultType" in result) is expect_result_type
     if expect_result_type:
         assert result["resultType"] == "complete"
+
+
+@requires_local_state
+def test_bridge_state_startup_backfills_event_deliveries_message_id(dot_private_dir) -> None:
+    """Pre-existing event_deliveries rows without message_id get distinct msg_ ids on BridgeState startup."""
+    with BridgeState(dot_private_dir) as state:
+        with state.transaction() as c:
+            c.execute("ALTER TABLE event_deliveries DROP COLUMN message_id")
+            c.executemany(
+                "INSERT INTO event_deliveries(event_id, subscription_id, state, attempts, next_attempt) "
+                "VALUES (?, ?, 'pending', 0, 0)",
+                [("evt-1", "sub-a"), ("evt-1", "sub-b")],
+            )
+            assert "message_id" not in {row[1] for row in c.execute("PRAGMA table_info(event_deliveries)")}
+
+    with BridgeState(dot_private_dir) as state:
+        with state.transaction() as c:
+            assert "message_id" in {row[1] for row in c.execute("PRAGMA table_info(event_deliveries)")}
+            ids = [
+                row[0]
+                for row in c.execute(
+                    "SELECT message_id FROM event_deliveries ORDER BY event_id, subscription_id"
+                ).fetchall()
+            ]
+    assert len(ids) == 2
+    assert all(value.startswith("msg_") and len(value) == 36 for value in ids)
+    assert len(set(ids)) == 2
+
+    # A second startup preserves the backfilled ids.
+    with BridgeState(dot_private_dir) as state:
+        with state.transaction() as c:
+            reopened = [
+                row[0]
+                for row in c.execute(
+                    "SELECT message_id FROM event_deliveries ORDER BY event_id, subscription_id"
+                ).fetchall()
+            ]
+    assert reopened == ids

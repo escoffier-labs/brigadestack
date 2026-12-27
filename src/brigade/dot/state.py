@@ -10,6 +10,8 @@ import sqlite3
 import time
 from typing import Any, Callable, Iterable, Mapping
 
+from brigade.mcp_events import NEW_MESSAGE_ID_SQL
+
 from .contracts import require
 from .runtime_config import ASSIGNMENT_ACTIONS, CONDUCTOR_ALIAS
 from .safe_state import PrivateDatabase, redact_credentials
@@ -168,7 +170,11 @@ def _initialize_event_tables(connection: sqlite3.Connection) -> None:
     connection.execute("""CREATE TABLE IF NOT EXISTS event_deliveries (
         event_id TEXT NOT NULL, subscription_id TEXT NOT NULL, state TEXT NOT NULL,
         attempts INTEGER NOT NULL DEFAULT 0, next_attempt REAL NOT NULL DEFAULT 0,
-        PRIMARY KEY(event_id, subscription_id))""")
+        message_id TEXT NOT NULL DEFAULT '', PRIMARY KEY(event_id, subscription_id))""")
+    if "message_id" not in {row[1] for row in connection.execute("PRAGMA table_info(event_deliveries)")}:
+        connection.execute("ALTER TABLE event_deliveries ADD COLUMN message_id TEXT NOT NULL DEFAULT ''")
+    # Rows queued before the column existed get their own id before their next attempt.
+    connection.execute(f"UPDATE event_deliveries SET message_id={NEW_MESSAGE_ID_SQL} WHERE message_id=''")
     connection.execute("""CREATE TABLE IF NOT EXISTS wake_attempts (
         timestamp REAL NOT NULL, priority TEXT NOT NULL, source TEXT NOT NULL DEFAULT '')""")
     if "source" not in {row[1] for row in connection.execute("PRAGMA table_info(wake_attempts)")}:

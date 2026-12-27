@@ -101,6 +101,9 @@ struct Events {
     producer_column_ddl: String,
     generation_column: String,
     generation_column_ddl: String,
+    message_id_column: String,
+    message_id_column_ddl: String,
+    new_message_id_sql: String,
     producer_index_ddl: String,
     message_created: String,
 }
@@ -391,6 +394,15 @@ pub fn ensure_events(conn: &Connection) -> Result<(), String> {
         conn.execute_batch(&events.generation_column_ddl)
             .map_err(|e| format!("events generation column: {e}"))?;
     }
+    if !table_columns(conn, "fleet_event_deliveries")?.contains(&events.message_id_column) {
+        conn.execute_batch(&events.message_id_column_ddl)
+            .map_err(|e| format!("events message_id column: {e}"))?;
+    }
+    conn.execute_batch(&format!(
+        "UPDATE fleet_event_deliveries SET message_id={} WHERE message_id=''",
+        events.new_message_id_sql
+    ))
+    .map_err(|e| format!("events message_id backfill: {e}"))?;
     backfill_producer(conn, &events.message_created)?;
     conn.execute_batch(&events.producer_index_ddl)
         .map_err(|e| format!("events producer index: {e}"))?;
