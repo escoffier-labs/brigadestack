@@ -57,6 +57,10 @@ impl HubTransport for ScriptedTransport {
     }
 }
 
+fn fake_token() -> String {
+    "a".repeat(40)
+}
+
 fn write_card(root: &Path, name: &str, text: &str) {
     let dir = root.join("memory/cards");
     fs::create_dir_all(&dir).unwrap();
@@ -385,7 +389,7 @@ fn hub_search_fuses_hub_and_local_with_rrf_and_deduplicates_by_content_hash() {
         scope: Some("repo:a/b".into()),
         read_scopes: vec!["repo:a/b".into(), "fleet".into()],
         hub_url: "http://127.0.0.1:9999".into(),
-        token: "secret-node-token-12345678901234567890123456".into(),
+        token: fake_token(),
         ..HubSettings::default()
     };
 
@@ -468,7 +472,7 @@ fn hub_search_unavailable_falls_back_to_replica_and_refusal_never_uses_replica()
         scope: Some("repo:a/b".into()),
         read_scopes: vec!["repo:a/b".into(), "fleet".into()],
         hub_url: hub_url.into(),
-        token: "secret-node-token-12345678901234567890123456".into(),
+        token: fake_token(),
         ..HubSettings::default()
     };
 
@@ -540,7 +544,7 @@ fn hub_search_partial_grant_probes_per_scope_and_caches_refused_scope() {
         scope: Some("repo:a/b".into()),
         read_scopes: vec!["repo:a/b".into(), "fleet".into()],
         hub_url: hub_url.into(),
-        token: "secret-node-token-12345678901234567890123456".into(),
+        token: fake_token(),
         ..HubSettings::default()
     };
 
