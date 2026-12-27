@@ -473,7 +473,7 @@ fn capture_before(
         let _ = vfs::set_mode(&meta_path, 0o600);
         return Ok(());
     }
-    let mut file = vfs::open_file_nofollow(&spec.destination)
+    let mut file = open_regular_for_kernel(&spec.destination)
         .map_err(|e| ProjectionError::new(format!("capture before failed: {e}")))?;
     let saved_mode = vfs::open_file_mode(&file);
     let mut data = Vec::new();
@@ -726,7 +726,7 @@ fn live_digest(path: &Path) -> Result<String, ProjectionError> {
             if meta.file_type().is_symlink() || !meta.is_file() {
                 return Err(ProjectionError::new("unsafe symlink destination"));
             }
-            let mut file = vfs::open_file_nofollow(path)
+            let mut file = open_regular_for_kernel(path)
                 .map_err(|e| ProjectionError::new(format!("read failed: {e}")))?;
             let mut data = Vec::new();
             file.read_to_end(&mut data)
@@ -775,6 +775,11 @@ fn write_bytes_atomic(path: &Path, data: &[u8], mode: Option<u32>) -> io::Result
     let _ = mode;
     let res = (|| {
         let mut file = opts.open(&tmp)?;
+        #[cfg(unix)]
+        if let Some(m) = mode {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(fs::Permissions::from_mode(m))?;
+        }
         file.write_all(data)?;
         file.sync_all()?;
         fs::rename(&tmp, path)
@@ -788,6 +793,21 @@ fn write_bytes_atomic(path: &Path, data: &[u8], mode: Option<u32>) -> io::Result
         let _ = dir.sync_all();
     }
     Ok(())
+}
+
+fn open_regular_for_kernel(path: &Path) -> io::Result<File> {
+    #[cfg(unix)]
+    {
+        vfs::open_file_nofollow(path)
+    }
+    #[cfg(not(unix))]
+    {
+        let meta = fs::symlink_metadata(path)?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(io::Error::other("unsafe symlink destination"));
+        }
+        File::open(path)
+    }
 }
 
 /// Resolve only `path.parent()` and re-attach `path.file_name()`, keeping any
