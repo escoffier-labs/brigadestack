@@ -24,7 +24,7 @@ use serde_json::{Map, Value, json};
 
 use crate::CommandOutcome;
 use crate::commands::doctor::{DoctorArgs, DoctorHarness, dispatch as doctor_dispatch};
-use crate::commands::init::{DepthChoice, KNOWN_HARNESSES, writer_inbox};
+use crate::commands::init::{DepthChoice, KNOWN_HARNESSES, harness_skill_base, writer_inbox};
 use crate::commands::operator_surfaces::{
     local_operator_config_paths, read_work_inbox_imports, run_adopt_capture, run_adopt_plan,
     run_migration_doctor, run_migration_status, run_surfaces_capture, run_surfaces_doctor,
@@ -1014,29 +1014,7 @@ fn run_doctor(target_raw: &Path, profile: OperatorProfile, json_output: bool) ->
 }
 
 fn harness_skill_root(target: &Path, harness: &str) -> PathBuf {
-    match harness {
-        "claude" => target.join(".claude/skills"),
-        "codex" => target.join(".agents/skills"),
-        "cursor" => target.join(".cursor/skills"),
-        "windsurf" => target.join(".windsurf/skills"),
-        "cline" => target.join(".cline/skills"),
-        "roo" => target.join(".roo/skills"),
-        "copilot" => target.join(".github/skills"),
-        "gemini" => target.join(".gemini/skills"),
-        "amp" => target.join(".agents/skills"),
-        "opencode" => target.join(".opencode/skills"),
-        "aider" => target.join(".aider/skills"),
-        "continue" => target.join(".continue/skills"),
-        "augment" => target.join(".augment/skills"),
-        "goose" => target.join(".goose/skills"),
-        "zed" => target.join(".zed/skills"),
-        "kilo" => target.join(".kilo/skills"),
-        "amazonq" => target.join(".amazonq/skills"),
-        "junie" => target.join(".junie/skills"),
-        "hermes" => target.join(".hermes/skills"),
-        "openclaw" => target.join("skills"),
-        _ => target.join(".agents/skills"),
-    }
+    target.join(harness_skill_base(harness).unwrap_or(".agents/skills"))
 }
 
 fn run_verify_harness(target_raw: &Path, harness: &str, json_output: bool) -> CommandOutcome {

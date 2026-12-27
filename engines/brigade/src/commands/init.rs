@@ -197,8 +197,8 @@ pub(crate) fn writer_inbox(harness: &str) -> Option<&'static str> {
     }
 }
 
-fn skill_install_rel(harness: &str, skill_id: &str) -> Option<String> {
-    let base = match harness {
+pub(crate) fn harness_skill_base(harness: &str) -> Option<&'static str> {
+    Some(match harness {
         "antigravity" => ".agents/skills",
         "claude" => ".claude/skills",
         "codex" => ".codex/skills",
@@ -220,7 +220,11 @@ fn skill_install_rel(harness: &str, skill_id: &str) -> Option<String> {
         "hermes" => ".hermes/skills",
         "devin" => ".devin/skills",
         _ => return None,
-    };
+    })
+}
+
+fn skill_install_rel(harness: &str, skill_id: &str) -> Option<String> {
+    let base = harness_skill_base(harness)?;
     Some(format!("{base}/{skill_id}"))
 }
 
