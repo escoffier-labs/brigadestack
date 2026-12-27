@@ -141,6 +141,9 @@ fn is_actionable_agent_check(c: &ScopedCheck, target: &Path) -> bool {
     ) {
         return false;
     }
+    if c.scope == super::CheckScope::Operator {
+        return true;
+    }
     if let Some(harness) = harness_for_check_name(&c.name) {
         if !harness_artifacts_present(target, harness) {
             return false;
