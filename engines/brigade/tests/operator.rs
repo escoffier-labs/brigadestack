@@ -3,6 +3,7 @@
 //! All tests isolate `HOME`, `XDG_*`, `PATH` (when mocking external tools), and
 //! target directories under `tempfile::TempDir`.
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 use std::process::{Command, Output};
@@ -14,6 +15,8 @@ fn run_brigade(home: &Path, args: &[&str], extra_env: &[(&str, &str)]) -> Output
     let xdg_cfg = home.join(".config");
     let xdg_data = home.join(".local/share");
     let xdg_cache = home.join(".cache");
+    let empty_bin = home.join(".empty-bin");
+    let _ = fs::create_dir_all(&empty_bin);
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_brigade"));
     cmd.args(args)
         .env("HOME", home)
@@ -21,7 +24,7 @@ fn run_brigade(home: &Path, args: &[&str], extra_env: &[(&str, &str)]) -> Output
         .env("XDG_CONFIG_HOME", &xdg_cfg)
         .env("XDG_DATA_HOME", &xdg_data)
         .env("XDG_CACHE_HOME", &xdg_cache)
-        .env("BRIGADE_OPERATOR_DISABLE_SURFACE_PROBES", "1");
+        .env("PATH", &empty_bin);
     for (k, v) in extra_env {
         cmd.env(k, v);
     }
@@ -36,8 +39,16 @@ fn stderr(output: &Output) -> String {
     String::from_utf8(output.stderr.clone()).unwrap()
 }
 
+fn json_keys(val: &Value) -> BTreeSet<String> {
+    val.as_object()
+        .expect("json object")
+        .keys()
+        .cloned()
+        .collect()
+}
+
 #[test]
-fn operator_help_lists_all_subcommands() {
+fn operator_help_lists_all_subcommands_and_quickstart_defaults() {
     let home = TempDir::new().unwrap();
     let out = run_brigade(home.path(), &["operator", "--help"], &[]);
     assert!(out.status.success());
@@ -60,11 +71,36 @@ fn operator_help_lists_all_subcommands() {
             "missing subcommand {sub} in operator --help:\n{text}"
         );
     }
+
+    let qs_help = run_brigade(home.path(), &["operator", "quickstart", "--help"], &[]);
+    assert!(qs_help.status.success());
+    let qs_text = stdout(&qs_help);
+    assert!(
+        qs_text.contains("[default: repo]"),
+        "quickstart --depth should default to repo:\n{qs_text}"
+    );
+    assert!(
+        qs_text.contains("[default: codex]"),
+        "quickstart --harnesses should default to codex:\n{qs_text}"
+    );
 }
 
 #[test]
-fn operator_guide_supports_both_profiles_text_and_json() {
+fn operator_guide_matches_python_schema_and_text() {
     let home = TempDir::new().unwrap();
+    let expected_keys: BTreeSet<String> = [
+        "boundaries",
+        "handoff_expectations",
+        "onboarding_command",
+        "profile",
+        "purpose",
+        "startup_commands",
+        "tool_sync_command",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
+
     for profile in ["local-operator", "internal-dogfood"] {
         let out = run_brigade(
             home.path(),
@@ -73,8 +109,21 @@ fn operator_guide_supports_both_profiles_text_and_json() {
         );
         assert_eq!(out.status.code(), Some(0));
         let val: Value = serde_json::from_str(&stdout(&out)).unwrap();
+        assert_eq!(json_keys(&val), expected_keys);
         assert_eq!(val["profile"], profile);
-        assert!(val["workflow"].as_array().is_some_and(|a| !a.is_empty()));
+        assert!(
+            val["startup_commands"]
+                .as_array()
+                .is_some_and(|a| a.len() == 2)
+        );
+        assert_eq!(
+            val["onboarding_command"],
+            "brigade operator quickstart --target ."
+        );
+        assert_eq!(
+            val["tool_sync_command"],
+            "brigade operator sync-tools --target ."
+        );
 
         let text = run_brigade(
             home.path(),
@@ -82,18 +131,115 @@ fn operator_guide_supports_both_profiles_text_and_json() {
             &[],
         );
         assert_eq!(text.status.code(), Some(0));
-        assert!(stdout(&text).contains(&format!("profile: {profile}")));
+        let t = stdout(&text);
+        assert!(t.contains("operator guide"));
+        assert!(t.contains(&format!("profile: {profile}")));
+        assert!(t.contains("startup:"));
+        assert!(t.contains("onboard:"));
+        assert!(t.contains("sync_tools:"));
+        assert!(t.contains("handoffs:"));
+        assert!(t.contains("boundaries:"));
     }
 }
 
 #[test]
-fn operator_status_doctor_and_verify_harness_lifecycle() {
+fn operator_status_doctor_and_verify_harness_match_python_contracts() {
     let home = TempDir::new().unwrap();
     let target = TempDir::new().unwrap();
     let t = target.path().to_str().unwrap();
 
-    // Fresh workspace: operator doctor fails (missing .brigade/config.json) with exit 1.
-    let doc_before = run_brigade(
+    // Fresh workspace with internal-dogfood profile: status exits 1 (issues > 0) and matches Python keys.
+    let status_dogfood = run_brigade(
+        home.path(),
+        &[
+            "operator",
+            "status",
+            "--target",
+            t,
+            "--profile",
+            "internal-dogfood",
+            "--json",
+        ],
+        &[],
+    );
+    assert_eq!(status_dogfood.status.code(), Some(1));
+    let st_df: Value = serde_json::from_str(&stdout(&status_dogfood)).unwrap();
+    let expected_status_keys: BTreeSet<String> = [
+        "brigade",
+        "checks",
+        "content_guard",
+        "dogfood",
+        "issue_count",
+        "legacy_cloud_rows",
+        "machine",
+        "profile",
+        "repo",
+        "security",
+        "target",
+        "top_issue",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
+    assert_eq!(json_keys(&st_df), expected_status_keys);
+    assert!(st_df["issue_count"].as_u64().unwrap() > 0);
+    assert_eq!(st_df["dogfood"]["ready"], false);
+
+    // Doctor with internal-dogfood fails closed and matches Python keys.
+    let doc_df = run_brigade(
+        home.path(),
+        &[
+            "operator",
+            "doctor",
+            "--target",
+            t,
+            "--profile",
+            "internal-dogfood",
+            "--json",
+        ],
+        &[],
+    );
+    assert_eq!(doc_df.status.code(), Some(1));
+    let doc_df_json: Value = serde_json::from_str(&stdout(&doc_df)).unwrap();
+    let expected_doctor_keys: BTreeSet<String> = [
+        "blockers",
+        "blocking_issue_count",
+        "content_guard",
+        "local_only_notes",
+        "next_command",
+        "operator_status",
+        "profile",
+        "ready",
+        "target",
+        "tool_health",
+        "tracked_vs_generated",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
+    assert_eq!(json_keys(&doc_df_json), expected_doctor_keys);
+    assert_eq!(doc_df_json["ready"], false);
+    assert!(doc_df_json["blocking_issue_count"].as_u64().unwrap() > 0);
+
+    // Local-operator profile on fresh dir has 0 blocking issues in Python.
+    let status_local = run_brigade(
+        home.path(),
+        &[
+            "operator",
+            "status",
+            "--target",
+            t,
+            "--profile",
+            "local-operator",
+            "--json",
+        ],
+        &[],
+    );
+    assert_eq!(status_local.status.code(), Some(0));
+    let st_loc: Value = serde_json::from_str(&stdout(&status_local)).unwrap();
+    assert_eq!(st_loc["issue_count"], 0);
+
+    let doc_local = run_brigade(
         home.path(),
         &[
             "operator",
@@ -106,11 +252,49 @@ fn operator_status_doctor_and_verify_harness_lifecycle() {
         ],
         &[],
     );
-    assert_eq!(doc_before.status.code(), Some(1));
-    let doc_json: Value = serde_json::from_str(&stdout(&doc_before)).unwrap();
-    assert_eq!(doc_json["ready"], false);
+    assert_eq!(doc_local.status.code(), Some(0));
+    let doc_loc_json: Value = serde_json::from_str(&stdout(&doc_local)).unwrap();
+    assert_eq!(doc_loc_json["ready"], true);
 
-    // Initialize workspace via `brigade init`.
+    // verify-harness on non-writer harness `openclaw` fails closed with supported: false.
+    let vh_openclaw = run_brigade(
+        home.path(),
+        &[
+            "operator",
+            "verify-harness",
+            "--target",
+            t,
+            "--harness",
+            "openclaw",
+            "--json",
+        ],
+        &[],
+    );
+    assert_eq!(vh_openclaw.status.code(), Some(1));
+    let vho: Value = serde_json::from_str(&stdout(&vh_openclaw)).unwrap();
+    assert_eq!(vho["supported"], false);
+    assert_eq!(vho["handoff_inbox"], Value::Null);
+    assert_eq!(vho["ready"], false);
+    assert_eq!(vho["issue_count"], 1);
+    assert_eq!(vho["checks"][0]["name"], "handoff_writer");
+
+    // verify-harness on hermes returns exit 3 (unported adapter checks).
+    let vh_hermes = run_brigade(
+        home.path(),
+        &[
+            "operator",
+            "verify-harness",
+            "--target",
+            t,
+            "--harness",
+            "hermes",
+            "--json",
+        ],
+        &[],
+    );
+    assert_eq!(vh_hermes.status.code(), Some(3));
+
+    // Initialize workspace and verify codex writer harness.
     let init = run_brigade(
         home.path(),
         &[
@@ -126,41 +310,6 @@ fn operator_status_doctor_and_verify_harness_lifecycle() {
         &[],
     );
     assert_eq!(init.status.code(), Some(0), "stderr={}", stderr(&init));
-
-    let status = run_brigade(
-        home.path(),
-        &[
-            "operator",
-            "status",
-            "--target",
-            t,
-            "--profile",
-            "local-operator",
-            "--json",
-        ],
-        &[],
-    );
-    assert_eq!(status.status.code(), Some(0));
-    let st_json: Value = serde_json::from_str(&stdout(&status)).unwrap();
-    assert_eq!(st_json["workspace"]["config_exists"], true);
-    assert_eq!(st_json["workspace"]["depth"], "repo");
-
-    let doc_after = run_brigade(
-        home.path(),
-        &[
-            "operator",
-            "doctor",
-            "--target",
-            t,
-            "--profile",
-            "local-operator",
-            "--json",
-        ],
-        &[],
-    );
-    assert_eq!(doc_after.status.code(), Some(0));
-    let doc_after_json: Value = serde_json::from_str(&stdout(&doc_after)).unwrap();
-    assert_eq!(doc_after_json["ready"], true);
 
     // Before handoff-sources watches the codex inbox, verify-harness fails closed (exit 1).
     let vh_unwatched = run_brigade(
@@ -178,6 +327,7 @@ fn operator_status_doctor_and_verify_harness_lifecycle() {
     );
     assert_eq!(vh_unwatched.status.code(), Some(1));
     let vhu_json: Value = serde_json::from_str(&stdout(&vh_unwatched)).unwrap();
+    assert_eq!(vhu_json["supported"], true);
     assert_eq!(vhu_json["ready"], false);
 
     // Watch the codex inbox via handoff-sources.json and ensure inbox exists.
@@ -207,7 +357,24 @@ fn operator_status_doctor_and_verify_harness_lifecycle() {
     );
     assert_eq!(vh.status.code(), Some(0), "stdout={}", stdout(&vh));
     let vh_json: Value = serde_json::from_str(&stdout(&vh)).unwrap();
+    let expected_vh_keys: BTreeSet<String> = [
+        "checks",
+        "handoff_inbox",
+        "harness",
+        "issue_count",
+        "local_only_notes",
+        "next_command",
+        "ready",
+        "supported",
+        "target",
+        "warning_count",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
+    assert_eq!(json_keys(&vh_json), expected_vh_keys);
     assert_eq!(vh_json["harness"], "codex");
+    assert_eq!(vh_json["supported"], true);
     assert_eq!(vh_json["ready"], true);
 
     // Invalid target directory returns exit 2.
@@ -225,12 +392,43 @@ fn operator_status_doctor_and_verify_harness_lifecycle() {
     assert_eq!(bad.status.code(), Some(2));
 }
 
+#[cfg(unix)]
 #[test]
-fn operator_checkup_surfaces_presets_and_validation() {
+fn operator_status_ignores_non_executable_codex_on_path() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let home = TempDir::new().unwrap();
+    let target = TempDir::new().unwrap();
+    let bin_dir = TempDir::new().unwrap();
+    let fake_codex = bin_dir.path().join("codex");
+    fs::write(&fake_codex, "# not executable\n").unwrap();
+    fs::set_permissions(&fake_codex, fs::Permissions::from_mode(0o644)).unwrap();
+
+    let out = run_brigade(
+        home.path(),
+        &[
+            "operator",
+            "status",
+            "--target",
+            target.path().to_str().unwrap(),
+            "--profile",
+            "internal-dogfood",
+            "--json",
+        ],
+        &[("PATH", bin_dir.path().to_str().unwrap())],
+    );
+    assert_eq!(out.status.code(), Some(1));
+    let val: Value = serde_json::from_str(&stdout(&out)).unwrap();
+    assert_eq!(val["machine"]["codex_path"], Value::Null);
+}
+
+#[test]
+fn operator_checkup_catalog_conflicts_empty_selection_and_schema() {
     let home = TempDir::new().unwrap();
     let target = TempDir::new().unwrap();
     let t = target.path().to_str().unwrap();
 
+    // --list-surfaces matches exact Python keys and only exposes evidence-loop preset.
     let list = run_brigade(
         home.path(),
         &["operator", "checkup", "--list-surfaces", "--json"],
@@ -238,12 +436,35 @@ fn operator_checkup_surfaces_presets_and_validation() {
     );
     assert_eq!(list.status.code(), Some(0));
     let list_json: Value = serde_json::from_str(&stdout(&list)).unwrap();
-    assert!(list_json["surfaces"].as_array().unwrap().len() >= 10);
+    let expected_list_keys: BTreeSet<String> = [
+        "default_surfaces",
+        "optional_surfaces",
+        "presets",
+        "surface_names",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
+    assert_eq!(json_keys(&list_json), expected_list_keys);
+    assert_eq!(list_json["presets"].as_object().unwrap().len(), 1);
     assert!(list_json["presets"]["evidence-loop"].is_array());
-    assert!(list_json["presets"]["fast"].is_array());
 
-    let conflict = run_brigade(
-        home.path(),
+    // --list-surfaces combined with --surface or --preset exits 2.
+    for args in [
+        &[
+            "operator",
+            "checkup",
+            "--list-surfaces",
+            "--surface",
+            "doctor",
+        ][..],
+        &[
+            "operator",
+            "checkup",
+            "--list-surfaces",
+            "--preset",
+            "evidence-loop",
+        ][..],
         &[
             "operator",
             "checkup",
@@ -253,19 +474,21 @@ fn operator_checkup_surfaces_presets_and_validation() {
             "evidence-loop",
             "--surface",
             "doctor",
-        ],
-        &[],
-    );
-    assert_eq!(conflict.status.code(), Some(2));
+        ][..],
+        &["operator", "checkup", "--target", t, "--surface", ","][..],
+        &["operator", "checkup", "--target", t, "--surface", "bogus"][..],
+    ] {
+        let res = run_brigade(home.path(), args, &[]);
+        assert_eq!(
+            res.status.code(),
+            Some(2),
+            "expected exit 2 for {args:?}, got {:?} stderr={}",
+            res.status.code(),
+            stderr(&res)
+        );
+    }
 
-    let unknown = run_brigade(
-        home.path(),
-        &["operator", "checkup", "--target", t, "--surface", "bogus"],
-        &[],
-    );
-    assert_eq!(unknown.status.code(), Some(2));
-
-    // Fresh workspace with no verify receipts fails closed on `--surface work`.
+    // Scoped optional surface returns Python schema including `details` and exit_code 3.
     let run = run_brigade(
         home.path(),
         &[
@@ -281,11 +504,30 @@ fn operator_checkup_surfaces_presets_and_validation() {
     );
     assert_eq!(run.status.code(), Some(1));
     let run_json: Value = serde_json::from_str(&stdout(&run)).unwrap();
-    assert_eq!(run_json["surface_count"], 1);
+    let expected_checkup_keys: BTreeSet<String> = [
+        "blocking_surface_count",
+        "loop",
+        "next_command",
+        "overall_ready",
+        "profile",
+        "ready",
+        "selected_ready",
+        "selected_surfaces",
+        "skipped_surfaces",
+        "surfaces",
+        "target",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
+    assert_eq!(json_keys(&run_json), expected_checkup_keys);
+    assert_eq!(run_json["overall_ready"], Value::Null);
+    assert_eq!(run_json["selected_surfaces"], serde_json::json!(["work"]));
     assert_eq!(run_json["surfaces"][0]["name"], "work");
-    assert_eq!(run_json["surfaces"][0]["ready"], false);
+    assert_eq!(run_json["surfaces"][0]["exit_code"], 3);
+    assert!(run_json["surfaces"][0]["details"].is_object());
 
-    // Unported surfaces (tools/skills/security) report exit_code 3, not a false pass.
+    // Unported default surface (tools) reports exit_code 3, not a false pass.
     let unported = run_brigade(
         home.path(),
         &[
@@ -303,6 +545,18 @@ fn operator_checkup_surfaces_presets_and_validation() {
     let unported_json: Value = serde_json::from_str(&stdout(&unported)).unwrap();
     assert_eq!(unported_json["surfaces"][0]["ready"], false);
     assert_eq!(unported_json["surfaces"][0]["exit_code"], 3);
+
+    // Unscoped default checkup populates `loop` with graph, ledger, and context_eval.
+    let full = run_brigade(
+        home.path(),
+        &["operator", "checkup", "--target", t, "--json"],
+        &[],
+    );
+    assert_eq!(full.status.code(), Some(1));
+    let full_json: Value = serde_json::from_str(&stdout(&full)).unwrap();
+    assert!(full_json["loop"]["graph"].is_object());
+    assert!(full_json["loop"]["ledger"].is_object());
+    assert!(full_json["loop"]["context_eval"].is_object());
 }
 
 #[test]
@@ -351,7 +605,7 @@ fn operator_adopt_surfaces_and_migration_flow() {
     );
     assert_eq!(sdoc_before.status.code(), Some(1));
 
-    // Capture surfaces (with probes disabled -> 0 records, ready after capture).
+    // Capture surfaces (isolated empty PATH -> 0 records, ready after capture).
     let sc = run_brigade(
         home.path(),
         &["operator", "surfaces", "capture", "--target", t, "--json"],
@@ -406,7 +660,7 @@ fn operator_adopt_surfaces_and_migration_flow() {
     );
     assert_eq!(mdoc_after.status.code(), Some(0));
 
-    // Pending JSONL work imports in .brigade/work/imports/inbox.jsonl are counted.
+    // Pending JSONL work imports in .brigade/work/imports/inbox.jsonl are counted by migration status.
     let inbox_path = target.path().join(".brigade/work/imports/inbox.jsonl");
     fs::create_dir_all(inbox_path.parent().unwrap()).unwrap();
     fs::write(
@@ -423,28 +677,11 @@ fn operator_adopt_surfaces_and_migration_flow() {
     let msp_json: Value = serde_json::from_str(&stdout(&mstatus_pending)).unwrap();
     assert_eq!(msp_json["status"], "in-progress");
     assert_eq!(msp_json["work"]["pending_import_count"], 1);
-
-    let st_pending = run_brigade(
-        home.path(),
-        &[
-            "operator",
-            "status",
-            "--target",
-            t,
-            "--profile",
-            "local-operator",
-            "--json",
-        ],
-        &[],
-    );
-    assert_eq!(st_pending.status.code(), Some(0));
-    let stp_json: Value = serde_json::from_str(&stdout(&st_pending)).unwrap();
-    assert_eq!(stp_json["work"]["pending_import_count"], 1);
 }
 
 #[cfg(unix)]
 #[test]
-fn operator_surfaces_capture_redacts_raw_crontab_and_supports_review() {
+fn operator_surfaces_capture_redacts_crontab_openclaw_pm2_and_validates_secrets() {
     use std::os::unix::fs::PermissionsExt;
 
     let home = TempDir::new().unwrap();
@@ -452,54 +689,84 @@ fn operator_surfaces_capture_redacts_raw_crontab_and_supports_review() {
     let bin_dir = TempDir::new().unwrap();
     let t = target.path().to_str().unwrap();
 
-    // Create a mock `crontab` binary emitting a secret-looking line.
+    // Mock crontab, openclaw, and pm2 emitting sensitive names/secrets.
     let mock_crontab = bin_dir.path().join("crontab");
     fs::write(
         &mock_crontab,
         "#!/bin/sh\necho '*/5 * * * * SECRET_TOKEN=supersecret123 /usr/local/bin/private-job.sh'\n",
     )
     .unwrap();
-    let mut perms = fs::metadata(&mock_crontab).unwrap().permissions();
-    perms.set_mode(0o755);
-    fs::set_permissions(&mock_crontab, perms).unwrap();
+    fs::set_permissions(&mock_crontab, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mock_openclaw = bin_dir.path().join("openclaw");
+    fs::write(
+        &mock_openclaw,
+        "#!/bin/sh\necho '[{\"name\":\"secret-openclaw-job\",\"enabled\":true,\"schedule\":\"0 * * * *\"}]'\n",
+    )
+    .unwrap();
+    fs::set_permissions(&mock_openclaw, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mock_pm2 = bin_dir.path().join("pm2");
+    fs::write(
+        &mock_pm2,
+        "#!/bin/sh\necho '[{\"name\":\"secret-pm2-worker\",\"pm2_env\":{\"status\":\"online\",\"exec_mode\":\"fork\"}}]'\n",
+    )
+    .unwrap();
+    fs::set_permissions(&mock_pm2, fs::Permissions::from_mode(0o755)).unwrap();
 
     let cap = run_brigade(
         home.path(),
         &["operator", "surfaces", "capture", "--target", t, "--json"],
-        &[
-            ("BRIGADE_OPERATOR_DISABLE_SURFACE_PROBES", "0"),
-            ("PATH", bin_dir.path().to_str().unwrap()),
-        ],
+        &[("PATH", bin_dir.path().to_str().unwrap())],
     );
     assert_eq!(cap.status.code(), Some(0), "stderr={}", stderr(&cap));
     let cap_stdout = stdout(&cap);
     let latest_raw =
         fs::read_to_string(target.path().join(".brigade/operator/surfaces/latest.json")).unwrap();
-    for forbidden in ["SECRET_TOKEN", "supersecret123", "private-job.sh"] {
-        assert!(!cap_stdout.contains(forbidden));
-        assert!(!latest_raw.contains(forbidden));
+    for forbidden in [
+        "SECRET_TOKEN",
+        "supersecret123",
+        "private-job.sh",
+        "secret-openclaw-job",
+        "secret-pm2-worker",
+    ] {
+        assert!(!cap_stdout.contains(forbidden), "leaked {forbidden}");
+        assert!(!latest_raw.contains(forbidden), "leaked {forbidden}");
     }
 
-    // Reject path/secret in review reason.
-    let bad_reason = run_brigade(
-        home.path(),
-        &[
-            "operator",
-            "surfaces",
-            "review",
-            "--target",
-            t,
-            "--surface",
-            "shell_crontab",
-            "--status",
-            "external-ok",
-            "--all",
-            "--reason",
-            "/etc/secret",
-        ],
-        &[],
-    );
-    assert_eq!(bad_reason.status.code(), Some(2));
+    // Reject path, colon-delimited secrets, and common token prefixes in review reason.
+    for bad in [
+        "/etc/secret",
+        "password: mysecret123",
+        "token: abcdefghijklmnop",
+        "gho_1234567890abcdef",
+        "github_pat_1234567890",
+        "xoxb-1234567890",
+    ] {
+        let bad_reason = run_brigade(
+            home.path(),
+            &[
+                "operator",
+                "surfaces",
+                "review",
+                "--target",
+                t,
+                "--surface",
+                "shell_crontab",
+                "--status",
+                "external-ok",
+                "--all",
+                "--reason",
+                bad,
+            ],
+            &[],
+        );
+        assert_eq!(
+            bad_reason.status.code(),
+            Some(2),
+            "expected exit 2 for secret/path reason {bad:?}"
+        );
+    }
 
     // Valid review classifies the captured record.
     let rev = run_brigade(
@@ -525,25 +792,6 @@ fn operator_surfaces_capture_redacts_raw_crontab_and_supports_review() {
     let rev_json: Value = serde_json::from_str(&stdout(&rev)).unwrap();
     assert_eq!(rev_json["reviewed_count"], 1);
 
-    let reviews = run_brigade(
-        home.path(),
-        &[
-            "operator",
-            "surfaces",
-            "reviews",
-            "--target",
-            t,
-            "--surface",
-            "shell_crontab",
-            "--json",
-        ],
-        &[],
-    );
-    assert_eq!(reviews.status.code(), Some(0));
-    let rv_json: Value = serde_json::from_str(&stdout(&reviews)).unwrap();
-    assert_eq!(rv_json["reviewed_count"], 1);
-    assert_eq!(rv_json["unreviewed_count"], 0);
-
     // A failing probe (e.g. `no crontab for <user>`) must never leak stderr into captures.
     fs::write(
         &mock_crontab,
@@ -553,10 +801,7 @@ fn operator_surfaces_capture_redacts_raw_crontab_and_supports_review() {
     let fail_cap = run_brigade(
         home.path(),
         &["operator", "surfaces", "capture", "--target", t, "--json"],
-        &[
-            ("BRIGADE_OPERATOR_DISABLE_SURFACE_PROBES", "0"),
-            ("PATH", bin_dir.path().to_str().unwrap()),
-        ],
+        &[("PATH", bin_dir.path().to_str().unwrap())],
     );
     assert_eq!(fail_cap.status.code(), Some(0));
     let fail_stdout = stdout(&fail_cap);
@@ -564,4 +809,35 @@ fn operator_surfaces_capture_redacts_raw_crontab_and_supports_review() {
         fs::read_to_string(target.path().join(".brigade/operator/surfaces/latest.json")).unwrap();
     assert!(!fail_stdout.contains("secret-local-account"));
     assert!(!fail_latest.contains("secret-local-account"));
+    assert!(fail_latest.contains("\"exit 1\""));
+}
+
+#[cfg(unix)]
+#[test]
+fn operator_surfaces_probe_enforces_8s_timeout() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let home = TempDir::new().unwrap();
+    let target = TempDir::new().unwrap();
+    let bin_dir = TempDir::new().unwrap();
+    let t = target.path().to_str().unwrap();
+
+    // Mock crontab that hangs longer than the 8s timeout.
+    let mock_crontab = bin_dir.path().join("crontab");
+    fs::write(&mock_crontab, "#!/bin/sh\nexec /bin/sleep 30\n").unwrap();
+    fs::set_permissions(&mock_crontab, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let cap = run_brigade(
+        home.path(),
+        &["operator", "surfaces", "capture", "--target", t, "--json"],
+        &[("PATH", bin_dir.path().to_str().unwrap())],
+    );
+    assert_eq!(cap.status.code(), Some(0), "stderr={}", stderr(&cap));
+    let latest_raw =
+        fs::read_to_string(target.path().join(".brigade/operator/surfaces/latest.json")).unwrap();
+    let latest: Value = serde_json::from_str(&latest_raw).unwrap();
+    assert_eq!(
+        latest["surfaces"]["shell_crontab"]["error"],
+        "command timed out"
+    );
 }
