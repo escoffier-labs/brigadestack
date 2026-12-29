@@ -587,3 +587,34 @@ fn ack_and_question_status_mint_no_id_and_never_ask_the_source() {
     );
     assert_eq!(send, unavailable_answer());
 }
+
+#[test]
+fn normalize_raw_numbers_ignores_shadowed_duplicate_containers() {
+    for (body, check_path) in [
+        (br#"{"a": {"k": -0}, "a": {"k": -0.0}}"#.as_slice(), "obj"),
+        (br#"{"a": [-0], "a": [-0.0]}"#.as_slice(), "arr"),
+        (br#"{"a": [1, 2], "a": [-0.0]}"#.as_slice(), "arr"),
+    ] {
+        let mut parsed: Json = serde_json::from_slice(body).unwrap();
+        assert!(
+            normalize_raw_numbers(body, &mut parsed),
+            "should normalize without fallback for {}",
+            std::str::from_utf8(body).unwrap()
+        );
+        let leaf = if check_path == "obj" {
+            &parsed["a"]["k"]
+        } else {
+            &parsed["a"][0]
+        };
+        assert!(
+            leaf.is_f64()
+                && leaf.as_f64() == Some(0.0)
+                && leaf.as_f64().unwrap().is_sign_negative(),
+            "winning -0.0 must stay float -0.0, got {leaf:?}"
+        );
+    }
+    let body = br#"{"a": {"k": -0.0}, "a": {"k": -0}}"#;
+    let mut parsed: Json = serde_json::from_slice(body).unwrap();
+    assert!(normalize_raw_numbers(body, &mut parsed));
+    assert_eq!(parsed["a"]["k"].as_i64(), Some(0));
+}

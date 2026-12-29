@@ -125,6 +125,22 @@ class Wave5RouteParity(unittest.TestCase):
                 "work_id": "eyJ" + "abcdefgh.12345678.abcdefgh",
             },
             {"schema": "brigade.t3_execution_context.v1", "work_id": "token: secret"},
+            {
+                "schema": "brigade.t3_execution_context.v1",
+                "work_id": 'token": ' + "1234567890123456",
+            },
+            {
+                "schema": "brigade.t3_execution_context.v1",
+                "work_id": 'api-key": "' + '1234567890123456"',
+            },
+            {
+                "schema": "brigade.t3_execution_context.v1",
+                "work_id": 'xsecret": ' + "1234567890123456",
+            },
+            {
+                "schema": "brigade.t3_execution_context.v1",
+                "work_id": 'access-token": ' + "1234567890123456",
+            },
             {"schema": "brigade.t3_execution_context.v1", "work_id": "bearer abc123"},
             {"schema": "brigade.t3_execution_context.v1", "work_id": "a/b"},
             {"schema": "brigade.t3_execution_context.v1", "work_id": "op:vault"},
@@ -139,6 +155,22 @@ class Wave5RouteParity(unittest.TestCase):
                     body=dict(self.event, sequence=20 + idx, digest=f"d-bad-{idx}", context=ctx),
                 )
                 self.assertEqual(status, 422)
+
+        # Negative parity check: non-token characters after quoted keyword are accepted by Python.
+        status, _ = self.compare(
+            "POST",
+            "/events",
+            body=dict(
+                self.event,
+                sequence=45,
+                digest="d-ctx-bang",
+                context={
+                    "schema": "brigade.t3_execution_context.v1",
+                    "work_id": 'token": ' + "!" * 16,
+                },
+            ),
+        )
+        self.assertEqual(status, 200)
 
         # Non-ASCII and non-printable node_id mismatch repr() parity.
         for bad_node in ("café", "a\u00a0b", "it's"):
@@ -189,6 +221,11 @@ class Wave5RouteParity(unittest.TestCase):
                 "VALUES('node-a','run-bad-ts',1,'d-bad-ts','r','s','t3-fleet','run.running',"
                 "'not-a-timestamp','2026-01-01T00:00:00Z')"
             )
+            conn.execute(
+                "INSERT INTO events(node_id,run_id,sequence,digest,repo,seat,harness,state,ts,received_at) "
+                "VALUES('node-a','run-bad-recv',1,'d-bad-recv','r','s','codex','run.running',"
+                "'2026-01-01T00:00:00Z','not-a-timestamp')"
+            )
             conn.commit()
             conn.close()
         self.compare("GET", "/status")
@@ -207,6 +244,13 @@ class Wave5RouteParity(unittest.TestCase):
             body={"action": "claim", "target": "café", "node_id": "node-b"},
             actor="node-b",
         )
+        # Non-printable target refusal repr() parity.
+        status, _ = self.compare(
+            "POST",
+            "/claims",
+            body={"action": "claim", "target": "bad\x01target", "node_id": "node-a"},
+        )
+        self.assertEqual(status, 400)
         for literal, expected in (("-0", 200), ("-0.0", 400)):
             with self.subTest(generation=literal):
                 raw = (
@@ -235,7 +279,7 @@ class Wave5RouteParity(unittest.TestCase):
                 "item_revision,sequence,created_at,updated_at,queued_at,timeout_seconds,"
                 "artifact_kind,claimed_at,lease_expires_at,owner_node,claimant_node,claimant_worker"
                 ") VALUES "
-                "('job-1','builder','org/repo','Fix PR','td1','ih1','running',1,1,"
+                "('job-1','builder','org/repo','Fix\u0085PR','td1','ih1','running',1,1,"
                 "'2026-01-01T00:00:00Z','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z',300,"
                 "'patch','2026-01-01T00:00:00Z','2026-01-01T00:15:00Z','node-a','node-b','worker-1'),"
                 "('job-2','reviewer','org/repo','job-2','td2','ih2','claimed',1,2,"
@@ -301,6 +345,24 @@ class Wave5RouteParity(unittest.TestCase):
                     .replace('"RAW"', literal)
                     .encode("utf-8")
                 )
+                self.compare("POST", "/messages", raw=raw)
+
+        # Shadowed duplicate container keys must not mutate winning -0.0 into 0.
+        for label, raw in (
+            (
+                "dup-obj",
+                b'{"action":"list","meta":{"k":-0},"meta":{"k":-0.0}}',
+            ),
+            (
+                "dup-arr",
+                b'{"action":"list","meta":[-0],"meta":[-0.0]}',
+            ),
+            (
+                "dup-arr-len",
+                b'{"action":"list","meta":[1,2],"meta":[-0.0]}',
+            ),
+        ):
+            with self.subTest(dup=label):
                 self.compare("POST", "/messages", raw=raw)
 
 

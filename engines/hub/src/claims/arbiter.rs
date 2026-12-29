@@ -877,7 +877,10 @@ fn grokbot_display_text(value: &Value, maximum: usize, fallback: &str) -> String
         return fallback.to_string();
     };
     let trimmed = crate::wire::py_trim(s);
-    if trimmed.is_empty() || trimmed.chars().count() > maximum || crate::wire::controls(trimmed) {
+    if trimmed.is_empty()
+        || trimmed.chars().count() > maximum
+        || trimmed.chars().any(|c| (c as u32) < 32 || c as u32 == 127)
+    {
         return fallback.to_string();
     }
     trimmed.to_string()
@@ -912,9 +915,9 @@ fn grokbot_rows(
          owner_node, claimant_node, claimant_worker \
          FROM grokbot_jobs WHERE state IN ('claimed', 'running') \
          ORDER BY repository, label, job_id LIMIT ?",
-        &[Value::Integer((MAX_SYNTHETIC_CLAIM_SCAN_ROWS + 1) as i64)],
+        &[Value::Integer(MAX_SYNTHETIC_CLAIM_SCAN_ROWS as i64)],
     )?;
-    if rows.len() > MAX_SYNTHETIC_CLAIM_SCAN_ROWS {
+    if rows.len() >= MAX_SYNTHETIC_CLAIM_SCAN_ROWS {
         return Ok(None);
     }
     let now_us = (now * 1_000_000.0).round() as i64;

@@ -743,35 +743,43 @@ fn contains_credential(value: &str) -> bool {
                 cursor += 1;
             }
         }
-        if word_boundary_before(value, index) {
-            for kw in [
-                &b"password"[..],
-                b"passwd",
-                b"secret",
-                b"api_key",
-                b"apikey",
-                b"auth_token",
-                b"access_token",
-            ] {
-                if eq_ignore_ascii(rest, kw) {
-                    let mut cursor = index + kw.len();
+        for kw in [
+            &b"api_key"[..],
+            b"api-key",
+            b"apikey",
+            b"secret",
+            b"password",
+            b"passwd",
+            b"access_token",
+            b"access-token",
+            b"accesstoken",
+            b"auth_token",
+            b"auth-token",
+            b"authtoken",
+            b"token",
+        ] {
+            if eq_ignore_ascii(rest, kw) {
+                let mut cursor = index + kw.len();
+                if cursor < len && matches!(bytes[cursor], b'\'' | b'"') {
+                    cursor += 1;
+                }
+                while cursor < len && bytes[cursor].is_ascii_whitespace() {
+                    cursor += 1;
+                }
+                if cursor < len && matches!(bytes[cursor], b'=' | b':') {
+                    cursor += 1;
                     while cursor < len && bytes[cursor].is_ascii_whitespace() {
                         cursor += 1;
                     }
-                    if cursor < len && matches!(bytes[cursor], b'=' | b':') {
+                    if cursor < len && matches!(bytes[cursor], b'\'' | b'"') {
                         cursor += 1;
-                        while cursor < len && bytes[cursor].is_ascii_whitespace() {
-                            cursor += 1;
-                        }
-                        if cursor < len && matches!(bytes[cursor], b'\'' | b'"') {
-                            cursor += 1;
-                        }
-                        let val_len = run_len(bytes, cursor, |b| {
-                            !b.is_ascii_whitespace() && !matches!(b, b'\'' | b'"')
-                        });
-                        if val_len >= 16 {
-                            return true;
-                        }
+                    }
+                    let val_len = run_len(bytes, cursor, |b| {
+                        b.is_ascii_alphanumeric()
+                            || matches!(b, b'_' | b'-' | b'.' | b'/' | b'+' | b'=')
+                    });
+                    if val_len >= 16 {
+                        return true;
                     }
                 }
             }

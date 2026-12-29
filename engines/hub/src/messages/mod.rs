@@ -376,8 +376,9 @@ fn normalize_value(b: &[u8], i: &mut usize, raw: &mut Json) -> Option<()> {
                 return Some(());
             }
             let obj = raw.as_object_mut()?;
-            // Track duplicate keys: last occurrence wins in both Python and serde_json.
-            let mut int_neg0: Vec<(String, bool)> = Vec::new();
+            // Record every raw entry span first so shadowed duplicate keys never
+            // mutate or fail on the winning (last) value parsed by serde_json.
+            let mut entries: Vec<(String, usize, usize)> = Vec::new();
             loop {
                 scan_ws(b, i);
                 let key = scan_string(b, i)?;
@@ -388,20 +389,8 @@ fn normalize_value(b: &[u8], i: &mut usize, raw: &mut Json) -> Option<()> {
                 *i += 1;
                 scan_ws(b, i);
                 let val_start = *i;
-                if let Some(child) = obj.get_mut(&key) {
-                    // Only recurse into container values when the token is a container;
-                    // for duplicate keys of different shapes, skip cleanly.
-                    let first = *b.get(*i)?;
-                    if (first == b'{' && child.is_object()) || (first == b'[' && child.is_array()) {
-                        normalize_value(b, i, child)?;
-                        int_neg0.push((key, false));
-                    } else {
-                        skip_value(b, i)?;
-                        int_neg0.push((key, &b[val_start..*i] == b"-0"));
-                    }
-                } else {
-                    skip_value(b, i)?;
-                }
+                skip_value(b, i)?;
+                entries.push((key, val_start, *i));
                 scan_ws(b, i);
                 match *b.get(*i)? {
                     b',' => *i += 1,
@@ -412,11 +401,22 @@ fn normalize_value(b: &[u8], i: &mut usize, raw: &mut Json) -> Option<()> {
                     _ => return None,
                 }
             }
-            // Apply last-occurrence `-0` status for each key.
+            // Process only the last (winning) occurrence of each key.
             let mut seen = std::collections::HashSet::new();
-            for (k, is_int) in int_neg0.into_iter().rev() {
-                if seen.insert(k.clone()) && is_int && obj.get(&k).is_some_and(has_neg_zero) {
-                    obj.insert(k, Json::from(0i64));
+            for (k, val_start, val_end) in entries.into_iter().rev() {
+                if !seen.insert(k.clone()) {
+                    continue;
+                }
+                if &b[val_start..val_end] == b"-0" {
+                    if obj.get(&k).is_some_and(has_neg_zero) {
+                        obj.insert(k, Json::from(0i64));
+                    }
+                } else if let Some(child) = obj.get_mut(&k) {
+                    let first = *b.get(val_start)?;
+                    if (first == b'{' && child.is_object()) || (first == b'[' && child.is_array()) {
+                        let mut pos = val_start;
+                        normalize_value(b, &mut pos, child)?;
+                    }
                 }
             }
         }
