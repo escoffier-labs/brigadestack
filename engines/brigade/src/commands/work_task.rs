@@ -888,8 +888,6 @@ fn read_github_issue(target: &Path, issue_ref: &str) -> Result<(Value, Vec<Strin
                 if std::time::Instant::now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
-                    let _ = stdout_reader.join();
-                    let _ = stderr_reader.join();
                     return Err("gh issue view timed out after 30s".to_string());
                 }
                 std::thread::sleep(std::time::Duration::from_millis(25));
@@ -897,8 +895,6 @@ fn read_github_issue(target: &Path, issue_ref: &str) -> Result<(Value, Vec<Strin
             Err(err) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                let _ = stdout_reader.join();
-                let _ = stderr_reader.join();
                 return Err(format!("failed waiting for gh issue view: {err}"));
             }
         }
