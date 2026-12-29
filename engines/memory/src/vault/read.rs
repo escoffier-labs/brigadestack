@@ -1,12 +1,18 @@
 //! Operator-vault read path: `vault-index`, `vault-search`, `vault-show`,
 //! and `vault-doctor` (`memory_vault.py`).
 
-use crate::identity::{normalized_relative_path, posix_stem, valid_card_id};
+use crate::card_reads;
+use crate::cards;
+use crate::config as memory_config;
+use crate::identity::{
+    card_identity_from_text, normalized_relative_path, posix_stem, valid_card_id,
+};
 use crate::pyjson::{self, Style};
 use crate::vault::config::{
-    CONFIG_REL_PATH, DOCTOR_SCHEMA, INDEX_REL_PATH, INDEX_SCHEMA, RECEIPT_SCHEMA, SCHEMA_VERSION,
-    SEARCH_SCHEMA, SHOW_SCHEMA, TRUST_UNTRUSTED_VAULT, VAULT_REDACTED, VaultConfig, index_path,
-    load_config, require_config, resolve_scope, vault_fingerprint,
+    CONFIG_REL_PATH, DOCTOR_SCHEMA, INDEX_REL_PATH, INDEX_SCHEMA, PROJECTION_FOLDER,
+    RECEIPT_SCHEMA, SCHEMA_VERSION, SEARCH_SCHEMA, SHOW_SCHEMA, TRUST_UNTRUSTED_VAULT,
+    VAULT_REDACTED, VaultConfig, index_path, load_config, require_config, resolve_scope,
+    vault_fingerprint,
 };
 use crate::vault::fs as vfs;
 use crate::vault::redact::Redactor;
@@ -151,11 +157,50 @@ pub fn search_payload(
     }))
 }
 
+/// Protect identifiable projected cards. Ordinary notes and maps have no card to protect.
+fn record_projected_reads(target: &Path, notes: &[&Value]) {
+    let ids: HashSet<String> = notes
+        .iter()
+        .filter_map(|note| {
+            let rel = note
+                .get("relative_path")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if !rel.split(['/', '\\']).any(|part| part == PROJECTION_FOLDER) {
+                return None;
+            }
+            let id = note.get("id").and_then(Value::as_str)?;
+            (!id.is_empty()).then(|| id.to_string())
+        })
+        .collect();
+    if ids.is_empty() {
+        return;
+    }
+    let Ok(cfg) = memory_config::config_or_default(target) else {
+        return;
+    };
+    let Ok(discovered) = cards::discover(target, &cfg) else {
+        return;
+    };
+    let mut opened: Vec<(String, String)> = Vec::new();
+    for card in discovered {
+        let Ok(bytes) = fsio::read_bounded(&card.path, fsio::MAX_CARD_BYTES) else {
+            continue;
+        };
+        let Ok(raw) = String::from_utf8(bytes) else {
+            continue;
+        };
+        let text = fsio::universal_newlines(&raw);
+        if ids.contains(&card_identity_from_text(&text, &card.rel)) {
+            opened.push((text, card.rel));
+        }
+    }
+    for (text, rel) in opened {
+        card_reads::record_content(target, &text, &rel);
+    }
+}
+
 /// Show one vault note by stable id, alias, or vault-relative path.
-///
-/// Residual: Python `_record_projected_reads` (`memory_card_reads.record_content`,
-/// signed `.brigade/memory/card-reads.json` / read-coverage HMAC ledger) is not
-/// yet ported to `brigade-memory` (see `engines/memory/README.md`).
 pub fn show_payload(target: &Path, note_id: &str, redactor: Redactor<'_>) -> Result<Value> {
     let target_resolved = fsio::resolve(&fsio::expand_user(target));
     if note_id.trim().is_empty() {
@@ -166,6 +211,7 @@ pub fn show_payload(target: &Path, note_id: &str, redactor: Redactor<'_>) -> Res
     let note = resolve_note(&notes, note_id.trim())?;
     let live = reread_note(&config, note);
     let source = live.as_ref().unwrap_or(note);
+    record_projected_reads(&target_resolved, &[source]);
 
     let raw_body = source.get("body").and_then(Value::as_str).unwrap_or("");
     let redacted_body = redactor(&collapse(raw_body));

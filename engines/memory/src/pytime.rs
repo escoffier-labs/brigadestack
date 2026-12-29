@@ -56,6 +56,15 @@ fn fields(seconds: i64) -> (i64, i64, i64, i64, i64, i64) {
 pub fn utc_now_iso_z() -> String {
     iso_z_from_micros(now_micros())
 }
+/// `datetime.now(timezone.utc).date()` as days since 1970-01-01.
+pub fn today_utc_days() -> i64 {
+    now_micros().div_euclid(86_400_000_000)
+}
+/// `date.isoformat()` (`YYYY-MM-DD`) for days since 1970-01-01.
+pub fn format_iso_date(days: i64) -> String {
+    let (y, m, d) = civil_from_days(days);
+    format!("{y:04}-{m:02}-{d:02}")
+}
 /// `datetime.isoformat()` in UTC with a `Z` suffix: the fraction is omitted when it is zero.
 pub fn iso_z_from_micros(micros: i64) -> String {
     let (y, m, d, hh, mm, ss) = fields(micros.div_euclid(1_000_000));
