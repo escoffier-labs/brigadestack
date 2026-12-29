@@ -741,17 +741,23 @@ fn cmd_pin(args: &RunbookPinArgs) -> CommandOutcome {
         Err(err) => return CommandOutcome::err(2, format!("error: {err}")),
     };
 
-    let mut targets: Vec<(usize, String, PathBuf)> = Vec::new();
+    let mut targets: Vec<(String, String, PathBuf)> = Vec::new();
     if let Some(steps) = payload.get("steps").and_then(JsonValue::as_array) {
         for (idx, step) in steps.iter().enumerate() {
             if let Some(run_str) = step.get("run").and_then(JsonValue::as_str) {
                 let argv0 = split_shell_tokens(run_str)
                     .and_then(|t| t.into_iter().next())
                     .unwrap_or_default();
+                let step_id = step
+                    .get("id")
+                    .and_then(JsonValue::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| format!("step-{}", idx + 1));
                 let step_cwd =
                     resolve_step_cwd(&target, step.get("cwd").and_then(JsonValue::as_str));
                 if !argv0.is_empty() {
-                    targets.push((idx + 1, argv0, step_cwd));
+                    targets.push((step_id, argv0, step_cwd));
                 }
             }
         }
@@ -759,7 +765,7 @@ fn cmd_pin(args: &RunbookPinArgs) -> CommandOutcome {
 
     let mut pins: Vec<JsonValue> = Vec::new();
     let mut missing: Vec<String> = Vec::new();
-    for (step_index, argv0, step_cwd) in &targets {
+    for (step_id, argv0, step_cwd) in &targets {
         let Some(bin_path) = resolve_step_argv0(argv0, step_cwd) else {
             missing.push(argv0.clone());
             continue;
@@ -769,7 +775,7 @@ fn cmd_pin(args: &RunbookPinArgs) -> CommandOutcome {
             Err(err) => return CommandOutcome::err(2, format!("error: {err}")),
         };
         pins.push(json!({
-            "step_index": step_index,
+            "step_id": step_id,
             "command": command_name(argv0),
             "path": bin_path.display().to_string(),
             "sha256": sha,
@@ -881,21 +887,23 @@ fn check_pins(plan: &JsonValue) -> (Vec<JsonValue>, bool) {
             .unwrap_or_default();
         let step_cmd = command_name(&argv0);
         let resolved = resolve_step_argv0(&argv0, &step_cwd);
-        let step_num = step.get("index").and_then(JsonValue::as_u64);
+        let step_id = step.get("id").and_then(JsonValue::as_str);
         let chosen_idx = pins
             .iter()
             .enumerate()
-            .find(|(pi, pin)| {
-                !matched_pin_indices[*pi]
-                    && step_num.is_some()
-                    && pin.get("step_index").and_then(JsonValue::as_u64) == step_num
+            .find(|(_, pin)| {
+                let pcmd = pin.get("command").and_then(JsonValue::as_str).unwrap_or("");
+                step_id.is_some()
+                    && pin.get("step_id").and_then(JsonValue::as_str) == step_id
+                    && (pcmd == argv0 || pcmd == step_cmd)
             })
             .map(|(pi, _)| pi)
             .or_else(|| {
+                // Legacy pins without step_id apply to every step invoking that command.
                 pins.iter()
                     .enumerate()
-                    .find(|(pi, pin)| {
-                        !matched_pin_indices[*pi] && pin.get("step_index").is_none() && {
+                    .find(|(_, pin)| {
+                        pin.get("step_id").is_none() && {
                             let pcmd = pin.get("command").and_then(JsonValue::as_str).unwrap_or("");
                             pcmd == argv0 || pcmd == step_cmd
                         }
