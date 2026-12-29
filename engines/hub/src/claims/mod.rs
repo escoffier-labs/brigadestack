@@ -218,8 +218,10 @@ pub fn normalize_raw_numbers(body: &[u8], raw: &mut Json) -> bool {
             _ => return false,
         }
     }
-    if gen_int_neg0 && let Some(o) = raw.as_object_mut() {
-        o.insert("generation".to_string(), Json::from(0i64));
+    if gen_int_neg0 {
+        if let Some(o) = raw.as_object_mut() {
+            o.insert("generation".to_string(), Json::from(0i64));
+        }
     }
     true
 }

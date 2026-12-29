@@ -552,10 +552,10 @@ fn validate_context(raw: &Json) -> Result<String> {
         for (k, v) in init_obj {
             init.insert(k.clone(), Json::String(context_text(v, false)?));
         }
-        if let Some(kind) = init.get("kind").and_then(Json::as_str)
-            && !CONTEXT_INITIATOR_KINDS.contains(&kind)
-        {
-            return Err(error(422, "execution context initiator kind is invalid"));
+        if let Some(kind) = init.get("kind").and_then(Json::as_str) {
+            if !CONTEXT_INITIATOR_KINDS.contains(&kind) {
+                return Err(error(422, "execution context initiator kind is invalid"));
+            }
         }
         out.insert("initiator".to_string(), Json::Object(init));
     }
@@ -634,10 +634,10 @@ fn contains_context_secret(value: &str) -> bool {
         ] {
             if eq_ignore_ascii(rest, kw) {
                 let tail = &value[index + kw.len()..];
-                if let Some(ch) = tail.chars().find(|c| !c.is_whitespace())
-                    && matches!(ch, ':' | '=')
-                {
-                    return true;
+                if let Some(ch) = tail.chars().find(|c| !c.is_whitespace()) {
+                    if matches!(ch, ':' | '=') {
+                        return true;
+                    }
                 }
             }
         }
