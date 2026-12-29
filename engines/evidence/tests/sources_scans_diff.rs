@@ -514,6 +514,82 @@ fn scans_changed_compares_each_source_independently_for_shared_path() {
 }
 
 #[test]
+fn scans_changed_handles_legacy_directory_scan_rows() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path();
+
+    let (code, _, stderr) = run_bin(home, &["init"]);
+    assert_eq!(code, 0, "stderr={stderr}");
+
+    let legacy_dir = tmp.path().join("opencode-root");
+    fs::create_dir_all(&legacy_dir).unwrap();
+    let file = tmp.path().join("normal.jsonl");
+    let body = b"{\"line\":1}\n";
+    fs::write(&file, body).unwrap();
+    let file_hash = format!("sha256:{}", sha256_hex(body));
+
+    let db_path = canonical_db_path(home);
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        // Legacy opencode directory row (size 0, empty hash)
+        conn.execute(
+            "insert into source_scans(
+                id, source_kind, path, size, mtime, content_hash, generated_hash,
+                first_seen_at, last_seen_at, last_imported_at, records_generated, warnings
+            ) values (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            params![
+                "scan-dir",
+                "opencode",
+                legacy_dir.to_str().unwrap(),
+                0i64,
+                "",
+                "",
+                "sha256:gendir",
+                "2026-07-01T00:00:00Z",
+                "2026-07-01T00:00:00Z",
+                "2026-07-01T00:00:00Z",
+                2i64,
+                0i64,
+            ],
+        )
+        .unwrap();
+        // Normal unchanged file row
+        conn.execute(
+            "insert into source_scans(
+                id, source_kind, path, size, mtime, content_hash, generated_hash,
+                first_seen_at, last_seen_at, last_imported_at, records_generated, warnings
+            ) values (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            params![
+                "scan-file",
+                "codex",
+                file.to_str().unwrap(),
+                body.len() as i64,
+                "2026-07-01T00:00:00Z",
+                file_hash,
+                "sha256:genfile",
+                "2026-07-01T00:00:00Z",
+                "2026-07-01T00:00:00Z",
+                "2026-07-01T00:00:00Z",
+                1i64,
+                0i64,
+            ],
+        )
+        .unwrap();
+    }
+
+    let (code, stdout, stderr) = run_bin(home, &["scans", "changed", "--json"]);
+    assert_eq!(code, 0, "stderr={stderr}");
+    let changed: Value = serde_json::from_str(&stdout).unwrap();
+    let arr = changed["changed"].as_array().unwrap();
+    assert_eq!(arr.len(), 1);
+    assert_eq!(arr[0]["id"], "scan-dir");
+    assert_eq!(arr[0]["exists"], true);
+    assert_eq!(arr[0]["changed"], true);
+    assert_eq!(arr[0]["status"], "changed");
+    assert!(arr[0].get("current_hash").is_none());
+}
+
+#[test]
 fn diff_compares_items_and_relations_in_both_directions_readonly() {
     let tmp = TempDir::new().unwrap();
     let home = tmp.path();

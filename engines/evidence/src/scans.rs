@@ -199,10 +199,31 @@ fn diff_for_scan_row(row: SourceScanRow) -> Result<ScanDiff, EvidenceError> {
         });
     };
 
-    let hash = sha256_file(Path::new(&row.path))?;
-    let current_hash = format!("sha256:{hash}");
     let current_mtime = meta.modified().map(format_rfc3339_utc).unwrap_or_default();
     let current_size = i64::try_from(meta.len()).unwrap_or(i64::MAX);
+    if meta.is_dir() {
+        return Ok(ScanDiff {
+            id: Some(row.id),
+            source_kind: Some(row.source_kind),
+            path: row.path,
+            known: true,
+            exists: true,
+            changed: true,
+            status: "changed".to_string(),
+            stored_size: Some(row.size),
+            current_size: Some(current_size),
+            stored_mtime: Some(row.mtime),
+            current_mtime: Some(current_mtime),
+            stored_hash: Some(row.content_hash),
+            current_hash: None,
+            generated_hash: Some(row.generated_hash),
+            records_generated: Some(row.records_generated),
+            warnings: Some(row.warnings),
+        });
+    }
+
+    let hash = sha256_file(Path::new(&row.path))?;
+    let current_hash = format!("sha256:{hash}");
     let changed = current_size != row.size || current_hash != row.content_hash;
     Ok(ScanDiff {
         id: Some(row.id),
