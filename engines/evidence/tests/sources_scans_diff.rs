@@ -435,6 +435,85 @@ fn scans_diff_normalizes_dot_and_parent_path_segments() {
 }
 
 #[test]
+fn scans_changed_compares_each_source_independently_for_shared_path() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path();
+
+    let (code, _, stderr) = run_bin(home, &["init"]);
+    assert_eq!(code, 0, "stderr={stderr}");
+
+    let shared = tmp.path().join("shared.jsonl");
+    let body = b"{\"v\":2}\n";
+    fs::write(&shared, body).unwrap();
+    let current_hash = format!("sha256:{}", sha256_hex(body));
+    let shared_str = shared.to_str().unwrap();
+
+    let db_path = canonical_db_path(home);
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        // codex has an older, stale hash for shared.jsonl (changed)
+        conn.execute(
+            "insert into source_scans(
+                id, source_kind, path, size, mtime, content_hash, generated_hash,
+                first_seen_at, last_seen_at, last_imported_at, records_generated, warnings
+            ) values (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            params![
+                "scan-codex",
+                "codex",
+                shared_str,
+                body.len() as i64,
+                "2026-07-01T00:00:00Z",
+                "sha256:stale",
+                "sha256:gencodex",
+                "2026-07-01T00:00:00Z",
+                "2026-07-01T00:00:00Z",
+                "2026-07-01T00:00:00Z",
+                1i64,
+                0i64,
+            ],
+        )
+        .unwrap();
+        // claude has a newer, up-to-date hash for the same path (unchanged)
+        conn.execute(
+            "insert into source_scans(
+                id, source_kind, path, size, mtime, content_hash, generated_hash,
+                first_seen_at, last_seen_at, last_imported_at, records_generated, warnings
+            ) values (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            params![
+                "scan-claude",
+                "claude",
+                shared_str,
+                body.len() as i64,
+                "2026-07-02T00:00:00Z",
+                current_hash,
+                "sha256:genclaude",
+                "2026-07-02T00:00:00Z",
+                "2026-07-02T00:00:00Z",
+                "2026-07-02T00:00:00Z",
+                1i64,
+                0i64,
+            ],
+        )
+        .unwrap();
+    }
+
+    let (code, stdout, stderr) =
+        run_bin(home, &["scans", "changed", "--source", "codex", "--json"]);
+    assert_eq!(code, 0, "stderr={stderr}");
+    let codex_changed: Value = serde_json::from_str(&stdout).unwrap();
+    let arr = codex_changed["changed"].as_array().unwrap();
+    assert_eq!(arr.len(), 1);
+    assert_eq!(arr[0]["id"], "scan-codex");
+    assert_eq!(arr[0]["source_kind"], "codex");
+
+    let (code, stdout, stderr) =
+        run_bin(home, &["scans", "changed", "--source", "claude", "--json"]);
+    assert_eq!(code, 0, "stderr={stderr}");
+    let claude_changed: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(claude_changed["changed"].as_array().unwrap().len(), 0);
+}
+
+#[test]
 fn diff_compares_items_and_relations_in_both_directions_readonly() {
     let tmp = TempDir::new().unwrap();
     let home = tmp.path();

@@ -177,44 +177,68 @@ fn sha256_file(path: &Path) -> Result<String, EvidenceError> {
     Ok(hex_encode(&hasher.finalize()))
 }
 
+fn diff_for_scan_row(row: SourceScanRow) -> Result<ScanDiff, EvidenceError> {
+    let Ok(meta) = fs::metadata(&row.path) else {
+        return Ok(ScanDiff {
+            id: Some(row.id),
+            source_kind: Some(row.source_kind),
+            path: row.path,
+            known: true,
+            exists: false,
+            changed: true,
+            status: "missing".to_string(),
+            stored_size: None,
+            current_size: None,
+            stored_mtime: None,
+            current_mtime: None,
+            stored_hash: None,
+            current_hash: None,
+            generated_hash: None,
+            records_generated: None,
+            warnings: None,
+        });
+    };
+
+    let hash = sha256_file(Path::new(&row.path))?;
+    let current_hash = format!("sha256:{hash}");
+    let current_mtime = meta.modified().map(format_rfc3339_utc).unwrap_or_default();
+    let current_size = i64::try_from(meta.len()).unwrap_or(i64::MAX);
+    let changed = current_size != row.size || current_hash != row.content_hash;
+    Ok(ScanDiff {
+        id: Some(row.id),
+        source_kind: Some(row.source_kind),
+        path: row.path,
+        known: true,
+        exists: true,
+        changed,
+        status: if changed { "changed" } else { "unchanged" }.to_string(),
+        stored_size: Some(row.size),
+        current_size: Some(current_size),
+        stored_mtime: Some(row.mtime),
+        current_mtime: Some(current_mtime),
+        stored_hash: Some(row.content_hash),
+        current_hash: Some(current_hash),
+        generated_hash: Some(row.generated_hash),
+        records_generated: Some(row.records_generated),
+        warnings: Some(row.warnings),
+    })
+}
+
 pub fn scan_diff(conn: &Connection, path: &str) -> Result<ScanDiff, EvidenceError> {
     let abs = abs_path(path)?;
     let abs_str = abs.to_string_lossy().into_owned();
     let stored = conn
         .query_row(
             "select id, source_kind, path, size, mtime, content_hash, generated_hash, \
-             records_generated, warnings \
+             first_seen_at, last_seen_at, last_imported_at, records_generated, warnings \
              from source_scans where path = ?1 or path = ?2 order by last_seen_at desc limit 1",
             params![path, abs_str],
-            |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, i64>(3)?,
-                    row.get::<_, String>(4)?,
-                    row.get::<_, String>(5)?,
-                    row.get::<_, String>(6)?,
-                    row.get::<_, i64>(7)?,
-                    row.get::<_, i64>(8)?,
-                ))
-            },
+            row_to_source_scan,
         )
         .optional()
         .map_err(|err| EvidenceError::Query(err.to_string()))?;
 
-    let Some((
-        id,
-        source_kind,
-        stored_path,
-        size,
-        mtime,
-        content_hash,
-        generated_hash,
-        records,
-        warnings,
-    )) = stored
-    else {
+    let Some(row) = stored else {
         return Ok(ScanDiff {
             id: None,
             source_kind: None,
@@ -235,81 +259,14 @@ pub fn scan_diff(conn: &Connection, path: &str) -> Result<ScanDiff, EvidenceErro
         });
     };
 
-    let Ok(meta) = fs::metadata(&stored_path) else {
-        return Ok(ScanDiff {
-            id: Some(id),
-            source_kind: Some(source_kind),
-            path: stored_path,
-            known: true,
-            exists: false,
-            changed: true,
-            status: "missing".to_string(),
-            stored_size: None,
-            current_size: None,
-            stored_mtime: None,
-            current_mtime: None,
-            stored_hash: None,
-            current_hash: None,
-            generated_hash: None,
-            records_generated: None,
-            warnings: None,
-        });
-    };
-
-    let hash = sha256_file(Path::new(&stored_path))?;
-    let current_hash = format!("sha256:{hash}");
-    let current_mtime = meta.modified().map(format_rfc3339_utc).unwrap_or_default();
-    let current_size = i64::try_from(meta.len()).unwrap_or(i64::MAX);
-    let changed = current_size != size || current_hash != content_hash;
-    Ok(ScanDiff {
-        id: Some(id),
-        source_kind: Some(source_kind),
-        path: stored_path,
-        known: true,
-        exists: true,
-        changed,
-        status: if changed { "changed" } else { "unchanged" }.to_string(),
-        stored_size: Some(size),
-        current_size: Some(current_size),
-        stored_mtime: Some(mtime),
-        current_mtime: Some(current_mtime),
-        stored_hash: Some(content_hash),
-        current_hash: Some(current_hash),
-        generated_hash: Some(generated_hash),
-        records_generated: Some(records),
-        warnings: Some(warnings),
-    })
+    diff_for_scan_row(row)
 }
 
 pub fn changed_scans(conn: &Connection, source_kind: &str) -> Result<Vec<ScanDiff>, EvidenceError> {
-    let mut paths = Vec::new();
-    if source_kind.is_empty() {
-        let mut stmt = conn
-            .prepare("select path from source_scans order by source_kind, path")
-            .map_err(|err| EvidenceError::Query(err.to_string()))?;
-        let rows = stmt
-            .query_map([], |row| row.get::<_, String>(0))
-            .map_err(|err| EvidenceError::Query(err.to_string()))?;
-        for row in rows {
-            paths.push(row.map_err(|err| EvidenceError::Query(err.to_string()))?);
-        }
-    } else {
-        let mut stmt = conn
-            .prepare(
-                "select path from source_scans where source_kind = ?1 order by source_kind, path",
-            )
-            .map_err(|err| EvidenceError::Query(err.to_string()))?;
-        let rows = stmt
-            .query_map(params![source_kind], |row| row.get::<_, String>(0))
-            .map_err(|err| EvidenceError::Query(err.to_string()))?;
-        for row in rows {
-            paths.push(row.map_err(|err| EvidenceError::Query(err.to_string()))?);
-        }
-    }
-
+    let rows = list_scans(conn, source_kind)?;
     let mut out = Vec::new();
-    for path in paths {
-        let diff = scan_diff(conn, &path)?;
+    for row in rows {
+        let diff = diff_for_scan_row(row)?;
         if diff.changed {
             out.push(diff);
         }
