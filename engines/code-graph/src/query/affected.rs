@@ -317,9 +317,17 @@ pub fn affected(conn: &Connection, files: &[String], depth: usize) -> Result<Aff
             continue;
         }
 
+        let fallback_gap = |reason: &str| {
+            if lang == "typescript" {
+                format!("exact_nodeids_unsupported:{lang}:{file}")
+            } else {
+                format!("exact_nodeids_fallback:{reason}:{file}")
+            }
+        };
+
         let Some(hits) = per_file_ids.get(file) else {
             file_level_fallbacks.push(file.to_string());
-            gaps.push(format!("exact_nodeids_fallback:no_test_symbols:{file}"));
+            gaps.push(fallback_gap("no_test_symbols"));
             continue;
         };
 
@@ -329,7 +337,7 @@ pub fn affected(conn: &Connection, files: &[String], depth: usize) -> Result<Aff
                 .is_some_and(|meta| meta.kind == "module" && meta.name == "<module>")
         }) {
             file_level_fallbacks.push(file.to_string());
-            gaps.push(format!("exact_nodeids_fallback:module_scope:{file}"));
+            gaps.push(fallback_gap("module_scope"));
             continue;
         }
 
@@ -339,7 +347,7 @@ pub fn affected(conn: &Connection, files: &[String], depth: usize) -> Result<Aff
             let Some(meta) = symbols.get(sym_id) else {
                 continue;
             };
-            if is_test_symbol(lang, sym_id, meta, &callers, &symbols) {
+            if is_test_symbol(lang, meta) {
                 test_syms.push((sym_id, meta, hops));
             } else {
                 non_test_syms.push(sym_id);
@@ -348,7 +356,7 @@ pub fn affected(conn: &Connection, files: &[String], depth: usize) -> Result<Aff
 
         if test_syms.is_empty() {
             file_level_fallbacks.push(file.to_string());
-            gaps.push(format!("exact_nodeids_fallback:no_test_symbols:{file}"));
+            gaps.push(fallback_gap("no_test_symbols"));
             continue;
         }
 
@@ -361,7 +369,7 @@ pub fn affected(conn: &Connection, files: &[String], depth: usize) -> Result<Aff
         });
         if has_unattributed_helper {
             file_level_fallbacks.push(file.to_string());
-            gaps.push(format!("exact_nodeids_fallback:unattributed_helper:{file}"));
+            gaps.push(fallback_gap("unattributed_helper"));
             continue;
         }
 
@@ -437,7 +445,7 @@ pub fn affected(conn: &Connection, files: &[String], depth: usize) -> Result<Aff
 }
 
 fn supports_exact_test_nodeids(lang: &str) -> bool {
-    matches!(lang, "blood" | "python" | "rust" | "go")
+    matches!(lang, "blood" | "python" | "rust" | "go" | "typescript")
 }
 
 fn intra_file_callers<'a>(
@@ -461,15 +469,9 @@ fn intra_file_callers<'a>(
         .collect()
 }
 
-fn is_test_symbol(
-    lang: &str,
-    sym_id: &str,
-    meta: &SymbolMeta,
-    callers: &HashMap<String, Vec<String>>,
-    symbols: &HashMap<String, SymbolMeta>,
-) -> bool {
+fn is_test_symbol(lang: &str, meta: &SymbolMeta) -> bool {
     match lang {
-        "blood" => meta.kind == "test",
+        "blood" | "rust" | "typescript" => meta.kind == "test",
         "python" => {
             matches!(meta.kind.as_str(), "function" | "method")
                 && (meta.name == "test" || meta.name.starts_with("test_"))
@@ -481,10 +483,6 @@ fn is_test_symbol(
                     || meta.name.starts_with("Benchmark")
                     || meta.name.starts_with("Example")
                     || meta.name.starts_with("Fuzz"))
-        }
-        "rust" => {
-            meta.kind == "function"
-                && intra_file_callers(sym_id, &meta.file_path, callers, symbols).is_empty()
         }
         _ => false,
     }

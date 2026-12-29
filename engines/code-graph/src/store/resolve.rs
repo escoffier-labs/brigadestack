@@ -292,22 +292,29 @@ pub(crate) type NameIndex = HashMap<&'static str, HashMap<String, Vec<SymbolCand
 /// Map language family and symbol name to candidates.
 pub(super) fn load_name_index(conn: &Connection) -> Result<NameIndex> {
     let mut stmt =
-        conn.prepare("SELECT name, id, file_path, container, start_line FROM symbols")?;
+        conn.prepare("SELECT name, kind, id, file_path, container, start_line FROM symbols")?;
     let rows = stmt.query_map([], |row| {
         Ok((
             row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
             SymbolCandidate {
-                id: row.get::<_, String>(1)?,
-                file_path: row.get::<_, String>(2)?,
-                container: row.get::<_, Option<String>>(3)?,
-                line: row.get::<_, i64>(4)?.max(0) as usize,
+                id: row.get::<_, String>(2)?,
+                file_path: row.get::<_, String>(3)?,
+                container: row.get::<_, Option<String>>(4)?,
+                line: row.get::<_, i64>(5)?.max(0) as usize,
             },
         ))
     })?;
     let mut map: NameIndex = HashMap::new();
     for row in rows {
-        let (name, candidate) = row?;
+        let (name, kind, candidate) = row?;
         if let Some(family) = language_family(&candidate.file_path) {
+            // JS/TS test and suite registrations are keyed by string title, not
+            // callable identifiers; excluding them prevents false call edges when
+            // a test title matches a helper function name.
+            if family == "js/ts" && matches!(kind.as_str(), "test" | "suite") {
+                continue;
+            }
             map.entry(family)
                 .or_default()
                 .entry(name)
