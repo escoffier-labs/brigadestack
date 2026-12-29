@@ -51,11 +51,23 @@ pub struct ReceiptsArgs {
 pub enum ReceiptsCommand {
     /// Verify receipt and outcome digest chains.
     Verify(ReceiptsVerifyArgs),
+    /// Emit `Brigade-Run` and `Brigade-Receipt` commit trailers for a run.
+    Trailer(ReceiptsTrailerArgs),
     /// Export receipts for external ingest.
     Export(ReceiptsExportArgs),
     /// Unported `receipts` subcommands (explicit exit 3).
     #[command(external_subcommand)]
     Unported(Vec<OsString>),
+}
+
+#[derive(Debug, Args)]
+pub struct ReceiptsTrailerArgs {
+    /// Run id under `.brigade/runs/<run_id>/run.json`.
+    #[arg(long = "run")]
+    pub run: String,
+    /// Repo or workspace containing `.brigade/runs`.
+    #[arg(short = 't', long, default_value = ".")]
+    pub target: PathBuf,
 }
 
 #[derive(Debug, Args)]
@@ -69,7 +81,7 @@ pub struct ReceiptsVerifyArgs {
     /// Also return nonzero for stale, expired, indeterminate, or unapproved runs.
     #[arg(long)]
     pub strict_approvals: bool,
-    /// Verify receipt trailers from a commit message (not ported yet).
+    /// Verify receipt trailers from a commit message.
     #[arg(long)]
     pub commit: Option<String>,
 }
@@ -170,6 +182,7 @@ impl VerifyReport {
 pub fn dispatch(args: &ReceiptsArgs) -> CommandOutcome {
     match &args.command {
         ReceiptsCommand::Verify(a) => run_verify(a),
+        ReceiptsCommand::Trailer(a) => run_trailer(a),
         ReceiptsCommand::Export(export_args) => match &export_args.command {
             ReceiptsExportCommand::Evidence(a) => run_export_evidence(a),
             ReceiptsExportCommand::Unported(rest) => not_ported_subcommand("receipts export", rest),
@@ -939,9 +952,152 @@ pub(crate) fn verify_payload(target: &Path) -> VerifyReport {
     }
 }
 
+fn is_bare_run_id(run_id: &str) -> bool {
+    if run_id.is_empty() || run_id == "." || run_id == ".." {
+        return false;
+    }
+    if run_id.contains('/') || run_id.contains('\\') {
+        return false;
+    }
+    run_id
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+fn causal_receipt_digest(value: &Value) -> String {
+    let compact = pyjson::dumps(value, Style::Compact);
+    brigade_verify_engine::sha256_hex(compact.as_bytes())
+}
+
+fn run_trailer(args: &ReceiptsTrailerArgs) -> CommandOutcome {
+    let target = resolve(&expand_user(&args.target));
+    if !is_bare_run_id(&args.run) {
+        return CommandOutcome {
+            exit_code: 1,
+            stdout: Some("unknown run".to_string()),
+            stderr: None,
+        };
+    }
+    let run_json = target
+        .join(".brigade")
+        .join("runs")
+        .join(&args.run)
+        .join("run.json");
+    let Ok(raw) = fs::read_to_string(&run_json) else {
+        return CommandOutcome {
+            exit_code: 1,
+            stdout: Some("unknown run".to_string()),
+            stderr: None,
+        };
+    };
+    let Ok(receipt) = serde_json::from_str::<Value>(&raw) else {
+        return CommandOutcome {
+            exit_code: 1,
+            stdout: Some("unknown run".to_string()),
+            stderr: None,
+        };
+    };
+    let digest = causal_receipt_digest(&receipt);
+    CommandOutcome::ok(format!(
+        "Brigade-Run: {}\nBrigade-Receipt: sha256:{digest}",
+        args.run
+    ))
+}
+
+fn parse_commit_trailers(message: &str) -> (Option<String>, Option<String>) {
+    let mut run_id = None;
+    let mut expected_digest = None;
+    for line in message.lines() {
+        if let Some(rest) = line.strip_prefix("Brigade-Run: ") {
+            run_id = Some(rest.trim().to_string());
+        } else if let Some(rest) = line.strip_prefix("Brigade-Receipt: sha256:") {
+            expected_digest = Some(rest.trim().to_string());
+        }
+    }
+    (run_id, expected_digest)
+}
+
+fn verify_commit_trailer(commit_sha: &str, target: &Path) -> CommandOutcome {
+    let out = Command::new("git")
+        .current_dir(target)
+        .args(["log", "-1", "--format=%B", commit_sha])
+        .output();
+    let Ok(output) = out else {
+        return CommandOutcome {
+            exit_code: 1,
+            stdout: Some("missing trailer".to_string()),
+            stderr: None,
+        };
+    };
+    if !output.status.success() {
+        return CommandOutcome {
+            exit_code: 1,
+            stdout: Some("missing trailer".to_string()),
+            stderr: None,
+        };
+    }
+    let msg = String::from_utf8_lossy(&output.stdout);
+    let (Some(run_id), Some(expected_digest)) = parse_commit_trailers(&msg) else {
+        return CommandOutcome {
+            exit_code: 1,
+            stdout: Some("missing trailer".to_string()),
+            stderr: None,
+        };
+    };
+    if run_id.is_empty() || expected_digest.is_empty() {
+        return CommandOutcome {
+            exit_code: 1,
+            stdout: Some("missing trailer".to_string()),
+            stderr: None,
+        };
+    }
+    if !is_bare_run_id(&run_id) {
+        return CommandOutcome {
+            exit_code: 1,
+            stdout: Some("unknown run".to_string()),
+            stderr: None,
+        };
+    }
+    let run_json = target
+        .join(".brigade")
+        .join("runs")
+        .join(&run_id)
+        .join("run.json");
+    let Ok(raw) = fs::read_to_string(&run_json) else {
+        return CommandOutcome {
+            exit_code: 1,
+            stdout: Some("unknown run".to_string()),
+            stderr: None,
+        };
+    };
+    let Ok(receipt) = serde_json::from_str::<Value>(&raw) else {
+        return CommandOutcome {
+            exit_code: 1,
+            stdout: Some("unknown run".to_string()),
+            stderr: None,
+        };
+    };
+    let actual_digest = causal_receipt_digest(&receipt);
+    if actual_digest != expected_digest {
+        return CommandOutcome {
+            exit_code: 1,
+            stdout: Some("digest mismatch".to_string()),
+            stderr: None,
+        };
+    }
+    CommandOutcome::ok("ok")
+}
+
 fn run_verify(args: &ReceiptsVerifyArgs) -> CommandOutcome {
-    if args.commit.is_some() {
-        return CommandOutcome::not_ported("receipts verify --commit");
+    if let Some(ref commit_sha) = args.commit {
+        let resolved = resolve(&expand_user(&args.target));
+        if !resolved.is_dir() {
+            return CommandOutcome::err(
+                2,
+                format!("error: --target is not a directory: {}", resolved.display()),
+            );
+        }
+        return verify_commit_trailer(commit_sha, &resolved);
     }
     if args.strict_approvals {
         return CommandOutcome::not_ported("receipts verify --strict-approvals");

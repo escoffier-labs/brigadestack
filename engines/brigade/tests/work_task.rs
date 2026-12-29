@@ -156,13 +156,13 @@ fn work_task_add_text_flags_templates_and_validation() {
     }
     assert_eq!(read_ledger(ws.path())["tasks"].as_array().unwrap().len(), 1);
 
-    // --from-issue is explicit NotPorted (exit 3).
+    // --from-issue with empty ref exits 2.
     let issue = brigade(
         home.path(),
-        &["work", "task", "add", "-t", target, "--from-issue", "123"],
+        &["work", "task", "add", "-t", target, "--from-issue", "   "],
     );
-    assert_eq!(issue.status.code(), Some(i32::from(EXIT_NOT_PORTED)));
-    assert!(stderr(&issue).contains("not ported yet"));
+    assert_eq!(issue.status.code(), Some(2));
+    assert!(stderr(&issue).contains("--from-issue requires"));
 }
 
 #[test]
@@ -551,9 +551,25 @@ fn work_task_done_and_edge_remove_end_to_end() {
     assert_eq!(read_ledger(ws.path())["edges"].as_array().unwrap().len(), 0);
 
     // Unported subcommands under work task / work task edge exit 3.
-    let unported_task = brigade(home.path(), &["work", "task", "plan", "-t", target]);
+    let unported_task = brigade(home.path(), &["work", "task", "bogus-subcmd", "-t", target]);
     assert_eq!(
         unported_task.status.code(),
+        Some(i32::from(EXIT_NOT_PORTED))
+    );
+    let unported_plan_write = brigade(
+        home.path(),
+        &[
+            "work",
+            "task",
+            "plan",
+            "20260809-140000-parent-aaa111",
+            "-t",
+            target,
+            "--write",
+        ],
+    );
+    assert_eq!(
+        unported_plan_write.status.code(),
         Some(i32::from(EXIT_NOT_PORTED))
     );
     let unported_edge = brigade(home.path(), &["work", "task", "edge", "add", "-t", target]);
@@ -561,6 +577,166 @@ fn work_task_done_and_edge_remove_end_to_end() {
         unported_edge.status.code(),
         Some(i32::from(EXIT_NOT_PORTED))
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn work_task_add_from_issue_and_plan_and_ready_parallel_safe() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let home = TempDir::new().unwrap();
+    let ws = TempDir::new().unwrap();
+    let target = ws.path().to_str().unwrap();
+
+    // Fake `gh` shim returning a GitHub issue JSON payload.
+    let bin_dir = TempDir::new().unwrap();
+    let gh_path = bin_dir.path().join("gh");
+    fs::write(
+        &gh_path,
+        r#"#!/bin/sh
+cat <<'EOF'
+{
+  "url": "https://github.com/example/repo/issues/42",
+  "number": 42,
+  "title": "Close wave 5 parity gap",
+  "labels": [{"name": "cli"}, {"name": "rust"}],
+  "state": "OPEN",
+  "body": "Context here.\n\n## Acceptance Criteria\n- Add parity test\n- [ ] Keep exit 3 for unported paths\n"
+}
+EOF
+"#,
+    )
+    .unwrap();
+    let mut perms = fs::metadata(&gh_path).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&gh_path, perms).unwrap();
+
+    let path_env = format!(
+        "{}:{}",
+        bin_dir.path().display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let out = Command::new(env!("CARGO_BIN_EXE_brigade"))
+        .env("HOME", home.path())
+        .env("PATH", &path_env)
+        .args([
+            "work",
+            "task",
+            "add",
+            "-t",
+            target,
+            "--from-issue",
+            "42",
+            "--file",
+            "src/a.rs",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let out_str = stdout(&out);
+    let task_id = extract_field(&out_str, "task").to_string();
+    assert!(out_str.contains("issue: https://github.com/example/repo/issues/42"));
+    assert_eq!(extract_field(&out_str, "acceptance"), "2");
+    let ledger = read_ledger(ws.path());
+    assert_eq!(ledger["tasks"][0]["source"], "github_issue");
+    assert_eq!(ledger["tasks"][0]["text"], "Close wave 5 parity gap");
+    assert_eq!(ledger["tasks"][0]["metadata"]["github_issue"]["number"], 42);
+    let acc = ledger["tasks"][0]["acceptance"].as_array().unwrap();
+    assert_eq!(acc.len(), 2);
+
+    // `work task plan <id> --json` and text output.
+    let plan_json_out = brigade(
+        home.path(),
+        &["work", "task", "plan", &task_id, "-t", target, "--json"],
+    );
+    assert!(
+        plan_json_out.status.success(),
+        "stderr: {}",
+        stderr(&plan_json_out)
+    );
+    let plan_json: Value = serde_json::from_slice(&plan_json_out.stdout).unwrap();
+    assert_eq!(plan_json["id"], task_id);
+    assert_eq!(plan_json["source"], "github_issue");
+    assert_eq!(plan_json["acceptance_count"], 2);
+    assert_eq!(plan_json["unresolved_decision_count"], 0);
+
+    let plan_txt_out = brigade(
+        home.path(),
+        &["work", "task", "plan", &task_id, "-t", target],
+    );
+    assert!(plan_txt_out.status.success());
+    let plan_txt = stdout(&plan_txt_out);
+    assert!(plan_txt.contains(&format!("task: {task_id}")));
+    assert!(plan_txt.contains("Add parity test"));
+    assert!(plan_txt.contains("plan_artifact: none"));
+
+    // Add two more tasks: one disjoint file, one overlapping file, one empty footprint.
+    let t2 = brigade(
+        home.path(),
+        &[
+            "work",
+            "task",
+            "add",
+            "-t",
+            target,
+            "--file",
+            "src/b.rs",
+            "Disjoint task B",
+        ],
+    );
+    assert!(t2.status.success());
+    let t3 = brigade(
+        home.path(),
+        &[
+            "work",
+            "task",
+            "add",
+            "-t",
+            target,
+            "--file",
+            "src/a.rs",
+            "Overlapping task C",
+        ],
+    );
+    assert!(t3.status.success());
+    let t4 = brigade(
+        home.path(),
+        &["work", "task", "add", "-t", target, "Exclusive task D"],
+    );
+    assert!(t4.status.success());
+
+    // `work ready --parallel-safe --json`:
+    // Wave 0 has task 1 (src/a.rs) + task 2 (src/b.rs) (disjoint, non-exclusive).
+    // Wave 1 has task 3 (src/a.rs, conflicts with wave 0).
+    // Wave 2 has task 4 (empty footprint => exclusive).
+    let ready_out = brigade(
+        home.path(),
+        &["work", "ready", "-t", target, "--parallel-safe", "--json"],
+    );
+    assert!(ready_out.status.success(), "stderr: {}", stderr(&ready_out));
+    let ready_json: Value = serde_json::from_slice(&ready_out.stdout).unwrap();
+    assert_eq!(ready_json["parallel_safe"], true);
+    assert_eq!(ready_json["partition_mode"], "file_overlap");
+    assert_eq!(ready_json["wave_count"], 3);
+    let waves = ready_json["waves"].as_array().unwrap();
+    assert_eq!(waves[0]["task_ids"].as_array().unwrap().len(), 2);
+    assert_eq!(waves[0]["exclusive"], false);
+    assert_eq!(waves[1]["task_ids"].as_array().unwrap().len(), 1);
+    assert_eq!(waves[1]["exclusive"], false);
+    assert_eq!(waves[2]["task_ids"].as_array().unwrap().len(), 1);
+    assert_eq!(waves[2]["exclusive"], true);
+
+    let ready_txt = brigade(
+        home.path(),
+        &["work", "ready", "-t", target, "--parallel-safe"],
+    );
+    assert!(ready_txt.status.success());
+    assert!(stdout(&ready_txt).contains("waves: 3"));
+    assert!(stdout(&ready_txt).contains("wave 2 exclusive:"));
 }
 
 #[cfg(unix)]

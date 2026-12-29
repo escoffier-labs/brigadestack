@@ -1,0 +1,3 @@
+- Ported `brigade guard` subcommands (`redact`, `diff`, `audit`, `baseline init`, `allow add/list`, `git`, `commits`, `publish-check`, `pr`, `pr-prepare`, `n8n-advisory`, `n8n-validate`) and `guard scan/check --baseline` in the Rust CLI.
+- Ported `brigade work task add --from-issue`, read-only `brigade work task plan`, and `brigade work ready --parallel-safe` wave partitioning in the Rust CLI.
+- Ported `brigade outcome capture auto`, `brigade receipts trailer --run`, and `brigade receipts verify --commit` in the Rust CLI.

@@ -7,10 +7,11 @@
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use brigade_work::error::{ErrorKind, WorkError};
 use brigade_work::json::{self, Map, Value, object, py_strip};
-use brigade_work::ledger::{EDGE_TYPES, REASON_OPEN_CHILDREN};
+use brigade_work::ledger::{EDGE_TYPES, Ledger, REASON_OPEN_CHILDREN};
 use brigade_work::tasks::{
     AddTaskArgs, RemoveEdgeArgs, TASK_TEMPLATE_NAMES, add_task, apply_graph_plan,
     combined_acceptance, complete_task, dispatch_annotations, lookup_template,
@@ -33,6 +34,8 @@ pub struct WorkTaskArgs {
 pub enum WorkTaskCommand {
     /// Add a task to the work task ledger, or apply a bulk graph plan.
     Add(Box<WorkTaskAddArgs>),
+    /// Inspect a work task's plan, guidance, acceptance criteria, and plan artifacts.
+    Plan(WorkTaskPlanArgs),
     /// Mark a work task done by id or unique prefix.
     Done(WorkTaskDoneArgs),
     /// Manage dependency edges between work tasks (`remove`).
@@ -50,7 +53,7 @@ pub struct WorkTaskAddArgs {
     /// Import the latest extracted next step from dogfood runs.
     #[arg(long)]
     pub from_next: bool,
-    /// Import a task from a GitHub issue (not yet ported; exit 3).
+    /// Import a task from a GitHub issue URL or number via `gh issue view`.
     #[arg(long)]
     pub from_issue: Option<String>,
     /// Task type.
@@ -91,6 +94,21 @@ pub struct WorkTaskAddArgs {
     pub json: bool,
     /// Task description text.
     pub text: Vec<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct WorkTaskPlanArgs {
+    /// Task id or unique prefix to inspect.
+    pub task_id: String,
+    /// Repo or workspace to inspect.
+    #[arg(short = 't', long, default_value = ".")]
+    pub target: PathBuf,
+    /// Print machine-readable JSON.
+    #[arg(long)]
+    pub json: bool,
+    /// Write or update a plan artifact (not yet ported; exit 3).
+    #[arg(long)]
+    pub write: bool,
 }
 
 #[derive(Debug, Args)]
@@ -148,6 +166,7 @@ pub struct WorkTaskEdgeRemoveArgs {
 pub fn dispatch(args: &WorkTaskArgs) -> CommandOutcome {
     match &args.command {
         WorkTaskCommand::Add(a) => run_add(a),
+        WorkTaskCommand::Plan(a) => run_plan(a),
         WorkTaskCommand::Done(a) => run_done(a),
         WorkTaskCommand::Edge(a) => dispatch_edge(a),
         WorkTaskCommand::Unported(rest) => not_ported_subcommand("work task", rest),
@@ -335,10 +354,6 @@ fn run_add(args: &WorkTaskAddArgs) -> CommandOutcome {
         return CommandOutcome::ok(lines.join("\n"));
     }
 
-    if args.from_issue.is_some() {
-        return CommandOutcome::not_ported("work task add --from-issue");
-    }
-
     if args.dry_run {
         return CommandOutcome::err(2, "error: --dry-run requires --graph");
     }
@@ -365,7 +380,9 @@ fn run_add(args: &WorkTaskAddArgs) -> CommandOutcome {
         Err(err) => return CommandOutcome::err(2, format!("error: {}", err.message)),
     };
 
-    let source_count = usize::from(joined_text.is_some()) + usize::from(args.from_next);
+    let source_count = usize::from(joined_text.is_some())
+        + usize::from(args.from_next)
+        + usize::from(args.from_issue.is_some());
     if source_count > 1 {
         return CommandOutcome::err(
             2,
@@ -373,12 +390,39 @@ fn run_add(args: &WorkTaskAddArgs) -> CommandOutcome {
         );
     }
 
+    let mut issue_acceptance: Vec<String> = Vec::new();
+    let mut dedupe = true;
     let (task_text, source, mut metadata) = if args.from_next {
         let (next_step, meta) = latest_run_next_metadata(&workspace);
         let Some(step) = next_step else {
             return CommandOutcome::err(1, "error: no extracted next step is available");
         };
         (step, "latest_dogfood_run".to_string(), meta)
+    } else if let Some(ref raw_issue_ref) = args.from_issue {
+        let issue_ref = py_strip(raw_issue_ref);
+        if issue_ref.is_empty() {
+            return CommandOutcome::err(2, "error: --from-issue requires an issue URL or number");
+        }
+        let (issue_val, extracted_acc) = match read_github_issue(workspace.root(), issue_ref) {
+            Ok(res) => res,
+            Err(err) => {
+                return CommandOutcome::err(
+                    1,
+                    format!("error: could not read GitHub issue {issue_ref}: {err}"),
+                );
+            }
+        };
+        let title = issue_val
+            .get("title")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        issue_acceptance = extracted_acc;
+        dedupe = false;
+        let mut meta = Map::new();
+        meta.insert("github_issue".into(), issue_val);
+        (title, "github_issue".to_string(), meta)
     } else if let Some(raw) = joined_text {
         let stripped = py_strip(&raw);
         if stripped.is_empty() {
@@ -413,15 +457,18 @@ fn run_add(args: &WorkTaskAddArgs) -> CommandOutcome {
         Vec::new()
     };
 
+    let mut explicit_acceptance = issue_acceptance;
+    explicit_acceptance.extend(args.acceptance.iter().cloned());
+
     let add_args = AddTaskArgs {
         text: task_text,
         source,
         metadata: (!metadata.is_empty()).then_some(metadata),
         task_type: args.task_type.clone(),
         priority: args.priority.clone(),
-        acceptance: combined_acceptance(args.template.as_deref(), &args.acceptance),
+        acceptance: combined_acceptance(args.template.as_deref(), &explicit_acceptance),
         template: args.template.clone(),
-        dedupe: true,
+        dedupe,
         proposed_edges,
     };
 
@@ -455,6 +502,22 @@ fn run_add(args: &WorkTaskAddArgs) -> CommandOutcome {
     }
     let acceptance = task_acceptance(task);
     lines.push(format!("acceptance: {}", acceptance.len()));
+    if let Some(issue) = task
+        .get("metadata")
+        .and_then(Value::as_object)
+        .and_then(|m| m.get("github_issue"))
+        .and_then(Value::as_object)
+    {
+        let label = issue
+            .get("url")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| issue.get("number").map(Value::py_str));
+        if let Some(val) = label {
+            lines.push(format!("issue: {val}"));
+        }
+    }
     let (seat, spend) = dispatch_annotations(task);
     if let Some(seat) = seat {
         lines.push(format!("seat_class: {seat}"));
@@ -492,6 +555,446 @@ fn run_add(args: &WorkTaskAddArgs) -> CommandOutcome {
     }
     lines.push(format!("text: {text}"));
     CommandOutcome::ok(lines.join("\n"))
+}
+
+fn run_plan(args: &WorkTaskPlanArgs) -> CommandOutcome {
+    if args.write {
+        return CommandOutcome::not_ported("work task plan --write");
+    }
+    let workspace = match open_workspace(&args.target) {
+        Ok(ws) => ws,
+        Err(out) => return out,
+    };
+    let ledger = match Ledger::read(&workspace) {
+        Ok(l) => l,
+        Err(err) => return emit_edge_or_ledger_error(&err, args.json),
+    };
+    let matches: Vec<&Value> = ledger
+        .tasks()
+        .iter()
+        .filter(|t| {
+            t.get("id")
+                .and_then(Value::as_str)
+                .is_some_and(|id| id == args.task_id || id.starts_with(&args.task_id))
+        })
+        .collect();
+    let task = match matches.as_slice() {
+        [single] => *single,
+        [] => return CommandOutcome::err(1, format!("error: task not found: {}", args.task_id)),
+        _ => {
+            return CommandOutcome::err(
+                1,
+                format!("error: ambiguous task id prefix: {}", args.task_id),
+            );
+        }
+    };
+
+    let resolved_id = task
+        .get("id")
+        .and_then(Value::as_str)
+        .unwrap_or(&args.task_id)
+        .to_string();
+    let task_type = task.get("type").and_then(Value::as_str).unwrap_or("task");
+    let priority = task
+        .get("priority")
+        .and_then(Value::as_str)
+        .unwrap_or("normal");
+    let status = task
+        .get("status")
+        .and_then(Value::as_str)
+        .unwrap_or("pending");
+    let source = task
+        .get("source")
+        .and_then(Value::as_str)
+        .unwrap_or("manual");
+    let text = task.get("text").map(Value::py_str).unwrap_or_default();
+    let template = task
+        .get("template")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty());
+    let acceptance = task_acceptance(task);
+    let guidance: Vec<String> = template
+        .and_then(lookup_template)
+        .map(|tpl| tpl.guidance.iter().map(|s| (*s).to_string()).collect())
+        .unwrap_or_default();
+    let issue_opt = task
+        .get("metadata")
+        .and_then(Value::as_object)
+        .and_then(|m| m.get("github_issue"))
+        .and_then(Value::as_object);
+
+    let plan_artifact = read_plan_artifact_summary(workspace.root(), &resolved_id, "plan");
+    let meta_artifact = read_plan_artifact_summary(workspace.root(), &resolved_id, "meta");
+    let decisions = read_plan_decisions(workspace.root(), &resolved_id);
+    let unresolved_count = decisions
+        .iter()
+        .filter(|d| d.get("status").and_then(Value::as_str) != Some("resolved"))
+        .count();
+
+    let mut payload = Map::new();
+    payload.insert("id".into(), Value::str(resolved_id.clone()));
+    payload.insert("type".into(), Value::str(task_type));
+    payload.insert("priority".into(), Value::str(priority));
+    if let Some(tpl) = template {
+        payload.insert("template".into(), Value::str(tpl));
+    }
+    payload.insert("status".into(), Value::str(status));
+    payload.insert("source".into(), Value::str(source));
+    payload.insert("text".into(), Value::str(text.clone()));
+    if let Some(issue) = issue_opt {
+        payload.insert("issue".into(), Value::Object(issue.clone()));
+    }
+    if !guidance.is_empty() {
+        payload.insert("guidance".into(), json::string_array(guidance.clone()));
+    }
+    payload.insert("acceptance".into(), json::string_array(acceptance.clone()));
+    payload.insert(
+        "acceptance_count".into(),
+        Value::int(acceptance.len() as i64),
+    );
+    payload.insert("suggested_command".into(), Value::str("brigade work run"));
+    payload.insert(
+        "tasks_path".into(),
+        Value::str(workspace.tasks_path().display().to_string()),
+    );
+    payload.insert(
+        "plan_artifact".into(),
+        plan_artifact.clone().unwrap_or(Value::Null),
+    );
+    payload.insert(
+        "meta_artifact".into(),
+        meta_artifact.clone().unwrap_or(Value::Null),
+    );
+    payload.insert("decisions".into(), Value::Array(decisions.clone()));
+    payload.insert(
+        "unresolved_decision_count".into(),
+        Value::int(unresolved_count as i64),
+    );
+
+    if args.json {
+        return CommandOutcome::ok(Value::Object(payload).to_pretty());
+    }
+
+    let mut lines = vec![
+        format!("task: {resolved_id}"),
+        format!("type: {task_type}"),
+        format!("priority: {priority}"),
+    ];
+    if let Some(tpl) = template {
+        lines.push(format!("template: {tpl}"));
+    }
+    lines.push(format!("status: {status}"));
+    lines.push(format!("source: {source}"));
+    lines.push(format!("text: {text}"));
+    if let Some(issue) = issue_opt {
+        lines.push("issue:".to_string());
+        lines.push(format!(
+            "  url: {}",
+            issue.get("url").and_then(Value::as_str).unwrap_or("")
+        ));
+        lines.push(format!(
+            "  number: {}",
+            issue.get("number").map(Value::py_str).unwrap_or_default()
+        ));
+        lines.push(format!(
+            "  title: {}",
+            issue.get("title").and_then(Value::as_str).unwrap_or("")
+        ));
+        lines.push(format!(
+            "  state: {}",
+            issue.get("state").and_then(Value::as_str).unwrap_or("")
+        ));
+        if let Some(labels) = issue.get("labels").and_then(Value::as_array)
+            && !labels.is_empty()
+        {
+            let names: Vec<String> = labels.iter().map(Value::py_str).collect();
+            lines.push(format!("  labels: {}", names.join(", ")));
+        }
+    }
+    if !guidance.is_empty() {
+        lines.push("guidance:".to_string());
+        for item in &guidance {
+            lines.push(format!("  - {item}"));
+        }
+    }
+    lines.push("acceptance:".to_string());
+    if acceptance.is_empty() {
+        lines.push("  missing".to_string());
+    } else {
+        for item in &acceptance {
+            lines.push(format!("  - {item}"));
+        }
+    }
+    lines.push("suggested_command: brigade work run".to_string());
+    match plan_artifact.as_ref().and_then(Value::as_object) {
+        Some(art) => lines.push(format!(
+            "plan_artifact: {} ({})",
+            art.get("status").and_then(Value::as_str).unwrap_or(""),
+            art.get("path").and_then(Value::as_str).unwrap_or("")
+        )),
+        None => lines.push("plan_artifact: none".to_string()),
+    }
+    match meta_artifact.as_ref().and_then(Value::as_object) {
+        Some(art) => lines.push(format!(
+            "meta_artifact: {} ({})",
+            art.get("status").and_then(Value::as_str).unwrap_or(""),
+            art.get("path").and_then(Value::as_str).unwrap_or("")
+        )),
+        None => lines.push("meta_artifact: none".to_string()),
+    }
+    lines.push(format!("decision_checkpoints: {}", decisions.len()));
+    for item in &decisions {
+        let id = item.get("id").and_then(Value::as_str).unwrap_or("");
+        let st = item.get("status").and_then(Value::as_str).unwrap_or("");
+        let prompt = item.get("prompt").and_then(Value::as_str).unwrap_or("");
+        lines.push(format!("  - {id} [{st}] {prompt}"));
+    }
+    if unresolved_count > 0 {
+        lines.push(format!(
+            "unresolved_decision_checkpoints: {unresolved_count}"
+        ));
+    }
+    CommandOutcome::ok(lines.join("\n"))
+}
+
+fn read_plan_artifact_summary(root: &Path, task_id: &str, kind: &str) -> Option<Value> {
+    let plans_dir = root.join(".brigade").join("work").join("plans");
+    let (json_name, md_name) = if kind == "meta" {
+        (format!("{task_id}.meta.json"), format!("{task_id}.meta.md"))
+    } else {
+        (format!("{task_id}.json"), format!("{task_id}.md"))
+    };
+    let json_path = plans_dir.join(json_name);
+    let raw = fs::read_to_string(&json_path).ok()?;
+    let val = json::parse(&raw).ok()?;
+    let obj = val.as_object()?;
+    let md_path = plans_dir.join(md_name);
+    let rel = md_path
+        .strip_prefix(root)
+        .map(|p| p.to_string_lossy().replace('\\', "/"))
+        .unwrap_or_else(|_| md_path.display().to_string());
+    let mut map = Map::new();
+    map.insert(
+        "status".into(),
+        obj.get("status").cloned().unwrap_or(Value::Null),
+    );
+    map.insert("path".into(), Value::str(rel));
+    map.insert(
+        "updated_at".into(),
+        obj.get("updated_at").cloned().unwrap_or(Value::Null),
+    );
+    Some(Value::Object(map))
+}
+
+fn read_plan_decisions(root: &Path, task_id: &str) -> Vec<Value> {
+    let json_path = root
+        .join(".brigade")
+        .join("work")
+        .join("plans")
+        .join(format!("{task_id}.json"));
+    let Ok(raw) = fs::read_to_string(&json_path) else {
+        return Vec::new();
+    };
+    let Ok(val) = json::parse(&raw) else {
+        return Vec::new();
+    };
+    val.get("decisions")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default()
+}
+
+fn read_github_issue(target: &Path, issue_ref: &str) -> Result<(Value, Vec<String>), String> {
+    let output = Command::new("gh")
+        .current_dir(target)
+        .args([
+            "issue",
+            "view",
+            issue_ref,
+            "--json",
+            "url,number,title,labels,state,body",
+        ])
+        .output()
+        .map_err(|err| {
+            if err.kind() == std::io::ErrorKind::NotFound {
+                "gh CLI is not available on PATH".to_string()
+            } else {
+                format!("failed to run gh issue view: {err}")
+            }
+        })?;
+    if !output.status.success() {
+        let stderr_str = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        let stdout_str = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        let detail = if !stderr_str.is_empty() {
+            stderr_str
+        } else if !stdout_str.is_empty() {
+            stdout_str
+        } else {
+            format!("gh issue view exited {}", output.status.code().unwrap_or(1))
+        };
+        return Err(detail);
+    }
+    let stdout_str = String::from_utf8_lossy(&output.stdout);
+    let parsed = json::parse(&stdout_str)
+        .map_err(|e| format!("gh issue view returned invalid JSON: {e}"))?;
+    let Some(obj) = parsed.as_object() else {
+        return Err("gh issue view returned invalid JSON object".to_string());
+    };
+    let title = obj
+        .get("title")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "gh issue view did not return an issue title".to_string())?;
+
+    let mut label_names = Vec::new();
+    if let Some(labels) = obj.get("labels").and_then(Value::as_array) {
+        for label in labels {
+            if let Some(name) = label
+                .as_object()
+                .and_then(|m| m.get("name"))
+                .and_then(Value::as_str)
+            {
+                label_names.push(name.to_string());
+            } else if let Some(name) = label.as_str() {
+                label_names.push(name.to_string());
+            }
+        }
+    }
+
+    let body = obj.get("body").and_then(Value::as_str).unwrap_or("");
+    let acceptance = extract_issue_acceptance(body);
+
+    let mut issue = Map::new();
+    issue.insert("url".into(), obj.get("url").cloned().unwrap_or(Value::Null));
+    issue.insert(
+        "number".into(),
+        obj.get("number").cloned().unwrap_or(Value::Null),
+    );
+    issue.insert("title".into(), Value::str(title));
+    issue.insert("labels".into(), json::string_array(label_names));
+    issue.insert(
+        "state".into(),
+        obj.get("state").cloned().unwrap_or(Value::Null),
+    );
+    issue.insert("source".into(), Value::str("gh"));
+    issue.insert("ref".into(), Value::str(issue_ref));
+    Ok((Value::Object(issue), acceptance))
+}
+
+fn extract_issue_acceptance(body: &str) -> Vec<String> {
+    if body.trim().is_empty() {
+        return Vec::new();
+    }
+    let mut extracted = Vec::new();
+    let mut in_relevant = false;
+    for line in body.lines() {
+        if let Some(heading) = parse_issue_heading(line) {
+            in_relevant = is_issue_acceptance_heading(&heading);
+            continue;
+        }
+        if let Some((is_checkbox, item)) = parse_issue_list_item(line)
+            && (is_checkbox || in_relevant)
+            && !extracted.iter().any(|existing| existing == &item)
+        {
+            extracted.push(item);
+        }
+    }
+    extracted
+}
+
+fn parse_issue_heading(line: &str) -> Option<String> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.starts_with('#') {
+        let hashes = trimmed.bytes().take_while(|b| *b == b'#').count();
+        if (1..=6).contains(&hashes) {
+            let rest = trimmed[hashes..].trim().trim_end_matches('#').trim();
+            if !rest.is_empty() {
+                return Some(rest.to_string());
+            }
+        }
+    }
+    if let Some(prefix) = trimmed.strip_suffix(':')
+        && !prefix.is_empty()
+        && prefix.len() <= 80
+        && prefix
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic())
+        && prefix
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, ' ' | '_' | '/' | '-'))
+    {
+        return Some(prefix.to_string());
+    }
+    None
+}
+
+fn is_issue_acceptance_heading(heading: &str) -> bool {
+    let cleaned: String = heading
+        .trim()
+        .trim_matches('#')
+        .trim()
+        .trim_end_matches(':')
+        .chars()
+        .filter(|c| !matches!(c, '*' | '_' | '`'))
+        .collect();
+    let normalized = cleaned
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase();
+    matches!(
+        normalized.as_str(),
+        "acceptance"
+            | "acceptance criteria"
+            | "requirements"
+            | "definition of done"
+            | "done when"
+            | "checklist"
+            | "exit criteria"
+            | "success criteria"
+            | "verification"
+            | "tests"
+            | "testing"
+            | "test plan"
+    ) || normalized.contains("acceptance")
+        || normalized.starts_with("test ")
+}
+
+fn parse_issue_list_item(line: &str) -> Option<(bool, String)> {
+    let trimmed = line.trim();
+    for marker in ["- ", "* ", "+ "] {
+        if let Some(rest) = trimmed.strip_prefix(marker) {
+            let rest = rest.trim_start();
+            for box_prefix in ["[ ] ", "[x] ", "[X] "] {
+                if let Some(item) = rest.strip_prefix(box_prefix) {
+                    let item = item.trim();
+                    if !item.is_empty() {
+                        return Some((true, item.to_string()));
+                    }
+                }
+            }
+            if !rest.is_empty() {
+                return Some((false, rest.to_string()));
+            }
+        }
+    }
+    // Numbered list item: `1. foo` or `1) foo`
+    let digit_count = trimmed.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if digit_count > 0 {
+        let rest = &trimmed[digit_count..];
+        if let Some(after) = rest.strip_prefix(". ").or_else(|| rest.strip_prefix(") ")) {
+            let item = after.trim();
+            if !item.is_empty() {
+                return Some((false, item.to_string()));
+            }
+        }
+    }
+    None
 }
 
 fn run_done(args: &WorkTaskDoneArgs) -> CommandOutcome {

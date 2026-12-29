@@ -263,9 +263,10 @@ fn receipts_verify_valid_tampered_missing_legacy_and_ledger() {
     let legacy_json: Value = serde_json::from_str(&stdout(&legacy)).unwrap();
     assert_eq!(legacy_json["summary"]["legacy"], 1);
 
-    // Unported `--commit` -> exit 3.
+    // `--commit` on non-git dir reports `missing trailer` (exit 1).
     let commit = brigade(&["receipts", "verify", "--target", target, "--commit", "HEAD"]);
-    assert_eq!(commit.status.code(), Some(i32::from(EXIT_NOT_PORTED)));
+    assert_eq!(commit.status.code(), Some(1));
+    assert_eq!(stdout(&commit).trim(), "missing trailer");
 
     // Missing target dir -> exit 2.
     let missing_dir = tmp.path().join("does-not-exist");
@@ -607,9 +608,18 @@ fn outcome_capture_error_and_unported_cases() {
     let tmp = TempDir::new().unwrap();
     let target = tmp.path().to_str().unwrap();
 
-    // `auto` -> NotPorted (exit 3).
-    let auto = brigade(&["outcome", "capture", "auto", "--target", target]);
-    assert_eq!(auto.status.code(), Some(i32::from(EXIT_NOT_PORTED)));
+    // `auto` with `--kind card` -> exit 1.
+    let auto_card = brigade(&[
+        "outcome", "capture", "auto", "--kind", "card", "--target", target,
+    ]);
+    assert_eq!(auto_card.status.code(), Some(1));
+    assert!(stderr(&auto_card).contains("drop --kind card"));
+
+    // `auto` with no verify receipts falls back to brigade-work and reports no verify receipts (exit 1).
+    let auto_empty = brigade(&["outcome", "capture", "auto", "--target", target]);
+    assert_eq!(auto_empty.status.code(), Some(1));
+    assert!(stderr(&auto_empty).contains("capturing against brigade-work"));
+    assert!(stderr(&auto_empty).contains("no verify receipts found"));
 
     // Conflicting `--run-id` and `--run-receipt` -> exit 1.
     let conflict = brigade(&[
@@ -933,4 +943,96 @@ fn outcome_capture_latest_reused_and_unproductive_runs_and_observed_scoring() {
     assert_eq!(obs["helped"], 0);
     assert_eq!(obs["hurt"], 1);
     assert_eq!(obs["observed_hurt"], 1);
+}
+
+#[test]
+fn outcome_capture_auto_and_receipts_commit_trailer_end_to_end() {
+    let tmp = TempDir::new().unwrap();
+    let target = tmp.path().to_str().unwrap();
+
+    // Seed a passing verify receipt so `outcome capture auto` succeeds against `brigade-work`.
+    let verify_dir = tmp
+        .path()
+        .join(".brigade/work/verify-runs/20261228-120000-auto");
+    fs::create_dir_all(&verify_dir).unwrap();
+    fs::write(
+        verify_dir.join("receipt.json"),
+        r#"{"schema":"brigade.work_verify.v1","run_id":"20261228-120000-auto","status":"completed","started_at":"2026-12-28T12:00:00Z"}"#,
+    )
+    .unwrap();
+
+    let auto_ok = brigade(&["outcome", "capture", "auto", "--target", target]);
+    assert!(auto_ok.status.success(), "stderr: {}", stderr(&auto_ok));
+    assert!(stdout(&auto_ok).contains("captured outcome: [skill] brigade-work signal=+1"));
+    assert!(stderr(&auto_ok).contains("capturing against brigade-work"));
+
+    // Seed a run receipt and test `receipts trailer --run` + `receipts verify --commit`.
+    let run_dir = tmp.path().join(".brigade/runs/20261228-120001-run1");
+    fs::create_dir_all(&run_dir).unwrap();
+    fs::write(
+        run_dir.join("run.json"),
+        r#"{"run_id":"20261228-120001-run1","status":"completed","task":"Test commit trailer"}"#,
+    )
+    .unwrap();
+
+    let trailer_out = brigade(&[
+        "receipts",
+        "trailer",
+        "--run",
+        "20261228-120001-run1",
+        "--target",
+        target,
+    ]);
+    assert!(
+        trailer_out.status.success(),
+        "stderr: {}",
+        stderr(&trailer_out)
+    );
+    let trailer_text = stdout(&trailer_out);
+    assert!(trailer_text.contains("Brigade-Run: 20261228-120001-run1"));
+    assert!(trailer_text.contains("Brigade-Receipt: sha256:"));
+
+    // Initialize a temp git repo and commit with the emitted trailers.
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .current_dir(tmp.path())
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    git(&["init", "-q"]);
+    git(&["config", "user.email", "test@example.com"]);
+    git(&["config", "user.name", "Test User"]);
+    fs::write(tmp.path().join("README.md"), "hello\n").unwrap();
+    git(&["add", "README.md"]);
+    let commit_msg = format!("feat: verify trailer\n\n{trailer_text}");
+    git(&["commit", "-q", "-m", &commit_msg]);
+
+    let verify_ok = brigade(&["receipts", "verify", "--commit", "HEAD", "--target", target]);
+    assert!(verify_ok.status.success(), "stdout: {}", stdout(&verify_ok));
+    assert_eq!(stdout(&verify_ok).trim(), "ok");
+
+    // Tampering with run.json triggers digest mismatch (exit 1).
+    fs::write(
+        run_dir.join("run.json"),
+        r#"{"run_id":"20261228-120001-run1","status":"failed","task":"Tampered"}"#,
+    )
+    .unwrap();
+    let verify_bad = brigade(&["receipts", "verify", "--commit", "HEAD", "--target", target]);
+    assert_eq!(verify_bad.status.code(), Some(1));
+    assert_eq!(stdout(&verify_bad).trim(), "digest mismatch");
+
+    // Commit without trailers reports `missing trailer` (exit 1).
+    fs::write(tmp.path().join("README.md"), "hello again\n").unwrap();
+    git(&["add", "README.md"]);
+    git(&["commit", "-q", "-m", "chore: no trailer"]);
+    let verify_missing = brigade(&["receipts", "verify", "--commit", "HEAD", "--target", target]);
+    assert_eq!(verify_missing.status.code(), Some(1));
+    assert_eq!(stdout(&verify_missing).trim(), "missing trailer");
 }
