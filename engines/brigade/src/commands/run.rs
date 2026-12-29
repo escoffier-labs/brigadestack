@@ -361,7 +361,9 @@ impl Drop for FileLockGuard {
 }
 
 fn acquire_registry_lock(target: &Path) -> Result<FileLockGuard, String> {
-    let lock_path = registry_path(target).with_extension("lock");
+    // Use a dedicated write lock file removed on Drop so Python's persistent
+    // advisory `registry.lock` never blocks Rust registry writes.
+    let lock_path = cloud_root(target).join("registry.write.lock");
     if let Some(parent) = lock_path.parent() {
         std::fs::create_dir_all(parent)
             .map_err(|err| format!("failed to create {}: {err}", parent.display()))?;
@@ -624,15 +626,78 @@ fn validate_provider_identity(
     Ok(())
 }
 
+fn canonical_devin_session_id(
+    task_id: Option<&str>,
+    session_id: Option<&str>,
+    session_url: Option<&str>,
+) -> Option<String> {
+    let from_url = session_url.and_then(|u| {
+        u.trim()
+            .trim_end_matches('/')
+            .rsplit('/')
+            .next()
+            .filter(|s| !s.is_empty())
+    });
+    let raw = task_id.or(session_id).or(from_url)?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let id = trimmed.strip_prefix("devin-").unwrap_or(trimmed);
+    Some(id.to_ascii_lowercase())
+}
+
+fn entry_devin_canonical_id(row: &JsonValue) -> Option<String> {
+    canonical_devin_session_id(
+        row.get("task_id").and_then(JsonValue::as_str),
+        row.get("session_id").and_then(JsonValue::as_str),
+        row.get("session_url").and_then(JsonValue::as_str),
+    )
+}
+
 fn build_provider_lifecycle(observed_status: Option<&str>, now: &str) -> JsonValue {
     match observed_status {
         Some(st) => json!({
             "state": st,
             "observed_status": st,
+            "source": "conductor-reported",
             "observed_at": now,
+            "last_confirmed_at": now,
         }),
         None => JsonValue::Null,
     }
+}
+
+fn upsert_claude_or_push(entries: &mut Vec<JsonValue>, entry: JsonValue) -> JsonValue {
+    if entry.get("provider").and_then(JsonValue::as_str) == Some("claude-cloud") {
+        if let Some(eid) = entry.get("id").and_then(JsonValue::as_str) {
+            if let Some(existing) = entries
+                .iter_mut()
+                .find(|row| row.get("id").and_then(JsonValue::as_str) == Some(eid))
+            {
+                if let (Some(dst), Some(src)) = (existing.as_object_mut(), entry.as_object()) {
+                    for key in [
+                        "branch",
+                        "commit",
+                        "pr_url",
+                        "routine_id",
+                        "issue",
+                        "session_url",
+                        "provider_lifecycle",
+                    ] {
+                        if let Some(val) = src.get(key) {
+                            if !val.is_null() {
+                                dst.insert(key.to_string(), val.clone());
+                            }
+                        }
+                    }
+                }
+                return existing.clone();
+            }
+        }
+    }
+    entries.push(entry.clone());
+    entry
 }
 
 fn cmd_cloud_register(args: &CloudRegisterArgs) -> CommandOutcome {
@@ -667,13 +732,19 @@ fn cmd_cloud_register(args: &CloudRegisterArgs) -> CommandOutcome {
         });
 
     if matches!(args.provider, CloudProvider::DevinCloud) {
+        let target_canon = canonical_devin_session_id(
+            Some(task_id.as_str()),
+            args.session_id.as_deref(),
+            args.session_url.as_deref(),
+        );
         if let Some(existing) = reg
             .get("entries")
             .and_then(JsonValue::as_array)
             .and_then(|arr| {
                 arr.iter().find(|row| {
                     row.get("provider").and_then(JsonValue::as_str) == Some("devin-cloud")
-                        && row.get("task_id").and_then(JsonValue::as_str) == Some(task_id.as_str())
+                        && target_canon.is_some()
+                        && entry_devin_canonical_id(row) == target_canon
                 })
             })
             .cloned()
@@ -728,9 +799,12 @@ fn cmd_cloud_register(args: &CloudRegisterArgs) -> CommandOutcome {
         entry["provider_lifecycle"] =
             build_provider_lifecycle(args.observed_status.as_deref(), &now);
     }
-    if let Some(entries) = reg.get_mut("entries").and_then(JsonValue::as_array_mut) {
-        entries.push(entry.clone());
-    }
+    let stored_entry =
+        if let Some(entries) = reg.get_mut("entries").and_then(JsonValue::as_array_mut) {
+            upsert_claude_or_push(entries, entry)
+        } else {
+            entry
+        };
     let path = match save_registry(&target, &reg) {
         Ok(p) => p,
         Err(err) => return CommandOutcome::err(2, format!("error: {err}")),
@@ -738,7 +812,7 @@ fn cmd_cloud_register(args: &CloudRegisterArgs) -> CommandOutcome {
     let out = json!({
         "target": target.display().to_string(),
         "registry_path": path.display().to_string(),
-        "entry": entry,
+        "entry": stored_entry,
     });
     if args.json {
         return CommandOutcome::ok(json_pretty(&out));
@@ -787,13 +861,19 @@ fn cmd_cloud_adopt(args: &CloudAdoptArgs) -> CommandOutcome {
         });
 
     if matches!(args.provider, CloudProvider::DevinCloud) {
+        let target_canon = canonical_devin_session_id(
+            Some(task_id.as_str()),
+            args.session_id.as_deref(),
+            args.session_url.as_deref(),
+        );
         if let Some(existing) = reg
             .get("entries")
             .and_then(JsonValue::as_array)
             .and_then(|arr| {
                 arr.iter().find(|row| {
                     row.get("provider").and_then(JsonValue::as_str) == Some("devin-cloud")
-                        && row.get("task_id").and_then(JsonValue::as_str) == Some(task_id.as_str())
+                        && target_canon.is_some()
+                        && entry_devin_canonical_id(row) == target_canon
                 })
             })
             .cloned()
@@ -852,9 +932,12 @@ fn cmd_cloud_adopt(args: &CloudAdoptArgs) -> CommandOutcome {
         entry["provider_lifecycle"] =
             build_provider_lifecycle(args.observed_status.as_deref(), &now);
     }
-    if let Some(entries) = reg.get_mut("entries").and_then(JsonValue::as_array_mut) {
-        entries.push(entry.clone());
-    }
+    let stored_entry =
+        if let Some(entries) = reg.get_mut("entries").and_then(JsonValue::as_array_mut) {
+            upsert_claude_or_push(entries, entry)
+        } else {
+            entry
+        };
     let path = match save_registry(&target, &reg) {
         Ok(p) => p,
         Err(err) => return CommandOutcome::err(2, format!("error: {err}")),
@@ -862,7 +945,7 @@ fn cmd_cloud_adopt(args: &CloudAdoptArgs) -> CommandOutcome {
     let out = json!({
         "target": target.display().to_string(),
         "registry_path": path.display().to_string(),
-        "entry": entry,
+        "entry": stored_entry,
     });
     if args.json {
         return CommandOutcome::ok(json_pretty(&out));
