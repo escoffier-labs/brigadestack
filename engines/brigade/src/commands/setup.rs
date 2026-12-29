@@ -116,7 +116,8 @@ pub fn dispatch(args: &SetupArgs) -> CommandOutcome {
                     );
                 };
                 let has_version = sobj
-                    .get("version")
+                    .get("component_revision")
+                    .or_else(|| sobj.get("version"))
                     .or_else(|| sobj.get("revision"))
                     .and_then(JsonValue::as_str)
                     .is_some_and(|s| !s.trim().is_empty());
@@ -124,6 +125,7 @@ pub fn dispatch(args: &SetupArgs) -> CommandOutcome {
                     .get("sha256")
                     .and_then(JsonValue::as_str)
                     .is_some_and(|s| !s.trim().is_empty())
+                    || sobj.get("assets").is_some_and(JsonValue::is_object)
                     || sobj
                         .get("artifacts")
                         .and_then(JsonValue::as_object)
@@ -132,7 +134,7 @@ pub fn dispatch(args: &SetupArgs) -> CommandOutcome {
                     return CommandOutcome::err(
                         1,
                         format!(
-                            "error: manifest component '{name}' must specify version/revision and sha256 or artifacts"
+                            "error: manifest component '{name}' must specify component_revision/version and assets/sha256"
                         ),
                     );
                 }
