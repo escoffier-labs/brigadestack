@@ -693,9 +693,8 @@ fn run_redact(args: &GuardRedactArgs) -> CommandOutcome {
             );
         }
         files.sort();
-        let mut blocked = false;
-        for file in files {
-            if std::fs::symlink_metadata(&file)
+        for file in &files {
+            if std::fs::symlink_metadata(file)
                 .map(|m| m.file_type().is_symlink())
                 .unwrap_or(true)
             {
@@ -722,6 +721,9 @@ fn run_redact(args: &GuardRedactArgs) -> CommandOutcome {
                     ),
                 );
             }
+        }
+        let mut blocked = false;
+        for file in files {
             let content = match std::fs::read_to_string(&file) {
                 Ok(c) => c,
                 Err(err) => {
