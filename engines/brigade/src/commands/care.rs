@@ -953,7 +953,7 @@ fn cmd_install(args: &CareInstallArgs) -> CommandOutcome {
         }));
     }
     let mut systemctl_errors: Vec<String> = Vec::new();
-    if !args.dry_run {
+    if !args.dry_run && !args.no_enable {
         if !run_systemctl_user(&["daemon-reload"]) {
             systemctl_errors.push("systemctl --user daemon-reload failed".to_string());
         }
