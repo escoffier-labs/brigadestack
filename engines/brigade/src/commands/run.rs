@@ -506,8 +506,24 @@ fn save_registry(target: &Path, registry: &JsonValue) -> Result<PathBuf, String>
         .map(|d| d.as_nanos())
         .unwrap_or(0);
     let tmp_path = parent.join(format!("registry.json.tmp.{}.{nanos}", std::process::id()));
-    std::fs::write(&tmp_path, rendered)
-        .map_err(|err| format!("failed to write {}: {err}", tmp_path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp_path)
+            .map_err(|err| format!("failed to create {}: {err}", tmp_path.display()))?;
+        f.write_all(rendered.as_bytes())
+            .map_err(|err| format!("failed to write {}: {err}", tmp_path.display()))?;
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(&tmp_path, rendered)
+            .map_err(|err| format!("failed to write {}: {err}", tmp_path.display()))?;
+    }
     if let Err(err) = std::fs::rename(&tmp_path, &path) {
         let _ = std::fs::remove_file(&tmp_path);
         return Err(format!("failed to replace {}: {err}", path.display()));
