@@ -1,7 +1,7 @@
 use super::*;
 
 #[test]
-fn enqueued_at_reads_common_iso_forms_and_leaves_the_rest_to_python() {
+fn enqueued_at_matches_python_fromisoformat_and_range() {
     let utc = |s: &str| match stamp(s) {
         Stamp::Utc(us) => Some(iso_us(us)),
         _ => None,
@@ -18,17 +18,29 @@ fn enqueued_at_reads_common_iso_forms_and_leaves_the_rest_to_python() {
         utc("2026-03-01T23:00:00.000001-01:00").as_deref(),
         Some("2026-03-02T00:00:00.000001+00:00")
     );
+    assert_eq!(
+        utc("2026-03-02 00:00:00+00:00").as_deref(),
+        Some("2026-03-02T00:00:00+00:00")
+    );
+    assert_eq!(
+        utc("2026-03-02T00:00:00.1Z").as_deref(),
+        Some("2026-03-02T00:00:00.100000+00:00")
+    );
+    assert_eq!(
+        utc("2026-03-02T00:00:00+00:00:30").as_deref(),
+        Some("2026-03-01T23:59:30+00:00")
+    );
     assert!(matches!(stamp("2026-03-02T00:00:00"), Stamp::Naive));
-    for python in [
-        "2026-03-02",
-        "2026-03-02 00:00:00+00:00",
-        "2026-03-02T00:00:00.1Z",
-        "2026-02-30T00:00:00Z",
-        "0001-01-01T00:00:00+01:00",
-        "2026-03-02T00:00:00+00:00:30",
-    ] {
-        assert!(matches!(stamp(python), Stamp::Python), "{python}");
-    }
+    assert!(matches!(stamp("2026-03-02"), Stamp::Naive));
+    assert!(matches!(stamp("2026-02-30T00:00:00Z"), Stamp::Invalid));
+    assert!(matches!(
+        stamp("0001-01-01T00:00:00+01:00"),
+        Stamp::Overflow
+    ));
+    assert!(matches!(
+        stamp("9999-12-31T23:59:59-01:00"),
+        Stamp::Overflow
+    ));
 }
 
 #[test]

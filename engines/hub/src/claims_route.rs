@@ -100,11 +100,11 @@ impl Claims {
         if !parts.headers.contains_key("content-length") {
             return Some(Reply::error(400, "bad Content-Length or Transfer-Encoding").response());
         }
-        let raw = match parse_body(body) {
+        let mut raw = match parse_body(body) {
             Ok(raw) => raw,
             Err(message) => return Some(Reply::error(400, &message).response()),
         };
-        if claims::python_only(&raw) {
+        if !claims::normalize_raw_numbers(body, &mut raw) || claims::python_only(&raw) {
             return None;
         }
         let mut request = match claims::validate(&raw) {

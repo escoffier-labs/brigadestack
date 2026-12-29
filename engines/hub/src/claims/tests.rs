@@ -134,14 +134,20 @@ fn python_repr_quotes_and_non_ascii_bodies() {
     assert_eq!(repr("repo"), "'repo'");
     assert_eq!(repr("it's"), "\"it's\"");
     assert_eq!(repr("a'b\"c\\"), "'a\\'b\"c\\\\'");
-    assert!(python_only(&json!({"target": "café"})));
+    assert_eq!(repr("café"), "'café'");
+    assert_eq!(repr("a\u{00a0}b\t\n"), "'a\\xa0b\\t\\n'");
+    assert!(!python_only(&json!({"target": "café"})));
     assert!(!python_only(&json!({"target": "repo", "role": "café"})));
     assert!(!python_only(&json!({"target": 5})));
-    // `-0` must reach Python, which reads the integer as 0; other zeros stay native.
-    let negative_zero: Json = serde_json::from_str(r#"{"target":"t","generation":-0}"#).unwrap();
-    assert!(python_only(&negative_zero));
-    assert!(!python_only(&json!({"target": "t", "generation": 0})));
-    assert!(!python_only(&json!({"target": "t", "generation": 0.0})));
+    // Integer `-0` normalizes to `0`; float `-0.0` remains a float and is rejected.
+    let raw_int = br#"{"target":"t","generation":-0}"#;
+    let mut parsed_int: Json = serde_json::from_slice(raw_int).unwrap();
+    assert!(normalize_raw_numbers(raw_int, &mut parsed_int));
+    assert_eq!(parsed_int["generation"].as_i64(), Some(0));
+    let raw_float = br#"{"target":"t","generation":-0.0}"#;
+    let mut parsed_float: Json = serde_json::from_slice(raw_float).unwrap();
+    assert!(normalize_raw_numbers(raw_float, &mut parsed_float));
+    assert!(parsed_float["generation"].as_i64().is_none());
 }
 struct Memory(rusqlite::Connection);
 impl crate::writer::ReadTx for Memory {

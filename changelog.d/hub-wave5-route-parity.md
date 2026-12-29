@@ -1,0 +1,3 @@
+- Ported Hub heartbeat execution-context validation (`brigade.t3_execution_context.v1`), non-ASCII/control `repr()` refusals, JSON `-0` vs `-0.0` numeric normalization, and Python 3.12 `datetime.fromisoformat` status timestamp parity into Rust.
+- Ported Hub claims non-ASCII target `repr()`, `-0` generation normalization, and read-only active Grok Bot lease display projection (`GET /claims`) into Rust.
+- Ported Hub messages `enqueued_at` Python 3.12 `datetime.fromisoformat` (plus UTC calendar overflow checks) and JSON `-0` vs `-0.0` normalization into Rust, and aligned cold audit `py_repr` with Python `str.isprintable()`.

@@ -96,6 +96,40 @@ fn repo_identity(s: &str) -> bool {
             })
         })
 }
+pub(super) fn py_repr(value: &str) -> String {
+    let q = if value.contains('\'') && !value.contains('"') {
+        '"'
+    } else {
+        '\''
+    };
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push(q);
+    for c in value.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '\t' => out.push_str("\\t"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            c if c == q => {
+                out.push('\\');
+                out.push(c);
+            }
+            c if brigade_hub::memory::text::is_printable(c) => out.push(c),
+            c => {
+                let cp = c as u32;
+                if cp <= 0xff {
+                    out.push_str(&format!("\\x{cp:02x}"));
+                } else if cp <= 0xffff {
+                    out.push_str(&format!("\\u{cp:04x}"));
+                } else {
+                    out.push_str(&format!("\\U{cp:08x}"));
+                }
+            }
+        }
+    }
+    out.push(q);
+    out
+}
 fn bearer(parts: &Parts) -> Option<String> {
     parts
         .headers
@@ -228,12 +262,15 @@ impl Heartbeat {
         if !parts.headers.contains_key("content-length") {
             return Some(Reply::error(400, "bad Content-Length or Transfer-Encoding").response());
         }
-        let raw = match parse_body(body) {
+        let mut raw = match parse_body(body) {
             Ok(raw) => raw,
             Err(e) => return Some(Reply::error(400, &e).response()),
         };
-        // Python owns the extended cloud/context validators and exotic JSON
-        // spellings. Keep those on the upstream, as S5/S7/S8 do.
+        if parts.uri.path() == "/events" && !events::normalize_raw_numbers(body, &mut raw) {
+            return None;
+        }
+        // Python owns the extended cloud validators and exotic JSON spellings
+        // that serde rejects. Keep those on the upstream, as S5/S7/S8 do.
         if if parts.uri.path() == "/events" {
             events::python_only(&raw)
         } else {

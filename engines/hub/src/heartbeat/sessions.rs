@@ -7,10 +7,6 @@ pub(super) fn python_only(raw: &Json) -> bool {
     raw.get("cloud_context").is_some()
         // Python's frozenset membership raises on unhashable actions.
         || raw.get("action").is_some_and(|v| v.is_array() || v.is_object())
-        || raw.as_object().is_some_and(|o| {
-            o.keys()
-                .any(|s| !s.is_ascii() || controls(s) || s.contains(['\'', '"', '\\']))
-        })
 }
 fn required(raw: &Json, field: &str, limit: usize) -> Result<String> {
     let Some(s) = raw
@@ -94,7 +90,10 @@ fn validate(raw: &Json, caller: Option<&str>) -> Result<Request> {
         if !(allowed.contains(&key.as_str())
             || action == "upsert" && REX_FIELDS.contains(&key.as_str()))
         {
-            return invalid(&format!("session request has unsupported field '{key}'"));
+            return invalid(&format!(
+                "session request has unsupported field {}",
+                py_repr(key)
+            ));
         }
     }
     let node = match caller {

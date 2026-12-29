@@ -831,5 +831,103 @@ pub fn list(tx: &dyn ReadTx, include_all: bool, now: f64) -> Result<Reply, Stop>
         }
         claims.push(payload_with(&row, Some(expired))?);
     }
+    claims.extend(grokbot_rows(tx, include_all, now)?);
     Ok((200, object(&[("claims", crate::wire::array(claims))])))
+}
+
+fn grokbot_parse_timestamp(value: &Value) -> Option<i64> {
+    let Value::Text(s) = value else {
+        return None;
+    };
+    if s.is_empty() {
+        return None;
+    }
+    let normalized = if s.contains('Z') {
+        std::borrow::Cow::Owned(s.replace('Z', "+00:00"))
+    } else {
+        std::borrow::Cow::Borrowed(s.as_str())
+    };
+    crate::worklore::parse_datetime_with_tz(&normalized).map(|(us, _)| us)
+}
+
+fn grokbot_display_text(value: &Value, maximum: usize, fallback: &str) -> String {
+    let Value::Text(s) = value else {
+        return fallback.to_string();
+    };
+    let trimmed = crate::wire::py_trim(s);
+    if trimmed.is_empty() || trimmed.chars().count() > maximum || crate::wire::controls(trimmed) {
+        return fallback.to_string();
+    }
+    trimmed.to_string()
+}
+
+fn grokbot_timestamp_text(value: &Value) -> &str {
+    match value {
+        Value::Text(s) if grokbot_parse_timestamp(value).is_some() => s.as_str(),
+        _ => "",
+    }
+}
+
+/// Port of `fleet_claim_display._grokbot_rows`: read-only projection of active
+/// Grok Bot leases without mutating their lifecycle state.
+fn grokbot_rows(tx: &dyn ReadTx, include_all: bool, now: f64) -> Result<Vec<String>, Stop> {
+    if tx
+        .query(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'grokbot_jobs'",
+            &[],
+        )?
+        .is_empty()
+    {
+        return Ok(Vec::new());
+    }
+    let rows = tx.query(
+        "SELECT job_id, role, repository, label, state, claimed_at, lease_expires_at, \
+         owner_node, claimant_node, claimant_worker \
+         FROM grokbot_jobs WHERE state IN ('claimed', 'running') \
+         ORDER BY repository, label, job_id",
+        &[],
+    )?;
+    let now_us = (now * 1_000_000.0).round() as i64;
+    let mut result = Vec::new();
+    for row in rows {
+        let job_id = grokbot_display_text(&row[0], 128, "unknown-job");
+        let role = grokbot_display_text(&row[1], 128, "");
+        let repository = grokbot_display_text(&row[2], 200, "unknown-repository");
+        let label = grokbot_display_text(&row[3], 160, &job_id);
+        let expires = grokbot_parse_timestamp(&row[6]);
+        let expired = expires.is_none_or(|e| e <= now_us);
+        if expired && !include_all {
+            continue;
+        }
+        let target_label = if label == job_id {
+            job_id.clone()
+        } else {
+            format!("{label} [{job_id}]")
+        };
+        let claimant_node = grokbot_display_text(&row[8], 128, "");
+        let owner_node = if !claimant_node.is_empty() {
+            claimant_node
+        } else {
+            grokbot_display_text(&row[7], 128, "")
+        };
+        let claimant_worker = grokbot_display_text(&row[9], 128, "");
+        let owner_conductor = if !claimant_worker.is_empty() {
+            claimant_worker
+        } else {
+            "grokbot".to_string()
+        };
+        let target = format!("{repository} \u{00b7} {target_label}");
+        result.push(object(&[
+            ("target", quote(&target)),
+            ("owner_node", quote(&owner_node)),
+            ("owner_conductor", quote(&owner_conductor)),
+            ("harness", quote("grokbot")),
+            ("role", quote(&role)),
+            ("job", quote(&job_id)),
+            ("acquired_at", quote(grokbot_timestamp_text(&row[5]))),
+            ("expires_at", quote(grokbot_timestamp_text(&row[6]))),
+            ("expired", expired.to_string()),
+        ]));
+    }
+    Ok(result)
 }
