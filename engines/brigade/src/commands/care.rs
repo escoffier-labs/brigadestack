@@ -533,6 +533,24 @@ fn cmd_install(args: &CareInstallArgs) -> CommandOutcome {
                 }
             }
         }
+        if let Some(rel) = entry.runbook_rel {
+            let mut cur = target.clone();
+            for comp in Path::new(rel).components() {
+                cur.push(comp);
+                if std::fs::symlink_metadata(&cur)
+                    .map(|m| m.file_type().is_symlink())
+                    .unwrap_or(false)
+                {
+                    return CommandOutcome::err(
+                        2,
+                        format!(
+                            "error: refusing to write care runbook through symlink: {}",
+                            cur.display()
+                        ),
+                    );
+                }
+            }
+        }
         actions.push((*entry, svc_path, svc_body, tmr_path, tmr_body, want_link));
     }
 
@@ -581,22 +599,6 @@ fn cmd_install(args: &CareInstallArgs) -> CommandOutcome {
     for (entry, svc_path, svc_body, tmr_path, tmr_body, want_link) in &actions {
         if !args.dry_run {
             if let Some(rel) = entry.runbook_rel {
-                let mut cur = target.clone();
-                for comp in Path::new(rel).components() {
-                    cur.push(comp);
-                    if std::fs::symlink_metadata(&cur)
-                        .map(|m| m.file_type().is_symlink())
-                        .unwrap_or(false)
-                    {
-                        return CommandOutcome::err(
-                            2,
-                            format!(
-                                "error: refusing to write care runbook through symlink: {}",
-                                cur.display()
-                            ),
-                        );
-                    }
-                }
                 let rb_path = target.join(rel);
                 if std::fs::symlink_metadata(&rb_path).is_err() {
                     if let Some(parent) = rb_path.parent() {
