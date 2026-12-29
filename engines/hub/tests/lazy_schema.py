@@ -38,6 +38,7 @@ LAZY_TABLES = (
     "fleet_node_project_snapshots",
     "fleet_t3_observations",
     "fleet_policy_migration",
+    "worker_memory_grants",
 )
 LAZY_TRIGGERS = tuple(
     f"fleet_policy_guard_{table}_{event.lower()}"
@@ -71,6 +72,13 @@ FAMILY_OBJECTS = {
     },
     "fleet_t3_observations": {("table", "fleet_t3_observations")},
     "fleet_policy_migration": {("table", "fleet_policy_migration"), *(("trigger", t) for t in LAZY_TRIGGERS)},
+    "worker_memory_grants": {
+        ("table", "worker_memory_grants"),
+        ("index", "worker_memory_grants_decision_attempt"),
+        ("index", "worker_memory_grants_node_state"),
+        ("index", "worker_memory_grants_run_node"),
+        ("index", "worker_memory_grants_sweep"),
+    },
 }
 
 

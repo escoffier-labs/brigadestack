@@ -14,6 +14,7 @@ from brigade import (
     fleet_hub,
     fleet_hub_schema_handoff as handoff,
     fleet_hub_upstream,
+    fleet_hub_worker_grants,
     fleet_mcp_inventory,
     fleet_model_inventory,
     fleet_node_projects,
@@ -80,6 +81,17 @@ FAMILIES = {
             "fleet_model_inventory_aliases",
         ),
         ("idx_fmi_obs_coverage",),
+        (),
+    ),
+    "worker_memory_grants": (
+        fleet_hub_worker_grants.ensure_schema,
+        ("worker_memory_grants",),
+        (
+            "worker_memory_grants_decision_attempt",
+            "worker_memory_grants_node_state",
+            "worker_memory_grants_run_node",
+            "worker_memory_grants_sweep",
+        ),
         (),
     ),
 }

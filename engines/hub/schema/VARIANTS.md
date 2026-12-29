@@ -101,7 +101,8 @@ Lazy families remain optional only by absence: work_edges, fleet_mcp_reports,
 fleet_model_inventory_{observations,projections,aliases},
 fleet_skill_{reports,review_drafts,review_events}, fleet_project_boards,
 fleet_node_projects, fleet_node_project_snapshots, fleet_t3_observations,
-fleet_policy_migration and the twelve fleet_policy_guard triggers.
+fleet_policy_migration and the twelve fleet_policy_guard triggers, and
+worker_memory_grants.
 Their indexes and complete structures remain mandatory when present. Fresh v51
 leaves them absent; `lazy-v51.json` records the exact Python `ensure_schema`
 statements and objects for each family, including the `memory_used` additive
