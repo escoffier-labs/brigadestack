@@ -627,7 +627,7 @@ fn run_plan(args: &WorkTaskPlanArgs) -> CommandOutcome {
     let meta_artifact = read_plan_artifact_summary(workspace.root(), &resolved_id, "meta");
     let decisions = match read_plan_decisions(workspace.root(), &resolved_id) {
         Ok(d) => d,
-        Err(msg) => return CommandOutcome::err(1, format!("error: {msg}")),
+        Err(msg) => return CommandOutcome::err(2, format!("error: {msg}")),
     };
     let unresolved_count = decisions
         .iter()
