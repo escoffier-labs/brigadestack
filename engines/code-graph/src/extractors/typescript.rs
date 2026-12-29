@@ -195,11 +195,10 @@ fn collect_astro_component_arg_calls(
     imports: &[Import],
     out: &mut Vec<CallTarget>,
 ) {
-    let Some(args_node) = node.child_by_field_name("arguments") else {
+    let Some(args) = call_argument_nodes(node) else {
         return;
     };
-    let mut cursor = args_node.walk();
-    for arg in args_node.named_children(&mut cursor) {
+    for arg in args {
         if arg.kind() == "identifier" {
             let name = node_text(arg, source);
             if !name.is_empty() && is_astro_imported_local(&name, imports) {
@@ -226,6 +225,28 @@ fn collect_astro_jsx_calls(
     }
 }
 
+fn call_argument_nodes<'t>(node: TsNode<'t>) -> Option<Vec<TsNode<'t>>> {
+    let args_node = node.child_by_field_name("arguments")?;
+    let mut cursor = args_node.walk();
+    Some(
+        args_node
+            .named_children(&mut cursor)
+            .filter(|arg| !arg.is_extra() && arg.kind() != "comment")
+            .collect(),
+    )
+}
+
+fn root_callee_identifier<'t>(mut node: TsNode<'t>) -> Option<TsNode<'t>> {
+    loop {
+        match node.kind() {
+            "identifier" => return Some(node),
+            "member_expression" => node = node.child_by_field_name("object")?,
+            "call_expression" => node = node.child_by_field_name("function")?,
+            _ => return None,
+        }
+    }
+}
+
 fn collect_test_callback_ref_calls(node: TsNode<'_>, source: &[u8], out: &mut Vec<CallTarget>) {
     let Some(func) = node.child_by_field_name("function") else {
         return;
@@ -248,31 +269,26 @@ fn collect_test_callback_ref_calls(node: TsNode<'_>, source: &[u8], out: &mut Ve
             }),
         _ => false,
     };
-    let is_test_or_suite = match func.kind() {
-        "identifier" => matches!(node_text(func, source).as_str(), "test" | "it" | "describe"),
-        "member_expression" => func
-            .child_by_field_name("object")
-            .filter(|obj| obj.kind() == "identifier")
-            .is_some_and(|obj| {
-                matches!(node_text(obj, source).as_str(), "test" | "it" | "describe")
-            }),
-        _ => false,
-    };
+    let is_test_or_suite = !is_hook
+        && root_callee_identifier(func).is_some_and(|root| {
+            matches!(node_text(root, source).as_str(), "test" | "it" | "describe")
+        });
     if !is_hook && !is_test_or_suite {
         return;
     }
-    let Some(args_node) = node.child_by_field_name("arguments") else {
+    let Some(args) = call_argument_nodes(node) else {
         return;
     };
-    let mut cursor = args_node.walk();
-    let args: Vec<TsNode<'_>> = args_node.named_children(&mut cursor).collect();
     let callback_arg = if is_hook {
         args.first().copied()
     } else {
-        // For test/it/describe, callback is arg[1] or arg[2] (after options object).
+        // For test/it/describe:
+        // - 2 args: (title, callback)
+        // - 3 args: (title, optionsObject, callback) or (title, callback, timeout)
         match args.len() {
             2 => Some(args[1]),
             3 if args[1].kind() == "object" => Some(args[2]),
+            3 => Some(args[1]),
             _ => None,
         }
     };
@@ -417,9 +433,7 @@ fn ts_test_registration_shape(node: TsNode<'_>, source: &[u8]) -> Option<(&'stat
         _ => return None,
     };
 
-    let args_node = node.child_by_field_name("arguments")?;
-    let mut cursor = args_node.walk();
-    let args: Vec<TsNode<'_>> = args_node.named_children(&mut cursor).collect();
+    let args = call_argument_nodes(node)?;
     let title = static_ts_string_literal(*args.first()?, source)?;
     if title.is_empty() {
         return None;
@@ -473,17 +487,35 @@ fn is_inline_callback(node: TsNode<'_>) -> bool {
 
 fn static_ts_string_literal(node: TsNode<'_>, source: &[u8]) -> Option<String> {
     match node.kind() {
-        "string" => string_literal_text(node, source),
-        "template_string" => {
+        "string" => {
             let mut cursor = node.walk();
-            if node
-                .named_children(&mut cursor)
-                .any(|child| child.kind() == "template_substitution")
-            {
-                return None;
+            let mut text = String::new();
+            for child in node.named_children(&mut cursor) {
+                if child.kind() != "string_fragment" {
+                    return None;
+                }
+                text.push_str(&node_text(child, source));
+            }
+            if !text.is_empty() {
+                return Some(text);
             }
             let raw = node_text(node, source);
-            Some(raw.trim_matches('`').to_string())
+            raw.strip_prefix('"')
+                .and_then(|s| s.strip_suffix('"'))
+                .or_else(|| raw.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
+                .map(str::to_string)
+        }
+        "template_string" => {
+            let mut cursor = node.walk();
+            for child in node.named_children(&mut cursor) {
+                if child.kind() != "string_fragment" {
+                    return None;
+                }
+            }
+            let raw = node_text(node, source);
+            raw.strip_prefix('`')
+                .and_then(|s| s.strip_suffix('`'))
+                .map(str::to_string)
         }
         _ => None,
     }
@@ -719,5 +751,77 @@ test("not a test file", () => {
 "#,
         );
         assert!(g.symbols.iter().all(|s| s.kind != "test"));
+    }
+
+    #[test]
+    fn ts_escaped_titles_fail_closed_and_comments_do_not_drop_args() {
+        let g = graph(
+            "tests/edge_cases.test.ts",
+            r#"
+import { work, setup, runShared } from "../src/helpers";
+
+test('doesn\'t throw', () => {
+  work();
+});
+
+describe("user\"s", () => {
+  test("inside escaped suite", () => {
+    work();
+  });
+});
+
+test(`escaped \`backtick\``, () => {
+  work();
+});
+
+test(`escaped \${interp}`, () => {
+  work();
+});
+
+test("with comment", /* note */ () => {
+  work();
+});
+
+beforeEach(/* reason */ setup);
+test("timeout ref", runShared, 5000);
+test.each([1, 2])("case %i", runShared);
+test.only.concurrent("chained ref", runShared);
+"#,
+        );
+        let tests: Vec<&str> = g
+            .symbols
+            .iter()
+            .filter(|s| s.kind == "test")
+            .map(|s| s.qualified_name.as_str())
+            .collect();
+        assert_eq!(
+            tests,
+            vec!["with comment"],
+            "escaped string/template titles must not emit truncated test symbols"
+        );
+
+        let module_sym = g
+            .symbols
+            .iter()
+            .find(|s| s.kind == "module" && s.name == "<module>")
+            .expect("module symbol for fail-closed calls");
+        let module_targets: Vec<&str> = g
+            .calls
+            .iter()
+            .filter(|c| c.source_id == module_sym.id)
+            .map(|c| c.target_name.as_str())
+            .collect();
+        assert!(
+            module_targets.contains(&"setup"),
+            "commented beforeEach(setup) must emit setup call: {module_targets:?}"
+        );
+        assert_eq!(
+            module_targets
+                .iter()
+                .filter(|&&name| name == "runShared")
+                .count(),
+            3,
+            "3-arg timeout, test.each, and chained modifier refs must all emit runShared: {module_targets:?}"
+        );
     }
 }

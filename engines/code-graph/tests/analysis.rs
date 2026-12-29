@@ -1100,3 +1100,85 @@ fn affected_ts_test_title_matching_helper_name_does_not_become_false_callee() {
     assert!(report.file_level_fallbacks.is_empty(), "{report:?}");
     assert!(report.gaps.is_empty(), "{report:?}");
 }
+
+#[test]
+fn affected_ts_escaped_titles_comments_and_non_inline_callback_variants_fail_closed() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::create_dir_all(root.join("tests")).unwrap();
+
+    std::fs::write(
+        root.join("src/shared.ts"),
+        "export function runShared(): void {}\n",
+    )
+    .unwrap();
+    // 1. Escaped title must fail closed rather than emitting truncated nodeid.
+    std::fs::write(
+        root.join("tests/escaped.test.ts"),
+        "import { runShared } from '../src/shared';\n\n\
+         test('doesn\\'t throw', () => {\n\
+           runShared();\n\
+         });\n",
+    )
+    .unwrap();
+    // 2. Comment before imported hook callback must not drop edge.
+    std::fs::write(
+        root.join("tests/comment_hook.test.ts"),
+        "import { runShared } from '../src/shared';\n\n\
+         beforeEach(/* reason */ runShared);\n\
+         test('a', () => {});\n",
+    )
+    .unwrap();
+    // 3. 3-arg timeout call with imported callback reference.
+    std::fs::write(
+        root.join("tests/timeout_ref.test.ts"),
+        "import { runShared } from '../src/shared';\n\n\
+         test('shared', runShared, 5000);\n",
+    )
+    .unwrap();
+    // 4. test.each with imported callback reference.
+    std::fs::write(
+        root.join("tests/each_ref.test.ts"),
+        "import { runShared } from '../src/shared';\n\n\
+         test.each([1, 2])('case %i', runShared);\n",
+    )
+    .unwrap();
+    // 5. Chained modifier with imported callback reference.
+    std::fs::write(
+        root.join("tests/chained_ref.test.ts"),
+        "import { runShared } from '../src/shared';\n\n\
+         test.only.concurrent('chained', runShared);\n",
+    )
+    .unwrap();
+
+    let conn = open_db(&root.join("graph.db")).unwrap();
+    init_schema(&conn).unwrap();
+    sync_repo(&conn, root).unwrap();
+
+    let report = affected(&conn, &["src/shared.ts".to_string()], 3).unwrap();
+    assert!(
+        report.static_edges.is_empty(),
+        "fail-closed TS variants must not emit partial or truncated static edges: {report:?}"
+    );
+    assert_eq!(
+        report.file_level_fallbacks,
+        vec![
+            "tests/chained_ref.test.ts".to_string(),
+            "tests/comment_hook.test.ts".to_string(),
+            "tests/each_ref.test.ts".to_string(),
+            "tests/escaped.test.ts".to_string(),
+            "tests/timeout_ref.test.ts".to_string(),
+        ],
+        "{report:?}"
+    );
+    for file in &report.file_level_fallbacks {
+        assert!(
+            report
+                .gaps
+                .iter()
+                .any(|g| g == &format!("exact_nodeids_unsupported:typescript:{file}")),
+            "missing fail-closed gap for {file}: {report:?}"
+        );
+    }
+}
