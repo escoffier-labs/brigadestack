@@ -468,7 +468,7 @@ fn run_ready(args: &ReadyArgs) -> CommandOutcome {
         payload.insert("partition_degraded".into(), Value::Bool(true));
         payload.insert(
             "partition_degraded_reason".into(),
-            Value::str("graphtrail symbol impact unavailable"),
+            Value::str("code-graph symbol impact unavailable"),
         );
         Some(waves)
     } else {
@@ -499,7 +499,7 @@ fn run_ready(args: &ReadyArgs) -> CommandOutcome {
     if let Some(waves) = waves_info {
         lines.push(format!("waves: {}", waves.len()));
         lines.push("partition_mode: file_overlap".to_string());
-        lines.push("partition_degraded: graphtrail symbol impact unavailable".to_string());
+        lines.push("partition_degraded: code-graph symbol impact unavailable".to_string());
         for (idx, (items, exclusive)) in waves.iter().enumerate() {
             let ex = if *exclusive { " exclusive" } else { "" };
             lines.push(format!("wave {idx}{ex}:"));
