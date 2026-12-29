@@ -395,15 +395,17 @@ fn classify_task(task: &JsonValue) -> &'static str {
     }
     let obs = task
         .get("observed_status")
+        .or_else(|| task.get("last_observed_status"))
+        .or_else(|| task.get("provider_status"))
+        .or_else(|| task.get("status"))
         .and_then(JsonValue::as_str)
         .unwrap_or("pending")
         .to_ascii_lowercase();
     match obs.as_str() {
         "ready" | "completed" | "succeeded" | "applied" | "finished" => "ready-to-land",
         "landed" | "merged" => "landed",
-        "failed" | "errored" | "error" | "cancelled" | "canceled" | "expired" => {
-            "needs-investigation"
-        }
+        "failed" | "errored" | "error" | "cancelled" | "canceled" | "expired" | "interrupted"
+        | "timed_out" | "timeout" => "needs-investigation",
         _ => "pending",
     }
 }
