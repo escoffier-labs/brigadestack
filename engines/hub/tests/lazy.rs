@@ -472,32 +472,20 @@ fn worker_memory_grants_schema_constraints_and_python_rollback_parity() {
             [],
         )
         .unwrap();
-        // Active state requires grant_digest, issued_ms, expires_ms.
-        assert!(
-            conn.execute(
-                "INSERT INTO worker_memory_grants (
-                    grant_id, state, run_id, seat, attempt_id, node_id,
-                    enrolled_at, node_generation, repo, policy_version,
-                    created_ms, deadline_ms
-                ) VALUES (
-                    'wmg-bad-active', 'active', 'run-3', 'builder', 'builder:1',
-                    'node-a', '2026-01-01T00:00:00+00:00', 'gen-1',
-                    'escoffier-labs/brigadestack', 1, 1000, 2000
-                )",
-                [],
-            )
-            .is_err()
-        );
-        // ended_ms must be > 0 (reject negative sign bit encoding).
-        assert!(
-            conn.execute(
-                "UPDATE worker_memory_grants
-                 SET state='revoked', ended_ms=-1, ended_reason='test', ended_by_class='admin'
-                 WHERE grant_id='wmg-1'",
-                [],
-            )
-            .is_err()
-        );
+        // Valid admitted grant with non-NULL decision_id.
+        conn.execute(
+            "INSERT INTO worker_memory_grants (
+                grant_id, state, decision_id, reservation_id, run_id, session_id,
+                seat, attempt_id, node_id, enrolled_at, node_generation, repo,
+                policy_version, created_ms, deadline_ms
+            ) VALUES (
+                'wmg-3', 'admitted', 'dec-1', 'res-1', 'run-3', NULL,
+                'builder', 'builder:1', 'node-a', '2026-01-01T00:00:00+00:00',
+                'gen-1', 'escoffier-labs/brigadestack', 1, 1000, 2000
+            )",
+            [],
+        )
+        .unwrap();
         // Valid transition from admitted -> active -> revoked.
         conn.execute(
             "UPDATE worker_memory_grants
@@ -513,10 +501,149 @@ fn worker_memory_grants_schema_constraints_and_python_rollback_parity() {
             [],
         )
         .unwrap();
+        // Negative assertions covering every CHECK and UNIQUE constraint boundary.
+        let invalid_statements = [
+            // Duplicate non-NULL (decision_id, attempt_id) rejected by partial unique index.
+            (
+                "duplicate non-NULL (decision_id, attempt_id)",
+                "INSERT INTO worker_memory_grants (
+                    grant_id, state, decision_id, run_id, seat, attempt_id, node_id,
+                    enrolled_at, node_generation, repo, policy_version, created_ms, deadline_ms
+                ) VALUES (
+                    'wmg-dup-dec', 'admitted', 'dec-1', 'run-99', 'builder', 'builder:1', 'node-b',
+                    '2026-01-01T00:00:00+00:00', 'gen-1', 'escoffier-labs/brigadestack', 1, 1000, 2000
+                )",
+            ),
+            // Duplicate (node_id, run_id, seat, attempt_id) rejected by UNIQUE constraint.
+            (
+                "duplicate (node_id, run_id, seat, attempt_id)",
+                "INSERT INTO worker_memory_grants (
+                    grant_id, state, run_id, seat, attempt_id, node_id,
+                    enrolled_at, node_generation, repo, policy_version, created_ms, deadline_ms
+                ) VALUES (
+                    'wmg-dup-tuple', 'admitted', 'run-2', 'builder', 'builder:1', 'node-a',
+                    '2026-01-01T00:00:00+00:00', 'gen-1', 'escoffier-labs/brigadestack', 1, 1000, 2000
+                )",
+            ),
+            // Duplicate grant_digest rejected by UNIQUE constraint.
+            (
+                "duplicate grant_digest",
+                "UPDATE worker_memory_grants
+                 SET state='active', grant_digest='deadbeef', issued_ms=1100, expires_ms=2000
+                 WHERE grant_id='wmg-2'",
+            ),
+            // Invalid state value.
+            (
+                "invalid state",
+                "INSERT INTO worker_memory_grants (
+                    grant_id, state, run_id, seat, attempt_id, node_id,
+                    enrolled_at, node_generation, repo, policy_version, created_ms, deadline_ms
+                ) VALUES (
+                    'wmg-bad-state', 'pending', 'run-10', 'builder', 'builder:1', 'node-a',
+                    '2026-01-01T00:00:00+00:00', 'gen-1', 'escoffier-labs/brigadestack', 1, 1000, 2000
+                )",
+            ),
+            // deadline_ms < created_ms.
+            (
+                "deadline_ms < created_ms",
+                "INSERT INTO worker_memory_grants (
+                    grant_id, state, run_id, seat, attempt_id, node_id,
+                    enrolled_at, node_generation, repo, policy_version, created_ms, deadline_ms
+                ) VALUES (
+                    'wmg-bad-deadline', 'admitted', 'run-11', 'builder', 'builder:1', 'node-a',
+                    '2026-01-01T00:00:00+00:00', 'gen-1', 'escoffier-labs/brigadestack', 1, 2000, 1999
+                )",
+            ),
+            // expires_ms > deadline_ms.
+            (
+                "expires_ms > deadline_ms",
+                "UPDATE worker_memory_grants
+                 SET state='active', grant_digest='cafebabe', issued_ms=1100, expires_ms=2001
+                 WHERE grant_id='wmg-2'",
+            ),
+            // Active state requires grant_digest, issued_ms, expires_ms.
+            (
+                "active missing issued fields",
+                "INSERT INTO worker_memory_grants (
+                    grant_id, state, run_id, seat, attempt_id, node_id,
+                    enrolled_at, node_generation, repo, policy_version, created_ms, deadline_ms
+                ) VALUES (
+                    'wmg-bad-active', 'active', 'run-12', 'builder', 'builder:1', 'node-a',
+                    '2026-01-01T00:00:00+00:00', 'gen-1', 'escoffier-labs/brigadestack', 1, 1000, 2000
+                )",
+            ),
+            // Admitted state rejects non-NULL issued/ended columns.
+            (
+                "admitted with issued_ms",
+                "INSERT INTO worker_memory_grants (
+                    grant_id, state, run_id, seat, attempt_id, node_id,
+                    enrolled_at, node_generation, repo, policy_version, created_ms, deadline_ms,
+                    issued_ms
+                ) VALUES (
+                    'wmg-bad-admitted-issued', 'admitted', 'run-13', 'builder', 'builder:1', 'node-a',
+                    '2026-01-01T00:00:00+00:00', 'gen-1', 'escoffier-labs/brigadestack', 1, 1000, 2000,
+                    1100
+                )",
+            ),
+            (
+                "admitted with ended_ms",
+                "INSERT INTO worker_memory_grants (
+                    grant_id, state, run_id, seat, attempt_id, node_id,
+                    enrolled_at, node_generation, repo, policy_version, created_ms, deadline_ms,
+                    ended_ms
+                ) VALUES (
+                    'wmg-bad-admitted-ended', 'admitted', 'run-14', 'builder', 'builder:1', 'node-a',
+                    '2026-01-01T00:00:00+00:00', 'gen-1', 'escoffier-labs/brigadestack', 1, 1000, 2000,
+                    1500
+                )",
+            ),
+            // ended_ms must be > 0 (reject negative sign bit encoding and 0).
+            (
+                "ended_ms = -1",
+                "UPDATE worker_memory_grants
+                 SET state='revoked', ended_ms=-1, ended_reason='test', ended_by_class='admin'
+                 WHERE grant_id='wmg-2'",
+            ),
+            (
+                "ended_ms = 0",
+                "UPDATE worker_memory_grants
+                 SET state='revoked', ended_ms=0, ended_reason='test', ended_by_class='admin'
+                 WHERE grant_id='wmg-2'",
+            ),
+            // Invalid ended_by_class.
+            (
+                "invalid ended_by_class",
+                "UPDATE worker_memory_grants
+                 SET state='revoked', ended_ms=1500, ended_reason='test', ended_by_class='worker'
+                 WHERE grant_id='wmg-2'",
+            ),
+            // Revoked/expired rejects partially populated (grant_digest, issued_ms, expires_ms).
+            (
+                "revoked with partial issued fields",
+                "UPDATE worker_memory_grants
+                 SET state='revoked', grant_digest='partial1', issued_ms=1100, expires_ms=NULL,
+                     ended_ms=1500, ended_reason='test', ended_by_class='admin'
+                 WHERE grant_id='wmg-2'",
+            ),
+            (
+                "expired with partial issued fields",
+                "UPDATE worker_memory_grants
+                 SET state='expired', grant_digest=NULL, issued_ms=1100, expires_ms=2000,
+                     ended_ms=2000, ended_reason='ttl_expired', ended_by_class='sweep'
+                 WHERE grant_id='wmg-2'",
+            ),
+        ];
+        for (label, sql) in invalid_statements {
+            assert!(
+                conn.execute(sql, []).is_err(),
+                "expected constraint failure for {label}"
+            );
+        }
         schema::check(&conn).unwrap();
         lazy::validate(&conn, "worker_memory_grants").unwrap();
     }
-    // Python rollback: fleet_hub.init_db opens the Rust-created database cleanly without DDL.
+    // Python rollback: fleet_hub.init_db opens the Rust-created database with zero writes/DDL
+    // and unchanged PRAGMA schema_version, and ensure_schema is idempotent on top of it.
     let status = Command::new("python3")
         .env(
             "PYTHONPATH",
@@ -524,12 +651,31 @@ fn worker_memory_grants_schema_constraints_and_python_rollback_parity() {
         )
         .args([
             "-c",
-            "import sys; from brigade import fleet_hub, fleet_hub_worker_grants; \
-             conn = fleet_hub.init_db(sys.argv[1]); \
-             fleet_hub_worker_grants.ensure_schema(conn); \
-             rows = conn.execute('SELECT grant_id, state FROM worker_memory_grants ORDER BY grant_id').fetchall(); \
-             assert rows == [('wmg-1', 'revoked'), ('wmg-2', 'admitted')], rows; \
-             conn.close()",
+            r#"import re, sqlite3, sys
+from brigade import fleet_hub, fleet_hub_worker_grants
+path = sys.argv[1]
+probe = sqlite3.connect(path)
+before_schema = probe.execute('PRAGMA schema_version').fetchone()[0]
+probe.close()
+statements = []
+real_connect = fleet_hub.sqlite3.connect
+def traced_connect(*a, **kw):
+    c = real_connect(*a, **kw)
+    c.set_trace_callback(statements.append)
+    return c
+fleet_hub.sqlite3.connect = traced_connect
+conn = fleet_hub.init_db(path)
+fleet_hub.sqlite3.connect = real_connect
+writes = [s for s in statements if re.match(r'\s*(CREATE|ALTER|DROP|BEGIN|INSERT|UPDATE|DELETE)\b', s, re.I)]
+assert writes == [], writes
+assert conn.execute('PRAGMA schema_version').fetchone()[0] == before_schema
+conn.set_trace_callback(None)
+fleet_hub_worker_grants.ensure_schema(conn)
+assert conn.execute('PRAGMA schema_version').fetchone()[0] == before_schema
+rows = conn.execute('SELECT grant_id, state FROM worker_memory_grants ORDER BY grant_id').fetchall()
+assert rows == [('wmg-1', 'revoked'), ('wmg-2', 'admitted'), ('wmg-3', 'admitted')], rows
+conn.close()
+"#,
         ])
         .arg(&path)
         .status()
