@@ -511,6 +511,61 @@ fn render_timer_unit(entry: &CareEntrySpec, on_calendar: &str) -> String {
     render_managed_block(&lines.join("\n"))
 }
 
+fn systemd_unescape_arg(token: &str) -> String {
+    let inner = if token.starts_with('"') && token.ends_with('"') && token.len() >= 2 {
+        let mut out = String::with_capacity(token.len());
+        let mut chars = token[1..token.len() - 1].chars();
+        while let Some(c) = chars.next() {
+            if c == '\\' {
+                if let Some(next) = chars.next() {
+                    out.push(next);
+                }
+            } else {
+                out.push(c);
+            }
+        }
+        out
+    } else {
+        token.to_string()
+    };
+    inner.replace("%%", "%").replace("$$", "$")
+}
+
+fn split_systemd_exec_args(exec_line: &str) -> Vec<String> {
+    let mut args = Vec::new();
+    let mut cur = String::new();
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for c in exec_line.chars() {
+        if escaped {
+            cur.push(c);
+            escaped = false;
+            continue;
+        }
+        if c == '\\' && in_quotes {
+            cur.push(c);
+            escaped = true;
+            continue;
+        }
+        if c == '"' {
+            in_quotes = !in_quotes;
+            cur.push(c);
+            continue;
+        }
+        if c.is_whitespace() && !in_quotes {
+            if !cur.is_empty() {
+                args.push(std::mem::take(&mut cur));
+            }
+        } else {
+            cur.push(c);
+        }
+    }
+    if !cur.is_empty() {
+        args.push(cur);
+    }
+    args
+}
+
 fn existing_reflect_opts(path: &Path) -> (bool, Option<String>) {
     let ManagedUnitState::Clean(body) = inspect_managed_unit(path) else {
         return (false, None);
@@ -518,14 +573,12 @@ fn existing_reflect_opts(path: &Path) -> (bool, Option<String>) {
     let Some(exec_line) = body.lines().find_map(|l| l.strip_prefix("ExecStart=")) else {
         return (false, None);
     };
-    let auto_apply = exec_line
-        .split_whitespace()
-        .any(|tok| tok == "--auto-apply");
+    let tokens = split_systemd_exec_args(exec_line);
+    let auto_apply = tokens.iter().any(|tok| tok == "--auto-apply");
     let mut scope = None;
-    let tokens: Vec<&str> = exec_line.split_whitespace().collect();
     for pair in tokens.windows(2) {
         if pair[0] == "--scope" {
-            scope = Some(pair[1].trim_matches('"').to_string());
+            scope = Some(systemd_unescape_arg(&pair[1]));
             break;
         }
     }
