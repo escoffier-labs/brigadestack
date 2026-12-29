@@ -12,6 +12,7 @@
 
 mod anchors;
 pub mod bm25;
+pub mod card_reads;
 pub mod cards;
 pub mod care;
 pub mod citations;

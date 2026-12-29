@@ -447,3 +447,111 @@ fn cli_vault_show_redacts_secret_after_multibyte_utf8_prefix() {
     assert!(body.contains(prefix), "UTF-8 prefix corrupted: {body}");
     assert!(body.contains(" end."), "suffix corrupted: {body}");
 }
+
+#[test]
+fn cli_vault_show_records_projected_card_reads_in_signed_ledger() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    let target = tmp.path().join("target");
+    let vault = tmp.path().join("vault");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&target).unwrap();
+    fs::create_dir_all(&vault).unwrap();
+
+    // Provision owner-only workspace signing key.
+    let key_path = target.join(".brigade/receipt-signing-key");
+    write_file(&key_path, &format!("{}\n", "c3d4".repeat(16)));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    let card_uuid = "card-22222222-3333-4444-8555-666666666666";
+    write_file(
+        &target.join("memory/cards/gamma.md"),
+        &format!(
+            "---\nid: {card_uuid}\ntitle: Gamma Runbook\ntags: [runbook]\n---\n\nCheck disk pressure.\n"
+        ),
+    );
+
+    // Project card into vault and add an ordinary note outside Brigade Memory/.
+    let proj = run_cli(
+        &home,
+        &[
+            "memory",
+            "project-vault",
+            "-t",
+            target.to_str().unwrap(),
+            "--vault",
+            vault.to_str().unwrap(),
+            "--json",
+        ],
+        None,
+    );
+    assert_eq!(proj.status.code(), Some(0));
+
+    write_file(
+        &vault.join("Notes/plain.md"),
+        "---\ntitle: Plain Note\n---\n\nJust a note.\n",
+    );
+    write_vault_toml(
+        &target,
+        &vault,
+        &[
+            ("memory", "Brigade Memory", false),
+            ("notes", "Notes", false),
+        ],
+    );
+
+    let idx = run_cli(
+        &home,
+        &["memory", "vault-index", "-t", target.to_str().unwrap()],
+        None,
+    );
+    assert_eq!(idx.status.code(), Some(0));
+
+    // Showing an ordinary note must not create card-reads.json.
+    let ordinary = run_cli(
+        &home,
+        &[
+            "memory",
+            "vault-show",
+            "Notes/plain.md",
+            "-t",
+            target.to_str().unwrap(),
+            "--json",
+        ],
+        None,
+    );
+    assert_eq!(ordinary.status.code(), Some(0));
+    let ledger_path = target.join(".brigade/memory/card-reads.json");
+    assert!(!ledger_path.exists());
+
+    // Showing the projected canonical card must create a signed card-reads.json.
+    let show = run_cli(
+        &home,
+        &[
+            "memory",
+            "vault-show",
+            card_uuid,
+            "-t",
+            target.to_str().unwrap(),
+            "--json",
+        ],
+        None,
+    );
+    assert_eq!(show.status.code(), Some(0));
+    assert!(ledger_path.is_file());
+    let doc: Value = serde_json::from_slice(&fs::read(&ledger_path).unwrap()).unwrap();
+    assert_eq!(doc["mac"].as_str().map(str::len), Some(64));
+    assert!(doc["last_read"].get("memory/cards/gamma.md").is_some());
+    assert!(doc["last_read"].get(card_uuid).is_some());
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&ledger_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+}
