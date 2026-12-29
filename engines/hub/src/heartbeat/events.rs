@@ -601,19 +601,19 @@ fn eq_ignore_ascii(bytes: &[u8], needle: &[u8]) -> bool {
 fn jwt_like(bytes: &[u8], start: usize) -> bool {
     let seg = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'-';
     let n1 = run_len(bytes, start, seg);
-    if n1 < 10 {
+    if n1 < 8 {
         return false;
     }
     let p1 = start + n1;
-    if bytes.get(p1) != Some(&b'.') || !bytes[p1 + 1..].starts_with(b"eyJ") {
+    if bytes.get(p1) != Some(&b'.') {
         return false;
     }
-    let n2 = run_len(bytes, p1 + 4, seg);
-    if n2 < 10 {
+    let n2 = run_len(bytes, p1 + 1, seg);
+    if n2 < 8 {
         return false;
     }
-    let p2 = p1 + 4 + n2;
-    bytes.get(p2) == Some(&b'.') && run_len(bytes, p2 + 1, seg) >= 10
+    let p2 = p1 + 1 + n2;
+    bytes.get(p2) == Some(&b'.') && run_len(bytes, p2 + 1, seg) >= 8
 }
 
 /// Port of `fleet_execution_context._SECRET`:

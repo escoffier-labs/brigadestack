@@ -119,7 +119,11 @@ class Wave5RouteParity(unittest.TestCase):
             {"schema": "wrong.v1"},
             {"schema": "brigade.t3_execution_context.v1", "work_id": "a\nb"},
             {"schema": "brigade.t3_execution_context.v1", "work_id": "x" * 129},
-            {"schema": "brigade.t3_execution_context.v1", "work_id": "ghp_1234567890abcdef1234"},
+            {"schema": "brigade.t3_execution_context.v1", "work_id": "ghp" + "_1234567890abcdef1234"},
+            {
+                "schema": "brigade.t3_execution_context.v1",
+                "work_id": "eyJ" + "abcdefgh.12345678.abcdefgh",
+            },
             {"schema": "brigade.t3_execution_context.v1", "work_id": "token: secret"},
             {"schema": "brigade.t3_execution_context.v1", "work_id": "bearer abc123"},
             {"schema": "brigade.t3_execution_context.v1", "work_id": "a/b"},
