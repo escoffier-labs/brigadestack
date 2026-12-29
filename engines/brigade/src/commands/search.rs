@@ -171,18 +171,34 @@ pub(crate) fn run_command_with_timeout(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
+    let stdout_buf = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+    let stderr_buf = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
     let stdout_handle = child.stdout.take().map(|mut pipe| {
+        let dst = std::sync::Arc::clone(&stdout_buf);
         std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            let _ = pipe.read_to_end(&mut buf);
-            buf
+            let mut chunk = [0u8; 4096];
+            while let Ok(n) = pipe.read(&mut chunk) {
+                if n == 0 {
+                    break;
+                }
+                if let Ok(mut guard) = dst.lock() {
+                    guard.extend_from_slice(&chunk[..n]);
+                }
+            }
         })
     });
     let stderr_handle = child.stderr.take().map(|mut pipe| {
+        let dst = std::sync::Arc::clone(&stderr_buf);
         std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            let _ = pipe.read_to_end(&mut buf);
-            buf
+            let mut chunk = [0u8; 4096];
+            while let Ok(n) = pipe.read(&mut chunk) {
+                if n == 0 {
+                    break;
+                }
+                if let Ok(mut guard) = dst.lock() {
+                    guard.extend_from_slice(&chunk[..n]);
+                }
+            }
         })
     });
     let deadline = Instant::now() + Duration::from_secs(timeout_secs);
@@ -201,17 +217,21 @@ pub(crate) fn run_command_with_timeout(
             }
         }
     };
-    let stdout = stdout_handle
-        .and_then(|h| h.join().ok())
-        .unwrap_or_default();
-    let stderr = stderr_handle
-        .and_then(|h| h.join().ok())
-        .unwrap_or_default();
-    let code = if timed_out {
-        124
-    } else {
-        status.and_then(|s| s.code()).unwrap_or(1)
-    };
+    if timed_out {
+        // Snapshot already-captured output without blocking on grandchildren holding pipes open.
+        let stdout = stdout_buf.lock().map(|g| g.clone()).unwrap_or_default();
+        let stderr = stderr_buf.lock().map(|g| g.clone()).unwrap_or_default();
+        return Ok((124, stdout, stderr));
+    }
+    if let Some(h) = stdout_handle {
+        let _ = h.join();
+    }
+    if let Some(h) = stderr_handle {
+        let _ = h.join();
+    }
+    let stdout = stdout_buf.lock().map(|g| g.clone()).unwrap_or_default();
+    let stderr = stderr_buf.lock().map(|g| g.clone()).unwrap_or_default();
+    let code = status.and_then(|s| s.code()).unwrap_or(1);
     Ok((code, stdout, stderr))
 }
 

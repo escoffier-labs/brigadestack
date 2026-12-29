@@ -1,6 +1,7 @@
 //! `brigade run ...` — cloud dispatch registry and signed run approvals.
 
 use std::ffi::OsString;
+#[cfg(not(unix))]
 use std::fs::OpenOptions;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -351,18 +352,44 @@ fn registry_path(target: &Path) -> PathBuf {
 }
 
 struct FileLockGuard {
+    #[cfg(unix)]
+    _file: std::fs::File,
+    #[cfg(not(unix))]
     path: PathBuf,
 }
 
+#[cfg(not(unix))]
 impl Drop for FileLockGuard {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.path);
     }
 }
 
+#[cfg(unix)]
 fn acquire_registry_lock(target: &Path) -> Result<FileLockGuard, String> {
-    // Use a dedicated write lock file removed on Drop so Python's persistent
-    // advisory `registry.lock` never blocks Rust registry writes.
+    let dir =
+        crate::hooks::unix_io::AnchoredDir::ensure_chain(target, &[".brigade", "cloud"], None)
+            .map_err(|err| format!("failed to open cloud registry dir: {err}"))?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match dir.lock_exclusive("registry.lock") {
+            Ok(file) => return Ok(FileLockGuard { _file: file }),
+            Err(err) if err.contains("busy") => {
+                if Instant::now() >= deadline {
+                    return Err(format!(
+                        "timed out waiting for cloud registry lock {}",
+                        cloud_root(target).join("registry.lock").display()
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(err) => return Err(format!("failed to acquire cloud registry lock: {err}")),
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn acquire_registry_lock(target: &Path) -> Result<FileLockGuard, String> {
     let lock_path = cloud_root(target).join("registry.write.lock");
     if let Some(parent) = lock_path.parent() {
         std::fs::create_dir_all(parent)
@@ -468,13 +495,23 @@ fn load_registry(target: &Path) -> Result<JsonValue, String> {
 
 fn save_registry(target: &Path, registry: &JsonValue) -> Result<PathBuf, String> {
     let path = registry_path(target);
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|err| format!("failed to create {}: {err}", parent.display()))?;
-    }
+    let parent = path
+        .parent()
+        .ok_or_else(|| format!("invalid registry path: {}", path.display()))?;
+    std::fs::create_dir_all(parent)
+        .map_err(|err| format!("failed to create {}: {err}", parent.display()))?;
     let rendered = format!("{}\n", json_pretty(registry));
-    std::fs::write(&path, rendered)
-        .map_err(|err| format!("failed to write {}: {err}", path.display()))?;
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp_path = parent.join(format!("registry.json.tmp.{}.{nanos}", std::process::id()));
+    std::fs::write(&tmp_path, rendered)
+        .map_err(|err| format!("failed to write {}: {err}", tmp_path.display()))?;
+    if let Err(err) = std::fs::rename(&tmp_path, &path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(format!("failed to replace {}: {err}", path.display()));
+    }
     Ok(path)
 }
 
@@ -598,11 +635,17 @@ fn cmd_cloud_status(args: &CloudStatusArgs) -> CommandOutcome {
     CommandOutcome::ok(lines.join("\n"))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn validate_provider_identity(
     provider: CloudProvider,
     task_id: Option<&str>,
     session_id: Option<&str>,
+    repo: Option<&str>,
+    commit: Option<&str>,
+    pr: Option<&str>,
     routine_id: Option<&str>,
+    issue: Option<&str>,
+    session_url: Option<&str>,
     observed_status: Option<&str>,
 ) -> Result<(), String> {
     if observed_status.is_some() && routine_id.is_none() {
@@ -610,18 +653,64 @@ fn validate_provider_identity(
     }
     match provider {
         CloudProvider::DevinCloud => {
+            if commit.is_some()
+                || pr.is_some()
+                || routine_id.is_some()
+                || issue.is_some()
+                || session_url.is_some()
+                || observed_status.is_some()
+            {
+                return Err(
+                    "Devin registration accepts --task-id, --session-id, --repo, and --branch only"
+                        .into(),
+                );
+            }
             if task_id.is_none() && session_id.is_none() {
                 return Err("devin-cloud requires --task-id or --session-id".into());
             }
+            if let (Some(tid), Some(sid)) = (task_id, session_id) {
+                let c_tid = canonical_devin_session_id(Some(tid), None, None);
+                let c_sid = canonical_devin_session_id(None, Some(sid), None);
+                if c_tid != c_sid {
+                    return Err(
+                        "--task-id and --session-id refer to different Devin sessions".into(),
+                    );
+                }
+            }
         }
         CloudProvider::ClaudeCloud => {
+            let has_explicit_ref = repo.is_some()
+                || commit.is_some()
+                || pr.is_some()
+                || routine_id.is_some()
+                || issue.is_some()
+                || session_url.is_some()
+                || observed_status.is_some();
+            if has_explicit_ref && repo.is_none() {
+                return Err(
+                    "Explicit Claude references require --provider claude-cloud and --repo".into(),
+                );
+            }
             if routine_id.is_some() && session_id.is_none() && task_id.is_none() {
                 return Err(
                     "claude-cloud with --routine-id requires --session-id or --task-id".into(),
                 );
             }
         }
-        CloudProvider::CursorCloud => {}
+        CloudProvider::CursorCloud => {
+            if repo.is_some()
+                || commit.is_some()
+                || pr.is_some()
+                || routine_id.is_some()
+                || issue.is_some()
+                || session_url.is_some()
+                || observed_status.is_some()
+            {
+                return Err(
+                    "Explicit Claude references require --provider claude-cloud and --repo".into(),
+                );
+            }
+        }
     }
     Ok(())
 }
@@ -706,7 +795,12 @@ fn cmd_cloud_register(args: &CloudRegisterArgs) -> CommandOutcome {
         args.provider,
         args.task_id.as_deref(),
         args.session_id.as_deref(),
+        args.repo.as_deref(),
+        args.commit.as_deref(),
+        args.pr.as_deref(),
         args.routine_id.as_deref(),
+        args.issue.as_deref(),
+        args.session_url.as_deref(),
         args.observed_status.as_deref(),
     ) {
         return CommandOutcome::err(2, format!("error: {err}"));
@@ -829,7 +923,12 @@ fn cmd_cloud_adopt(args: &CloudAdoptArgs) -> CommandOutcome {
         args.provider,
         args.task_id.as_deref(),
         args.session_id.as_deref(),
+        args.repo.as_deref(),
+        args.commit.as_deref(),
+        args.pr.as_deref(),
         args.routine_id.as_deref(),
+        args.issue.as_deref(),
+        args.session_url.as_deref(),
         args.observed_status.as_deref(),
     ) {
         return CommandOutcome::err(2, format!("error: {err}"));

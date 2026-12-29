@@ -977,8 +977,13 @@ fn cmd_install(args: &CareInstallArgs) -> CommandOutcome {
         "entries": written_rows,
         "systemctl_errors": systemctl_errors,
     });
+    let exit_code = if systemctl_errors.is_empty() { 0 } else { 1 };
     if args.json {
-        return CommandOutcome::ok(json_pretty(&payload));
+        return CommandOutcome {
+            exit_code,
+            stdout: Some(json_pretty(&payload)),
+            stderr: None,
+        };
     }
     let mut lines = vec![format!(
         "care install ({backend}): {status_str} ({} entry/entries)",
@@ -995,7 +1000,14 @@ fn cmd_install(args: &CareInstallArgs) -> CommandOutcome {
             .unwrap_or("");
         lines.push(format!("- {id}: {tmr}"));
     }
-    CommandOutcome::ok(lines.join("\n"))
+    for err in &systemctl_errors {
+        lines.push(format!("warning: {err}"));
+    }
+    CommandOutcome {
+        exit_code,
+        stdout: Some(lines.join("\n")),
+        stderr: None,
+    }
 }
 
 fn cmd_status(args: &CareStatusArgs) -> CommandOutcome {

@@ -986,4 +986,76 @@ fn run_cloud_devin_idempotency_and_compact_max_age() {
     assert!(compacted.status.success());
     let cmp: JsonValue = serde_json::from_slice(&compacted.stdout).unwrap();
     assert_eq!(cmp["dropped"], 1);
+
+    // Mismatched Devin --task-id and --session-id must be rejected.
+    let mismatch = brigade()
+        .args([
+            "run",
+            "cloud",
+            "register",
+            "--provider",
+            "devin-cloud",
+            "--task-id",
+            "devin-aaa",
+            "--session-id",
+            "devin-bbb",
+            "--label",
+            "bad",
+            "--target",
+        ])
+        .arg(tmp.path())
+        .output()
+        .unwrap();
+    assert_eq!(mismatch.status.code(), Some(2));
+
+    // Disallowed Claude-only flag on devin-cloud must be rejected.
+    let disallowed = brigade()
+        .args([
+            "run",
+            "cloud",
+            "register",
+            "--provider",
+            "devin-cloud",
+            "--task-id",
+            "devin-aaa",
+            "--commit",
+            "deadbeef",
+            "--label",
+            "bad",
+            "--target",
+        ])
+        .arg(tmp.path())
+        .output()
+        .unwrap();
+    assert_eq!(disallowed.status.code(), Some(2));
+
+    // Explicit Claude refs without --repo must be rejected.
+    let no_repo = brigade()
+        .args([
+            "run",
+            "cloud",
+            "adopt",
+            "--provider",
+            "claude-cloud",
+            "--session-id",
+            "sess-1",
+            "--routine-id",
+            "r-1",
+            "--target",
+        ])
+        .arg(tmp.path())
+        .output()
+        .unwrap();
+    assert_eq!(no_repo.status.code(), Some(2));
+
+    // Verify Unix advisory lock coordinates via .brigade/cloud/registry.lock (not leaked write.lock).
+    #[cfg(unix)]
+    {
+        assert!(tmp.path().join(".brigade/cloud/registry.lock").is_file());
+        assert!(
+            !tmp.path()
+                .join(".brigade/cloud/registry.write.lock")
+                .exists()
+        );
+    }
 }
