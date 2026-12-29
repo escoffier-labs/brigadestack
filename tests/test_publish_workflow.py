@@ -263,6 +263,10 @@ def test_cli_native_build_covers_every_platform():
         "windows-amd64",
     ]
     assert "name: rust-cli-${{ matrix.platform }}" in section
+    assert '"$GITHUB_WORKSPACE/release-assets/brigade-${{ matrix.platform }}" --version' in section
+    assert '"$GITHUB_WORKSPACE/release-assets/brigade-hook-${{ matrix.platform }}" --help' in section
+    assert '& "$env:GITHUB_WORKSPACE/release-assets/brigade-${{ matrix.platform }}.exe" --version' in section
+    assert '& "$env:GITHUB_WORKSPACE/release-assets/brigade-hook-${{ matrix.platform }}.exe" --help' in section
 
 
 def test_publish_acceptance_covers_native_arm64_and_rosetta_without_self_hosted_runner():

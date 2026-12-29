@@ -196,9 +196,10 @@ def inspect_components(
 
 
 def _reported_ids(ids: tuple[str, ...], installed_state: component_state.InstalledState | None) -> tuple[str, ...]:
-    """Every listed component, except an optional one this host never installed."""
+    """Every listed managed component, except an optional or standalone one this host never installed."""
     installed = installed_state.components if installed_state else {}
-    return tuple(cid for cid in ids if cid not in component_manifest.OPT_IN_COMPONENT_IDS or cid in installed)
+    non_default = component_manifest.OPT_IN_COMPONENT_IDS | component_manifest.STANDALONE_COMPONENT_IDS
+    return tuple(cid for cid in ids if cid not in non_default or cid in installed)
 
 
 def _environment_blocked_report(
@@ -279,8 +280,11 @@ def _installed_state_matches_manifest(
         installed_key = component_manifest.wire_id(installed_state.components, component_id)
         installed = installed_state.components.get(installed_key) if installed_key is not None else None
         if installed is None:
-            if component_id in component_manifest.OPT_IN_COMPONENT_IDS:
-                # An optional component this host never installed.
+            if (
+                component_id in component_manifest.OPT_IN_COMPONENT_IDS
+                or component_id in component_manifest.STANDALONE_COMPONENT_IDS
+            ):
+                # An optional or standalone component this host never installed.
                 continue
             return False
         component = manifest.components[component_id]

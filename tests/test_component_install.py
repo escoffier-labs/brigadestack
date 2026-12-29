@@ -3149,9 +3149,9 @@ def test_family_upgrade_and_offline_rollback_preserve_actual_identities(tmp_path
     roots = resolve_roots(env=env)
 
     def installed_ids(payload):
-        # A plain setup skips optional components such as brigade-hub.
-        return {component_manifest.family_id(cid) for cid in payload["components"]} - set(
-            component_manifest.OPT_IN_COMPONENT_IDS
+        # A plain setup skips optional and standalone components such as brigade-hub, brigade, and brigade-hook.
+        return {component_manifest.family_id(cid) for cid in payload["components"]} - (
+            set(component_manifest.OPT_IN_COMPONENT_IDS) | set(component_manifest.STANDALONE_COMPONENT_IDS)
         )
 
     fixture_paths = {

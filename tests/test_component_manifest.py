@@ -624,7 +624,7 @@ def test_manifest_ignores_unknown_components_with_deterministic_diagnostic(tmp_p
     assert "future-tool" not in manifest.components
     assert manifest.unknown_component_diagnostics == (
         "component manifest lists unknown component 'future-tool'; known components: "
-        "agent-notify, brigade-code-graph, brigade-code-graph-mcp, brigade-evidence, brigade-evidence-gitlog, brigade-verify, sessionfind, brigade-hub",
+        "agent-notify, brigade-code-graph, brigade-code-graph-mcp, brigade-evidence, brigade-evidence-gitlog, brigade-verify, sessionfind, brigade-hub, brigade, brigade-hook",
     )
 
 
@@ -640,7 +640,7 @@ def test_manifest_ignores_unknown_components_regardless_of_value_shape(tmp_path,
     assert "future-tool" not in manifest.components
     assert manifest.unknown_component_diagnostics == (
         "component manifest lists unknown component 'future-tool'; known components: "
-        "agent-notify, brigade-code-graph, brigade-code-graph-mcp, brigade-evidence, brigade-evidence-gitlog, brigade-verify, sessionfind, brigade-hub",
+        "agent-notify, brigade-code-graph, brigade-code-graph-mcp, brigade-evidence, brigade-evidence-gitlog, brigade-verify, sessionfind, brigade-hub, brigade, brigade-hook",
     )
 
 
@@ -1060,7 +1060,7 @@ def test_compatible_stable_manifest_rejects_unknown_extras(tmp_path):
     with pytest.raises(
         ValueError,
         match="component manifest lists unknown component 'future-tool'; known components: "
-        "agent-notify, brigade-code-graph, brigade-code-graph-mcp, brigade-evidence, brigade-evidence-gitlog, brigade-verify, sessionfind, brigade-hub",
+        "agent-notify, brigade-code-graph, brigade-code-graph-mcp, brigade-evidence, brigade-evidence-gitlog, brigade-verify, sessionfind, brigade-hub, brigade, brigade-hook",
     ):
         component_manifest.load(path, allow_compatible_stable_manifest=True)
 
@@ -1146,3 +1146,48 @@ def test_canonical_family_retains_strict_release_validation(tmp_path, fault):
         raw["components"].pop("brigade-evidence")
     with pytest.raises((ValueError, update_cmd.UpdateError)):
         validate()
+
+
+def test_standalone_cli_and_hook_load_in_strict_and_compatible_modes_without_setup_or_opt_in(tmp_path):
+    from tests.component_install_helpers import write_release_manifest
+
+    path = tmp_path / "release.json"
+    raw = json.loads(write_release_manifest(path, brigade_version="1.2.3", target_commit="a" * 40))
+    base = "https://github.com/escoffier-labs/brigadestack/releases/download/v1.2.3/"
+    for component_id in ("brigade", "brigade-hook"):
+        raw["components"][component_id] = {
+            "component_revision": "a" * 40,
+            "source": {"repository": "escoffier-labs/brigadestack", "release_tag": "v1.2.3"},
+            "executable": component_id,
+            "assets": {
+                platform: {
+                    "asset_name": f"{component_id}-{platform}" + (".exe" if platform == "windows-amd64" else ""),
+                    "byte_size": 123,
+                    "sha256": "b" * 64,
+                    "download_url": base
+                    + f"{component_id}-{platform}"
+                    + (".exe" if platform == "windows-amd64" else ""),
+                }
+                for platform in component_manifest.SUPPORTED_PLATFORMS
+            },
+        }
+    path.write_text(json.dumps(raw))
+
+    for compatible in (False, True):
+        manifest = component_manifest.load(path, allow_compatible_stable_manifest=compatible)
+        assert manifest.unknown_component_diagnostics == ()
+        assert "brigade" in manifest.components
+        assert "brigade-hook" in manifest.components
+        assert component_manifest.resolve_asset(manifest, "brigade", "linux-amd64").asset_name == "brigade-linux-amd64"
+        assert (
+            component_manifest.resolve_asset(manifest, "brigade-hook", "windows-amd64").asset_name
+            == "brigade-hook-windows-amd64.exe"
+        )
+        assert "brigade" not in component_manifest.published_component_ids(manifest)
+        assert "brigade-hook" not in component_manifest.published_component_ids(manifest)
+
+    assert "brigade" not in component_manifest.DEFAULT_COMPONENT_IDS
+    assert "brigade-hook" not in component_manifest.DEFAULT_COMPONENT_IDS
+    assert "brigade" not in component_manifest.OPT_IN_COMPONENT_IDS
+    assert "brigade-hook" not in component_manifest.OPT_IN_COMPONENT_IDS
+    assert component_manifest.STANDALONE_COMPONENT_IDS == frozenset({"brigade", "brigade-hook"})

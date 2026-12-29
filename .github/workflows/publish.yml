@@ -302,6 +302,12 @@ jobs:
           mkdir -p "$GITHUB_WORKSPACE/release-assets"
           cp target/release/brigade "$GITHUB_WORKSPACE/release-assets/brigade-${{ matrix.platform }}"
           cp target/release/brigade-hook "$GITHUB_WORKSPACE/release-assets/brigade-hook-${{ matrix.platform }}"
+      - name: Smoke staged brigade CLI and hook binaries
+        if: runner.os != 'Windows'
+        run: |
+          "$GITHUB_WORKSPACE/release-assets/brigade-${{ matrix.platform }}" --version
+          "$GITHUB_WORKSPACE/release-assets/brigade-${{ matrix.platform }}" --help >/dev/null
+          "$GITHUB_WORKSPACE/release-assets/brigade-hook-${{ matrix.platform }}" --help >/dev/null
       - name: Build exact native brigade CLI and hook binaries
         if: runner.os == 'Windows'
         shell: pwsh
@@ -313,6 +319,16 @@ jobs:
           New-Item -ItemType Directory -Force -Path "$env:GITHUB_WORKSPACE/release-assets" | Out-Null
           Copy-Item target/release/brigade.exe "$env:GITHUB_WORKSPACE/release-assets/brigade-${{ matrix.platform }}.exe"
           Copy-Item target/release/brigade-hook.exe "$env:GITHUB_WORKSPACE/release-assets/brigade-hook-${{ matrix.platform }}.exe"
+      - name: Smoke staged brigade CLI and hook binaries
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          & "$env:GITHUB_WORKSPACE/release-assets/brigade-${{ matrix.platform }}.exe" --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & "$env:GITHUB_WORKSPACE/release-assets/brigade-${{ matrix.platform }}.exe" --help | Out-Null
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & "$env:GITHUB_WORKSPACE/release-assets/brigade-hook-${{ matrix.platform }}.exe" --help | Out-Null
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: rust-cli-${{ matrix.platform }}

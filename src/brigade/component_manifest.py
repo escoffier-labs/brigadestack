@@ -30,6 +30,8 @@ KNOWN_COMPONENT_IDS: tuple[str, ...] = (
     "brigade-verify",
     "sessionfind",
     "brigade-hub",
+    "brigade",
+    "brigade-hook",
 )
 # Components a release publishes for fewer platforms than SUPPORTED_PLATFORMS.
 # brigade-hub supervises its Python upstream with Linux process controls
@@ -39,8 +41,13 @@ COMPONENT_PLATFORMS: dict[str, tuple[str, ...]] = {"brigade-hub": ("linux-amd64"
 # when an earlier setup installed them. Hub hosts opt in; other hosts never
 # download the hub.
 OPT_IN_COMPONENT_IDS: frozenset[str] = frozenset({"brigade-hub"})
+# Standalone binaries published in the release manifest for direct download,
+# never installed by `brigade setup` or listed in `--component` choices.
+STANDALONE_COMPONENT_IDS: frozenset[str] = frozenset({"brigade", "brigade-hook"})
 # What a plain `brigade setup` installs, in KNOWN_COMPONENT_IDS order.
-DEFAULT_COMPONENT_IDS: tuple[str, ...] = tuple(cid for cid in KNOWN_COMPONENT_IDS if cid not in OPT_IN_COMPONENT_IDS)
+DEFAULT_COMPONENT_IDS: tuple[str, ...] = tuple(
+    cid for cid in KNOWN_COMPONENT_IDS if cid not in OPT_IN_COMPONENT_IDS and cid not in STANDALONE_COMPONENT_IDS
+)
 # Historical manifest and installed-state wire IDs, also used for upgrade cleanup.
 COMPONENT_FAMILIES = {
     "graphtrail": "brigade-code-graph",
@@ -282,14 +289,17 @@ def component_platforms(name: str) -> tuple[str, ...]:
 
 
 def published_component_ids(manifest: ComponentManifest) -> tuple[str, ...]:
-    """Return the known components that have pinned native assets in ``manifest``.
+    """Return the managed known components that have pinned native assets in ``manifest``.
 
     Order follows :data:`KNOWN_COMPONENT_IDS`; unpublished components (empty
-    asset matrix) are excluded so setup, smoke, and rollback exact-set logic
-    operate only on components a release actually ships.
+    asset matrix) and standalone release binaries (:data:`STANDALONE_COMPONENT_IDS`)
+    are excluded so setup, smoke, and rollback exact-set logic operate only on
+    managed components a release actually ships.
     """
     return tuple(
-        component_id for component_id in manifest_component_ids(manifest) if manifest.components[component_id].assets
+        component_id
+        for component_id in manifest_component_ids(manifest)
+        if component_id not in STANDALONE_COMPONENT_IDS and manifest.components[component_id].assets
     )
 
 
