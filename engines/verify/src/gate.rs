@@ -204,10 +204,11 @@ pub struct GateChangedLinesConfig {
     /// Optional head revision label recorded in `changed_lines.diff.head`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub head: Option<String>,
-    /// When true, `ChangedLinesStatus::BelowThreshold` fails the gate
-    /// verdict (`VerdictKind::Fail`) and sets `changed_lines.mode` to
-    /// `"gate"`. When false (default), the report is attached in `"shadow"`
-    /// mode without altering the gate verdict.
+    /// When true, sets `changed_lines.mode` to `"gate"` and fails the gate
+    /// verdict (`VerdictKind::Fail`) when `status` is
+    /// `ChangedLinesStatus::BelowThreshold` (`no_changed_lines` and
+    /// `all_waived` do not fail). When false (default), the report is
+    /// attached in `"shadow"` mode without altering the gate verdict.
     #[serde(default)]
     pub enforce: bool,
 }

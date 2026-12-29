@@ -1,9 +1,10 @@
 //! Changed-line coverage signal (RFC 3.6 item 1, Phase 3B).
 //!
-//! Shadow/opt-in only: this module turns a `git diff --unified=0` between a
-//! resolved base and head plus the RFC 3.3 `covered` ranges into a
-//! deterministic report. It enforces nothing; the Python gate and CI keep
-//! deciding.
+//! This module turns a `git diff --unified=0` between a resolved base and
+//! head plus RFC 3.3 `covered` ranges into a deterministic report. By itself
+//! it is data-only (`mode: "shadow"`); `brigade-verify gate run` attaches the
+//! report and optionally enforces `below_threshold` when
+//! `--enforce-changed-lines` is passed.
 //!
 //! Pipeline:
 //!

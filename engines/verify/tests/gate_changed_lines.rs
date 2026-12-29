@@ -534,10 +534,9 @@ fn uncovered_changed_lines_shadow_vs_enforced_and_waivers() {
         "--enforce-changed-lines".into(),
     ]);
     assert_eq!(all_waived_out.status.code(), Some(0));
-    assert_eq!(
-        json(&all_waived_out)["changed_lines"]["status"],
-        "all_waived"
-    );
+    let all_waived_report = json(&all_waived_out);
+    assert_eq!(all_waived_report["changed_lines"]["mode"], "gate");
+    assert_eq!(all_waived_report["changed_lines"]["status"], "all_waived");
 
     let empty_out = run(&[
         "gate".into(),
@@ -553,10 +552,9 @@ fn uncovered_changed_lines_shadow_vs_enforced_and_waivers() {
         "--enforce-changed-lines".into(),
     ]);
     assert_eq!(empty_out.status.code(), Some(0));
-    assert_eq!(
-        json(&empty_out)["changed_lines"]["status"],
-        "no_changed_lines"
-    );
+    let empty_report = json(&empty_out);
+    assert_eq!(empty_report["changed_lines"]["mode"], "gate");
+    assert_eq!(empty_report["changed_lines"]["status"], "no_changed_lines");
 }
 
 #[test]

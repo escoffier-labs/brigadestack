@@ -82,8 +82,8 @@ preserve shadow/opt-in semantics and backward compatibility):
   commands. All changed-line inputs are validated fail-closed before executing
   any command. By default (`--enforce-changed-lines` unset), the report is
   attached in `shadow` mode without altering the gate verdict; with
-  `--enforce-changed-lines`, `below_threshold` sets `changed_lines.mode` to
-  `gate` and fails the gate verdict (`fail`, exit 4) with a
+  `--enforce-changed-lines`, `changed_lines.mode` is set to `gate` and
+  `below_threshold` fails the gate verdict (`fail`, exit 4) with a
   `changed_lines_below_threshold` reason (`no_changed_lines` and `all_waived`
   do not fail). When `--changed-lines-diff` is omitted, `changed_lines` is
   omitted from `GateReport` JSON and existing gate behavior is unchanged.
@@ -718,9 +718,11 @@ remain unchanged for now.
 - **Opt-in CLI (`brigade-verify changed-lines`)**: `--diff PATH` (`-` for
   stdin), repeatable `--events PATH`, optional `--policy PATH`,
   `--threshold-bps N`, and `--base`/`--head` labels. All inputs are
-  validated before anything is printed. No existing command, the Python
-  gate, `verify/required-check.json`, selectors, or workflows change, and
-  nothing reads the status as a gate.
+  validated before anything is printed. The standalone `changed-lines`
+  subcommand is data-only and does not change the Python gate,
+  `verify/required-check.json`, selectors, or workflows; optional gate
+  attachment and enforcement live under `brigade-verify gate run` via
+  `--changed-lines-diff` and `--enforce-changed-lines`.
 - **Limitations**: the diff must already be computed between a resolved
   base and head (the engine does not run git). Line attribution is only as
   good as the tracer's `covered` ranges, which the Python plugin emits for
