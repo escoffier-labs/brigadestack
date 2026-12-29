@@ -1,0 +1,1 @@
+- Add additive lazy v51 `worker_memory_grants` Hub schema family (`lazy-v51.json`, `required.json`, `variant-inventory.json`), Python `fleet_hub_worker_grants.ensure_schema` parity and managed schema handoff registration, and Rust/Python lockstep and rollback coverage (H4 PR1).

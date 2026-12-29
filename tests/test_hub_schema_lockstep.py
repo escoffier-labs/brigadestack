@@ -150,7 +150,12 @@ def test_lazy_contract_matches_python_and_covers_every_optional_family() -> None
     required = json.loads(lockstep["REQUIRED"].read_text(encoding="utf-8"))
     lockstep["check_lazy_contract"](required)
     recorded = json.loads(lockstep["LAZY_CONTRACT"].read_text(encoding="utf-8"))
-    assert {"work_edges", "fleet_model_inventory", "fleet_policy_migration"} <= set(recorded["families"])
+    assert {
+        "work_edges",
+        "fleet_model_inventory",
+        "fleet_policy_migration",
+        "worker_memory_grants",
+    } <= set(recorded["families"])
     spec = recorded["families"]["fleet_policy_migration"]
     assert sum(1 for obj in spec["objects"] if obj["kind"] == "trigger") == 12
     assert recorded["families"]["fleet_t3_observations"]["column_upgrades"][0]["column"] == "memory_used"
@@ -219,6 +224,7 @@ def test_lazy_contract_schema_survives_python_rollback(tmp_path: Path, monkeypat
         "fleet_node_projects",
         "fleet_t3_observations",
         "fleet_policy_migration",
+        "worker_memory_grants",
     ):
         assert name in after["tables"], name
     assert "fleet_policy_guard_model_policy_insert" in after["triggers"]

@@ -33,6 +33,7 @@ KNOWN_FAMILIES = frozenset(
         "fleet_skills_review",
         "fleet_t3_observations",
         "work_edges",
+        "worker_memory_grants",
     }
 )
 

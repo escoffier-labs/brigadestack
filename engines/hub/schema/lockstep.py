@@ -45,6 +45,7 @@ LAZY_FAMILIES = {
     "fleet_node_projects": "brigade.fleet_node_projects",
     "fleet_t3_observations": "brigade.fleet_t3_health",
     "fleet_policy_migration": "brigade.fleet_policy_migration",
+    "worker_memory_grants": "brigade.fleet_hub_worker_grants",
 }
 LAZY_COLUMN_UPGRADES = {
     "fleet_t3_observations": ("fleet_t3_observations", "memory_used"),

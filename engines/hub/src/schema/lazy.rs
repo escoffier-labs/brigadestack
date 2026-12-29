@@ -464,6 +464,7 @@ mod tests {
                 "fleet_skills_review",
                 "fleet_t3_observations",
                 "work_edges",
+                "worker_memory_grants",
             ]
         );
         for family in family_names() {

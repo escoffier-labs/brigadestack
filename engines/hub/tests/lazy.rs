@@ -42,6 +42,7 @@ fn python_ensure(path: &Path, family: &str) {
         "fleet_node_projects" => "fleet_node_projects",
         "fleet_t3_observations" => "fleet_t3_health",
         "fleet_policy_migration" => "fleet_policy_migration",
+        "worker_memory_grants" => "fleet_hub_worker_grants",
         other => panic!("unknown family in test mapping: {other}"),
     };
     let status = Command::new("python3")
@@ -133,6 +134,7 @@ fn lazy_families_stay_absent_until_first_use() {
         ("table", "fleet_t3_observations"),
         ("table", "fleet_policy_migration"),
         ("trigger", "fleet_policy_guard_model_policy_insert"),
+        ("table", "worker_memory_grants"),
     ] {
         assert!(!object_exists(&path, kind, name), "{name}");
     }
@@ -148,6 +150,7 @@ fn lazy_families_stay_absent_until_first_use() {
         ("table", "fleet_t3_observations"),
         ("table", "fleet_policy_migration"),
         ("trigger", "fleet_policy_guard_model_policy_insert"),
+        ("table", "worker_memory_grants"),
     ] {
         assert!(!object_exists(&path, kind, name), "unexpected {name}");
     }
@@ -417,6 +420,121 @@ fn lazy_ensure_audit_records_writes_locks_and_route() {
     assert!(!object_exists(&db, "table", "work_edges"));
     let routed_conn = Connection::open(&route).unwrap();
     schema::check(&routed_conn).unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn worker_memory_grants_schema_constraints_and_python_rollback_parity() {
+    let dir = temp_dir("worker-grants");
+    let path = dir.join("hub.db");
+    fresh(&path);
+    assert!(!object_exists(&path, "table", "worker_memory_grants"));
+    assert_eq!(
+        lazy::ensure_path(&path, "worker_memory_grants").unwrap(),
+        LazyEnsured::Created
+    );
+    assert!(object_exists(&path, "table", "worker_memory_grants"));
+    for index in [
+        "worker_memory_grants_decision_attempt",
+        "worker_memory_grants_node_state",
+        "worker_memory_grants_run_node",
+        "worker_memory_grants_sweep",
+    ] {
+        assert!(object_exists(&path, "index", index), "{index}");
+    }
+    {
+        let conn = Connection::open(&path).unwrap();
+        // Valid admitted grant with NULL decision_id.
+        conn.execute(
+            "INSERT INTO worker_memory_grants (
+                grant_id, state, decision_id, reservation_id, run_id, session_id,
+                seat, attempt_id, node_id, enrolled_at, node_generation, repo,
+                policy_version, created_ms, deadline_ms
+            ) VALUES (
+                'wmg-1', 'admitted', NULL, NULL, 'run-1', NULL,
+                'builder', 'builder:1', 'node-a', '2026-01-01T00:00:00+00:00',
+                'gen-1', 'escoffier-labs/brigadestack', 1, 1000, 2000
+            )",
+            [],
+        )
+        .unwrap();
+        // Multiple NULL decision_id rows with same attempt_id are allowed by partial unique index.
+        conn.execute(
+            "INSERT INTO worker_memory_grants (
+                grant_id, state, decision_id, reservation_id, run_id, session_id,
+                seat, attempt_id, node_id, enrolled_at, node_generation, repo,
+                policy_version, created_ms, deadline_ms
+            ) VALUES (
+                'wmg-2', 'admitted', NULL, NULL, 'run-2', NULL,
+                'builder', 'builder:1', 'node-a', '2026-01-01T00:00:00+00:00',
+                'gen-1', 'escoffier-labs/brigadestack', 1, 1000, 2000
+            )",
+            [],
+        )
+        .unwrap();
+        // Active state requires grant_digest, issued_ms, expires_ms.
+        assert!(
+            conn.execute(
+                "INSERT INTO worker_memory_grants (
+                    grant_id, state, run_id, seat, attempt_id, node_id,
+                    enrolled_at, node_generation, repo, policy_version,
+                    created_ms, deadline_ms
+                ) VALUES (
+                    'wmg-bad-active', 'active', 'run-3', 'builder', 'builder:1',
+                    'node-a', '2026-01-01T00:00:00+00:00', 'gen-1',
+                    'escoffier-labs/brigadestack', 1, 1000, 2000
+                )",
+                [],
+            )
+            .is_err()
+        );
+        // ended_ms must be > 0 (reject negative sign bit encoding).
+        assert!(
+            conn.execute(
+                "UPDATE worker_memory_grants
+                 SET state='revoked', ended_ms=-1, ended_reason='test', ended_by_class='admin'
+                 WHERE grant_id='wmg-1'",
+                [],
+            )
+            .is_err()
+        );
+        // Valid transition from admitted -> active -> revoked.
+        conn.execute(
+            "UPDATE worker_memory_grants
+             SET state='active', grant_digest='deadbeef', issued_ms=1100, expires_ms=2000
+             WHERE grant_id='wmg-1'",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE worker_memory_grants
+             SET state='revoked', ended_ms=1500, ended_reason='attempt_completed', ended_by_class='node'
+             WHERE grant_id='wmg-1'",
+            [],
+        )
+        .unwrap();
+        schema::check(&conn).unwrap();
+        lazy::validate(&conn, "worker_memory_grants").unwrap();
+    }
+    // Python rollback: fleet_hub.init_db opens the Rust-created database cleanly without DDL.
+    let status = Command::new("python3")
+        .env(
+            "PYTHONPATH",
+            concat!(env!("CARGO_MANIFEST_DIR"), "/../../src"),
+        )
+        .args([
+            "-c",
+            "import sys; from brigade import fleet_hub, fleet_hub_worker_grants; \
+             conn = fleet_hub.init_db(sys.argv[1]); \
+             fleet_hub_worker_grants.ensure_schema(conn); \
+             rows = conn.execute('SELECT grant_id, state FROM worker_memory_grants ORDER BY grant_id').fetchall(); \
+             assert rows == [('wmg-1', 'revoked'), ('wmg-2', 'admitted')], rows; \
+             conn.close()",
+        ])
+        .arg(&path)
+        .status()
+        .unwrap();
+    assert!(status.success(), "python rollback parity check failed");
     std::fs::remove_dir_all(dir).unwrap();
 }
 
