@@ -1054,3 +1054,49 @@ fn affected_ts_named_hook_callback_fails_closed_even_when_one_test_calls_helper(
         "{report:?}"
     );
 }
+
+#[test]
+fn affected_ts_test_title_matching_helper_name_does_not_become_false_callee() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::create_dir_all(root.join("tests")).unwrap();
+
+    std::fs::write(
+        root.join("src/dep.ts"),
+        "export function dep(): number { return 1; }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("tests/title_collision.test.ts"),
+        "import { dep } from '../src/dep';\n\n\
+         function helper(): number {\n\
+           return 42;\n\
+         }\n\n\
+         test('helper', () => {\n\
+           dep();\n\
+         });\n\n\
+         test('unrelated calls helper', () => {\n\
+           helper();\n\
+         });\n",
+    )
+    .unwrap();
+
+    let conn = open_db(&root.join("graph.db")).unwrap();
+    init_schema(&conn).unwrap();
+    sync_repo(&conn, root).unwrap();
+
+    let report = affected(&conn, &["src/dep.ts".to_string()], 3).unwrap();
+    let nodeids: Vec<&str> = report
+        .static_edges
+        .iter()
+        .map(|e| e.nodeid.as_str())
+        .collect();
+    assert_eq!(
+        nodeids,
+        vec!["tests/title_collision.test.ts::helper"],
+        "calling helper() must not resolve to test('helper'): {report:?}"
+    );
+    assert!(report.file_level_fallbacks.is_empty(), "{report:?}");
+    assert!(report.gaps.is_empty(), "{report:?}");
+}
