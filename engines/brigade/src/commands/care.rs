@@ -305,7 +305,7 @@ fn systemd_user_dir() -> Result<PathBuf, String> {
 
 fn target_slug(target: &Path) -> String {
     let digest = sha256_hex(target.display().to_string().as_bytes());
-    digest.chars().take(10).collect()
+    digest.chars().take(16).collect()
 }
 
 fn unit_base(slug: &str, entry_id: &str) -> String {
@@ -355,6 +355,61 @@ fn render_timer_unit(target: &Path, entry: &CareEntrySpec, on_calendar: &str) ->
 fn is_managed_unit(path: &Path) -> bool {
     std::fs::read_to_string(path)
         .is_ok_and(|content| content.lines().next().is_some_and(|l| l == MANAGED_HEADER))
+}
+
+fn existing_on_calendar(path: &Path) -> Option<String> {
+    if !is_managed_unit(path) {
+        return None;
+    }
+    let content = std::fs::read_to_string(path).ok()?;
+    for line in content.lines() {
+        if let Some(rest) = line.strip_prefix("OnCalendar=") {
+            let trimmed = rest.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn run_systemctl_user(args: &[&str]) -> bool {
+    #[cfg(unix)]
+    {
+        std::process::Command::new("systemctl")
+            .arg("--user")
+            .args(args)
+            .output()
+            .is_ok_and(|o| o.status.success())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = args;
+        false
+    }
+}
+
+fn default_care_runbook(entry: &CareEntrySpec) -> JsonValue {
+    let step_cmd = match entry.entry_id {
+        "daily-care" | "care-scan" => "brigade memory care --target .",
+        "ingest-sweep" | "handoff-ingest" => "brigade ingest --target .",
+        "weekly-outcome-ratchet" => "brigade outcome status --target .",
+        "daily-observability" => "brigade handoff doctor --target .",
+        "nightly-ops" => "brigade doctor --target .",
+        "memory-refresh" => "brigade memory status --target .",
+        "evidence-crawl" => "brigade evidence status --target .",
+        "memory-closeout" => "brigade memory care closeout --target .",
+        "lesson-review" => "brigade work session recap --target .",
+        _ => "brigade status --target .",
+    };
+    json!({
+        "id": entry.runbook_id.unwrap_or(entry.entry_id),
+        "description": entry.description,
+        "allowed_commands": ["brigade"],
+        "steps": [
+            {"id": entry.entry_id, "run": step_cmd}
+        ],
+    })
 }
 
 fn latest_receipt_for_entry(target: &Path, entry: &CareEntrySpec) -> (Option<JsonValue>, usize) {
@@ -442,9 +497,14 @@ fn cmd_install(args: &CareInstallArgs) -> CommandOutcome {
         let svc_path = unit_dir.join(format!("{base}.service"));
         let tmr_path = unit_dir.join(format!("{base}.timer"));
         let want_link = wants_dir.join(format!("{base}.timer"));
-        let on_cal = schedules
-            .get(entry.entry_id)
-            .map(String::as_str)
+        let explicit_schedule = schedules.get(entry.entry_id).map(String::as_str);
+        let preserved_schedule = if explicit_schedule.is_none() {
+            existing_on_calendar(&tmr_path)
+        } else {
+            None
+        };
+        let on_cal = explicit_schedule
+            .or(preserved_schedule.as_deref())
             .unwrap_or(entry.on_calendar);
         let svc_body = render_service_unit(
             &target,
@@ -454,19 +514,22 @@ fn cmd_install(args: &CareInstallArgs) -> CommandOutcome {
         );
         let tmr_body = render_timer_unit(&target, entry, on_cal);
 
-        for path in [&svc_path, &tmr_path] {
-            if path.exists() && !is_managed_unit(path) && !args.adopt {
-                conflicts.push(path.display().to_string());
+        for (path, expected_body, is_timer) in
+            [(&svc_path, &svc_body, false), (&tmr_path, &tmr_body, true)]
+        {
+            if path.exists() && !args.adopt {
+                if !is_managed_unit(path) {
+                    conflicts.push(path.display().to_string());
+                } else if !(is_timer && explicit_schedule.is_some()) {
+                    if let Ok(existing) = std::fs::read_to_string(path) {
+                        if existing != *expected_body {
+                            conflicts.push(path.display().to_string());
+                        }
+                    }
+                }
             }
         }
-        actions.push((
-            entry.entry_id,
-            svc_path,
-            svc_body,
-            tmr_path,
-            tmr_body,
-            want_link,
-        ));
+        actions.push((*entry, svc_path, svc_body, tmr_path, tmr_body, want_link));
     }
 
     if !conflicts.is_empty() {
@@ -486,7 +549,7 @@ fn cmd_install(args: &CareInstallArgs) -> CommandOutcome {
         return CommandOutcome::err(
             1,
             format!(
-                "error: unmanaged unit file conflict (pass --adopt to overwrite): {}",
+                "error: unit file conflict; inspect or remove conflicting files before installing: {}",
                 conflicts.join(", ")
             ),
         );
@@ -510,8 +573,29 @@ fn cmd_install(args: &CareInstallArgs) -> CommandOutcome {
         }
     }
 
-    for (entry_id, svc_path, svc_body, tmr_path, tmr_body, want_link) in &actions {
+    let mut enabled_timers: Vec<String> = Vec::new();
+    for (entry, svc_path, svc_body, tmr_path, tmr_body, want_link) in &actions {
         if !args.dry_run {
+            if let Some(rel) = entry.runbook_rel {
+                let rb_path = target.join(rel);
+                if !rb_path.exists() {
+                    if let Some(parent) = rb_path.parent() {
+                        if let Err(err) = std::fs::create_dir_all(parent) {
+                            return CommandOutcome::err(
+                                2,
+                                format!("error: failed to create {}: {err}", parent.display()),
+                            );
+                        }
+                    }
+                    let rb_json = format!("{}\n", json_pretty(&default_care_runbook(entry)));
+                    if let Err(err) = std::fs::write(&rb_path, rb_json) {
+                        return CommandOutcome::err(
+                            2,
+                            format!("error: failed to write {}: {err}", rb_path.display()),
+                        );
+                    }
+                }
+            }
             if let Err(err) = std::fs::write(svc_path, svc_body) {
                 return CommandOutcome::err(
                     2,
@@ -530,14 +614,23 @@ fn cmd_install(args: &CareInstallArgs) -> CommandOutcome {
                     let _ = std::fs::remove_file(want_link);
                     let _ = std::os::unix::fs::symlink(tmr_path, want_link);
                 }
+                if let Some(name) = tmr_path.file_name().and_then(|n| n.to_str()) {
+                    enabled_timers.push(name.to_string());
+                }
             }
         }
         written_rows.push(json!({
-            "entry_id": entry_id,
+            "entry_id": entry.entry_id,
             "service_path": svc_path.display().to_string(),
             "timer_path": tmr_path.display().to_string(),
             "enabled": !args.no_enable,
         }));
+    }
+    if !args.dry_run {
+        let _ = run_systemctl_user(&["daemon-reload"]);
+        for timer_name in &enabled_timers {
+            let _ = run_systemctl_user(&["enable", "--now", timer_name]);
+        }
     }
 
     let status_str = if args.dry_run { "dry-run" } else { "installed" };
@@ -718,6 +811,10 @@ fn cmd_uninstall(args: &CareUninstallArgs) -> CommandOutcome {
         let tmr_path = unit_dir.join(format!("{base}.timer"));
         let want_link = wants_dir.join(format!("{base}.timer"));
 
+        let timer_name = format!("{base}.timer");
+        if !args.dry_run && (tmr_path.exists() || std::fs::symlink_metadata(&want_link).is_ok()) {
+            let _ = run_systemctl_user(&["disable", "--now", &timer_name]);
+        }
         for path in [&svc_path, &tmr_path] {
             if path.exists() {
                 if is_managed_unit(path) {
@@ -736,6 +833,9 @@ fn cmd_uninstall(args: &CareUninstallArgs) -> CommandOutcome {
             }
             removed.push(want_link.display().to_string());
         }
+    }
+    if !args.dry_run && !removed.is_empty() {
+        let _ = run_systemctl_user(&["daemon-reload"]);
     }
 
     let status_str = if args.dry_run {
