@@ -556,15 +556,31 @@ fn cmd_ci_init(args: &ProofCiInitArgs) -> CommandOutcome {
             ),
         );
     }
-    if let Ok(meta) = std::fs::symlink_metadata(&normalized) {
-        if meta.file_type().is_symlink() {
+    let rel_dest = match normalized.strip_prefix(&target) {
+        Ok(r) => r,
+        Err(_) => {
             return CommandOutcome::err(
                 2,
                 format!(
-                    "error: refusing to write through symlink: {}",
+                    "error: workflow destination must be inside target: {}",
                     normalized.display()
                 ),
             );
+        }
+    };
+    let mut cur = target.clone();
+    for comp in rel_dest.components() {
+        cur.push(comp);
+        if let Ok(meta) = std::fs::symlink_metadata(&cur) {
+            if meta.file_type().is_symlink() {
+                return CommandOutcome::err(
+                    2,
+                    format!(
+                        "error: refusing to write through symlink: {}",
+                        cur.display()
+                    ),
+                );
+            }
         }
     }
 
