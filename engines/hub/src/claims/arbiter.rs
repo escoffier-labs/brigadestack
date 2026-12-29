@@ -795,8 +795,14 @@ pub fn observe(tx: &dyn ReadTx, target: &str) -> Result<i64, Stop> {
     }
 }
 
-/// `list_claims`: every row with its fence in one snapshot.
-pub fn list(tx: &dyn ReadTx, include_all: bool, now: f64) -> Result<Reply, Stop> {
+const DEFAULT_PAGE_SIZE: usize = 100;
+const MAX_SYNTHETIC_CLAIM_SCAN_ROWS: usize = 5000;
+
+/// `list_claims`: every row with its fence in one snapshot, merged with
+/// read-only active Grok Bot leases. Returns `Ok(None)` when the merged page
+/// exceeds `DEFAULT_PAGE_SIZE` or the synthetic scan cap so Python can sign
+/// `next_cursor` or raise 503.
+pub fn list(tx: &dyn ReadTx, include_all: bool, now: f64) -> Result<Option<Reply>, Stop> {
     let columns = COLUMNS
         .split(", ")
         .map(|c| format!("c.{c}"))
@@ -808,18 +814,18 @@ pub fn list(tx: &dyn ReadTx, include_all: bool, now: f64) -> Result<Reply, Stop>
         ),
         &[],
     )?;
-    let mut claims = Vec::new();
+    let mut candidates: Vec<((String, &'static str, String), String)> = Vec::new();
     for mut v in rows {
         let generation = match checked_generation(&v[15]) {
             Ok(g) => g,
             Err(Stop::Reply(_) | Stop::Capacity(_)) => {
-                return Ok((
+                return Ok(Some((
                     503,
                     object(&[
                         ("error", quote(CORRUPT_FENCE)),
                         ("reason", quote("claim-fence-refused")),
                     ]),
-                ));
+                )));
             }
             Err(e) => return Err(e),
         };
@@ -829,10 +835,26 @@ pub fn list(tx: &dyn ReadTx, include_all: bool, now: f64) -> Result<Reply, Stop>
         if expired && !include_all {
             continue;
         }
-        claims.push(payload_with(&row, Some(expired))?);
+        let target = match &row.v[0] {
+            Value::Text(s) => s.clone(),
+            _ => String::new(),
+        };
+        let key = (target, "claim", generation.to_string());
+        candidates.push((key, payload_with(&row, Some(expired))?));
     }
-    claims.extend(grokbot_rows(tx, include_all, now)?);
-    Ok((200, object(&[("claims", crate::wire::array(claims))])))
+    let Some(grokbot) = grokbot_rows(tx, include_all, now)? else {
+        return Ok(None);
+    };
+    candidates.extend(grokbot);
+    if candidates.len() > DEFAULT_PAGE_SIZE {
+        return Ok(None);
+    }
+    candidates.sort_by(|a, b| a.0.cmp(&b.0));
+    let claims: Vec<_> = candidates.into_iter().map(|(_, body)| body).collect();
+    Ok(Some((
+        200,
+        object(&[("claims", crate::wire::array(claims))]),
+    )))
 }
 
 fn grokbot_parse_timestamp(value: &Value) -> Option<i64> {
@@ -870,7 +892,12 @@ fn grokbot_timestamp_text(value: &Value) -> &str {
 
 /// Port of `fleet_claim_display._grokbot_rows`: read-only projection of active
 /// Grok Bot leases without mutating their lifecycle state.
-fn grokbot_rows(tx: &dyn ReadTx, include_all: bool, now: f64) -> Result<Vec<String>, Stop> {
+#[allow(clippy::type_complexity)]
+fn grokbot_rows(
+    tx: &dyn ReadTx,
+    include_all: bool,
+    now: f64,
+) -> Result<Option<Vec<((String, &'static str, String), String)>>, Stop> {
     if tx
         .query(
             "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'grokbot_jobs'",
@@ -878,15 +905,18 @@ fn grokbot_rows(tx: &dyn ReadTx, include_all: bool, now: f64) -> Result<Vec<Stri
         )?
         .is_empty()
     {
-        return Ok(Vec::new());
+        return Ok(Some(Vec::new()));
     }
     let rows = tx.query(
         "SELECT job_id, role, repository, label, state, claimed_at, lease_expires_at, \
          owner_node, claimant_node, claimant_worker \
          FROM grokbot_jobs WHERE state IN ('claimed', 'running') \
-         ORDER BY repository, label, job_id",
-        &[],
+         ORDER BY repository, label, job_id LIMIT ?",
+        &[Value::Integer((MAX_SYNTHETIC_CLAIM_SCAN_ROWS + 1) as i64)],
     )?;
+    if rows.len() > MAX_SYNTHETIC_CLAIM_SCAN_ROWS {
+        return Ok(None);
+    }
     let now_us = (now * 1_000_000.0).round() as i64;
     let mut result = Vec::new();
     for row in rows {
@@ -917,7 +947,8 @@ fn grokbot_rows(tx: &dyn ReadTx, include_all: bool, now: f64) -> Result<Vec<Stri
             "grokbot".to_string()
         };
         let target = format!("{repository} \u{00b7} {target_label}");
-        result.push(object(&[
+        let key = (target.clone(), "grokbot", job_id.clone());
+        let body = object(&[
             ("target", quote(&target)),
             ("owner_node", quote(&owner_node)),
             ("owner_conductor", quote(&owner_conductor)),
@@ -927,7 +958,8 @@ fn grokbot_rows(tx: &dyn ReadTx, include_all: bool, now: f64) -> Result<Vec<Stri
             ("acquired_at", quote(grokbot_timestamp_text(&row[5]))),
             ("expires_at", quote(grokbot_timestamp_text(&row[6]))),
             ("expired", expired.to_string()),
-        ]));
+        ]);
+        result.push((key, body));
     }
-    Ok(result)
+    Ok(Some(result))
 }

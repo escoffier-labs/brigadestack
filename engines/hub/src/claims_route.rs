@@ -51,6 +51,14 @@ fn include_all(query: Option<&str>) -> bool {
         })
         .is_some_and(|v| matches!(v.as_str(), "1" | "true" | "yes"))
 }
+/// `fleet_hub_read_paging` signs cursors with the raw admin token, which the
+/// native route does not hold; delegate paged `GET /claims` queries to Python.
+fn has_paging(query: Option<&str>) -> bool {
+    query.is_some_and(|q| {
+        url::form_urlencoded::parse(q.as_bytes())
+            .any(|(name, _)| name == "limit" || name == "cursor")
+    })
+}
 impl Claims {
     pub fn route(method: &str, path: &str) -> bool {
         path == "/claims" && matches!(method, "GET" | "POST")
@@ -86,6 +94,9 @@ impl Claims {
         let clock = self.clock.clone();
         let admin = self.admin.clone();
         if parts.method == "GET" {
+            if has_paging(parts.uri.query()) {
+                return None;
+            }
             let all = include_all(parts.uri.query());
             return match self
                 .readers

@@ -246,6 +246,26 @@ class Wave5RouteParity(unittest.TestCase):
             conn.close()
         self.compare("GET", "/claims")
         self.compare("GET", "/claims?all=1")
+        # Pagination with active Grok Bot rows must preserve limit + next_cursor.
+        pages = []
+        for hub, token in zip(self.hubs, self.tokens["node-a"]):
+            r1 = cn.send(hub, "GET", "/claims?all=1&limit=1", token=token)
+            self.assertEqual(r1.status, 200)
+            p1 = json.loads(r1.body)
+            self.assertEqual(len(p1["claims"]), 1)
+            self.assertIn("next_cursor", p1)
+            r2 = cn.send(
+                hub,
+                "GET",
+                f"/claims?all=1&limit=1&cursor={p1['next_cursor']}",
+                token=token,
+            )
+            self.assertEqual(r2.status, 200)
+            p2 = json.loads(r2.body)
+            self.assertEqual(len(p2["claims"]), 1)
+            self.assertNotEqual(p1["claims"], p2["claims"])
+            pages.append((p1["claims"], p2["claims"]))
+        self.assertEqual(pages[0], pages[1])
 
     def test_messages_enqueued_at_and_neg_zero_parity(self):
         # Nodes can send to each other by default; test enqueued_at and -0/-0.0 parity directly.

@@ -579,7 +579,11 @@ pub fn list(
     if let Err(reply) = caller(&tx, key, admin, false, false)? {
         return Ok(Some(reply));
     }
-    finish(arbiter::list(&tx, include_all, crate::wire::epoch(clock))).map(Some)
+    match arbiter::list(&tx, include_all, crate::wire::epoch(clock)) {
+        Ok(reply) => Ok(reply),
+        Err(Stop::Reply(reply) | Stop::Capacity(reply)) => Ok(Some(reply)),
+        Err(Stop::Sql(e)) => Err(e),
+    }
 }
 
 /// One claim write. Apply re-checks the credential inside the writer
