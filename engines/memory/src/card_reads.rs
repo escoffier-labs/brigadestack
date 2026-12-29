@@ -1026,20 +1026,20 @@ where
 {
     let resolved = fsio::resolve(&fsio::expand_user(target));
     let keys: Vec<String> = keys.into_iter().map(Into::into).collect();
-    let today_val = today.unwrap_or_else(today_utc_days);
     if origin::workspace_key(&resolved).is_none() {
-        return record_locked(&resolved, &keys, today_val);
+        return record_locked(&resolved, &keys, today);
     }
     match acquire_ledger_lock(&resolved) {
-        Ok(_guard) => record_locked(&resolved, &keys, today_val),
+        Ok(_guard) => record_locked(&resolved, &keys, today),
         Err(_) => {
-            record_failure(&resolved, today_val);
+            record_failure(&resolved, today.unwrap_or_else(today_utc_days));
             false
         }
     }
 }
 
-fn record_locked(resolved_target: &Path, keys: &[String], today: i64) -> bool {
+fn record_locked(resolved_target: &Path, keys: &[String], today: Option<i64>) -> bool {
+    let today = today.unwrap_or_else(today_utc_days);
     let today_str = format_iso_date(today);
     let Ok(token) = fsio::random_hex(16) else {
         record_failure(resolved_target, today);
