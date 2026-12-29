@@ -452,18 +452,34 @@ fn run_shell_with_timeout(
         Ok(c) => c,
         Err(err) => return (127, false, Vec::new(), err.to_string().into_bytes()),
     };
+    let stdout_buf = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+    let stderr_buf = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
     let stdout_handle = child.stdout.take().map(|mut pipe| {
+        let dst = std::sync::Arc::clone(&stdout_buf);
         std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            let _ = pipe.read_to_end(&mut buf);
-            buf
+            let mut chunk = [0u8; 4096];
+            while let Ok(n) = pipe.read(&mut chunk) {
+                if n == 0 {
+                    break;
+                }
+                if let Ok(mut guard) = dst.lock() {
+                    guard.extend_from_slice(&chunk[..n]);
+                }
+            }
         })
     });
     let stderr_handle = child.stderr.take().map(|mut pipe| {
+        let dst = std::sync::Arc::clone(&stderr_buf);
         std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            let _ = pipe.read_to_end(&mut buf);
-            buf
+            let mut chunk = [0u8; 4096];
+            while let Ok(n) = pipe.read(&mut chunk) {
+                if n == 0 {
+                    break;
+                }
+                if let Ok(mut guard) = dst.lock() {
+                    guard.extend_from_slice(&chunk[..n]);
+                }
+            }
         })
     });
     let deadline = timeout_secs.map(|s| Instant::now() + Duration::from_secs(s));
@@ -486,15 +502,23 @@ fn run_shell_with_timeout(
         }
     };
     if timed_out {
-        // Do not block joining pipe reader threads if a grandchild kept stdio open.
-        return (124, true, Vec::new(), b"step timed out\n".to_vec());
+        // Snapshot already-captured output without blocking on grandchildren holding pipes open.
+        let stdout_bytes = stdout_buf.lock().map(|g| g.clone()).unwrap_or_default();
+        let mut stderr_bytes = stderr_buf.lock().map(|g| g.clone()).unwrap_or_default();
+        if !stderr_bytes.is_empty() && !stderr_bytes.ends_with(b"\n") {
+            stderr_bytes.push(b'\n');
+        }
+        stderr_bytes.extend_from_slice(b"step timed out\n");
+        return (124, true, stdout_bytes, stderr_bytes);
     }
-    let stdout_bytes = stdout_handle
-        .and_then(|h| h.join().ok())
-        .unwrap_or_default();
-    let stderr_bytes = stderr_handle
-        .and_then(|h| h.join().ok())
-        .unwrap_or_default();
+    if let Some(h) = stdout_handle {
+        let _ = h.join();
+    }
+    if let Some(h) = stderr_handle {
+        let _ = h.join();
+    }
+    let stdout_bytes = stdout_buf.lock().map(|g| g.clone()).unwrap_or_default();
+    let stderr_bytes = stderr_buf.lock().map(|g| g.clone()).unwrap_or_default();
     let exit_code = status.and_then(|s| s.code()).unwrap_or(1);
     (exit_code, false, stdout_bytes, stderr_bytes)
 }
@@ -717,18 +741,17 @@ fn cmd_pin(args: &RunbookPinArgs) -> CommandOutcome {
         Err(err) => return CommandOutcome::err(2, format!("error: {err}")),
     };
 
-    let mut targets: Vec<(String, PathBuf)> = Vec::new();
+    let mut targets: Vec<(usize, String, PathBuf)> = Vec::new();
     if let Some(steps) = payload.get("steps").and_then(JsonValue::as_array) {
-        for step in steps {
+        for (idx, step) in steps.iter().enumerate() {
             if let Some(run_str) = step.get("run").and_then(JsonValue::as_str) {
                 let argv0 = split_shell_tokens(run_str)
                     .and_then(|t| t.into_iter().next())
                     .unwrap_or_default();
                 let step_cwd =
                     resolve_step_cwd(&target, step.get("cwd").and_then(JsonValue::as_str));
-                if !argv0.is_empty() && !targets.iter().any(|(a, c)| a == &argv0 && c == &step_cwd)
-                {
-                    targets.push((argv0, step_cwd));
+                if !argv0.is_empty() {
+                    targets.push((idx + 1, argv0, step_cwd));
                 }
             }
         }
@@ -736,7 +759,7 @@ fn cmd_pin(args: &RunbookPinArgs) -> CommandOutcome {
 
     let mut pins: Vec<JsonValue> = Vec::new();
     let mut missing: Vec<String> = Vec::new();
-    for (argv0, step_cwd) in &targets {
+    for (step_index, argv0, step_cwd) in &targets {
         let Some(bin_path) = resolve_step_argv0(argv0, step_cwd) else {
             missing.push(argv0.clone());
             continue;
@@ -746,6 +769,7 @@ fn cmd_pin(args: &RunbookPinArgs) -> CommandOutcome {
             Err(err) => return CommandOutcome::err(2, format!("error: {err}")),
         };
         pins.push(json!({
+            "step_index": step_index,
             "command": command_name(argv0),
             "path": bin_path.display().to_string(),
             "sha256": sha,
@@ -857,33 +881,27 @@ fn check_pins(plan: &JsonValue) -> (Vec<JsonValue>, bool) {
             .unwrap_or_default();
         let step_cmd = command_name(&argv0);
         let resolved = resolve_step_argv0(&argv0, &step_cwd);
-        let matching_indices: Vec<usize> = pins
+        let step_num = step.get("index").and_then(JsonValue::as_u64);
+        let chosen_idx = pins
             .iter()
             .enumerate()
-            .filter_map(|(pi, pin)| {
-                let pcmd = pin.get("command").and_then(JsonValue::as_str).unwrap_or("");
-                if pcmd == argv0 || pcmd == step_cmd {
-                    Some(pi)
-                } else {
-                    None
-                }
+            .find(|(pi, pin)| {
+                !matched_pin_indices[*pi]
+                    && step_num.is_some()
+                    && pin.get("step_index").and_then(JsonValue::as_u64) == step_num
             })
-            .collect();
-        let chosen_idx = if matching_indices.len() > 1 {
-            matching_indices
-                .iter()
-                .copied()
-                .find(|&pi| {
-                    let expected_path = pins[pi].get("path").and_then(JsonValue::as_str).map(|p| {
-                        let pb = PathBuf::from(p);
-                        pb.canonicalize().unwrap_or(pb)
-                    });
-                    resolved.is_some() && expected_path == resolved
-                })
-                .or_else(|| matching_indices.first().copied())
-        } else {
-            matching_indices.first().copied()
-        };
+            .map(|(pi, _)| pi)
+            .or_else(|| {
+                pins.iter()
+                    .enumerate()
+                    .find(|(pi, pin)| {
+                        !matched_pin_indices[*pi] && pin.get("step_index").is_none() && {
+                            let pcmd = pin.get("command").and_then(JsonValue::as_str).unwrap_or("");
+                            pcmd == argv0 || pcmd == step_cmd
+                        }
+                    })
+                    .map(|(pi, _)| pi)
+            });
         if let Some(pi) = chosen_idx {
             matched_pin_indices[pi] = true;
             let check = verify_single_pin(&pins[pi], resolved);
