@@ -862,27 +862,52 @@ fn read_github_issue(target: &Path, issue_ref: &str) -> Result<(Value, Vec<Strin
                 format!("failed to run gh issue view: {err}")
             }
         })?;
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let stdout_reader = std::thread::spawn(move || {
+        use std::io::Read;
+        let mut buf = Vec::new();
+        if let Some(mut p) = stdout_pipe {
+            let _ = p.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let stderr_reader = std::thread::spawn(move || {
+        use std::io::Read;
+        let mut buf = Vec::new();
+        if let Some(mut p) = stderr_pipe {
+            let _ = p.read_to_end(&mut buf);
+        }
+        buf
+    });
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-    loop {
+    let status = loop {
         match child.try_wait() {
-            Ok(Some(_)) => break,
+            Ok(Some(st)) => break st,
             Ok(None) => {
                 if std::time::Instant::now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
+                    let _ = stdout_reader.join();
+                    let _ = stderr_reader.join();
                     return Err("gh issue view timed out after 30s".to_string());
                 }
                 std::thread::sleep(std::time::Duration::from_millis(25));
             }
             Err(err) => {
                 let _ = child.kill();
+                let _ = child.wait();
+                let _ = stdout_reader.join();
+                let _ = stderr_reader.join();
                 return Err(format!("failed waiting for gh issue view: {err}"));
             }
         }
-    }
-    let output = child
-        .wait_with_output()
-        .map_err(|err| format!("failed to collect gh issue view output: {err}"))?;
+    };
+    let output = std::process::Output {
+        status,
+        stdout: stdout_reader.join().unwrap_or_default(),
+        stderr: stderr_reader.join().unwrap_or_default(),
+    };
     if !output.status.success() {
         let stderr_str = String::from_utf8_lossy(&output.stderr).trim().to_string();
         let stdout_str = String::from_utf8_lossy(&output.stdout).trim().to_string();
