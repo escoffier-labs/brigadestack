@@ -677,6 +677,15 @@ fn run_redact(args: &GuardRedactArgs) -> CommandOutcome {
             return CommandOutcome::err(2, "directory redact requires --in-place");
         }
         let mut files = Vec::new();
+        let dir_canon = match dir.canonicalize() {
+            Ok(c) => c,
+            Err(err) => {
+                return CommandOutcome::err(
+                    2,
+                    format!("error: cannot resolve {}: {err}", dir.display()),
+                );
+            }
+        };
         if let Err(err) = collect_markdown_files(dir, &mut files) {
             return CommandOutcome::err(
                 2,
@@ -686,6 +695,33 @@ fn run_redact(args: &GuardRedactArgs) -> CommandOutcome {
         files.sort();
         let mut blocked = false;
         for file in files {
+            if std::fs::symlink_metadata(&file)
+                .map(|m| m.file_type().is_symlink())
+                .unwrap_or(true)
+            {
+                return CommandOutcome::err(
+                    2,
+                    format!("error: refusing to redact symlink {}", file.display()),
+                );
+            }
+            let file_canon = match file.canonicalize() {
+                Ok(c) => c,
+                Err(err) => {
+                    return CommandOutcome::err(
+                        2,
+                        format!("error: cannot resolve {}: {err}", file.display()),
+                    );
+                }
+            };
+            if !file_canon.starts_with(&dir_canon) {
+                return CommandOutcome::err(
+                    2,
+                    format!(
+                        "error: refusing to redact path outside target directory: {}",
+                        file.display()
+                    ),
+                );
+            }
             let content = match std::fs::read_to_string(&file) {
                 Ok(c) => c,
                 Err(err) => {
