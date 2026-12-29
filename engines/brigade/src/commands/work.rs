@@ -813,6 +813,33 @@ fn run_brief(args: &WorkBriefArgs) -> CommandOutcome {
     CommandOutcome::ok(lines.join("\n"))
 }
 
+fn normalize_footprint_path(raw: &str) -> Option<String> {
+    let replaced = raw.trim().replace('\\', "/");
+    if replaced.is_empty() {
+        return None;
+    }
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in replaced.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            if let Some(last) = parts.last() {
+                if *last != ".." {
+                    parts.pop();
+                    continue;
+                }
+            }
+        }
+        parts.push(seg);
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("/"))
+    }
+}
+
 fn task_footprint_files(task: &Value) -> std::collections::BTreeSet<String> {
     let mut files = std::collections::BTreeSet::new();
     let Some(meta) = task.get("metadata").and_then(Value::as_object) else {
@@ -828,10 +855,8 @@ fn task_footprint_files(task: &Value) -> std::collections::BTreeSet<String> {
     for arr in sources.into_iter().flatten() {
         for item in arr {
             if let Some(s) = item.as_str() {
-                let norm = s.trim().replace('\\', "/");
-                let norm = norm.strip_prefix("./").unwrap_or(&norm);
-                if !norm.is_empty() {
-                    files.insert(norm.to_string());
+                if let Some(norm) = normalize_footprint_path(s) {
+                    files.insert(norm);
                 }
             }
         }
