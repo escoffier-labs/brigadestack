@@ -32,10 +32,12 @@ def _urls(repository: str) -> tuple[str, str, str, str]:
 
 COMPONENTS = (
     "agent-notify",
+    "brigade",
     "brigade-code-graph",
     "brigade-code-graph-mcp",
     "brigade-evidence",
     "brigade-evidence-gitlog",
+    "brigade-hook",
     "brigade-verify",
     "brigade-hub",
     "sessionfind",
@@ -382,9 +384,9 @@ def test_verifier_accepts_additive_release_with_distinct_alias_digests(tmp_path)
     release, checksums, body = _additive_release()
     path = tmp_path / "manifest.json"
     path.write_text(body)
-    # 45 full-matrix assets, brigade-hub's 2 Linux assets, the manifest and checksums.txt.
-    assert len(release["assets"]) == 54
-    assert len(checksums.splitlines()) == 53
+    # 60 full-matrix assets (9 five-platform components + 3 legacy aliases), brigade-hub's 2 Linux assets, the manifest and checksums.txt.
+    assert len(release["assets"]) == 64
+    assert len(checksums.splitlines()) == 63
     assert _module().verify_manifest(path, fetch=_fetcher(release, checksums, body)) == []
 
 

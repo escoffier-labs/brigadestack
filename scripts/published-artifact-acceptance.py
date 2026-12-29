@@ -31,9 +31,10 @@ COMPONENT_IDS = (
     "sessionfind",
 )
 LEGACY_IDS = ("graphtrail", "graphtrail-mcp", "miseledger")
-# Optional components: in the release manifest, but `brigade setup` installs
-# them only on request, so the default install and its report never list them.
-OPTIONAL_IDS = ("brigade-hub",)
+# Optional/standalone components: in the release manifest, but `brigade setup`
+# does not install them by default, so the default install and its report never
+# list them.
+OPTIONAL_IDS = ("brigade", "brigade-hook", "brigade-hub")
 # Components published for fewer platforms than SUPPORTED_PLATFORMS.
 COMPONENT_PLATFORMS = {"brigade-hub": ("linux-amd64", "linux-arm64")}
 CANONICAL_IDS = ("brigade-code-graph", "brigade-code-graph-mcp", "brigade-evidence")

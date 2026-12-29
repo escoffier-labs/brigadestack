@@ -17,6 +17,8 @@ from tests.test_ci_workflow import _workflow_bash_command, _workflow_job_section
 ROOT = Path(__file__).resolve().parents[1]
 PLATFORMS = ("linux-amd64", "linux-arm64", "darwin-amd64", "darwin-arm64", "windows-amd64")
 BINARIES = (
+    "brigade",
+    "brigade-hook",
     "brigade-verify",
     "agent-notify",
     "sessionfind",
@@ -84,6 +86,26 @@ def test_native_builds_compile_and_stage_distinct_targets_for_every_platform():
             f'Copy-Item target/release/{binary}.exe "$env:GITHUB_WORKSPACE/release-assets/{binary}-${{{{ matrix.platform }}}}.exe"'
             in evidence
         )
+    cli = _workflow_job_section(workflow(), "build-cli-native")
+    assert set(re.findall(r"platform: ([\w-]+)", cli)) == set(PLATFORMS)
+    cli_builds = re.findall(r"run: (cargo build [^\n]+)", cli)
+    assert len(cli_builds) == 2  # Unix and PowerShell both build the real targets.
+    for build in cli_builds:
+        args = shlex.split(build)
+        assert "--release" in args and "--locked" in args
+        assert args[args.index("-p") + 1] == "brigade-cli"
+        assert {args[i + 1] for i, arg in enumerate(args) if arg == "--bin"} == {
+            "brigade",
+            "brigade-hook",
+        }
+    for binary in ("brigade", "brigade-hook"):
+        assert (
+            f'cp target/release/{binary} "$GITHUB_WORKSPACE/release-assets/{binary}-${{{{ matrix.platform }}}}"' in cli
+        )
+        assert (
+            f'Copy-Item target/release/{binary}.exe "$env:GITHUB_WORKSPACE/release-assets/{binary}-${{{{ matrix.platform }}}}.exe"'
+            in cli
+        )
 
 
 def test_hub_builds_linux_targets_and_runs_prepublication_acceptance_before_staging():
@@ -120,7 +142,7 @@ def test_assembly_rejects_incomplete_or_duplicate_native_downloads(tmp_path, inv
         path = tmp_path / "downloaded" / "other" / names.pop()
         path.parent.mkdir()
         path.write_bytes(b"duplicate")
-        # Keep count at 37, so only the duplicate-basename guard can reject it.
+        # Keep count at 47, so only the duplicate-basename guard can reject it.
         (tmp_path / "downloaded" / "native" / names.pop()).unlink()
     step = _workflow_step_section(workflow(), "assemble-release", "Generate and validate complete release inventory")
     script = textwrap.dedent(step.split("        run: |\n", 1)[1]).split("python scripts/", 1)[0]
@@ -135,10 +157,10 @@ def test_attestation_covers_every_native_asset_and_primary_manifest():
     subjects = assemble.split("          subject-path: |\n", 1)[1].split("      - uses:", 1)[0]
     paths = [line.strip() for line in subjects.splitlines() if line.strip()]
     expected = native_names() | {"component-manifest-v1.json"}
-    assert len(paths) == 38
+    assert len(paths) == 48
     assert set(paths) == {f"release-assets/{name}" for name in expected}
     for job in ("assemble-release", "release-asset-gate"):
-        assert re.search(r"find release-assets[^\n]+-eq 39", _workflow_job_section(workflow(), job))
+        assert re.search(r"find release-assets[^\n]+-eq 49", _workflow_job_section(workflow(), job))
 
 
 @pytest.fixture

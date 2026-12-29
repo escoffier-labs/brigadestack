@@ -1177,7 +1177,7 @@ def test_smoke_import_and_search_rejects_an_empty_new_only_export(acceptance_mod
         )
 
 
-def _release_fixture(*, additive=True, hub=False, repository="escoffier-labs/brigade", version="0.32.3"):
+def _release_fixture(*, additive=True, hub=False, cli=False, repository="escoffier-labs/brigade", version="0.32.3"):
     base = f"https://github.com/{repository}/releases/download/v{version}/"
     legacy = (
         "agent-notify",
@@ -1204,6 +1204,22 @@ def _release_fixture(*, additive=True, hub=False, repository="escoffier-labs/bri
                 "download_url": base + name,
             }
         if component in legacy:
+            components[component] = {
+                "source": {"repository": repository, "release_tag": f"v{version}"},
+                "assets": assets,
+            }
+    if cli:
+        for component in ("brigade", "brigade-hook"):
+            assets = {}
+            for platform in platforms:
+                name = f"{component}-{platform}" + (".exe" if platform.startswith("windows") else "")
+                bodies[name] = name.encode()
+                assets[platform] = {
+                    "asset_name": name,
+                    "sha256": hashlib.sha256(bodies[name]).hexdigest(),
+                    "byte_size": len(bodies[name]),
+                    "download_url": base + name,
+                }
             components[component] = {
                 "source": {"repository": repository, "release_tag": f"v{version}"},
                 "assets": assets,
@@ -1284,6 +1300,33 @@ def test_release_with_brigade_hub_hashes_its_linux_assets_and_keeps_the_default_
     assert (tmp_path / "release-assets" / "brigade-hub-linux-arm64").read_bytes() == b"brigade-hub-linux-arm64"
     # Setup installs brigade-hub only on request, so the default smoke set is unchanged.
     assert "brigade-hub" not in result["native_paths"]
+
+
+def test_release_with_rust_cli_and_hook_hashes_all_five_platforms_and_keeps_default_set(acceptance_module, tmp_path):
+    _, bodies, checksums = _release_fixture(additive=False, hub=True, cli=True, version="0.38.2")
+    result = _verify_fixture(acceptance_module, tmp_path, bodies, checksums, version="0.38.2")
+    # 45 five-platform binaries (7 default + brigade + brigade-hook), 2 brigade-hub binaries, manifest, checksums.txt.
+    assert len(list((tmp_path / "release-assets").iterdir())) == 49
+    assert (tmp_path / "release-assets" / "brigade-linux-amd64").read_bytes() == b"brigade-linux-amd64"
+    assert (tmp_path / "release-assets" / "brigade-windows-amd64.exe").read_bytes() == b"brigade-windows-amd64.exe"
+    assert (tmp_path / "release-assets" / "brigade-hook-darwin-arm64").read_bytes() == b"brigade-hook-darwin-arm64"
+    assert (tmp_path / "release-assets" / "brigade-hook-windows-amd64.exe").read_bytes() == (
+        b"brigade-hook-windows-amd64.exe"
+    )
+    assert "brigade" not in result["native_paths"]
+    assert "brigade-hook" not in result["native_paths"]
+
+
+@pytest.mark.parametrize("component", ["brigade", "brigade-hook"])
+def test_release_rejects_incomplete_rust_cli_platform_matrix(acceptance_module, tmp_path, component):
+    _, bodies, checksums = _release_fixture(additive=False, hub=True, cli=True, version="0.38.2")
+    manifest = json.loads(bodies["component-manifest-v1.json"])
+    del manifest["components"][component]["assets"]["windows-amd64"]
+    del bodies[f"{component}-windows-amd64.exe"]
+    bodies["component-manifest-v1.json"] = json.dumps(manifest).encode()
+    checksums = {key: hashlib.sha256(body).hexdigest() for key, body in bodies.items()}
+    with pytest.raises(acceptance_module.AcceptanceError, match=f"'{component}' does not publish the full platform"):
+        _verify_fixture(acceptance_module, tmp_path, bodies, checksums, version="0.38.2")
 
 
 @pytest.mark.parametrize("platform", ["darwin-arm64", "windows-amd64"])
