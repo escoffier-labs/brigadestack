@@ -1,0 +1,2 @@
+- Ported read-only `sources discover`, `scans list|show|diff|changed`, and `diff` commands to `brigade-evidence` with JSON and text output parity.
+- Documented disposition of remaining deferred (`serve`, `watch`, `schedule`, `crawl`, `fork`) and retired Option C ingestion (`adapter`, non-adapter `import` subcommands) commands in `engines/evidence/README.md`.

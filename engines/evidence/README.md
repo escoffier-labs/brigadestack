@@ -42,17 +42,18 @@ and the former Go `engines/evidence-ledger` engine has been retired.
 
 ## Implemented commands (S1-S5)
 
-All S1 read-only commands (`status`, `search`, `show`, `explain`, `stats`,
-`sql`) continue to open the archive through SQLite's read-only API
-(`SQLITE_OPEN_READ_ONLY` + `PRAGMA query_only = ON`), validate schema version
-`5` and required tables, and never write archive database bytes, mtime, or
-journal mode. For a DELETE-journal archive (including the golden fixture),
-SQLite creates no sidecars. For a WAL-journal archive (as produced by Go
-`archive.Open` or Rust `init`/`import adapter`), SQLite may create or map
-`-wal`/`-shm` coordination sidecars when the directory is writable, even for a
-read-only connection. Opening a WAL archive in a non-writable directory without
-existing usable sidecars fails closed with an archive error; existing readable
-sidecars allow read-only access from a non-writable directory.
+All read-only commands (`status`, `sources`, `scans`, `search`, `show`,
+`explain`, `stats`, `diff`, `sql`, `sessions`) open the archive through
+SQLite's read-only API (`SQLITE_OPEN_READ_ONLY` + `PRAGMA query_only = ON`)
+when touching the database, validate schema version `5` and required tables,
+and never write archive database bytes, mtime, or journal mode. For a
+DELETE-journal archive (including the golden fixture), SQLite creates no
+sidecars. For a WAL-journal archive (as produced by Go `archive.Open` or Rust
+`init`/`import adapter`), SQLite may create or map `-wal`/`-shm` coordination
+sidecars when the directory is writable, even for a read-only connection.
+Opening a WAL archive in a non-writable directory without existing usable
+sidecars fails closed with an archive error; existing readable sidecars allow
+read-only access from a non-writable directory.
 
 S2 write commands (`init`, `import adapter`) open the archive read-write with
 WAL mode, `synchronous = NORMAL`, `foreign_keys = ON`, 10-second busy timeout,
@@ -65,6 +66,12 @@ automatic schema v1->v5 migration (refusing `user_version > 5`).
 | `init` | — | Creates private data/cache directories and initializes or migrates the archive to schema v5 (WAL); prints JSON `{ok, paths, schema_version}` |
 | `import adapter <path>` | `[--source KIND] [--json]` | Streams `adapter.v1` JSONL from file or stdin (`-`), validates records, skips malformed/oversized lines with warnings, rejects truncated final records, batches commits (1000/tx), writes sources/collections/actors/items/events/artifacts/links/relations/tags/metadata/provenance/FTS, resolves relations, handles tombstones/`ingest_seq`, and prints text or JSON summary |
 | `status` | `[--json]` | Schema version, resolved paths, counts, FTS health, source counts, memory/capability metadata |
+| `sources discover` | `[--json]` | Discovers local harness session/export roots (`codex`, `openclaw`, `claude`, `pi`, `hermes`, `opencode`, `cursor`, `grok`, `antigravity`) and reports root path, existence, session/file count, and status |
+| `scans list` | `[--source KIND] [--json]` | Lists recorded `source_scans` rows (read-only, ordered by `source_kind, path`) |
+| `scans show <id-or-path>` | `[--json]` | Shows a single recorded `source_scans` row by `id` or `path` (read-only) |
+| `scans diff <path>` | `[--json]` | Compares a file on disk (size + SHA-256) against its recorded `source_scans` row (`unseen`, `missing`, `changed`, `unchanged`; read-only) |
+| `scans changed` | `[--source KIND] [--json]` | Lists recorded `source_scans` entries whose files on disk changed or went missing (read-only) |
+| `diff [<base-db>] <fork-db>` | `[--json]` | Structurally compares item identities/content hashes and relation keys between two archives (or the live archive and `<fork-db>`) strictly read-only |
 | `search <query>` | `[--json] [--limit N] [--source KIND] [--collection ID] [--kind KIND] [--actor-type TYPE] [--project NAME] [--tags LIST] [--from DATE] [--to DATE] [--code-reference REF] [--origin ORIGIN] [--modality MODALITY] [--trust-label LABEL]` | FTS5 literal-quoted search, live-version selection, encrypted Codex reasoning exclusion, candidate cap, relation boost, provenance/integrity snippet gating |
 | `show <item-id>` | `[--json] [--include-untrusted-body] [--forensic-content]` | Single-item inspection with nested source/collection/actor/raw_ref/artifacts/relations, provenance validation, hash verification, and body omission by default for ineligible or integrity-mismatched items |
 | `explain <query>` | `[--json] [--limit N] [--source KIND] [--collection ID] [--kind KIND] [--actor-type TYPE] [--project NAME] [--tags LIST] [--from DATE] [--to DATE] [--code-reference REF]` | FTS query translation, source/kind counts, top results, and untrusted-context warnings |
@@ -100,18 +107,23 @@ Canonical + legacy archive layout:
 3. Otherwise canonical is returned as a new layout (and read-only commands fail
    with exit code `1` without creating the file).
 
-### Unported commands
+### Unported and retired commands
 
-The following commands are intentionally unported in Rust and exit explicitly
-with code `2` (`not ported in Rust: <cmd>`):
+The following commands remain unported in Rust and exit explicitly with code
+`2` (`not ported in Rust: <cmd>`):
 
-`sources`, `scans`, `serve`, `watch`, `schedule`, `crawl`,
-`adapter`, `fork`, `diff`.
-
-Native `import` subcommands other than `import adapter` (`discovered`,
-`stationtrail`, `sourceharvest`, `codex`, `openclaw`, `claude`, `pi`, `hermes`,
-`opencode`, `cursor`, `grok`, `antigravity`, `chatgpt-export`, `claude-export`)
-also exit explicitly with code `2`.
+- **Deferred write/daemon/orchestration commands (follow-up):** `serve`,
+  `watch`, `schedule`, `crawl`, `fork`.
+- **Intentionally retired/excluded ingestion commands (Option C cutover):**
+  `adapter` and all native `import` subcommands other than `import adapter`
+  (`discovered`, `stationtrail`, `sourceharvest`, `codex`, `openclaw`,
+  `claude`, `pi`, `hermes`, `opencode`, `cursor`, `grok`, `antigravity`,
+  `chatgpt-export`, `claude-export`). Under Option C (see
+  `docs/runbooks/evidence-ledger-rust-cutover.md`), `adapter.v1` JSONL via
+  `import adapter` is the sole ingestion boundary in the Rust binary; the
+  former `sourceharvest` and `stationtrail` helpers are retired, and gitlog
+  ingestion uses the standalone `brigade-evidence-gitlog` emitter piped into
+  `import adapter`.
 
 Residual S2 note: `.gz` compressed adapter files fail closed with exit `1`
 (decompress before importing); S4a adds workspace-locked `flate2` for gzipped

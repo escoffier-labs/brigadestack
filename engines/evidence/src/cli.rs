@@ -9,6 +9,8 @@ use crate::archive::{
     chmod_private_file, ensure_private_dir, open_migrated, open_readonly,
     open_readonly_with_deadline,
 };
+use crate::diff::{compute_ledger_diff, open_ledger_file_readonly};
+use crate::discover::discover_sources;
 use crate::doctor::{DoctorOpts, run_doctor};
 use crate::evidence::{
     EvidenceOpts, build_evidence_outbound, finalize_evidence_response, list_evidence_bundles,
@@ -29,6 +31,7 @@ use crate::query::{
     SearchOpts, collect_stats_until, collect_status, compute_read_budget, explain_search,
     parse_code_reference, partial_stats_on_timeout, search, show_item,
 };
+use crate::scans::{ScanDiff, SourceScanRow, changed_scans, list_scans, scan_diff, show_scan};
 use crate::security::hex_decode;
 use crate::sessions::{SessionFilters, SessionResult, list_sessions_until, search_sessions};
 use crate::sql_cmd::{execute_read_only_sql, write_csv};
@@ -47,10 +50,13 @@ pub const PORTED_COMMANDS: &[&str] = &[
     "init",
     "import",
     "status",
+    "sources",
+    "scans",
     "search",
     "show",
     "explain",
     "stats",
+    "diff",
     "sql",
     "evidence",
     "mcp",
@@ -65,9 +71,7 @@ pub const PORTED_COMMANDS: &[&str] = &[
     "version",
 ];
 
-pub const UNPORTED_COMMANDS: &[&str] = &[
-    "sources", "scans", "serve", "watch", "schedule", "crawl", "adapter", "fork", "diff",
-];
+pub const UNPORTED_COMMANDS: &[&str] = &["serve", "watch", "schedule", "crawl", "adapter", "fork"];
 
 pub const UNPORTED_IMPORT_SUBCOMMANDS: &[&str] = &[
     "discovered",
@@ -169,7 +173,7 @@ fn wants_help(args: &[String]) -> bool {
 fn write_usage<W: Write>(out: &mut W) {
     let _ = writeln!(
         out,
-        "{COMPONENT_NAME} version | init | import | status | search | show | explain | stats | sql | sessions | evidence | mcp | doctor | trust | export | relations | compact | prune | migrate"
+        "{COMPONENT_NAME} version | init | import | status | sources | scans | search | show | explain | stats | diff | sql | sessions | evidence | mcp | doctor | trust | export | relations | compact | prune | migrate"
     );
 }
 
@@ -192,6 +196,38 @@ fn write_command_help<W: Write>(out: &mut W, cmd: &str) {
         "status" => (
             "status [--json]".to_string(),
             "Show archive status and counts.",
+        ),
+        "sources" => (
+            "sources discover --json".to_string(),
+            "Discover local agent session and export roots.",
+        ),
+        "sources discover" => (
+            "sources discover [--json]".to_string(),
+            "Discover local agent session and export roots.",
+        ),
+        "scans" => (
+            "scans list|show|diff|changed".to_string(),
+            "Inspect recorded source scans and detect file changes.",
+        ),
+        "scans list" => (
+            "scans list [--json] [--source KIND]".to_string(),
+            "List recorded source scans.",
+        ),
+        "scans show" => (
+            "scans show <id-or-path> [--json]".to_string(),
+            "Show one recorded source scan.",
+        ),
+        "scans diff" => (
+            "scans diff <path> [--json]".to_string(),
+            "Compare one file on disk against its recorded source scan.",
+        ),
+        "scans changed" => (
+            "scans changed [--json] [--source KIND]".to_string(),
+            "List recorded source scans whose files changed or went missing.",
+        ),
+        "diff" => (
+            "diff [<base-db>] <fork-db> [--json]".to_string(),
+            "Structurally compare items and relations across two evidence archives.",
         ),
         "search" => (
             format!(
@@ -305,7 +341,7 @@ pub fn run<WOut: Write, WErr: Write>(args: &[String], out: &mut WOut, errw: &mut
 
     if !matches!(
         cmd,
-        "import" | "doctor" | "evidence" | "trust" | "migrate" | "sessions"
+        "import" | "doctor" | "evidence" | "trust" | "migrate" | "sessions" | "sources" | "scans"
     ) && wants_help(rest_args)
     {
         write_command_help(out, cmd);
@@ -320,10 +356,13 @@ pub fn run<WOut: Write, WErr: Write>(args: &[String], out: &mut WOut, errw: &mut
         "init" => cmd_init(rest_args, out, errw),
         "import" => cmd_import(rest_args, out, errw),
         "status" => cmd_status(rest_args, out, errw),
+        "sources" => cmd_sources(rest_args, out, errw),
+        "scans" => cmd_scans(rest_args, out, errw),
         "search" => cmd_search(rest_args, out, errw),
         "show" => cmd_show(rest_args, out, errw),
         "explain" => cmd_explain(rest_args, out, errw),
         "stats" => cmd_stats(rest_args, out, errw),
+        "diff" => cmd_diff(rest_args, out, errw),
         "sql" => cmd_sql(rest_args, out, errw),
         "sessions" => cmd_sessions(rest_args, out, errw),
         "evidence" => cmd_evidence(rest_args, out, errw),
@@ -1954,13 +1993,324 @@ fn cmd_sessions_search<WOut: Write, WErr: Write>(
     EXIT_OK
 }
 
+fn cmd_sources<WOut: Write, WErr: Write>(args: &[String], out: &mut WOut, errw: &mut WErr) -> i32 {
+    if args.is_empty() {
+        return fatalf(
+            errw,
+            format!("usage: {COMPONENT_NAME} sources discover --json"),
+        );
+    }
+    if matches!(args[0].as_str(), "-h" | "--help") {
+        write_command_help(out, "sources");
+        return EXIT_OK;
+    }
+    if args[0] != "discover" {
+        return fatalf(
+            errw,
+            format!("usage: {COMPONENT_NAME} sources discover --json"),
+        );
+    }
+    let sub_args = &args[1..];
+    if wants_help(sub_args) {
+        write_command_help(out, "sources discover");
+        return EXIT_OK;
+    }
+    let (_, bools, rest) = match split_flags(sub_args, &[], &["json"]) {
+        Ok(parsed) => parsed,
+        Err(err) => return fatalf(errw, format!("sources discover: {err}")),
+    };
+    if !rest.is_empty() {
+        return fatalf(
+            errw,
+            format!("usage: {COMPONENT_NAME} sources discover --json"),
+        );
+    }
+    let result = discover_sources();
+    if bools.contains("json") {
+        write_json(out, &result);
+    } else {
+        for src in &result {
+            let _ = writeln!(
+                out,
+                "{} {} count={} status={}",
+                src.source_kind, src.root, src.count, src.status
+            );
+        }
+    }
+    EXIT_OK
+}
+
+fn cmd_scans<WOut: Write, WErr: Write>(args: &[String], out: &mut WOut, errw: &mut WErr) -> i32 {
+    if args.is_empty() {
+        return fatalf(
+            errw,
+            format!("usage: {COMPONENT_NAME} scans list|show|diff|changed"),
+        );
+    }
+    if matches!(args[0].as_str(), "-h" | "--help") {
+        write_command_help(out, "scans");
+        return EXIT_OK;
+    }
+    let subcmd = args[0].as_str();
+    let sub_args = &args[1..];
+    match subcmd {
+        "list" => {
+            if wants_help(sub_args) {
+                write_command_help(out, "scans list");
+                return EXIT_OK;
+            }
+            cmd_scans_list(sub_args, out, errw)
+        }
+        "show" => {
+            if wants_help(sub_args) {
+                write_command_help(out, "scans show");
+                return EXIT_OK;
+            }
+            cmd_scans_show(sub_args, out, errw)
+        }
+        "diff" => {
+            if wants_help(sub_args) {
+                write_command_help(out, "scans diff");
+                return EXIT_OK;
+            }
+            cmd_scans_diff(sub_args, out, errw)
+        }
+        "changed" => {
+            if wants_help(sub_args) {
+                write_command_help(out, "scans changed");
+                return EXIT_OK;
+            }
+            cmd_scans_changed(sub_args, out, errw)
+        }
+        _ => fatalf(
+            errw,
+            format!("usage: {COMPONENT_NAME} scans list|show|diff|changed"),
+        ),
+    }
+}
+
+fn cmd_scans_list<WOut: Write, WErr: Write>(
+    args: &[String],
+    out: &mut WOut,
+    errw: &mut WErr,
+) -> i32 {
+    let (values, bools, rest) = match split_flags(args, &["source"], &["json"]) {
+        Ok(parsed) => parsed,
+        Err(err) => return fatalf(errw, format!("scans list: {err}")),
+    };
+    if !rest.is_empty() {
+        return fatalf(
+            errw,
+            format!("usage: {COMPONENT_NAME} scans list [--json] [--source KIND]"),
+        );
+    }
+    let paths = resolve_paths();
+    let conn = match open_readonly(Path::new(&paths.db_path)) {
+        Ok(c) => c,
+        Err(err) => return fatalf(errw, format!("scans list: {err}")),
+    };
+    let source = values.get("source").map(String::as_str).unwrap_or("");
+    let rows = match list_scans(&conn, source) {
+        Ok(r) => r,
+        Err(err) => return fatalf(errw, format!("scans list: {err}")),
+    };
+    if bools.contains("json") {
+        #[derive(Serialize)]
+        struct ScansListPayload<'a> {
+            scans: &'a [SourceScanRow],
+        }
+        write_json(out, &ScansListPayload { scans: &rows });
+    } else {
+        for item in &rows {
+            let _ = writeln!(
+                out,
+                "{} {} records={} warnings={}",
+                item.source_kind, item.path, item.records_generated, item.warnings
+            );
+        }
+    }
+    EXIT_OK
+}
+
+fn cmd_scans_show<WOut: Write, WErr: Write>(
+    args: &[String],
+    out: &mut WOut,
+    errw: &mut WErr,
+) -> i32 {
+    let (_, bools, rest) = match split_flags(args, &[], &["json"]) {
+        Ok(parsed) => parsed,
+        Err(err) => return fatalf(errw, format!("scans show: {err}")),
+    };
+    if rest.len() != 1 {
+        return fatalf(
+            errw,
+            format!("usage: {COMPONENT_NAME} scans show <id-or-path> --json"),
+        );
+    }
+    let paths = resolve_paths();
+    let conn = match open_readonly(Path::new(&paths.db_path)) {
+        Ok(c) => c,
+        Err(err) => return fatalf(errw, format!("scans show: {err}")),
+    };
+    let row = match show_scan(&conn, &rest[0]) {
+        Ok(r) => r,
+        Err(err) => return fatalf(errw, format!("scans show: {err}")),
+    };
+    if bools.contains("json") {
+        write_json(out, &row);
+    } else {
+        let _ = writeln!(
+            out,
+            "{} {} records={} warnings={}",
+            row.source_kind, row.path, row.records_generated, row.warnings
+        );
+    }
+    EXIT_OK
+}
+
+fn cmd_scans_diff<WOut: Write, WErr: Write>(
+    args: &[String],
+    out: &mut WOut,
+    errw: &mut WErr,
+) -> i32 {
+    let (_, bools, rest) = match split_flags(args, &[], &["json"]) {
+        Ok(parsed) => parsed,
+        Err(err) => return fatalf(errw, format!("scans diff: {err}")),
+    };
+    if rest.len() != 1 {
+        return fatalf(
+            errw,
+            format!("usage: {COMPONENT_NAME} scans diff <path> --json"),
+        );
+    }
+    let paths = resolve_paths();
+    let conn = match open_readonly(Path::new(&paths.db_path)) {
+        Ok(c) => c,
+        Err(err) => return fatalf(errw, format!("scans diff: {err}")),
+    };
+    let diff = match scan_diff(&conn, &rest[0]) {
+        Ok(d) => d,
+        Err(err) => return fatalf(errw, format!("scans diff: {err}")),
+    };
+    if bools.contains("json") {
+        write_json(out, &diff);
+    } else {
+        let _ = writeln!(
+            out,
+            "{} changed={} status={}",
+            diff.path, diff.changed, diff.status
+        );
+    }
+    EXIT_OK
+}
+
+fn cmd_scans_changed<WOut: Write, WErr: Write>(
+    args: &[String],
+    out: &mut WOut,
+    errw: &mut WErr,
+) -> i32 {
+    let (values, bools, rest) = match split_flags(args, &["source"], &["json"]) {
+        Ok(parsed) => parsed,
+        Err(err) => return fatalf(errw, format!("scans changed: {err}")),
+    };
+    if !rest.is_empty() {
+        return fatalf(
+            errw,
+            format!("usage: {COMPONENT_NAME} scans changed [--json] [--source KIND]"),
+        );
+    }
+    let paths = resolve_paths();
+    let conn = match open_readonly(Path::new(&paths.db_path)) {
+        Ok(c) => c,
+        Err(err) => return fatalf(errw, format!("scans changed: {err}")),
+    };
+    let source = values.get("source").map(String::as_str).unwrap_or("");
+    let changed = match changed_scans(&conn, source) {
+        Ok(c) => c,
+        Err(err) => return fatalf(errw, format!("scans changed: {err}")),
+    };
+    if bools.contains("json") {
+        #[derive(Serialize)]
+        struct ScansChangedPayload<'a> {
+            changed: &'a [ScanDiff],
+        }
+        write_json(out, &ScansChangedPayload { changed: &changed });
+    } else {
+        for item in &changed {
+            let _ = writeln!(
+                out,
+                "{} changed={} status={}",
+                item.path, item.changed, item.status
+            );
+        }
+    }
+    EXIT_OK
+}
+
+fn cmd_diff<WOut: Write, WErr: Write>(args: &[String], out: &mut WOut, errw: &mut WErr) -> i32 {
+    let (_, bools, rest) = match split_flags(args, &[], &["json"]) {
+        Ok(parsed) => parsed,
+        Err(err) => return fatalf(errw, format!("diff: {err}")),
+    };
+    let (base, base_label, fork, fork_label) = match rest.len() {
+        1 => {
+            let paths = resolve_paths();
+            let base = match open_readonly(Path::new(&paths.db_path)) {
+                Ok(c) => c,
+                Err(err) => return fatalf(errw, format!("diff: {err}")),
+            };
+            let fork = match open_ledger_file_readonly(Path::new(&rest[0])) {
+                Ok(c) => c,
+                Err(err) => return fatalf(errw, format!("diff: {err}")),
+            };
+            (base, paths.db_path, fork, rest[0].clone())
+        }
+        2 => {
+            let base = match open_ledger_file_readonly(Path::new(&rest[0])) {
+                Ok(c) => c,
+                Err(err) => return fatalf(errw, format!("diff: {err}")),
+            };
+            let fork = match open_ledger_file_readonly(Path::new(&rest[1])) {
+                Ok(c) => c,
+                Err(err) => return fatalf(errw, format!("diff: {err}")),
+            };
+            (base, rest[0].clone(), fork, rest[1].clone())
+        }
+        _ => {
+            return fatalf(
+                errw,
+                format!("usage: {COMPONENT_NAME} diff [<base-db>] <fork-db> [--json]"),
+            );
+        }
+    };
+
+    let result = match compute_ledger_diff(&base, &fork, base_label, fork_label) {
+        Ok(r) => r,
+        Err(err) => return fatalf(errw, format!("diff: {err}")),
+    };
+    if bools.contains("json") {
+        write_json(out, &result);
+    } else {
+        let _ = writeln!(
+            out,
+            "items: +{} ~{} -{}  relations: +{} -{}",
+            result.items.added,
+            result.items.changed,
+            result.items.removed,
+            result.relations.added,
+            result.relations.removed
+        );
+    }
+    EXIT_OK
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn unported_commands_fail_explicitly_with_not_ported_code() {
-        for cmd in ["crawl", "serve", "watch", "sources"] {
+        for cmd in ["crawl", "serve", "watch", "schedule", "adapter", "fork"] {
             let mut out = Vec::new();
             let mut err = Vec::new();
             let code = run(&[cmd.to_string()], &mut out, &mut err);
@@ -2001,6 +2351,34 @@ mod tests {
                 "--help".to_string(),
             ],
             vec!["status".to_string(), "--help".to_string()],
+            vec!["sources".to_string(), "--help".to_string()],
+            vec![
+                "sources".to_string(),
+                "discover".to_string(),
+                "--help".to_string(),
+            ],
+            vec!["scans".to_string(), "--help".to_string()],
+            vec![
+                "scans".to_string(),
+                "list".to_string(),
+                "--help".to_string(),
+            ],
+            vec![
+                "scans".to_string(),
+                "show".to_string(),
+                "--help".to_string(),
+            ],
+            vec![
+                "scans".to_string(),
+                "diff".to_string(),
+                "--help".to_string(),
+            ],
+            vec![
+                "scans".to_string(),
+                "changed".to_string(),
+                "--help".to_string(),
+            ],
+            vec!["diff".to_string(), "--help".to_string()],
             vec!["search".to_string(), "-h".to_string()],
             vec!["sql".to_string(), "--help".to_string()],
         ] {
