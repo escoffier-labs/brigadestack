@@ -625,7 +625,10 @@ fn run_plan(args: &WorkTaskPlanArgs) -> CommandOutcome {
 
     let plan_artifact = read_plan_artifact_summary(workspace.root(), &resolved_id, "plan");
     let meta_artifact = read_plan_artifact_summary(workspace.root(), &resolved_id, "meta");
-    let decisions = read_plan_decisions(workspace.root(), &resolved_id);
+    let decisions = match read_plan_decisions(workspace.root(), &resolved_id) {
+        Ok(d) => d,
+        Err(msg) => return CommandOutcome::err(1, format!("error: {msg}")),
+    };
     let unresolved_count = decisions
         .iter()
         .filter(|d| d.get("status").and_then(Value::as_str) != Some("resolved"))
@@ -760,9 +763,12 @@ fn run_plan(args: &WorkTaskPlanArgs) -> CommandOutcome {
 fn read_plan_artifact_summary(root: &Path, task_id: &str, kind: &str) -> Option<Value> {
     let plans_dir = root.join(".brigade").join("work").join("plans");
     let (json_name, md_name) = if kind == "meta" {
-        (format!("{task_id}.meta.json"), format!("{task_id}.meta.md"))
+        (
+            format!("{task_id}.meta.json"),
+            format!("{task_id}.meta.plan.md"),
+        )
     } else {
-        (format!("{task_id}.json"), format!("{task_id}.md"))
+        (format!("{task_id}.json"), format!("{task_id}.plan.md"))
     };
     let json_path = plans_dir.join(json_name);
     let raw = fs::read_to_string(&json_path).ok()?;
@@ -786,22 +792,33 @@ fn read_plan_artifact_summary(root: &Path, task_id: &str, kind: &str) -> Option<
     Some(Value::Object(map))
 }
 
-fn read_plan_decisions(root: &Path, task_id: &str) -> Vec<Value> {
+fn read_plan_decisions(root: &Path, task_id: &str) -> Result<Vec<Value>, String> {
     let json_path = root
         .join(".brigade")
         .join("work")
         .join("plans")
         .join(format!("{task_id}.json"));
-    let Ok(raw) = fs::read_to_string(&json_path) else {
-        return Vec::new();
+    if !json_path.exists() {
+        return Ok(Vec::new());
+    }
+    let raw = fs::read_to_string(&json_path)
+        .map_err(|e| format!("cannot read plan receipt {}: {e}", json_path.display()))?;
+    let val = json::parse(&raw)
+        .map_err(|e| format!("invalid plan receipt JSON {}: {e}", json_path.display()))?;
+    let Some(obj) = val.as_object() else {
+        return Err(format!(
+            "plan receipt must be a JSON object: {}",
+            json_path.display()
+        ));
     };
-    let Ok(val) = json::parse(&raw) else {
-        return Vec::new();
-    };
-    val.get("decisions")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default()
+    match obj.get("decisions") {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(Value::Array(items)) => Ok(items.clone()),
+        Some(_) => Err(format!(
+            "plan receipt decisions field must be a list: {}",
+            json_path.display()
+        )),
+    }
 }
 
 fn read_github_issue(target: &Path, issue_ref: &str) -> Result<(Value, Vec<String>), String> {
@@ -958,6 +975,7 @@ fn is_issue_acceptance_heading(heading: &str) -> bool {
             | "exit criteria"
             | "success criteria"
             | "verification"
+            | "test"
             | "tests"
             | "testing"
             | "test plan"
