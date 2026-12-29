@@ -310,3 +310,40 @@ required `test-result` set, so the packet is rejected as `INVALID`. Keeping
 visibility into policy refusals, broken evidence bindings, and interrupted runs
 instead of masking them. What sample size is sufficient and what conclusion to
 draw from accepted and rejected packets remain the assessor's decision.
+
+### Trusted-fleet boundary and who decides what
+
+Brigade assumes a trusted fleet: machines, users, and processes that one operator
+already trusts to work together. Enrolled nodes can read shared fleet status and
+claims, and fields such as `scope` and `holder` state what an honest client
+intends. They are [not authorization](fleet-sync.md#trust-model). Neither shared
+visibility nor client intent promises isolation between hostile tenants, or from
+a hostile process that runs as the same user.
+
+These security tracks give the background:
+[#1093](https://github.com/escoffier-labs/brigadestack/issues/1093) (same-user
+access to the scanner authority store),
+[#1151](https://github.com/escoffier-labs/brigadestack/issues/1151) (fleet hub
+resource limits),
+[#1352](https://github.com/escoffier-labs/brigadestack/issues/1352) (Windows
+model-roster cache), and
+[#1213](https://github.com/escoffier-labs/brigadestack/issues/1213) (Windows
+skills state reads). They are listed for context, not as a statement of current
+defects or fixes. Read each issue and its follow-ups for its status.
+
+Within that boundary, keep three things apart:
+
+- **Software evidence** is what Brigade records and can verify: which key signed,
+  which tree and receipt a statement covers, which checks were recorded, and how
+  the configured policy evaluated them.
+- **Organizational processes** supply what the software cannot see: who controlled
+  a key, whether that person was authorized, who administers the trust files, and
+  how evidence is stored and retained.
+- **The auditor's decision** is whether the evidence and processes together meet
+  the criteria in scope, including what to sample and what to conclude. A
+  `COMPLETE-OK` result is an input to that decision, not the decision.
+
+Requirements differ between standards and engagements. Do not assume that every
+standard requires a distinct human approver or immutable storage. Confirm what
+applies to you, then set `required_references` and your retention process to
+match.
