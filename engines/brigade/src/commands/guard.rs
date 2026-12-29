@@ -1085,39 +1085,49 @@ fn lcs_line_ops<'a>(old_lines: &[&'a str], new_lines: &[&'a str]) -> Vec<DiffOp<
         ops.push(DiffOp::Equal(line));
     }
 
-    // Standard bottom-up LCS DP on the changed middle region.
+    // Standard bottom-up LCS DP on the changed middle region, bounded to 4M cells (~16 MiB).
     let cols = nm + 1;
-    let mut dp = vec![0u32; (om + 1) * cols];
-    for i in (0..om).rev() {
-        for j in (0..nm).rev() {
-            dp[i * cols + j] = if old_mid[i] == new_mid[j] {
-                dp[(i + 1) * cols + (j + 1)] + 1
-            } else {
-                dp[(i + 1) * cols + j].max(dp[i * cols + (j + 1)])
-            };
+    let cells = (om + 1).saturating_mul(cols);
+    if cells > 4_000_000 {
+        for &line in old_mid {
+            ops.push(DiffOp::Delete(line));
         }
-    }
-    let (mut i, mut j) = (0usize, 0usize);
-    while i < om && j < nm {
-        if old_mid[i] == new_mid[j] {
-            ops.push(DiffOp::Equal(old_mid[i]));
-            i += 1;
-            j += 1;
-        } else if dp[(i + 1) * cols + j] >= dp[i * cols + (j + 1)] {
+        for &line in new_mid {
+            ops.push(DiffOp::Insert(line));
+        }
+    } else {
+        let mut dp = vec![0u32; cells];
+        for i in (0..om).rev() {
+            for j in (0..nm).rev() {
+                dp[i * cols + j] = if old_mid[i] == new_mid[j] {
+                    dp[(i + 1) * cols + (j + 1)] + 1
+                } else {
+                    dp[(i + 1) * cols + j].max(dp[i * cols + (j + 1)])
+                };
+            }
+        }
+        let (mut i, mut j) = (0usize, 0usize);
+        while i < om && j < nm {
+            if old_mid[i] == new_mid[j] {
+                ops.push(DiffOp::Equal(old_mid[i]));
+                i += 1;
+                j += 1;
+            } else if dp[(i + 1) * cols + j] >= dp[i * cols + (j + 1)] {
+                ops.push(DiffOp::Delete(old_mid[i]));
+                i += 1;
+            } else {
+                ops.push(DiffOp::Insert(new_mid[j]));
+                j += 1;
+            }
+        }
+        while i < om {
             ops.push(DiffOp::Delete(old_mid[i]));
             i += 1;
-        } else {
+        }
+        while j < nm {
             ops.push(DiffOp::Insert(new_mid[j]));
             j += 1;
         }
-    }
-    while i < om {
-        ops.push(DiffOp::Delete(old_mid[i]));
-        i += 1;
-    }
-    while j < nm {
-        ops.push(DiffOp::Insert(new_mid[j]));
-        j += 1;
     }
 
     for &line in &old_lines[(n - suffix)..] {
