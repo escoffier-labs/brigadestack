@@ -1,6 +1,6 @@
 use std::fs::{self, File};
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
@@ -125,14 +125,38 @@ pub fn show_scan(conn: &Connection, id_or_path: &str) -> Result<SourceScanRow, E
     row.ok_or_else(|| EvidenceError::NotFound("not found".to_string()))
 }
 
+fn clean_path(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(out.components().next_back(), Some(Component::Normal(_))) {
+                    out.pop();
+                } else if !out.has_root() {
+                    out.push(comp);
+                }
+            }
+            Component::Prefix(_) | Component::RootDir | Component::Normal(_) => {
+                out.push(comp);
+            }
+        }
+    }
+    if out.as_os_str().is_empty() {
+        PathBuf::from(".")
+    } else {
+        out
+    }
+}
+
 fn abs_path(path: &str) -> Result<PathBuf, EvidenceError> {
     let p = Path::new(path);
     if p.is_absolute() {
-        Ok(p.to_path_buf())
+        Ok(clean_path(p))
     } else {
         let cwd = std::env::current_dir()
             .map_err(|err| EvidenceError::Archive(format!("resolve current dir: {err}")))?;
-        Ok(cwd.join(p))
+        Ok(clean_path(&cwd.join(p)))
     }
 }
 

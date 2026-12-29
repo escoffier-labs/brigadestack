@@ -16,14 +16,20 @@ fn fixture_adapter_path() -> PathBuf {
 }
 
 fn run_bin(home: &Path, args: &[&str]) -> (i32, String, String) {
-    let output = Command::new(bin_path())
-        .args(args)
+    run_bin_in_dir(home, None, args)
+}
+
+fn run_bin_in_dir(home: &Path, cwd: Option<&Path>, args: &[&str]) -> (i32, String, String) {
+    let mut cmd = Command::new(bin_path());
+    cmd.args(args)
         .env("HOME", home)
         .env("XDG_CONFIG_HOME", home.join(".config"))
         .env("XDG_DATA_HOME", home.join(".local/share"))
-        .env("XDG_CACHE_HOME", home.join(".cache"))
-        .output()
-        .expect("run brigade-evidence");
+        .env("XDG_CACHE_HOME", home.join(".cache"));
+    if let Some(dir) = cwd {
+        cmd.current_dir(dir);
+    }
+    let output = cmd.output().expect("run brigade-evidence");
     (
         output.status.code().unwrap_or(-1),
         String::from_utf8(output.stdout).expect("utf8 stdout"),
@@ -362,6 +368,70 @@ fn scans_list_show_diff_changed_are_readonly_and_match_contract() {
 
     // Verify archive DB bytes were not modified by any scans command
     assert_eq!(sha256_file_hex(&db_path), before_db_hash);
+}
+
+#[test]
+fn scans_diff_normalizes_dot_and_parent_path_segments() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path();
+
+    let (code, _, stderr) = run_bin(home, &["init"]);
+    assert_eq!(code, 0, "stderr={stderr}");
+
+    let work_dir = tmp.path().join("sessions");
+    fs::create_dir_all(&work_dir).unwrap();
+    let file = work_dir.join("session.jsonl");
+    let body = b"{\"ok\":true}\n";
+    fs::write(&file, body).unwrap();
+    let hash = format!("sha256:{}", sha256_hex(body));
+    let canonical_str = file.to_str().unwrap();
+
+    let db_path = canonical_db_path(home);
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute(
+            "insert into source_scans(
+                id, source_kind, path, size, mtime, content_hash, generated_hash,
+                first_seen_at, last_seen_at, last_imported_at, records_generated, warnings
+            ) values (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            params![
+                "scan-norm",
+                "codex",
+                canonical_str,
+                body.len() as i64,
+                "2026-07-01T00:00:00Z",
+                hash,
+                "sha256:gennorm",
+                "2026-07-01T00:00:00Z",
+                "2026-07-01T00:00:00Z",
+                "2026-07-01T00:00:00Z",
+                1i64,
+                0i64,
+            ],
+        )
+        .unwrap();
+    }
+
+    // Relative path with leading ./ resolves to the stored absolute path
+    let (code, stdout, stderr) = run_bin_in_dir(
+        home,
+        Some(&work_dir),
+        &["scans", "diff", "./session.jsonl", "--json"],
+    );
+    assert_eq!(code, 0, "stderr={stderr}");
+    let diff_rel: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(diff_rel["known"], true);
+    assert_eq!(diff_rel["changed"], false);
+    assert_eq!(diff_rel["status"], "unchanged");
+
+    // Path with parent segment (../sessions/session.jsonl) also resolves cleanly
+    let parent_form = format!("{}/../sessions/session.jsonl", work_dir.display());
+    let (code, stdout, stderr) = run_bin(home, &["scans", "diff", &parent_form, "--json"]);
+    assert_eq!(code, 0, "stderr={stderr}");
+    let diff_parent: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(diff_parent["known"], true);
+    assert_eq!(diff_parent["changed"], false);
+    assert_eq!(diff_parent["status"], "unchanged");
 }
 
 #[test]
