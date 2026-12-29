@@ -341,6 +341,7 @@ fn count_conversation_rows(db_path: &Path) -> usize {
     let Ok(conn) = Connection::open_with_flags(db_path, flags) else {
         return 0;
     };
+    let _ = conn.busy_timeout(std::time::Duration::from_millis(250));
     let _ = conn.execute_batch("PRAGMA query_only = ON;");
     let count: Result<i64, _> =
         conn.query_row("select count(*) from conversations", [], |row| row.get(0));

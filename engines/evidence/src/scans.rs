@@ -201,7 +201,7 @@ fn diff_for_scan_row(row: SourceScanRow) -> Result<ScanDiff, EvidenceError> {
 
     let current_mtime = meta.modified().map(format_rfc3339_utc).unwrap_or_default();
     let current_size = i64::try_from(meta.len()).unwrap_or(i64::MAX);
-    if meta.is_dir() {
+    if !meta.is_file() {
         return Ok(ScanDiff {
             id: Some(row.id),
             source_kind: Some(row.source_kind),

@@ -778,3 +778,159 @@ fn diff_detects_changed_items_and_relation_deltas() {
             .contains("/references//ext-target-new")
     );
 }
+
+#[test]
+fn diff_truncates_samples_at_20_sorted_and_tracks_removed_relations() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path();
+
+    let (code, _, stderr) = run_bin(home, &["init"]);
+    assert_eq!(code, 0, "stderr={stderr}");
+
+    let db_path = canonical_db_path(home);
+    let base_db = tmp.path().join("base.db");
+    let fork_db = tmp.path().join("fork.db");
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute(
+            "insert into sources(id, kind, name, created_at, updated_at) \
+             values ('src-1', 'codex', 'codex', '2026-07-01T00:00:00Z', '2026-07-01T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "insert into collections(id, source_id, external_id, kind, name, metadata_json) \
+             values ('col-1', 'src-1', 'c1', 'session', 's1', '{}')",
+            [],
+        )
+        .unwrap();
+        let e1 = base_db.to_str().unwrap().replace('\'', "''");
+        let e2 = fork_db.to_str().unwrap().replace('\'', "''");
+        conn.execute_batch(&format!("VACUUM INTO '{e1}'; VACUUM INTO '{e2}';"))
+            .unwrap();
+    }
+
+    let insert_item = |conn: &Connection, id: &str, ext: &str, hash: &str| {
+        conn.execute(
+            "insert into items(id, source_id, collection_id, external_id, kind, content_hash, raw_json) \
+             values (?1, 'src-1', 'col-1', ?2, 'message', ?3, '{}')",
+            params![id, ext, hash],
+        )
+        .unwrap();
+    };
+
+    // Populate base_db: 25 removed items (rem-24..rem-00), 25 changed items (chg-24..chg-00),
+    // 1 shared anchor item for relations, and 1 relation only in base_db.
+    {
+        let conn = Connection::open(&base_db).unwrap();
+        insert_item(&conn, "anchor", "anchor", "sha256:anchor");
+        for i in (0..25).rev() {
+            let ext_rem = format!("rem-{i:02}");
+            insert_item(&conn, &ext_rem, &ext_rem, "sha256:r");
+            let ext_chg = format!("chg-{i:02}");
+            insert_item(&conn, &ext_chg, &ext_chg, "sha256:v1");
+        }
+        conn.execute(
+            "insert into relations(id, source_item_id, relation_type, target_external_id, metadata_json) \
+             values ('rel-removed', 'anchor', 'references', 'gone-target', '{}')",
+            [],
+        )
+        .unwrap();
+    }
+
+    // Populate fork_db: 25 added items (add-24..add-00), 25 changed items with new hash,
+    // shared anchor item, and 25 added relations (rel-24..rel-00).
+    {
+        let conn = Connection::open(&fork_db).unwrap();
+        insert_item(&conn, "anchor", "anchor", "sha256:anchor");
+        for i in (0..25).rev() {
+            let ext_add = format!("add-{i:02}");
+            insert_item(&conn, &ext_add, &ext_add, "sha256:a");
+            let ext_chg = format!("chg-{i:02}");
+            insert_item(&conn, &ext_chg, &ext_chg, "sha256:v2");
+            let rel_id = format!("rel-add-{i:02}");
+            let target = format!("tgt-{i:02}");
+            conn.execute(
+                "insert into relations(id, source_item_id, relation_type, target_external_id, metadata_json) \
+                 values (?1, 'anchor', 'references', ?2, '{}')",
+                params![rel_id, target],
+            )
+            .unwrap();
+        }
+    }
+
+    let (code, stdout, stderr) = run_bin(
+        home,
+        &[
+            "diff",
+            base_db.to_str().unwrap(),
+            fork_db.to_str().unwrap(),
+            "--json",
+        ],
+    );
+    assert_eq!(code, 0, "stderr={stderr}");
+    let d: Value = serde_json::from_str(&stdout).unwrap();
+
+    assert_eq!(d["items"]["added"], 25);
+    assert_eq!(d["items"]["removed"], 25);
+    assert_eq!(d["items"]["changed"], 25);
+
+    let added_ids: Vec<&str> = d["items"]["added_ids"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    let removed_ids: Vec<&str> = d["items"]["removed_ids"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    let changed_ids: Vec<&str> = d["items"]["changed_ids"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+
+    assert_eq!(added_ids.len(), 20);
+    assert_eq!(removed_ids.len(), 20);
+    assert_eq!(changed_ids.len(), 20);
+    assert_eq!(added_ids[0], "src-1/col-1/add-00");
+    assert_eq!(added_ids[19], "src-1/col-1/add-19");
+    assert_eq!(removed_ids[0], "src-1/col-1/rem-00");
+    assert_eq!(removed_ids[19], "src-1/col-1/rem-19");
+    assert_eq!(changed_ids[0], "src-1/col-1/chg-00");
+    assert_eq!(changed_ids[19], "src-1/col-1/chg-19");
+
+    assert_eq!(d["relations"]["added"], 25);
+    assert_eq!(d["relations"]["removed"], 1);
+    let added_keys: Vec<&str> = d["relations"]["added_keys"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    let removed_keys: Vec<&str> = d["relations"]["removed_keys"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert_eq!(added_keys.len(), 20);
+    assert_eq!(added_keys[0], "anchor/references//tgt-00");
+    assert_eq!(added_keys[19], "anchor/references//tgt-19");
+    assert_eq!(removed_keys, vec!["anchor/references//gone-target"]);
+}
+
+#[test]
+fn scans_bare_usage_lists_all_four_subcommands() {
+    let tmp = TempDir::new().unwrap();
+    let (code, _, stderr) = run_bin(tmp.path(), &["scans"]);
+    assert_eq!(code, 1);
+    assert!(
+        stderr.contains("scans list|show|diff|changed"),
+        "stderr={stderr}"
+    );
+}

@@ -37,9 +37,15 @@ pub struct LedgerDiff {
 }
 
 pub fn open_ledger_file_readonly(path: &Path) -> Result<Connection, EvidenceError> {
-    if !path.exists() {
-        return Err(EvidenceError::NotFound(format!(
-            "not found: {}",
+    if let Err(err) = std::fs::metadata(path) {
+        if err.kind() == std::io::ErrorKind::NotFound {
+            return Err(EvidenceError::NotFound(format!(
+                "not found: {}",
+                path.display()
+            )));
+        }
+        return Err(EvidenceError::Archive(format!(
+            "stat {}: {err}",
             path.display()
         )));
     }

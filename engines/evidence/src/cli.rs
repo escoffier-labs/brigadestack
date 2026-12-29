@@ -2042,7 +2042,10 @@ fn cmd_sources<WOut: Write, WErr: Write>(args: &[String], out: &mut WOut, errw: 
 
 fn cmd_scans<WOut: Write, WErr: Write>(args: &[String], out: &mut WOut, errw: &mut WErr) -> i32 {
     if args.is_empty() {
-        return fatalf(errw, format!("usage: {COMPONENT_NAME} scans list|show"));
+        return fatalf(
+            errw,
+            format!("usage: {COMPONENT_NAME} scans list|show|diff|changed"),
+        );
     }
     if matches!(args[0].as_str(), "-h" | "--help") {
         write_command_help(out, "scans");
