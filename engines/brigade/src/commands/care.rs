@@ -511,6 +511,27 @@ fn render_timer_unit(entry: &CareEntrySpec, on_calendar: &str) -> String {
     render_managed_block(&lines.join("\n"))
 }
 
+fn existing_reflect_opts(path: &Path) -> (bool, Option<String>) {
+    let ManagedUnitState::Clean(body) = inspect_managed_unit(path) else {
+        return (false, None);
+    };
+    let Some(exec_line) = body.lines().find_map(|l| l.strip_prefix("ExecStart=")) else {
+        return (false, None);
+    };
+    let auto_apply = exec_line
+        .split_whitespace()
+        .any(|tok| tok == "--auto-apply");
+    let mut scope = None;
+    let tokens: Vec<&str> = exec_line.split_whitespace().collect();
+    for pair in tokens.windows(2) {
+        if pair[0] == "--scope" {
+            scope = Some(pair[1].trim_matches('"').to_string());
+            break;
+        }
+    }
+    (auto_apply, scope)
+}
+
 fn existing_on_calendar(path: &Path) -> Option<String> {
     let ManagedUnitState::Clean(body) = inspect_managed_unit(path) else {
         return None;
@@ -748,12 +769,14 @@ fn cmd_install(args: &CareInstallArgs) -> CommandOutcome {
         let on_cal = explicit_schedule
             .or(preserved_schedule.as_deref())
             .unwrap_or(entry.on_calendar);
-        let svc_body = render_service_unit(
-            &target,
-            entry,
-            args.reflect_auto_apply,
-            args.scope.as_deref(),
-        );
+        let (prev_auto_apply, prev_scope) = if entry.entry_id == "memory-reflect" {
+            existing_reflect_opts(&svc_path)
+        } else {
+            (false, None)
+        };
+        let eff_auto_apply = args.reflect_auto_apply || prev_auto_apply;
+        let eff_scope = args.scope.as_deref().or(prev_scope.as_deref());
+        let svc_body = render_service_unit(&target, entry, eff_auto_apply, eff_scope);
         let tmr_body = render_timer_unit(entry, on_cal);
 
         for path in [&svc_path, &tmr_path] {
