@@ -66,8 +66,21 @@ pub fn load_policy_from_json_value(base: &Path, value: &Value) -> Result<Policy,
             .unwrap_or(0)
     );
     let tmp_path = std::env::temp_dir().join(uniq);
-    std::fs::write(&tmp_path, serialized)
-        .map_err(|e| (2u8, format!("cannot write temporary policy: {e}")))?;
+    {
+        use std::io::Write;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts
+            .open(&tmp_path)
+            .map_err(|e| (2u8, format!("cannot create temporary policy: {e}")))?;
+        file.write_all(serialized.as_bytes())
+            .map_err(|e| (2u8, format!("cannot write temporary policy: {e}")))?;
+    }
     let loaded = load_cli_policy(base, tmp_path.to_str());
     let _ = std::fs::remove_file(&tmp_path);
     loaded
