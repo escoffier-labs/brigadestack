@@ -1,0 +1,1 @@
+- Publish five-platform Rust `brigade` CLI and `brigade-hook` release binaries (`linux-amd64`, `linux-arm64`, `darwin-amd64`, `darwin-arm64`, `windows-amd64`) with component-manifest pins, checksums, and provenance attestations alongside existing native release assets.

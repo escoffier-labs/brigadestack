@@ -31,10 +31,12 @@ ACCEPTED_REPOSITORIES = (REPOSITORY, RENAMED_REPOSITORY)
 REPOSITORY_ID = 1238165856
 COMPONENT_IDS = (
     "agent-notify",
+    "brigade",
     "brigade-code-graph",
     "brigade-code-graph-mcp",
     "brigade-evidence",
     "brigade-evidence-gitlog",
+    "brigade-hook",
     "brigade-hub",
     "brigade-verify",
     "sessionfind",

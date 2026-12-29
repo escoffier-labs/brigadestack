@@ -941,7 +941,7 @@ function Get-ManifestRepository {
     # are accepted. Keep in step with scripts/published-artifact-acceptance.py.
     $accepted = @("escoffier-labs/brigade", "escoffier-labs/brigadestack")
     $required = @("agent-notify", "brigade-code-graph", "brigade-code-graph-mcp", "brigade-evidence", "brigade-evidence-gitlog", "brigade-verify", "sessionfind")
-    $allowed = $required + @("brigade-hub")
+    $allowed = $required + @("brigade", "brigade-hook", "brigade-hub")
     $names = @($Manifest.components.PSObject.Properties | ForEach-Object { $_.Name })
     foreach ($name in $names) {
         if (@($allowed | Where-Object { $_ -ceq $name }).Count -ne 1) { throw "release manifest has an unknown component: $name" }
@@ -1000,12 +1000,14 @@ function Assert-ReleaseManifestAndAssets {
     }
     $legacyIds = @("agent-notify", "brigade-code-graph", "brigade-code-graph-mcp", "brigade-evidence", "brigade-evidence-gitlog", "brigade-verify", "sessionfind")
     $platforms = @("linux-amd64", "linux-arm64", "darwin-amd64", "darwin-arm64", "windows-amd64")
-    # Optional components ship in the manifest for fewer platforms, and a
-    # plain setup never installs them: brigade-hub publishes Linux assets only.
-    $optionalIds = @("brigade-hub")
+    # Optional/standalone components ship in the manifest, and a plain setup
+    # never installs them: brigade and brigade-hook ship for all five platforms,
+    # while brigade-hub publishes Linux assets only.
+    $optionalFivePlatformIds = @("brigade", "brigade-hook")
+    $optionalIds = $optionalFivePlatformIds + @("brigade-hub")
     $hubPlatforms = @("linux-amd64", "linux-arm64")
     $componentCount = @($manifest.components.PSObject.Properties).Count
-    if ($componentCount -lt 7 -or $componentCount -gt 8) { throw "release manifest must contain the seven default components and at most brigade-hub" }
+    if ($componentCount -lt 7 -or $componentCount -gt 10) { throw "release manifest must contain the seven default components and at most brigade, brigade-hook, and brigade-hub" }
     foreach ($property in $manifest.components.PSObject.Properties) {
         if (@(($legacyIds + $optionalIds) | Where-Object { $_ -ceq $property.Name }).Count -ne 1) { throw "invalid release component ID" }
     }
@@ -1020,6 +1022,26 @@ function Assert-ReleaseManifestAndAssets {
             if (@($platforms | Where-Object { $_ -ceq $property.Name }).Count -ne 1) { throw "invalid release platform" }
         }
         foreach ($platform in @("linux-amd64", "linux-arm64", "darwin-amd64", "darwin-arm64", "windows-amd64")) {
+            $asset = $component.assets.$platform
+            $name = "$componentId-$platform"
+            if ($platform -eq "windows-amd64") { $name += ".exe" }
+            if (-not $asset -or $asset.asset_name -cne $name -or $asset.sha256 -cnotmatch '^[0-9a-f]{64}$') { throw "release manifest has invalid asset metadata" }
+            if ($asset.download_url -cne "$base/$name") { throw "release manifest has moving or wrong URL for $name" }
+            if ($checksums[$name] -cne $asset.sha256) { throw "checksums mismatch for $name" }
+            $expected[$name] = $asset.sha256
+        }
+    }
+    foreach ($componentId in $optionalFivePlatformIds) {
+        $component = $manifest.components.$componentId
+        if (-not $component) { continue }
+        if ($component.source.repository -cne $repository -or $component.source.release_tag -cne $tag) {
+            throw "release manifest component $componentId does not point to $repository@$tag"
+        }
+        if (@($component.assets.PSObject.Properties).Count -ne 5) { throw "release manifest has invalid $componentId platform matrix" }
+        foreach ($property in $component.assets.PSObject.Properties) {
+            if (@($platforms | Where-Object { $_ -ceq $property.Name }).Count -ne 1) { throw "invalid release platform" }
+        }
+        foreach ($platform in $platforms) {
             $asset = $component.assets.$platform
             $name = "$componentId-$platform"
             if ($platform -eq "windows-amd64") { $name += ".exe" }

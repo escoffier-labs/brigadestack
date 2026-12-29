@@ -984,3 +984,46 @@ def test_report_pairs_legacy_manifest_with_canonical_installed_family(tmp_path, 
     assert rows[0].recorded_executable == raw["components"][canonical]["executable"]
     assert rows[0].managed_executable_path == raw["components"][canonical]["executable"]
     assert rows[0].status == "healthy", rows[0].detail
+
+
+def test_report_omits_uninstalled_standalone_cli_and_hook_and_matches_installed_state(tmp_path, monkeypatch):
+    env = _install_fixture_manifest(tmp_path, monkeypatch)
+    manifest_path = component_manifest.manifest_path()
+    manifest_raw = json.loads(manifest_path.read_text())
+    sample = next(iter(manifest_raw["components"].values()))
+    base = sample["assets"]["linux-amd64"]["download_url"].rsplit("/", 1)[0] + "/"
+    for cid in ("brigade", "brigade-hook"):
+        manifest_raw["components"][cid] = {
+            "component_revision": sample["component_revision"],
+            "source": dict(sample["source"]),
+            "executable": cid,
+            "assets": {
+                platform: {
+                    "asset_name": f"{cid}-{platform}" + (".exe" if platform == "windows-amd64" else ""),
+                    "byte_size": 123,
+                    "sha256": "c" * 64,
+                    "download_url": base + f"{cid}-{platform}" + (".exe" if platform == "windows-amd64" else ""),
+                }
+                for platform in component_manifest.SUPPORTED_PLATFORMS
+            },
+        }
+    manifest_path.write_text(json.dumps(manifest_raw))
+    _write_healthy_install(env, manifest_path)
+    roots = resolve_roots(env=env, system="linux")
+    state_path = Path(component_paths.installed_state_path(roots.data_root))
+    raw_state = json.loads(state_path.read_text())
+    for cid in ("brigade", "brigade-hook"):
+        raw_state["components"].pop(cid, None)
+    state_path.write_text(json.dumps(raw_state))
+
+    loaded = component_manifest.load(manifest_path)
+    state = component_state.load_installed_state(state_path)
+    assert state is not None
+    assert component_report._installed_state_matches_manifest(state, loaded)
+
+    report = component_report.inspect_components(env=env, system="linux")
+    assert report.manifest_unknown_diagnostics == ()
+    reported_ids = {row.component_id for row in report.components}
+    assert "brigade" not in reported_ids
+    assert "brigade-hook" not in reported_ids
+    assert all(row.status == "healthy" for row in report.components)

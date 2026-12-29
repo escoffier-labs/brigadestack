@@ -91,6 +91,10 @@ def test_publish_workflow_builds_the_complete_native_matrix_then_attests_and_rel
         "release-assets/brigade-evidence-gitlog-windows-amd64.exe",
         "release-assets/brigade-verify-linux-amd64",
         "release-assets/brigade-verify-windows-amd64.exe",
+        "release-assets/brigade-linux-amd64",
+        "release-assets/brigade-windows-amd64.exe",
+        "release-assets/brigade-hook-linux-amd64",
+        "release-assets/brigade-hook-windows-amd64.exe",
         "sessionfind-linux-arm64",
         "agent-notify-linux-amd64",
         "agent-notify-linux-arm64",
@@ -246,6 +250,25 @@ def test_verify_native_build_covers_every_platform():
     assert "name: rust-verify-${{ matrix.platform }}" in section
 
 
+def test_cli_native_build_covers_every_platform():
+    text = (ROOT / ".github" / "workflows" / "publish.yml").read_text()
+    section = _job(text, "build-cli-native")
+
+    assert section.count("cargo build --release --locked -p brigade-cli --bin brigade --bin brigade-hook\n") == 2
+    assert re.findall(r"- platform: (\S+)", section) == [
+        "linux-amd64",
+        "linux-arm64",
+        "darwin-amd64",
+        "darwin-arm64",
+        "windows-amd64",
+    ]
+    assert "name: rust-cli-${{ matrix.platform }}" in section
+    assert '"$GITHUB_WORKSPACE/release-assets/brigade-${{ matrix.platform }}" --version' in section
+    assert '"$GITHUB_WORKSPACE/release-assets/brigade-hook-${{ matrix.platform }}" --help' in section
+    assert '& "$env:GITHUB_WORKSPACE/release-assets/brigade-${{ matrix.platform }}.exe" --version' in section
+    assert '& "$env:GITHUB_WORKSPACE/release-assets/brigade-hook-${{ matrix.platform }}.exe" --help' in section
+
+
 def test_publish_acceptance_covers_native_arm64_and_rosetta_without_self_hosted_runner():
     text = (ROOT / ".github" / "workflows" / "publish.yml").read_text()
     section = text[text.index("  published-artifact-acceptance:") :]
@@ -389,6 +412,7 @@ def _staged_native_files(text: str) -> int:
             re.findall(r'^\s+cp target/release/\S+ "\$GITHUB_WORKSPACE', job, re.M)
         ),
         "build-verify-native": lambda job: len(re.findall(r'^\s+cp target/release/\S+ "\$GITHUB_WORKSPACE', job, re.M)),
+        "build-cli-native": lambda job: len(re.findall(r'^\s+cp target/release/\S+ "\$GITHUB_WORKSPACE', job, re.M)),
         "build-agent-notify-native": lambda job: job.count("go build -trimpath -ldflags"),
     }
     total = 0
@@ -398,32 +422,33 @@ def _staged_native_files(text: str) -> int:
     return total
 
 
-def test_publish_workflow_assemble_release_counts_37_native_assets_and_39_release_files():
+def test_publish_workflow_assemble_release_counts_47_native_assets_and_49_release_files():
     text = (ROOT / ".github" / "workflows" / "publish.yml").read_text()
     assemble = text[text.index("  assemble-release:") : text.index("  create-release:")]
 
-    # 10 code-graph, 15 Rust evidence (evidence + gitlog + sessionfind), 5 brigade-verify, 5 agent-notify and 2 Linux-only brigade-hub binaries.
-    assert _staged_native_files(text) == 37
-    assert 'test "$(find downloaded -type f | wc -l)" -eq 37' in assemble
+    # 10 code-graph, 15 Rust evidence (evidence + gitlog + sessionfind), 5 brigade-verify, 10 Rust CLI (brigade + brigade-hook), 5 agent-notify and 2 Linux-only brigade-hub binaries.
+    assert _staged_native_files(text) == 47
+    assert 'test "$(find downloaded -type f | wc -l)" -eq 47' in assemble
     # Plus component-manifest-v1.json and checksums.txt.
-    assert 'test "$(find release-assets -maxdepth 1 -type f | wc -l)" -eq 39' in assemble
+    assert 'test "$(find release-assets -maxdepth 1 -type f | wc -l)" -eq 49' in assemble
     assert "pattern: agent-notify-*" in assemble
-    # brigade-evidence, brigade-verify and brigade-hub upload as rust-*, which the rust-* download takes.
+    # brigade-evidence, brigade-verify, brigade-cli and brigade-hub upload as rust-*, which the rust-* download takes.
     assert "pattern: rust-*" in assemble
     assert "pattern: go-*" not in assemble
-    # assemble-release waits on the evidence, agent-notify, and brigade-hub native jobs.
+    # assemble-release waits on the evidence, agent-notify, CLI, and brigade-hub native jobs.
     needs_line = next(line for line in assemble.splitlines() if line.strip().startswith("needs:"))
     assert "build-evidence-native" in needs_line
     assert "build-agent-notify-native" in needs_line
     assert "build-hub-native" in needs_line
     assert "build-verify-native" in needs_line
+    assert "build-cli-native" in needs_line
 
 
-def test_publish_release_gate_requires_39_release_assets():
+def test_publish_release_gate_requires_49_release_assets():
     text = (ROOT / ".github" / "workflows" / "publish.yml").read_text()
     gate = text[text.index("  release-asset-gate:") : text.index("  build-and-publish:")]
-    assert _staged_native_files(text) + 2 == 39
-    assert 'test "$(find release-assets -maxdepth 1 -type f | wc -l)" -eq 39' in gate
+    assert _staged_native_files(text) + 2 == 49
+    assert 'test "$(find release-assets -maxdepth 1 -type f | wc -l)" -eq 49' in gate
 
 
 def _load_workflow_yaml(path: Path):

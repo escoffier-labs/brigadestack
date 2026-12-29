@@ -5,30 +5,40 @@ from `brigade.station.v1` and `station_manifest.load`.
 
 ## Unified-release components
 
-A unified Brigade release publishes eight native components across 37 native assets
-(seven default five-platform components = 35 assets, plus the opt-in Linux-only `brigade-hub` = 2 assets),
-together with `component-manifest-v1.json` and `checksums.txt` for 39 total release files.
+A unified Brigade release publishes ten native components across 47 native assets
+(seven default five-platform components = 35 assets, two standalone five-platform Rust CLI
+components `brigade` and `brigade-hook` = 10 assets, plus the opt-in Linux-only `brigade-hub` = 2 assets),
+together with `component-manifest-v1.json` and `checksums.txt` for 49 total release files.
 The bundled compatibility manifest on `main` carries `agent-notify`, `brigade-evidence-gitlog`,
 and `brigade-verify` with **empty/unpublished** assets until the next release publishes them (`brigade-hub` is opt-in and
-omitted from default setup unless requested with `--component`). Stable validation
+omitted from default setup unless requested with `--component`; `brigade` and `brigade-hook` are standalone
+release binaries and are never installed by `brigade setup`). Stable validation
 stays strict and requires every published component to carry its full
 platform matrix with matching digests and provenance.
 
 | Component id | Executable | Native release status |
 | --- | --- | --- |
 | `agent-notify` | `agent-notify` | 5 platforms; built from the tagged Brigade commit (empty/unpublished in bundled compatibility manifest on `main`) |
+| `brigade` | `brigade` | 5 platforms; standalone Rust CLI release binary (not installed by `brigade setup`); built from the tagged Brigade commit |
 | `brigade-code-graph` | `brigade-code-graph` | 5 platforms; built from the tagged Brigade commit |
 | `brigade-code-graph-mcp` | `brigade-code-graph-mcp` | 5 platforms; built from the tagged Brigade commit |
 | `brigade-evidence` | `brigade-evidence` | 5 platforms; built from the tagged Brigade commit |
 | `brigade-evidence-gitlog` | `brigade-evidence-gitlog` | 5 platforms; built from the tagged Brigade commit (empty/unpublished in bundled compatibility manifest on `main`) |
+| `brigade-hook` | `brigade-hook` | 5 platforms; standalone Rust hook runner release binary (not installed by `brigade setup`); built from the tagged Brigade commit |
 | `brigade-verify` | `brigade-verify` | 5 platforms; built from the tagged Brigade commit (empty/unpublished in bundled compatibility manifest on `main`) |
 | `sessionfind` | `sessionfind` | 5 platforms; built from the tagged Brigade commit |
 | `brigade-hub` | `brigade-hub` | 2 Linux platforms (`linux-amd64`, `linux-arm64`), opt-in (`--component brigade-hub`); built from the tagged Brigade commit |
 
 `brigade-verify` is a default component because `brigade work verify run` delegates to it. A plain
 `brigade setup` installs it, and `BRIGADE_VERIFY_BIN` overrides the managed copy. The Rust `brigade`
-CLI and `brigade-guard` are not release components: the Python CLI does not need either to run, and
-the Rust CLI port is still in progress.
+CLI and `brigade-hook` binaries ship as standalone five-platform release assets in
+`component-manifest-v1.json` (kept out of `DEFAULT_COMPONENT_IDS` and `OPT_IN_COMPONENT_IDS` so
+`brigade setup` does not install them), while `brigade-guard` remains an internal crate rather than
+a release component. Note: already-released `v0.38.2` installs running `brigade update --channel beta`
+against a newer stable release manifest will reject `brigade` and `brigade-hook` as unknown ids in
+compatible-manifest mode until updated to a release containing the updated `KNOWN_COMPONENT_IDS`
+(adding a new top-level manifest field instead would fail `v0.38.2` in both strict and compatible
+modes because schema v1 sets `additionalProperties: false` at the top level).
 
 Every component records the immutable 40-character tagged Brigade commit in `component_revision`.
 Every `source.repository` is the release repository (`escoffier-labs/brigadestack`, or `escoffier-labs/brigade`
@@ -70,18 +80,19 @@ The revision must equal the immutable target commit of the resolved Brigade rele
 component ids remain a soft diagnostic. malformed known components are a hard failure.
 
 `scripts/generate_component_manifest.py` derives the release
-manifest in deterministic order from the tag, commit, and all 37 native assets (seven five-platform
-default components plus two Linux `brigade-hub` assets), recording byte sizes and SHA-256 values.
+manifest in deterministic order from the tag, commit, and all 47 native assets (seven five-platform
+default components, two five-platform standalone Rust CLI components `brigade` and `brigade-hook`,
+plus two Linux `brigade-hub` assets), recording byte sizes and SHA-256 values.
 The bundled compatibility manifest on `main` carries empty/unpublished assets for components not yet
 present in the bundled template (`agent-notify`, `brigade-evidence-gitlog`, and `brigade-verify`). The script also writes
-`checksums.txt`, which contains all 37 native assets and `component-manifest-v1.json` (38 entries,
-for 39 total release files including `checksums.txt`).
+`checksums.txt`, which contains all 47 native assets and `component-manifest-v1.json` (48 entries,
+for 49 total release files including `checksums.txt`).
 
 The release gate runs `scripts/verify_component_manifest_provenance.py` after creating the release.
 It requires one accepted repository (`escoffier-labs/brigadestack` or pre-rename `escoffier-labs/brigade`)
-and one tag for all eight components, the complete platform matrix for each component (5 platforms for
-default components, 2 Linux platforms for `brigade-hub`), exactly 37 native assets plus the manifest and
-checksum file (39 release files total; historical v0.31/v0.32 rename-window releases also carried 15 legacy
+and one tag for all ten components, the complete platform matrix for each component (5 platforms for
+default and standalone components, 2 Linux platforms for `brigade-hub`), exactly 47 native assets plus the manifest and
+checksum file (49 release files total; historical v0.31/v0.32 rename-window releases also carried 15 legacy
 alias assets), matching release API digests, the complete checksum map, matching fetched `checksums.txt`
 bytes, and a release-page manifest byte-for-byte equal to the packaged manifest. It does not apply to the
 bundled compatibility manifest, whose `agent-notify`, `brigade-evidence-gitlog`, and `brigade-verify` assets remain

@@ -15,10 +15,12 @@ ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "scripts" / "generate_component_manifest.py"
 COMPONENTS = (
     "agent-notify",
+    "brigade",
     "brigade-code-graph",
     "brigade-code-graph-mcp",
     "brigade-evidence",
     "brigade-evidence-gitlog",
+    "brigade-hook",
     "brigade-verify",
     "brigade-hub",
     "sessionfind",
