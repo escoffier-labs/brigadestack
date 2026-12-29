@@ -80,20 +80,159 @@ impl Request {
     }
 }
 
-/// Bodies whose target needs Python's `repr` of non-ASCII text stay on the
-/// Python upstream. Every other claim refusal text is ASCII or plain `str()`.
-pub fn python_only(raw: &Json) -> bool {
-    raw.get("target")
-        .and_then(Json::as_str)
-        .is_some_and(|t| !t.is_ascii())
-        // serde_json reads both `-0` and `-0.0` as -0.0. Python accepts the
-        // integer `-0` as 0 and refuses the float, so Python answers both.
-        || raw
-            .get("generation")
-            .and_then(Json::as_f64)
-            .is_some_and(|g| g == 0.0 && g.is_sign_negative())
+fn is_neg_zero(v: &Json) -> bool {
+    v.as_i64().is_none()
+        && v.as_u64().is_none()
+        && v.as_f64().is_some_and(|f| f == 0.0 && f.is_sign_negative())
 }
-/// Python `repr()` of an ASCII string with no controls.
+
+fn scan_ws(b: &[u8], i: &mut usize) {
+    while *i < b.len() && matches!(b[*i], b' ' | b'\t' | b'\r' | b'\n') {
+        *i += 1;
+    }
+}
+
+fn scan_string(b: &[u8], i: &mut usize) -> Option<String> {
+    if b.get(*i) != Some(&b'"') {
+        return None;
+    }
+    let start = *i;
+    *i += 1;
+    while *i < b.len() {
+        match b[*i] {
+            b'\\' => *i += 2,
+            b'"' => {
+                *i += 1;
+                return serde_json::from_slice::<String>(&b[start..*i]).ok();
+            }
+            _ => *i += 1,
+        }
+    }
+    None
+}
+
+fn skip_value(b: &[u8], i: &mut usize) -> Option<()> {
+    scan_ws(b, i);
+    match *b.get(*i)? {
+        b'"' => {
+            scan_string(b, i)?;
+        }
+        b'{' => {
+            *i += 1;
+            scan_ws(b, i);
+            if b.get(*i) == Some(&b'}') {
+                *i += 1;
+                return Some(());
+            }
+            loop {
+                scan_ws(b, i);
+                scan_string(b, i)?;
+                scan_ws(b, i);
+                if b.get(*i) != Some(&b':') {
+                    return None;
+                }
+                *i += 1;
+                skip_value(b, i)?;
+                scan_ws(b, i);
+                match *b.get(*i)? {
+                    b',' => *i += 1,
+                    b'}' => {
+                        *i += 1;
+                        break;
+                    }
+                    _ => return None,
+                }
+            }
+        }
+        b'[' => {
+            *i += 1;
+            scan_ws(b, i);
+            if b.get(*i) == Some(&b']') {
+                *i += 1;
+                return Some(());
+            }
+            loop {
+                skip_value(b, i)?;
+                scan_ws(b, i);
+                match *b.get(*i)? {
+                    b',' => *i += 1,
+                    b']' => {
+                        *i += 1;
+                        break;
+                    }
+                    _ => return None,
+                }
+            }
+        }
+        _ => {
+            while *i < b.len()
+                && !matches!(b[*i], b' ' | b'\t' | b'\r' | b'\n' | b',' | b'}' | b']')
+            {
+                *i += 1;
+            }
+        }
+    }
+    Some(())
+}
+
+/// Distinguish JSON integer `-0` (which serde_json parses as `-0.0` f64, while
+/// Python parses it as `int(0)`) from float `-0.0` for `generation`. Returns
+/// `false` if the raw body cannot be scanned so the caller falls back to Python.
+pub fn normalize_raw_numbers(body: &[u8], raw: &mut Json) -> bool {
+    if !raw.get("generation").is_some_and(is_neg_zero) {
+        return true;
+    }
+    let mut i = 0;
+    scan_ws(body, &mut i);
+    if body.get(i) != Some(&b'{') {
+        return false;
+    }
+    i += 1;
+    scan_ws(body, &mut i);
+    if body.get(i) == Some(&b'}') {
+        return true;
+    }
+    let mut gen_int_neg0 = false;
+    loop {
+        scan_ws(body, &mut i);
+        let Some(key) = scan_string(body, &mut i) else {
+            return false;
+        };
+        scan_ws(body, &mut i);
+        if body.get(i) != Some(&b':') {
+            return false;
+        }
+        i += 1;
+        scan_ws(body, &mut i);
+        let val_start = i;
+        if skip_value(body, &mut i).is_none() {
+            return false;
+        }
+        if key == "generation" {
+            gen_int_neg0 = &body[val_start..i] == b"-0";
+        }
+        scan_ws(body, &mut i);
+        match body.get(i) {
+            Some(b',') => i += 1,
+            Some(b'}') => break,
+            _ => return false,
+        }
+    }
+    if gen_int_neg0 {
+        if let Some(o) = raw.as_object_mut() {
+            o.insert("generation".to_string(), Json::from(0i64));
+        }
+    }
+    true
+}
+
+/// All serde-parsed claim bodies are now handled natively: non-ASCII targets
+/// use exact Python `repr()` and `-0` generation is normalized from the raw
+/// body before validation.
+pub fn python_only(_raw: &Json) -> bool {
+    false
+}
+/// Exact Python `repr()` for strings in claim refusal messages.
 pub(crate) fn repr(s: &str) -> String {
     let q = if s.contains('\'') && !s.contains('"') {
         '"'
@@ -102,10 +241,27 @@ pub(crate) fn repr(s: &str) -> String {
     };
     let mut out = String::from(q);
     for c in s.chars() {
-        if c == '\\' || c == q {
-            out.push('\\');
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '\t' => out.push_str("\\t"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            c if c == q => {
+                out.push('\\');
+                out.push(c);
+            }
+            c if crate::memory::text::is_printable(c) => out.push(c),
+            c => {
+                let cp = c as u32;
+                if cp <= 0xff {
+                    out.push_str(&format!("\\x{cp:02x}"));
+                } else if cp <= 0xffff {
+                    out.push_str(&format!("\\u{cp:04x}"));
+                } else {
+                    out.push_str(&format!("\\U{cp:08x}"));
+                }
+            }
         }
-        out.push(c);
     }
     out.push(q);
     out
@@ -410,8 +566,8 @@ pub fn inspect(
     }
     finish(arbiter::inspect(&tx, request, crate::wire::epoch(clock)))
 }
-/// `GET /claims`, or `None` when active Grok Bot leases need Python's display
-/// projection. The caller has already been authorized for this snapshot.
+/// `GET /claims`, including read-only active Grok Bot display rows.
+/// The caller has already been authorized for this snapshot.
 pub fn list(
     c: &rusqlite::Connection,
     key: &str,
@@ -423,21 +579,11 @@ pub fn list(
     if let Err(reply) = caller(&tx, key, admin, false, false)? {
         return Ok(Some(reply));
     }
-    let grokbot = tx.query(
-        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'grokbot_jobs'",
-        &[],
-    )?;
-    if !grokbot.is_empty()
-        && !tx
-            .query(
-                "SELECT 1 FROM grokbot_jobs WHERE state IN ('claimed', 'running') LIMIT 1",
-                &[],
-            )?
-            .is_empty()
-    {
-        return Ok(None);
+    match arbiter::list(&tx, include_all, crate::wire::epoch(clock)) {
+        Ok(reply) => Ok(reply),
+        Err(Stop::Reply(reply) | Stop::Capacity(reply)) => Ok(Some(reply)),
+        Err(Stop::Sql(e)) => Err(e),
     }
-    finish(arbiter::list(&tx, include_all, crate::wire::epoch(clock))).map(Some)
 }
 
 /// One claim write. Apply re-checks the credential inside the writer

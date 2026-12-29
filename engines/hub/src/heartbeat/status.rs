@@ -247,17 +247,12 @@ fn project(
     let mut runs = Vec::new();
     for row in rows {
         let state = string(&row[5]);
-        let received = timestamp(string(&row[12]));
-        // An unreadable receipt hands the whole reply to Python when this row
-        // is a candidate winner; a winner outside the candidate window is never
-        // fetched, so its run is skipped natively instead. Neither writer can
-        // store an empty `received_at`: Python's `_utc_now()` and the hub's
-        // `iso()` always emit a full timestamp.
-        if received.is_none() {
-            return Ok(None);
+        let received = received_timestamp(string(&row[12]));
+        if received.is_none() && !all {
+            continue;
         }
-        let age = now - received.unwrap().0;
-        if !all && (terminal(state) || age > ACTIVE_SECONDS) {
+        let age = received.map(|t| now - t);
+        if !all && (terminal(state) || age.is_none_or(|a| a > ACTIVE_SECONDS)) {
             continue;
         }
         let mut fields: Vec<(&str, String)> = NAMES
@@ -284,17 +279,20 @@ fn project(
         }
         let mut projected = state;
         if !terminal(state) && string(&row[4]) == "t3-fleet" && state != "external.unknown" {
-            match timestamp(string(&row[6])) {
+            match observation_timestamp(string(&row[6])) {
                 Some((time, true)) if now - time >= -300.0 => {
                     if now - time > 900.0 {
                         projected = "run.stale";
                     }
                 }
-                Some(_) => projected = "external.unknown",
-                None => return Ok(None),
+                Some(_) | None => projected = "external.unknown",
             }
         }
-        if all && !terminal(state) && projected != "external.unknown" && age > stale as f64 {
+        if all
+            && !terminal(state)
+            && projected != "external.unknown"
+            && age.is_some_and(|a| a > stale as f64)
+        {
             projected = "run.stale";
         }
         if !all && projected == "run.stale" {
@@ -308,91 +306,30 @@ fn project(
     }
     Ok(Some(runs))
 }
-/// Common ISO calendar spellings. Exotic datetime forms stay Python-owned.
-fn timestamp(s: &str) -> Option<(f64, bool)> {
-    let b = s.as_bytes();
-    if b.len() < 19
-        || b[4] != b'-'
-        || b[7] != b'-'
-        || !matches!(b[10], b'T' | b' ')
-        || b[13] != b':'
-        || b[16] != b':'
-    {
+/// Python `fleet_hub_status._received_at_age_seconds` / `_received_at_is_active`:
+/// `datetime.fromisoformat(value.replace("Z", "+00:00"))`, naive treated as UTC.
+fn received_timestamp(s: &str) -> Option<f64> {
+    if py_trim(s).is_empty() {
         return None;
     }
-    let number = |a: usize, n: usize| -> Option<i64> {
-        let s = b.get(a..a + n)?;
-        if !s.iter().all(u8::is_ascii_digit) {
-            return None;
-        }
-        std::str::from_utf8(s).ok()?.parse().ok()
+    let normalized = if s.contains('Z') {
+        std::borrow::Cow::Owned(s.replace('Z', "+00:00"))
+    } else {
+        std::borrow::Cow::Borrowed(s)
     };
-    let (y, m, d, h, min, sec) = (
-        number(0, 4)?,
-        number(5, 2)?,
-        number(8, 2)?,
-        number(11, 2)?,
-        number(14, 2)?,
-        number(17, 2)?,
-    );
-    let leap = y % 4 == 0 && (y % 100 != 0 || y % 400 == 0);
-    let days = [
-        31,
-        if leap { 29 } else { 28 },
-        31,
-        30,
-        31,
-        30,
-        31,
-        31,
-        30,
-        31,
-        30,
-        31,
-    ];
-    if !(1..=9999).contains(&y)
-        || !(1..=12).contains(&m)
-        || d < 1
-        || d > days[(m - 1) as usize]
-        || h > 23
-        || min > 59
-        || sec > 59
-    {
-        return None;
-    }
-    let mut p = 19;
-    let mut fraction = 0.0;
-    if b.get(p).is_some_and(|c| matches!(c, b'.' | b',')) {
-        p += 1;
-        let start = p;
-        while b.get(p).is_some_and(u8::is_ascii_digit) {
-            p += 1;
-        }
-        if p == start {
-            return None;
-        }
-        let digits = &s[start..p.min(start + 6)];
-        fraction = digits.parse::<f64>().ok()? / 10f64.powi(digits.len() as i32);
-    }
-    let (offset, zoned) = match &b[p..] {
-        [] => (0, true), // received_at naive is treated as UTC. Observation checked below.
-        b"Z" => (0, true),
-        [sign @ (b'+' | b'-'), h1, h2, b':', m1, m2]
-            if [h1, h2, m1, m2].iter().all(|b| b.is_ascii_digit()) =>
-        {
-            let h = i64::from(h1 - b'0') * 10 + i64::from(h2 - b'0');
-            let m = i64::from(m1 - b'0') * 10 + i64::from(m2 - b'0');
-            if h > 23 || m > 59 {
-                return None;
-            }
-            ((h * 60 + m) * 60 * if *sign == b'-' { -1 } else { 1 }, true)
-        }
-        _ => return None,
+    brigade_hub::worklore::parse_datetime_with_tz(&normalized)
+        .map(|(us, _)| us as f64 / 1_000_000.0)
+}
+/// Python `fleet_event_freshness.parse_observation_time`: trailing `Z` -> `+00:00`,
+/// `HH:MM:SS[.,]\d+` fraction truncated/padded to 6 digits, then `datetime.fromisoformat`.
+fn observation_timestamp(s: &str) -> Option<(f64, bool)> {
+    let normalized = if let Some(prefix) = s.strip_suffix('Z') {
+        std::borrow::Cow::Owned(format!("{prefix}+00:00"))
+    } else {
+        std::borrow::Cow::Borrowed(s)
     };
-    Some((
-        (((days_from_civil(y, m, d) * 24 + h) * 60 + min) * 60 + sec - offset) as f64 + fraction,
-        zoned && p < b.len(),
-    ))
+    brigade_hub::worklore::parse_datetime_with_tz(&normalized)
+        .map(|(us, has_tz)| (us as f64 / 1_000_000.0, has_tz))
 }
 #[cfg(test)]
 mod tests {

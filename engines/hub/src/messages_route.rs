@@ -148,11 +148,11 @@ impl Messages {
         if !parts.headers.contains_key("content-length") {
             return Ok(Reply::error(400, "bad Content-Length or Transfer-Encoding").response());
         }
-        let raw = match parse_body(&body) {
+        let mut raw = match parse_body(&body) {
             Ok(raw) => raw,
             Err(message) => return Ok(Reply::error(400, &message).response()),
         };
-        if messages::python_only(&raw) {
+        if !messages::normalize_raw_numbers(&body, &mut raw) || messages::python_only(&raw) {
             return Err(body);
         }
         let action = raw

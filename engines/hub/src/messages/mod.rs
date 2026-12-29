@@ -324,15 +324,225 @@ fn text(
 fn get<'a>(raw: &'a Map<String, Json>, key: &str) -> Option<&'a Json> {
     raw.get(key).filter(|v| !v.is_null())
 }
-/// Bodies serde_json reads differently from `json.loads` stay on the Python
-/// upstream: serde reads the integer `-0` as the float -0.0.
-pub fn python_only(raw: &Json) -> bool {
+fn has_neg_zero(raw: &Json) -> bool {
     match raw {
-        Json::Number(n) => n.as_f64().is_some_and(|f| f == 0.0 && f.is_sign_negative()),
-        Json::Array(items) => items.iter().any(python_only),
-        Json::Object(map) => map.values().any(python_only),
+        Json::Number(n) => {
+            n.as_i64().is_none()
+                && n.as_u64().is_none()
+                && n.as_f64().is_some_and(|f| f == 0.0 && f.is_sign_negative())
+        }
+        Json::Array(items) => items.iter().any(has_neg_zero),
+        Json::Object(map) => map.values().any(has_neg_zero),
         _ => false,
     }
+}
+
+fn scan_ws(b: &[u8], i: &mut usize) {
+    while *i < b.len() && matches!(b[*i], b' ' | b'\t' | b'\r' | b'\n') {
+        *i += 1;
+    }
+}
+
+fn scan_string(b: &[u8], i: &mut usize) -> Option<String> {
+    if b.get(*i) != Some(&b'"') {
+        return None;
+    }
+    let start = *i;
+    *i += 1;
+    while *i < b.len() {
+        match b[*i] {
+            b'\\' => *i += 2,
+            b'"' => {
+                *i += 1;
+                return serde_json::from_slice::<String>(&b[start..*i]).ok();
+            }
+            _ => *i += 1,
+        }
+    }
+    None
+}
+
+fn normalize_value(b: &[u8], i: &mut usize, raw: &mut Json) -> Option<()> {
+    scan_ws(b, i);
+    match *b.get(*i)? {
+        b'"' => {
+            scan_string(b, i)?;
+        }
+        b'{' => {
+            *i += 1;
+            scan_ws(b, i);
+            if b.get(*i) == Some(&b'}') {
+                *i += 1;
+                return Some(());
+            }
+            let obj = raw.as_object_mut()?;
+            // Record every raw entry span first so shadowed duplicate keys never
+            // mutate or fail on the winning (last) value parsed by serde_json.
+            let mut entries: Vec<(String, usize, usize)> = Vec::new();
+            loop {
+                scan_ws(b, i);
+                let key = scan_string(b, i)?;
+                scan_ws(b, i);
+                if b.get(*i) != Some(&b':') {
+                    return None;
+                }
+                *i += 1;
+                scan_ws(b, i);
+                let val_start = *i;
+                skip_value(b, i)?;
+                entries.push((key, val_start, *i));
+                scan_ws(b, i);
+                match *b.get(*i)? {
+                    b',' => *i += 1,
+                    b'}' => {
+                        *i += 1;
+                        break;
+                    }
+                    _ => return None,
+                }
+            }
+            // Process only the last (winning) occurrence of each key.
+            let mut seen = std::collections::HashSet::new();
+            for (k, val_start, val_end) in entries.into_iter().rev() {
+                if !seen.insert(k.clone()) {
+                    continue;
+                }
+                if &b[val_start..val_end] == b"-0" {
+                    if obj.get(&k).is_some_and(has_neg_zero) {
+                        obj.insert(k, Json::from(0i64));
+                    }
+                } else if let Some(child) = obj.get_mut(&k) {
+                    let first = *b.get(val_start)?;
+                    if (first == b'{' && child.is_object()) || (first == b'[' && child.is_array()) {
+                        let mut pos = val_start;
+                        normalize_value(b, &mut pos, child)?;
+                    }
+                }
+            }
+        }
+        b'[' => {
+            *i += 1;
+            scan_ws(b, i);
+            if b.get(*i) == Some(&b']') {
+                *i += 1;
+                return Some(());
+            }
+            let arr = raw.as_array_mut()?;
+            let mut idx = 0;
+            loop {
+                scan_ws(b, i);
+                let val_start = *i;
+                let item = arr.get_mut(idx)?;
+                normalize_value(b, i, item)?;
+                if &b[val_start..*i] == b"-0" && has_neg_zero(item) {
+                    *item = Json::from(0i64);
+                }
+                idx += 1;
+                scan_ws(b, i);
+                match *b.get(*i)? {
+                    b',' => *i += 1,
+                    b']' => {
+                        *i += 1;
+                        break;
+                    }
+                    _ => return None,
+                }
+            }
+        }
+        _ => {
+            let start = *i;
+            while *i < b.len()
+                && !matches!(b[*i], b' ' | b'\t' | b'\r' | b'\n' | b',' | b'}' | b']')
+            {
+                *i += 1;
+            }
+            if &b[start..*i] == b"-0" && has_neg_zero(raw) {
+                *raw = Json::from(0i64);
+            }
+        }
+    }
+    Some(())
+}
+
+fn skip_value(b: &[u8], i: &mut usize) -> Option<()> {
+    scan_ws(b, i);
+    match *b.get(*i)? {
+        b'"' => {
+            scan_string(b, i)?;
+        }
+        b'{' => {
+            *i += 1;
+            scan_ws(b, i);
+            if b.get(*i) == Some(&b'}') {
+                *i += 1;
+                return Some(());
+            }
+            loop {
+                scan_ws(b, i);
+                scan_string(b, i)?;
+                scan_ws(b, i);
+                if b.get(*i) != Some(&b':') {
+                    return None;
+                }
+                *i += 1;
+                skip_value(b, i)?;
+                scan_ws(b, i);
+                match *b.get(*i)? {
+                    b',' => *i += 1,
+                    b'}' => {
+                        *i += 1;
+                        break;
+                    }
+                    _ => return None,
+                }
+            }
+        }
+        b'[' => {
+            *i += 1;
+            scan_ws(b, i);
+            if b.get(*i) == Some(&b']') {
+                *i += 1;
+                return Some(());
+            }
+            loop {
+                skip_value(b, i)?;
+                scan_ws(b, i);
+                match *b.get(*i)? {
+                    b',' => *i += 1,
+                    b']' => {
+                        *i += 1;
+                        break;
+                    }
+                    _ => return None,
+                }
+            }
+        }
+        _ => {
+            while *i < b.len()
+                && !matches!(b[*i], b' ' | b'\t' | b'\r' | b'\n' | b',' | b'}' | b']')
+            {
+                *i += 1;
+            }
+        }
+    }
+    Some(())
+}
+
+/// Distinguish JSON integer `-0` (parsed as `int(0)` by Python, `-0.0` by
+/// serde_json) from float `-0.0` across the parsed body. Returns `false` if
+/// scanning fails so the caller falls back to Python.
+pub fn normalize_raw_numbers(body: &[u8], raw: &mut Json) -> bool {
+    if !has_neg_zero(raw) {
+        return true;
+    }
+    let mut i = 0;
+    normalize_value(body, &mut i, raw).is_some()
+}
+
+/// All serde-parsed bodies without negative-zero ambiguity are handled
+/// natively once `normalize_raw_numbers` runs.
+pub fn python_only(_raw: &Json) -> bool {
+    false
 }
 /// `_metadata`: optional `sender_label`, `thread` and `kind`, in that order.
 fn metadata(raw: &Map<String, Json>, sender: &str) -> Result<Vec<(&'static str, String)>, Fail> {
@@ -1733,7 +1943,7 @@ impl Op<'_> {
         self.notify.push(recipient);
         Ok(row)
     }
-    /// `_enqueued_at`. Spellings outside the common ISO forms stay with Python.
+    /// `_enqueued_at`: full Python 3.12 `datetime.fromisoformat` parity.
     fn enqueued_at(&self, value: Option<&Json>) -> Result<String, Fail> {
         let Some(value) = value.filter(|v| !v.is_null()) else {
             return Ok(iso_us(self.now));
@@ -1741,8 +1951,13 @@ impl Op<'_> {
         let text = text(Some(value), "enqueued_at", 64, true)?.unwrap();
         let stamp = match stamp(&text) {
             Stamp::Utc(us) => us,
+            Stamp::Invalid => return Err(Fail::error("enqueued_at must be an ISO-8601 timestamp")),
             Stamp::Naive => return Err(Fail::error("enqueued_at must include a UTC offset")),
-            Stamp::Python => return Err(Fail::Python),
+            Stamp::Overflow => {
+                return Err(Fail::error(
+                    "enqueued_at is outside the supported timestamp range",
+                ));
+            }
         };
         if stamp < self.now - self.w.policy.retention_days * DAY_US {
             return Err(Fail::error("message expired before delivery"));
@@ -1895,41 +2110,31 @@ impl Command for Sweep {
 /// How `_enqueued_at` reads a client timestamp.
 enum Stamp {
     Utc(i64),
+    Invalid,
     Naive,
-    Python,
+    Overflow,
 }
-/// `datetime.fromisoformat(text.replace("Z", "+00:00"))` for the common
-/// spellings: `YYYY-MM-DDTHH:MM:SS`, an optional 3- or 6-digit fraction and
-/// an optional `Z` or `+HH:MM` offset. Anything else, including a valid
-/// spelling near the end of the calendar, is left to Python.
+/// Full Python 3.12 `datetime.fromisoformat(text.replace("Z", "+00:00"))` plus
+/// `astimezone(timezone.utc)` overflow check (`0001-01-01T00:00:00Z` through
+/// `9999-12-31T23:59:59.999999Z`).
 fn stamp(text: &str) -> Stamp {
-    let Some(([year, month, day, hour, minute, second], micros, rest)) =
-        sealed::civil(text.as_bytes(), &[3, 6])
-    else {
-        return Stamp::Python;
+    const MIN_UTC_US: i64 = -62_135_596_800_000_000;
+    const MAX_UTC_US: i64 = 253_402_300_799_999_999;
+    let normalized = if text.contains('Z') {
+        std::borrow::Cow::Owned(text.replace('Z', "+00:00"))
+    } else {
+        std::borrow::Cow::Borrowed(text)
     };
-    if !(2..=9998).contains(&year) {
-        return Stamp::Python;
+    let Some((us, has_tz)) = crate::worklore::parse_datetime_with_tz(&normalized) else {
+        return Stamp::Invalid;
+    };
+    if !has_tz {
+        return Stamp::Naive;
     }
-    let offset = match rest {
-        [] => return Stamp::Naive,
-        b"Z" => 0,
-        [sign @ (b'+' | b'-'), h1, h2, b':', m1, m2]
-            if [h1, h2, m1, m2].iter().all(|b| b.is_ascii_digit()) =>
-        {
-            let h = i64::from(h1 - b'0') * 10 + i64::from(h2 - b'0');
-            let m = i64::from(m1 - b'0') * 10 + i64::from(m2 - b'0');
-            if h > 23 || m > 59 {
-                return Stamp::Python;
-            }
-            let minutes = h * 60 + m;
-            if *sign == b'-' { -minutes } else { minutes }
-        }
-        _ => return Stamp::Python,
-    };
-    let days = crate::wire::days_from_civil(year, month, day);
-    let local = ((days * 24 + hour) * 60 + minute) * 60 + second;
-    Stamp::Utc((local - offset * 60) * SECOND_US + micros)
+    if !(MIN_UTC_US..=MAX_UTC_US).contains(&us) {
+        return Stamp::Overflow;
+    }
+    Stamp::Utc(us)
 }
 
 #[cfg(test)]
