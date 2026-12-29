@@ -388,9 +388,6 @@ fn run_ready(args: &ReadyArgs) -> CommandOutcome {
     if args.campaign.is_some() {
         return CommandOutcome::not_ported("work ready --campaign");
     }
-    if args.parallel_safe {
-        return CommandOutcome::not_ported("work ready --parallel-safe");
-    }
     let workspace = match open_workspace(&args.target) {
         Ok(ws) => ws,
         Err(err) => return emit_work_error(&err, args.json),
@@ -430,6 +427,54 @@ fn run_ready(args: &ReadyArgs) -> CommandOutcome {
         Value::int(pending_tasks(&ledger).len() as i64),
     );
 
+    let waves_info = if args.parallel_safe {
+        let waves = partition_ready_waves(&readiness.ready, ledger.tasks());
+        let wave_values: Vec<Value> = waves
+            .iter()
+            .enumerate()
+            .map(|(idx, (items, exclusive))| {
+                let task_ids: Vec<Value> = items.iter().map(|i| Value::str(i.id.clone())).collect();
+                let tasks_json: Vec<Value> = items
+                    .iter()
+                    .map(|i| {
+                        let mut m = Map::new();
+                        m.insert("id".into(), Value::str(i.id.clone()));
+                        m.insert("text".into(), Value::str(i.text.clone()));
+                        m.insert("status".into(), Value::str(i.status.clone()));
+                        m.insert("source".into(), i.source.clone());
+                        m.insert("type".into(), i.task_type.clone());
+                        m.insert("priority".into(), i.priority.clone());
+                        if let Some(ref seat) = i.seat_class {
+                            m.insert("seat_class".into(), Value::str(seat.clone()));
+                        }
+                        if let Some(ref spend) = i.spend_by {
+                            m.insert("spend_by".into(), Value::str(spend.clone()));
+                        }
+                        Value::Object(m)
+                    })
+                    .collect();
+                object([
+                    ("index", Value::int(idx as i64)),
+                    ("task_ids", Value::Array(task_ids)),
+                    ("tasks", Value::Array(tasks_json)),
+                    ("exclusive", Value::Bool(*exclusive)),
+                ])
+            })
+            .collect();
+        payload.insert("parallel_safe".into(), Value::Bool(true));
+        payload.insert("wave_count".into(), Value::int(wave_values.len() as i64));
+        payload.insert("waves".into(), Value::Array(wave_values));
+        payload.insert("partition_mode".into(), Value::str("file_overlap"));
+        payload.insert("partition_degraded".into(), Value::Bool(true));
+        payload.insert(
+            "partition_degraded_reason".into(),
+            Value::str("code-graph symbol impact unavailable"),
+        );
+        Some(waves)
+    } else {
+        None
+    };
+
     if args.json {
         return CommandOutcome::ok(Value::Object(payload).to_pretty());
     }
@@ -451,13 +496,31 @@ fn run_ready(args: &ReadyArgs) -> CommandOutcome {
             readiness.unknown_type_count
         ));
     }
-    for item in &readiness.ready {
-        lines.push(format!(
-            "- {} {}{}",
-            item.id,
-            short_text(&item.text, 88),
-            ready_annotations(item)
-        ));
+    if let Some(waves) = waves_info {
+        lines.push(format!("waves: {}", waves.len()));
+        lines.push("partition_mode: file_overlap".to_string());
+        lines.push("partition_degraded: code-graph symbol impact unavailable".to_string());
+        for (idx, (items, exclusive)) in waves.iter().enumerate() {
+            let ex = if *exclusive { " exclusive" } else { "" };
+            lines.push(format!("wave {idx}{ex}:"));
+            for item in items {
+                lines.push(format!(
+                    "  - {} {}{}",
+                    item.id,
+                    short_text(&item.text, 88),
+                    ready_annotations(item)
+                ));
+            }
+        }
+    } else {
+        for item in &readiness.ready {
+            lines.push(format!(
+                "- {} {}{}",
+                item.id,
+                short_text(&item.text, 88),
+                ready_annotations(item)
+            ));
+        }
     }
     if args.explain {
         for item in &readiness.blocked {
@@ -748,4 +811,91 @@ fn run_brief(args: &WorkBriefArgs) -> CommandOutcome {
     lines.push(format!("next: {}", short_text(&brief.next, 120)));
     lines.push(format!("suggested_command: {}", brief.suggested_command));
     CommandOutcome::ok(lines.join("\n"))
+}
+
+fn normalize_footprint_path(raw: &str) -> Option<String> {
+    let text = raw.trim();
+    if text.is_empty()
+        || text.starts_with('/')
+        || text.starts_with('\\')
+        || text.starts_with("\\\\")
+        || text.starts_with("//")
+    {
+        return None;
+    }
+    let bytes = text.as_bytes();
+    if bytes.len() >= 2 && bytes[1] == b':' {
+        return None;
+    }
+    let replaced = text.replace('\\', "/");
+    let parts: Vec<&str> = replaced
+        .split('/')
+        .filter(|seg| !seg.is_empty() && *seg != ".")
+        .collect();
+    if parts.is_empty() || parts.contains(&"..") {
+        None
+    } else {
+        Some(parts.join("/"))
+    }
+}
+
+fn task_footprint_files(task: &Value) -> std::collections::BTreeSet<String> {
+    let mut files = std::collections::BTreeSet::new();
+    let Some(meta) = task.get("metadata").and_then(Value::as_object) else {
+        return files;
+    };
+    let sources = [
+        meta.get("footprint")
+            .and_then(Value::as_object)
+            .and_then(|fp| fp.get("files"))
+            .and_then(Value::as_array),
+        meta.get("files").and_then(Value::as_array),
+    ];
+    for arr in sources.into_iter().flatten() {
+        for item in arr {
+            if let Some(s) = item.as_str() {
+                if let Some(norm) = normalize_footprint_path(s) {
+                    files.insert(norm);
+                }
+            }
+        }
+    }
+    files
+}
+
+fn partition_ready_waves(ready: &[ReadyTask], tasks: &[Value]) -> Vec<(Vec<ReadyTask>, bool)> {
+    let mut files_by_id: std::collections::HashMap<String, std::collections::BTreeSet<String>> =
+        std::collections::HashMap::new();
+    for task in tasks {
+        if let Some(id) = task.get("id").and_then(Value::as_str) {
+            files_by_id.insert(id.to_string(), task_footprint_files(task));
+        }
+    }
+
+    let mut waves: Vec<(Vec<ReadyTask>, std::collections::BTreeSet<String>, bool)> = Vec::new();
+    for item in ready {
+        let item_files = files_by_id.get(&item.id).cloned().unwrap_or_default();
+        let is_exclusive = item_files.is_empty();
+        let mut placed = false;
+        if !is_exclusive {
+            for (wave_items, wave_files, wave_exclusive) in &mut waves {
+                if *wave_exclusive {
+                    continue;
+                }
+                if wave_files.is_disjoint(&item_files) {
+                    wave_items.push(item.clone());
+                    wave_files.extend(item_files.iter().cloned());
+                    placed = true;
+                    break;
+                }
+            }
+        }
+        if !placed {
+            waves.push((vec![item.clone()], item_files, is_exclusive));
+        }
+    }
+    waves
+        .into_iter()
+        .map(|(items, _, exclusive)| (items, exclusive))
+        .collect()
 }

@@ -1080,8 +1080,91 @@ fn format_evidence_ref(root: &Path, path: &Path) -> String {
 
 fn run_capture(args: &OutcomeCaptureArgs) -> CommandOutcome {
     if args.artifact_id == "auto" {
-        return CommandOutcome::not_ported("outcome capture auto");
+        if !matches!(args.kind, ArtifactKind::Skill) || args.run_receipt.is_some() {
+            return CommandOutcome::err(
+                1,
+                "error: capture auto resolves skills for a verify run; drop --kind card and --run-receipt",
+            );
+        }
+        let workspace = match open_workspace(&args.target) {
+            Ok(ws) => ws,
+            Err(out) => return out,
+        };
+        let plan = match crate::commands::work_verify_run::capture::resolve_capture_plan(
+            workspace.root(),
+            Some("auto"),
+            crate::commands::work_verify_run::capture::CaptureKind::Skill,
+        ) {
+            Ok(Some(plan)) => plan,
+            Ok(None) => {
+                return CommandOutcome::err(1, "error: capture auto resolved no artifacts");
+            }
+            Err(err) => return CommandOutcome::err(1, format!("error: {err}")),
+        };
+        let attr_source = if plan.observed {
+            AttributionSource::SessionObserved
+        } else {
+            AttributionSource::CallerTyped
+        };
+        let mut stdout_parts = Vec::new();
+        let mut json_records: Vec<Value> = Vec::new();
+        let mut stderr_parts = plan.stderr_notes;
+        let mut exit_code = 0u8;
+        for artifact_id in &plan.artifact_ids {
+            let single = OutcomeCaptureArgs {
+                artifact_id: artifact_id.clone(),
+                target: args.target.clone(),
+                kind: ArtifactKind::Skill,
+                run_id: Some(args.run_id.clone().unwrap_or_else(|| "latest".to_string())),
+                run_receipt: None,
+                task_id: args.task_id.clone(),
+                json: args.json,
+            };
+            let res = run_capture_with_attribution(&single, attr_source);
+            if let Some(out) = res.stdout {
+                if !out.is_empty() {
+                    if args.json && plan.artifact_ids.len() > 1 {
+                        if let Ok(parsed) = brigade_work::json::parse(&out) {
+                            if let Some(rec) = parsed.get("record").cloned() {
+                                json_records.push(rec);
+                            }
+                        }
+                    } else {
+                        stdout_parts.push(out);
+                    }
+                }
+            }
+            if let Some(err) = res.stderr {
+                if !err.is_empty() {
+                    stderr_parts.push(err);
+                }
+            }
+            if res.exit_code != 0 && exit_code == 0 {
+                exit_code = res.exit_code;
+            }
+        }
+        let stdout = if args.json && plan.artifact_ids.len() > 1 && !json_records.is_empty() {
+            let combined = object([
+                ("target", Value::str(workspace.root().display().to_string())),
+                ("records", Value::Array(json_records)),
+            ]);
+            Some(combined.to_pretty())
+        } else {
+            (!stdout_parts.is_empty()).then(|| stdout_parts.join("\n"))
+        };
+        return CommandOutcome {
+            exit_code,
+            stdout,
+            stderr: (!stderr_parts.is_empty()).then(|| stderr_parts.join("\n")),
+        };
     }
+    run_capture_with_attribution(args, AttributionSource::CallerTyped)
+}
+
+fn run_capture_with_attribution(
+    args: &OutcomeCaptureArgs,
+    attribution_source: AttributionSource,
+) -> CommandOutcome {
     if let Err(err) = validate_artifact_id(&args.artifact_id) {
         return CommandOutcome::err(1, err);
     }
@@ -1269,7 +1352,7 @@ fn run_capture(args: &OutcomeCaptureArgs) -> CommandOutcome {
         evidence_ref,
         reused_evidence_ref,
         content_fingerprint,
-        attribution_source: AttributionSource::CallerTyped,
+        attribution_source,
         ..OutcomeRecord::default()
     };
 

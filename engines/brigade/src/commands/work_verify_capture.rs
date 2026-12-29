@@ -57,7 +57,7 @@ impl CaptureKind {
 }
 
 #[derive(Debug, Clone)]
-pub(super) struct CapturePlan {
+pub(crate) struct CapturePlan {
     pub artifact_ids: Vec<String>,
     pub artifact_kind: CaptureKind,
     pub observed: bool,
@@ -442,7 +442,7 @@ fn resolve_observed_skill_ids(target: &Path, fingerprint: &str) -> Vec<String> {
     Vec::new()
 }
 
-pub(super) fn resolve_capture_plan(
+pub(crate) fn resolve_capture_plan(
     target: &Path,
     capture: Option<&str>,
     capture_kind: CaptureKind,

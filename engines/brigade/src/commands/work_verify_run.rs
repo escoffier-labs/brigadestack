@@ -33,7 +33,7 @@ use serde_json::{Map as JsonMap, Value as JsonValue, json};
 use crate::CommandOutcome;
 
 #[path = "work_verify_capture.rs"]
-mod capture;
+pub(crate) mod capture;
 
 use crate::commands::json_pretty;
 use crate::commands::work_verify::{py_field, resolve_existing_dir, verify_runs_root};

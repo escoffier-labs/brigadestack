@@ -468,18 +468,13 @@ fn guard_scan_and_check_run_in_process_engine_on_fixtures() {
     assert_eq!(dir_payload["files_scanned"], 3);
     assert_eq!(dir_payload["blocked"], true);
 
-    // 7. Unported flags and subcommands fail closed with exit 3.
+    // 7. Unported flags and unknown subcommands still fail closed with exit 3.
     for args in [
         &["guard", "scan", clean.to_str().unwrap(), "--opf"][..],
-        &[
-            "guard",
-            "scan",
-            clean.to_str().unwrap(),
-            "--baseline",
-            "b.json",
-        ],
-        &["guard", "redact", clean.to_str().unwrap()],
-        &["guard", "git"],
+        &["guard", "redact", clean.to_str().unwrap(), "--opf"],
+        &["guard", "diff", clean.to_str().unwrap(), "--opf"],
+        &["guard", "audit", tmp.path().to_str().unwrap(), "--opf"],
+        &["guard", "future-subcmd"],
     ] {
         let res = brigade_cmd()
             .args(args)
@@ -492,6 +487,342 @@ fn guard_scan_and_check_run_in_process_engine_on_fixtures() {
             stderr(&res)
         );
     }
+}
+
+#[test]
+fn guard_redact_diff_baseline_audit_and_allow_work_end_to_end() {
+    let tmp = TempDir::new().unwrap();
+    let ip1 = concat!("10.", "42.0.7");
+    let ip2 = concat!("10.", "99.1.2");
+
+    // 1. redact stdout and --in-place
+    let target = tmp.path().join("note.md");
+    std::fs::write(&target, format!("Host: {ip1}\n")).unwrap();
+    let redact_out = brigade_cmd()
+        .args(["guard", "redact", target.to_str().unwrap()])
+        .output()
+        .expect("run guard redact");
+    assert_eq!(redact_out.status.code(), Some(1));
+    assert!(stdout(&redact_out).contains("<REDACTED:PRIVATE_IPV4>"));
+    assert!(!stdout(&redact_out).contains(ip1));
+
+    // 2. diff shows unified diff
+    let diff_out = brigade_cmd()
+        .args(["guard", "diff", target.to_str().unwrap()])
+        .output()
+        .expect("run guard diff");
+    assert_eq!(diff_out.status.code(), Some(1));
+    let diff_text = stdout(&diff_out);
+    assert!(diff_text.contains("--- "));
+    assert!(diff_text.contains("+++ "));
+    assert!(diff_text.contains(&format!("-Host: {ip1}")));
+    assert!(diff_text.contains("+Host: <REDACTED:PRIVATE_IPV4>"));
+
+    // 3. baseline init + scan --baseline + audit --baseline --strict
+    let baseline_path = tmp.path().join(".content-guard-baseline.json");
+    let bl_init = brigade_cmd()
+        .args([
+            "guard",
+            "baseline",
+            "init",
+            tmp.path().to_str().unwrap(),
+            "--scope",
+            "tree",
+            "--output",
+            baseline_path.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run guard baseline init");
+    assert_eq!(
+        bl_init.status.code(),
+        Some(0),
+        "stderr={}",
+        stderr(&bl_init)
+    );
+    assert!(baseline_path.is_file());
+
+    let scan_with_bl = brigade_cmd()
+        .args([
+            "guard",
+            "scan",
+            tmp.path().to_str().unwrap(),
+            "--baseline",
+            baseline_path.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .expect("run guard scan --baseline");
+    assert_eq!(scan_with_bl.status.code(), Some(0));
+    let bl_payload: serde_json::Value = serde_json::from_str(&stdout(&scan_with_bl)).unwrap();
+    assert_eq!(bl_payload["ok"], true);
+    assert_eq!(bl_payload["blocked"], false);
+
+    let audit_clean = brigade_cmd()
+        .args([
+            "guard",
+            "audit",
+            tmp.path().to_str().unwrap(),
+            "--scope",
+            "tree",
+            "--baseline",
+            baseline_path.to_str().unwrap(),
+            "--strict",
+            "--json",
+        ])
+        .output()
+        .expect("run guard audit --baseline --strict");
+    assert_eq!(audit_clean.status.code(), Some(0));
+    let audit_clean_json: serde_json::Value = serde_json::from_str(&stdout(&audit_clean)).unwrap();
+    assert_eq!(audit_clean_json["summary"]["total_findings"], 0);
+
+    // Add a new unbaselined finding -> audit --strict fails with exit 1.
+    std::fs::write(tmp.path().join("new.md"), format!("Second host: {ip2}\n")).unwrap();
+    let audit_dirty = brigade_cmd()
+        .args([
+            "guard",
+            "audit",
+            tmp.path().to_str().unwrap(),
+            "--scope",
+            "tree",
+            "--baseline",
+            baseline_path.to_str().unwrap(),
+            "--strict",
+        ])
+        .output()
+        .expect("run guard audit dirty --strict");
+    assert_eq!(audit_dirty.status.code(), Some(1));
+    assert!(stdout(&audit_dirty).contains("new.md [BLOCKED]"));
+
+    // 4. redact --in-place rewrites target
+    let in_place = brigade_cmd()
+        .args(["guard", "redact", target.to_str().unwrap(), "--in-place"])
+        .output()
+        .expect("run guard redact --in-place");
+    assert_eq!(in_place.status.code(), Some(1));
+    let rewritten = std::fs::read_to_string(&target).unwrap();
+    assert!(rewritten.contains("<REDACTED:PRIVATE_IPV4>"));
+
+    // 5. allow add & allow list
+    let priv_policy = tmp.path().join("internal.json");
+    std::fs::write(&priv_policy, "{\"allow_values\": []}\n").unwrap();
+    let allow_add = brigade_cmd()
+        .args([
+            "guard",
+            "allow",
+            "add",
+            ip1,
+            ip1,
+            "--policy",
+            priv_policy.to_str().unwrap(),
+            "--note",
+            "doc fixture",
+        ])
+        .output()
+        .expect("run guard allow add");
+    assert_eq!(
+        allow_add.status.code(),
+        Some(0),
+        "stderr={}",
+        stderr(&allow_add)
+    );
+    assert!(stdout(&allow_add).contains(&format!("added: {ip1}")));
+    assert!(stdout(&allow_add).contains(&format!("already allowed: {ip1}")));
+
+    let allow_list = brigade_cmd()
+        .args([
+            "guard",
+            "allow",
+            "list",
+            "--policy",
+            priv_policy.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run guard allow list");
+    assert_eq!(allow_list.status.code(), Some(0));
+    assert_eq!(stdout(&allow_list).trim(), ip1);
+}
+
+#[test]
+fn guard_git_commits_publish_check_pr_and_n8n_work_end_to_end() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    let ip = concat!("10.", "77.8.9");
+
+    let run_git_cmd = |args: &[&str]| {
+        let out = Command::new("git")
+            .current_dir(&repo)
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "Test User")
+            .env("GIT_AUTHOR_EMAIL", concat!("test", "@example.com"))
+            .env("GIT_COMMITTER_NAME", "Test User")
+            .env("GIT_COMMITTER_EMAIL", concat!("test", "@example.com"))
+            .output()
+            .expect("git");
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            stderr(&out)
+        );
+        stdout(&out)
+    };
+
+    run_git_cmd(&["init", "-b", "main"]);
+    std::fs::write(repo.join("readme.md"), "Clean public docs.\n").unwrap();
+    run_git_cmd(&["add", "readme.md"]);
+    run_git_cmd(&["commit", "-m", "docs: initial clean commit"]);
+
+    // Clean git & commits & publish-check
+    let git_clean = brigade_cmd()
+        .current_dir(&repo)
+        .args(["guard", "git", "--all-tracked", "--json"])
+        .output()
+        .expect("run guard git clean");
+    assert_eq!(git_clean.status.code(), Some(0));
+    let git_clean_json: serde_json::Value = serde_json::from_str(&stdout(&git_clean)).unwrap();
+    assert_eq!(git_clean_json["ok"], true);
+
+    let commits_clean = brigade_cmd()
+        .current_dir(&repo)
+        .args(["guard", "commits", "--all", "--json"])
+        .output()
+        .expect("run guard commits clean");
+    assert_eq!(commits_clean.status.code(), Some(0));
+
+    // Introduce a leak in commit message and tracked file, then scrub tip to test --history.
+    std::fs::write(repo.join("leak.md"), format!("Internal: {ip}\n")).unwrap();
+    run_git_cmd(&["add", "leak.md"]);
+    run_git_cmd(&["commit", "-m", &format!("chore: note {ip}")]);
+
+    let git_dirty = brigade_cmd()
+        .current_dir(&repo)
+        .args(["guard", "git", "--all-tracked"])
+        .output()
+        .expect("run guard git dirty");
+    assert_eq!(git_dirty.status.code(), Some(1));
+
+    // --allow-values-from suppresses the leak
+    let allow_file = tmp.path().join("allow.json");
+    std::fs::write(&allow_file, format!("{{\"allow_values\": [\"{ip}\"]}}\n")).unwrap();
+    let git_allowed = brigade_cmd()
+        .current_dir(&repo)
+        .args([
+            "guard",
+            "git",
+            "--all-tracked",
+            "--allow-values-from",
+            allow_file.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run guard git --allow-values-from");
+    assert_eq!(git_allowed.status.code(), Some(0));
+
+    // --history catches leak even after forward-scrub
+    std::fs::write(repo.join("leak.md"), "Cleaned.\n").unwrap();
+    run_git_cmd(&["add", "leak.md"]);
+    run_git_cmd(&["commit", "-m", "chore: scrub leak"]);
+    let hist = brigade_cmd()
+        .current_dir(&repo)
+        .args(["guard", "git", "--history", "--all", "--json"])
+        .output()
+        .expect("run guard git --history");
+    assert_eq!(hist.status.code(), Some(1));
+    let hist_json: serde_json::Value = serde_json::from_str(&stdout(&hist)).unwrap();
+    assert_eq!(hist_json["blocked"], true);
+    assert_eq!(hist_json["commits_with_findings"], 1);
+
+    // commits catches leaked IP in commit message
+    let commits_dirty = brigade_cmd()
+        .current_dir(&repo)
+        .args(["guard", "commits", "--all"])
+        .output()
+        .expect("run guard commits dirty");
+    assert_eq!(commits_dirty.status.code(), Some(1));
+
+    // pr & pr-prepare
+    let pr_file = tmp.path().join("pr.md");
+    std::fs::write(&pr_file, format!("PR mentions {ip}\n")).unwrap();
+    let pr_out = brigade_cmd()
+        .args(["guard", "pr", pr_file.to_str().unwrap()])
+        .output()
+        .expect("run guard pr");
+    assert_eq!(pr_out.status.code(), Some(0));
+    assert!(stdout(&pr_out).contains("advisory=true"));
+    assert!(tmp.path().join("pr.public.md").is_file());
+    assert!(tmp.path().join("pr.content-guard.json").is_file());
+
+    let pr_prep_dir = tmp.path().join("prep");
+    let pr_prep = brigade_cmd()
+        .args([
+            "guard",
+            "pr-prepare",
+            pr_file.to_str().unwrap(),
+            "--out-dir",
+            pr_prep_dir.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .expect("run guard pr-prepare");
+    assert_eq!(pr_prep.status.code(), Some(0));
+    let prep_json: serde_json::Value = serde_json::from_str(&stdout(&pr_prep)).unwrap();
+    assert_eq!(prep_json["blocked"], true);
+    assert_eq!(prep_json["advisory"], true);
+
+    // publish-check --advisory-only --json
+    let pub_check = brigade_cmd()
+        .current_dir(&repo)
+        .args([
+            "guard",
+            "publish-check",
+            "--pr-body",
+            pr_file.to_str().unwrap(),
+            "--out-dir",
+            pr_prep_dir.to_str().unwrap(),
+            "--all-commits",
+            "--advisory-only",
+            "--json",
+        ])
+        .output()
+        .expect("run guard publish-check");
+    assert_eq!(pub_check.status.code(), Some(0));
+    let pub_json: serde_json::Value = serde_json::from_str(&stdout(&pub_check)).unwrap();
+    assert_eq!(pub_json["would_fail"], true);
+    assert_eq!(pub_json["advisory_only"], true);
+
+    // n8n-advisory via stdin
+    let mut child = brigade_cmd()
+        .args(["guard", "n8n-advisory", "--strict"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn n8n-advisory");
+    child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(format!("{{\"text\": \"Host {ip}\", \"name\": \"test\"}}").as_bytes())
+        .unwrap();
+    let n8n_out = child.wait_with_output().unwrap();
+    assert_eq!(n8n_out.status.code(), Some(1));
+    let n8n_json: serde_json::Value = serde_json::from_str(&stdout(&n8n_out)).unwrap();
+    assert_eq!(n8n_json["blocked"], true);
+    assert_eq!(n8n_json["name"], "test");
+
+    // n8n-validate against bundled fixtures
+    let n8n_val = brigade_cmd()
+        .args(["guard", "n8n-validate", "--json"])
+        .output()
+        .expect("run guard n8n-validate");
+    assert_eq!(
+        n8n_val.status.code(),
+        Some(0),
+        "stdout={} stderr={}",
+        stdout(&n8n_val),
+        stderr(&n8n_val)
+    );
+    let val_json: serde_json::Value = serde_json::from_str(&stdout(&n8n_val)).unwrap();
+    assert_eq!(val_json["ok"], true);
 }
 
 #[test]
@@ -540,4 +871,57 @@ fn completions_generate_valid_scripts_for_bash_zsh_and_fish() {
         .output()
         .expect("run brigade completions powershell");
     assert_eq!(bad.status.code(), Some(2));
+}
+
+#[test]
+fn guard_multiline_diff_stays_aligned_and_invalid_allow_values_fails_closed() {
+    let dir = tempfile::tempdir().unwrap();
+    let key_file = dir.path().join("key.md");
+    // Construct a synthetic multi-line PEM block without triggering repo content-guard.
+    let pem_header = ["-----BEGIN", " RSA PRIVATE KEY-----"].concat();
+    let pem_footer = ["-----END", " RSA PRIVATE KEY-----"].concat();
+    let content = format!(
+        "line 1\nline 2\n{pem_header}\nMIIBOgIBAAJBALeFakeBodyLine1\nMIIBOgIBAAJBALeFakeBodyLine2\n{pem_footer}\nafter 1\nafter 2\nafter 3\nafter 4\nafter 5\n"
+    );
+    std::fs::write(&key_file, &content).unwrap();
+
+    let diff_out = brigade_cmd()
+        .args(["guard", "diff", key_file.to_str().unwrap()])
+        .output()
+        .expect("run guard diff");
+    let diff_text = stdout(&diff_out);
+    assert!(diff_text.contains("--- "), "{diff_text}");
+    assert!(
+        diff_text.contains(" MIIBOgIBAAJBALeFakeBodyLine1"),
+        "diff should keep trailing lines aligned:\n{diff_text}"
+    );
+    assert!(
+        !diff_text.contains("-after 4") && !diff_text.contains("+after 4"),
+        "redaction diff must not desync subsequent unchanged lines:\n{diff_text}"
+    );
+
+    // Invalid allow_values type in --allow-values-from must exit 2 instead of silently ignoring.
+    let bad_allow = dir.path().join("bad-allow.json");
+    std::fs::write(&bad_allow, r#"{"allow_values": "not-a-list"}"#).unwrap();
+    let git_out = brigade_cmd()
+        .current_dir(dir.path())
+        .args([
+            "guard",
+            "git",
+            "--allow-values-from",
+            bad_allow.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run guard git with bad allow_values");
+    assert_eq!(
+        git_out.status.code(),
+        Some(2),
+        "stderr: {}",
+        stderr(&git_out)
+    );
+    assert!(
+        stderr(&git_out).contains("allow_values"),
+        "stderr: {}",
+        stderr(&git_out)
+    );
 }
