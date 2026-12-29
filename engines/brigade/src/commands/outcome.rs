@@ -1107,6 +1107,7 @@ fn run_capture(args: &OutcomeCaptureArgs) -> CommandOutcome {
             AttributionSource::CallerTyped
         };
         let mut stdout_parts = Vec::new();
+        let mut json_records: Vec<Value> = Vec::new();
         let mut stderr_parts = plan.stderr_notes;
         let mut exit_code = 0u8;
         for artifact_id in &plan.artifact_ids {
@@ -1122,7 +1123,15 @@ fn run_capture(args: &OutcomeCaptureArgs) -> CommandOutcome {
             let res = run_capture_with_attribution(&single, attr_source);
             if let Some(out) = res.stdout {
                 if !out.is_empty() {
-                    stdout_parts.push(out);
+                    if args.json && plan.artifact_ids.len() > 1 {
+                        if let Ok(parsed) = brigade_work::json::parse(&out) {
+                            if let Some(rec) = parsed.get("record").cloned() {
+                                json_records.push(rec);
+                            }
+                        }
+                    } else {
+                        stdout_parts.push(out);
+                    }
                 }
             }
             if let Some(err) = res.stderr {
@@ -1134,9 +1143,18 @@ fn run_capture(args: &OutcomeCaptureArgs) -> CommandOutcome {
                 exit_code = res.exit_code;
             }
         }
+        let stdout = if args.json && plan.artifact_ids.len() > 1 && !json_records.is_empty() {
+            let combined = object([
+                ("target", Value::str(workspace.root().display().to_string())),
+                ("records", Value::Array(json_records)),
+            ]);
+            Some(combined.to_pretty())
+        } else {
+            (!stdout_parts.is_empty()).then(|| stdout_parts.join("\n"))
+        };
         return CommandOutcome {
             exit_code,
-            stdout: (!stdout_parts.is_empty()).then(|| stdout_parts.join("\n")),
+            stdout,
             stderr: (!stderr_parts.is_empty()).then(|| stderr_parts.join("\n")),
         };
     }
