@@ -26,6 +26,17 @@ pub trait LangSpec {
     fn collect_import(&self, node: TsNode<'_>, source: &[u8], out: &mut Vec<Import>);
     /// Resolve the callee name if `node` is a call expression, else `None` (builtins filtered here).
     fn call_target(&self, node: TsNode<'_>, source: &[u8]) -> Option<CallTarget>;
+    /// Append additional call targets referenced by `node` (for example callback
+    /// identifiers passed to JS/TS test hooks or imported Astro components passed
+    /// to a renderer call).
+    fn collect_extra_calls(
+        &self,
+        _node: TsNode<'_>,
+        _source: &[u8],
+        _imports: &[Import],
+        _out: &mut Vec<CallTarget>,
+    ) {
+    }
     /// Return the wrapped definition when `node` only decorates it (Python `@decorator`).
     ///
     /// The wrapper's span becomes the symbol's span, and calls inside the
@@ -217,20 +228,33 @@ fn visit<L: LangSpec>(
         }
     }
 
-    if let Some(target) = spec.call_target(node, ctx.source) {
-        // Attribute the call to the innermost enclosing symbol. Module-level calls go to
-        // the module pseudo-symbol when the language has one and are dropped otherwise.
-        if let Some(source_id) = stack
-            .last()
-            .map(|frame| &frame.symbol_id)
-            .or(ctx.module_id.as_ref())
-        {
+    if let Some(source_id) = stack
+        .last()
+        .map(|frame| &frame.symbol_id)
+        .or(ctx.module_id.as_ref())
+    {
+        let line = node.start_position().row + 1;
+        if let Some(target) = spec.call_target(node, ctx.source) {
+            // Attribute the call to the innermost enclosing symbol. Module-level calls go to
+            // the module pseudo-symbol when the language has one and are dropped otherwise.
             calls.push(PendingCall {
                 source_id: source_id.clone(),
                 target_name: target.name,
                 qualifier: target.qualifier,
                 kind: target.kind,
-                line: node.start_position().row + 1,
+                line,
+                source_file: ctx.path.to_string(),
+            });
+        }
+        let mut extra_targets = Vec::new();
+        spec.collect_extra_calls(node, ctx.source, imports, &mut extra_targets);
+        for target in extra_targets {
+            calls.push(PendingCall {
+                source_id: source_id.clone(),
+                target_name: target.name,
+                qualifier: target.qualifier,
+                kind: target.kind,
+                line,
                 source_file: ctx.path.to_string(),
             });
         }

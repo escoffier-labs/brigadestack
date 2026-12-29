@@ -997,3 +997,51 @@ fn affected_traces_ts_test_through_astro_component_frontmatter_calls() {
     assert!(report.file_level_fallbacks.is_empty(), "{report:?}");
     assert!(report.gaps.is_empty(), "{report:?}");
 }
+
+#[test]
+fn affected_ts_named_hook_callback_fails_closed_even_when_one_test_calls_helper() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::create_dir_all(root.join("tests")).unwrap();
+
+    std::fs::write(
+        root.join("src/setup.ts"),
+        "export function setup(): void {}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("tests/named_hook.test.ts"),
+        "import { setup } from '../src/setup';\n\n\
+         beforeEach(setup);\n\n\
+         test('explicitly calls setup', () => {\n\
+           setup();\n\
+         });\n\n\
+         test('relies on beforeEach', () => {\n\
+           const n = 1;\n\
+         });\n",
+    )
+    .unwrap();
+
+    let conn = open_db(&root.join("graph.db")).unwrap();
+    init_schema(&conn).unwrap();
+    sync_repo(&conn, root).unwrap();
+
+    let report = affected(&conn, &["src/setup.ts".to_string()], 3).unwrap();
+    assert!(
+        report.static_edges.is_empty(),
+        "named hook callback should fail closed instead of emitting partial test nodeids: {report:?}"
+    );
+    assert_eq!(
+        report.file_level_fallbacks,
+        vec!["tests/named_hook.test.ts".to_string()],
+        "{report:?}"
+    );
+    assert!(
+        report
+            .gaps
+            .iter()
+            .any(|g| g == "exact_nodeids_unsupported:typescript:tests/named_hook.test.ts"),
+        "{report:?}"
+    );
+}

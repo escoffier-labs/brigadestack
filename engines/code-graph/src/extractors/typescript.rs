@@ -160,6 +160,93 @@ impl LangSpec for TypeScriptSpec {
         }
         Some(target)
     }
+
+    fn collect_extra_calls(
+        &self,
+        node: TsNode<'_>,
+        source: &[u8],
+        _imports: &[Import],
+        out: &mut Vec<CallTarget>,
+    ) {
+        if self.is_test_file && node.kind() == "call_expression" {
+            collect_test_callback_ref_calls(node, source, out);
+        }
+    }
+}
+
+fn collect_test_callback_ref_calls(node: TsNode<'_>, source: &[u8], out: &mut Vec<CallTarget>) {
+    let Some(func) = node.child_by_field_name("function") else {
+        return;
+    };
+    let is_hook = match func.kind() {
+        "identifier" => matches!(
+            node_text(func, source).as_str(),
+            "beforeEach" | "afterEach" | "beforeAll" | "afterAll"
+        ),
+        "member_expression" => func
+            .child_by_field_name("object")
+            .filter(|obj| obj.kind() == "identifier")
+            .zip(func.child_by_field_name("property"))
+            .is_some_and(|(obj, prop)| {
+                matches!(node_text(obj, source).as_str(), "test" | "it")
+                    && matches!(
+                        node_text(prop, source).as_str(),
+                        "beforeEach" | "afterEach" | "beforeAll" | "afterAll"
+                    )
+            }),
+        _ => false,
+    };
+    let is_test_or_suite = match func.kind() {
+        "identifier" => matches!(node_text(func, source).as_str(), "test" | "it" | "describe"),
+        "member_expression" => func
+            .child_by_field_name("object")
+            .filter(|obj| obj.kind() == "identifier")
+            .is_some_and(|obj| {
+                matches!(node_text(obj, source).as_str(), "test" | "it" | "describe")
+            }),
+        _ => false,
+    };
+    if !is_hook && !is_test_or_suite {
+        return;
+    }
+    let Some(args_node) = node.child_by_field_name("arguments") else {
+        return;
+    };
+    let mut cursor = args_node.walk();
+    let args: Vec<TsNode<'_>> = args_node.named_children(&mut cursor).collect();
+    let callback_arg = if is_hook {
+        args.first().copied()
+    } else {
+        // For test/it/describe, callback is arg[1] or arg[2] (after options object).
+        match args.len() {
+            2 => Some(args[1]),
+            3 if args[1].kind() == "object" => Some(args[2]),
+            _ => None,
+        }
+    };
+    let Some(arg) = callback_arg else {
+        return;
+    };
+    if is_inline_callback(arg) {
+        return;
+    }
+    if let Some(target) = expr_call_target(arg, source) {
+        if !target.name.is_empty() && !JS_SKIP.contains(&target.name.as_str()) {
+            out.push(target);
+        }
+    }
+}
+
+fn expr_call_target(node: TsNode<'_>, source: &[u8]) -> Option<CallTarget> {
+    match node.kind() {
+        "identifier" => Some(CallTarget::bare(node_text(node, source))),
+        "member_expression" => Some(CallTarget::member(
+            node_text(node.child_by_field_name("property")?, source),
+            node.child_by_field_name("object")
+                .map(|object| node_text(object, source)),
+        )),
+        _ => None,
+    }
 }
 
 fn collect_ts_import_bindings(
