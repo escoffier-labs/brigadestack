@@ -72,10 +72,27 @@ preserve shadow/opt-in semantics and backward compatibility):
   preserve RFC 3.5 `key_hex` compatibility without cache thrashing); and corrupt
   or tampered SQLite CAS rows fail closed.
 
-Phase 3B changed-line coverage (`src/changed_lines.rs`) remains a standalone
-data-only report and is not wired into `GateReport` yet (`ChangedLinesReport`
-is `Serialize`-only and `gate run` does not take diff/waiver inputs). Legacy CI
-selection scripts (`scripts/ci_*`) remain unchanged.
+- `--changed-lines-diff <PATH>` (`-` for stdin; cannot be combined with
+  `--env-file -`) with optional `--changed-lines-policy <PATH>`,
+  `--changed-lines-threshold-bps <BPS>`, `--changed-lines-base <REF>`,
+  `--changed-lines-head <REF>` (defaults to `--head` when set), and
+  `--enforce-changed-lines`: wire the Phase 3B changed-line coverage report
+  into `GateReport.changed_lines` (and stored `gate_<verdict>` receipts) by
+  unioning RFC 3.3 `covered` ranges across all executed and CAS-served gate
+  commands. All changed-line inputs are validated fail-closed before executing
+  any command. By default (`--enforce-changed-lines` unset), the report is
+  attached in `shadow` mode without altering the gate verdict; with
+  `--enforce-changed-lines`, `changed_lines.mode` is set to `gate` and
+  `below_threshold` fails the gate verdict (`fail`, exit 4) with a
+  `changed_lines_below_threshold` reason (`no_changed_lines` and `all_waived`
+  do not fail). When `--changed-lines-diff` is omitted, `changed_lines` is
+  omitted from `GateReport` JSON and existing gate behavior is unchanged.
+  Compatibility notes: `gate run` namespaces the flags under
+  `--changed-lines-*` to avoid colliding with `--head` (receipt commit),
+  defaults to shadow attachment until `--enforce-changed-lines` is opted into,
+  and records policy provenance with `authority: "caller_supplied"` (matching
+  `brigade-verify changed-lines`). Legacy CI selection scripts (`scripts/ci_*`)
+  remain unchanged.
 
 The `gate work` subcommands are the production cutover of the Python
 work-verify gate. `gate work required` is the base-pinned required-test
@@ -701,9 +718,11 @@ remain unchanged for now.
 - **Opt-in CLI (`brigade-verify changed-lines`)**: `--diff PATH` (`-` for
   stdin), repeatable `--events PATH`, optional `--policy PATH`,
   `--threshold-bps N`, and `--base`/`--head` labels. All inputs are
-  validated before anything is printed. No existing command, the Python
-  gate, `verify/required-check.json`, selectors, or workflows change, and
-  nothing reads the status as a gate.
+  validated before anything is printed. The standalone `changed-lines`
+  subcommand is data-only and does not change the Python gate,
+  `verify/required-check.json`, selectors, or workflows; optional gate
+  attachment and enforcement live under `brigade-verify gate run` via
+  `--changed-lines-diff` and `--enforce-changed-lines`.
 - **Limitations**: the diff must already be computed between a resolved
   base and head (the engine does not run git). Line attribution is only as
   good as the tracer's `covered` ranges, which the Python plugin emits for
@@ -1055,11 +1074,11 @@ absolute by normalization and will not match repo-relative edges.
   custody surface executes no checks, signs no gate receipts by default,
   and retires no selector.
 - Phase 3A ships the local per-nodeid CAS core, pure key computation, and
-  hermetic-only local store in shadow/opt-in mode; it never serves a hit
-  to a gate. Signed Hub-side CAS entries, cache-hit serving and escape
-  audits, and mutation/quarantine signals remain later Phase 3 slices (RFC
-  Phase 3). Phase 3B ships the changed-line coverage signal as a report
-  only; wiring it into any gate is later work.
+  hermetic-only local store (with opt-in `gate run --cas-serve`/`--cas-write`).
+  Signed Hub-side CAS entries, escape audits, and mutation/quarantine signals
+  remain later Phase 3 slices (RFC Phase 3). Phase 3B changed-line coverage is
+  wired into `gate run` via opt-in `--changed-lines-*` flags (shadow attachment
+  by default, opt-in `--enforce-changed-lines`).
 - Retiring the five legacy selectors after the escape-rate gate passes
   (post-gate Phase 1F). This slice adds path-filtered `verify-engine-*` CI
   jobs (MSRV check, build/test on Linux, test on Windows) to `.github/workflows/ci.yml`

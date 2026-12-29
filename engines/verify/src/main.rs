@@ -1059,6 +1059,35 @@ struct GateRunArgs {
     /// entries (defaults to the engine's CAS protocol version when serving).
     #[arg(long = "cas-plugin-version", value_name = "VERSION")]
     cas_plugin_version: Option<String>,
+    /// Unified diff from `git diff --unified=0 <base> <head>` (default a/ b/
+    /// prefixes) for Phase 3B changed-line coverage reporting. `-` reads stdin
+    /// (cannot be combined with `--env-file -`).
+    #[arg(long = "changed-lines-diff", value_name = "PATH")]
+    changed_lines_diff: Option<PathBuf>,
+    /// Waiver/threshold policy JSON
+    /// (schema brigade.verify-changed-lines-policy.v1; requires
+    /// --changed-lines-diff).
+    #[arg(long = "changed-lines-policy", value_name = "PATH")]
+    changed_lines_policy: Option<PathBuf>,
+    /// Changed-line coverage threshold override in basis points (0-10000;
+    /// requires --changed-lines-diff). Precedence: this flag, then policy,
+    /// then default 8000 (80%).
+    #[arg(long = "changed-lines-threshold-bps", value_name = "BPS")]
+    changed_lines_threshold_bps: Option<u32>,
+    /// Optional base revision label recorded in the changed-line diff
+    /// provenance (requires --changed-lines-diff).
+    #[arg(long = "changed-lines-base", value_name = "REF")]
+    changed_lines_base: Option<String>,
+    /// Optional head revision label recorded in the changed-line diff
+    /// provenance (defaults to --head when set; requires --changed-lines-diff).
+    #[arg(long = "changed-lines-head", value_name = "REF")]
+    changed_lines_head: Option<String>,
+    /// Fail the gate verdict (`fail`, exit 4) when changed-line coverage is
+    /// `below_threshold` (requires --changed-lines-diff). Without this flag,
+    /// changed-line coverage is attached in shadow mode without altering the
+    /// gate verdict.
+    #[arg(long = "enforce-changed-lines")]
+    enforce_changed_lines: bool,
 }
 
 #[derive(Debug, Args)]
@@ -1319,6 +1348,47 @@ fn gate_action(action: &GateAction) -> Result<()> {
                     Some(env)
                 }
             };
+            if args.changed_lines_diff.is_none()
+                && (args.changed_lines_policy.is_some()
+                    || args.changed_lines_threshold_bps.is_some()
+                    || args.changed_lines_base.is_some()
+                    || args.changed_lines_head.is_some()
+                    || args.enforce_changed_lines)
+            {
+                anyhow::bail!(
+                    "changed-line coverage options (--changed-lines-policy, --changed-lines-threshold-bps, --changed-lines-base, --changed-lines-head, --enforce-changed-lines) require --changed-lines-diff"
+                );
+            }
+            if args.changed_lines_diff.as_deref() == Some(Path::new("-"))
+                && args.env_file.as_deref() == Some(Path::new("-"))
+            {
+                anyhow::bail!("--changed-lines-diff - and --env-file - cannot both read stdin");
+            }
+            let changed_lines = match &args.changed_lines_diff {
+                None => None,
+                Some(path) => {
+                    let (diff_path, diff_bytes) = if path.as_os_str() == "-" {
+                        let mut buf = Vec::new();
+                        std::io::Read::read_to_end(&mut std::io::stdin(), &mut buf)
+                            .context("reading changed-lines diff from stdin")?;
+                        (None, Some(buf))
+                    } else {
+                        (Some(path.clone()), None)
+                    };
+                    Some(brigade_verify_engine::GateChangedLinesConfig {
+                        diff_path,
+                        diff_bytes,
+                        policy_path: args.changed_lines_policy.clone(),
+                        threshold_bps: args.changed_lines_threshold_bps,
+                        base: args.changed_lines_base.clone(),
+                        head: args
+                            .changed_lines_head
+                            .clone()
+                            .or_else(|| args.head.clone()),
+                        enforce: args.enforce_changed_lines,
+                    })
+                }
+            };
             let options = brigade_verify_engine::GateOptions {
                 root: args.root.clone(),
                 default_timeout_s: args.timeout_s,
@@ -1344,6 +1414,7 @@ fn gate_action(action: &GateAction) -> Result<()> {
                 cas_write: args.cas_write,
                 cas_custody_db: args.cas_custody_db.clone(),
                 cas_plugin_version: args.cas_plugin_version.clone(),
+                changed_lines,
             };
             let report = brigade_verify_engine::execute_gate(&gate_plan, &options)?;
             if let (Some(id), Some(head)) = (&args.id, &args.head) {
@@ -1547,7 +1618,7 @@ fn changed_lines(args: &ChangedLinesArgs) -> Result<()> {
             let provenance = PolicyProvenance {
                 path: path.display().to_string(),
                 sha256: brigade_verify_engine::sha256_hex(&bytes),
-                authority: "caller_supplied",
+                authority: "caller_supplied".to_string(),
                 waivers: parsed.waivers.len(),
             };
             Some((parsed, provenance))
