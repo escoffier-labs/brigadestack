@@ -185,10 +185,10 @@ fn record_projected_reads(target: &Path, notes: &[&Value]) {
     let mut opened: Vec<(String, String)> = Vec::new();
     for card in discovered {
         let Ok(bytes) = fsio::read_bounded(&card.path, fsio::MAX_CARD_BYTES) else {
-            return;
+            continue;
         };
         let Ok(raw) = String::from_utf8(bytes) else {
-            return;
+            continue;
         };
         let text = fsio::universal_newlines(&raw);
         if ids.contains(&card_identity_from_text(&text, &card.rel)) {

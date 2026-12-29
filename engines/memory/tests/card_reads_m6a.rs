@@ -582,3 +582,47 @@ print(json.dumps({
     assert_eq!(multi["py_read"], "2026-09-01");
     assert_eq!(multi["rs_read"], "2026-09-03");
 }
+
+#[test]
+fn vault_show_skips_unrelated_unreadable_card_when_recording_reads() {
+    let tmp = TempDir::new().unwrap();
+    let target = tmp.path().join("workspace");
+    let vault = tmp.path().join("vault");
+    fs::create_dir_all(&target).unwrap();
+    fs::create_dir_all(&vault).unwrap();
+    install_signing_key(&target);
+
+    let card_uuid = "card-22222222-3333-4444-8555-666666666666";
+    write_file(
+        &target.join("memory/cards/zeta.md"),
+        &format!(
+            "---\nid: {card_uuid}\ntitle: Zeta Policy\ntags: [zeta]\nsummary: Zeta rules\n---\n\nKeep keys safe.\n"
+        ),
+    );
+    vault_project::project_payload(&target, &vault, 5, &noop_redactor).unwrap();
+
+    // Place an unrelated non-UTF-8 card that sorts before zeta.md.
+    fs::write(target.join("memory/cards/00-broken.md"), [0xff, 0xfe, 0xfd]).unwrap();
+
+    write_vault_toml(&target, &vault, &[("memory", "Brigade Memory", false)]);
+    vault_read::build_index(&target).unwrap();
+
+    let index_doc: Value =
+        serde_json::from_slice(&fs::read(target.join(".brigade/vault-index/index.json")).unwrap())
+            .unwrap();
+    let card_rel = index_doc["notes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|n| n["id"].as_str() == Some(card_uuid))
+        .expect("projected card must exist")["relative_path"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    vault_read::show_payload(&target, &card_rel, &noop_redactor).unwrap();
+    let ledger = brigade_memory::card_reads::load(&target);
+    assert!(!ledger.recorder_error);
+    assert!(ledger.last_read.contains_key("memory/cards/zeta.md"));
+    assert!(ledger.last_read.contains_key(card_uuid));
+}
