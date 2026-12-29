@@ -704,11 +704,11 @@ fn run_plan(args: &WorkTaskPlanArgs) -> CommandOutcome {
             "  state: {}",
             issue.get("state").and_then(Value::as_str).unwrap_or("")
         ));
-        if let Some(labels) = issue.get("labels").and_then(Value::as_array)
-            && !labels.is_empty()
-        {
-            let names: Vec<String> = labels.iter().map(Value::py_str).collect();
-            lines.push(format!("  labels: {}", names.join(", ")));
+        if let Some(labels) = issue.get("labels").and_then(Value::as_array) {
+            if !labels.is_empty() {
+                let names: Vec<String> = labels.iter().map(Value::py_str).collect();
+                lines.push(format!("  labels: {}", names.join(", ")));
+            }
         }
     }
     if !guidance.is_empty() {
@@ -893,11 +893,10 @@ fn extract_issue_acceptance(body: &str) -> Vec<String> {
             in_relevant = is_issue_acceptance_heading(&heading);
             continue;
         }
-        if let Some((is_checkbox, item)) = parse_issue_list_item(line)
-            && (is_checkbox || in_relevant)
-            && !extracted.iter().any(|existing| existing == &item)
-        {
-            extracted.push(item);
+        if let Some((is_checkbox, item)) = parse_issue_list_item(line) {
+            if (is_checkbox || in_relevant) && !extracted.iter().any(|existing| existing == &item) {
+                extracted.push(item);
+            }
         }
     }
     extracted
@@ -917,18 +916,19 @@ fn parse_issue_heading(line: &str) -> Option<String> {
             }
         }
     }
-    if let Some(prefix) = trimmed.strip_suffix(':')
-        && !prefix.is_empty()
-        && prefix.len() <= 80
-        && prefix
-            .chars()
-            .next()
-            .is_some_and(|c| c.is_ascii_alphabetic())
-        && prefix
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, ' ' | '_' | '/' | '-'))
-    {
-        return Some(prefix.to_string());
+    if let Some(prefix) = trimmed.strip_suffix(':') {
+        if !prefix.is_empty()
+            && prefix.len() <= 80
+            && prefix
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphabetic())
+            && prefix
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, ' ' | '_' | '/' | '-'))
+        {
+            return Some(prefix.to_string());
+        }
     }
     None
 }

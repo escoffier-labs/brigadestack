@@ -134,16 +134,17 @@ fn load_repo_policy_with_allow_values(
                 format!("invalid policy JSON in {}: {e}", path.display()),
             )
         })?;
-        if let Some(extra_list) = extra_val.get("allow_values").and_then(Value::as_array)
-            && let Some(dest) = base_obj
+        if let Some(extra_list) = extra_val.get("allow_values").and_then(Value::as_array) {
+            if let Some(dest) = base_obj
                 .get_mut("allow_values")
                 .and_then(Value::as_array_mut)
-        {
-            for item in extra_list {
-                if let Some(s) = item.as_str()
-                    && !dest.iter().any(|v| v.as_str() == Some(s))
-                {
-                    dest.push(Value::String(s.to_string()));
+            {
+                for item in extra_list {
+                    if let Some(s) = item.as_str() {
+                        if !dest.iter().any(|v| v.as_str() == Some(s)) {
+                            dest.push(Value::String(s.to_string()));
+                        }
+                    }
                 }
             }
         }

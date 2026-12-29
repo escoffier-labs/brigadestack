@@ -13,10 +13,10 @@ pub fn resolve_policy_path(arg: Option<&str>) -> PathBuf {
     if let Some(raw) = arg {
         return expand_user(Path::new(raw));
     }
-    if let Ok(env_path) = std::env::var("CONTENT_GUARD_PRIVATE_POLICY")
-        && !env_path.trim().is_empty()
-    {
-        return expand_user(Path::new(&env_path));
+    if let Ok(env_path) = std::env::var("CONTENT_GUARD_PRIVATE_POLICY") {
+        if !env_path.trim().is_empty() {
+            return expand_user(Path::new(&env_path));
+        }
     }
     expand_user(Path::new("~/.config/content-guard/internal.json"))
 }
@@ -88,18 +88,18 @@ pub fn run_allow_add(
     }
     let total_count = existing_arr.len();
 
-    if let Some(note_text) = note
-        && !added.is_empty()
-    {
-        let notes_val = obj
-            .entry(NOTES_KEY.to_string())
-            .or_insert_with(|| Value::Object(Map::new()));
-        if !notes_val.is_object() {
-            *notes_val = Value::Object(Map::new());
-        }
-        if let Some(notes_map) = notes_val.as_object_mut() {
-            for value in &added {
-                notes_map.insert(value.clone(), Value::String(note_text.to_string()));
+    if let Some(note_text) = note {
+        if !added.is_empty() {
+            let notes_val = obj
+                .entry(NOTES_KEY.to_string())
+                .or_insert_with(|| Value::Object(Map::new()));
+            if !notes_val.is_object() {
+                *notes_val = Value::Object(Map::new());
+            }
+            if let Some(notes_map) = notes_val.as_object_mut() {
+                for value in &added {
+                    notes_map.insert(value.clone(), Value::String(note_text.to_string()));
+                }
             }
         }
     }

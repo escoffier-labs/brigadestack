@@ -242,12 +242,14 @@ pub fn run_audit(
     };
 
     for file in files {
-        if let Some(skip) = &skip_canonical
-            && let (Some(parent), Some(name)) = (file.path.parent(), file.path.file_name())
-            && let Ok(canon_parent) = parent.canonicalize()
-            && canon_parent.join(name) == *skip
-        {
-            continue;
+        if let Some(skip) = &skip_canonical {
+            if let (Some(parent), Some(name)) = (file.path.parent(), file.path.file_name()) {
+                if let Ok(canon_parent) = parent.canonicalize() {
+                    if canon_parent.join(name) == *skip {
+                        continue;
+                    }
+                }
+            }
         }
         let Some(text) = read_scan_file(&file)? else {
             continue;

@@ -161,11 +161,11 @@ pub fn load_baseline(path: &Path) -> Result<Baseline, String> {
 }
 
 pub fn save_baseline(baseline: &Baseline, path: &Path) -> Result<(), String> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| format!("cannot create directory {}: {e}", parent.display()))?;
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("cannot create directory {}: {e}", parent.display()))?;
+        }
     }
     let entries_val: Vec<Value> = baseline
         .entries

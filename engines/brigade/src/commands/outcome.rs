@@ -1120,15 +1120,15 @@ fn run_capture(args: &OutcomeCaptureArgs) -> CommandOutcome {
                 json: args.json,
             };
             let res = run_capture_with_attribution(&single, attr_source);
-            if let Some(out) = res.stdout
-                && !out.is_empty()
-            {
-                stdout_parts.push(out);
+            if let Some(out) = res.stdout {
+                if !out.is_empty() {
+                    stdout_parts.push(out);
+                }
             }
-            if let Some(err) = res.stderr
-                && !err.is_empty()
-            {
-                stderr_parts.push(err);
+            if let Some(err) = res.stderr {
+                if !err.is_empty() {
+                    stderr_parts.push(err);
+                }
             }
             if res.exit_code != 0 && exit_code == 0 {
                 exit_code = res.exit_code;
