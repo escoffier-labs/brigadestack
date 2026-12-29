@@ -31,3 +31,13 @@ pub fn entry() {
     svc.lookup("a");
     svc.run("b");
 }
+
+#[test]
+fn entry_smoke() {
+    entry();
+}
+
+#[tokio::test]
+async fn entry_async_smoke() {
+    entry();
+}

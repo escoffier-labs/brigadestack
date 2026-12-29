@@ -3,11 +3,13 @@
 use anyhow::Result;
 use tree_sitter::{Language, Node as TsNode};
 
+use crate::extractors::astro::rewrite_astro_default_imports;
 use crate::extractors::common::{LangSpec, extract_with, node_text, string_literal_text};
 use crate::model::{CallTarget, FileGraph, Import};
+use crate::query::affected::is_test_file;
 
 /// Bump when TypeScript or JavaScript extraction output can change for the same file content.
-pub const EXTRACTOR_FINGERPRINT: &str = "typescript-extractor-v3";
+pub const EXTRACTOR_FINGERPRINT: &str = "typescript-extractor-v4";
 
 /// Ubiquitous globals/methods that would only ever produce noise edges.
 const JS_SKIP: &[&str] = &[
@@ -23,9 +25,15 @@ const JS_SKIP: &[&str] = &[
     "require",
 ];
 
-struct TypeScriptSpec;
+struct TypeScriptSpec {
+    is_test_file: bool,
+}
 
 impl LangSpec for TypeScriptSpec {
+    fn module_scope_calls(&self) -> bool {
+        true
+    }
+
     fn symbol_candidate<'t>(&self, node: TsNode<'t>) -> Option<(&'static str, TsNode<'t>)> {
         match node.kind() {
             "class_declaration" => node.child_by_field_name("name").map(|name| ("class", name)),
@@ -49,6 +57,16 @@ impl LangSpec for TypeScriptSpec {
             }
             _ => None,
         }
+    }
+
+    fn symbol_info(&self, node: TsNode<'_>, source: &[u8]) -> Option<(&'static str, String)> {
+        if self.is_test_file {
+            if let Some(reg) = ts_test_registration(node, source) {
+                return Some(reg);
+            }
+        }
+        self.symbol_candidate(node)
+            .map(|(kind, name_node)| (kind, node_text(name_node, source)))
     }
 
     fn collect_import(&self, node: TsNode<'_>, source: &[u8], out: &mut Vec<Import>) {
@@ -122,6 +140,9 @@ impl LangSpec for TypeScriptSpec {
 
     fn call_target(&self, node: TsNode<'_>, source: &[u8]) -> Option<CallTarget> {
         if node.kind() != "call_expression" {
+            return None;
+        }
+        if self.is_test_file && ts_test_registration(node, source).is_some() {
             return None;
         }
         let func = node.child_by_field_name("function")?;
@@ -218,6 +239,117 @@ fn collect_ts_import_bindings(
     }
 }
 
+fn ts_test_registration(node: TsNode<'_>, source: &[u8]) -> Option<(&'static str, String)> {
+    let (kind, title) = ts_test_registration_shape(node, source)?;
+    if !is_static_test_registration_position(node, source) {
+        return None;
+    }
+    Some((kind, title))
+}
+
+fn ts_test_registration_shape(node: TsNode<'_>, source: &[u8]) -> Option<(&'static str, String)> {
+    if node.kind() != "call_expression" {
+        return None;
+    }
+    let func = node.child_by_field_name("function")?;
+    let kind = match func.kind() {
+        "identifier" => match node_text(func, source).as_str() {
+            "test" | "it" => "test",
+            "describe" => "suite",
+            _ => return None,
+        },
+        "member_expression" => {
+            let obj = func.child_by_field_name("object")?;
+            let prop = func.child_by_field_name("property")?;
+            if obj.kind() != "identifier" {
+                return None;
+            }
+            let obj_name = node_text(obj, source);
+            let prop_name = node_text(prop, source);
+            match (obj_name.as_str(), prop_name.as_str()) {
+                (
+                    "test" | "it",
+                    "only" | "skip" | "concurrent" | "sequential" | "todo" | "fails",
+                ) => "test",
+                ("describe", "only" | "skip" | "concurrent" | "sequential") => "suite",
+                _ => return None,
+            }
+        }
+        _ => return None,
+    };
+
+    let args_node = node.child_by_field_name("arguments")?;
+    let mut cursor = args_node.walk();
+    let args: Vec<TsNode<'_>> = args_node.named_children(&mut cursor).collect();
+    let title = static_ts_string_literal(*args.first()?, source)?;
+    if title.is_empty() {
+        return None;
+    }
+    let has_inline_callback = match args.len() {
+        2 => is_inline_callback(args[1]),
+        3 => args[1].kind() == "object" && is_inline_callback(args[2]),
+        _ => false,
+    };
+    if !has_inline_callback {
+        return None;
+    }
+    Some((kind, title))
+}
+
+fn is_static_test_registration_position(node: TsNode<'_>, source: &[u8]) -> bool {
+    let mut stmt = match node.parent() {
+        Some(parent) if parent.kind() == "await_expression" => parent.parent(),
+        other => other,
+    };
+    let Some(expr_stmt) = stmt.take().filter(|p| p.kind() == "expression_statement") else {
+        return false;
+    };
+    let Some(container) = expr_stmt.parent() else {
+        return false;
+    };
+    if container.kind() == "program" {
+        return true;
+    }
+    if container.kind() != "statement_block" {
+        return false;
+    }
+    let Some(cb) = container.parent().filter(|p| is_inline_callback(*p)) else {
+        return false;
+    };
+    let Some(args) = cb.parent().filter(|p| p.kind() == "arguments") else {
+        return false;
+    };
+    let Some(outer_call) = args.parent().filter(|p| p.kind() == "call_expression") else {
+        return false;
+    };
+    matches!(ts_test_registration(outer_call, source), Some(("suite", _)))
+}
+
+fn is_inline_callback(node: TsNode<'_>) -> bool {
+    matches!(
+        node.kind(),
+        "arrow_function" | "function_expression" | "function"
+    )
+}
+
+fn static_ts_string_literal(node: TsNode<'_>, source: &[u8]) -> Option<String> {
+    match node.kind() {
+        "string" => string_literal_text(node, source),
+        "template_string" => {
+            let mut cursor = node.walk();
+            if node
+                .named_children(&mut cursor)
+                .any(|child| child.kind() == "template_substitution")
+            {
+                return None;
+            }
+            let raw = node_text(node, source);
+            Some(raw.trim_matches('`').to_string())
+        }
+        _ => None,
+    }
+}
+
 pub fn extract_typescript(path: &str, content: &str, content_hash: &str) -> Result<FileGraph> {
     let language = if path.ends_with(".tsx") {
         tree_sitter_typescript::LANGUAGE_TSX.into()
@@ -226,7 +358,10 @@ pub fn extract_typescript(path: &str, content: &str, content_hash: &str) -> Resu
     } else {
         tree_sitter_javascript::LANGUAGE.into()
     };
-    extract_typescript_as(path, content, content_hash, language)
+    let mut graph =
+        extract_typescript_as(path, content, content_hash, language, is_test_file(path))?;
+    rewrite_astro_default_imports(&mut graph.imports);
+    Ok(graph)
 }
 
 pub(crate) fn extract_typescript_as(
@@ -234,8 +369,17 @@ pub(crate) fn extract_typescript_as(
     content: &str,
     content_hash: &str,
     language: Language,
+    is_test: bool,
 ) -> Result<FileGraph> {
-    extract_with(&TypeScriptSpec, path, content, content_hash, language)
+    extract_with(
+        &TypeScriptSpec {
+            is_test_file: is_test,
+        },
+        path,
+        content,
+        content_hash,
+        language,
+    )
 }
 
 #[cfg(test)]
@@ -363,5 +507,78 @@ const helper = () => work();
             .find(|c| c.target_name == "work")
             .expect("work call");
         assert_eq!(call.source_id, helper.id);
+    }
+
+    #[test]
+    fn ts_extracts_static_test_callbacks_and_leaves_dynamic_ones_unclassified() {
+        let g = graph(
+            "tests/math.test.ts",
+            r#"
+import { add, sub } from "../src/math";
+import Card from "../src/Card.astro";
+
+test("adds numbers", () => {
+  add(1, 2);
+});
+
+it(`subtracts`, { timeout: 1000 }, function () {
+  sub(3, 1);
+});
+
+describe("Suite", () => {
+  test.only("nested card", async () => {
+    Card();
+  });
+});
+
+const dynName = "dynamic";
+test(dynName, () => {
+  add(9, 9);
+});
+"#,
+        );
+        let tests: Vec<&str> = g
+            .symbols
+            .iter()
+            .filter(|s| s.kind == "test")
+            .map(|s| s.qualified_name.as_str())
+            .collect();
+        assert_eq!(
+            tests,
+            vec!["adds numbers", "subtracts", "Suite.nested card"]
+        );
+
+        // Dynamic test callback call falls back to <module> rather than guessing a nodeid.
+        let module_sym = g
+            .symbols
+            .iter()
+            .find(|s| s.kind == "module" && s.name == "<module>")
+            .expect("module symbol for dynamic test call");
+        assert!(
+            g.calls
+                .iter()
+                .any(|c| c.source_id == module_sym.id && c.target_name == "add")
+        );
+
+        // Default .astro import from TS targets the component stem.
+        let card_import = g
+            .imports
+            .iter()
+            .find(|i| i.local_name.as_deref() == Some("Card"))
+            .expect("Card import");
+        assert_eq!(card_import.imported_name.as_deref(), Some("Card"));
+    }
+
+    #[test]
+    fn ts_non_test_file_does_not_classify_test_calls_as_test_symbols() {
+        let g = graph(
+            "src/runner.ts",
+            r#"
+test("not a test file", () => {
+  work();
+});
+"#,
+        );
+        assert!(g.symbols.iter().all(|s| s.kind != "test"));
     }
 }

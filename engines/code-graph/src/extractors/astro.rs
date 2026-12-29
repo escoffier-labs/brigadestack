@@ -4,12 +4,14 @@
 use anyhow::Result;
 use tree_sitter_typescript::LANGUAGE_TYPESCRIPT;
 
-use crate::extractors::common::{cap_signature, hex_hash, symbol_id};
+use crate::extractors::common::{
+    MODULE_SYMBOL_KIND, MODULE_SYMBOL_NAME, cap_signature, hex_hash, symbol_id,
+};
 use crate::extractors::typescript::extract_typescript_as;
 use crate::model::{CallKind, FileGraph, Import, PendingCall, Symbol};
 
 /// Bump when Astro extraction output can change for the same file content.
-pub const EXTRACTOR_FINGERPRINT: &str = "astro-extractor-v2";
+pub const EXTRACTOR_FINGERPRINT: &str = "astro-extractor-v3";
 
 pub fn extract_astro(path: &str, content: &str, content_hash: &str) -> Result<FileGraph> {
     let script_source = mask_to_script_source(content);
@@ -18,11 +20,30 @@ pub fn extract_astro(path: &str, content: &str, content_hash: &str) -> Result<Fi
         &script_source,
         content_hash,
         LANGUAGE_TYPESCRIPT.into(),
+        false,
     )?;
     rewrite_astro_default_imports(&mut graph.imports);
     let component_id = ensure_component_symbol(&mut graph, path, content, content_hash);
+    reattribute_module_calls_to_component(&mut graph, &component_id);
     collect_template_component_calls(&mut graph, path, content, &component_id);
     Ok(graph)
+}
+
+fn reattribute_module_calls_to_component(graph: &mut FileGraph, component_id: &str) {
+    let Some(module_id) = graph
+        .symbols
+        .iter()
+        .find(|sym| sym.kind == MODULE_SYMBOL_KIND && sym.name == MODULE_SYMBOL_NAME)
+        .map(|sym| sym.id.clone())
+    else {
+        return;
+    };
+    for call in &mut graph.calls {
+        if call.source_id == module_id {
+            call.source_id = component_id.to_string();
+        }
+    }
+    graph.symbols.retain(|sym| sym.id != module_id);
 }
 
 fn mask_to_script_source(content: &str) -> String {
@@ -109,7 +130,7 @@ fn is_javascript_script_tag(tag_lower: &str) -> bool {
         })
 }
 
-fn rewrite_astro_default_imports(imports: &mut [Import]) {
+pub(crate) fn rewrite_astro_default_imports(imports: &mut [Import]) {
     for import in imports {
         if astro_module_stem(&import.module).is_none() {
             continue;
@@ -351,5 +372,38 @@ import BaseLayout from "../layouts/Layout.astro";
         assert_eq!(g.imports[0].local_name.as_deref(), Some("BaseLayout"));
         assert_eq!(g.imports[0].imported_name.as_deref(), Some("Layout"));
         assert!(g.calls.iter().any(|call| call.target_name == "BaseLayout"));
+    }
+
+    #[test]
+    fn astro_frontmatter_and_script_top_level_calls_attribute_to_component() {
+        let g = graph(
+            "src/pages/Home.astro",
+            r#"---
+import { formatTitle } from "../lib/title";
+const title = formatTitle("home");
+---
+<h1>{title}</h1>
+<script>
+  import { track } from "../lib/track";
+  track("view");
+</script>
+"#,
+        );
+        let home = g
+            .symbols
+            .iter()
+            .find(|symbol| symbol.name == "Home")
+            .expect("Home component symbol");
+        assert!(g.symbols.iter().all(|s| s.name != "<module>"));
+        assert!(
+            g.calls
+                .iter()
+                .any(|c| c.source_id == home.id && c.target_name == "formatTitle")
+        );
+        assert!(
+            g.calls
+                .iter()
+                .any(|c| c.source_id == home.id && c.target_name == "track")
+        );
     }
 }

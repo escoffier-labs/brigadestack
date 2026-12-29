@@ -11,6 +11,13 @@ use crate::model::{CallTarget, FileGraph, Import, ModuleAssignment, PendingCall,
 pub trait LangSpec {
     /// Return `(kind, name_node)` when `node` defines a symbol (class/function/method).
     fn symbol_candidate<'t>(&self, node: TsNode<'t>) -> Option<(&'static str, TsNode<'t>)>;
+    /// Override symbol extraction when a language needs source text (for example
+    /// Rust `#[test]` attributes or JS/TS `test("...", ...)` callback registrations).
+    /// Returns `(kind, symbol_name)`. Default delegates to [`Self::symbol_candidate`].
+    fn symbol_info(&self, node: TsNode<'_>, source: &[u8]) -> Option<(&'static str, String)> {
+        self.symbol_candidate(node)
+            .map(|(kind, name_node)| (kind, node_text(name_node, source)))
+    }
     /// Override the symbol container when a language encodes it outside normal lexical nesting.
     fn symbol_container(&self, _node: TsNode<'_>, _source: &[u8]) -> Option<String> {
         None
@@ -232,8 +239,7 @@ fn visit<L: LangSpec>(
     // A decorator wrapper spans its definition: the symbol starts at the first
     // decorator, and the signature stays on the definition line.
     let definition = spec.decorated_definition(node).unwrap_or(node);
-    if let Some((kind, name_node)) = spec.symbol_candidate(definition) {
-        let name = node_text(name_node, ctx.source);
+    if let Some((kind, name)) = spec.symbol_info(definition, ctx.source) {
         if !name.is_empty() {
             let start_line = node.start_position().row + 1;
             let end_line = node.end_position().row + 1;

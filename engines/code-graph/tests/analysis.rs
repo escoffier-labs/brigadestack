@@ -778,3 +778,222 @@ fn affected_emits_go_exact_nodeid_and_handles_unattributed_helper_and_astro_fall
         "{astro_report:?}"
     );
 }
+
+#[test]
+fn affected_rust_test_attributes_classify_async_nested_called_and_uncalled_helpers() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::create_dir_all(root.join("tests")).unwrap();
+
+    std::fs::write(
+        root.join("src/calc.rs"),
+        "pub fn add(a: i32, b: i32) -> i32 { a + b }\n\
+         pub fn sub(a: i32, b: i32) -> i32 { a - b }\n",
+    )
+    .unwrap();
+
+    // Rust test file with #[tokio::test], nested mod #[test], and a #[test] called by another #[test].
+    std::fs::write(
+        root.join("tests/attr_test.rs"),
+        "use crate::calc::add;\n\n\
+         #[tokio::test]\nasync fn test_async_add() { let _ = add(1, 2); }\n\n\
+         #[test]\nfn test_called() { let _ = add(2, 3); }\n\n\
+         #[test]\nfn test_caller() { test_called(); }\n\n\
+         mod nested {\n\
+             use crate::calc::add;\n\
+             #[test]\n\
+             fn test_inner() { let _ = add(3, 4); }\n\
+         }\n\n\
+         #[test]\nfn test_unrelated() { assert_eq!(1, 1); }\n",
+    )
+    .unwrap();
+
+    // Rust test file where only an uncalled non-test function (e.g. Drop/main/helper) reaches `sub`.
+    std::fs::write(
+        root.join("tests/uncalled_helper_test.rs"),
+        "use crate::calc::sub;\n\n\
+         #[cfg(test)]\nfn uncalled_helper() -> i32 { sub(5, 2) }\n\n\
+         #[test]\nfn test_other() { assert_eq!(1, 1); }\n",
+    )
+    .unwrap();
+
+    let conn = open_db(&root.join("graph.db")).unwrap();
+    init_schema(&conn).unwrap();
+    sync_repo(&conn, root).unwrap();
+
+    let add_report = affected(&conn, &["src/calc.rs".to_string()], 3).unwrap();
+    let add_nodeids: Vec<&str> = add_report
+        .static_edges
+        .iter()
+        .map(|e| e.nodeid.as_str())
+        .collect();
+    assert_eq!(
+        add_nodeids,
+        vec![
+            "tests/attr_test.rs::nested::test_inner",
+            "tests/attr_test.rs::test_async_add",
+            "tests/attr_test.rs::test_called",
+            "tests/attr_test.rs::test_caller",
+        ],
+        "attr_test.rs should emit exact nodeids including tokio::test, nested mod, and called #[test]: {add_report:?}"
+    );
+    // uncalled_helper_test.rs must NOT emit `uncalled_helper` as a fake test nodeid; it must fail closed.
+    assert_eq!(
+        add_report.file_level_fallbacks,
+        vec!["tests/uncalled_helper_test.rs".to_string()],
+        "{add_report:?}"
+    );
+    assert!(
+        add_report
+            .gaps
+            .iter()
+            .any(|g| g == "exact_nodeids_fallback:no_test_symbols:tests/uncalled_helper_test.rs"),
+        "{add_report:?}"
+    );
+}
+
+#[test]
+fn affected_ts_js_emits_static_test_callback_edges_and_fails_closed_for_dynamic_cases() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::create_dir_all(root.join("tests")).unwrap();
+
+    std::fs::write(
+        root.join("src/math.ts"),
+        "export function add(a: number, b: number): number { return a + b; }\n\
+         export function mul(a: number, b: number): number { return a * b; }\n",
+    )
+    .unwrap();
+
+    // Statically resolvable TS test file (top-level test + nested describe/it + local helper).
+    std::fs::write(
+        root.join("tests/math.test.ts"),
+        "import { add } from '../src/math';\n\n\
+         function helper() { return add(1, 2); }\n\n\
+         test('direct add', () => { add(1, 2); });\n\n\
+         describe('Suite', () => {\n\
+           it('via helper', () => { helper(); });\n\
+           it('unrelated', () => { const x = 1; });\n\
+         });\n",
+    )
+    .unwrap();
+
+    // Dynamic TS test file (dynamic title + beforeEach) must fail closed.
+    std::fs::write(
+        root.join("tests/dynamic.test.ts"),
+        "import { mul } from '../src/math';\n\n\
+         const label = 'case';\n\
+         test(label, () => { mul(2, 3); });\n",
+    )
+    .unwrap();
+
+    // Suite hook (beforeEach) in TS must fail closed.
+    std::fs::write(
+        root.join("tests/hook.spec.js"),
+        "import { mul } from '../src/math';\n\n\
+         describe('Hooks', () => {\n\
+           beforeEach(() => { mul(2, 3); });\n\
+           test('runs', () => {});\n\
+         });\n",
+    )
+    .unwrap();
+
+    let conn = open_db(&root.join("graph.db")).unwrap();
+    init_schema(&conn).unwrap();
+    sync_repo(&conn, root).unwrap();
+
+    let report = affected(&conn, &["src/math.ts".to_string()], 3).unwrap();
+    let nodeids: Vec<&str> = report
+        .static_edges
+        .iter()
+        .map(|e| e.nodeid.as_str())
+        .collect();
+    assert_eq!(
+        nodeids,
+        vec![
+            "tests/math.test.ts::direct add",
+            "tests/math.test.ts::Suite.via helper",
+        ],
+        "static TS tests should emit exact nodeids without unrelated siblings: {report:?}"
+    );
+    assert_eq!(
+        report.file_level_fallbacks,
+        vec![
+            "tests/dynamic.test.ts".to_string(),
+            "tests/hook.spec.js".to_string(),
+        ],
+        "{report:?}"
+    );
+    assert!(
+        report
+            .gaps
+            .iter()
+            .any(|g| g == "exact_nodeids_unsupported:typescript:tests/dynamic.test.ts"),
+        "{report:?}"
+    );
+    assert!(
+        report
+            .gaps
+            .iter()
+            .any(|g| g == "exact_nodeids_unsupported:typescript:tests/hook.spec.js"),
+        "{report:?}"
+    );
+}
+
+#[test]
+fn affected_traces_ts_test_through_astro_component_frontmatter_calls() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::create_dir_all(root.join("src/lib")).unwrap();
+    std::fs::create_dir_all(root.join("src/components")).unwrap();
+    std::fs::create_dir_all(root.join("tests")).unwrap();
+
+    std::fs::write(
+        root.join("src/lib/title.ts"),
+        "export function formatTitle(raw: string): string { return raw.toUpperCase(); }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("src/components/Card.astro"),
+        "---\n\
+         import { formatTitle } from '../lib/title';\n\
+         const heading = formatTitle('card');\n\
+         ---\n\
+         <h1>{heading}</h1>\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("tests/card.test.ts"),
+        "import Card from '../src/components/Card.astro';\n\n\
+         test('renders card', () => {\n\
+           Card();\n\
+         });\n\n\
+         test('unrelated', () => {\n\
+           const n = 1;\n\
+         });\n",
+    )
+    .unwrap();
+
+    let conn = open_db(&root.join("graph.db")).unwrap();
+    init_schema(&conn).unwrap();
+    sync_repo(&conn, root).unwrap();
+
+    let report = affected(&conn, &["src/lib/title.ts".to_string()], 3).unwrap();
+    assert!(
+        report
+            .impacted_files
+            .iter()
+            .any(|f| f.file_path == "src/components/Card.astro"),
+        "Card.astro should be impacted through frontmatter call: {report:?}"
+    );
+    let nodeids: Vec<&str> = report
+        .static_edges
+        .iter()
+        .map(|e| e.nodeid.as_str())
+        .collect();
+    assert_eq!(nodeids, vec!["tests/card.test.ts::renders card"]);
+    assert!(report.file_level_fallbacks.is_empty(), "{report:?}");
+    assert!(report.gaps.is_empty(), "{report:?}");
+}

@@ -40,6 +40,7 @@ const LANGUAGES: &[(Lang, &[&str])] = &[
         Lang::TypeScript,
         &[
             "fingerprint/typescript/service.ts",
+            "fingerprint/typescript/service.test.ts",
             "fingerprint/typescript/view.jsx",
         ],
     ),

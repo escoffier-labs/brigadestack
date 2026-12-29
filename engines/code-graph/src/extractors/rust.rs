@@ -7,7 +7,7 @@ use crate::extractors::common::{LangSpec, extract_with, node_text};
 use crate::model::{CallTarget, FileGraph, Import};
 
 /// Bump when Rust extraction output can change for the same file content.
-pub const EXTRACTOR_FINGERPRINT: &str = "rust-extractor-v3";
+pub const EXTRACTOR_FINGERPRINT: &str = "rust-extractor-v4";
 
 /// Common enum constructors that parse as calls but rarely resolve to a project symbol.
 const RUST_SKIP: &[&str] = &["Some", "Ok", "Err", "None", "Box"];
@@ -27,6 +27,17 @@ impl LangSpec for RustSpec {
             _ => return None,
         };
         node.child_by_field_name("name").map(|name| (kind, name))
+    }
+
+    fn symbol_info(&self, node: TsNode<'_>, source: &[u8]) -> Option<(&'static str, String)> {
+        let (mut kind, name_node) = self.symbol_candidate(node)?;
+        if node.kind() == "function_item"
+            && rust_impl_ancestor(node).is_none()
+            && has_rust_test_attribute(node, source)
+        {
+            kind = "test";
+        }
+        Some((kind, node_text(name_node, source)))
     }
 
     fn symbol_container(&self, node: TsNode<'_>, source: &[u8]) -> Option<String> {
@@ -150,6 +161,104 @@ fn rust_impl_ancestor(node: TsNode<'_>) -> Option<TsNode<'_>> {
         current = parent.parent();
     }
     None
+}
+
+fn has_rust_test_attribute(node: TsNode<'_>, source: &[u8]) -> bool {
+    let mut prev = node.prev_named_sibling();
+    while let Some(sib) = prev {
+        match sib.kind() {
+            "attribute_item" => {
+                if is_rust_test_attribute_item(sib, source) {
+                    return true;
+                }
+            }
+            "line_comment" | "block_comment" => {}
+            _ => break,
+        }
+        prev = sib.prev_named_sibling();
+    }
+    false
+}
+
+fn is_rust_test_attribute_item(attr_item: TsNode<'_>, source: &[u8]) -> bool {
+    let mut cursor = attr_item.walk();
+    let Some(attr) = attr_item
+        .named_children(&mut cursor)
+        .find(|child| child.kind() == "attribute")
+    else {
+        return false;
+    };
+    let mut attr_cursor = attr.walk();
+    let mut named = attr.named_children(&mut attr_cursor);
+    let Some(path_node) = named.next() else {
+        return false;
+    };
+    let path = strip_ascii_whitespace(&node_text(path_node, source));
+    if is_rust_test_attr_path(&path) {
+        return true;
+    }
+    if path == "cfg_attr" {
+        if let Some(args_node) = attr
+            .child_by_field_name("arguments")
+            .or_else(|| named.find(|child| child.kind() == "token_tree"))
+        {
+            return cfg_attr_has_test(&node_text(args_node, source));
+        }
+    }
+    false
+}
+
+fn is_rust_test_attr_path(path: &str) -> bool {
+    path == "test" || path.ends_with("::test")
+}
+
+fn strip_ascii_whitespace(text: &str) -> String {
+    text.chars().filter(|c| !c.is_ascii_whitespace()).collect()
+}
+
+fn cfg_attr_has_test(token_tree: &str) -> bool {
+    let inner = token_tree
+        .trim()
+        .strip_prefix('(')
+        .and_then(|s| s.strip_suffix(')'))
+        .unwrap_or("");
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut part_index = 0usize;
+    let mut start = 0usize;
+    for (idx, ch) in inner.char_indices() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_string = true,
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                if part_index > 0 && cfg_attr_entry_is_test(&inner[start..idx]) {
+                    return true;
+                }
+                part_index += 1;
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    part_index > 0 && cfg_attr_entry_is_test(&inner[start..])
+}
+
+fn cfg_attr_entry_is_test(entry: &str) -> bool {
+    let trimmed = entry.trim();
+    let head = trimmed.split('(').next().unwrap_or("").trim();
+    is_rust_test_attr_path(&strip_ascii_whitespace(head))
 }
 
 fn normalize_rust_type(text: &str) -> String {
@@ -289,5 +398,55 @@ fn run() {
             .expect("impl method");
         assert_eq!(method.container.as_deref(), Some("Runner"));
         assert_eq!(method.qualified_name, "Runner.new");
+    }
+
+    #[test]
+    fn rust_classifies_test_attributes_and_ignores_non_test_attrs() {
+        let g = extract_rust(
+            "tests/attrs.rs",
+            r#"
+#[test]
+fn plain_test() {}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn tokio_test() {}
+
+#[ignore]
+/// Doc comment between attribute and fn.
+#[core::prelude::v1::test]
+fn core_test() {}
+
+#[cfg_attr(feature = "extra", test)]
+fn conditional_test() {}
+
+#[cfg(test)]
+fn cfg_helper() {}
+
+#[allow(dead_code)]
+fn plain_helper() {}
+
+struct S;
+impl S {
+    fn method(&self) {}
+}
+"#,
+            "hash",
+        )
+        .unwrap();
+
+        let kind_of = |name: &str| {
+            g.symbols
+                .iter()
+                .find(|s| s.name == name)
+                .map(|s| s.kind.as_str())
+                .unwrap_or_else(|| panic!("missing symbol {name}"))
+        };
+        assert_eq!(kind_of("plain_test"), "test");
+        assert_eq!(kind_of("tokio_test"), "test");
+        assert_eq!(kind_of("core_test"), "test");
+        assert_eq!(kind_of("conditional_test"), "test");
+        assert_eq!(kind_of("cfg_helper"), "function");
+        assert_eq!(kind_of("plain_helper"), "function");
+        assert_eq!(kind_of("method"), "function");
     }
 }
