@@ -348,15 +348,22 @@ fn load_registry(target: &Path) -> Result<JsonValue, String> {
         return Ok(json!({
             "schema": REGISTRY_SCHEMA,
             "stale_ready_hours": DEFAULT_STALE_READY_HOURS,
-            "tasks": [],
+            "entries": [],
         }));
     }
     let raw = std::fs::read_to_string(&path)
         .map_err(|err| format!("failed to read {}: {err}", path.display()))?;
-    let val: JsonValue =
+    let mut val: JsonValue =
         serde_json::from_str(&raw).map_err(|err| format!("invalid cloud registry JSON: {err}"))?;
-    if !val.is_object() {
+    let Some(obj) = val.as_object_mut() else {
         return Err("cloud registry must be a JSON object".into());
+    };
+    if !obj.get("entries").is_some_and(JsonValue::is_array) {
+        let fallback = obj
+            .remove("tasks")
+            .and_then(|v| v.as_array().cloned())
+            .unwrap_or_default();
+        obj.insert("entries".into(), JsonValue::Array(fallback));
     }
     Ok(val)
 }
@@ -419,7 +426,7 @@ fn cmd_cloud_status(args: &CloudStatusArgs) -> CommandOutcome {
         }
     }
     let tasks = reg
-        .get("tasks")
+        .get("entries")
         .and_then(JsonValue::as_array)
         .cloned()
         .unwrap_or_default();
@@ -506,7 +513,7 @@ fn cmd_cloud_register(args: &CloudRegisterArgs) -> CommandOutcome {
         "observed_status": args.observed_status.as_deref().unwrap_or("pending"),
         "registered_at": now,
     });
-    if let Some(tasks) = reg.get_mut("tasks").and_then(JsonValue::as_array_mut) {
+    if let Some(tasks) = reg.get_mut("entries").and_then(JsonValue::as_array_mut) {
         tasks.push(entry.clone());
     }
     let path = match save_registry(&target, &reg) {
@@ -570,7 +577,7 @@ fn cmd_cloud_adopt(args: &CloudAdoptArgs) -> CommandOutcome {
         "adopted": true,
         "registered_at": now,
     });
-    if let Some(tasks) = reg.get_mut("tasks").and_then(JsonValue::as_array_mut) {
+    if let Some(tasks) = reg.get_mut("entries").and_then(JsonValue::as_array_mut) {
         tasks.push(entry.clone());
     }
     let path = match save_registry(&target, &reg) {
@@ -598,7 +605,7 @@ fn cmd_cloud_sweep(args: &CloudSimpleArgs) -> CommandOutcome {
         Err(err) => return CommandOutcome::err(2, format!("error: {err}")),
     };
     let tasks = reg
-        .get("tasks")
+        .get("entries")
         .and_then(JsonValue::as_array)
         .cloned()
         .unwrap_or_default();
@@ -638,7 +645,7 @@ fn cmd_cloud_compact(args: &CloudCompactArgs) -> CommandOutcome {
         Err(err) => return CommandOutcome::err(2, format!("error: {err}")),
     };
     let tasks = reg
-        .get("tasks")
+        .get("entries")
         .and_then(JsonValue::as_array)
         .cloned()
         .unwrap_or_default();
@@ -657,7 +664,7 @@ fn cmd_cloud_compact(args: &CloudCompactArgs) -> CommandOutcome {
     active.extend(kept_terminal);
     let after = active.len();
     if let Some(obj) = reg.as_object_mut() {
-        obj.insert("tasks".into(), JsonValue::Array(active));
+        obj.insert("entries".into(), JsonValue::Array(active));
     }
     let path = match save_registry(&target, &reg) {
         Ok(p) => p,
