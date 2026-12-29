@@ -510,6 +510,26 @@ fn cmd_plan(args: &RunbookPlanArgs) -> CommandOutcome {
     }
 }
 
+fn sort_json_keys(value: &JsonValue) -> JsonValue {
+    match value {
+        JsonValue::Object(map) => {
+            let mut sorted = serde_json::Map::new();
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            for key in keys {
+                sorted.insert(key.clone(), sort_json_keys(&map[key]));
+            }
+            JsonValue::Object(sorted)
+        }
+        JsonValue::Array(items) => JsonValue::Array(items.iter().map(sort_json_keys).collect()),
+        other => other.clone(),
+    }
+}
+
+fn canonical_json(value: &JsonValue) -> String {
+    serde_json::to_string(&sort_json_keys(value)).unwrap_or_default()
+}
+
 fn file_sha256(path: &Path) -> Result<String, String> {
     let bytes =
         std::fs::read(path).map_err(|err| format!("failed to read {}: {err}", path.display()))?;
@@ -681,8 +701,24 @@ fn execute_plan(
     if !pins_ok && !allow_pin_mismatch {
         return CommandOutcome::err(
             1,
-            "error: runbook pin mismatch; refresh with `brigade runbook pin` or pass --allow-pin-mismatch",
+            "error: runbook pin mismatch; inspect the binary and re-pin with `brigade runbook pin`",
         );
+    }
+    if !dry_run {
+        if let Ok(raw) = std::fs::read_to_string(runbook_path) {
+            if let Ok(val) = serde_json::from_str::<JsonValue>(&raw) {
+                let is_consequential = val
+                    .get("consequential")
+                    .and_then(JsonValue::as_bool)
+                    .unwrap_or(false);
+                let has_contract = val
+                    .get("verification_contract")
+                    .is_some_and(|v| !v.is_null());
+                if is_consequential || has_contract {
+                    return CommandOutcome::not_ported("runbook run (verification_contract)");
+                }
+            }
+        }
     }
     if dry_run {
         let mut dry = plan.clone();
@@ -822,7 +858,7 @@ fn execute_plan(
             obj.insert("pin_checks".into(), JsonValue::Array(pin_checks));
         }
     }
-    let receipt_sha256 = sha256_hex(json_pretty(&receipt).as_bytes());
+    let receipt_sha256 = sha256_hex(canonical_json(&receipt).as_bytes());
     if let Some(obj) = receipt.as_object_mut() {
         obj.insert(
             "digests".into(),
@@ -1024,7 +1060,7 @@ fn cmd_resume(args: &RunbookResumeArgs) -> CommandOutcome {
         .and_then(JsonValue::as_str)
         .unwrap_or("");
     let suggested = format!(
-        "brigade runbook run {runbook_path} --target {} --resume {run_id} --approved",
+        "brigade runbook run {runbook_path} --target {} --resume {run_id}",
         target.display()
     );
     let payload = json!({
@@ -1065,9 +1101,45 @@ fn cmd_closeout(args: &RunbookCloseoutArgs) -> CommandOutcome {
         .and_then(JsonValue::as_str)
         .unwrap_or("")
         .to_string();
-    let closeout_path = runs_root(&target)
-        .join(&resolved_run_id)
-        .join("closeout.json");
+    if resolved_run_id.is_empty()
+        || resolved_run_id.contains('/')
+        || resolved_run_id.contains('\\')
+        || resolved_run_id.contains('\0')
+        || resolved_run_id == "."
+        || resolved_run_id == ".."
+    {
+        return CommandOutcome::err(
+            2,
+            format!("error: invalid run_id in receipt: {resolved_run_id}"),
+        );
+    }
+    let root = runs_root(&target);
+    let run_dir = root.join(&resolved_run_id);
+    if std::fs::symlink_metadata(&run_dir)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false)
+    {
+        return CommandOutcome::err(
+            2,
+            format!(
+                "error: refusing to write closeout through symlink: {}",
+                run_dir.display()
+            ),
+        );
+    }
+    let closeout_path = run_dir.join("closeout.json");
+    if std::fs::symlink_metadata(&closeout_path)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false)
+    {
+        return CommandOutcome::err(
+            2,
+            format!(
+                "error: refusing to write closeout through symlink: {}",
+                closeout_path.display()
+            ),
+        );
+    }
     let mut payload = json!({
         "run_id": resolved_run_id,
         "runbook_id": receipt.get("runbook_id").cloned().unwrap_or(JsonValue::Null),
