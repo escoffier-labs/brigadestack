@@ -31,6 +31,11 @@ use crate::cas::{
     CAS_PLUGIN_PROTOCOL_VERSION, CasKey, CasKeyInput, CasOutcome, CasPutRequest, CasResult,
     CasStore, HermeticProof, LogDigest, cas_key, test_file_for_nodeid,
 };
+use crate::changed_lines::{
+    ChangedLinesPolicy, ChangedLinesReport, ChangedLinesStatus, CoveredUnion, DiffProvenance,
+    ParsedDiff, PolicyProvenance, changed_line_coverage, parse_policy, parse_unified_diff,
+    validate_threshold,
+};
 use crate::evaluate::{Verdict, VerdictKind, evaluate};
 use crate::hermetic::{
     BaseSourceKind, ControlFileRecord, ControlSource, CustodyClass, EnvSpec, MaterializeOptions,
@@ -172,6 +177,41 @@ pub fn build_gate_plan(plan: Plan, commands: Vec<CommandSpec>) -> GatePlan {
     }
 }
 
+/// Configuration for computing and optionally enforcing Phase 3B
+/// changed-line coverage during [`execute_gate`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GateChangedLinesConfig {
+    /// Path to a unified diff file (`git diff --unified=0 <base> <head>`,
+    /// default `a/` and `b/` prefixes). Used when `diff_bytes` is `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff_path: Option<PathBuf>,
+    /// Optional pre-loaded raw diff bytes (for example when read from
+    /// stdin via `--changed-lines-diff -`). Takes precedence over
+    /// `diff_path` when set.
+    #[serde(skip)]
+    pub diff_bytes: Option<Vec<u8>>,
+    /// Optional waiver/threshold policy JSON path
+    /// (`brigade.verify-changed-lines-policy.v1`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_path: Option<PathBuf>,
+    /// Optional threshold override in basis points (0..=10000).
+    /// Precedence: this override, then policy `threshold_bps`, then 8000.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub threshold_bps: Option<u32>,
+    /// Optional base revision label recorded in `changed_lines.diff.base`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base: Option<String>,
+    /// Optional head revision label recorded in `changed_lines.diff.head`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head: Option<String>,
+    /// When true, `ChangedLinesStatus::BelowThreshold` fails the gate
+    /// verdict (`VerdictKind::Fail`) and sets `changed_lines.mode` to
+    /// `"gate"`. When false (default), the report is attached in `"shadow"`
+    /// mode without altering the gate verdict.
+    #[serde(default)]
+    pub enforce: bool,
+}
+
 /// Execution configuration for [`execute_gate`].
 #[derive(Debug, Clone)]
 pub struct GateOptions {
@@ -227,6 +267,10 @@ pub struct GateOptions {
     /// Explicit plugin/runner version required when serving or writing CAS
     /// entries. When `None`, serving requires `CAS_PLUGIN_PROTOCOL_VERSION`.
     pub cas_plugin_version: Option<String>,
+    /// Optional Phase 3B changed-line coverage configuration. When `None`
+    /// (default), changed-line coverage is not computed and
+    /// `GateReport.changed_lines` is omitted.
+    pub changed_lines: Option<GateChangedLinesConfig>,
 }
 
 impl GateOptions {
@@ -248,6 +292,7 @@ impl GateOptions {
             cas_write: false,
             cas_custody_db: None,
             cas_plugin_version: None,
+            changed_lines: None,
         }
     }
 }
@@ -536,6 +581,8 @@ pub struct GateReport {
     pub hermetic: Option<GateHermeticSummary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cas: Option<GateCasSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub changed_lines: Option<ChangedLinesReport>,
 }
 
 /// Parse a gate plan document or an existing `brigade-verify plan` JSON
@@ -2090,7 +2137,80 @@ fn validate_gate_options(options: &GateOptions) -> Result<()> {
             );
         }
     }
+    if let Some(cfg) = &options.changed_lines {
+        if cfg.diff_bytes.is_none() && cfg.diff_path.is_none() {
+            bail!("changed-line coverage requires diff_path or diff_bytes");
+        }
+        if let Some(threshold) = cfg.threshold_bps {
+            validate_threshold(threshold).context("changed-lines threshold_bps")?;
+        }
+    }
     Ok(())
+}
+
+struct PreparedChangedLines {
+    diff: ParsedDiff,
+    diff_provenance: DiffProvenance,
+    policy: Option<(ChangedLinesPolicy, PolicyProvenance)>,
+    threshold_bps: Option<u32>,
+    enforce: bool,
+}
+
+fn prepare_changed_lines(
+    config: Option<&GateChangedLinesConfig>,
+) -> Result<Option<PreparedChangedLines>> {
+    let Some(cfg) = config else {
+        return Ok(None);
+    };
+    if let Some(threshold) = cfg.threshold_bps {
+        validate_threshold(threshold).context("changed-lines threshold_bps")?;
+    }
+    let (diff_bytes, diff_source) = match (&cfg.diff_bytes, &cfg.diff_path) {
+        (Some(bytes), _) => (bytes.clone(), "<stdin>".to_string()),
+        (None, Some(path)) => {
+            let bytes = fs::read(path)
+                .with_context(|| format!("reading changed-lines diff {}", path.display()))?;
+            (bytes, path.display().to_string())
+        }
+        (None, None) => {
+            bail!("changed-line coverage requires diff_path or diff_bytes");
+        }
+    };
+    let diff = parse_unified_diff(&String::from_utf8_lossy(&diff_bytes))
+        .with_context(|| format!("parsing changed-lines diff {diff_source}"))?;
+    let diff_provenance = DiffProvenance {
+        sha256: sha256_hex(&diff_bytes),
+        base: cfg.base.clone(),
+        head: cfg.head.clone(),
+    };
+    let policy = match &cfg.policy_path {
+        Some(path) => {
+            let bytes = fs::read(path)
+                .with_context(|| format!("reading changed-lines policy {}", path.display()))?;
+            let text = std::str::from_utf8(&bytes).with_context(|| {
+                format!(
+                    "{}: changed-lines policy is not valid UTF-8",
+                    path.display()
+                )
+            })?;
+            let parsed = parse_policy(text, &path.display().to_string())?;
+            let provenance = PolicyProvenance {
+                path: path.display().to_string(),
+                sha256: sha256_hex(&bytes),
+                authority: "caller_supplied".to_string(),
+                waivers: parsed.waivers.len(),
+            };
+            Some((parsed, provenance))
+        }
+        None => None,
+    };
+    Ok(Some(PreparedChangedLines {
+        diff,
+        diff_provenance,
+        policy,
+        threshold_bps: cfg.threshold_bps,
+        enforce: cfg.enforce,
+    }))
 }
 
 fn command_matches_policy_prefix(
@@ -2421,6 +2541,7 @@ pub fn execute_gate(plan: &GatePlan, options: &GateOptions) -> Result<GateReport
             );
         }
     }
+    let prepared_changed_lines = prepare_changed_lines(options.changed_lines.as_ref())?;
     let root = fs::canonicalize(&options.root)
         .with_context(|| format!("resolving repository root {}", options.root.display()))?;
     if !root.is_dir() {
@@ -2603,6 +2724,7 @@ pub fn execute_gate(plan: &GatePlan, options: &GateOptions) -> Result<GateReport
             cas_keys: Vec::new(),
             hermetic: hermetic_summary,
             cas: cas_summary,
+            changed_lines: None,
         });
     }
 
@@ -2641,6 +2763,7 @@ pub fn execute_gate(plan: &GatePlan, options: &GateOptions) -> Result<GateReport
     let ids = effective_command_ids(&plan.commands)?;
     let mut reports = Vec::with_capacity(plan.commands.len());
     let mut batch = Batch::default();
+    let mut coverage = CoveredUnion::new();
     let mut served_any_command = false;
     let mut served_nodeids: BTreeSet<String> = BTreeSet::new();
     let mut executed_nodeids: BTreeSet<String> = BTreeSet::new();
@@ -2668,6 +2791,7 @@ pub fn execute_gate(plan: &GatePlan, options: &GateOptions) -> Result<GateReport
                 signals.reraise_ref(signum);
             }
             if let Some(served) = serve_result? {
+                coverage.add_batch(&served.batch);
                 batch.events.extend(served.batch.events);
                 batch.metas.extend(served.batch.metas);
                 served_any_command = true;
@@ -2714,6 +2838,7 @@ pub fn execute_gate(plan: &GatePlan, options: &GateOptions) -> Result<GateReport
             }
         }
         if let Some(parsed) = outcome.batch {
+            coverage.add_batch(&parsed);
             executed_nodeids.extend(parsed.aggregate().into_keys());
             batch.events.extend(parsed.events);
             batch.metas.extend(parsed.metas);
@@ -2741,6 +2866,27 @@ pub fn execute_gate(plan: &GatePlan, options: &GateOptions) -> Result<GateReport
         Some(evaluate(&plan.plan, &batch))
     } else {
         None
+    };
+
+    let changed_lines_enforce = prepared_changed_lines
+        .as_ref()
+        .is_some_and(|prepared| prepared.enforce);
+    let changed_lines_report = match prepared_changed_lines {
+        Some(prepared) => {
+            let mut cl = changed_line_coverage(
+                &prepared.diff,
+                &coverage,
+                prepared.policy.as_ref().map(|(p, _)| p),
+                prepared.threshold_bps,
+            )?;
+            if prepared.enforce {
+                cl.mode = GATE_MODE.to_string();
+            }
+            cl.diff = Some(prepared.diff_provenance);
+            cl.policy = prepared.policy.map(|(_, prov)| prov);
+            Some(cl)
+        }
+        None => None,
     };
 
     let mut reasons = BTreeSet::new();
@@ -2779,10 +2925,23 @@ pub fn execute_gate(plan: &GatePlan, options: &GateOptions) -> Result<GateReport
     if let Some(verdict) = &event_verdict {
         reasons.extend(verdict.reasons.iter().cloned());
     }
+    let changed_lines_failed = changed_lines_enforce
+        && changed_lines_report
+            .as_ref()
+            .is_some_and(|cl| cl.status == ChangedLinesStatus::BelowThreshold);
+    if changed_lines_failed {
+        if let Some(cl) = &changed_lines_report {
+            let rate = cl.gated.rate_bps.unwrap_or(0);
+            reasons.insert(format!(
+                "changed_lines_below_threshold:rate_bps={rate}:threshold_bps={}",
+                cl.threshold_bps
+            ));
+        }
+    }
     let event_failed = event_verdict
         .as_ref()
         .is_some_and(|v| v.verdict == VerdictKind::Fail);
-    let verdict = if process_failure || event_failed {
+    let verdict = if process_failure || event_failed || changed_lines_failed {
         VerdictKind::Fail
     } else if reports.is_empty() || evidence_problem {
         VerdictKind::Indeterminate
@@ -2857,6 +3016,7 @@ pub fn execute_gate(plan: &GatePlan, options: &GateOptions) -> Result<GateReport
         cas_keys,
         hermetic: hermetic_summary,
         cas: cas_summary,
+        changed_lines: changed_lines_report,
     })
 }
 

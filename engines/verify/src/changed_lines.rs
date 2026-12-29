@@ -56,7 +56,7 @@ pub const EXECUTABLE_RULE: &str =
 const PUNCTUATION_ONLY: &str = "{}()[],;:";
 
 /// How a changed file relates to the base side.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FileChange {
     Added,
@@ -606,7 +606,7 @@ pub struct CoveredUnion {
 }
 
 /// Counts describing the coverage evidence behind a report.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CoverageInputs {
     pub event_streams: usize,
     pub covered_ranges: usize,
@@ -675,7 +675,7 @@ fn range_contains(ranges: &[(u64, u64)], line: u64) -> bool {
 }
 
 /// Whether a waiver names one exact file or a directory prefix.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WaiverKind {
     Path,
@@ -683,7 +683,7 @@ pub enum WaiverKind {
 }
 
 /// One validated per-path waiver.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Waiver {
     pub kind: WaiverKind,
     pub pattern: String,
@@ -800,7 +800,7 @@ impl ChangedLinesPolicy {
 }
 
 /// Language of a measured file, chosen by extension.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Language {
     Python,
@@ -837,8 +837,8 @@ pub fn is_executable(lang: Language, text: &str) -> bool {
     !t.chars().all(|c| PUNCTUATION_ONLY.contains(c))
 }
 
-/// Threshold evaluation, reported as data and never enforced here.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+/// Threshold evaluation, reported as data and optionally enforced by `gate run`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ChangedLinesStatus {
     /// Gated executable changed lines meet the threshold.
@@ -863,7 +863,7 @@ impl ChangedLinesStatus {
 }
 
 /// Where the effective threshold came from.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ThresholdSource {
     Default,
@@ -871,36 +871,39 @@ pub enum ThresholdSource {
     Cli,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CoverageTotals {
     pub files: usize,
     pub executable_lines: u64,
     pub covered_lines: u64,
     pub uncovered_lines: u64,
     /// Floor of covered * 10000 / executable; null when nothing counts.
+    #[serde(default)]
     pub rate_bps: Option<u32>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileCoverage {
     pub path: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub old_path: Option<String>,
     pub change: FileChange,
     pub language: Language,
     pub changed_lines: u64,
     pub executable_lines: u64,
     pub covered_lines: u64,
+    #[serde(default)]
     pub rate_bps: Option<u32>,
     /// Whether any covered range exists for this path at all.
     pub coverage_observed: bool,
     pub uncovered_lines: Vec<u64>,
     pub non_executable_lines: Vec<u64>,
     /// Waiver that exempts this file from the gated totals only.
+    #[serde(default)]
     pub waiver: Option<Waiver>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UnmeasuredFile {
     pub path: String,
     pub change: FileChange,
@@ -911,31 +914,33 @@ pub struct UnmeasuredFile {
 /// base-pinned on its own: `authority` is `caller_supplied`, and a caller
 /// that reads it from a Phase 2A snapshot `control/` directory can match
 /// `sha256` against that manifest's control file record.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PolicyProvenance {
     pub path: String,
     pub sha256: String,
-    pub authority: &'static str,
+    pub authority: String,
     pub waivers: usize,
 }
 
 /// Provenance of the diff input.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiffProvenance {
     pub sha256: String,
+    #[serde(default)]
     pub base: Option<String>,
+    #[serde(default)]
     pub head: Option<String>,
 }
 
 /// Deterministic changed-line coverage report.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChangedLinesReport {
-    pub schema: &'static str,
-    pub mode: &'static str,
+    pub schema: String,
+    pub mode: String,
     pub status: ChangedLinesStatus,
     pub threshold_bps: u32,
     pub threshold_source: ThresholdSource,
-    pub executable_rule: &'static str,
+    pub executable_rule: String,
     /// Totals excluding waived files; the threshold applies to these.
     pub gated: CoverageTotals,
     /// Totals over every measured file, waived or not.
@@ -946,7 +951,9 @@ pub struct ChangedLinesReport {
     pub deleted_files: Vec<String>,
     pub unused_waivers: Vec<String>,
     pub coverage: CoverageInputs,
+    #[serde(default)]
     pub diff: Option<DiffProvenance>,
+    #[serde(default)]
     pub policy: Option<PolicyProvenance>,
 }
 
@@ -1058,12 +1065,12 @@ pub fn changed_line_coverage(
         })
         .unwrap_or_default();
     Ok(ChangedLinesReport {
-        schema: CHANGED_LINES_SCHEMA,
-        mode: "shadow",
+        schema: CHANGED_LINES_SCHEMA.to_string(),
+        mode: "shadow".to_string(),
         status,
         threshold_bps,
         threshold_source,
-        executable_rule: EXECUTABLE_RULE,
+        executable_rule: EXECUTABLE_RULE.to_string(),
         gated,
         all_measured,
         files,
@@ -1534,5 +1541,33 @@ mod tests {
         let rev = [("src/a.py", 20, 30), ("src/a.py", 2, 2)];
         let b = serde_json::to_string(&report_for(&rev, None)).unwrap();
         assert_eq!(a, b);
+    }
+
+    #[test]
+    fn report_json_round_trips() {
+        let d = parse_unified_diff(MULTI).unwrap();
+        let p = parse_policy(
+            &format!(
+                "{{\"schema\":\"{CHANGED_LINES_POLICY_SCHEMA}\",\"threshold_bps\":7500,\"waivers\":[{{\"prefix\":\"src/\",\"reason\":\"waived\"}}]}}"
+            ),
+            "p",
+        )
+        .unwrap();
+        let mut r =
+            changed_line_coverage(&d, &union(&[("src/a.py", 2, 2)]), Some(&p), None).unwrap();
+        r.diff = Some(DiffProvenance {
+            sha256: "a".repeat(64),
+            base: Some("base123".to_string()),
+            head: Some("head456".to_string()),
+        });
+        r.policy = Some(PolicyProvenance {
+            path: "policy.json".to_string(),
+            sha256: "b".repeat(64),
+            authority: "caller_supplied".to_string(),
+            waivers: 1,
+        });
+        let text = serde_json::to_string(&r).unwrap();
+        let decoded: ChangedLinesReport = serde_json::from_str(&text).unwrap();
+        assert_eq!(decoded, r);
     }
 }

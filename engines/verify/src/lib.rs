@@ -62,8 +62,8 @@ pub use cas_bundle::{
 };
 pub use changed_lines::{
     CHANGED_LINES_POLICY_SCHEMA, CHANGED_LINES_SCHEMA, ChangedLinesPolicy, ChangedLinesReport,
-    ChangedLinesStatus, CoveredUnion, DEFAULT_THRESHOLD_BPS, ParsedDiff, changed_line_coverage,
-    parse_policy, parse_unified_diff,
+    ChangedLinesStatus, CoveredUnion, DEFAULT_THRESHOLD_BPS, DiffProvenance, ParsedDiff,
+    PolicyProvenance, changed_line_coverage, parse_policy, parse_unified_diff,
 };
 pub use custody::{
     CustodyLedger, KeyMaterial, PrincipalSideAttestation, SignedReceipt, VerificationStatus,
@@ -79,9 +79,9 @@ pub use escape_audit::{
 pub use evaluate::{Verdict, VerdictKind, evaluate};
 pub use gate::{
     CommandReport, CommandSpec, CommandStatus, DEFAULT_COMMAND_TIMEOUT_SECS, GATE_MODE,
-    GATE_PLAN_SCHEMA, GATE_REPORT_SCHEMA, GateCasSummary, GateHermeticSummary, GateOptions,
-    GatePlan, GateReport, MAX_CAPTURE_BYTES, build_gate_plan, derive_python_import_edges,
-    execute_gate, load_gate_plan, parse_command_json, parse_gate_plan,
+    GATE_PLAN_SCHEMA, GATE_REPORT_SCHEMA, GateCasSummary, GateChangedLinesConfig,
+    GateHermeticSummary, GateOptions, GatePlan, GateReport, MAX_CAPTURE_BYTES, build_gate_plan,
+    derive_python_import_edges, execute_gate, load_gate_plan, parse_command_json, parse_gate_plan,
     parse_gate_plan_with_options, store_gate_receipt,
 };
 pub use held_out::{
