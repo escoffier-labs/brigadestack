@@ -964,8 +964,26 @@ fn is_bare_run_id(run_id: &str) -> bool {
         .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
+fn sort_json_value(value: &Value) -> Value {
+    match value {
+        Value::Object(map) => {
+            let mut entries: Vec<(&String, &Value)> = map.iter().collect();
+            entries.sort_by_key(|(a, _)| *a);
+            let mut sorted = Map::with_capacity(entries.len());
+            for (k, v) in entries {
+                sorted.insert(k.clone(), sort_json_value(v));
+            }
+            Value::Object(sorted)
+        }
+        Value::Array(items) => Value::Array(items.iter().map(sort_json_value).collect()),
+        other => other.clone(),
+    }
+}
+
 fn causal_receipt_digest(value: &Value) -> String {
-    let compact = pyjson::dumps(value, Style::Compact);
+    let sorted = sort_json_value(value);
+    let compact =
+        serde_json::to_string(&sorted).unwrap_or_else(|_| pyjson::dumps(value, Style::Compact));
     brigade_verify_engine::sha256_hex(compact.as_bytes())
 }
 
