@@ -116,6 +116,15 @@ pub fn run(cli: &Cli) -> CommandOutcome {
         Command::Guard(args) => commands::guard::dispatch(args),
         Command::Security(args) => commands::security::dispatch(args),
         Command::Completions(args) => commands::completions::dispatch(args),
+        Command::Care(args) => commands::care::dispatch(args),
+        Command::Runbook(args) => commands::runbook::dispatch(args),
+        Command::Search(args) => commands::search::dispatch(args),
+        Command::Tokens(args) => commands::tokens::dispatch(args),
+        Command::Run(args) => commands::run::dispatch(args),
+        Command::Proof(args) => commands::proof::dispatch(args),
+        Command::HandoffTemplate(args) => commands::handoff_template::dispatch(args),
+        Command::Setup(args) => commands::setup::dispatch(args),
+        Command::Update(args) => commands::update::dispatch(args),
     }
 }
 

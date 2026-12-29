@@ -1,5 +1,6 @@
 //! Subcommand argument definitions and dispatch for ported verbs.
 
+pub mod care;
 pub mod code;
 pub mod completions;
 pub mod doctor;
@@ -9,6 +10,7 @@ pub mod fleet;
 pub mod guard;
 pub mod handoff;
 pub(crate) mod handoff_guard;
+pub mod handoff_template;
 pub mod hub;
 pub mod ingest;
 pub mod init;
@@ -17,11 +19,18 @@ pub mod node;
 pub mod operator;
 pub(crate) mod operator_surfaces;
 pub mod outcome;
+pub mod proof;
 pub mod receipts;
+pub mod run;
+pub mod runbook;
+pub mod search;
 pub mod security;
 pub(crate) mod security_models;
 pub(crate) mod security_scan;
+pub mod setup;
 pub mod status;
+pub mod tokens;
+pub mod update;
 pub mod work;
 pub mod work_hooks;
 pub mod work_mode;

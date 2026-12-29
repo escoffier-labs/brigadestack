@@ -13,18 +13,20 @@ use std::ffi::OsString;
 use clap::{Args, Parser, Subcommand};
 
 use crate::commands::{
-    code::CodeArgs, completions::CompletionsArgs, doctor::DoctorArgs, evidence::EvidenceArgs,
-    fleet::FleetArgs, guard::GuardArgs, handoff::HandoffArgs, hub::HubArgs, ingest::IngestArgs,
-    init::InitArgs, memory::MemoryArgs, node::NodeArgs, operator::OperatorArgs,
-    outcome::OutcomeArgs, receipts::ReceiptsArgs, security::SecurityArgs, status::StatusArgs,
-    work::WorkArgs,
+    care::CareArgs, code::CodeArgs, completions::CompletionsArgs, doctor::DoctorArgs,
+    evidence::EvidenceArgs, fleet::FleetArgs, guard::GuardArgs, handoff::HandoffArgs,
+    handoff_template::HandoffTemplateArgs, hub::HubArgs, ingest::IngestArgs, init::InitArgs,
+    memory::MemoryArgs, node::NodeArgs, operator::OperatorArgs, outcome::OutcomeArgs,
+    proof::ProofArgs, receipts::ReceiptsArgs, run::RunArgs, runbook::RunbookArgs,
+    search::SearchArgs, security::SecurityArgs, setup::SetupArgs, status::StatusArgs,
+    tokens::TokensArgs, update::UpdateArgs, work::WorkArgs,
 };
 
 #[derive(Debug, Parser)]
 #[command(
     name = "brigade",
     version,
-    about = "BrigadeStack control plane (Rust CLI; all 19 kept verbs wired)"
+    about = "BrigadeStack control plane (Rust CLI; all 28 kept verbs wired)"
 )]
 pub struct Cli {
     #[command(subcommand)]
@@ -83,11 +85,30 @@ pub enum Command {
     Security(SecurityArgs),
     /// Print a static shell completion script (bash, zsh, or fish).
     Completions(CompletionsArgs),
+    /// Install, audit, and remove operator-owned scheduled care entries.
+    Care(CareArgs),
+    /// Plan, run, resume, and close out explicit local runbooks.
+    Runbook(RunbookArgs),
+    /// Inspect and plan code graph + code-search station health.
+    Search(SearchArgs),
+    /// Inspect and plan Token Glace + usage-tracker station health.
+    Tokens(TokensArgs),
+    /// Cloud dispatch registry and signed run approvals.
+    Run(RunArgs),
+    /// Run and gate proof-engineering checks (Kani and Lean 4).
+    Proof(ProofArgs),
+    /// Print the handoff TEMPLATE.md.
+    #[command(name = "handoff-template")]
+    HandoffTemplate(HandoffTemplateArgs),
+    /// Install pinned native Brigade components.
+    Setup(SetupArgs),
+    /// Update Brigade through an immutable stable or beta channel.
+    Update(UpdateArgs),
 }
 
 impl Command {
     /// Every verb, in help order.
-    pub const NAMES: [&'static str; 19] = [
+    pub const NAMES: [&'static str; 28] = [
         "init",
         "doctor",
         "status",
@@ -107,6 +128,15 @@ impl Command {
         "guard",
         "security",
         "completions",
+        "care",
+        "runbook",
+        "search",
+        "tokens",
+        "run",
+        "proof",
+        "handoff-template",
+        "setup",
+        "update",
     ];
 
     /// Verbs that remain completely unported (every invocation exits with `EXIT_NOT_PORTED`).
@@ -134,6 +164,15 @@ impl Command {
             Self::Guard(_) => "guard",
             Self::Security(_) => "security",
             Self::Completions(_) => "completions",
+            Self::Care(_) => "care",
+            Self::Runbook(_) => "runbook",
+            Self::Search(_) => "search",
+            Self::Tokens(_) => "tokens",
+            Self::Run(_) => "run",
+            Self::Proof(_) => "proof",
+            Self::HandoffTemplate(_) => "handoff-template",
+            Self::Setup(_) => "setup",
+            Self::Update(_) => "update",
         }
     }
 }
