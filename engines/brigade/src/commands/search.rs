@@ -439,9 +439,11 @@ fn probe_code_search_api() -> (&'static str, String, &'static str) {
             let path = format!("{base_path}/api/health");
             let mut req =
                 format!("GET {path} HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\n");
-            if let Ok(key) = std::env::var("CODE_SEARCH_API_KEY") {
-                if !key.trim().is_empty() && !key.contains('\r') && !key.contains('\n') {
-                    req.push_str(&format!("X-API-Key: {}\r\n", key.trim()));
+            if addr.ip().is_loopback() {
+                if let Ok(key) = std::env::var("CODE_SEARCH_API_KEY") {
+                    if !key.trim().is_empty() && !key.contains('\r') && !key.contains('\n') {
+                        req.push_str(&format!("X-API-Key: {}\r\n", key.trim()));
+                    }
                 }
             }
             req.push_str("\r\n");
