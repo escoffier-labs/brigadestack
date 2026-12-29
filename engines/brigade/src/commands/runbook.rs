@@ -485,18 +485,18 @@ fn run_shell_with_timeout(
             Err(_) => break None,
         }
     };
+    if timed_out {
+        // Do not block joining pipe reader threads if a grandchild kept stdio open.
+        return (124, true, Vec::new(), b"step timed out\n".to_vec());
+    }
     let stdout_bytes = stdout_handle
         .and_then(|h| h.join().ok())
         .unwrap_or_default();
     let stderr_bytes = stderr_handle
         .and_then(|h| h.join().ok())
         .unwrap_or_default();
-    let exit_code = if timed_out {
-        124
-    } else {
-        status.and_then(|s| s.code()).unwrap_or(1)
-    };
-    (exit_code, timed_out, stdout_bytes, stderr_bytes)
+    let exit_code = status.and_then(|s| s.code()).unwrap_or(1);
+    (exit_code, false, stdout_bytes, stderr_bytes)
 }
 
 fn build_plan_payload(target: &Path, runbook_path: &Path) -> Result<JsonValue, String> {
@@ -856,17 +856,41 @@ fn check_pins(plan: &JsonValue) -> (Vec<JsonValue>, bool) {
             .and_then(|t| t.into_iter().next())
             .unwrap_or_default();
         let step_cmd = command_name(&argv0);
-        for (pi, pin) in pins.iter().enumerate() {
-            let pcmd = pin.get("command").and_then(JsonValue::as_str).unwrap_or("");
-            if pcmd == argv0 || pcmd == step_cmd {
-                matched_pin_indices[pi] = true;
-                let resolved = resolve_step_argv0(&argv0, &step_cwd);
-                let check = verify_single_pin(pin, resolved);
-                if check.get("status").and_then(JsonValue::as_str) != Some("ok") {
-                    all_ok = false;
+        let resolved = resolve_step_argv0(&argv0, &step_cwd);
+        let matching_indices: Vec<usize> = pins
+            .iter()
+            .enumerate()
+            .filter_map(|(pi, pin)| {
+                let pcmd = pin.get("command").and_then(JsonValue::as_str).unwrap_or("");
+                if pcmd == argv0 || pcmd == step_cmd {
+                    Some(pi)
+                } else {
+                    None
                 }
-                checks.push(check);
+            })
+            .collect();
+        let chosen_idx = if matching_indices.len() > 1 {
+            matching_indices
+                .iter()
+                .copied()
+                .find(|&pi| {
+                    let expected_path = pins[pi].get("path").and_then(JsonValue::as_str).map(|p| {
+                        let pb = PathBuf::from(p);
+                        pb.canonicalize().unwrap_or(pb)
+                    });
+                    resolved.is_some() && expected_path == resolved
+                })
+                .or_else(|| matching_indices.first().copied())
+        } else {
+            matching_indices.first().copied()
+        };
+        if let Some(pi) = chosen_idx {
+            matched_pin_indices[pi] = true;
+            let check = verify_single_pin(&pins[pi], resolved);
+            if check.get("status").and_then(JsonValue::as_str) != Some("ok") {
+                all_ok = false;
             }
+            checks.push(check);
         }
     }
     for (pi, pin) in pins.iter().enumerate() {
