@@ -922,7 +922,7 @@ pub fn load_at(target: &Path, today: i64) -> ReadLedger {
         || tracking_since > since
         || history
             .windows(2)
-            .any(|w| !(1..=allowance + 1).contains(&(w[1] - w[0])))
+            .any(|w| !(1..=allowance.saturating_add(1)).contains(&(w[1] - w[0])))
     {
         return error_ledger(today);
     }
@@ -1080,28 +1080,30 @@ fn record_locked(resolved_target: &Path, keys: &[String], today: Option<i64>) ->
             if pending == intent {
                 continue;
             }
-            let parsed_intent = (|| -> Result<(String, i64), ()> {
-                let payload = read_json_confined(resolved_target, &pending)
-                    .map_err(|_| ())?
-                    .ok_or(())?;
-                let obj = payload.as_object().ok_or(())?;
-                let state = obj.get("state").and_then(Value::as_str).ok_or(())?;
+            let payload = match read_json_confined(resolved_target, &pending) {
+                Ok(Some(payload)) => Some(payload),
+                Ok(None) => continue,
+                Err(err) if err.kind() == io::ErrorKind::InvalidData => None,
+                Err(err) => return Err(err),
+            };
+            let parsed_intent = payload.and_then(|payload| {
+                let obj = payload.as_object()?;
+                let state = obj.get("state").and_then(Value::as_str)?;
                 if state != "error" && state != "pending" {
-                    return Err(());
+                    return None;
                 }
                 let day = obj
                     .get("day")
                     .and_then(Value::as_str)
-                    .and_then(parse_iso_date)
-                    .ok_or(())?;
+                    .and_then(parse_iso_date)?;
                 if day > today {
-                    return Err(());
+                    return None;
                 }
-                Ok((state.to_string(), day))
-            })();
+                Some((state.to_string(), day))
+            });
 
             match parsed_intent {
-                Err(()) => {
+                None => {
                     // Keep only a body-free reason. Do not copy attacker-controlled
                     // payloads or filenames into the quarantine receipt.
                     let quarantine = sha256_hex(pending.as_bytes());
@@ -1112,7 +1114,7 @@ fn record_locked(resolved_target: &Path, keys: &[String], today: Option<i64>) ->
                     )?;
                     errors.push(pending);
                 }
-                Ok((state, day)) => {
+                Some((state, day)) => {
                     if state == "error" || (today - day) >= limits.pending_intent_max_age_days {
                         errors.push(pending);
                     }
@@ -1122,7 +1124,7 @@ fn record_locked(resolved_target: &Path, keys: &[String], today: Option<i64>) ->
 
         let gap_ok = ledger.heartbeat.is_some_and(|hb| {
             let gap = today - hb;
-            gap >= 0 && gap <= limits.heartbeat_gap_allowance_days + 1
+            gap >= 0 && gap <= limits.heartbeat_gap_allowance_days.saturating_add(1)
         });
         let since = if !errors.is_empty()
             || !failures.is_empty()

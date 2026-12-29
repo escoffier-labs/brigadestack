@@ -626,3 +626,98 @@ fn vault_show_skips_unrelated_unreadable_card_when_recording_reads() {
     assert!(ledger.last_read.contains_key("memory/cards/zeta.md"));
     assert!(ledger.last_read.contains_key(card_uuid));
 }
+
+#[cfg(unix)]
+#[test]
+fn pending_intent_symlink_and_hardlink_fail_closed_without_quarantine_or_unlink() {
+    use std::os::unix::fs::symlink;
+
+    // 1. Symlink inside .brigade/memory/read-coverage/ must fail closed (return false),
+    //    write a failure marker, leave no quarantine receipt, and keep the symlink in place.
+    let tmp = TempDir::new().unwrap();
+    let target = tmp.path().join("workspace");
+    let outside = tmp.path().join("outside.json");
+    fs::create_dir_all(target.join(COVERAGE_REL)).unwrap();
+    fs::write(&outside, r#"{"state":"pending","day":"2026-08-01"}"#).unwrap();
+    install_signing_key(&target);
+
+    let link_path = target.join(COVERAGE_REL).join("link.json");
+    symlink(&outside, &link_path).unwrap();
+
+    let d1 = day("2026-08-02");
+    assert!(!record(&target, ["memory/cards/a.md"], Some(d1)));
+    assert!(
+        link_path
+            .symlink_metadata()
+            .unwrap()
+            .file_type()
+            .is_symlink(),
+        "symlink must not be unlinked as malformed-intent"
+    );
+    assert!(
+        !target.join(QUARANTINE_REL).exists()
+            || fs::read_dir(target.join(QUARANTINE_REL))
+                .unwrap()
+                .next()
+                .is_none(),
+        "symlink refusal must not write a malformed-intent quarantine receipt"
+    );
+    assert!(
+        fs::read_dir(target.join(FAILURES_REL))
+            .unwrap()
+            .next()
+            .is_some(),
+        "symlink refusal must record a failure marker"
+    );
+
+    // 2. Hardlink inside .brigade/memory/read-coverage/ must also fail closed without quarantining.
+    let tmp2 = TempDir::new().unwrap();
+    let target2 = tmp2.path().join("workspace");
+    let extra = tmp2.path().join("extra.json");
+    fs::create_dir_all(target2.join(COVERAGE_REL)).unwrap();
+    fs::write(&extra, r#"{"state":"pending","day":"2026-08-01"}"#).unwrap();
+    install_signing_key(&target2);
+
+    let hlink_path = target2.join(COVERAGE_REL).join("hlink.json");
+    fs::hard_link(&extra, &hlink_path).unwrap();
+
+    assert!(!record(&target2, ["memory/cards/a.md"], Some(d1)));
+    assert!(hlink_path.exists(), "hardlink must not be unlinked");
+    assert!(
+        !target2.join(QUARANTINE_REL).exists()
+            || fs::read_dir(target2.join(QUARANTINE_REL))
+                .unwrap()
+                .next()
+                .is_none(),
+        "hardlink refusal must not write a malformed-intent quarantine receipt"
+    );
+    assert!(
+        fs::read_dir(target2.join(FAILURES_REL))
+            .unwrap()
+            .next()
+            .is_some(),
+        "hardlink refusal must record a failure marker"
+    );
+}
+
+#[test]
+fn heartbeat_gap_allowance_i64_max_does_not_overflow() {
+    let tmp = TempDir::new().unwrap();
+    let target = tmp.path().join("workspace");
+    fs::create_dir_all(&target).unwrap();
+    install_signing_key(&target);
+
+    write_file(
+        &target.join(".brigade/memory-care.toml"),
+        &format!("[lifecycle]\nheartbeat_gap_allowance_days = {}\n", i64::MAX),
+    );
+
+    let d1 = day("2026-08-01");
+    let d2 = day("2026-08-20");
+    assert!(record(&target, ["memory/cards/a.md"], Some(d1)));
+    assert!(record(&target, ["memory/cards/a.md"], Some(d2)));
+    let ledger = load_at(&target, d2);
+    assert!(!ledger.recorder_error);
+    assert_eq!(ledger.healthy_since, Some(d1));
+    assert!(covered(&ledger, d2, 14));
+}
