@@ -52,6 +52,10 @@ pub fn dispatch(args: &SetupArgs) -> CommandOutcome {
         );
     }
 
+    if args.rollback {
+        return CommandOutcome::not_ported("setup --rollback");
+    }
+
     if args.dry_run {
         if let Some(ref manifest_raw) = args.manifest {
             let path = expand_user(manifest_raw);
@@ -73,9 +77,66 @@ pub fn dispatch(args: &SetupArgs) -> CommandOutcome {
                     );
                 }
             };
+            for field in ["brigade_version", "manifest_revision"] {
+                let ok = val
+                    .get(field)
+                    .and_then(JsonValue::as_str)
+                    .is_some_and(|s| !s.trim().is_empty());
+                if !ok {
+                    return CommandOutcome::err(
+                        1,
+                        format!("error: manifest missing required non-empty string '{field}'"),
+                    );
+                }
+            }
+            let platforms_ok = val
+                .get("supported_platforms")
+                .and_then(JsonValue::as_array)
+                .is_some_and(|arr| !arr.is_empty());
+            if !platforms_ok {
+                return CommandOutcome::err(
+                    1,
+                    "error: manifest missing non-empty 'supported_platforms' list",
+                );
+            }
             let Some(components) = val.get("components").and_then(JsonValue::as_object) else {
                 return CommandOutcome::err(1, "error: manifest missing 'components' object");
             };
+            if components.is_empty() {
+                return CommandOutcome::err(
+                    1,
+                    "error: manifest 'components' object must not be empty",
+                );
+            }
+            for (name, spec) in components {
+                let Some(sobj) = spec.as_object() else {
+                    return CommandOutcome::err(
+                        1,
+                        format!("error: manifest component '{name}' must be a JSON object"),
+                    );
+                };
+                let has_version = sobj
+                    .get("version")
+                    .or_else(|| sobj.get("revision"))
+                    .and_then(JsonValue::as_str)
+                    .is_some_and(|s| !s.trim().is_empty());
+                let has_digest = sobj
+                    .get("sha256")
+                    .and_then(JsonValue::as_str)
+                    .is_some_and(|s| !s.trim().is_empty())
+                    || sobj
+                        .get("artifacts")
+                        .and_then(JsonValue::as_object)
+                        .is_some_and(|a| !a.is_empty());
+                if !has_version || !has_digest {
+                    return CommandOutcome::err(
+                        1,
+                        format!(
+                            "error: manifest component '{name}' must specify version/revision and sha256 or artifacts"
+                        ),
+                    );
+                }
+            }
             let mut lines = vec![format!(
                 "setup dry-run: manifest={} ({} component(s))",
                 path.display(),

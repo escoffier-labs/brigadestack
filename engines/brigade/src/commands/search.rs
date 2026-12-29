@@ -1,10 +1,11 @@
 //! `brigade search ...` — inspect and plan code graph + code-search station health.
 
 use std::ffi::{OsStr, OsString};
-use std::net::{SocketAddr, TcpStream};
+use std::io::{Read, Write};
+use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::time::Duration;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use clap::{Args, Parser, Subcommand};
 use serde_json::{Map, Value as JsonValue, json};
@@ -160,14 +161,67 @@ pub(crate) fn resolve_target_dir(path: &Path) -> PathBuf {
     })
 }
 
+pub(crate) fn run_command_with_timeout(
+    program: &Path,
+    args: &[&str],
+    timeout_secs: u64,
+) -> Result<(i32, Vec<u8>, Vec<u8>), std::io::Error> {
+    let mut child = Command::new(program)
+        .args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let stdout_handle = child.stdout.take().map(|mut pipe| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = pipe.read_to_end(&mut buf);
+            buf
+        })
+    });
+    let stderr_handle = child.stderr.take().map(|mut pipe| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = pipe.read_to_end(&mut buf);
+            buf
+        })
+    });
+    let deadline = Instant::now() + Duration::from_secs(timeout_secs);
+    let mut timed_out = false;
+    let status = loop {
+        match child.try_wait()? {
+            Some(st) => break Some(st),
+            None => {
+                if Instant::now() >= deadline {
+                    timed_out = true;
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+    };
+    let stdout = stdout_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    let stderr = stderr_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    let code = if timed_out {
+        124
+    } else {
+        status.and_then(|s| s.code()).unwrap_or(1)
+    };
+    Ok((code, stdout, stderr))
+}
+
 pub(crate) fn run_json_probe(program: &Path, args: &[&str]) -> JsonValue {
     let mut cmd_vec = vec![program.display().to_string()];
     cmd_vec.extend(args.iter().map(|s| (*s).to_string()));
-    match Command::new(program).args(args).output() {
-        Ok(output) => {
-            let code = output.status.code().unwrap_or(1);
-            let stdout_str = String::from_utf8_lossy(&output.stdout);
-            let stderr_str = String::from_utf8_lossy(&output.stderr);
+    match run_command_with_timeout(program, args, 30) {
+        Ok((code, stdout, stderr)) => {
+            let stdout_str = String::from_utf8_lossy(&stdout);
+            let stderr_str = String::from_utf8_lossy(&stderr);
             let parsed = serde_json::from_str::<JsonValue>(stdout_str.trim())
                 .ok()
                 .filter(|v| v.is_object());
@@ -344,16 +398,78 @@ fn probe_code_search_api() -> (&'static str, String, &'static str) {
         .ok()
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| "http://127.0.0.1:8000".to_string());
-    let host_port = url
-        .strip_prefix("http://")
-        .or_else(|| url.strip_prefix("https://"))
-        .unwrap_or(&url)
-        .split('/')
-        .next()
-        .unwrap_or("127.0.0.1:8000");
-    if let Ok(addr) = host_port.parse::<SocketAddr>() {
-        if TcpStream::connect_timeout(&addr, Duration::from_millis(200)).is_ok() {
-            return ("ok", format!("code-search-api reachable at {url}"), "OK");
+    let (is_https, rest) = if let Some(r) = url.strip_prefix("https://") {
+        (true, r)
+    } else if let Some(r) = url.strip_prefix("http://") {
+        (false, r)
+    } else {
+        (false, url.as_str())
+    };
+    let (authority, base_path) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], rest[idx..].trim_end_matches('/')),
+        None => (rest, ""),
+    };
+    let default_port = if is_https { 443 } else { 80 };
+    let host_port = if authority.starts_with('[') {
+        if authority.contains("]:") {
+            authority.to_string()
+        } else {
+            format!("{authority}:{default_port}")
+        }
+    } else if authority.contains(':') {
+        authority.to_string()
+    } else {
+        format!("{authority}:{default_port}")
+    };
+    let Ok(addrs) = host_port.to_socket_addrs() else {
+        return (
+            "warn",
+            format!("code-search-api installed; could not resolve {url}"),
+            "WARN",
+        );
+    };
+    let timeout = Duration::from_millis(500);
+    for addr in addrs {
+        if let Ok(mut stream) = TcpStream::connect_timeout(&addr, timeout) {
+            if is_https {
+                return ("ok", format!("code-search-api reachable at {url}"), "OK");
+            }
+            let _ = stream.set_read_timeout(Some(timeout));
+            let _ = stream.set_write_timeout(Some(timeout));
+            let path = format!("{base_path}/api/health");
+            let mut req =
+                format!("GET {path} HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\n");
+            if let Ok(key) = std::env::var("CODE_SEARCH_API_KEY") {
+                if !key.trim().is_empty() && !key.contains('\r') && !key.contains('\n') {
+                    req.push_str(&format!("X-API-Key: {}\r\n", key.trim()));
+                }
+            }
+            req.push_str("\r\n");
+            if stream.write_all(req.as_bytes()).is_ok() {
+                let mut buf = [0u8; 512];
+                if let Ok(n) = stream.read(&mut buf) {
+                    let head = String::from_utf8_lossy(&buf[..n]);
+                    let status_code = head
+                        .lines()
+                        .next()
+                        .and_then(|line| line.split_whitespace().nth(1))
+                        .and_then(|c| c.parse::<u16>().ok());
+                    if matches!(status_code, Some(200..=299)) {
+                        return (
+                            "ok",
+                            format!("code-search-api healthy at {url}/api/health"),
+                            "OK",
+                        );
+                    }
+                    if let Some(code) = status_code {
+                        return (
+                            "warn",
+                            format!("code-search-api at {url}/api/health returned HTTP {code}"),
+                            "WARN",
+                        );
+                    }
+                }
+            }
         }
     }
     (

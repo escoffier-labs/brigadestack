@@ -1,8 +1,11 @@
 //! `brigade run ...` — cloud dispatch registry and signed run approvals.
 
 use std::ffi::OsString;
+use std::fs::OpenOptions;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use brigade_verify_engine::sha256_hex;
 use clap::{Args, Subcommand, ValueEnum};
 use serde_json::{Value as JsonValue, json};
 
@@ -16,6 +19,7 @@ const STATUS_SCHEMA: &str = "brigade.run.cloud.status.v1";
 const SWEEP_SCHEMA: &str = "brigade.run.cloud.sweep.v1";
 const MAINTENANCE_SCHEMA: &str = "brigade.run.cloud.maintenance.v1";
 const DEFAULT_TERMINAL_KEEP: usize = 50;
+const DEFAULT_TERMINAL_MAX_AGE_HOURS: i64 = 168;
 const DEFAULT_STALE_READY_HOURS: i64 = 6;
 
 #[derive(Debug, Args)]
@@ -338,8 +342,97 @@ pub fn dispatch(args: &RunArgs) -> CommandOutcome {
     }
 }
 
+fn cloud_root(target: &Path) -> PathBuf {
+    target.join(".brigade").join("cloud")
+}
+
 fn registry_path(target: &Path) -> PathBuf {
-    target.join(".brigade").join("cloud").join("registry.json")
+    cloud_root(target).join("registry.json")
+}
+
+struct FileLockGuard {
+    path: PathBuf,
+}
+
+impl Drop for FileLockGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+fn acquire_registry_lock(target: &Path) -> Result<FileLockGuard, String> {
+    let lock_path = registry_path(target).with_extension("lock");
+    if let Some(parent) = lock_path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|err| format!("failed to create {}: {err}", parent.display()))?;
+    }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&lock_path)
+        {
+            Ok(_) => return Ok(FileLockGuard { path: lock_path }),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                if Instant::now() >= deadline {
+                    return Err(format!(
+                        "timed out waiting for cloud registry lock {}",
+                        lock_path.display()
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(err) => {
+                return Err(format!(
+                    "failed to acquire lock {}: {err}",
+                    lock_path.display()
+                ));
+            }
+        }
+    }
+}
+
+fn new_entry_id(seed: &str) -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let pid = std::process::id();
+    let digest = sha256_hex(format!("{seed}\0{nanos}\0{pid}").as_bytes());
+    format!("cloud-{}", &digest[..12])
+}
+
+fn parse_iso_utc_epoch_secs(ts: &str) -> Option<i64> {
+    // Parse YYYY-MM-DDTHH:MM:SS...Z
+    if ts.len() < 19 {
+        return None;
+    }
+    let b = ts.as_bytes();
+    if b[4] != b'-'
+        || b[7] != b'-'
+        || (b[10] != b'T' && b[10] != b' ')
+        || b[13] != b':'
+        || b[16] != b':'
+    {
+        return None;
+    }
+    let year: i64 = ts.get(0..4)?.parse().ok()?;
+    let month: i64 = ts.get(5..7)?.parse().ok()?;
+    let day: i64 = ts.get(8..10)?.parse().ok()?;
+    let hour: i64 = ts.get(11..13)?.parse().ok()?;
+    let min: i64 = ts.get(14..16)?.parse().ok()?;
+    let sec: i64 = ts.get(17..19)?.parse().ok()?;
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || hour > 23 || min > 59 || sec > 60 {
+        return None;
+    }
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let doy = (153 * (month + if month > 2 { -3 } else { 9 }) + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146097 + doe - 719468;
+    Some(days * 86400 + hour * 3600 + min * 60 + sec)
 }
 
 fn load_registry(target: &Path) -> Result<JsonValue, String> {
@@ -347,6 +440,7 @@ fn load_registry(target: &Path) -> Result<JsonValue, String> {
     if !path.is_file() {
         return Ok(json!({
             "schema": REGISTRY_SCHEMA,
+            "version": 1,
             "stale_ready_hours": DEFAULT_STALE_READY_HOURS,
             "entries": [],
         }));
@@ -358,6 +452,8 @@ fn load_registry(target: &Path) -> Result<JsonValue, String> {
     let Some(obj) = val.as_object_mut() else {
         return Err("cloud registry must be a JSON object".into());
     };
+    obj.insert("schema".into(), json!(REGISTRY_SCHEMA));
+    obj.insert("version".into(), json!(1));
     if !obj.get("entries").is_some_and(JsonValue::is_array) {
         let fallback = obj
             .remove("tasks")
@@ -393,12 +489,19 @@ fn classify_task(task: &JsonValue) -> &'static str {
             };
         }
     }
-    let obs = task
-        .get("observed_status")
-        .or_else(|| task.get("last_observed_status"))
-        .or_else(|| task.get("provider_status"))
-        .or_else(|| task.get("status"))
-        .and_then(JsonValue::as_str)
+    let lifecycle_state = task.get("provider_lifecycle").and_then(|v| {
+        v.as_str().or_else(|| {
+            v.get("state")
+                .or_else(|| v.get("observed_status"))
+                .or_else(|| v.get("status"))
+                .and_then(JsonValue::as_str)
+        })
+    });
+    let obs = lifecycle_state
+        .or_else(|| task.get("observed_status").and_then(JsonValue::as_str))
+        .or_else(|| task.get("last_observed_status").and_then(JsonValue::as_str))
+        .or_else(|| task.get("provider_status").and_then(JsonValue::as_str))
+        .or_else(|| task.get("status").and_then(JsonValue::as_str))
         .unwrap_or("pending")
         .to_ascii_lowercase();
     match obs.as_str() {
@@ -420,6 +523,14 @@ fn cmd_cloud_status(args: &CloudStatusArgs) -> CommandOutcome {
         if hours < 1 {
             return CommandOutcome::err(2, "error: --stale-ready-hours must be >= 1");
         }
+        let _lock = match acquire_registry_lock(&target) {
+            Ok(l) => l,
+            Err(err) => return CommandOutcome::err(2, format!("error: {err}")),
+        };
+        reg = match load_registry(&target) {
+            Ok(r) => r,
+            Err(err) => return CommandOutcome::err(2, format!("error: {err}")),
+        };
         if let Some(obj) = reg.as_object_mut() {
             obj.insert("stale_ready_hours".into(), json!(hours));
         }
@@ -427,7 +538,7 @@ fn cmd_cloud_status(args: &CloudStatusArgs) -> CommandOutcome {
             return CommandOutcome::err(2, format!("error: {err}"));
         }
     }
-    let tasks = reg
+    let entries = reg
         .get("entries")
         .and_then(JsonValue::as_array)
         .cloned()
@@ -441,12 +552,12 @@ fn cmd_cloud_status(args: &CloudStatusArgs) -> CommandOutcome {
         "needs-investigation": 0,
     });
     let mut rows = Vec::new();
-    for task in &tasks {
-        let cls = classify_task(task);
+    for entry in &entries {
+        let cls = classify_task(entry);
         if let Some(c) = counts.get(cls).and_then(JsonValue::as_u64) {
             counts[cls] = json!(c + 1);
         }
-        let mut row = task.clone();
+        let mut row = entry.clone();
         if let Some(obj) = row.as_object_mut() {
             obj.insert("classification".into(), json!(cls));
         }
@@ -456,18 +567,19 @@ fn cmd_cloud_status(args: &CloudStatusArgs) -> CommandOutcome {
         "schema": STATUS_SCHEMA,
         "target": target.display().to_string(),
         "stale_ready_hours": reg.get("stale_ready_hours").and_then(JsonValue::as_i64).unwrap_or(DEFAULT_STALE_READY_HOURS),
-        "task_count": rows.len(),
+        "entry_count": rows.len(),
         "counts": counts,
-        "tasks": rows,
+        "entries": rows,
         "generated_at": utc_now_iso_z(),
     });
     if args.json {
         return CommandOutcome::ok(json_pretty(&payload));
     }
-    let mut lines = vec![format!("run cloud status: {} task(s)", rows.len())];
+    let mut lines = vec![format!("run cloud status: {} entry/entries", rows.len())];
     for row in &rows {
         let id = row
             .get("task_id")
+            .or_else(|| row.get("id"))
             .and_then(JsonValue::as_str)
             .unwrap_or("-");
         let provider = row
@@ -484,11 +596,60 @@ fn cmd_cloud_status(args: &CloudStatusArgs) -> CommandOutcome {
     CommandOutcome::ok(lines.join("\n"))
 }
 
+fn validate_provider_identity(
+    provider: CloudProvider,
+    task_id: Option<&str>,
+    session_id: Option<&str>,
+    routine_id: Option<&str>,
+    observed_status: Option<&str>,
+) -> Result<(), String> {
+    if observed_status.is_some() && routine_id.is_none() {
+        return Err("--observed-status requires --routine-id".into());
+    }
+    match provider {
+        CloudProvider::DevinCloud => {
+            if task_id.is_none() && session_id.is_none() {
+                return Err("devin-cloud requires --task-id or --session-id".into());
+            }
+        }
+        CloudProvider::ClaudeCloud => {
+            if routine_id.is_some() && session_id.is_none() && task_id.is_none() {
+                return Err(
+                    "claude-cloud with --routine-id requires --session-id or --task-id".into(),
+                );
+            }
+        }
+        CloudProvider::CursorCloud => {}
+    }
+    Ok(())
+}
+
+fn build_provider_lifecycle(observed_status: Option<&str>, now: &str) -> JsonValue {
+    match observed_status {
+        Some(st) => json!({
+            "state": st,
+            "observed_status": st,
+            "observed_at": now,
+        }),
+        None => JsonValue::Null,
+    }
+}
+
 fn cmd_cloud_register(args: &CloudRegisterArgs) -> CommandOutcome {
     let target = resolve_target_dir(&args.target);
-    if args.observed_status.is_some() && args.routine_id.is_none() {
-        return CommandOutcome::err(2, "error: --observed-status requires --routine-id");
+    if let Err(err) = validate_provider_identity(
+        args.provider,
+        args.task_id.as_deref(),
+        args.session_id.as_deref(),
+        args.routine_id.as_deref(),
+        args.observed_status.as_deref(),
+    ) {
+        return CommandOutcome::err(2, format!("error: {err}"));
     }
+    let _lock = match acquire_registry_lock(&target) {
+        Ok(l) => l,
+        Err(err) => return CommandOutcome::err(2, format!("error: {err}")),
+    };
     let mut reg = match load_registry(&target) {
         Ok(r) => r,
         Err(err) => return CommandOutcome::err(2, format!("error: {err}")),
@@ -497,26 +658,78 @@ fn cmd_cloud_register(args: &CloudRegisterArgs) -> CommandOutcome {
     let task_id = args
         .task_id
         .clone()
-        .unwrap_or_else(|| format!("task-{}", now.replace(['-', ':', 'Z'], "")));
-    let entry = json!({
-        "task_id": task_id,
+        .or_else(|| args.session_id.clone())
+        .unwrap_or_else(|| {
+            format!(
+                "task-{}",
+                now.get(..19).unwrap_or(&now).replace(['-', ':'], "")
+            )
+        });
+
+    if matches!(args.provider, CloudProvider::DevinCloud) {
+        if let Some(existing) = reg
+            .get("entries")
+            .and_then(JsonValue::as_array)
+            .and_then(|arr| {
+                arr.iter().find(|row| {
+                    row.get("provider").and_then(JsonValue::as_str) == Some("devin-cloud")
+                        && row.get("task_id").and_then(JsonValue::as_str) == Some(task_id.as_str())
+                })
+            })
+            .cloned()
+        {
+            let out = json!({
+                "target": target.display().to_string(),
+                "registry_path": registry_path(&target).display().to_string(),
+                "entry": existing,
+                "idempotent": true,
+            });
+            if args.json {
+                return CommandOutcome::ok(json_pretty(&out));
+            }
+            return CommandOutcome::ok(format!(
+                "registered cloud task (existing): {task_id} ({})",
+                args.provider.as_str()
+            ));
+        }
+    }
+
+    let entry_id = if matches!(args.provider, CloudProvider::ClaudeCloud) {
+        if let Some(ref sid) = args.session_id {
+            let digest = sha256_hex(format!("claude-cloud\0{sid}").as_bytes());
+            format!("cloud-{}", &digest[..24])
+        } else {
+            new_entry_id(&task_id)
+        }
+    } else {
+        new_entry_id(&task_id)
+    };
+
+    let mut entry = json!({
+        "id": entry_id,
         "provider": args.provider.as_str(),
-        "label": args.label,
+        "task_id": task_id,
+        "label": args.label.trim(),
         "prompt_hash": args.prompt_hash,
         "session_id": args.session_id,
+        "expected_artifact": { "kind": args.artifact_kind.as_str() },
         "branch": args.branch,
-        "artifact_kind": args.artifact_kind.as_str(),
         "repo": args.repo,
         "commit": args.commit,
-        "pr": args.pr,
+        "pr_url": args.pr,
         "routine_id": args.routine_id,
         "issue": args.issue,
         "session_url": args.session_url,
-        "observed_status": args.observed_status.as_deref().unwrap_or("pending"),
-        "registered_at": now,
+        "dispatched_at": now,
+        "adopted_at": JsonValue::Null,
+        "source": "register",
     });
-    if let Some(tasks) = reg.get_mut("entries").and_then(JsonValue::as_array_mut) {
-        tasks.push(entry.clone());
+    if args.observed_status.is_some() {
+        entry["provider_lifecycle"] =
+            build_provider_lifecycle(args.observed_status.as_deref(), &now);
+    }
+    if let Some(entries) = reg.get_mut("entries").and_then(JsonValue::as_array_mut) {
+        entries.push(entry.clone());
     }
     let path = match save_registry(&target, &reg) {
         Ok(p) => p,
@@ -525,7 +738,7 @@ fn cmd_cloud_register(args: &CloudRegisterArgs) -> CommandOutcome {
     let out = json!({
         "target": target.display().to_string(),
         "registry_path": path.display().to_string(),
-        "task": entry,
+        "entry": entry,
     });
     if args.json {
         return CommandOutcome::ok(json_pretty(&out));
@@ -538,8 +751,14 @@ fn cmd_cloud_register(args: &CloudRegisterArgs) -> CommandOutcome {
 
 fn cmd_cloud_adopt(args: &CloudAdoptArgs) -> CommandOutcome {
     let target = resolve_target_dir(&args.target);
-    if args.observed_status.is_some() && args.routine_id.is_none() {
-        return CommandOutcome::err(2, "error: --observed-status requires --routine-id");
+    if let Err(err) = validate_provider_identity(
+        args.provider,
+        args.task_id.as_deref(),
+        args.session_id.as_deref(),
+        args.routine_id.as_deref(),
+        args.observed_status.as_deref(),
+    ) {
+        return CommandOutcome::err(2, format!("error: {err}"));
     }
     if args.task_id.is_none() && args.branch.is_none() && args.session_id.is_none() {
         return CommandOutcome::err(
@@ -547,6 +766,10 @@ fn cmd_cloud_adopt(args: &CloudAdoptArgs) -> CommandOutcome {
             "error: adopt requires at least one of --task-id, --branch, or --session-id",
         );
     }
+    let _lock = match acquire_registry_lock(&target) {
+        Ok(l) => l,
+        Err(err) => return CommandOutcome::err(2, format!("error: {err}")),
+    };
     let mut reg = match load_registry(&target) {
         Ok(r) => r,
         Err(err) => return CommandOutcome::err(2, format!("error: {err}")),
@@ -556,31 +779,81 @@ fn cmd_cloud_adopt(args: &CloudAdoptArgs) -> CommandOutcome {
         .task_id
         .clone()
         .or_else(|| args.session_id.clone())
-        .unwrap_or_else(|| format!("adopt-{}", now.replace(['-', ':', 'Z'], "")));
+        .unwrap_or_else(|| {
+            format!(
+                "adopt-{}",
+                now.get(..19).unwrap_or(&now).replace(['-', ':'], "")
+            )
+        });
+
+    if matches!(args.provider, CloudProvider::DevinCloud) {
+        if let Some(existing) = reg
+            .get("entries")
+            .and_then(JsonValue::as_array)
+            .and_then(|arr| {
+                arr.iter().find(|row| {
+                    row.get("provider").and_then(JsonValue::as_str) == Some("devin-cloud")
+                        && row.get("task_id").and_then(JsonValue::as_str) == Some(task_id.as_str())
+                })
+            })
+            .cloned()
+        {
+            let out = json!({
+                "target": target.display().to_string(),
+                "registry_path": registry_path(&target).display().to_string(),
+                "entry": existing,
+                "idempotent": true,
+            });
+            if args.json {
+                return CommandOutcome::ok(json_pretty(&out));
+            }
+            return CommandOutcome::ok(format!(
+                "adopted cloud task (existing): {task_id} ({})",
+                args.provider.as_str()
+            ));
+        }
+    }
+
     let label = args
         .label
         .clone()
         .or_else(|| args.branch.clone())
         .unwrap_or_else(|| task_id.clone());
-    let entry = json!({
-        "task_id": task_id,
+    let entry_id = if matches!(args.provider, CloudProvider::ClaudeCloud) {
+        if let Some(ref sid) = args.session_id {
+            let digest = sha256_hex(format!("claude-cloud\0{sid}").as_bytes());
+            format!("cloud-{}", &digest[..24])
+        } else {
+            new_entry_id(&task_id)
+        }
+    } else {
+        new_entry_id(&task_id)
+    };
+    let mut entry = json!({
+        "id": entry_id,
         "provider": args.provider.as_str(),
-        "label": label,
+        "task_id": task_id,
+        "label": label.trim(),
         "prompt_hash": args.prompt_hash,
         "session_id": args.session_id,
+        "expected_artifact": { "kind": "diff" },
         "branch": args.branch,
         "repo": args.repo,
         "commit": args.commit,
-        "pr": args.pr,
+        "pr_url": args.pr,
         "routine_id": args.routine_id,
         "issue": args.issue,
         "session_url": args.session_url,
-        "observed_status": args.observed_status.as_deref().unwrap_or("pending"),
-        "adopted": true,
-        "registered_at": now,
+        "dispatched_at": now,
+        "adopted_at": now,
+        "source": "adopt-manual",
     });
-    if let Some(tasks) = reg.get_mut("entries").and_then(JsonValue::as_array_mut) {
-        tasks.push(entry.clone());
+    if args.observed_status.is_some() {
+        entry["provider_lifecycle"] =
+            build_provider_lifecycle(args.observed_status.as_deref(), &now);
+    }
+    if let Some(entries) = reg.get_mut("entries").and_then(JsonValue::as_array_mut) {
+        entries.push(entry.clone());
     }
     let path = match save_registry(&target, &reg) {
         Ok(p) => p,
@@ -589,7 +862,7 @@ fn cmd_cloud_adopt(args: &CloudAdoptArgs) -> CommandOutcome {
     let out = json!({
         "target": target.display().to_string(),
         "registry_path": path.display().to_string(),
-        "task": entry,
+        "entry": entry,
     });
     if args.json {
         return CommandOutcome::ok(json_pretty(&out));
@@ -606,82 +879,185 @@ fn cmd_cloud_sweep(args: &CloudSimpleArgs) -> CommandOutcome {
         Ok(r) => r,
         Err(err) => return CommandOutcome::err(2, format!("error: {err}")),
     };
-    let tasks = reg
+    let entries = reg
         .get("entries")
         .and_then(JsonValue::as_array)
         .cloned()
         .unwrap_or_default();
-    let ready: Vec<JsonValue> = tasks
+    let recoverable: Vec<JsonValue> = entries
         .iter()
-        .filter(|t| classify_task(t) == "ready-to-land")
+        .filter(|t| matches!(classify_task(t), "ready-to-land" | "stale"))
         .cloned()
         .collect();
-    let orphaned: Vec<JsonValue> = tasks
+    let deletable: Vec<JsonValue> = entries
         .iter()
         .filter(|t| classify_task(t) == "orphaned")
         .cloned()
         .collect();
+    let now = utc_now_iso_z();
+    let stamp = now
+        .get(..19)
+        .unwrap_or(&now)
+        .replace(['-', ':'], "")
+        .replace('T', "-");
+    let suffix = &sha256_hex(format!("sweep\0{now}\0{}", entries.len()).as_bytes())[..6];
+    let sweep_id = format!("{stamp}-cloud-sweep-{suffix}");
+    let receipt_dir = cloud_root(&target).join("sweeps").join(&sweep_id);
+    if let Err(err) = std::fs::create_dir_all(&receipt_dir) {
+        return CommandOutcome::err(
+            2,
+            format!("error: failed to create {}: {err}", receipt_dir.display()),
+        );
+    }
+    let receipt_path = receipt_dir.join("sweep.json");
     let payload = json!({
         "schema": SWEEP_SCHEMA,
+        "sweep_id": sweep_id,
         "target": target.display().to_string(),
+        "observed_at": now,
         "deleted": false,
-        "ready_to_land": ready,
-        "orphaned": orphaned,
-        "generated_at": utc_now_iso_z(),
+        "recoverable": recoverable,
+        "deletable": deletable,
+        "note": "Nothing was deleted. Review deletable branches, then remove them manually or via an authorized step.",
+        "receipt_path": receipt_path.display().to_string(),
     });
+    if let Err(err) = std::fs::write(&receipt_path, format!("{}\n", json_pretty(&payload))) {
+        return CommandOutcome::err(
+            2,
+            format!("error: failed to write {}: {err}", receipt_path.display()),
+        );
+    }
     if args.json {
         return CommandOutcome::ok(json_pretty(&payload));
     }
     CommandOutcome::ok(format!(
-        "run cloud sweep (report only): {} ready-to-land, {} orphaned",
-        payload["ready_to_land"].as_array().map_or(0, Vec::len),
-        payload["orphaned"].as_array().map_or(0, Vec::len)
+        "run cloud sweep (report only): {} recoverable, {} deletable (receipt: {})",
+        payload["recoverable"].as_array().map_or(0, Vec::len),
+        payload["deletable"].as_array().map_or(0, Vec::len),
+        receipt_path.display()
     ))
 }
 
 fn cmd_cloud_compact(args: &CloudCompactArgs) -> CommandOutcome {
     let target = resolve_target_dir(&args.target);
     let keep = args.keep_terminal.unwrap_or(DEFAULT_TERMINAL_KEEP);
+    let max_age_hours = args.max_age_hours.unwrap_or(DEFAULT_TERMINAL_MAX_AGE_HOURS);
+    if max_age_hours < 1 {
+        return CommandOutcome::err(2, "error: --max-age-hours must be >= 1");
+    }
+    let _lock = match acquire_registry_lock(&target) {
+        Ok(l) => l,
+        Err(err) => return CommandOutcome::err(2, format!("error: {err}")),
+    };
     let mut reg = match load_registry(&target) {
         Ok(r) => r,
         Err(err) => return CommandOutcome::err(2, format!("error: {err}")),
     };
-    let tasks = reg
+    let now = utc_now_iso_z();
+    let now_epoch = parse_iso_utc_epoch_secs(&now).unwrap_or(0);
+    let entries = reg
         .get("entries")
         .and_then(JsonValue::as_array)
         .cloned()
         .unwrap_or_default();
-    let before = tasks.len();
-    let mut active = Vec::new();
-    let mut terminal = Vec::new();
-    for task in tasks {
-        if matches!(classify_task(&task), "landed") {
-            terminal.push(task);
+    let before = entries.len();
+    let mut preserved: Vec<JsonValue> = Vec::new();
+    let mut eligible: Vec<(i64, String, JsonValue)> = Vec::new();
+    for entry in entries {
+        if matches!(classify_task(&entry), "landed") {
+            let ts = entry
+                .get("dispatched_at")
+                .or_else(|| entry.get("registered_at"))
+                .and_then(JsonValue::as_str)
+                .and_then(parse_iso_utc_epoch_secs);
+            if let Some(epoch) = ts {
+                let id = entry
+                    .get("id")
+                    .or_else(|| entry.get("task_id"))
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                eligible.push((epoch, id, entry));
+            } else {
+                preserved.push(entry);
+            }
         } else {
-            active.push(task);
+            preserved.push(entry);
         }
     }
-    let dropped = terminal.len().saturating_sub(keep);
-    let kept_terminal: Vec<JsonValue> = terminal.into_iter().rev().take(keep).rev().collect();
-    active.extend(kept_terminal);
-    let after = active.len();
+    eligible.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    let max_age_secs = max_age_hours.saturating_mul(3600);
+    let mut kept_terminal: Vec<JsonValue> = Vec::new();
+    let mut dropped_ids: Vec<JsonValue> = Vec::new();
+    for (epoch, _id, entry) in eligible {
+        let over_age = now_epoch.saturating_sub(epoch) >= max_age_secs;
+        let over_count = kept_terminal.len() >= keep;
+        if over_age || over_count {
+            dropped_ids.push(
+                entry
+                    .get("id")
+                    .or_else(|| entry.get("task_id"))
+                    .cloned()
+                    .unwrap_or(JsonValue::Null),
+            );
+        } else {
+            kept_terminal.push(entry);
+        }
+    }
+    let dropped = dropped_ids.len();
+    preserved.extend(kept_terminal);
+    let after = preserved.len();
+    let policy = json!({
+        "keep_terminal": keep,
+        "max_age_hours": max_age_hours,
+        "compacted_at": now,
+    });
     if let Some(obj) = reg.as_object_mut() {
-        obj.insert("entries".into(), JsonValue::Array(active));
+        obj.insert("entries".into(), JsonValue::Array(preserved));
+        obj.insert("retention".into(), policy.clone());
     }
     let path = match save_registry(&target, &reg) {
         Ok(p) => p,
         Err(err) => return CommandOutcome::err(2, format!("error: {err}")),
     };
+    let stamp = now
+        .get(..19)
+        .unwrap_or(&now)
+        .replace(['-', ':'], "")
+        .replace('T', "-");
+    let suffix = &sha256_hex(format!("compact\0{now}\0{after}").as_bytes())[..6];
+    let maintenance_id = format!("{stamp}-cloud-compact-{suffix}");
+    let maint_dir = cloud_root(&target)
+        .join("maintenance")
+        .join(&maintenance_id);
+    if let Err(err) = std::fs::create_dir_all(&maint_dir) {
+        return CommandOutcome::err(
+            2,
+            format!("error: failed to create {}: {err}", maint_dir.display()),
+        );
+    }
+    let report_path = maint_dir.join("compact.json");
     let payload = json!({
         "schema": MAINTENANCE_SCHEMA,
+        "maintenance_id": maintenance_id,
+        "action": "compact",
         "target": target.display().to_string(),
         "registry_path": path.display().to_string(),
+        "report_path": report_path.display().to_string(),
+        "observed_at": now,
+        "policy": policy,
         "before": before,
         "after": after,
+        "kept": after,
         "dropped": dropped,
-        "keep_terminal": keep,
-        "generated_at": utc_now_iso_z(),
+        "dropped_ids": dropped_ids,
     });
+    if let Err(err) = std::fs::write(&report_path, format!("{}\n", json_pretty(&payload))) {
+        return CommandOutcome::err(
+            2,
+            format!("error: failed to write {}: {err}", report_path.display()),
+        );
+    }
     if args.json {
         return CommandOutcome::ok(json_pretty(&payload));
     }

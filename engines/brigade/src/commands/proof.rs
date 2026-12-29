@@ -2,18 +2,16 @@
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use clap::{Args, Subcommand, ValueEnum};
 use serde_json::{Value as JsonValue, json};
 
 use crate::CommandOutcome;
-use crate::commands::search::{resolve_target_dir, which_bin};
+use crate::commands::search::resolve_target_dir;
 use crate::commands::{expand_user, json_pretty, not_ported_subcommand};
 
 const PROOF_GATE_WORKFLOW_TEMPLATE: &str =
     include_str!("../../../../src/brigade/templates/proof/proof-gate.yml");
-const POLICY_PATH_REL: &str = ".brigade/proof-policy.json";
 
 #[derive(Debug, Args)]
 pub struct ProofArgs {
@@ -640,222 +638,20 @@ fn cmd_ci_init(args: &ProofCiInitArgs) -> CommandOutcome {
     CommandOutcome::ok(format!("workflow: {} ({status})", shown.display()))
 }
 
-fn git_output(target: &Path, args: &[&str]) -> Option<(i32, String)> {
-    let out = Command::new("git")
-        .args(args)
-        .current_dir(target)
-        .output()
-        .ok()?;
-    let code = out.status.code().unwrap_or(1);
-    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    Some((code, stdout))
-}
-
 fn cmd_doctor(args: &ProofDoctorArgs) -> CommandOutcome {
-    let target = match require_target_dir(&args.target) {
-        Ok(t) => t,
-        Err(out) => return out,
-    };
     if args.allow_bootstrap && args.allow_repin {
         return CommandOutcome::err(
             2,
             "error: --allow-bootstrap and --allow-repin are mutually exclusive",
         );
     }
-    let policy_path = target.join(POLICY_PATH_REL);
-    let policy_present = policy_path.exists() || std::fs::symlink_metadata(&policy_path).is_ok();
-
-    let mut checks: Vec<(&'static str, String, String)> = Vec::new();
-    if !policy_present {
-        checks.push((
-            "WARN",
-            "proof: policy".into(),
-            format!("no proof policy configured at {POLICY_PATH_REL}"),
-        ));
-    } else if std::fs::symlink_metadata(&policy_path).is_ok_and(|m| m.file_type().is_symlink()) {
-        checks.push((
-            "FAIL",
-            "proof: policy".into(),
-            format!(
-                "policy file must not be a symlink: {}",
-                policy_path.display()
-            ),
-        ));
-    } else {
-        match std::fs::read_to_string(&policy_path)
-            .ok()
-            .and_then(|s| serde_json::from_str::<JsonValue>(&s).ok())
-        {
-            None => {
-                checks.push((
-                    "FAIL",
-                    "proof: policy".into(),
-                    format!("invalid JSON in {}", policy_path.display()),
-                ));
-            }
-            Some(policy) => {
-                let checker_name = policy
-                    .get("checker")
-                    .and_then(|c| c.get("name"))
-                    .and_then(JsonValue::as_str)
-                    .unwrap_or("unknown");
-                checks.push((
-                    "OK",
-                    "proof: policy".into(),
-                    format!("loaded {POLICY_PATH_REL} (checker={checker_name})"),
-                ));
-
-                // Git tracked check
-                let tracked =
-                    git_output(&target, &["ls-files", "--error-unmatch", POLICY_PATH_REL])
-                        .is_some_and(|(code, _)| code == 0);
-                let require_tracked = policy
-                    .get("gate")
-                    .and_then(|g| g.get("require_tracked_policy"))
-                    .and_then(JsonValue::as_bool)
-                    .unwrap_or(true);
-                if tracked {
-                    checks.push((
-                        "OK",
-                        "proof: policy tracked".into(),
-                        policy_path.display().to_string(),
-                    ));
-                } else if require_tracked {
-                    checks.push((
-                        "FAIL",
-                        "proof: policy tracked".into(),
-                        format!("policy file is not git-tracked: {}", policy_path.display()),
-                    ));
-                } else {
-                    checks.push((
-                        "WARN",
-                        "proof: policy tracked".into(),
-                        format!(
-                            "policy file is not git-tracked (require_tracked_policy is off): {}",
-                            policy_path.display()
-                        ),
-                    ));
-                }
-
-                // Policy base check
-                if let Some(ref explicit) = args.policy_base {
-                    if explicit == "HEAD" || explicit == "@" {
-                        checks.push((
-                            "FAIL",
-                            "proof: policy base".into(),
-                            "refusing --policy-base HEAD; use a trusted base branch/commit".into(),
-                        ));
-                    } else {
-                        let ok =
-                            git_output(&target, &["rev-parse", "--verify", "--quiet", explicit])
-                                .is_some_and(|(code, _)| code == 0);
-                        if ok {
-                            checks.push((
-                                "OK",
-                                "proof: policy base".into(),
-                                format!("resolved base ref {explicit}"),
-                            ));
-                        } else {
-                            checks.push((
-                                "FAIL",
-                                "proof: policy base".into(),
-                                format!("base ref not found: {explicit}"),
-                            ));
-                        }
-                    }
-                }
-
-                // Toolchain probe
-                if !args.offline {
-                    let bin = match checker_name {
-                        "kani" => "cargo-kani",
-                        "lean4" => "lake",
-                        other => other,
-                    };
-                    if let Some(found) = which_bin(bin) {
-                        checks.push((
-                            "OK",
-                            "proof: toolchain".into(),
-                            format!("{bin} found at {}", found.display()),
-                        ));
-                    } else {
-                        checks.push((
-                            "WARN",
-                            "proof: toolchain".into(),
-                            format!("{bin} not found on PATH"),
-                        ));
-                    }
-                }
-
-                // Receipts check
-                let entries = list_receipt_entries(&target);
-                if entries.is_empty() {
-                    checks.push((
-                        "WARN",
-                        "proof: receipts".into(),
-                        "no local proof receipts under .brigade/proof/runs".into(),
-                    ));
-                } else {
-                    checks.push((
-                        "OK",
-                        "proof: receipts".into(),
-                        format!("{} local receipt(s) found", entries.len()),
-                    ));
-                }
-            }
+    if let Some(ref explicit) = args.policy_base {
+        if explicit.starts_with('-') {
+            return CommandOutcome::err(
+                2,
+                format!("error: --policy-base must not start with '-': {explicit}"),
+            );
         }
     }
-
-    let mut ok = 0usize;
-    let mut warn = 0usize;
-    let mut manual = 0usize;
-    let mut failed = 0usize;
-    for (status, _, _) in &checks {
-        match *status {
-            "OK" => ok += 1,
-            "WARN" => warn += 1,
-            "MANUAL" => manual += 1,
-            "FAIL" => failed += 1,
-            _ => {}
-        }
-    }
-    let total = checks.len();
-    let ready = failed == 0;
-    let exit_code = if ready { 0 } else { 1 };
-
-    if args.json {
-        let check_rows: Vec<JsonValue> = checks
-            .iter()
-            .map(|(s, n, d)| json!({"status": s, "name": n, "detail": d}))
-            .collect();
-        let payload = json!({
-            "target": target.display().to_string(),
-            "policy_present": policy_present,
-            "checks": check_rows,
-            "summary": {
-                "total": total,
-                "ok": ok,
-                "warn": warn,
-                "manual": manual,
-                "failed": failed,
-            },
-            "ready": ready,
-        });
-        return CommandOutcome {
-            exit_code,
-            stdout: Some(json_pretty(&payload)),
-            stderr: None,
-        };
-    }
-
-    let mut lines: Vec<String> = checks
-        .iter()
-        .map(|(s, n, d)| format!("[{s}] {n}: {d}"))
-        .collect();
-    lines.push(format!("proof doctor: {total} checks, {failed} failed"));
-    CommandOutcome {
-        exit_code,
-        stdout: Some(lines.join("\n")),
-        stderr: None,
-    }
+    CommandOutcome::not_ported("proof doctor")
 }

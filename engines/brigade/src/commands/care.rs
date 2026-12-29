@@ -12,7 +12,8 @@ use crate::CommandOutcome;
 use crate::commands::search::resolve_target_dir;
 use crate::commands::{json_pretty, not_ported_subcommand};
 
-const MANAGED_HEADER: &str = "# Managed by Brigade care (v1)";
+const MANAGED_BEGIN_PREFIX: &str = "# BEGIN BRIGADE CARE v:1 profile:systemd hash:";
+const MANAGED_END_MARKER: &str = "# END BRIGADE CARE";
 const REPEATED_FAILURE_THRESHOLD: usize = 2;
 
 #[derive(Debug, Clone, Copy)]
@@ -23,6 +24,7 @@ struct CareEntrySpec {
     runbook_rel: Option<&'static str>,
     runbook_id: Option<&'static str>,
     default_set: bool,
+    requires_existing_runbook: bool,
 }
 
 const CATALOG: &[CareEntrySpec] = &[
@@ -33,6 +35,7 @@ const CATALOG: &[CareEntrySpec] = &[
         runbook_rel: Some(".brigade/memory-care/runbooks/daily-care-pass.json"),
         runbook_id: Some("daily-care-pass"),
         default_set: true,
+        requires_existing_runbook: false,
     },
     CareEntrySpec {
         entry_id: "ingest-sweep",
@@ -41,6 +44,7 @@ const CATALOG: &[CareEntrySpec] = &[
         runbook_rel: Some(".brigade/memory-care/runbooks/ingest-sweep.json"),
         runbook_id: Some("ingest-sweep"),
         default_set: true,
+        requires_existing_runbook: false,
     },
     CareEntrySpec {
         entry_id: "weekly-outcome-ratchet",
@@ -49,6 +53,7 @@ const CATALOG: &[CareEntrySpec] = &[
         runbook_rel: Some(".brigade/memory-care/runbooks/weekly-outcome-ratchet.json"),
         runbook_id: Some("weekly-outcome-ratchet"),
         default_set: true,
+        requires_existing_runbook: false,
     },
     CareEntrySpec {
         entry_id: "daily-observability",
@@ -57,6 +62,7 @@ const CATALOG: &[CareEntrySpec] = &[
         runbook_rel: Some(".brigade/memory-care/runbooks/daily-observability.json"),
         runbook_id: Some("daily-observability"),
         default_set: true,
+        requires_existing_runbook: false,
     },
     CareEntrySpec {
         entry_id: "nightly-ops",
@@ -65,6 +71,7 @@ const CATALOG: &[CareEntrySpec] = &[
         runbook_rel: Some(".brigade/runbooks/nightly-maintenance.json"),
         runbook_id: Some("nightly-maintenance"),
         default_set: true,
+        requires_existing_runbook: false,
     },
     CareEntrySpec {
         entry_id: "memory-reflect",
@@ -73,6 +80,7 @@ const CATALOG: &[CareEntrySpec] = &[
         runbook_rel: None,
         runbook_id: None,
         default_set: true,
+        requires_existing_runbook: false,
     },
     CareEntrySpec {
         entry_id: "handoff-ingest",
@@ -81,6 +89,7 @@ const CATALOG: &[CareEntrySpec] = &[
         runbook_rel: Some(".brigade/memory-care/runbooks/ingest-sweep.json"),
         runbook_id: Some("ingest-sweep"),
         default_set: false,
+        requires_existing_runbook: false,
     },
     CareEntrySpec {
         entry_id: "care-scan",
@@ -89,6 +98,7 @@ const CATALOG: &[CareEntrySpec] = &[
         runbook_rel: Some(".brigade/memory-care/runbooks/daily-care-pass.json"),
         runbook_id: Some("daily-care-pass"),
         default_set: false,
+        requires_existing_runbook: false,
     },
     CareEntrySpec {
         entry_id: "memory-refresh",
@@ -97,6 +107,7 @@ const CATALOG: &[CareEntrySpec] = &[
         runbook_rel: Some(".brigade/memory-care/runbooks/memory-refresh.json"),
         runbook_id: Some("memory-refresh"),
         default_set: false,
+        requires_existing_runbook: true,
     },
     CareEntrySpec {
         entry_id: "evidence-crawl",
@@ -105,6 +116,7 @@ const CATALOG: &[CareEntrySpec] = &[
         runbook_rel: Some(".brigade/memory-care/runbooks/evidence-crawl.json"),
         runbook_id: Some("evidence-crawl"),
         default_set: false,
+        requires_existing_runbook: true,
     },
     CareEntrySpec {
         entry_id: "memory-closeout",
@@ -113,6 +125,7 @@ const CATALOG: &[CareEntrySpec] = &[
         runbook_rel: Some(".brigade/memory-care/runbooks/memory-closeout.json"),
         runbook_id: Some("memory-closeout"),
         default_set: false,
+        requires_existing_runbook: false,
     },
     CareEntrySpec {
         entry_id: "lesson-review",
@@ -121,6 +134,7 @@ const CATALOG: &[CareEntrySpec] = &[
         runbook_rel: Some(".brigade/memory-care/runbooks/lesson-review.json"),
         runbook_id: Some("lesson-review"),
         default_set: false,
+        requires_existing_runbook: false,
     },
 ];
 
@@ -312,61 +326,254 @@ fn unit_base(slug: &str, entry_id: &str) -> String {
     format!("brigade-care-{slug}-{entry_id}")
 }
 
+fn contains_control_chars(value: &str) -> bool {
+    value.chars().any(|ch| ch.is_control())
+}
+
+fn validate_no_control_chars(label: &str, value: &str) -> Result<(), String> {
+    if contains_control_chars(value) {
+        return Err(format!("{label} contains control characters or newlines"));
+    }
+    Ok(())
+}
+
+fn systemd_quote_value(value: &str) -> String {
+    let escaped = value
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('%', "%%");
+    if !value.is_empty()
+        && value
+            .chars()
+            .all(|ch| !matches!(ch, ' ' | '\t' | '\n' | '\r' | '"' | '\\' | '%'))
+    {
+        value.to_string()
+    } else {
+        format!("\"{escaped}\"")
+    }
+}
+
+fn systemd_exec_arg(value: &str) -> String {
+    let escaped_dollar = value.replace('$', "$$");
+    systemd_quote_value(&escaped_dollar)
+}
+
+fn systemd_environment_path(path_value: &str) -> String {
+    let inner = path_value
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('%', "%%");
+    if path_value
+        .chars()
+        .any(|ch| matches!(ch, ' ' | '\t' | '\n' | '\r' | '"' | '\\' | '%'))
+    {
+        format!("Environment=\"PATH={inner}\"")
+    } else {
+        format!("Environment=PATH={path_value}")
+    }
+}
+
+fn trusted_cwd() -> PathBuf {
+    std::env::var_os("HOME")
+        .filter(|h| !h.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/"))
+}
+
+fn default_path_prefix() -> String {
+    let root = trusted_cwd();
+    let local_bin = root.join(".local").join("bin");
+    format!("{}:/usr/local/bin:/usr/bin:/bin", local_bin.display())
+}
+
+fn render_managed_block(body: &str) -> String {
+    let digest = sha256_hex(body.as_bytes());
+    format!("{MANAGED_BEGIN_PREFIX}{digest}\n{body}\n{MANAGED_END_MARKER}\n")
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ManagedUnitState {
+    Clean(String),
+    Tampered,
+    Unmanaged,
+}
+
+fn inspect_managed_unit(path: &Path) -> ManagedUnitState {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return ManagedUnitState::Unmanaged;
+    };
+    let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
+    let trimmed = normalized.trim_end_matches('\n');
+    let Some((first_line, rest)) = trimmed.split_once('\n') else {
+        return ManagedUnitState::Unmanaged;
+    };
+    let Some(recorded) = first_line.strip_prefix(MANAGED_BEGIN_PREFIX) else {
+        return ManagedUnitState::Unmanaged;
+    };
+    let recorded = recorded.trim();
+    if recorded.len() != 64 || !recorded.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return ManagedUnitState::Tampered;
+    }
+    let Some((body, last_line)) = rest.rsplit_once('\n') else {
+        return ManagedUnitState::Tampered;
+    };
+    if last_line.trim() != MANAGED_END_MARKER {
+        return ManagedUnitState::Tampered;
+    }
+    let actual = sha256_hex(body.as_bytes());
+    if actual.eq_ignore_ascii_case(recorded) {
+        ManagedUnitState::Clean(body.to_string())
+    } else {
+        ManagedUnitState::Tampered
+    }
+}
+
+fn is_managed_unit(path: &Path) -> bool {
+    matches!(inspect_managed_unit(path), ManagedUnitState::Clean(_))
+}
+
 fn render_service_unit(
     target: &Path,
     entry: &CareEntrySpec,
     reflect_auto_apply: bool,
     scope: Option<&str>,
 ) -> String {
-    let exec_cmd = if let Some(rel) = entry.runbook_rel {
-        format!(
-            "brigade runbook run --approved {} --target {}",
-            target.join(rel).display(),
-            target.display()
-        )
+    let target_str = target.display().to_string();
+    let argv: Vec<String> = if let Some(rel) = entry.runbook_rel {
+        vec![
+            "brigade".to_string(),
+            "runbook".to_string(),
+            "run".to_string(),
+            "--approved".to_string(),
+            target.join(rel).display().to_string(),
+            "--target".to_string(),
+            target_str,
+        ]
     } else {
-        let mut cmd = format!("brigade memory reflect --target {}", target.display());
+        let mut args = vec![
+            "brigade".to_string(),
+            "memory".to_string(),
+            "reflect".to_string(),
+            "--target".to_string(),
+            target_str,
+        ];
         if reflect_auto_apply {
-            cmd.push_str(" --auto-apply");
+            args.push("--auto-apply".to_string());
         }
         if let Some(s) = scope {
-            cmd.push_str(&format!(" --scope {s}"));
+            args.push("--scope".to_string());
+            args.push(s.to_string());
         }
-        cmd
+        args
     };
-    format!(
-        "{MANAGED_HEADER}\n# entry={}\n# target={}\n[Unit]\nDescription={}\n\n[Service]\nType=oneshot\nWorkingDirectory={}\nExecStart={exec_cmd}\n",
-        entry.entry_id,
-        target.display(),
-        entry.description,
-        target.display()
-    )
+    let exec_start = format!(
+        "ExecStart={}",
+        argv.iter()
+            .map(|a| systemd_exec_arg(a))
+            .collect::<Vec<_>>()
+            .join(" ")
+    );
+    let cwd = trusted_cwd();
+    let body = [
+        "[Unit]".to_string(),
+        format!("Description={}", entry.description),
+        String::new(),
+        "[Service]".to_string(),
+        "Type=oneshot".to_string(),
+        format!(
+            "WorkingDirectory={}",
+            systemd_quote_value(&cwd.display().to_string())
+        ),
+        systemd_environment_path(&default_path_prefix()),
+        exec_start,
+    ]
+    .join("\n");
+    render_managed_block(&body)
 }
 
-fn render_timer_unit(target: &Path, entry: &CareEntrySpec, on_calendar: &str) -> String {
-    format!(
-        "{MANAGED_HEADER}\n# entry={}\n# target={}\n[Unit]\nDescription={} timer\n\n[Timer]\nOnCalendar={on_calendar}\nPersistent=true\n\n[Install]\nWantedBy=timers.target\n",
-        entry.entry_id,
-        target.display(),
-        entry.description
-    )
-}
-
-fn is_managed_unit(path: &Path) -> bool {
-    std::fs::read_to_string(path)
-        .is_ok_and(|content| content.lines().next().is_some_and(|l| l == MANAGED_HEADER))
+fn render_timer_unit(entry: &CareEntrySpec, on_calendar: &str) -> String {
+    let mut lines = vec![
+        "[Unit]".to_string(),
+        format!("Description={} timer", entry.description),
+        String::new(),
+        "[Timer]".to_string(),
+    ];
+    for cal in on_calendar.lines() {
+        let trimmed = cal.trim();
+        if !trimmed.is_empty() {
+            lines.push(format!("OnCalendar={trimmed}"));
+        }
+    }
+    lines.push("Persistent=true".to_string());
+    lines.push(String::new());
+    lines.push("[Install]".to_string());
+    lines.push("WantedBy=timers.target".to_string());
+    render_managed_block(&lines.join("\n"))
 }
 
 fn existing_on_calendar(path: &Path) -> Option<String> {
-    if !is_managed_unit(path) {
+    let ManagedUnitState::Clean(body) = inspect_managed_unit(path) else {
         return None;
+    };
+    let vals: Vec<&str> = body
+        .lines()
+        .filter_map(|line| line.strip_prefix("OnCalendar="))
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .collect();
+    if vals.is_empty() {
+        None
+    } else {
+        Some(vals.join("\n"))
     }
-    let content = std::fs::read_to_string(path).ok()?;
-    for line in content.lines() {
-        if let Some(rest) = line.strip_prefix("OnCalendar=") {
-            let trimmed = rest.trim();
-            if !trimmed.is_empty() {
-                return Some(trimmed.to_string());
+}
+
+fn required_runbook_error(target: &Path, entries: &[&CareEntrySpec]) -> Option<String> {
+    for entry in entries {
+        if !entry.requires_existing_runbook {
+            continue;
+        }
+        let Some(rel) = entry.runbook_rel else {
+            continue;
+        };
+        let path = target.join(rel);
+        if !path.is_file() {
+            return Some(format!(
+                "care entry {} is not installable: missing operator-approved runbook {rel}",
+                entry.entry_id
+            ));
+        }
+        let raw = match std::fs::read_to_string(&path) {
+            Ok(s) => s,
+            Err(err) => {
+                return Some(format!(
+                    "care entry {} is not installable: invalid runbook {rel}: {err}",
+                    entry.entry_id
+                ));
+            }
+        };
+        let payload: JsonValue = match serde_json::from_str(&raw) {
+            Ok(v) => v,
+            Err(err) => {
+                return Some(format!(
+                    "care entry {} is not installable: invalid runbook {rel}: {err}",
+                    entry.entry_id
+                ));
+            }
+        };
+        if !payload.is_object() {
+            return Some(format!(
+                "care entry {} is not installable: runbook {rel} is not a JSON object",
+                entry.entry_id
+            ));
+        }
+        let found_id = payload.get("id").and_then(JsonValue::as_str).unwrap_or("");
+        if let Some(expected_id) = entry.runbook_id {
+            if found_id != expected_id {
+                return Some(format!(
+                    "care entry {} is not installable: runbook id '{found_id}' does not match '{expected_id}'",
+                    entry.entry_id
+                ));
             }
         }
     }
@@ -470,6 +677,14 @@ fn cmd_install(args: &CareInstallArgs) -> CommandOutcome {
             format!("error: --target is not a directory: {}", target.display()),
         );
     }
+    if let Err(err) = validate_no_control_chars("--target", &target.display().to_string()) {
+        return CommandOutcome::err(2, format!("error: {err}"));
+    }
+    if let Some(scope) = args.scope.as_deref() {
+        if let Err(err) = validate_no_control_chars("--scope", scope) {
+            return CommandOutcome::err(2, format!("error: {err}"));
+        }
+    }
     let backend = args.backend.resolve();
     if backend != "systemd" {
         return CommandOutcome::not_ported(format!("care install --backend {backend}"));
@@ -482,10 +697,23 @@ fn cmd_install(args: &CareInstallArgs) -> CommandOutcome {
         Ok(m) => m,
         Err(err) => return CommandOutcome::err(2, format!("error: {err}")),
     };
+    for (id, sched) in &schedules {
+        if let Err(err) = validate_no_control_chars(&format!("--schedule {id}"), sched) {
+            return CommandOutcome::err(2, format!("error: {err}"));
+        }
+    }
+    if let Some(err) = required_runbook_error(&target, &entries) {
+        return CommandOutcome::err(2, format!("error: {err}"));
+    }
     let unit_dir = match systemd_user_dir() {
         Ok(d) => d,
         Err(err) => return CommandOutcome::err(2, format!("error: {err}")),
     };
+    if let Err(err) =
+        validate_no_control_chars("HOME/XDG_CONFIG_HOME", &unit_dir.display().to_string())
+    {
+        return CommandOutcome::err(2, format!("error: {err}"));
+    }
     let wants_dir = unit_dir.join("timers.target.wants");
     let slug = target_slug(&target);
 
@@ -497,6 +725,20 @@ fn cmd_install(args: &CareInstallArgs) -> CommandOutcome {
         let svc_path = unit_dir.join(format!("{base}.service"));
         let tmr_path = unit_dir.join(format!("{base}.timer"));
         let want_link = wants_dir.join(format!("{base}.timer"));
+        for unit_path in [&svc_path, &tmr_path] {
+            if std::fs::symlink_metadata(unit_path)
+                .map(|m| m.file_type().is_symlink())
+                .unwrap_or(false)
+            {
+                return CommandOutcome::err(
+                    2,
+                    format!(
+                        "error: refusing to follow symlink unit: {}",
+                        unit_path.display()
+                    ),
+                );
+            }
+        }
         let explicit_schedule = schedules.get(entry.entry_id).map(String::as_str);
         let preserved_schedule = if explicit_schedule.is_none() {
             existing_on_calendar(&tmr_path)
@@ -512,25 +754,11 @@ fn cmd_install(args: &CareInstallArgs) -> CommandOutcome {
             args.reflect_auto_apply,
             args.scope.as_deref(),
         );
-        let tmr_body = render_timer_unit(&target, entry, on_cal);
+        let tmr_body = render_timer_unit(entry, on_cal);
 
-        let explicit_reflect_opts =
-            entry.entry_id == "memory-reflect" && (args.reflect_auto_apply || args.scope.is_some());
-        for (path, expected_body, is_timer) in
-            [(&svc_path, &svc_body, false), (&tmr_path, &tmr_body, true)]
-        {
-            if path.exists() && !args.adopt {
-                if !is_managed_unit(path) {
-                    conflicts.push(path.display().to_string());
-                } else if !(is_timer && explicit_schedule.is_some())
-                    && !(!is_timer && explicit_reflect_opts)
-                {
-                    if let Ok(existing) = std::fs::read_to_string(path) {
-                        if existing != *expected_body {
-                            conflicts.push(path.display().to_string());
-                        }
-                    }
-                }
+        for path in [&svc_path, &tmr_path] {
+            if path.exists() && !args.adopt && !is_managed_unit(path) {
+                conflicts.push(path.display().to_string());
             }
         }
         if let Some(rel) = entry.runbook_rel {
@@ -595,7 +823,7 @@ fn cmd_install(args: &CareInstallArgs) -> CommandOutcome {
         }
     }
 
-    let mut enabled_timers: Vec<String> = Vec::new();
+    let mut enabled_timers: Vec<(usize, String)> = Vec::new();
     for (entry, svc_path, svc_body, tmr_path, tmr_body, want_link) in &actions {
         if !args.dry_run {
             if let Some(rel) = entry.runbook_rel {
@@ -637,7 +865,7 @@ fn cmd_install(args: &CareInstallArgs) -> CommandOutcome {
                     let _ = std::os::unix::fs::symlink(tmr_path, want_link);
                 }
                 if let Some(name) = tmr_path.file_name().and_then(|n| n.to_str()) {
-                    enabled_timers.push(name.to_string());
+                    enabled_timers.push((written_rows.len(), name.to_string()));
                 }
             }
         }
@@ -645,13 +873,22 @@ fn cmd_install(args: &CareInstallArgs) -> CommandOutcome {
             "entry_id": entry.entry_id,
             "service_path": svc_path.display().to_string(),
             "timer_path": tmr_path.display().to_string(),
-            "enabled": !args.no_enable,
+            "enabled": args.dry_run && !args.no_enable,
         }));
     }
+    let mut systemctl_errors: Vec<String> = Vec::new();
     if !args.dry_run {
-        let _ = run_systemctl_user(&["daemon-reload"]);
-        for timer_name in &enabled_timers {
-            let _ = run_systemctl_user(&["enable", "--now", timer_name]);
+        if !run_systemctl_user(&["daemon-reload"]) {
+            systemctl_errors.push("systemctl --user daemon-reload failed".to_string());
+        }
+        for (idx, timer_name) in &enabled_timers {
+            let ok = run_systemctl_user(&["enable", "--now", timer_name]);
+            if let Some(row) = written_rows.get_mut(*idx) {
+                row["enabled"] = json!(ok);
+            }
+            if !ok {
+                systemctl_errors.push(format!("systemctl --user enable --now {timer_name} failed"));
+            }
         }
     }
 
@@ -662,6 +899,7 @@ fn cmd_install(args: &CareInstallArgs) -> CommandOutcome {
         "status": status_str,
         "dry_run": args.dry_run,
         "entries": written_rows,
+        "systemctl_errors": systemctl_errors,
     });
     if args.json {
         return CommandOutcome::ok(json_pretty(&payload));
@@ -850,7 +1088,7 @@ fn cmd_uninstall(args: &CareUninstallArgs) -> CommandOutcome {
                 }
             }
         }
-        if std::fs::symlink_metadata(&want_link).is_ok() {
+        if managed_timer && std::fs::symlink_metadata(&want_link).is_ok() {
             if !args.dry_run {
                 let _ = std::fs::remove_file(&want_link);
             }

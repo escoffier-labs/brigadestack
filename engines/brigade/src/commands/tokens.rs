@@ -2,15 +2,14 @@
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use clap::{Args, Subcommand};
 use serde_json::{Map, Value as JsonValue, json};
 
 use crate::CommandOutcome;
 use crate::commands::search::{
-    doctor_exit_code, health_rank, render_plan_md, resolve_target_dir, run_json_probe, which_bin,
-    write_station_plan,
+    doctor_exit_code, health_rank, render_plan_md, resolve_target_dir, run_command_with_timeout,
+    run_json_probe, which_bin, write_station_plan,
 };
 use crate::commands::security_models::utc_now_iso_z;
 use crate::commands::{json_pretty, not_ported_subcommand};
@@ -186,11 +185,8 @@ fn status_payload(target_raw: &Path) -> JsonValue {
                     )
                 }
             } else {
-                let help_code = Command::new(bin)
-                    .args(["export", "--help"])
-                    .output()
-                    .ok()
-                    .and_then(|o| o.status.code())
+                let help_code = run_command_with_timeout(bin, &["export", "--help"], 10)
+                    .map(|(code, _, _)| code)
                     .unwrap_or(1);
                 if help_code == 0 {
                     (

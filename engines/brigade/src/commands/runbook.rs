@@ -2,8 +2,10 @@
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use brigade_verify_engine::sha256_hex;
 use clap::{Args, Subcommand, ValueEnum};
@@ -348,6 +350,155 @@ fn read_runbook(path: &Path, require_pin_hashes: bool) -> Result<Map<String, Jso
     Ok(obj.clone())
 }
 
+fn validate_safe_id(label: &str, value: &str) -> Result<(), String> {
+    if value.is_empty()
+        || value == "."
+        || value == ".."
+        || value.contains("..")
+        || value.contains('/')
+        || value.contains('\\')
+        || value.contains('\0')
+        || !value
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.'))
+    {
+        return Err(format!(
+            "unsafe {label} '{value}': must use only [A-Za-z0-9._-] without path separators or '..'"
+        ));
+    }
+    Ok(())
+}
+
+fn resolve_step_cwd(target: &Path, step_cwd: Option<&str>) -> PathBuf {
+    let base = target
+        .canonicalize()
+        .unwrap_or_else(|_| target.to_path_buf());
+    let Some(raw) = step_cwd.map(str::trim).filter(|s| !s.is_empty()) else {
+        return base;
+    };
+    let candidate = PathBuf::from(raw);
+    let joined = if candidate.is_absolute() {
+        candidate
+    } else {
+        base.join(candidate)
+    };
+    joined.canonicalize().unwrap_or(joined)
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    if !path.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(path)
+            .map(|m| m.permissions().mode() & 0o111 != 0)
+            .unwrap_or(false)
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+fn resolve_step_argv0(argv0: &str, cwd: &Path) -> Option<PathBuf> {
+    if argv0.is_empty() {
+        return None;
+    }
+    let cwd_abs = cwd.canonicalize().unwrap_or_else(|_| cwd.to_path_buf());
+    let p = PathBuf::from(argv0);
+    let has_sep = argv0.contains('/') || argv0.contains('\\') || p.is_absolute();
+    if has_sep {
+        let candidate = if p.is_absolute() { p } else { cwd_abs.join(p) };
+        if is_executable_file(&candidate) {
+            return Some(candidate.canonicalize().unwrap_or(candidate));
+        }
+        return None;
+    }
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        let dir_abs = if dir.is_absolute() {
+            dir
+        } else {
+            cwd_abs.join(dir)
+        };
+        let candidate = dir_abs.join(argv0);
+        if is_executable_file(&candidate) {
+            return Some(candidate.canonicalize().unwrap_or(candidate));
+        }
+    }
+    None
+}
+
+fn run_shell_with_timeout(
+    run_str: &str,
+    cwd: &Path,
+    timeout_secs: Option<u64>,
+) -> (i32, bool, Vec<u8>, Vec<u8>) {
+    let mut cmd = if cfg!(windows) {
+        let mut c = Command::new("cmd");
+        c.args(["/C", run_str]);
+        c
+    } else {
+        let mut c = Command::new("sh");
+        c.args(["-c", run_str]);
+        c
+    };
+    cmd.current_dir(cwd)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(err) => return (127, false, Vec::new(), err.to_string().into_bytes()),
+    };
+    let stdout_handle = child.stdout.take().map(|mut pipe| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = pipe.read_to_end(&mut buf);
+            buf
+        })
+    });
+    let stderr_handle = child.stderr.take().map(|mut pipe| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = pipe.read_to_end(&mut buf);
+            buf
+        })
+    });
+    let deadline = timeout_secs.map(|s| Instant::now() + Duration::from_secs(s));
+    let mut timed_out = false;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break Some(st),
+            Ok(None) => {
+                if let Some(dl) = deadline {
+                    if Instant::now() >= dl {
+                        timed_out = true;
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break None;
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(_) => break None,
+        }
+    };
+    let stdout_bytes = stdout_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    let stderr_bytes = stderr_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    let exit_code = if timed_out {
+        124
+    } else {
+        status.and_then(|s| s.code()).unwrap_or(1)
+    };
+    (exit_code, timed_out, stdout_bytes, stderr_bytes)
+}
+
 fn build_plan_payload(target: &Path, runbook_path: &Path) -> Result<JsonValue, String> {
     let payload = read_runbook(runbook_path, true)?;
     let runbook_id = payload
@@ -362,6 +513,7 @@ fn build_plan_payload(target: &Path, runbook_path: &Path) -> Result<JsonValue, S
                 .unwrap_or("runbook")
                 .to_string()
         });
+    validate_safe_id("runbook_id", &runbook_id)?;
     let description = payload
         .get("description")
         .and_then(JsonValue::as_str)
@@ -374,8 +526,9 @@ fn build_plan_payload(target: &Path, runbook_path: &Path) -> Result<JsonValue, S
             arr.iter()
                 .filter_map(JsonValue::as_str)
                 .map(str::to_string)
-                .collect()
-        });
+                .collect::<Vec<_>>()
+        })
+        .filter(|v| !v.is_empty());
 
     let mut policy_failures: Vec<String> = Vec::new();
     let mut steps_out: Vec<JsonValue> = Vec::new();
@@ -394,18 +547,32 @@ fn build_plan_payload(target: &Path, runbook_path: &Path) -> Result<JsonValue, S
             .filter(|s| !s.is_empty())
             .map(str::to_string)
             .unwrap_or_else(|| format!("step-{index}"));
+        validate_safe_id("step_id", &step_id)?;
         let run_str = sobj
             .get("run")
             .and_then(JsonValue::as_str)
             .unwrap_or("")
             .to_string();
+        let step_cwd = resolve_step_cwd(target, sobj.get("cwd").and_then(JsonValue::as_str));
+        let timeout_seconds = sobj.get("timeout_seconds").and_then(JsonValue::as_u64);
         let cmd = command_name(&run_str);
         if is_dangerous_command(&run_str) {
             policy_failures.push(format!(
                 "step {index} ({step_id}) matched destructive pattern"
             ));
         }
-        if let Some(ref allowed_list) = allowed {
+        let step_allowed: Option<Vec<String>> = sobj
+            .get("allowed_commands")
+            .and_then(JsonValue::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(JsonValue::as_str)
+                    .map(str::to_string)
+                    .collect::<Vec<_>>()
+            })
+            .filter(|v| !v.is_empty());
+        let effective_allowed = step_allowed.as_ref().or(allowed.as_ref());
+        if let Some(allowed_list) = effective_allowed {
             if !allowed_list.iter().any(|a| a == &cmd) {
                 policy_failures.push(format!(
                     "step {index} ({step_id}) command '{cmd}' is not in allowed_commands"
@@ -426,9 +593,14 @@ fn build_plan_payload(target: &Path, runbook_path: &Path) -> Result<JsonValue, S
             "id": step_id,
             "run": run_str,
             "command": cmd,
+            "cwd": step_cwd.display().to_string(),
+            "timeout_seconds": timeout_seconds,
         }));
     }
 
+    let has_verification_contract = payload
+        .get("verification_contract")
+        .is_some_and(|v| !v.is_null());
     let mut plan = json!({
         "target": target.display().to_string(),
         "runbook_path": runbook_path.display().to_string(),
@@ -436,6 +608,7 @@ fn build_plan_payload(target: &Path, runbook_path: &Path) -> Result<JsonValue, S
         "description": description,
         "file_approved": payload.get("approved").and_then(JsonValue::as_bool).unwrap_or(false),
         "consequential": payload.get("consequential").and_then(JsonValue::as_bool).unwrap_or(false),
+        "has_verification_contract": has_verification_contract,
         "policy_valid": policy_failures.is_empty(),
         "policy_failures": policy_failures,
         "step_count": steps_out.len(),
@@ -544,13 +717,18 @@ fn cmd_pin(args: &RunbookPinArgs) -> CommandOutcome {
         Err(err) => return CommandOutcome::err(2, format!("error: {err}")),
     };
 
-    let mut commands: Vec<String> = Vec::new();
+    let mut targets: Vec<(String, PathBuf)> = Vec::new();
     if let Some(steps) = payload.get("steps").and_then(JsonValue::as_array) {
         for step in steps {
             if let Some(run_str) = step.get("run").and_then(JsonValue::as_str) {
-                let name = command_name(run_str);
-                if !name.is_empty() && !commands.contains(&name) {
-                    commands.push(name);
+                let argv0 = split_shell_tokens(run_str)
+                    .and_then(|t| t.into_iter().next())
+                    .unwrap_or_default();
+                let step_cwd =
+                    resolve_step_cwd(&target, step.get("cwd").and_then(JsonValue::as_str));
+                if !argv0.is_empty() && !targets.iter().any(|(a, c)| a == &argv0 && c == &step_cwd)
+                {
+                    targets.push((argv0, step_cwd));
                 }
             }
         }
@@ -558,10 +736,9 @@ fn cmd_pin(args: &RunbookPinArgs) -> CommandOutcome {
 
     let mut pins: Vec<JsonValue> = Vec::new();
     let mut missing: Vec<String> = Vec::new();
-    for cmd in &commands {
-        let resolved = which_bin(cmd);
-        let Some(bin_path) = resolved else {
-            missing.push(cmd.clone());
+    for (argv0, step_cwd) in &targets {
+        let Some(bin_path) = resolve_step_argv0(argv0, step_cwd) else {
+            missing.push(argv0.clone());
             continue;
         };
         let sha = match file_sha256(&bin_path) {
@@ -569,7 +746,7 @@ fn cmd_pin(args: &RunbookPinArgs) -> CommandOutcome {
             Err(err) => return CommandOutcome::err(2, format!("error: {err}")),
         };
         pins.push(json!({
-            "command": cmd,
+            "command": command_name(argv0),
             "path": bin_path.display().to_string(),
             "sha256": sha,
         }));
@@ -617,38 +794,105 @@ fn cmd_pin(args: &RunbookPinArgs) -> CommandOutcome {
     CommandOutcome::ok(lines.join("\n"))
 }
 
+fn verify_single_pin(pin: &JsonValue, resolved: Option<PathBuf>) -> JsonValue {
+    let cmd = pin.get("command").and_then(JsonValue::as_str).unwrap_or("");
+    let expected = pin.get("sha256").and_then(JsonValue::as_str).unwrap_or("");
+    let expected_path_raw = pin
+        .get("path")
+        .and_then(JsonValue::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let path_is_relative = expected_path_raw.is_some_and(|p| !Path::new(p).is_absolute());
+    let expected_path = expected_path_raw.map(|p| {
+        let pb = PathBuf::from(p);
+        pb.canonicalize().unwrap_or(pb)
+    });
+    let (status, actual) = match (&resolved, path_is_relative) {
+        (_, true) => ("mismatch", None),
+        (None, false) => ("missing", None),
+        (Some(p), false) => match file_sha256(p) {
+            Ok(sha) => {
+                let path_ok = expected_path.as_ref().is_none_or(|ep| ep == p);
+                if sha == expected && path_ok {
+                    ("ok", Some(sha))
+                } else {
+                    ("mismatch", Some(sha))
+                }
+            }
+            Err(_) => ("missing", None),
+        },
+    };
+    json!({
+        "command": cmd,
+        "expected_path": expected_path.map(|p| p.display().to_string()),
+        "resolved_path": resolved.map(|p| p.display().to_string()),
+        "expected_sha256": expected,
+        "actual_sha256": actual,
+        "status": status,
+    })
+}
+
 fn check_pins(plan: &JsonValue) -> (Vec<JsonValue>, bool) {
     let mut checks = Vec::new();
     let mut all_ok = true;
     let Some(pins) = plan.get("pins").and_then(JsonValue::as_array) else {
         return (checks, true);
     };
-    for pin in pins {
-        let cmd = pin.get("command").and_then(JsonValue::as_str).unwrap_or("");
-        let expected = pin.get("sha256").and_then(JsonValue::as_str).unwrap_or("");
-        let bin = pin
-            .get("path")
+    let steps = plan
+        .get("steps")
+        .and_then(JsonValue::as_array)
+        .cloned()
+        .unwrap_or_default();
+
+    let mut matched_pin_indices = vec![false; pins.len()];
+    for step in &steps {
+        let run_str = step.get("run").and_then(JsonValue::as_str).unwrap_or("");
+        let step_cwd = step
+            .get("cwd")
             .and_then(JsonValue::as_str)
             .map(PathBuf::from)
-            .filter(|p| p.is_file())
-            .or_else(|| which_bin(cmd));
-        let (status, actual) = match bin {
-            None => ("missing", None),
-            Some(ref p) => match file_sha256(p) {
-                Ok(sha) if sha == expected => ("ok", Some(sha)),
-                Ok(sha) => ("mismatch", Some(sha)),
-                Err(_) => ("missing", None),
-            },
-        };
-        if status != "ok" {
+            .unwrap_or_else(|| PathBuf::from("."));
+        let argv0 = split_shell_tokens(run_str)
+            .and_then(|t| t.into_iter().next())
+            .unwrap_or_default();
+        let step_cmd = command_name(&argv0);
+        for (pi, pin) in pins.iter().enumerate() {
+            let pcmd = pin.get("command").and_then(JsonValue::as_str).unwrap_or("");
+            if pcmd == argv0 || pcmd == step_cmd {
+                matched_pin_indices[pi] = true;
+                let resolved = resolve_step_argv0(&argv0, &step_cwd);
+                let check = verify_single_pin(pin, resolved);
+                if check.get("status").and_then(JsonValue::as_str) != Some("ok") {
+                    all_ok = false;
+                }
+                checks.push(check);
+            }
+        }
+    }
+    for (pi, pin) in pins.iter().enumerate() {
+        if matched_pin_indices[pi] {
+            continue;
+        }
+        let cmd = pin.get("command").and_then(JsonValue::as_str).unwrap_or("");
+        let resolved = pin
+            .get("path")
+            .and_then(JsonValue::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|p| {
+                let pb = PathBuf::from(p);
+                if pb.is_absolute() && pb.is_file() {
+                    Some(pb.canonicalize().unwrap_or(pb))
+                } else {
+                    None
+                }
+            })
+            .or_else(|| which_bin(cmd).map(|p| p.canonicalize().unwrap_or(p)));
+        let check = verify_single_pin(pin, resolved);
+        if check.get("status").and_then(JsonValue::as_str) != Some("ok") {
             all_ok = false;
         }
-        checks.push(json!({
-            "command": cmd,
-            "expected_sha256": expected,
-            "actual_sha256": actual,
-            "status": status,
-        }));
+        checks.push(check);
     }
     (checks, all_ok)
 }
@@ -697,28 +941,29 @@ fn execute_plan(
             "error: runbook failed policy validation; run `brigade runbook plan`",
         );
     }
+    let is_consequential = plan
+        .get("consequential")
+        .and_then(JsonValue::as_bool)
+        .unwrap_or(false);
+    let has_contract = plan
+        .get("has_verification_contract")
+        .and_then(JsonValue::as_bool)
+        .unwrap_or(false);
+    if is_consequential || has_contract {
+        return CommandOutcome::not_ported("runbook run (verification_contract)");
+    }
+    if !approved {
+        return CommandOutcome::err(
+            2,
+            "error: runbook execution requires explicit --approved (review steps with `brigade runbook plan` first)",
+        );
+    }
     let (pin_checks, pins_ok) = check_pins(plan);
     if !pins_ok && !allow_pin_mismatch {
         return CommandOutcome::err(
             1,
             "error: runbook pin mismatch; inspect the binary and re-pin with `brigade runbook pin`",
         );
-    }
-    if !dry_run {
-        if let Ok(raw) = std::fs::read_to_string(runbook_path) {
-            if let Ok(val) = serde_json::from_str::<JsonValue>(&raw) {
-                let is_consequential = val
-                    .get("consequential")
-                    .and_then(JsonValue::as_bool)
-                    .unwrap_or(false);
-                let has_contract = val
-                    .get("verification_contract")
-                    .is_some_and(|v| !v.is_null());
-                if is_consequential || has_contract {
-                    return CommandOutcome::not_ported("runbook run (verification_contract)");
-                }
-            }
-        }
     }
     if dry_run {
         let mut dry = plan.clone();
@@ -742,22 +987,19 @@ fn execute_plan(
                 .unwrap_or(0)
         ));
     }
-    if !approved {
-        return CommandOutcome::err(
-            2,
-            "error: runbook execution requires explicit --approved (review steps with `brigade runbook plan` first)",
-        );
-    }
 
     let started_at = utc_now_iso_z();
     let stamp = started_at
-        .replace(['-', ':'], "")
-        .trim_end_matches('Z')
-        .to_string();
+        .get(..19)
+        .unwrap_or(&started_at)
+        .replace(['-', ':'], "");
     let runbook_id = plan
         .get("runbook_id")
         .and_then(JsonValue::as_str)
         .unwrap_or("runbook");
+    if let Err(err) = validate_safe_id("runbook_id", runbook_id) {
+        return CommandOutcome::err(2, format!("error: {err}"));
+    }
     let run_id_base = format!("{stamp}-{runbook_id}");
     let (run_id, run_dir) = match unique_run_dir(target, &run_id_base) {
         Ok(pair) => pair,
@@ -787,23 +1029,16 @@ fn execute_plan(
             }));
             continue;
         }
+        let step_cwd = step
+            .get("cwd")
+            .and_then(JsonValue::as_str)
+            .map(PathBuf::from)
+            .unwrap_or_else(|| target.to_path_buf());
+        let timeout_seconds = step.get("timeout_seconds").and_then(JsonValue::as_u64);
         let step_started = utc_now_iso_z();
-        let output = if cfg!(windows) {
-            Command::new("cmd")
-                .args(["/C", run_str])
-                .current_dir(target)
-                .output()
-        } else {
-            Command::new("sh")
-                .args(["-c", run_str])
-                .current_dir(target)
-                .output()
-        };
+        let (exit_code, timed_out, stdout_bytes, stderr_bytes) =
+            run_shell_with_timeout(run_str, &step_cwd, timeout_seconds);
         let step_completed = utc_now_iso_z();
-        let (exit_code, stdout_bytes, stderr_bytes) = match output {
-            Ok(out) => (out.status.code().unwrap_or(1), out.stdout, out.stderr),
-            Err(err) => (127, Vec::new(), err.to_string().into_bytes()),
-        };
 
         let stdout_name = format!("step-{idx:02}-{step_id}.stdout.log");
         let stderr_name = format!("step-{idx:02}-{step_id}.stderr.log");
@@ -823,8 +1058,10 @@ fn execute_plan(
             "index": idx,
             "id": step_id,
             "run": run_str,
+            "cwd": step_cwd.display().to_string(),
             "status": step_status,
             "exit_code": exit_code,
+            "timed_out": timed_out,
             "started_at": step_started,
             "completed_at": step_completed,
             "stdout_log_path": stdout_path.display().to_string(),
@@ -842,6 +1079,8 @@ fn execute_plan(
         "runbook_id": runbook_id,
         "runbook_path": runbook_path.display().to_string(),
         "target": target.display().to_string(),
+        "approved": true,
+        "start_index": start_index,
         "status": overall_status,
         "started_at": started_at,
         "completed_at": utc_now_iso_z(),
