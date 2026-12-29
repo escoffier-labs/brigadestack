@@ -391,9 +391,9 @@ fn run_systemctl_user(args: &[&str]) -> bool {
 
 fn default_care_runbook(entry: &CareEntrySpec) -> JsonValue {
     let step_cmd = match entry.entry_id {
-        "daily-care" | "care-scan" => "brigade memory care --target .",
+        "daily-care" | "care-scan" => "brigade memory care scan --target .",
         "ingest-sweep" | "handoff-ingest" => "brigade ingest --target .",
-        "weekly-outcome-ratchet" => "brigade outcome status --target .",
+        "weekly-outcome-ratchet" => "brigade outcome ratchet --target .",
         "daily-observability" => "brigade handoff doctor --target .",
         "nightly-ops" => "brigade doctor --target .",
         "memory-refresh" => "brigade memory status --target .",
@@ -514,13 +514,17 @@ fn cmd_install(args: &CareInstallArgs) -> CommandOutcome {
         );
         let tmr_body = render_timer_unit(&target, entry, on_cal);
 
+        let explicit_reflect_opts =
+            entry.entry_id == "memory-reflect" && (args.reflect_auto_apply || args.scope.is_some());
         for (path, expected_body, is_timer) in
             [(&svc_path, &svc_body, false), (&tmr_path, &tmr_body, true)]
         {
             if path.exists() && !args.adopt {
                 if !is_managed_unit(path) {
                     conflicts.push(path.display().to_string());
-                } else if !(is_timer && explicit_schedule.is_some()) {
+                } else if !(is_timer && explicit_schedule.is_some())
+                    && !(!is_timer && explicit_reflect_opts)
+                {
                     if let Ok(existing) = std::fs::read_to_string(path) {
                         if existing != *expected_body {
                             conflicts.push(path.display().to_string());
@@ -577,8 +581,24 @@ fn cmd_install(args: &CareInstallArgs) -> CommandOutcome {
     for (entry, svc_path, svc_body, tmr_path, tmr_body, want_link) in &actions {
         if !args.dry_run {
             if let Some(rel) = entry.runbook_rel {
+                let mut cur = target.clone();
+                for comp in Path::new(rel).components() {
+                    cur.push(comp);
+                    if std::fs::symlink_metadata(&cur)
+                        .map(|m| m.file_type().is_symlink())
+                        .unwrap_or(false)
+                    {
+                        return CommandOutcome::err(
+                            2,
+                            format!(
+                                "error: refusing to write care runbook through symlink: {}",
+                                cur.display()
+                            ),
+                        );
+                    }
+                }
                 let rb_path = target.join(rel);
-                if !rb_path.exists() {
+                if std::fs::symlink_metadata(&rb_path).is_err() {
                     if let Some(parent) = rb_path.parent() {
                         if let Err(err) = std::fs::create_dir_all(parent) {
                             return CommandOutcome::err(
@@ -812,7 +832,8 @@ fn cmd_uninstall(args: &CareUninstallArgs) -> CommandOutcome {
         let want_link = wants_dir.join(format!("{base}.timer"));
 
         let timer_name = format!("{base}.timer");
-        if !args.dry_run && (tmr_path.exists() || std::fs::symlink_metadata(&want_link).is_ok()) {
+        let managed_timer = tmr_path.exists() && is_managed_unit(&tmr_path);
+        if !args.dry_run && managed_timer {
             let _ = run_systemctl_user(&["disable", "--now", &timer_name]);
         }
         for path in [&svc_path, &tmr_path] {
