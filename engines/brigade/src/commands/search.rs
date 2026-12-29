@@ -96,7 +96,10 @@ pub fn dispatch(args: &SearchArgs) -> CommandOutcome {
                         if code == 0 {
                             CommandOutcome::ok(err.to_string().trim_end_matches('\n').to_string())
                         } else {
-                            CommandOutcome::err(2, err.to_string().trim_end_matches('\n').to_string())
+                            CommandOutcome::err(
+                                2,
+                                err.to_string().trim_end_matches('\n').to_string(),
+                            )
                         }
                     }
                 }
@@ -216,7 +219,10 @@ pub(crate) fn render_plan_md(title: &str, payload: &JsonValue) -> String {
         String::new(),
         format!(
             "- target: {}",
-            payload.get("target").and_then(JsonValue::as_str).unwrap_or("")
+            payload
+                .get("target")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("")
         ),
     ];
     if let Some(station) = payload.get("station").and_then(JsonValue::as_str) {
@@ -291,10 +297,7 @@ pub(crate) fn write_station_plan(
         .and_then(JsonValue::as_str)
         .map(str::to_string)
         .unwrap_or_else(utc_now_iso_z);
-    let stamp = created
-        .replace(':', "")
-        .replace('+', "Z")
-        .replace('.', "-");
+    let stamp = created.replace(':', "").replace('+', "Z").replace('.', "-");
     let kind = payload
         .get("kind")
         .and_then(JsonValue::as_str)
@@ -423,7 +426,9 @@ fn status_payload(target_raw: &Path) -> JsonValue {
                     "unwired".to_string(),
                     format!(
                         "{} installed; run `{} sync` to build {}",
-                        bin.file_name().and_then(|n| n.to_str()).unwrap_or(CODE_GRAPH_BIN_NAME),
+                        bin.file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or(CODE_GRAPH_BIN_NAME),
                         bin.display(),
                         db.display()
                     ),
@@ -434,11 +439,17 @@ fn status_payload(target_raw: &Path) -> JsonValue {
                     .and_then(JsonValue::as_i64)
                     .unwrap_or(0);
                 if code == 124 {
-                    ("timeout".to_string(), "code-graph doctor timed out".to_string())
+                    (
+                        "timeout".to_string(),
+                        "code-graph doctor timed out".to_string(),
+                    )
                 } else if code != 0 {
                     ("fail".to_string(), format!("code-graph doctor exit {code}"))
                 } else {
-                    ("ok".to_string(), format!("code-graph db present at {}", db.display()))
+                    (
+                        "ok".to_string(),
+                        format!("code-graph db present at {}", db.display()),
+                    )
                 }
             };
             code_graph_row.insert("health".into(), json!(gh));
@@ -503,7 +514,10 @@ fn status_payload(target_raw: &Path) -> JsonValue {
     }
 
     let mut tools = Map::new();
-    tools.insert(CODE_GRAPH_BIN_NAME.into(), JsonValue::Object(code_graph_row));
+    tools.insert(
+        CODE_GRAPH_BIN_NAME.into(),
+        JsonValue::Object(code_graph_row),
+    );
     tools.insert("code-search-api".into(), JsonValue::Object(api_row));
     tools.insert("code-search-mcp".into(), JsonValue::Object(mcp_row));
 
@@ -568,7 +582,11 @@ fn run_status(target: &Path, json_output: bool) -> CommandOutcome {
     if let Some(tools) = payload.get("tools").and_then(JsonValue::as_object) {
         for (name, row) in tools {
             if let Some(obj) = row.as_object() {
-                let marker = if obj.get("installed").and_then(JsonValue::as_bool).unwrap_or(false) {
+                let marker = if obj
+                    .get("installed")
+                    .and_then(JsonValue::as_bool)
+                    .unwrap_or(false)
+                {
                     "installed"
                 } else {
                     "missing"
@@ -623,7 +641,11 @@ fn run_doctor(target: &Path, json_output: bool) -> CommandOutcome {
         if let Some(tools) = payload.get("tools").and_then(JsonValue::as_object) {
             for (name, row) in tools {
                 if let Some(obj) = row.as_object() {
-                    if obj.get("installed").and_then(JsonValue::as_bool).unwrap_or(false) {
+                    if obj
+                        .get("installed")
+                        .and_then(JsonValue::as_bool)
+                        .unwrap_or(false)
+                    {
                         let h = obj.get("health").and_then(JsonValue::as_str).unwrap_or("?");
                         let s = obj.get("summary").and_then(JsonValue::as_str).unwrap_or("");
                         lines.push(format!("- {name}: {h} - {s}"));

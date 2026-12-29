@@ -74,10 +74,7 @@ pub fn dispatch(args: &SetupArgs) -> CommandOutcome {
                 }
             };
             let Some(components) = val.get("components").and_then(JsonValue::as_object) else {
-                return CommandOutcome::err(
-                    1,
-                    "error: manifest missing 'components' object",
-                );
+                return CommandOutcome::err(1, "error: manifest missing 'components' object");
             };
             let mut lines = vec![format!(
                 "setup dry-run: manifest={} ({} component(s))",

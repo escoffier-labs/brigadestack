@@ -329,7 +329,9 @@ pub fn dispatch(args: &RunArgs) -> CommandOutcome {
             RunCloudCommand::Launch(_) => CommandOutcome::not_ported("run cloud launch"),
             RunCloudCommand::Doctor(_) => CommandOutcome::not_ported("run cloud doctor"),
             RunCloudCommand::Canary(_) => CommandOutcome::not_ported("run cloud canary"),
-            RunCloudCommand::Grokbot(rest) => not_ported_subcommand("run cloud grokbot", &rest.args),
+            RunCloudCommand::Grokbot(rest) => {
+                not_ported_subcommand("run cloud grokbot", &rest.args)
+            }
             RunCloudCommand::Unported(rest) => not_ported_subcommand("run cloud", rest),
         },
         RunCommand::Unported(rest) => not_ported_subcommand("run", rest),
@@ -351,8 +353,8 @@ fn load_registry(target: &Path) -> Result<JsonValue, String> {
     }
     let raw = std::fs::read_to_string(&path)
         .map_err(|err| format!("failed to read {}: {err}", path.display()))?;
-    let val: JsonValue = serde_json::from_str(&raw)
-        .map_err(|err| format!("invalid cloud registry JSON: {err}"))?;
+    let val: JsonValue =
+        serde_json::from_str(&raw).map_err(|err| format!("invalid cloud registry JSON: {err}"))?;
     if !val.is_object() {
         return Err("cloud registry must be a JSON object".into());
     }
@@ -455,8 +457,14 @@ fn cmd_cloud_status(args: &CloudStatusArgs) -> CommandOutcome {
     }
     let mut lines = vec![format!("run cloud status: {} task(s)", rows.len())];
     for row in &rows {
-        let id = row.get("task_id").and_then(JsonValue::as_str).unwrap_or("-");
-        let provider = row.get("provider").and_then(JsonValue::as_str).unwrap_or("-");
+        let id = row
+            .get("task_id")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("-");
+        let provider = row
+            .get("provider")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("-");
         let cls = row
             .get("classification")
             .and_then(JsonValue::as_str)
@@ -617,9 +625,7 @@ fn cmd_cloud_sweep(args: &CloudSimpleArgs) -> CommandOutcome {
     }
     CommandOutcome::ok(format!(
         "run cloud sweep (report only): {} ready-to-land, {} orphaned",
-        payload["ready_to_land"]
-            .as_array()
-            .map_or(0, Vec::len),
+        payload["ready_to_land"].as_array().map_or(0, Vec::len),
         payload["orphaned"].as_array().map_or(0, Vec::len)
     ))
 }

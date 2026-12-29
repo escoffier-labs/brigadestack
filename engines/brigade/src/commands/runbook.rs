@@ -277,10 +277,10 @@ fn is_dangerous_command(command: &str) -> bool {
 }
 
 fn read_runbook(path: &Path, require_pin_hashes: bool) -> Result<Map<String, JsonValue>, String> {
-    let raw = std::fs::read_to_string(path)
-        .map_err(|err| format!("invalid runbook JSON: {err}"))?;
-    let val: JsonValue = serde_json::from_str(&raw)
-        .map_err(|err| format!("invalid runbook JSON: {err}"))?;
+    let raw =
+        std::fs::read_to_string(path).map_err(|err| format!("invalid runbook JSON: {err}"))?;
+    let val: JsonValue =
+        serde_json::from_str(&raw).map_err(|err| format!("invalid runbook JSON: {err}"))?;
     let Some(obj) = val.as_object() else {
         return Err("runbook must be a JSON object".into());
     };
@@ -401,7 +401,9 @@ fn build_plan_payload(target: &Path, runbook_path: &Path) -> Result<JsonValue, S
             .to_string();
         let cmd = command_name(&run_str);
         if is_dangerous_command(&run_str) {
-            policy_failures.push(format!("step {index} ({step_id}) matched destructive pattern"));
+            policy_failures.push(format!(
+                "step {index} ({step_id}) matched destructive pattern"
+            ));
         }
         if let Some(ref allowed_list) = allowed {
             if !allowed_list.iter().any(|a| a == &cmd) {
@@ -509,8 +511,8 @@ fn cmd_plan(args: &RunbookPlanArgs) -> CommandOutcome {
 }
 
 fn file_sha256(path: &Path) -> Result<String, String> {
-    let bytes = std::fs::read(path)
-        .map_err(|err| format!("failed to read {}: {err}", path.display()))?;
+    let bytes =
+        std::fs::read(path).map_err(|err| format!("failed to read {}: {err}", path.display()))?;
     Ok(sha256_hex(&bytes))
 }
 
@@ -670,7 +672,10 @@ fn execute_plan(
         .and_then(JsonValue::as_bool)
         .unwrap_or(false);
     if !policy_valid {
-        return CommandOutcome::err(1, "error: runbook failed policy validation; run `brigade runbook plan`");
+        return CommandOutcome::err(
+            1,
+            "error: runbook failed policy validation; run `brigade runbook plan`",
+        );
     }
     let (pin_checks, pins_ok) = check_pins(plan);
     if !pins_ok && !allow_pin_mismatch {
@@ -773,7 +778,11 @@ fn execute_plan(
         log_digests.insert(stdout_name, json!(sha256_hex(&stdout_bytes)));
         log_digests.insert(stderr_name, json!(sha256_hex(&stderr_bytes)));
 
-        let step_status = if exit_code == 0 { "completed" } else { "failed" };
+        let step_status = if exit_code == 0 {
+            "completed"
+        } else {
+            "failed"
+        };
         step_results.push(json!({
             "index": idx,
             "id": step_id,
@@ -874,8 +883,14 @@ fn load_all_receipts(target: &Path) -> Vec<JsonValue> {
         }
     }
     receipts.sort_by(|a, b| {
-        let ka = a.get("started_at").and_then(JsonValue::as_str).unwrap_or("");
-        let kb = b.get("started_at").and_then(JsonValue::as_str).unwrap_or("");
+        let ka = a
+            .get("started_at")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("");
+        let kb = b
+            .get("started_at")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("");
         kb.cmp(ka)
     });
     receipts

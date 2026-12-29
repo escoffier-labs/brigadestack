@@ -18,9 +18,16 @@ fn handoff_template_uses_packaged_fallback_and_prefers_local() {
         .arg(tmp.path())
         .output()
         .unwrap();
-    assert!(out.status.success(), "stderr={}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let packaged = String::from_utf8_lossy(&out.stdout);
-    assert!(packaged.contains("Handoff") || packaged.contains("#"), "unexpected template: {packaged}");
+    assert!(
+        packaged.contains("Handoff") || packaged.contains("#"),
+        "unexpected template: {packaged}"
+    );
 
     let local_dir = tmp.path().join(".claude").join("memory-handoffs");
     std::fs::create_dir_all(&local_dir).unwrap();
@@ -32,7 +39,10 @@ fn handoff_template_uses_packaged_fallback_and_prefers_local() {
         .output()
         .unwrap();
     assert!(out2.status.success());
-    assert_eq!(String::from_utf8_lossy(&out2.stdout), "# Custom Local Template\n");
+    assert_eq!(
+        String::from_utf8_lossy(&out2.stdout),
+        "# Custom Local Template\n"
+    );
 }
 
 #[test]
@@ -116,7 +126,12 @@ fn proof_runs_show_doctor_ci_init_and_unported() {
     assert_eq!(runs_val["runs"].as_array().unwrap().len(), 0);
 
     // Seed a synthetic proof receipt.
-    let receipt_dir = tmp.path().join(".brigade").join("proof").join("runs").join("run-abc12345");
+    let receipt_dir = tmp
+        .path()
+        .join(".brigade")
+        .join("proof")
+        .join("runs")
+        .join("run-abc12345");
     std::fs::create_dir_all(&receipt_dir).unwrap();
     std::fs::write(
         receipt_dir.join("receipt.json"),
@@ -136,7 +151,11 @@ fn proof_runs_show_doctor_ci_init_and_unported() {
         .arg("--json")
         .output()
         .unwrap();
-    assert!(show_out.status.success(), "stderr={}", String::from_utf8_lossy(&show_out.stderr));
+    assert!(
+        show_out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&show_out.stderr)
+    );
     let shown: JsonValue = serde_json::from_slice(&show_out.stdout).unwrap();
     assert_eq!(shown["run_id"], "run-abc12345");
 
@@ -157,7 +176,11 @@ fn proof_runs_show_doctor_ci_init_and_unported() {
         .output()
         .unwrap();
     assert!(ci_out.status.success());
-    assert!(tmp.path().join(".github/workflows/proof-gate.yml").is_file());
+    assert!(
+        tmp.path()
+            .join(".github/workflows/proof-gate.yml")
+            .is_file()
+    );
 
     let ci_dup = brigade()
         .args(["proof", "ci-init", "--target"])
@@ -176,7 +199,11 @@ fn proof_runs_show_doctor_ci_init_and_unported() {
 
     for sub in ["check", "gate", "sanity"] {
         let res = brigade().args(["proof", sub]).output().unwrap();
-        assert_eq!(res.status.code(), Some(3), "expected exit 3 for proof {sub}");
+        assert_eq!(
+            res.status.code(),
+            Some(3),
+            "expected exit 3 for proof {sub}"
+        );
     }
     let ch = brigade()
         .args([
@@ -190,7 +217,11 @@ fn proof_runs_show_doctor_ci_init_and_unported() {
         ])
         .output()
         .unwrap();
-    assert_eq!(ch.status.code(), Some(3), "expected exit 3 for proof challenge");
+    assert_eq!(
+        ch.status.code(),
+        Some(3),
+        "expected exit 3 for proof challenge"
+    );
 }
 
 #[test]
@@ -206,10 +237,21 @@ fn care_install_status_uninstall_isolated_in_temp_dir() {
         .env("XDG_CONFIG_HOME", &xdg)
         .args(["care", "install", "--target"])
         .arg(&target)
-        .args(["--backend", "systemd", "--entry", "daily-care", "--dry-run", "--json"])
+        .args([
+            "--backend",
+            "systemd",
+            "--entry",
+            "daily-care",
+            "--dry-run",
+            "--json",
+        ])
         .output()
         .unwrap();
-    assert!(dry.status.success(), "stderr={}", String::from_utf8_lossy(&dry.stderr));
+    assert!(
+        dry.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&dry.stderr)
+    );
     let dry_json: JsonValue = serde_json::from_slice(&dry.stdout).unwrap();
     assert_eq!(dry_json["dry_run"], true);
 
@@ -221,7 +263,11 @@ fn care_install_status_uninstall_isolated_in_temp_dir() {
         .args(["--backend", "systemd", "--entry", "daily-care", "--json"])
         .output()
         .unwrap();
-    assert!(inst.status.success(), "stderr={}", String::from_utf8_lossy(&inst.stderr));
+    assert!(
+        inst.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&inst.stderr)
+    );
 
     let st = brigade()
         .env("HOME", tmp.path())
@@ -231,7 +277,11 @@ fn care_install_status_uninstall_isolated_in_temp_dir() {
         .args(["--backend", "systemd", "--entry", "daily-care", "--json"])
         .output()
         .unwrap();
-    assert!(st.status.success(), "stderr={}", String::from_utf8_lossy(&st.stderr));
+    assert!(
+        st.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&st.stderr)
+    );
     let st_json: JsonValue = serde_json::from_slice(&st.stdout).unwrap();
     assert_eq!(st_json["backend"], "systemd");
     assert_eq!(st_json["status"], "current");
@@ -282,7 +332,11 @@ fn runbook_plan_pin_run_and_closeout() {
         .arg("--json")
         .output()
         .unwrap();
-    assert!(plan.status.success(), "stderr={}", String::from_utf8_lossy(&plan.stderr));
+    assert!(
+        plan.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&plan.stderr)
+    );
     let plan_val: JsonValue = serde_json::from_slice(&plan.stdout).unwrap();
     assert_eq!(plan_val["step_count"], 1);
     assert!(plan_val["runbook_id"].is_string());
@@ -295,7 +349,11 @@ fn runbook_plan_pin_run_and_closeout() {
         .arg("--json")
         .output()
         .unwrap();
-    assert!(pin.status.success(), "stderr={}", String::from_utf8_lossy(&pin.stderr));
+    assert!(
+        pin.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&pin.stderr)
+    );
 
     // Unapproved execution must be refused.
     let unapproved = brigade()
@@ -315,7 +373,11 @@ fn runbook_plan_pin_run_and_closeout() {
         .args(["--approved", "--json"])
         .output()
         .unwrap();
-    assert!(run.status.success(), "stderr={}", String::from_utf8_lossy(&run.stderr));
+    assert!(
+        run.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&run.stderr)
+    );
     let run_val: JsonValue = serde_json::from_slice(&run.stdout).unwrap();
     let run_id = run_val["run_id"].as_str().unwrap().to_string();
     assert_eq!(run_val["status"], "completed");
@@ -326,7 +388,11 @@ fn runbook_plan_pin_run_and_closeout() {
         .arg("--json")
         .output()
         .unwrap();
-    assert!(close.status.success(), "stderr={}", String::from_utf8_lossy(&close.stderr));
+    assert!(
+        close.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&close.stderr)
+    );
 
     let import_unported = brigade()
         .args(["runbook", "closeout", &run_id, "--target"])
@@ -355,7 +421,11 @@ fn run_cloud_registry_and_unported_subcommands() {
         ])
         .output()
         .unwrap();
-    assert!(reg.status.success(), "stderr={}", String::from_utf8_lossy(&reg.stderr));
+    assert!(
+        reg.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&reg.stderr)
+    );
 
     let st = brigade()
         .args(["run", "cloud", "status", "--target"])
@@ -405,10 +475,7 @@ fn run_cloud_registry_and_unported_subcommands() {
         .unwrap();
     assert_eq!(approve.status.code(), Some(3));
 
-    let sync = brigade()
-        .args(["run", "cloud", "sync"])
-        .output()
-        .unwrap();
+    let sync = brigade().args(["run", "cloud", "sync"]).output().unwrap();
     assert_eq!(sync.status.code(), Some(3));
 }
 
@@ -442,7 +509,11 @@ fn setup_and_update_cli_contract() {
         .arg(&manifest_path)
         .output()
         .unwrap();
-    assert!(dry.status.success(), "stderr={}", String::from_utf8_lossy(&dry.stderr));
+    assert!(
+        dry.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&dry.stderr)
+    );
     assert!(String::from_utf8_lossy(&dry.stdout).contains("brigade-hub"));
 
     let setup_live = brigade().arg("setup").output().unwrap();

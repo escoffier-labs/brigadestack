@@ -279,7 +279,9 @@ fn parse_schedules(
             return Err(format!("invalid --schedule (expected JOB_ID=VALUE): {raw}"));
         }
         if !selected.iter().any(|e| e.entry_id == id) {
-            return Err(format!("--schedule target '{id}' is not in selected entries"));
+            return Err(format!(
+                "--schedule target '{id}' is not in selected entries"
+            ));
         }
         map.insert(id.to_string(), val.to_string());
     }
@@ -377,8 +379,14 @@ fn latest_receipt_for_entry(target: &Path, entry: &CareEntrySpec) -> (Option<Jso
         }
     }
     receipts.sort_by(|a, b| {
-        let ka = a.get("started_at").and_then(JsonValue::as_str).unwrap_or("");
-        let kb = b.get("started_at").and_then(JsonValue::as_str).unwrap_or("");
+        let ka = a
+            .get("started_at")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("");
+        let kb = b
+            .get("started_at")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("");
         kb.cmp(ka)
     });
     let mut consecutive_failures = 0usize;
@@ -451,7 +459,14 @@ fn cmd_install(args: &CareInstallArgs) -> CommandOutcome {
                 conflicts.push(path.display().to_string());
             }
         }
-        actions.push((entry.entry_id, svc_path, svc_body, tmr_path, tmr_body, want_link));
+        actions.push((
+            entry.entry_id,
+            svc_path,
+            svc_body,
+            tmr_path,
+            tmr_body,
+            want_link,
+        ));
     }
 
     if !conflicts.is_empty() {
@@ -541,8 +556,14 @@ fn cmd_install(args: &CareInstallArgs) -> CommandOutcome {
         written_rows.len()
     )];
     for row in &written_rows {
-        let id = row.get("entry_id").and_then(JsonValue::as_str).unwrap_or("");
-        let tmr = row.get("timer_path").and_then(JsonValue::as_str).unwrap_or("");
+        let id = row
+            .get("entry_id")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("");
+        let tmr = row
+            .get("timer_path")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("");
         lines.push(format!("- {id}: {tmr}"));
     }
     CommandOutcome::ok(lines.join("\n"))
@@ -586,7 +607,10 @@ fn cmd_status(args: &CareStatusArgs) -> CommandOutcome {
         let tmr_exists = tmr_path.exists();
         let unit_status = if !svc_exists && !tmr_exists {
             "missing"
-        } else if svc_exists && tmr_exists && is_managed_unit(&svc_path) && is_managed_unit(&tmr_path)
+        } else if svc_exists
+            && tmr_exists
+            && is_managed_unit(&svc_path)
+            && is_managed_unit(&tmr_path)
         {
             installed_count += 1;
             "current"
@@ -644,9 +668,15 @@ fn cmd_status(args: &CareStatusArgs) -> CommandOutcome {
     }
     let mut lines = vec![format!("care status ({backend}): {overall}")];
     for row in &entry_payloads {
-        let id = row.get("entry_id").and_then(JsonValue::as_str).unwrap_or("");
+        let id = row
+            .get("entry_id")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("");
         let st = row.get("status").and_then(JsonValue::as_str).unwrap_or("");
-        let en = row.get("enabled").and_then(JsonValue::as_bool).unwrap_or(false);
+        let en = row
+            .get("enabled")
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(false);
         lines.push(format!("- {id}: {st} (enabled={en})"));
     }
     CommandOutcome {

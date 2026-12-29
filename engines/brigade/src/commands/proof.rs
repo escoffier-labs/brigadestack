@@ -302,16 +302,14 @@ fn list_receipt_entries(target: &Path) -> Vec<(String, PathBuf, JsonValue)> {
         }
     }
     entries.sort_by(|a, b| {
-        let ka = a
-            .2
-            .get("started_at")
-            .and_then(JsonValue::as_str)
-            .unwrap_or(&a.0);
-        let kb = b
-            .2
-            .get("started_at")
-            .and_then(JsonValue::as_str)
-            .unwrap_or(&b.0);
+        let ka =
+            a.2.get("started_at")
+                .and_then(JsonValue::as_str)
+                .unwrap_or(&a.0);
+        let kb =
+            b.2.get("started_at")
+                .and_then(JsonValue::as_str)
+                .unwrap_or(&b.0);
         kb.cmp(ka).then_with(|| b.0.cmp(&a.0))
     });
     entries
@@ -465,7 +463,10 @@ fn cmd_show(args: &ProofShowArgs) -> CommandOutcome {
         }
     };
     let Some((_run_id, receipt_path, payload)) = found else {
-        return CommandOutcome::err(1, format!("error: proof receipt not found: {}", args.run_id));
+        return CommandOutcome::err(
+            1,
+            format!("error: proof receipt not found: {}", args.run_id),
+        );
     };
     if args.json {
         return CommandOutcome::ok(json_pretty(&payload));
@@ -646,8 +647,7 @@ fn cmd_doctor(args: &ProofDoctorArgs) -> CommandOutcome {
         );
     }
     let policy_path = target.join(POLICY_PATH_REL);
-    let policy_present =
-        policy_path.exists() || std::fs::symlink_metadata(&policy_path).is_ok();
+    let policy_present = policy_path.exists() || std::fs::symlink_metadata(&policy_path).is_ok();
 
     let mut checks: Vec<(&'static str, String, String)> = Vec::new();
     if !policy_present {
@@ -656,13 +656,14 @@ fn cmd_doctor(args: &ProofDoctorArgs) -> CommandOutcome {
             "proof: policy".into(),
             format!("no proof policy configured at {POLICY_PATH_REL}"),
         ));
-    } else if std::fs::symlink_metadata(&policy_path)
-        .is_ok_and(|m| m.file_type().is_symlink())
-    {
+    } else if std::fs::symlink_metadata(&policy_path).is_ok_and(|m| m.file_type().is_symlink()) {
         checks.push((
             "FAIL",
             "proof: policy".into(),
-            format!("policy file must not be a symlink: {}", policy_path.display()),
+            format!(
+                "policy file must not be a symlink: {}",
+                policy_path.display()
+            ),
         ));
     } else {
         match std::fs::read_to_string(&policy_path)
@@ -689,11 +690,9 @@ fn cmd_doctor(args: &ProofDoctorArgs) -> CommandOutcome {
                 ));
 
                 // Git tracked check
-                let tracked = git_output(
-                    &target,
-                    &["ls-files", "--error-unmatch", POLICY_PATH_REL],
-                )
-                .is_some_and(|(code, _)| code == 0);
+                let tracked =
+                    git_output(&target, &["ls-files", "--error-unmatch", POLICY_PATH_REL])
+                        .is_some_and(|(code, _)| code == 0);
                 let require_tracked = policy
                     .get("gate")
                     .and_then(|g| g.get("require_tracked_policy"))
@@ -731,8 +730,9 @@ fn cmd_doctor(args: &ProofDoctorArgs) -> CommandOutcome {
                             "refusing --policy-base HEAD; use a trusted base branch/commit".into(),
                         ));
                     } else {
-                        let ok = git_output(&target, &["rev-parse", "--verify", "--quiet", explicit])
-                            .is_some_and(|(code, _)| code == 0);
+                        let ok =
+                            git_output(&target, &["rev-parse", "--verify", "--quiet", explicit])
+                                .is_some_and(|(code, _)| code == 0);
                         if ok {
                             checks.push((
                                 "OK",

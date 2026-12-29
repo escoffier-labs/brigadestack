@@ -299,7 +299,11 @@ fn run_status(target: &Path, json_output: bool) -> CommandOutcome {
     if let Some(tools) = payload.get("tools").and_then(JsonValue::as_object) {
         for (name, row) in tools {
             if let Some(obj) = row.as_object() {
-                let marker = if obj.get("installed").and_then(JsonValue::as_bool).unwrap_or(false) {
+                let marker = if obj
+                    .get("installed")
+                    .and_then(JsonValue::as_bool)
+                    .unwrap_or(false)
+                {
                     "installed"
                 } else {
                     "missing"
@@ -344,7 +348,11 @@ fn run_doctor(target: &Path, json_output: bool) -> CommandOutcome {
         if let Some(tools) = payload.get("tools").and_then(JsonValue::as_object) {
             for (name, row) in tools {
                 if let Some(obj) = row.as_object() {
-                    if obj.get("installed").and_then(JsonValue::as_bool).unwrap_or(false) {
+                    if obj
+                        .get("installed")
+                        .and_then(JsonValue::as_bool)
+                        .unwrap_or(false)
+                    {
                         let h = obj.get("health").and_then(JsonValue::as_str).unwrap_or("?");
                         let s = obj.get("summary").and_then(JsonValue::as_str).unwrap_or("");
                         lines.push(format!("- {name}: {h} - {s}"));
