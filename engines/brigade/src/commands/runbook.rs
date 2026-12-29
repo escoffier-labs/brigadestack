@@ -891,11 +891,10 @@ fn check_pins(plan: &JsonValue) -> (Vec<JsonValue>, bool) {
         let chosen_idx = pins
             .iter()
             .enumerate()
-            .find(|(_, pin)| {
-                let pcmd = pin.get("command").and_then(JsonValue::as_str).unwrap_or("");
-                step_id.is_some()
+            .find(|(pi, pin)| {
+                !matched_pin_indices[*pi]
+                    && step_id.is_some()
                     && pin.get("step_id").and_then(JsonValue::as_str) == step_id
-                    && (pcmd == argv0 || pcmd == step_cmd)
             })
             .map(|(pi, _)| pi)
             .or_else(|| {
