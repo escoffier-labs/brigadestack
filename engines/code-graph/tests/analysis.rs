@@ -970,6 +970,9 @@ fn affected_traces_ts_test_through_astro_component_frontmatter_calls() {
          test('renders card', () => {\n\
            Card();\n\
          });\n\n\
+         test('renders via container', async () => {\n\
+           await container.renderToString(Card);\n\
+         });\n\n\
          test('unrelated', () => {\n\
            const n = 1;\n\
          });\n",
@@ -993,7 +996,13 @@ fn affected_traces_ts_test_through_astro_component_frontmatter_calls() {
         .iter()
         .map(|e| e.nodeid.as_str())
         .collect();
-    assert_eq!(nodeids, vec!["tests/card.test.ts::renders card"]);
+    assert_eq!(
+        nodeids,
+        vec![
+            "tests/card.test.ts::renders card",
+            "tests/card.test.ts::renders via container",
+        ]
+    );
     assert!(report.file_level_fallbacks.is_empty(), "{report:?}");
     assert!(report.gaps.is_empty(), "{report:?}");
 }

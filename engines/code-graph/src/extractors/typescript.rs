@@ -165,11 +165,63 @@ impl LangSpec for TypeScriptSpec {
         &self,
         node: TsNode<'_>,
         source: &[u8],
-        _imports: &[Import],
+        imports: &[Import],
         out: &mut Vec<CallTarget>,
     ) {
-        if self.is_test_file && node.kind() == "call_expression" {
-            collect_test_callback_ref_calls(node, source, out);
+        if node.kind() == "call_expression" {
+            if self.is_test_file {
+                collect_test_callback_ref_calls(node, source, out);
+            }
+            collect_astro_component_arg_calls(node, source, imports, out);
+        } else if matches!(
+            node.kind(),
+            "jsx_self_closing_element" | "jsx_opening_element"
+        ) {
+            collect_astro_jsx_calls(node, source, imports, out);
+        }
+    }
+}
+
+fn is_astro_imported_local(name: &str, imports: &[Import]) -> bool {
+    imports.iter().any(|import| {
+        import.module.to_ascii_lowercase().ends_with(".astro")
+            && import.local_name.as_deref() == Some(name)
+    })
+}
+
+fn collect_astro_component_arg_calls(
+    node: TsNode<'_>,
+    source: &[u8],
+    imports: &[Import],
+    out: &mut Vec<CallTarget>,
+) {
+    let Some(args_node) = node.child_by_field_name("arguments") else {
+        return;
+    };
+    let mut cursor = args_node.walk();
+    for arg in args_node.named_children(&mut cursor) {
+        if arg.kind() == "identifier" {
+            let name = node_text(arg, source);
+            if !name.is_empty() && is_astro_imported_local(&name, imports) {
+                out.push(CallTarget::bare(name));
+            }
+        }
+    }
+}
+
+fn collect_astro_jsx_calls(
+    node: TsNode<'_>,
+    source: &[u8],
+    imports: &[Import],
+    out: &mut Vec<CallTarget>,
+) {
+    let Some(name_node) = node.child_by_field_name("name") else {
+        return;
+    };
+    if name_node.kind() == "identifier" {
+        let name = node_text(name_node, source);
+        if !name.is_empty() && is_astro_imported_local(&name, imports) {
+            out.push(CallTarget::bare(name));
         }
     }
 }
