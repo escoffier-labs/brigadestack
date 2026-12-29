@@ -1014,7 +1014,7 @@ fn work_task_plan_fails_closed_on_plan_receipt_and_rejects_unsafe_footprints_and
       "type": "chore",
       "source": "manual",
       "plan_receipt": {
-        "schema": "brigade.work.plan_receipt.v1",
+        "schema": "brigade.plan-receipt.v1",
         "task_id": "t-bound",
         "kind": "plan",
         "digest": "0000000000000000000000000000000000000000000000000000000000000000",
@@ -1072,13 +1072,18 @@ fn work_task_plan_fails_closed_on_plan_receipt_and_rejects_unsafe_footprints_and
         stdout(&plan_missing),
         stderr(&plan_missing)
     );
+    assert!(
+        stderr(&plan_missing).contains("missing"),
+        "expected missing receipt error, got: {}",
+        stderr(&plan_missing)
+    );
 
     // Tampered plan receipt (wrong digest) must also fail closed with exit 2.
     let plans_dir = work_dir.join("plans");
     fs::create_dir_all(&plans_dir).unwrap();
     fs::write(
         plans_dir.join("t-bound.json"),
-        r#"{"schema":"brigade.work.plan_receipt.v1","task_id":"t-bound","kind":"plan","status":"draft","generation":1,"decisions":[]}"#,
+        r#"{"schema":"brigade.plan-receipt.v1","task_id":"t-bound","kind":"plan","status":"draft","generation":1,"decisions":[]}"#,
     )
     .unwrap();
     let plan_tampered = brigade(
@@ -1090,6 +1095,11 @@ fn work_task_plan_fails_closed_on_plan_receipt_and_rejects_unsafe_footprints_and
         Some(2),
         "stdout: {}\nstderr: {}",
         stdout(&plan_tampered),
+        stderr(&plan_tampered)
+    );
+    assert!(
+        stderr(&plan_tampered).contains("digest") || stderr(&plan_tampered).contains("match"),
+        "expected digest mismatch error, got: {}",
         stderr(&plan_tampered)
     );
 
