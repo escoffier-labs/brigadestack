@@ -20,6 +20,8 @@
 pub mod adapter;
 pub mod archive;
 pub mod cli;
+pub mod diff;
+pub mod discover;
 pub mod doctor;
 pub mod evidence;
 pub mod export_md;
@@ -30,6 +32,7 @@ pub mod migrate;
 pub mod paths;
 pub mod provenance;
 pub mod query;
+pub mod scans;
 pub mod security;
 pub mod sessions;
 pub mod sql_cmd;

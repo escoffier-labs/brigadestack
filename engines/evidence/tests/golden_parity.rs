@@ -399,7 +399,7 @@ fn rejects_missing_corrupt_and_unsupported_schema_archives() {
 #[test]
 fn unported_commands_exit_with_explicit_not_ported_status() {
     let tmp = TempDir::new().unwrap();
-    for cmd in ["crawl", "serve", "watch", "sources", "fork"] {
+    for cmd in ["crawl", "serve", "watch", "schedule", "adapter", "fork"] {
         let (code, stdout, stderr) = run_bin(tmp.path(), &[cmd]);
         assert_eq!(code, 2, "cmd={cmd}");
         assert!(stdout.is_empty(), "cmd={cmd}");
