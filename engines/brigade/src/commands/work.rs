@@ -814,26 +814,25 @@ fn run_brief(args: &WorkBriefArgs) -> CommandOutcome {
 }
 
 fn normalize_footprint_path(raw: &str) -> Option<String> {
-    let replaced = raw.trim().replace('\\', "/");
-    if replaced.is_empty() {
+    let text = raw.trim();
+    if text.is_empty()
+        || text.starts_with('/')
+        || text.starts_with('\\')
+        || text.starts_with("\\\\")
+        || text.starts_with("//")
+    {
         return None;
     }
-    let mut parts: Vec<&str> = Vec::new();
-    for seg in replaced.split('/') {
-        if seg.is_empty() || seg == "." {
-            continue;
-        }
-        if seg == ".." {
-            if let Some(last) = parts.last() {
-                if *last != ".." {
-                    parts.pop();
-                    continue;
-                }
-            }
-        }
-        parts.push(seg);
+    let bytes = text.as_bytes();
+    if bytes.len() >= 2 && bytes[1] == b':' {
+        return None;
     }
-    if parts.is_empty() {
+    let replaced = text.replace('\\', "/");
+    let parts: Vec<&str> = replaced
+        .split('/')
+        .filter(|seg| !seg.is_empty() && *seg != ".")
+        .collect();
+    if parts.is_empty() || parts.contains(&"..") {
         None
     } else {
         Some(parts.join("/"))

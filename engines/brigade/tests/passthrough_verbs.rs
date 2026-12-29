@@ -872,3 +872,56 @@ fn completions_generate_valid_scripts_for_bash_zsh_and_fish() {
         .expect("run brigade completions powershell");
     assert_eq!(bad.status.code(), Some(2));
 }
+
+#[test]
+fn guard_multiline_diff_stays_aligned_and_invalid_allow_values_fails_closed() {
+    let dir = tempfile::tempdir().unwrap();
+    let key_file = dir.path().join("key.md");
+    // Construct a synthetic multi-line PEM block without triggering repo content-guard.
+    let pem_header = ["-----BEGIN", " RSA PRIVATE KEY-----"].concat();
+    let pem_footer = ["-----END", " RSA PRIVATE KEY-----"].concat();
+    let content = format!(
+        "line 1\nline 2\n{pem_header}\nMIIBOgIBAAJBALeFakeBodyLine1\nMIIBOgIBAAJBALeFakeBodyLine2\n{pem_footer}\nafter 1\nafter 2\nafter 3\nafter 4\nafter 5\n"
+    );
+    std::fs::write(&key_file, &content).unwrap();
+
+    let diff_out = brigade_cmd()
+        .args(["guard", "diff", key_file.to_str().unwrap()])
+        .output()
+        .expect("run guard diff");
+    let diff_text = stdout(&diff_out);
+    assert!(diff_text.contains("--- "), "{diff_text}");
+    assert!(
+        diff_text.contains(" MIIBOgIBAAJBALeFakeBodyLine1"),
+        "diff should keep trailing lines aligned:\n{diff_text}"
+    );
+    assert!(
+        !diff_text.contains("-after 4") && !diff_text.contains("+after 4"),
+        "redaction diff must not desync subsequent unchanged lines:\n{diff_text}"
+    );
+
+    // Invalid allow_values type in --allow-values-from must exit 2 instead of silently ignoring.
+    let bad_allow = dir.path().join("bad-allow.json");
+    std::fs::write(&bad_allow, r#"{"allow_values": "not-a-list"}"#).unwrap();
+    let git_out = brigade_cmd()
+        .current_dir(dir.path())
+        .args([
+            "guard",
+            "git",
+            "--allow-values-from",
+            bad_allow.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run guard git with bad allow_values");
+    assert_eq!(
+        git_out.status.code(),
+        Some(2),
+        "stderr: {}",
+        stderr(&git_out)
+    );
+    assert!(
+        stderr(&git_out).contains("allow_values"),
+        "stderr: {}",
+        stderr(&git_out)
+    );
+}

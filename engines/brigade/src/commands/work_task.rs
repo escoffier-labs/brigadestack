@@ -625,14 +625,15 @@ fn run_plan(args: &WorkTaskPlanArgs) -> CommandOutcome {
 
     let plan_artifact = read_plan_artifact_summary(workspace.root(), &resolved_id, "plan");
     let meta_artifact = read_plan_artifact_summary(workspace.root(), &resolved_id, "meta");
+    let unresolved = match brigade_work::plans::unresolved_plan_decisions(&workspace, task) {
+        Ok(ids) => ids,
+        Err(err) => return CommandOutcome::err(2, format!("error: {}", err.message)),
+    };
     let decisions = match read_plan_decisions(workspace.root(), &resolved_id) {
         Ok(d) => d,
         Err(msg) => return CommandOutcome::err(2, format!("error: {msg}")),
     };
-    let unresolved_count = decisions
-        .iter()
-        .filter(|d| d.get("status").and_then(Value::as_str) != Some("resolved"))
-        .count();
+    let unresolved_count = unresolved.len();
 
     let mut payload = Map::new();
     payload.insert("id".into(), Value::str(resolved_id.clone()));
@@ -798,11 +799,24 @@ fn read_plan_decisions(root: &Path, task_id: &str) -> Result<Vec<Value>, String>
         .join("work")
         .join("plans")
         .join(format!("{task_id}.json"));
-    if !json_path.exists() {
-        return Ok(Vec::new());
-    }
-    let raw = fs::read_to_string(&json_path)
-        .map_err(|e| format!("cannot read plan receipt {}: {e}", json_path.display()))?;
+    let raw = match fs::read_to_string(&json_path) {
+        Ok(s) => s,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            if fs::symlink_metadata(&json_path).is_ok() {
+                return Err(format!(
+                    "plan receipt is a broken symlink: {}",
+                    json_path.display()
+                ));
+            }
+            return Ok(Vec::new());
+        }
+        Err(err) => {
+            return Err(format!(
+                "cannot read plan receipt {}: {err}",
+                json_path.display()
+            ));
+        }
+    };
     let val = json::parse(&raw)
         .map_err(|e| format!("invalid plan receipt JSON {}: {e}", json_path.display()))?;
     let Some(obj) = val.as_object() else {
@@ -822,16 +836,25 @@ fn read_plan_decisions(root: &Path, task_id: &str) -> Result<Vec<Value>, String>
 }
 
 fn read_github_issue(target: &Path, issue_ref: &str) -> Result<(Value, Vec<String>), String> {
-    let output = Command::new("gh")
+    let trimmed_ref = issue_ref.trim();
+    if trimmed_ref.is_empty()
+        || trimmed_ref.starts_with('-')
+        || trimmed_ref.chars().any(char::is_control)
+    {
+        return Err(format!("invalid GitHub issue reference: {issue_ref:?}"));
+    }
+    let mut child = Command::new("gh")
         .current_dir(target)
         .args([
             "issue",
             "view",
-            issue_ref,
+            trimmed_ref,
             "--json",
             "url,number,title,labels,state,body",
         ])
-        .output()
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
         .map_err(|err| {
             if err.kind() == std::io::ErrorKind::NotFound {
                 "gh CLI is not available on PATH".to_string()
@@ -839,6 +862,27 @@ fn read_github_issue(target: &Path, issue_ref: &str) -> Result<(Value, Vec<Strin
                 format!("failed to run gh issue view: {err}")
             }
         })?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err("gh issue view timed out after 30s".to_string());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            Err(err) => {
+                let _ = child.kill();
+                return Err(format!("failed waiting for gh issue view: {err}"));
+            }
+        }
+    }
+    let output = child
+        .wait_with_output()
+        .map_err(|err| format!("failed to collect gh issue view output: {err}"))?;
     if !output.status.success() {
         let stderr_str = String::from_utf8_lossy(&output.stderr).trim().to_string();
         let stdout_str = String::from_utf8_lossy(&output.stdout).trim().to_string();

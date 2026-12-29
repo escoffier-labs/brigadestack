@@ -78,8 +78,11 @@ pub fn load_policy_from_json_value(base: &Path, value: &Value) -> Result<Policy,
         let mut file = opts
             .open(&tmp_path)
             .map_err(|e| (2u8, format!("cannot create temporary policy: {e}")))?;
-        file.write_all(serialized.as_bytes())
-            .map_err(|e| (2u8, format!("cannot write temporary policy: {e}")))?;
+        if let Err(e) = file.write_all(serialized.as_bytes()) {
+            drop(file);
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err((2u8, format!("cannot write temporary policy: {e}")));
+        }
     }
     let loaded = load_cli_policy(base, tmp_path.to_str());
     let _ = std::fs::remove_file(&tmp_path);
@@ -126,8 +129,14 @@ fn load_repo_policy_with_allow_values(
     let arr_val = base_obj
         .entry("allow_values".to_string())
         .or_insert_with(|| Value::Array(Vec::new()));
-    if !arr_val.is_array() {
+    if arr_val.is_null() {
         *arr_val = Value::Array(Vec::new());
+    }
+    let Some(base_allow) = arr_val.as_array() else {
+        return Err((2, "policy allow_values must be a list".to_string()));
+    };
+    if base_allow.iter().any(|item| !item.is_string()) {
+        return Err((2, "policy allow_values entries must be strings".to_string()));
     }
     let mut warnings = Vec::new();
     for raw_path in allow_values_from {
@@ -147,16 +156,35 @@ fn load_repo_policy_with_allow_values(
                 format!("invalid policy JSON in {}: {e}", path.display()),
             )
         })?;
-        if let Some(extra_list) = extra_val.get("allow_values").and_then(Value::as_array) {
+        let Some(extra_obj) = extra_val.as_object() else {
+            return Err((
+                2,
+                format!("policy root in {} must be a JSON object", path.display()),
+            ));
+        };
+        if let Some(extra_allow) = extra_obj.get("allow_values") {
+            if extra_allow.is_null() {
+                continue;
+            }
+            let Some(extra_list) = extra_allow.as_array() else {
+                return Err((
+                    2,
+                    format!("allow_values in {} must be a list", path.display()),
+                ));
+            };
             if let Some(dest) = base_obj
                 .get_mut("allow_values")
                 .and_then(Value::as_array_mut)
             {
                 for item in extra_list {
-                    if let Some(s) = item.as_str() {
-                        if !dest.iter().any(|v| v.as_str() == Some(s)) {
-                            dest.push(Value::String(s.to_string()));
-                        }
+                    let Some(s) = item.as_str() else {
+                        return Err((
+                            2,
+                            format!("allow_values entries in {} must be strings", path.display()),
+                        ));
+                    };
+                    if !dest.iter().any(|v| v.as_str() == Some(s)) {
+                        dest.push(Value::String(s.to_string()));
                     }
                 }
             }

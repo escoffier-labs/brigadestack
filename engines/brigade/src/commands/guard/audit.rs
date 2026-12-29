@@ -167,6 +167,39 @@ fn walk_tree(
     Ok(())
 }
 
+fn read_regular_file_nofollow(path: &Path) -> Result<Vec<u8>, (u8, String)> {
+    use std::io::Read;
+    let err = || (2u8, "content-guard: Git file cannot be read".to_string());
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86")))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // O_NOFOLLOW (0o400000) | O_NONBLOCK (0o4000) on Linux x86/x86_64
+        opts.custom_flags(0o400000 | 0o4000);
+    }
+    #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // O_NOFOLLOW (0o100000) | O_NONBLOCK (0o4000) on Linux arm/aarch64
+        opts.custom_flags(0o100000 | 0o4000);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // O_NOFOLLOW (0x0100) | O_NONBLOCK (0x0004) on macOS
+        opts.custom_flags(0x0100 | 0x0004);
+    }
+    let mut file = opts.open(path).map_err(|_| err())?;
+    let meta = file.metadata().map_err(|_| err())?;
+    if !meta.is_file() {
+        return Err(err());
+    }
+    let mut buf = Vec::new();
+    file.read_to_end(&mut buf).map_err(|_| err())?;
+    Ok(buf)
+}
+
 pub fn read_scan_file(file: &ScanFile) -> Result<Option<String>, (u8, String)> {
     let raw: Vec<u8> = if file.mode.as_deref() == Some("120000") {
         let oid = file.object_id.as_deref().unwrap_or("");
@@ -195,13 +228,7 @@ pub fn read_scan_file(file: &ScanFile) -> Result<Option<String>, (u8, String)> {
             .map_err(|_| (2u8, "content-guard: Git file cannot be read".to_string()))?;
         target.to_string_lossy().into_owned().into_bytes()
     } else {
-        let meta = std::fs::metadata(&file.path)
-            .map_err(|_| (2u8, "content-guard: Git file cannot be read".to_string()))?;
-        if !meta.is_file() {
-            return Err((2, "content-guard: Git file cannot be read".to_string()));
-        }
-        std::fs::read(&file.path)
-            .map_err(|_| (2u8, "content-guard: Git file cannot be read".to_string()))?
+        read_regular_file_nofollow(&file.path)?
     };
 
     if raw.contains(&0) {

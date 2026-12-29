@@ -1023,13 +1023,27 @@ pub(crate) fn apply_redactions(text: &str, findings: &[ScanFinding]) -> String {
 
     let mut char_to_byte: Vec<usize> = text.char_indices().map(|(i, _)| i).collect();
     char_to_byte.push(text.len());
+    let max_char = char_to_byte.len().saturating_sub(1);
+
+    let mut merged: Vec<(usize, usize, &str)> = Vec::with_capacity(spans.len());
+    for (start, end, replacement) in spans {
+        if end > max_char {
+            continue;
+        }
+        if let Some(last) = merged.last_mut() {
+            if start < last.1 {
+                if end > last.1 {
+                    last.1 = end;
+                }
+                continue;
+            }
+        }
+        merged.push((start, end, replacement));
+    }
 
     let mut out = String::with_capacity(text.len());
     let mut cursor_char = 0usize;
-    for (start, end, replacement) in spans {
-        if start < cursor_char || end > char_to_byte.len().saturating_sub(1) {
-            continue;
-        }
+    for (start, end, replacement) in merged {
         out.push_str(&text[char_to_byte[cursor_char]..char_to_byte[start]]);
         out.push_str(replacement);
         cursor_char = end;
@@ -1038,69 +1052,160 @@ pub(crate) fn apply_redactions(text: &str, findings: &[ScanFinding]) -> String {
     out
 }
 
+#[derive(Clone, Copy)]
+enum DiffOp<'a> {
+    Equal(&'a str),
+    Delete(&'a str),
+    Insert(&'a str),
+}
+
+fn lcs_line_ops<'a>(old_lines: &[&'a str], new_lines: &[&'a str]) -> Vec<DiffOp<'a>> {
+    let n = old_lines.len();
+    let m = new_lines.len();
+    // Trim common prefix and suffix to keep DP table small on large files.
+    let mut prefix = 0usize;
+    while prefix < n && prefix < m && old_lines[prefix] == new_lines[prefix] {
+        prefix += 1;
+    }
+    let mut suffix = 0usize;
+    while suffix < (n - prefix)
+        && suffix < (m - prefix)
+        && old_lines[n - 1 - suffix] == new_lines[m - 1 - suffix]
+    {
+        suffix += 1;
+    }
+
+    let old_mid = &old_lines[prefix..(n - suffix)];
+    let new_mid = &new_lines[prefix..(m - suffix)];
+    let om = old_mid.len();
+    let nm = new_mid.len();
+
+    let mut ops = Vec::with_capacity(n + m);
+    for &line in &old_lines[..prefix] {
+        ops.push(DiffOp::Equal(line));
+    }
+
+    // Standard bottom-up LCS DP on the changed middle region.
+    let cols = nm + 1;
+    let mut dp = vec![0u32; (om + 1) * cols];
+    for i in (0..om).rev() {
+        for j in (0..nm).rev() {
+            dp[i * cols + j] = if old_mid[i] == new_mid[j] {
+                dp[(i + 1) * cols + (j + 1)] + 1
+            } else {
+                dp[(i + 1) * cols + j].max(dp[i * cols + (j + 1)])
+            };
+        }
+    }
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < om && j < nm {
+        if old_mid[i] == new_mid[j] {
+            ops.push(DiffOp::Equal(old_mid[i]));
+            i += 1;
+            j += 1;
+        } else if dp[(i + 1) * cols + j] >= dp[i * cols + (j + 1)] {
+            ops.push(DiffOp::Delete(old_mid[i]));
+            i += 1;
+        } else {
+            ops.push(DiffOp::Insert(new_mid[j]));
+            j += 1;
+        }
+    }
+    while i < om {
+        ops.push(DiffOp::Delete(old_mid[i]));
+        i += 1;
+    }
+    while j < nm {
+        ops.push(DiffOp::Insert(new_mid[j]));
+        j += 1;
+    }
+
+    for &line in &old_lines[(n - suffix)..] {
+        ops.push(DiffOp::Equal(line));
+    }
+    ops
+}
+
 pub(crate) fn unified_diff(original: &str, redacted: &str, source_name: &str) -> String {
     if original == redacted {
         return String::new();
     }
     let old_lines: Vec<&str> = original.lines().collect();
     let new_lines: Vec<&str> = redacted.lines().collect();
+    let ops = lcs_line_ops(&old_lines, &new_lines);
+
+    // Record 1-based old/new line numbers before each op.
+    let mut old_pos = Vec::with_capacity(ops.len() + 1);
+    let mut new_pos = Vec::with_capacity(ops.len() + 1);
+    let (mut o, mut n) = (1usize, 1usize);
+    for op in &ops {
+        old_pos.push(o);
+        new_pos.push(n);
+        match op {
+            DiffOp::Equal(_) => {
+                o += 1;
+                n += 1;
+            }
+            DiffOp::Delete(_) => o += 1,
+            DiffOp::Insert(_) => n += 1,
+        }
+    }
+    old_pos.push(o);
+    new_pos.push(n);
+
     let mut out = vec![
         format!("--- {source_name}"),
         format!("+++ {source_name} (redacted)"),
     ];
-    let max_len = old_lines.len().max(new_lines.len());
-    let mut i = 0usize;
-    while i < max_len {
-        let same = i < old_lines.len() && i < new_lines.len() && old_lines[i] == new_lines[i];
-        if same {
-            i += 1;
+    let context = 3usize;
+    let mut idx = 0usize;
+    while idx < ops.len() {
+        if matches!(ops[idx], DiffOp::Equal(_)) {
+            idx += 1;
             continue;
         }
-        let hunk_start = i.saturating_sub(3);
-        let mut j = i;
-        let mut unchanged_run = 0usize;
-        while j < max_len {
-            let line_same =
-                j < old_lines.len() && j < new_lines.len() && old_lines[j] == new_lines[j];
-            if line_same {
-                unchanged_run += 1;
-                if unchanged_run > 6 {
+        let hunk_start = idx.saturating_sub(context);
+        let mut end = idx;
+        let mut equal_run = 0usize;
+        while end < ops.len() {
+            if matches!(ops[end], DiffOp::Equal(_)) {
+                equal_run += 1;
+                if equal_run > context * 2 {
                     break;
                 }
             } else {
-                unchanged_run = 0;
+                equal_run = 0;
             }
-            j += 1;
+            end += 1;
         }
-        let hunk_end = if unchanged_run > 6 {
-            j - unchanged_run + 3
+        let hunk_end = if equal_run > context * 2 {
+            end - equal_run + context
         } else {
-            max_len
+            ops.len()
         };
-        let old_end = hunk_end.min(old_lines.len());
-        let new_end = hunk_end.min(new_lines.len());
-        let old_count = old_end.saturating_sub(hunk_start);
-        let new_count = new_end.saturating_sub(hunk_start);
+        let old_count = old_pos[hunk_end] - old_pos[hunk_start];
+        let new_count = new_pos[hunk_end] - new_pos[hunk_start];
+        let old_start = if old_count == 0 {
+            old_pos[hunk_start].saturating_sub(1)
+        } else {
+            old_pos[hunk_start]
+        };
+        let new_start = if new_count == 0 {
+            new_pos[hunk_start].saturating_sub(1)
+        } else {
+            new_pos[hunk_start]
+        };
         out.push(format!(
-            "@@ -{},{} +{},{} @@",
-            hunk_start + 1,
-            old_count,
-            hunk_start + 1,
-            new_count
+            "@@ -{old_start},{old_count} +{new_start},{new_count} @@"
         ));
-        for k in hunk_start..hunk_end {
-            match (old_lines.get(k), new_lines.get(k)) {
-                (Some(o), Some(n)) if o == n => out.push(format!(" {o}")),
-                (Some(o), Some(n)) => {
-                    out.push(format!("-{o}"));
-                    out.push(format!("+{n}"));
-                }
-                (Some(o), None) => out.push(format!("-{o}")),
-                (None, Some(n)) => out.push(format!("+{n}")),
-                (None, None) => {}
+        for op in &ops[hunk_start..hunk_end] {
+            match op {
+                DiffOp::Equal(line) => out.push(format!(" {line}")),
+                DiffOp::Delete(line) => out.push(format!("-{line}")),
+                DiffOp::Insert(line) => out.push(format!("+{line}")),
             }
         }
-        i = hunk_end;
+        idx = hunk_end;
     }
     out.join("\n")
 }
@@ -1205,4 +1310,57 @@ pub(crate) fn result_to_text(result: &ScanResult, path: &str) -> String {
         }
     }
     lines.join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn apply_redactions_merges_partially_overlapping_spans() {
+        let text = "prefix 0123456789ABCDEF suffix";
+        let findings = vec![
+            ScanFinding {
+                rule_id: "rule-a".to_string(),
+                category: "pii".to_string(),
+                action: "redact",
+                start: 7,
+                end: 15,
+                line: 1,
+                column: 8,
+                matched: "01234567".to_string(),
+                replacement: "<REDACTED:a>".to_string(),
+                message: String::new(),
+                source: "regex",
+                allowed_by: None,
+            },
+            ScanFinding {
+                rule_id: "rule-b".to_string(),
+                category: "secret".to_string(),
+                action: "block",
+                start: 12,
+                end: 23,
+                line: 1,
+                column: 13,
+                matched: "56789ABCDEF".to_string(),
+                replacement: "<REDACTED:b>".to_string(),
+                message: String::new(),
+                source: "regex",
+                allowed_by: None,
+            },
+        ];
+        let redacted = apply_redactions(text, &findings);
+        assert_eq!(redacted, "prefix <REDACTED:a> suffix");
+        assert!(!redacted.contains("ABCDEF"));
+    }
+
+    #[test]
+    fn unified_diff_keeps_alignment_when_multiline_block_collapses() {
+        let orig = "a\nb\nsec1\nsec2\nsec3\nc\nd\ne\nf\ng\n";
+        let red = "a\nb\n<REDACTED>\nc\nd\ne\nf\ng\n";
+        let diff = unified_diff(orig, red, "test.md");
+        assert!(diff.contains("-sec1\n-sec2\n-sec3\n+<REDACTED>"), "{diff}");
+        assert!(diff.contains(" c\n d\n e"), "{diff}");
+        assert!(!diff.contains("-f") && !diff.contains("+f"), "{diff}");
+    }
 }

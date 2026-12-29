@@ -1035,4 +1035,48 @@ fn outcome_capture_auto_and_receipts_commit_trailer_end_to_end() {
     let verify_missing = brigade(&["receipts", "verify", "--commit", "HEAD", "--target", target]);
     assert_eq!(verify_missing.status.code(), Some(1));
     assert_eq!(stdout(&verify_missing).trim(), "missing trailer");
+
+    // Option injection via leading '-' in --commit must be rejected without invoking git flags.
+    let injected_out = tmp.path().join("should-not-exist.txt");
+    let flag_arg = format!("--commit=--output={}", injected_out.display());
+    let verify_flag = brigade(&["receipts", "verify", &flag_arg, "--target", target]);
+    assert_eq!(verify_flag.status.code(), Some(1));
+    assert!(!injected_out.exists(), "git --output must not be executed");
+
+    // Receipts containing non-ASCII Unicode text must hash UTF-8 JSON matching Python compact_bytes.
+    let unicode_run_dir = tmp
+        .path()
+        .join(".brigade")
+        .join("runs")
+        .join("20261228-120002-uni");
+    fs::create_dir_all(&unicode_run_dir).unwrap();
+    fs::write(
+        unicode_run_dir.join("run.json"),
+        "{\"run_id\":\"20261228-120002-uni\",\"status\":\"completed\",\"task\":\"Caf\u{00e9} \u{65e5}\u{672c}\u{8a9e}\"}",
+    )
+    .unwrap();
+    let uni_trailer = brigade(&[
+        "receipts",
+        "trailer",
+        "--run",
+        "20261228-120002-uni",
+        "--target",
+        target,
+    ]);
+    assert!(
+        uni_trailer.status.success(),
+        "stderr: {}",
+        stderr(&uni_trailer)
+    );
+    let uni_msg = format!("feat: unicode receipt\n\n{}", stdout(&uni_trailer));
+    fs::write(tmp.path().join("README.md"), "unicode\n").unwrap();
+    git(&["add", "README.md"]);
+    git(&["commit", "-q", "-m", &uni_msg]);
+    let verify_uni = brigade(&["receipts", "verify", "--commit", "HEAD", "--target", target]);
+    assert!(
+        verify_uni.status.success(),
+        "stdout: {}",
+        stdout(&verify_uni)
+    );
+    assert_eq!(stdout(&verify_uni).trim(), "ok");
 }

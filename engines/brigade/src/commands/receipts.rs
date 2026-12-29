@@ -1036,9 +1036,20 @@ fn parse_commit_trailers(message: &str) -> (Option<String>, Option<String>) {
 }
 
 fn verify_commit_trailer(commit_sha: &str, target: &Path) -> CommandOutcome {
+    let trimmed = commit_sha.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with('-')
+        || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return CommandOutcome {
+            exit_code: 1,
+            stdout: Some("missing trailer".to_string()),
+            stderr: None,
+        };
+    }
     let out = Command::new("git")
         .current_dir(target)
-        .args(["log", "-1", "--format=%B", commit_sha])
+        .args(["log", "-1", "--format=%B", trimmed, "--"])
         .output();
     let Ok(output) = out else {
         return CommandOutcome {

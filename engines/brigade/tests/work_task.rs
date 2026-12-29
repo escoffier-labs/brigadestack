@@ -988,3 +988,161 @@ fn work_task_done_text_reports_zero_counts_and_shortens_items() {
         "{second_out}"
     );
 }
+
+#[test]
+fn work_task_plan_fails_closed_on_plan_receipt_and_rejects_unsafe_footprints_and_issue_flags() {
+    let home = tempfile::tempdir().unwrap();
+    let repo = tempfile::tempdir().unwrap();
+    let target = repo.path().to_str().unwrap();
+
+    // Seed tasks with:
+    // - t-bound: has a plan_receipt binding whose receipt file is missing
+    // - t-unsafe: only has unsafe/escaping footprint paths -> must be exclusive
+    // - t-norm-a / t-norm-b: equivalent normalized footprint paths -> separate waves
+    let work_dir = repo.path().join(".brigade").join("work");
+    fs::create_dir_all(&work_dir).unwrap();
+    fs::write(
+        work_dir.join("tasks.json"),
+        r#"{
+  "schema_version": 1,
+  "tasks": [
+    {
+      "id": "t-bound",
+      "text": "Bound task",
+      "status": "pending",
+      "priority": "medium",
+      "type": "chore",
+      "source": "manual",
+      "plan_receipt": {
+        "schema": "brigade.work.plan_receipt.v1",
+        "task_id": "t-bound",
+        "kind": "plan",
+        "digest": "0000000000000000000000000000000000000000000000000000000000000000",
+        "generation": 1
+      }
+    },
+    {
+      "id": "t-unsafe",
+      "text": "Unsafe footprint task",
+      "status": "pending",
+      "priority": "high",
+      "type": "chore",
+      "source": "manual",
+      "metadata": {
+        "footprint": { "files": ["/etc/passwd", "a/../../outside.rs", "C:\\temp\\x.rs"] }
+      }
+    },
+    {
+      "id": "t-norm-a",
+      "text": "Norm A",
+      "status": "pending",
+      "priority": "medium",
+      "type": "chore",
+      "source": "manual",
+      "metadata": {
+        "footprint": { "files": ["src/lib.rs"] }
+      }
+    },
+    {
+      "id": "t-norm-b",
+      "text": "Norm B",
+      "status": "pending",
+      "priority": "medium",
+      "type": "chore",
+      "source": "manual",
+      "metadata": {
+        "footprint": { "files": ["src/./lib.rs"] }
+      }
+    }
+  ]
+}
+"#,
+    )
+    .unwrap();
+
+    // Missing bound plan receipt must fail closed with exit 2.
+    let plan_missing = brigade(
+        home.path(),
+        &["work", "task", "plan", "t-bound", "-t", target],
+    );
+    assert_eq!(
+        plan_missing.status.code(),
+        Some(2),
+        "stdout: {}\nstderr: {}",
+        stdout(&plan_missing),
+        stderr(&plan_missing)
+    );
+
+    // Tampered plan receipt (wrong digest) must also fail closed with exit 2.
+    let plans_dir = work_dir.join("plans");
+    fs::create_dir_all(&plans_dir).unwrap();
+    fs::write(
+        plans_dir.join("t-bound.json"),
+        r#"{"schema":"brigade.work.plan_receipt.v1","task_id":"t-bound","kind":"plan","status":"draft","generation":1,"decisions":[]}"#,
+    )
+    .unwrap();
+    let plan_tampered = brigade(
+        home.path(),
+        &["work", "task", "plan", "t-bound", "-t", target],
+    );
+    assert_eq!(
+        plan_tampered.status.code(),
+        Some(2),
+        "stdout: {}\nstderr: {}",
+        stdout(&plan_tampered),
+        stderr(&plan_tampered)
+    );
+
+    // Unsafe footprint paths must yield an exclusive wave; normalized equivalent paths must not share a wave.
+    let ready = brigade(
+        home.path(),
+        &["work", "ready", "-t", target, "--parallel-safe", "--json"],
+    );
+    assert!(ready.status.success(), "stderr: {}", stderr(&ready));
+    let ready_json: serde_json::Value = serde_json::from_str(&stdout(&ready)).unwrap();
+    let waves = ready_json["waves"].as_array().unwrap();
+    let unsafe_wave = waves
+        .iter()
+        .find(|w| {
+            w["tasks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|t| t["id"] == "t-unsafe")
+        })
+        .expect("t-unsafe wave");
+    assert_eq!(unsafe_wave["exclusive"], true);
+    let norm_a_wave = waves
+        .iter()
+        .position(|w| {
+            w["tasks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|t| t["id"] == "t-norm-a")
+        })
+        .unwrap();
+    let norm_b_wave = waves
+        .iter()
+        .position(|w| {
+            w["tasks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|t| t["id"] == "t-norm-b")
+        })
+        .unwrap();
+    assert_ne!(norm_a_wave, norm_b_wave);
+
+    // Leading '-' in --from-issue must be rejected before invoking gh.
+    let bad_issue = brigade(
+        home.path(),
+        &["work", "task", "add", "-t", target, "--from-issue=--help"],
+    );
+    assert_eq!(bad_issue.status.code(), Some(1));
+    assert!(
+        stderr(&bad_issue).contains("invalid GitHub issue reference"),
+        "{}",
+        stderr(&bad_issue)
+    );
+}
