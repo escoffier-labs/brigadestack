@@ -2,9 +2,11 @@
 //!
 //! Implemented subcommands: `status`, `claims` (list + `--acquire`,
 //! `--heartbeat`, `--release`), `sessions` (interactive + `--dashboard`),
-//! `enroll`, `nodes` (`list`, `add`), and `preference` (`get`, `set`, `pull`).
-//! All other subcommands (`nodes revoke`, `flush`, etc.) and unported flags
-//! stay on the explicit `NotPorted` path (exit 3).
+//! `enroll`, `nodes` (`list`, `add`, `revoke`), `preference` (`get`, `set`,
+//! `pull`), and `flush`. All other subcommands and unported flags stay on the
+//! explicit `NotPorted` path (exit 3).
+
+mod flush;
 
 use std::ffi::OsString;
 use std::fs;
@@ -159,9 +161,20 @@ pub enum FleetNodesCommand {
     List(FleetNodesListArgs),
     /// Enroll a node and print its one-time token (admin only).
     Add(FleetNodesAddArgs),
+    /// Revoke a node's token; `nodes add` it again to issue a new one.
+    Revoke(FleetNodesRevokeArgs),
     /// Unported `fleet nodes` subcommands (explicit exit 3).
     #[command(external_subcommand)]
     Unported(Vec<OsString>),
+}
+
+#[derive(Debug, Args)]
+pub struct FleetNodesRevokeArgs {
+    /// The node identity to revoke.
+    pub node_id: String,
+    /// Emit JSON instead of text.
+    #[arg(long)]
+    pub json: bool,
 }
 
 #[derive(Debug, Args)]
@@ -256,6 +269,7 @@ pub fn dispatch(args: &FleetArgs) -> CommandOutcome {
         FleetCommand::Nodes(a) => match &a.command {
             FleetNodesCommand::List(list_args) => run_nodes_list(list_args),
             FleetNodesCommand::Add(add_args) => run_nodes_add(add_args),
+            FleetNodesCommand::Revoke(revoke_args) => run_nodes_revoke(revoke_args),
             FleetNodesCommand::Unported(rest) => not_ported_subcommand("fleet nodes", rest),
         },
         FleetCommand::Preference(a) => match &a.command {
@@ -346,13 +360,29 @@ fn run_status(args: &FleetStatusArgs) -> CommandOutcome {
         Err(out) => return out,
     };
 
+    let env = Env::from_process();
+    let stuck_warning = env.absolute_brigade_home().and_then(|home| {
+        let node_id = brigade_fleet_client::node::resolve_node_id(&env);
+        let spool = flush::spool_path(&home, &node_id);
+        flush::read_stuck(&spool).map(|count| {
+            format!(
+                "fleet event spool head has at least {count} consecutive rejections; head events need manual intervention"
+            )
+        })
+    });
+    let stderr_warn = stuck_warning.as_ref().map(|w| format!("warning: {w}"));
+
     if args.json {
         let payload = json!({
             "preference": Value::Object(preference),
             "runs": runs,
-            "warning": Value::Null,
+            "warning": stuck_warning,
         });
-        return CommandOutcome::ok(json_pretty(&payload));
+        return CommandOutcome {
+            exit_code: 0,
+            stdout: Some(json_pretty(&payload)),
+            stderr: stderr_warn,
+        };
     }
 
     let headers = [
@@ -401,7 +431,11 @@ fn run_status(args: &FleetStatusArgs) -> CommandOutcome {
             ]
         })
         .collect();
-    CommandOutcome::ok(render_table(&headers, &rows, "(no active fleet runs)"))
+    CommandOutcome {
+        exit_code: 0,
+        stdout: Some(render_table(&headers, &rows, "(no active fleet runs)")),
+        stderr: stderr_warn,
+    }
 }
 
 fn run_claims(args: &FleetClaimsArgs) -> CommandOutcome {
@@ -2835,11 +2869,44 @@ fn write_file_atomic_private(path: &Path, data: &[u8]) -> Result<(), String> {
 }
 
 // ---------------------------------------------------------------------------
-// fleet flush (fail-closed NotPorted until fleet-client provides OS flock)
+// fleet nodes revoke & fleet flush
 // ---------------------------------------------------------------------------
 
+fn run_nodes_revoke(args: &FleetNodesRevokeArgs) -> CommandOutcome {
+    let node_id = args.node_id.clone();
+    let payload = match with_client(|client| async move { client.revoke_node(&node_id).await }) {
+        Ok(res) => res,
+        Err(out) => return out,
+    };
+    if args.json {
+        return CommandOutcome::ok(json_pretty(&Value::Object(payload)));
+    }
+    let resolved = payload
+        .get("node")
+        .and_then(Value::as_object)
+        .and_then(|n| n.get("node_id"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&args.node_id);
+    CommandOutcome::ok(format!(
+        "revoked node {} (token no longer accepted)",
+        safe_cell(resolved)
+    ))
+}
+
 fn run_flush() -> CommandOutcome {
-    CommandOutcome::not_ported(
-        "fleet flush (requires OS flock/LockFileEx spool locking and spool/dead-letter helpers in brigade-fleet-client)",
-    )
+    let (node_id, events, event_error) = flush::flush_events_from_env();
+    match event_error {
+        Some(err) => CommandOutcome {
+            exit_code: 1,
+            stdout: Some(format!("flushed 0 message(s) for node {node_id}")),
+            stderr: Some(format!(
+                "warning: could not flush fleet events: {}",
+                safe_cell(&err)
+            )),
+        },
+        None => CommandOutcome::ok(format!(
+            "flushed {events} spooled event(s) for node {node_id}"
+        )),
+    }
 }
