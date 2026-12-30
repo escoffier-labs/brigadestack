@@ -415,10 +415,12 @@ pub fn cache_manifest(cache_root: &Path, release: &ResolvedRelease) -> Result<Pa
         if existing == release.manifest_bytes {
             return Ok(target);
         }
-        return Err(format!(
-            "verified manifest cache digest collision: {}",
-            target.display()
-        ));
+        if brigade_verify_engine::sha256_hex(&existing) == release.manifest_sha256 {
+            return Err(format!(
+                "verified manifest cache digest collision: {}",
+                target.display()
+            ));
+        }
     }
     write_bytes_atomic(&target, &release.manifest_bytes)?;
     Ok(target)
