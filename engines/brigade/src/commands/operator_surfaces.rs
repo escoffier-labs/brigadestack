@@ -2261,6 +2261,7 @@ fn append_work_inbox_records(
         let key = import_record_key(record);
         let identity = import_source_identity(record);
         let fp = import_fingerprint(record);
+        let mut fingerprint_changed = false;
         if let Some(ref id) = identity {
             if let Some(existing) = existing_by_source.get(id) {
                 let existing_status = existing
@@ -2276,9 +2277,10 @@ fn append_work_inbox_records(
                     }
                     continue;
                 }
+                fingerprint_changed = true;
             }
         }
-        if existing_keys.contains(&key) {
+        if !fingerprint_changed && existing_keys.contains(&key) {
             skipped.push(record.clone());
             continue;
         }
