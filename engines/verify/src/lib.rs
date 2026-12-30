@@ -61,9 +61,11 @@ pub use cas_bundle::{
     verify_signed_cas_entry_with_key,
 };
 pub use changed_lines::{
-    CHANGED_LINES_POLICY_SCHEMA, CHANGED_LINES_SCHEMA, ChangedLinesPolicy, ChangedLinesReport,
-    ChangedLinesStatus, CoveredUnion, DEFAULT_THRESHOLD_BPS, DiffProvenance, ParsedDiff,
-    PolicyProvenance, changed_line_coverage, parse_policy, parse_unified_diff,
+    CHANGED_LINES_POLICY_SCHEMA, CHANGED_LINES_SCHEMA, CHANGED_LINES_SIDECAR_FILENAME,
+    ChangedLinesDetail, ChangedLinesDetailStorage, ChangedLinesPolicy, ChangedLinesReport,
+    ChangedLinesStatus, CoveredUnion, DEFAULT_THRESHOLD_BPS, DiffProvenance,
+    MAX_CHANGED_LINES_SIDECAR_BYTES, MAX_INLINE_CHANGED_LINES_BYTES, ParsedDiff, PolicyProvenance,
+    changed_line_coverage, is_safe_sidecar_filename, parse_policy, parse_unified_diff,
 };
 pub use custody::{
     CustodyLedger, KeyMaterial, PrincipalSideAttestation, SignedReceipt, VerificationStatus,

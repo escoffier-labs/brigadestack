@@ -294,9 +294,7 @@ def export_derivative(
             limit = (
                 evidence_package_snapshot._MANIFEST_MAX_BYTES
                 if name == "manifest.json"
-                else attestation_input.MAX_JSON_BYTES
-                if name == "receipt.json"
-                else evidence_package.MAX_ENTRY_BYTES
+                else evidence_package_snapshot._entry_limit(name)
             )
             raw[name], file_observations[name] = _read(root_fd, name, limit=limit)
         if _source_inventory(root_fd) != names or _file_observation(os.fstat(root_fd)) != root_observation:
@@ -335,6 +333,22 @@ def export_derivative(
         )
         raise DerivativeExportError(message) from exc
     _validate_receipt_field_types(receipt)
+    try:
+        sidecar_ref = evidence_package._referenced_changed_lines_sidecar(receipt)
+    except evidence_package.EvidencePackageError as exc:
+        raise DerivativeExportError("source receipt changed-lines sidecar metadata is invalid") from exc
+    if sidecar_ref is None:
+        if evidence_package.CHANGED_LINES_SIDECAR_FILENAME in raw:
+            raise DerivativeExportError("source package contains an unexpected changed-lines sidecar")
+    else:
+        sidecar_path, sidecar_bytes, sidecar_sha256 = sidecar_ref
+        sidecar_data = raw.get(sidecar_path)
+        if (
+            sidecar_data is None
+            or len(sidecar_data) != sidecar_bytes
+            or hashlib.sha256(sidecar_data).hexdigest() != sidecar_sha256
+        ):
+            raise DerivativeExportError("source package changed-lines sidecar does not match receipt")
     patch_data = raw.get("changes.patch")
     patch_digest = hashlib.sha256(patch_data).hexdigest() if patch_data is not None else None
     manifest_patch_digest = source_metadata.get("changes_patch_sha256")

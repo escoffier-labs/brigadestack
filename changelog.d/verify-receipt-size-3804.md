@@ -1,0 +1,1 @@
+- Bound `changed_lines` detail in `work verify run` receipts by spilling reports over 256 KiB to an owner-only, symlink-safe, SHA-256-verified `changed-lines.json` sidecar (capped at 32 MiB) so large-diff passing receipts stay below the Stop hook's 1 MiB loader limit while `work verify show` hydrates full detail and fails closed without losing the verdict (#3804).

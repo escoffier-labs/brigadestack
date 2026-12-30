@@ -7,6 +7,7 @@ import json
 import os
 import secrets
 import shutil
+import stat
 import sys
 from pathlib import Path
 from typing import Any
@@ -19,9 +20,13 @@ EXPORT_SCHEMA = "brigade.evidence_package_export.v1"
 VERIFY_SCHEMA = "brigade.evidence_package_verification.v1"
 
 MAX_ENTRY_BYTES = 64 * 1024 * 1024
+CHANGED_LINES_SIDECAR_FILENAME = "changed-lines.json"
+CHANGED_LINES_SIDECAR_KIND = "changed-lines"
+MAX_CHANGED_LINES_SIDECAR_BYTES = 32 * 1024 * 1024
 
 PACKAGE_FILES = (
     ("receipt.json", "receipt", "application/json"),
+    (CHANGED_LINES_SIDECAR_FILENAME, CHANGED_LINES_SIDECAR_KIND, "application/json"),
     ("changes.patch", "patch", "text/plain"),
     ("attestation.json", "attestation", "application/json"),
     ("attestation.sigstore.json", "cosign-bundle", "application/vnd.dev.sigstore.bundle.v0.3+json"),
@@ -65,17 +70,50 @@ def _entry_manifest(path: str, data: bytes, kind: str, media_type: str) -> dict[
     }
 
 
-def _read_source_file(path: Path) -> bytes:
+def _read_source_file(path: Path, *, max_bytes: int = MAX_ENTRY_BYTES) -> bytes:
     """Read a bounded source file; refuse non-regular files and oversized data."""
     if not path.is_file():
         raise EvidencePackageError(f"required package source file is not a regular file: {path.name}")
     size = path.stat().st_size
-    if size > MAX_ENTRY_BYTES:
-        raise EvidencePackageError(f"package source file exceeds 64 MiB limit: {path.name}")
+    if size > max_bytes:
+        limit_mib = max_bytes // (1024 * 1024)
+        raise EvidencePackageError(f"package source file exceeds {limit_mib} MiB limit: {path.name}")
     try:
         return path.read_bytes()
     except OSError as exc:
         raise EvidencePackageError(f"cannot read package source file: {path.name}") from exc
+
+
+def _referenced_changed_lines_sidecar(receipt: dict[str, Any]) -> tuple[str, int, str] | None:
+    """Return (filename, expected_bytes, expected_sha256) when receipt spills changed_lines to a sidecar."""
+    changed_lines = receipt.get("changed_lines")
+    if not isinstance(changed_lines, dict):
+        return None
+    detail = changed_lines.get("detail")
+    if not isinstance(detail, dict):
+        return None
+    if detail.get("storage") != "sidecar":
+        return None
+
+    path = detail.get("path")
+    if path != CHANGED_LINES_SIDECAR_FILENAME:
+        raise EvidencePackageError(f"unsupported changed_lines sidecar path: {path!r}")
+    expected_bytes = detail.get("bytes")
+    if (
+        isinstance(expected_bytes, bool)
+        or not isinstance(expected_bytes, int)
+        or expected_bytes < 0
+        or expected_bytes > MAX_CHANGED_LINES_SIDECAR_BYTES
+    ):
+        raise EvidencePackageError("missing or invalid changed_lines sidecar byte length")
+    expected_sha256 = detail.get("sha256")
+    if (
+        not isinstance(expected_sha256, str)
+        or len(expected_sha256) != 64
+        or any(ch not in "0123456789abcdefABCDEF" for ch in expected_sha256)
+    ):
+        raise EvidencePackageError("missing or invalid changed_lines sidecar sha256")
+    return path, expected_bytes, expected_sha256.lower()
 
 
 def _fsync_directory(path: Path) -> None:
@@ -131,7 +169,54 @@ def export_package(
     copied: list[tuple[str, bytes]] = []
 
     try:
+        sidecar_ref = _referenced_changed_lines_sidecar(receipt)
         for filename, kind, media_type in PACKAGE_FILES:
+            if kind == CHANGED_LINES_SIDECAR_KIND:
+                if sidecar_ref is None:
+                    continue
+                expected_path, expected_bytes, expected_sha256 = sidecar_ref
+                src = selected.directory / expected_path
+                try:
+                    src_stat = os.lstat(src)
+                except FileNotFoundError as exc:
+                    raise EvidencePackageError(f"referenced changed_lines sidecar missing: {expected_path}") from exc
+                except OSError as exc:
+                    raise EvidencePackageError(
+                        f"cannot read referenced changed_lines sidecar: {expected_path}"
+                    ) from exc
+                if stat.S_ISLNK(src_stat.st_mode) or not stat.S_ISREG(src_stat.st_mode):
+                    raise EvidencePackageError(
+                        f"referenced changed_lines sidecar is a symlink or not a regular file: {expected_path}"
+                    )
+                try:
+                    data = attestation_input.read_bounded_file(src, max_bytes=MAX_CHANGED_LINES_SIDECAR_BYTES)
+                except FileNotFoundError as exc:
+                    raise EvidencePackageError(f"referenced changed_lines sidecar missing: {expected_path}") from exc
+                except attestation_input.AttestationInputError as exc:
+                    if "exceeds byte limit" in str(exc):
+                        raise EvidencePackageError(
+                            f"referenced changed_lines sidecar size mismatch: expected {expected_bytes}"
+                        ) from exc
+                    message = f"referenced changed_lines sidecar unsafe path: {expected_path}"
+                    if "symlink" in str(exc).lower() or "regular file" in str(exc).lower():
+                        message = (
+                            f"referenced changed_lines sidecar is a symlink or not a regular file: {expected_path}"
+                        )
+                    raise EvidencePackageError(message) from exc
+                except OSError as exc:
+                    raise EvidencePackageError(
+                        f"cannot read referenced changed_lines sidecar: {expected_path}"
+                    ) from exc
+                if len(data) != expected_bytes:
+                    raise EvidencePackageError(
+                        f"referenced changed_lines sidecar size mismatch: expected {expected_bytes}, got {len(data)}"
+                    )
+                if _sha256_bytes(data) != expected_sha256:
+                    raise EvidencePackageError(f"referenced changed_lines sidecar sha256 mismatch: {expected_path}")
+                entries.append(_entry_manifest(expected_path, data, kind, media_type))
+                copied.append((expected_path, data))
+                continue
+
             src = selected.directory / filename
             if not src.exists():
                 if kind == "receipt":
@@ -280,6 +365,7 @@ def verify_package(
         return 1
 
     entry_paths = set()
+    entry_index: dict[str, tuple[int, int, str]] = {}
     per_entry: list[dict[str, Any]] = []
     all_present = True
     entries_sha256_match = False
@@ -310,7 +396,8 @@ def verify_package(
         if not _is_safe_entry_path(path):
             print(f"error: manifest entry path is unsafe: {path}", file=sys.stderr)
             return 1
-        if size > MAX_ENTRY_BYTES:
+        entry_limit = MAX_CHANGED_LINES_SIDECAR_BYTES if path == CHANGED_LINES_SIDECAR_FILENAME else MAX_ENTRY_BYTES
+        if size > entry_limit:
             print(f"error: manifest entry exceeds size limit: {path}", file=sys.stderr)
             return 1
 
@@ -338,6 +425,7 @@ def verify_package(
 
         if state != "present":
             all_present = False
+        entry_index[path] = (len(per_entry), size, expected_sha256.lower())
         per_entry.append({"path": path, "state": state})
 
     # Detect extra regular files not named in the manifest.
@@ -356,6 +444,7 @@ def verify_package(
         return 1
 
     receipt_json = directory / "receipt.json"
+    receipt_data: dict[str, Any] | None = None
     if not receipt_json.is_file():
         receipt_digest_status = "invalid"
     else:
@@ -372,6 +461,32 @@ def verify_package(
                 receipt_digest_status = "match"
             else:
                 receipt_digest_status = "mismatch"
+
+    if receipt_data is not None:
+        try:
+            sidecar_ref = _referenced_changed_lines_sidecar(receipt_data)
+        except EvidencePackageError:
+            all_present = False
+            if CHANGED_LINES_SIDECAR_FILENAME in entry_index:
+                idx, _, _ = entry_index[CHANGED_LINES_SIDECAR_FILENAME]
+                per_entry[idx]["state"] = "mismatch"
+            else:
+                per_entry.append({"path": CHANGED_LINES_SIDECAR_FILENAME, "state": "mismatch"})
+        else:
+            if sidecar_ref is not None:
+                expected_path, expected_bytes, expected_sha256 = sidecar_ref
+                if expected_path not in entry_index:
+                    all_present = False
+                    per_entry.append({"path": expected_path, "state": "missing"})
+                else:
+                    idx, manifest_bytes_len, manifest_entry_sha256 = entry_index[expected_path]
+                    if manifest_bytes_len != expected_bytes or manifest_entry_sha256 != expected_sha256:
+                        all_present = False
+                        per_entry[idx]["state"] = "mismatch"
+            elif CHANGED_LINES_SIDECAR_FILENAME in entry_index:
+                idx, _, _ = entry_index[CHANGED_LINES_SIDECAR_FILENAME]
+                all_present = False
+                per_entry[idx]["state"] = "mismatch"
 
     ok = all_present and not extras and entries_sha256_match and receipt_digest_status == "match"
 

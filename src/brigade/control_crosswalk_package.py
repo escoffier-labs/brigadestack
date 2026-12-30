@@ -72,7 +72,7 @@ def stage_source_package(
         check_entry_name(name, strict_package=strict_package)
         if strict_package:
             declared_size = entry.get("bytes")
-            limit = attestation_input.MAX_JSON_BYTES if name == "receipt.json" else evidence_package.MAX_ENTRY_BYTES
+            limit = evidence_package_snapshot._entry_limit(name)
             if type(declared_size) is not int or not 0 <= declared_size <= limit:
                 raise evidence_package_snapshot.PackageSnapshotError("malformed")
         entry_sizes[name] = entry.get("bytes")
@@ -85,7 +85,7 @@ def stage_source_package(
     reader.copy(artifact / "manifest.json", reserve_bytes=reserve_bytes, hold_open=strict_package)
     for name in sorted(entry_names, key=lambda item: item != "receipt.json"):
         entry_path = artifact / name
-        limit = attestation_input.MAX_JSON_BYTES if name == "receipt.json" else evidence_package.MAX_ENTRY_BYTES
+        limit = evidence_package_snapshot._entry_limit(name)
         try:
             entry_info = reader.info(entry_path)
         except FileNotFoundError:
