@@ -793,6 +793,103 @@ fn evaluate_proof(
     Ok((proof, groups, consistent, new_live_review))
 }
 
+fn check_declared_injection(ctx: &Map<String, Value>, denied: &mut bool) {
+    for key in ["injection_status", "injection_scan", "injection"] {
+        if let Some(value) = ctx.get(key) {
+            let status = match value {
+                Value::Object(obj) => obj.get("status").and_then(Value::as_str),
+                Value::String(s) => Some(s.as_str()),
+                _ => None,
+            };
+            if status != Some("clean") {
+                *denied = true;
+            }
+        }
+    }
+}
+
+fn scan_declaration_context(
+    ctx: &Map<String, Value>,
+    labels: &mut BTreeSet<String>,
+    denied: &mut bool,
+) {
+    for key in ["trust", "trust_label"] {
+        if let Some(value) = ctx.get(key) {
+            let label = match value {
+                Value::Object(obj) => obj.get("label").and_then(Value::as_str),
+                Value::String(s) => Some(s.as_str()),
+                _ => None,
+            };
+            match label {
+                Some(s) if matches!(s, "reviewed" | "verified") => {
+                    labels.insert(s.to_string());
+                }
+                _ => *denied = true,
+            }
+        }
+    }
+    check_declared_injection(ctx, denied);
+    if let Some(Value::Object(trust)) = ctx.get("trust") {
+        check_declared_injection(trust, denied);
+    }
+    for key in ["metadata", "provenance"] {
+        if let Some(Value::Object(nested)) = ctx.get(key) {
+            scan_declaration_context(nested, labels, denied);
+        }
+    }
+}
+
+fn declared_trust_or_injection_denied(meta: &Frontmatter) -> bool {
+    let mut labels = BTreeSet::new();
+    let mut denied = false;
+    for (key, value) in &meta.entries {
+        let text = value.py_str();
+        let trimmed = text.trim();
+        match key.as_str() {
+            "trust" | "trust_label" => {
+                if trimmed.starts_with('{') {
+                    match serde_json::from_str::<Value>(trimmed) {
+                        Ok(Value::Object(obj)) => {
+                            scan_declaration_context(&obj, &mut labels, &mut denied)
+                        }
+                        _ => denied = true,
+                    }
+                } else if matches!(trimmed, "reviewed" | "verified") {
+                    labels.insert(trimmed.to_string());
+                } else {
+                    denied = true;
+                }
+            }
+            "injection_status" | "injection_scan" | "injection" => {
+                if trimmed.starts_with('{') {
+                    match serde_json::from_str::<Value>(trimmed) {
+                        Ok(Value::Object(obj)) => check_declared_injection(&obj, &mut denied),
+                        _ => denied = true,
+                    }
+                } else if trimmed != "clean" {
+                    denied = true;
+                }
+            }
+            "metadata" | "provenance" => {
+                if let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(trimmed) {
+                    scan_declaration_context(&obj, &mut labels, &mut denied);
+                }
+            }
+            _ => {}
+        }
+    }
+    denied || labels.len() > 1
+}
+
+fn frontmatter_declaration_map(text: &str) -> BTreeMap<String, String> {
+    let fm = Frontmatter::parse(text);
+    fm.entries
+        .into_iter()
+        .filter(|(k, _)| !matches!(k.as_str(), "evidence" | "proof_count" | "last_consolidated"))
+        .map(|(k, v)| (k, v.py_str()))
+        .collect()
+}
+
 fn evaluate_delta(
     checks: &mut Vec<Value>,
     target: &Path,
@@ -884,7 +981,9 @@ fn evaluate_delta(
         }
         let before_body = body_after_frontmatter(before);
         let after_body = body_after_frontmatter(after);
-        if before_body != after_body {
+        if before_body != after_body
+            || frontmatter_declaration_map(before) != frontmatter_declaration_map(after)
+        {
             review = true;
         }
     }
@@ -1091,7 +1190,8 @@ pub fn preflight_payload_with_policy(
                     l.to_ascii_lowercase().as_str(),
                     "quarantined" | "untrusted" | "rejected" | "blocked" | "revoked"
                 )
-            }) || crate::untrusted::scan_untrusted(&text).flagged
+            }) || declared_trust_or_injection_denied(&meta)
+                || crate::untrusted::scan_untrusted(&text).flagged
             {
                 return Err("card_trust_denied");
             }

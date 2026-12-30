@@ -525,99 +525,12 @@ fn verify_trial_eligible(
     {
         return false;
     }
-    match binding.get("binding_mode").and_then(Value::as_str) {
-        Some("patch_backed") => {
-            let Some(pb) = binding.get("patch_binding").and_then(Value::as_object) else {
-                return false;
-            };
-            let (Some(subject_path), Some(subject_hash)) = (
-                pb.get("subject_path")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty()),
-                pb.get("subject_hash")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty()),
-            ) else {
-                return false;
-            };
-            for key in [
-                "baseline_commit",
-                "tree_fingerprint",
-                "changes_patch_sha256",
-            ] {
-                let Some(val) = pb
-                    .get(key)
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                else {
-                    return false;
-                };
-                if receipt.get(key).and_then(Value::as_str) != Some(val) {
-                    return false;
-                }
-            }
-            let Some(receipt_dir) = receipt.get("path").and_then(Value::as_str) else {
-                return false;
-            };
-            let patch_file = Path::new(receipt_dir).join("changes.patch");
-            let Ok(Some(patch_bytes)) = io::read_bytes(&patch_file, MAX_INPUT_BYTES, false, false)
-            else {
-                return false;
-            };
-            if patch_bytes.iter().all(|b| b.is_ascii_whitespace()) {
-                return false;
-            }
-            let Some(expected_patch_sha) =
-                receipt.get("changes_patch_sha256").and_then(Value::as_str)
-            else {
-                return false;
-            };
-            if io::sha256(&patch_bytes) != expected_patch_sha {
-                return false;
-            }
-            let Some(producer) = binding.get("producer_binding").and_then(Value::as_object) else {
-                return false;
-            };
-            if binding.get("patch_source").and_then(Value::as_str) == Some("generated") {
-                let verifier_session = binding
-                    .get("verifier_identity")
-                    .and_then(Value::as_object)
-                    .and_then(|v| v.get("session_id"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
-                let producer_session = producer
-                    .get("work_session_id")
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
-                if verifier_session.is_empty()
-                    || producer_session.is_empty()
-                    || verifier_session == producer_session
-                {
-                    return false;
-                }
-            }
-            let Ok(rel_subject) = io::relative(subject_path) else {
-                return false;
-            };
-            let Ok(Some(subject_bytes)) =
-                io::read_bytes(&target.join(&rel_subject), MAX_INPUT_BYTES, false, false)
-            else {
-                return false;
-            };
-            format!("sha256:{}", io::sha256(&subject_bytes)) == subject_hash
-        }
-        Some("fixture_eval") => {
-            let Some(fb) = binding.get("fixture_binding").and_then(Value::as_object) else {
-                return false;
-            };
-            ["manifest_id", "case_id", "check_id"].iter().all(|k| {
-                fb.get(*k)
-                    .and_then(Value::as_str)
-                    .is_some_and(|s| !s.is_empty())
-            })
-        }
-        _ => false,
-    }
+    // Fail closed until the full verify_trial manifest contract resolution,
+    // producer/hook binding, generated-patch quarantine and fixture_eval
+    // content-fingerprint checks are ported. Do not accept receipt evidence
+    // on a partial projection.
+    let _ = target;
+    false
 }
 
 fn generic_completed_verify(receipt: &Map<String, Value>, run_id: &str, native: bool) -> bool {
