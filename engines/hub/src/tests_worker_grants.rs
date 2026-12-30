@@ -798,8 +798,27 @@ async fn grants_that_cannot_serve_hold_no_slot() {
     f.sql("INSERT INTO fleet_reservations(reservation_id,decision_id,session_id,machine,seat,node_id,origin_node,state,expires_at,created_at,updated_at) VALUES('r-1','d-1','s','m','cook','node-1','node-1','active','2099-01-01T00:00:00Z','t','t')", &[]);
     f.sql("UPDATE worker_memory_grants SET decision_id='d-1',reservation_id='r-1' WHERE attempt_id='cook:1'", &[]);
     assert_eq!(f.admit("run-1", 17).await.0, 429);
-    f.sql("UPDATE fleet_reservations SET state='released'", &[]);
-    assert_eq!(f.admit("run-1", 17).await.0, 201);
+    let good = "UPDATE fleet_reservations SET state='active',decision_id='d-1',node_id='node-1',expires_at='2099-01-01T00:00:00.123456+00:00'";
+    let gone = [
+        "state='released'",
+        "decision_id='d-2'",
+        "node_id='node-2'",
+        "expires_at='2026-01-01T00:00:00+00:00'",
+        "expires_at='soon'",
+        "expires_at=''",
+    ];
+    for (n, change) in gone.iter().enumerate() {
+        f.sql(good, &[]);
+        let attempt = 17 + n;
+        assert_eq!(f.admit("run-1", attempt).await.0, 429, "before {change}");
+        f.sql(&format!("UPDATE fleet_reservations SET {change}"), &[]);
+        assert_eq!(f.admit("run-1", attempt).await.0, 201, "{change}");
+        f.sql(
+            "DELETE FROM worker_memory_grants WHERE attempt_id=?1",
+            &[&format!("cook:{attempt}")],
+        );
+    }
+    f.sql(good, &[]);
     assert_eq!(f.admit("run-1", 18).await.0, 429);
     f.sql(
         "UPDATE nodes SET created_at='2026-02-02T00:00:00+00:00' WHERE node_id='node-1'",

@@ -702,7 +702,10 @@ use the last two:
 | `worker_grant_revoke` | `grant_id`, or `run_id`, `seat` and `attempt_id`; optional `reason`. Admin can name a whole `node_id` or `run_id` | `200` with how the grant ended |
 | `worker_grant_status` | `grant_id`, or `run_id`, `seat` and `attempt_id` | `200` with the grant, never its digest |
 
-A node holds at most 64 live grants, and 16 for one run (`429`). A supervisor
+A node holds at most 64 grants, and 16 for one run (`429`). A grant stops counting
+when it ends, when its node is rotated or enrolled again, or when its reservation
+is no longer active and unexpired. A grant the policy no longer allows still
+counts until it is revoked or its deadline passes. A supervisor
 that loses the issue reply cannot recover the bearer: it revokes the grant and
 admits a new attempt. Only the bearer's SHA-256 digest is stored.
 
