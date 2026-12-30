@@ -47,6 +47,15 @@ pub fn translate_candidate(
     if !contrary_empty || !review_empty || !unresolved_empty {
         return Err("no valid deterministic ops for unresolved or contrary evidence".into());
     }
+    if kind == "duplicate" {
+        let scope_count = candidate
+            .get("scope")
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len);
+        if scope_count > 1 {
+            return Err("cannot merge duplicate cards across different scopes".into());
+        }
+    }
     let card_paths = candidate
         .get("card_paths")
         .and_then(Value::as_object)
@@ -60,18 +69,52 @@ pub fn translate_candidate(
         .collect();
     source_paths.sort_by(|a, b| a.1.cmp(&b.1));
 
-    let (primary_id, primary_path) = source_paths[0].clone();
-    let expected_sha = candidate
-        .get("base_sha256")
-        .and_then(Value::as_object)
-        .and_then(|m| m.get(&primary_id))
-        .and_then(Value::as_str);
-    if let Some(expected) = expected_sha {
-        let actual = io::sha256(card_text.as_bytes());
-        if actual != expected {
-            return Err("candidate base hash drift".into());
+    let base_hashes = candidate.get("base_sha256").and_then(Value::as_object);
+    let ledger = EvidenceLog::load_checked(target).map_err(|e| e.to_string())?;
+    for (idx, (cid_key, rel_path)) in source_paths.iter().enumerate() {
+        let live_text = if idx == 0 {
+            card_text.to_string()
+        } else {
+            io::read_text(&target.join(rel_path), io::MAX_CARD_BYTES, false, false)
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| format!("card not found: {rel_path}"))?
+        };
+        if let Some(expected) = base_hashes.and_then(|m| m.get(cid_key)).and_then(Value::as_str) {
+            let actual = io::sha256(live_text.as_bytes());
+            if actual != expected {
+                return Err("candidate base hash drift".into());
+            }
+        }
+        let card_meta = Frontmatter::parse(&live_text);
+        let identity = card_identity(&card_meta, rel_path);
+        let cutoff = super::evidence::fm_str(&card_meta, "last_consolidated")
+            .or_else(|| {
+                super::evidence::fm_first_str(
+                    &card_meta,
+                    &["last_reviewed", "last_reviewed_at", "reviewed_at"],
+                )
+            })
+            .and_then(parse_timestamp_micros);
+        for key in std::iter::once(identity.card_id.as_str())
+            .chain(identity.aliases.iter().map(String::as_str))
+        {
+            if let Some(rows) = ledger.by_identity.get(key) {
+                for row in rows {
+                    if matches!(row.kind.as_str(), "opposite-polarity" | "negative-outcome") {
+                        let row_ts = parse_timestamp_micros(&row.ts).unwrap_or(0);
+                        let active = cutoff.is_none_or(|c| row_ts > c);
+                        if active {
+                            return Err(
+                                "live contrary or negative-outcome evidence blocks proposal".into(),
+                            );
+                        }
+                    }
+                }
+            }
         }
     }
+
+    let (_, primary_path) = source_paths[0].clone();
 
     let ev_ids: Vec<String> = candidate
         .get("evidence_ids")
@@ -112,7 +155,6 @@ pub fn translate_candidate(
         op.insert("expected_block_hash".into(), json!(block.sha256));
         op.insert("evidence_ids".into(), json!(ev_ids));
         if kind == "stale-newer-evidence" {
-            let ledger = EvidenceLog::load_checked(target).map_err(|e| e.to_string())?;
             let identity = card_identity(&meta, &primary_path);
             let ev_set: BTreeSet<&str> = ev_ids.iter().map(String::as_str).collect();
             let mut best_ts: Option<(i64, String)> = None;
