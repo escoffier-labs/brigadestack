@@ -60,6 +60,9 @@ fn parse_local_subject(subject: &str) -> Result<(String, String), String> {
     Ok((kind.to_string(), artifact_id.to_string()))
 }
 
+const MAX_RESOLUTIONS: usize = 256;
+const MAX_BRANCH_LOOKUPS: usize = 64;
+
 fn read_bounded_no_symlink(
     root: &Path,
     rel: &str,
@@ -72,20 +75,54 @@ fn read_bounded_no_symlink(
         ));
     }
     let path = root.join(rel);
-    let meta = fs::symlink_metadata(&path)?;
-    if !meta.file_type().is_file() {
+    let lmeta = fs::symlink_metadata(&path)?;
+    if !lmeta.file_type().is_file() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             "not a regular file",
         ));
     }
-    if meta.len() as usize > max_bytes {
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = opts.open(&path)?;
+    let fmeta = file.metadata()?;
+    if !fmeta.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if fmeta.nlink() != 1 || fmeta.dev() != lmeta.dev() || fmeta.ino() != lmeta.ino() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "hardlink or metadata mismatch",
+            ));
+        }
+    }
+    if fmeta.len() as usize > max_bytes {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             "artifact exceeds max bytes",
         ));
     }
-    fs::read(&path)
+    use std::io::Read;
+    let mut buf = Vec::new();
+    file.take((max_bytes + 1) as u64).read_to_end(&mut buf)?;
+    if buf.len() > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "artifact exceeds max bytes",
+        ));
+    }
+    Ok(buf)
 }
 
 fn read_local_json(root: &Path, rel: &str) -> Option<Map<String, Value>> {
@@ -94,15 +131,94 @@ fn read_local_json(root: &Path, rel: &str) -> Option<Map<String, Value>> {
     val.as_object().cloned()
 }
 
-fn has_tz_offset(stamp: &str) -> bool {
-    if stamp.ends_with('Z') || stamp.ends_with('z') {
-        return true;
+fn days_from_civil(y: i64, m: i64, d: i64) -> Option<i64> {
+    if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+        return None;
     }
-    if let Some(t_idx) = stamp.find(['T', 't', ' ']) {
-        let time_part = &stamp[t_idx + 1..];
-        return time_part.contains('+') || time_part.contains('-');
+    let max_d = match m {
+        2 => {
+            let leap = (y % 4 == 0 && y % 100 != 0) || (y % 400 == 0);
+            if leap { 29 } else { 28 }
+        }
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    };
+    if d > max_d {
+        return None;
     }
-    false
+    let y = y - if m <= 2 { 1 } else { 0 };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = m + if m > 2 { -3 } else { 9 };
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    Some(era * 146_097 + doe - 719_468)
+}
+
+fn parse_iso_instant_nanos(stamp: &str) -> Option<i128> {
+    let s = stamp.trim();
+    if s.len() < 20 {
+        return None;
+    }
+    let bytes = s.as_bytes();
+    if bytes[4] != b'-' || bytes[7] != b'-' || !matches!(bytes[10], b'T' | b't' | b' ') {
+        return None;
+    }
+    let year: i64 = s[0..4].parse().ok()?;
+    let month: i64 = s[5..7].parse().ok()?;
+    let day: i64 = s[8..10].parse().ok()?;
+    let days = days_from_civil(year, month, day)?;
+    let rest = &s[11..];
+    if rest.len() < 9 || rest.as_bytes()[2] != b':' || rest.as_bytes()[5] != b':' {
+        return None;
+    }
+    let hour: i64 = rest[0..2].parse().ok()?;
+    let minute: i64 = rest[3..5].parse().ok()?;
+    let second: i64 = rest[6..8].parse().ok()?;
+    if !(0..=23).contains(&hour) || !(0..=59).contains(&minute) || !(0..=60).contains(&second) {
+        return None;
+    }
+    let mut tail = &rest[8..];
+    let mut nanos: i128 = 0;
+    if let Some(after_dot) = tail.strip_prefix('.') {
+        let digits_len = after_dot.bytes().take_while(|b| b.is_ascii_digit()).count();
+        if digits_len == 0 {
+            return None;
+        }
+        let frac = &after_dot[..digits_len];
+        let mut padded = String::with_capacity(9);
+        for ch in frac.chars().take(9) {
+            padded.push(ch);
+        }
+        while padded.len() < 9 {
+            padded.push('0');
+        }
+        nanos = padded.parse::<i128>().ok()?;
+        tail = &after_dot[digits_len..];
+    }
+    let offset_secs: i64 = if tail == "Z" || tail == "z" {
+        0
+    } else if tail.starts_with('+') || tail.starts_with('-') {
+        let sign = if tail.starts_with('-') { -1 } else { 1 };
+        let off = &tail[1..];
+        let (oh_s, om_s) = if off.len() == 5 && off.as_bytes()[2] == b':' {
+            (&off[0..2], &off[3..5])
+        } else if off.len() == 4 {
+            (&off[0..2], &off[2..4])
+        } else {
+            return None;
+        };
+        let oh: i64 = oh_s.parse().ok()?;
+        let om: i64 = om_s.parse().ok()?;
+        if !(0..=23).contains(&oh) || !(0..=59).contains(&om) {
+            return None;
+        }
+        sign * (oh * 3600 + om * 60)
+    } else {
+        return None;
+    };
+    let secs = days * 86_400 + hour * 3600 + minute * 60 + second - offset_secs;
+    Some((secs as i128) * 1_000_000_000 + nanos)
 }
 
 fn is_canonical_rel(path: &str) -> bool {
@@ -126,7 +242,7 @@ fn validate_row(row: &Map<String, Value>, name: &str) -> Result<(), ()> {
         return Err(());
     }
     let stamp = row.get("created_at").and_then(Value::as_str).ok_or(())?;
-    if !has_tz_offset(stamp) {
+    if parse_iso_instant_nanos(stamp).is_none() {
         return Err(());
     }
     let paths = row.get("paths").and_then(Value::as_array).ok_or(())?;
@@ -221,11 +337,19 @@ fn load_records(target: &Path, gaps: &mut BTreeSet<String>) -> Vec<Map<String, V
         gaps.insert("no_committed_decisions".to_string());
     }
     records.sort_by(|a, b| {
-        let ca = a.get("created_at").and_then(Value::as_str).unwrap_or("");
-        let cb = b.get("created_at").and_then(Value::as_str).unwrap_or("");
+        let ca = a
+            .get("created_at")
+            .and_then(Value::as_str)
+            .and_then(parse_iso_instant_nanos)
+            .unwrap_or(i128::MIN);
+        let cb = b
+            .get("created_at")
+            .and_then(Value::as_str)
+            .and_then(parse_iso_instant_nanos)
+            .unwrap_or(i128::MIN);
         let da = a.get("decision_id").and_then(Value::as_str).unwrap_or("");
         let db = b.get("decision_id").and_then(Value::as_str).unwrap_or("");
-        ca.cmp(cb).then_with(|| da.cmp(db))
+        ca.cmp(&cb).then_with(|| da.cmp(db))
     });
     records
 }
@@ -299,6 +423,13 @@ fn branch_parent(target: &Path, run_id: &str) -> (Option<String>, bool) {
     if !safe_local_id(parent) || parent == run_id || parent.contains('/') {
         return (None, false);
     }
+    let child_j = format!(".brigade/runs/{run_id}/journal.jsonl");
+    let parent_j = format!(".brigade/runs/{parent}/journal.jsonl");
+    if read_bounded_no_symlink(target, &child_j, MAX_ARTIFACT_BYTES).is_err()
+        || read_bounded_no_symlink(target, &parent_j, MAX_ARTIFACT_BYTES).is_err()
+    {
+        return (None, false);
+    }
     (Some(parent.to_string()), true)
 }
 
@@ -310,6 +441,7 @@ fn walk_ancestors(
     let mut missing = false;
     let mut stack: Vec<Map<String, Value>> = vec![receipt.clone()];
     let mut visited: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut resolutions: usize = 0;
 
     if let Some(subj) = receipt.get("subject").and_then(Value::as_object) {
         if let (Some(k), Some(id)) = (
@@ -340,7 +472,24 @@ fn walk_ancestors(
             if !visited.insert(key.clone()) {
                 continue;
             }
+            if resolutions >= MAX_RESOLUTIONS {
+                missing = true;
+                break;
+            }
+            resolutions += 1;
             if let Some(parent_receipt) = resolve_local_receipt(target, k, id) {
+                if let Some(expected_digest) = p.get("digest").and_then(Value::as_str) {
+                    let canonical =
+                        pyjson::dumps_utf8(&Value::Object(parent_receipt.clone()), Style::Compact);
+                    let actual_digest = content_digest(Some(canonical.as_bytes()));
+                    let ascii_canonical =
+                        pyjson::dumps(&Value::Object(parent_receipt.clone()), Style::Compact);
+                    let ascii_digest = content_digest(Some(ascii_canonical.as_bytes()));
+                    if expected_digest != actual_digest && expected_digest != ascii_digest {
+                        missing = true;
+                        continue;
+                    }
+                }
                 available.insert(key);
                 stack.push(parent_receipt);
             } else {
@@ -359,12 +508,19 @@ fn collect_branches(
 ) -> (BTreeSet<String>, bool) {
     let mut parents = BTreeSet::new();
     let mut complete = true;
+    let mut lookups: usize = 0;
     for start in run_ids {
         let mut cur = start.clone();
         let mut seen = BTreeSet::new();
         seen.insert(cur.clone());
         let mut reached_root = false;
         for _ in 0..MAX_BRANCH_DEPTH {
+            if lookups >= MAX_BRANCH_LOOKUPS {
+                complete = false;
+                reached_root = true;
+                break;
+            }
+            lookups += 1;
             let (parent, checked) = branch_parent(target, &cur);
             if !checked {
                 complete = false;
@@ -558,13 +714,18 @@ fn build_paths(
         let first_stamp = writes
             .first()
             .and_then(|(row, _)| row.get("created_at").and_then(Value::as_str))
-            .unwrap_or("");
+            .and_then(parse_iso_instant_nanos)
+            .unwrap_or(i128::MAX);
         let later: Vec<(&Map<String, Value>, &'static str)> = history
             .iter()
             .copied()
             .filter(|(row, st)| {
                 !matches!(*st, "attributable" | "shared_derivation")
-                    && row.get("created_at").and_then(Value::as_str).unwrap_or("") > first_stamp
+                    && row
+                        .get("created_at")
+                        .and_then(Value::as_str)
+                        .and_then(parse_iso_instant_nanos)
+                        .is_some_and(|t| t > first_stamp)
             })
             .collect();
 
@@ -599,11 +760,14 @@ fn build_paths(
                 let latest_stamp = history
                     .last()
                     .and_then(|(row, _)| row.get("created_at").and_then(Value::as_str))
-                    .unwrap_or("");
+                    .and_then(parse_iso_instant_nanos);
                 let latest_set: BTreeSet<Option<String>> = history
                     .iter()
                     .filter(|(row, _)| {
-                        row.get("created_at").and_then(Value::as_str).unwrap_or("") == latest_stamp
+                        row.get("created_at")
+                            .and_then(Value::as_str)
+                            .and_then(parse_iso_instant_nanos)
+                            == latest_stamp
                     })
                     .map(|(row, _)| {
                         row.get("after_sha256")
@@ -725,11 +889,19 @@ pub fn rollback_preview_command(
                 writes.extend(lw.iter());
             }
             writes.sort_by(|a, b| {
-                let ca = a.get("created_at").and_then(Value::as_str).unwrap_or("");
-                let cb = b.get("created_at").and_then(Value::as_str).unwrap_or("");
+                let ca = a
+                    .get("created_at")
+                    .and_then(Value::as_str)
+                    .and_then(parse_iso_instant_nanos)
+                    .unwrap_or(i128::MIN);
+                let cb = b
+                    .get("created_at")
+                    .and_then(Value::as_str)
+                    .and_then(parse_iso_instant_nanos)
+                    .unwrap_or(i128::MIN);
                 let da = a.get("decision_id").and_then(Value::as_str).unwrap_or("");
                 let db = b.get("decision_id").and_then(Value::as_str).unwrap_or("");
-                ca.cmp(cb).then_with(|| da.cmp(db))
+                ca.cmp(&cb).then_with(|| da.cmp(db))
             });
             for w in writes {
                 let did = w.get("decision_id").and_then(Value::as_str).unwrap_or("");

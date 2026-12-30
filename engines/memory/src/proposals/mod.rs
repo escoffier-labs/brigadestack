@@ -701,10 +701,52 @@ fn compose_v1(
         .ok_or_else(|| ProposalError::input("missing secondary card"))?;
     check_clean(&surv_text)?;
     check_clean(&other_text)?;
+
+    // Single configured card-root check.
+    let mut shared_root: Option<String> = None;
+    for path in [survivor, other.as_str()] {
+        let matching_roots: Vec<String> = care
+            .card_roots
+            .iter()
+            .filter(|root| target.join(path).starts_with(target.join(root)))
+            .map(|r| r.trim_end_matches('/').to_string())
+            .collect();
+        if matching_roots.len() != 1 {
+            return Err(ProposalError::input(
+                "sources must share exactly one configured card root",
+            ));
+        }
+        if let Some(ref prev) = shared_root {
+            if prev != &matching_roots[0] {
+                return Err(ProposalError::input(
+                    "sources must share exactly one configured card root",
+                ));
+            }
+        } else {
+            shared_root = Some(matching_roots[0].clone());
+        }
+    }
+
+    let classification = finding
+        .get("classification")
+        .and_then(Value::as_str)
+        .unwrap_or("contradictory")
+        .to_string();
+    if relation == "merge" && classification == "opposite_polarity" {
+        return Err(ProposalError::input(
+            "opposite_polarity cards cannot be merged; use supersede",
+        ));
+    }
+
     let surv_meta = parse_card_meta(&surv_text)?;
     let other_meta = parse_card_meta(&other_text)?;
     let surv_id = card_identity(&surv_meta, survivor);
     let other_id = card_identity(&other_meta, &other);
+    if surv_id.card_id == other_id.card_id {
+        return Err(ProposalError::input(
+            "identity collision between survivor and secondary card",
+        ));
+    }
 
     let mut aliases: BTreeSet<String> = surv_id.aliases.iter().cloned().collect();
     aliases.insert(other_id.card_id.clone());
@@ -714,10 +756,23 @@ fn compose_v1(
     aliases.remove(&surv_id.card_id);
 
     let mut surv_updates = BTreeMap::new();
+    if crate::identity::valid_card_id(&surv_id.card_id).is_some() {
+        surv_updates.insert("id".to_string(), json!(surv_id.card_id));
+    }
     if !aliases.is_empty() {
         let alias_vec: Vec<String> = aliases.iter().cloned().collect();
         surv_updates.insert("aliases".to_string(), json!(alias_vec));
     }
+    if relation == "merge" {
+        surv_updates.insert("merged_from".to_string(), json!(other_id.card_id));
+    } else {
+        surv_updates.insert("supersedes".to_string(), json!(other_id.card_id));
+    }
+    surv_updates.insert("memory_proposal".to_string(), json!(proposal_id));
+    surv_updates.insert(
+        "memory_proposal_sources".to_string(),
+        json!([survivor, other]),
+    );
     if relation == "merge" {
         let mut refs: BTreeSet<String> = BTreeSet::new();
         for meta in [&surv_meta, &other_meta] {
@@ -770,16 +825,7 @@ fn compose_v1(
         }
     }
 
-    let mut other_updates = BTreeMap::new();
-    if relation == "supersede" {
-        other_updates.insert("status".to_string(), json!("superseded"));
-        other_updates.insert("superseded_by".to_string(), json!(survivor));
-    } else {
-        other_updates.insert("status".to_string(), json!("merged"));
-        other_updates.insert("merged_into".to_string(), json!(survivor));
-    }
-    let other_after = update_metadata(&other_text, &other_updates);
-
+    // Match Python memory_proposals.py:707: delete the losing card on merge/supersede.
     let mut mutations = Vec::new();
     if surv_after != surv_text {
         mutations.push(make_change(
@@ -789,44 +835,64 @@ fn compose_v1(
             Some(&surv_after),
         ));
     }
-    mutations.push(make_change(
-        target,
-        &other,
-        Some(&other_text),
-        Some(&other_after),
-    ));
-    if relation == "merge" {
-        for idx_rel in &care.index_paths {
-            if is_read_only(care, idx_rel) {
-                continue;
-            }
-            if let Ok(Some(idx_text)) = read_text_bounded(target, idx_rel, MAX_CARD_BYTES, true) {
-                let target_link = format!("({other})");
-                let replacement_link = format!("({survivor})");
-                if idx_text.contains(&target_link) {
-                    let rewritten = idx_text.replace(&target_link, &replacement_link);
-                    if rewritten != idx_text {
-                        mutations.push(make_change(
-                            target,
-                            idx_rel,
-                            Some(&idx_text),
-                            Some(&rewritten),
-                        ));
+    mutations.push(make_change(target, &other, Some(&other_text), None));
+    let mut index_fences = Map::new();
+    let other_parts: Vec<String> = other.split('/').map(ToString::to_string).collect();
+    let surv_parts: Vec<String> = survivor.split('/').map(ToString::to_string).collect();
+    let link_re = Regex::new(r"\]\(([^)#\s]+)(#[^)\s]*)?(\s[^)]*)?\)").expect("static regex");
+    for idx_rel in &care.index_paths {
+        if is_read_only(care, idx_rel) {
+            continue;
+        }
+        if let Ok(Some(idx_text)) = read_text_bounded(target, idx_rel, MAX_CARD_BYTES, true) {
+            index_fences.insert(idx_rel.clone(), json!(sha256_hex(idx_text.as_bytes())));
+            let idx_dir = Path::new(idx_rel)
+                .parent()
+                .map(|p| p.to_string_lossy().replace('\\', "/"))
+                .unwrap_or_default();
+            let idx_parts: Vec<String> = idx_dir
+                .split('/')
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .collect();
+            let rel_other = posix_relpath(&idx_parts, &other_parts);
+            let rel_surv = posix_relpath(&idx_parts, &surv_parts);
+            let rewritten = link_re
+                .replace_all(&idx_text, |caps: &regex::Captures<'_>| {
+                    let dest = &caps[1];
+                    let frag = caps.get(2).map(|m| m.as_str()).unwrap_or("");
+                    let suffix = caps.get(3).map(|m| m.as_str()).unwrap_or("");
+                    if dest == rel_other || dest == other {
+                        format!("]({rel_surv}{frag}{suffix})")
+                    } else {
+                        caps[0].to_string()
                     }
-                }
+                })
+                .into_owned();
+            if rewritten != idx_text {
+                mutations.push(make_change(
+                    target,
+                    idx_rel,
+                    Some(&idx_text),
+                    Some(&rewritten),
+                ));
             }
         }
     }
 
+    let surv_sha = sha256_hex(surv_text.as_bytes());
+    let other_sha = sha256_hex(other_text.as_bytes());
     let sources = json!([
         {
             "path": survivor,
-            "sha256": sha256_hex(surv_text.as_bytes()),
+            "text": surv_text,
+            "sha256": surv_sha,
             "id": surv_id.card_id,
         },
         {
             "path": other,
-            "sha256": sha256_hex(other_text.as_bytes()),
+            "text": other_text,
+            "sha256": other_sha,
             "id": other_id.card_id,
         },
     ]);
@@ -840,6 +906,10 @@ fn compose_v1(
         "issue_id".to_string(),
         finding.get("id").cloned().unwrap_or(Value::Null),
     );
+    proposal.insert("classification".to_string(), json!(classification));
+    proposal.insert("citations".to_string(), json!([]));
+    proposal.insert("index_fences".to_string(), Value::Object(index_fences));
+    proposal.insert("handoff_path".to_string(), Value::Null);
     proposal.insert("finding".to_string(), finding_val.clone());
     proposal.insert(
         "finding_digest".to_string(),
@@ -867,6 +937,8 @@ fn compose_v1(
             "relation": relation,
             "survivor": survivor,
             "other": other,
+            "source_revision": other_sha,
+            "replacement_revision": sha256_hex(surv_after.as_bytes()),
         }),
     );
     proposal.insert("mutations".to_string(), Value::Array(mutations));
@@ -876,34 +948,77 @@ fn compose_v1(
 fn resolve_v2_evidence(
     target: &Path,
     ops: &[Map<String, Value>],
+    source_texts: &BTreeMap<String, String>,
 ) -> Result<(BTreeMap<String, String>, BTreeSet<String>), ProposalError> {
-    let mut refs: BTreeSet<String> = BTreeSet::new();
+    let mut explicit_refs: BTreeSet<String> = BTreeSet::new();
     for op in ops {
         if let Some(arr) = op.get("evidence_ids").and_then(Value::as_array) {
             if arr.len() > MAX_LIST {
                 return Err(ProposalError::input("op evidence count exceeded"));
             }
             for item in arr {
-                if let Some(s) = item.as_str() {
-                    if s.len() <= 1024 {
-                        refs.insert(s.to_string());
-                    }
+                let Some(s) = item.as_str() else {
+                    return Err(ProposalError::input("op evidence does not resolve"));
+                };
+                if s.len() > 1024 {
+                    return Err(ProposalError::input("op evidence does not resolve"));
                 }
+                explicit_refs.insert(s.to_string());
             }
         }
     }
-    if refs.len() > MAX_LIST {
+    if explicit_refs.len() > MAX_LIST {
         return Err(ProposalError::input("op evidence count exceeded"));
     }
     let mut digests = BTreeMap::new();
     let mut resolved = BTreeSet::new();
-    for r in refs {
-        if let Ok(rel) = check_relative(&r) {
-            if let Ok(Some(bytes)) = read_bounded(target, &rel, MAX_CARD_BYTES, true) {
-                if let Ok(s) = std::str::from_utf8(&bytes) {
-                    if check_clean(s).is_ok() {
-                        digests.insert(r.clone(), sha256_hex(&bytes));
-                        resolved.insert(r);
+    for r in &explicit_refs {
+        let rel =
+            check_relative(r).map_err(|_| ProposalError::input("op evidence does not resolve"))?;
+        let Some(bytes) = read_bounded(target, &rel, MAX_CARD_BYTES, true)? else {
+            return Err(ProposalError::input("op evidence does not resolve"));
+        };
+        let s = std::str::from_utf8(&bytes)
+            .map_err(|_| ProposalError::input("op evidence is not valid UTF-8"))?;
+        check_clean(s)?;
+        digests.insert(r.clone(), sha256_hex(&bytes));
+        resolved.insert(r.clone());
+    }
+    // Also fingerprint existing relative evidence refs cited by addressed source cards.
+    for text in source_texts.values() {
+        if let Ok(meta) = parse_card_meta(text) {
+            for key in ["evidence", "evidence_references", "source_evidence"] {
+                let mut items: Vec<String> = Vec::new();
+                match meta.get(key) {
+                    Some(crate::frontmatter::Value::Lit(crate::frontmatter::Lit::Str(ps)))
+                        if !ps.text.trim().is_empty() =>
+                    {
+                        items.push(ps.text.trim().to_string());
+                    }
+                    Some(crate::frontmatter::Value::Lit(crate::frontmatter::Lit::List(arr))) => {
+                        for item in arr {
+                            if let crate::frontmatter::Lit::Str(ps) = item {
+                                if !ps.text.trim().is_empty() {
+                                    items.push(ps.text.trim().to_string());
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                for r in items {
+                    if digests.contains_key(&r) {
+                        continue;
+                    }
+                    if let Ok(rel) = check_relative(&r) {
+                        if let Ok(Some(bytes)) = read_bounded(target, &rel, MAX_CARD_BYTES, true) {
+                            if let Ok(s) = std::str::from_utf8(&bytes) {
+                                if check_clean(s).is_ok() {
+                                    digests.insert(r.clone(), sha256_hex(&bytes));
+                                    resolved.insert(r);
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -923,6 +1038,9 @@ fn compose_v2(
     reason: &str,
     proposal_id: &str,
 ) -> Result<Map<String, Value>, ProposalError> {
+    if ops_list.len() > MAX_LIST {
+        return Err(ProposalError::input("typed op count limit exceeded"));
+    }
     let unique: BTreeSet<String> = source_paths.iter().cloned().collect();
     if source_paths.is_empty()
         || source_paths.len() > MAX_SOURCES
@@ -1001,9 +1119,28 @@ fn compose_v2(
         }
     }
 
-    let (evidence_digests, resolved) = resolve_v2_evidence(target, ops_list)?;
+    let (evidence_digests, resolved) = resolve_v2_evidence(target, ops_list, &originals)?;
     for op in ops_list {
         apply_v2_op(target, &mut working, op, &resolved)?;
+    }
+    let removed_paths: BTreeSet<String> = working
+        .iter()
+        .filter_map(|(k, v)| if v.is_none() { Some(k.clone()) } else { None })
+        .collect();
+    if !removed_paths.is_empty() {
+        for fin in working.values().flatten() {
+            if let Ok(meta) = parse_card_meta(fin) {
+                if let Some(crate::frontmatter::Value::Lit(crate::frontmatter::Lit::Str(ps))) =
+                    meta.get("superseded_by")
+                {
+                    if removed_paths.contains(ps.text.trim()) {
+                        return Err(ProposalError::input(
+                            "superseded_by cannot target a removed card",
+                        ));
+                    }
+                }
+            }
+        }
     }
 
     // Refuse if any removed claim anchor (^c-xxxxxx) is still cited by another card or index.
@@ -1108,6 +1245,28 @@ fn compose_preference(
 ) -> Result<Map<String, Value>, ProposalError> {
     check_clean(handoff_text)?;
     let sections = parse_handoff_sections(handoff_text);
+    const KNOWN_SECTIONS: &[&str] = &[
+        "type",
+        "title",
+        "summary",
+        "durable facts",
+        "evidence",
+        "recommended memory action",
+        "target card",
+        "expected target sha256",
+        "suggested card content",
+        "target document",
+        "suggested document content",
+        "superseded preference",
+    ];
+    if sections
+        .keys()
+        .any(|k| !KNOWN_SECTIONS.contains(&k.as_str()))
+    {
+        return Err(ProposalError::input(
+            "preference handoff contains unknown sections",
+        ));
+    }
     let kind = sections
         .get("type")
         .map(|s| s.trim().to_ascii_lowercase())
@@ -1265,8 +1424,23 @@ fn load_proposal(
     if !matches!(schema, SCHEMA_V1 | SCHEMA_V2 | SCHEMA_PREF) {
         return Err(ProposalError::state("unsupported proposal schema"));
     }
+    if obj.get("revision").and_then(Value::as_i64) != Some(1) {
+        return Err(ProposalError::state("unsupported proposal revision"));
+    }
     if obj.get("id").and_then(Value::as_str) != Some(proposal_id) {
         return Err(ProposalError::state("proposal ID mismatch"));
+    }
+    if let Some(sources) = obj.get("sources").and_then(Value::as_array) {
+        for s in sources {
+            if let (Some(text), Some(expected_sha)) = (
+                s.get("text").and_then(Value::as_str),
+                s.get("sha256").and_then(Value::as_str),
+            ) {
+                if sha256_hex(text.as_bytes()) != expected_sha {
+                    return Err(ProposalError::state("proposal source digest mismatch"));
+                }
+            }
+        }
     }
     let stored_digest = obj
         .get("digest")
@@ -1346,6 +1520,16 @@ fn validate_live(target: &Path, proposal: &Map<String, Value>) -> Result<(), Pro
             .unwrap_or("");
         if live_digest != expected_before {
             return Err(ProposalError::state("source or index before-state drift"));
+        }
+        #[cfg(unix)]
+        if let Some(exp_mode) = m_obj.get("before_mode").and_then(Value::as_u64) {
+            use std::os::unix::fs::PermissionsExt;
+            let live_mode = fs::symlink_metadata(target.join(path))
+                .ok()
+                .map(|m| (m.permissions().mode() & 0o777) as u64);
+            if live_mode != Some(exp_mode) {
+                return Err(ProposalError::state("source or index file mode drift"));
+            }
         }
     }
     if let Some(sources) = proposal.get("sources").and_then(Value::as_array) {
@@ -1489,7 +1673,7 @@ fn find_decision(
                 let has_reason = actual_ev
                     .get("reason")
                     .and_then(Value::as_str)
-                    .is_some_and(|r| !r.trim().is_empty());
+                    .is_some_and(|r| check_reason(r).is_ok());
                 if all_match && has_reason {
                     matched = Some(val);
                 }
@@ -1513,7 +1697,7 @@ fn append_work_event(target: &Path, event: &Value) -> Result<(), ProposalError> 
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
+        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
     }
     let mut file = opts
         .open(&path)
@@ -1591,6 +1775,33 @@ fn already_applied(
             "apply marker without committed kernel receipt; run brigade projection recover {op_id} --target ."
         )));
     }
+    let mut expected_destinations: BTreeSet<String> = BTreeSet::new();
+    if let Some(muts) = proposal.get("mutations").and_then(Value::as_array) {
+        for m in muts {
+            if let Some(p) = m.get("path").and_then(Value::as_str) {
+                expected_destinations.insert(p.to_string());
+            }
+        }
+    }
+    expected_destinations.insert(receipt_rel.clone());
+    let actual_destinations: Option<BTreeSet<String>> = kernel_val
+        .get("destinations")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| {
+                    v.as_str()
+                        .or_else(|| v.get("display_path").and_then(Value::as_str))
+                        .or_else(|| v.get("path").and_then(Value::as_str))
+                        .map(ToString::to_string)
+                })
+                .collect()
+        });
+    if actual_destinations.as_ref() != Some(&expected_destinations) {
+        return Err(ProposalError::state(
+            "retained kernel receipt destinations mismatch",
+        ));
+    }
     if let Some(muts) = proposal.get("mutations").and_then(Value::as_array) {
         for m in muts {
             let p = m.get("path").and_then(Value::as_str).unwrap_or("");
@@ -1604,6 +1815,20 @@ fn already_applied(
                 return Err(ProposalError::state(
                     "committed after-state drift; a separate reviewed edit is required",
                 ));
+            }
+            #[cfg(unix)]
+            if let Some(exp_mode) = m.get("after_mode").and_then(Value::as_u64) {
+                if expected_sha != "absent" {
+                    use std::os::unix::fs::PermissionsExt;
+                    let live_mode = fs::symlink_metadata(target.join(p))
+                        .ok()
+                        .map(|md| (md.permissions().mode() & 0o777) as u64);
+                    if live_mode != Some(exp_mode) {
+                        return Err(ProposalError::state(
+                            "committed after-state file mode drift",
+                        ));
+                    }
+                }
             }
         }
     }
@@ -1672,7 +1897,21 @@ pub fn create_command(opts: &CreateOptions) -> ProposalCommandResult {
 
     let ops_list: Vec<Map<String, Value>> = if opts.relation == "consolidate" {
         if let Some(ref ops_path) = opts.ops_file {
-            match fs::read_to_string(ops_path) {
+            let raw_res: Result<String, ()> = (|| {
+                let meta = fs::symlink_metadata(ops_path).map_err(|_| ())?;
+                if meta.file_type().is_symlink()
+                    || !meta.file_type().is_file()
+                    || meta.len() > MAX_STATE_BYTES as u64
+                {
+                    return Err(());
+                }
+                let bytes = fs::read(ops_path).map_err(|_| ())?;
+                if bytes.len() > MAX_STATE_BYTES {
+                    return Err(());
+                }
+                String::from_utf8(bytes).map_err(|_| ())
+            })();
+            match raw_res {
                 Ok(raw) => match serde_json::from_str::<Value>(&raw) {
                     Ok(Value::Array(arr)) => {
                         let mut parsed = Vec::with_capacity(arr.len());
@@ -1714,6 +1953,7 @@ pub fn create_command(opts: &CreateOptions) -> ProposalCommandResult {
     let result: Result<Value, ProposalError> = (|| {
         let target = resolve_target(&opts.target)?;
         let reason = check_reason(&opts.reason)?;
+        let _lock = acquire_proposal_lock(&target)?;
         let hex32 = fsio::random_hex(16)
             .map_err(|_| ProposalError::state("cannot generate proposal id"))?;
         let proposal_id = format!("proposal-{hex32}");
@@ -1794,7 +2034,6 @@ pub fn create_command(opts: &CreateOptions) -> ProposalCommandResult {
         let digest = sha256_hex(&canonical_json_bytes(&Value::Object(proposal.clone())));
         proposal.insert("digest".to_string(), json!(digest));
 
-        let _lock = acquire_proposal_lock(&target)?;
         let bytes = canonical_json_bytes(&Value::Object(proposal.clone()));
         write_exclusive_private(&target.join(&proposal_path), &bytes)?;
         Ok(Value::Object(proposal))
@@ -1970,6 +2209,51 @@ pub fn apply_command(
                     .map(ToString::to_string)
             })
             .collect();
+        let _doc_lock = if proposal.get("schema").and_then(Value::as_str) == Some(SCHEMA_PREF) {
+            let lock_path = resolved.join(".brigade/locks/user-md.lock");
+            if let Some(parent) = lock_path.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            Some(
+                FileLock::acquire(&lock_path, LOCK_DEADLINE)
+                    .map_err(|_| ProposalError::state("USER.md document lock busy"))?,
+            )
+        } else {
+            None
+        };
+        let ops_root = resolved.join(".brigade/projections/operations");
+        if ops_root.is_dir() {
+            let target_set: BTreeSet<String> = mut_paths.iter().cloned().collect();
+            if let Ok(entries) = fs::read_dir(&ops_root) {
+                for entry in entries.flatten() {
+                    let op_dir = entry.path();
+                    if !op_dir.is_dir() || op_dir.join("receipt.json").exists() {
+                        continue;
+                    }
+                    if let Ok(plan_raw) = fs::read_to_string(op_dir.join("plan.json")) {
+                        if let Ok(plan_val) = serde_json::from_str::<Value>(&plan_raw) {
+                            let overlaps = plan_val
+                                .get("mutations")
+                                .and_then(Value::as_array)
+                                .map(|arr| {
+                                    arr.iter().any(|m| {
+                                        m.get("display_path")
+                                            .and_then(Value::as_str)
+                                            .is_some_and(|p| target_set.contains(p))
+                                    })
+                                })
+                                .unwrap_or(true);
+                            if overlaps {
+                                let op_name = entry.file_name().to_string_lossy().to_string();
+                                return Err(ProposalError::state(format!(
+                                    "unfinished overlapping kernel operation {op_name}; run brigade projection recover {op_name} --target ."
+                                )));
+                            }
+                        }
+                    }
+                }
+            }
+        }
         refuse_read_only(&care, &mut_paths).map_err(|e| e.with_exit(1))?;
         validate_live(&resolved, &proposal)?;
 

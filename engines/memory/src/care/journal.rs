@@ -483,6 +483,8 @@ fn execute_phase(
         };
         let mode = if c.after.is_none() {
             None
+        } else if c.path.starts_with(&format!("{JOURNAL_REL}/")) {
+            Some(0o600)
         } else {
             c.mode.or_else(|| {
                 if c.before.is_some() {
@@ -669,7 +671,12 @@ pub fn commit(
 
     let res = execute_phase(target, &decision_id, "apply", changes);
     if let Err(err) = res {
-        let _ = fs::remove_dir_all(&dir);
+        let op_exists = kernel::operation_dir(target, &format!("care-{decision_id}-apply"))
+            .map(|p| p.exists())
+            .unwrap_or(false);
+        if !op_exists && !dir.join("decision.json").exists() {
+            let _ = fs::remove_dir_all(&dir);
+        }
         return Err(err);
     }
     write_bytes_atomic(&dir.join("decision.json"), &json_bytes(&payload))
@@ -693,6 +700,12 @@ pub fn commit_phased(
         return Err("empty changes or invalid kind".to_string());
     }
     check_writable_changes(target, changes)?;
+    for c in changes {
+        let live = current(target, &c.path)?;
+        if live != c.before {
+            return Err(format!("{} changed before prepare", c.path));
+        }
+    }
     let (decision_id, created_at) = new_decision_id(kind);
     let dir = decision_dir(target, &decision_id)?;
     let before_dir = dir.join("before");
@@ -768,7 +781,12 @@ pub fn commit_phased(
         mode: None,
     });
     if let Err(err) = execute_phase(target, &decision_id, "prepare", &prepare_changes) {
-        let _ = fs::remove_dir_all(&dir);
+        let op_exists = kernel::operation_dir(target, &format!("care-{decision_id}-prepare"))
+            .map(|p| p.exists())
+            .unwrap_or(false);
+        if !op_exists && !dir.join("decision.json").exists() {
+            let _ = fs::remove_dir_all(&dir);
+        }
         return Err(err);
     }
 
@@ -1036,16 +1054,60 @@ pub fn resolve_prepared(target: &Path, decision_id: Option<&str>) -> Result<Vec<
         }
 
         let decision_rel = format!("{JOURNAL_REL}/{id}/decision.json");
+        let mut unfinished_op: Option<String> = None;
+        for phase_suffix in ["prepare", "finish", "repair", "apply"] {
+            let op_id = format!("care-{id}-{phase_suffix}");
+            if let Ok(op_dir) = kernel::operation_dir(target, &op_id) {
+                if op_dir.is_dir() && !op_dir.join("receipt.json").exists() {
+                    unfinished_op = Some(op_id);
+                    break;
+                }
+            }
+        }
+        if let Some(op_id) = unfinished_op {
+            results.push(json!({
+                "decision_id": id,
+                "phase": "operator_required",
+                "reason": format!("unfinished kernel operation {op_id}; run brigade projection recover {op_id} --target ."),
+            }));
+            continue;
+        }
         if drifted {
+            let mut cleanup: Vec<Change> = Vec::new();
+            let mut restorable = true;
+            for c in &changes {
+                if !prep_set.contains(&c.path) {
+                    continue;
+                }
+                let live = current(target, &c.path).ok().flatten();
+                if live == c.after {
+                    cleanup.push(Change {
+                        path: c.path.clone(),
+                        before: live,
+                        after: c.before.clone(),
+                        mode: c.mode,
+                    });
+                } else if live != c.before {
+                    restorable = false;
+                }
+            }
+            if !cleanup.is_empty()
+                && (check_writable_changes(target, &cleanup).is_err()
+                    || execute_phase(target, &id, "repair", &cleanup).is_err())
+            {
+                restorable = false;
+            }
             let mut abandoned = payload.clone();
             abandoned.insert("phase".to_string(), json!("abandoned"));
             abandoned.insert("status".to_string(), json!("abandoned"));
             abandoned.insert("abandoned_reason".to_string(), json!(drift_reason));
+            abandoned.insert("restorable".to_string(), json!(restorable));
             let _ = write_bytes_atomic(&dec_path, &json_bytes(&abandoned));
             results.push(json!({
                 "decision_id": id,
                 "phase": "abandoned",
                 "reason": drift_reason,
+                "restorable": restorable,
             }));
             continue;
         }
@@ -1055,18 +1117,27 @@ pub fn resolve_prepared(target: &Path, decision_id: Option<&str>) -> Result<Vec<
             .filter(|c| !prep_set.contains(&c.path))
             .collect();
         if let Some(ref prev_id) = d.undoes {
-            if let Ok(mut prev) = load_payload(target, prev_id) {
-                prev.insert("phase".to_string(), json!("undone"));
-                prev.insert("undone_by".to_string(), json!(id));
-                let prev_rel = format!("{JOURNAL_REL}/{prev_id}/decision.json");
-                let prev_before = current(target, &prev_rel).ok().flatten();
-                pending.push(Change {
-                    path: prev_rel,
-                    before: prev_before,
-                    after: Some(json_bytes(&prev)),
-                    mode: None,
-                });
-            }
+            let mut prev = match load_payload(target, prev_id) {
+                Ok(p) => p,
+                Err(err) => {
+                    results.push(json!({
+                        "decision_id": id,
+                        "phase": "operator_required",
+                        "reason": format!("cannot load undone decision {prev_id}: {err}"),
+                    }));
+                    continue;
+                }
+            };
+            prev.insert("phase".to_string(), json!("undone"));
+            prev.insert("undone_by".to_string(), json!(id));
+            let prev_rel = format!("{JOURNAL_REL}/{prev_id}/decision.json");
+            let prev_before = current(target, &prev_rel).ok().flatten();
+            pending.push(Change {
+                path: prev_rel,
+                before: prev_before,
+                after: Some(json_bytes(&prev)),
+                mode: Some(0o600),
+            });
         }
         if let Err(err) = check_writable_changes(target, &pending) {
             results.push(json!({

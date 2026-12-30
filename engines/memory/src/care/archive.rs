@@ -52,7 +52,9 @@ pub fn frontmatter_refusal(text: &str) -> Option<&'static str> {
     if lines.is_empty() || lines[0] != "---" {
         return Some("malformed frontmatter");
     }
-    let end = (1..lines.len()).find(|&n| lines[n].trim() == "---")?;
+    let Some(end) = (1..lines.len()).find(|&n| lines[n].trim() == "---") else {
+        return Some("malformed frontmatter");
+    };
     let mut have_key = false;
     for &line in &lines[1..end] {
         if line.trim().is_empty() || line.trim_start().starts_with('#') {
@@ -431,7 +433,7 @@ pub fn restore(target: &Path, decision: &Decision) -> Result<Decision, String> {
         });
     }
 
-    journal::commit_phased(
+    let restored = journal::commit_phased(
         target,
         "undo",
         &format!("undo {}", d.decision_id),
@@ -441,7 +443,17 @@ pub fn restore(target: &Path, decision: &Decision) -> Result<Decision, String> {
         None,
         Some(&d.decision_id),
         None,
-    )
+    )?;
+    for c in &changes {
+        if prepared_paths.contains(&c.path) {
+            if let Some(ref bytes) = c.after {
+                if let Ok(text) = std::str::from_utf8(bytes) {
+                    crate::card_reads::record_content(target, text, &c.path);
+                }
+            }
+        }
+    }
+    Ok(restored)
 }
 
 pub fn undo_command(target: &Path, decision_id: &str, json_output: bool) -> CareCommandResult {
@@ -480,10 +492,13 @@ pub fn undo_command(target: &Path, decision_id: &str, json_output: bool) -> Care
         }
     }
 
-    let result: Result<Decision, String> = (|| {
-        let d = journal::load(&resolved, decision_id)?;
+    let result: Result<Decision, (i32, String)> = (|| {
+        let d = journal::load(&resolved, decision_id).map_err(|e| (1, e))?;
         if d.kind == "undo" {
-            return Err("cannot undo an undo decision".to_string());
+            return Err((1, "cannot undo an undo decision".to_string()));
+        }
+        if d.kind == "instructions" {
+            return Err((3, "instructions undo is not yet ported in Rust".to_string()));
         }
         if let Some(ref undone_by) = d.undone_by {
             if journal::load_payload(&resolved, undone_by)
@@ -496,13 +511,23 @@ pub fn undo_command(target: &Path, decision_id: &str, json_output: bool) -> Care
                 .as_deref()
                 != Some("abandoned")
             {
-                return journal::load(&resolved, undone_by);
+                return journal::load(&resolved, undone_by).map_err(|e| (1, e));
             }
         }
         if d.kind == "archive" {
-            return restore(&resolved, &d);
+            return restore(&resolved, &d).map_err(|e| (1, e));
         }
-        journal::revert(&resolved, decision_id, "undo")
+        let reverted = journal::revert(&resolved, decision_id, "undo").map_err(|e| (1, e))?;
+        if d.kind == "lifecycle" {
+            for p in &d.paths {
+                if let Ok(Some(bytes)) = journal::current(&resolved, p) {
+                    if let Ok(text) = std::str::from_utf8(&bytes) {
+                        crate::card_reads::record_content(&resolved, text, p);
+                    }
+                }
+            }
+        }
+        Ok(reverted)
     })();
 
     match result {
@@ -519,10 +544,10 @@ pub fn undo_command(target: &Path, decision_id: &str, json_output: bool) -> Care
                 stderr,
             }
         }
-        Err(err) => {
+        Err((code, err)) => {
             stderr.push_str(&format!("memory care: {err}\n"));
             CareCommandResult {
-                exit_code: 1,
+                exit_code: code,
                 stdout: String::new(),
                 stderr,
             }

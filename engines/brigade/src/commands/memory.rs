@@ -1360,16 +1360,19 @@ fn run_clear_read_recorder(args: &MemoryCareClearReadRecorderArgs) -> CommandOut
             .unwrap_or_else(|| "cannot clear disabled sentinel".to_string());
         return CommandOutcome::err(1, format!("error: {reason}"));
     }
-    let mut lines = vec![format!(
-        "cleared: {}",
-        target.join(card_reads::DISABLED_REL).display()
-    )];
-    if res.recorded {
-        lines.push(format!(
+    if !res.recorded {
+        return CommandOutcome::err(2, "error: the cleared record could not be written");
+    }
+    let lines = [
+        format!(
+            "cleared: {}",
+            target.join(card_reads::DISABLED_REL).display()
+        ),
+        format!(
             "receipt: {}",
             target.join(card_reads::CLEARED_REL).display()
-        ));
-    }
+        ),
+    ];
     CommandOutcome::ok(lines.join("\n"))
 }
 

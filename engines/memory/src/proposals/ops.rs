@@ -25,10 +25,6 @@ static ANCHOR_ID_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^c-[0-9a-f]{6}$").expect("static regex"));
 static ANCHOR_SUFFIX_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r" \^(c-[0-9a-f]{6})[ \t]*$").expect("static regex"));
-static INJECTION_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)(ignore\s+(?:all\s+)?previous\s+instructions|system\s+prompt\s+override|<\|im_start\|>|<\|im_end\|>|you\s+are\s+now\s+in\s+developer\s+mode)")
-        .expect("static regex")
-});
 
 #[derive(Debug, Clone)]
 pub struct ProposalError {
@@ -64,13 +60,13 @@ pub fn sha256_hex(data: &[u8]) -> String {
 }
 
 pub fn canonical_json_bytes(value: &Value) -> Vec<u8> {
-    let mut s = pyjson::dumps(value, Style::Compact);
+    let mut s = pyjson::dumps_utf8(value, Style::Compact);
     s.push('\n');
     s.into_bytes()
 }
 
 pub fn check_clean(text: &str) -> Result<(), ProposalError> {
-    if INJECTION_RE.is_match(text) {
+    if crate::untrusted::scan_untrusted(text).flagged {
         return Err(ProposalError::input(
             "injection scan denied proposed material",
         ));
@@ -150,7 +146,21 @@ pub fn anchor_card_text(text: &str, path: &str) -> Result<String, ProposalError>
 
 pub fn claim_body(text: &str) -> String {
     let offset = body_offset(text);
-    let mut body = text[offset..].to_string();
+    let raw_body = &text[offset..];
+    if raw_body.contains("brigade:human-owned") {
+        let mut out = String::with_capacity(raw_body.len());
+        for segment in raw_body.split_inclusive('\n') {
+            let (line, nl) = match segment.strip_suffix('\n') {
+                Some(l) => (l, "\n"),
+                None => (segment, ""),
+            };
+            let stripped = ANCHOR_SUFFIX_RE.replace(line, "");
+            out.push_str(&stripped);
+            out.push_str(nl);
+        }
+        return out;
+    }
+    let mut body = raw_body.to_string();
     if let Ok(list) = blocks(text) {
         for b in list.into_iter().rev() {
             if let Some(m) = ANCHOR_SUFFIX_RE.find(&b.text) {
@@ -396,8 +406,10 @@ pub fn apply_v2_op(
             let mut updates = BTreeMap::new();
             updates.insert("evidence".to_string(), json!(merged_vec));
             updates.insert("proof_count".to_string(), json!(proof_count));
-            if let Some(lc) = op.get("last_consolidated").and_then(Value::as_str) {
-                updates.insert("last_consolidated".to_string(), json!(lc));
+            if op.contains_key("last_consolidated") {
+                return Err(ProposalError::input(
+                    "last_consolidated requires evidence-log verification (not yet ported)",
+                ));
             }
             update_metadata(&text, &updates)
         }

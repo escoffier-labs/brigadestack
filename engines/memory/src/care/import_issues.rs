@@ -31,7 +31,7 @@ fn sha256_hex(data: &[u8]) -> String {
 }
 
 fn stable_hash(value: &Value) -> String {
-    sha256_hex(pyjson::dumps(value, Style::Compact).as_bytes())
+    sha256_hex(pyjson::dumps(value, Style::Compact).as_bytes())[..16].to_string()
 }
 
 fn string_field(value: Option<&Value>) -> Option<String> {
@@ -151,7 +151,7 @@ impl LocalIdentityIndex {
 
 fn build_identity_index(target: &Path) -> LocalIdentityIndex {
     let mut index = LocalIdentityIndex::new();
-    let cfg = MemoryCareConfig::default();
+    let cfg = config::config_or_default(target).unwrap_or_default();
     for (path, rel) in card_paths(target, &cfg) {
         let Ok(text) = fs::read_to_string(&path) else {
             continue;
@@ -344,21 +344,23 @@ fn parse_refresh_cards(
     (records, errors)
 }
 
-fn read_existing_imports(path: &Path) -> Vec<Map<String, Value>> {
+fn read_existing_imports(path: &Path) -> (Vec<Map<String, Value>>, Vec<String>) {
     let Ok(raw) = fs::read_to_string(path) else {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     };
     let mut items = Vec::new();
+    let mut raw_lines = Vec::new();
     for line in raw.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
         }
+        raw_lines.push(line.to_string());
         if let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(trimmed) {
             items.push(obj);
         }
     }
-    items
+    (items, raw_lines)
 }
 
 fn dedupe_key(item: &Map<String, Value>) -> Option<(String, String)> {
@@ -568,7 +570,7 @@ pub fn import_issues(target: &Path, dry_run: bool, json_output: bool) -> ImportI
         None
     };
 
-    let mut existing = read_existing_imports(&inbox);
+    let (mut existing, raw_existing_lines) = read_existing_imports(&inbox);
     let mut active_keys: BTreeSet<(String, String)> = BTreeSet::new();
     let mut dismissed_keys: BTreeSet<(String, String)> = BTreeSet::new();
     let mut fallback_keys: BTreeSet<(String, String, String)> = BTreeSet::new();
@@ -650,8 +652,12 @@ pub fn import_issues(target: &Path, dry_run: bool, json_output: bool) -> ImportI
 
     if !dry_run && !imported.is_empty() {
         let mut rendered = String::new();
-        for item in &existing {
-            rendered.push_str(&pyjson::dumps(&Value::Object(item.clone()), Style::Compact));
+        for line in &raw_existing_lines {
+            rendered.push_str(line);
+            rendered.push('\n');
+        }
+        for item in &imported {
+            rendered.push_str(&pyjson::dumps(item, Style::Compact));
             rendered.push('\n');
         }
         if let Err(err) = fsio::write_text_atomic(&inbox, &rendered) {
