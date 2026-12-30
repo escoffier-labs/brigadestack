@@ -894,21 +894,28 @@ fn eval_ec01_verify_receipt(target: &Path, run_id: Option<&str>) -> ClaimReadine
         };
 
         let recorded_run = obj.get("run_id").and_then(Value::as_str);
+        let producer_run = obj.get("producer_run_id").and_then(Value::as_str);
         let status = obj.get("status").and_then(Value::as_str).unwrap_or("");
         let mut obs = ArtifactObservation::new(
             relpath(target, &receipt_path),
             "structure_observed",
             "structure_observed",
         );
-        apply_run_binding(
+        apply_multi_run_binding(
             &mut obs,
             run_id,
-            recorded_run.or(Some(dir_name.as_str())),
-            if recorded_run.is_some() {
-                "run_id"
-            } else {
-                "directory"
-            },
+            &[
+                ("producer_run_id", producer_run),
+                ("run_id", recorded_run),
+                (
+                    "directory",
+                    if recorded_run.is_none() && producer_run.is_none() {
+                        Some(dir_name.as_str())
+                    } else {
+                        None
+                    },
+                ),
+            ],
         );
 
         // Subject / run binding check
@@ -1138,6 +1145,27 @@ fn eval_external_verifier_claim(
             .file_name()
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_default();
+        let receipt_obj = read_json_object_safe(target, &dir.join("receipt.json")).ok();
+        let producer_run = receipt_obj
+            .as_ref()
+            .and_then(|r| r.get("producer_run_id"))
+            .and_then(Value::as_str);
+        let receipt_run = receipt_obj
+            .as_ref()
+            .and_then(|r| r.get("run_id"))
+            .and_then(Value::as_str);
+        let binding_candidates = [
+            ("producer_run_id", producer_run),
+            ("run_id", receipt_run),
+            (
+                "directory",
+                if producer_run.is_none() && receipt_run.is_none() {
+                    Some(dir_name.as_str())
+                } else {
+                    None
+                },
+            ),
+        ];
         match read_json_object_safe(target, &artifact) {
             Ok(_) => {
                 let mut obs = ArtifactObservation::new(
@@ -1150,7 +1178,7 @@ fn eval_external_verifier_claim(
                     "signature",
                     DimState::new("unavailable", Some("verifier_tool_unavailable")),
                 );
-                apply_run_binding(&mut obs, run_id, Some(&dir_name), "directory");
+                apply_multi_run_binding(&mut obs, run_id, &binding_candidates);
                 observations.push(obs);
             }
             Err(reason) => {
@@ -1166,7 +1194,7 @@ fn eval_external_verifier_claim(
                 obs.reasons.insert(reason);
                 obs.dimensions
                     .insert("integrity", DimState::new("failed", Some(reason)));
-                apply_run_binding(&mut obs, run_id, Some(&dir_name), "directory");
+                apply_multi_run_binding(&mut obs, run_id, &binding_candidates);
                 observations.push(obs);
             }
         }
