@@ -1221,16 +1221,15 @@ impl Store {
             digest,
         })
     }
-    /// The grant row and its policy history in one snapshot, so nothing that
-    /// commits between two reads can slip past.
+    /// The grant row and its policy history in one snapshot (the pool runs each
+    /// job in one transaction), so no commit slips between the two reads.
     async fn confirm(&self, grant_id: &str, digest: &str) -> Result<Grant, Stop> {
         let (fence, clock) = (self.worker_fence.clone(), self.clock.clone());
         let (id, digest) = (grant_id.to_string(), digest.to_string());
         let found = self
             .hub
             .submit(move |c| {
-                let snapshot = c.unchecked_transaction()?;
-                let tx = Conn(&snapshot);
+                let tx = Conn(c);
                 let Some(g) = Grant::load(&tx, "g.grant_id=?1", &[Value::Text(id)])? else {
                     return Ok(Err("unknown_grant"));
                 };
