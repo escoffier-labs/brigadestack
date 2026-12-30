@@ -663,6 +663,60 @@ fn discovery_error_obs(target: &Path, path: &Path, reason: &'static str) -> Arti
     obs
 }
 
+fn encode_json_string_ascii(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\u{08}' => out.push_str("\\b"),
+            '\u{0C}' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                out.push_str(&format!("\\u{:04x}", c as u32));
+            }
+            c if c.is_ascii() => out.push(c),
+            c => {
+                let mut buf = [0u16; 2];
+                for unit in c.encode_utf16(&mut buf) {
+                    out.push_str(&format!("\\u{unit:04x}"));
+                }
+            }
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn encode_canonical_json_ascii(value: &Value) -> String {
+    match value {
+        Value::Null => "null".to_string(),
+        Value::Bool(b) => if *b { "true" } else { "false" }.to_string(),
+        Value::Number(n) => n.to_string(),
+        Value::String(s) => encode_json_string_ascii(s),
+        Value::Array(arr) => {
+            let items: Vec<String> = arr.iter().map(encode_canonical_json_ascii).collect();
+            format!("[{}]", items.join(","))
+        }
+        Value::Object(map) => {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            let items: Vec<String> = keys
+                .into_iter()
+                .map(|k| {
+                    let ks = encode_json_string_ascii(k);
+                    let vs = encode_canonical_json_ascii(&map[k]);
+                    format!("{ks}:{vs}")
+                })
+                .collect();
+            format!("{{{}}}", items.join(","))
+        }
+    }
+}
+
 fn encode_python_json(value: &Value) -> String {
     match value {
         Value::Null => "null".to_string(),
@@ -874,17 +928,18 @@ fn eval_ec01_verify_receipt(target: &Path, run_id: Option<&str>) -> ClaimReadine
         // Integrity check via stored `digests.receipt_sha256` (matching Python
         // `attestation_receipt.snapshot_receipt` and `work_verify_lifecycle.rs`;
         // never emit false `evidenced_passed` without a verified digest).
-        let stored_digest = obj
-            .get("digests")
-            .and_then(Value::as_object)
-            .and_then(|d| d.get("receipt_sha256"))
-            .and_then(Value::as_str);
-        if obj.contains_key("digests") && stored_digest.is_none() {
-            if let Some(d) = obj.get("digests") {
-                if !d.is_object()
-                    || d.as_object()
-                        .is_some_and(|m| m.contains_key("receipt_sha256"))
-                {
+        let mut stored_digest: Option<&str> = None;
+        if let Some(digests_val) = obj.get("digests") {
+            let Some(digests_map) = digests_val.as_object() else {
+                obs.dimensions
+                    .insert("integrity", DimState::new("failed", Some("schema_missing")));
+                obs.reasons.insert("schema_missing");
+                obs.proposed = "invalid";
+                observations.push(obs);
+                continue;
+            };
+            if let Some(alg) = digests_map.get("algorithm") {
+                if alg.as_str() != Some("sha256") {
                     obs.dimensions
                         .insert("integrity", DimState::new("failed", Some("schema_missing")));
                     obs.reasons.insert("schema_missing");
@@ -893,27 +948,29 @@ fn eval_ec01_verify_receipt(target: &Path, run_id: Option<&str>) -> ClaimReadine
                     continue;
                 }
             }
+            if let Some(raw_sha) = digests_map.get("receipt_sha256") {
+                let alg_ok = digests_map.get("algorithm").and_then(Value::as_str) == Some("sha256");
+                let sha_str = raw_sha.as_str().filter(|s| is_hex64(s));
+                if !alg_ok || sha_str.is_none() {
+                    obs.dimensions
+                        .insert("integrity", DimState::new("failed", Some("schema_missing")));
+                    obs.reasons.insert("schema_missing");
+                    obs.proposed = "invalid";
+                    observations.push(obs);
+                    continue;
+                }
+                stored_digest = sha_str;
+            }
         }
         if let Some(expected_digest) = stored_digest {
             let mut canonical_obj = obj.clone();
             canonical_obj.remove("digests");
-            let py_canonical = encode_python_json(&Value::Object(canonical_obj.clone()));
-            let py_computed = sha256_hex(py_canonical.as_bytes());
-            let rust_canonical =
-                serde_json::to_string(&Value::Object(canonical_obj)).unwrap_or_default();
-            let rust_computed = sha256_hex(rust_canonical.as_bytes());
-            let clean_expected = expected_digest
-                .strip_prefix("sha256:")
-                .unwrap_or(expected_digest);
-            if clean_expected == py_computed {
+            let ascii_canonical = encode_canonical_json_ascii(&Value::Object(canonical_obj));
+            let computed = sha256_hex(ascii_canonical.as_bytes());
+            if expected_digest == computed {
                 obs.dimensions
                     .insert("integrity", DimState::new("passed", None));
-                obs.source_digest_sha256 = Some(py_computed);
-                obs.level = "claim_validated";
-            } else if clean_expected == rust_computed {
-                obs.dimensions
-                    .insert("integrity", DimState::new("passed", None));
-                obs.source_digest_sha256 = Some(rust_computed);
+                obs.source_digest_sha256 = Some(computed);
                 obs.level = "claim_validated";
             } else {
                 obs.dimensions.insert(
