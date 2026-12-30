@@ -580,7 +580,12 @@ fn run_rollback(
     let current = load_rollback_state(&current_path, "current", platform)?;
     let previous = load_rollback_state(&previous_path, "previous", platform)?;
 
-    if previous.components.is_empty() {
+    if previous.components.is_empty()
+        || !previous
+            .components
+            .keys()
+            .all(|cid| KNOWN_COMPONENT_IDS.contains(&cid.as_str()))
+    {
         return Err(
             "previous installed state lists unknown or no components; cannot roll back".to_string(),
         );
@@ -592,12 +597,11 @@ fn run_rollback(
     }
 
     let restore_ids = ordered_component_ids(&previous);
-    let remove_ids: Vec<String> = KNOWN_COMPONENT_IDS
-        .iter()
-        .filter(|&&cid| {
-            current.components.contains_key(cid) && !previous.components.contains_key(cid)
-        })
-        .map(|&cid| cid.to_string())
+    let remove_ids: Vec<String> = current
+        .components
+        .keys()
+        .filter(|cid| !previous.components.contains_key(*cid))
+        .cloned()
         .collect();
 
     let mut cache_paths = BTreeMap::new();

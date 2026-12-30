@@ -11,8 +11,8 @@ use serde_json::{Map, Value, json};
 
 use crate::commands::json_pretty;
 
-use super::manifest::{KNOWN_COMPONENT_IDS, SUPPORTED_PLATFORMS};
-use super::paths::is_sha256;
+use super::manifest::SUPPORTED_PLATFORMS;
+use super::paths::{is_sha256, safe_basename};
 
 pub const SCHEMA_VERSION: u64 = 1;
 
@@ -137,7 +137,7 @@ pub fn load_installed_state(path: &Path) -> Option<InstalledState> {
     let comp_obj = obj.get("components")?.as_object()?;
     let mut components = BTreeMap::new();
     for (key, val) in comp_obj {
-        if key.trim().is_empty() || !KNOWN_COMPONENT_IDS.contains(&key.as_str()) {
+        if key.trim().is_empty() || !safe_basename(key) {
             return None;
         }
         let rec = parse_record(val)?;
