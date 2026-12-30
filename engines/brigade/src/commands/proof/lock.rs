@@ -193,8 +193,8 @@ fn blob_map(target: &Path, base: &str) -> Result<BTreeMap<String, String>, Strin
             if fields.len() < 3 || fields[1] != "blob" {
                 return None;
             }
-            let path = std::str::from_utf8(&entry[tab + 1..]).ok()?;
-            Some((path.to_string(), fields[2].to_string()))
+            let path = String::from_utf8_lossy(&entry[tab + 1..]).into_owned();
+            Some((path, fields[2].to_string()))
         })
         .collect())
 }
