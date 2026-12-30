@@ -90,22 +90,36 @@ pub fn translate_candidate(
         }
         let card_meta = Frontmatter::parse(&live_text);
         let identity = card_identity(&card_meta, rel_path);
-        let cutoff = super::evidence::fm_str(&card_meta, "last_consolidated")
+        let existing_refs: BTreeSet<String> = evidence_refs(&card_meta)
+            .into_iter()
+            .map(|r| evidence_id(&r))
+            .collect();
+        let ref_str = super::evidence::fm_str(&card_meta, "last_consolidated")
+            .filter(|s| parse_timestamp_micros(s).is_some())
             .or_else(|| {
                 super::evidence::fm_first_str(
                     &card_meta,
                     &["last_reviewed", "last_reviewed_at", "reviewed_at"],
                 )
-            })
-            .and_then(parse_timestamp_micros);
+            });
+        let cutoff_micros = ref_str.and_then(parse_timestamp_micros);
+        let cutoff_days = ref_str.and_then(crate::pytime::parse_iso_date);
         for key in std::iter::once(identity.card_id.as_str())
             .chain(identity.aliases.iter().map(String::as_str))
         {
             if let Some(rows) = ledger.by_identity.get(key) {
                 for row in rows {
                     if matches!(row.kind.as_str(), "opposite-polarity" | "negative-outcome") {
+                        let norm_id = evidence_id(&row.evidence_id);
+                        if existing_refs.contains(&norm_id) {
+                            continue;
+                        }
                         let row_ts = parse_timestamp_micros(&row.ts).unwrap_or(0);
-                        let active = cutoff.is_none_or(|c| row_ts > c);
+                        let active = if let Some(days) = cutoff_days {
+                            row_ts.div_euclid(86_400_000_000) > days
+                        } else {
+                            cutoff_micros.is_none_or(|c| row_ts > c)
+                        };
                         if active {
                             return Err(
                                 "live contrary or negative-outcome evidence blocks proposal".into(),
