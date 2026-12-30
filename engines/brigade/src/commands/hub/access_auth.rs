@@ -57,7 +57,10 @@ impl AccessAuthConfig {
     }
 
     pub fn metadata_url(&self) -> Option<String> {
-        Some(format!("{}{ACCESS_METADATA_PATH}", self.authorization_server()?))
+        Some(format!(
+            "{}{ACCESS_METADATA_PATH}",
+            self.authorization_server()?
+        ))
     }
 }
 
@@ -686,10 +689,7 @@ fn scan_json_value(b: &[u8], pos: &mut usize) -> Result<bool, ()> {
         }
         _ => {
             while *pos < b.len()
-                && !matches!(
-                    b[*pos],
-                    b' ' | b'\t' | b'\r' | b'\n' | b',' | b'}' | b']'
-                )
+                && !matches!(b[*pos], b' ' | b'\t' | b'\r' | b'\n' | b',' | b'}' | b']')
             {
                 *pos += 1;
             }

@@ -229,7 +229,7 @@ fn ensure_private_dir(dir: &Path) -> Result<(), String> {
 
 /// Persistent advisory flock guard on `<spool>.lock` (never unlinks on drop).
 struct SpoolLockGuard {
-    file: File,
+    _lock: brigade_memory::fsio::FileLock,
 }
 
 impl SpoolLockGuard {
@@ -250,17 +250,10 @@ impl SpoolLockGuard {
                 ));
             }
         }
-        let mut opts = OpenOptions::new();
-        opts.read(true).write(true).create(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let file = opts
-            .open(&lp)
-            .map_err(|err| format!("failed opening fleet spool lock: {err}"))?;
-        let meta = file
+        let lock = brigade_memory::fsio::FileLock::acquire(&lp, std::time::Duration::from_secs(30))
+            .map_err(|err| format!("failed acquiring fleet spool lock: {err}"))?;
+        let meta = lock
+            .file()
             .metadata()
             .map_err(|err| format!("failed inspecting fleet spool lock: {err}"))?;
         if !meta.is_file() {
@@ -269,15 +262,7 @@ impl SpoolLockGuard {
                 lp.display()
             ));
         }
-        file.lock()
-            .map_err(|err| format!("failed acquiring fleet spool lock: {err}"))?;
-        Ok(Self { file })
-    }
-}
-
-impl Drop for SpoolLockGuard {
-    fn drop(&mut self) {
-        let _ = self.file.unlock();
+        Ok(Self { _lock: lock })
     }
 }
 
@@ -439,7 +424,11 @@ enum PostOutcome {
     Transport,
 }
 
-fn post_batch(rt: &tokio::runtime::Runtime, client: &FleetClient, batch: &[Map<String, Value>]) -> PostOutcome {
+fn post_batch(
+    rt: &tokio::runtime::Runtime,
+    client: &FleetClient,
+    batch: &[Map<String, Value>],
+) -> PostOutcome {
     let body = Value::Array(batch.iter().cloned().map(Value::Object).collect());
     match rt.block_on(client.post_events(&body)) {
         Ok(()) => PostOutcome::Ok,
@@ -507,7 +496,11 @@ fn write_dead_letter(spool: &Path, rejected: &[(Map<String, Value>, String)]) ->
     };
     let mut known: HashSet<String> = records
         .iter()
-        .filter_map(|r| r.get("fingerprint").and_then(Value::as_str).map(String::from))
+        .filter_map(|r| {
+            r.get("fingerprint")
+                .and_then(Value::as_str)
+                .map(String::from)
+        })
         .collect();
     let rejected_at = format_utc_iso8601_now();
 
@@ -526,7 +519,10 @@ fn write_dead_letter(spool: &Path, rejected: &[(Map<String, Value>, String)]) ->
         }
         record.insert("fingerprint".to_string(), Value::String(fingerprint));
         record.insert("reason".to_string(), Value::String(reason.clone()));
-        record.insert("rejected_at".to_string(), Value::String(rejected_at.clone()));
+        record.insert(
+            "rejected_at".to_string(),
+            Value::String(rejected_at.clone()),
+        );
         if encoded.len() <= DEAD_LETTER_MAX_EVENT_BYTES {
             record.insert("event".to_string(), Value::Object(event.clone()));
         } else {
@@ -600,11 +596,8 @@ fn flush_locked(
     let handled = outcome.delivered + outcome.dead.len();
     let mut remaining = events[handled..].to_vec();
     if !outcome.dead.is_empty() && !write_dead_letter(spool, &outcome.dead) {
-        let mut requeued: Vec<Map<String, Value>> = outcome
-            .dead
-            .into_iter()
-            .map(|(event, _)| event)
-            .collect();
+        let mut requeued: Vec<Map<String, Value>> =
+            outcome.dead.into_iter().map(|(event, _)| event).collect();
         requeued.append(&mut remaining);
         remaining = requeued;
     }

@@ -58,10 +58,7 @@ impl MockServer {
                         let mut chunk = [0u8; 4096];
                         let mut header_end = None;
                         let mut content_len = 0usize;
-                        loop {
-                            let Ok(n) = stream.read(&mut chunk) else {
-                                break;
-                            };
+                        while let Ok(n) = stream.read(&mut chunk) {
                             if n == 0 {
                                 break;
                             }
@@ -211,7 +208,11 @@ fn fleet_flush_bisects_poison_writes_dead_letter_with_event_omitted_and_matches_
         let events = parsed.as_array().unwrap();
         let has_poison = events.iter().any(|e| e.get("poison").is_some());
         if has_poison {
-            (400, "application/json".into(), r#"{"error":"bad event"}"#.into())
+            (
+                400,
+                "application/json".into(),
+                r#"{"error":"bad event"}"#.into(),
+            )
         } else {
             (200, "application/json".into(), r#"{"ok":true}"#.into())
         }
@@ -569,7 +570,8 @@ fn hub_connector_serve_access_jwks_metadata_and_auth_rejection() {
     s1.read_to_string(&mut resp1).unwrap();
     assert!(resp1.starts_with("HTTP/1.1 200"), "resp1={resp1}");
     assert!(
-        resp1.contains("\"authorization_servers\"") && resp1.contains("\"resource\":\"https://duet.example.com/mcp\""),
+        resp1.contains("\"authorization_servers\"")
+            && resp1.contains("\"resource\":\"https://duet.example.com/mcp\""),
         "resp1={resp1}"
     );
 

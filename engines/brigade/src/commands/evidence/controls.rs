@@ -146,7 +146,10 @@ fn default_dims() -> BTreeMap<&'static str, DimState> {
     for d in DIMENSIONS {
         m.insert(d, DimState::new("not_checked", None));
     }
-    m.insert("freshness", DimState::new("not_applicable", Some("period_not_supplied")));
+    m.insert(
+        "freshness",
+        DimState::new("not_applicable", Some("period_not_supplied")),
+    );
     m.insert("population", DimState::new("not_applicable", None));
     m
 }
@@ -446,7 +449,10 @@ fn aggregate_claim(
         if in_scope.is_empty() {
             claim_dims.insert(
                 name,
-                DimState::new("not_checked", if name == "population" { primary } else { None }),
+                DimState::new(
+                    "not_checked",
+                    if name == "population" { primary } else { None },
+                ),
             );
             continue;
         }
@@ -590,7 +596,10 @@ fn read_json_object_safe(target: &Path, path: &Path) -> Result<Map<String, Value
     }
 }
 
-fn bounded_sorted_children(target: &Path, root: &Path) -> Result<(Vec<PathBuf>, bool), &'static str> {
+fn bounded_sorted_children(
+    target: &Path,
+    root: &Path,
+) -> Result<(Vec<PathBuf>, bool), &'static str> {
     check_no_symlinks_under(target, root)?;
     let meta = match fs::symlink_metadata(root) {
         Ok(m) => m,
@@ -797,7 +806,11 @@ fn eval_ec01_verify_receipt(target: &Path, run_id: Option<&str>) -> ClaimReadine
             Ok(_) => {}
             Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
             Err(_) => {
-                observations.push(discovery_error_obs(target, &receipt_path, "discovery_unreadable"));
+                observations.push(discovery_error_obs(
+                    target,
+                    &receipt_path,
+                    "discovery_unreadable",
+                ));
                 continue;
             }
         }
@@ -846,21 +859,25 @@ fn eval_ec01_verify_receipt(target: &Path, run_id: Option<&str>) -> ClaimReadine
 
         // Subject / run binding check
         if recorded_run != Some(dir_name.as_str()) {
-            obs.dimensions
-                .insert("subject", DimState::new("failed", Some("run_binding_mismatch")));
+            obs.dimensions.insert(
+                "subject",
+                DimState::new("failed", Some("run_binding_mismatch")),
+            );
             obs.reasons.insert("run_binding_mismatch");
             obs.proposed = "rejected";
             observations.push(obs);
             continue;
         }
-        obs.dimensions.insert("subject", DimState::new("passed", None));
+        obs.dimensions
+            .insert("subject", DimState::new("passed", None));
 
         // Integrity check via stored digest (never emit false evidenced_passed without verified digest)
         let stored_digest = obj.get("digest").and_then(Value::as_str);
         if let Some(expected_digest) = stored_digest {
             let mut canonical_obj = obj.clone();
             canonical_obj.remove("digest");
-            let canonical_str = serde_json::to_string(&Value::Object(canonical_obj)).unwrap_or_default();
+            let canonical_str =
+                serde_json::to_string(&Value::Object(canonical_obj)).unwrap_or_default();
             let computed = sha256_hex(canonical_str.as_bytes());
             let clean_expected = expected_digest
                 .strip_prefix("sha256:")
@@ -1038,7 +1055,11 @@ fn eval_external_verifier_claim(
             Ok(_) => {}
             Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
             Err(_) => {
-                observations.push(discovery_error_obs(target, &artifact, "discovery_unreadable"));
+                observations.push(discovery_error_obs(
+                    target,
+                    &artifact,
+                    "discovery_unreadable",
+                ));
                 continue;
             }
         }
@@ -1194,9 +1215,16 @@ fn eval_ec04_agent_request(target: &Path, run_id: Option<&str>) -> ClaimReadines
 }
 
 fn eval_ec05_human_approval(target: &Path, run_id: Option<&str>) -> ClaimReadiness {
-    let evaluator = json!({"rule": "human-approval-allow-with-sod", "version": 1, "kind": "delegated"});
+    let evaluator =
+        json!({"rule": "human-approval-allow-with-sod", "version": 1, "kind": "delegated"});
     let verifier = json!({"name": "approval", "status": "unavailable"});
-    let required = &["integrity", "signature", "authorization", "subject", "population"];
+    let required = &[
+        "integrity",
+        "signature",
+        "authorization",
+        "subject",
+        "population",
+    ];
     let runs_root = target.join(".brigade/runs");
 
     let (run_dirs, truncated) = if let Some(rid) = run_id {
@@ -1371,7 +1399,8 @@ fn eval_ec06_run_journal(target: &Path, run_id: Option<&str>) -> ClaimReadiness 
                     obs.reasons.insert("run_binding_mismatch");
                     obs.proposed = "rejected";
                 } else {
-                    obs.dimensions.insert("subject", DimState::new("passed", None));
+                    obs.dimensions
+                        .insert("subject", DimState::new("passed", None));
                 }
                 observations.push(obs);
             }
@@ -1408,7 +1437,8 @@ fn eval_ec06_run_journal(target: &Path, run_id: Option<&str>) -> ClaimReadiness 
 }
 
 fn eval_ec07_governance_inventory(target: &Path, run_id: Option<&str>) -> ClaimReadiness {
-    let evaluator = json!({"rule": "governance-inventory-exists", "version": 1, "kind": "structural"});
+    let evaluator =
+        json!({"rule": "governance-inventory-exists", "version": 1, "kind": "structural"});
     let verifier = json!({"name": "none", "status": "not_wired"});
     let required = &["population"];
     let path = target.join(".brigade/governance/inventory.json");
@@ -1470,7 +1500,11 @@ fn eval_ec08_commit_trailers(target: &Path, run_id: Option<&str>) -> ClaimReadin
             evaluator,
             json!({"name": "git_trailers", "status": "unavailable"}),
             required,
-            vec![discovery_error_obs(target, target, "verifier_tool_unavailable")],
+            vec![discovery_error_obs(
+                target,
+                target,
+                "verifier_tool_unavailable",
+            )],
             false,
             run_id.is_some(),
             None,
@@ -1506,7 +1540,11 @@ fn eval_ec08_commit_trailers(target: &Path, run_id: Option<&str>) -> ClaimReadin
             evaluator,
             json!({"name": "git_trailers", "status": "unavailable"}),
             required,
-            vec![discovery_error_obs(target, target, "verifier_tool_unavailable")],
+            vec![discovery_error_obs(
+                target,
+                target,
+                "verifier_tool_unavailable",
+            )],
             false,
             run_id.is_some(),
             None,
@@ -1549,11 +1587,16 @@ fn eval_ec08_commit_trailers(target: &Path, run_id: Option<&str>) -> ClaimReadin
             "incomplete",
         );
         apply_run_binding(&mut obs, run_id, Some(&brun), "Brigade-Run");
-        let receipt_path = target.join(".brigade/verify/runs").join(&brun).join("receipt.json");
+        let receipt_path = target
+            .join(".brigade/verify/runs")
+            .join(&brun)
+            .join("receipt.json");
         if fs::symlink_metadata(&receipt_path).is_err() {
             obs.reasons.insert("evidence_missing");
-            obs.dimensions
-                .insert("integrity", DimState::new("unknown", Some("evidence_missing")));
+            obs.dimensions.insert(
+                "integrity",
+                DimState::new("unknown", Some("evidence_missing")),
+            );
         } else if let Ok(rec) = read_json_object_safe(target, &receipt_path) {
             let stored = rec
                 .get("digest")
@@ -1856,7 +1899,9 @@ fn load_crosswalk() -> Result<Map<String, Value>, String> {
     match serde_json::from_str::<Value>(CROSSWALK_TEMPLATE_JSON) {
         Ok(Value::Object(obj)) => Ok(obj),
         Ok(_) => Err("bundled control-crosswalk.json is not an object".to_string()),
-        Err(e) => Err(format!("failed parsing bundled control-crosswalk.json: {e}")),
+        Err(e) => Err(format!(
+            "failed parsing bundled control-crosswalk.json: {e}"
+        )),
     }
 }
 
@@ -1909,7 +1954,10 @@ fn evaluate_controls(
     let mut mappings: Vec<Map<String, Value>> = Vec::new();
     for m in raw_mappings {
         let Some(mobj) = m.as_object() else { continue };
-        let fw_id = mobj.get("framework_id").and_then(Value::as_str).unwrap_or("");
+        let fw_id = mobj
+            .get("framework_id")
+            .and_then(Value::as_str)
+            .unwrap_or("");
         if let Some(want_fw) = framework_id {
             if fw_id != want_fw {
                 continue;
@@ -1926,7 +1974,10 @@ fn evaluate_controls(
             .and_then(|f| f.get("name"))
             .and_then(Value::as_str)
             .unwrap_or("");
-        let relationship = mobj.get("relationship").and_then(Value::as_str).unwrap_or("");
+        let relationship = mobj
+            .get("relationship")
+            .and_then(Value::as_str)
+            .unwrap_or("");
         let assessment = assessments.get(claim_id);
         let (state, level, outcome) = if relationship == "no-relationship" {
             ("not_applicable", "none", "not_applicable")
@@ -1984,7 +2035,10 @@ fn evaluate_controls(
     {
         for e in entries {
             let Some(eobj) = e.as_object() else { continue };
-            let fw_id = eobj.get("framework_id").and_then(Value::as_str).unwrap_or("");
+            let fw_id = eobj
+                .get("framework_id")
+                .and_then(Value::as_str)
+                .unwrap_or("");
             if let Some(want_fw) = framework_id {
                 if fw_id != want_fw {
                     continue;
@@ -2093,7 +2147,10 @@ fn render_doc() -> Result<String, String> {
     for (fw_id, fw) in &frameworks_by_id {
         let name = fw.get("name").and_then(Value::as_str).unwrap_or("");
         let edition = fw.get("edition").and_then(Value::as_str).unwrap_or("");
-        let src = fw.get("source_locator").and_then(Value::as_str).unwrap_or("");
+        let src = fw
+            .get("source_locator")
+            .and_then(Value::as_str)
+            .unwrap_or("");
         lines.push(format!("## {name} (`{fw_id}`)"));
         lines.push(String::new());
         lines.push(format!("Edition: {edition}. Source: {src}"));
@@ -2138,7 +2195,10 @@ pub(super) fn run_controls(args: &EvidenceControlsArgs) -> CommandOutcome {
         let out_path = expand_user(doc_path);
         if let Some(parent) = out_path.parent() {
             if let Err(e) = fs::create_dir_all(parent) {
-                return CommandOutcome::err(1, format!("error: failed creating doc directory: {e}"));
+                return CommandOutcome::err(
+                    1,
+                    format!("error: failed creating doc directory: {e}"),
+                );
             }
         }
         let doc = match render_doc() {
@@ -2146,21 +2206,21 @@ pub(super) fn run_controls(args: &EvidenceControlsArgs) -> CommandOutcome {
             Err(e) => return CommandOutcome::err(2, format!("error: {e}")),
         };
         if let Err(e) = fs::write(&out_path, doc) {
-            return CommandOutcome::err(1, format!("error: failed writing {}: {e}", out_path.display()));
+            return CommandOutcome::err(
+                1,
+                format!("error: failed writing {}: {e}", out_path.display()),
+            );
         }
         if !args.json {
             return CommandOutcome::ok_empty();
         }
     }
 
-    let evaluated = match evaluate_controls(
-        &target,
-        args.run_id.as_deref(),
-        args.framework.as_deref(),
-    ) {
-        Ok(v) => v,
-        Err(e) => return CommandOutcome::err(2, format!("error: {e}")),
-    };
+    let evaluated =
+        match evaluate_controls(&target, args.run_id.as_deref(), args.framework.as_deref()) {
+            Ok(v) => v,
+            Err(e) => return CommandOutcome::err(2, format!("error: {e}")),
+        };
 
     if args.json {
         return CommandOutcome::ok(json_pretty(&evaluated));
@@ -2171,7 +2231,10 @@ pub(super) fn run_controls(args: &EvidenceControlsArgs) -> CommandOutcome {
         HEADER_NOTICE.to_string(),
         format!(
             "scope: {}",
-            evaluated.get("scope").and_then(Value::as_str).unwrap_or("workspace")
+            evaluated
+                .get("scope")
+                .and_then(Value::as_str)
+                .unwrap_or("workspace")
         ),
     ];
     let crosswalk = load_crosswalk().unwrap_or_default();
