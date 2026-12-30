@@ -12,10 +12,7 @@ use brigade_hub::memory::{Credential, Reply, Store, worker_grant};
 use brigade_hub::writer::{Budget, Command, Writer};
 use serde_json::{Value as Json, json};
 use std::{
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -174,7 +171,7 @@ pub struct WorkerGrants {
     store: Arc<Store>,
     writer: Option<Writer>,
     maintenance: Option<Arc<Maintenance>>,
-    ensured: AtomicBool,
+    ensured: tokio::sync::OnceCell<()>,
     pub metrics: Arc<worker_grant::Metrics>,
 }
 impl WorkerGrants {
@@ -189,7 +186,7 @@ impl WorkerGrants {
             store,
             writer,
             maintenance,
-            ensured: AtomicBool::new(false),
+            ensured: tokio::sync::OnceCell::new(),
             metrics: Arc::default(),
         }
     }
@@ -352,26 +349,25 @@ impl WorkerGrants {
         }
     }
     /// Creates the lazy table on the first admission, then moves the schema
-    /// gate past it so the change does not close hub writes.
+    /// gate past it so the change does not close hub writes. Concurrent first
+    /// admissions wait here, and a failed refresh leaves the next to retry it.
     async fn ensure(&self) -> Result<(), Reply> {
-        if self.ensured.load(Ordering::Acquire) {
-            return Ok(());
-        }
-        let outcome = self
-            .submit(brigade_hub::schema::lazy::EnsureCommand {
-                family: worker_grant::FAMILY,
+        self.ensured
+            .get_or_try_init(|| async {
+                self.submit(brigade_hub::schema::lazy::EnsureCommand {
+                    family: worker_grant::FAMILY,
+                })
+                .await?;
+                if let Some(maintenance) = &self.maintenance {
+                    maintenance
+                        .refresh_schema()
+                        .await
+                        .map_err(|_| worker_grant::unavailable("schema-changed"))?;
+                }
+                Ok(())
             })
-            .await?;
-        if outcome["changed"] == true {
-            if let Some(maintenance) = &self.maintenance {
-                maintenance
-                    .refresh_schema()
-                    .await
-                    .map_err(|_| worker_grant::unavailable("schema-changed"))?;
-            }
-        }
-        self.ensured.store(true, Ordering::Release);
-        Ok(())
+            .await
+            .copied()
     }
     async fn admit(
         &self,

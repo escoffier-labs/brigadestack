@@ -860,6 +860,59 @@ fn worker_grants_sweep_on_their_own_minute_and_leave_the_others_alone() {
     assert_eq!(*hub.0.lock().unwrap(), [Sweep::HubRetention; 3]);
 }
 
+/// No admission may pass before the schema gate has followed the new table,
+/// even one that finds the table already made.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn first_admissions_wait_for_the_schema_refresh() {
+    #[derive(Clone, Default)]
+    struct Stall(Arc<(std::sync::atomic::AtomicBool, std::sync::atomic::AtomicBool)>);
+    impl WriterCommands for Stall {
+        fn schedule(&self, _: Sweep) -> bool {
+            use std::sync::atomic::Ordering::SeqCst;
+            self.0.0.store(true, SeqCst);
+            while !self.0.1.load(SeqCst) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            true
+        }
+    }
+    use std::sync::atomic::Ordering::SeqCst;
+    let mut f = Fixture::new(WorkerMode::Enforce);
+    let stall = Stall::default();
+    let maintenance = Arc::new(
+        brigade_hub::maintenance::Maintenance::start(
+            &f.hub,
+            &f.dir.join("fleet-hub-memory.db"),
+            Arc::new(stall.clone()),
+        )
+        .unwrap(),
+    );
+    f.app.workers = Some(Arc::new(WorkerGrants::new(
+        WorkerMode::Enforce,
+        f.store.clone(),
+        Some(f.writer.clone()),
+        Some(maintenance.clone()),
+    )));
+    for _ in 0..1000 {
+        if stall.0.0.load(SeqCst) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    // The maintenance thread is held, so no refresh can finish.
+    let (a, b) = tokio::join!(f.admit("run-1", 1), f.admit("run-1", 2));
+    let table = "SELECT count(*) FROM sqlite_schema WHERE name='worker_memory_grants'";
+    let made = f.count("fleet-hub.db", table);
+    stall.0.1.store(true, SeqCst);
+    for (status, body) in [a, b] {
+        assert_eq!((status, &body["reason"]), (503, &json!("schema-changed")));
+    }
+    assert_eq!(made, 1, "the table exists, so only the refresh was missing");
+    let (a, b) = tokio::join!(f.admit("run-1", 1), f.admit("run-1", 2));
+    assert_eq!((a.0, b.0), (201, 201));
+    assert!(maintenance.schema.ready());
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn sixteen_workers_read_while_both_writers_commit() {
     let f = Arc::new(Fixture::new(WorkerMode::Enforce));
