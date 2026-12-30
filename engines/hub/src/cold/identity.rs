@@ -588,7 +588,11 @@ fn validate_migration(
     Ok(blob)
 }
 
-type InstalledIdentity = (Option<PyValue>, Vec<(String, IdentityMark)>);
+type InstalledIdentity = (
+    Option<PyValue>,
+    Vec<(String, IdentityMark)>,
+    Option<PyValue>,
+);
 
 /// Error outcomes for `require_current_hub`, shared by sealed sends and `keys_publish`.
 pub enum HubIdentityError {
@@ -602,9 +606,9 @@ pub enum HubIdentityError {
 /// Port of `fleet_hub_identity.require_current_hub`: validate installed hub identity
 /// and migration metadata under the caller's writer transaction, and verify `hub` matches.
 pub fn require_current_hub(tx: &dyn WriteTx, hub: &str) -> Result<bool, HubIdentityError> {
-    let value = match load_installed(tx) {
-        Ok((Some(v), _)) => v,
-        Ok((None, _)) => return Ok(false),
+    let (value, migration) = match load_installed(tx) {
+        Ok((Some(v), _, mig)) => (v, mig),
+        Ok((None, _, _)) => return Ok(false),
         Err(ApplyError::Sqlite(e)) => return Err(HubIdentityError::Sql(e)),
         Err(ApplyError::Rejected(_)) => return Err(HubIdentityError::InvalidIdentity),
         Err(ApplyError::Refused(val)) => {
@@ -614,14 +618,7 @@ pub fn require_current_hub(tx: &dyn WriteTx, hub: &str) -> Result<bool, HubIdent
             return Err(HubIdentityError::InvalidIdentity);
         }
     };
-    let mig_rows = tx
-        .query("SELECT value FROM hub_meta WHERE key = 'migration'", &[])
-        .map_err(HubIdentityError::Sql)?;
-    if let Some(row) = mig_rows.first() {
-        let mig_str = wire::string(&row[0]);
-        let mig_val = parse_json(mig_str)
-            .map(|v| dedup_pyvalue(&v))
-            .map_err(|_| HubIdentityError::InvalidMigration)?;
+    if let Some(mig_val) = migration {
         validate_migration(&mig_val, &value, None)
             .map_err(|_| HubIdentityError::InvalidMigration)?;
     }
@@ -677,7 +674,7 @@ fn load_installed(tx: &dyn WriteTx) -> Result<InstalledIdentity, ApplyError> {
         if has_other {
             return Err(invalid());
         }
-        return Ok((None, Vec::new()));
+        return Ok((None, Vec::new(), None));
     };
     if contains_oversized_int(id_str.as_bytes())
         || parse_json(&id_str).is_err()
@@ -687,11 +684,16 @@ fn load_installed(tx: &dyn WriteTx) -> Result<InstalledIdentity, ApplyError> {
     {
         return Err(ApplyError::Refused(json!({ "fallback_python": true })));
     }
+    let migration = migration_raw
+        .as_deref()
+        .map(|s| parse_json(s).map(|v| dedup_pyvalue(&v)))
+        .transpose()
+        .map_err(|_| invalid())?;
     let value = dedup_pyvalue(&parse_json(&id_str).map_err(|_| invalid())?);
     validate_identity(&value).map_err(|_| invalid())?;
     let (signer, mark) = compute_mark(&value).map_err(|_| invalid())?;
     let Some(marks_str) = marks_raw else {
-        return Ok((Some(value), vec![(signer, mark)]));
+        return Ok((Some(value), vec![(signer, mark)], migration));
     };
     if marks_str.len() > MAX_IDENTITY_MARKS_BYTES {
         return Err(invalid());
@@ -747,7 +749,7 @@ fn load_installed(tx: &dyn WriteTx) -> Result<InstalledIdentity, ApplyError> {
     if !matches_current {
         return Err(invalid());
     }
-    Ok((Some(value), marks))
+    Ok((Some(value), marks, migration))
 }
 
 fn serialize_marks(marks: &[(String, IdentityMark)]) -> String {
@@ -806,7 +808,7 @@ pub fn parse_upload_identity(
 
 impl Command for UploadIdentityCommand {
     fn apply(&self, tx: &dyn WriteTx) -> Result<serde_json::Value, ApplyError> {
-        let (current, mut marks) = load_installed(tx)?;
+        let (current, mut marks, _) = load_installed(tx)?;
         let (signer, mark) = compute_mark(&self.value).map_err(|reply| {
             ApplyError::Refused(json!({ "status": reply.status, "body": reply.body }))
         })?;

@@ -194,17 +194,95 @@ class Wave6RouteParity(unittest.TestCase):
         self.assertEqual(status, 409)
         self.assertEqual(err.get("code"), "hub_identity_changed")
 
-        # Active-key rotation: mismatched prev_kid -> 400.
-        rec_a2_bad_prev = hc.key_record("node-a", hub_id)
-        rec_a2_bad_prev["prev_kid"] = "k_" + "d" * 22
-        rec_a2_bad_prev["prev_sig"] = "A" * 86
-        status, _ = self._compare("POST", "/messages", {"action": "keys_publish", "record": rec_a2_bad_prev})
+        # Active-key rotation checks:
+        # 1) invalid prev_kid format -> 400
+        prev_sig = base64.urlsafe_b64encode(b"\x11" * 64).rstrip(b"=").decode("ascii")
+        rec_a2_bad_fmt = hc.key_record("node-a", hub_id)
+        rec_a2_bad_fmt["prev_kid"] = "k_" + "d" * 22
+        rec_a2_bad_fmt["prev_sig"] = prev_sig
+        status, _ = self._compare("POST", "/messages", {"action": "keys_publish", "record": rec_a2_bad_fmt})
         self.assertEqual(status, 400)
 
-        # Invalid hub_meta.identity -> 400 hub_identity_invalid.
+        # 2) valid-format prev_kid that does not match current active kid -> 409 principal_key_exists
+        wrong_kid = "k1_" + base64.urlsafe_b64encode(b"\x44" * 16).rstrip(b"=").decode("ascii")
+        rec_a2_wrong_prev = hc.key_record("node-a", hub_id)
+        rec_a2_wrong_prev["prev_kid"] = wrong_kid
+        rec_a2_wrong_prev["prev_sig"] = prev_sig
+        rec_a2_wrong_prev["created_at"] = "2026-01-01T00:01:00Z"
+        status, err = self._compare("POST", "/messages", {"action": "keys_publish", "record": rec_a2_wrong_prev})
+        self.assertEqual(status, 409)
+        self.assertEqual(err.get("code"), "principal_key_exists")
+
+        # 3) non-increasing created_at on rotation -> 400
+        rec_a2_non_inc = hc.key_record("node-a", hub_id)
+        rec_a2_non_inc["prev_kid"] = rec_a1["kid"]
+        rec_a2_non_inc["prev_sig"] = prev_sig
+        rec_a2_non_inc["created_at"] = rec_a1["created_at"]
+        status, _ = self._compare("POST", "/messages", {"action": "keys_publish", "record": rec_a2_non_inc})
+        self.assertEqual(status, 400)
+
+        # 4) valid active-key rotation -> 201
+        rec_a2 = hc.key_record("node-a", hub_id)
+        rec_a2["prev_kid"] = rec_a1["kid"]
+        rec_a2["prev_sig"] = prev_sig
+        rec_a2["created_at"] = "2026-01-01T00:01:00Z"
+        status, rotated = self._compare("POST", "/messages", {"action": "keys_publish", "record": rec_a2})
+        self.assertEqual(status, 201)
+        self.assertEqual(rotated["key"]["kid"], rec_a2["kid"])
+
+        # 5) sealed sends using retired key -> 409 sender_key_stale / recipient_key_stale
+        env_stale_sender = {**env, "client_id": "sealed-stale-sender"}
+        status, err = self._compare(
+            "POST", "/messages", {"action": "send", "envelope": hc.canonical(env_stale_sender)}
+        )
+        self.assertEqual(status, 409)
+        self.assertEqual(err.get("code"), "sender_key_stale")
+
+        env_stale_recipient = sp.envelope(
+            sender="node-b",
+            sender_kid=rec_b1["kid"],
+            recipient="node-a",
+            recipient_kid=rec_a1["kid"],
+            client_id="sealed-stale-recipient",
+            created_at=stamp,
+        )
+        env_stale_recipient["hub"] = hub_id
+        status, err = self._compare(
+            "POST",
+            "/messages",
+            {"action": "send", "envelope": hc.canonical(env_stale_recipient)},
+            who="node-b",
+        )
+        self.assertEqual(status, 409)
+        self.assertEqual(err.get("code"), "recipient_key_stale")
+
+        # 6) revoked key refusal -> 409 principal_key_revoked
         for hub in self.hubs:
             with contextlib.closing(sqlite3.connect(hub.state_dir / "hub.db")) as conn:
-                conn.execute("UPDATE hub_meta SET value = 'not-json' WHERE key = 'identity'")
+                conn.execute(
+                    "UPDATE fleet_message_keys SET state = 'revoked', revoked_at = ? WHERE kid = ?",
+                    ("2026-01-01T00:02:00Z", rec_b1["kid"]),
+                )
+                conn.commit()
+        status, err = self._compare("POST", "/messages", {"action": "keys_publish", "record": rec_b1}, who="node-b")
+        self.assertEqual(status, 409)
+        self.assertEqual(err.get("code"), "principal_key_revoked")
+
+        # 7) valid-JSON invalid hub_meta.migration -> native 400 hub_identity_invalid
+        for hub in self.hubs:
+            with contextlib.closing(sqlite3.connect(hub.state_dir / "hub.db")) as conn:
+                conn.execute("INSERT OR REPLACE INTO hub_meta(key, value) VALUES ('migration', '{\"v\":2}')")
+                conn.commit()
+        env_bad_mig = {**env, "client_id": "sealed-bad-migration"}
+        status, err = self._compare("POST", "/messages", {"action": "send", "envelope": hc.canonical(env_bad_mig)})
+        self.assertEqual(status, 400)
+        self.assertEqual(err.get("code"), "hub_identity_invalid")
+
+        # 8) valid-JSON invalid hub_meta.identity -> native 400 hub_identity_invalid
+        for hub in self.hubs:
+            with contextlib.closing(sqlite3.connect(hub.state_dir / "hub.db")) as conn:
+                conn.execute("DELETE FROM hub_meta WHERE key = 'migration'")
+                conn.execute("UPDATE hub_meta SET value = '{\"bad\":1}' WHERE key = 'identity'")
                 conn.commit()
         env_after_corrupt = {**env, "client_id": "sealed-corrupt-identity"}
         status, err = self._compare("POST", "/messages", {"action": "send", "envelope": hc.canonical(env_after_corrupt)})
@@ -476,6 +554,31 @@ class Wave6RouteParity(unittest.TestCase):
             },
             {
                 **v2_req,
+                "session_id": "bad-ev-v6-nat64",
+                "cloud_context": {**v2_ctx, "evidence_refs": ["https://[64:ff9b:1::1]/a"]},
+            },
+            {
+                **v2_req,
+                "session_id": "bad-ev-v6-teredo",
+                "cloud_context": {**v2_ctx, "evidence_refs": ["https://[2001:0:4136:e378::1]/a"]},
+            },
+            {
+                **v2_req,
+                "session_id": "bad-ev-v6-orchid",
+                "cloud_context": {**v2_ctx, "evidence_refs": ["https://[2001:10::1]/a"]},
+            },
+            {
+                **v2_req,
+                "session_id": "bad-ev-v6-ietf",
+                "cloud_context": {**v2_ctx, "evidence_refs": ["https://[2001:1::3]/a"]},
+            },
+            {
+                **v2_req,
+                "session_id": "bad-ev-v6-3fff",
+                "cloud_context": {**v2_ctx, "evidence_refs": ["https://[3fff::1]/a"]},
+            },
+            {
+                **v2_req,
                 "session_id": "bad-ev-tld",
                 "cloud_context": {**v2_ctx, "evidence_refs": ["https://box." + "local/a"]},
             },
@@ -484,11 +587,34 @@ class Wave6RouteParity(unittest.TestCase):
             {**v2_req, "session_id": "bad-bearer-nbsp", "cloud_context": {**v2_ctx, "task": "Bearer\u00a0xyz"}},
             {**v2_req, "session_id": "bad-auth-nbsp", "cloud_context": {**v2_ctx, "task": "Authorization\u00a0: xyz"}},
             {**v2_req, "session_id": "bad-naive", "cloud_context": {**v2_ctx, "observed_at": "2026-01-01T00:00:00"}},
+            {
+                **v2_req,
+                "session_id": "bad-year-underflow",
+                "cloud_context": {**v2_ctx, "observed_at": "0001-01-01T00:00:00+23:59"},
+            },
+            {
+                **v2_req,
+                "session_id": "bad-year-overflow",
+                "cloud_context": {**v2_ctx, "observed_at": "9999-12-31T23:59:59-23:59"},
+            },
             {**v2_req, "session_id": "bad-repo", "repo_identity": "GitHub.com/Org/Repo", "repo_label": "Repo"},
             {**v2_req, "session_id": "bad-v2-src", "cloud_context": {k: v for k, v in v2_ctx.items() if k != "source"}},
         ):
             status, _ = self._compare("POST", "/sessions", bad)
             self.assertEqual(status, 400, bad["session_id"])
+
+        # Public IPv6 & IPv4 exceptions allowed by Python ipaddress.is_global.
+        for sid, url in (
+            ("ok-ev-v6-exc1", "https://[2001:1::1]/a"),
+            ("ok-ev-v6-exc2", "https://[2001:20::1]/a"),
+            ("ok-ev-v4-exc", "https://" + ".".join(("192", "0", "0", "9")) + "/a"),
+        ):
+            status, _ = self._compare(
+                "POST",
+                "/sessions",
+                {**v2_req, "session_id": sid, "cloud_context": {**v2_ctx, "evidence_refs": [url]}},
+            )
+            self.assertEqual(status, 200, sid)
 
 
 if __name__ == "__main__":

@@ -498,6 +498,10 @@ fn check_integer(raw: Option<&Json>, field: &str, minimum: i64) -> Result<i64> {
 
 fn is_global_v4(ip: Ipv4Addr) -> bool {
     let o = ip.octets();
+    // Python ipaddress._IPv4Constants._private_networks_exceptions.
+    if o == [192, 0, 0, 9] || o == [192, 0, 0, 10] {
+        return true;
+    }
     if ip.is_unspecified()
         || ip.is_loopback()
         || ip.is_private()
@@ -519,23 +523,35 @@ fn is_global_v4(ip: Ipv4Addr) -> bool {
 }
 
 fn is_global_v6(ip: Ipv6Addr) -> bool {
+    if let Some(v4) = ip.to_ipv4_mapped() {
+        return is_global_v4(v4);
+    }
     let s = ip.segments();
+    // Python ipaddress._IPv6Constants._private_networks_exceptions.
+    if s == [0x2001, 0x0001, 0, 0, 0, 0, 0, 1] // 2001:1::1/128
+        || s == [0x2001, 0x0001, 0, 0, 0, 0, 0, 2] // 2001:1::2/128
+        || (s[0] == 0x2001 && s[1] == 0x0003) // 2001:3::/32
+        || (s[0] == 0x2001 && s[1] == 0x0004 && s[2] == 0x0112) // 2001:4:112::/48
+        || (s[0] == 0x2001 && (s[1] & 0xfff0) == 0x0020) // 2001:20::/28
+        || (s[0] == 0x2001 && (s[1] & 0xfff0) == 0x0030)
+    // 2001:30::/28
+    {
+        return true;
+    }
     if ip.is_unspecified()
         || ip.is_loopback()
         || ip.is_multicast()
         || (s[0] & 0xffc0) == 0xfe80 // link-local fe80::/10
         || (s[0] & 0xfe00) == 0xfc00 // unique-local fc00::/7
-        || (s[0] == 0x2001 && s[1] == 0x0db8) // documentation 2001:db8::/32
+        || (s[0] == 0x0064 && s[1] == 0xff9b && s[2] == 0x0001) // 64:ff9b:1::/48 local-use NAT64
         || (s[0] == 0x0100 && s[1] == 0 && s[2] == 0 && s[3] == 0) // discard 100::/64
-        || (s[0] == 0x2001 && s[1] == 0 && s[2] == 0 && s[3] == 0) // Teredo/IETF
-        || (s[0] == 0x2001 && s[1] == 0x0002 && s[2] == 0) // benchmarking
-        || (s[0] == 0x2002)
-    // 6to4
+        || (s[0] == 0x2001 && s[1] < 0x0200) // 2001::/23 IETF protocol assignments
+        || (s[0] == 0x2001 && s[1] == 0x0db8) // documentation 2001:db8::/32
+        || (s[0] == 0x2002) // 6to4 2002::/16
+        || (s[0] == 0x3fff && (s[1] & 0xf000) == 0x0000)
+    // documentation 3fff::/20
     {
         return false;
-    }
-    if let Some(v4) = ip.to_ipv4_mapped() {
-        return is_global_v4(v4);
     }
     true
 }
@@ -607,7 +623,7 @@ fn check_evidence_refs(raw: Option<&Json>) -> Result<Vec<String>> {
     Ok(refs)
 }
 
-fn format_utc_iso_from_us(epoch_us: i64) -> String {
+fn format_utc_iso_from_us(epoch_us: i64) -> Option<String> {
     let secs = epoch_us.div_euclid(1_000_000);
     let micros = epoch_us.rem_euclid(1_000_000);
     let days = secs.div_euclid(86_400);
@@ -626,10 +642,17 @@ fn format_utc_iso_from_us(epoch_us: i64) -> String {
     let day = doy - (153 * mp + 2) / 5 + 1;
     let month = if mp < 10 { mp + 3 } else { mp - 9 };
     let year = y + i64::from(month <= 2);
+    if !(1..=9999).contains(&year) {
+        return None;
+    }
     if micros == 0 {
-        format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}+00:00")
+        Some(format!(
+            "{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}+00:00"
+        ))
     } else {
-        format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{micros:06}+00:00")
+        Some(format!(
+            "{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{micros:06}+00:00"
+        ))
     }
 }
 
@@ -751,7 +774,9 @@ pub(super) fn validate_cloud_context(raw: &Json) -> Result<CloudContext> {
     let Some((observed_us, true)) = worklore::parse_datetime_with_tz(&normalized) else {
         return Err(bad("observed_at requires a timezone-aware ISO timestamp"));
     };
-    let observed_at = format_utc_iso_from_us(observed_us);
+    let Some(observed_at) = format_utc_iso_from_us(observed_us) else {
+        return Err(bad("observed_at requires a timezone-aware ISO timestamp"));
+    };
     let observed_epoch = observed_us as f64 / 1_000_000.0;
 
     let mut ctx = Map::new();
