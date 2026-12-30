@@ -216,6 +216,36 @@ struct JournalReport {
     chain_errors: bool,
 }
 
+fn sort_json_value(val: &Value) -> Value {
+    match val {
+        Value::Object(map) => {
+            let mut sorted = serde_json::Map::new();
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            for k in keys {
+                sorted.insert(k.clone(), sort_json_value(&map[k]));
+            }
+            Value::Object(sorted)
+        }
+        Value::Array(arr) => Value::Array(arr.iter().map(sort_json_value).collect()),
+        other => other.clone(),
+    }
+}
+
+fn canonical_utf8_digest(obj: &Map<String, Value>, exclude: &[&str]) -> String {
+    let mut filtered = serde_json::Map::new();
+    let mut keys: Vec<&String> = obj.keys().collect();
+    keys.sort();
+    for k in keys {
+        if exclude.contains(&k.as_str()) {
+            continue;
+        }
+        filtered.insert(k.clone(), sort_json_value(&obj[k]));
+    }
+    let bytes = serde_json::to_vec(&Value::Object(filtered)).unwrap_or_default();
+    sha256_hex(&bytes)
+}
+
 fn read_journal_report(run_dir: &Path) -> Result<JournalReport, String> {
     let path = run_dir.join("events").join("lifecycle.jsonl");
     if !path.exists() {
@@ -282,15 +312,11 @@ fn read_journal_report(run_dir: &Path) -> Result<JournalReport, String> {
             .map(String::from);
         let digest_matches = match &digest {
             Some(recorded) if obj.contains_key("event_digest") => {
-                let expected = crate::commands::work_verify_lifecycle::canonical_json_digest(
-                    obj,
-                    &["event_digest", "event_id"],
-                );
+                let expected = canonical_utf8_digest(obj, &["event_digest", "event_id"]);
                 recorded == &expected
             }
             Some(recorded) => {
-                let expected =
-                    crate::commands::work_verify_lifecycle::canonical_json_digest(obj, &["digest"]);
+                let expected = canonical_utf8_digest(obj, &["digest"]);
                 recorded == &expected
             }
             None => false,
