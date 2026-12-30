@@ -724,7 +724,42 @@ fn append_journal_event(
     let mut line = canonical_json_bytes(&full_val);
     line.push(b'\n');
 
-    let path = run_dir.join("events").join("lifecycle.jsonl");
+    let events_dir = run_dir.join("events");
+    let lock_path = events_dir.join(".lifecycle.lock");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&lock_path)
+        {
+            Ok(_) => break,
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                if Instant::now() >= deadline {
+                    return Err("timed out waiting for lifecycle journal lock".to_string());
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(err) => return Err(format!("failed to lock lifecycle journal: {err}")),
+        }
+    }
+    struct LockGuard(PathBuf);
+    impl Drop for LockGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+    let _guard = LockGuard(lock_path);
+
+    let live_events = read_journal(run_dir)?;
+    let live_last = live_events
+        .last()
+        .ok_or_else(|| "lifecycle journal has no chain head".to_string())?;
+    if live_last.sequence != prev_sequence || live_last.event_digest != prev_digest {
+        return Err("lifecycle journal changed concurrently during approval; retry".to_string());
+    }
+
+    let path = events_dir.join("lifecycle.jsonl");
     let mut file = OpenOptions::new()
         .append(true)
         .open(&path)
@@ -1224,7 +1259,9 @@ fn run_approve_inner(args: &RunApproveArgs) -> Result<(u8, String), String> {
         .ok_or_else(|| "lifecycle journal has no chain head".to_string())?;
     let chain_head = last_event.event_digest.clone();
     let prev_seq = last_event.sequence;
-    let schema_version = last_event.schema_version;
+    // Approval events always use schema_version 2 (run_events.SCHEMA_VERSION);
+    // v3 envelopes only allow v3 task/workspace event types.
+    let schema_version = 2u64;
 
     let evidence = if decision == "allow" {
         collect_test_result_evidence(&target, &args.run_id, &tree_fingerprint)?
