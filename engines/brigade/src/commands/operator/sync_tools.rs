@@ -421,7 +421,10 @@ fn text_hash(text: &str) -> String {
 fn is_codex_skill_projection(tool: &ToolEntry, harness: &str, projection_path: &Path) -> bool {
     harness == "codex"
         && projection_path.file_name().and_then(|s| s.to_str()) == Some("SKILL.md")
-        && matches!(tool.family.as_str(), "slash-command" | "skill" | "superpower")
+        && matches!(
+            tool.family.as_str(),
+            "slash-command" | "skill" | "superpower"
+        )
 }
 
 fn render_projection_body(
@@ -648,7 +651,7 @@ fn projection_item(
         ));
         return (item, None);
     };
-    let source_text = match std::fs::read_to_string(&src_path) {
+    let source_text = match std::fs::read_to_string(src_path) {
         Ok(t) => t,
         Err(err) => {
             item["status"] = json!("missing_source");
@@ -659,7 +662,7 @@ fn projection_item(
     };
     let source_ref = src_path
         .strip_prefix(target)
-        .unwrap_or(&src_path)
+        .unwrap_or(src_path)
         .display()
         .to_string();
     let source_fp = text_hash(&source_text);
@@ -853,8 +856,7 @@ fn run_apply(target: &Path, dry_run: bool, force: bool) -> (u8, Value) {
     let mut conflicts = Vec::new();
     for tool in tools.iter().filter(|t| t.enabled) {
         for harness in &tool.supported_harnesses {
-            let (mut item, rendered) =
-                projection_item(target, tool, harness, &generated_at, force);
+            let (mut item, rendered) = projection_item(target, tool, harness, &generated_at, force);
             let action = item
                 .get("action")
                 .and_then(Value::as_str)
@@ -942,8 +944,14 @@ pub(crate) fn tool_health(target: &Path) -> Value {
         }
         for harness in &tool.supported_harnesses {
             let (item, _) = projection_item(target, tool, harness, &generated_at, false);
-            let status = item.get("status").and_then(Value::as_str).unwrap_or("missing");
-            if matches!(status, "missing" | "stale" | "conflicted" | "unmanaged" | "invalid") {
+            let status = item
+                .get("status")
+                .and_then(Value::as_str)
+                .unwrap_or("missing");
+            if matches!(
+                status,
+                "missing" | "stale" | "conflicted" | "unmanaged" | "invalid"
+            ) {
                 issues.push(json!({
                     "status": "warn",
                     "tool_id": tool.id,
@@ -1020,8 +1028,8 @@ pub(crate) fn run_sync_tools(
     force: bool,
     json_output: bool,
 ) -> CommandOutcome {
-    let target = std::fs::canonicalize(expand_user(raw_target))
-        .unwrap_or_else(|_| expand_user(raw_target));
+    let target =
+        std::fs::canonicalize(expand_user(raw_target)).unwrap_or_else(|_| expand_user(raw_target));
     if !target.is_dir() {
         return CommandOutcome::err(
             2,
@@ -1059,13 +1067,14 @@ pub(crate) fn run_sync_tools(
             stderr: None,
         };
     }
-    lines.push(format!("dry_run: {}", if dry_run { "True" } else { "False" }));
+    lines.push(format!(
+        "dry_run: {}",
+        if dry_run { "True" } else { "False" }
+    ));
     lines.push(format!("force: {}", if force { "True" } else { "False" }));
     lines.push(format!(
         "defaults_added: {}",
-        payload["defaults"]["added"]
-            .as_array()
-            .map_or(0, Vec::len)
+        payload["defaults"]["added"].as_array().map_or(0, Vec::len)
     ));
     lines.push(format!(
         "defaults_updated: {}",
@@ -1115,9 +1124,7 @@ pub(crate) fn run_sync_tools(
     if let Some(top) = payload["tool_health"]["top_issue"].as_object() {
         lines.push(format!(
             "top_issue: {}/{}: {}",
-            top.get("tool_id")
-                .and_then(Value::as_str)
-                .unwrap_or("None"),
+            top.get("tool_id").and_then(Value::as_str).unwrap_or("None"),
             top.get("issue_type")
                 .and_then(Value::as_str)
                 .unwrap_or("None"),

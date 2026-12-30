@@ -30,10 +30,7 @@ struct CanonicalServer {
 
 impl CanonicalServer {
     fn is_remote(&self) -> bool {
-        matches!(
-            self.transport.as_str(),
-            "http" | "sse" | "streamable-http"
-        )
+        matches!(self.transport.as_str(), "http" | "sse" | "streamable-http")
     }
 
     fn targets_harness(&self, harness: &str) -> bool {
@@ -264,7 +261,10 @@ fn load_canonical(target: &Path) -> (BTreeMap<String, CanonicalServer>, Vec<Stri
     if !path.exists() {
         return (
             servers,
-            vec![format!("{}: not found (run `brigade mcp init`)", path.display())],
+            vec![format!(
+                "{}: not found (run `brigade mcp init`)",
+                path.display()
+            )],
             warnings,
         );
     }
@@ -406,10 +406,7 @@ fn load_canonical(target: &Path) -> (BTreeMap<String, CanonicalServer>, Vec<Stri
             .and_then(Value::as_array)
             .map(|a| {
                 a.iter()
-                    .map(|v| {
-                        v.as_str()
-                            .map_or_else(|| v.to_string(), str::to_string)
-                    })
+                    .map(|v| v.as_str().map_or_else(|| v.to_string(), str::to_string))
                     .collect()
             })
             .unwrap_or_default();
@@ -872,7 +869,13 @@ pub(crate) fn run_sync_mcp(args: &OperatorSyncMcpArgs) -> CommandOutcome {
     let mut destination_files = Vec::new();
     let mut stdio_exposures = Vec::new();
     let mut gated_harnesses = Vec::new();
-    let mut planned_writes: Vec<(&'static McpAdapter, PathBuf, BTreeMap<String, Value>, BTreeSet<String>)> = Vec::new();
+    type PlannedMcpWrite = (
+        &'static McpAdapter,
+        PathBuf,
+        BTreeMap<String, Value>,
+        BTreeSet<String>,
+    );
+    let mut planned_writes: Vec<PlannedMcpWrite> = Vec::new();
 
     for adapter in &adapters {
         let dest_path = adapter_file_path(&target, adapter);
@@ -999,10 +1002,7 @@ pub(crate) fn run_sync_mcp(args: &OperatorSyncMcpArgs) -> CommandOutcome {
                 continue;
             };
             let live_fp = value_fp(live_val);
-            let rec_proj = rec
-                .get("proj_fp")
-                .and_then(Value::as_str)
-                .unwrap_or("");
+            let rec_proj = rec.get("proj_fp").and_then(Value::as_str).unwrap_or("");
             let (status, action, detail) = if args.prune && (live_fp == rec_proj || args.force) {
                 removes.insert(owned_name.clone());
                 ("orphan", "remove", "")

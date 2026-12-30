@@ -14,9 +14,12 @@ use super::sync_tools::{
 
 fn is_safe_relative(path: &Path) -> bool {
     !path.is_absolute()
-        && !path
-            .components()
-            .any(|c| matches!(c, Component::ParentDir | Component::RootDir | Component::Prefix(_)))
+        && !path.components().any(|c| {
+            matches!(
+                c,
+                Component::ParentDir | Component::RootDir | Component::Prefix(_)
+            )
+        })
 }
 
 fn stable_hash(val: &Value) -> String {
@@ -40,8 +43,8 @@ fn slug(raw: &str) -> String {
 }
 
 pub(crate) fn tool_pack_import(target: &Path, raw_pack: &Path, force: bool) -> (u8, Value) {
-    let pack = std::fs::canonicalize(expand_user(raw_pack))
-        .unwrap_or_else(|_| expand_user(raw_pack));
+    let pack =
+        std::fs::canonicalize(expand_user(raw_pack)).unwrap_or_else(|_| expand_user(raw_pack));
     let manifest_path = pack.join("tool-pack.json");
     let manifest: Value = match std::fs::read_to_string(&manifest_path)
         .ok()
@@ -210,15 +213,18 @@ pub(crate) fn tool_pack_import(target: &Path, raw_pack: &Path, force: bool) -> (
 fn copy_dir_no_symlinks(src: &Path, dst: &Path) -> Result<(), String> {
     std::fs::create_dir_all(dst)
         .map_err(|err| format!("failed to create {}: {err}", dst.display()))?;
-    for entry in std::fs::read_dir(src)
-        .map_err(|err| format!("failed to read {}: {err}", src.display()))?
+    for entry in
+        std::fs::read_dir(src).map_err(|err| format!("failed to read {}: {err}", src.display()))?
     {
         let entry = entry.map_err(|err| format!("dir entry error: {err}"))?;
         let ft = entry
             .file_type()
             .map_err(|err| format!("file type error: {err}"))?;
         if ft.is_symlink() {
-            return Err(format!("symlink not permitted in skill pack: {}", entry.path().display()));
+            return Err(format!(
+                "symlink not permitted in skill pack: {}",
+                entry.path().display()
+            ));
         }
         let target_path = dst.join(entry.file_name());
         if ft.is_dir() {
@@ -232,8 +238,8 @@ fn copy_dir_no_symlinks(src: &Path, dst: &Path) -> Result<(), String> {
 }
 
 pub(crate) fn skill_pack_import(target: &Path, raw_pack: &Path, force: bool) -> (u8, Value) {
-    let pack = std::fs::canonicalize(expand_user(raw_pack))
-        .unwrap_or_else(|_| expand_user(raw_pack));
+    let pack =
+        std::fs::canonicalize(expand_user(raw_pack)).unwrap_or_else(|_| expand_user(raw_pack));
     let manifest_path = pack.join("skill-pack.json");
     let skills_dir = pack.join("skills");
     let manifest: Value = match std::fs::read_to_string(&manifest_path)

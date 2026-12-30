@@ -16,10 +16,8 @@ use crate::commands::expand_user;
 use super::{ApprovalDecision, ApprovalReasonCode, ApprovalScope, RunApproveArgs};
 
 const IN_TOTO_STATEMENT_TYPE: &str = "https://in-toto.io/Statement/v1";
-const IN_TOTO_TEST_RESULT_PREDICATE_TYPE: &str =
-    "https://in-toto.io/attestation/test-result/v0.1";
-const HUMAN_APPROVAL_V2_PREDICATE_TYPE: &str =
-    "https://brigade.dev/attestation/human-approval/v2";
+const IN_TOTO_TEST_RESULT_PREDICATE_TYPE: &str = "https://in-toto.io/attestation/test-result/v0.1";
+const HUMAN_APPROVAL_V2_PREDICATE_TYPE: &str = "https://brigade.dev/attestation/human-approval/v2";
 const DSSE_PAYLOAD_TYPE: &str = "application/vnd.in-toto+json";
 const ATTESTATION_PROFILE: &str = "brigade.sshsig-dsse.v1";
 const ATTESTATION_NAMESPACE: &str = "brigade-attestation";
@@ -233,7 +231,7 @@ fn canonical_json_bytes(val: &Value) -> Vec<u8> {
 
 fn b64_encode(input: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity((input.len() + 2) / 3 * 4);
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
     for chunk in input.chunks(3) {
         let b0 = chunk[0] as u32;
         let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
@@ -256,10 +254,7 @@ fn b64_encode(input: &[u8]) -> String {
 }
 
 fn b64_decode(input: &str) -> Result<Vec<u8>, String> {
-    let clean: Vec<u8> = input
-        .bytes()
-        .filter(|b| !b.is_ascii_whitespace())
-        .collect();
+    let clean: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
     if clean.len() % 4 != 0 {
         return Err("invalid base64 length".to_string());
     }
@@ -323,9 +318,7 @@ fn format_utc_micros(secs: u64, micros: u32) -> String {
     let d = doy - (153 * mp + 2) / 5 + 1;
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let year = if m <= 2 { y + 1 } else { y };
-    format!(
-        "{year:04}-{m:02}-{d:02}T{hour:02}:{minute:02}:{second:02}.{micros:06}Z"
-    )
+    format!("{year:04}-{m:02}-{d:02}T{hour:02}:{minute:02}:{second:02}.{micros:06}Z")
 }
 
 fn now_epoch_micros() -> (u64, u32) {
@@ -420,7 +413,10 @@ fn ssh_keygen_fingerprint(key_or_pub: &Path) -> Result<String, String> {
     let stdout = String::from_utf8_lossy(&out);
     let tokens: Vec<&str> = stdout.split_whitespace().collect();
     if tokens.len() < 2 {
-        return Err(format!("unexpected ssh-keygen -lf output: {}", stdout.trim()));
+        return Err(format!(
+            "unexpected ssh-keygen -lf output: {}",
+            stdout.trim()
+        ));
     }
     Ok(tokens[1].to_string())
 }
@@ -591,7 +587,10 @@ fn verify_dsse_envelope(
             return Ok((cand, keyid, statement, payload_bytes));
         }
     }
-    Err("signing key and principal are not trusted by the target allowed_signers policy".to_string())
+    Err(
+        "signing key and principal are not trusted by the target allowed_signers policy"
+            .to_string(),
+    )
 }
 
 fn load_json_object(path: &Path, label: &str) -> Result<Map<String, Value>, String> {
@@ -600,10 +599,9 @@ fn load_json_object(path: &Path, label: &str) -> Result<Map<String, Value>, Stri
     if meta.file_type().is_symlink() || !meta.is_file() {
         return Err(format!("{label} is missing or not a regular file"));
     }
-    let raw = std::fs::read_to_string(path)
-        .map_err(|_| format!("{label} is not readable JSON"))?;
-    let val: Value = serde_json::from_str(&raw)
-        .map_err(|_| format!("{label} is not readable JSON"))?;
+    let raw = std::fs::read_to_string(path).map_err(|_| format!("{label} is not readable JSON"))?;
+    let val: Value =
+        serde_json::from_str(&raw).map_err(|_| format!("{label} is not readable JSON"))?;
     val.as_object()
         .cloned()
         .ok_or_else(|| format!("{label} is not readable JSON"))
@@ -622,14 +620,13 @@ fn read_journal(run_dir: &Path) -> Result<Vec<JournalEvent>, String> {
         return Err("lifecycle journal is corrupt".to_string());
     }
     let mut events = Vec::new();
-    let mut expected_seq = 1u64;
     let mut expected_prev: Option<String> = None;
-    for line in raw.lines() {
+    for (expected_seq, line) in (1u64..).zip(raw.lines()) {
         if line.trim().is_empty() {
             return Err("lifecycle journal is corrupt".to_string());
         }
-        let val: Value = serde_json::from_str(line)
-            .map_err(|_| "lifecycle journal is corrupt".to_string())?;
+        let val: Value =
+            serde_json::from_str(line).map_err(|_| "lifecycle journal is corrupt".to_string())?;
         let obj = val
             .as_object()
             .ok_or_else(|| "lifecycle journal is corrupt".to_string())?;
@@ -682,12 +679,12 @@ fn read_journal(run_dir: &Path) -> Result<Vec<JournalEvent>, String> {
             payload,
             schema_version,
         });
-        expected_seq += 1;
         expected_prev = Some(event_digest);
     }
     Ok(events)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn append_journal_event(
     run_dir: &Path,
     run_id: &str,
@@ -720,10 +717,7 @@ fn append_journal_event(
     });
     let event_digest = sha256_hex(&canonical_json_bytes(&pre_digest));
     let event_id = format!("{run_id}-{seq:06}-{}", &event_digest[..12]);
-    let mut full = pre_digest
-        .as_object()
-        .cloned()
-        .unwrap_or_default();
+    let mut full = pre_digest.as_object().cloned().unwrap_or_default();
     full.insert("event_digest".to_string(), json!(event_digest));
     full.insert("event_id".to_string(), json!(event_id));
     let full_val = Value::Object(full);
@@ -806,10 +800,7 @@ fn collect_test_result_evidence(
                 .unwrap_or("")
                 .to_string();
             let patch_path = child.join("changes.patch");
-            let child_name = child
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("");
+            let child_name = child.file_name().and_then(|n| n.to_str()).unwrap_or("");
             let patch_ok = std::fs::symlink_metadata(&patch_path)
                 .map(|m| !m.file_type().is_symlink() && m.is_file())
                 .unwrap_or(false)
@@ -993,6 +984,7 @@ fn is_merge_or_ship_event(ev: &JournalEvent) -> bool {
         .is_some_and(|s| matches!(s.to_ascii_lowercase().as_str(), "merge" | "ship"))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn evaluate_sod(
     principal: &str,
     keyid: &str,
@@ -1062,6 +1054,7 @@ fn evaluate_sod(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_v2_statement(
     run_id: &str,
     chain_head: &str,
@@ -1123,7 +1116,10 @@ fn build_v2_statement(
         ),
     );
     if !evidence.test_results.is_empty() {
-        ev_obj.insert("baselineCommit".to_string(), json!(evidence.baseline_commit));
+        ev_obj.insert(
+            "baselineCommit".to_string(),
+            json!(evidence.baseline_commit),
+        );
         ev_obj.insert(
             "changesPatchSha256".to_string(),
             json!(evidence.changes_patch_sha256),
@@ -1269,15 +1265,12 @@ fn run_approve_inner(args: &RunApproveArgs) -> Result<(u8, String), String> {
         Some(p) => p,
         None => {
             let probe = create_dsse_envelope(&statement, &key_path)?;
-            let (found, _, _, _) = verify_dsse_envelope(
-                &probe,
-                &target,
-                None,
-                HUMAN_APPROVAL_V2_PREDICATE_TYPE,
-            )
-            .map_err(|_| {
-                "signing key is not trusted by the target allowed_signers policy".to_string()
-            })?;
+            let (found, _, _, _) =
+                verify_dsse_envelope(&probe, &target, None, HUMAN_APPROVAL_V2_PREDICATE_TYPE)
+                    .map_err(|_| {
+                        "signing key is not trusted by the target allowed_signers policy"
+                            .to_string()
+                    })?;
             found
         }
     };

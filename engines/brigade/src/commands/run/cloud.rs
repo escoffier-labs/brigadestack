@@ -16,14 +16,17 @@ fn checked_target_dir(raw: &Path) -> Result<std::path::PathBuf, String> {
     let expanded = expand_user(raw);
     let resolved = std::fs::canonicalize(&expanded).unwrap_or(expanded);
     if !resolved.is_dir() {
-        return Err(format!("--target is not a directory: {}", resolved.display()));
+        return Err(format!(
+            "--target is not a directory: {}",
+            resolved.display()
+        ));
     }
     Ok(resolved)
 }
 
 use super::{
-    CloudProviderProbeArgs, CloudDiagnosticProvider, CloudLaunchArgs, CloudProvider, CloudSimpleArgs,
-    build_status_payload, register_launched_entry,
+    CloudDiagnosticProvider, CloudLaunchArgs, CloudProvider, CloudProviderProbeArgs,
+    CloudSimpleArgs, build_status_payload, register_launched_entry,
 };
 
 const SYNC_SCHEMA: &str = "brigade.run.cloud.sync.v1";
@@ -238,9 +241,7 @@ fn curl_json_request(
                     return Err("transport-failure");
                 }
                 let text = String::from_utf8_lossy(&output.stdout).to_string();
-                let (body, code_str) = text
-                    .rsplit_once('\n')
-                    .ok_or("transport-failure")?;
+                let (body, code_str) = text.rsplit_once('\n').ok_or("transport-failure")?;
                 let code: u16 = code_str.trim().parse().map_err(|_| "transport-failure")?;
                 return Ok((code, body.to_string()));
             }
@@ -365,10 +366,7 @@ pub(crate) fn run_cloud_sync(args: &CloudSimpleArgs) -> CommandOutcome {
         "action: reconcile".to_string(),
     ];
     lines.extend(format_sources_text(&payload["sources"]));
-    lines.push(format!(
-        "active: {} released: 0 needs_you: 0",
-        active.len()
-    ));
+    lines.push(format!("active: {} released: 0 needs_you: 0", active.len()));
     for row in payload["prs"].as_array().into_iter().flatten() {
         lines.push(format!(
             "  pr: task={} {}",
@@ -381,7 +379,11 @@ pub(crate) fn run_cloud_sync(args: &CloudSimpleArgs) -> CommandOutcome {
             lines.push(format!("  ready to collect: {nc}"));
         }
     }
-    for row in payload["needs_investigation"].as_array().into_iter().flatten() {
+    for row in payload["needs_investigation"]
+        .as_array()
+        .into_iter()
+        .flatten()
+    {
         lines.push(format!(
             "  needs-investigation: task={} label={}",
             row.get("task_id").and_then(Value::as_str).unwrap_or(""),
@@ -819,7 +821,9 @@ pub(crate) fn run_cloud_diagnostic(
 
     let (configured, reachable, reason, tasks): (bool, bool, Option<&'static str>, Vec<Value>) =
         match args.provider {
-            CloudDiagnosticProvider::ClaudeCloud => (true, true, Some("conductor-routed"), Vec::new()),
+            CloudDiagnosticProvider::ClaudeCloud => {
+                (true, true, Some("conductor-routed"), Vec::new())
+            }
             CloudDiagnosticProvider::CursorCloud => match cursor_api_key() {
                 None => (false, false, Some("unconfigured"), Vec::new()),
                 Some(key) => {
@@ -920,7 +924,10 @@ pub(crate) fn run_cloud_diagnostic(
     if is_canary {
         lines.push(format!(
             "task_count: {}",
-            result.get("task_count").and_then(Value::as_u64).unwrap_or(0)
+            result
+                .get("task_count")
+                .and_then(Value::as_u64)
+                .unwrap_or(0)
         ));
         lines.push("apply: no".to_string());
     }
@@ -1024,7 +1031,10 @@ pub(crate) fn run_cloud_grokbot(raw_args: &[std::ffi::OsString]) -> CommandOutco
                     pack_val = Some(other.trim_start_matches("--pack=").to_string());
                     idx += 1;
                 }
-                other if other.starts_with("--bearer-file=") || other.starts_with("--bearer-env=") => {
+                other
+                    if other.starts_with("--bearer-file=")
+                        || other.starts_with("--bearer-env=") =>
+                {
                     has_bearer = true;
                     idx += 1;
                 }
@@ -1141,7 +1151,10 @@ pub(crate) fn run_cloud_grokbot(raw_args: &[std::ffi::OsString]) -> CommandOutco
         match pack_cmd {
             "show" => return CommandOutcome::ok(json_pretty(pack_doc)),
             "doctor" => {
-                let cfg_path = target.join(".brigade").join("grokbot").join(format!("{pid}.json"));
+                let cfg_path = target
+                    .join(".brigade")
+                    .join("grokbot")
+                    .join(format!("{pid}.json"));
                 let configured = cfg_path.is_file();
                 let checks = vec![json!({
                     "check": "pack-config",
@@ -1159,7 +1172,10 @@ pub(crate) fn run_cloud_grokbot(raw_args: &[std::ffi::OsString]) -> CommandOutco
                 };
             }
             "canary" => {
-                let cfg_path = target.join(".brigade").join("grokbot").join(format!("{pid}.json"));
+                let cfg_path = target
+                    .join(".brigade")
+                    .join("grokbot")
+                    .join(format!("{pid}.json"));
                 let result = if cfg_path.is_file() {
                     json!({"ok": false, "pack_id": pid, "reason": "listener-unreachable"})
                 } else {

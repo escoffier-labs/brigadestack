@@ -98,7 +98,14 @@ fn operator_sync_tools_dry_run_apply_conflict_and_force() {
     // Dry run plans defaults and projections without writing .brigade/tools.toml.
     let dry = run_brigade(
         home.path(),
-        &["operator", "sync-tools", "--target", t, "--dry-run", "--json"],
+        &[
+            "operator",
+            "sync-tools",
+            "--target",
+            t,
+            "--dry-run",
+            "--json",
+        ],
         &[],
     );
     let dry_doc = parse_json(&dry);
@@ -111,7 +118,12 @@ fn operator_sync_tools_dry_run_apply_conflict_and_force() {
         &["operator", "sync-tools", "--target", t, "--json"],
         &[],
     );
-    assert_eq!(apply.status.code(), Some(0), "stdout={}", stdout_str(&apply));
+    assert_eq!(
+        apply.status.code(),
+        Some(0),
+        "stdout={}",
+        stdout_str(&apply)
+    );
     let apply_doc = parse_json(&apply);
     assert_eq!(apply_doc["status"], json!("ok"));
     assert!(target.path().join(".brigade/tools.toml").is_file());
@@ -210,7 +222,12 @@ fn operator_sync_mcp_doctor_write_conflict_prune_and_user_scope_gate() {
         &["operator", "sync-mcp", "--target", t, "--write", "--json"],
         &[],
     );
-    assert_eq!(write_out.status.code(), Some(0), "stdout={}", stdout_str(&write_out));
+    assert_eq!(
+        write_out.status.code(),
+        Some(0),
+        "stdout={}",
+        stdout_str(&write_out)
+    );
     let write_doc = parse_json(&write_out);
     assert_eq!(write_doc["sync"]["wrote"], json!(true));
     assert!(target.path().join(".mcp.json").is_file());
@@ -230,12 +247,19 @@ fn operator_sync_mcp_doctor_write_conflict_prune_and_user_scope_gate() {
         &[],
     );
     assert_eq!(conflict.status.code(), Some(1));
-    assert!(parse_json(&conflict)["sync"]["counts"]["conflict"].as_u64().unwrap() >= 1);
+    assert!(
+        parse_json(&conflict)["sync"]["counts"]["conflict"]
+            .as_u64()
+            .unwrap()
+            >= 1
+    );
 
     // --force overwrites conflict.
     let forced = run_brigade(
         home.path(),
-        &["operator", "sync-mcp", "--target", t, "--write", "--force", "--json"],
+        &[
+            "operator", "sync-mcp", "--target", t, "--write", "--force", "--json",
+        ],
         &[],
     );
     assert_eq!(forced.status.code(), Some(0));
@@ -272,11 +296,18 @@ fn operator_sync_mcp_doctor_write_conflict_prune_and_user_scope_gate() {
     .unwrap();
     let pruned = run_brigade(
         home.path(),
-        &["operator", "sync-mcp", "--target", t, "--write", "--prune", "--json"],
+        &[
+            "operator", "sync-mcp", "--target", t, "--write", "--prune", "--json",
+        ],
         &[],
     );
     assert_eq!(pruned.status.code(), Some(0));
-    assert!(parse_json(&pruned)["sync"]["counts"]["remove"].as_u64().unwrap() >= 1);
+    assert!(
+        parse_json(&pruned)["sync"]["counts"]["remove"]
+            .as_u64()
+            .unwrap()
+            >= 1
+    );
 }
 
 #[test]
@@ -378,7 +409,12 @@ fn operator_quickstart_imports_tool_and_skill_packs_and_full_bootstrap() {
     );
     assert_eq!(live.status.code(), Some(0), "stdout={}", stdout_str(&live));
     assert!(target.path().join("tools/custom-lint.md").is_file());
-    assert!(target.path().join(".claude/commands/custom-lint.md").is_file());
+    assert!(
+        target
+            .path()
+            .join(".claude/commands/custom-lint.md")
+            .is_file()
+    );
     assert!(
         target
             .path()
@@ -453,7 +489,10 @@ fn run_approve_signs_verifies_chains_journal_and_enforces_sod() {
     let ev_digest = sha256_hex(serde_json::to_string(&pre).unwrap().as_bytes());
     let mut full = pre.as_object().cloned().unwrap();
     full.insert("event_digest".into(), json!(ev_digest));
-    full.insert("event_id".into(), json!(format!("run-001-000001-{}", &ev_digest[..12])));
+    full.insert(
+        "event_id".into(),
+        json!(format!("run-001-000001-{}", &ev_digest[..12])),
+    );
     fs::write(
         run_dir.join("events/lifecycle.jsonl"),
         format!("{}\n", serde_json::to_string(&Value::Object(full)).unwrap()),
@@ -522,7 +561,13 @@ fn run_approve_signs_verifies_chains_journal_and_enforces_sod() {
         ],
         &[],
     );
-    assert_eq!(ws_sod.status.code(), Some(3), "stdout={} stderr={}", stdout_str(&ws_sod), stderr_str(&ws_sod));
+    assert_eq!(
+        ws_sod.status.code(),
+        Some(3),
+        "stdout={} stderr={}",
+        stdout_str(&ws_sod),
+        stderr_str(&ws_sod)
+    );
     assert!(stdout_str(&ws_sod).contains("sod: FAILED"));
     assert!(stdout_str(&ws_sod).contains("approver-key-not-workspace-key: failed"));
 
@@ -544,7 +589,13 @@ fn run_approve_signs_verifies_chains_journal_and_enforces_sod() {
         ],
         &[],
     );
-    assert_eq!(app_sod.status.code(), Some(3), "stdout={} stderr={}", stdout_str(&app_sod), stderr_str(&app_sod));
+    assert_eq!(
+        app_sod.status.code(),
+        Some(3),
+        "stdout={} stderr={}",
+        stdout_str(&app_sod),
+        stderr_str(&app_sod)
+    );
     assert!(stdout_str(&app_sod).contains("sod: INDETERMINATE"));
     assert!(stdout_str(&app_sod).contains("approver-key-not-workspace-key: passed"));
 
@@ -682,7 +733,12 @@ fn run_cloud_sync_doctor_canary_launch_and_grokbot_contracts() {
             ("DEVIN_API_BASE", &ok_url),
         ],
     );
-    assert_eq!(devin_ok.status.code(), Some(0), "stdout={}", stdout_str(&devin_ok));
+    assert_eq!(
+        devin_ok.status.code(),
+        Some(0),
+        "stdout={}",
+        stdout_str(&devin_ok)
+    );
     assert!(!stdout_str(&devin_ok).contains(secret_marker));
     assert!(!stderr_str(&devin_ok).contains(secret_marker));
 
@@ -773,7 +829,13 @@ fn run_cloud_sync_doctor_canary_launch_and_grokbot_contracts() {
             ("DEVIN_API_BASE", &launch_url),
         ],
     );
-    assert_eq!(launched.status.code(), Some(0), "stdout={} stderr={}", stdout_str(&launched), stderr_str(&launched));
+    assert_eq!(
+        launched.status.code(),
+        Some(0),
+        "stdout={} stderr={}",
+        stdout_str(&launched),
+        stderr_str(&launched)
+    );
     let launch_doc = parse_json(&launched);
     assert_eq!(launch_doc["ok"], json!(true));
     assert_eq!(launch_doc["task_id"], json!("devin-abc123def456"));
@@ -796,16 +858,7 @@ fn run_cloud_sync_doctor_canary_launch_and_grokbot_contracts() {
     let pack_doc = run_brigade(
         home.path(),
         &[
-            "run",
-            "cloud",
-            "grokbot",
-            "pack",
-            "doctor",
-            "--id",
-            "dot",
-            "--target",
-            t,
-            "--json",
+            "run", "cloud", "grokbot", "pack", "doctor", "--id", "dot", "--target", t, "--json",
         ],
         &[],
     );
