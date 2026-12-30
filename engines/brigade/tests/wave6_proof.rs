@@ -864,3 +864,22 @@ fn challenge_handoff_repro_cmd_is_shell_quoted() {
         ]
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn unrelated_non_utf8_filename_in_base_does_not_block_gate() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let fixture = Fixture::kani();
+    fixture.git(&["checkout", "-q", "main"]);
+    let raw_name = OsStr::from_bytes(b"unrelated_\xff_notes.txt");
+    std::fs::write(fixture.repo.join(raw_name), b"notes\n").unwrap();
+    fixture.git(&["add", "-A"]);
+    fixture.git(&["commit", "-q", "-m", "add unrelated non-utf8 file"]);
+    fixture.git(&["checkout", "-q", "work"]);
+    fixture.git(&["merge", "-q", "main"]);
+
+    fixture.proof(&["check"]).expect(0, "STATUS: PROVED");
+    fixture.proof(&["gate"]).expect(0, "GATE: PASS");
+}

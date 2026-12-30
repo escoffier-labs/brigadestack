@@ -169,22 +169,32 @@ pub(super) fn resolve_base(target: &Path, explicit: Option<&str>) -> Result<Stri
 }
 
 fn blob_map(target: &Path, base: &str) -> Result<BTreeMap<String, String>, String> {
-    let result = git(target, &["ls-tree", "-rz", base]);
-    if result.code != 0 {
+    let output = std::process::Command::new("git")
+        .args(["ls-tree", "-rz", base])
+        .current_dir(target)
+        .output()
+        .map_err(|err| format!("git ls-tree failed: {err}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = String::from_utf8_lossy(&output.stdout);
         return Err(format!(
             "git ls-tree failed: {}",
-            first_text(&[&result.stderr, &result.stdout])
+            first_text(&[stderr.as_ref(), stdout.as_ref()])
         ));
     }
-    Ok(result
+    Ok(output
         .stdout
-        .split('\0')
+        .split(|byte| *byte == 0)
         .filter(|entry| !entry.is_empty())
         .filter_map(|entry| {
-            let (meta, path) = entry.split_once('\t')?;
+            let tab = entry.iter().position(|byte| *byte == b'\t')?;
+            let meta = std::str::from_utf8(&entry[..tab]).ok()?;
             let fields: Vec<&str> = meta.split_whitespace().collect();
-            (fields.len() >= 3 && fields[1] == "blob")
-                .then(|| (path.to_string(), fields[2].to_string()))
+            if fields.len() < 3 || fields[1] != "blob" {
+                return None;
+            }
+            let path = std::str::from_utf8(&entry[tab + 1..]).ok()?;
+            Some((path.to_string(), fields[2].to_string()))
         })
         .collect())
 }
