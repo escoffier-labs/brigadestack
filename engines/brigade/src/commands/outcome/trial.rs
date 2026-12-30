@@ -10,9 +10,11 @@
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::UNIX_EPOCH;
 
 use brigade_memory::pyjson::{self, Style};
 use brigade_verify_engine::sha256_hex;
+use brigade_work::clock::Timestamp;
 use serde_json::{Map, Value, json};
 
 use crate::commands::work_verify_lifecycle::{canonical_json_digest, sha256_bytes_hex};
@@ -23,6 +25,11 @@ use crate::commands::work_verify_manifest::{
 use crate::commands::work_verify_run::PlannedInput;
 
 const HOOK_PRODUCER_PREFIX: &str = "claude-hook:";
+const HOOK_MAX_DIRTY_LINES: usize = 512;
+const HOOK_MAX_DIRTY_LINE_CHARS: usize = 1024;
+const HOOK_MAX_STATE_BYTES: u64 = 1024 * 1024;
+const HOOK_BASH_MARKER_LIFETIME_MICROS: i64 = 3_600 * 1_000_000;
+const HOOK_MTIME_SLACK_MICROS: i64 = 2 * 1_000_000;
 const QUARANTINE_SCHEMA: &str = "brigade.generated_patch_quarantine.v1";
 const QUARANTINE_SCHEMA_VERSION: i64 = 1;
 const STATUS_FORMAT: &str = "z1";
@@ -557,17 +564,80 @@ fn load_work_session_payload(target: &Path, session_id: &str) -> Option<Map<Stri
     val.as_object().cloned()
 }
 
-fn load_hook_session_payload(
-    target: &Path,
-    session_id: &str,
-    start_id: Option<&str>,
-) -> Option<Map<String, Value>> {
-    let fp = fingerprint_from_producer_id(session_id)?;
-    let hooks_dir = target
+fn hook_sessions_dir(target: &Path) -> PathBuf {
+    target
         .join(".brigade")
         .join("work")
         .join("claude-hooks")
-        .join("sessions");
+        .join("sessions")
+}
+
+fn hook_state_matches(state: &Map<String, Value>, fp: &str, session_id: &str) -> bool {
+    state
+        .get("session_fingerprint")
+        .and_then(Value::as_str)
+        .is_some_and(|s| s == fp)
+        || state
+            .get("session_id")
+            .and_then(Value::as_str)
+            .is_some_and(|s| s == fp || s == session_id)
+}
+
+fn valid_hook_start(val: Option<&Value>) -> Option<Map<String, Value>> {
+    let obj = val?.as_object()?;
+    let git = obj.get("git")?.as_object()?;
+    let at = obj.get("at")?.as_str()?;
+    Timestamp::parse_iso(at)?;
+    let id = obj.get("id")?.as_str()?;
+    let dirty_files = git.get("dirty_files")?.as_array()?;
+    let prefix = git.get("prefix")?.as_str()?;
+    if dirty_files.len() > HOOK_MAX_DIRTY_LINES || prefix.len() > HOOK_MAX_DIRTY_LINE_CHARS {
+        return None;
+    }
+    for item in dirty_files {
+        let line = item.as_str()?;
+        if line.len() > HOOK_MAX_DIRTY_LINE_CHARS {
+            return None;
+        }
+    }
+    let git_fp = git_snapshot_fingerprint(git)?;
+    let expected_id = &sha256_bytes_hex(format!("{at}\n{git_fp}").as_bytes())[..16];
+    if id != expected_id {
+        return None;
+    }
+    Some(obj.clone())
+}
+
+fn select_hook_start(
+    state: &Map<String, Value>,
+    start_id: Option<&str>,
+) -> Option<Map<String, Value>> {
+    let current = valid_hook_start(state.get("start"));
+    let Some(wanted_id) = start_id else {
+        return current;
+    };
+    if current
+        .as_ref()
+        .and_then(|v| v.get("id"))
+        .and_then(Value::as_str)
+        == Some(wanted_id)
+    {
+        return current;
+    }
+    state
+        .get("start_history")
+        .and_then(Value::as_array)
+        .and_then(|hist| {
+            hist.iter()
+                .rev()
+                .filter_map(|item| valid_hook_start(Some(item)))
+                .find(|v| v.get("id").and_then(Value::as_str) == Some(wanted_id))
+        })
+}
+
+fn load_own_hook_state(target: &Path, session_id: &str) -> Option<Map<String, Value>> {
+    let fp = fingerprint_from_producer_id(session_id)?;
+    let hooks_dir = hook_sessions_dir(target);
     let entries = fs::read_dir(&hooks_dir).ok()?;
     let resolved_target = fs::canonicalize(target).unwrap_or_else(|_| target.to_path_buf());
     let mut matches: Vec<Map<String, Value>> = Vec::new();
@@ -576,83 +646,331 @@ fn load_hook_session_payload(
         if path.extension().and_then(|s| s.to_str()) != Some("json") {
             continue;
         }
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > HOOK_MAX_STATE_BYTES {
+            continue;
+        }
         let Ok(raw) = fs::read_to_string(&path) else {
             continue;
         };
         let Ok(Value::Object(state)) = serde_json::from_str(&raw) else {
             continue;
         };
-        let sid_match = state
-            .get("session_fingerprint")
-            .and_then(Value::as_str)
-            .is_some_and(|s| s == fp)
-            || state
-                .get("session_id")
-                .and_then(Value::as_str)
-                .is_some_and(|s| s == fp || s == session_id);
-        if !sid_match {
-            continue;
+        if hook_state_matches(&state, fp, session_id) {
+            matches.push(state);
         }
-        if let Some(rec_target) = state
-            .get("target")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-        {
-            let Ok(canon) = fs::canonicalize(rec_target) else {
-                continue;
-            };
-            if canon != resolved_target {
-                continue;
-            }
-        }
-        matches.push(state);
     }
     if matches.len() != 1 {
         return None;
     }
-    let state = &matches[0];
-    let select_valid_start = |val: Option<&Value>| -> Option<Value> {
-        let obj = val?.as_object()?;
-        let git = obj.get("git")?.as_object()?;
-        let at = obj.get("at")?.as_str()?;
-        let id = obj.get("id")?.as_str()?;
-        let git_fp = git_snapshot_fingerprint(git)?;
-        let expected_id = &sha256_bytes_hex(format!("{at}\n{git_fp}").as_bytes())[..16];
-        if id != expected_id {
+    let state = matches.into_iter().next()?;
+    if let Some(rec_target) = state
+        .get("target")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        let canon = fs::canonicalize(rec_target).ok()?;
+        if canon != resolved_target {
             return None;
         }
-        Some(Value::Object(obj.clone()))
-    };
+    }
+    Some(state)
+}
 
-    let selected = if let Some(wanted_id) = start_id {
-        let current = select_valid_start(state.get("start"));
-        if current
-            .as_ref()
-            .and_then(|v| v.get("id"))
-            .and_then(Value::as_str)
-            == Some(wanted_id)
-        {
-            current
-        } else {
-            state
-                .get("start_history")
-                .and_then(Value::as_array)
-                .and_then(|hist| {
-                    hist.iter().rev().find_map(|item| {
-                        let valid = select_valid_start(Some(item))?;
-                        (valid.get("id").and_then(Value::as_str) == Some(wanted_id))
-                            .then_some(valid)
-                    })
-                })
-        }
-    } else {
-        select_valid_start(state.get("start"))
-    }?;
-
+fn load_hook_session_payload(
+    target: &Path,
+    session_id: &str,
+    start_id: Option<&str>,
+) -> Option<Map<String, Value>> {
+    let state = load_own_hook_state(target, session_id)?;
+    let selected = select_hook_start(&state, start_id)?;
     let mut payload = Map::new();
     payload.insert("id".to_string(), Value::String(session_id.to_string()));
-    payload.insert("start".to_string(), selected);
+    payload.insert("start".to_string(), Value::Object(selected));
     Some(payload)
+}
+
+fn hook_norm_path(raw: &str) -> String {
+    let replaced = raw.replace('\\', "/");
+    let leading_slash = replaced.starts_with('/');
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in replaced.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                if !parts.is_empty() && *parts.last().unwrap() != ".." {
+                    parts.pop();
+                } else if !leading_slash {
+                    parts.push("..");
+                }
+            }
+            other => parts.push(other),
+        }
+    }
+    if leading_slash {
+        format!("/{}", parts.join("/"))
+    } else if parts.is_empty() {
+        ".".to_string()
+    } else {
+        parts.join("/")
+    }
+}
+
+fn hook_same_file(recorded: Option<&str>, subject_path: &str) -> bool {
+    let Some(rec) = recorded.filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    hook_norm_path(rec) == hook_norm_path(subject_path)
+}
+
+fn hook_maybe_same_file(recorded: Option<&str>, subject_path: &str) -> bool {
+    let Some(rec) = recorded.filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let left = hook_norm_path(rec);
+    let right = hook_norm_path(subject_path);
+    left == right || left.ends_with(&format!("/{right}")) || right.ends_with(&format!("/{left}"))
+}
+
+fn hook_valid_events(val: Option<&Value>) -> Vec<(i64, String, Option<String>, bool)> {
+    let Some(arr) = val.and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in arr {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        let Some(_id) = obj.get("id").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(tool) = obj.get("tool").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(at_str) = obj.get("at").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(ts) = Timestamp::parse_iso(at_str) else {
+            continue;
+        };
+        let path = match obj.get("path") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) => Some(s.clone()),
+            _ => continue,
+        };
+        let outside = obj.get("outside").and_then(Value::as_bool) == Some(true);
+        out.push((ts.0, tool.to_string(), path, outside));
+    }
+    out.sort_by_key(|(ts, _, _, _)| *ts);
+    out
+}
+
+fn hook_bash_in_flight(state: &Map<String, Value>, now_micros: i64) -> bool {
+    if let Some(at_str) = state.get("pending_bash_at").and_then(Value::as_str) {
+        let started = Timestamp::parse_iso(at_str)
+            .map(|t| t.0)
+            .unwrap_or(now_micros);
+        return now_micros - started <= HOOK_BASH_MARKER_LIFETIME_MICROS;
+    }
+    if state.get("pending_bash").and_then(Value::as_bool) == Some(true) {
+        return true;
+    }
+    if let Some(obj) = state.get("pending_bash").and_then(Value::as_object) {
+        let started = obj
+            .get("at")
+            .and_then(Value::as_str)
+            .and_then(Timestamp::parse_iso)
+            .map(|t| t.0)
+            .unwrap_or(now_micros);
+        return now_micros - started <= HOOK_BASH_MARKER_LIFETIME_MICROS;
+    }
+    false
+}
+
+fn hook_foreign_wrote(
+    state: &Map<String, Value>,
+    subject_path: &str,
+    since_micros: i64,
+    now_micros: i64,
+) -> bool {
+    if hook_bash_in_flight(state, now_micros) {
+        return true;
+    }
+    let events = hook_valid_events(state.get("write_events"));
+    if let Some(evicted_str) = state.get("write_events_evicted_at").and_then(Value::as_str) {
+        if let Some(evicted) = Timestamp::parse_iso(evicted_str) {
+            if evicted.0 >= since_micros {
+                return true;
+            }
+        }
+    }
+    for (stamp, _tool, path, outside) in &events {
+        if *stamp < since_micros || *outside {
+            continue;
+        }
+        if path.is_none() || hook_maybe_same_file(path.as_deref(), subject_path) {
+            return true;
+        }
+    }
+    if state.get("write_observed").and_then(Value::as_bool) == Some(true) {
+        if let Some(last_write) = state
+            .get("last_write_at")
+            .and_then(Value::as_str)
+            .and_then(Timestamp::parse_iso)
+        {
+            if last_write.0 >= since_micros {
+                let newest = events.iter().map(|(ts, _, _, _)| *ts).max();
+                if newest.is_none_or(|n| n < last_write.0) {
+                    return true;
+                }
+            }
+        }
+    }
+    let pending_micros = state
+        .get("pending_write_at")
+        .and_then(Value::as_str)
+        .and_then(Timestamp::parse_iso)
+        .map(|t| t.0);
+    let announced_since = pending_micros.map_or(since_micros, |p| since_micros.min(p));
+    if let Some(checks) = state.get("write_checks").and_then(Value::as_array) {
+        for check in checks.iter().filter_map(Value::as_object) {
+            if let Some(checked_at) = check
+                .get("checked_at")
+                .and_then(Value::as_str)
+                .and_then(Timestamp::parse_iso)
+            {
+                if checked_at.0 >= announced_since
+                    && hook_maybe_same_file(
+                        check.get("file_path").and_then(Value::as_str),
+                        subject_path,
+                    )
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn hook_owns_subject(
+    state: &Map<String, Value>,
+    start: &Map<String, Value>,
+    subject_path: &str,
+) -> bool {
+    let Some(started) = start
+        .get("at")
+        .and_then(Value::as_str)
+        .and_then(Timestamp::parse_iso)
+        .map(|t| t.0)
+    else {
+        return false;
+    };
+    for (stamp, tool, path, _outside) in hook_valid_events(state.get("write_events")) {
+        if matches!(tool.as_str(), "Edit" | "Write" | "NotebookEdit")
+            && stamp >= started
+            && hook_same_file(path.as_deref(), subject_path)
+        {
+            return true;
+        }
+    }
+    let current = valid_hook_start(state.get("start"));
+    if current
+        .as_ref()
+        .and_then(|c| c.get("id"))
+        .and_then(Value::as_str)
+        == start.get("id").and_then(Value::as_str)
+    {
+        for key in ["written_paths", "files_written"] {
+            if let Some(arr) = state.get(key).and_then(Value::as_array) {
+                if arr
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .any(|p| hook_same_file(Some(p), subject_path))
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn hook_ownership_reason(
+    target: &Path,
+    session_id: &str,
+    subject_path: &str,
+    start_id: Option<&str>,
+) -> Option<&'static str> {
+    let fp = fingerprint_from_producer_id(session_id)?;
+    let state = match load_own_hook_state(target, session_id) {
+        Some(s) => s,
+        None => return Some("producer_session_missing"),
+    };
+    let start = match select_hook_start(&state, start_id) {
+        Some(s) => s,
+        None => return Some("producer_session_missing"),
+    };
+    let started = match start
+        .get("at")
+        .and_then(Value::as_str)
+        .and_then(Timestamp::parse_iso)
+    {
+        Some(ts) => ts.0,
+        None => return Some("producer_session_missing"),
+    };
+    let now_micros = Timestamp::now().0;
+    let mtime_cutoff =
+        (started - HOOK_MTIME_SLACK_MICROS).min(now_micros - HOOK_BASH_MARKER_LIFETIME_MICROS);
+    let hooks_dir = hook_sessions_dir(target);
+    let entries = match fs::read_dir(&hooks_dir) {
+        Ok(e) => e,
+        Err(_) => return Some("concurrent_session_ownership"),
+    };
+    for entry_res in entries {
+        let Ok(entry) = entry_res else {
+            return Some("concurrent_session_ownership");
+        };
+        let path = entry.path();
+        if path.extension().and_then(|s| s.to_str()) != Some("json") {
+            continue;
+        }
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            return Some("concurrent_session_ownership");
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Some("concurrent_session_ownership");
+        }
+        let mtime_micros = meta
+            .modified()
+            .ok()
+            .and_then(|m| m.duration_since(UNIX_EPOCH).ok())
+            .map(|d| i64::try_from(d.as_micros()).unwrap_or(i64::MAX))
+            .unwrap_or(now_micros);
+        if mtime_micros < mtime_cutoff {
+            continue;
+        }
+        if meta.len() > HOOK_MAX_STATE_BYTES {
+            return Some("concurrent_session_ownership");
+        }
+        let Ok(raw) = fs::read_to_string(&path) else {
+            return Some("concurrent_session_ownership");
+        };
+        let Ok(Value::Object(other)) = serde_json::from_str(&raw) else {
+            return Some("concurrent_session_ownership");
+        };
+        if !hook_state_matches(&other, fp, session_id)
+            && hook_foreign_wrote(&other, subject_path, started, now_micros)
+        {
+            return Some("concurrent_session_ownership");
+        }
+    }
+    if !hook_owns_subject(&state, &start, subject_path) {
+        return Some("no_owned_work");
+    }
+    None
 }
 
 fn validate_producer_binding(
@@ -749,6 +1067,12 @@ fn validate_producer_binding(
     }
     if subject_clean != Some(true) {
         return Some("producer_session_missing");
+    }
+    if hook_session {
+        if let Some(reason) = hook_ownership_reason(target, session_id, subject_path, hook_start_id)
+        {
+            return Some(reason);
+        }
     }
     None
 }
@@ -1367,11 +1691,12 @@ pub(crate) fn project_trial(
                 }
             }
             if let Some(rt) = resolved_target.as_deref() {
-                if require_live_subject {
-                    let live_hash = subject_hash_for_path(rt, subject_path);
-                    if live_hash.as_deref() != Some(subject_hash) {
-                        return TrialProjection::ineligible("subject_hash_mismatch", true);
-                    }
+                if !require_live_subject {
+                    return TrialProjection::ineligible("subject_hash_mismatch", true);
+                }
+                let live_hash = subject_hash_for_path(rt, subject_path);
+                if live_hash.as_deref() != Some(subject_hash) {
+                    return TrialProjection::ineligible("subject_hash_mismatch", true);
                 }
             }
             for key in [

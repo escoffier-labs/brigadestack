@@ -1076,6 +1076,7 @@ pub(super) fn run_reconcile(args: &OutcomeReconcileArgs) -> CommandOutcome {
                         "route_policy".into(),
                         json!({
                             "policy_version": super::proposals::SCORECARD_POLICY_VERSION,
+                            "route_authority": "full",
                         }),
                     );
                 }
@@ -1105,10 +1106,13 @@ pub(super) fn run_reconcile(args: &OutcomeReconcileArgs) -> CommandOutcome {
                 if stamp_route_policy {
                     status_fields.push((
                         "route_policy",
-                        object([(
-                            "policy_version",
-                            Value::str(super::proposals::SCORECARD_POLICY_VERSION),
-                        )]),
+                        object([
+                            (
+                                "policy_version",
+                                Value::str(super::proposals::SCORECARD_POLICY_VERSION),
+                            ),
+                            ("route_authority", Value::str("full")),
+                        ]),
                     ));
                 }
                 status_map.insert(artifact_id.clone(), object(status_fields));
@@ -1164,6 +1168,7 @@ pub(super) fn run_reconcile(args: &OutcomeReconcileArgs) -> CommandOutcome {
         Vec::new()
     };
 
+    let mut report_warning: Option<String> = None;
     if args.report {
         let prior_report = super::proposals::load_ratchet_report(workspace.root());
         let mut report_doc = serde_json::Map::new();
@@ -1177,26 +1182,20 @@ pub(super) fn run_reconcile(args: &OutcomeReconcileArgs) -> CommandOutcome {
         summary.insert("regression_rollbacks".into(), json!(regression_rollbacks));
         if args.proposals {
             summary.insert(
-                "proposals".into(),
+                "outcome_proposals".into(),
                 SerdeValue::Object(super::proposals::count_proposals(&proposal_outcomes)),
             );
         }
         report_doc.insert("summary".into(), SerdeValue::Object(summary));
         report_doc.insert("decisions".into(), SerdeValue::Array(decisions.clone()));
         report_doc.insert("regressions".into(), SerdeValue::Array(regressions));
-        if args.proposals {
-            report_doc.insert(
-                "proposals".into(),
-                super::proposals::proposal_payload_rows(&proposal_outcomes),
-            );
-        }
         for preserved_key in ["skill_drift", "instruction_staleness"] {
             if let Some(val) = prior_report.get(preserved_key) {
                 report_doc.insert(preserved_key.to_string(), val.clone());
             }
         }
         if let Err(e) = super::proposals::store_ratchet_report(workspace.root(), &report_doc) {
-            return CommandOutcome::err(1, format!("error: {e}"));
+            report_warning = Some(format!("warning: could not write ratchet report: {e}"));
         }
     }
 
@@ -1217,7 +1216,11 @@ pub(super) fn run_reconcile(args: &OutcomeReconcileArgs) -> CommandOutcome {
         );
         payload.insert("applied".into(), json!(applied));
         payload.insert("decisions".into(), SerdeValue::Array(decisions));
-        return CommandOutcome::ok(json_pretty(&SerdeValue::Object(payload)));
+        return CommandOutcome {
+            exit_code: 0,
+            stdout: Some(json_pretty(&SerdeValue::Object(payload))),
+            stderr: report_warning,
+        };
     }
 
     let mode = if args.apply { "apply" } else { "dry-run" };
@@ -1241,7 +1244,11 @@ pub(super) fn run_reconcile(args: &OutcomeReconcileArgs) -> CommandOutcome {
             args.apply,
         ));
     }
-    CommandOutcome::ok(lines.join("\n"))
+    CommandOutcome {
+        exit_code: 0,
+        stdout: Some(lines.join("\n")),
+        stderr: report_warning,
+    }
 }
 
 fn acquire_repair_lock(

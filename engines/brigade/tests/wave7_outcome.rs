@@ -82,6 +82,7 @@ fn setup_git_workspace(dir: &Path) {
     run(&["commit", "-q", "-m", "init"]);
 }
 
+#[derive(Clone)]
 struct ScopedFixture {
     skill_rel: String,
     skill_fp: String,
@@ -116,13 +117,29 @@ fn install_scoped_skill_and_manifest(
     edit_buf.push(0);
     let edit_fp = sha256_hex(&edit_buf);
     let missing_meta_fp = sha256_hex(b"<missing>");
+    let render_contract = json!({
+        "schema_version": 1,
+        "harness": "claude",
+        "format": "skill-md",
+    });
+    let render_identity = format!(
+        "skills-renderer:{}",
+        sha256_hex(pyjson::dumps(&render_contract, Style::Compact).as_bytes())
+    );
     let install_receipt = json!({
+        "schema_version": 1,
         "skill_id": skill_id,
         "target": "claude",
         "source": {
             "kind": "brigade-bundle",
             "reviewed": true,
             "identity": format!("brigade://bundled-skills/{skill_id}"),
+        },
+        "render": {
+            "schema_version": 1,
+            "harness": "claude",
+            "format": "skill-md",
+            "identity": render_identity,
         },
         "installed": {
             "bundle_fingerprint": edit_fp,
@@ -649,14 +666,13 @@ fn shipped_weekly_outcome_ratchet_runbook_runs_end_to_end_on_native_cli() {
     let report: Value = serde_json::from_str(&fs::read_to_string(&report_path).unwrap()).unwrap();
     assert_eq!(report["summary"]["regression_holds"], 1, "report={report}");
     assert_eq!(
-        report["summary"]["proposals"]["filed"], 1,
+        report["summary"]["outcome_proposals"]["filed"], 1,
         "report={report}"
     );
-    assert_eq!(
-        report["proposals"]["proposals"][0]["artifact_id"],
-        "ratchet-skill"
+    assert!(
+        report.get("proposals").is_none(),
+        "top-level proposals key must not be written to ratchet-report.json: {report}"
     );
-    assert_eq!(report["proposals"]["proposals"][0]["status"], "filed");
     assert_eq!(
         report["instruction_staleness"]["total"], 2,
         "report={report}"
@@ -711,10 +727,10 @@ fn shipped_weekly_outcome_ratchet_runbook_runs_end_to_end_on_native_cli() {
     execute_runbook();
     let report2: Value = serde_json::from_str(&fs::read_to_string(&report_path).unwrap()).unwrap();
     assert_eq!(
-        report2["summary"]["proposals"]["filed"], 0,
+        report2["summary"]["outcome_proposals"]["filed"], 0,
         "report2={report2}"
     );
-    assert_eq!(report2["summary"]["proposals"]["existing"], 1);
+    assert_eq!(report2["summary"]["outcome_proposals"]["existing"], 1);
     assert_eq!(report2["instruction_staleness"]["counts"]["filed"], 0);
     assert_eq!(report2["instruction_staleness"]["counts"]["existing"], 2);
 }
@@ -858,5 +874,554 @@ fn doctor_outcome_loop_rejects_out_of_scope_receipt_and_dual_gate_promotes_eligi
     assert_eq!(
         status_doc["artifacts"]["promotable-skill"]["status"],
         "promoted"
+    );
+    assert_eq!(
+        status_doc["artifacts"]["promotable-skill"]["route_policy"],
+        json!({
+            "policy_version": "scorecard.v1",
+            "route_authority": "full",
+        })
+    );
+}
+
+#[test]
+fn hook_producer_live_ownership_rejects_bash_only_and_foreign_writes_and_accepts_owned_edit() {
+    let home = TempDir::new().unwrap();
+    let ws = TempDir::new().unwrap();
+    setup_git_workspace(ws.path());
+
+    let fix = install_scoped_skill_and_manifest(
+        ws.path(),
+        "hook-skill",
+        "# Hook Skill\nOwned by Claude hook.\n",
+        &["src/**"],
+    );
+    let patch = format!(
+        "diff --git a/{rel} b/{rel}\n--- a/{rel}\n+++ b/{rel}\n@@ -1 +1 @@\n-old\n+new\n",
+        rel = fix.skill_rel
+    );
+
+    let fp = "0123456789abcdef";
+    let hook_producer_id = format!("claude-hook:{fp}");
+    let start_at = "2026-12-30T10:00:00+00:00";
+    let git_snap = json!({
+        "head": fix.baseline_commit,
+        "status_format": "z1",
+        "prefix": "",
+        "dirty_files": [],
+    });
+    let git_fp = sha256_hex(
+        pyjson::dumps(&json!({"prefix": "", "dirty_files": []}), Style::Default).as_bytes(),
+    );
+    let start_id = sha256_hex(format!("{start_at}\n{git_fp}").as_bytes())[..16].to_string();
+
+    let hooks_dir = ws.path().join(".brigade/work/claude-hooks/sessions");
+    fs::create_dir_all(&hooks_dir).unwrap();
+    let own_state_path = hooks_dir.join(format!("{fp}.json"));
+    let write_hook_receipt = |run_id: &str| {
+        let mut hook_fix = fix.clone();
+        hook_fix.producer_session_id = hook_producer_id.clone();
+        write_patch_receipt(
+            ws.path(),
+            run_id,
+            "2026-12-30T10:05:00+00:00",
+            &hook_fix,
+            &patch,
+            0,
+            true,
+            false,
+        );
+        let receipt_path = ws
+            .path()
+            .join(".brigade/work/verify-runs")
+            .join(run_id)
+            .join("receipt.json");
+        let mut receipt: Value =
+            serde_json::from_str(&fs::read_to_string(&receipt_path).unwrap()).unwrap();
+        let producer = receipt["subject_binding"]["producer_binding"]
+            .as_object_mut()
+            .unwrap();
+        producer.insert("hook_ownership".into(), json!("owned"));
+        producer.insert("hook_start_id".into(), json!(start_id));
+        producer.insert(
+            "start_git".into(),
+            json!({
+                "head": hook_fix.baseline_commit,
+                "dirty_files": [],
+                "dirty_files_sha256": git_fp,
+            }),
+        );
+        let digest = canonical_digest_excluding(&receipt, &["digests"]);
+        receipt["digests"] = json!({"receipt_sha256": digest});
+        fs::write(&receipt_path, pyjson::dumps(&receipt, Style::Indent2)).unwrap();
+    };
+
+    write_hook_receipt("run-hook-1");
+
+    // Case 1: Bash-only (no Edit/Write/NotebookEdit event on subject) -> must fail closed (`no_owned_work`).
+    fs::write(
+        &own_state_path,
+        pyjson::dumps(
+            &json!({
+                "session_fingerprint": fp,
+                "target": ws.path().display().to_string(),
+                "start": { "id": start_id, "at": start_at, "git": git_snap },
+                "write_events": [
+                    { "id": "ev1", "tool": "Bash", "at": "2026-12-30T10:01:00+00:00", "path": fix.skill_rel }
+                ],
+            }),
+            Style::Indent2,
+        ),
+    )
+    .unwrap();
+    let out1 = run_brigade(
+        &[
+            "outcome",
+            "backfill",
+            "scorecard",
+            "--target",
+            ws.path().to_str().unwrap(),
+            "--json",
+        ],
+        ws.path(),
+        home.path(),
+    );
+    assert_eq!(out1.status.code(), Some(0), "stderr={}", stderr(&out1));
+    let j1: Value = serde_json::from_str(&stdout(&out1)).unwrap();
+    assert_eq!(j1["eligible"], 0, "Bash-only must be ineligible: {j1}");
+    assert_eq!(j1["ineligible_by_reason"]["no_owned_work"], 1, "{j1}");
+
+    // Case 2: Own Edit event present, but a concurrent foreign session also wrote subject -> `concurrent_session_ownership`.
+    fs::write(
+        &own_state_path,
+        pyjson::dumps(
+            &json!({
+                "session_fingerprint": fp,
+                "target": ws.path().display().to_string(),
+                "start": { "id": start_id, "at": start_at, "git": git_snap },
+                "write_events": [
+                    { "id": "ev2", "tool": "Edit", "at": "2026-12-30T10:02:00+00:00", "path": fix.skill_rel }
+                ],
+            }),
+            Style::Indent2,
+        ),
+    )
+    .unwrap();
+    let foreign_path = hooks_dir.join("fedcba9876543210.json");
+    fs::write(
+        &foreign_path,
+        pyjson::dumps(
+            &json!({
+                "session_fingerprint": "fedcba9876543210",
+                "target": ws.path().display().to_string(),
+                "write_events": [
+                    { "id": "fev1", "tool": "Write", "at": "2026-12-30T10:03:00+00:00", "path": fix.skill_rel }
+                ],
+            }),
+            Style::Indent2,
+        ),
+    )
+    .unwrap();
+    let out2 = run_brigade(
+        &[
+            "outcome",
+            "backfill",
+            "scorecard",
+            "--target",
+            ws.path().to_str().unwrap(),
+            "--json",
+        ],
+        ws.path(),
+        home.path(),
+    );
+    assert_eq!(out2.status.code(), Some(0), "stderr={}", stderr(&out2));
+    let j2: Value = serde_json::from_str(&stdout(&out2)).unwrap();
+    assert_eq!(j2["eligible"], 0, "foreign write must veto: {j2}");
+    assert_eq!(
+        j2["ineligible_by_reason"]["concurrent_session_ownership"], 1,
+        "{j2}"
+    );
+
+    // Case 3: Remove foreign session -> own Edit event qualifies as eligible!
+    fs::remove_file(&foreign_path).unwrap();
+    let out3 = run_brigade(
+        &[
+            "outcome",
+            "backfill",
+            "scorecard",
+            "--target",
+            ws.path().to_str().unwrap(),
+            "--json",
+        ],
+        ws.path(),
+        home.path(),
+    );
+    assert_eq!(out3.status.code(), Some(0), "stderr={}", stderr(&out3));
+    let j3: Value = serde_json::from_str(&stdout(&out3)).unwrap();
+    assert_eq!(j3["eligible"], 1, "owned Edit event must qualify: {j3}");
+}
+
+#[test]
+fn proposal_identity_matches_python_registry_schema_and_populates_baseline_and_rejects_legacy_receipt()
+ {
+    let home = TempDir::new().unwrap();
+    let ws = TempDir::new().unwrap();
+    setup_git_workspace(ws.path());
+
+    let skill_id = "id-parity-skill";
+    let skill_body = "# ID Parity Skill\nVerify exact fingerprint and baseline identity.\n";
+    let fix = install_scoped_skill_and_manifest(ws.path(), skill_id, skill_body, &["src/**"]);
+
+    // Seed a registry baseline for this skill so baseline_identity + baseline_fingerprint populate.
+    let reg_dir = ws.path().join(".brigade/skills/registry").join(skill_id);
+    fs::create_dir_all(&reg_dir).unwrap();
+    fs::write(reg_dir.join("SKILL.md"), "# Baseline\n").unwrap();
+
+    let patch = format!(
+        "diff --git a/{rel} b/{rel}\n--- a/{rel}\n+++ b/{rel}\n@@ -1 +1 @@\n-old\n+new\n",
+        rel = fix.skill_rel
+    );
+    write_patch_receipt(
+        ws.path(),
+        "run-id-hurt-1",
+        "2026-12-30T11:00:00+00:00",
+        &fix,
+        &patch,
+        1,
+        true,
+        false,
+    );
+
+    let out = run_brigade(
+        &[
+            "outcome",
+            "reconcile",
+            "--target",
+            ws.path().to_str().unwrap(),
+            "--proposals",
+            "--json",
+        ],
+        ws.path(),
+        home.path(),
+    );
+    assert_eq!(out.status.code(), Some(0), "stderr={}", stderr(&out));
+
+    // Read the filed proposal and verify exact Python `_files_fingerprint`, `_package_identity`, and baseline.
+    let inbox_dir = ws.path().join(".brigade/skills/inbox");
+    let pjson = fs::read_dir(&inbox_dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path().join("proposal.json"))
+        .find(|p| p.is_file())
+        .expect("expected filed proposal.json");
+    let doc: Value = serde_json::from_str(&fs::read_to_string(&pjson).unwrap()).unwrap();
+
+    let mut expected_fp_buf = Vec::new();
+    expected_fp_buf.extend_from_slice(b"SKILL.md");
+    expected_fp_buf.push(0);
+    expected_fp_buf.extend_from_slice(skill_body.as_bytes());
+    expected_fp_buf.push(0);
+    let expected_fp = sha256_hex(&expected_fp_buf);
+    assert_eq!(doc["fingerprint"], expected_fp);
+    assert_eq!(doc["unrevised_fingerprint"], expected_fp);
+    assert_eq!(
+        doc["candidate_identity"].as_str().unwrap().len(),
+        64,
+        "candidate_identity must be 64-hex canonical_json_digest: {doc}"
+    );
+    assert_eq!(doc["candidate_identity"], doc["unrevised_identity"]);
+    assert_eq!(
+        doc["baseline_identity"].as_str().unwrap().len(),
+        64,
+        "baseline_identity must be populated from registry: {doc}"
+    );
+    assert_eq!(
+        doc["behavioral_contract"]["baseline_fingerprint"],
+        doc["baseline_identity"]
+    );
+
+    // Replace install receipt with a legacy `files`-only receipt (no `installed`/`render`/`schema_version`):
+    // must classify as `other` (skipped) rather than vouching for a bundled copy.
+    let ws2 = TempDir::new().unwrap();
+    setup_git_workspace(ws2.path());
+    let fix2 =
+        install_scoped_skill_and_manifest(ws2.path(), "legacy-rec-skill", skill_body, &["src/**"]);
+    fs::write(
+        ws2.path()
+            .join(".brigade/skills/installs/legacy-rec-skill-claude.json"),
+        pyjson::dumps(
+            &json!({
+                "skill_id": "legacy-rec-skill",
+                "target": "claude",
+                "source": {
+                    "kind": "brigade-bundle",
+                    "identity": "brigade://bundled-skills/legacy-rec-skill",
+                },
+                "files": {
+                    "SKILL.md": sha256_hex(skill_body.as_bytes()),
+                },
+            }),
+            Style::Indent2,
+        ),
+    )
+    .unwrap();
+    let patch2 = format!(
+        "diff --git a/{rel} b/{rel}\n--- a/{rel}\n+++ b/{rel}\n@@ -1 +1 @@\n-old\n+new\n",
+        rel = fix2.skill_rel
+    );
+    write_patch_receipt(
+        ws2.path(),
+        "run-legacy-hurt-1",
+        "2026-12-30T11:00:00+00:00",
+        &fix2,
+        &patch2,
+        1,
+        true,
+        false,
+    );
+    let out2 = run_brigade(
+        &[
+            "outcome",
+            "reconcile",
+            "--target",
+            ws2.path().to_str().unwrap(),
+            "--proposals",
+            "--json",
+        ],
+        ws2.path(),
+        home.path(),
+    );
+    assert_eq!(out2.status.code(), Some(0), "stderr={}", stderr(&out2));
+    let j2: Value = serde_json::from_str(&stdout(&out2)).unwrap();
+    assert_eq!(
+        j2["proposals"]["filed"], 0,
+        "legacy files-only receipt must not vouch for bundled copy: {j2}"
+    );
+    assert_eq!(j2["proposals"]["skipped"], 1, "{j2}");
+}
+
+#[test]
+fn staleness_normalizes_provider_prefixed_models_and_caps_contract_fields_and_respects_report_version()
+ {
+    let home = TempDir::new().unwrap();
+    let ws = TempDir::new().unwrap();
+    setup_git_workspace(ws.path());
+
+    // Roster with provider-prefixed retired model (`openai` + `codex/gpt-5.4`).
+    let roster_path = ws.path().join(".brigade/test-roster.json");
+    fs::write(
+        &roster_path,
+        pyjson::dumps(
+            &json!({
+                "retired_models": [
+                    {"provider": "openai", "family": "codex/gpt-5.4"}
+                ]
+            }),
+            Style::Indent2,
+        ),
+    )
+    .unwrap();
+    fs::write(
+        ws.path().join(".brigade/memory-care.toml"),
+        format!(
+            "[instruction_staleness]\nroster_file = \"{}\"\nhome_root = \"{}\"\nworkspace_roots = [\"{}\"]\n",
+            roster_path.display(),
+            home.path().display(),
+            ws.path().display()
+        ),
+    )
+    .unwrap();
+    fs::write(
+        ws.path().join("AGENTS.md"),
+        "# Notes\nLegacy gpt-5.4 hint.\n",
+    )
+    .unwrap();
+
+    // Pre-seed a version: 2 ratchet report: `instruction-staleness --report` must refuse and NOT overwrite it.
+    let report_path = ws
+        .path()
+        .join(".brigade/memory-care/outcome/ratchet-report.json");
+    fs::create_dir_all(report_path.parent().unwrap()).unwrap();
+    fs::write(&report_path, r#"{"version": 2, "future": true}"#).unwrap();
+
+    let out_v2 = run_brigade(
+        &[
+            "outcome",
+            "instruction-staleness",
+            "--target",
+            ws.path().to_str().unwrap(),
+            "--report",
+            "--json",
+        ],
+        ws.path(),
+        home.path(),
+    );
+    assert_ne!(
+        out_v2.status.code(),
+        Some(0),
+        "unknown report version must fail closed rather than silently overwrite"
+    );
+    let report_after: Value =
+        serde_json::from_str(&fs::read_to_string(&report_path).unwrap()).unwrap();
+    assert_eq!(
+        report_after["version"], 2,
+        "unknown report version must not be overwritten: {report_after}"
+    );
+
+    // Now remove the v2 report and run `instruction-staleness --report --json` to verify
+    // `codex/gpt-5.4` normalization and 4000-char contract cap.
+    fs::remove_file(&report_path).unwrap();
+    let out = run_brigade(
+        &[
+            "outcome",
+            "instruction-staleness",
+            "--target",
+            ws.path().to_str().unwrap(),
+            "--report",
+            "--json",
+        ],
+        ws.path(),
+        home.path(),
+    );
+    assert_eq!(out.status.code(), Some(0), "stderr={}", stderr(&out));
+    let j: Value = serde_json::from_str(&stdout(&out)).unwrap();
+    assert_eq!(j["total"], 1, "codex/gpt-5.4 must match bare gpt-5.4: {j}");
+    assert_eq!(j["findings"][0]["detail"], "gpt-5.4");
+
+    // Verify filed cleanup proposal contract fields respect the 4000-char cap.
+    let inbox_dir = ws.path().join(".brigade/skills/inbox");
+    for entry in fs::read_dir(&inbox_dir).unwrap().flatten() {
+        let pjson = entry.path().join("proposal.json");
+        if !pjson.is_file() {
+            continue;
+        }
+        let doc: Value = serde_json::from_str(&fs::read_to_string(&pjson).unwrap()).unwrap();
+        let af = doc["behavioral_contract"]["addressed_failure"]
+            .as_str()
+            .unwrap();
+        let desc = doc["behavioral_contract"]["expected_observable_behavior"][0]["description"]
+            .as_str()
+            .unwrap();
+        assert!(af.chars().count() <= 4000);
+        assert!(desc.chars().count() <= 4000);
+    }
+}
+
+#[test]
+fn scorecard_audit_classify_band_and_report_write_warning_match_python_parity() {
+    let home = TempDir::new().unwrap();
+    let ws = TempDir::new().unwrap();
+    setup_git_workspace(ws.path());
+
+    // 1. Skill with helped=0, hurt=1 -> must classify as `unseen` (not `candidate`).
+    let fix_hurt = install_scoped_skill_and_manifest(
+        ws.path(),
+        "hurt-only-skill",
+        "# Hurt Only\n",
+        &["src/**"],
+    );
+    let patch_hurt = format!(
+        "diff --git a/{rel} b/{rel}\n--- a/{rel}\n+++ b/{rel}\n@@ -1 +1 @@\n-old\n+new\n",
+        rel = fix_hurt.skill_rel
+    );
+    write_patch_receipt(
+        ws.path(),
+        "run-band-hurt-1",
+        "2026-12-30T11:00:00+00:00",
+        &fix_hurt,
+        &patch_hurt,
+        1,
+        true,
+        false,
+    );
+
+    // 2. Skill with helped=2 and 2 passing utility trials (utility complete) -> `candidate` (not `provisional`).
+    let fix_cand = install_scoped_skill_and_manifest(
+        ws.path(),
+        "utility-complete-skill",
+        "# Utility Complete\n",
+        &["src/**"],
+    );
+    let patch_cand = format!(
+        "diff --git a/{rel} b/{rel}\n--- a/{rel}\n+++ b/{rel}\n@@ -1 +1 @@\n-old\n+new\n",
+        rel = fix_cand.skill_rel
+    );
+    for idx in 1..=2 {
+        write_patch_receipt(
+            ws.path(),
+            &format!("run-band-cand-{idx}"),
+            &format!("2026-12-30T11:0{idx}:00+00:00"),
+            &fix_cand,
+            &patch_cand,
+            0,
+            true,
+            false,
+        );
+    }
+
+    let audit_out = run_brigade(
+        &[
+            "outcome",
+            "backfill",
+            "scorecard",
+            "--target",
+            ws.path().to_str().unwrap(),
+            "--json",
+        ],
+        ws.path(),
+        home.path(),
+    );
+    assert_eq!(
+        audit_out.status.code(),
+        Some(0),
+        "stderr={}",
+        stderr(&audit_out)
+    );
+    let audit: Value = serde_json::from_str(&stdout(&audit_out)).unwrap();
+    assert_eq!(
+        audit["exploration_bands"]["unseen"], 1,
+        "helped=0 hurt=1 must be unseen: {audit}"
+    );
+    assert_eq!(
+        audit["exploration_bands"]["candidate"], 1,
+        "helped=2 with utility complete must be candidate: {audit}"
+    );
+    assert_eq!(
+        audit["exploration_bands"]["provisional"], 0,
+        "utility complete skill must not be provisional: {audit}"
+    );
+
+    // 3. Reconcile `--report` with a symlinked report path must warn on stderr and still exit 0!
+    let report_path = ws
+        .path()
+        .join(".brigade/memory-care/outcome/ratchet-report.json");
+    fs::create_dir_all(report_path.parent().unwrap()).unwrap();
+    let target_outside = home.path().join("outside-report.json");
+    fs::write(&target_outside, "{}").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&target_outside, &report_path).unwrap();
+
+    let rec_out = run_brigade(
+        &[
+            "outcome",
+            "reconcile",
+            "--target",
+            ws.path().to_str().unwrap(),
+            "--report",
+            "--json",
+        ],
+        ws.path(),
+        home.path(),
+    );
+    assert_eq!(
+        rec_out.status.code(),
+        Some(0),
+        "advisory report write error must not fail reconcile: stderr={}",
+        stderr(&rec_out)
+    );
+    assert!(
+        stderr(&rec_out).contains("warning: could not write ratchet report"),
+        "expected stderr warning, got: {}",
+        stderr(&rec_out)
     );
 }

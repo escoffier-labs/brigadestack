@@ -614,14 +614,25 @@ fn classify_band(
     persisted_status: Option<&str>,
     policy_marker: Option<&str>,
 ) -> &'static str {
-    if persisted_status == Some("promoted") && policy_marker == Some(SCORECARD_POLICY_VERSION) {
+    if persisted_status == Some("promoted")
+        && policy_marker == Some(SCORECARD_POLICY_VERSION)
+        && card.hurt == 0
+    {
         return "promoted";
     }
     let trials = card.helped + card.hurt;
-    if trials == 0 {
+    if trials == 0 || card.helped == 0 {
         return "unseen";
     }
-    if card.hurt == 0 && card.helped >= 2 {
+    let utility_complete = card.required_utility_check_ids.is_empty()
+        || card
+            .utility_per_check
+            .values()
+            .map(|(passing, _)| *passing)
+            .min()
+            .unwrap_or(0)
+            >= 2;
+    if card.helped >= 2 && !utility_complete {
         return "provisional";
     }
     "candidate"
@@ -1206,82 +1217,130 @@ fn registry_files_fingerprint(files: &BTreeMap<String, Vec<u8>>) -> String {
     sha256_hex(&buf)
 }
 
+fn valid_receipt_contract(receipt: &Map<String, Value>, skill_id: &str, harness: &str) -> bool {
+    if receipt.get("schema_version").and_then(Value::as_i64) != Some(1) {
+        return false;
+    }
+    if receipt.get("skill_id").and_then(Value::as_str) != Some(skill_id) {
+        return false;
+    }
+    if receipt.get("target").and_then(Value::as_str) != Some(harness) {
+        return false;
+    }
+    let Some(source) = receipt.get("source").and_then(Value::as_object) else {
+        return false;
+    };
+    if source
+        .get("kind")
+        .and_then(Value::as_str)
+        .is_none_or(str::is_empty)
+        || source
+            .get("identity")
+            .and_then(Value::as_str)
+            .is_none_or(str::is_empty)
+    {
+        return false;
+    }
+    let Some(render) = receipt.get("render").and_then(Value::as_object) else {
+        return false;
+    };
+    let Some(render_sv) = render.get("schema_version").and_then(Value::as_i64) else {
+        return false;
+    };
+    if render_sv != 1 {
+        return false;
+    }
+    if render.get("harness").and_then(Value::as_str) != Some(harness) {
+        return false;
+    }
+    let Some(format) = render
+        .get("format")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    else {
+        return false;
+    };
+    let contract = json!({
+        "schema_version": render_sv,
+        "harness": harness,
+        "format": format,
+    });
+    let expected_identity = format!(
+        "skills-renderer:{}",
+        sha256_bytes_hex(pyjson::dumps(&contract, Style::Compact).as_bytes())
+    );
+    if render.get("identity").and_then(Value::as_str) != Some(expected_identity.as_str()) {
+        return false;
+    }
+    let Some(installed) = receipt.get("installed").and_then(Value::as_object) else {
+        return false;
+    };
+    for key in [
+        "bundle_fingerprint",
+        "skill_fingerprint",
+        "metadata_fingerprint",
+    ] {
+        if installed
+            .get(key)
+            .and_then(Value::as_str)
+            .is_none_or(str::is_empty)
+        {
+            return false;
+        }
+    }
+    true
+}
+
 fn local_edit_state(
     receipt: &Map<String, Value>,
+    skill_id: &str,
+    harness: &str,
     files: &BTreeMap<String, Vec<u8>>,
 ) -> &'static str {
+    if !valid_receipt_contract(receipt, skill_id, harness) {
+        return "unknown";
+    }
     let Some(skill_raw) = files.get("SKILL.md") else {
-        return "unverifiable";
+        return "unknown";
     };
-    if let Some(installed) = receipt.get("installed").and_then(Value::as_object) {
-        let skill_text = String::from_utf8_lossy(skill_raw);
-        let actual_skill_fp = sha256_hex(skill_text.as_bytes());
-        let actual_meta_fp = registry_bytes_fingerprint(files.get("skill.json").map(Vec::as_slice));
-        if installed.get("skill_fingerprint").and_then(Value::as_str)
-            != Some(actual_skill_fp.as_str())
-            || installed
-                .get("metadata_fingerprint")
-                .and_then(Value::as_str)
-                != Some(actual_meta_fp.as_str())
-        {
-            return "changed";
-        }
-        if let Some(edit_fp) = installed
-            .get("edit_fingerprint")
+    let Some(installed) = receipt.get("installed").and_then(Value::as_object) else {
+        return "unknown";
+    };
+    let skill_text = String::from_utf8_lossy(skill_raw);
+    let actual_skill_fp = sha256_hex(skill_text.as_bytes());
+    let actual_meta_fp = registry_bytes_fingerprint(files.get("skill.json").map(Vec::as_slice));
+    if installed.get("skill_fingerprint").and_then(Value::as_str) != Some(actual_skill_fp.as_str())
+        || installed
+            .get("metadata_fingerprint")
             .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-        {
-            return if edit_fp == registry_edit_fingerprint(files) {
-                "current"
-            } else {
-                "changed"
-            };
-        }
-        if installed.get("bundle_fingerprint").and_then(Value::as_str)
-            != Some(registry_files_fingerprint(files).as_str())
-        {
-            return "changed";
-        }
-        let has_nested_metadata = files
-            .keys()
-            .any(|rel| rel != "skill.json" && rel.rsplit('/').next() == Some("skill.json"));
-        return if has_nested_metadata {
-            "unverifiable"
-        } else {
-            "current"
-        };
-    }
-    let Some(recorded) = receipt.get("files").and_then(Value::as_object) else {
-        return "unverifiable";
-    };
-    let mut expected: BTreeMap<String, String> = BTreeMap::new();
-    for (rel, val) in recorded {
-        if let Some(sha) = val.as_str() {
-            expected.insert(
-                rel.clone(),
-                sha.strip_prefix("sha256:").unwrap_or(sha).to_string(),
-            );
-        } else if let Some(sha) = val.get("sha256").and_then(Value::as_str) {
-            expected.insert(
-                rel.clone(),
-                sha.strip_prefix("sha256:").unwrap_or(sha).to_string(),
-            );
-        } else {
-            return "unverifiable";
-        }
-    }
-    if expected.len() != files.len() {
+            != Some(actual_meta_fp.as_str())
+    {
         return "changed";
     }
-    for (rel, exp_sha) in &expected {
-        let Some(bytes) = files.get(rel) else {
-            return "changed";
+    if let Some(edit_fp) = installed
+        .get("edit_fingerprint")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        return if edit_fp == registry_edit_fingerprint(files) {
+            "current"
+        } else {
+            "changed"
         };
-        if sha256_hex(bytes) != *exp_sha {
-            return "changed";
-        }
     }
-    "current"
+    if installed.get("bundle_fingerprint").and_then(Value::as_str)
+        != Some(registry_files_fingerprint(files).as_str())
+    {
+        return "changed";
+    }
+    let has_nested_metadata = files
+        .keys()
+        .any(|rel| rel != "skill.json" && rel.rsplit('/').next() == Some("skill.json"));
+    if has_nested_metadata {
+        "unknown"
+    } else {
+        "current"
+    }
 }
 
 fn classify_copy(
@@ -1304,9 +1363,9 @@ fn classify_copy(
         None
     };
     if copy_kind == "bundled" {
-        if let (Some(rec), Some(parent)) = (receipt, content.parent()) {
+        if let (Some(h), Some(rec), Some(parent)) = (harness, receipt, content.parent()) {
             match collect_tree_files(parent) {
-                Ok(files) => match local_edit_state(rec, &files) {
+                Ok(files) => match local_edit_state(rec, skill_id, h, &files) {
                     "changed" => flag = flag.or(Some("local-edit")),
                     "current" => {}
                     _ => copy_kind = "other",
@@ -1318,16 +1377,64 @@ fn classify_copy(
     (copy_kind, flag)
 }
 
-fn files_fingerprint(files: &BTreeMap<String, Vec<u8>>, include_skill_json: bool) -> String {
-    let mut entries = Map::new();
-    for (rel, bytes) in files {
-        if !include_skill_json && rel == "skill.json" {
-            continue;
+fn package_identity_from_files(files: &BTreeMap<String, Vec<u8>>) -> String {
+    let mut metadata = Map::new();
+    let mut invalid_metadata = Value::Null;
+    if let Some(raw) = files.get("skill.json") {
+        match std::str::from_utf8(raw)
+            .ok()
+            .and_then(|s| serde_json::from_str::<Value>(s).ok())
+        {
+            Some(Value::Object(mut obj)) => {
+                for key in [
+                    "imported_at",
+                    "updated_at",
+                    "created_at",
+                    "fingerprint",
+                    "source",
+                ] {
+                    obj.remove(key);
+                }
+                metadata = obj;
+            }
+            _ => {
+                invalid_metadata = Value::String(registry_bytes_fingerprint(Some(raw)));
+            }
         }
-        entries.insert(rel.clone(), Value::String(sha256_hex(bytes)));
     }
-    let rendered = pyjson::dumps(&Value::Object(entries), Style::Compact);
-    sha256_bytes_hex(rendered.as_bytes())
+    let mut nested = Map::new();
+    for (rel, data) in files {
+        let last = rel.rsplit('/').next().unwrap_or(rel.as_str());
+        if last == "skill.json" && rel != "skill.json" {
+            nested.insert(
+                rel.clone(),
+                Value::String(registry_bytes_fingerprint(Some(data))),
+            );
+        }
+    }
+    let mut payload = Map::new();
+    payload.insert("schema_version".into(), json!(1));
+    payload.insert(
+        "package".into(),
+        Value::String(registry_files_fingerprint(files)),
+    );
+    payload.insert("metadata".into(), Value::Object(metadata));
+    payload.insert("nested_metadata".into(), Value::Object(nested));
+    payload.insert("invalid_metadata".into(), invalid_metadata);
+    canonical_json_digest(&payload, &[])
+}
+
+fn baseline_identity_for_skill(target: &Path, skill_id: &str) -> Option<String> {
+    let reg_dir = target
+        .join(".brigade")
+        .join("skills")
+        .join("registry")
+        .join(skill_id);
+    if has_symlinked_component(&reg_dir, target) || !reg_dir.is_dir() {
+        return None;
+    }
+    let files = collect_tree_files(&reg_dir).ok()?;
+    Some(package_identity_from_files(&files))
 }
 
 fn read_failing_checks(
@@ -1688,7 +1795,7 @@ pub(crate) fn file_regression_proposals(
             });
             continue;
         };
-        let contract = build_regression_contract(target, decision, card);
+        let mut contract = build_regression_contract(target, decision, card);
         let mut metadata = collected
             .get("skill.json")
             .and_then(|b| serde_json::from_slice::<Value>(b).ok())
@@ -1750,8 +1857,11 @@ pub(crate) fn file_regression_proposals(
             });
             continue;
         }
-        let body_fp = files_fingerprint(&collected, false);
-        let cand_id = files_fingerprint(&collected, true);
+        let body_fp = registry_files_fingerprint(&collected);
+        let cand_id = package_identity_from_files(&collected);
+        let baseline_id = baseline_identity_for_skill(target, &skill_id);
+        let baseline_val = baseline_id.clone().map_or(Value::Null, Value::String);
+        contract.insert("baseline_fingerprint".into(), baseline_val.clone());
         let contract_identity = canonical_json_digest(&contract, &[]);
         let summary = format!(
             "Outcome ratchet {code} for {artifact_id} (helped={} hurt={}); review request only, the staged text is the unrevised skill.",
@@ -1768,7 +1878,7 @@ pub(crate) fn file_regression_proposals(
             "skill_path": skill_dest.display().to_string(),
             "fingerprint": body_fp,
             "candidate_identity": cand_id,
-            "baseline_identity": Value::Null,
+            "baseline_identity": baseline_val,
             "behavioral_contract": Value::Object(contract),
             "contract_identity": contract_identity,
             "contract_status": "complete",
@@ -1899,9 +2009,121 @@ pub(crate) fn load_ratchet_report(target: &Path) -> Map<String, Value> {
         return Map::new();
     };
     match serde_json::from_str::<Value>(&raw) {
-        Ok(Value::Object(map)) => map,
+        Ok(Value::Object(map))
+            if map.get("version").and_then(Value::as_i64) == Some(REPORT_VERSION) =>
+        {
+            map
+        }
         _ => Map::new(),
     }
+}
+
+fn encode_ratchet_report(report: &Map<String, Value>) -> String {
+    format!(
+        "{}\n",
+        pyjson::dumps(&Value::Object(report.clone()), Style::Indent2)
+    )
+}
+
+fn fit_ratchet_report(report: &Map<String, Value>) -> Result<String, String> {
+    let mut fitted = report.clone();
+    let mut body = encode_ratchet_report(&fitted);
+    if body.len() <= REPORT_MAX_BYTES {
+        return Ok(body);
+    }
+    if fitted
+        .get("stale_physical")
+        .and_then(Value::as_array)
+        .is_some_and(|a| !a.is_empty())
+    {
+        fitted.insert("stale_physical".into(), Value::Array(Vec::new()));
+        fitted.insert("stale_physical_truncated".into(), Value::Bool(true));
+        body = encode_ratchet_report(&fitted);
+        if body.len() <= REPORT_MAX_BYTES {
+            return Ok(body);
+        }
+    }
+    if let Some(orig) = fitted
+        .get("regressions")
+        .and_then(Value::as_array)
+        .cloned()
+        .filter(|a| !a.is_empty())
+    {
+        let total = orig.len();
+        let mut kept = orig;
+        while !kept.is_empty() {
+            let drop = (kept.len() / 4).max(1);
+            let new_len = kept.len().saturating_sub(drop);
+            kept.truncate(new_len);
+            fitted.insert("regressions".into(), Value::Array(kept.clone()));
+            fitted.insert("truncated".into(), Value::Bool(true));
+            fitted.insert("regressions_omitted".into(), json!(total - kept.len()));
+            body = encode_ratchet_report(&fitted);
+            if body.len() <= REPORT_MAX_BYTES {
+                return Ok(body);
+            }
+        }
+    }
+    if let Some(mut drift) = fitted
+        .get("skill_drift")
+        .and_then(Value::as_object)
+        .cloned()
+    {
+        let flagged_len = drift
+            .get("flagged")
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len);
+        let refresh_len = drift
+            .get("refreshable")
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len);
+        if flagged_len > 0 || refresh_len > 0 {
+            let prev_flagged = drift
+                .get("flagged_omitted")
+                .and_then(Value::as_u64)
+                .unwrap_or(0) as usize;
+            let prev_refresh = drift
+                .get("refreshable_omitted")
+                .and_then(Value::as_u64)
+                .unwrap_or(0) as usize;
+            drift.insert("flagged".into(), Value::Array(Vec::new()));
+            drift.insert(
+                "flagged_omitted".into(),
+                json!(prev_flagged.max(flagged_len)),
+            );
+            drift.insert("refreshable".into(), Value::Array(Vec::new()));
+            drift.insert(
+                "refreshable_omitted".into(),
+                json!(prev_refresh.max(refresh_len)),
+            );
+            fitted.insert("skill_drift".into(), Value::Object(drift));
+            body = encode_ratchet_report(&fitted);
+            if body.len() <= REPORT_MAX_BYTES {
+                return Ok(body);
+            }
+        }
+    }
+    if let Some(mut stale) = fitted
+        .get("instruction_staleness")
+        .and_then(Value::as_object)
+        .cloned()
+    {
+        if stale
+            .get("findings")
+            .and_then(Value::as_array)
+            .is_some_and(|a| !a.is_empty())
+        {
+            stale.insert("findings".into(), Value::Array(Vec::new()));
+            fitted.insert("instruction_staleness".into(), Value::Object(stale));
+            body = encode_ratchet_report(&fitted);
+            if body.len() <= REPORT_MAX_BYTES {
+                return Ok(body);
+            }
+        }
+    }
+    Err(format!(
+        "still over {REPORT_MAX_BYTES} bytes after truncation"
+    ))
 }
 
 pub(crate) fn store_ratchet_report(
@@ -1916,15 +2138,7 @@ pub(crate) fn store_ratchet_report(
         fs::create_dir_all(parent)
             .map_err(|e| format!("could not create ratchet report dir: {e}"))?;
     }
-    let body = format!(
-        "{}\n",
-        pyjson::dumps(&Value::Object(report.clone()), Style::Indent2)
-    );
-    if body.len() > REPORT_MAX_BYTES {
-        return Err(format!(
-            "still over {REPORT_MAX_BYTES} bytes after truncation"
-        ));
-    }
+    let body = fit_ratchet_report(report)?;
     fs::write(&path, body)
         .map_err(|e| format!("could not write ratchet report {}: {e}", path.display()))?;
     Ok(path)

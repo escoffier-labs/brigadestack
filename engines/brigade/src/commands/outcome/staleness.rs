@@ -17,6 +17,61 @@ use crate::commands::work_verify_lifecycle::sha256_bytes_hex;
 pub(crate) const DEFAULT_BYTE_BUDGET: u64 = 20_000;
 const INSPECTION_CEILING: u64 = 2 * 1024 * 1024;
 const MAX_ROWS: usize = 20;
+const CONTRACT_MAX_CHARS: usize = 4000;
+
+fn canonicalize_provider(raw: &str) -> Option<String> {
+    let text = raw.trim().to_ascii_lowercase();
+    if text.is_empty() {
+        return None;
+    }
+    match text.as_str() {
+        "codex" | "openai-codex" => Some("openai".to_string()),
+        _ => Some(text),
+    }
+}
+
+fn model_prefixes(provider: &str) -> Vec<String> {
+    let Some(canon) = canonicalize_provider(provider) else {
+        return Vec::new();
+    };
+    let mut prefixes = vec![canon.clone()];
+    for (alias, target) in [("codex", "openai"), ("openai-codex", "openai")] {
+        if target == canon {
+            prefixes.push(alias.to_string());
+        }
+    }
+    prefixes
+}
+
+fn normalize_model(raw: &str, provider: &str) -> Option<String> {
+    let mut text = raw.trim().to_ascii_lowercase();
+    if text.is_empty() {
+        return None;
+    }
+    let prefixes = model_prefixes(provider);
+    if prefixes.is_empty() {
+        return None;
+    }
+    for prefix in prefixes {
+        for sep in ['/', ':'] {
+            let marker = format!("{prefix}{sep}");
+            if let Some(rest) = text.strip_prefix(&marker) {
+                text = rest.trim().to_string();
+                break;
+            }
+        }
+    }
+    if text.is_empty() { None } else { Some(text) }
+}
+
+fn bound_contract_text(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        return s.to_string();
+    }
+    let take = max_chars.saturating_sub(3);
+    let prefix: String = s.chars().take(take).collect();
+    format!("{prefix}...")
+}
 
 const RETIRED_TOOLS_JSON: &str =
     include_str!("../../../../../src/brigade/templates/memory-care/retired-tools.json");
@@ -196,16 +251,13 @@ fn retired_models_from_config(
         let Some(family) = obj.get("family").and_then(Value::as_str) else {
             return Ok((BTreeSet::new(), "unavailable"));
         };
-        let family_norm = family.trim();
-        let _provider_norm = provider.trim();
-        if family_norm.is_empty() {
+        let Some(candidate) = normalize_model(family, provider) else {
             return Ok((BTreeSet::new(), "unavailable"));
-        }
-        let candidate = family_norm.to_string();
+        };
         if !valid_model_name(&candidate) {
             return Ok((BTreeSet::new(), "unavailable"));
         }
-        names.insert(candidate.to_ascii_lowercase());
+        names.insert(candidate);
     }
     Ok((names, "file"))
 }
@@ -477,7 +529,10 @@ fn file_finding_proposal(target: &Path, finding: &Finding) -> (&'static str, Opt
             "The weekly instruction staleness scan found a file that needs cleanup.".to_string(),
         ),
     );
-    contract.insert("addressed_failure".into(), Value::String(evidence.clone()));
+    contract.insert(
+        "addressed_failure".into(),
+        Value::String(bound_contract_text(&evidence, CONTRACT_MAX_CHARS)),
+    );
     contract.insert(
         "change_category".into(),
         Value::String("clarification".to_string()),
@@ -487,7 +542,10 @@ fn file_finding_proposal(target: &Path, finding: &Finding) -> (&'static str, Opt
         "expected_observable_behavior".into(),
         json!([{
             "id": finding.kind,
-            "description": format!("A repeat scan no longer reports {evidence}."),
+            "description": bound_contract_text(
+                &format!("A repeat scan no longer reports {evidence}."),
+                CONTRACT_MAX_CHARS,
+            ),
         }]),
     );
     match file_cleanup_request(target, &dedupe_key, &contract) {
