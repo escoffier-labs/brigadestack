@@ -725,7 +725,7 @@ fn assess_claim(target: &Path, claim_id: &str, run_id: Option<&str>) -> ClaimRea
             "sshsig-test-result-signed-ok",
             "attestation",
             &["integrity", "signature", "subject", "population"],
-            ".brigade/verify/runs",
+            ".brigade/work/verify-runs",
             "attestation.json",
             run_id,
         ),
@@ -735,8 +735,8 @@ fn assess_claim(target: &Path, claim_id: &str, run_id: Option<&str>) -> ClaimRea
             "cosign-bundle-exists",
             "cosign_attestation",
             &["integrity", "signature", "subject", "population"],
-            ".brigade/verify/runs",
-            "cosign.bundle.json",
+            ".brigade/work/verify-runs",
+            "attestation.sigstore.json",
             run_id,
         ),
         "EC-04" => eval_ec04_agent_request(target, run_id),
@@ -757,7 +757,7 @@ fn assess_claim(target: &Path, claim_id: &str, run_id: Option<&str>) -> ClaimRea
             target,
             "EC-11",
             "verify-archive-index-exists",
-            &target.join(".brigade/verify/archive/index.jsonl"),
+            &target.join(".brigade/work/verify-archive/index.jsonl"),
             "run_id",
             run_id,
         ),
@@ -777,7 +777,7 @@ fn assess_claim(target: &Path, claim_id: &str, run_id: Option<&str>) -> ClaimRea
 }
 
 fn eval_ec01_verify_receipt(target: &Path, run_id: Option<&str>) -> ClaimReadiness {
-    let root = target.join(".brigade/verify/runs");
+    let root = target.join(".brigade/work/verify-runs");
     let evaluator = json!({"rule": "verify-receipt-completed", "version": 2, "kind": "in_module"});
     let verifier = json!({"name": "verify_receipt", "status": "wired"});
     let required = &["integrity", "subject", "population"];
@@ -871,46 +871,60 @@ fn eval_ec01_verify_receipt(target: &Path, run_id: Option<&str>) -> ClaimReadine
         obs.dimensions
             .insert("subject", DimState::new("passed", None));
 
-        // Integrity check via stored digest (never emit false evidenced_passed without verified digest)
-        let stored_digest = obj.get("digest").and_then(Value::as_str);
-        if let Some(expected_digest) = stored_digest {
-            let mut canonical_obj = obj.clone();
-            canonical_obj.remove("digest");
-            let canonical_str =
-                serde_json::to_string(&Value::Object(canonical_obj)).unwrap_or_default();
-            let computed = sha256_hex(canonical_str.as_bytes());
-            let clean_expected = expected_digest
-                .strip_prefix("sha256:")
-                .unwrap_or(expected_digest);
-            if clean_expected == computed {
-                obs.dimensions
-                    .insert("integrity", DimState::new("passed", None));
-                obs.source_digest_sha256 = Some(computed);
-                obs.level = "claim_validated";
-            } else {
-                // Python receipt_schema may use different canonical key/separator encoding;
-                // never falsely reject or falsely pass — check Python canonical form too!
-                let py_canonical = encode_python_json(&Value::Object({
-                    let mut c = obj.clone();
-                    c.remove("digest");
-                    c
-                }));
-                let py_computed = sha256_hex(py_canonical.as_bytes());
-                if clean_expected == py_computed {
+        // Integrity check via stored `digests.receipt_sha256` (matching Python
+        // `attestation_receipt.snapshot_receipt` and `work_verify_lifecycle.rs`;
+        // never emit false `evidenced_passed` without a verified digest).
+        let stored_digest = obj
+            .get("digests")
+            .and_then(Value::as_object)
+            .and_then(|d| d.get("receipt_sha256"))
+            .and_then(Value::as_str);
+        if obj.contains_key("digests") && stored_digest.is_none() {
+            if let Some(d) = obj.get("digests") {
+                if !d.is_object()
+                    || d.as_object()
+                        .is_some_and(|m| m.contains_key("receipt_sha256"))
+                {
                     obs.dimensions
-                        .insert("integrity", DimState::new("passed", None));
-                    obs.source_digest_sha256 = Some(py_computed);
-                    obs.level = "claim_validated";
-                } else {
-                    obs.dimensions.insert(
-                        "integrity",
-                        DimState::new("failed", Some("receipt_digest_mismatch")),
-                    );
-                    obs.reasons.insert("receipt_digest_mismatch");
-                    obs.proposed = "rejected";
+                        .insert("integrity", DimState::new("failed", Some("schema_missing")));
+                    obs.reasons.insert("schema_missing");
+                    obs.proposed = "invalid";
                     observations.push(obs);
                     continue;
                 }
+            }
+        }
+        if let Some(expected_digest) = stored_digest {
+            let mut canonical_obj = obj.clone();
+            canonical_obj.remove("digests");
+            let py_canonical = encode_python_json(&Value::Object(canonical_obj.clone()));
+            let py_computed = sha256_hex(py_canonical.as_bytes());
+            let rust_canonical =
+                serde_json::to_string(&Value::Object(canonical_obj)).unwrap_or_default();
+            let rust_computed = sha256_hex(rust_canonical.as_bytes());
+            let clean_expected = expected_digest
+                .strip_prefix("sha256:")
+                .unwrap_or(expected_digest);
+            if clean_expected == py_computed {
+                obs.dimensions
+                    .insert("integrity", DimState::new("passed", None));
+                obs.source_digest_sha256 = Some(py_computed);
+                obs.level = "claim_validated";
+            } else if clean_expected == rust_computed {
+                obs.dimensions
+                    .insert("integrity", DimState::new("passed", None));
+                obs.source_digest_sha256 = Some(rust_computed);
+                obs.level = "claim_validated";
+            } else {
+                obs.dimensions.insert(
+                    "integrity",
+                    DimState::new("failed", Some("receipt_digest_mismatch")),
+                );
+                obs.reasons.insert("receipt_digest_mismatch");
+                obs.proposed = "rejected";
+                obs.level = "claim_validated";
+                observations.push(obs);
+                continue;
             }
         } else {
             obs.dimensions
