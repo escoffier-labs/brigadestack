@@ -2232,7 +2232,7 @@ fn checkup_tools_surface(target: &Path) -> CheckupSurfaceResult {
 }
 
 fn checkup_skills_surface(target: &Path) -> CheckupSurfaceResult {
-    let registry_root = target.join(".brigade").join("skills");
+    let registry_root = target.join(".brigade").join("skills").join("registry");
     if !registry_root.is_dir() {
         return ("brigade skills doctor --target .", true, 0, Some(0), None);
     }
