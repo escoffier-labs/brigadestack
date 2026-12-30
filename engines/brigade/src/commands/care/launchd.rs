@@ -113,19 +113,23 @@ pub fn render_plist(
     Ok(out.into_bytes())
 }
 
-fn extract_tag_value<'a>(text: &'a str, key: &str, value_tag: &str) -> Option<&'a str> {
-    let key_marker = format!("<key>{key}</key>");
-    let pos = text.find(&key_marker)?;
-    let after_key = &text[pos + key_marker.len()..];
-    let open = format!("<{value_tag}>");
-    let close = format!("</{value_tag}>");
-    let start = after_key.find(&open)? + open.len();
-    let rest = &after_key[start..];
-    let end = rest.find(&close)?;
-    Some(rest[..end].trim())
+fn valid_scope(scope: &str) -> bool {
+    if scope == "fleet" {
+        return true;
+    }
+    for prefix in ["repo:", "collection:", "principal:"] {
+        if let Some(rest) = scope.strip_prefix(prefix) {
+            return !rest.is_empty()
+                && rest.len() <= 200
+                && rest
+                    .chars()
+                    .all(|c| (33..=126).contains(&(c as u32)) && !matches!(c, '*' | '"' | '\\'));
+        }
+    }
+    false
 }
 
-pub fn persisted_launchd_schedule(path: &Path) -> Option<String> {
+pub fn persisted_launchd_scope(path: &Path) -> Option<String> {
     if std::fs::symlink_metadata(path)
         .map(|m| m.file_type().is_symlink())
         .unwrap_or(false)
@@ -134,75 +138,30 @@ pub fn persisted_launchd_schedule(path: &Path) -> Option<String> {
         return None;
     }
     let raw = std::fs::read_to_string(path).ok()?;
-    if let Some(val) = extract_tag_value(&raw, "StartInterval", "integer") {
-        if let Ok(secs) = val.parse::<u64>() {
-            if secs > 0 && secs % 60 == 0 {
-                return Some(format!("*/{} * * * *", secs / 60));
-            }
-        }
-    }
-    let cal_marker = "<key>StartCalendarInterval</key>";
-    let cal_pos = raw.find(cal_marker)?;
-    let after_cal = &raw[cal_pos + cal_marker.len()..];
-    let dict_start = after_cal.find("<dict>")?;
-    let dict_rest = &after_cal[dict_start + "<dict>".len()..];
-    let dict_end = dict_rest.find("</dict>")?;
-    let dict_body = &dict_rest[..dict_end];
-    let minute: u32 = extract_tag_value(dict_body, "Minute", "integer")?
-        .parse()
-        .ok()?;
-    let hour: u32 = extract_tag_value(dict_body, "Hour", "integer")?
-        .parse()
-        .ok()?;
-    let weekday = extract_tag_value(dict_body, "Weekday", "integer")
-        .and_then(|s| s.parse::<u32>().ok())
-        .map(|w| w.to_string())
-        .unwrap_or_else(|| "*".to_string());
-    Some(format!("{minute} {hour} * * {weekday}"))
-}
-
-pub fn persisted_launchd_reflect_opts(path: &Path) -> (bool, Option<String>) {
-    if std::fs::symlink_metadata(path)
-        .map(|m| m.file_type().is_symlink())
-        .unwrap_or(false)
-        || !path.is_file()
-    {
-        return (false, None);
-    }
-    let Ok(raw) = std::fs::read_to_string(path) else {
-        return (false, None);
-    };
-    let Some(pos) = raw.find("<key>ProgramArguments</key>") else {
-        return (false, None);
-    };
-    let after = &raw[pos..];
-    let Some(arr_start) = after.find("<array>") else {
-        return (false, None);
-    };
-    let arr_rest = &after[arr_start + "<array>".len()..];
-    let Some(arr_end) = arr_rest.find("</array>") else {
-        return (false, None);
-    };
+    let key_marker = "<key>ProgramArguments</key>";
+    let pos = raw.find(key_marker)?;
+    let after = raw[pos + key_marker.len()..].trim_start();
+    let arr_rest = after.strip_prefix("<array>")?;
+    let arr_end = arr_rest.find("</array>")?;
     let body = &arr_rest[..arr_end];
     let mut args = Vec::new();
-    let mut cursor = body;
-    while let Some(s) = cursor.find("<string>") {
-        let rest = &cursor[s + "<string>".len()..];
-        let Some(e) = rest.find("</string>") else {
-            break;
-        };
+    let mut cursor = body.trim_start();
+    while !cursor.is_empty() {
+        let rest = cursor.strip_prefix("<string>")?;
+        let e = rest.find("</string>")?;
         args.push(xml_unescape(&rest[..e]));
-        cursor = &rest[e + "</string>".len()..];
+        cursor = rest[e + "</string>".len()..].trim_start();
     }
-    let auto_apply = args.iter().any(|a| a == "--auto-apply");
-    let mut scope = None;
-    for pair in args.windows(2) {
-        if pair[0] == "--scope" {
-            scope = Some(pair[1].clone());
-            break;
-        }
+    if args.iter().filter(|a| a.as_str() == "--scope").count() != 1 {
+        return None;
     }
-    (auto_apply, scope)
+    let idx = args.iter().position(|a| a == "--scope")?;
+    let scope = args.get(idx + 1)?;
+    if valid_scope(scope) {
+        Some(scope.clone())
+    } else {
+        None
+    }
 }
 
 pub fn cmd_install(
@@ -257,20 +216,13 @@ pub fn cmd_install(
             );
         }
         let explicit_sched = schedules.get(entry.entry_id).map(String::as_str);
-        let preserved_sched = if explicit_sched.is_none() {
-            persisted_launchd_schedule(&path)
+        let eff_schedule = explicit_sched.unwrap_or(entry.schedule);
+        let prev_scope = if entry.entry_id == "memory-reflect" {
+            persisted_launchd_scope(&path)
         } else {
             None
         };
-        let eff_schedule = explicit_sched
-            .or(preserved_sched.as_deref())
-            .unwrap_or(entry.schedule);
-        let (prev_auto, prev_scope) = if entry.entry_id == "memory-reflect" {
-            persisted_launchd_reflect_opts(&path)
-        } else {
-            (false, None)
-        };
-        let eff_auto = args.reflect_auto_apply || prev_auto;
+        let eff_auto = args.reflect_auto_apply;
         let eff_scope = args.scope.as_deref().or(prev_scope.as_deref());
         let argv = entry_argv(target, entry, eff_auto, eff_scope);
         let bytes = match render_plist(&label, &argv, &working_dir, &env_path, eff_schedule) {
@@ -402,16 +354,14 @@ pub fn cmd_status(
             any_missing = true;
             "missing"
         } else {
-            let eff_schedule =
-                persisted_launchd_schedule(&path).unwrap_or_else(|| entry.schedule.to_string());
-            let (eff_auto, eff_scope) = if entry.entry_id == "memory-reflect" {
-                persisted_launchd_reflect_opts(&path)
+            let eff_scope = if entry.entry_id == "memory-reflect" {
+                persisted_launchd_scope(&path)
             } else {
-                (false, None)
+                None
             };
-            let argv = entry_argv(target, entry, eff_auto, eff_scope.as_deref());
+            let argv = entry_argv(target, entry, false, eff_scope.as_deref());
             match (
-                render_plist(&label, &argv, &working_dir, &env_path, &eff_schedule),
+                render_plist(&label, &argv, &working_dir, &env_path, entry.schedule),
                 std::fs::read(&path),
             ) {
                 (Ok(desired), Ok(actual)) if actual == desired => "current",
@@ -518,16 +468,14 @@ pub fn cmd_uninstall(
         if !path.is_file() {
             continue;
         }
-        let eff_schedule =
-            persisted_launchd_schedule(&path).unwrap_or_else(|| entry.schedule.to_string());
-        let (eff_auto, eff_scope) = if entry.entry_id == "memory-reflect" {
-            persisted_launchd_reflect_opts(&path)
+        let eff_scope = if entry.entry_id == "memory-reflect" {
+            persisted_launchd_scope(&path)
         } else {
-            (false, None)
+            None
         };
-        let argv = entry_argv(target, entry, eff_auto, eff_scope.as_deref());
+        let argv = entry_argv(target, entry, false, eff_scope.as_deref());
         let expected_ok = match (
-            render_plist(&label, &argv, &working_dir, &env_path, &eff_schedule),
+            render_plist(&label, &argv, &working_dir, &env_path, entry.schedule),
             std::fs::read(&path),
         ) {
             (Ok(expected), Ok(actual)) => actual == expected,

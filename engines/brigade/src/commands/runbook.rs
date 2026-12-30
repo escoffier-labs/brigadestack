@@ -466,6 +466,11 @@ fn run_command_with_timeout(
     cmd.current_dir(cwd)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(err) => return (127, false, Vec::new(), err.to_string().into_bytes()),
@@ -511,6 +516,27 @@ fn run_command_with_timeout(
                 if let Some(dl) = deadline {
                     if Instant::now() >= dl {
                         timed_out = true;
+                        #[cfg(unix)]
+                        {
+                            let pgid = format!("-{}", child.id());
+                            let _ = Command::new("kill")
+                                .args(["-TERM", "--", &pgid])
+                                .stdout(Stdio::null())
+                                .stderr(Stdio::null())
+                                .status();
+                            let grace = Instant::now() + Duration::from_millis(100);
+                            while Instant::now() < grace {
+                                if matches!(child.try_wait(), Ok(Some(_))) {
+                                    break;
+                                }
+                                std::thread::sleep(Duration::from_millis(10));
+                            }
+                            let _ = Command::new("kill")
+                                .args(["-KILL", "--", &pgid])
+                                .stdout(Stdio::null())
+                                .stderr(Stdio::null())
+                                .status();
+                        }
                         let _ = child.kill();
                         let _ = child.wait();
                         break None;
@@ -1254,7 +1280,7 @@ fn execute_plan(
                         "verification".into(),
                         verification_contract::verification_outcome_payload(
                             "rejected",
-                            None,
+                            Some(2),
                             Some(&reason),
                             None,
                         ),
@@ -1292,7 +1318,7 @@ fn execute_plan(
 
                     let within_budget = verify_elapsed <= contract.budget.latency_seconds;
                     let (v_status, v_detail) = if v_timed_out {
-                        ("timed_out", Some("verifier timed out"))
+                        ("failed", Some("verifier timed out"))
                     } else if v_rc == 0 && within_budget {
                         verification_passed = true;
                         ("passed", None)
@@ -1379,9 +1405,9 @@ fn execute_plan(
                         log_digests.insert(rb_stderr_name, json!(sha256_hex(&rb_stderr)));
 
                         let (rb_status, rb_detail) = if rb_timed_out {
-                            ("timed_out", Some("rollback command timed out"))
+                            ("failed", Some("rollback timed out"))
                         } else if rb_rc == 0 {
-                            ("succeeded", None)
+                            ("completed", None)
                         } else {
                             (
                                 "failed",

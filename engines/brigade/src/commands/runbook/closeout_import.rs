@@ -182,12 +182,7 @@ fn check_no_symlink_components(target: &Path) -> Result<PathBuf, String> {
     Ok(cur)
 }
 
-fn read_inbox_items(inbox_path: &Path) -> Result<Vec<JsonValue>, String> {
-    if !inbox_path.exists() {
-        return Ok(Vec::new());
-    }
-    let raw = std::fs::read_to_string(inbox_path)
-        .map_err(|err| format!("failed to read {}: {err}", inbox_path.display()))?;
+fn parse_inbox_jsonl(raw: &str, label: &str) -> Result<Vec<JsonValue>, String> {
     let mut items = Vec::new();
     for line in raw.lines() {
         let trimmed = line.trim();
@@ -195,12 +190,22 @@ fn read_inbox_items(inbox_path: &Path) -> Result<Vec<JsonValue>, String> {
             continue;
         }
         let val: JsonValue = serde_json::from_str(trimmed)
-            .map_err(|err| format!("invalid JSONL in {}: {err}", inbox_path.display()))?;
+            .map_err(|err| format!("invalid JSONL in {label}: {err}"))?;
         if val.is_object() {
             items.push(val);
         }
     }
     Ok(items)
+}
+
+#[cfg(not(unix))]
+fn read_inbox_items(inbox_path: &Path) -> Result<Vec<JsonValue>, String> {
+    if !inbox_path.exists() {
+        return Ok(Vec::new());
+    }
+    let raw = std::fs::read_to_string(inbox_path)
+        .map_err(|err| format!("failed to read {}: {err}", inbox_path.display()))?;
+    parse_inbox_jsonl(&raw, &inbox_path.display().to_string())
 }
 
 fn build_persisted_item(record: &JsonValue, idx: usize) -> JsonValue {
@@ -277,34 +282,66 @@ pub fn append_import_records(
     }
 
     #[cfg(unix)]
-    let _locks = if !dry_run {
-        if let Some(parent) = inbox_path.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|err| format!("failed to create {}: {err}", parent.display()))?;
-        }
-        let dir = crate::hooks::unix_io::AnchoredDir::open_chain(
+    let (anchored_dir, _locks) = if !dry_run {
+        let dir = crate::hooks::unix_io::AnchoredDir::ensure_chain(
             target,
             &[".brigade", "work", "imports"],
+            None,
         )
-        .map_err(|err| format!("failed to open import inbox directory: {err}"))?
-        .ok_or_else(|| "import inbox directory disappeared before locking".to_string())?;
-        let run_lock = if std::env::var_os("BRIGADE_SCANNER_RUN_ID").is_none() {
+        .map_err(|err| format!("failed to prepare import inbox directory: {err}"))?;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let acquire = |name: &str| -> Result<std::fs::File, String> {
+            loop {
+                match dir.lock_exclusive(name) {
+                    Ok(file) => return Ok(file),
+                    Err(err) if err.contains("busy") && std::time::Instant::now() < deadline => {
+                        std::thread::sleep(std::time::Duration::from_millis(25));
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+        };
+        let inside_scanner_run =
+            std::env::var_os("BRIGADE_SCANNER_RUN_ID").is_some_and(|v| !v.is_empty());
+        let run_lock = if !inside_scanner_run {
             Some(
-                dir.lock_exclusive("inbox.jsonl.lock")
+                acquire("inbox.jsonl.lock")
                     .map_err(|err| format!("failed to lock import inbox: {err}"))?,
             )
         } else {
             None
         };
-        let writer_lock = dir
-            .lock_exclusive("inbox.jsonl.writer.lock")
+        let writer_lock = acquire("inbox.jsonl.writer.lock")
             .map_err(|err| format!("failed to lock import inbox writer: {err}"))?;
-        Some((dir, run_lock, writer_lock))
+        (Some(dir), Some((run_lock, writer_lock)))
     } else {
-        None
+        let dir = crate::hooks::unix_io::AnchoredDir::open_chain(
+            target,
+            &[".brigade", "work", "imports"],
+        )
+        .map_err(|err| format!("failed to open import inbox directory: {err}"))?;
+        (dir, None)
     };
 
+    #[cfg(unix)]
+    let mut existing_items = match anchored_dir.as_ref() {
+        Some(dir) => match dir.read_regular("inbox.jsonl", 64 * 1024 * 1024)? {
+            Some(bytes) => {
+                let raw = String::from_utf8(bytes).map_err(|err| {
+                    format!(
+                        "import inbox {} is not valid UTF-8: {err}",
+                        inbox_path.display()
+                    )
+                })?;
+                parse_inbox_jsonl(&raw, &inbox_path.display().to_string())?
+            }
+            None => Vec::new(),
+        },
+        None => Vec::new(),
+    };
+    #[cfg(not(unix))]
     let mut existing_items = read_inbox_items(&inbox_path)?;
+
     let mut existing_keys: HashSet<(String, String, String)> = HashSet::new();
     let mut existing_by_source: HashMap<(String, String, String), String> = HashMap::new();
 
@@ -354,23 +391,45 @@ pub fn append_import_records(
     }
 
     if !dry_run && !imported.is_empty() {
-        if let Some(parent) = inbox_path.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|err| format!("failed to create {}: {err}", parent.display()))?;
-        }
         existing_items.extend(imported.iter().cloned());
         let mut rendered = String::new();
         for item in &existing_items {
             rendered.push_str(&pyjson::dumps(item, Style::Compact));
             rendered.push('\n');
         }
-        let tmp_path = inbox_path.with_extension(format!("jsonl.tmp.{}", std::process::id()));
-        std::fs::write(&tmp_path, rendered.as_bytes())
-            .map_err(|err| format!("failed to write {}: {err}", tmp_path.display()))?;
-        std::fs::rename(&tmp_path, &inbox_path).map_err(|err| {
-            let _ = std::fs::remove_file(&tmp_path);
-            format!("failed to replace {}: {err}", inbox_path.display())
-        })?;
+        #[cfg(unix)]
+        {
+            let dir = anchored_dir
+                .as_ref()
+                .ok_or_else(|| "import inbox directory missing during write".to_string())?;
+            dir.write_file_atomic("inbox.jsonl", rendered.as_bytes(), 0o600)?;
+        }
+        #[cfg(not(unix))]
+        {
+            use std::io::Write;
+            if let Some(parent) = inbox_path.parent() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|err| format!("failed to create {}: {err}", parent.display()))?;
+            }
+            let nonce = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let tmp_path =
+                inbox_path.with_extension(format!("jsonl.tmp.{}.{nonce}", std::process::id()));
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp_path)
+                .map_err(|err| format!("failed to create {}: {err}", tmp_path.display()))?;
+            file.write_all(rendered.as_bytes())
+                .map_err(|err| format!("failed to write {}: {err}", tmp_path.display()))?;
+            drop(file);
+            std::fs::rename(&tmp_path, &inbox_path).map_err(|err| {
+                let _ = std::fs::remove_file(&tmp_path);
+                format!("failed to replace {}: {err}", inbox_path.display())
+            })?;
+        }
     }
 
     Ok(CloseoutImportSummary {

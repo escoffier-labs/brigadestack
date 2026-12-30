@@ -217,6 +217,30 @@ pub fn extract_contract_payload(
         .and_then(JsonValue::as_object)
 }
 
+fn inferred_verifier_source(verifier: &Map<String, JsonValue>) -> Option<String> {
+    if let Some(src) = verifier.get("source") {
+        if !src.is_null() {
+            return non_empty_str(Some(src));
+        }
+    }
+    if verifier.get("command").is_some_and(|v| !v.is_null()) {
+        return Some("command".to_string());
+    }
+    if verifier.get("argv").is_some_and(|v| !v.is_null()) {
+        return Some("argv".to_string());
+    }
+    if verifier.get("manifest_id").is_some_and(|v| !v.is_null()) {
+        return Some("manifest_id".to_string());
+    }
+    if verifier
+        .get("manifest_checks")
+        .is_some_and(|v| !v.is_null())
+    {
+        return Some("manifest_checks".to_string());
+    }
+    None
+}
+
 pub fn validate_contract_payload(
     payload: &Map<String, JsonValue>,
     allow_manifest_checks: bool,
@@ -243,7 +267,7 @@ pub fn validate_contract_payload(
     match payload.get("verifier").and_then(JsonValue::as_object) {
         None => errors.push("verification_contract.verifier must be a JSON object".into()),
         Some(verifier) => {
-            let source = non_empty_str(verifier.get("source"));
+            let source = inferred_verifier_source(verifier);
             match source.as_deref() {
                 None => errors.push("verification_contract.verifier.source is required".into()),
                 Some(src) if !VERIFIER_SOURCES.contains(&src) => errors.push(format!(
@@ -255,9 +279,11 @@ pub fn validate_contract_payload(
                         .into(),
                 ),
                 Some("command") => {
-                    if non_empty_str(verifier.get("command")).is_none() {
+                    let has_str = non_empty_str(verifier.get("command")).is_some();
+                    let has_list = non_empty_str_list(verifier.get("command")).is_some();
+                    if !has_str && !has_list {
                         errors.push(
-                            "verification_contract.verifier.command must be a non-empty string"
+                            "verification_contract.verifier.command must be a non-empty string or list of strings"
                                 .into(),
                         );
                     }
@@ -317,7 +343,8 @@ pub fn validate_contract_payload(
                     ROLLBACK_POLICIES.join(", ")
                 )),
                 Some("command") => {
-                    let has_cmd = non_empty_str(rollback.get("command")).is_some();
+                    let has_cmd = non_empty_str(rollback.get("command")).is_some()
+                        || non_empty_str_list(rollback.get("command")).is_some();
                     let has_argv = non_empty_str_list(rollback.get("argv")).is_some();
                     if !has_cmd && !has_argv {
                         errors.push(
@@ -400,19 +427,39 @@ pub fn contract_from_payload(
     let rollback_obj = payload["rollback"].as_object().unwrap();
     let budget_obj = payload["budget"].as_object().unwrap();
 
+    let raw_source = inferred_verifier_source(verifier_obj).unwrap();
+    let (verifier_source, verifier_command, verifier_argv) =
+        if let Some(cmd_list) = non_empty_str_list(verifier_obj.get("command")) {
+            ("argv".to_string(), None, Some(cmd_list))
+        } else {
+            (
+                raw_source,
+                non_empty_str(verifier_obj.get("command")),
+                non_empty_str_list(verifier_obj.get("argv")),
+            )
+        };
     let verifier = VerificationVerifier {
-        source: non_empty_str(verifier_obj.get("source")).unwrap(),
-        command: non_empty_str(verifier_obj.get("command")),
-        argv: non_empty_str_list(verifier_obj.get("argv")),
+        source: verifier_source,
+        command: verifier_command,
+        argv: verifier_argv,
         manifest_id: non_empty_str(verifier_obj.get("manifest_id")),
         manifest_checks: non_empty_str_list(verifier_obj.get("manifest_checks")),
         timeout_seconds: positive_f64(verifier_obj.get("timeout_seconds")),
         cwd: non_empty_str(verifier_obj.get("cwd")),
     };
+    let (rollback_command, rollback_argv) =
+        if let Some(cmd_list) = non_empty_str_list(rollback_obj.get("command")) {
+            (None, Some(cmd_list))
+        } else {
+            (
+                non_empty_str(rollback_obj.get("command")),
+                non_empty_str_list(rollback_obj.get("argv")),
+            )
+        };
     let rollback = VerificationRollback {
         policy: non_empty_str(rollback_obj.get("policy")).unwrap(),
-        command: non_empty_str(rollback_obj.get("command")),
-        argv: non_empty_str_list(rollback_obj.get("argv")),
+        command: rollback_command,
+        argv: rollback_argv,
         timeout_seconds: positive_f64(rollback_obj.get("timeout_seconds")),
         cwd: non_empty_str(rollback_obj.get("cwd")),
         notes: rollback_obj
@@ -488,12 +535,18 @@ pub fn contract_plan_view(
         reasons = errors.clone();
     }
 
+    let blockers = if consequential {
+        errors.clone()
+    } else {
+        Vec::new()
+    };
+
     json!({
         "present": true,
         "complete": false,
         "consequential": consequential,
         "incompleteness_reasons": reasons,
-        "blockers": errors,
+        "blockers": blockers,
         "declared": JsonValue::Object(map.clone()),
         "errors": errors,
     })
@@ -598,6 +651,7 @@ pub fn verification_outcome_payload(
 ) -> JsonValue {
     let mut obj = Map::new();
     obj.insert("status".into(), json!(status));
+    obj.insert("independent_of_model_completion".into(), json!(true));
     if let Some(rc) = exit_code {
         obj.insert("exit_code".into(), json!(rc));
     }

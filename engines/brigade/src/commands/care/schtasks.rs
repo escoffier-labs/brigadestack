@@ -7,8 +7,10 @@
 //! - `uninstall`: prints `schtasks /Delete` commands (never mutates scheduler), returns exit 3
 
 use std::collections::BTreeMap;
+use std::io::Read;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use serde_json::{Value as JsonValue, json};
 
@@ -22,6 +24,8 @@ use super::{
 };
 
 const SCHTASKS_S4U_FLAGS: &str = r#"/RU "%USERNAME%" /IT"#;
+const SCHTASKS_TR_MAX_LEN: usize = 261;
+const SCHTASKS_QUERY_TIMEOUT: Duration = Duration::from_secs(15);
 
 pub fn task_name(entry_id: &str) -> String {
     format!("BrigadeCare-{entry_id}")
@@ -68,6 +72,19 @@ fn create_command(
     let flags = schtasks_schedule_flags(schedule)?;
     let argv = entry_argv(target, entry, reflect_auto_apply, scope);
     let tr = windows_cmdline(&argv);
+    if tr.contains('%') {
+        return Err(format!(
+            "schtasks /TR action for {} contains '%' which cmd.exe expands; use a target path without '%'",
+            entry.entry_id
+        ));
+    }
+    if tr.len() > SCHTASKS_TR_MAX_LEN {
+        return Err(format!(
+            "schtasks /TR action for {} exceeds the {SCHTASKS_TR_MAX_LEN}-character Windows limit ({} chars)",
+            entry.entry_id,
+            tr.len()
+        ));
+    }
     let tr_arg = quote_windows_arg(&tr);
     let tn = task_name(entry.entry_id);
     let cmd =
@@ -95,11 +112,13 @@ pub fn parse_schtasks_list(text: &str) -> BTreeMap<String, String> {
 }
 
 fn query_schtasks(tn: &str) -> JsonValue {
-    let output = match Command::new("schtasks")
+    let mut child = match Command::new("schtasks")
         .args(["/Query", "/TN", tn, "/FO", "LIST", "/V"])
-        .output()
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
     {
-        Ok(o) => o,
+        Ok(c) => c,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             return json!({
                 "task_name": tn,
@@ -121,7 +140,58 @@ fn query_schtasks(tn: &str) -> JsonValue {
             });
         }
     };
-    if !output.status.success() {
+    let stdout_handle = child.stdout.take().map(|mut pipe| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = pipe.read_to_end(&mut buf);
+            buf
+        })
+    });
+    let stderr_handle = child.stderr.take().map(|mut pipe| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = pipe.read_to_end(&mut buf);
+            buf
+        })
+    });
+    let deadline = Instant::now() + SCHTASKS_QUERY_TIMEOUT;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break Some(st),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return json!({
+                        "task_name": tn,
+                        "exists": false,
+                        "status": "unreadable",
+                        "last_run": JsonValue::Null,
+                        "next_run": JsonValue::Null,
+                        "error": "schtasks /Query timed out",
+                    });
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return json!({
+                    "task_name": tn,
+                    "exists": false,
+                    "status": "unreadable",
+                    "last_run": JsonValue::Null,
+                    "next_run": JsonValue::Null,
+                    "error": format!("schtasks /Query failed: {err}"),
+                });
+            }
+        }
+    };
+    let stdout_bytes = stdout_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    let _ = stderr_handle.and_then(|h| h.join().ok());
+    if !status.is_some_and(|s| s.success()) {
         return json!({
             "task_name": tn,
             "exists": false,
@@ -131,7 +201,7 @@ fn query_schtasks(tn: &str) -> JsonValue {
             "error": JsonValue::Null,
         });
     }
-    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stdout = String::from_utf8_lossy(&stdout_bytes);
     let parsed = parse_schtasks_list(&stdout);
     let last_run = parsed
         .get("Last Run Time")
