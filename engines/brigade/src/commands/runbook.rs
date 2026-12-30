@@ -1142,6 +1142,11 @@ fn execute_plan(
         ));
     }
 
+    if let Some(ref contract) = active_contract {
+        if let Err(err) = verification_contract::resolve_verifier_command(contract) {
+            return CommandOutcome::err(2, format!("error: {err}"));
+        }
+    }
     let signing_key = match load_key(target) {
         Ok(k) => k,
         Err(err) => return CommandOutcome::err(2, format!("error: {err}")),
