@@ -23,7 +23,7 @@ use brigade_fleet_client::claims::{
 use brigade_fleet_client::home::{SettingsRequest, load_fleet_settings};
 use brigade_fleet_client::node::{node_id_is_claimable, resolve_node_id};
 use brigade_fleet_client::reads::events_batch_is_poison;
-use brigade_fleet_client::transport::{HubRequest, Transport, join, query, quote};
+use brigade_fleet_client::transport::{HubRequest, Transport, join, query};
 use brigade_fleet_client::{Env, FleetClient, FleetError, JsonObject};
 use clap::{Args, Subcommand};
 use serde_json::{Map, Value, json};
@@ -2298,6 +2298,13 @@ fn run_dashboard_sessions(args: &FleetSessionsArgs) -> CommandOutcome {
         else {
             return CommandOutcome::err(1, "error: dashboard session entry missing scope");
         };
+        let Some(created_at) = obj
+            .get("created_at")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        else {
+            return CommandOutcome::err(1, "error: dashboard session entry missing created_at");
+        };
         let Some(expires_at) = obj
             .get("expires_at")
             .and_then(Value::as_str)
@@ -2327,6 +2334,10 @@ fn run_dashboard_sessions(args: &FleetSessionsArgs) -> CommandOutcome {
         );
         s_map.insert("label".to_string(), label);
         s_map.insert("scope".to_string(), Value::String(scope.to_string()));
+        s_map.insert(
+            "created_at".to_string(),
+            Value::String(created_at.to_string()),
+        );
         s_map.insert(
             "expires_at".to_string(),
             Value::String(expires_at.to_string()),

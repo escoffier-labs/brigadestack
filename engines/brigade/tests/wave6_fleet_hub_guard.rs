@@ -287,7 +287,7 @@ fn fleet_dashboard_sessions_enroll_nodes_and_preference_end_to_end() {
     let hub_url = format!("http://{addr}");
 
     let handle = thread::spawn(move || {
-        for _ in 0..7 {
+        for _ in 0..8 {
             let (mut stream, _) = listener.accept().unwrap();
             let (method, target, body) = read_http_request(&mut stream);
             match (method.as_str(), target.as_str()) {
@@ -295,7 +295,7 @@ fn fleet_dashboard_sessions_enroll_nodes_and_preference_end_to_end() {
                     write_http_json(
                         &mut stream,
                         "200 OK",
-                        r#"{"sessions":[{"session_id":"sess_12345678","label":"laptop","scope":"read","expires_at":"2027-01-01T00:00:00Z","revoked_at":null}],"next_after":"sess_12345678"}"#,
+                        r#"{"sessions":[{"session_id":"sess_12345678","label":"laptop","scope":"read-only","created_at":"2026-12-29T00:00:00Z","expires_at":"2027-01-01T00:00:00Z","revoked_at":null}],"next_after":"sess_12345678"}"#,
                     );
                 }
                 ("POST", "/dashboard/sessions") => {
@@ -385,13 +385,20 @@ fn fleet_dashboard_sessions_enroll_nodes_and_preference_end_to_end() {
     );
     assert_eq!(https_dash.status.code(), Some(i32::from(EXIT_NOT_PORTED)));
 
-    // 1. fleet sessions --dashboard (text with pagination hint)
+    // 1. fleet sessions --dashboard (text with pagination hint) and --json (with created_at)
     let dash = brigade_with_env(&["fleet", "sessions", "--dashboard"], &env);
     assert!(dash.status.success(), "stderr={}", stderr(&dash));
     assert!(stdout(&dash).contains("sess_12345678"));
     assert!(
         stdout(&dash)
             .contains("next page: brigade fleet sessions --dashboard --after sess_12345678")
+    );
+    let dash_json = brigade_with_env(&["fleet", "sessions", "--dashboard", "--json"], &env);
+    assert!(dash_json.status.success(), "stderr={}", stderr(&dash_json));
+    let parsed_dash: Value = serde_json::from_str(&stdout(&dash_json)).unwrap();
+    assert_eq!(
+        parsed_dash["sessions"][0]["created_at"],
+        "2026-12-29T00:00:00Z"
     );
 
     // 2. fleet sessions --dashboard --revoke
