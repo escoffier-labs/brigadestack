@@ -178,6 +178,18 @@ pub(crate) fn receipt_is_scorecard_eligible(
             else {
                 return false;
             };
+            if non_empty_str(producer, "work_session_id").is_none()
+                || non_empty_str(producer, "owned_delta_sha256").is_none()
+            {
+                return false;
+            }
+            if producer
+                .get("subject_clean_at_start")
+                .and_then(serde_json::Value::as_bool)
+                != Some(true)
+            {
+                return false;
+            }
             if binding
                 .get("patch_source")
                 .and_then(serde_json::Value::as_str)
@@ -248,6 +260,29 @@ pub(crate) fn receipt_is_scorecard_eligible(
         || non_empty_str(verifier_identity, "session_id").is_none()
     {
         return false;
+    }
+
+    // Reject unclassified failures and infrastructure failures (e.g. timeouts).
+    let receipt_status = obj.get("status").and_then(serde_json::Value::as_str);
+    if !matches!(receipt_status, None | Some("completed") | Some("running"))
+        && obj.get("failure_class").and_then(serde_json::Value::as_str) != Some("verification")
+    {
+        return false;
+    }
+    for cmd in commands {
+        let Some(cmd_obj) = cmd.as_object() else {
+            return false;
+        };
+        let cmd_ok = cmd_obj.get("status").and_then(serde_json::Value::as_str) == Some("completed")
+            && cmd_obj.get("exit_code").and_then(serde_json::Value::as_i64) == Some(0);
+        if !cmd_ok
+            && cmd_obj
+                .get("failure_class")
+                .and_then(serde_json::Value::as_str)
+                != Some("verification")
+        {
+            return false;
+        }
     }
 
     // Receipt digest presence.
