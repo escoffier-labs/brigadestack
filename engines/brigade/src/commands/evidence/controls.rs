@@ -1462,64 +1462,84 @@ fn verify_lifecycle_journal_chain(
     let mut records = Vec::new();
     let mut expected_seq: u64 = 1;
     let mut expected_prev: Option<String> = None;
-    for raw_line in text.split('\n') {
-        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
-        if line.is_empty() {
-            continue;
-        }
-        if records.len() >= MAX_JSONL_RECORDS {
-            return Err("read_limit_exceeded");
-        }
-        let Value::Object(obj) =
-            serde_json::from_str::<Value>(line).map_err(|_| "journal_chain_error")?
-        else {
-            return Err("journal_chain_error");
-        };
-        let seq = obj
-            .get("sequence")
-            .and_then(Value::as_u64)
-            .ok_or("journal_chain_error")?;
-        if seq != expected_seq {
-            return Err("journal_chain_error");
-        }
-        let prev = obj.get("previous_digest").ok_or("journal_chain_error")?;
-        if seq == 1 {
-            if !prev.is_null() {
+    let trimmed_text = text.strip_suffix('\n').unwrap_or(text);
+    if !trimmed_text.is_empty() {
+        for raw_line in trimmed_text.split('\n') {
+            if raw_line.is_empty() || raw_line.ends_with('\r') {
                 return Err("journal_chain_error");
             }
-        } else {
-            let prev_str = prev.as_str().ok_or("journal_chain_error")?;
-            if expected_prev.as_deref() != Some(prev_str) {
+            if records.len() >= MAX_JSONL_RECORDS {
+                return Err("read_limit_exceeded");
+            }
+            let Value::Object(obj) =
+                serde_json::from_str::<Value>(raw_line).map_err(|_| "journal_chain_error")?
+            else {
+                return Err("journal_chain_error");
+            };
+            if encode_python_json(&Value::Object(obj.clone())) != raw_line {
                 return Err("journal_chain_error");
             }
+            if obj.get("schema_version").and_then(Value::as_u64) != Some(1) {
+                return Err("journal_chain_error");
+            }
+            let event_type = obj
+                .get("event_type")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .ok_or("journal_chain_error")?;
+            let _ = event_type;
+            let recorded_at = obj
+                .get("recorded_at")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .ok_or("journal_chain_error")?;
+            let _ = recorded_at;
+            let seq = obj
+                .get("sequence")
+                .and_then(Value::as_u64)
+                .ok_or("journal_chain_error")?;
+            if seq != expected_seq {
+                return Err("journal_chain_error");
+            }
+            let prev = obj.get("previous_digest").ok_or("journal_chain_error")?;
+            if seq == 1 {
+                if !prev.is_null() {
+                    return Err("journal_chain_error");
+                }
+            } else {
+                let prev_str = prev.as_str().ok_or("journal_chain_error")?;
+                if expected_prev.as_deref() != Some(prev_str) {
+                    return Err("journal_chain_error");
+                }
+            }
+            let event_digest = obj
+                .get("event_digest")
+                .and_then(Value::as_str)
+                .filter(|s| is_hex64(s))
+                .ok_or("journal_chain_error")?;
+            let mut base = obj.clone();
+            base.remove("event_digest");
+            base.remove("event_id");
+            let recomputed = sha256_hex(encode_python_json(&Value::Object(base)).as_bytes());
+            if event_digest != recomputed {
+                return Err("journal_chain_error");
+            }
+            let ev_run_id = obj
+                .get("run_id")
+                .and_then(Value::as_str)
+                .ok_or("journal_chain_error")?;
+            let expected_id = format!("{ev_run_id}-{seq:06}-{}", &recomputed[..12]);
+            let event_id = obj
+                .get("event_id")
+                .and_then(Value::as_str)
+                .ok_or("journal_chain_error")?;
+            if event_id != expected_id {
+                return Err("journal_chain_error");
+            }
+            expected_seq += 1;
+            expected_prev = Some(recomputed);
+            records.push(obj);
         }
-        let event_digest = obj
-            .get("event_digest")
-            .and_then(Value::as_str)
-            .filter(|s| is_hex64(s))
-            .ok_or("journal_chain_error")?;
-        let mut base = obj.clone();
-        base.remove("event_digest");
-        base.remove("event_id");
-        let recomputed = sha256_hex(encode_python_json(&Value::Object(base)).as_bytes());
-        if event_digest != recomputed {
-            return Err("journal_chain_error");
-        }
-        let ev_run_id = obj
-            .get("run_id")
-            .and_then(Value::as_str)
-            .ok_or("journal_chain_error")?;
-        let expected_id = format!("{ev_run_id}-{seq:06}-{}", &recomputed[..12]);
-        let event_id = obj
-            .get("event_id")
-            .and_then(Value::as_str)
-            .ok_or("journal_chain_error")?;
-        if event_id != expected_id {
-            return Err("journal_chain_error");
-        }
-        expected_seq += 1;
-        expected_prev = Some(recomputed);
-        records.push(obj);
     }
     if has_partial_tail {
         return Ok((records, Some("journal_partial_tail")));
@@ -1575,11 +1595,13 @@ fn eval_ec06_run_journal(target: &Path, run_id: Option<&str>) -> ClaimReadiness 
                 let mut obs = ArtifactObservation::new(
                     relpath(target, &journal),
                     "claim_validated",
-                    "rejected",
+                    "incomplete",
                 );
                 obs.reasons.insert(partial_reason);
                 obs.dimensions
-                    .insert("integrity", DimState::new("failed", Some(partial_reason)));
+                    .insert("integrity", DimState::new("passed", None));
+                obs.dimensions
+                    .insert("population", DimState::new("unknown", Some(partial_reason)));
                 let wrong_run = records.iter().any(|r| {
                     r.get("run_id")
                         .and_then(Value::as_str)
@@ -1591,6 +1613,12 @@ fn eval_ec06_run_journal(target: &Path, run_id: Option<&str>) -> ClaimReadiness 
                         DimState::new("failed", Some("run_binding_mismatch")),
                     );
                     obs.reasons.insert("run_binding_mismatch");
+                } else if !records.is_empty() {
+                    obs.dimensions
+                        .insert("subject", DimState::new("passed", None));
+                } else {
+                    obs.dimensions
+                        .insert("subject", DimState::new("unknown", None));
                 }
                 apply_run_binding(&mut obs, run_id, Some(&dir_name), "directory");
                 observations.push(obs);
