@@ -465,7 +465,7 @@ fn parse_iso_utc_epoch_secs(ts: &str) -> Option<i64> {
     Some(days * 86400 + hour * 3600 + min * 60 + sec)
 }
 
-fn load_registry(target: &Path) -> Result<JsonValue, String> {
+pub(super) fn load_registry(target: &Path) -> Result<JsonValue, String> {
     let path = registry_path(target);
     if !path.is_file() {
         return Ok(json!({
@@ -612,6 +612,13 @@ pub(super) fn build_status_payload(target: &Path) -> Result<JsonValue, String> {
     }))
 }
 
+pub(super) fn preflight_registry(target: &Path) -> bool {
+    let Ok(_lock) = acquire_registry_lock(target) else {
+        return false;
+    };
+    load_registry(target).is_ok()
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn register_launched_entry(
     target: &Path,
@@ -622,6 +629,7 @@ pub(super) fn register_launched_entry(
     repo: Option<&str>,
     session_url: Option<&str>,
     provider_run_id: Option<&str>,
+    lease_holder: Option<&str>,
 ) -> Result<String, String> {
     let _lock = acquire_registry_lock(target)?;
     let mut reg = load_registry(target)?;
@@ -647,6 +655,9 @@ pub(super) fn register_launched_entry(
     }
     if let Some(rid) = provider_run_id {
         entry["provider_run_id"] = json!(rid);
+    }
+    if let Some(holder) = lease_holder {
+        entry["lease_holder"] = json!(holder);
     }
     if provider == "devin-cloud" {
         entry["session_id"] = json!(task_id);

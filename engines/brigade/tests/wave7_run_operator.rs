@@ -25,6 +25,9 @@ fn run_brigade(home: &Path, args: &[&str], envs: &[(&str, &str)]) -> Output {
         .env_remove("DEVIN_ORG_ID")
         .env_remove("DEVIN_API_BASE")
         .env_remove("BRIGADE_FLEET_HUB_URL")
+        .env_remove("BRIGADE_FLEET_TOKEN")
+        .env_remove("BRIGADE_FLEET_NODE_TOKEN")
+        .env_remove("BRIGADE_HOME")
         .env_remove("BRIGADE_ATTESTATION_KEY_FILE");
     for (k, v) in envs {
         cmd.env(k, v);
@@ -68,6 +71,76 @@ fn init_workspace(home: &Path, target: &Path) {
         "init failed: {}",
         stderr_str(&out)
     );
+}
+
+fn spawn_scripted_http(
+    max_requests: usize,
+    handler: impl Fn(&str, &str, &str) -> (&'static str, String) + Send + 'static,
+) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind scripted stub");
+    let addr = listener.local_addr().unwrap();
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen_bg = seen.clone();
+    thread::spawn(move || {
+        for _ in 0..max_requests {
+            let Ok((mut stream, _)) = listener.accept() else {
+                break;
+            };
+            let mut raw = Vec::new();
+            let mut buf = [0u8; 4096];
+            let header_end = loop {
+                match stream.read(&mut buf) {
+                    Ok(0) | Err(_) => break None,
+                    Ok(n) => {
+                        raw.extend_from_slice(&buf[..n]);
+                        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break Some(pos + 4);
+                        }
+                    }
+                }
+            };
+            let Some(head_end) = header_end else {
+                continue;
+            };
+            let head_str = String::from_utf8_lossy(&raw[..head_end]).to_string();
+            let content_len: usize = head_str
+                .lines()
+                .find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    if k.eq_ignore_ascii_case("content-length") {
+                        v.trim().parse().ok()
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or(0);
+            while raw.len() < head_end + content_len {
+                match stream.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => raw.extend_from_slice(&buf[..n]),
+                }
+            }
+            let first_line = head_str.lines().next().unwrap_or("");
+            let mut parts = first_line.split_whitespace();
+            let method = parts.next().unwrap_or("");
+            let path = parts.next().unwrap_or("");
+            let body =
+                String::from_utf8_lossy(&raw[head_end..raw.len().min(head_end + content_len)])
+                    .to_string();
+            seen_bg
+                .lock()
+                .unwrap()
+                .push(format!("{method} {path} {body}"));
+            let (status_line, resp_body) = handler(method, path, &body);
+            let resp = format!(
+                "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                resp_body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.flush();
+        }
+    });
+    (format!("http://{addr}"), seen)
 }
 
 fn spawn_one_shot_http(status_line: &'static str, body: &'static str) -> String {
@@ -654,7 +727,8 @@ fn run_cloud_sync_doctor_canary_launch_and_grokbot_contracts() {
     assert_eq!(sync.status.code(), Some(0), "stderr={}", stderr_str(&sync));
     let sync_doc = parse_json(&sync);
     assert_eq!(sync_doc["schema"], json!("brigade.run.cloud.sync.v1"));
-    assert_eq!(sync_doc["action"], json!("reconcile"));
+    assert_eq!(sync_doc["action"], json!("observe-only"));
+    assert_eq!(sync_doc["hub_reconciled"], json!(false));
 
     // Claude doctor passes offline (exit 0), canary fails (exit 1).
     let claude_doc = run_brigade(
@@ -792,7 +866,7 @@ fn run_cloud_sync_doctor_canary_launch_and_grokbot_contracts() {
         json!("conductor-routed-launch")
     );
 
-    // Devin launch against local HTTP stub registers entry and never leaks prompt or key.
+    // Devin launch without hub fails closed (no-hub) and never touches provider.
     let prompt_file = target.path().join("private-prompt.txt");
     let prompt_secret = "PRIVATE_PROMPT_SENTINEL_998877";
     fs::write(&prompt_file, format!("Fix the bug with {prompt_secret}\n")).unwrap();
@@ -801,6 +875,161 @@ fn run_cloud_sync_doctor_canary_launch_and_grokbot_contracts() {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&prompt_file, fs::Permissions::from_mode(0o600)).unwrap();
     }
+    let (untouched_provider_url, untouched_seen) = spawn_scripted_http(1, |_, _, _| {
+        ("200 OK", r#"{"session_id":"should-not-hit"}"#.into())
+    });
+    let no_hub_launch = run_brigade(
+        home.path(),
+        &[
+            "run",
+            "cloud",
+            "launch",
+            "--target",
+            t,
+            "--provider",
+            "devin-cloud",
+            "--repo",
+            "owner/repo",
+            "--label",
+            "wave7-no-hub",
+            "--prompt-file",
+            prompt_file.to_str().unwrap(),
+            "--json",
+        ],
+        &[
+            ("DEVIN_API_KEY", secret_marker),
+            ("DEVIN_ORG_ID", "org-test-123"),
+            ("DEVIN_API_BASE", &untouched_provider_url),
+        ],
+    );
+    assert_eq!(no_hub_launch.status.code(), Some(1));
+    assert_eq!(parse_json(&no_hub_launch)["reason"], json!("no-hub"));
+    assert!(
+        untouched_seen.lock().unwrap().is_empty(),
+        "provider must not be contacted when hub admission is unavailable"
+    );
+
+    // Seed per-user node identity so fleet hub admission can claim leases.
+    fs::create_dir_all(home.path().join(".brigade")).unwrap();
+    fs::write(
+        home.path().join(".brigade/node.toml"),
+        "node_id = \"3f2b8c1e-9a4d-4e7f-8b21-6c5d4e3f2a1b\"\nhostname = \"test-node\"\nroles = [\"conductor\"]\nplatform = \"linux\"\n",
+    )
+    .unwrap();
+
+    // Hub refusal (409) blocks provider launch completely.
+    let (refuse_hub_url, _) = spawn_scripted_http(1, |_, _, _| {
+        (
+            "409 Conflict",
+            r#"{"admitted":false,"reason":"limit-reached"}"#.into(),
+        )
+    });
+    let refused_launch = run_brigade(
+        home.path(),
+        &[
+            "run",
+            "cloud",
+            "launch",
+            "--target",
+            t,
+            "--provider",
+            "devin-cloud",
+            "--repo",
+            "owner/repo",
+            "--label",
+            "wave7-refused",
+            "--prompt-file",
+            prompt_file.to_str().unwrap(),
+            "--json",
+        ],
+        &[
+            ("DEVIN_API_KEY", secret_marker),
+            ("DEVIN_ORG_ID", "org-test-123"),
+            ("DEVIN_API_BASE", &untouched_provider_url),
+            ("BRIGADE_FLEET_HUB_URL", &refuse_hub_url),
+            ("BRIGADE_FLEET_TOKEN", "fleet-test-tok"),
+        ],
+    );
+    assert_eq!(refused_launch.status.code(), Some(1));
+    assert_eq!(parse_json(&refused_launch)["reason"], json!("refused"));
+    assert!(
+        untouched_seen.lock().unwrap().is_empty(),
+        "provider must not be contacted when hub refuses admission"
+    );
+
+    // Hub admits -> provider HTTP 500 -> launch releases lease with state=submit-failed.
+    let (fail_hub_url, fail_hub_seen) = spawn_scripted_http(2, |_, _, body| {
+        let v: Value = serde_json::from_str(body).unwrap_or(Value::Null);
+        let lid = v["lease_id"].as_str().unwrap_or("l-fail");
+        match v["action"].as_str() {
+            Some("admit") => (
+                "200 OK",
+                json!({"admitted": true, "lease": {"lease_id": lid, "state": "admitted"}})
+                    .to_string(),
+            ),
+            Some("release") => (
+                "200 OK",
+                json!({"released": true, "lease": {"lease_id": lid, "state": v["state"]}})
+                    .to_string(),
+            ),
+            _ => ("400 Bad Request", r#"{"error":"unexpected"}"#.into()),
+        }
+    });
+    let err_provider_url = spawn_one_shot_http("500 Internal Server Error", r#"{"error":"boom"}"#);
+    let submit_failed = run_brigade(
+        home.path(),
+        &[
+            "run",
+            "cloud",
+            "launch",
+            "--target",
+            t,
+            "--provider",
+            "devin-cloud",
+            "--repo",
+            "owner/repo",
+            "--label",
+            "wave7-submit-fail",
+            "--prompt-file",
+            prompt_file.to_str().unwrap(),
+            "--json",
+        ],
+        &[
+            ("DEVIN_API_KEY", secret_marker),
+            ("DEVIN_ORG_ID", "org-test-123"),
+            ("DEVIN_API_BASE", &err_provider_url),
+            ("BRIGADE_FLEET_HUB_URL", &fail_hub_url),
+            ("BRIGADE_FLEET_TOKEN", "fleet-test-tok"),
+        ],
+    );
+    assert_eq!(submit_failed.status.code(), Some(1));
+    assert_eq!(parse_json(&submit_failed)["reason"], json!("submit-failed"));
+    let fail_reqs = fail_hub_seen.lock().unwrap().clone();
+    assert_eq!(
+        fail_reqs.len(),
+        2,
+        "expected admit + release: {fail_reqs:?}"
+    );
+    assert!(fail_reqs[1].contains("\"action\":\"release\""));
+    assert!(fail_reqs[1].contains("\"state\":\"submit-failed\""));
+
+    // Devin launch with mock hub: admit -> provider 200 -> bind -> register with lease_holder; never leaks prompt or key.
+    let (ok_hub_url, ok_hub_seen) = spawn_scripted_http(2, |_, _, body| {
+        let v: Value = serde_json::from_str(body).unwrap_or(Value::Null);
+        let lid = v["lease_id"].as_str().unwrap_or("l-ok");
+        match v["action"].as_str() {
+            Some("admit") => (
+                "200 OK",
+                json!({"admitted": true, "lease": {"lease_id": lid, "state": "admitted"}})
+                    .to_string(),
+            ),
+            Some("bind") => (
+                "200 OK",
+                json!({"bound": true, "lease": {"lease_id": lid, "state": "bound"}}).to_string(),
+            ),
+            _ => ("400 Bad Request", r#"{"error":"unexpected"}"#.into()),
+        }
+    });
     let launch_url = spawn_one_shot_http(
         "200 OK",
         r#"{"session_id":"devin-abc123def456","url":"https://app.devin.ai/sessions/abc123def456"}"#,
@@ -827,6 +1056,8 @@ fn run_cloud_sync_doctor_canary_launch_and_grokbot_contracts() {
             ("DEVIN_API_KEY", secret_marker),
             ("DEVIN_ORG_ID", "org-test-123"),
             ("DEVIN_API_BASE", &launch_url),
+            ("BRIGADE_FLEET_HUB_URL", &ok_hub_url),
+            ("BRIGADE_FLEET_TOKEN", "fleet-test-tok"),
         ],
     );
     assert_eq!(
@@ -841,6 +1072,104 @@ fn run_cloud_sync_doctor_canary_launch_and_grokbot_contracts() {
     assert_eq!(launch_doc["task_id"], json!("devin-abc123def456"));
     assert!(!stdout_str(&launched).contains(prompt_secret));
     assert!(!stdout_str(&launched).contains(secret_marker));
+    let ok_reqs = ok_hub_seen.lock().unwrap().clone();
+    assert_eq!(ok_reqs.len(), 2, "expected admit + bind: {ok_reqs:?}");
+    assert!(ok_reqs[0].contains("\"action\":\"admit\""));
+    assert!(ok_reqs[1].contains("\"action\":\"bind\""));
+
+    // Sync without hub clearly reports observe-only fallback (not reconcile).
+    let sync_no_hub = run_brigade(
+        home.path(),
+        &["run", "cloud", "sync", "--target", t, "--json"],
+        &[],
+    );
+    assert_eq!(sync_no_hub.status.code(), Some(0));
+    let sync_no_hub_doc = parse_json(&sync_no_hub);
+    assert_eq!(sync_no_hub_doc["action"], json!("observe-only"));
+    assert_eq!(sync_no_hub_doc["hub_reconciled"], json!(false));
+
+    // Sync with mock Devin provider (active + completed) and mock hub renews active lease and releases terminal lease.
+    let reg_path = target.path().join(".brigade/cloud/registry.json");
+    let mut reg_doc: Value = serde_json::from_str(&fs::read_to_string(&reg_path).unwrap()).unwrap();
+    reg_doc["entries"].as_array_mut().unwrap().push(json!({
+        "id": "devin-done-entry",
+        "provider": "devin-cloud",
+        "task_id": "devin-done999",
+        "label": "wave7-done",
+        "source": "launch",
+        "registered_at": "2026-12-30T10:00:00Z",
+        "updated_at": "2026-12-30T10:00:00Z",
+        "prompt_hash": "deadbeef",
+        "status": "pending",
+        "lease_holder": "holder-done-999",
+        "artifact_kind": "diff"
+    }));
+    fs::write(&reg_path, serde_json::to_string_pretty(&reg_doc).unwrap()).unwrap();
+
+    let (sync_provider_url, _) = spawn_scripted_http(1, |_, _, _| {
+        (
+            "200 OK",
+            json!({
+                "items": [
+                    {"session_id": "devin-abc123def456", "status": "running"},
+                    {"session_id": "devin-done999", "status": "completed"}
+                ]
+            })
+            .to_string(),
+        )
+    });
+    let (sync_hub_url, sync_hub_seen) = spawn_scripted_http(3, |method, path, body| {
+        if method == "GET" && path == "/cloud" {
+            return (
+                "200 OK",
+                json!({
+                    "leases": [
+                        {"lease_id": "lease-active", "provider": "devin-cloud", "provider_task_id": "devin-abc123def456", "state": "bound"},
+                        {"lease_id": "lease-done", "provider": "devin-cloud", "provider_task_id": "devin-done999", "state": "bound"}
+                    ],
+                    "policy": {"global_limit": 4}
+                })
+                .to_string(),
+            );
+        }
+        let v: Value = serde_json::from_str(body).unwrap_or(Value::Null);
+        let lid = v["lease_id"].as_str().unwrap_or("");
+        match v["action"].as_str() {
+            Some("renew") => (
+                "200 OK",
+                json!({"renewed": true, "lease": {"lease_id": lid, "state": "bound"}}).to_string(),
+            ),
+            Some("release") => (
+                "200 OK",
+                json!({"released": true, "lease": {"lease_id": lid, "state": v["state"]}})
+                    .to_string(),
+            ),
+            _ => ("400 Bad Request", r#"{"error":"unexpected"}"#.into()),
+        }
+    });
+    let sync_reconciled = run_brigade(
+        home.path(),
+        &["run", "cloud", "sync", "--target", t, "--json"],
+        &[
+            ("DEVIN_API_KEY", secret_marker),
+            ("DEVIN_ORG_ID", "org-test-123"),
+            ("DEVIN_API_BASE", &sync_provider_url),
+            ("BRIGADE_FLEET_HUB_URL", &sync_hub_url),
+            ("BRIGADE_FLEET_TOKEN", "fleet-test-tok"),
+        ],
+    );
+    assert_eq!(sync_reconciled.status.code(), Some(0));
+    let sync_rec_doc = parse_json(&sync_reconciled);
+    assert_eq!(sync_rec_doc["action"], json!("reconcile"));
+    assert_eq!(sync_rec_doc["hub_reconciled"], json!(true));
+    assert_eq!(sync_rec_doc["counts"]["renewed"], json!(1));
+    assert_eq!(sync_rec_doc["counts"]["released"], json!(1));
+    assert_eq!(
+        sync_rec_doc["renewed"][0]["lease_id"],
+        json!("lease-active")
+    );
+    assert_eq!(sync_rec_doc["released"][0]["lease_id"], json!("lease-done"));
+    assert_eq!(sync_hub_seen.lock().unwrap().len(), 3);
 
     // Grokbot retired subcommands return exit 2 with removal notice; pack list/show succeed.
     let retired = run_brigade(home.path(), &["run", "cloud", "grokbot", "status"], &[]);

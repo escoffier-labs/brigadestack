@@ -6,6 +6,9 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+use brigade_fleet_client::{
+    CLOUD_ADMIT_TTL_SECONDS, CLOUD_BOUND_TTL_SECONDS, CloudAdmitRequest, Env, FleetClient,
+};
 use brigade_verify_engine::sha256_hex;
 use serde_json::{Map, Value, json};
 
@@ -26,7 +29,8 @@ fn checked_target_dir(raw: &Path) -> Result<std::path::PathBuf, String> {
 
 use super::{
     CloudDiagnosticProvider, CloudLaunchArgs, CloudProvider, CloudProviderProbeArgs,
-    CloudSimpleArgs, build_status_payload, register_launched_entry,
+    CloudSimpleArgs, build_status_payload, load_registry, preflight_registry,
+    register_launched_entry,
 };
 
 const SYNC_SCHEMA: &str = "brigade.run.cloud.sync.v1";
@@ -284,6 +288,163 @@ fn format_sources_text(sources: &Value) -> Vec<String> {
     lines
 }
 
+fn is_terminal_state(state: Option<&str>) -> bool {
+    matches!(
+        state.map(str::to_ascii_lowercase).as_deref(),
+        Some(
+            "completed"
+                | "succeeded"
+                | "ready"
+                | "applied"
+                | "finished"
+                | "failed"
+                | "errored"
+                | "error"
+                | "cancelled"
+                | "canceled"
+                | "expired"
+                | "stopped"
+                | "terminated"
+                | "interrupted"
+                | "timed_out"
+                | "timeout"
+        )
+    )
+}
+
+fn classification_for_provider_state(state: &str) -> &'static str {
+    match state.to_ascii_lowercase().as_str() {
+        "ready" | "completed" | "succeeded" | "applied" | "finished" => "ready-to-land",
+        "landed" | "merged" => "landed",
+        "failed" | "errored" | "error" | "cancelled" | "canceled" | "expired" | "interrupted"
+        | "timed_out" | "timeout" | "stopped" | "terminated" => "needs-investigation",
+        _ => "pending",
+    }
+}
+
+fn build_fleet_runtime() -> Result<(tokio::runtime::Runtime, FleetClient), String> {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| format!("failed to build tokio runtime: {e}"))?;
+    let client = rt
+        .block_on(async { FleetClient::from_env(&Env::from_process()) })
+        .map_err(|e| format!("failed to load fleet config: {e}"))?;
+    Ok((rt, client))
+}
+
+fn lease_label(provider: &str, repo: &str, prompt_hash: &str) -> String {
+    let short_hash = &prompt_hash[..prompt_hash.len().min(12)];
+    let slug = normalize_repo_slug(repo).unwrap_or_else(|| "repo".to_string());
+    let raw = format!("{provider}:{slug}:{short_hash}");
+    raw.chars().take(LAUNCH_LABEL_MAX).collect()
+}
+
+fn observe_providers() -> (BTreeMap<String, String>, Map<String, Value>) {
+    let mut observed = BTreeMap::new();
+    let mut sources = Map::new();
+
+    if let Some(key) = cursor_api_key() {
+        let base = std::env::var("CURSOR_API_BASE")
+            .ok()
+            .map(|s| s.trim().trim_end_matches('/').to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "https://api.cursor.com".to_string());
+        let url = format!("{base}/v1/agents");
+        match curl_json_request("GET", &url, None, Some(&key), None) {
+            Ok((code, body)) if (200..300).contains(&code) => {
+                let parsed: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+                let items = parsed
+                    .get("items")
+                    .or_else(|| parsed.get("agents"))
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                for item in &items {
+                    if let (Some(id), Some(st)) = (
+                        item.get("id").and_then(Value::as_str),
+                        item.get("status")
+                            .or_else(|| item.get("state"))
+                            .and_then(Value::as_str),
+                    ) {
+                        observed.insert(id.to_string(), st.to_ascii_lowercase());
+                    }
+                }
+                sources.insert(
+                    "cursor-cloud".into(),
+                    json!({
+                        "wired": true,
+                        "authority": "provider",
+                        "detail": format!("{} agent(s)", items.len()),
+                    }),
+                );
+            }
+            Ok((401 | 403, _)) => {
+                sources.insert(
+                    "cursor-cloud".into(),
+                    json!({"wired": false, "authority": "provider", "reason": "auth-failure"}),
+                );
+            }
+            _ => {
+                sources.insert(
+                    "cursor-cloud".into(),
+                    json!({"wired": false, "authority": "provider", "reason": "transport-failure"}),
+                );
+            }
+        }
+    }
+
+    if let Ok(Some((key, org_id, base))) = devin_config() {
+        let url = format!("{base}/v3/organizations/{org_id}/sessions");
+        match curl_json_request("GET", &url, Some(&key), None, None) {
+            Ok((code, body)) if (200..300).contains(&code) => {
+                let parsed: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+                let items = parsed
+                    .get("items")
+                    .or_else(|| parsed.get("sessions"))
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                for item in &items {
+                    if let (Some(id), Some(st)) = (
+                        item.get("session_id")
+                            .or_else(|| item.get("id"))
+                            .and_then(Value::as_str),
+                        item.get("status_enum")
+                            .or_else(|| item.get("status"))
+                            .or_else(|| item.get("state"))
+                            .and_then(Value::as_str),
+                    ) {
+                        observed.insert(id.to_string(), st.to_ascii_lowercase());
+                    }
+                }
+                sources.insert(
+                    "devin-cloud".into(),
+                    json!({
+                        "wired": true,
+                        "authority": "provider",
+                        "detail": format!("{} session(s)", items.len()),
+                    }),
+                );
+            }
+            Ok((401 | 403, _)) => {
+                sources.insert(
+                    "devin-cloud".into(),
+                    json!({"wired": false, "authority": "provider", "reason": "auth-failure"}),
+                );
+            }
+            _ => {
+                sources.insert(
+                    "devin-cloud".into(),
+                    json!({"wired": false, "authority": "provider", "reason": "transport-failure"}),
+                );
+            }
+        }
+    }
+
+    (observed, sources)
+}
+
 pub(crate) fn run_cloud_sync(args: &CloudSimpleArgs) -> CommandOutcome {
     let target = match checked_target_dir(&args.target) {
         Ok(t) => t,
@@ -293,21 +454,49 @@ pub(crate) fn run_cloud_sync(args: &CloudSimpleArgs) -> CommandOutcome {
         Ok(s) => s,
         Err(msg) => return CommandOutcome::err(2, format!("error: {msg}")),
     };
-    let entries = status
+    let (provider_states, observed_sources) = observe_providers();
+
+    let mut entries = status
         .get("entries")
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
 
+    for row in &mut entries {
+        if let Some(tid) = row
+            .get("task_id")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+        {
+            if let Some(st) = provider_states.get(&tid) {
+                row["provider_state"] = json!(st);
+                row["classification"] = json!(classification_for_provider_state(st));
+            }
+        }
+    }
+
+    let mut merged_sources = status
+        .get("sources")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    for (k, v) in observed_sources {
+        merged_sources.insert(k, v);
+    }
+
     let mut active = Vec::new();
+    let mut terminal = Vec::new();
     let mut prs = Vec::new();
     let mut pending_landings = Vec::new();
     let mut ready_landings = Vec::new();
     let mut needs_investigation = Vec::new();
 
     for row in &entries {
-        if is_active_state(row.get("provider_state").and_then(Value::as_str)) {
+        let pstate = row.get("provider_state").and_then(Value::as_str);
+        if is_active_state(pstate) {
             active.push(row.clone());
+        } else if is_terminal_state(pstate) {
+            terminal.push(row.clone());
         }
         if let Some(pr_url) = row.get("pr_url").and_then(Value::as_str) {
             prs.push(json!({
@@ -335,27 +524,190 @@ pub(crate) fn run_cloud_sync(args: &CloudSimpleArgs) -> CommandOutcome {
         }
     }
 
+    let reg_holders: BTreeMap<String, String> = load_registry(&target)
+        .ok()
+        .and_then(|r| r.get("entries").and_then(Value::as_array).cloned())
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|e| {
+            let id = e.get("id").and_then(Value::as_str)?.to_string();
+            let holder = e.get("lease_holder").and_then(Value::as_str)?.to_string();
+            Some((id, holder))
+        })
+        .collect();
+
+    let mut renewed = Vec::new();
+    let mut released = Vec::new();
+    let mut needs_you = Vec::new();
+    let mut hub_reconciled = false;
+    let hub_status;
+
+    if let Ok((rt, client)) = build_fleet_runtime() {
+        match rt.block_on(client.fetch_cloud(false)) {
+            Ok(snapshot) => {
+                hub_reconciled = true;
+                hub_status = "ok";
+                merged_sources.insert(
+                    "fleet-hub".into(),
+                    json!({
+                        "wired": true,
+                        "authority": "hub",
+                        "detail": format!("{} lease(s)", snapshot.leases.len()),
+                    }),
+                );
+                let hub_leases = snapshot.leases;
+                for row in &active {
+                    let provider = row.get("provider").and_then(Value::as_str).unwrap_or("");
+                    if !matches!(provider, "cursor-cloud" | "devin-cloud") {
+                        continue;
+                    }
+                    let Some(task_id) = row.get("task_id").and_then(Value::as_str) else {
+                        continue;
+                    };
+                    let row_id = row.get("id").and_then(Value::as_str).unwrap_or("");
+                    let matched = hub_leases.iter().find(|l| {
+                        l.get("provider").and_then(Value::as_str) == Some(provider)
+                            && l.get("provider_task_id").and_then(Value::as_str) == Some(task_id)
+                    });
+                    if let (Some(lease_id), Some(holder)) = (
+                        matched
+                            .and_then(|l| l.get("lease_id"))
+                            .and_then(Value::as_str),
+                        reg_holders.get(row_id),
+                    ) {
+                        let dec = rt.block_on(client.renew_cloud(
+                            lease_id,
+                            Some(holder),
+                            CLOUD_BOUND_TTL_SECONDS,
+                        ));
+                        if dec.granted {
+                            renewed.push(json!({
+                                "id": row_id,
+                                "task_id": task_id,
+                                "lease_id": lease_id,
+                            }));
+                        } else {
+                            needs_you.push(json!({
+                                "id": row_id,
+                                "detail": format!("hub lease renewal refused: {}", dec.reason),
+                            }));
+                        }
+                    }
+                }
+                for row in &terminal {
+                    let provider = row.get("provider").and_then(Value::as_str).unwrap_or("");
+                    if !matches!(provider, "cursor-cloud" | "devin-cloud") {
+                        continue;
+                    }
+                    let Some(task_id) = row.get("task_id").and_then(Value::as_str) else {
+                        continue;
+                    };
+                    let row_id = row.get("id").and_then(Value::as_str).unwrap_or("");
+                    let matched = hub_leases.iter().find(|l| {
+                        l.get("provider").and_then(Value::as_str) == Some(provider)
+                            && l.get("provider_task_id").and_then(Value::as_str) == Some(task_id)
+                    });
+                    if let Some(lease_id) = matched
+                        .and_then(|l| l.get("lease_id"))
+                        .and_then(Value::as_str)
+                    {
+                        let holder = reg_holders.get(row_id).map(String::as_str);
+                        let state = row
+                            .get("classification")
+                            .and_then(Value::as_str)
+                            .unwrap_or("released");
+                        let dec = rt.block_on(client.release_cloud(lease_id, state, holder));
+                        if dec.granted {
+                            released.push(json!({
+                                "id": row_id,
+                                "task_id": task_id,
+                                "lease_id": lease_id,
+                            }));
+                        } else {
+                            needs_you.push(json!({
+                                "id": row_id,
+                                "detail": format!("hub lease release refused: {}", dec.reason),
+                            }));
+                        }
+                    }
+                }
+            }
+            Err(err) => {
+                hub_status = if err.is_no_hub() {
+                    "no-hub"
+                } else {
+                    "hub-unavailable"
+                };
+                merged_sources.insert(
+                    "fleet-hub".into(),
+                    json!({
+                        "wired": false,
+                        "authority": "hub",
+                        "reason": hub_status,
+                    }),
+                );
+                let has_lease_entries = active.iter().chain(terminal.iter()).any(|row| {
+                    matches!(
+                        row.get("provider").and_then(Value::as_str),
+                        Some("cursor-cloud" | "devin-cloud")
+                    )
+                });
+                if hub_status == "hub-unavailable" && has_lease_entries {
+                    needs_you.push(json!({
+                        "id": Value::Null,
+                        "detail": "hub unreachable; cloud leases were not reconciled (read-only fallback)",
+                    }));
+                }
+            }
+        }
+    } else {
+        hub_status = "hub-unavailable";
+        merged_sources.insert(
+            "fleet-hub".into(),
+            json!({
+                "wired": false,
+                "authority": "hub",
+                "reason": hub_status,
+            }),
+        );
+    }
+
+    let mut classification_counts: BTreeMap<String, usize> = BTreeMap::new();
+    for row in &entries {
+        if let Some(cls) = row.get("classification").and_then(Value::as_str) {
+            *classification_counts.entry(cls.to_string()).or_insert(0) += 1;
+        }
+    }
+
+    let action = if hub_reconciled {
+        "reconcile"
+    } else {
+        "observe-only"
+    };
+
     let payload = json!({
         "schema": SYNC_SCHEMA,
-        "action": "reconcile",
+        "action": action,
+        "hub_reconciled": hub_reconciled,
+        "hub_status": hub_status,
         "target": target.display().to_string(),
         "observed_at": status.get("observed_at").cloned().unwrap_or(Value::Null),
         "stale_ready_hours": status.get("stale_ready_hours").cloned().unwrap_or(json!(6)),
-        "sources": status.get("sources").cloned().unwrap_or(json!({})),
+        "sources": Value::Object(merged_sources),
         "prs": prs,
         "pending_landings": pending_landings,
         "ready_landings": ready_landings,
         "active": active.iter().take(100).cloned().collect::<Vec<_>>(),
-        "renewed": [],
-        "released": [],
-        "needs_you": [],
+        "renewed": renewed.iter().take(100).cloned().collect::<Vec<_>>(),
+        "released": released.iter().take(100).cloned().collect::<Vec<_>>(),
+        "needs_you": needs_you.iter().take(10).cloned().collect::<Vec<_>>(),
         "needs_investigation": needs_investigation,
-        "classification_counts": status.get("counts").cloned().unwrap_or(json!({})),
+        "classification_counts": classification_counts,
         "counts": {
             "active": active.len(),
-            "renewed": 0,
-            "released": 0,
-            "needs_you": 0,
+            "renewed": renewed.len(),
+            "released": released.len(),
+            "needs_you": needs_you.len(),
         },
     });
     if args.json {
@@ -363,10 +715,16 @@ pub(crate) fn run_cloud_sync(args: &CloudSimpleArgs) -> CommandOutcome {
     }
     let mut lines = vec![
         format!("cloud sync: {}", target.display()),
-        "action: reconcile".to_string(),
+        format!("action: {action}"),
     ];
     lines.extend(format_sources_text(&payload["sources"]));
-    lines.push(format!("active: {} released: 0 needs_you: 0", active.len()));
+    lines.push(format!(
+        "active: {} renewed: {} released: {} needs_you: {}",
+        active.len(),
+        renewed.len(),
+        released.len(),
+        needs_you.len()
+    ));
     for row in payload["prs"].as_array().into_iter().flatten() {
         lines.push(format!(
             "  pr: task={} {}",
@@ -389,6 +747,11 @@ pub(crate) fn run_cloud_sync(args: &CloudSimpleArgs) -> CommandOutcome {
             row.get("task_id").and_then(Value::as_str).unwrap_or(""),
             row.get("label").and_then(Value::as_str).unwrap_or("")
         ));
+    }
+    for row in payload["needs_you"].as_array().into_iter().flatten() {
+        if let Some(detail) = row.get("detail").and_then(Value::as_str) {
+            lines.push(format!("  needs-you: {detail}"));
+        }
     }
     CommandOutcome::ok(lines.join("\n"))
 }
@@ -590,11 +953,107 @@ pub(crate) fn run_cloud_launch(args: &CloudLaunchArgs) -> CommandOutcome {
         if let Some(limit) = args.max_acu_limit {
             req_body["max_acu_limit"] = json!(limit);
         }
+        if !preflight_registry(&target) {
+            return emit_launch_outcome(
+                json!({
+                    "ok": false,
+                    "provider": "devin-cloud",
+                    "label": label,
+                    "prompt_hash": prompt_hash,
+                    "reason": "registry-unwritable",
+                    "task_id": Value::Null,
+                    "run_id": Value::Null,
+                    "session_url": Value::Null,
+                    "launch_tag": launch_tag,
+                }),
+                args.json,
+                1,
+            );
+        }
+        let (fleet_rt, fleet_client) = match build_fleet_runtime() {
+            Ok(pair) => pair,
+            Err(_) => {
+                return emit_launch_outcome(
+                    json!({
+                        "ok": false,
+                        "provider": "devin-cloud",
+                        "label": label,
+                        "prompt_hash": prompt_hash,
+                        "reason": "hub-unavailable",
+                        "task_id": Value::Null,
+                        "run_id": Value::Null,
+                        "session_url": Value::Null,
+                        "launch_tag": launch_tag,
+                    }),
+                    args.json,
+                    1,
+                );
+            }
+        };
+        let repo_url = format!("https://github.com/{repo_slug}");
+        let admit_label = lease_label("devin-cloud", &repo_slug, &prompt_hash);
+        let admit = fleet_rt.block_on(fleet_client.admit_cloud(CloudAdmitRequest {
+            provider: "devin-cloud",
+            repo: Some(&repo_url),
+            label: Some(&admit_label),
+            prompt_hash: Some(&prompt_hash),
+            conductor: None,
+            ttl_seconds: CLOUD_ADMIT_TTL_SECONDS,
+            lease_id: None,
+            holder: None,
+        }));
+        if !admit.granted {
+            return emit_launch_outcome(
+                json!({
+                    "ok": false,
+                    "provider": "devin-cloud",
+                    "label": label,
+                    "prompt_hash": prompt_hash,
+                    "reason": admit.reason,
+                    "task_id": Value::Null,
+                    "run_id": Value::Null,
+                    "session_url": Value::Null,
+                    "launch_tag": launch_tag,
+                }),
+                args.json,
+                1,
+            );
+        }
+        let Some(lease_id) = admit
+            .lease
+            .as_ref()
+            .and_then(|l| l.get("lease_id"))
+            .and_then(Value::as_str)
+            .map(str::to_string)
+        else {
+            return emit_launch_outcome(
+                json!({
+                    "ok": false,
+                    "provider": "devin-cloud",
+                    "label": label,
+                    "prompt_hash": prompt_hash,
+                    "reason": "no-lease",
+                    "task_id": Value::Null,
+                    "run_id": Value::Null,
+                    "session_url": Value::Null,
+                    "launch_tag": launch_tag,
+                }),
+                args.json,
+                1,
+            );
+        };
+        let lease_holder = admit.holder.clone();
+
         let endpoint = format!("{base_url}/v3/organizations/{org_id}/sessions");
         let resp = curl_json_request("POST", &endpoint, Some(&api_key), None, Some(&req_body));
         let (http_code, body) = match resp {
             Ok(pair) => pair,
-            Err(_) => {
+            Err("curl-unavailable") => {
+                let _ = fleet_rt.block_on(fleet_client.release_cloud(
+                    &lease_id,
+                    "submit-failed",
+                    lease_holder.as_deref(),
+                ));
                 return emit_launch_outcome(
                     json!({
                         "ok": false,
@@ -611,20 +1070,37 @@ pub(crate) fn run_cloud_launch(args: &CloudLaunchArgs) -> CommandOutcome {
                     1,
                 );
             }
+            Err(_) => {
+                return emit_launch_outcome(
+                    json!({
+                        "ok": false,
+                        "provider": "devin-cloud",
+                        "label": label,
+                        "prompt_hash": prompt_hash,
+                        "reason": "uncertain",
+                        "task_id": Value::Null,
+                        "run_id": Value::Null,
+                        "session_url": Value::Null,
+                        "launch_tag": launch_tag,
+                    }),
+                    args.json,
+                    1,
+                );
+            }
         };
         if !(200..300).contains(&http_code) {
-            let reason = if matches!(http_code, 401 | 403) {
-                "auth-failure"
-            } else {
-                "provider-error"
-            };
+            let _ = fleet_rt.block_on(fleet_client.release_cloud(
+                &lease_id,
+                "submit-failed",
+                lease_holder.as_deref(),
+            ));
             return emit_launch_outcome(
                 json!({
                     "ok": false,
                     "provider": "devin-cloud",
                     "label": label,
                     "prompt_hash": prompt_hash,
-                    "reason": reason,
+                    "reason": "submit-failed",
                     "task_id": Value::Null,
                     "run_id": Value::Null,
                     "session_url": Value::Null,
@@ -652,7 +1128,7 @@ pub(crate) fn run_cloud_launch(args: &CloudLaunchArgs) -> CommandOutcome {
                     "provider": "devin-cloud",
                     "label": label,
                     "prompt_hash": prompt_hash,
-                    "reason": "invalid-response",
+                    "reason": "uncertain",
                     "task_id": Value::Null,
                     "run_id": Value::Null,
                     "session_url": session_url,
@@ -662,6 +1138,30 @@ pub(crate) fn run_cloud_launch(args: &CloudLaunchArgs) -> CommandOutcome {
                 1,
             );
         };
+        let bind = fleet_rt.block_on(fleet_client.bind_cloud(
+            &lease_id,
+            &sid,
+            Some(&sid),
+            lease_holder.as_deref(),
+            Some(CLOUD_BOUND_TTL_SECONDS),
+        ));
+        if !bind.granted {
+            return emit_launch_outcome(
+                json!({
+                    "ok": false,
+                    "provider": "devin-cloud",
+                    "label": label,
+                    "prompt_hash": prompt_hash,
+                    "reason": "bind-failed",
+                    "task_id": sid,
+                    "run_id": Value::Null,
+                    "session_url": session_url,
+                    "launch_tag": launch_tag,
+                }),
+                args.json,
+                1,
+            );
+        }
         let run_id = match register_launched_entry(
             &target,
             "devin-cloud",
@@ -671,6 +1171,7 @@ pub(crate) fn run_cloud_launch(args: &CloudLaunchArgs) -> CommandOutcome {
             Some(&repo_slug),
             session_url.as_deref(),
             None,
+            lease_holder.as_deref(),
         ) {
             Ok(id) => id,
             Err(_) => {
@@ -680,7 +1181,7 @@ pub(crate) fn run_cloud_launch(args: &CloudLaunchArgs) -> CommandOutcome {
                         "provider": "devin-cloud",
                         "label": label,
                         "prompt_hash": prompt_hash,
-                        "reason": "registry-write-failed",
+                        "reason": "tracking-failed",
                         "task_id": sid,
                         "run_id": Value::Null,
                         "session_url": session_url,
@@ -760,6 +1261,88 @@ pub(crate) fn run_cloud_launch(args: &CloudLaunchArgs) -> CommandOutcome {
             2,
         );
     };
+    if !preflight_registry(&target) {
+        return emit_launch_outcome(
+            json!({
+                "ok": false,
+                "provider": "cursor-cloud",
+                "label": label,
+                "prompt_hash": prompt_hash,
+                "reason": "registry-unwritable",
+                "task_id": Value::Null,
+                "run_id": Value::Null,
+            }),
+            args.json,
+            1,
+        );
+    }
+    let (fleet_rt, fleet_client) = match build_fleet_runtime() {
+        Ok(pair) => pair,
+        Err(_) => {
+            return emit_launch_outcome(
+                json!({
+                    "ok": false,
+                    "provider": "cursor-cloud",
+                    "label": label,
+                    "prompt_hash": prompt_hash,
+                    "reason": "hub-unavailable",
+                    "task_id": Value::Null,
+                    "run_id": Value::Null,
+                }),
+                args.json,
+                1,
+            );
+        }
+    };
+    let admit_label = lease_label("cursor-cloud", &canonical_repo, &prompt_hash);
+    let admit = fleet_rt.block_on(fleet_client.admit_cloud(CloudAdmitRequest {
+        provider: "cursor-cloud",
+        repo: Some(&canonical_repo),
+        label: Some(&admit_label),
+        prompt_hash: Some(&prompt_hash),
+        conductor: None,
+        ttl_seconds: CLOUD_ADMIT_TTL_SECONDS,
+        lease_id: None,
+        holder: None,
+    }));
+    if !admit.granted {
+        return emit_launch_outcome(
+            json!({
+                "ok": false,
+                "provider": "cursor-cloud",
+                "label": label,
+                "prompt_hash": prompt_hash,
+                "reason": admit.reason,
+                "task_id": Value::Null,
+                "run_id": Value::Null,
+            }),
+            args.json,
+            1,
+        );
+    }
+    let Some(lease_id) = admit
+        .lease
+        .as_ref()
+        .and_then(|l| l.get("lease_id"))
+        .and_then(Value::as_str)
+        .map(str::to_string)
+    else {
+        return emit_launch_outcome(
+            json!({
+                "ok": false,
+                "provider": "cursor-cloud",
+                "label": label,
+                "prompt_hash": prompt_hash,
+                "reason": "no-lease",
+                "task_id": Value::Null,
+                "run_id": Value::Null,
+            }),
+            args.json,
+            1,
+        );
+    };
+    let lease_holder = admit.holder.clone();
+
     let client_agent_id = new_cursor_client_agent_id();
     let req_body = json!({
         "agentId": client_agent_id,
@@ -772,6 +1355,11 @@ pub(crate) fn run_cloud_launch(args: &CloudLaunchArgs) -> CommandOutcome {
     let (http_code, body) = match resp {
         Ok(pair) => pair,
         Err("curl-unavailable") => {
+            let _ = fleet_rt.block_on(fleet_client.release_cloud(
+                &lease_id,
+                "submit-failed",
+                lease_holder.as_deref(),
+            ));
             return emit_launch_outcome(
                 json!({
                     "ok": false,
@@ -803,18 +1391,18 @@ pub(crate) fn run_cloud_launch(args: &CloudLaunchArgs) -> CommandOutcome {
         }
     };
     if !(200..300).contains(&http_code) {
-        let reason = if matches!(http_code, 401 | 403) {
-            "auth-failure"
-        } else {
-            "provider-error"
-        };
+        let _ = fleet_rt.block_on(fleet_client.release_cloud(
+            &lease_id,
+            "submit-failed",
+            lease_holder.as_deref(),
+        ));
         return emit_launch_outcome(
             json!({
                 "ok": false,
                 "provider": "cursor-cloud",
                 "label": label,
                 "prompt_hash": prompt_hash,
-                "reason": reason,
+                "reason": "submit-failed",
                 "task_id": Value::Null,
                 "run_id": Value::Null,
             }),
@@ -848,6 +1436,29 @@ pub(crate) fn run_cloud_launch(args: &CloudLaunchArgs) -> CommandOutcome {
         .and_then(|r| r.get("id"))
         .and_then(Value::as_str)
         .map(str::to_string);
+    let bind = fleet_rt.block_on(fleet_client.bind_cloud(
+        &lease_id,
+        &agent_id,
+        provider_run_id.as_deref(),
+        lease_holder.as_deref(),
+        Some(CLOUD_BOUND_TTL_SECONDS),
+    ));
+    if !bind.granted {
+        return emit_launch_outcome(
+            json!({
+                "ok": false,
+                "provider": "cursor-cloud",
+                "label": label,
+                "prompt_hash": prompt_hash,
+                "reason": "bind-failed",
+                "task_id": agent_id,
+                "run_id": Value::Null,
+                "provider_run_id": provider_run_id,
+            }),
+            args.json,
+            1,
+        );
+    }
     let run_id = match register_launched_entry(
         &target,
         "cursor-cloud",
@@ -857,6 +1468,7 @@ pub(crate) fn run_cloud_launch(args: &CloudLaunchArgs) -> CommandOutcome {
         normalize_repo_slug(&args.repo).as_deref(),
         None,
         provider_run_id.as_deref(),
+        lease_holder.as_deref(),
     ) {
         Ok(id) => id,
         Err(_) => {
@@ -866,7 +1478,7 @@ pub(crate) fn run_cloud_launch(args: &CloudLaunchArgs) -> CommandOutcome {
                     "provider": "cursor-cloud",
                     "label": label,
                     "prompt_hash": prompt_hash,
-                    "reason": "registry-write-failed",
+                    "reason": "tracking-failed",
                     "task_id": agent_id,
                     "run_id": Value::Null,
                     "provider_run_id": provider_run_id,
