@@ -310,6 +310,39 @@ fn walk_markdown_files(root: &Path, out: &mut BTreeSet<PathBuf>) {
     recurse(root, out);
 }
 
+fn workspace_memory_card_roots(ws: &Path) -> Vec<PathBuf> {
+    let cfg_path = ws.join(".brigade").join("memory-care.toml");
+    if let Ok(raw) = fs::read_to_string(&cfg_path) {
+        if let Ok(parsed) = raw.parse::<toml::Value>() {
+            let roots_val = parsed
+                .get("memory_care")
+                .and_then(toml::Value::as_table)
+                .and_then(|t| t.get("card_roots"))
+                .or_else(|| parsed.get("card_roots"));
+            if let Some(arr) = roots_val.and_then(toml::Value::as_array) {
+                let mut out = Vec::new();
+                for item in arr {
+                    if let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                        out.push(resolve_config_path(s, ws));
+                    }
+                }
+                if !out.is_empty() {
+                    return out;
+                }
+            }
+        }
+    }
+    vec![ws.join("memory").join("cards")]
+}
+
+fn default_card_roots(workspaces: &[PathBuf]) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for ws in workspaces {
+        out.extend(workspace_memory_card_roots(ws));
+    }
+    out
+}
+
 fn discover_always_loaded(workspaces: &[PathBuf], home: &Path) -> BTreeSet<PathBuf> {
     let mut out = BTreeSet::new();
     for name in ["AGENTS.md", "CLAUDE.md"] {
@@ -468,10 +501,7 @@ pub(crate) fn run_instruction_staleness_scan(
     }
     let skills = config_roots(config, "skill_roots", default_skills, &target_canon)?;
 
-    let default_cards: Vec<PathBuf> = workspaces
-        .iter()
-        .map(|w| w.join(".brigade").join("memory-care").join("cards"))
-        .collect();
+    let default_cards = default_card_roots(&workspaces);
     let cards = config_roots(config, "card_roots", default_cards, &target_canon)?;
 
     let (retired_models, roster_source) = retired_models_from_config(&target_canon, config)?;
