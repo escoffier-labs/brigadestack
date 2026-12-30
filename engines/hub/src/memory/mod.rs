@@ -65,6 +65,9 @@ mod verifier_tests;
 mod verify_eval;
 #[cfg(test)]
 mod verify_eval_tests;
+pub mod worker_grant;
+#[cfg(test)]
+mod worker_grant_tests;
 pub mod writer;
 
 #[cfg(test)]
@@ -210,6 +213,7 @@ pub struct Store {
     memory_path: PathBuf,
     /// Set while the last unbounded dense load failed and no matrix exists.
     dense_fault: std::sync::atomic::AtomicBool,
+    worker_fence: Arc<worker_grant::PolicyFence>,
 }
 
 impl Drop for Store {
@@ -239,18 +243,31 @@ pub fn read_only(body: &[u8]) -> bool {
     serde_json::from_slice::<Json>(body).is_ok_and(|v| {
         matches!(
             v.get("action").and_then(Json::as_str),
-            Some("card" | "log" | "search" | "status" | "proposal_list" | "proposal_show")
+            Some(
+                "card"
+                    | "log"
+                    | "search"
+                    | "status"
+                    | "proposal_list"
+                    | "proposal_show"
+                    | "worker_grant_status"
+            )
         )
     })
 }
 
 /// The disk-pressure refusal for one memory request, if any. Writes are
-/// non-durable admission (D21 and S4b); reads go on.
+/// non-durable admission (D21 and S4b); reads go on, and so does ending a
+/// worker grant.
 pub fn pressure_refusal(
     disk: &crate::maintenance::DiskPressure,
     body: &[u8],
 ) -> Option<&'static str> {
-    disk.admit(false).err().filter(|_| !read_only(body))
+    disk.admit(false).err().filter(|_| {
+        !read_only(body)
+            && !serde_json::from_slice::<Json>(body)
+                .is_ok_and(|v| v["action"] == "worker_grant_revoke")
+    })
 }
 
 impl Store {
@@ -333,6 +350,7 @@ impl Store {
             pull_embeddings: false,
             memory_path: options.memory,
             dense_fault: std::sync::atomic::AtomicBool::new(false),
+            worker_fence: Arc::default(),
         })
     }
     /// Lexical mode ignores an unused embedder table, including credentials.

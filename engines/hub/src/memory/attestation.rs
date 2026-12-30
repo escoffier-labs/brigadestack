@@ -79,6 +79,8 @@ pub fn identity(who: &Credential, authority: &Authority) -> String {
         Credential::Node { digest, .. } | Credential::Principal { digest, .. } => {
             credential_id(who.class(), who.principal(), digest)
         }
+        // Matches no stored identity: a worker attests nothing.
+        Credential::Worker { .. } => String::new(),
     }
 }
 #[derive(Clone, Debug)]

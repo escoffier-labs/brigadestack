@@ -1,0 +1,27 @@
+{
+  "note": "Shared by engines/hub/src/policy_doc.rs and tests/test_fleet_policy_worker_reads.py. error null means accepted.",
+  "cases": [
+    {"name": "empty", "value": {}, "canonical": {}, "error": null},
+    {"name": "no repositories", "value": {"node-1": {"repositories": []}}, "canonical": {"node-1": {"repositories": []}}, "error": null},
+    {"name": "original spelling kept and sorted", "value": {"node-2": {"repositories": ["b/Two.git", "Acme/One"]}, "node-1": {"repositories": ["host.example:acme/one"]}}, "canonical": {"node-1": {"repositories": ["host.example:acme/one"]}, "node-2": {"repositories": ["Acme/One", "b/Two.git"]}}, "error": null},
+    {"name": "only one suffix comes off", "value": {"n": {"repositories": ["a/b.git.git", "a/b"]}}, "canonical": {"n": {"repositories": ["a/b", "a/b.git.git"]}}, "error": null},
+    {"name": "null", "value": null, "error": "must"},
+    {"name": "list", "value": [], "error": "must"},
+    {"name": "bad node", "value": {"bad node": {"repositories": []}}, "error": "memory.local_worker_reads node"},
+    {"name": "node starts with a dash", "value": {"-n": {"repositories": []}}, "error": "memory.local_worker_reads node"},
+    {"name": "unknown node", "value": {"unknown": {"repositories": []}}, "error": "must not name the node 'unknown'"},
+    {"name": "entry not a mapping", "value": {"n": ["a/b"]}, "error": "memory.local_worker_reads.n"},
+    {"name": "extra key", "value": {"n": {"repositories": [], "write": true}}, "error": "write"},
+    {"name": "missing repositories", "value": {"n": {}}, "error": "must be a bounded list"},
+    {"name": "repositories not a list", "value": {"n": {"repositories": "a/b"}}, "error": "must be a bounded list"},
+    {"name": "number", "value": {"n": {"repositories": [1]}}, "error": "repositories"},
+    {"name": "wildcard", "value": {"n": {"repositories": ["*"]}}, "error": "repositories"},
+    {"name": "wildcard owner", "value": {"n": {"repositories": ["acme/*"]}}, "error": "repositories"},
+    {"name": "space", "value": {"n": {"repositories": ["a b"]}}, "error": "repositories"},
+    {"name": "not ascii", "value": {"n": {"repositories": ["a/\u00e9"]}}, "error": "repositories"},
+    {"name": "bare suffix", "value": {"n": {"repositories": [".git"]}}, "error": "repositories"},
+    {"name": "duplicate", "value": {"n": {"repositories": ["a/b", "a/b"]}}, "error": "collide after normalization"},
+    {"name": "case collision", "value": {"n": {"repositories": ["a/b", "A/B"]}}, "error": "identities 'A/B' and 'a/b' collide after normalization"},
+    {"name": "suffix collision", "value": {"n": {"repositories": ["a/b.git", "a/b"]}}, "error": "identities 'a/b' and 'a/b.git' collide after normalization"}
+  ]
+}

@@ -139,6 +139,8 @@ pub fn check<T: ReadTx + ?Sized>(tx: &T, who: &Credential) -> rusqlite::Result<O
     let digest = match who {
         Credential::Admin => return Ok(None),
         Credential::Node { digest, .. } | Credential::Principal { digest, .. } => digest,
+        // A worker is checked as its delegating node, never on its own.
+        Credential::Worker { .. } => return Ok(Some(super::worker_grant::refused())),
     };
     let principal = who.principal();
     let copy = one(

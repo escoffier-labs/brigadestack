@@ -1,0 +1,2 @@
+- Add worker memory grants to the Hub: with `--worker-grants=enforce` and `memory.local_worker_reads` in the fleet policy, a node can issue a dispatched worker a one-hour, read-only token for one repository's memory. Both are off by default, and `brigade run` does not use grants yet (#2615).
+- Refuse requests that carry more than one `Authorization` header at the Hub front.
