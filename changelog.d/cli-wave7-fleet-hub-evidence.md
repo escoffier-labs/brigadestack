@@ -1,1 +1,1 @@
-- Port `brigade fleet flush` with Python-compatible persistent `<spool>.lock` flock locking, sanitized node IDs, dead-letter/stuck files, poison bisection and event fingerprints, and implement `fleet nodes revoke` against the configured Fleet Hub.
+- Port `brigade fleet nodes revoke <node_id> [--json]` against the configured Fleet Hub; `fleet flush`, hub connector access/JWKS auth, and `evidence controls` remain fail-closed `NotPorted`.

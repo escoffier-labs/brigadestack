@@ -585,54 +585,26 @@ fn fleet_dashboard_sessions_enroll_nodes_and_preference_end_to_end() {
 }
 
 #[test]
-fn fleet_flush_handles_empty_spool_and_missing_hub_config_honestly() {
+fn fleet_flush_fails_closed_not_ported_until_fleet_client_flock() {
     let home = TempDir::new().unwrap();
     let home_str = home.path().to_str().unwrap();
 
     let spool_dir = home.path().join("fleet-spool");
     fs::create_dir_all(&spool_dir).unwrap();
-    let unrelated = spool_dir.join("node-1.jsonl");
-    fs::write(&unrelated, "{\"type\":\"good\",\"id\":1}\n").unwrap();
+    let spool = spool_dir.join("node-1.jsonl");
+    fs::write(&spool, "{\"type\":\"good\",\"id\":1}\n").unwrap();
 
-    // Without a hub configured, `fleet flush` is a clean no-op (exit 0) that leaves spools untouched.
     let flush = brigade_with_env(&["fleet", "flush"], &[("BRIGADE_HOME", home_str)]);
     assert_eq!(
         flush.status.code(),
-        Some(0),
+        Some(i32::from(EXIT_NOT_PORTED)),
         "stdout={} stderr={}",
         stdout(&flush),
         stderr(&flush)
     );
     assert!(
-        stdout(&flush).contains("flushed 0 spooled event(s) for node unknown"),
-        "stdout={}",
-        stdout(&flush)
-    );
-    assert!(
-        unrelated.is_file(),
-        "spool must remain untouched when no hub is configured"
-    );
-
-    // With a hub configured and an invalid relative BRIGADE_HOME, flush fails closed (exit 1).
-    let bad_home = brigade_with_env(
-        &["fleet", "flush"],
-        &[
-            ("BRIGADE_HOME", "relative/path"),
-            ("BRIGADE_FLEET_HUB_URL", "http://127.0.0.1:9"),
-            ("BRIGADE_FLEET_TOKEN", "test-token"),
-        ],
-    );
-    assert_eq!(
-        bad_home.status.code(),
-        Some(1),
-        "stdout={} stderr={}",
-        stdout(&bad_home),
-        stderr(&bad_home)
-    );
-    assert!(
-        stderr(&bad_home).contains("BRIGADE_HOME must be an absolute path"),
-        "stderr={}",
-        stderr(&bad_home)
+        spool.is_file(),
+        "fail-closed NotPorted must leave spool untouched"
     );
 }
 
