@@ -82,7 +82,7 @@ fn unported_subcommands_under_partially_ported_verbs_exit_3() {
             "work future-work-subcmd",
         ),
         (&["work", "done", "t1"], "work done"),
-        (&["outcome", "reconcile"], "outcome reconcile"),
+        (&["outcome", "future-subcmd"], "outcome future-subcmd"),
         (&["receipts", "tail"], "receipts tail"),
         (
             &["receipts", "export", "unknown"],
