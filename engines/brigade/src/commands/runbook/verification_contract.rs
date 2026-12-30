@@ -581,6 +581,12 @@ pub fn budget_use_payload(
         tokens_used.map(|n| json!(n)).unwrap_or(JsonValue::Null),
     );
     obj.insert("exhausted".into(), json!(exhausted));
+    if let Some(input_tokens) = contract.budget.input_tokens {
+        obj.insert("input_tokens_budget".into(), json!(input_tokens));
+    }
+    if let Some(output_tokens) = contract.budget.output_tokens {
+        obj.insert("output_tokens_budget".into(), json!(output_tokens));
+    }
     JsonValue::Object(obj)
 }
 
