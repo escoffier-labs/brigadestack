@@ -60,10 +60,7 @@ pub fn safe_basename(name: &str) -> bool {
     }
     // Reject Windows drive-relative names like `C:foo`.
     let bytes = name.as_bytes();
-    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
-        return false;
-    }
-    true
+    !(bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
 }
 
 fn join_parts(parts: &[&str], windows: bool) -> String {
@@ -113,10 +110,7 @@ pub fn current_env() -> BTreeMap<String, String> {
     std::env::vars().collect()
 }
 
-pub fn data_root(
-    env: &BTreeMap<String, String>,
-    system: Option<&str>,
-) -> Result<String, String> {
+pub fn data_root(env: &BTreeMap<String, String>, system: Option<&str>) -> Result<String, String> {
     let os_name = normalize_system(system)?;
     if os_name == "windows" {
         let local = env
@@ -138,10 +132,7 @@ pub fn data_root(
     Ok(join_parts(&[home, ".local", "share"], false))
 }
 
-pub fn cache_root(
-    env: &BTreeMap<String, String>,
-    system: Option<&str>,
-) -> Result<String, String> {
+pub fn cache_root(env: &BTreeMap<String, String>, system: Option<&str>) -> Result<String, String> {
     let os_name = normalize_system(system)?;
     if os_name == "windows" {
         let local = env

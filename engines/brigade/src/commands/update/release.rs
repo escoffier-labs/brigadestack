@@ -106,7 +106,13 @@ fn fetch_github_json(
     };
     let token = github_token_from_env();
     if let Some(ref tok) = token {
-        match http.get_json(url, &headers, Some(tok.as_str()), HTTP_TIMEOUT_SECS, &policy) {
+        match http.get_json(
+            url,
+            &headers,
+            Some(tok.as_str()),
+            HTTP_TIMEOUT_SECS,
+            &policy,
+        ) {
             Ok(v) => return Ok(v),
             Err(TransportError::HttpStatus { status, .. }) if status == 401 || status == 403 => {
                 // Retry unauthenticated, matching Python `_DefaultHttp._read`.
@@ -124,14 +130,8 @@ fn tag_target(value: &Value, source: &str) -> Result<(String, String), String> {
     let Some(object_val) = obj.get("object").and_then(Value::as_object) else {
         return Err(format!("GitHub {source} is missing its object"));
     };
-    let object_type = object_val
-        .get("type")
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    let sha = object_val
-        .get("sha")
-        .and_then(Value::as_str)
-        .unwrap_or("");
+    let object_type = object_val.get("type").and_then(Value::as_str).unwrap_or("");
+    let sha = object_val.get("sha").and_then(Value::as_str).unwrap_or("");
     if (object_type != "commit" && object_type != "tag") || !is_git_sha(sha) {
         return Err(format!("GitHub {source} has an invalid object type or SHA"));
     }
@@ -179,9 +179,7 @@ pub fn resolve_tag_commit(
             .and_then(Value::as_str)
             != Some(tag)
         {
-            return Err(format!(
-                "GitHub tag object did not report exact tag {tag}"
-            ));
+            return Err(format!("GitHub tag object did not report exact tag {tag}"));
         }
         let (next_type, next_sha) = tag_target(&annotated, "tag object")?;
         object_type = next_type;
@@ -193,8 +191,8 @@ pub fn resolve_tag_commit(
 
 fn verify_repository_identity(http: &dyn HttpTransport, repository: &str) -> Result<(), String> {
     let url = format!("https://api.github.com/repos/{repository}");
-    let raw = fetch_github_json(http, &url, false)
-        .map_err(|e| format!("GitHub request failed: {e}"))?;
+    let raw =
+        fetch_github_json(http, &url, false).map_err(|e| format!("GitHub request failed: {e}"))?;
     let Some(obj) = raw.as_object() else {
         return Err(format!(
             "GitHub repository lookup is not an object: {repository}"
@@ -257,8 +255,8 @@ pub fn resolve_release(
         .get("tag_name")
         .and_then(Value::as_str)
         .ok_or_else(|| "GitHub release tag must be vX.Y.Z".to_string())?;
-    let version = parse_tag(release_tag)
-        .ok_or_else(|| "GitHub release tag must be vX.Y.Z".to_string())?;
+    let version =
+        parse_tag(release_tag).ok_or_else(|| "GitHub release tag must be vX.Y.Z".to_string())?;
     if let Some(expected_tag) = tag {
         if release_tag != expected_tag {
             return Err(format!(
@@ -305,12 +303,9 @@ pub fn resolve_release(
         .ok_or_else(|| {
             "component manifest asset is missing a valid size or SHA-256 release digest".to_string()
         })?;
-    let digest_str = asset
-        .get("digest")
-        .and_then(Value::as_str)
-        .ok_or_else(|| {
-            "component manifest asset is missing a valid size or SHA-256 release digest".to_string()
-        })?;
+    let digest_str = asset.get("digest").and_then(Value::as_str).ok_or_else(|| {
+        "component manifest asset is missing a valid size or SHA-256 release digest".to_string()
+    })?;
     let sha256 = parse_digest(digest_str).ok_or_else(|| {
         "component manifest asset is missing a valid size or SHA-256 release digest".to_string()
     })?;

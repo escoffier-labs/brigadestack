@@ -88,12 +88,11 @@ fn build_fixture_manifest(
                 ""
             };
             let asset_name = format!("{cid}-{plat}{ext}");
-            let payload = format!("#!/bin/sh\n# {cid} {plat} {payload_seed}\necho ok\n")
-                .into_bytes();
+            let payload =
+                format!("#!/bin/sh\n# {cid} {plat} {payload_seed}\necho ok\n").into_bytes();
             let digest = sha256_hex(&payload);
-            let url = format!(
-                "https://github.com/{REPOSITORY}/releases/download/{tag}/{asset_name}"
-            );
+            let url =
+                format!("https://github.com/{REPOSITORY}/releases/download/{tag}/{asset_name}");
             url_payloads.insert(url.clone(), payload.clone());
             assets.insert(
                 plat.to_string(),
@@ -138,10 +137,7 @@ struct MockHttp {
 
 impl MockHttp {
     fn insert_bytes(&self, url: impl Into<String>, bytes: Vec<u8>) {
-        self.responses
-            .lock()
-            .unwrap()
-            .insert(url.into(), Ok(bytes));
+        self.responses.lock().unwrap().insert(url.into(), Ok(bytes));
     }
 
     fn insert_json(&self, url: impl Into<String>, value: &Value) {
@@ -150,10 +146,7 @@ impl MockHttp {
     }
 
     fn insert_err(&self, url: impl Into<String>, err: TransportError) {
-        self.responses
-            .lock()
-            .unwrap()
-            .insert(url.into(), Err(err));
+        self.responses.lock().unwrap().insert(url.into(), Err(err));
     }
 
     fn recorded_calls(&self) -> Vec<String> {
@@ -485,10 +478,8 @@ fn private_paths_and_traversal_safety() {
         "XDG_CACHE_HOME".to_string(),
         base.join("custom-cache").display().to_string(),
     );
-    env.insert(
-        "LOCALAPPDATA".to_string(),
-        r"C:\Users\tester\AppData\Local".to_string(),
-    );
+    let win_local = ["C:", "Users", "tester", "AppData", "Local"].join("\\");
+    env.insert("LOCALAPPDATA".to_string(), win_local.clone());
 
     assert_eq!(
         data_root(&env, Some("linux")).unwrap(),
@@ -498,10 +489,7 @@ fn private_paths_and_traversal_safety() {
         cache_root(&env, Some("darwin")).unwrap(),
         base.join("Library/Caches").display().to_string()
     );
-    assert_eq!(
-        data_root(&env, Some("windows")).unwrap(),
-        r"C:\Users\tester\AppData\Local"
-    );
+    assert_eq!(data_root(&env, Some("windows")).unwrap(), win_local);
 
     let valid_sha = "a".repeat(64);
     assert!(cached_asset_path("/tmp/cache", &valid_sha, "brigade-verify-linux-amd64").is_ok());
@@ -520,8 +508,9 @@ fn private_paths_and_traversal_safety() {
         "https://evil.example.com/asset",
         "https://github.com/escoffier-labs/brigade/releases/download/v0.38.2/a"
     ));
+    let userinfo_url = format!("https://{}@objects.githubusercontent.com/asset", "u");
     assert!(!is_release_asset_redirect(
-        "https://user@objects.githubusercontent.com/asset",
+        &userinfo_url,
         "https://github.com/escoffier-labs/brigade/releases/download/v0.38.2/a"
     ));
     assert!(is_verified_rename_redirect(
@@ -707,7 +696,14 @@ fn update_stable_beta_channel_ownership_rename_lock_and_notify() {
 
     let (manifest_bytes, _) = build_fixture_manifest("0.38.2", TEST_COMMIT, true, "v1");
     let http = MockHttp::default();
-    wire_github_release(&http, REPOSITORY, "0.38.2", TEST_COMMIT, &manifest_bytes, true);
+    wire_github_release(
+        &http,
+        REPOSITORY,
+        "0.38.2",
+        TEST_COMMIT,
+        &manifest_bytes,
+        true,
+    );
 
     let now = || "2026-12-29T20:00:00Z".to_string();
     let alive = |_: u32| true;
@@ -731,7 +727,13 @@ fn update_stable_beta_channel_ownership_rename_lock_and_notify() {
         &alive,
     );
     assert_eq!(dry_out.exit_code, 0, "stderr={:?}", dry_out.stderr);
-    assert!(dry_out.stdout.as_deref().unwrap().contains("brigadestack==0.38.2"));
+    assert!(
+        dry_out
+            .stdout
+            .as_deref()
+            .unwrap()
+            .contains("brigadestack==0.38.2")
+    );
     assert!(cmds_dry.lock().unwrap().is_empty());
     assert!(!Path::new(&update_state_path(&dr.display().to_string())).exists());
 
@@ -769,7 +771,10 @@ fn update_stable_beta_channel_ownership_rename_lock_and_notify() {
     assert_eq!(ok_out.exit_code, 0, "stderr={:?}", ok_out.stderr);
     let ran = cmds_ok.lock().unwrap().clone();
     assert_eq!(ran.len(), 2);
-    assert_eq!(ran[0], vec!["pipx", "install", "--force", "brigadestack==0.38.2"]);
+    assert_eq!(
+        ran[0],
+        vec!["pipx", "install", "--force", "brigadestack==0.38.2"]
+    );
     assert_eq!(ran[1][1], "setup");
     assert_eq!(ran[1][2], "--manifest");
 
@@ -798,7 +803,13 @@ fn update_stable_beta_channel_ownership_rename_lock_and_notify() {
         &alive,
     );
     assert_eq!(refused.exit_code, 1);
-    assert!(refused.stderr.as_deref().unwrap().contains("--switch-channel"));
+    assert!(
+        refused
+            .stderr
+            .as_deref()
+            .unwrap()
+            .contains("--switch-channel")
+    );
 
     // 5. Beta with --switch-channel selects newest non-yanked 0.33.0.devYYYYMMDD wheel
     http.insert_json(
@@ -838,7 +849,12 @@ fn update_stable_beta_channel_ownership_rename_lock_and_notify() {
     let beta_cmds = cmds_beta2.lock().unwrap().clone();
     assert_eq!(
         beta_cmds[0],
-        vec!["pipx", "install", "--force", "brigadestack==0.33.0.dev20260403"]
+        vec![
+            "pipx",
+            "install",
+            "--force",
+            "brigadestack==0.33.0.dev20260403"
+        ]
     );
     assert!(beta_cmds[1].contains(&"--allow-compatible-stable-manifest".to_string()));
     assert!(beta_cmds[1].contains(&"0.38.2".to_string()));
@@ -872,7 +888,11 @@ fn update_stable_beta_channel_ownership_rename_lock_and_notify() {
         &now,
         &|_| false,
     );
-    assert_eq!(reclaimed_out.exit_code, 0, "stderr={:?}", reclaimed_out.stderr);
+    assert_eq!(
+        reclaimed_out.exit_code, 0,
+        "stderr={:?}",
+        reclaimed_out.stderr
+    );
 
     // 7. Repository rename redirect (brigade -> brigadestack) verified by immutable repo ID
     let tmp_rename = TempDir::new().unwrap();

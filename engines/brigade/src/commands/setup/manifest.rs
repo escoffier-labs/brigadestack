@@ -109,12 +109,13 @@ pub fn is_valid_platform_key(key: &str) -> bool {
 }
 
 pub fn platform_key(system: Option<&str>, machine: Option<&str>) -> Result<String, String> {
-    let sys_raw = system
-        .map(|s| s.to_ascii_lowercase())
-        .unwrap_or_else(|| match std::env::consts::OS {
-            "macos" => "darwin".to_string(),
-            other => other.to_string(),
-        });
+    let sys_raw =
+        system
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_else(|| match std::env::consts::OS {
+                "macos" => "darwin".to_string(),
+                other => other.to_string(),
+            });
     let mach_raw = machine
         .map(|s| s.to_ascii_lowercase())
         .unwrap_or_else(|| std::env::consts::ARCH.to_string());
@@ -216,10 +217,18 @@ pub fn load_bytes(
     allow_standalone_legacy_revisions: bool,
     allow_compatible_stable_manifest: bool,
 ) -> Result<ComponentManifest, String> {
-    let text = std::str::from_utf8(content)
-        .map_err(|_| format!("component manifest could not be loaded: {}", source.display()))?;
-    let raw: Value = serde_json::from_str(text)
-        .map_err(|_| format!("component manifest could not be loaded: {}", source.display()))?;
+    let text = std::str::from_utf8(content).map_err(|_| {
+        format!(
+            "component manifest could not be loaded: {}",
+            source.display()
+        )
+    })?;
+    let raw: Value = serde_json::from_str(text).map_err(|_| {
+        format!(
+            "component manifest could not be loaded: {}",
+            source.display()
+        )
+    })?;
     parse_raw(
         source,
         &raw,
@@ -470,7 +479,9 @@ fn parse_known_component(
         ));
     }
     let Some(source_raw) = raw.get("source").and_then(Value::as_object) else {
-        return Err(format!("component '{name}' field 'source' must be an object"));
+        return Err(format!(
+            "component '{name}' field 'source' must be an object"
+        ));
     };
     reject_unexpected_keys(
         source_raw,
@@ -499,12 +510,16 @@ fn parse_known_component(
         ));
     }
     let Some(assets_raw) = raw.get("assets").and_then(Value::as_object) else {
-        return Err(format!("component '{name}' field 'assets' must be an object"));
+        return Err(format!(
+            "component '{name}' field 'assets' must be an object"
+        ));
     };
     let mut assets = BTreeMap::new();
     for (key, val) in assets_raw {
         if !is_valid_platform_key(key) {
-            return Err(format!("component '{name}' has invalid platform key '{key}'"));
+            return Err(format!(
+                "component '{name}' has invalid platform key '{key}'"
+            ));
         }
         if !SUPPORTED_PLATFORMS.contains(&key.as_str()) {
             return Err(format!(
@@ -516,10 +531,7 @@ fn parse_known_component(
                 "component '{name}' platform '{key}' asset must be an object"
             ));
         };
-        assets.insert(
-            key.clone(),
-            parse_asset(name, &executable, key, asset_obj)?,
-        );
+        assets.insert(key.clone(), parse_asset(name, &executable, key, asset_obj)?);
     }
     validate_asset_coverage(name, &assets)?;
     validate_release_tag_coverage(name, &assets, release_tag.as_deref())?;

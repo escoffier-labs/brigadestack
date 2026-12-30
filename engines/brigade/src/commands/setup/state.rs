@@ -95,7 +95,8 @@ pub fn is_valid_iso_datetime(text: &str) -> bool {
     // Accept ISO-8601 UTC / offset timestamps (e.g. `2026-07-19T12:00:00Z`,
     // `2026-07-19T12:00:00.123456+00:00`).
     let trimmed = text.trim();
-    let Some((date_part, rest)) = trimmed.split_once('T').or_else(|| trimmed.split_once('t')) else {
+    let Some((date_part, rest)) = trimmed.split_once('T').or_else(|| trimmed.split_once('t'))
+    else {
         return false;
     };
     if brigade_memory::pytime::parse_iso_date(date_part).is_none() {
@@ -201,10 +202,7 @@ pub fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
         .ok_or_else(|| format!("invalid path without parent: {}", path.display()))?;
     fs::create_dir_all(parent)
         .map_err(|e| format!("failed to create directory {}: {e}", parent.display()))?;
-    let name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("state");
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("state");
     let pid = std::process::id();
     let mut attempt = 0u64;
     let tmp_path = loop {

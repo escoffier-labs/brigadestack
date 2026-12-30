@@ -118,10 +118,7 @@ pub fn resolve_roots(
     })
 }
 
-pub fn setup_opt_in(
-    requested: &[String],
-    installed: Option<&InstalledState>,
-) -> BTreeSet<String> {
+pub fn setup_opt_in(requested: &[String], installed: Option<&InstalledState>) -> BTreeSet<String> {
     let mut set: BTreeSet<String> = requested.iter().cloned().collect();
     if let Some(st) = installed {
         for cid in st.components.keys() {
@@ -215,7 +212,9 @@ fn render_setup_dry_run(
 
 pub fn verify_cached_asset(path: &Path, byte_size: u64, sha256: &str) -> Result<(), String> {
     if byte_size == 0 {
-        return Err(format!("byte_size must be a positive integer, got {byte_size}"));
+        return Err(format!(
+            "byte_size must be a positive integer, got {byte_size}"
+        ));
     }
     if !is_sha256(sha256) {
         return Err(format!(
@@ -347,7 +346,10 @@ pub fn materialize_executable(cache_path: &Path, managed_path: &Path) -> Result<
             Ok(mut file) => {
                 if let Err(e) = file.write_all(&bytes).and_then(|()| file.sync_all()) {
                     let _ = fs::remove_file(&candidate);
-                    return Err(format!("failed to materialize {}: {e}", managed_path.display()));
+                    return Err(format!(
+                        "failed to materialize {}: {e}",
+                        managed_path.display()
+                    ));
                 }
                 break candidate;
             }
@@ -411,9 +413,8 @@ fn snapshot_paths(paths: &[PathBuf]) -> Result<Vec<FileSnapshot>, String> {
             }
             Ok(meta) => {
                 if meta.file_type().is_symlink() {
-                    let target = fs::read_link(path).map_err(|e| {
-                        format!("failed to read symlink {}: {e}", path.display())
-                    })?;
+                    let target = fs::read_link(path)
+                        .map_err(|e| format!("failed to read symlink {}: {e}", path.display()))?;
                     snapshots.push(FileSnapshot {
                         path: path.clone(),
                         kind: SnapshotKind::Symlink(target),
@@ -496,8 +497,9 @@ fn restore_snapshots(snapshots: &[FileSnapshot]) -> Result<(), String> {
                 #[cfg(unix)]
                 let write_res = write_res.and_then(|()| {
                     use std::os::unix::fs::PermissionsExt;
-                    fs::set_permissions(&snap.path, fs::Permissions::from_mode(*mode))
-                        .map_err(|e| format!("failed to restore mode on {}: {e}", snap.path.display()))
+                    fs::set_permissions(&snap.path, fs::Permissions::from_mode(*mode)).map_err(
+                        |e| format!("failed to restore mode on {}: {e}", snap.path.display()),
+                    )
                 });
                 write_res
             }
@@ -540,10 +542,16 @@ fn remove_transaction_managed_binaries(
 
 fn load_rollback_state(path: &Path, label: &str, platform: &str) -> Result<InstalledState, String> {
     if !path.is_file() {
-        return Err(format!("{label} installed state missing: {}", path.display()));
+        return Err(format!(
+            "{label} installed state missing: {}",
+            path.display()
+        ));
     }
     let Some(st) = load_installed_state(path) else {
-        return Err(format!("invalid {label} installed state: {}", path.display()));
+        return Err(format!(
+            "invalid {label} installed state: {}",
+            path.display()
+        ));
     };
     if st.platform != platform {
         return Err(format!(
@@ -586,7 +594,9 @@ fn run_rollback(
     let restore_ids = ordered_component_ids(&previous);
     let remove_ids: Vec<String> = KNOWN_COMPONENT_IDS
         .iter()
-        .filter(|&&cid| current.components.contains_key(cid) && !previous.components.contains_key(cid))
+        .filter(|&&cid| {
+            current.components.contains_key(cid) && !previous.components.contains_key(cid)
+        })
         .map(|&cid| cid.to_string())
         .collect();
 
@@ -612,7 +622,10 @@ fn run_rollback(
         .collect();
     let mut to_snapshot: Vec<PathBuf> = managed_paths.values().cloned().collect();
     for cid in &remove_ids {
-        to_snapshot.push(PathBuf::from(managed_executable_path(&roots.data_root, cid)));
+        to_snapshot.push(PathBuf::from(managed_executable_path(
+            &roots.data_root,
+            cid,
+        )));
     }
     to_snapshot.push(current_path.clone());
     to_snapshot.push(previous_path.clone());
@@ -686,7 +699,9 @@ fn check_saved_beta_pin(
 ) -> Result<(), String> {
     let pin_path = update_state_path(&roots.data_root);
     let running = release_version_tuple(running_version).ok_or_else(|| {
-        format!("cannot parse running Brigade version '{running_version}' for saved pin in {pin_path}")
+        format!(
+            "cannot parse running Brigade version '{running_version}' for saved pin in {pin_path}"
+        )
     })?;
     let pin = release_version_tuple(&manifest.brigade_version).ok_or_else(|| {
         format!(
@@ -694,16 +709,16 @@ fn check_saved_beta_pin(
             manifest.brigade_version
         )
     })?;
-    let importer_floor = release_version_tuple(MIN_EVIDENCE_ACK_RELEASE)
-        .ok_or_else(|| format!("invalid evidence acknowledgement release '{MIN_EVIDENCE_ACK_RELEASE}'"))?;
+    let importer_floor = release_version_tuple(MIN_EVIDENCE_ACK_RELEASE).ok_or_else(|| {
+        format!("invalid evidence acknowledgement release '{MIN_EVIDENCE_ACK_RELEASE}'")
+    })?;
     let mut minimum = if running >= importer_floor {
         importer_floor
     } else {
         vec![0, 0, 0]
     };
-    let mut reason = format!(
-        "the receipt importer requires engines from v{MIN_EVIDENCE_ACK_RELEASE} or newer"
-    );
+    let mut reason =
+        format!("the receipt importer requires engines from v{MIN_EVIDENCE_ACK_RELEASE} or newer");
     let installed = load_installed_state(Path::new(&installed_state_path(&roots.data_root)));
     if let Some(ref inst) = installed {
         let inst_tag = inst.manifest_revision.split('+').next().unwrap_or("");
@@ -796,9 +811,7 @@ fn load_verified_exact_release_manifest(
             let _ = fs::remove_file(&cached);
             return Ok(None);
         }
-        return Err(
-            "cached exact-release manifest digest does not match update state".to_string(),
-        );
+        return Err("cached exact-release manifest digest does not match update state".to_string());
     }
 
     let mut release = ResolvedRelease {
@@ -819,9 +832,7 @@ fn load_verified_exact_release_manifest(
             http,
         )?;
         if release.target_commit != state.component_target_commit {
-            return Err(
-                "cached manifest release commit does not match update state".to_string(),
-            );
+            return Err("cached manifest release commit does not match update state".to_string());
         }
     }
     match validate_release_manifest_bytes(&release, compatible) {
@@ -845,9 +856,10 @@ fn load_setup_manifest(
     if let Some(ref raw_path) = args.manifest {
         let path = expand_user(raw_path);
         let zero_sha = "0".repeat(64);
-        let cache_manifest_dir = PathBuf::from(verified_manifest_path(&roots.cache_root, &zero_sha)?)
-            .parent()
-            .map(Path::to_path_buf);
+        let cache_manifest_dir =
+            PathBuf::from(verified_manifest_path(&roots.cache_root, &zero_sha)?)
+                .parent()
+                .map(Path::to_path_buf);
         let in_cache = cache_manifest_dir.as_ref().is_some_and(|dir| {
             let p_parent = path.parent();
             let direct_eq = p_parent.is_some_and(|p| p == dir.as_path());
@@ -861,8 +873,9 @@ fn load_setup_manifest(
                 .allow_compatible_stable_manifest
                 .as_deref()
                 .unwrap_or(running_version);
-            let bytes = fs::read(&path)
-                .map_err(|_| format!("component manifest could not be loaded: {}", path.display()))?;
+            let bytes = fs::read(&path).map_err(|_| {
+                format!("component manifest could not be loaded: {}", path.display())
+            })?;
             let release =
                 authenticate_release_manifest(&bytes, &format!("v{ver}"), args.offline, http)?;
             if in_cache {
@@ -921,14 +934,18 @@ fn load_setup_manifest(
     }
 
     if args.offline {
-        return Err(
-            "offline setup requires a verified exact-release manifest cache".to_string(),
-        );
+        return Err("offline setup requires a verified exact-release manifest cache".to_string());
     }
 
     let tag = format!("v{running_version}");
-    let release = resolve_release(http, false, Some(&tag), Some(Path::new(&roots.cache_root)), None)
-        .map_err(|e| format!("exact release manifest setup failed: {e}"))?;
+    let release = resolve_release(
+        http,
+        false,
+        Some(&tag),
+        Some(Path::new(&roots.cache_root)),
+        None,
+    )
+    .map_err(|e| format!("exact release manifest setup failed: {e}"))?;
     cache_manifest(Path::new(&roots.cache_root), &release)
         .map_err(|e| format!("exact release manifest setup failed: {e}"))?;
     let manifest = validate_release_manifest_bytes(&release, false)
@@ -936,7 +953,10 @@ fn load_setup_manifest(
     Ok((manifest, Some(release), None))
 }
 
-fn publish_auto_setup_release_state(roots: &SetupRoots, release: &ResolvedRelease) -> Result<(), String> {
+fn publish_auto_setup_release_state(
+    roots: &SetupRoots,
+    release: &ResolvedRelease,
+) -> Result<(), String> {
     let st_path = PathBuf::from(update_state_path(&roots.data_root));
     let current = load_update_state(&st_path);
     let (channel, owner, cli_coordinate) = match current {
@@ -1004,8 +1024,7 @@ pub fn run_setup_with(
         let compatible_ver = auto_compatible_ver
             .as_deref()
             .or(args.allow_compatible_stable_manifest.as_deref());
-        let compatible_stable =
-            compatible_ver.is_some_and(|v| v == manifest_obj.brigade_version);
+        let compatible_stable = compatible_ver.is_some_and(|v| v == manifest_obj.brigade_version);
 
         if manifest_obj.brigade_version != running_version && !compatible_stable {
             return Err(format!(
@@ -1063,7 +1082,10 @@ pub fn run_setup_with(
         let mut to_snapshot: Vec<PathBuf> = managed_paths.values().cloned().collect();
         if let Some(ref cur) = current_state {
             for cid in cur.components.keys() {
-                to_snapshot.push(PathBuf::from(managed_executable_path(&roots.data_root, cid)));
+                to_snapshot.push(PathBuf::from(managed_executable_path(
+                    &roots.data_root,
+                    cid,
+                )));
             }
         }
         to_snapshot.push(current_state_path.clone());

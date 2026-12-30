@@ -14,9 +14,7 @@ use std::process::Command;
 use clap::{Args, ValueEnum};
 
 use crate::CommandOutcome;
-use crate::commands::setup::manifest::{
-    ComponentManifest, platform_key, release_version_tuple,
-};
+use crate::commands::setup::manifest::{ComponentManifest, platform_key, release_version_tuple};
 use crate::commands::setup::paths::{
     cache_root, current_env, data_root, installed_state_path, managed_executable_path,
     update_lock_path, update_state_path, verified_manifest_path,
@@ -179,7 +177,8 @@ fn installed_engines_match(
             || rec.asset_name != entry.asset_name
             || rec.byte_size != entry.byte_size
             || rec.sha256 != entry.sha256
-            || canonical_release_url(&rec.download_url) != canonical_release_url(&entry.download_url)
+            || canonical_release_url(&rec.download_url)
+                != canonical_release_url(&entry.download_url)
             || rec.executable != entry.managed_path
             || !managed_executable_is_ready(
                 Path::new(&entry.managed_path),
@@ -260,7 +259,9 @@ fn repair_matching_engines(
     if let Some(ref inst) = installed {
         if inst.manifest_revision != active_manifest.manifest_revision {
             let tag = inst.manifest_revision.split('+').next().unwrap_or("");
-            let inst_ver_str = tag.strip_prefix('v').unwrap_or(inst.brigade_version.as_str());
+            let inst_ver_str = tag
+                .strip_prefix('v')
+                .unwrap_or(inst.brigade_version.as_str());
             let inst_ver = release_version_tuple(inst_ver_str);
             let target_ver = release_version_tuple(&release.version);
             if let (Some(v), Some(t)) = (inst_ver, target_ver) {
@@ -273,9 +274,10 @@ fn repair_matching_engines(
                     preserving = Some(pres_msg.clone());
                     cache_release = None;
 
-                    if let Some((cand, cand_path)) =
-                        cached_pinned_manifest_for_revision(&roots.cache_root, &inst.manifest_revision)
-                    {
+                    if let Some((cand, cand_path)) = cached_pinned_manifest_for_revision(
+                        &roots.cache_root,
+                        &inst.manifest_revision,
+                    ) {
                         let ver = cand.brigade_version.clone();
                         active_manifest = cand;
                         setup_command = vec![
@@ -305,23 +307,16 @@ fn repair_matching_engines(
                                 "cannot repair newer engine release {repair_tag} without its verified manifest. Run setup from the corresponding CLI or pass its verified manifest explicitly."
                             ));
                         }
-                        let resolved = resolve_release(
-                            http,
-                            false,
-                            Some(tag),
-                            Some(&paths.cache_root),
-                            None,
-                        )?;
+                        let resolved =
+                            resolve_release(http, false, Some(tag), Some(&paths.cache_root), None)?;
                         let validated = validate_release_manifest_bytes(&resolved, true)?;
                         if validated.manifest_revision != inst.manifest_revision {
                             return Err(format!(
                                 "published manifest for {tag} does not match the installed revision"
                             ));
                         }
-                        let cached_p = verified_manifest_path(
-                            &roots.cache_root,
-                            &resolved.manifest_sha256,
-                        )?;
+                        let cached_p =
+                            verified_manifest_path(&roots.cache_root, &resolved.manifest_sha256)?;
                         let ver = validated.brigade_version.clone();
                         active_manifest = validated;
                         cache_release = Some(resolved);
@@ -423,13 +418,7 @@ For a stale beta pin, use a compatible manifest as described in docs/update-chan
         }
         ensure_channel_ownership(current.as_ref(), channel, args.switch_channel)?;
 
-        let release = resolve_release(
-            http,
-            true,
-            None,
-            Some(&selected_paths.cache_root),
-            None,
-        )?;
+        let release = resolve_release(http, true, None, Some(&selected_paths.cache_root), None)?;
         let manifest = validate_release_manifest_bytes(&release, channel == "beta")?;
         let coordinate = if channel == "stable" {
             release.version.clone()
@@ -503,7 +492,7 @@ For a stale beta pin, use a compatible manifest as described in docs/update-chan
         ];
 
         if args.dry_run {
-            let lines = vec![
+            let lines = [
                 format_command(&install_command),
                 format!(
                     "brigade update: would run setup with the verified manifest for {} using {}",

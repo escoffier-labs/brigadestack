@@ -25,10 +25,23 @@ pub enum RedirectPolicy {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TransportError {
-    RepositoryRenamed { original: String, target: String },
-    HttpStatus { url: String, status: u16, detail: String },
-    RedirectRefused { url: String, status: u16, detail: String },
-    SizeExceeded { limit: u64 },
+    RepositoryRenamed {
+        original: String,
+        target: String,
+    },
+    HttpStatus {
+        url: String,
+        status: u16,
+        detail: String,
+    },
+    RedirectRefused {
+        url: String,
+        status: u16,
+        detail: String,
+    },
+    SizeExceeded {
+        limit: u64,
+    },
     InvalidJson(String),
     Io(String),
 }
@@ -255,7 +268,10 @@ impl DefaultCurlTransport {
             if k.eq_ignore_ascii_case("user-agent") {
                 has_ua = true;
             }
-            cfg.push_str(&format!("header = {}\n", quote_curl_config(&format!("{k}: {v}"))));
+            cfg.push_str(&format!(
+                "header = {}\n",
+                quote_curl_config(&format!("{k}: {v}"))
+            ));
         }
         if !has_ua {
             cfg.push_str(&format!(

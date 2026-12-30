@@ -44,9 +44,7 @@ impl SmokeRunner for SystemSmokeRunner {
             return Err("empty smoke command".to_string());
         };
         let mut cmd = Command::new(program);
-        cmd.args(args)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+        cmd.args(args).stdout(Stdio::piped()).stderr(Stdio::piped());
         if stdin_data.is_some() {
             cmd.stdin(Stdio::piped());
         } else {

@@ -14,9 +14,7 @@ use crate::commands::json_pretty;
 use crate::commands::setup::paths::{is_git_sha, is_sha256};
 use crate::commands::setup::state::{is_valid_iso_datetime, write_bytes_atomic};
 
-use super::release::{
-    MANIFEST_ASSET, RENAMED_REPOSITORY, REPOSITORY, is_release_url, parse_tag,
-};
+use super::release::{MANIFEST_ASSET, RENAMED_REPOSITORY, REPOSITORY, is_release_url, parse_tag};
 
 pub const STATE_SCHEMA_VERSION: u64 = 1;
 
@@ -206,8 +204,9 @@ pub struct UpdateLock {
 impl UpdateLock {
     pub fn acquire(path: &Path, pid_alive: &dyn Fn(u32) -> bool) -> Result<Self, String> {
         if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|e| format!("failed to create lock directory {}: {e}", parent.display()))?;
+            fs::create_dir_all(parent).map_err(|e| {
+                format!("failed to create lock directory {}: {e}", parent.display())
+            })?;
         }
         for attempt in 0..2 {
             let mut opts = fs::OpenOptions::new();
@@ -234,10 +233,7 @@ impl UpdateLock {
                         if let Some(stale_pid) = read_lock_pid(path) {
                             if !pid_alive(stale_pid) {
                                 fs::remove_file(path).map_err(|_| {
-                                    format!(
-                                        "another brigade update owns lock {}",
-                                        path.display()
-                                    )
+                                    format!("another brigade update owns lock {}", path.display())
                                 })?;
                                 continue;
                             }
