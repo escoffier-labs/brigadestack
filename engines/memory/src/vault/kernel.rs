@@ -677,6 +677,42 @@ pub fn unfinished_operations(target: &Path) -> Vec<(String, Value)> {
     out
 }
 
+pub fn operation_status(target: &Path, operation_id: &str) -> Option<String> {
+    let op_dir = operation_dir(target, operation_id).ok()?;
+    let journal = read_journal(&op_dir)?;
+    journal
+        .get("status")
+        .and_then(Value::as_str)
+        .map(ToString::to_string)
+}
+
+pub fn unfinished_overlap(target: &Path, rel_paths: &[String]) -> Option<String> {
+    let target_resolved = fsio::resolve(&fsio::expand_user(target));
+    let incoming: HashSet<PathBuf> = rel_paths
+        .iter()
+        .map(|p| physical_path(&target_resolved.join(p)))
+        .collect();
+    for (op_id, op_journal) in unfinished_operations(target) {
+        let overlaps = op_journal
+            .get("mutations")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.is_empty()
+                    || arr.iter().any(|m| {
+                        let Some(dest) = m.get("destination").and_then(Value::as_str) else {
+                            return true;
+                        };
+                        incoming.contains(&physical_path(Path::new(dest)))
+                    })
+            })
+            .unwrap_or(true);
+        if overlaps {
+            return Some(op_id);
+        }
+    }
+    None
+}
+
 pub fn supersede(target: &Path, operation_id: &str) -> Result<(), ProjectionError> {
     let op_dir = operation_dir(target, operation_id)?;
     let Some(mut journal) = read_journal(&op_dir) else {
@@ -700,24 +736,42 @@ pub fn supersede(target: &Path, operation_id: &str) -> Result<(), ProjectionErro
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_string();
-    let receipt = json!({
-        "schema_version": SCHEMA_VERSION,
-        "operation_id": operation_id,
-        "projector": projector,
-        "source_digest": source_digest,
-        "destinations": [],
-        "validator_results": [],
-        "mutation_counts": {"create": 0, "replace": 0, "remove": 0},
-        "terminal_state": "superseded",
-        "recovery_command": Value::Null,
-    });
-    let receipt_text = format!("{}\n", pyjson::dumps(&receipt, Style::Indent2));
-    vfs::write_owner_only(&op_dir.join("receipt.json"), &receipt_text)
-        .map_err(|e| ProjectionError::new(format!("write superseded receipt failed: {e}")))?;
+    let mut counts: BTreeMap<String, usize> = BTreeMap::from([
+        ("create".to_string(), 0),
+        ("replace".to_string(), 0),
+        ("remove".to_string(), 0),
+    ]);
+    let mut destinations = Vec::new();
+    if let Some(muts) = journal.get("mutations").and_then(Value::as_array) {
+        for m in muts {
+            let mut_kind = m
+                .get("mutation")
+                .and_then(Value::as_str)
+                .unwrap_or("replace");
+            *counts.entry(mut_kind.to_string()).or_insert(0) += 1;
+            destinations.push(json!({
+                "display_path": m.get("display_path").and_then(Value::as_str).unwrap_or(""),
+                "mutation": mut_kind,
+                "before_digest": m.get("expected_before").and_then(Value::as_str).unwrap_or(""),
+                "after_digest": m.get("desired_after").and_then(Value::as_str).unwrap_or(""),
+            }));
+        }
+    }
+    let receipt = Receipt {
+        schema_version: SCHEMA_VERSION,
+        operation_id: operation_id.to_string(),
+        projector,
+        source_digest,
+        destinations,
+        validator_results: Vec::new(),
+        mutation_counts: counts,
+        terminal_state: "superseded".to_string(),
+        recovery_command: None,
+    };
     if let Some(obj) = journal.as_object_mut() {
         obj.insert("status".into(), json!("superseded"));
     }
-    write_journal(&op_dir, &journal)?;
+    persist_receipt(&op_dir, &receipt, &journal, true)?;
     Ok(())
 }
 

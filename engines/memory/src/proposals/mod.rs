@@ -2426,24 +2426,10 @@ pub fn apply_command(
         } else {
             None
         };
-        let target_set: BTreeSet<String> = mut_paths.iter().cloned().collect();
-        for (op_name, op_journal) in kernel::unfinished_operations(&resolved) {
-            let overlaps = op_journal
-                .get("mutations")
-                .and_then(Value::as_array)
-                .map(|arr| {
-                    arr.iter().any(|m| {
-                        m.get("display_path")
-                            .and_then(Value::as_str)
-                            .is_some_and(|p| target_set.contains(p))
-                    })
-                })
-                .unwrap_or(true);
-            if overlaps {
-                return Err(ProposalError::state(format!(
-                    "unfinished overlapping kernel operation {op_name} under .brigade/projection/operations/{op_name}"
-                )));
-            }
+        if let Some(op_name) = kernel::unfinished_overlap(&resolved, &mut_paths) {
+            return Err(ProposalError::state(format!(
+                "unfinished overlapping kernel operation {op_name} under .brigade/projection/operations/{op_name}"
+            )));
         }
         refuse_read_only(&care, &mut_paths).map_err(|e| e.with_exit(1))?;
         validate_live(&resolved, &proposal)?;

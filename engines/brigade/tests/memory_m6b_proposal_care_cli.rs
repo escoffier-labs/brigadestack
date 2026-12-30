@@ -1002,7 +1002,7 @@ fn helium_rereview_regressions_recovery_kernel_ops_proposals_and_rollback_chain(
     fs::create_dir_all(dec_dir2.join("before")).unwrap();
     fs::write(cards_dir.join("stay.md"), safety_bytes).unwrap();
     fs::write(arch_dir.join("stay.md"), safety_bytes).unwrap();
-    fs::write(dec_dir2.join("before/1"), safety_bytes).unwrap();
+    fs::write(dec_dir2.join("before/1.bin"), safety_bytes).unwrap();
     let dec_json2 = serde_json::json!({
         "schema": "brigade.memory-care-decision.v1",
         "decision_id": dec_id2,
@@ -1056,13 +1056,94 @@ fn helium_rereview_regressions_recovery_kernel_ops_proposals_and_rollback_chain(
     )
     .unwrap();
     let resolved2 = brigade_memory::care::journal::resolve_prepared(&target, None).unwrap();
+    let entry2 = resolved2
+        .iter()
+        .find(|e| e["decision_id"] == dec_id2)
+        .unwrap_or_else(|| panic!("expected {dec_id2} to be resolved, got: {resolved2:?}"));
+    assert_eq!(
+        entry2["phase"], "committed",
+        "expected superseded finish op to retry with unique op id and commit, got: {entry2:?}"
+    );
     assert!(
-        resolved2.iter().any(|e| e["decision_id"] == dec_id2),
-        "expected {dec_id2} to be resolved, got: {resolved2:?}"
+        !cards_dir.join("stay.md").exists(),
+        "expected committed recovery to remove stay.md"
     );
     let j_after: Value =
         serde_json::from_str(&fs::read_to_string(op_dir.join("journal.json")).unwrap()).unwrap();
     assert_eq!(j_after["status"], "superseded");
+    let r_after: Value =
+        serde_json::from_str(&fs::read_to_string(op_dir.join("receipt.json")).unwrap()).unwrap();
+    assert_eq!(r_after["schema"], "brigade.projection.receipt.v1");
+    assert_eq!(r_after["terminal_state"], "superseded");
+    assert_eq!(r_after["destinations"].as_array().unwrap().len(), 1);
+    assert!(
+        target
+            .join(format!(
+                ".brigade/projection/operations/care-{dec_id2}-finish-2/journal.json"
+            ))
+            .exists(),
+        "expected retry finish op to use unique operation id care-{dec_id2}-finish-2"
+    );
+
+    // Medium #2: empty mutations array in unfinished kernel op must NOT be superseded.
+    let dec_id3 = "20261229T200200Z-archive-00000003";
+    let dec_dir3 = target.join(format!(".brigade/memory-care/journal/{dec_id3}"));
+    fs::create_dir_all(dec_dir3.join("before")).unwrap();
+    fs::write(cards_dir.join("stay3.md"), safety_bytes).unwrap();
+    fs::write(arch_dir.join("stay3.md"), safety_bytes).unwrap();
+    fs::write(dec_dir3.join("before/1.bin"), safety_bytes).unwrap();
+    fs::write(
+        dec_dir3.join("decision.json"),
+        serde_json::to_string_pretty(&serde_json::json!({
+            "schema": "brigade.memory-care-decision.v1",
+            "decision_id": dec_id3,
+            "kind": "archive",
+            "reason": "test empty mutations",
+            "card_id": null,
+            "undoes": null,
+            "undone_by": null,
+            "hub": null,
+            "phase": "prepared",
+            "status": "prepared",
+            "created_at": "2026-12-29T20:02:00Z",
+            "paths": ["memory/archive/stay3.md", "memory/cards/stay3.md"],
+            "prepared_paths": ["memory/archive/stay3.md"],
+            "before_absent": [true, false],
+            "after_sha256": {
+                "memory/archive/stay3.md": safety_sha,
+                "memory/cards/stay3.md": null,
+            },
+            "after_bytes": [safety_b64, null],
+            "modes": {},
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let op_dir3 = target.join(format!(
+        ".brigade/projection/operations/care-{dec_id3}-finish"
+    ));
+    fs::create_dir_all(&op_dir3).unwrap();
+    fs::write(
+        op_dir3.join("journal.json"),
+        serde_json::to_string_pretty(&serde_json::json!({
+            "schema_version": 1,
+            "operation_id": format!("care-{dec_id3}-finish"),
+            "projector": "memory-care",
+            "status": "recovery-required",
+            "mutations": []
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let resolved3 =
+        brigade_memory::care::journal::resolve_prepared(&target, Some(dec_id3)).unwrap();
+    assert_eq!(resolved3.len(), 1);
+    assert_eq!(
+        resolved3[0]["phase"], "operator_required",
+        "empty mutations array must not be superseded: {resolved3:?}"
+    );
+    fs::remove_dir_all(&op_dir3).unwrap();
+    fs::remove_dir_all(&dec_dir3).unwrap();
 
     // 3. Findings #3 & #4: v1 proposal inbound stem wiki link refusal when other has
     // explicit id != stem, index <...> rewrite skipping inline code, and overlapping

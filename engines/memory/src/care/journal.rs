@@ -509,8 +509,18 @@ fn execute_phase(
     if mutations.is_empty() {
         return Ok(());
     }
+    let base_op_id = format!("care-{decision_id}-{phase}");
+    let mut operation_id = base_op_id.clone();
+    let mut attempt: u32 = 2;
+    while matches!(
+        kernel::operation_status(target, &operation_id).as_deref(),
+        Some("superseded")
+    ) {
+        operation_id = format!("{base_op_id}-{attempt}");
+        attempt = attempt.saturating_add(1);
+    }
     let plan = kernel::build_plan(
-        format!("care-{decision_id}-{phase}"),
+        operation_id,
         "memory-care".to_string(),
         decision_id.to_string(),
         mutations,
@@ -1001,6 +1011,7 @@ pub fn resolve_prepared(target: &Path, decision_id: Option<&str>) -> Result<Vec<
         let mut changes = Vec::new();
         let mut drifted = false;
         let mut drift_reason = String::new();
+        let mut prepared_load_error = false;
 
         for (idx, path) in d.paths.iter().enumerate() {
             let live = match current(target, path) {
@@ -1056,48 +1067,53 @@ pub fn resolve_prepared(target: &Path, decision_id: Option<&str>) -> Result<Vec<
                     after: after_val,
                     mode,
                 });
+            } else if prep_set.contains(path) {
+                prepared_load_error = true;
             }
         }
 
         let decision_rel = format!("{JOURNAL_REL}/{id}/decision.json");
-        let matching_unfinished =
-            kernel::unfinished_operations(target)
-                .into_iter()
-                .find(|(op_id, _)| {
-                    *op_id == id
-                        || ["prepare", "finish", "repair", "apply"]
-                            .iter()
-                            .any(|suffix| *op_id == format!("care-{id}-{suffix}"))
-                });
-        if let Some((op_id, op_journal)) = matching_unfinished {
+        let prefix = format!("care-{id}-");
+        let matching_unfinished: Vec<(String, Value)> = kernel::unfinished_operations(target)
+            .into_iter()
+            .filter(|(op_id, _)| *op_id == id || op_id.starts_with(&prefix))
+            .collect();
+        let mut blocked_op: Option<String> = None;
+        for (op_id, op_journal) in matching_unfinished {
             let can_supersede = op_journal
                 .get("mutations")
                 .and_then(Value::as_array)
                 .map(|muts| {
-                    muts.iter().all(|m| {
-                        let Some(p) = m.get("display_path").and_then(Value::as_str) else {
-                            return false;
-                        };
-                        let Some(exp_before) = m.get("expected_before").and_then(Value::as_str)
-                        else {
-                            return false;
-                        };
-                        let live = current(target, p).ok().flatten();
-                        kernel::content_digest(live.as_deref()) == exp_before
-                    })
+                    !muts.is_empty()
+                        && muts.iter().all(|m| {
+                            let Some(p) = m.get("display_path").and_then(Value::as_str) else {
+                                return false;
+                            };
+                            let Some(exp_before) = m.get("expected_before").and_then(Value::as_str)
+                            else {
+                                return false;
+                            };
+                            match current(target, p) {
+                                Ok(live) => kernel::content_digest(live.as_deref()) == exp_before,
+                                Err(_) => false,
+                            }
+                        })
                 })
                 .unwrap_or(false);
-            let superseded = can_supersede && kernel::supersede(target, &op_id).is_ok();
-            if !superseded {
-                results.push(json!({
-                    "decision_id": id,
-                    "phase": "operator_required",
-                    "reason": format!(
-                        "unfinished kernel operation {op_id} under .brigade/projection/operations/{op_id} with partial state; inspect before-images before retrying"
-                    ),
-                }));
-                continue;
+            if !(can_supersede && kernel::supersede(target, &op_id).is_ok()) {
+                blocked_op = Some(op_id);
+                break;
             }
+        }
+        if let Some(op_id) = blocked_op {
+            results.push(json!({
+                "decision_id": id,
+                "phase": "operator_required",
+                "reason": format!(
+                    "unfinished kernel operation {op_id} under .brigade/projection/operations/{op_id} with partial state; inspect before-images before retrying"
+                ),
+            }));
+            continue;
         }
         if drifted {
             let source_missing = d.paths.iter().enumerate().any(|(idx, path)| {
@@ -1112,22 +1128,25 @@ pub fn resolve_prepared(target: &Path, decision_id: Option<&str>) -> Result<Vec<
                     }
             });
             let mut cleanup: Vec<Change> = Vec::new();
-            let mut restorable = !source_missing;
+            let mut restorable = !source_missing && !prepared_load_error;
             if !source_missing {
                 for c in &changes {
                     if !prep_set.contains(&c.path) {
                         continue;
                     }
-                    let live = current(target, &c.path).ok().flatten();
-                    if live == c.after {
-                        cleanup.push(Change {
-                            path: c.path.clone(),
-                            before: live,
-                            after: c.before.clone(),
-                            mode: c.mode,
-                        });
-                    } else if live != c.before {
-                        restorable = false;
+                    match current(target, &c.path) {
+                        Ok(live) if live == c.after => {
+                            cleanup.push(Change {
+                                path: c.path.clone(),
+                                before: live,
+                                after: c.before.clone(),
+                                mode: c.mode,
+                            });
+                        }
+                        Ok(live) if live == c.before => {}
+                        _ => {
+                            restorable = false;
+                        }
                     }
                 }
                 if !cleanup.is_empty()
