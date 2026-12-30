@@ -659,6 +659,19 @@ impl CoveredUnion {
         out
     }
 
+    /// Merge another [`CoveredUnion`] into this one, preserving stream and
+    /// raw range counts.
+    pub fn merge(&mut self, other: &CoveredUnion) {
+        self.streams += other.streams;
+        self.raw_ranges += other.raw_ranges;
+        for (path, set) in &other.ranges {
+            self.ranges
+                .entry(path.clone())
+                .or_default()
+                .extend(set.iter().copied());
+        }
+    }
+
     pub fn inputs(&self) -> CoverageInputs {
         let merged = self.merged();
         CoverageInputs {

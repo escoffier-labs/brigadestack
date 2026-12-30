@@ -2073,6 +2073,11 @@ pub struct WorkRunRequest {
     /// Optional explicit override for the Blood execution engine (`auto|vm|native`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blood_engine: Option<crate::blood::BloodEngine>,
+    /// Optional Phase 3B changed-line coverage configuration. When `None`
+    /// (default), changed-line coverage is not computed and
+    /// `WorkRunReport.changed_lines` is omitted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub changed_lines: Option<crate::gate::GateChangedLinesConfig>,
 }
 
 /// The Rust decision returned to the thin Python receipt writer.
@@ -2106,6 +2111,8 @@ pub struct WorkRunReport {
     pub head_sha: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub env_fingerprint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub changed_lines: Option<crate::changed_lines::ChangedLinesReport>,
 }
 
 pub const WORK_RUN_SCHEMA: &str = "brigade.verify_work_run.v1";
@@ -2303,6 +2310,8 @@ pub fn work_run(request: &WorkRunRequest) -> Result<WorkRunReport> {
     if request.require_base_pinned && !request.hermetic {
         bail!("work_run: require_base_pinned requires hermetic=true");
     }
+    let prepared_changed_lines =
+        crate::gate::prepare_changed_lines(request.changed_lines.as_ref())?;
     let active_blood_policy = match request.blood_policy_mode {
         crate::blood::BloodPolicyMode::Off => None,
         crate::blood::BloodPolicyMode::Auto => {
@@ -2348,6 +2357,8 @@ pub fn work_run(request: &WorkRunRequest) -> Result<WorkRunReport> {
         reuse_reason = Some("blood_policy_disables_reuse".into());
     } else if request.reuse_enabled && request.hermetic {
         reuse_reason = Some("hermetic_disables_worktree_reuse".into());
+    } else if request.reuse_enabled && prepared_changed_lines.is_some() {
+        reuse_reason = Some("changed_lines_disables_reuse".into());
     } else if request.reuse_enabled {
         let decision = select_reuse_receipt(&ReuseRequest {
             root: root.clone(),
@@ -2374,11 +2385,25 @@ pub fn work_run(request: &WorkRunRequest) -> Result<WorkRunReport> {
                 tree_stable: Some(true),
                 head_sha: None,
                 env_fingerprint: None,
+                changed_lines: None,
             });
         }
     }
-    let (gate, mut receipt_commands, mut rc, mut status) = if request.commands.is_empty() {
-        (None, Vec::new(), 0i32, "completed".to_string())
+    let (gate, changed_lines, mut receipt_commands, mut rc, mut status) = if request
+        .commands
+        .is_empty()
+    {
+        let changed_lines = match &prepared_changed_lines {
+            Some(prepared) => Some(prepared.evaluate(&crate::changed_lines::CoveredUnion::new())?),
+            None => None,
+        };
+        (
+            None,
+            changed_lines,
+            Vec::new(),
+            0i32,
+            "completed".to_string(),
+        )
     } else {
         let specs: Vec<crate::gate::CommandSpec> = request
             .commands
@@ -2409,7 +2434,12 @@ pub fn work_run(request: &WorkRunRequest) -> Result<WorkRunReport> {
         options.hermetic = request.hermetic;
         options.require_base_pinned = request.hermetic && request.require_base_pinned;
         options.enforce_control_policy = request.hermetic && request.require_base_pinned;
-        let gate = crate::gate::execute_gate(&gate_plan, &options)?;
+        let gate = crate::gate::execute_gate_with_prepared(
+            &gate_plan,
+            &options,
+            prepared_changed_lines.as_ref(),
+        )?;
+        let changed_lines = gate.changed_lines.clone();
         let display_by_id: BTreeMap<String, String> = {
             let ids = gate
                 .commands
@@ -2436,7 +2466,7 @@ pub fn work_run(request: &WorkRunRequest) -> Result<WorkRunReport> {
             .collect();
         let rc = receipt_rc(&gate.commands);
         let status = receipt_status(&gate.commands);
-        (Some(gate), cmds, rc, status)
+        (Some(gate), changed_lines, cmds, rc, status)
     };
 
     let mut blood_run = None;
@@ -2468,6 +2498,19 @@ pub fn work_run(request: &WorkRunRequest) -> Result<WorkRunReport> {
                 status = "failed".into();
             }
             blood_run = Some(report);
+        }
+    }
+
+    let changed_lines_failed = prepared_changed_lines
+        .as_ref()
+        .is_some_and(crate::gate::PreparedChangedLines::enforce)
+        && changed_lines.as_ref().is_some_and(|cl| {
+            cl.status == crate::changed_lines::ChangedLinesStatus::BelowThreshold
+        });
+    if changed_lines_failed && status == "completed" {
+        status = "failed".into();
+        if rc == 0 {
+            rc = 4;
         }
     }
 
@@ -2515,6 +2558,7 @@ pub fn work_run(request: &WorkRunRequest) -> Result<WorkRunReport> {
         tree_stable,
         head_sha: None,
         env_fingerprint: None,
+        changed_lines,
     })
 }
 
@@ -3504,6 +3548,7 @@ mod tests {
             require_base_pinned: false,
             blood_policy_mode: crate::blood::BloodPolicyMode::Auto,
             blood_engine: None,
+            changed_lines: None,
         }
     }
 

@@ -91,7 +91,13 @@ preserve shadow/opt-in semantics and backward compatibility):
   `--changed-lines-*` to avoid colliding with `--head` (receipt commit),
   defaults to shadow attachment until `--enforce-changed-lines` is opted into,
   and records policy provenance with `authority: "caller_supplied"` (matching
-  `brigade-verify changed-lines`). Legacy CI selection scripts (`scripts/ci_*`)
+  `brigade-verify changed-lines`). The same `--changed-lines-*` and
+  `--enforce-changed-lines` flags are wired into `brigade work verify run` and
+  `WorkRunRequest.changed_lines` / `work_gate::work_run` (disabling worktree
+  receipt reuse with `changed_lines_disables_reuse`, failing closed before any
+  command runs, attaching `changed_lines` to `WorkRunReport` and
+  `receipt.json`, and setting `status = "failed"` / exit 4 / non-gating when
+  enforced and `below_threshold`). Legacy CI selection scripts (`scripts/ci_*`)
   remain unchanged.
 
 The `gate work` subcommands are the production cutover of the Python
@@ -1077,8 +1083,9 @@ absolute by normalization and will not match repo-relative edges.
   hermetic-only local store (with opt-in `gate run --cas-serve`/`--cas-write`).
   Signed Hub-side CAS entries, escape audits, and mutation/quarantine signals
   remain later Phase 3 slices (RFC Phase 3). Phase 3B changed-line coverage is
-  wired into `gate run` via opt-in `--changed-lines-*` flags (shadow attachment
-  by default, opt-in `--enforce-changed-lines`).
+  wired into `gate run`, `work_gate::work_run`, and `brigade work verify run`
+  via opt-in `--changed-lines-*` flags (shadow attachment by default, opt-in
+  `--enforce-changed-lines`).
 - Retiring the five legacy selectors after the escape-rate gate passes
   (post-gate Phase 1F). This slice adds path-filtered `verify-engine-*` CI
   jobs (MSRV check, build/test on Linux, test on Windows) to `.github/workflows/ci.yml`
