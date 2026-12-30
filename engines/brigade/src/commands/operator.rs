@@ -2205,20 +2205,22 @@ fn hermes_adapter_checks(target: &Path, inbox_rel: &str) -> Vec<Value> {
 type CheckupSurfaceResult = (&'static str, bool, u8, Option<usize>, Option<Value>);
 
 fn checkup_tools_surface(target: &Path) -> CheckupSurfaceResult {
-    let config_path = target.join(".brigade").join("tools.json");
+    let config_path = target.join(".brigade").join("tools.toml");
     if !config_path.exists() {
         return ("brigade tools doctor --target .", true, 0, Some(0), None);
     }
     let mut issues = 0usize;
-    match read_json_object_file(&config_path) {
-        Ok(Some(obj)) => {
-            if let Some(tools) = obj.get("tools") {
-                if !tools.is_array() {
-                    issues += 1;
+    match fs::read_to_string(&config_path) {
+        Ok(raw) => match raw.parse::<toml::Table>() {
+            Ok(table) => {
+                if let Some(tools) = table.get("tools") {
+                    if !tools.is_array() && !tools.is_table() {
+                        issues += 1;
+                    }
                 }
             }
-        }
-        Ok(None) => {}
+            Err(_) => issues += 1,
+        },
         Err(_) => issues += 1,
     }
     let ready = issues == 0;
