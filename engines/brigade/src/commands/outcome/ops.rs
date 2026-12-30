@@ -1159,6 +1159,7 @@ fn publish_exclusive_bytes(path: &Path, bytes: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(unix)]
 fn fsync_dir(dir: &Path) -> Result<(), String> {
     let d = fs::File::open(dir)
         .map_err(|e| format!("could not open directory {} for fsync: {e}", dir.display()))?;
@@ -1170,6 +1171,11 @@ fn fsync_dir(dir: &Path) -> Result<(), String> {
             return Err(format!("could not fsync directory {}: {e}", dir.display()));
         }
     }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn fsync_dir(_dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
