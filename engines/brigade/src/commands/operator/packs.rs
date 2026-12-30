@@ -9,7 +9,8 @@ use serde_json::{Value, json};
 use crate::commands::expand_user;
 
 use super::sync_tools::{
-    ToolEntry, config_path, format_tool_entries, read_tool_entries, sync_tools_json,
+    ToolEntry, config_path, format_tool_entries, path_confined_no_symlinks, read_tool_entries,
+    sync_tools_json,
 };
 
 fn is_safe_relative(path: &Path) -> bool {
@@ -103,8 +104,27 @@ pub(crate) fn tool_pack_import(target: &Path, raw_pack: &Path, force: bool) -> (
                 }));
                 continue;
             }
-            let packed_src = pack.join("source-files").join(rel);
+            let source_root = pack.join("source-files");
+            let packed_src = source_root.join(rel);
             let target_src = target.join(rel);
+            if (packed_src.exists() || packed_src.symlink_metadata().is_ok())
+                && !path_confined_no_symlinks(&source_root, &packed_src)
+            {
+                conflicts.push(json!({
+                    "tool_id": entry.id,
+                    "reason": "packed source escapes pack directory via symlink",
+                    "source_path": sp,
+                }));
+                continue;
+            }
+            if !path_confined_no_symlinks(target, &target_src) {
+                conflicts.push(json!({
+                    "tool_id": entry.id,
+                    "reason": "target source path escapes workspace via symlink",
+                    "source_path": sp,
+                }));
+                continue;
+            }
             if packed_src.is_file()
                 && target_src.is_file()
                 && !force
@@ -147,19 +167,67 @@ pub(crate) fn tool_pack_import(target: &Path, raw_pack: &Path, force: bool) -> (
     for entry in &entries {
         if let Some(ref sp) = entry.source_path {
             let rel = Path::new(sp);
-            let packed_src = pack.join("source-files").join(rel);
+            let source_root = pack.join("source-files");
+            let packed_src = source_root.join(rel);
             let target_src = target.join(rel);
-            if packed_src.is_file() {
-                if let Some(parent) = target_src.parent() {
-                    let _ = std::fs::create_dir_all(parent);
+            if packed_src.exists() || packed_src.symlink_metadata().is_ok() {
+                if !path_confined_no_symlinks(&source_root, &packed_src) {
+                    return (
+                        1,
+                        json!({
+                            "target": target.display().to_string(),
+                            "pack": pack.display().to_string(),
+                            "valid": false,
+                            "errors": [format!("packed source escapes pack directory: {sp}")],
+                            "imported": [],
+                            "copied_sources": [],
+                            "skipped_existing": [],
+                            "conflicts": [],
+                        }),
+                    );
                 }
-                if let Ok(bytes) = std::fs::read(&packed_src) {
-                    if std::fs::write(&target_src, bytes).is_ok() {
-                        copied_sources.push(json!({
-                            "tool_id": entry.id,
-                            "source_path": sp,
-                            "target_path": target_src.display().to_string(),
-                        }));
+                if !path_confined_no_symlinks(target, &target_src) {
+                    return (
+                        1,
+                        json!({
+                            "target": target.display().to_string(),
+                            "pack": pack.display().to_string(),
+                            "valid": false,
+                            "errors": [format!("target source path escapes workspace: {sp}")],
+                            "imported": [],
+                            "copied_sources": [],
+                            "skipped_existing": [],
+                            "conflicts": [],
+                        }),
+                    );
+                }
+                if packed_src.is_file() {
+                    if let Some(parent) = target_src.parent() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                    if !path_confined_no_symlinks(target, &target_src) {
+                        return (
+                            1,
+                            json!({
+                                "target": target.display().to_string(),
+                                "pack": pack.display().to_string(),
+                                "valid": false,
+                                "errors": [format!("target source path escapes workspace: {sp}")],
+                                "imported": [],
+                                "copied_sources": [],
+                                "skipped_existing": [],
+                                "conflicts": [],
+                            }),
+                        );
+                    }
+                    if let Ok(bytes) = std::fs::read(&packed_src) {
+                        if std::fs::write(&target_src, bytes).is_ok() {
+                            copied_sources.push(json!({
+                                "tool_id": entry.id,
+                                "source_path": sp,
+                                "target_path": target_src.display().to_string(),
+                            }));
+                        }
                     }
                 }
             }

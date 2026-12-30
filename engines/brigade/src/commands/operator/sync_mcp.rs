@@ -10,6 +10,7 @@ use crate::CommandOutcome;
 use crate::commands::{expand_user, json_pretty};
 
 use super::OperatorSyncMcpArgs;
+use super::sync_tools::path_confined_no_symlinks;
 
 #[derive(Debug, Clone)]
 struct CanonicalServer {
@@ -880,6 +881,41 @@ pub(crate) fn run_sync_mcp(args: &OperatorSyncMcpArgs) -> CommandOutcome {
     for adapter in &adapters {
         let dest_path = adapter_file_path(&target, adapter);
         destination_files.push(dest_path.display().to_string());
+        if !adapter.user_scope && !path_confined_no_symlinks(&target, &dest_path) {
+            let err = format!(
+                "{}: project MCP config path escapes workspace via symlink",
+                adapter.harness
+            );
+            let sync_payload = json!({
+                "target": target.display().to_string(),
+                "errors": [err],
+                "counts": counts,
+                "items": items,
+                "files_written": [],
+            });
+            let payload = json!({
+                "target": target.display().to_string(),
+                "write": args.write,
+                "doctor": {
+                    "valid": doctor_payload["valid"],
+                    "server_count": doctor_payload["server_count"],
+                },
+                "sync": sync_payload,
+                "status": "warn",
+            });
+            return CommandOutcome {
+                exit_code: 1,
+                stdout: if args.json {
+                    json_pretty(&payload)
+                } else {
+                    format!(
+                        "operator sync-mcp: {}\n",
+                        sync_payload["errors"][0].as_str().unwrap_or("path error")
+                    )
+                },
+                stderr: String::new(),
+            };
+        }
         let existing = match read_native_servers(&dest_path, adapter) {
             Ok(m) => m,
             Err(err) => {

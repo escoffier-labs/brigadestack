@@ -401,6 +401,42 @@ fn path_within_target(target: &Path, candidate: &Path) -> bool {
     candidate.starts_with(target)
 }
 
+pub(super) fn path_confined_no_symlinks(root: &Path, candidate: &Path) -> bool {
+    if !path_within_target(root, candidate) {
+        return false;
+    }
+    let Ok(canon_root) = std::fs::canonicalize(root) else {
+        return false;
+    };
+    let Ok(rel) = candidate.strip_prefix(root) else {
+        return false;
+    };
+    let mut cur = root.to_path_buf();
+    for comp in rel.components() {
+        match comp {
+            Component::Normal(seg) => cur.push(seg),
+            Component::CurDir => continue,
+            _ => return false,
+        }
+        match std::fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return false;
+                }
+                let Ok(canon_cur) = std::fs::canonicalize(&cur) else {
+                    return false;
+                };
+                if !canon_cur.starts_with(&canon_root) {
+                    return false;
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => break,
+            Err(_) => return false,
+        }
+    }
+    true
+}
+
 fn resolve_rel_path(target: &Path, raw: Option<&str>) -> Option<PathBuf> {
     let s = raw?.trim();
     if s.is_empty() {
@@ -631,7 +667,7 @@ fn projection_item(
         item["detail"] = json!(format!("missing projection target for {harness}"));
         return (item, None);
     };
-    if !path_within_target(target, &proj_path) {
+    if !path_confined_no_symlinks(target, &proj_path) {
         item["status"] = json!("invalid");
         item["action"] = json!("skip");
         item["detail"] = json!(format!(
@@ -651,6 +687,15 @@ fn projection_item(
         ));
         return (item, None);
     };
+    if !path_confined_no_symlinks(target, src_path) {
+        item["status"] = json!("invalid");
+        item["action"] = json!("skip");
+        item["detail"] = json!(format!(
+            "source path escapes target: {}",
+            tool.source_path.as_deref().unwrap_or("")
+        ));
+        return (item, None);
+    }
     let source_text = match std::fs::read_to_string(src_path) {
         Ok(t) => t,
         Err(err) => {
@@ -880,8 +925,25 @@ fn run_apply(target: &Path, dry_run: bool, force: bool) -> (u8, Value) {
                 rendered,
             ) {
                 let proj_path = Path::new(p_str);
+                if !path_confined_no_symlinks(target, proj_path) {
+                    item["status"] = json!("error");
+                    item["detail"] = json!("projection path escapes target via symlink");
+                    conflicts.push(item);
+                    continue;
+                }
                 if let Some(parent) = proj_path.parent() {
-                    let _ = std::fs::create_dir_all(parent);
+                    if let Err(err) = std::fs::create_dir_all(parent) {
+                        item["status"] = json!("error");
+                        item["detail"] = json!(format!("mkdir failed: {err}"));
+                        conflicts.push(item);
+                        continue;
+                    }
+                }
+                if !path_confined_no_symlinks(target, proj_path) {
+                    item["status"] = json!("error");
+                    item["detail"] = json!("projection path escapes target via symlink");
+                    conflicts.push(item);
+                    continue;
                 }
                 if let Err(err) = std::fs::write(proj_path, content) {
                     item["status"] = json!("error");
