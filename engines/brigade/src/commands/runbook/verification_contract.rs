@@ -170,8 +170,8 @@ fn non_empty_str_list(val: Option<&JsonValue>) -> Option<Vec<String>> {
     }
     let mut out = Vec::with_capacity(arr.len());
     for item in arr {
-        let s = item.as_str()?.trim();
-        if s.is_empty() {
+        let s = item.as_str()?;
+        if s.trim().is_empty() {
             return None;
         }
         out.push(s.to_string());
@@ -428,7 +428,7 @@ pub fn contract_from_payload(
     let budget_obj = payload["budget"].as_object().unwrap();
 
     let raw_source = inferred_verifier_source(verifier_obj).unwrap();
-    let (verifier_source, verifier_command, verifier_argv) =
+    let (verifier_source, verifier_command, verifier_argv) = if raw_source == "command" {
         if let Some(cmd_list) = non_empty_str_list(verifier_obj.get("command")) {
             ("argv".to_string(), None, Some(cmd_list))
         } else {
@@ -437,7 +437,14 @@ pub fn contract_from_payload(
                 non_empty_str(verifier_obj.get("command")),
                 non_empty_str_list(verifier_obj.get("argv")),
             )
-        };
+        }
+    } else {
+        (
+            raw_source,
+            non_empty_str(verifier_obj.get("command")),
+            non_empty_str_list(verifier_obj.get("argv")),
+        )
+    };
     let verifier = VerificationVerifier {
         source: verifier_source,
         command: verifier_command,
@@ -447,15 +454,14 @@ pub fn contract_from_payload(
         timeout_seconds: positive_f64(verifier_obj.get("timeout_seconds")),
         cwd: non_empty_str(verifier_obj.get("cwd")),
     };
-    let (rollback_command, rollback_argv) =
-        if let Some(cmd_list) = non_empty_str_list(rollback_obj.get("command")) {
-            (None, Some(cmd_list))
-        } else {
-            (
-                non_empty_str(rollback_obj.get("command")),
-                non_empty_str_list(rollback_obj.get("argv")),
-            )
-        };
+    let explicit_rb_argv = non_empty_str_list(rollback_obj.get("argv"));
+    let (rollback_command, rollback_argv) = if explicit_rb_argv.is_some() {
+        (non_empty_str(rollback_obj.get("command")), explicit_rb_argv)
+    } else if let Some(cmd_list) = non_empty_str_list(rollback_obj.get("command")) {
+        (None, Some(cmd_list))
+    } else {
+        (non_empty_str(rollback_obj.get("command")), None)
+    };
     let rollback = VerificationRollback {
         policy: non_empty_str(rollback_obj.get("policy")).unwrap(),
         command: rollback_command,
