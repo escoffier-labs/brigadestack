@@ -47,9 +47,11 @@ fn find_code_graph_db(target: &Path) -> Option<PathBuf> {
         }
     }
     for rel in [
+        ".brigade/code-graph/code-graph.db",
         ".brigade/code-graph/graph.db",
         ".brigade/code-graph.db",
         ".brigade/work/code-graph.db",
+        "code-graph.db",
     ] {
         let p = target.join(rel);
         if p.is_file() {
