@@ -2891,7 +2891,7 @@ enum BatchOutcome {
 }
 
 async fn send_event_batch(client: &FleetClient, events: &[Value]) -> BatchOutcome {
-    let body = json!({ "events": events });
+    let body = Value::Array(events.to_vec());
     match client.post_events(&body).await {
         Ok(()) => BatchOutcome::Accepted(events.len()),
         Err(err) => {

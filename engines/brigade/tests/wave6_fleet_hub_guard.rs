@@ -529,6 +529,15 @@ fn fleet_flush_bisects_poison_events_and_preserves_stuck_spools() {
                 break;
             };
             let (_method, _target, body) = read_http_request(&mut stream);
+            let parsed: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+            let Some(arr) = parsed.as_array() else {
+                write_http_json(
+                    &mut stream,
+                    "400 Bad Request",
+                    r#"{"error":"expected JSON array of events"}"#,
+                );
+                continue;
+            };
             if body.contains("\"poison\"") {
                 write_http_json(
                     &mut stream,
@@ -536,8 +545,7 @@ fn fleet_flush_bisects_poison_events_and_preserves_stuck_spools() {
                     r#"{"error":"invalid event schema"}"#,
                 );
             } else {
-                let parsed: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
-                let count = parsed["events"].as_array().map_or(0, Vec::len);
+                let count = arr.len();
                 accepted_clone.fetch_add(count, Ordering::SeqCst);
                 write_http_json(&mut stream, "200 OK", r#"{"ok":true}"#);
                 if accepted_clone.load(Ordering::SeqCst) >= 2 {
