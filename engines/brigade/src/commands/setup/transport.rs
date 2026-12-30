@@ -288,7 +288,8 @@ impl DefaultCurlTransport {
         cfg.push_str(&format!("url = {}\n", quote_curl_config(url)));
 
         let mut child = Command::new("curl")
-            .args(["-K", "-"])
+            .args(["-q", "-K", "-"])
+            .env_remove("CURL_HOME")
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
