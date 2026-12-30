@@ -2021,6 +2021,24 @@ pub(crate) fn run_sync_mcp(args: &OperatorSyncMcpArgs) -> CommandOutcome {
             .and_then(Value::as_object)
             .cloned()
             .unwrap_or_default();
+        if let Some((bad_name, _)) = owned_map.iter().find(|(_, v)| !v.is_object()) {
+            return CommandOutcome {
+                exit_code: 1,
+                stdout: Some(if args.json {
+                    json_pretty(&json!({
+                        "target": target.display().to_string(),
+                        "write": args.write,
+                        "error": format!("corrupt MCP ownership record for {bad_name}"),
+                    }))
+                } else {
+                    format!(
+                        "operator sync-mcp: {}\nerror: corrupt MCP ownership record for {bad_name}",
+                        target.display()
+                    )
+                }),
+                stderr: None,
+            };
+        }
 
         let mut upserts = BTreeMap::new();
         let mut removes = BTreeSet::new();
@@ -2228,6 +2246,48 @@ pub(crate) fn run_sync_mcp(args: &OperatorSyncMcpArgs) -> CommandOutcome {
                 adapter.path.to_string(),
                 dead_owned,
             ));
+        }
+        if matches!(adapter.harness, "opencode" | "opencode-user")
+            && upserts.contains_key("timeout")
+            && existing.get("timeout").is_some_and(|v| !v.is_object())
+        {
+            if let Some(c) = counts.get_mut("conflict") {
+                *c += 1;
+            }
+            items.push(json!({
+                "harness": adapter.harness,
+                "file": dest_path.display().to_string(),
+                "server": "timeout",
+                "status": "conflict",
+                "action": "conflict",
+                "detail": "OpenCode server 'timeout' would overwrite scalar mcp.timeout setting",
+            }));
+            upserts.clear();
+            removes.clear();
+        }
+        if adapter.fmt == "toml" && (!upserts.is_empty() || !removes.is_empty()) {
+            let existing_raw = if dest_path.exists() {
+                std::fs::read_to_string(&dest_path).ok()
+            } else {
+                None
+            };
+            if let Err(err) =
+                render_surgical_toml(existing_raw.as_deref(), adapter.top_key, &upserts, &removes)
+            {
+                if let Some(c) = counts.get_mut("conflict") {
+                    *c += 1;
+                }
+                items.push(json!({
+                    "harness": adapter.harness,
+                    "file": dest_path.display().to_string(),
+                    "server": Value::Null,
+                    "status": "conflict",
+                    "action": "conflict",
+                    "detail": err,
+                }));
+                upserts.clear();
+                removes.clear();
+            }
         }
         if !upserts.is_empty() || !removes.is_empty() {
             planned_writes.push((adapter, dest_path, upserts, removes));

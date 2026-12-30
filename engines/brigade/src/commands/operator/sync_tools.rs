@@ -1063,7 +1063,18 @@ fn run_defaults(target: &Path, dry_run: bool, force: bool) -> (u8, Value) {
     }
     let created = !path.exists();
     let mut errors: Vec<String> = Vec::new();
-    if !dry_run && conflicts.is_empty() {
+    if !dry_run {
+        for def in &defaults {
+            let src_path = target.join("tools").join(format!("{}.md", def.id));
+            if !path_confined_no_symlinks(target, &src_path) {
+                errors.push(format!(
+                    "refusing to read/write tool source outside workspace via symlink: {}",
+                    src_path.display()
+                ));
+            }
+        }
+    }
+    if !dry_run && conflicts.is_empty() && errors.is_empty() {
         if !path_confined_no_symlinks(target, &path) {
             errors.push(format!(
                 "refusing to write tool catalog outside workspace via symlink: {}",

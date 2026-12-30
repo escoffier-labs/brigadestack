@@ -66,8 +66,10 @@ fn state_root_pack_error(target: &Path, raw_pack: &Path) -> Option<String> {
             .join(&expanded)
     };
     let mut parts: Vec<std::ffi::OsString> = Vec::new();
+    let mut prefix_root = std::path::PathBuf::new();
     for comp in raw_abs.components() {
         match comp {
+            Component::Prefix(_) | Component::RootDir => prefix_root.push(comp.as_os_str()),
             Component::Normal(part) => parts.push(part.to_os_string()),
             Component::ParentDir => parts.push(std::ffi::OsString::from("..")),
             _ => {}
@@ -79,7 +81,7 @@ fn state_root_pack_error(target: &Path, raw_pack: &Path) -> Option<String> {
         .filter(|(_, part)| part.to_string_lossy().eq_ignore_ascii_case(".brigade"))
         .map(|(idx, _)| idx)
     {
-        let mut prefix = std::path::PathBuf::from(std::path::MAIN_SEPARATOR_STR);
+        let mut prefix = prefix_root.clone();
         for part in &parts[..brigade_idx] {
             prefix.push(part);
         }
@@ -122,6 +124,19 @@ pub(crate) fn tool_pack_import(target: &Path, raw_pack: &Path, force: bool) -> (
     }
     let pack =
         std::fs::canonicalize(expand_user(raw_pack)).unwrap_or_else(|_| expand_user(raw_pack));
+    let source_root = pack.join("source-files");
+    if source_root.symlink_metadata().is_ok() && !path_confined_no_symlinks(&pack, &source_root) {
+        return (
+            1,
+            json!({
+                "target": target.display().to_string(),
+                "pack": pack.display().to_string(),
+                "valid": false,
+                "errors": [format!("tool pack source-files escapes pack via symlink: {}", source_root.display())],
+                "imported": [], "copied_sources": [], "skipped_existing": [], "conflicts": [],
+            }),
+        );
+    }
     let manifest_path = pack.join("tool-pack.json");
     if !path_confined_no_symlinks(&pack, &manifest_path) {
         return (
