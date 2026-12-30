@@ -1269,7 +1269,7 @@ fn eval_ec05_human_approval(target: &Path, run_id: Option<&str>) -> ClaimReadine
 
     let mut observations = Vec::new();
     for rdir in run_dirs {
-        let journal = rdir.join("events.jsonl");
+        let journal = rdir.join("events").join("lifecycle.jsonl");
         if fs::symlink_metadata(&journal).is_err() {
             continue;
         }
@@ -1279,10 +1279,9 @@ fn eval_ec05_human_approval(target: &Path, run_id: Option<&str>) -> ClaimReadine
             .unwrap_or_default();
         if let Ok(records) = read_jsonl_bounded(target, &journal) {
             let has_approval = records.iter().any(|r| {
-                r.get("event")
-                    .or_else(|| r.get("type"))
+                r.get("event_type")
                     .and_then(Value::as_str)
-                    .is_some_and(|t| t.contains("approval"))
+                    .is_some_and(|t| t == "approval")
             });
             if has_approval {
                 let mut obs = ArtifactObservation::new(
@@ -1343,6 +1342,105 @@ fn read_jsonl_bounded(target: &Path, path: &Path) -> Result<Vec<Map<String, Valu
     Ok(records)
 }
 
+fn is_hex64(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn verify_lifecycle_journal_chain(
+    target: &Path,
+    journal: &Path,
+    dir_name: &str,
+) -> Result<(Vec<Map<String, Value>>, Option<&'static str>), &'static str> {
+    check_no_symlinks_under(target, journal)?;
+    let meta = fs::symlink_metadata(journal).map_err(|_| "discovery_unreadable")?;
+    if meta.file_type().is_symlink() {
+        return Err("symlink_refused");
+    }
+    if !meta.is_file() {
+        return Err("invalid_jsonl_line");
+    }
+    if meta.len() > MAX_JSON_BYTES {
+        return Err("read_limit_exceeded");
+    }
+    let raw = fs::read(journal).map_err(|_| "discovery_unreadable")?;
+    if raw.is_empty() {
+        return Ok((Vec::new(), None));
+    }
+    let has_partial_tail = !raw.ends_with(b"\n");
+    let complete_slice = match raw.iter().rposition(|&b| b == b'\n') {
+        Some(idx) => &raw[..=idx],
+        None => &raw[..0],
+    };
+    let text = std::str::from_utf8(complete_slice).map_err(|_| "journal_chain_error")?;
+    let mut records = Vec::new();
+    let mut expected_seq: u64 = 1;
+    let mut expected_prev: Option<String> = None;
+    for raw_line in text.split('\n') {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        if line.is_empty() {
+            continue;
+        }
+        if records.len() >= MAX_JSONL_RECORDS {
+            return Err("read_limit_exceeded");
+        }
+        let Value::Object(obj) =
+            serde_json::from_str::<Value>(line).map_err(|_| "journal_chain_error")?
+        else {
+            return Err("journal_chain_error");
+        };
+        let seq = obj
+            .get("sequence")
+            .and_then(Value::as_u64)
+            .ok_or("journal_chain_error")?;
+        if seq != expected_seq {
+            return Err("journal_chain_error");
+        }
+        let prev = obj.get("previous_digest").ok_or("journal_chain_error")?;
+        if seq == 1 {
+            if !prev.is_null() {
+                return Err("journal_chain_error");
+            }
+        } else {
+            let prev_str = prev.as_str().ok_or("journal_chain_error")?;
+            if expected_prev.as_deref() != Some(prev_str) {
+                return Err("journal_chain_error");
+            }
+        }
+        let event_digest = obj
+            .get("event_digest")
+            .and_then(Value::as_str)
+            .filter(|s| is_hex64(s))
+            .ok_or("journal_chain_error")?;
+        let mut base = obj.clone();
+        base.remove("event_digest");
+        base.remove("event_id");
+        let recomputed = sha256_hex(encode_python_json(&Value::Object(base)).as_bytes());
+        if event_digest != recomputed {
+            return Err("journal_chain_error");
+        }
+        let ev_run_id = obj
+            .get("run_id")
+            .and_then(Value::as_str)
+            .ok_or("journal_chain_error")?;
+        let expected_id = format!("{ev_run_id}-{seq:06}-{}", &recomputed[..12]);
+        let event_id = obj
+            .get("event_id")
+            .and_then(Value::as_str)
+            .ok_or("journal_chain_error")?;
+        if event_id != expected_id {
+            return Err("journal_chain_error");
+        }
+        expected_seq += 1;
+        expected_prev = Some(recomputed);
+        records.push(obj);
+    }
+    if has_partial_tail {
+        return Ok((records, Some("journal_partial_tail")));
+    }
+    let _ = dir_name;
+    Ok((records, None))
+}
+
 fn eval_ec06_run_journal(target: &Path, run_id: Option<&str>) -> ClaimReadiness {
     let evaluator = json!({"rule": "run-event-journal-exists", "version": 1, "kind": "in_module"});
     let verifier = json!({"name": "run_journal", "status": "wired"});
@@ -1377,7 +1475,7 @@ fn eval_ec06_run_journal(target: &Path, run_id: Option<&str>) -> ClaimReadiness 
 
     let mut observations = Vec::new();
     for rdir in run_dirs {
-        let journal = rdir.join("events.jsonl");
+        let journal = rdir.join("events").join("lifecycle.jsonl");
         if fs::symlink_metadata(&journal).is_err() {
             continue;
         }
@@ -1385,20 +1483,46 @@ fn eval_ec06_run_journal(target: &Path, run_id: Option<&str>) -> ClaimReadiness 
             .file_name()
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_default();
-        match read_jsonl_bounded(target, &journal) {
-            Ok(records) if records.is_empty() => {
+        match verify_lifecycle_journal_chain(target, &journal, &dir_name) {
+            Ok((records, Some(partial_reason))) => {
+                let mut obs = ArtifactObservation::new(
+                    relpath(target, &journal),
+                    "claim_validated",
+                    "rejected",
+                );
+                obs.reasons.insert(partial_reason);
+                obs.dimensions
+                    .insert("integrity", DimState::new("failed", Some(partial_reason)));
+                let wrong_run = records.iter().any(|r| {
+                    r.get("run_id")
+                        .and_then(Value::as_str)
+                        .is_some_and(|rid| rid != dir_name)
+                });
+                if wrong_run {
+                    obs.dimensions.insert(
+                        "subject",
+                        DimState::new("failed", Some("run_binding_mismatch")),
+                    );
+                    obs.reasons.insert("run_binding_mismatch");
+                }
+                apply_run_binding(&mut obs, run_id, Some(&dir_name), "directory");
+                observations.push(obs);
+            }
+            Ok((records, None)) if records.is_empty() => {
                 let mut obs =
                     ArtifactObservation::new(relpath(target, &journal), "discovered", "incomplete");
                 obs.reasons.insert("journal_empty");
                 apply_run_binding(&mut obs, run_id, Some(&dir_name), "directory");
                 observations.push(obs);
             }
-            Ok(records) => {
+            Ok((records, None)) => {
                 let mut obs = ArtifactObservation::new(
                     relpath(target, &journal),
-                    "structure_observed",
-                    "structure_observed",
+                    "claim_validated",
+                    "validated",
                 );
+                obs.dimensions
+                    .insert("integrity", DimState::new("passed", None));
                 apply_run_binding(&mut obs, run_id, Some(&dir_name), "directory");
                 let wrong_run = records.iter().any(|r| {
                     r.get("run_id")
@@ -1421,16 +1545,27 @@ fn eval_ec06_run_journal(target: &Path, run_id: Option<&str>) -> ClaimReadiness 
             Err(reason) => {
                 let mut obs = ArtifactObservation::new(
                     relpath(target, &journal),
-                    "discovered",
+                    if reason == "journal_chain_error" {
+                        "claim_validated"
+                    } else {
+                        "discovered"
+                    },
                     if reason == "invalid_jsonl_line" {
                         "invalid"
+                    } else if reason == "read_limit_exceeded" {
+                        "incomplete"
                     } else {
                         "rejected"
                     },
                 );
                 obs.reasons.insert(reason);
-                obs.dimensions
-                    .insert("integrity", DimState::new("failed", Some(reason)));
+                if reason == "read_limit_exceeded" {
+                    obs.dimensions
+                        .insert("population", DimState::new("unknown", Some(reason)));
+                } else {
+                    obs.dimensions
+                        .insert("integrity", DimState::new("failed", Some(reason)));
+                }
                 apply_run_binding(&mut obs, run_id, Some(&dir_name), "directory");
                 observations.push(obs);
             }
