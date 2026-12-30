@@ -547,6 +547,8 @@ fn run_cloud_registry_and_unported_subcommands() {
 #[test]
 fn setup_and_update_cli_contract() {
     let tmp = TempDir::new().unwrap();
+    let xdg_data = tmp.path().join("xdg-data");
+    let xdg_cache = tmp.path().join("xdg-cache");
 
     // --allow-compatible-stable-manifest without --manifest => exit 2
     let bad = brigade()
@@ -555,17 +557,60 @@ fn setup_and_update_cli_contract() {
         .unwrap();
     assert_eq!(bad.status.code(), Some(2));
 
-    // --dry-run --manifest <valid file> => exit 0
+    // --dry-run --manifest <valid schema v1 file> => exit 0
+    let version = brigade_cli::VERSION;
+    let tag = format!("v{version}");
+    let commit = "1111111111111111111111111111111111111111";
+    let digest = "a".repeat(64);
+    let mut components = serde_json::Map::new();
+    for &cid in brigade_cli::commands::setup::manifest::KNOWN_COMPONENT_IDS {
+        let plats: &[&str] = if cid == "brigade-hub" {
+            &["linux-amd64", "linux-arm64"]
+        } else {
+            brigade_cli::commands::setup::manifest::SUPPORTED_PLATFORMS
+        };
+        let mut assets = serde_json::Map::new();
+        for &plat in plats {
+            let ext = if plat.starts_with("windows-") {
+                ".exe"
+            } else {
+                ""
+            };
+            let asset_name = format!("{cid}-{plat}{ext}");
+            assets.insert(
+                plat.to_string(),
+                json!({
+                    "asset_name": asset_name,
+                    "byte_size": 128,
+                    "sha256": digest,
+                    "download_url": format!(
+                        "https://github.com/escoffier-labs/brigade/releases/download/{tag}/{asset_name}"
+                    ),
+                }),
+            );
+        }
+        components.insert(
+            cid.to_string(),
+            json!({
+                "component_revision": commit,
+                "executable": cid,
+                "source": {
+                    "repository": "escoffier-labs/brigade",
+                    "release_tag": tag,
+                },
+                "assets": serde_json::Value::Object(assets),
+            }),
+        );
+    }
     let manifest_path = tmp.path().join("manifest.json");
     std::fs::write(
         &manifest_path,
         serde_json::to_string_pretty(&json!({
-            "brigade_version": "0.1.0",
-            "manifest_revision": "rev-1",
-            "supported_platforms": ["linux-x86_64"],
-            "components": {
-                "brigade-hub": {"version": "0.1.0", "sha256": "abc"}
-            }
+            "schema_version": 1,
+            "brigade_version": version,
+            "manifest_revision": format!("{tag}+{commit}"),
+            "supported_platforms": brigade_cli::commands::setup::manifest::SUPPORTED_PLATFORMS,
+            "components": serde_json::Value::Object(components),
         }))
         .unwrap(),
     )
@@ -574,6 +619,8 @@ fn setup_and_update_cli_contract() {
     let dry = brigade()
         .args(["setup", "--dry-run", "--manifest"])
         .arg(&manifest_path)
+        .env("XDG_DATA_HOME", &xdg_data)
+        .env("XDG_CACHE_HOME", &xdg_cache)
         .output()
         .unwrap();
     assert!(
@@ -581,40 +628,62 @@ fn setup_and_update_cli_contract() {
         "stderr={}",
         String::from_utf8_lossy(&dry.stderr)
     );
-    assert!(String::from_utf8_lossy(&dry.stdout).contains("brigade-hub"));
+    let dry_stdout = String::from_utf8_lossy(&dry.stdout);
+    assert!(dry_stdout.contains("component setup dry-run"));
+    assert!(dry_stdout.contains("sessionfind"));
 
-    // --rollback must route to NotPorted even when --dry-run --manifest are set
+    // --rollback and --dry-run cannot be used together => exit 1
     let rb = brigade()
         .args(["setup", "--rollback", "--dry-run", "--manifest"])
         .arg(&manifest_path)
+        .env("XDG_DATA_HOME", &xdg_data)
+        .env("XDG_CACHE_HOME", &xdg_cache)
         .output()
         .unwrap();
-    assert_eq!(rb.status.code(), Some(3));
+    assert_eq!(rb.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&rb.stderr)
+            .contains("--dry-run and --rollback cannot be used together")
+    );
 
-    // Empty components manifest must fail validation
+    // Empty components manifest must fail validation => exit 1
     let bad_manifest = tmp.path().join("bad-manifest.json");
     std::fs::write(&bad_manifest, r#"{"components":{}}"#).unwrap();
     let bad_dry = brigade()
         .args(["setup", "--dry-run", "--manifest"])
         .arg(&bad_manifest)
+        .env("XDG_DATA_HOME", &xdg_data)
+        .env("XDG_CACHE_HOME", &xdg_cache)
         .output()
         .unwrap();
     assert_eq!(bad_dry.status.code(), Some(1));
 
-    let setup_live = brigade().arg("setup").output().unwrap();
-    assert_eq!(setup_live.status.code(), Some(3));
+    // Offline setup without a verified cache fails closed => exit 1
+    let setup_offline = brigade()
+        .args(["setup", "--offline"])
+        .env("XDG_DATA_HOME", &xdg_data)
+        .env("XDG_CACHE_HOME", &xdg_cache)
+        .output()
+        .unwrap();
+    assert_eq!(setup_offline.status.code(), Some(1));
 
+    // Update under npm distribution refuses with exit 1
     let upd = brigade()
         .args(["update", "--channel", "stable", "--dry-run"])
+        .env("BRIGADE_DISTRIBUTION", "npm")
         .output()
         .unwrap();
-    assert_eq!(upd.status.code(), Some(3));
+    assert_eq!(upd.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&upd.stderr).contains("managed by npm"));
 
+    // Passive --notify-refresh exits 0 when update checks are disabled
     let upd_notify = brigade()
         .args(["update", "--notify-refresh"])
+        .env("BRIGADE_NO_UPDATE_CHECK", "1")
+        .env("XDG_CACHE_HOME", &xdg_cache)
         .output()
         .unwrap();
-    assert_eq!(upd_notify.status.code(), Some(3));
+    assert_eq!(upd_notify.status.code(), Some(0));
 }
 
 #[test]
