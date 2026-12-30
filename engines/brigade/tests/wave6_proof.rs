@@ -30,7 +30,12 @@ case "$*" in
 --version) echo 'Lake version 5.0.0 (Lean version 4.14.0)' ;;
 'env lean --version') echo 'Lean (version 4.14.0, stub)' ;;
 build*) echo done ;;
-'env lean4checker'*) echo 'lean4checker: command not found' >&2; exit 127 ;;
+'env lean4checker'*)
+  case $STUB_RECHECK in
+  pass) echo ok ;;
+  fail) echo 'kernel mismatch' >&2; exit 1 ;;
+  *) echo 'lean4checker: command not found' >&2; exit 127 ;;
+  esac ;;
 'env lean '*) echo "BRIGADE_LEAN_AUDIT_JSON:$STUB_AUDIT" ;;
 esac
 "#;
@@ -245,6 +250,161 @@ fn unproved_runs_never_pass() {
         .expect(1, "violation: kani_version_mismatch");
 }
 
+const KEY: &str = ".brigade/receipt-signing-key";
+
+fn edit_receipt(path: &Path, edit: impl FnOnce(&mut JsonValue)) {
+    let mut receipt = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    edit(&mut receipt);
+    std::fs::write(path, serde_json::to_string_pretty(&receipt).unwrap()).unwrap();
+}
+
+#[test]
+fn a_signed_receipt_needs_the_local_key_and_its_signature() {
+    let fixture = Fixture::kani();
+    let key = fixture.repo.join(KEY);
+    std::fs::write(&key, "11".repeat(32)).unwrap();
+    fixture.proof(&["check"]).expect(0, "PROVED");
+    let path = fixture.receipts().remove(0);
+    let signed = std::fs::read_to_string(&path).unwrap();
+    assert!(signed.contains("\"signature\""), "{signed}");
+    fixture.proof(&["gate"]).expect(0, "GATE: PASS");
+
+    let refused = |reason: &str| {
+        fixture
+            .proof(&["gate"])
+            .expect(1, "receipt_invalid: balance_never_underflows: ")
+            .expect(1, reason);
+        fixture
+            .proof(&["doctor"])
+            .expect(1, "[FAIL] proof: receipts");
+    };
+    edit_receipt(&path, |receipt| {
+        receipt["digests"]["signature"] = json!("0".repeat(64));
+    });
+    refused("signature does not match the local key");
+    std::fs::write(&path, &signed).unwrap();
+    edit_receipt(&path, |receipt| {
+        receipt["digests"]["key_id"] = json!("00000000");
+    });
+    refused("key_id '00000000' does not match local key");
+    std::fs::write(&path, &signed).unwrap();
+    edit_receipt(&path, |receipt| {
+        let digests = receipt["digests"].as_object_mut().unwrap();
+        digests.remove("signature");
+        digests.remove("key_id");
+    });
+    refused("unsigned but a local receipt signing key is configured");
+    std::fs::write(&path, &signed).unwrap();
+    std::fs::write(&key, "22".repeat(32)).unwrap();
+    refused("does not match local key");
+    std::fs::remove_file(&key).unwrap();
+    refused("signed but no local receipt signing key is configured");
+}
+
+#[test]
+fn links_that_leave_the_repository_are_refused() {
+    let fixture = Fixture::kani();
+    let outside = fixture.base.join("outside.rs");
+    std::fs::write(&outside, "pub fn outside() {}\n").unwrap();
+    let missing = fixture.base.join("missing.rs");
+    // The last link only leaves the repository through a second link.
+    let hop = fixture.repo.join("docs-hop");
+    std::os::unix::fs::symlink("../missing.rs", &hop).unwrap();
+    let targets = [
+        outside,
+        missing,
+        PathBuf::from("../../missing.rs"),
+        PathBuf::from("../docs-hop"),
+    ];
+    for target in &targets {
+        let link = fixture.repo.join("src/linked.rs");
+        std::os::unix::fs::symlink(target, &link).unwrap();
+        for command in ["check", "gate", "sanity"] {
+            fixture
+                .proof(&[command])
+                .expect(2, "error: glob matched path resolves outside target root: ");
+        }
+        fixture.proof(&["doctor"]).expect(
+            1,
+            "[FAIL] proof: policy: glob matched path resolves outside",
+        );
+        std::fs::remove_file(link).unwrap();
+    }
+    std::fs::remove_file(hop).unwrap();
+    for target in &targets[..2] {
+        let link = fixture.repo.join("notes.link");
+        std::os::unix::fs::symlink(target, &link).unwrap();
+        fixture
+            .proof(&["sanity"])
+            .expect(2, "error: symlink escapes target root: notes.link");
+        std::fs::remove_file(link).unwrap();
+    }
+    assert!(fixture.receipts().is_empty());
+    let left = std::fs::read_dir(fixture.base.join("tmp")).unwrap().count();
+    assert_eq!(left, 0, "temp workspaces are removed");
+
+    // A dangling link that stays inside the repository is not an escape.
+    std::os::unix::fs::symlink("absent.txt", fixture.repo.join("notes.link")).unwrap();
+    fixture.proof(&["sanity"]).expect(0, "STATUS: SANITY_PASS");
+}
+
+#[test]
+fn bootstrap_needs_a_committed_policy_that_the_base_lacks() {
+    let mut policy = Vec::new();
+    let fixture = Fixture::new("kani-ledger", |repo| {
+        let path = repo.join(".brigade/proof-policy.json");
+        policy = std::fs::read(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+    });
+    let path = fixture.repo.join(".brigade/proof-policy.json");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, policy).unwrap();
+    fixture
+        .proof(&["gate", "--allow-bootstrap"])
+        .expect(1, "bootstrap requires a clean committed worktree");
+    fixture.commit();
+    fixture.proof(&["check"]).expect(1, "policy_lock_violation");
+    fixture
+        .proof(&["check", "--allow-bootstrap"])
+        .expect(0, "lock_mode: bootstrap");
+    fixture
+        .proof(&["gate", "--allow-bootstrap"])
+        .expect(0, "LOCK MODE: bootstrap");
+    fixture.proof(&["gate"]).expect(1, "policy_lock_violation");
+
+    let existing = Fixture::kani();
+    existing
+        .proof(&["gate", "--allow-bootstrap"])
+        .expect(1, "bootstrap_not_allowed: base ref 'main' already has");
+}
+
+#[test]
+fn verify_fresh_reruns_the_checker_and_the_summary_is_always_written() {
+    let fixture = Fixture::kani();
+    let summary = fixture.base.join("out/summary.md");
+    let args = [
+        "gate",
+        "--verify-fresh",
+        "--summary-out",
+        summary.to_str().unwrap(),
+    ];
+    fixture.proof(&args).expect(0, "GATE: PASS");
+    let text = std::fs::read_to_string(&summary).unwrap();
+    assert!(text.contains("**Gate Status:** PASS"), "{text}");
+    fixture
+        .run(&args, &[("STUB_MODE", "fail")], true)
+        .expect(1, "fresh_check_failed: balance_never_underflows");
+    let text = std::fs::read_to_string(&summary).unwrap();
+    assert!(text.contains("**Gate Status:** FAIL"), "{text}");
+    assert_eq!(fixture.receipts().len(), 2);
+
+    std::fs::write(fixture.repo.join("notes.txt"), "x").unwrap();
+    fixture
+        .proof(&args)
+        .expect(1, "verify_fresh_requires_clean_worktree");
+    assert_eq!(fixture.receipts().len(), 2, "a dirty tree runs no check");
+}
+
 #[test]
 fn an_invalid_policy_is_refused() {
     let fixture = Fixture::kani();
@@ -404,16 +564,49 @@ fn lean_audit(axioms: &[&str], signature: &str) -> String {
     .to_string()
 }
 
-#[test]
-fn lean_targets_need_the_pinned_statement_and_allowed_axioms() {
+fn lean_fixture(edit: impl FnOnce(&mut JsonValue)) -> Fixture {
     // sha256 of "statement".
     let digest = "sha256:b111c6e1d318f203063e5c16bab43c108326af0aa2f7b65760c95547a43dbe52";
-    let fixture = Fixture::new("lean4-ledger", |repo| {
+    Fixture::new("lean4-ledger", |repo| {
         edit_policy(repo, |policy| {
             policy["required_targets"][0]["expected_type_digests"] =
                 json!({"Ledger.transfer_preserves_total": digest});
+            edit(policy);
         });
+    })
+}
+
+#[test]
+fn a_required_kernel_recheck_must_pass() {
+    let fixture = lean_fixture(|policy| {
+        policy["checker"]["kernel_recheck"]["required_for_gate"] = json!(true);
     });
+    let audit = lean_audit(&["propext"], "statement");
+    for (recheck, violation) in [
+        ("", "kernel_recheck_unavailable: lean4checker not found"),
+        ("fail", "kernel_recheck_failed: lean4checker exit=1"),
+    ] {
+        let env = [("STUB_AUDIT", audit.as_str()), ("STUB_RECHECK", recheck)];
+        fixture
+            .run(&["check", "--clean"], &env, true)
+            .expect(1, violation);
+        fixture
+            .run(&["gate"], &env, true)
+            .expect(1, "kernel_recheck_required: ledger_conservation");
+    }
+    fixture
+        .proof(&["doctor"])
+        .expect(1, "[FAIL] proof: kernel-recheck");
+    let env = [("STUB_AUDIT", audit.as_str()), ("STUB_RECHECK", "pass")];
+    fixture
+        .run(&["check", "--clean"], &env, true)
+        .expect(0, "kernel_recheck=pass");
+    fixture.run(&["gate"], &env, true).expect(0, "GATE: PASS");
+}
+
+#[test]
+fn lean_targets_need_the_pinned_statement_and_allowed_axioms() {
+    let fixture = lean_fixture(|_| {});
     let proved = lean_audit(&["propext"], "statement");
     fixture
         .run(&["check"], &[("STUB_AUDIT", &proved)], true)
