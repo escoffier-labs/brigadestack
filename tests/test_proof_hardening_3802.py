@@ -397,9 +397,115 @@ def test_same_second_repin_resolves_spec_challenge(tmp_path: Path, monkeypatch, 
     )
     assert code == 0
     shutil.rmtree(repo / ".codex", ignore_errors=True)
-    # No sleep: challenge uses whole-second Z timestamp, check uses fractional seconds.
+    # No sleep: both challenge and check emit microsecond UTC timestamps.
     gate_code, gate_out, _ = _run_cli(
         capsys, ["proof", "gate", "--verify-fresh", "--allow-repin", "--target", str(repo)]
     )
     assert gate_code == 0
     assert "GATE: PASS" in gate_out
+
+    # Inverse (fail-closed): a challenge recorded immediately after a repin in the
+    # same UTC second must NOT be silently resolved by the earlier repin.
+    code, _, _ = _run_cli(
+        capsys,
+        [
+            "proof",
+            "challenge",
+            "balance_never_underflows",
+            "--summary",
+            "same-second challenge after repin",
+            "--witness-cmd",
+            _WITNESS_CMD,
+            "--target",
+            str(repo),
+        ],
+    )
+    assert code == 0
+    shutil.rmtree(repo / ".codex", ignore_errors=True)
+    gate_code, gate_out, _ = _run_cli(capsys, ["proof", "gate", "--target", str(repo)])
+    assert gate_code == 1
+    assert "spec_challenge: balance_never_underflows" in gate_out
+
+
+def test_same_second_ambiguous_challenge_timestamps_fail_closed(tmp_path: Path) -> None:
+    def _write_pair(
+        root: Path,
+        *,
+        repin_run_id: str,
+        repin_ts: str,
+        challenge_run_id: str,
+        challenge_ts: str,
+    ) -> dict[str, Any] | None:
+        base_digests = {
+            "policy_digest": "sha256:" + "a" * 64,
+            "spec_digest": "sha256:" + "b" * 64,
+            "build_config_digest": "sha256:" + "c" * 64,
+            "impl_digest": "sha256:" + "d" * 64,
+        }
+        git_id = {"head": "0" * 40, "tree_fingerprint": "sha256:" + "e" * 64, "dirty": False}
+        repin_doc = proof_receipt.build_receipt(
+            {
+                "started_at": repin_ts,
+                "completed_at": repin_ts,
+                "harness_result": "successful",
+                "checks_summary": {"total": 1, "succeeded": 1, "failed": 0, "unreachable": 0, "undetermined": 0},
+                "repin": True,
+                "lock_mode": "repin",
+                "receipt_kind": "check",
+            },
+            run_id=repin_run_id,
+            target_id="balance_never_underflows",
+            status="PROVED",
+            digests_input=base_digests,
+            git=git_id,
+            environ={},
+        )
+        proof_receipt.write_receipt(root, repin_doc)
+        challenge_doc = proof_receipt.build_receipt(
+            {
+                "started_at": challenge_ts,
+                "completed_at": challenge_ts,
+                "receipt_kind": "challenge",
+            },
+            run_id=challenge_run_id,
+            target_id="balance_never_underflows",
+            status="SPEC_CHALLENGE",
+            digests_input=base_digests,
+            git=git_id,
+            environ={},
+        )
+        proof_receipt.write_receipt(root, challenge_doc)
+        return proof_receipt.latest_receipt(root, target_id="balance_never_underflows", exclude_kinds=("sanity",))
+
+    # 1. Mixed precision: fractional repin at .500000Z vs whole-second challenge at Z -> fail closed.
+    mixed = _write_pair(
+        tmp_path / "mixed",
+        repin_run_id="20261230-120000-proof-kani-111111",
+        repin_ts="2026-12-30T12:00:00.500000Z",
+        challenge_run_id="20261230-120000-proof-challenge-222222",
+        challenge_ts="2026-12-30T12:00:00Z",
+    )
+    assert mixed is not None
+    assert mixed["status"] == "SPEC_CHALLENGE"
+
+    # 2. Identical whole-second tie (even though 'proof-kani' > 'proof-challenge') -> fail closed.
+    tied = _write_pair(
+        tmp_path / "tied",
+        repin_run_id="20261230-120100-proof-kani-111111",
+        repin_ts="2026-12-30T12:01:00Z",
+        challenge_run_id="20261230-120100-proof-challenge-222222",
+        challenge_ts="2026-12-30T12:01:00Z",
+    )
+    assert tied is not None
+    assert tied["status"] == "SPEC_CHALLENGE"
+
+    # 3. Sub-microsecond (>6 fractional digits) strictly later repin -> resolves challenge.
+    sub_us = _write_pair(
+        tmp_path / "sub_us",
+        repin_run_id="20261230-120200-proof-kani-111111",
+        repin_ts="2026-12-30T12:02:00.1234567Z",
+        challenge_run_id="20261230-120200-proof-challenge-222222",
+        challenge_ts="2026-12-30T12:02:00.123456Z",
+    )
+    assert sub_us is not None
+    assert sub_us["status"] == "PROVED"

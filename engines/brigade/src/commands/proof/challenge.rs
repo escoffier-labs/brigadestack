@@ -13,7 +13,7 @@ use super::policy::{self, CheckerName, Policy, Target};
 use super::receipt::{self, Envelope, Payload};
 use super::util::{
     Completed, Report, RunError, os_error, random_hex6, rel_posix, round3, run_process, run_stamp,
-    timestamp_seconds, write_file,
+    timestamp_micros, write_file,
 };
 use super::{ProofChallengeArgs, require_target_dir};
 use crate::CommandOutcome;
@@ -84,7 +84,7 @@ fn record(
     let run_dir = receipt::run_dir(root, &run_id);
     std::fs::create_dir_all(&run_dir)
         .map_err(|err| os_error(&err, &run_dir.display().to_string()))?;
-    let started_at = timestamp_seconds();
+    let started_at = timestamp_micros();
     let started = Instant::now();
     let witness = run_witness(&argv, root, args.timeout)?;
     let duration = round3(started.elapsed().as_secs_f64());
@@ -98,7 +98,7 @@ fn record(
     };
     let mut payload = json!({
         "started_at": started_at,
-        "completed_at": timestamp_seconds(),
+        "completed_at": timestamp_micros(),
         "duration_seconds": duration,
         "package": target.package,
         "harness_result": "undetermined",

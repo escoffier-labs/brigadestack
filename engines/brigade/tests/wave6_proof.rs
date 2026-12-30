@@ -902,4 +902,20 @@ fn same_second_repin_resolves_spec_challenge() {
     fixture
         .proof(&["gate", "--verify-fresh", "--allow-repin"])
         .expect(0, "GATE: PASS");
+
+    // Inverse (fail-closed): an immediate challenge after a same-second repin must block.
+    fixture
+        .proof(&[
+            "challenge",
+            "balance_never_underflows",
+            "--summary",
+            "same-second challenge after repin",
+            "--witness-cmd",
+            "sh -c 'exit 3'",
+        ])
+        .expect(0, "SPEC_CHALLENGE");
+    let _ = std::fs::remove_dir_all(fixture.repo.join(".codex"));
+    fixture
+        .proof(&["gate"])
+        .expect(1, "spec_challenge: balance_never_underflows");
 }

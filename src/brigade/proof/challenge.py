@@ -63,7 +63,7 @@ def validate_proof_handoff_text(text: str) -> list[str]:
 
 
 def _timestamp() -> str:
-    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
 
 
 def _run_witness(command: str, *, target: Path, timeout: int = 120) -> tuple[int, str, str]:

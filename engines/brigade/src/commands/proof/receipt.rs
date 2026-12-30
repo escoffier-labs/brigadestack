@@ -577,25 +577,49 @@ pub(super) fn stale_fields(
 
 const LOCKED_DIGEST_KEYS: [&str; 3] = ["policy_digest", "spec_digest", "build_config_digest"];
 
-fn normalize_sort_stamp(stamp: &str) -> String {
-    let trimmed = stamp
+fn parse_utc_bounds(stamp: &str) -> Option<(String, String)> {
+    let body = stamp
         .strip_suffix("+00:00")
-        .or_else(|| stamp.strip_suffix('Z'));
-    let Some(body) = trimmed else {
-        return stamp.to_string();
-    };
+        .or_else(|| stamp.strip_suffix('Z'))?;
     if let Some((prefix, frac)) = body.split_once('.') {
         if prefix.len() == 19 && !frac.is_empty() && frac.bytes().all(|b| b.is_ascii_digit()) {
-            let mut padded = frac.to_string();
-            while padded.len() < 6 {
+            let truncated = &frac[..frac.len().min(9)];
+            let mut padded = truncated.to_string();
+            while padded.len() < 9 {
                 padded.push('0');
             }
-            return format!("{prefix}.{padded}Z");
+            let norm = format!("{prefix}.{padded}Z");
+            return Some((norm.clone(), norm));
         }
-    } else if body.len() == 19 {
-        return format!("{body}.000000Z");
+        return None;
     }
-    stamp.to_string()
+    if body.len() == 19 {
+        return Some((format!("{body}.000000000Z"), format!("{body}.999999999Z")));
+    }
+    None
+}
+
+fn normalize_sort_stamp(stamp: &str) -> String {
+    parse_utc_bounds(stamp)
+        .map(|(lower, _)| lower)
+        .unwrap_or_else(|| stamp.to_string())
+}
+
+fn raw_stamp(payload: &Payload) -> &str {
+    ["started_at", "completed_at", "finished_at", "created_at"]
+        .iter()
+        .find_map(|key| text(payload, key).filter(|value| !value.is_empty()))
+        .unwrap_or("0000")
+}
+
+fn is_strictly_after(candidate_stamp: &str, challenge_stamp: &str) -> bool {
+    match (
+        parse_utc_bounds(candidate_stamp),
+        parse_utc_bounds(challenge_stamp),
+    ) {
+        (Some((cand_lower, _)), Some((_, ch_upper))) => cand_lower > ch_upper,
+        _ => candidate_stamp > challenge_stamp,
+    }
 }
 
 fn is_sanity(payload: &Payload) -> bool {
@@ -658,10 +682,7 @@ pub(super) fn latest(target: &Path, target_id: &str) -> Result<Option<Payload>, 
                 if py_str(payload.get("target_id")) != target_id || is_sanity(payload) {
                     continue;
                 }
-                let raw = ["started_at", "completed_at", "finished_at", "created_at"]
-                    .iter()
-                    .find_map(|key| text(payload, key).filter(|value| !value.is_empty()))
-                    .unwrap_or("0000");
+                let raw = raw_stamp(payload);
                 normalize_sort_stamp(raw)
             }
         };
@@ -674,31 +695,79 @@ pub(super) fn latest(target: &Path, target_id: &str) -> Result<Option<Payload>, 
     if entries[0].1.is_none() {
         return load(target, &entries[0].0.1).map(Some);
     }
-    for (challenge_idx, ((_, challenge_run_id), payload)) in entries.iter().enumerate() {
+    for ((_, challenge_run_id), payload) in &entries {
         let Some(challenge_payload) = payload.as_ref() else {
             continue;
         };
         if text(challenge_payload, "status") != Some("SPEC_CHALLENGE") {
             continue;
         }
-        if challenge_idx == 0 {
-            return load(target, challenge_run_id).map(Some);
-        }
-        let resolved = entries[..challenge_idx]
-            .iter()
-            .any(|((_, run_id), payload)| {
-                let Some(cand) = payload.as_ref() else {
-                    return false;
-                };
-                if !resolves_challenge(challenge_payload, cand) {
-                    return false;
-                }
-                load(target, run_id)
-                    .is_ok_and(|verified| resolves_challenge(challenge_payload, &verified))
-            });
+        let challenge_stamp = raw_stamp(challenge_payload);
+        let resolved = entries.iter().any(|((_, run_id), payload)| {
+            if run_id == challenge_run_id {
+                return false;
+            }
+            let Some(cand) = payload.as_ref() else {
+                return false;
+            };
+            if !is_strictly_after(raw_stamp(cand), challenge_stamp) {
+                return false;
+            }
+            if !resolves_challenge(challenge_payload, cand) {
+                return false;
+            }
+            load(target, run_id).is_ok_and(|verified| {
+                is_strictly_after(raw_stamp(&verified), challenge_stamp)
+                    && resolves_challenge(challenge_payload, &verified)
+            })
+        });
         if !resolved {
             return load(target, challenge_run_id).map(Some);
         }
     }
     load(target, &entries[0].0.1).map(Some)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn challenge_timestamp_comparison_fails_closed_on_same_second_ambiguity() {
+        // Legacy whole-second challenge vs same-second fractional repin -> fail closed.
+        assert!(!is_strictly_after(
+            "2026-12-30T12:00:00.500000Z",
+            "2026-12-30T12:00:00Z"
+        ));
+        // Identical whole-second tie -> fail closed.
+        assert!(!is_strictly_after(
+            "2026-12-30T12:01:00Z",
+            "2026-12-30T12:01:00Z"
+        ));
+        // Exact microsecond tie -> fail closed.
+        assert!(!is_strictly_after(
+            "2026-12-30T12:00:00.500000Z",
+            "2026-12-30T12:00:00.500000Z"
+        ));
+        // Strictly later microsecond in the same second -> allowed.
+        assert!(is_strictly_after(
+            "2026-12-30T12:00:00.500000Z",
+            "2026-12-30T12:00:00.100000Z"
+        ));
+        // Earlier microsecond repin followed by later microsecond challenge -> fail closed.
+        assert!(!is_strictly_after(
+            "2026-12-30T12:00:00.500000Z",
+            "2026-12-30T12:00:00.800000Z"
+        ));
+        // Next second after whole-second challenge -> allowed.
+        assert!(is_strictly_after(
+            "2026-12-30T12:00:01.000000Z",
+            "2026-12-30T12:00:00Z"
+        ));
+        // Sub-microsecond (>6 fractional digits) strictly later -> allowed.
+        assert!(is_strictly_after(
+            "2026-12-30T12:00:00.1234567Z",
+            "2026-12-30T12:00:00.123456Z"
+        ));
+    }
 }

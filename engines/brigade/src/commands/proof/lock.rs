@@ -9,7 +9,7 @@ use super::policy::{
     self, CheckerName, POLICY_PATH_REL, PRUNE_DIR_NAMES, Policy, any_glob, first_text,
     glob_matches, is_tracked, repo_files,
 };
-use super::util::{git, rel_posix};
+use super::util::{git, git_bytes, rel_posix};
 use crate::commands::work_verify_push_gate_hook::py_repr;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -169,20 +169,16 @@ pub(super) fn resolve_base(target: &Path, explicit: Option<&str>) -> Result<Stri
 }
 
 fn blob_map(target: &Path, base: &str) -> Result<BTreeMap<String, String>, String> {
-    let output = std::process::Command::new("git")
-        .args(["ls-tree", "-rz", base])
-        .current_dir(target)
-        .output()
-        .map_err(|err| format!("git ls-tree failed: {err}"))?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let stdout = String::from_utf8_lossy(&output.stdout);
+    let result = git_bytes(target, &["ls-tree", "-rz", base]);
+    if result.code != 0 {
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        let stdout = String::from_utf8_lossy(&result.stdout);
         return Err(format!(
             "git ls-tree failed: {}",
             first_text(&[stderr.as_ref(), stdout.as_ref()])
         ));
     }
-    Ok(output
+    Ok(result
         .stdout
         .split(|byte| *byte == 0)
         .filter(|entry| !entry.is_empty())
