@@ -1194,13 +1194,16 @@ impl Store {
             return Err(refused());
         }
         let digest = ids::sha256_hex(token.as_bytes());
+        let (clock, key) = (self.clock.clone(), digest.clone());
         let grant = self
-            .live_grant("g.grant_digest=?1", digest.clone(), digest.clone())
+            .lookups
+            .submit(move |c| {
+                Ok(Grant::load(&Conn(c), "g.grant_digest=?1", &[t(&key)])?
+                    .filter(|g| g.serves(&key, clock.now_ms()).is_ok()))
+            })
             .await
-            .map_err(|stop| match stop {
-                Stop::Unavailable(reason) => unavailable(reason),
-                _ => refused(),
-            })?;
+            .map_err(|_| unavailable("credential-lookup"))?
+            .ok_or_else(refused)?;
         Ok(Credential::Worker {
             grant_id: grant.grant_id,
             node_id: grant.node_id,
@@ -1208,26 +1211,30 @@ impl Store {
             digest,
         })
     }
-    async fn live_grant(
-        &self,
-        filter: &'static str,
-        key: String,
-        digest: String,
-    ) -> Result<Grant, Stop> {
-        let clock = self.clock.clone();
+    /// The grant row and its policy history in one snapshot, so nothing that
+    /// commits between two reads can slip past.
+    async fn confirm(&self, grant_id: &str, digest: &str) -> Result<Grant, Stop> {
+        let (fence, clock) = (self.worker_fence.clone(), self.clock.clone());
+        let (id, digest) = (grant_id.to_string(), digest.to_string());
         let found = self
-            .lookups
+            .hub
             .submit(move |c| {
-                Ok(match Grant::load(&Conn(c), filter, &[Value::Text(key)])? {
-                    Some(g) => g.serves(&digest, clock.now_ms()).map(|()| g),
-                    None => Err("unknown_grant"),
-                })
+                let snapshot = c.unchecked_transaction()?;
+                let tx = Conn(&snapshot);
+                let Some(g) = Grant::load(&tx, "g.grant_id=?1", &[Value::Text(id)])? else {
+                    return Ok(Err("unknown_grant"));
+                };
+                if let Err(reason) = g.serves(&digest, clock.now_ms()) {
+                    return Ok(Err(reason));
+                }
+                let held = fence.check(&tx, &g.node_id, &g.repo, g.policy_version)?;
+                Ok(held.map(|_| g))
             })
             .await;
         match found {
             Ok(Ok(grant)) => Ok(grant),
             Ok(Err(reason)) => Err(Stop::Refused(reason)),
-            Err(_) => Err(Stop::Unavailable("credential-lookup")),
+            Err(_) => Err(Stop::Unavailable("grant-read")),
         }
     }
     async fn fence(&self, node: &str, repo: &str, version: i64) -> Result<i64, Stop> {
@@ -1344,11 +1351,7 @@ impl Store {
         let scope = format!("repo:{repo}");
         let map = confine(action, map, &scope).ok_or(Stop::Refused("request_not_allowed"))?;
 
-        let by_id = "g.grant_id=?1";
-        let grant = self
-            .live_grant(by_id, grant_id.clone(), digest.clone())
-            .await?;
-        self.fence(node_id, repo, grant.policy_version).await?;
+        let grant = self.confirm(grant_id, digest).await?;
 
         let node = Credential::Node {
             id: node_id.clone(),
@@ -1356,9 +1359,7 @@ impl Store {
         };
         let reply = self.worker_snapshot(node, action, map, &scope).await?;
 
-        self.live_grant(by_id, grant_id.clone(), digest.clone())
-            .await?;
-        self.fence(node_id, repo, grant.policy_version).await?;
+        self.confirm(grant_id, digest).await?;
         match reply.status {
             200 if in_scope(action, &reply.body, &scope) => Ok(reply),
             200 => Err(Stop::Refused("scope_mismatch")),
