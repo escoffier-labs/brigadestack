@@ -420,14 +420,64 @@ fn branch_parent(target: &Path, run_id: &str) -> (Option<String>, bool) {
     let Some(parent) = lineage.get("parent_run_id").and_then(Value::as_str) else {
         return (None, false);
     };
-    if !safe_local_id(parent) || parent == run_id || parent.contains('/') {
+    let Some(point) = lineage.get("branch_point_event_id").and_then(Value::as_str) else {
+        return (None, false);
+    };
+    let Some(prefix) = lineage.get("shared_prefix").and_then(Value::as_object) else {
+        return (None, false);
+    };
+    if !safe_local_id(parent) || !safe_local_id(point) || parent == run_id || parent.contains('/') {
         return (None, false);
     }
+    let parse_journal = |rel: &str| -> Option<Vec<Map<String, Value>>> {
+        let bytes = read_bounded_no_symlink(target, rel, MAX_ARTIFACT_BYTES).ok()?;
+        let text = std::str::from_utf8(&bytes).ok()?;
+        if !text.is_empty() && !text.ends_with('\n') {
+            return None;
+        }
+        let mut events = Vec::new();
+        for line in text.lines() {
+            if line.trim().is_empty() {
+                continue;
+            }
+            let obj = serde_json::from_str::<Value>(line)
+                .ok()?
+                .as_object()?
+                .clone();
+            events.push(obj);
+        }
+        Some(events)
+    };
     let child_j = format!(".brigade/runs/{run_id}/events/lifecycle.jsonl");
     let parent_j = format!(".brigade/runs/{parent}/events/lifecycle.jsonl");
-    if read_bounded_no_symlink(target, &child_j, MAX_ARTIFACT_BYTES).is_err()
-        || read_bounded_no_symlink(target, &parent_j, MAX_ARTIFACT_BYTES).is_err()
-    {
+    let (Some(child_events), Some(parent_events)) =
+        (parse_journal(&child_j), parse_journal(&parent_j))
+    else {
+        return (None, false);
+    };
+    if child_events.is_empty() {
+        return (None, false);
+    }
+    let expected_key = format!("runs-child:{parent}:{point}");
+    let created_ok = child_events.iter().any(|e| {
+        e.get("event_type").and_then(Value::as_str) == Some("run.created")
+            && e.get("run_id").and_then(Value::as_str) == Some(run_id)
+            && e.get("idempotency_key").and_then(Value::as_str) == Some(expected_key.as_str())
+    });
+    if !created_ok {
+        return (None, false);
+    }
+    let Some(bp_event) = parent_events.iter().find(|e| {
+        e.get("event_id").and_then(Value::as_str) == Some(point)
+            && e.get("run_id").and_then(Value::as_str) == Some(parent)
+    }) else {
+        return (None, false);
+    };
+    let prefix_ok = prefix.len() == 3
+        && prefix.get("event_sequence") == bp_event.get("sequence")
+        && prefix.get("event_digest") == bp_event.get("event_digest")
+        && prefix.get("previous_digest") == bp_event.get("previous_digest");
+    if !prefix_ok {
         return (None, false);
     }
     (Some(parent.to_string()), true)
