@@ -1,0 +1,1 @@
+- Implement real Rust `brigade setup` and `brigade update` commands (component manifest schema/provenance validation, private install/cache paths, atomic download/materialize/verify/repair/smoke/rollback transactions, stable/beta immutable release and PyPI resolution, channel ownership, PID locking, and `--notify-refresh`).
