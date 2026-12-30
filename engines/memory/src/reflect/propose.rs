@@ -79,7 +79,10 @@ pub fn translate_candidate(
                 .map_err(|e| e.to_string())?
                 .ok_or_else(|| format!("card not found: {rel_path}"))?
         };
-        if let Some(expected) = base_hashes.and_then(|m| m.get(cid_key)).and_then(Value::as_str) {
+        if let Some(expected) = base_hashes
+            .and_then(|m| m.get(cid_key))
+            .and_then(Value::as_str)
+        {
             let actual = io::sha256(live_text.as_bytes());
             if actual != expected {
                 return Err("candidate base hash drift".into());
