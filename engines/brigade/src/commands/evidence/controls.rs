@@ -1465,18 +1465,19 @@ fn verify_lifecycle_journal_chain(
     let trimmed_text = text.strip_suffix('\n').unwrap_or(text);
     if !trimmed_text.is_empty() {
         for raw_line in trimmed_text.split('\n') {
-            if raw_line.is_empty() || raw_line.ends_with('\r') {
+            let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+            if line.is_empty() {
                 return Err("journal_chain_error");
             }
             if records.len() >= MAX_JSONL_RECORDS {
                 return Err("read_limit_exceeded");
             }
             let Value::Object(obj) =
-                serde_json::from_str::<Value>(raw_line).map_err(|_| "journal_chain_error")?
+                serde_json::from_str::<Value>(line).map_err(|_| "journal_chain_error")?
             else {
                 return Err("journal_chain_error");
             };
-            if encode_python_json(&Value::Object(obj.clone())) != raw_line {
+            if encode_python_json(&Value::Object(obj.clone())) != line {
                 return Err("journal_chain_error");
             }
             if obj.get("schema_version").and_then(Value::as_u64) != Some(1) {
