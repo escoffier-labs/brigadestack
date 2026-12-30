@@ -415,6 +415,32 @@ pub fn apply_v2_op(
                         "last_consolidated must be a valid ISO timestamp",
                     ));
                 }
+                let ledger = crate::reflect::evidence::EvidenceLog::load_checked(target)
+                    .map_err(|e| ProposalError::input(format!("last_consolidated: {e}")))?;
+                let identity = crate::identity::card_identity(&meta, &path);
+                let ref_set: BTreeSet<&str> = refs.iter().filter_map(Value::as_str).collect();
+                let mut matched = false;
+                for key in std::iter::once(identity.card_id.as_str())
+                    .chain(identity.aliases.iter().map(String::as_str))
+                {
+                    if let Some(rows) = ledger.by_identity.get(key) {
+                        for row in rows {
+                            let norm_id = crate::reflect::candidates::evidence_id(&row.evidence_id);
+                            if row.ts == lc && ref_set.contains(norm_id.as_str()) {
+                                matched = true;
+                                break;
+                            }
+                        }
+                    }
+                    if matched {
+                        break;
+                    }
+                }
+                if !matched {
+                    return Err(ProposalError::input(
+                        "last_consolidated does not match an evidence-log row for this card",
+                    ));
+                }
                 updates.insert("last_consolidated".to_string(), json!(lc));
             }
             update_metadata(&text, &updates)
