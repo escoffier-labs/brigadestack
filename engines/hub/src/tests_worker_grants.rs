@@ -716,6 +716,26 @@ async fn caps_hold_per_run_and_per_node_and_admin_revokes_in_bulk() {
 }
 
 #[tokio::test]
+async fn grants_that_cannot_serve_hold_no_slot() {
+    let f = Fixture::new(WorkerMode::Enforce);
+    for n in 1..=16 {
+        assert_eq!(f.admit("run-1", n).await.0, 201);
+    }
+    assert_eq!(f.admit("run-1", 17).await.0, 429);
+    f.sql("INSERT INTO fleet_reservations(reservation_id,decision_id,session_id,machine,seat,node_id,origin_node,state,expires_at,created_at,updated_at) VALUES('r-1','d-1','s','m','cook','node-1','node-1','active','2099-01-01T00:00:00Z','t','t')", &[]);
+    f.sql("UPDATE worker_memory_grants SET decision_id='d-1',reservation_id='r-1' WHERE attempt_id='cook:1'", &[]);
+    assert_eq!(f.admit("run-1", 17).await.0, 429);
+    f.sql("UPDATE fleet_reservations SET state='released'", &[]);
+    assert_eq!(f.admit("run-1", 17).await.0, 201);
+    assert_eq!(f.admit("run-1", 18).await.0, 429);
+    f.sql(
+        "UPDATE nodes SET created_at='2026-02-02T00:00:00+00:00' WHERE node_id='node-1'",
+        &[],
+    );
+    assert_eq!(f.admit("run-1", 18).await.0, 201);
+}
+
+#[tokio::test]
 async fn the_sweep_expires_then_purges_in_bounded_chunks() {
     let f = Fixture::new(WorkerMode::Enforce);
     let (issued, _) = f.grant("run-1", 1).await;

@@ -803,12 +803,13 @@ impl Command for Admit {
                 );
             }
         }
-        let live = "SELECT count(*) FROM worker_memory_grants WHERE node_id=?1 AND state IN ('admitted','active') AND deadline_ms>?2 AND (expires_ms IS NULL OR expires_ms>?2)";
-        let per_node = tx.query(live, &[t(&node), Value::Integer(now)])?;
-        let per_run = tx.query(
-            &format!("{live} AND run_id=?3"),
-            &[t(&node), Value::Integer(now), t(&r.run_id)],
-        )?;
+        // Only grants that can still serve hold a slot. One from an earlier
+        // enrollment could not even be revoked by this node.
+        let live = "SELECT count(*) FROM worker_memory_grants g WHERE node_id=?1 AND state IN ('admitted','active') AND deadline_ms>?2 AND (expires_ms IS NULL OR expires_ms>?2) AND enrolled_at=?3 AND node_generation=?4 AND (reservation_id IS NULL OR EXISTS(SELECT 1 FROM fleet_reservations r WHERE r.reservation_id=g.reservation_id AND r.state='active'))";
+        let mut held_by = vec![t(&node), Value::Integer(now), t(&created_at), t(&digest)];
+        let per_node = tx.query(live, &held_by)?;
+        held_by.push(t(&r.run_id));
+        let per_run = tx.query(&format!("{live} AND run_id=?5"), &held_by)?;
         let held = |rows: &[Vec<Value>]| rows.first().and_then(|r| num(&r[0])).unwrap_or(i64::MAX);
         if held(&per_node) >= MAX_PER_NODE || held(&per_run) >= MAX_PER_RUN {
             let mut reply = refused_for("grant_cap");
