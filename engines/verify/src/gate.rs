@@ -584,6 +584,10 @@ pub struct GateReport {
     pub cas: Option<GateCasSummary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub changed_lines: Option<ChangedLinesReport>,
+    /// Unioned covered line ranges collected during this gate run (in-memory
+    /// only; omitted from serialized JSON).
+    #[serde(skip)]
+    pub covered_union: CoveredUnion,
 }
 
 /// Parse a gate plan document or an existing `brigade-verify plan` JSON
@@ -2149,7 +2153,11 @@ fn validate_gate_options(options: &GateOptions) -> Result<()> {
     Ok(())
 }
 
-struct PreparedChangedLines {
+/// Pre-validated and pre-parsed Phase 3B changed-line coverage inputs.
+///
+/// Built via [`prepare_changed_lines`] before any command executes so invalid
+/// diffs, policies, or thresholds fail closed up front.
+pub struct PreparedChangedLines {
     diff: ParsedDiff,
     diff_provenance: DiffProvenance,
     policy: Option<(ChangedLinesPolicy, PolicyProvenance)>,
@@ -2157,7 +2165,33 @@ struct PreparedChangedLines {
     enforce: bool,
 }
 
-fn prepare_changed_lines(
+impl PreparedChangedLines {
+    /// Whether `below_threshold` should fail the gate/verification verdict.
+    pub fn enforce(&self) -> bool {
+        self.enforce
+    }
+
+    /// Compute the [`ChangedLinesReport`] against the unioned coverage from
+    /// executed commands, stamping `mode`, `diff`, and `policy` provenance.
+    pub fn evaluate(&self, coverage: &CoveredUnion) -> Result<ChangedLinesReport> {
+        let mut cl = changed_line_coverage(
+            &self.diff,
+            coverage,
+            self.policy.as_ref().map(|(p, _)| p),
+            self.threshold_bps,
+        )?;
+        if self.enforce {
+            cl.mode = GATE_MODE.to_string();
+        }
+        cl.diff = Some(self.diff_provenance.clone());
+        cl.policy = self.policy.as_ref().map(|(_, prov)| prov.clone());
+        Ok(cl)
+    }
+}
+
+/// Validate and parse a [`GateChangedLinesConfig`] fail-closed before any
+/// command executes.
+pub fn prepare_changed_lines(
     config: Option<&GateChangedLinesConfig>,
 ) -> Result<Option<PreparedChangedLines>> {
     let Some(cfg) = config else {
@@ -2726,6 +2760,7 @@ pub fn execute_gate(plan: &GatePlan, options: &GateOptions) -> Result<GateReport
             hermetic: hermetic_summary,
             cas: cas_summary,
             changed_lines: None,
+            covered_union: CoveredUnion::new(),
         });
     }
 
@@ -2871,22 +2906,9 @@ pub fn execute_gate(plan: &GatePlan, options: &GateOptions) -> Result<GateReport
 
     let changed_lines_enforce = prepared_changed_lines
         .as_ref()
-        .is_some_and(|prepared| prepared.enforce);
-    let changed_lines_report = match prepared_changed_lines {
-        Some(prepared) => {
-            let mut cl = changed_line_coverage(
-                &prepared.diff,
-                &coverage,
-                prepared.policy.as_ref().map(|(p, _)| p),
-                prepared.threshold_bps,
-            )?;
-            if prepared.enforce {
-                cl.mode = GATE_MODE.to_string();
-            }
-            cl.diff = Some(prepared.diff_provenance);
-            cl.policy = prepared.policy.map(|(_, prov)| prov);
-            Some(cl)
-        }
+        .is_some_and(PreparedChangedLines::enforce);
+    let changed_lines_report = match &prepared_changed_lines {
+        Some(prepared) => Some(prepared.evaluate(&coverage)?),
         None => None,
     };
 
@@ -3018,6 +3040,7 @@ pub fn execute_gate(plan: &GatePlan, options: &GateOptions) -> Result<GateReport
         hermetic: hermetic_summary,
         cas: cas_summary,
         changed_lines: changed_lines_report,
+        covered_union: coverage,
     })
 }
 

@@ -21,10 +21,11 @@ use brigade_memory::fsio::{MAX_STATE_BYTES, ReadError, read_bounded};
 use brigade_verify_engine::gate::CommandStatus;
 use brigade_verify_engine::work_plan::{planner_env, worktree_tree};
 use brigade_verify_engine::{
-    BLOOD_POLICY_PATH, BloodEngine, BloodPolicy, BloodPolicyMode, ReceiptCommand, ReceiptView,
-    ReuseRequest, WorkCommand, WorkRunRequest, blood_receipt_command, blood_report_rc,
-    changed_files_for_work_run, load_blood_policy, process_env, run_blood_for_policy,
-    select_reuse_receipt, sha256_hex, stamp_gating, work_run,
+    BLOOD_POLICY_PATH, BloodEngine, BloodPolicy, BloodPolicyMode, ChangedLinesReport,
+    ChangedLinesStatus, CoveredUnion, GateChangedLinesConfig, PreparedChangedLines, ReceiptCommand,
+    ReceiptView, ReuseRequest, WorkCommand, WorkRunRequest, blood_receipt_command, blood_report_rc,
+    changed_files_for_work_run, load_blood_policy, prepare_changed_lines, process_env,
+    run_blood_for_policy, select_reuse_receipt, sha256_hex, stamp_gating, work_run,
 };
 use brigade_work::json::shlex_quote;
 use clap::Args;
@@ -35,7 +36,6 @@ use crate::CommandOutcome;
 #[path = "work_verify_capture.rs"]
 pub(crate) mod capture;
 
-use crate::commands::json_pretty;
 use crate::commands::work_verify::{py_field, resolve_existing_dir, verify_runs_root};
 use crate::commands::work_verify_lifecycle::{
     capture_verify_identity, prune_verify_runs, stamp_receipt_digests_and_signatures,
@@ -45,6 +45,7 @@ use crate::commands::work_verify_manifest::{
     VerifyManifest, apply_manifest_scoring_fields, resolve_manifest,
     stamp_verify_command_failure_taxonomy, stamp_verify_receipt_failure_taxonomy,
 };
+use crate::commands::{expand_user, json_pretty};
 use capture::{
     CaptureKind, CapturePlan, capture_run_outcomes, compute_scoreability_notice,
     enforce_capture_before_retry, format_scoreability_notice, resolve_capture_before_retry,
@@ -132,6 +133,34 @@ pub struct WorkVerifyRunArgs {
     /// Override Blood execution engine for this run (auto, vm, native).
     #[arg(long = "blood-engine", value_name = "ENGINE")]
     pub blood_engine: Option<String>,
+    /// Path to a unified diff (`git diff --unified=0 <base> <head>`, default
+    /// `a/` and `b/` prefixes) for Phase 3B changed-line coverage reporting.
+    /// `-` reads stdin.
+    #[arg(long = "changed-lines-diff", value_name = "PATH")]
+    pub changed_lines_diff: Option<PathBuf>,
+    /// Optional waiver/threshold policy JSON for changed-line coverage
+    /// (schema brigade.verify-changed-lines-policy.v1; requires
+    /// --changed-lines-diff).
+    #[arg(long = "changed-lines-policy", value_name = "PATH")]
+    pub changed_lines_policy: Option<PathBuf>,
+    /// Optional threshold override in basis points (0..=10000; requires
+    /// --changed-lines-diff). Precedence: this flag, then policy, then 8000.
+    #[arg(long = "changed-lines-threshold-bps", value_name = "BPS")]
+    pub changed_lines_threshold_bps: Option<u32>,
+    /// Optional base revision label recorded in the changed-line diff
+    /// provenance (requires --changed-lines-diff).
+    #[arg(long = "changed-lines-base", value_name = "REF")]
+    pub changed_lines_base: Option<String>,
+    /// Optional head revision label recorded in the changed-line diff
+    /// provenance (requires --changed-lines-diff).
+    #[arg(long = "changed-lines-head", value_name = "REF")]
+    pub changed_lines_head: Option<String>,
+    /// Fail the verification run (`status = "failed"`, exit 4) when
+    /// changed-line coverage is `below_threshold` (requires
+    /// --changed-lines-diff). Without this flag, changed-line coverage is
+    /// attached in shadow mode without altering the run status or exit code.
+    #[arg(long = "enforce-changed-lines")]
+    pub enforce_changed_lines: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -202,6 +231,11 @@ pub(super) fn run_verify_run(args: &WorkVerifyRunArgs) -> CommandOutcome {
         return CommandOutcome::err(2, "error: --timeout must be a positive integer");
     }
     let timeout_s = u64::try_from(args.timeout).unwrap_or(u64::MAX);
+
+    let (changed_lines_config, prepared_changed_lines) = match resolve_changed_lines_args(args) {
+        Ok(pair) => pair,
+        Err(msg) => return CommandOutcome::err(2, format!("error: {msg}")),
+    };
 
     let active_blood_policy: Option<BloodPolicy> = match load_blood_policy(&resolved, None) {
         Ok(Some(policy)) if policy.enabled => Some(policy),
@@ -306,7 +340,12 @@ pub(super) fn run_verify_run(args: &WorkVerifyRunArgs) -> CommandOutcome {
     let inherited_env = inherited_test_env();
     let mut reuse_skipped: Option<String> = None;
 
-    if !args.no_reuse && manifest.is_none() && all_valid && active_blood_policy.is_none() {
+    if !args.no_reuse
+        && manifest.is_none()
+        && all_valid
+        && active_blood_policy.is_none()
+        && changed_lines_config.is_none()
+    {
         if let Some(fingerprint) = tree_before.as_deref() {
             let (candidate_views, candidate_sources) = load_reuse_candidates(&resolved);
             let planned_argv: Vec<Vec<String>> = prepared
@@ -361,6 +400,8 @@ pub(super) fn run_verify_run(args: &WorkVerifyRunArgs) -> CommandOutcome {
 
     if active_blood_policy.is_some() && reuse_skipped.is_none() && !args.no_reuse {
         reuse_skipped = Some("blood_policy_disables_reuse".to_string());
+    } else if changed_lines_config.is_some() && reuse_skipped.is_none() && !args.no_reuse {
+        reuse_skipped = Some("changed_lines_disables_reuse".to_string());
     }
     if let Some(reason) = &reuse_skipped {
         stderr_notes.push(format!("verification reuse skipped: {reason}"));
@@ -379,6 +420,8 @@ pub(super) fn run_verify_run(args: &WorkVerifyRunArgs) -> CommandOutcome {
         active_blood_policy.as_ref(),
         blood_engine_override,
         args.blood,
+        changed_lines_config.as_ref(),
+        prepared_changed_lines.as_ref(),
     ) {
         Ok((receipt, rc)) => finish_outcome(
             &resolved,
@@ -482,6 +525,24 @@ fn render_run_human(receipt: &JsonMap<String, JsonValue>) -> String {
                 py_field(cmd, "exit_code"),
             ));
         }
+    }
+    if let Some(cl) = receipt.get("changed_lines").and_then(JsonValue::as_object) {
+        let cl_status = py_field(cl, "status");
+        let cl_mode = py_field(cl, "mode");
+        let cl_threshold = py_field(cl, "threshold_bps");
+        let (covered, executable) = cl
+            .get("gated")
+            .and_then(JsonValue::as_object)
+            .map(|g| {
+                (
+                    py_field(g, "covered_lines"),
+                    py_field(g, "executable_lines"),
+                )
+            })
+            .unwrap_or_else(|| ("0".to_string(), "0".to_string()));
+        lines.push(format!(
+            "changed_lines: {cl_status} (mode={cl_mode}, covered={covered}/{executable}, threshold_bps={cl_threshold})"
+        ));
     }
     let receipt_path = receipt
         .get("path")
@@ -1053,6 +1114,46 @@ fn try_write_reused_receipt(
     Ok(Some(receipt))
 }
 
+fn resolve_changed_lines_args(
+    args: &WorkVerifyRunArgs,
+) -> Result<(Option<GateChangedLinesConfig>, Option<PreparedChangedLines>), String> {
+    if args.changed_lines_diff.is_none()
+        && (args.changed_lines_policy.is_some()
+            || args.changed_lines_threshold_bps.is_some()
+            || args.changed_lines_base.is_some()
+            || args.changed_lines_head.is_some()
+            || args.enforce_changed_lines)
+    {
+        return Err(
+            "changed-line coverage options (--changed-lines-policy, --changed-lines-threshold-bps, --changed-lines-base, --changed-lines-head, --enforce-changed-lines) require --changed-lines-diff"
+                .to_string(),
+        );
+    }
+    let Some(diff_arg) = &args.changed_lines_diff else {
+        return Ok((None, None));
+    };
+    let (diff_path, diff_bytes) = if diff_arg.as_os_str() == "-" {
+        let mut buf = Vec::new();
+        std::io::stdin()
+            .read_to_end(&mut buf)
+            .map_err(|err| format!("reading changed-lines diff from stdin: {err}"))?;
+        (None, Some(buf))
+    } else {
+        (Some(expand_user(diff_arg)), None)
+    };
+    let cfg = GateChangedLinesConfig {
+        diff_path,
+        diff_bytes,
+        policy_path: args.changed_lines_policy.as_deref().map(expand_user),
+        threshold_bps: args.changed_lines_threshold_bps,
+        base: args.changed_lines_base.clone(),
+        head: args.changed_lines_head.clone(),
+        enforce: args.enforce_changed_lines,
+    };
+    let prepared = prepare_changed_lines(Some(&cfg)).map_err(|err| format!("{err:#}"))?;
+    Ok((Some(cfg), prepared))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn execute_and_write_receipt(
     target: &Path,
@@ -1067,6 +1168,8 @@ fn execute_and_write_receipt(
     active_blood_policy: Option<&BloodPolicy>,
     blood_engine_override: Option<BloodEngine>,
     blood_required: bool,
+    changed_lines_config: Option<&GateChangedLinesConfig>,
+    prepared_changed_lines: Option<&PreparedChangedLines>,
 ) -> Result<(JsonMap<String, JsonValue>, i32), String> {
     let started_sys = SystemTime::now();
     let started_inst = Instant::now();
@@ -1076,6 +1179,9 @@ fn execute_and_write_receipt(
     let head_before = identity.baseline_commit.clone();
     let (argv_hashes, _) = compute_argv_file_hashes(target, planned);
     let mut command_records: Vec<JsonValue> = Vec::with_capacity(planned.len());
+    let mut combined_coverage = CoveredUnion::new();
+    let mut single_cmd_changed_lines: Option<ChangedLinesReport> = None;
+    let thread_changed_lines_directly = planned.len() == 1 && changed_lines_config.is_some();
     let mut rc = 0i32;
 
     // Parse and execute each command sequentially like Python: a build step
@@ -1145,11 +1251,22 @@ fn execute_and_write_receipt(
                     require_base_pinned: false,
                     blood_policy_mode: BloodPolicyMode::Off,
                     blood_engine: None,
+                    changed_lines: if thread_changed_lines_directly {
+                        changed_lines_config.cloned()
+                    } else {
+                        None
+                    },
                 };
                 let report = work_run(&req);
                 let completed_sys = SystemTime::now();
                 let record = match report {
                     Ok(report) => {
+                        if let Some(cl) = report.changed_lines.clone() {
+                            single_cmd_changed_lines = Some(cl);
+                        }
+                        if let Some(gate) = report.gate.as_ref() {
+                            combined_coverage.merge(&gate.covered_union);
+                        }
                         if let Some(cmd_report) =
                             report.gate.as_ref().and_then(|gate| gate.commands.first())
                         {
@@ -1312,6 +1429,27 @@ fn execute_and_write_receipt(
             rc = blood_rc;
         }
     }
+    let changed_lines_report = match (single_cmd_changed_lines, prepared_changed_lines) {
+        (Some(report), _) => Some(report),
+        (None, Some(prepared)) => Some(
+            prepared
+                .evaluate(&combined_coverage)
+                .map_err(|err| format!("evaluating changed-line coverage: {err:#}"))?,
+        ),
+        (None, None) => None,
+    };
+    let changed_lines_failed = prepared_changed_lines.is_some_and(PreparedChangedLines::enforce)
+        && changed_lines_report
+            .as_ref()
+            .is_some_and(|cl| cl.status == ChangedLinesStatus::BelowThreshold);
+    if changed_lines_failed {
+        if status != "rejected" {
+            status = "failed";
+        }
+        if rc == 0 {
+            rc = 4;
+        }
+    }
 
     let parsed_commands: Vec<ReceiptCommand> = command_records
         .iter()
@@ -1369,6 +1507,11 @@ fn execute_and_write_receipt(
     );
     if let Some(blood_val) = blood_run_json {
         receipt.insert("blood_run".into(), blood_val);
+    }
+    if let Some(cl) = &changed_lines_report {
+        let cl_val = serde_json::to_value(cl)
+            .map_err(|err| format!("serializing changed_lines report: {err}"))?;
+        receipt.insert("changed_lines".into(), cl_val);
     }
     receipt.insert("argv_file_hashes".into(), argv_hashes_to_json(argv_hashes));
     receipt.insert("inherited_test_env".into(), inherited_env.clone());
