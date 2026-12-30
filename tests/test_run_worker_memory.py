@@ -558,7 +558,7 @@ def test_dispatch_default_off_makes_zero_hub_calls_and_scrubs_env(
         captured["env"] = kw.get("env")
         return agents.proc.Result(0, "done", "")
 
-    monkeypatch.setattr(agents.proc, "which", lambda c: "/x/" + c)
+    monkeypatch.setattr(agents.proc, "which", lambda c: f"/x/{c}.exe" if os.name == "nt" else f"/x/{c}")
     monkeypatch.setattr(agents.proc, "run", fake_proc_run)
 
     r = Roster(
@@ -606,7 +606,7 @@ def test_dispatch_hub_read_delivers_grant_scrubs_env_and_cleans_up(
         captured["payload"] = read_grant_file(grant_path)
         return agents.proc.Result(0, "worker result", "")
 
-    monkeypatch.setattr(agents.proc, "which", lambda c: "/x/" + c)
+    monkeypatch.setattr(agents.proc, "which", lambda c: f"/x/{c}.exe" if os.name == "nt" else f"/x/{c}")
     monkeypatch.setattr(agents.proc, "run", fake_proc_run)
 
     r = Roster(
