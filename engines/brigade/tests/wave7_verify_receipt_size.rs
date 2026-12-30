@@ -718,19 +718,7 @@ fn sidecar_read_failures_fail_closed_without_losing_verdict() {
     }
     let mut edited_hash: Value = serde_json::from_slice(&original_receipt).unwrap();
     // Compute matching sha256/bytes so only the summary-mismatch check trips.
-    let altered_hash = {
-        use std::process::Command;
-        let out = Command::new("python3")
-            .args([
-                "-c",
-                "import hashlib, pathlib, sys; print(hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest())",
-                &sidecar_path.display().to_string(),
-            ])
-            .output()
-            .unwrap();
-        assert!(out.status.success());
-        String::from_utf8(out.stdout).unwrap().trim().to_string()
-    };
+    let altered_hash = brigade_verify_engine::sha256_hex(&altered_bytes);
     edited_hash["changed_lines"]["detail"]["sha256"] = json!(altered_hash);
     edited_hash["changed_lines"]["detail"]["bytes"] = json!(altered_bytes.len());
     fs::write(
@@ -750,6 +738,101 @@ fn sidecar_read_failures_fail_closed_without_losing_verdict() {
         "expected summary mismatch error, got: {:?}",
         shown["changed_lines"]["detail"]["error"]
     );
+
+    // Restore valid sidecar (0600) for remaining metadata and hardlink checks.
+    fs::write(&sidecar_path, &original_sidecar).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&sidecar_path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    // 7. Missing detail.bytes -> fails closed, verdict preserved.
+    let mut missing_bytes: Value = serde_json::from_slice(&original_receipt).unwrap();
+    missing_bytes["changed_lines"]["detail"]
+        .as_object_mut()
+        .unwrap()
+        .remove("bytes");
+    fs::write(
+        run_dir.join("receipt.json"),
+        serde_json::to_string_pretty(&missing_bytes).unwrap(),
+    )
+    .unwrap();
+    let shown = show();
+    assert_eq!(shown["status"], "completed");
+    assert_eq!(shown["changed_lines"]["files"], json!([]));
+    assert_eq!(shown["changed_lines"]["detail"]["storage"], "unavailable");
+    assert!(
+        shown["changed_lines"]["detail"]["error"]
+            .as_str()
+            .unwrap()
+            .contains("byte length"),
+        "expected missing byte length error, got: {:?}",
+        shown["changed_lines"]["detail"]["error"]
+    );
+
+    // 8. Mismatched detail.bytes -> fails closed, verdict preserved.
+    let mut wrong_bytes: Value = serde_json::from_slice(&original_receipt).unwrap();
+    wrong_bytes["changed_lines"]["detail"]["bytes"] = json!(original_sidecar.len() + 1);
+    fs::write(
+        run_dir.join("receipt.json"),
+        serde_json::to_string_pretty(&wrong_bytes).unwrap(),
+    )
+    .unwrap();
+    let shown = show();
+    assert_eq!(shown["status"], "completed");
+    assert_eq!(shown["changed_lines"]["files"], json!([]));
+    assert_eq!(shown["changed_lines"]["detail"]["storage"], "unavailable");
+    assert!(
+        shown["changed_lines"]["detail"]["error"]
+            .as_str()
+            .unwrap()
+            .contains("size mismatch"),
+        "expected size mismatch error, got: {:?}",
+        shown["changed_lines"]["detail"]["error"]
+    );
+
+    // 9. Mismatched detail.*_count (valid sha256/bytes/summary, inconsistent files_count) -> fails closed.
+    let mut wrong_count: Value = serde_json::from_slice(&original_receipt).unwrap();
+    wrong_count["changed_lines"]["detail"]["files_count"] = json!(999);
+    fs::write(
+        run_dir.join("receipt.json"),
+        serde_json::to_string_pretty(&wrong_count).unwrap(),
+    )
+    .unwrap();
+    let shown = show();
+    assert_eq!(shown["status"], "completed");
+    assert_eq!(shown["changed_lines"]["files"], json!([]));
+    assert_eq!(shown["changed_lines"]["detail"]["storage"], "unavailable");
+    assert!(
+        shown["changed_lines"]["detail"]["error"]
+            .as_str()
+            .unwrap()
+            .contains("detail count mismatch"),
+        "expected detail count mismatch error, got: {:?}",
+        shown["changed_lines"]["detail"]["error"]
+    );
+
+    // 10. Hardlinked sidecar (nlink > 1 on Unix) -> fails closed, verdict preserved.
+    #[cfg(unix)]
+    {
+        fs::write(run_dir.join("receipt.json"), &original_receipt).unwrap();
+        let hardlink_path = run_dir.join("hardlink-changed-lines.json");
+        fs::hard_link(&sidecar_path, &hardlink_path).unwrap();
+        let shown = show();
+        let _ = fs::remove_file(&hardlink_path);
+        assert_eq!(shown["status"], "completed");
+        assert_eq!(shown["changed_lines"]["files"], json!([]));
+        assert_eq!(shown["changed_lines"]["detail"]["storage"], "unavailable");
+        assert!(
+            shown["changed_lines"]["detail"]["error"]
+                .as_str()
+                .unwrap()
+                .contains("single-link"),
+            "expected single-link hardlink error, got: {:?}",
+            shown["changed_lines"]["detail"]["error"]
+        );
+    }
 }
 
 #[test]

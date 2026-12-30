@@ -7,7 +7,7 @@
 
 use std::ffi::OsString;
 use std::fs;
-use std::io::Read;
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::thread;
@@ -364,33 +364,78 @@ fn verify_identity_fields(map: &JsonMap<String, JsonValue>) -> Option<(&str, &st
     Some((baseline, fingerprint, patch_hash))
 }
 
+struct BoundedVecWriter {
+    buf: Vec<u8>,
+    limit: usize,
+    exceeded: bool,
+}
+
+impl BoundedVecWriter {
+    fn new(limit: usize) -> Self {
+        Self {
+            buf: Vec::new(),
+            limit,
+            exceeded: false,
+        }
+    }
+}
+
+impl Write for BoundedVecWriter {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        if self.buf.len().saturating_add(data.len()) > self.limit {
+            self.exceeded = true;
+            return Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "changed_lines sidecar size limit exceeded",
+            ));
+        }
+        self.buf.extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 pub(super) fn prepare_changed_lines_receipt_value(
     target: &Path,
     run_dir: &Path,
     run_id: &str,
     report: &ChangedLinesReport,
 ) -> Result<JsonValue, String> {
-    let cl_val = serde_json::to_value(report)
-        .map_err(|err| format!("serializing changed_lines report: {err}"))?;
-    if json_pretty(&cl_val).len() <= MAX_INLINE_CHANGED_LINES_BYTES {
-        return Ok(cl_val);
+    // Serialize compact JSON through a bounded writer first so oversized reports
+    // fail closed into `omitted` without amplifying memory via a JsonValue DOM
+    // or pretty-printed formatting. Reserve 1 byte for the trailing newline.
+    let mut writer = BoundedVecWriter::new(MAX_CHANGED_LINES_SIDECAR_BYTES.saturating_sub(1));
+    if let Err(err) = serde_json::to_writer(&mut writer, report) {
+        if writer.exceeded {
+            let summary = report.summary_only(ChangedLinesDetail::omitted(
+                report,
+                None,
+                format!(
+                    "changed_lines detail exceeds sidecar limit (> {MAX_CHANGED_LINES_SIDECAR_BYTES} bytes)"
+                ),
+            ));
+            return serde_json::to_value(&summary)
+                .map_err(|ser_err| format!("serializing changed_lines summary: {ser_err}"));
+        }
+        return Err(format!("serializing changed_lines report: {err}"));
     }
 
-    let mut sidecar_bytes = serde_json::to_vec(report)
-        .map_err(|err| format!("serializing changed_lines sidecar: {err}"))?;
+    // `json_pretty` (Indent2) is never shorter than compact JSON, so only build
+    // the JsonValue DOM when the compact serialization can fit inline.
+    if writer.buf.len() <= MAX_INLINE_CHANGED_LINES_BYTES {
+        let cl_val = serde_json::to_value(report)
+            .map_err(|err| format!("serializing changed_lines report: {err}"))?;
+        if json_pretty(&cl_val).len() <= MAX_INLINE_CHANGED_LINES_BYTES {
+            return Ok(cl_val);
+        }
+    }
+
+    let mut sidecar_bytes = writer.buf;
     sidecar_bytes.push(b'\n');
     let byte_len = sidecar_bytes.len();
-    if byte_len > MAX_CHANGED_LINES_SIDECAR_BYTES {
-        let summary = report.summary_only(ChangedLinesDetail::omitted(
-            report,
-            Some(byte_len as u64),
-            format!(
-                "changed_lines detail exceeds sidecar limit ({byte_len} > {MAX_CHANGED_LINES_SIDECAR_BYTES} bytes)"
-            ),
-        ));
-        return serde_json::to_value(&summary)
-            .map_err(|err| format!("serializing changed_lines summary: {err}"));
-    }
 
     match write_changed_lines_sidecar(target, run_dir, run_id, &sidecar_bytes) {
         Ok(()) => {
@@ -451,11 +496,37 @@ fn write_changed_lines_sidecar(
             return Err("sidecar destination is not a regular file".to_string());
         }
     }
-    let tmp = run_dir.join(format!(
-        ".{CHANGED_LINES_SIDECAR_FILENAME}.tmp.{}",
-        std::process::id()
-    ));
-    fs::write(&tmp, bytes).map_err(|err| format!("writing {}: {err}", tmp.display()))?;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    let pid = std::process::id();
+    let mut created: Option<(PathBuf, fs::File)> = None;
+    for _ in 0..32 {
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = run_dir.join(format!(".{CHANGED_LINES_SIDECAR_FILENAME}.tmp.{pid}.{seq}"));
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => {
+                created = Some((candidate, file));
+                break;
+            }
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) => {
+                return Err(format!("creating {}: {err}", candidate.display()));
+            }
+        }
+    }
+    let Some((tmp, mut file)) = created else {
+        return Err("could not allocate temporary changed_lines sidecar file".to_string());
+    };
+    if let Err(err) = file.write_all(bytes) {
+        drop(file);
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("writing {}: {err}", tmp.display()));
+    }
+    drop(file);
     fs::rename(&tmp, &dest).map_err(|err| {
         let _ = fs::remove_file(&tmp);
         format!("renaming {} to {}: {err}", tmp.display(), dest.display())
@@ -572,14 +643,15 @@ fn load_verified_changed_lines_sidecar(
         .as_deref()
         .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
         .ok_or_else(|| "missing or invalid changed_lines sidecar sha256".to_string())?;
+    let expected_len = detail
+        .bytes
+        .ok_or_else(|| "missing changed_lines sidecar byte length".to_string())?;
     let bytes = read_changed_lines_sidecar_bytes(run_dir, filename)?;
-    if let Some(expected_len) = detail.bytes {
-        if bytes.len() as u64 != expected_len {
-            return Err(format!(
-                "changed_lines sidecar size mismatch (expected {expected_len}, got {})",
-                bytes.len()
-            ));
-        }
+    if bytes.len() as u64 != expected_len {
+        return Err(format!(
+            "changed_lines sidecar size mismatch (expected {expected_len}, got {})",
+            bytes.len()
+        ));
     }
     let actual_sha = sha256_bytes_hex(&bytes);
     if !actual_sha.eq_ignore_ascii_case(expected_sha) {
@@ -589,6 +661,14 @@ fn load_verified_changed_lines_sidecar(
         .map_err(|err| format!("invalid changed_lines sidecar JSON: {err}"))?;
     if !summary.matches_summary(&loaded) {
         return Err("changed_lines sidecar summary mismatch".to_string());
+    }
+    if loaded.files.len() != detail.files_count
+        || loaded.unmeasured_files.len() != detail.unmeasured_files_count
+        || loaded.binary_files.len() != detail.binary_files_count
+        || loaded.deleted_files.len() != detail.deleted_files_count
+        || loaded.unused_waivers.len() != detail.unused_waivers_count
+    {
+        return Err("changed_lines sidecar detail count mismatch".to_string());
     }
     Ok(loaded)
 }
@@ -1168,5 +1248,21 @@ mod tests {
             push_check_exit_code(&[mk("base_predates_policy"), mk("rejected")]),
             1
         );
+    }
+
+    #[test]
+    fn bounded_vec_writer_stops_at_limit_without_exceeding_bound() {
+        let mut writer = BoundedVecWriter::new(16);
+        let small = serde_json::json!({"a": 1});
+        serde_json::to_writer(&mut writer, &small).unwrap();
+        assert!(!writer.exceeded);
+        assert!(writer.buf.len() <= 16);
+
+        let mut writer = BoundedVecWriter::new(16);
+        let big = serde_json::json!({"nums": (0..1000).collect::<Vec<u32>>()});
+        let err = serde_json::to_writer(&mut writer, &big).unwrap_err();
+        assert!(err.is_io());
+        assert!(writer.exceeded);
+        assert!(writer.buf.len() <= 16);
     }
 }
