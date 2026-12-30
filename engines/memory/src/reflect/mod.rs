@@ -304,11 +304,19 @@ fn prune_runs(target: &Path) -> Result<usize, ReflectIoError> {
         .map(|d| d.as_micros() as i64)
         .unwrap_or(0);
     let cutoff_micros = now_micros - RETAIN_DAYS * 86_400 * 1_000_000;
+    let latest_completed_id = runs
+        .iter()
+        .find(|r| r.get("status").and_then(Value::as_str) == Some("completed"))
+        .and_then(|r| r.get("run_id").and_then(Value::as_str))
+        .map(String::from);
     let mut pruned = 0usize;
     for (idx, run) in runs.iter().enumerate() {
         let Some(run_id) = run.get("run_id").and_then(Value::as_str) else {
             continue;
         };
+        if latest_completed_id.as_deref() == Some(run_id) {
+            continue;
+        }
         let over_count = idx >= RETAIN_RUNS;
         let over_age = run
             .get("started_at")
@@ -317,7 +325,13 @@ fn prune_runs(target: &Path) -> Result<usize, ReflectIoError> {
             .is_some_and(|micros| micros < cutoff_micros);
         if over_count || over_age {
             let dir = root.join(run_id);
-            if fs::remove_dir_all(&dir).is_ok() {
+            for artifact in ["receipt.json", "candidates.jsonl", "automatic.json"] {
+                let p = dir.join(artifact);
+                if p.exists() {
+                    let _ = fs::remove_file(&p);
+                }
+            }
+            if fs::remove_dir(&dir).is_ok() {
                 pruned += 1;
             }
         }
