@@ -15,6 +15,31 @@ use brigade_verify_engine::sha256_hex;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
+fn recent_utc_iso(seconds_ago: u64) -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let secs = now.saturating_sub(seconds_ago) as i64;
+    let days = secs.div_euclid(86_400);
+    let sod = secs.rem_euclid(86_400);
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
+        sod / 3600,
+        (sod % 3600) / 60,
+        sod % 60
+    )
+}
+
 fn brigade_bin() -> &'static str {
     env!("CARGO_BIN_EXE_brigade")
 }
@@ -1049,6 +1074,7 @@ fn hook_producer_live_ownership_rejects_bash_only_and_foreign_writes_and_accepts
     );
 
     // Case 3: Foreign in-flight `pending_bash_commands` must also veto (`concurrent_session_ownership`).
+    // Use a fresh timestamp: pending Bash markers expire after one hour.
     fs::write(
         &foreign_path,
         pyjson::dumps(
@@ -1056,7 +1082,7 @@ fn hook_producer_live_ownership_rejects_bash_only_and_foreign_writes_and_accepts
                 "session_fingerprint": "fedcba9876543210",
                 "target": ws.path().display().to_string(),
                 "pending_bash_commands": {
-                    "toolu_123": ["fp-abc", "2026-12-30T13:30:00+00:00"]
+                    "toolu_123": ["fp-abc", recent_utc_iso(300)]
                 },
             }),
             Style::Indent2,

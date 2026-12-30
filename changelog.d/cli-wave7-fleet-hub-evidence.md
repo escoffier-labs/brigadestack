@@ -1,0 +1,1 @@
+- Port `brigade fleet nodes revoke <node_id> [--json]` against the configured Fleet Hub; `fleet flush`, hub connector access/JWKS auth, and `evidence controls` remain fail-closed `NotPorted`.

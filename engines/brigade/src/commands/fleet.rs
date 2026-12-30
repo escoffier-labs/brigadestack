@@ -2,9 +2,9 @@
 //!
 //! Implemented subcommands: `status`, `claims` (list + `--acquire`,
 //! `--heartbeat`, `--release`), `sessions` (interactive + `--dashboard`),
-//! `enroll`, `nodes` (`list`, `add`), and `preference` (`get`, `set`, `pull`).
-//! All other subcommands (`nodes revoke`, `flush`, etc.) and unported flags
-//! stay on the explicit `NotPorted` path (exit 3).
+//! `enroll`, `nodes` (`list`, `add`, `revoke`), and `preference` (`get`, `set`,
+//! `pull`). All other subcommands (`flush`, etc.) and unported flags stay on
+//! the explicit `NotPorted` path (exit 3).
 
 use std::ffi::OsString;
 use std::fs;
@@ -159,9 +159,20 @@ pub enum FleetNodesCommand {
     List(FleetNodesListArgs),
     /// Enroll a node and print its one-time token (admin only).
     Add(FleetNodesAddArgs),
+    /// Revoke a node's token; `nodes add` it again to issue a new one.
+    Revoke(FleetNodesRevokeArgs),
     /// Unported `fleet nodes` subcommands (explicit exit 3).
     #[command(external_subcommand)]
     Unported(Vec<OsString>),
+}
+
+#[derive(Debug, Args)]
+pub struct FleetNodesRevokeArgs {
+    /// The node identity to revoke.
+    pub node_id: String,
+    /// Emit JSON instead of text.
+    #[arg(long)]
+    pub json: bool,
 }
 
 #[derive(Debug, Args)]
@@ -256,6 +267,7 @@ pub fn dispatch(args: &FleetArgs) -> CommandOutcome {
         FleetCommand::Nodes(a) => match &a.command {
             FleetNodesCommand::List(list_args) => run_nodes_list(list_args),
             FleetNodesCommand::Add(add_args) => run_nodes_add(add_args),
+            FleetNodesCommand::Revoke(revoke_args) => run_nodes_revoke(revoke_args),
             FleetNodesCommand::Unported(rest) => not_ported_subcommand("fleet nodes", rest),
         },
         FleetCommand::Preference(a) => match &a.command {
@@ -2835,8 +2847,30 @@ fn write_file_atomic_private(path: &Path, data: &[u8]) -> Result<(), String> {
 }
 
 // ---------------------------------------------------------------------------
-// fleet flush (fail-closed NotPorted until fleet-client provides OS flock)
+// fleet nodes revoke & fleet flush (fail-closed NotPorted)
 // ---------------------------------------------------------------------------
+
+fn run_nodes_revoke(args: &FleetNodesRevokeArgs) -> CommandOutcome {
+    let node_id = args.node_id.clone();
+    let payload = match with_client(|client| async move { client.revoke_node(&node_id).await }) {
+        Ok(res) => res,
+        Err(out) => return out,
+    };
+    if args.json {
+        return CommandOutcome::ok(json_pretty(&Value::Object(payload)));
+    }
+    let resolved = payload
+        .get("node")
+        .and_then(Value::as_object)
+        .and_then(|n| n.get("node_id"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&args.node_id);
+    CommandOutcome::ok(format!(
+        "revoked node {} (token no longer accepted)",
+        safe_cell(resolved)
+    ))
+}
 
 fn run_flush() -> CommandOutcome {
     CommandOutcome::not_ported(
