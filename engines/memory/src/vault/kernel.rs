@@ -692,6 +692,7 @@ pub fn unfinished_overlap(target: &Path, rel_paths: &[String]) -> Option<String>
         .iter()
         .map(|p| physical_path(&target_resolved.join(p)))
         .collect();
+    let rel_set: HashSet<&str> = rel_paths.iter().map(String::as_str).collect();
     for (op_id, op_journal) in unfinished_operations(target) {
         let overlaps = op_journal
             .get("mutations")
@@ -699,10 +700,15 @@ pub fn unfinished_overlap(target: &Path, rel_paths: &[String]) -> Option<String>
             .map(|arr| {
                 arr.is_empty()
                     || arr.iter().any(|m| {
-                        let Some(dest) = m.get("destination").and_then(Value::as_str) else {
-                            return true;
+                        let dest_match = match m.get("destination").and_then(Value::as_str) {
+                            Some(dest) => incoming.contains(&physical_path(Path::new(dest))),
+                            None => true,
                         };
-                        incoming.contains(&physical_path(Path::new(dest)))
+                        let display_match = m
+                            .get("display_path")
+                            .and_then(Value::as_str)
+                            .is_some_and(|p| rel_set.contains(p));
+                        dest_match || display_match
                     })
             })
             .unwrap_or(true);
