@@ -100,56 +100,29 @@ fn bundled_policy_json(name: &str) -> Option<&'static str> {
 }
 
 fn load_policy_value(base: &Path, spec: &str) -> Result<Option<(Value, PathBuf)>, String> {
-    let looks_like_path = spec.contains('/') || spec.contains('\\') || spec.ends_with(".json");
-    if looks_like_path {
-        let expanded = expand_user(Path::new(spec));
-        let candidate = if expanded.is_absolute() || expanded.is_file() {
-            expanded
-        } else {
-            base.join(spec)
-        };
-        if !candidate.is_file() {
-            return Ok(None);
-        }
-        let text = std::fs::read_to_string(&candidate)
-            .map_err(|err| format!("could not read policy '{spec}': {err}"))?;
-        let val: Value = serde_json::from_str(&text)
-            .map_err(|err| format!("malformed policy JSON '{spec}': {err}"))?;
-        let parent = candidate
-            .parent()
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| base.to_path_buf());
-        return Ok(Some((val, parent)));
-    }
-
-    let safe = spec.trim();
-    if safe.is_empty() || safe.contains('/') || safe.contains('\\') || safe.contains("..") {
-        return Ok(None);
-    }
-
-    let repo_candidate = base
-        .join(".brigade")
-        .join("policies")
-        .join(format!("{safe}.json"));
-    if repo_candidate.is_file() {
-        let text = std::fs::read_to_string(&repo_candidate)
-            .map_err(|err| format!("could not read policy '{spec}': {err}"))?;
-        let val: Value = serde_json::from_str(&text)
-            .map_err(|err| format!("malformed policy JSON '{spec}': {err}"))?;
-        let parent = repo_candidate
-            .parent()
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| base.to_path_buf());
-        return Ok(Some((val, parent)));
-    }
-
-    if let Some(raw) = bundled_policy_json(safe) {
+    if let Some(raw) = bundled_policy_json(spec) {
         let val: Value = serde_json::from_str(raw)
-            .map_err(|err| format!("invalid bundled policy '{safe}': {err}"))?;
+            .map_err(|err| format!("invalid bundled policy '{spec}': {err}"))?;
         return Ok(Some((val, base.to_path_buf())));
     }
-
-    Ok(None)
+    let expanded = expand_user(Path::new(spec));
+    let candidate = if expanded.is_absolute() || expanded.is_file() {
+        expanded
+    } else {
+        base.join(spec)
+    };
+    if !candidate.is_file() {
+        return Ok(None);
+    }
+    let text = std::fs::read_to_string(&candidate)
+        .map_err(|err| format!("could not read policy '{spec}': {err}"))?;
+    let val: Value = serde_json::from_str(&text)
+        .map_err(|err| format!("malformed policy JSON '{spec}': {err}"))?;
+    let parent = candidate
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| base.to_path_buf());
+    Ok(Some((val, parent)))
 }
 
 fn extract_policy_meta(base: &Path, spec: &str, depth: usize) -> Result<PolicyOpfMeta, String> {
