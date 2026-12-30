@@ -1027,19 +1027,27 @@ pub(super) fn run_reconcile(args: &OutcomeReconcileArgs) -> CommandOutcome {
                 } else {
                     "routing-only"
                 };
-                let receipt = json!({
-                    "schema_version": 1,
-                    "artifact_id": artifact_id,
-                    "action": dec.action,
-                    "prior_status": prior_status,
-                    "new_status": dec.new_status,
-                    "decided_status": dec.new_status,
-                    "reason": dec.reason,
-                    "code": decision_code,
-                    "execution": execution,
-                    "created_at": now_iso,
-                    "ts": now_iso,
-                });
+                let mut receipt_map = serde_json::Map::new();
+                receipt_map.insert("schema_version".into(), json!(1));
+                receipt_map.insert("artifact_id".into(), json!(artifact_id));
+                receipt_map.insert("action".into(), json!(dec.action));
+                receipt_map.insert("prior_status".into(), json!(prior_status));
+                receipt_map.insert("new_status".into(), json!(dec.new_status));
+                receipt_map.insert("decided_status".into(), json!(dec.new_status));
+                receipt_map.insert("reason".into(), json!(dec.reason));
+                receipt_map.insert("code".into(), json!(decision_code));
+                receipt_map.insert("execution".into(), json!(execution));
+                receipt_map.insert("created_at".into(), json!(now_iso));
+                receipt_map.insert("ts".into(), json!(now_iso));
+                if artifact_kind != "card" {
+                    receipt_map.insert(
+                        "route_policy".into(),
+                        json!({
+                            "policy_version": super::proposals::SCORECARD_POLICY_VERSION,
+                        }),
+                    );
+                }
+                let receipt = SerdeValue::Object(receipt_map);
                 let text = match serde_json::to_string_pretty(&receipt) {
                     Ok(t) => t,
                     Err(e) => {
