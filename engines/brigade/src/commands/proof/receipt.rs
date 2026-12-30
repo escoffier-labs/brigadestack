@@ -653,26 +653,30 @@ pub(super) fn latest(target: &Path, target_id: &str) -> Result<Option<Payload>, 
     if entries[0].1.is_none() {
         return load(target, &entries[0].0.1).map(Some);
     }
-    if let Some(challenge_idx) = entries.iter().position(|(_, payload)| {
-        payload.as_ref().and_then(|p| text(p, "status")) == Some("SPEC_CHALLENGE")
-    }) {
-        if challenge_idx > 0 {
-            let challenge_payload = entries[challenge_idx].1.as_ref().unwrap();
-            let resolved = entries[..challenge_idx]
-                .iter()
-                .any(|((_, run_id), payload)| {
-                    let Some(cand) = payload.as_ref() else {
-                        return false;
-                    };
-                    if !resolves_challenge(challenge_payload, cand) {
-                        return false;
-                    }
-                    load(target, run_id)
-                        .is_ok_and(|verified| resolves_challenge(challenge_payload, &verified))
-                });
-            if !resolved {
-                return load(target, &entries[challenge_idx].0.1).map(Some);
-            }
+    for (challenge_idx, ((_, challenge_run_id), payload)) in entries.iter().enumerate() {
+        let Some(challenge_payload) = payload.as_ref() else {
+            continue;
+        };
+        if text(challenge_payload, "status") != Some("SPEC_CHALLENGE") {
+            continue;
+        }
+        if challenge_idx == 0 {
+            return load(target, challenge_run_id).map(Some);
+        }
+        let resolved = entries[..challenge_idx]
+            .iter()
+            .any(|((_, run_id), payload)| {
+                let Some(cand) = payload.as_ref() else {
+                    return false;
+                };
+                if !resolves_challenge(challenge_payload, cand) {
+                    return false;
+                }
+                load(target, run_id)
+                    .is_ok_and(|verified| resolves_challenge(challenge_payload, &verified))
+            });
+        if !resolved {
+            return load(target, challenge_run_id).map(Some);
         }
     }
     load(target, &entries[0].0.1).map(Some)

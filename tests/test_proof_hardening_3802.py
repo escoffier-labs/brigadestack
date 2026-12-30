@@ -316,3 +316,57 @@ def test_challenge_handoff_repro_cmd_is_shell_quoted(tmp_path: Path, capsys) -> 
     assert not (eval_dir / "pwned2").exists()
     got_args = [part.decode("utf-8") for part in proc.stdout.split(b"\x00") if part]
     assert got_args == expected_argv[1:]
+
+
+def test_older_challenge_not_dropped_by_newer_challenge_on_other_inputs(tmp_path: Path, monkeypatch, capsys) -> None:
+    repo = _make_repo(tmp_path)
+    _stub_kani(monkeypatch)
+
+    # Challenge 1 on original locked inputs D1.
+    code, _, _ = _run_cli(
+        capsys,
+        [
+            "proof",
+            "challenge",
+            "balance_never_underflows",
+            "--summary",
+            "challenge on D1",
+            "--witness-cmd",
+            "sh -c 'exit 3'",
+            "--target",
+            str(repo),
+        ],
+    )
+    assert code == 0
+    shutil.rmtree(repo / ".codex", ignore_errors=True)
+    time.sleep(1.1)
+
+    # Temporarily alter locked spec to D2 and record Challenge 2, then revert to D1.
+    spec = repo / "src" / "kani_proofs.rs"
+    orig_spec = spec.read_text(encoding="utf-8")
+    spec.write_text(orig_spec + "\n// alt D2\n", encoding="utf-8")
+    code, _, _ = _run_cli(
+        capsys,
+        [
+            "proof",
+            "challenge",
+            "balance_never_underflows",
+            "--summary",
+            "challenge on D2",
+            "--witness-cmd",
+            "sh -c 'exit 3'",
+            "--target",
+            str(repo),
+        ],
+    )
+    assert code == 0
+    shutil.rmtree(repo / ".codex", ignore_errors=True)
+    spec.write_text(orig_spec, encoding="utf-8")
+    time.sleep(1.1)
+
+    # A plain PROVED check on D1 must NOT pass the gate: Challenge 1 on D1 is still unresolved.
+    code, _, _ = _run_cli(capsys, ["proof", "check", "--target", str(repo)])
+    assert code == 0
+    gate_code, gate_out, _ = _run_cli(capsys, ["proof", "gate", "--target", str(repo)])
+    assert gate_code == 1
+    assert "spec_challenge: balance_never_underflows" in gate_out

@@ -629,13 +629,11 @@ def latest_receipt_path(
     if entries[0][2] is None:
         return entries[0][1]
     if target_id is not None and "challenge" not in excluded:
-        challenge_idx = next(
-            (i for i, (_, _, doc) in enumerate(entries) if doc is not None and doc.get("status") == "SPEC_CHALLENGE"),
-            None,
-        )
-        if challenge_idx is not None and challenge_idx > 0:
-            challenge_doc = entries[challenge_idx][2]
-            assert challenge_doc is not None
+        for challenge_idx, (_, challenge_path, challenge_doc) in enumerate(entries):
+            if challenge_doc is None or challenge_doc.get("status") != "SPEC_CHALLENGE":
+                continue
+            if challenge_idx == 0:
+                return challenge_path
             resolved = False
             for _, cand_path, cand_doc in entries[:challenge_idx]:
                 if cand_doc is None or not _resolves_challenge(challenge_doc, cand_doc):
@@ -648,7 +646,7 @@ def latest_receipt_path(
                     resolved = True
                     break
             if not resolved:
-                return entries[challenge_idx][1]
+                return challenge_path
     return entries[0][1]
 
 
