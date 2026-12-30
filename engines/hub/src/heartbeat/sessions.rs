@@ -413,41 +413,42 @@ fn t3_is_fresh(last_success: &Value, now_us: i64) -> Option<bool> {
 /// Returns `Ok(None)` when pagination is needed (> 100 rows) or stored rows
 /// require Python compatibility handling.
 pub(super) fn list(tx: &dyn ReadTx, include_all: bool, now: f64) -> Result<Option<Reply>> {
-    let has_rex = !tx
-        .query(
-            "SELECT 1 FROM pragma_table_info('interactive_sessions') WHERE name='rex_metadata_json'",
-            &[],
-        )?
-        .is_empty();
-    let rex_column = if has_rex { "rex_metadata_json" } else { "NULL" };
-    let sql = format!(
-        "SELECT {COLUMNS},{rex_column} FROM interactive_sessions AS observer \
-         WHERE (? = 1 OR (state = 'active' AND expires_at > ?)) \
-         AND NOT ( \
-             observer.harness = 't3' AND provider_link_json IS NOT NULL \
-             AND observer.state = 'active' AND observer.expires_at > ? \
-             AND EXISTS ( \
-                 SELECT 1 FROM interactive_sessions AS provider \
-                 WHERE observer.node_id = provider.node_id \
-                 AND CAST(json_extract(observer.provider_link_json, '$.harness') AS TEXT) = provider.harness \
-                 AND CAST(json_extract(observer.provider_link_json, '$.session_id') AS TEXT) = provider.session_id \
-                 AND provider.checkout_path = observer.checkout_path \
-                 AND provider.state = 'active' AND provider.expires_at > ? \
+    let build_sql = |rex_column: &str| {
+        format!(
+            "SELECT {COLUMNS},{rex_column} FROM interactive_sessions AS observer \
+             WHERE (? = 1 OR (state = 'active' AND expires_at > ?)) \
+             AND NOT ( \
+                 observer.harness = 't3' AND provider_link_json IS NOT NULL \
+                 AND observer.state = 'active' AND observer.expires_at > ? \
+                 AND EXISTS ( \
+                     SELECT 1 FROM interactive_sessions AS provider \
+                     WHERE observer.node_id = provider.node_id \
+                     AND CAST(json_extract(observer.provider_link_json, '$.harness') AS TEXT) = provider.harness \
+                     AND CAST(json_extract(observer.provider_link_json, '$.session_id') AS TEXT) = provider.session_id \
+                     AND provider.checkout_path = observer.checkout_path \
+                     AND provider.state = 'active' AND provider.expires_at > ? \
+                 ) \
              ) \
-         ) \
-         ORDER BY node_id, harness, session_id, repo_identity \
-         LIMIT ?",
-    );
-    let rows = tx.query(
-        &sql,
-        &[
-            Value::Integer(i64::from(include_all)),
-            Value::Real(now),
-            Value::Real(now),
-            Value::Real(now),
-            Value::Integer((DEFAULT_PAGE_SIZE + 1) as i64),
-        ],
-    )?;
+             ORDER BY node_id, harness, session_id, repo_identity \
+             LIMIT ?",
+        )
+    };
+    let params = [
+        Value::Integer(i64::from(include_all)),
+        Value::Real(now),
+        Value::Real(now),
+        Value::Real(now),
+        Value::Integer((DEFAULT_PAGE_SIZE + 1) as i64),
+    ];
+    let rows = match tx.query(&build_sql("rex_metadata_json"), &params) {
+        Ok(rows) => rows,
+        Err(rusqlite::Error::SqliteFailure(_, Some(ref msg)))
+            if msg.contains("no such column: rex_metadata_json") =>
+        {
+            tx.query(&build_sql("NULL"), &params)?
+        }
+        Err(err) => return Err(err.into()),
+    };
     if rows.len() > DEFAULT_PAGE_SIZE {
         return Ok(None);
     }
