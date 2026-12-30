@@ -98,24 +98,23 @@ fn launch_failure(program: &Path, err: &std::io::Error) -> Captured {
     }
 }
 
-/// `kill` by absolute path. A bare name would let `PATH` hide or replace it.
-#[cfg(unix)]
-const KILL_PROGRAMS: [&str; 2] = ["/bin/kill", "/usr/bin/kill"];
-
 /// Kill the child's group while the child is unreaped, so its id cannot be recycled.
 fn stop(child: &mut Child, own_group: bool) {
     #[cfg(unix)]
     if own_group {
-        let group = format!("-{}", child.id());
-        let _ = KILL_PROGRAMS.iter().any(|program| {
-            Command::new(program)
-                .args(["-KILL", "--", &group])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .is_ok_and(|status| status.success())
-        });
+        // The shell's builtin `kill` needs neither `PATH` nor an installed kill program.
+        // dash requires the `--`, and BusyBox rejects it.
+        let _ = Command::new("/bin/sh")
+            .args([
+                "-c",
+                "kill -s KILL -- \"-$1\" || kill -s KILL \"-$1\"",
+                "sh",
+                &child.id().to_string(),
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
     }
     #[cfg(not(unix))]
     let _ = own_group;
