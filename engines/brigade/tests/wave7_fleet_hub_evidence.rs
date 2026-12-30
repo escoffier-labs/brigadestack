@@ -406,6 +406,32 @@ fn fleet_nodes_revoke_calls_hub_and_returns_json() {
     );
     let parsed: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(parsed["node_id"].as_str(), Some("worker-9"));
+
+    // Without a configured hub, `fleet nodes revoke` exits 1 (not exit 3 NotPorted).
+    let no_hub = brigade_cmd(home)
+        .env_remove("BRIGADE_FLEET_HUB_URL")
+        .env_remove("BRIGADE_FLEET_TOKEN")
+        .args(["fleet", "nodes", "revoke", "n1"])
+        .output()
+        .unwrap();
+    assert_eq!(no_hub.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&no_hub.stderr).contains("no fleet hub configured"),
+        "stderr={}",
+        String::from_utf8_lossy(&no_hub.stderr)
+    );
+
+    // Without a configured connector, `hub connector serve --id dot` exits 2 (not exit 3 NotPorted).
+    let no_dot = brigade_cmd(home)
+        .args(["hub", "connector", "serve", "--id", "dot"])
+        .output()
+        .unwrap();
+    assert_eq!(no_dot.status.code(), Some(2));
+    assert!(
+        !String::from_utf8_lossy(&no_dot.stderr).contains("not ported yet"),
+        "stderr={}",
+        String::from_utf8_lossy(&no_dot.stderr)
+    );
 }
 
 #[test]
