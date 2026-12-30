@@ -1418,15 +1418,38 @@ pub(super) fn run_backfill_scorecard(args: &OutcomeBackfillScorecardArgs) -> Com
     CommandOutcome::ok(lines.join("\n"))
 }
 
+fn read_committed_ledger_json(root: &Path, rel: &str) -> Option<(SerdeValue, String)> {
+    for rev in ["main", "origin/main"] {
+        let spec = format!("{rev}:{rel}");
+        let Ok(out) = std::process::Command::new("git")
+            .args(["show", &spec])
+            .current_dir(root)
+            .output()
+        else {
+            continue;
+        };
+        if out.status.success() {
+            if let Ok(val) = serde_json::from_slice::<SerdeValue>(&out.stdout) {
+                return Some((val, spec));
+            }
+        }
+    }
+    let path = root.join(rel);
+    let raw = fs::read_to_string(&path).ok()?;
+    let val = serde_json::from_str::<SerdeValue>(&raw).ok()?;
+    Some((val, path.display().to_string()))
+}
+
 pub(super) fn run_ledger(args: &OutcomeLedgerArgs) -> CommandOutcome {
     let workspace = match open_workspace(&args.target) {
         Ok(ws) => ws,
         Err(out) => return out,
     };
-    let ledger_path = workspace.root().join("outcome-ledger").join("skills.json");
-    let raw_val = fs::read_to_string(&ledger_path)
-        .ok()
-        .and_then(|s| serde_json::from_str::<SerdeValue>(&s).ok());
+    let rel = "outcome-ledger/skills.json";
+    let (raw_val, ledger_source) = match read_committed_ledger_json(workspace.root(), rel) {
+        Some((v, src)) => (Some(v), src),
+        None => (None, workspace.root().join(rel).display().to_string()),
+    };
     let subjects_obj = raw_val
         .as_ref()
         .and_then(|v| v.get("subjects"))
@@ -1476,7 +1499,7 @@ pub(super) fn run_ledger(args: &OutcomeLedgerArgs) -> CommandOutcome {
         "target": workspace.root().display().to_string(),
         "schema": schema,
         "plan": args.plan,
-        "ledger_path": ledger_path.display().to_string(),
+        "ledger_path": ledger_source,
         "subject_count": subjects_obj.len(),
         "subjects": subjects_obj,
         "planned_changes": planned_changes,
