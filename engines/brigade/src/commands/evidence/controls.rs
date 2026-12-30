@@ -671,7 +671,7 @@ fn encode_python_json(value: &Value) -> String {
         Value::String(s) => serde_json::to_string(s).unwrap_or_else(|_| "\"\"".to_string()),
         Value::Array(arr) => {
             let items: Vec<String> = arr.iter().map(encode_python_json).collect();
-            format!("[{}]", items.join(", "))
+            format!("[{}]", items.join(","))
         }
         Value::Object(map) => {
             let mut keys: Vec<&String> = map.keys().collect();
@@ -681,10 +681,10 @@ fn encode_python_json(value: &Value) -> String {
                 .map(|k| {
                     let ks = serde_json::to_string(k).unwrap_or_else(|_| "\"\"".to_string());
                     let vs = encode_python_json(&map[k]);
-                    format!("{ks}: {vs}")
+                    format!("{ks}:{vs}")
                 })
                 .collect();
-            format!("{{{}}}", items.join(", "))
+            format!("{{{}}}", items.join(","))
         }
     }
 }
@@ -1346,11 +1346,13 @@ fn is_hex64(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
+type JournalChainResult = Result<(Vec<Map<String, Value>>, Option<&'static str>), &'static str>;
+
 fn verify_lifecycle_journal_chain(
     target: &Path,
     journal: &Path,
     dir_name: &str,
-) -> Result<(Vec<Map<String, Value>>, Option<&'static str>), &'static str> {
+) -> JournalChainResult {
     check_no_symlinks_under(target, journal)?;
     let meta = fs::symlink_metadata(journal).map_err(|_| "discovery_unreadable")?;
     if meta.file_type().is_symlink() {
@@ -1736,7 +1738,7 @@ fn eval_ec08_commit_trailers(target: &Path, run_id: Option<&str>) -> ClaimReadin
             "incomplete",
         );
         apply_run_binding(&mut obs, run_id, Some(&brun), "brigade_run_trailer");
-        if !is_safe_run_id(&brun) {
+        if !valid_run_id(&brun) {
             obs.proposed = "invalid";
             obs.reasons.insert("schema_missing");
             observations.push(obs);
@@ -1774,7 +1776,7 @@ fn eval_ec08_commit_trailers(target: &Path, run_id: Option<&str>) -> ClaimReadin
             Ok(_) => match read_json_object_safe(target, &receipt_path) {
                 Ok(rec) => {
                     let recorded_run = rec.get("run_id").and_then(Value::as_str);
-                    let identity_valid = recorded_run.is_some_and(is_safe_run_id);
+                    let identity_valid = recorded_run.is_some_and(valid_run_id);
                     let subject_ok = recorded_run == Some(brun.as_str());
                     let actual_digest =
                         sha256_hex(encode_python_json(&Value::Object(rec)).as_bytes());
@@ -2029,32 +2031,27 @@ fn apply_multi_run_binding(
     requested: Option<&str>,
     candidates: &[(&'static str, Option<&str>)],
 ) {
-    let Some(req) = requested else {
-        obs.scope = "in_scope";
-        return;
-    };
-    let mut any_present: Option<(&'static str, &str)> = None;
+    let mut first_present: Option<(&'static str, &str)> = None;
     for &(field, val) in candidates {
         if let Some(v) = val.filter(|s| !s.is_empty()) {
-            if v == req {
+            if requested == Some(v) {
+                obs.binding_field = Some(field.to_string());
                 obs.scope = "in_scope";
-                obs.run_binding = Some(json!({"field": field, "value": v, "matched": true}));
-                obs.dimensions
-                    .insert("subject", DimState::new("passed", None));
                 return;
             }
-            if any_present.is_none() {
-                any_present = Some((field, v));
+            if first_present.is_none() {
+                first_present = Some((field, v));
             }
         }
     }
-    if let Some((field, v)) = any_present {
-        obs.scope = "out_of_scope";
-        obs.run_binding = Some(json!({"field": field, "value": v, "matched": false}));
-    } else {
+    if let Some((field, _)) = first_present {
+        obs.binding_field = Some(field.to_string());
+        if requested.is_some() {
+            obs.scope = "wrong_run";
+        }
+    } else if requested.is_some() {
         obs.scope = "unbound";
-        obs.run_binding = Some(json!({"field": "none", "value": Value::Null, "matched": false}));
-        obs.reasons.insert("run_binding_missing");
+        obs.reasons.insert("artifact_not_run_bound");
     }
 }
 

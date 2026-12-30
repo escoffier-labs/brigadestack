@@ -645,8 +645,9 @@ fn evidence_controls_v2_evaluates_honestly_and_never_emits_false_evidenced_passe
         );
     }
 
-    // 2. EC-01 valid receipt WITH verified digest -> validated / evidenced_passed.
-    let run_dir = target.join(".brigade/verify/runs/run-ok");
+    // 2. EC-01 valid receipt WITH verified `digests.receipt_sha256` at producer path
+    //    `.brigade/work/verify-runs/<run_id>/receipt.json` -> validated / evidenced_passed.
+    let run_dir = target.join(".brigade/work/verify-runs/run-ok");
     std::fs::create_dir_all(&run_dir).unwrap();
     let mut receipt = serde_json::Map::new();
     receipt.insert("run_id".into(), json!("run-ok"));
@@ -658,12 +659,9 @@ fn evidence_controls_v2_evaluates_honestly_and_never_emits_false_evidenced_passe
     );
     let canonical = serde_json::to_string(&Value::Object(receipt.clone())).unwrap();
     let digest = sha256_hex(canonical.as_bytes());
-    receipt.insert("digest".into(), json!(format!("sha256:{digest}")));
-    std::fs::write(
-        run_dir.join("receipt.json"),
-        serde_json::to_string_pretty(&Value::Object(receipt)).unwrap(),
-    )
-    .unwrap();
+    receipt.insert("digests".into(), json!({"receipt_sha256": digest}));
+    let receipt_bytes = serde_json::to_string_pretty(&Value::Object(receipt)).unwrap();
+    std::fs::write(run_dir.join("receipt.json"), &receipt_bytes).unwrap();
 
     // 3. EC-02 attestation present -> MUST report unavailable/untested, never false evidenced_passed!
     std::fs::write(
@@ -672,12 +670,73 @@ fn evidence_controls_v2_evaluates_honestly_and_never_emits_false_evidenced_passe
     )
     .unwrap();
 
-    // 4. EC-09 guard audit blocked -> failed / evidenced_failed.
+    // 4. EC-06 valid lifecycle journal hash chain at `.brigade/runs/<run>/events/lifecycle.jsonl`.
+    let events_dir = target.join(".brigade/runs/run-ok/events");
+    std::fs::create_dir_all(&events_dir).unwrap();
+    let mut ev1 = serde_json::Map::new();
+    ev1.insert("event_type".into(), json!("run.started"));
+    ev1.insert("previous_digest".into(), Value::Null);
+    ev1.insert("run_id".into(), json!("run-ok"));
+    ev1.insert("sequence".into(), json!(1));
+    let ev1_digest = sha256_hex(
+        serde_json::to_string(&Value::Object(ev1.clone()))
+            .unwrap()
+            .as_bytes(),
+    );
+    let ev1_id = format!("run-ok-000001-{}", &ev1_digest[..12]);
+    ev1.insert("event_digest".into(), json!(ev1_digest));
+    ev1.insert("event_id".into(), json!(ev1_id));
+    let ev1_line = format!("{}\n", serde_json::to_string(&Value::Object(ev1)).unwrap());
+    std::fs::write(events_dir.join("lifecycle.jsonl"), ev1_line).unwrap();
+
+    // 5. EC-09 guard audit blocked under `summary.blocked` -> failed / evidenced_failed.
     let guard_dir = target.join(".brigade/work/guard");
     std::fs::create_dir_all(&guard_dir).unwrap();
     std::fs::write(
         guard_dir.join("audit.json"),
-        r#"{"ok":false,"blocked":true}"#,
+        r#"{"summary":{"blocked":true}}"#,
+    )
+    .unwrap();
+
+    // 6. EC-11 verify archive index at `.brigade/work/verify-archive/index.jsonl`.
+    let archive_dir = target.join(".brigade/work/verify-archive");
+    std::fs::create_dir_all(&archive_dir).unwrap();
+    std::fs::write(
+        archive_dir.join("index.jsonl"),
+        "{\"run_id\":\"run-ok\",\"archived_at\":\"2026-01-01T00:00:00Z\"}\n",
+    )
+    .unwrap();
+
+    // 7. EC-12 valid evidence package with nested `source.verify_run_id` -> validated / evidenced_passed.
+    let pkg_dir = target.join(".brigade/evidence-packages/pkg-ok");
+    std::fs::create_dir_all(&pkg_dir).unwrap();
+    std::fs::write(pkg_dir.join("receipt.json"), &receipt_bytes).unwrap();
+    let rec_file_sha = sha256_hex(receipt_bytes.as_bytes());
+    let entries = vec![json!({
+        "bytes": receipt_bytes.len(),
+        "kind": "verify_receipt",
+        "media_type": "application/json",
+        "path": "receipt.json",
+        "sha256": rec_file_sha,
+    })];
+    let entries_sha = sha256_hex(
+        serde_json::to_string(&Value::Array(entries.clone()))
+            .unwrap()
+            .as_bytes(),
+    );
+    let manifest = json!({
+        "schema": "brigade.evidence_package.v1",
+        "schema_version": 1,
+        "source": {
+            "verify_run_id": "run-ok",
+            "receipt_sha256": digest,
+        },
+        "entries": entries,
+        "entries_sha256": entries_sha,
+    });
+    std::fs::write(
+        pkg_dir.join("manifest.json"),
+        serde_json::to_string_pretty(&manifest).unwrap(),
     )
     .unwrap();
 
@@ -706,11 +765,41 @@ fn evidence_controls_v2_evaluates_honestly_and_never_emits_false_evidenced_passe
         pop_json["evidence_readiness"]["EC-02"]["legacy_state"].as_str(),
         Some("untested")
     );
+    assert_eq!(
+        pop_json["evidence_readiness"]["EC-06"]["outcome"].as_str(),
+        Some("validated")
+    );
+    assert_eq!(
+        pop_json["evidence_readiness"]["EC-12"]["outcome"].as_str(),
+        Some("validated")
+    );
+    assert_eq!(
+        pop_json["evidence_readiness"]["EC-12"]["legacy_state"].as_str(),
+        Some("evidenced_passed")
+    );
 
-    // 5. Tampered EC-01 digest -> rejected / evidenced_failed.
+    // Workspace-scoped run confirms EC-09 blocked and EC-11 archive index observed.
+    let ws_out = brigade_cmd(home)
+        .args(["evidence", "controls", "--target"])
+        .arg(&target)
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert_eq!(ws_out.status.code(), Some(0));
+    let ws_json: Value = serde_json::from_slice(&ws_out.stdout).unwrap();
+    assert_eq!(
+        ws_json["evidence_readiness"]["EC-09"]["outcome"].as_str(),
+        Some("failed")
+    );
+    assert_eq!(
+        ws_json["evidence_readiness"]["EC-11"]["outcome"].as_str(),
+        Some("structure_observed")
+    );
+
+    // 8. Tampered EC-01 `digests.receipt_sha256` -> rejected / evidenced_failed.
     std::fs::write(
         run_dir.join("receipt.json"),
-        r#"{"run_id":"run-ok","status":"completed","planned_commands":["cargo test"],"commands":[{"command":"cargo test","status":"completed","exit_code":0}],"digest":"sha256:0000000000000000000000000000000000000000000000000000000000000000"}"#,
+        r#"{"run_id":"run-ok","status":"completed","planned_commands":["cargo test"],"commands":[{"command":"cargo test","status":"completed","exit_code":0}],"digests":{"receipt_sha256":"0000000000000000000000000000000000000000000000000000000000000000"}}"#,
     )
     .unwrap();
     let bad_out = brigade_cmd(home)
