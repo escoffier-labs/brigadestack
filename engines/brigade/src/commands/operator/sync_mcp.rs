@@ -188,7 +188,7 @@ fn canonical_path(target: &Path) -> PathBuf {
 }
 
 fn state_path(target: &Path) -> PathBuf {
-    target.join(".brigade").join("mcp-state.json")
+    target.join(".brigade").join("mcp").join("state.json")
 }
 
 fn is_valid_env_name(s: &str) -> bool {
@@ -615,25 +615,47 @@ fn project_server_entry(server: &CanonicalServer, adapter: &McpAdapter) -> Value
         if let Some(ref u) = server.url {
             obj.insert(adapter.remote_url_key.to_string(), json!(u));
         }
-        if !server.headers.is_empty() {
+        if adapter.harness == "codex" || adapter.harness == "codex-user" {
+            let mut http_headers = server.http_headers.clone();
+            let mut env_http_headers = server.env_http_headers.clone();
+            let mut bearer = server.bearer_token_env_var.clone();
+            for (k, v) in &server.headers {
+                if let Some(r) = v.get("ref").and_then(Value::as_str) {
+                    if !(k.eq_ignore_ascii_case("authorization") && bearer.is_some()) {
+                        env_http_headers
+                            .entry(k.clone())
+                            .or_insert_with(|| r.to_string());
+                    }
+                } else if let Some(l) = v.get("literal").and_then(Value::as_str) {
+                    if k.eq_ignore_ascii_case("authorization") && bearer.is_none() {
+                        if let Some(inner) = l
+                            .strip_prefix("Bearer ${")
+                            .and_then(|s| s.strip_suffix('}'))
+                            .filter(|s| is_valid_env_name(s))
+                        {
+                            bearer = Some(inner.to_string());
+                            continue;
+                        }
+                    }
+                    http_headers
+                        .entry(k.clone())
+                        .or_insert_with(|| l.to_string());
+                }
+            }
+            if let Some(ref bv) = bearer {
+                obj.insert("bearer_token_env_var".to_string(), json!(bv));
+            }
+            if !http_headers.is_empty() {
+                obj.insert("http_headers".to_string(), json!(http_headers));
+            }
+            if !env_http_headers.is_empty() {
+                obj.insert("env_http_headers".to_string(), json!(env_http_headers));
+            }
+        } else if !server.headers.is_empty() {
             obj.insert(
                 "headers".to_string(),
                 Value::Object(emit_env_map(&server.headers, adapter.env_style)),
             );
-        }
-        if adapter.harness == "codex" || adapter.harness == "codex-user" {
-            if let Some(ref bv) = server.bearer_token_env_var {
-                obj.insert("bearer_token_env_var".to_string(), json!(bv));
-            }
-            if !server.http_headers.is_empty() {
-                obj.insert("http_headers".to_string(), json!(server.http_headers));
-            }
-            if !server.env_http_headers.is_empty() {
-                obj.insert(
-                    "env_http_headers".to_string(),
-                    json!(server.env_http_headers),
-                );
-            }
         }
     } else {
         if let Some(ref c) = server.command {
