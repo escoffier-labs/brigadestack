@@ -523,6 +523,83 @@ fn posix_relpath(from_dir: &[String], target: &[String]) -> String {
     }
 }
 
+fn has_uri_scheme(dest: &str) -> bool {
+    let Some((scheme, _)) = dest.split_once(':') else {
+        return false;
+    };
+    !scheme.is_empty()
+        && scheme.as_bytes()[0].is_ascii_alphabetic()
+        && scheme
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+}
+
+fn rewrite_relative_links_segment(
+    segment: &str,
+    from_parts: &[&str],
+    to_parts: &[String],
+    link_re: &Regex,
+) -> String {
+    link_re
+        .replace_all(segment, |caps: &regex::Captures<'_>| {
+            let dest = &caps[1];
+            let suffix = caps.get(2).map(|m| m.as_str()).unwrap_or("");
+            if dest.starts_with('#') || dest.starts_with('/') || has_uri_scheme(dest) {
+                return caps[0].to_string();
+            }
+            let (path_part, frag) = match dest.split_once('#') {
+                Some((p, f)) => (p, Some(f)),
+                None => (dest, None),
+            };
+            if path_part.is_empty() {
+                return caps[0].to_string();
+            }
+            let mut combined: Vec<&str> = from_parts.to_vec();
+            combined.extend(path_part.split('/'));
+            let Some(norm_target) = normalize_posix_components(&combined) else {
+                return caps[0].to_string();
+            };
+            let rel = posix_relpath(to_parts, &norm_target);
+            match frag {
+                Some(f) => format!("]({rel}#{f}{suffix})"),
+                None => format!("]({rel}{suffix})"),
+            }
+        })
+        .into_owned()
+}
+
+fn rewrite_relative_links_outside_inline_code(
+    line: &str,
+    from_parts: &[&str],
+    to_parts: &[String],
+    link_re: &Regex,
+) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut rest = line;
+    while let Some(tick_pos) = rest.find('`') {
+        let before = &rest[..tick_pos];
+        out.push_str(&rewrite_relative_links_segment(
+            before, from_parts, to_parts, link_re,
+        ));
+        let after_start = &rest[tick_pos..];
+        let ticks = after_start.bytes().take_while(|&b| b == b'`').count();
+        let delim = &after_start[..ticks];
+        let search = &after_start[ticks..];
+        if let Some(close_rel) = search.find(delim) {
+            let span_end = ticks + close_rel + ticks;
+            out.push_str(&after_start[..span_end]);
+            rest = &after_start[span_end..];
+        } else {
+            out.push_str(after_start);
+            return out;
+        }
+    }
+    out.push_str(&rewrite_relative_links_segment(
+        rest, from_parts, to_parts, link_re,
+    ));
+    out
+}
+
 fn rewrite_relative_links(body: &str, from_card: &str, to_card: &str) -> String {
     let from_dir = Path::new(from_card)
         .parent()
@@ -542,36 +619,36 @@ fn rewrite_relative_links(body: &str, from_card: &str, to_card: &str) -> String 
         .map(ToString::to_string)
         .collect();
     let link_re = Regex::new(r"\]\(([^)\s]+)(\s[^)]*)?\)").expect("static regex");
-    link_re
-        .replace_all(body, |caps: &regex::Captures<'_>| {
-            let dest = &caps[1];
-            let suffix = caps.get(2).map(|m| m.as_str()).unwrap_or("");
-            if dest.starts_with('#')
-                || dest.starts_with('/')
-                || dest.contains("://")
-                || dest.starts_with("mailto:")
-            {
-                return caps[0].to_string();
+    let mut out_lines: Vec<String> = Vec::new();
+    let mut fence: Option<(char, usize)> = None;
+    for line in body.lines() {
+        let trimmed = line.trim_start();
+        if let Some((ch, len)) = fence {
+            out_lines.push(line.to_string());
+            let count = trimmed.chars().take_while(|&c| c == ch).count();
+            if count >= len && trimmed[count..].trim().is_empty() {
+                fence = None;
             }
-            let (path_part, frag) = match dest.split_once('#') {
-                Some((p, f)) => (p, Some(f)),
-                None => (dest, None),
-            };
-            if path_part.is_empty() {
-                return caps[0].to_string();
+            continue;
+        }
+        let first = trimmed.chars().next();
+        if matches!(first, Some('`') | Some('~')) {
+            let ch = first.unwrap();
+            let count = trimmed.chars().take_while(|&c| c == ch).count();
+            if count >= 3 {
+                fence = Some((ch, count));
+                out_lines.push(line.to_string());
+                continue;
             }
-            let mut combined: Vec<&str> = from_parts.clone();
-            combined.extend(path_part.split('/'));
-            let Some(norm_target) = normalize_posix_components(&combined) else {
-                return caps[0].to_string();
-            };
-            let rel = posix_relpath(&to_parts, &norm_target);
-            match frag {
-                Some(f) => format!("]({rel}#{f}{suffix})"),
-                None => format!("]({rel}{suffix})"),
-            }
-        })
-        .into_owned()
+        }
+        out_lines.push(rewrite_relative_links_outside_inline_code(
+            line,
+            &from_parts,
+            &to_parts,
+            &link_re,
+        ));
+    }
+    out_lines.join("\n")
 }
 
 #[allow(clippy::too_many_arguments)]
