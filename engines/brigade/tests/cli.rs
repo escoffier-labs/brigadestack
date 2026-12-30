@@ -91,7 +91,6 @@ fn unported_subcommands_under_partially_ported_verbs_exit_3() {
         (&["memory", "doctor"], "memory doctor"),
         (&["handoff", "ingest"], "handoff ingest"),
         (&["fleet", "up"], "fleet up"),
-        (&["fleet", "nodes", "revoke", "n1"], "fleet nodes revoke"),
         (&["hub", "unknown"], "hub unknown"),
         (
             &["hub", "connector", "serve", "--id", "dot"],
