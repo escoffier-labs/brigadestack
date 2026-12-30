@@ -70,7 +70,8 @@ fn create_command(
     let tr = windows_cmdline(&argv);
     let tr_arg = quote_windows_arg(&tr);
     let tn = task_name(entry.entry_id);
-    let cmd = format!(r#"schtasks /Create /TN "{tn}" /TR {tr_arg} {flags} {SCHTASKS_S4U_FLAGS} /F"#);
+    let cmd =
+        format!(r#"schtasks /Create /TN "{tn}" /TR {tr_arg} {flags} {SCHTASKS_S4U_FLAGS} /F"#);
     Ok((flags, cmd))
 }
 
