@@ -57,11 +57,36 @@ fn lexical_abs(path: &Path) -> std::path::PathBuf {
 /// through its anchored state-root snapshot, which is not ported here).
 fn state_root_pack_error(target: &Path, raw_pack: &Path) -> Option<String> {
     let target_abs = std::fs::canonicalize(target).unwrap_or_else(|_| target.to_path_buf());
-    let raw_abs = lexical_abs(&expand_user(raw_pack));
-    let state_root = target_abs.join(".brigade");
-    if raw_abs.starts_with(&state_root) && !path_confined_no_symlinks(&target_abs, &raw_abs) {
+    let expanded = expand_user(raw_pack);
+    let raw_abs = if expanded.is_absolute() {
+        expanded.clone()
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|_| std::path::PathBuf::from("."))
+            .join(&expanded)
+    };
+    let mut parts: Vec<std::ffi::OsString> = Vec::new();
+    for comp in raw_abs.components() {
+        match comp {
+            Component::Normal(part) => parts.push(part.to_os_string()),
+            Component::ParentDir => parts.push(std::ffi::OsString::from("..")),
+            _ => {}
+        }
+    }
+    let brigade_idx = parts
+        .iter()
+        .position(|part| part.to_string_lossy().eq_ignore_ascii_case(".brigade"))?;
+    let mut prefix = std::path::PathBuf::from(std::path::MAIN_SEPARATOR_STR);
+    for part in &parts[..brigade_idx] {
+        prefix.push(part);
+    }
+    let resolved_prefix = std::fs::canonicalize(&prefix).ok()?;
+    if resolved_prefix != target_abs {
+        return None;
+    }
+    if !path_confined_no_symlinks(&target_abs, &raw_abs) {
         Some(format!(
-            "refusing symlinked state-root pack path: {}",
+            "refusing state-root pack path through symlink or '..': {}",
             raw_abs.display()
         ))
     } else {
@@ -88,6 +113,21 @@ pub(crate) fn tool_pack_import(target: &Path, raw_pack: &Path, force: bool) -> (
     let pack =
         std::fs::canonicalize(expand_user(raw_pack)).unwrap_or_else(|_| expand_user(raw_pack));
     let manifest_path = pack.join("tool-pack.json");
+    if !path_confined_no_symlinks(&pack, &manifest_path) {
+        return (
+            1,
+            json!({
+                "target": target.display().to_string(),
+                "pack": pack.display().to_string(),
+                "valid": false,
+                "errors": [format!("tool pack manifest escapes pack via symlink: {}", manifest_path.display())],
+                "imported": [],
+                "copied_sources": [],
+                "skipped_existing": [],
+                "conflicts": [],
+            }),
+        );
+    }
     let manifest: Value = match std::fs::read_to_string(&manifest_path)
         .ok()
         .and_then(|s| serde_json::from_str::<Value>(&s).ok())
@@ -121,11 +161,18 @@ pub(crate) fn tool_pack_import(target: &Path, raw_pack: &Path, force: bool) -> (
             }
         }
     }
+    let portable_catalog = pack.join("portable-tools.toml");
     if entries.is_empty()
         && entry_conflicts.is_empty()
-        && pack.join("portable-tools.toml").is_file()
+        && portable_catalog.is_file()
+        && !path_confined_no_symlinks(&pack, &portable_catalog)
     {
-        match read_tool_entries(&pack.join("portable-tools.toml")) {
+        entry_conflicts.push(json!({
+            "tool_id": Value::Null,
+            "reason": "portable-tools.toml escapes pack via symlink",
+        }));
+    } else if entries.is_empty() && entry_conflicts.is_empty() && portable_catalog.is_file() {
+        match read_tool_entries(&portable_catalog) {
             Ok(from_toml) => entries = from_toml,
             Err(errs) => entry_conflicts.push(json!({
                 "tool_id": Value::Null,
@@ -476,6 +523,19 @@ pub(crate) fn skill_pack_import(target: &Path, raw_pack: &Path, force: bool) -> 
         std::fs::canonicalize(expand_user(raw_pack)).unwrap_or_else(|_| expand_user(raw_pack));
     let manifest_path = pack.join("skill-pack.json");
     let skills_dir = pack.join("skills");
+    if !path_confined_no_symlinks(&pack, &manifest_path) {
+        return (
+            1,
+            json!({
+                "target": target.display().to_string(),
+                "pack": pack.display().to_string(),
+                "valid": false,
+                "imported": [],
+                "conflicts": [],
+                "errors": [format!("skill pack manifest escapes pack via symlink: {}", manifest_path.display())],
+            }),
+        );
+    }
     let manifest: Value = match std::fs::read_to_string(&manifest_path)
         .ok()
         .and_then(|s| serde_json::from_str::<Value>(&s).ok())
@@ -562,7 +622,18 @@ pub(crate) fn skill_pack_import(target: &Path, raw_pack: &Path, force: bool) -> 
             .or_else(|| sdir.file_name().and_then(|n| n.to_str()))
             .unwrap_or("");
         let skill_id = slug(raw_id);
-        if skill_id.is_empty() {
+        if skill_id.is_empty()
+            || skill_id
+                .split('/')
+                .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+            || skill_id == "."
+            || skill_id == ".."
+        {
+            conflicts.push(json!({
+                "skill_id": skill_id,
+                "reason": "invalid skill id",
+                "source": sdir.display().to_string(),
+            }));
             continue;
         }
         let dest = registry_root.join(&skill_id);
@@ -744,6 +815,15 @@ pub(crate) fn bootstrap_portable(
             .and_then(|d| d.get("valid"))
             .and_then(Value::as_bool)
             .unwrap_or(false)
+        && sync_payload
+            .pointer("/apply/conflict_count")
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+            == 0
+        && sync_payload
+            .pointer("/apply/valid")
+            .and_then(Value::as_bool)
+            .unwrap_or(true)
     {
         sync_rc = 0;
         sync_status = "planned";

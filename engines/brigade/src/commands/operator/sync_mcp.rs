@@ -33,7 +33,7 @@ struct CanonicalServer {
 
 impl CanonicalServer {
     fn is_remote(&self) -> bool {
-        matches!(self.transport.as_str(), "http" | "sse" | "streamable-http")
+        matches!(self.transport.as_str(), "http" | "sse")
     }
 
     fn targets_harness(&self, harness: &str) -> bool {
@@ -196,13 +196,71 @@ fn value_is_truthy(val: &Value) -> bool {
     }
 }
 
+fn modeled_entry_keys(harness: &str) -> &'static [&'static str] {
+    match harness {
+        "codex" | "codex-user" => &[
+            "command",
+            "args",
+            "env",
+            "timeout",
+            "url",
+            "type",
+            "transport",
+            "headers",
+            "http_headers",
+            "env_http_headers",
+            "bearer_token_env_var",
+        ],
+        "opencode" | "opencode-user" => &[
+            "type",
+            "url",
+            "command",
+            "environment",
+            "headers",
+            "enabled",
+            "timeout",
+        ],
+        "devin" | "devin-user" => &[
+            "command",
+            "args",
+            "env",
+            "url",
+            "transport",
+            "headers",
+            "type",
+            "http_headers",
+            "env_http_headers",
+            "bearer_token_env_var",
+        ],
+        "antigravity" => &[
+            "command",
+            "args",
+            "env",
+            "timeout",
+            "serverUrl",
+            "url",
+            "type",
+            "headers",
+        ],
+        _ => &[
+            "command", "args", "env", "timeout", "url", "type", "headers",
+        ],
+    }
+}
+
 fn has_blocked_native_keys(harness: &str, val: &Value) -> bool {
     let Some(obj) = val.as_object() else {
         return false;
     };
-    blocked_native_keys(harness)
+    if blocked_native_keys(harness)
         .iter()
         .any(|k| obj.get(*k).is_some_and(value_is_truthy))
+    {
+        return true;
+    }
+    let modeled = modeled_entry_keys(harness);
+    obj.keys()
+        .any(|k| !modeled.contains(&k.as_str()) && obj.get(k).is_some_and(value_is_truthy))
 }
 
 fn entry_fingerprint(harness: &str, val: &Value) -> String {
@@ -316,6 +374,24 @@ const ADAPTERS: &[McpAdapter] = &[
         remote_url_key: "url",
     },
     McpAdapter {
+        harness: "cursor-user",
+        path: "~/.cursor/mcp.json",
+        fmt: "json",
+        top_key: "mcpServers",
+        user_scope: true,
+        env_style: "expand",
+        remote_url_key: "url",
+    },
+    McpAdapter {
+        harness: "kimi-user",
+        path: "~/.kimi-code/mcp.json",
+        fmt: "json",
+        top_key: "mcpServers",
+        user_scope: true,
+        env_style: "expand",
+        remote_url_key: "url",
+    },
+    McpAdapter {
         harness: "opencode-user",
         path: "~/.config/opencode/opencode.json",
         fmt: "json",
@@ -327,6 +403,15 @@ const ADAPTERS: &[McpAdapter] = &[
     McpAdapter {
         harness: "codex-user",
         path: "~/.codex/config.toml",
+        fmt: "toml",
+        top_key: "mcp_servers",
+        user_scope: true,
+        env_style: "passthrough",
+        remote_url_key: "url",
+    },
+    McpAdapter {
+        harness: "grok-user",
+        path: "~/.grok/config.toml",
         fmt: "toml",
         top_key: "mcp_servers",
         user_scope: true,
@@ -420,6 +505,16 @@ fn load_canonical(target: &Path) -> (BTreeMap<String, CanonicalServer>, Vec<Stri
     let path = canonical_path(target);
     let mut servers = BTreeMap::new();
     let mut warnings = Vec::new();
+    if !path_confined_no_symlinks(target, &path) {
+        return (
+            servers,
+            vec![format!(
+                "refusing to read MCP catalog outside workspace via symlink: {}",
+                path.display()
+            )],
+            warnings,
+        );
+    }
     if !path.exists() {
         return (
             servers,
@@ -467,10 +562,7 @@ fn load_canonical(target: &Path) -> (BTreeMap<String, CanonicalServer>, Vec<Stri
             .and_then(Value::as_str)
             .unwrap_or("stdio")
             .to_string();
-        if !matches!(
-            transport.as_str(),
-            "stdio" | "http" | "sse" | "streamable-http"
-        ) {
+        if !matches!(transport.as_str(), "stdio" | "http" | "sse") {
             warnings.push(format!(
                 "{name}: unknown transport '{transport}', defaulting to stdio"
             ));
@@ -701,13 +793,15 @@ fn active_adapters(target: &Path, user_scope: bool) -> Vec<&'static McpAdapter> 
         if adapter.harness == "vscode" && !target.join(".vscode").is_dir() {
             continue;
         }
-        if let Some(ref cfg) = configured {
-            let base = adapter
-                .harness
-                .strip_suffix("-user")
-                .unwrap_or(adapter.harness);
-            if !cfg.contains(adapter.harness) && !cfg.contains(base) {
-                continue;
+        if !adapter.user_scope {
+            if let Some(ref cfg) = configured {
+                let base = adapter
+                    .harness
+                    .strip_suffix("-user")
+                    .unwrap_or(adapter.harness);
+                if !cfg.contains(adapter.harness) && !cfg.contains(base) {
+                    continue;
+                }
             }
         }
         out.push(adapter);
@@ -883,6 +977,27 @@ fn project_codex_remote(
 }
 
 fn project_server_entry(server: &CanonicalServer, adapter: &McpAdapter) -> Result<Value, String> {
+    if server
+        .opencode_native
+        .as_ref()
+        .is_some_and(|v| v.as_object().is_some_and(|m| !m.is_empty()))
+    {
+        return Err(
+            "server.opencode_native metadata is not supported by native sync-mcp; reconcile manually with Python or remove the metadata"
+                .to_string(),
+        );
+    }
+    if !server.is_remote()
+        && (!server.headers.is_empty()
+            || !server.http_headers.is_empty()
+            || !server.env_http_headers.is_empty()
+            || server.bearer_token_env_var.is_some())
+    {
+        return Err(
+            "stdio MCP server carries remote auth fields; refusing unsupported projection"
+                .to_string(),
+        );
+    }
     let mut obj = Map::new();
     if adapter.harness == "opencode" || adapter.harness == "opencode-user" {
         if server.is_remote() {
@@ -1235,6 +1350,9 @@ fn write_native_servers(
 
 fn load_state(target: &Path) -> Value {
     let path = state_path(target);
+    if !path_confined_no_symlinks(target, &path) {
+        return json!({"version": 1, "ownership": {}});
+    }
     if let Ok(raw) = std::fs::read_to_string(&path) {
         if let Ok(val) = serde_json::from_str::<Value>(&raw) {
             if val.get("ownership").is_some_and(Value::is_object) {
@@ -1484,6 +1602,27 @@ pub(crate) fn run_sync_mcp(args: &OperatorSyncMcpArgs) -> CommandOutcome {
             let canon_fp = server.canonical_fingerprint();
             let owned = owned_map.get(&server.name).and_then(Value::as_object);
             let live = existing.get(&server.name);
+            if let Some(rec) = owned {
+                if ["native_auth_keys", "opencode_native_keys"]
+                    .iter()
+                    .any(|k| rec.get(*k).is_some_and(value_is_truthy))
+                {
+                    if let Some(c) = counts.get_mut("conflict") {
+                        *c += 1;
+                    }
+                    items.push(json!({
+                        "harness": adapter.harness,
+                        "file": dest_path.display().to_string(),
+                        "server": server.name,
+                        "status": "native-metadata",
+                        "action": "conflict",
+                        "canon_fp": canon_fp,
+                        "proj_fp": proj_fp,
+                        "detail": "ownership record carries Python native metadata; reconcile manually",
+                    }));
+                    continue;
+                }
+            }
 
             let (mut status, mut action, mut detail) = match (live, owned) {
                 (None, _) => ("missing", "create", ""),
@@ -1574,15 +1713,15 @@ pub(crate) fn run_sync_mcp(args: &OperatorSyncMcpArgs) -> CommandOutcome {
                     "conflict",
                     "live entry carries preserved native keys; leaving untouched",
                 )
-            } else if args.prune && (live_fp == rec_proj || args.force) {
-                removes.insert(owned_name.clone());
-                ("orphan", "remove", "")
-            } else if args.prune {
+            } else if live_fp != rec_proj {
                 (
                     "orphan-edited",
-                    "conflict",
-                    "orphan edited outside Brigade; reconcile manually",
+                    "skip",
+                    "removed from canonical but edited in place; left untouched",
                 )
+            } else if args.prune {
+                removes.insert(owned_name.clone());
+                ("orphan", "remove", "")
             } else {
                 ("orphan", "skip", "pass --prune to remove")
             };
@@ -1619,6 +1758,52 @@ pub(crate) fn run_sync_mcp(args: &OperatorSyncMcpArgs) -> CommandOutcome {
     } else {
         None
     };
+    let unported_user_scope_error = if args.user_scope {
+        Some(
+            "refusing unported user-scoped targets openclaw, hermes; native sync-mcp is fail-closed for them"
+                .to_string(),
+        )
+    } else {
+        None
+    };
+    if let Some(ref e) = unported_user_scope_error {
+        let mut errors = vec![e.clone()];
+        if let Some(ref g) = gate_error {
+            errors.push(g.clone());
+        }
+        let sync_payload = json!({
+            "target": target.display().to_string(),
+            "source_catalog": canonical_path(&target).display().to_string(),
+            "destination_files": destination_files,
+            "harnesses": adapters.iter().map(|a| a.harness).collect::<Vec<_>>(),
+            "wrote": false,
+            "files_written": [],
+            "stdio_exposures": stdio_exposures,
+            "items": items,
+            "counts": counts,
+            "errors": errors,
+            "terminal_state": if args.write { "error" } else { "planned" },
+        });
+        let payload = json!({
+            "target": target.display().to_string(),
+            "write": args.write,
+            "doctor": {
+                "valid": doctor_payload["valid"],
+                "server_count": doctor_payload["server_count"],
+            },
+            "sync": sync_payload,
+            "status": "warn",
+        });
+        return CommandOutcome {
+            exit_code: 1,
+            stdout: Some(if args.json {
+                json_pretty(&payload)
+            } else {
+                format!("operator sync-mcp: {}\nerror: {}", target.display(), e)
+            }),
+            stderr: None,
+        };
+    }
 
     let mut write_error: Option<String> = None;
     if args.write && gate_error.is_none() && counts["conflict"] == 0 {

@@ -611,3 +611,131 @@ fn operator_sync_mcp_projects_native_auth_and_refuses_unrepresentable_headers() 
         "{refused_doc}"
     );
 }
+
+#[test]
+fn operator_quickstart_rejects_invalid_skill_ids_and_state_root_symlink_packs() {
+    use std::os::unix::fs::symlink;
+
+    let home = TempDir::new().unwrap();
+    let target = TempDir::new().unwrap();
+    init_workspace(home.path(), target.path());
+    let registry = target.path().join(".brigade/skills/registry");
+    fs::create_dir_all(&registry).unwrap();
+    fs::write(registry.join(".sentinel"), "keep").unwrap();
+    let pack = TempDir::new().unwrap();
+    fs::create_dir_all(pack.path().join("skills/dot-dir")).unwrap();
+    fs::write(
+        pack.path().join("skill-pack.json"),
+        serde_json::to_string_pretty(&json!({"pack_id": "bad-skills"})).unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        pack.path().join("skills/dot-dir/skill.json"),
+        serde_json::to_string_pretty(&json!({"id": "."})).unwrap(),
+    )
+    .unwrap();
+    fs::write(pack.path().join("skills/dot-dir/SKILL.md"), "# Bad\n").unwrap();
+    let out = run_brigade(
+        home.path(),
+        &[
+            "operator",
+            "quickstart",
+            "--target",
+            target.path().to_str().unwrap(),
+            "--skill-pack",
+            pack.path().to_str().unwrap(),
+            "--json",
+        ],
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(1), "stdout={}", stdout_str(&out));
+    assert!(
+        registry.join(".sentinel").is_file(),
+        "registry contents must not be deleted by id '.'"
+    );
+    assert!(
+        !registry.join("SKILL.md").exists(),
+        "dot id must never copy into the registry root"
+    );
+
+    // A symlinked state-root pack path is refused before canonicalization.
+    let state_packs = target.path().join(".brigade/skills/packs");
+    fs::create_dir_all(&state_packs).unwrap();
+    let linked_pack = state_packs.join("evil");
+    symlink(pack.path(), &linked_pack).unwrap();
+    let refused = run_brigade(
+        home.path(),
+        &[
+            "operator",
+            "quickstart",
+            "--target",
+            target.path().to_str().unwrap(),
+            "--skill-pack",
+            linked_pack.to_str().unwrap(),
+            "--json",
+        ],
+        &[],
+    );
+    assert_eq!(
+        refused.status.code(),
+        Some(1),
+        "stdout={}",
+        stdout_str(&refused)
+    );
+    let refused_doc = parse_json(&refused);
+    assert!(
+        stdout_str(&refused).contains("state-root pack path"),
+        "expected state-root refusal: {refused_doc}"
+    );
+}
+
+#[test]
+fn operator_sync_mcp_fails_closed_on_python_native_metadata() {
+    let home = TempDir::new().unwrap();
+    let target = TempDir::new().unwrap();
+    init_workspace(home.path(), target.path());
+    let t = target.path().to_str().unwrap();
+    let mcp_cfg = json!({
+        "version": 1,
+        "servers": {
+            "docs": {
+                "transport": "stdio",
+                "command": "npx",
+                "args": ["-y", "@example/docs-mcp"],
+                "timeout": 30
+            }
+        }
+    });
+    fs::write(
+        target.path().join(".brigade/mcp.json"),
+        serde_json::to_string_pretty(&mcp_cfg).unwrap(),
+    )
+    .unwrap();
+    let first = run_brigade(
+        home.path(),
+        &["operator", "sync-mcp", "--target", t, "--write", "--json"],
+        &[],
+    );
+    assert_eq!(
+        first.status.code(),
+        Some(0),
+        "stdout={}",
+        stdout_str(&first)
+    );
+    let state_path = target.path().join(".brigade/mcp/state.json");
+    let mut state: Value = serde_json::from_str(&fs::read_to_string(&state_path).unwrap()).unwrap();
+    state["ownership"]["codex"][".codex/config.toml"]["docs"]["native_auth_keys"] =
+        json!(["generic_header_fingerprints"]);
+    fs::write(&state_path, serde_json::to_string_pretty(&state).unwrap()).unwrap();
+    let refused = run_brigade(
+        home.path(),
+        &["operator", "sync-mcp", "--target", t, "--write", "--json"],
+        &[],
+    );
+    assert_eq!(refused.status.code(), Some(1));
+    let refused_doc = parse_json(&refused);
+    assert!(
+        refused_doc["sync"]["errors"].as_array().unwrap().is_empty(),
+        "metadata guard should block in planning as conflict, not write: {refused_doc}"
+    );
+}
