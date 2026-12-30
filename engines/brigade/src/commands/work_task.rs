@@ -36,7 +36,7 @@ pub enum WorkTaskCommand {
     /// Add a task to the work task ledger, or apply a bulk graph plan.
     Add(Box<WorkTaskAddArgs>),
     /// Inspect a work task's plan, guidance, acceptance criteria, and plan artifacts.
-    Plan(WorkTaskPlanArgs),
+    Plan(Box<WorkTaskPlanArgs>),
     /// Mark a work task done by id or unique prefix.
     Done(WorkTaskDoneArgs),
     /// Manage dependency edges between work tasks (`remove`).

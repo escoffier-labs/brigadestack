@@ -2224,11 +2224,13 @@ fn import_fingerprint(item: &Value) -> Option<String> {
         .map(str::to_string)
 }
 
+type InboxAppendResult = (Vec<Value>, Vec<Value>, Vec<Value>);
+
 fn append_work_inbox_records(
     target: &Path,
     records: &[Value],
     dry_run: bool,
-) -> Result<(Vec<Value>, Vec<Value>, Vec<Value>), String> {
+) -> Result<InboxAppendResult, String> {
     let _locks = if dry_run {
         Vec::new()
     } else {
