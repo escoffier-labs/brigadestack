@@ -365,16 +365,9 @@ pub(super) fn run_export_evidence_fleet(
 
     let mut import_error_count = 0usize;
     if args.import_evidence && !aggregate_lines.is_empty() {
-        match import_evidence_file(&output_path, true) {
-            Ok((err_count, _)) => {
-                if err_count > 0 {
-                    import_error_count = err_count as usize;
-                }
-            }
-            Err(err) => {
-                stderr_lines.push(err);
-                import_error_count = 1;
-            }
+        if let Err(err) = import_evidence_file(&output_path, true) {
+            stderr_lines.push(err);
+            import_error_count = 1;
         }
     }
     if auto_temp {
