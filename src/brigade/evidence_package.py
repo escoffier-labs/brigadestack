@@ -7,6 +7,7 @@ import json
 import os
 import secrets
 import shutil
+import stat
 import sys
 from pathlib import Path
 from typing import Any
@@ -175,11 +176,37 @@ def export_package(
                     continue
                 expected_path, expected_bytes, expected_sha256 = sidecar_ref
                 src = selected.directory / expected_path
-                if src.is_symlink():
-                    raise EvidencePackageError(f"referenced changed_lines sidecar is a symlink: {expected_path}")
-                if not src.exists():
-                    raise EvidencePackageError(f"referenced changed_lines sidecar missing: {expected_path}")
-                data = _read_source_file(src, max_bytes=MAX_CHANGED_LINES_SIDECAR_BYTES)
+                try:
+                    src_stat = os.lstat(src)
+                except FileNotFoundError as exc:
+                    raise EvidencePackageError(f"referenced changed_lines sidecar missing: {expected_path}") from exc
+                except OSError as exc:
+                    raise EvidencePackageError(
+                        f"cannot read referenced changed_lines sidecar: {expected_path}"
+                    ) from exc
+                if stat.S_ISLNK(src_stat.st_mode) or not stat.S_ISREG(src_stat.st_mode):
+                    raise EvidencePackageError(
+                        f"referenced changed_lines sidecar is a symlink or not a regular file: {expected_path}"
+                    )
+                try:
+                    data = attestation_input.read_bounded_file(src, max_bytes=MAX_CHANGED_LINES_SIDECAR_BYTES)
+                except FileNotFoundError as exc:
+                    raise EvidencePackageError(f"referenced changed_lines sidecar missing: {expected_path}") from exc
+                except attestation_input.AttestationInputError as exc:
+                    if "exceeds byte limit" in str(exc):
+                        raise EvidencePackageError(
+                            f"referenced changed_lines sidecar size mismatch: expected {expected_bytes}"
+                        ) from exc
+                    message = f"referenced changed_lines sidecar unsafe path: {expected_path}"
+                    if "symlink" in str(exc).lower() or "regular file" in str(exc).lower():
+                        message = (
+                            f"referenced changed_lines sidecar is a symlink or not a regular file: {expected_path}"
+                        )
+                    raise EvidencePackageError(message) from exc
+                except OSError as exc:
+                    raise EvidencePackageError(
+                        f"cannot read referenced changed_lines sidecar: {expected_path}"
+                    ) from exc
                 if len(data) != expected_bytes:
                     raise EvidencePackageError(
                         f"referenced changed_lines sidecar size mismatch: expected {expected_bytes}, got {len(data)}"
@@ -369,7 +396,8 @@ def verify_package(
         if not _is_safe_entry_path(path):
             print(f"error: manifest entry path is unsafe: {path}", file=sys.stderr)
             return 1
-        if size > MAX_ENTRY_BYTES:
+        entry_limit = MAX_CHANGED_LINES_SIDECAR_BYTES if path == CHANGED_LINES_SIDECAR_FILENAME else MAX_ENTRY_BYTES
+        if size > entry_limit:
             print(f"error: manifest entry exceeds size limit: {path}", file=sys.stderr)
             return 1
 
@@ -455,6 +483,10 @@ def verify_package(
                     if manifest_bytes_len != expected_bytes or manifest_entry_sha256 != expected_sha256:
                         all_present = False
                         per_entry[idx]["state"] = "mismatch"
+            elif CHANGED_LINES_SIDECAR_FILENAME in entry_index:
+                idx, _, _ = entry_index[CHANGED_LINES_SIDECAR_FILENAME]
+                all_present = False
+                per_entry[idx]["state"] = "mismatch"
 
     ok = all_present and not extras and entries_sha256_match and receipt_digest_status == "match"
 
