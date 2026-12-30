@@ -434,7 +434,7 @@ pub(crate) fn tool_pack_import(target: &Path, raw_pack: &Path, force: bool) -> (
                 "valid": false,
                 "errors": copy_errors,
                 "imported": [],
-                "copied_sources": [],
+                "copied_sources": copied_sources,
                 "skipped_existing": [],
                 "conflicts": [],
             }),
@@ -475,6 +475,7 @@ pub(crate) fn tool_pack_import(target: &Path, raw_pack: &Path, force: bool) -> (
                 "pack": pack.display().to_string(),
                 "valid": false,
                 "errors": [format!("failed to write {}: {err}", cfg_path.display())],
+                "copied_sources": copied_sources,
             }),
         );
     }
@@ -804,10 +805,16 @@ pub(crate) fn skill_pack_import(target: &Path, raw_pack: &Path, force: bool) -> 
         match std::fs::rename(&staging, &dest) {
             Ok(()) => {
                 if let Some(ref backup_path) = backup {
-                    if backup_path.is_dir() {
-                        let _ = std::fs::remove_dir_all(backup_path);
+                    let cleanup = if backup_path.is_dir() {
+                        std::fs::remove_dir_all(backup_path)
                     } else {
-                        let _ = std::fs::remove_file(backup_path);
+                        std::fs::remove_file(backup_path)
+                    };
+                    if let Err(err) = cleanup {
+                        errors.push(format!(
+                            "failed to remove skill backup {}: {err}",
+                            backup_path.display()
+                        ));
                     }
                 }
                 imported.push(json!({

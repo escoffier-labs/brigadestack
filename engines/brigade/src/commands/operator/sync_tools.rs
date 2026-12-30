@@ -885,13 +885,18 @@ fn projection_item(
         ));
         return (item, None);
     }
-    let source_confined = source_path
-        .as_ref()
-        .is_some_and(|p| path_confined_no_symlinks(target, p));
-    let Some(src_path) = source_path
-        .as_ref()
-        .filter(|_| source_confined && source_path.as_ref().is_some_and(|p| p.is_file()))
-    else {
+    if let Some(src) = source_path.as_ref() {
+        if !path_confined_no_symlinks(target, src) {
+            item["status"] = json!("invalid");
+            item["action"] = json!("skip");
+            item["detail"] = json!(format!(
+                "source path escapes target: {}",
+                tool.source_path.as_deref().unwrap_or("")
+            ));
+            return (item, None);
+        }
+    }
+    let Some(src_path) = source_path.as_ref().filter(|p| p.is_file()) else {
         item["status"] = json!("missing_source");
         item["action"] = json!("skip");
         item["detail"] = json!(format!(
@@ -902,15 +907,6 @@ fn projection_item(
         ));
         return (item, None);
     };
-    if !path_confined_no_symlinks(target, src_path) {
-        item["status"] = json!("invalid");
-        item["action"] = json!("skip");
-        item["detail"] = json!(format!(
-            "source path escapes target: {}",
-            tool.source_path.as_deref().unwrap_or("")
-        ));
-        return (item, None);
-    }
     let source_text = match std::fs::read_to_string(src_path) {
         Ok(t) => t,
         Err(err) => {
@@ -1106,6 +1102,19 @@ fn run_defaults(target: &Path, dry_run: bool, force: bool) -> (u8, Value) {
     for def in &defaults {
         let rel = format!("tools/{}.md", def.id);
         let src_path = target.join(&rel);
+        if !path_confined_no_symlinks(target, &src_path) {
+            errors.push(format!(
+                "refusing to read/write tool source outside workspace via symlink: {}",
+                src_path.display()
+            ));
+            source_results.push(json!({
+                "tool_id": def.id,
+                "path": src_path.display().to_string(),
+                "action": "error",
+                "detail": "tool source escapes workspace via symlink",
+            }));
+            continue;
+        }
         if src_path.is_file() {
             source_skipped_count += 1;
             source_results.push(json!({
@@ -1323,6 +1332,17 @@ pub(crate) fn tool_health(target: &Path) -> Value {
     for tool in &enabled_tools {
         if let Some(ref sp) = tool.source_path {
             let src = resolve_rel_path(target, Some(sp));
+            if let Some(ref src_path) = src {
+                if !path_confined_no_symlinks(target, src_path) {
+                    issues.push(json!({
+                        "status": "warn",
+                        "tool_id": tool.id,
+                        "issue_type": "invalid_source",
+                        "detail": format!("source path escapes target: {sp}"),
+                    }));
+                    continue;
+                }
+            }
             if src.as_ref().is_none_or(|p| !p.is_file()) {
                 issues.push(json!({
                     "status": "warn",

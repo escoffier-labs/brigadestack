@@ -1436,6 +1436,7 @@ fn render_surgical_toml(
 ) -> Result<String, String> {
     let mut kept: Vec<String> = Vec::new();
     let mut insert_at: Option<usize> = None;
+    let preamble_trim: Option<String>;
     if let Some(text) = existing {
         let mut blocks: Vec<(Option<String>, String)> = Vec::new();
         let mut preamble = String::new();
@@ -1477,12 +1478,13 @@ fn render_surgical_toml(
             }
             kept.push(body.trim_end_matches('\n').to_string());
         }
-        if !preamble.trim().is_empty() {
-            let preamble_trim = preamble.trim_end_matches('\n').to_string();
-            let mut combined = vec![preamble_trim];
-            combined.extend(kept);
-            kept = combined;
-        }
+        preamble_trim = if preamble.trim().is_empty() {
+            None
+        } else {
+            Some(preamble.trim_end_matches('\n').to_string())
+        };
+    } else {
+        preamble_trim = None;
     }
     let mut rendered_tables = Vec::new();
     for (name, val) in upserts {
@@ -1500,6 +1502,9 @@ fn render_surgical_toml(
         .map(|t| t.trim_end_matches('\n').to_string())
         .collect();
     kept_trim.splice(insert_idx..insert_idx, table_sections);
+    if let Some(p) = preamble_trim {
+        kept_trim.insert(0, p);
+    }
     let rendered = if kept_trim.is_empty() {
         String::new()
     } else {
@@ -1827,6 +1832,7 @@ pub(crate) fn run_sync_mcp(args: &OperatorSyncMcpArgs) -> CommandOutcome {
     );
     let mut planned_writes: Vec<PlannedMcpWrite> = Vec::new();
     let mut dead_ownership: Vec<(String, String, Vec<String>)> = Vec::new();
+    let mut reconcile_ownership: Vec<(String, String, String, String, String)> = Vec::new();
 
     if args.user_scope {
         for adapter in &adapters {
@@ -1835,7 +1841,9 @@ pub(crate) fn run_sync_mcp(args: &OperatorSyncMcpArgs) -> CommandOutcome {
                 continue;
             }
             for server in servers.values() {
-                if server.enabled
+                if args.write
+                    && !args.allow_global_stdio
+                    && server.enabled
                     && !server.is_remote()
                     && server.targets_harness(adapter.harness)
                     && !gated_harnesses.contains(&adapter.harness.to_string())
@@ -2136,6 +2144,15 @@ pub(crate) fn run_sync_mcp(args: &OperatorSyncMcpArgs) -> CommandOutcome {
             if action == "create" || action == "update" {
                 upserts.insert(server.name.clone(), projected);
             }
+            if action == "unchanged" && owned.is_none() && live.is_some() {
+                reconcile_ownership.push((
+                    adapter.harness.to_string(),
+                    adapter.path.to_string(),
+                    server.name.clone(),
+                    canon_fp.clone(),
+                    proj_fp.clone(),
+                ));
+            }
             items.push(json!({
                 "harness": adapter.harness,
                 "file": dest_path.display().to_string(),
@@ -2166,27 +2183,29 @@ pub(crate) fn run_sync_mcp(args: &OperatorSyncMcpArgs) -> CommandOutcome {
             let record_native_meta = ["native_auth_keys", "opencode_native_keys"]
                 .iter()
                 .any(|k| rec.get(*k).is_some_and(value_is_truthy));
-            let (status, action, detail) = if record_native_meta {
-                (
-                    "orphan-native-metadata",
-                    "conflict",
-                    "ownership record carries Python native metadata; reconcile manually",
-                )
-            } else if has_blocked_native_keys(adapter.harness, live_val, !record_native_meta) {
-                (
-                    "orphan-native-auth",
-                    "conflict",
-                    "live entry carries preserved native keys; leaving untouched",
-                )
-            } else if live_fp != rec_proj {
+            let (status, action, detail) = if live_fp != rec_proj {
                 (
                     "orphan-edited",
                     "skip",
                     "removed from canonical but edited in place; left untouched",
                 )
             } else if args.prune {
-                removes.insert(owned_name.clone());
-                ("orphan", "remove", "")
+                if record_native_meta {
+                    (
+                        "orphan-native-metadata",
+                        "conflict",
+                        "ownership record carries Python native metadata; reconcile manually",
+                    )
+                } else if has_blocked_native_keys(adapter.harness, live_val, true) {
+                    (
+                        "orphan-native-auth",
+                        "conflict",
+                        "live entry carries preserved native keys; leaving untouched",
+                    )
+                } else {
+                    removes.insert(owned_name.clone());
+                    ("orphan", "remove", "")
+                }
             } else {
                 ("orphan", "skip", "pass --prune to remove")
             };
@@ -2295,6 +2314,35 @@ pub(crate) fn run_sync_mcp(args: &OperatorSyncMcpArgs) -> CommandOutcome {
                             for name in names {
                                 p_map.remove(name);
                             }
+                        }
+                    }
+                }
+            }
+            if let Err(err) = save_state(&target, &state) {
+                write_error = Some(err);
+            }
+        }
+        if write_error.is_none() && !reconcile_ownership.is_empty() {
+            if let Some(own) = state
+                .as_object_mut()
+                .and_then(|o| o.get_mut("ownership"))
+                .and_then(Value::as_object_mut)
+            {
+                for (harness, path, name, canon_fp, proj_fp) in &reconcile_ownership {
+                    let h_entry = own
+                        .entry(harness.clone())
+                        .or_insert_with(|| Value::Object(Map::new()));
+                    if let Some(h_map) = h_entry.as_object_mut() {
+                        let p_entry = h_map
+                            .entry(path.clone())
+                            .or_insert_with(|| Value::Object(Map::new()));
+                        if let Some(p_map) = p_entry.as_object_mut() {
+                            p_map.entry(name.clone()).or_insert_with(|| {
+                                json!({
+                                    "canonical_fingerprint": canon_fp,
+                                    "projected_fingerprint": proj_fp,
+                                })
+                            });
                         }
                     }
                 }
