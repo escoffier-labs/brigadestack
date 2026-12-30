@@ -9,6 +9,7 @@ use regex::Regex;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 use std::sync::LazyLock;
 
 pub const MAX_CARD_BYTES: usize = 256 * 1024;
@@ -276,6 +277,7 @@ pub fn parse_card_meta(text: &str) -> Result<Frontmatter, ProposalError> {
 }
 
 pub fn apply_v2_op(
+    target: &Path,
     texts: &mut BTreeMap<String, Option<String>>,
     op: &Map<String, Value>,
     resolved: &BTreeSet<String>,
@@ -484,12 +486,23 @@ pub fn apply_v2_op(
             if aliases.len() > MAX_LIST || refs.len() > MAX_LIST {
                 return Err(ProposalError::input("merged metadata list limit exceeded"));
             }
-            let proof_count = refs.iter().filter(|r| resolved.contains(*r)).count();
+            let proof_count = refs
+                .iter()
+                .filter(|r| {
+                    resolved.contains(*r)
+                        || (check_relative(r).is_ok()
+                            && !crate::care::has_symlink_component(target, r)
+                            && target.join(r).is_file())
+                })
+                .count();
             let mut merged_anchors = reservations(&text)?;
             for a in reservations(&other_text)? {
                 merged_anchors.insert(a);
             }
             let mut updates = BTreeMap::new();
+            if meta.get("id").is_none() {
+                updates.insert("id".to_string(), json!(own.card_id));
+            }
             updates.insert(
                 "aliases".to_string(),
                 json!(aliases.into_iter().collect::<Vec<_>>()),

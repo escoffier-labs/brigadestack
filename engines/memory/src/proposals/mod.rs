@@ -490,6 +490,90 @@ fn load_finding(
     Ok(issue.clone())
 }
 
+fn normalize_posix_components(parts: &[&str]) -> Option<Vec<String>> {
+    let mut stack: Vec<String> = Vec::new();
+    for part in parts {
+        match *part {
+            "" | "." => {}
+            ".." => {
+                stack.pop()?;
+            }
+            seg => stack.push((*seg).to_string()),
+        }
+    }
+    Some(stack)
+}
+
+fn posix_relpath(from_dir: &[String], target: &[String]) -> String {
+    let mut common = 0;
+    while common < from_dir.len() && common < target.len() && from_dir[common] == target[common] {
+        common += 1;
+    }
+    let mut out: Vec<String> = Vec::new();
+    for _ in common..from_dir.len() {
+        out.push("..".to_string());
+    }
+    for seg in &target[common..] {
+        out.push(seg.clone());
+    }
+    if out.is_empty() {
+        ".".to_string()
+    } else {
+        out.join("/")
+    }
+}
+
+fn rewrite_relative_links(body: &str, from_card: &str, to_card: &str) -> String {
+    let from_dir = Path::new(from_card)
+        .parent()
+        .map(|p| p.to_string_lossy().replace('\\', "/"))
+        .unwrap_or_default();
+    let to_dir = Path::new(to_card)
+        .parent()
+        .map(|p| p.to_string_lossy().replace('\\', "/"))
+        .unwrap_or_default();
+    if from_dir == to_dir {
+        return body.to_string();
+    }
+    let from_parts: Vec<&str> = from_dir.split('/').filter(|s| !s.is_empty()).collect();
+    let to_parts: Vec<String> = to_dir
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .collect();
+    let link_re = Regex::new(r"\]\(([^)\s]+)(\s[^)]*)?\)").expect("static regex");
+    link_re
+        .replace_all(body, |caps: &regex::Captures<'_>| {
+            let dest = &caps[1];
+            let suffix = caps.get(2).map(|m| m.as_str()).unwrap_or("");
+            if dest.starts_with('#')
+                || dest.starts_with('/')
+                || dest.contains("://")
+                || dest.starts_with("mailto:")
+            {
+                return caps[0].to_string();
+            }
+            let (path_part, frag) = match dest.split_once('#') {
+                Some((p, f)) => (p, Some(f)),
+                None => (dest, None),
+            };
+            if path_part.is_empty() {
+                return caps[0].to_string();
+            }
+            let mut combined: Vec<&str> = from_parts.clone();
+            combined.extend(path_part.split('/'));
+            let Some(norm_target) = normalize_posix_components(&combined) else {
+                return caps[0].to_string();
+            };
+            let rel = posix_relpath(&to_parts, &norm_target);
+            match frag {
+                Some(f) => format!("]({rel}#{f}{suffix})"),
+                None => format!("]({rel}{suffix})"),
+            }
+        })
+        .into_owned()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn compose_v1(
     target: &Path,
@@ -596,10 +680,16 @@ fn compose_v1(
         let loser_body = crate::proposals::ops::claim_body(&other_text);
         let loser_trimmed = loser_body.trim();
         if !loser_trimmed.is_empty() && !surv_after.contains(loser_trimmed) {
+            if surv_meta.get("provenance").is_some() || surv_meta.get("metadata").is_some() {
+                return Err(ProposalError::input(
+                    "merging distinct body into provenance-enveloped card requires supersede",
+                ));
+            }
+            let rewritten_body = rewrite_relative_links(loser_trimmed, &other, survivor);
             if !surv_after.ends_with('\n') {
                 surv_after.push('\n');
             }
-            surv_after.push_str(&format!("\n## Merged from {other}\n\n{loser_trimmed}\n"));
+            surv_after.push_str(&format!("\n## Merged from {other}\n\n{rewritten_body}\n"));
         }
     }
 
@@ -836,7 +926,7 @@ fn compose_v2(
 
     let (evidence_digests, resolved) = resolve_v2_evidence(target, ops_list)?;
     for op in ops_list {
-        apply_v2_op(&mut working, op, &resolved)?;
+        apply_v2_op(target, &mut working, op, &resolved)?;
     }
 
     // Refuse if any removed claim anchor (^c-xxxxxx) is still cited by another card or index.
