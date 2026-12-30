@@ -1574,8 +1574,68 @@ fn run_plan_write(args: &WorkTaskPlanArgs) -> CommandOutcome {
     receipt.insert("generation".into(), Value::int(generation));
     receipt.insert("digest".into(), Value::str(digest.clone()));
 
-    if let Err(err) = fs::create_dir_all(&plans_dir) {
-        return CommandOutcome::err(1, format!("error: could not create plans dir: {err}"));
+    let canonical_root = match fs::canonicalize(workspace.root()) {
+        Ok(r) => r,
+        Err(err) => {
+            return CommandOutcome::err(
+                1,
+                format!("error: could not canonicalize workspace: {err}"),
+            );
+        }
+    };
+    let mut cur = workspace.root().to_path_buf();
+    for dir in [".brigade", "work", "plans"] {
+        cur.push(dir);
+        if let Ok(meta) = fs::symlink_metadata(&cur) {
+            if meta.file_type().is_symlink() {
+                return CommandOutcome::err(
+                    1,
+                    format!(
+                        "error: refusing to follow symlink in plans path: {}",
+                        cur.display()
+                    ),
+                );
+            }
+            if !meta.is_dir() {
+                return CommandOutcome::err(
+                    1,
+                    format!("error: expected directory in plans path: {}", cur.display()),
+                );
+            }
+        } else if let Err(err) = fs::create_dir(&cur) {
+            return CommandOutcome::err(1, format!("error: could not create plans dir: {err}"));
+        }
+        match fs::canonicalize(&cur) {
+            Ok(c) if c.starts_with(&canonical_root) => {}
+            Ok(_) => {
+                return CommandOutcome::err(
+                    1,
+                    format!(
+                        "error: plans path escapes workspace boundary: {}",
+                        cur.display()
+                    ),
+                );
+            }
+            Err(err) => {
+                return CommandOutcome::err(
+                    1,
+                    format!("error: could not canonicalize plans dir: {err}"),
+                );
+            }
+        }
+    }
+    for dest in [&json_path, &md_path] {
+        if let Ok(meta) = fs::symlink_metadata(dest) {
+            if meta.file_type().is_symlink() {
+                return CommandOutcome::err(
+                    1,
+                    format!(
+                        "error: refusing to overwrite symlinked plan file: {}",
+                        dest.display()
+                    ),
+                );
+            }
+        }
     }
     let receipt_json = Value::Object(receipt.clone()).to_pretty() + "\n";
     if let Err(err) = fs::write(&json_path, receipt_json) {
