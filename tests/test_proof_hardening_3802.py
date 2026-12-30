@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import json
+import os
 import shlex
 import shutil
 import subprocess
+import sys
 import time
 from pathlib import Path
 from typing import Any
@@ -16,6 +18,7 @@ from brigade.proof import receipt as proof_receipt
 from brigade.proof.adapters import kani
 
 FIXTURE_ROOT = Path(__file__).resolve().parent / "fixtures" / "proof" / "kani-ledger"
+_WITNESS_CMD = f"{shlex.quote(Path(sys.executable).as_posix())} -c 'import sys; sys.exit(3)'"
 
 
 def _git(cwd: Path, *args: str) -> None:
@@ -178,7 +181,7 @@ def test_unresolved_spec_challenge_blocks_gate_and_verify_fresh_until_repin(
             "--summary",
             "spec is too weak",
             "--witness-cmd",
-            "sh -c 'exit 3'",
+            _WITNESS_CMD,
             "--target",
             str(repo),
             "--json",
@@ -229,7 +232,7 @@ def test_unresolved_spec_challenge_blocks_gate_and_verify_fresh_until_repin(
             "--summary",
             "second challenge",
             "--witness-cmd",
-            "sh -c 'exit 3'",
+            _WITNESS_CMD,
             "--target",
             str(repo),
         ],
@@ -301,21 +304,23 @@ def test_challenge_handoff_repro_cmd_is_shell_quoted(tmp_path: Path, capsys) -> 
     ]
     assert shlex.split(repro_cmd) == expected_argv
 
-    eval_dir = tmp_path / "eval"
-    eval_dir.mkdir()
-    script = f'brigade() {{ printf "%s\\0" "$@"; }}\n{repro_cmd}\n'
-    proc = subprocess.run(
-        ["/bin/sh", "-c", script],
-        cwd=str(eval_dir),
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        check=False,
-    )
-    assert proc.returncode == 0, proc.stderr.decode("utf-8", "replace")
-    assert not (eval_dir / "pwned").exists()
-    assert not (eval_dir / "pwned2").exists()
-    got_args = [part.decode("utf-8") for part in proc.stdout.split(b"\x00") if part]
-    assert got_args == expected_argv[1:]
+    sh_bin = shutil.which("sh")
+    if os.name != "nt" and sh_bin:
+        eval_dir = tmp_path / "eval"
+        eval_dir.mkdir()
+        script = f'brigade() {{ printf "%s\\0" "$@"; }}\n{repro_cmd}\n'
+        proc = subprocess.run(
+            [sh_bin, "-c", script],
+            cwd=str(eval_dir),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stderr.decode("utf-8", "replace")
+        assert not (eval_dir / "pwned").exists()
+        assert not (eval_dir / "pwned2").exists()
+        got_args = [part.decode("utf-8") for part in proc.stdout.split(b"\x00") if part]
+        assert got_args == expected_argv[1:]
 
 
 def test_older_challenge_not_dropped_by_newer_challenge_on_other_inputs(tmp_path: Path, monkeypatch, capsys) -> None:
@@ -332,7 +337,7 @@ def test_older_challenge_not_dropped_by_newer_challenge_on_other_inputs(tmp_path
             "--summary",
             "challenge on D1",
             "--witness-cmd",
-            "sh -c 'exit 3'",
+            _WITNESS_CMD,
             "--target",
             str(repo),
         ],
@@ -354,7 +359,7 @@ def test_older_challenge_not_dropped_by_newer_challenge_on_other_inputs(tmp_path
             "--summary",
             "challenge on D2",
             "--witness-cmd",
-            "sh -c 'exit 3'",
+            _WITNESS_CMD,
             "--target",
             str(repo),
         ],
@@ -385,7 +390,7 @@ def test_same_second_repin_resolves_spec_challenge(tmp_path: Path, monkeypatch, 
             "--summary",
             "same-second challenge",
             "--witness-cmd",
-            "sh -c 'exit 3'",
+            _WITNESS_CMD,
             "--target",
             str(repo),
         ],
