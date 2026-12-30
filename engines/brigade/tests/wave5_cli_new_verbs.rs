@@ -167,8 +167,8 @@ fn proof_runs_show_doctor_ci_init_and_unported() {
         .unwrap();
     assert_eq!(
         doc_out.status.code(),
-        Some(3),
-        "proof doctor must route to NotPorted rather than false-green ready:true"
+        Some(1),
+        "proof doctor must fail closed without a policy"
     );
 
     let bad_base = brigade()
@@ -209,8 +209,8 @@ fn proof_runs_show_doctor_ci_init_and_unported() {
         let res = brigade().args(["proof", sub]).output().unwrap();
         assert_eq!(
             res.status.code(),
-            Some(3),
-            "expected exit 3 for proof {sub}"
+            Some(2),
+            "expected exit 2 for proof {sub} without a policy"
         );
     }
     let ch = brigade()
@@ -227,8 +227,8 @@ fn proof_runs_show_doctor_ci_init_and_unported() {
         .unwrap();
     assert_eq!(
         ch.status.code(),
-        Some(3),
-        "expected exit 3 for proof challenge"
+        Some(2),
+        "expected exit 2 for proof challenge without a policy"
     );
 }
 

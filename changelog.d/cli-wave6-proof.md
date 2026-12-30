@@ -1,0 +1,1 @@
+- Complete `brigade proof` in the Rust CLI: `check`, `gate`, `challenge`, `sanity` and `doctor` now enforce the proof policy, locks, toolchain pins and sealed receipts with the Python output and exit codes, and exit 2 when Kani or Lean 4 is not available.

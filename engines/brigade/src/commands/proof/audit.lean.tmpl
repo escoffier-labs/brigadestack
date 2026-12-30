@@ -1,0 +1,95 @@
+import Lean
+import @@MODULE@@
+
+open Lean Elab Command Meta
+
+private def _brigadeIsStdModule (modName : Name) : Bool :=
+  let root := modName.getRoot.toString
+  root == "Init" || root == "Std" || root == "Lean" || root == "Lake"
+
+private def _brigadeConstKind : ConstantInfo → String
+  | .axiomInfo _  => "axiom"
+  | .defnInfo _   => "def"
+  | .thmInfo _    => "theorem"
+  | .opaqueInfo _ => "opaque"
+  | .quotInfo _   => "quot"
+  | .inductInfo _ => "inductive"
+  | .ctorInfo _   => "ctor"
+  | .recInfo _    => "recursor"
+
+private partial def _brigadeCollectDeps (env : Environment) (start : Name) : Array Name :=
+  let rec go (queue : List Name) (visited : NameSet) (acc : Array Name) : Array Name :=
+    match queue with
+    | [] => acc
+    | n :: rest =>
+      if visited.contains n then
+        go rest visited acc
+      else
+        let visited := visited.insert n
+        let isStd :=
+          match env.getModuleIdxFor? n with
+          | some idx =>
+            if h : idx.toNat < env.header.moduleNames.size then
+              _brigadeIsStdModule env.header.moduleNames[idx.toNat]
+            else
+              false
+          | none => false
+        if isStd then
+          go rest visited acc
+        else
+          let acc := acc.push n
+          let next :=
+            match env.find? n with
+            | some ci => ci.getUsedConstantsAsSet.toList
+            | none => []
+          go (next ++ rest) visited acc
+  go [start] {} #[]
+
+#eval show CommandElabM Unit from do
+  let env ← getEnv
+  let targets : List Name := [@@DECLARATIONS@@]
+  let mut declJsons : Array Json := #[]
+  for target in targets do
+    match env.find? target with
+    | none =>
+      declJsons := declJsons.push (Json.mkObj [
+        ("name", Json.str target.toString),
+        ("found", Json.bool false),
+        ("kind", Json.str "missing"),
+        ("type_expr", Json.str ""),
+        ("axioms", Json.arr #[]),
+        ("implemented_by", Json.arr #[]),
+        ("extern_decls", Json.arr #[])
+      ])
+    | some ci =>
+      let axioms ← liftCoreM (Lean.collectAxioms target)
+      let sortedAxioms := (axioms.map (·.toString)).qsort (· < ·)
+      let typeStr ← liftTermElabM do
+        withOptions (fun o =>
+          ((o.setBool `pp.all true).setBool `pp.fullNames true).setBool `pp.universes true) do
+          return toString (← Meta.ppExpr ci.type)
+      let deps := _brigadeCollectDeps env target
+      let mut implBy : Array String := #[]
+      let mut externs : Array String := #[]
+      for dep in deps do
+        match Lean.Compiler.getImplementedBy? env dep with
+        | some implName => implBy := implBy.push s!"{dep} -> {implName}"
+        | none => pure ()
+        if Lean.isExtern env dep then
+          externs := externs.push dep.toString
+      let sortedImplBy := implBy.qsort (· < ·)
+      let sortedExterns := externs.qsort (· < ·)
+      declJsons := declJsons.push (Json.mkObj [
+        ("name", Json.str target.toString),
+        ("found", Json.bool true),
+        ("kind", Json.str (_brigadeConstKind ci)),
+        ("type_expr", Json.str typeStr),
+        ("axioms", Json.arr (sortedAxioms.map Json.str)),
+        ("implemented_by", Json.arr (sortedImplBy.map Json.str)),
+        ("extern_decls", Json.arr (sortedExterns.map Json.str))
+      ])
+  let payload := Json.mkObj [
+    ("module", Json.str "@@MODULE@@"),
+    ("declarations", Json.arr declJsons)
+  ]
+  IO.println ("BRIGADE_LEAN_AUDIT_JSON:" ++ payload.compress)
