@@ -468,7 +468,17 @@ fn fleet_dashboard_sessions_enroll_nodes_and_preference_end_to_end() {
     let pset_json: Value = serde_json::from_str(&stdout(&pset)).unwrap();
     assert_eq!(pset_json["source"], "hub");
     assert_eq!(pset_json["preference"]["impl"], "codex");
-    assert!(home.path().join("run-preference.toml").is_file());
+    let cache_path = home.path().join("run-preference.toml");
+    assert!(cache_path.is_file());
+    let cache_text = fs::read_to_string(&cache_path).unwrap();
+    assert!(
+        !cache_text.contains("[preference]") && !cache_text.contains("schema ="),
+        "cache must match Python top-level TOML format: {cache_text}"
+    );
+    assert!(
+        cache_text.contains("impl = \"codex\""),
+        "cache={cache_text}"
+    );
 
     // 7. fleet preference get (from hub)
     let pget = brigade_with_env(&["fleet", "preference", "get", "--json"], &env);

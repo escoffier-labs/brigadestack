@@ -2398,7 +2398,6 @@ const PREF_ALLOWED_FIELDS: &[&str] = &[
     "scout",
     "notes",
 ];
-const PREF_SCHEMA: &str = "brigade.run_preference.v1";
 const PREF_MAX_NOTES_CHARS: usize = 240;
 
 fn is_forbidden_pref_key(key: &str) -> bool {
@@ -2578,9 +2577,8 @@ fn write_cached_preference(env: &Env, full: &Map<String, Value>) {
         return;
     }
     let mut lines = vec![
-        format!("schema = \"{PREF_SCHEMA}\""),
-        String::new(),
-        "[preference]".to_string(),
+        "# Local cache of the fleet run preference (#1223).".to_string(),
+        "# --worker and a spoken seat name always win.".to_string(),
     ];
     for &field in PREF_ALLOWED_FIELDS {
         if let Some(Value::String(s)) = full.get(field) {
