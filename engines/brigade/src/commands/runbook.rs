@@ -1142,6 +1142,10 @@ fn execute_plan(
         ));
     }
 
+    let signing_key = match load_key(target) {
+        Ok(k) => k,
+        Err(err) => return CommandOutcome::err(2, format!("error: {err}")),
+    };
     let started_at = utc_now_iso_z();
     let stamp = started_at
         .get(..19)
@@ -1456,10 +1460,6 @@ fn execute_plan(
         .as_object()
         .map(|obj| canonical_json_digest(obj, &["digests"]))
         .unwrap_or_default();
-    let signing_key = match load_key(target) {
-        Ok(k) => k,
-        Err(err) => return CommandOutcome::err(2, format!("error: {err}")),
-    };
     let mut digests_obj = Map::new();
     digests_obj.insert("algorithm".into(), json!("sha256"));
     digests_obj.insert(
