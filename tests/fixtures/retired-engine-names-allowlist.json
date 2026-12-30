@@ -218,6 +218,15 @@
     }
   },
   {
+    "path": "engines/brigade/src/commands/search/legacy.rs",
+    "kind": "shim",
+    "reason": "Legacy search JSON keys repeated through v0.32, matching Python.",
+    "remove_in": "0.33.0",
+    "literals": {
+      "graphtrail": 2
+    }
+  },
+  {
     "path": "engines/code-graph/.gitignore",
     "kind": "frozen",
     "reason": "Exclude the retired index when working in the standalone Code Graph tree.",

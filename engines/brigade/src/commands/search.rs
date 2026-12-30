@@ -1,27 +1,32 @@
 //! `brigade search ...` — inspect and plan code graph + code-search station health.
 
 use std::ffi::{OsStr, OsString};
-use std::io::{Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::process::Command;
+
+mod alias;
+mod api_probe;
+mod hint;
+mod legacy;
+pub(crate) mod process;
+mod redact;
 
 use clap::{Args, Parser, Subcommand};
 use serde_json::{Map, Value as JsonValue, json};
 
 use crate::CommandOutcome;
-use crate::commands::code::{
-    CODE_GRAPH_BIN_ENV, CODE_GRAPH_BIN_NAME, CodeArgs, CodeCommand, PassthroughArgs,
-    dispatch as dispatch_code,
-};
+use crate::commands::code::{CODE_GRAPH_BIN_ENV, CODE_GRAPH_BIN_NAME, PassthroughArgs};
 use crate::commands::engine_bin::{is_executable, resolve_engine_bin};
-use crate::commands::security_models::utc_now_iso_z;
+use crate::commands::work_verify_push_gate_log::{format_utc_iso_py, now_utc_parts};
 use crate::commands::{expand_user, json_pretty, not_ported_subcommand};
+
+pub use legacy::{LEGACY_CODE_GRAPH_DOC, LEGACY_CODE_GRAPH_TOOL};
+use process::json_probe;
 
 const CODE_GRAPH_DOC: &str = "https://brigade.tools/code-graph";
 const CODE_SEARCH_DOC: &str = "https://brigade.tools/code-search";
-const CODE_GRAPH_DB_REL: &str = ".brigade/code-graph/graph.db";
+const CODE_GRAPH_DB_REL: &str = ".brigade/code-graph/code-graph.db";
+const CODE_GRAPH_DB_ENV: &str = "BRIGADE_CODE_GRAPH_DB";
 
 const BOUNDARIES: &[&str] = &[
     "Code graph and code-search stay process-boundary binaries.",
@@ -105,23 +110,11 @@ pub fn dispatch(args: &SearchArgs) -> CommandOutcome {
                     }
                 }
             } else {
-                dispatch_code(&CodeArgs {
-                    command: CodeCommand::Sync(PassthroughArgs {
-                        args: pass.args.clone(),
-                    }),
-                })
+                alias::run("sync", &pass.args)
             }
         }
-        SearchCommand::Context(pass) => dispatch_code(&CodeArgs {
-            command: CodeCommand::Context(PassthroughArgs {
-                args: pass.args.clone(),
-            }),
-        }),
-        SearchCommand::Impact(pass) => dispatch_code(&CodeArgs {
-            command: CodeCommand::Impact(PassthroughArgs {
-                args: pass.args.clone(),
-            }),
-        }),
+        SearchCommand::Context(pass) => alias::run("context", &pass.args),
+        SearchCommand::Impact(pass) => alias::run("impact", &pass.args),
         SearchCommand::Unported(rest) => not_ported_subcommand("search", rest),
     }
 }
@@ -161,111 +154,30 @@ pub(crate) fn resolve_target_dir(path: &Path) -> PathBuf {
     })
 }
 
-pub(crate) fn run_command_with_timeout(
-    program: &Path,
-    args: &[&str],
-    timeout_secs: u64,
-) -> Result<(i32, Vec<u8>, Vec<u8>), std::io::Error> {
-    let mut child = Command::new(program)
-        .args(args)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
-    let stdout_buf = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
-    let stderr_buf = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
-    let stdout_handle = child.stdout.take().map(|mut pipe| {
-        let dst = std::sync::Arc::clone(&stdout_buf);
-        std::thread::spawn(move || {
-            let mut chunk = [0u8; 4096];
-            while let Ok(n) = pipe.read(&mut chunk) {
-                if n == 0 {
-                    break;
-                }
-                if let Ok(mut guard) = dst.lock() {
-                    guard.extend_from_slice(&chunk[..n]);
-                }
-            }
-        })
-    });
-    let stderr_handle = child.stderr.take().map(|mut pipe| {
-        let dst = std::sync::Arc::clone(&stderr_buf);
-        std::thread::spawn(move || {
-            let mut chunk = [0u8; 4096];
-            while let Ok(n) = pipe.read(&mut chunk) {
-                if n == 0 {
-                    break;
-                }
-                if let Ok(mut guard) = dst.lock() {
-                    guard.extend_from_slice(&chunk[..n]);
-                }
-            }
-        })
-    });
-    let deadline = Instant::now() + Duration::from_secs(timeout_secs);
-    let mut timed_out = false;
-    let status = loop {
-        match child.try_wait()? {
-            Some(st) => break Some(st),
-            None => {
-                if Instant::now() >= deadline {
-                    timed_out = true;
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    break None;
-                }
-                std::thread::sleep(Duration::from_millis(10));
-            }
-        }
-    };
-    if timed_out {
-        // Snapshot already-captured output without blocking on grandchildren holding pipes open.
-        let stdout = stdout_buf.lock().map(|g| g.clone()).unwrap_or_default();
-        let stderr = stderr_buf.lock().map(|g| g.clone()).unwrap_or_default();
-        return Ok((124, stdout, stderr));
+/// Python truthiness, for the `value or fallback` reads of tool JSON.
+pub(crate) fn is_truthy(value: &JsonValue) -> bool {
+    match value {
+        JsonValue::Null => false,
+        JsonValue::Bool(flag) => *flag,
+        JsonValue::Number(number) => number.as_f64() != Some(0.0),
+        JsonValue::String(text) => !text.is_empty(),
+        JsonValue::Array(items) => !items.is_empty(),
+        JsonValue::Object(map) => !map.is_empty(),
     }
-    if let Some(h) = stdout_handle {
-        let _ = h.join();
-    }
-    if let Some(h) = stderr_handle {
-        let _ = h.join();
-    }
-    let stdout = stdout_buf.lock().map(|g| g.clone()).unwrap_or_default();
-    let stderr = stderr_buf.lock().map(|g| g.clone()).unwrap_or_default();
-    let code = status.and_then(|s| s.code()).unwrap_or(1);
-    Ok((code, stdout, stderr))
 }
 
-pub(crate) fn run_json_probe(program: &Path, args: &[&str]) -> JsonValue {
-    let mut cmd_vec = vec![program.display().to_string()];
-    cmd_vec.extend(args.iter().map(|s| (*s).to_string()));
-    match run_command_with_timeout(program, args, 30) {
-        Ok((code, stdout, stderr)) => {
-            let stdout_str = String::from_utf8_lossy(&stdout);
-            let stderr_str = String::from_utf8_lossy(&stderr);
-            let parsed = serde_json::from_str::<JsonValue>(stdout_str.trim())
-                .ok()
-                .filter(|v| v.is_object());
-            let stdout_unparsed = if parsed.is_some() {
-                JsonValue::Null
-            } else {
-                JsonValue::String(stdout_str.chars().take(500).collect())
-            };
-            json!({
-                "command": cmd_vec,
-                "exit_code": code,
-                "stdout_json": parsed,
-                "stdout_unparsed": stdout_unparsed,
-                "stderr": stderr_str.chars().take(500).collect::<String>(),
-            })
-        }
-        Err(err) => json!({
-            "command": cmd_vec,
-            "exit_code": 127,
-            "stdout_json": JsonValue::Null,
-            "stdout_unparsed": "",
-            "stderr": err.to_string(),
-        }),
-    }
+/// Render a tool-supplied scalar without JSON string quotes.
+pub(crate) fn display_scalar(value: &JsonValue) -> String {
+    value
+        .as_str()
+        .map_or_else(|| value.to_string(), str::to_string)
+}
+
+/// `datetime.now(timezone.utc).isoformat()`. The microseconds keep two plans
+/// written in the same second in separate directories.
+pub(crate) fn now_iso() -> String {
+    let (secs, nanos) = now_utc_parts();
+    format_utc_iso_py(secs, nanos)
 }
 
 pub(crate) fn health_rank(level: &str) -> u8 {
@@ -327,12 +239,12 @@ pub(crate) fn render_plan_md(title: &str, payload: &JsonValue) -> String {
         for command in commands {
             lines.push("```sh".into());
             if let Some(arr) = command.as_array() {
-                let joined = arr
+                let argv: Vec<String> = arr
                     .iter()
                     .filter_map(JsonValue::as_str)
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                lines.push(joined);
+                    .map(str::to_string)
+                    .collect();
+                lines.push(hint::shell_command(&argv));
             } else if let Some(s) = command.as_str() {
                 lines.push(s.to_string());
             }
@@ -370,7 +282,7 @@ pub(crate) fn write_station_plan(
         .get("created_at")
         .and_then(JsonValue::as_str)
         .map(str::to_string)
-        .unwrap_or_else(utc_now_iso_z);
+        .unwrap_or_else(now_iso);
     let stamp = created.replace(':', "").replace('+', "Z").replace('.', "-");
     let kind = payload
         .get("kind")
@@ -413,101 +325,55 @@ pub(crate) fn write_station_plan(
     Ok(payload)
 }
 
-fn probe_code_search_api() -> (&'static str, String, &'static str) {
-    let url = std::env::var("CODE_SEARCH_API_URL")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| "http://127.0.0.1:8000".to_string());
-    let (is_https, rest) = if let Some(r) = url.strip_prefix("https://") {
-        (true, r)
-    } else if let Some(r) = url.strip_prefix("http://") {
-        (false, r)
-    } else {
-        (false, url.as_str())
-    };
-    let (authority, base_path) = match rest.find('/') {
-        Some(idx) => (&rest[..idx], rest[idx..].trim_end_matches('/')),
-        None => (rest, ""),
-    };
-    let default_port = if is_https { 443 } else { 80 };
-    let host_port = if authority.starts_with('[') {
-        if authority.contains("]:") {
-            authority.to_string()
-        } else {
-            format!("{authority}:{default_port}")
-        }
-    } else if authority.contains(':') {
-        authority.to_string()
-    } else {
-        format!("{authority}:{default_port}")
-    };
-    let Ok(addrs) = host_port.to_socket_addrs() else {
-        return (
-            "warn",
-            format!("code-search-api installed; could not resolve {url}"),
-            "WARN",
-        );
-    };
-    let timeout = Duration::from_millis(500);
-    for addr in addrs {
-        if let Ok(mut stream) = TcpStream::connect_timeout(&addr, timeout) {
-            if is_https {
-                return ("ok", format!("code-search-api reachable at {url}"), "OK");
-            }
-            let _ = stream.set_read_timeout(Some(timeout));
-            let _ = stream.set_write_timeout(Some(timeout));
-            let path = format!("{base_path}/api/health");
-            let mut req =
-                format!("GET {path} HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\n");
-            if addr.ip().is_loopback() {
-                if let Ok(key) = std::env::var("CODE_SEARCH_API_KEY") {
-                    if !key.trim().is_empty() && !key.contains('\r') && !key.contains('\n') {
-                        req.push_str(&format!("X-API-Key: {}\r\n", key.trim()));
-                    }
-                }
-            }
-            req.push_str("\r\n");
-            if stream.write_all(req.as_bytes()).is_ok() {
-                let mut buf = [0u8; 512];
-                if let Ok(n) = stream.read(&mut buf) {
-                    let head = String::from_utf8_lossy(&buf[..n]);
-                    let status_code = head
-                        .lines()
-                        .next()
-                        .and_then(|line| line.split_whitespace().nth(1))
-                        .and_then(|c| c.parse::<u16>().ok());
-                    if matches!(status_code, Some(200..=299)) {
-                        return (
-                            "ok",
-                            format!("code-search-api healthy at {url}/api/health"),
-                            "OK",
-                        );
-                    }
-                    if let Some(code) = status_code {
-                        return (
-                            "warn",
-                            format!("code-search-api at {url}/api/health returned HTTP {code}"),
-                            "WARN",
-                        );
-                    }
-                }
-            }
-        }
+fn code_graph_db(target: &Path) -> PathBuf {
+    match std::env::var_os(CODE_GRAPH_DB_ENV).filter(|raw| !raw.is_empty()) {
+        Some(raw) => target.join(expand_user(Path::new(&raw))),
+        None => target.join(CODE_GRAPH_DB_REL),
     }
-    (
-        "warn",
-        format!("code-search-api installed; server not listening at {url}"),
-        "WARN",
-    )
+}
+
+/// Check the index at `db` from inside `target`, wherever the caller is.
+fn engine_doctor(binary: &Path, target: &Path, db: &Path) -> JsonValue {
+    let mut command = Command::new(binary);
+    command
+        .args(["doctor", "--json", "--db"])
+        .arg(db)
+        .current_dir(target);
+    json_probe(command)
+}
+
+/// The command that builds the index the doctor checked, runnable from any directory.
+fn sync_hint(binary: Option<&Path>, target: &Path, db: &Path) -> String {
+    let mut argv = match binary {
+        Some(path) => vec![path.display().to_string()],
+        None => vec!["brigade".to_string(), "code".to_string()],
+    };
+    argv.extend([
+        "sync".to_string(),
+        target.display().to_string(),
+        "--db".to_string(),
+        db.display().to_string(),
+    ]);
+    hint::shell_command(&argv)
+}
+
+fn station_command(verb: &[&str], target: &Path) -> String {
+    let mut argv = vec!["brigade".to_string(), "search".to_string()];
+    argv.extend(verb.iter().map(|part| (*part).to_string()));
+    argv.extend(["--target".to_string(), target.display().to_string()]);
+    hint::shell_command(&argv)
 }
 
 fn status_payload(target_raw: &Path) -> JsonValue {
     let target = resolve_target_dir(target_raw);
-    let code_graph_bin = resolve_engine_bin(CODE_GRAPH_BIN_NAME, CODE_GRAPH_BIN_ENV, &[]).ok();
+    // The doctor runs in another directory, so a relative override must be anchored first.
+    let code_graph_bin = resolve_engine_bin(CODE_GRAPH_BIN_NAME, CODE_GRAPH_BIN_ENV, &[])
+        .ok()
+        .map(|bin| std::path::absolute(&bin).unwrap_or(bin));
     let api_bin = which_bin("code-search-api");
     let mcp_bin = which_bin("code-search-mcp");
 
-    let db = target.join(CODE_GRAPH_DB_REL);
+    let db = code_graph_db(&target);
     let db_present = db.is_file();
 
     let mut code_graph_row = Map::new();
@@ -558,17 +424,21 @@ fn status_payload(target_raw: &Path) -> JsonValue {
         let mut parts: Vec<String> = Vec::new();
 
         if let Some(ref bin) = code_graph_bin {
-            let doctor_res = run_json_probe(bin, &["doctor", "--json"]);
+            let doctor_res = engine_doctor(bin, &target, &db);
             let (gh, gs) = if !db_present {
                 (
                     "unwired".to_string(),
                     format!(
-                        "{} installed; run `{} sync` to build {}",
+                        "{} installed; {}",
                         bin.file_name()
                             .and_then(|n| n.to_str())
                             .unwrap_or(CODE_GRAPH_BIN_NAME),
-                        bin.display(),
-                        db.display()
+                        if target.is_dir() {
+                            let hint = sync_hint(Some(bin), &target, &db);
+                            format!("run `{hint}` to build {}", db.display())
+                        } else {
+                            format!("target is not a directory: {}", target.display())
+                        }
                     ),
                 )
             } else {
@@ -598,12 +468,12 @@ fn status_payload(target_raw: &Path) -> JsonValue {
         }
 
         if api_bin.is_some() {
-            let (ah, asummary, doc_status) = probe_code_search_api();
-            api_row.insert("health".into(), json!(ah));
-            api_row.insert("summary".into(), json!(asummary));
-            api_row.insert("doctor_status".into(), json!(doc_status));
-            levels.push(ah.to_string());
-            parts.push(format!("code-search-api={ah}"));
+            let api = api_probe::probe();
+            api_row.insert("health".into(), json!(api.health));
+            api_row.insert("summary".into(), json!(api.summary));
+            api_row.insert("doctor_status".into(), json!(api.status));
+            levels.push(api.health.to_string());
+            parts.push(format!("code-search-api={}", api.health));
         }
 
         if mcp_bin.is_some() {
@@ -628,15 +498,12 @@ fn status_payload(target_raw: &Path) -> JsonValue {
             overall.as_str(),
             "fail" | "unwired" | "incomplete" | "timeout"
         ) {
-            let sync_cmd = code_graph_bin
-                .as_ref()
-                .map(|p| format!("{} sync", p.display()))
-                .unwrap_or_else(|| "brigade code sync".to_string());
-            next_commands = vec![
-                "brigade search sync plan".to_string(),
-                sync_cmd,
-                "brigade search doctor".to_string(),
-            ];
+            next_commands = vec![station_command(&["sync", "plan"], &target)];
+            // The engine would create a missing target, so a mistyped path gets no sync command.
+            if target.is_dir() {
+                next_commands.push(sync_hint(code_graph_bin.as_deref(), &target, &db));
+            }
+            next_commands.push(station_command(&["doctor"], &target));
         } else if code_graph_bin.is_none() {
             next_commands = vec![
                 "brigade setup".to_string(),
@@ -652,6 +519,10 @@ fn status_payload(target_raw: &Path) -> JsonValue {
     }
 
     let mut tools = Map::new();
+    tools.insert(
+        LEGACY_CODE_GRAPH_TOOL.into(),
+        JsonValue::Object(code_graph_row.clone()),
+    );
     tools.insert(
         CODE_GRAPH_BIN_NAME.into(),
         JsonValue::Object(code_graph_row),
@@ -669,6 +540,7 @@ fn status_payload(target_raw: &Path) -> JsonValue {
         "next_commands": next_commands,
         "docs": {
             "code_graph": CODE_GRAPH_DOC,
+            LEGACY_CODE_GRAPH_TOOL: LEGACY_CODE_GRAPH_DOC,
             "code_search": CODE_SEARCH_DOC,
         },
         "boundaries": BOUNDARIES,
@@ -679,7 +551,7 @@ fn status_payload(target_raw: &Path) -> JsonValue {
             "brigade code context / receipt code_graph_delta",
             "optional code-search-api serve + code-search-api/mcp bridge",
         ],
-        "created_at": utc_now_iso_z(),
+        "created_at": now_iso(),
     })
 }
 
@@ -718,7 +590,10 @@ fn run_status(target: &Path, json_output: bool) -> CommandOutcome {
         ),
     ];
     if let Some(tools) = payload.get("tools").and_then(JsonValue::as_object) {
-        for (name, row) in tools {
+        for (name, row) in tools
+            .iter()
+            .filter(|(name, _)| *name != LEGACY_CODE_GRAPH_TOOL)
+        {
             if let Some(obj) = row.as_object() {
                 let marker = if obj
                     .get("installed")
@@ -777,7 +652,10 @@ fn run_doctor(target: &Path, json_output: bool) -> CommandOutcome {
             format!("health: {health_str}"),
         ];
         if let Some(tools) = payload.get("tools").and_then(JsonValue::as_object) {
-            for (name, row) in tools {
+            for (name, row) in tools
+                .iter()
+                .filter(|(name, _)| *name != LEGACY_CODE_GRAPH_TOOL)
+            {
                 if let Some(obj) = row.as_object() {
                     if obj
                         .get("installed")
@@ -817,9 +695,10 @@ fn run_sync_plan(target_raw: &Path, write: bool, json_output: bool) -> CommandOu
         "station": "search",
         "kind": "sync",
         "title": "search sync plan",
-        "created_at": utc_now_iso_z(),
+        "created_at": now_iso(),
         "installed": {
             CODE_GRAPH_BIN_NAME: code_graph_bin.is_some(),
+            LEGACY_CODE_GRAPH_TOOL: code_graph_bin.is_some(),
             "code-search-api": which_bin("code-search-api").is_some(),
             "code-search-mcp": which_bin("code-search-mcp").is_some(),
         },
@@ -844,6 +723,7 @@ fn run_sync_plan(target_raw: &Path, write: bool, json_output: bool) -> CommandOu
         ],
         "docs": {
             "code_graph": CODE_GRAPH_DOC,
+            LEGACY_CODE_GRAPH_TOOL: LEGACY_CODE_GRAPH_DOC,
             "code_search": CODE_SEARCH_DOC,
         },
         "pipeline": [

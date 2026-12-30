@@ -9,6 +9,7 @@ fail-open when optional search tools are absent.
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 from typing import Any
 
@@ -42,9 +43,37 @@ BOUNDARIES = [
 ]
 
 
+def _engine_doctor(binary: str, target: Path, db: Path) -> dict[str, Any]:
+    """Check the index at ``db`` from inside ``target``, wherever the caller is."""
+    command = [binary, "doctor", "--json", "--db", str(db)]
+    result = proc.run(command, timeout=30.0, cwd=target)
+    data = result.json()
+    parsed = data if isinstance(data, dict) else None
+    # Same fields as station_health.run_json, which takes no working directory.
+    return {
+        "command": command,
+        "exit_code": result.code,
+        "stdout_json": parsed,
+        "stdout_unparsed": None if parsed is not None else (result.stdout or "")[:500],
+        "stderr": (result.stderr or "")[:500],
+    }
+
+
+def _resolve_engine() -> str | None:
+    """Anchor a relative override, because the doctor runs in another directory."""
+    binary = component_bins.resolve("brigade-code-graph")
+    return os.path.abspath(binary) if binary and not Path(binary).root else binary
+
+
+def _sync_hint(binary: str | None, target: Path, db: Path) -> str:
+    """The command that builds the index the doctor checked, runnable from any directory."""
+    argv = [*([binary] if binary else ["brigade", "code"]), "sync", str(target), "--db", str(db)]
+    return health.shell_command(argv)
+
+
 def status_payload(target: Path) -> dict[str, Any]:
     target = target.expanduser().resolve()
-    graphtrail_bin = component_bins.resolve("brigade-code-graph")
+    graphtrail_bin = _resolve_engine()
     api_bin = proc.which("code-search-api")
     mcp_bin = proc.which("code-search-mcp")
     try:
@@ -53,6 +82,7 @@ def status_payload(target: Path) -> dict[str, Any]:
     except ValueError as exc:
         db, db_error = engine_paths.code_graph_db_paths(target)[0], str(exc)
     db_present = db_error is None and db.is_file()
+    sync_hint = _sync_hint(graphtrail_bin, target, db)
 
     code_graph_row: dict[str, Any] = {
         "installed": graphtrail_bin is not None,
@@ -111,12 +141,11 @@ def status_payload(target: Path) -> dict[str, Any]:
     if graphtrail_bin:
         if not db_present:
             graph_health = "unwired"
-            graph_summary = (
-                db_error or f"{Path(graphtrail_bin).name} installed; run `{graphtrail_bin} sync` to build {db}"
-            )
-            graph_doctor = health.run_json([graphtrail_bin, "doctor", "--json"], timeout=30.0)
+            advice = f"run `{sync_hint}` to build {db}" if target.is_dir() else f"target is not a directory: {target}"
+            graph_summary = db_error or f"{Path(graphtrail_bin).name} installed; {advice}"
+            graph_doctor = _engine_doctor(graphtrail_bin, target, db)
         else:
-            graph_doctor = health.run_json([graphtrail_bin, "doctor", "--json"], timeout=30.0)
+            graph_doctor = _engine_doctor(graphtrail_bin, target, db)
             code_graph_row["doctor"] = graph_doctor
             exit_code = int(graph_doctor.get("exit_code") or 0)
             if exit_code == 124:
@@ -181,9 +210,10 @@ def status_payload(target: Path) -> dict[str, Any]:
     ]
     if overall in ("fail", "unwired", "incomplete", "timeout"):
         payload["next_commands"] = [
-            "brigade search sync plan",
-            f"{graphtrail_bin or 'brigade code'} sync",
-            "brigade search doctor",
+            health.shell_command(["brigade", "search", "sync", "plan", "--target", str(target)]),
+            # The engine would create a missing target, so a mistyped path gets no sync command.
+            *([sync_hint] if target.is_dir() else []),
+            health.shell_command(["brigade", "search", "doctor", "--target", str(target)]),
         ]
     elif not graphtrail_bin:
         payload["next_commands"] = ["brigade setup", "brigade search sync plan"]

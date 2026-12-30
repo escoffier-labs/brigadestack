@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import shlex
 
 from brigade import tokens_cmd
 
@@ -81,3 +82,12 @@ def test_wire_plan_write_creates_files(tmp_path):
     assert rc == 0
     plans = list((tmp_path / ".brigade" / "tokens" / "plans").glob("*/plan.json"))
     assert len(plans) == 1
+
+
+def test_tokens_plan_text_quotes_command_arrays(monkeypatch, tmp_path):
+    argv = [str(tmp_path / "token glace"), "install", str(tmp_path / "my repo")]
+    monkeypatch.setattr(tokens_cmd.health, "shell_command", shlex.join)
+
+    text = tokens_cmd.health.render_plan_md("tokens wire plan", {"station": "tokens", "commands": [argv]})
+
+    assert shlex.split(text.split("```sh\n")[1].splitlines()[0]) == argv

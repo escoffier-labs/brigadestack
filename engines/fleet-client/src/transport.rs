@@ -37,7 +37,8 @@ pub struct HubRequest<'a> {
     pub method: Method,
     /// The absolute URL, already joined and encoded.
     pub url: String,
-    pub token: &'a Secret,
+    /// The bearer token. `None` sends no `Authorization` header.
+    pub token: Option<&'a Secret>,
     /// A JSON body. Sets `Content-Type: application/json`.
     pub body: Option<Vec<u8>>,
     pub headers: Vec<(&'static str, String)>,
@@ -50,7 +51,19 @@ impl<'a> HubRequest<'a> {
         Self {
             method,
             url,
-            token,
+            token: Some(token),
+            body: None,
+            headers: Vec::new(),
+            timeout,
+            limit: DEFAULT_MAX_RESPONSE_BYTES,
+        }
+    }
+    /// A request to a service that does not take the hub's bearer token.
+    pub fn without_token(method: Method, url: String, timeout: Duration) -> Self {
+        Self {
+            method,
+            url,
+            token: None,
             body: None,
             headers: Vec::new(),
             timeout,
@@ -212,16 +225,26 @@ impl Transport {
         // of defence for a bearer token: refuse a cleartext remote origin
         // before the Authorization header is built.
         require_encrypted_or_loopback_url(&url)?;
-        let mut authorization =
-            HeaderValue::from_str(&format!("Bearer {}", request.token.expose())).map_err(|_| {
-                FleetError::Config("fleet token contains characters a header cannot carry".into())
-            })?;
-        authorization.set_sensitive(true);
+        let authorization = request
+            .token
+            .map(|token| {
+                let mut value = HeaderValue::from_str(&format!("Bearer {}", token.expose()))
+                    .map_err(|_| {
+                        FleetError::Config(
+                            "fleet token contains characters a header cannot carry".into(),
+                        )
+                    })?;
+                value.set_sensitive(true);
+                Ok(value)
+            })
+            .transpose()?;
         for hop in 0..=MAX_REDIRECTS {
             let mut builder = Request::builder()
                 .method(request.method.clone())
-                .uri(url.as_str())
-                .header(AUTHORIZATION, authorization.clone());
+                .uri(url.as_str());
+            if let Some(authorization) = &authorization {
+                builder = builder.header(AUTHORIZATION, authorization.clone());
+            }
             if request.body.is_some() {
                 builder = builder.header(CONTENT_TYPE, "application/json");
             }
@@ -333,6 +356,64 @@ mod tests {
                 "{url}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn authorization_is_sent_only_with_a_token() {
+        let token = Secret::new("test-token");
+        let empty = Secret::default();
+        for (bearer, expected) in [
+            (Some(&token), Some("authorization: bearer test-token")),
+            (Some(&empty), Some("authorization: bearer")),
+            (None, None),
+        ] {
+            let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+            let url = format!("http://{}/status", listener.local_addr().unwrap());
+            let server = std::thread::spawn(move || {
+                use std::io::{Read, Write};
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut seen = Vec::new();
+                let mut chunk = [0u8; 1024];
+                while !seen.ends_with(b"\r\n\r\n") {
+                    let read = stream.read(&mut chunk).unwrap();
+                    assert!(read > 0, "client closed before finishing its request");
+                    seen.extend_from_slice(&chunk[..read]);
+                }
+                stream
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                    .unwrap();
+                String::from_utf8(seen).unwrap().to_ascii_lowercase()
+            });
+            let timeout = Duration::from_secs(5);
+            let request = match bearer {
+                Some(token) => HubRequest::new(Method::GET, url, token, timeout),
+                None => HubRequest::without_token(Method::GET, url, timeout),
+            }
+            .header("x-api-key", "test-key".into());
+            assert!(Transport::new().send(request).await.unwrap().is_success());
+            let seen = server.join().unwrap();
+            let sent: Vec<_> = seen
+                .lines()
+                .map(str::trim_end)
+                .filter(|line| line.starts_with("authorization:"))
+                .collect();
+            assert_eq!(sent, Vec::from_iter(expected));
+            assert!(seen.contains("x-api-key: test-key\r\n"), "{seen}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_request_without_a_token_still_refuses_remote_cleartext() {
+        let request = HubRequest::without_token(
+            Method::GET,
+            "http://hub.example/status".into(),
+            Duration::from_secs(1),
+        )
+        .header("x-api-key", "test-key".into());
+        assert_eq!(
+            Transport::new().send(request).await,
+            Err(FleetError::InsecureHub)
+        );
     }
 
     #[test]
