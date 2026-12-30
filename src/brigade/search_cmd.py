@@ -10,8 +10,6 @@ fail-open when optional search tools are absent.
 from __future__ import annotations
 
 import os
-import re
-import shlex
 from pathlib import Path
 from typing import Any
 
@@ -67,27 +65,10 @@ def _resolve_engine() -> str | None:
     return os.path.abspath(binary) if binary and not Path(binary).root else binary
 
 
-def _powershell_command(argv: list[str]) -> str:
-    # PowerShell also ends a single-quoted string at a curly quote.
-    parts = [
-        part
-        if re.fullmatch(r"[A-Za-z0-9_+=:./\\~-]+", part)
-        else "'" + re.sub("(['\u2018-\u201b])", r"\1\1", part) + "'"
-        for part in argv
-    ]
-    command = " ".join(parts)
-    # PowerShell prints a quoted string instead of running it, unless `&` calls it.
-    return f"& {command}" if command.startswith("'") else command
-
-
-def _shell_command(argv: list[str]) -> str:
-    return _powershell_command(argv) if os.name == "nt" else shlex.join(argv)
-
-
 def _sync_hint(binary: str | None, target: Path, db: Path) -> str:
     """The command that builds the index the doctor checked, runnable from any directory."""
     argv = [*([binary] if binary else ["brigade", "code"]), "sync", str(target), "--db", str(db)]
-    return _shell_command(argv)
+    return health.shell_command(argv)
 
 
 def status_payload(target: Path) -> dict[str, Any]:
@@ -229,10 +210,10 @@ def status_payload(target: Path) -> dict[str, Any]:
     ]
     if overall in ("fail", "unwired", "incomplete", "timeout"):
         payload["next_commands"] = [
-            _shell_command(["brigade", "search", "sync", "plan", "--target", str(target)]),
+            health.shell_command(["brigade", "search", "sync", "plan", "--target", str(target)]),
             # The engine would create a missing target, so a mistyped path gets no sync command.
             *([sync_hint] if target.is_dir() else []),
-            _shell_command(["brigade", "search", "doctor", "--target", str(target)]),
+            health.shell_command(["brigade", "search", "doctor", "--target", str(target)]),
         ]
     elif not graphtrail_bin:
         payload["next_commands"] = ["brigade setup", "brigade search sync plan"]

@@ -239,12 +239,12 @@ pub(crate) fn render_plan_md(title: &str, payload: &JsonValue) -> String {
         for command in commands {
             lines.push("```sh".into());
             if let Some(arr) = command.as_array() {
-                let joined = arr
+                let argv: Vec<String> = arr
                     .iter()
                     .filter_map(JsonValue::as_str)
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                lines.push(joined);
+                    .map(str::to_string)
+                    .collect();
+                lines.push(hint::shell_command(&argv));
             } else if let Some(s) = command.as_str() {
                 lines.push(s.to_string());
             }

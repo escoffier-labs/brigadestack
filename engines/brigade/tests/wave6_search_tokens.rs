@@ -257,6 +257,60 @@ fn search_offers_no_sync_for_a_missing_target() {
     assert!(!shown["next_commands"].to_string().contains("--db"));
 }
 
+/// The plan's sync command must hand a target with spaces to the engine as one argument.
+#[test]
+fn search_sync_plan_text_keeps_a_spaced_target_whole() {
+    let fixture = Fixture::new();
+    let target = fixture.repo().join("caller's $HOME dir/my repo");
+    std::fs::create_dir_all(&target).unwrap();
+    let stub = fixture.stub(CANONICAL, "printf '%s\\n' \"$#\" \"$@\"");
+    let engine = target.join("eng ine");
+    std::fs::rename(stub, &engine).unwrap();
+    let plan = |extra: &[&str]| {
+        let mut args = vec![
+            "search",
+            "sync",
+            "plan",
+            "--target",
+            target.to_str().unwrap(),
+        ];
+        args.extend(extra);
+        let output = fixture
+            .command(&args)
+            .env("BRIGADE_CODE_GRAPH_BIN", &engine)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(0));
+        output
+    };
+
+    let written = payload(&plan(&["--write", "--json"]));
+    assert_eq!(
+        written["commands"][0],
+        json!([engine.to_str().unwrap(), "sync", target.to_str().unwrap()])
+    );
+    let saved = std::fs::read_to_string(written["plan_path"].as_str().unwrap()).unwrap();
+    let printed = String::from_utf8(plan(&[]).stdout).unwrap();
+    for text in [saved, printed] {
+        let command = text
+            .split("```sh\n")
+            .nth(1)
+            .unwrap()
+            .lines()
+            .next()
+            .unwrap();
+        let ran = Command::new("/bin/sh")
+            .args(["-c", command])
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8(ran.stdout).unwrap(),
+            format!("2\nsync\n{}\n", target.display()),
+            "{command}"
+        );
+    }
+}
+
 /// Running the printed hint from the caller's directory must repair the target.
 #[test]
 fn search_sync_hint_repairs_the_target_from_another_directory() {

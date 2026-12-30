@@ -234,7 +234,7 @@ def test_search_sync_hint_repairs_the_target_from_another_directory(monkeypatch,
     ],
 )
 def test_search_sync_hint_quotes_for_powershell(argv, expected):
-    assert search_cmd._powershell_command(argv) == expected
+    assert search_cmd.health._powershell_command(argv) == expected
 
 
 def test_search_offers_no_sync_for_a_missing_target(monkeypatch, tmp_path):
@@ -249,3 +249,26 @@ def test_search_offers_no_sync_for_a_missing_target(monkeypatch, tmp_path):
     assert payload["health"] == "unwired"
     assert payload["summary"] == f"engine installed; target is not a directory: {missing}"
     assert not [command for command in payload["next_commands"] if "--db" in command]
+
+
+@pytest.mark.parametrize("windows", [False, True])
+def test_search_sync_plan_text_keeps_a_spaced_target_whole(monkeypatch, tmp_path, capsys, windows):
+    target = tmp_path.resolve() / "my repo"
+    target.mkdir()
+    engine = str(tmp_path / "eng ine")
+    monkeypatch.setattr(search_cmd.component_bins, "resolve", lambda name, **kw: engine)
+    argv = [engine, "sync", str(target)]
+    quote = search_cmd.health._powershell_command if windows else shlex.join
+    monkeypatch.setattr(search_cmd.health, "shell_command", quote)
+
+    assert search_cmd.sync_plan(target=target, write=True, json_output=True) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["commands"][0] == argv
+    assert search_cmd.sync_plan(target=target) == 0
+
+    for text in (capsys.readouterr().out, Path(payload["plan_path"]).read_text()):
+        command = text.split("```sh\n")[1].splitlines()[0]
+        if windows:
+            assert command == f"& '{engine}' sync '{target}'"
+        else:
+            assert shlex.split(command) == argv

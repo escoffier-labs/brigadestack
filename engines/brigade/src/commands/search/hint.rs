@@ -67,6 +67,18 @@ mod tests {
     }
 
     #[test]
+    fn plans_for_every_station_quote_command_arrays() {
+        let command = argv(&["/a b/tool", "install", "/work/my repo"]);
+        for station in ["search", "tokens"] {
+            let payload = serde_json::json!({"station": station, "commands": [command]});
+            let text = super::super::render_plan_md("plan", &payload);
+            let expected = format!("```sh\n{}\n```", shell_command(&command));
+            assert!(text.contains(&expected), "{text}");
+            assert!(text.contains("'/work/my repo'"), "{text}");
+        }
+    }
+
+    #[test]
     fn powershell_commands_call_a_quoted_executable() {
         assert_eq!(
             powershell_command(&argv(&[r"C:\bin\engine.exe", "sync", r"C:\RUNNER~1\repo"])),

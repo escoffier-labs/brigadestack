@@ -9,6 +9,9 @@ binaries; these helpers only format and shell out.
 from __future__ import annotations
 
 import json
+import os
+import re
+import shlex
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
 
@@ -80,6 +83,24 @@ def base_payload(
     return payload
 
 
+def _powershell_command(argv: Sequence[str]) -> str:
+    # PowerShell also ends a single-quoted string at a curly quote.
+    parts = [
+        part
+        if re.fullmatch(r"[A-Za-z0-9_+=:./\\~-]+", part)
+        else "'" + re.sub("(['\u2018-\u201b])", r"\1\1", part) + "'"
+        for part in argv
+    ]
+    command = " ".join(parts)
+    # PowerShell prints a quoted string instead of running it, unless `&` calls it.
+    return f"& {command}" if command.startswith("'") else command
+
+
+def shell_command(argv: Sequence[str]) -> str:
+    """Render ``argv`` for PowerShell on Windows and a POSIX shell elsewhere."""
+    return _powershell_command(argv) if os.name == "nt" else shlex.join(argv)
+
+
 def render_plan_md(title: str, payload: Mapping[str, Any]) -> str:
     lines = [f"# {title}", "", f"- target: {payload.get('target')}"]
     if payload.get("station"):
@@ -96,7 +117,7 @@ def render_plan_md(title: str, payload: Mapping[str, Any]) -> str:
     for command in payload.get("commands") or []:
         lines.append("```sh")
         if isinstance(command, (list, tuple)):
-            lines.append(" ".join(str(part) for part in command))
+            lines.append(shell_command([str(part) for part in command]))
         else:
             lines.append(str(command))
         lines.append("```")
