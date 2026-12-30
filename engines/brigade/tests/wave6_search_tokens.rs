@@ -234,6 +234,29 @@ fn search_checks_the_target_from_another_directory() {
     }
 }
 
+#[test]
+fn search_offers_no_sync_for_a_missing_target() {
+    let fixture = Fixture::new();
+    fixture.stub(CANONICAL, "exit 0");
+    let missing = fixture.repo().join("mistyped");
+    let shown = payload(&fixture.run(&[
+        "search",
+        "status",
+        "--json",
+        "--target",
+        missing.to_str().unwrap(),
+    ]));
+    assert_eq!(shown["health"], "unwired");
+    assert_eq!(
+        shown["summary"],
+        format!(
+            "{CANONICAL} installed; target is not a directory: {}",
+            missing.display()
+        )
+    );
+    assert!(!shown["next_commands"].to_string().contains("--db"));
+}
+
 /// Running the printed hint from the caller's directory must repair the target.
 #[test]
 fn search_sync_hint_repairs_the_target_from_another_directory() {
@@ -284,6 +307,9 @@ fn search_sync_hint_repairs_the_target_from_another_directory() {
             let expected = if state.is_some() { "fail" } else { "unwired" };
             assert_eq!(shown["health"], expected, "{override_kind}");
             let hint = shown["next_commands"][1].as_str().unwrap();
+            let recheck = shown["next_commands"][2].as_str().unwrap();
+            assert!(recheck.starts_with("brigade search doctor --target "));
+            assert!(recheck.ends_with("/my repo'"), "{recheck}");
             if state.is_none() {
                 let summary = shown["summary"].as_str().unwrap();
                 assert!(summary.contains(&format!("run `{hint}`")), "{summary}");

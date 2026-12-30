@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 import subprocess
 from pathlib import Path
 
@@ -215,6 +216,7 @@ def test_search_sync_hint_repairs_the_target_from_another_directory(monkeypatch,
     payload = search_cmd.status_payload(Path("my repo"))
     assert payload["health"] == ("fail" if state else "unwired")
     hint = payload["next_commands"][1]
+    assert shlex.split(payload["next_commands"][2]) == ["brigade", "search", "doctor", "--target", str(repo)]
     if state is None:
         assert f"run `{hint}`" in payload["summary"]
     subprocess.run(["/bin/sh", "-c", hint], check=True)
@@ -233,3 +235,17 @@ def test_search_sync_hint_repairs_the_target_from_another_directory(monkeypatch,
 )
 def test_search_sync_hint_quotes_for_powershell(argv, expected):
     assert search_cmd._powershell_command(argv) == expected
+
+
+def test_search_offers_no_sync_for_a_missing_target(monkeypatch, tmp_path):
+    monkeypatch.delenv("BRIGADE_CODE_GRAPH_DB", raising=False)
+    monkeypatch.setattr(search_cmd.proc, "which", lambda cmd: None)
+    monkeypatch.setattr(search_cmd.component_bins, "resolve", lambda name, **kw: str(tmp_path / "engine"))
+    monkeypatch.setattr(search_cmd.proc, "run", lambda args, **kw: search_cmd.proc.Result(127, "", ""))
+    missing = tmp_path.resolve() / "mistyped"
+
+    payload = search_cmd.status_payload(missing)
+
+    assert payload["health"] == "unwired"
+    assert payload["summary"] == f"engine installed; target is not a directory: {missing}"
+    assert not [command for command in payload["next_commands"] if "--db" in command]

@@ -80,10 +80,14 @@ def _powershell_command(argv: list[str]) -> str:
     return f"& {command}" if command.startswith("'") else command
 
 
+def _shell_command(argv: list[str]) -> str:
+    return _powershell_command(argv) if os.name == "nt" else shlex.join(argv)
+
+
 def _sync_hint(binary: str | None, target: Path, db: Path) -> str:
     """The command that builds the index the doctor checked, runnable from any directory."""
     argv = [*([binary] if binary else ["brigade", "code"]), "sync", str(target), "--db", str(db)]
-    return _powershell_command(argv) if os.name == "nt" else shlex.join(argv)
+    return _shell_command(argv)
 
 
 def status_payload(target: Path) -> dict[str, Any]:
@@ -156,7 +160,8 @@ def status_payload(target: Path) -> dict[str, Any]:
     if graphtrail_bin:
         if not db_present:
             graph_health = "unwired"
-            graph_summary = db_error or f"{Path(graphtrail_bin).name} installed; run `{sync_hint}` to build {db}"
+            advice = f"run `{sync_hint}` to build {db}" if target.is_dir() else f"target is not a directory: {target}"
+            graph_summary = db_error or f"{Path(graphtrail_bin).name} installed; {advice}"
             graph_doctor = _engine_doctor(graphtrail_bin, target, db)
         else:
             graph_doctor = _engine_doctor(graphtrail_bin, target, db)
@@ -224,9 +229,10 @@ def status_payload(target: Path) -> dict[str, Any]:
     ]
     if overall in ("fail", "unwired", "incomplete", "timeout"):
         payload["next_commands"] = [
-            "brigade search sync plan",
-            sync_hint,
-            "brigade search doctor",
+            _shell_command(["brigade", "search", "sync", "plan", "--target", str(target)]),
+            # The engine would create a missing target, so a mistyped path gets no sync command.
+            *([sync_hint] if target.is_dir() else []),
+            _shell_command(["brigade", "search", "doctor", "--target", str(target)]),
         ]
     elif not graphtrail_bin:
         payload["next_commands"] = ["brigade setup", "brigade search sync plan"]

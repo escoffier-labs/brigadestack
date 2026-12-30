@@ -357,6 +357,13 @@ fn sync_hint(binary: Option<&Path>, target: &Path, db: &Path) -> String {
     hint::shell_command(&argv)
 }
 
+fn station_command(verb: &[&str], target: &Path) -> String {
+    let mut argv = vec!["brigade".to_string(), "search".to_string()];
+    argv.extend(verb.iter().map(|part| (*part).to_string()));
+    argv.extend(["--target".to_string(), target.display().to_string()]);
+    hint::shell_command(&argv)
+}
+
 fn status_payload(target_raw: &Path) -> JsonValue {
     let target = resolve_target_dir(target_raw);
     // The doctor runs in another directory, so a relative override must be anchored first.
@@ -422,12 +429,16 @@ fn status_payload(target_raw: &Path) -> JsonValue {
                 (
                     "unwired".to_string(),
                     format!(
-                        "{} installed; run `{}` to build {}",
+                        "{} installed; {}",
                         bin.file_name()
                             .and_then(|n| n.to_str())
                             .unwrap_or(CODE_GRAPH_BIN_NAME),
-                        sync_hint(Some(bin), &target, &db),
-                        db.display()
+                        if target.is_dir() {
+                            let hint = sync_hint(Some(bin), &target, &db);
+                            format!("run `{hint}` to build {}", db.display())
+                        } else {
+                            format!("target is not a directory: {}", target.display())
+                        }
                     ),
                 )
             } else {
@@ -487,11 +498,12 @@ fn status_payload(target_raw: &Path) -> JsonValue {
             overall.as_str(),
             "fail" | "unwired" | "incomplete" | "timeout"
         ) {
-            next_commands = vec![
-                "brigade search sync plan".to_string(),
-                sync_hint(code_graph_bin.as_deref(), &target, &db),
-                "brigade search doctor".to_string(),
-            ];
+            next_commands = vec![station_command(&["sync", "plan"], &target)];
+            // The engine would create a missing target, so a mistyped path gets no sync command.
+            if target.is_dir() {
+                next_commands.push(sync_hint(code_graph_bin.as_deref(), &target, &db));
+            }
+            next_commands.push(station_command(&["doctor"], &target));
         } else if code_graph_bin.is_none() {
             next_commands = vec![
                 "brigade setup".to_string(),
