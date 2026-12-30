@@ -74,13 +74,20 @@ fn value_length(name: &str, text: &str) -> usize {
     let line = text.find(['\r', '\n']).unwrap_or(text.len());
     let unescaped = text.trim_start_matches('\\');
     if unescaped.starts_with(['"', '\'']) {
-        // The closing quote carries as many backslashes as the opening one.
-        let quote = &text[..text.len() - unescaped.len() + 1];
-        return text
+        // The closing quote has the opening quote's backslashes. Each literal
+        // backslash before it adds `2 * (depth + 1)`; other runs are escaped quotes.
+        let depth = text.len() - unescaped.len();
+        let quote = &unescaped[..1];
+        return unescaped
             .match_indices(quote)
             .skip(1)
-            .find(|(index, _)| !text[..*index].ends_with('\\'))
-            .map_or(text.len(), |(index, _)| index + quote.len());
+            .map(|(index, _)| depth + index)
+            .find(|index| {
+                let before = &text[..*index];
+                let run = before.len() - before.trim_end_matches('\\').len();
+                run % (2 * (depth + 1)) == depth
+            })
+            .map_or(text.len(), |index| index + 1);
     }
     let name = name.to_ascii_lowercase();
     if name.ends_with("cookie") || name.ends_with("authorization") {
@@ -204,6 +211,39 @@ mod tests {
                 clean.contains(REDACTED) && clean.ends_with("rest"),
                 "{clean}"
             );
+        }
+    }
+
+    #[test]
+    fn a_quoted_value_ends_at_its_unescaped_quote() {
+        for (text, expected) in [
+            (
+                r#"{"api_key":"foo\\","next":"visible"}"#,
+                r#"{"api_key":[REDACTED],"next":"visible"}"#,
+            ),
+            (
+                r#"api_key="foo\\" status=ok"#,
+                "api_key=[REDACTED] status=ok",
+            ),
+            (
+                r#"api_key="a\" b" status=ok"#,
+                "api_key=[REDACTED] status=ok",
+            ),
+            (
+                r#"api_key="a\\\" b" status=ok"#,
+                "api_key=[REDACTED] status=ok",
+            ),
+            (r#"api_key="" status=ok"#, "api_key=[REDACTED] status=ok"),
+            (
+                r#"{\"api_key\":\"foo\\\\\",\"next\":1}"#,
+                r#"{\"api_key\":[REDACTED],\"next\":1}"#,
+            ),
+            (
+                r#"{\"api_key\":\"a\\\" b\",\"next\":1}"#,
+                r#"{\"api_key\":[REDACTED],\"next\":1}"#,
+            ),
+        ] {
+            assert_eq!(redact_with(text, &[]), expected, "{text}");
         }
     }
 
