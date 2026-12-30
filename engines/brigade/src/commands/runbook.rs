@@ -1,5 +1,8 @@
 //! `brigade runbook ...` — plan, pin, run, resume, and close out explicit local runbooks.
 
+mod closeout_import;
+mod verification_contract;
+
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::io::Read;
@@ -14,7 +17,9 @@ use serde_json::{Map, Value as JsonValue, json};
 use crate::CommandOutcome;
 use crate::commands::search::{resolve_target_dir, which_bin};
 use crate::commands::security_models::utc_now_iso_z;
+use crate::commands::work_verify_lifecycle::{canonical_json_digest, hmac_sha256_hex, load_key};
 use crate::commands::{json_pretty, not_ported_subcommand};
+use verification_contract::CommandSpec;
 
 const SHELL_INTERPRETERS: &[&str] = &["bash", "sh", "dash", "zsh", "ksh", "fish"];
 
@@ -431,19 +436,32 @@ fn resolve_step_argv0(argv0: &str, cwd: &Path) -> Option<PathBuf> {
     None
 }
 
-fn run_shell_with_timeout(
-    run_str: &str,
+fn run_command_with_timeout(
+    spec: &CommandSpec,
     cwd: &Path,
-    timeout_secs: Option<u64>,
+    timeout_secs: Option<f64>,
+    timeout_message: &str,
 ) -> (i32, bool, Vec<u8>, Vec<u8>) {
-    let mut cmd = if cfg!(windows) {
-        let mut c = Command::new("cmd");
-        c.args(["/C", run_str]);
-        c
-    } else {
-        let mut c = Command::new("sh");
-        c.args(["-c", run_str]);
-        c
+    let mut cmd = match spec {
+        CommandSpec::Shell(run_str) => {
+            if cfg!(windows) {
+                let mut c = Command::new("cmd");
+                c.args(["/C", run_str]);
+                c
+            } else {
+                let mut c = Command::new("sh");
+                c.args(["-c", run_str]);
+                c
+            }
+        }
+        CommandSpec::Argv(argv) => {
+            let Some((prog, args)) = argv.split_first() else {
+                return (127, false, Vec::new(), b"empty command argv\n".to_vec());
+            };
+            let mut c = Command::new(prog);
+            c.args(args);
+            c
+        }
     };
     cmd.current_dir(cwd)
         .stdout(Stdio::piped())
@@ -482,7 +500,9 @@ fn run_shell_with_timeout(
             }
         })
     });
-    let deadline = timeout_secs.map(|s| Instant::now() + Duration::from_secs(s));
+    let deadline = timeout_secs
+        .filter(|s| s.is_finite() && *s > 0.0)
+        .map(|s| Instant::now() + Duration::from_secs_f64(s));
     let mut timed_out = false;
     let status = loop {
         match child.try_wait() {
@@ -508,7 +528,8 @@ fn run_shell_with_timeout(
         if !stderr_bytes.is_empty() && !stderr_bytes.ends_with(b"\n") {
             stderr_bytes.push(b'\n');
         }
-        stderr_bytes.extend_from_slice(b"step timed out\n");
+        stderr_bytes.extend_from_slice(timeout_message.as_bytes());
+        stderr_bytes.push(b'\n');
         return (124, true, stdout_bytes, stderr_bytes);
     }
     if let Some(h) = stdout_handle {
@@ -521,6 +542,19 @@ fn run_shell_with_timeout(
     let stderr_bytes = stderr_buf.lock().map(|g| g.clone()).unwrap_or_default();
     let exit_code = status.and_then(|s| s.code()).unwrap_or(1);
     (exit_code, false, stdout_bytes, stderr_bytes)
+}
+
+fn run_shell_with_timeout(
+    run_str: &str,
+    cwd: &Path,
+    timeout_secs: Option<u64>,
+) -> (i32, bool, Vec<u8>, Vec<u8>) {
+    run_command_with_timeout(
+        &CommandSpec::Shell(run_str.to_string()),
+        cwd,
+        timeout_secs.map(|s| s as f64),
+        "step timed out",
+    )
 }
 
 fn build_plan_payload(target: &Path, runbook_path: &Path) -> Result<JsonValue, String> {
@@ -622,17 +656,23 @@ fn build_plan_payload(target: &Path, runbook_path: &Path) -> Result<JsonValue, S
         }));
     }
 
-    let has_verification_contract = payload
-        .get("verification_contract")
-        .is_some_and(|v| !v.is_null());
+    let consequential = payload
+        .get("consequential")
+        .and_then(JsonValue::as_bool)
+        .unwrap_or(false);
+    let contract_payload = verification_contract::extract_contract_payload(&payload);
+    let contract_view =
+        verification_contract::contract_plan_view(contract_payload, consequential, false);
+    let has_verification_contract = contract_payload.is_some();
     let mut plan = json!({
         "target": target.display().to_string(),
         "runbook_path": runbook_path.display().to_string(),
         "runbook_id": runbook_id,
         "description": description,
         "file_approved": payload.get("approved").and_then(JsonValue::as_bool).unwrap_or(false),
-        "consequential": payload.get("consequential").and_then(JsonValue::as_bool).unwrap_or(false),
+        "consequential": consequential,
         "has_verification_contract": has_verification_contract,
+        "verification_contract": contract_view,
         "policy_valid": policy_failures.is_empty(),
         "policy_failures": policy_failures,
         "step_count": steps_out.len(),
@@ -665,7 +705,22 @@ fn cmd_plan(args: &RunbookPlanArgs) -> CommandOutcome {
         .get("policy_valid")
         .and_then(JsonValue::as_bool)
         .unwrap_or(false);
-    let exit_code = if policy_valid { 0 } else { 1 };
+    let contract_blockers: Vec<String> = plan
+        .get("verification_contract")
+        .and_then(|vc| vc.get("blockers"))
+        .and_then(JsonValue::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(JsonValue::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    let exit_code = if policy_valid && contract_blockers.is_empty() {
+        0
+    } else {
+        1
+    };
     if args.json {
         return CommandOutcome {
             exit_code,
@@ -685,6 +740,28 @@ fn cmd_plan(args: &RunbookPlanArgs) -> CommandOutcome {
         ),
         format!("policy_valid: {policy_valid}"),
     ];
+    if let Some(vc) = plan
+        .get("verification_contract")
+        .and_then(JsonValue::as_object)
+    {
+        let present = vc
+            .get("present")
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(false);
+        let complete = vc
+            .get("complete")
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(false);
+        let consequential = vc
+            .get("consequential")
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(false);
+        if present || consequential {
+            lines.push(format!(
+                "verification_contract: present={present} complete={complete} consequential={consequential}"
+            ));
+        }
+    }
     if let Some(steps) = plan.get("steps").and_then(JsonValue::as_array) {
         for step in steps {
             let idx = step.get("index").and_then(JsonValue::as_u64).unwrap_or(0);
@@ -700,31 +777,14 @@ fn cmd_plan(args: &RunbookPlanArgs) -> CommandOutcome {
             }
         }
     }
+    for blocker in &contract_blockers {
+        lines.push(format!("blocker: {blocker}"));
+    }
     CommandOutcome {
         exit_code,
         stdout: Some(lines.join("\n")),
         stderr: None,
     }
-}
-
-fn sort_json_keys(value: &JsonValue) -> JsonValue {
-    match value {
-        JsonValue::Object(map) => {
-            let mut sorted = serde_json::Map::new();
-            let mut keys: Vec<&String> = map.keys().collect();
-            keys.sort();
-            for key in keys {
-                sorted.insert(key.clone(), sort_json_keys(&map[key]));
-            }
-            JsonValue::Object(sorted)
-        }
-        JsonValue::Array(items) => JsonValue::Array(items.iter().map(sort_json_keys).collect()),
-        other => other.clone(),
-    }
-}
-
-fn canonical_json(value: &JsonValue) -> String {
-    serde_json::to_string(&sort_json_keys(value)).unwrap_or_default()
 }
 
 fn file_sha256(path: &Path) -> Result<String, String> {
@@ -990,17 +1050,62 @@ fn execute_plan(
             "error: runbook failed policy validation; run `brigade runbook plan`",
         );
     }
-    let is_consequential = plan
-        .get("consequential")
-        .and_then(JsonValue::as_bool)
-        .unwrap_or(false);
-    let has_contract = plan
-        .get("has_verification_contract")
-        .and_then(JsonValue::as_bool)
-        .unwrap_or(false);
-    if is_consequential || has_contract {
-        return CommandOutcome::not_ported("runbook run (verification_contract)");
+    let contract_view = plan
+        .get("verification_contract")
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    let contract_blockers: Vec<String> = contract_view
+        .get("blockers")
+        .and_then(JsonValue::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(JsonValue::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    if !contract_blockers.is_empty() {
+        let runbook_id = plan
+            .get("runbook_id")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("runbook");
+        if json_output {
+            return CommandOutcome {
+                exit_code: 2,
+                stdout: Some(json_pretty(&json!({
+                    "target": target.display().to_string(),
+                    "status": "verification-contract-incomplete",
+                    "runbook_id": runbook_id,
+                    "verification_contract": contract_view,
+                    "blockers": contract_blockers,
+                }))),
+                stderr: None,
+            };
+        }
+        let mut msg = vec![
+            "error: consequential runbook is incomplete without verification_contract".to_string(),
+        ];
+        for blocker in &contract_blockers {
+            msg.push(format!("  blocker: {blocker}"));
+        }
+        return CommandOutcome::err(2, msg.join("\n"));
     }
+    let active_contract = if contract_view
+        .get("present")
+        .and_then(JsonValue::as_bool)
+        .unwrap_or(false)
+        && contract_view
+            .get("complete")
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(false)
+    {
+        contract_view
+            .get("contract")
+            .and_then(JsonValue::as_object)
+            .and_then(|m| verification_contract::contract_from_payload(m, false).ok())
+    } else {
+        None
+    };
     if !approved {
         return CommandOutcome::err(
             2,
@@ -1122,6 +1227,205 @@ fn execute_plan(
         }
     }
 
+    let mut contract_fields: Map<String, JsonValue> = Map::new();
+    if let Some(ref contract) = active_contract {
+        contract_fields.insert("verification_contract".into(), contract.to_json());
+        if overall_status == "completed" {
+            contract_fields.insert(
+                "model_completion".into(),
+                verification_contract::model_completion_payload(
+                    "completed",
+                    Some("all runbook steps completed"),
+                ),
+            );
+            let mut verification_passed = false;
+            match verification_contract::resolve_verifier_command(contract) {
+                Err(reason) => {
+                    contract_fields.insert(
+                        "verification".into(),
+                        verification_contract::verification_outcome_payload(
+                            "rejected",
+                            None,
+                            Some(&reason),
+                            None,
+                        ),
+                    );
+                    contract_fields.insert(
+                        "budget_use".into(),
+                        verification_contract::budget_use_payload(contract, 0.0, None),
+                    );
+                    overall_status = "failed";
+                }
+                Ok(verifier_cmd) => {
+                    let verifier_cwd = resolve_step_cwd(target, contract.verifier.cwd.as_deref());
+                    let verifier_timeout = contract
+                        .verifier
+                        .timeout_seconds
+                        .unwrap_or(contract.budget.max_latency_seconds);
+                    let verify_start = Instant::now();
+                    let (v_rc, v_timed_out, v_stdout, v_stderr) = run_command_with_timeout(
+                        &verifier_cmd,
+                        &verifier_cwd,
+                        Some(verifier_timeout),
+                        "verifier timed out",
+                    );
+                    let verify_elapsed = verify_start.elapsed().as_secs_f64();
+
+                    let v_stdout_name = "verification.stdout.log".to_string();
+                    let v_stderr_name = "verification.stderr.log".to_string();
+                    let v_stdout_path = run_dir.join(&v_stdout_name);
+                    let v_stderr_path = run_dir.join(&v_stderr_name);
+                    let _ = std::fs::write(&v_stdout_path, &v_stdout);
+                    let _ = std::fs::write(&v_stderr_path, &v_stderr);
+                    log_digests.insert(v_stdout_name, json!(sha256_hex(&v_stdout)));
+                    log_digests.insert(v_stderr_name, json!(sha256_hex(&v_stderr)));
+
+                    let within_budget = verify_elapsed <= contract.budget.max_latency_seconds;
+                    let (v_status, v_detail) = if v_timed_out {
+                        ("timed_out", Some("verifier timed out"))
+                    } else if v_rc == 0 && within_budget {
+                        verification_passed = true;
+                        ("passed", None)
+                    } else if v_rc == 0 {
+                        (
+                            "failed",
+                            Some("verifier exceeded budget max_latency_seconds"),
+                        )
+                    } else {
+                        ("failed", Some("verifier exited with non-zero status"))
+                    };
+
+                    let mut v_outcome = verification_contract::verification_outcome_payload(
+                        v_status,
+                        Some(v_rc),
+                        v_detail,
+                        Some(verifier_cmd.display_value()),
+                    );
+                    if let Some(vobj) = v_outcome.as_object_mut() {
+                        vobj.insert(
+                            "stdout_log_path".into(),
+                            json!(v_stdout_path.display().to_string()),
+                        );
+                        vobj.insert(
+                            "stderr_log_path".into(),
+                            json!(v_stderr_path.display().to_string()),
+                        );
+                    }
+                    contract_fields.insert("verification".into(), v_outcome);
+                    contract_fields.insert(
+                        "budget_use".into(),
+                        verification_contract::budget_use_payload(contract, verify_elapsed, None),
+                    );
+                    if !verification_passed {
+                        overall_status = "failed";
+                    }
+                }
+            }
+
+            if !verification_passed {
+                let policy = contract.rollback.policy.as_str();
+                match verification_contract::resolve_rollback_command(contract) {
+                    Ok(None) => {
+                        let detail = if policy == "manual" {
+                            "manual rollback required by verification_contract"
+                        } else {
+                            "rollback policy is none"
+                        };
+                        contract_fields.insert(
+                            "rollback".into(),
+                            verification_contract::rollback_outcome_payload(
+                                "skipped",
+                                policy,
+                                None,
+                                Some(detail),
+                                None,
+                            ),
+                        );
+                    }
+                    Err(reason) => {
+                        contract_fields.insert(
+                            "rollback".into(),
+                            verification_contract::rollback_outcome_payload(
+                                "rejected",
+                                policy,
+                                None,
+                                Some(&reason),
+                                None,
+                            ),
+                        );
+                    }
+                    Ok(Some(rb_cmd)) => {
+                        let rb_cwd = resolve_step_cwd(target, contract.rollback.cwd.as_deref());
+                        let (rb_rc, rb_timed_out, rb_stdout, rb_stderr) = run_command_with_timeout(
+                            &rb_cmd,
+                            &rb_cwd,
+                            contract.rollback.timeout_seconds,
+                            "rollback timed out",
+                        );
+                        let rb_stdout_name = "rollback.stdout.log".to_string();
+                        let rb_stderr_name = "rollback.stderr.log".to_string();
+                        let rb_stdout_path = run_dir.join(&rb_stdout_name);
+                        let rb_stderr_path = run_dir.join(&rb_stderr_name);
+                        let _ = std::fs::write(&rb_stdout_path, &rb_stdout);
+                        let _ = std::fs::write(&rb_stderr_path, &rb_stderr);
+                        log_digests.insert(rb_stdout_name, json!(sha256_hex(&rb_stdout)));
+                        log_digests.insert(rb_stderr_name, json!(sha256_hex(&rb_stderr)));
+
+                        let (rb_status, rb_detail) = if rb_timed_out {
+                            ("timed_out", Some("rollback command timed out"))
+                        } else if rb_rc == 0 {
+                            ("succeeded", None)
+                        } else {
+                            (
+                                "failed",
+                                Some("rollback command exited with non-zero status"),
+                            )
+                        };
+                        let mut rb_outcome = verification_contract::rollback_outcome_payload(
+                            rb_status,
+                            policy,
+                            Some(rb_rc),
+                            rb_detail,
+                            Some(rb_cmd.display_value()),
+                        );
+                        if let Some(robj) = rb_outcome.as_object_mut() {
+                            robj.insert(
+                                "stdout_log_path".into(),
+                                json!(rb_stdout_path.display().to_string()),
+                            );
+                            robj.insert(
+                                "stderr_log_path".into(),
+                                json!(rb_stderr_path.display().to_string()),
+                            );
+                        }
+                        contract_fields.insert("rollback".into(), rb_outcome);
+                    }
+                }
+            }
+        } else {
+            contract_fields.insert(
+                "model_completion".into(),
+                verification_contract::model_completion_payload(
+                    "failed",
+                    Some("one or more runbook steps failed"),
+                ),
+            );
+            contract_fields.insert(
+                "verification".into(),
+                verification_contract::verification_outcome_payload(
+                    "not_run",
+                    None,
+                    Some("skipped because runbook steps did not complete"),
+                    None,
+                ),
+            );
+            contract_fields.insert(
+                "budget_use".into(),
+                verification_contract::budget_use_payload(contract, 0.0, None),
+            );
+        }
+    }
+
     let receipt_path = run_dir.join("receipt.json");
     let mut receipt = json!({
         "run_id": run_id,
@@ -1136,6 +1440,11 @@ fn execute_plan(
         "steps": step_results,
         "receipt_path": receipt_path.display().to_string(),
     });
+    if let Some(obj) = receipt.as_object_mut() {
+        for (k, v) in contract_fields {
+            obj.insert(k, v);
+        }
+    }
     if let Some(src) = source_run_id {
         if let Some(obj) = receipt.as_object_mut() {
             obj.insert("source_run_id".into(), json!(src));
@@ -1146,16 +1455,28 @@ fn execute_plan(
             obj.insert("pin_checks".into(), JsonValue::Array(pin_checks));
         }
     }
-    let receipt_sha256 = sha256_hex(canonical_json(&receipt).as_bytes());
+    let receipt_sha256 = receipt
+        .as_object()
+        .map(|obj| canonical_json_digest(obj, &["digests"]))
+        .unwrap_or_default();
+    let signing_key = match load_key(target) {
+        Ok(k) => k,
+        Err(err) => return CommandOutcome::err(2, format!("error: {err}")),
+    };
+    let mut digests_obj = Map::new();
+    digests_obj.insert("algorithm".into(), json!("sha256"));
+    digests_obj.insert(
+        "logs".into(),
+        JsonValue::Object(log_digests.into_iter().collect()),
+    );
+    digests_obj.insert("receipt_sha256".into(), json!(receipt_sha256));
+    if let Some((key_bytes, key_id)) = signing_key {
+        let signature = hmac_sha256_hex(&key_bytes, receipt_sha256.as_bytes());
+        digests_obj.insert("signature".into(), json!(signature));
+        digests_obj.insert("key_id".into(), json!(key_id));
+    }
     if let Some(obj) = receipt.as_object_mut() {
-        obj.insert(
-            "digests".into(),
-            json!({
-                "algorithm": "sha256",
-                "logs": JsonValue::Object(log_digests.into_iter().collect()),
-                "receipt_sha256": receipt_sha256,
-            }),
-        );
+        obj.insert("digests".into(), JsonValue::Object(digests_obj));
     }
 
     let rendered = format!("{}\n", json_pretty(&receipt));
@@ -1348,7 +1669,7 @@ fn cmd_resume(args: &RunbookResumeArgs) -> CommandOutcome {
         .and_then(JsonValue::as_str)
         .unwrap_or("");
     let suggested = format!(
-        "brigade runbook run {runbook_path} --target {} --resume {run_id}",
+        "brigade runbook run {runbook_path} --target {} --resume {run_id} --approved",
         target.display()
     );
     let payload = json!({
@@ -1376,9 +1697,6 @@ fn cmd_resume(args: &RunbookResumeArgs) -> CommandOutcome {
 }
 
 fn cmd_closeout(args: &RunbookCloseoutArgs) -> CommandOutcome {
-    if args.import_issues {
-        return CommandOutcome::not_ported("runbook closeout --import-issues");
-    }
     let target = resolve_target_dir(&args.target);
     let receipt = match resolve_receipt(&target, &args.run_id) {
         Ok(r) => r,
@@ -1448,12 +1766,32 @@ fn cmd_closeout(args: &RunbookCloseoutArgs) -> CommandOutcome {
             json!(closeout_path.display().to_string()),
         );
     }
+    let mut import_line: Option<String> = None;
+    if args.import_issues {
+        let records = closeout_import::failed_step_import_records(&receipt, &resolved_run_id);
+        let summary = match closeout_import::append_import_records(&target, &records, args.dry_run)
+        {
+            Ok(s) => s,
+            Err(err) => return CommandOutcome::err(2, format!("error: {err}")),
+        };
+        import_line = Some(format!(
+            "import_issues: {} created from {} failed step(s)",
+            summary.created, summary.failed_step_count
+        ));
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert("import_issues".into(), summary.to_json());
+        }
+    }
     if args.json {
         return CommandOutcome::ok(json_pretty(&payload));
     }
-    CommandOutcome::ok(format!(
-        "runbook_closeout: {resolved_run_id}\nstatus: {}\ncloseout: {}",
-        args.status.as_str(),
-        closeout_path.display()
-    ))
+    let mut lines = vec![
+        format!("runbook_closeout: {resolved_run_id}"),
+        format!("status: {}", args.status.as_str()),
+        format!("closeout: {}", closeout_path.display()),
+    ];
+    if let Some(line) = import_line {
+        lines.push(line);
+    }
+    CommandOutcome::ok(lines.join("\n"))
 }

@@ -1,6 +1,9 @@
 //! `brigade care ...` — install, audit, and remove operator-owned scheduled care entries.
 
-use std::collections::BTreeMap;
+mod launchd;
+mod schedules;
+mod schtasks;
+
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
@@ -19,6 +22,7 @@ const REPEATED_FAILURE_THRESHOLD: usize = 2;
 #[derive(Debug, Clone, Copy)]
 struct CareEntrySpec {
     entry_id: &'static str,
+    schedule: &'static str,
     on_calendar: &'static str,
     description: &'static str,
     runbook_rel: Option<&'static str>,
@@ -30,6 +34,7 @@ struct CareEntrySpec {
 const CATALOG: &[CareEntrySpec] = &[
     CareEntrySpec {
         entry_id: "daily-care",
+        schedule: "15 6 * * *",
         on_calendar: "*-*-* 06:15:00",
         description: "Brigade daily memory care pass",
         runbook_rel: Some(".brigade/memory-care/runbooks/daily-care-pass.json"),
@@ -39,6 +44,7 @@ const CATALOG: &[CareEntrySpec] = &[
     },
     CareEntrySpec {
         entry_id: "ingest-sweep",
+        schedule: "*/30 * * * *",
         on_calendar: "*:0/30",
         description: "Brigade handoff ingest sweep",
         runbook_rel: Some(".brigade/memory-care/runbooks/ingest-sweep.json"),
@@ -48,6 +54,7 @@ const CATALOG: &[CareEntrySpec] = &[
     },
     CareEntrySpec {
         entry_id: "weekly-outcome-ratchet",
+        schedule: "0 7 * * 1",
         on_calendar: "Mon *-*-* 07:00:00",
         description: "Brigade weekly outcome ratchet",
         runbook_rel: Some(".brigade/memory-care/runbooks/weekly-outcome-ratchet.json"),
@@ -57,6 +64,7 @@ const CATALOG: &[CareEntrySpec] = &[
     },
     CareEntrySpec {
         entry_id: "daily-observability",
+        schedule: "0 8 * * *",
         on_calendar: "*-*-* 08:00:00",
         description: "Brigade daily observability pass",
         runbook_rel: Some(".brigade/memory-care/runbooks/daily-observability.json"),
@@ -66,6 +74,7 @@ const CATALOG: &[CareEntrySpec] = &[
     },
     CareEntrySpec {
         entry_id: "nightly-ops",
+        schedule: "0 4 * * *",
         on_calendar: "*-*-* 04:00:00",
         description: "Brigade nightly maintenance runbook",
         runbook_rel: Some(".brigade/runbooks/nightly-maintenance.json"),
@@ -75,6 +84,7 @@ const CATALOG: &[CareEntrySpec] = &[
     },
     CareEntrySpec {
         entry_id: "memory-reflect",
+        schedule: "0 10 * * *",
         on_calendar: "*-*-* 10:00:00",
         description: "Brigade policy-gated memory reflection",
         runbook_rel: None,
@@ -84,6 +94,7 @@ const CATALOG: &[CareEntrySpec] = &[
     },
     CareEntrySpec {
         entry_id: "handoff-ingest",
+        schedule: "*/30 * * * *",
         on_calendar: "*:0/30",
         description: "Brigade handoff ingest",
         runbook_rel: Some(".brigade/memory-care/runbooks/ingest-sweep.json"),
@@ -93,6 +104,7 @@ const CATALOG: &[CareEntrySpec] = &[
     },
     CareEntrySpec {
         entry_id: "care-scan",
+        schedule: "15 6 * * *",
         on_calendar: "*-*-* 06:15:00",
         description: "Brigade memory care scan",
         runbook_rel: Some(".brigade/memory-care/runbooks/daily-care-pass.json"),
@@ -102,6 +114,7 @@ const CATALOG: &[CareEntrySpec] = &[
     },
     CareEntrySpec {
         entry_id: "memory-refresh",
+        schedule: "0 7 * * *",
         on_calendar: "*-*-* 07:00:00",
         description: "Brigade reviewed memory refresh",
         runbook_rel: Some(".brigade/memory-care/runbooks/memory-refresh.json"),
@@ -111,6 +124,7 @@ const CATALOG: &[CareEntrySpec] = &[
     },
     CareEntrySpec {
         entry_id: "evidence-crawl",
+        schedule: "0 8 * * *",
         on_calendar: "*-*-* 08:00:00",
         description: "Brigade local evidence crawl",
         runbook_rel: Some(".brigade/memory-care/runbooks/evidence-crawl.json"),
@@ -120,6 +134,7 @@ const CATALOG: &[CareEntrySpec] = &[
     },
     CareEntrySpec {
         entry_id: "memory-closeout",
+        schedule: "0 9 * * *",
         on_calendar: "*-*-* 09:00:00",
         description: "Brigade memory care closeout",
         runbook_rel: Some(".brigade/memory-care/runbooks/memory-closeout.json"),
@@ -129,6 +144,7 @@ const CATALOG: &[CareEntrySpec] = &[
     },
     CareEntrySpec {
         entry_id: "lesson-review",
+        schedule: "*/5 * * * *",
         on_calendar: "*:0/5",
         description: "Brigade automatic work-session lesson review",
         runbook_rel: Some(".brigade/memory-care/runbooks/lesson-review.json"),
@@ -278,30 +294,6 @@ fn select_entries(entry_ids: &[String]) -> Result<Vec<&'static CareEntrySpec>, S
     Ok(out)
 }
 
-fn parse_schedules(
-    specs: &[String],
-    selected: &[&CareEntrySpec],
-) -> Result<BTreeMap<String, String>, String> {
-    let mut map = BTreeMap::new();
-    for raw in specs {
-        let Some((id, val)) = raw.split_once('=') else {
-            return Err(format!("invalid --schedule (expected JOB_ID=VALUE): {raw}"));
-        };
-        let id = id.trim();
-        let val = val.trim();
-        if id.is_empty() || val.is_empty() {
-            return Err(format!("invalid --schedule (expected JOB_ID=VALUE): {raw}"));
-        }
-        if !selected.iter().any(|e| e.entry_id == id) {
-            return Err(format!(
-                "--schedule target '{id}' is not in selected entries"
-            ));
-        }
-        map.insert(id.to_string(), val.to_string());
-    }
-    Ok(map)
-}
-
 fn systemd_user_dir() -> Result<PathBuf, String> {
     if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME") {
         if !xdg.is_empty() {
@@ -432,14 +424,14 @@ fn is_managed_unit(path: &Path) -> bool {
     matches!(inspect_managed_unit(path), ManagedUnitState::Clean(_))
 }
 
-fn render_service_unit(
+fn entry_argv(
     target: &Path,
     entry: &CareEntrySpec,
     reflect_auto_apply: bool,
     scope: Option<&str>,
-) -> String {
+) -> Vec<String> {
     let target_str = target.display().to_string();
-    let argv: Vec<String> = if let Some(rel) = entry.runbook_rel {
+    if let Some(rel) = entry.runbook_rel {
         vec![
             "brigade".to_string(),
             "runbook".to_string(),
@@ -465,7 +457,16 @@ fn render_service_unit(
             args.push(s.to_string());
         }
         args
-    };
+    }
+}
+
+fn render_service_unit(
+    target: &Path,
+    entry: &CareEntrySpec,
+    reflect_auto_apply: bool,
+    scope: Option<&str>,
+) -> String {
+    let argv = entry_argv(target, entry, reflect_auto_apply, scope);
     let exec_start = format!(
         "ExecStart={}",
         argv.iter()
@@ -760,14 +761,18 @@ fn cmd_install(args: &CareInstallArgs) -> CommandOutcome {
         }
     }
     let backend = args.backend.resolve();
-    if backend != "systemd" {
-        return CommandOutcome::not_ported(format!("care install --backend {backend}"));
-    }
     let entries = match select_entries(&args.entry_ids) {
         Ok(e) => e,
         Err(err) => return CommandOutcome::err(2, format!("error: {err}")),
     };
-    let schedules = match parse_schedules(&args.schedule_specs, &entries) {
+    let selected_ids: Vec<&str> = entries.iter().map(|e| e.entry_id).collect();
+    let known_ids: Vec<&str> = CATALOG.iter().map(|e| e.entry_id).collect();
+    let schedules = match schedules::parse_schedule_specs(
+        &args.schedule_specs,
+        &selected_ids,
+        &known_ids,
+        backend,
+    ) {
         Ok(m) => m,
         Err(err) => return CommandOutcome::err(2, format!("error: {err}")),
     };
@@ -778,6 +783,12 @@ fn cmd_install(args: &CareInstallArgs) -> CommandOutcome {
     }
     if let Some(err) = required_runbook_error(&target, &entries) {
         return CommandOutcome::err(2, format!("error: {err}"));
+    }
+    if backend == "launchd" {
+        return launchd::cmd_install(args, &target, &entries, &schedules);
+    }
+    if backend == "schtasks" {
+        return schtasks::cmd_install(args, &target, &entries, &schedules);
     }
     let unit_dir = match systemd_user_dir() {
         Ok(d) => d,
@@ -1019,13 +1030,16 @@ fn cmd_status(args: &CareStatusArgs) -> CommandOutcome {
         );
     }
     let backend = args.backend.resolve();
-    if backend != "systemd" {
-        return CommandOutcome::not_ported(format!("care status --backend {backend}"));
-    }
     let entries = match select_entries(&args.entry_ids) {
         Ok(e) => e,
         Err(err) => return CommandOutcome::err(2, format!("error: {err}")),
     };
+    if backend == "launchd" {
+        return launchd::cmd_status(args, &target, &entries);
+    }
+    if backend == "schtasks" {
+        return schtasks::cmd_status(args, &target, &entries);
+    }
     let unit_dir = match systemd_user_dir() {
         Ok(d) => d,
         Err(err) => return CommandOutcome::err(2, format!("error: {err}")),
@@ -1136,13 +1150,16 @@ fn cmd_uninstall(args: &CareUninstallArgs) -> CommandOutcome {
         );
     }
     let backend = args.backend.resolve();
-    if backend != "systemd" {
-        return CommandOutcome::not_ported(format!("care uninstall --backend {backend}"));
-    }
     let entries = match select_entries(&args.entry_ids) {
         Ok(e) => e,
         Err(err) => return CommandOutcome::err(2, format!("error: {err}")),
     };
+    if backend == "launchd" {
+        return launchd::cmd_uninstall(args, &target, &entries);
+    }
+    if backend == "schtasks" {
+        return schtasks::cmd_uninstall(args, &target, &entries);
+    }
     let unit_dir = match systemd_user_dir() {
         Ok(d) => d,
         Err(err) => return CommandOutcome::err(2, format!("error: {err}")),
