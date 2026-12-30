@@ -112,7 +112,7 @@ fn install_scoped_skill_and_manifest(
     let mut edit_buf = Vec::new();
     edit_buf.extend_from_slice(b"SKILL.md");
     edit_buf.push(0);
-    edit_buf.extend_from_slice(skill_md.as_bytes());
+    edit_buf.extend_from_slice(skill_body.as_bytes());
     edit_buf.push(0);
     let edit_fp = sha256_hex(&edit_buf);
     let missing_meta_fp = sha256_hex(b"<missing>");

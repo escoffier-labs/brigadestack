@@ -323,7 +323,9 @@ fn workspace_memory_card_roots(ws: &Path) -> Vec<PathBuf> {
                 let mut out = Vec::new();
                 for item in arr {
                     if let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
-                        out.push(resolve_config_path(s, ws));
+                        if let Ok(path) = resolve_config_path(s, ws) {
+                            out.push(path);
+                        }
                     }
                 }
                 if !out.is_empty() {
