@@ -99,10 +99,11 @@ fn bundled_policy_json(name: &str) -> Option<&'static str> {
     }
 }
 
-fn load_policy_value(base: &Path, spec: &str) -> Option<(Value, PathBuf)> {
+fn load_policy_value(base: &Path, spec: &str) -> Result<Option<(Value, PathBuf)>, String> {
     if let Some(raw) = bundled_policy_json(spec) {
-        let val: Value = serde_json::from_str(raw).ok()?;
-        return Some((val, base.to_path_buf()));
+        let val: Value = serde_json::from_str(raw)
+            .map_err(|err| format!("invalid bundled policy '{spec}': {err}"))?;
+        return Ok(Some((val, base.to_path_buf())));
     }
     let expanded = expand_user(Path::new(spec));
     let candidate = if expanded.is_absolute() || expanded.exists() {
@@ -110,27 +111,32 @@ fn load_policy_value(base: &Path, spec: &str) -> Option<(Value, PathBuf)> {
     } else {
         base.join(spec)
     };
-    let text = std::fs::read_to_string(&candidate).ok()?;
-    let val: Value = serde_json::from_str(&text).ok()?;
+    let text = match std::fs::read_to_string(&candidate) {
+        Ok(t) => t,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(format!("could not read policy '{spec}': {err}")),
+    };
+    let val: Value = serde_json::from_str(&text)
+        .map_err(|err| format!("malformed policy JSON '{spec}': {err}"))?;
     let parent = candidate
         .parent()
         .map(Path::to_path_buf)
         .unwrap_or_else(|| base.to_path_buf());
-    Some((val, parent))
+    Ok(Some((val, parent)))
 }
 
-fn extract_policy_meta(base: &Path, spec: &str, depth: usize) -> PolicyOpfMeta {
+fn extract_policy_meta(base: &Path, spec: &str, depth: usize) -> Result<PolicyOpfMeta, String> {
     if depth > 8 {
-        return PolicyOpfMeta::default();
+        return Err(format!("policy extends depth exceeded for '{spec}'"));
     }
-    let Some((val, parent)) = load_policy_value(base, spec) else {
-        return PolicyOpfMeta::default();
+    let Some((val, parent)) = load_policy_value(base, spec)? else {
+        return Ok(PolicyOpfMeta::default());
     };
     let Some(obj) = val.as_object() else {
-        return PolicyOpfMeta::default();
+        return Err(format!("policy '{spec}' must be a JSON object"));
     };
     let mut meta = match obj.get("extends").and_then(Value::as_str) {
-        Some(parent_spec) => extract_policy_meta(&parent, parent_spec, depth + 1),
+        Some(parent_spec) => extract_policy_meta(&parent, parent_spec, depth + 1)?,
         None => PolicyOpfMeta::default(),
     };
     if let Some(defaults) = obj.get("defaults").and_then(Value::as_object) {
@@ -142,57 +148,82 @@ fn extract_policy_meta(base: &Path, spec: &str, depth: usize) -> PolicyOpfMeta {
             meta.default_pii_action = Some(pii);
         }
     }
-    if let Some(rules) = obj.get("rules").and_then(Value::as_object) {
-        if let Some(action) = rules
-            .get("opf-pii")
-            .and_then(Value::as_str)
-            .and_then(parse_action)
-        {
+    if let Some(rules_val) = obj.get("rules") {
+        let Some(rules) = rules_val.as_object() else {
+            return Err(format!("policy '{spec}': 'rules' must be a JSON object"));
+        };
+        if let Some(opf_rule_val) = rules.get("opf-pii") {
+            let Some(action) = opf_rule_val.as_str().and_then(parse_action) else {
+                return Err(format!("policy '{spec}': invalid action for rules.opf-pii"));
+            };
             meta.explicit_opf_rule_action = Some(action);
         }
     }
-    if let Some(backend) = obj
-        .get("backends")
-        .and_then(Value::as_object)
-        .and_then(|b| b.get("opf"))
-        .and_then(Value::as_object)
-    {
-        if let Some(enabled) = backend.get("enabled").and_then(Value::as_bool) {
-            meta.enabled = enabled;
-        }
-        if let Some(bin) = backend
-            .get("bin")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-        {
-            meta.bin = Some(bin.to_string());
-        }
-        if let Some(device) = backend
-            .get("device")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-        {
-            meta.device = Some(device.to_string());
-        }
-        if let Some(action) = backend
-            .get("action")
-            .and_then(Value::as_str)
-            .and_then(parse_action)
-        {
-            meta.opf_backend_action = Some(action);
-            meta.explicit_opf_rule_action = Some(action);
+    if let Some(backends_val) = obj.get("backends") {
+        let Some(backends) = backends_val.as_object() else {
+            return Err(format!("policy '{spec}': 'backends' must be a JSON object"));
+        };
+        if let Some(opf_val) = backends.get("opf") {
+            let Some(backend) = opf_val.as_object() else {
+                return Err(format!(
+                    "policy '{spec}': 'backends.opf' must be a JSON object"
+                ));
+            };
+            for key in backend.keys() {
+                if !matches!(
+                    key.as_str(),
+                    "enabled" | "bin" | "device" | "action" | "timeout_s" | "min_score"
+                ) {
+                    return Err(format!("policy '{spec}': unknown key 'backends.opf.{key}'"));
+                }
+            }
+            if let Some(enabled_val) = backend.get("enabled") {
+                let Some(enabled) = enabled_val.as_bool() else {
+                    return Err(format!(
+                        "policy '{spec}': 'backends.opf.enabled' must be a boolean"
+                    ));
+                };
+                meta.enabled = enabled;
+            }
+            if let Some(bin_val) = backend.get("bin") {
+                if !bin_val.is_null() {
+                    let Some(bin) = bin_val.as_str().filter(|s| !s.is_empty()) else {
+                        return Err(format!(
+                            "policy '{spec}': 'backends.opf.bin' must be a non-empty string"
+                        ));
+                    };
+                    meta.bin = Some(bin.to_string());
+                }
+            }
+            if let Some(device_val) = backend.get("device") {
+                let Some(device) = device_val.as_str().filter(|s| !s.is_empty()) else {
+                    return Err(format!(
+                        "policy '{spec}': 'backends.opf.device' must be a non-empty string"
+                    ));
+                };
+                meta.device = Some(device.to_string());
+            }
+            if let Some(action_val) = backend.get("action") {
+                let Some(action) = action_val.as_str().and_then(parse_action) else {
+                    return Err(format!(
+                        "policy '{spec}': invalid action for 'backends.opf.action'"
+                    ));
+                };
+                meta.opf_backend_action = Some(action);
+                meta.explicit_opf_rule_action = Some(action);
+            }
         }
     }
-    meta
+    Ok(meta)
 }
 
 pub(crate) fn resolve_effective_opf(
     policy_base: &Path,
     policy_spec: Option<&str>,
     args: &OpfArgs,
-) -> EffectiveOpf {
+) -> Result<EffectiveOpf, String> {
     let meta = match policy_spec {
-        Some(spec) => extract_policy_meta(policy_base, spec, 0),
+        Some(spec) => extract_policy_meta(policy_base, spec, 0)?,
         None => PolicyOpfMeta::default(),
     };
     let action = meta
@@ -200,7 +231,7 @@ pub(crate) fn resolve_effective_opf(
         .or(meta.opf_backend_action)
         .or(meta.default_pii_action)
         .unwrap_or("warn");
-    EffectiveOpf {
+    Ok(EffectiveOpf {
         enabled: args.enabled || meta.enabled,
         bin: args.bin.clone().or(meta.bin),
         device: args
@@ -209,7 +240,7 @@ pub(crate) fn resolve_effective_opf(
             .or(meta.device)
             .unwrap_or_else(|| "cpu".to_string()),
         action,
-    }
+    })
 }
 
 pub(crate) fn default_opf_bin() -> PathBuf {

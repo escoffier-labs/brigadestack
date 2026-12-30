@@ -2,12 +2,10 @@
 //!
 //! Implemented subcommands: `status`, `claims` (list + `--acquire`,
 //! `--heartbeat`, `--release`), `sessions` (interactive + `--dashboard`),
-//! `enroll`, `nodes` (`list`, `add`, `revoke`), `preference` (`get`, `set`,
-//! `pull`), and `flush` (durable event spool flush).
-//! All other subcommands and unported flags stay on the explicit `NotPorted`
-//! path (exit 3).
+//! `enroll`, `nodes` (`list`, `add`), and `preference` (`get`, `set`, `pull`).
+//! All other subcommands (`nodes revoke`, `flush`, etc.) and unported flags
+//! stay on the explicit `NotPorted` path (exit 3).
 
-use std::collections::HashSet;
 use std::ffi::OsString;
 use std::fs;
 use std::io::{Read, Write};
@@ -21,8 +19,7 @@ use brigade_fleet_client::claims::{
     validate_opaque_label,
 };
 use brigade_fleet_client::home::{SettingsRequest, load_fleet_settings};
-use brigade_fleet_client::node::{node_id_is_claimable, resolve_node_id};
-use brigade_fleet_client::reads::events_batch_is_poison;
+use brigade_fleet_client::node::node_id_is_claimable;
 use brigade_fleet_client::transport::{HubRequest, Transport, join, query};
 use brigade_fleet_client::{Env, FleetClient, FleetError, JsonObject};
 use clap::{Args, Subcommand};
@@ -1788,12 +1785,81 @@ const DASHBOARD_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_DASHBOARD_RESPONSE_BYTES: usize = 1024 * 1024;
 const MAX_DASHBOARD_LABEL_CHARS: usize = 64;
 
-fn is_valid_dashboard_id(value: &str) -> bool {
-    let len = value.len();
-    (8..=128).contains(&len)
+fn is_valid_dashboard_session_id(value: &str) -> bool {
+    let Some(hex) = value.strip_prefix("ds_") else {
+        return false;
+    };
+    hex.len() == 32
+        && hex
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn is_valid_enrollment_code(value: &str) -> bool {
+    value.len() == 43
         && value
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+fn is_valid_utc_timestamp(value: &str) -> bool {
+    if value.is_empty() || value.len() > 40 {
+        return false;
+    }
+    let body = if let Some(s) = value.strip_suffix('Z') {
+        s
+    } else if let Some(s) = value.strip_suffix("+00:00") {
+        s
+    } else if let Some(s) = value.strip_suffix("-00:00") {
+        s
+    } else {
+        return false;
+    };
+    let Some((date, time)) = body.split_once('T') else {
+        return false;
+    };
+    let date_bytes = date.as_bytes();
+    if date_bytes.len() != 10 || date_bytes[4] != b'-' || date_bytes[7] != b'-' {
+        return false;
+    }
+    let Ok(month) = date[5..7].parse::<u32>() else {
+        return false;
+    };
+    let Ok(day) = date[8..10].parse::<u32>() else {
+        return false;
+    };
+    if !date[0..4].bytes().all(|b| b.is_ascii_digit())
+        || !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+    {
+        return false;
+    }
+    let (hms, frac) = match time.split_once('.') {
+        Some((h, f)) => (h, Some(f)),
+        None => (time, None),
+    };
+    let hms_bytes = hms.as_bytes();
+    if hms_bytes.len() != 8 || hms_bytes[2] != b':' || hms_bytes[5] != b':' {
+        return false;
+    }
+    let Ok(hour) = hms[0..2].parse::<u32>() else {
+        return false;
+    };
+    let Ok(min) = hms[3..5].parse::<u32>() else {
+        return false;
+    };
+    let Ok(sec) = hms[6..8].parse::<u32>() else {
+        return false;
+    };
+    if hour > 23 || min > 59 || sec > 59 {
+        return false;
+    }
+    if let Some(f) = frac {
+        if f.is_empty() || !f.bytes().all(|b| b.is_ascii_digit()) {
+            return false;
+        }
+    }
+    true
 }
 
 fn validate_dashboard_origin(raw: &str, label: &str) -> Result<String, String> {
@@ -1977,10 +2043,16 @@ fn run_enroll(args: &FleetEnrollArgs) -> CommandOutcome {
         Some(Value::Object(obj)) => obj,
         _ => return CommandOutcome::err(1, "error: fleet hub returned invalid enrollment JSON"),
     };
+    if payload.len() != 2 {
+        return CommandOutcome::err(1, "error: fleet hub returned invalid dashboard response");
+    }
     let Some(code) = payload.get("code").and_then(Value::as_str) else {
         return CommandOutcome::err(1, "error: fleet hub enrollment response missing code");
     };
-    if !is_valid_dashboard_id(code) {
+    let Some(expires_at) = payload.get("expires_at").and_then(Value::as_str) else {
+        return CommandOutcome::err(1, "error: fleet hub enrollment response missing expires_at");
+    };
+    if !is_valid_enrollment_code(code) || !is_valid_utc_timestamp(expires_at) {
         return CommandOutcome::err(1, "error: fleet hub returned an invalid enrollment code");
     }
     CommandOutcome::ok(format!("{base_url}/enroll?code={code}"))
@@ -2147,52 +2219,42 @@ fn run_dashboard_sessions(args: &FleetSessionsArgs) -> CommandOutcome {
         Err(msg) => return CommandOutcome::err(1, format!("error: {msg}")),
     };
     if let Some(revoke_id) = args.revoke.as_deref() {
-        if !is_valid_dashboard_id(revoke_id) {
+        if !is_valid_dashboard_session_id(revoke_id) {
             return CommandOutcome::err(1, "error: invalid dashboard session ID");
         }
-    }
-    if let Some(after_id) = args.after.as_deref() {
-        if !is_valid_dashboard_id(after_id) {
-            return CommandOutcome::err(1, "error: invalid dashboard pagination cursor");
-        }
-    }
-    if hub.starts_with("https://") {
-        return CommandOutcome::not_ported(
-            "fleet sessions --dashboard (HTTPS hub requires GET/DELETE on brigade-fleet-client)",
-        );
-    }
-
-    if let Some(revoke_id) = args.revoke.as_deref() {
-        let req_body = serde_json::to_vec(&json!({
+        let rt = match tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        {
+            Ok(rt) => rt,
+            Err(err) => {
+                return CommandOutcome::err(1, format!("error: runtime init failed: {err}"));
+            }
+        };
+        let url = join(&hub, "/dashboard/sessions");
+        let req_body = json!({
             "action": "revoke",
             "session_id": revoke_id,
-        }))
-        .map_err(|e| format!("error: failed to serialize revoke request: {e}"));
-        let req_body = match req_body {
-            Ok(b) => b,
-            Err(msg) => return CommandOutcome::err(1, msg),
+        });
+        let resp = rt.block_on(async move {
+            let transport = Transport::new();
+            let req = HubRequest::post(url, &admin_token, DASHBOARD_TIMEOUT)
+                .json(&req_body)?
+                .limit(MAX_DASHBOARD_RESPONSE_BYTES);
+            transport.send(req).await
+        });
+        let resp = match resp {
+            Ok(r) => r,
+            Err(err) => return CommandOutcome::err(1, format!("error: {err}")),
         };
-        let res = loopback_http_request(
-            &hub,
-            "POST",
-            "/dashboard/sessions",
-            admin_token.expose(),
-            Some(&req_body),
-            DASHBOARD_TIMEOUT,
-            MAX_DASHBOARD_RESPONSE_BYTES,
-        );
-        let (status, body) = match res {
-            Ok(pair) => pair,
-            Err(msg) => return CommandOutcome::err(1, format!("error: {msg}")),
-        };
-        if !(200..300).contains(&status) {
+        if !resp.is_success() {
             return CommandOutcome::err(
                 1,
-                format!("error: {}", extract_hub_error_text(&body, status)),
+                format!("error: {}", extract_hub_error_text(&resp.body, resp.status)),
             );
         }
-        let payload: Map<String, Value> = match serde_json::from_slice::<Value>(&body) {
-            Ok(Value::Object(obj)) => obj,
+        let payload: Map<String, Value> = match resp.json() {
+            Some(Value::Object(obj)) => obj,
             _ => {
                 return CommandOutcome::err(
                     1,
@@ -2219,6 +2281,16 @@ fn run_dashboard_sessions(args: &FleetSessionsArgs) -> CommandOutcome {
             return CommandOutcome::ok(json_pretty(&Value::Object(normalized)));
         }
         return CommandOutcome::ok(format!("revoked browser session {}", safe_cell(revoke_id)));
+    }
+    if let Some(after_id) = args.after.as_deref() {
+        if !is_valid_dashboard_session_id(after_id) {
+            return CommandOutcome::err(1, "error: invalid dashboard pagination cursor");
+        }
+    }
+    if hub.starts_with("https://") {
+        return CommandOutcome::not_ported(
+            "fleet sessions --dashboard (HTTPS hub listing requires GET on brigade-fleet-client)",
+        );
     }
 
     let mut params: Vec<(&str, &str)> = Vec::new();
@@ -2262,6 +2334,9 @@ fn run_dashboard_sessions(args: &FleetSessionsArgs) -> CommandOutcome {
             );
         }
     };
+    if payload.len() != 2 {
+        return CommandOutcome::err(1, "error: fleet hub returned invalid dashboard response");
+    }
     let Some(raw_sessions) = payload.get("sessions").and_then(Value::as_array) else {
         return CommandOutcome::err(
             1,
@@ -2269,8 +2344,8 @@ fn run_dashboard_sessions(args: &FleetSessionsArgs) -> CommandOutcome {
         );
     };
     let next_after = match payload.get("next_after") {
-        None | Some(Value::Null) => None,
-        Some(Value::String(s)) if is_valid_dashboard_id(s) => Some(s.clone()),
+        Some(Value::Null) => None,
+        Some(Value::String(s)) if is_valid_dashboard_session_id(s) => Some(s.clone()),
         _ => {
             return CommandOutcome::err(1, "error: fleet hub returned invalid next_after cursor");
         }
@@ -2284,7 +2359,7 @@ fn run_dashboard_sessions(args: &FleetSessionsArgs) -> CommandOutcome {
         let Some(session_id) = obj
             .get("session_id")
             .and_then(Value::as_str)
-            .filter(|s| is_valid_dashboard_id(s))
+            .filter(|s| is_valid_dashboard_session_id(s))
         else {
             return CommandOutcome::err(
                 1,
@@ -2294,23 +2369,29 @@ fn run_dashboard_sessions(args: &FleetSessionsArgs) -> CommandOutcome {
         let Some(scope) = obj
             .get("scope")
             .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
+            .filter(|s| *s == "read-only")
         else {
-            return CommandOutcome::err(1, "error: dashboard session entry missing scope");
+            return CommandOutcome::err(1, "error: dashboard session entry missing valid scope");
         };
         let Some(created_at) = obj
             .get("created_at")
             .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
+            .filter(|s| is_valid_utc_timestamp(s))
         else {
-            return CommandOutcome::err(1, "error: dashboard session entry missing created_at");
+            return CommandOutcome::err(
+                1,
+                "error: dashboard session entry missing valid created_at",
+            );
         };
         let Some(expires_at) = obj
             .get("expires_at")
             .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
+            .filter(|s| is_valid_utc_timestamp(s))
         else {
-            return CommandOutcome::err(1, "error: dashboard session entry missing expires_at");
+            return CommandOutcome::err(
+                1,
+                "error: dashboard session entry missing valid expires_at",
+            );
         };
         let label = match obj.get("label") {
             None | Some(Value::Null) => Value::Null,
@@ -2319,11 +2400,11 @@ fn run_dashboard_sessions(args: &FleetSessionsArgs) -> CommandOutcome {
         };
         let revoked_at = match obj.get("revoked_at") {
             None | Some(Value::Null) => Value::Null,
-            Some(Value::String(s)) => Value::String(s.clone()),
+            Some(Value::String(s)) if is_valid_utc_timestamp(s) => Value::String(s.clone()),
             _ => {
                 return CommandOutcome::err(
                     1,
-                    "error: dashboard session revoked_at must be a string",
+                    "error: dashboard session revoked_at must be a UTC timestamp",
                 );
             }
         };
@@ -2718,73 +2799,8 @@ fn run_preference_pull(args: &FleetPreferencePullArgs) -> CommandOutcome {
 }
 
 // ---------------------------------------------------------------------------
-// fleet flush (durable event spool flush with bisection & dead-letter)
+// Atomic private file writer (used by preference cache)
 // ---------------------------------------------------------------------------
-
-const FLUSH_BATCH_SIZE: usize = 100;
-const WHOLE_BATCH_REJECT_BUDGET: usize = 4;
-const DEAD_LETTER_MAX_RECORDS: usize = 200;
-const DEAD_LETTER_MAX_EVENT_BYTES: usize = 16 * 1024;
-
-struct SpoolLockGuard {
-    path: PathBuf,
-}
-
-impl Drop for SpoolLockGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
-    }
-}
-
-fn acquire_spool_lock(spool: &Path) -> Result<SpoolLockGuard, String> {
-    let lock_path = PathBuf::from(format!("{}.lock", spool.display()));
-    if fs::symlink_metadata(&lock_path)
-        .map(|m| m.file_type().is_symlink())
-        .unwrap_or(false)
-    {
-        return Err("refusing symlinked fleet spool lock".to_string());
-    }
-    let mut opts = fs::OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    for attempt in 0..5 {
-        match opts.open(&lock_path) {
-            Ok(mut f) => {
-                let _ = writeln!(f, "pid={}", std::process::id());
-                return Ok(SpoolLockGuard { path: lock_path });
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && attempt < 4 => {
-                std::thread::sleep(Duration::from_millis(25));
-            }
-            Err(e) => {
-                return Err(format!("could not acquire fleet spool lock: {e}"));
-            }
-        }
-    }
-    Err("could not acquire fleet spool lock".to_string())
-}
-
-fn sanitize_spool_node_id(node_id: &str) -> String {
-    let cleaned: String = node_id
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    if cleaned.is_empty() || cleaned == "." || cleaned == ".." {
-        "unknown".to_string()
-    } else {
-        cleaned
-    }
-}
 
 fn write_file_atomic_private(path: &Path, data: &[u8]) -> Result<(), String> {
     let parent = path
@@ -2818,392 +2834,12 @@ fn write_file_atomic_private(path: &Path, data: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-fn append_dead_letter_records(spool: &Path, rejected: &[(String, String)]) -> Result<(), String> {
-    if rejected.is_empty() {
-        return Ok(());
-    }
-    let dl_path = PathBuf::from(format!("{}.rejected.jsonl", spool.display()));
-    if fs::symlink_metadata(&dl_path)
-        .map(|m| m.file_type().is_symlink())
-        .unwrap_or(false)
-    {
-        return Err("refusing symlinked dead-letter spool".to_string());
-    }
-    let mut existing: Vec<String> = if dl_path.exists() {
-        fs::read_to_string(&dl_path)
-            .map_err(|e| format!("failed reading dead-letter spool: {e}"))?
-            .lines()
-            .filter(|l| !l.trim().is_empty())
-            .map(ToString::to_string)
-            .collect()
-    } else {
-        Vec::new()
-    };
-    let mut seen: HashSet<String> = HashSet::new();
-    for line in &existing {
-        if let Ok(val) = serde_json::from_str::<Value>(line) {
-            if let Some(fp) = val.get("fingerprint").and_then(Value::as_str) {
-                seen.insert(fp.to_string());
-            }
-        }
-    }
-    let ts = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    for (event_line, reason) in rejected {
-        let truncated = if event_line.len() > DEAD_LETTER_MAX_EVENT_BYTES {
-            let mut end = DEAD_LETTER_MAX_EVENT_BYTES;
-            while !event_line.is_char_boundary(end) {
-                end -= 1;
-            }
-            event_line[..end].to_string()
-        } else {
-            event_line.clone()
-        };
-        let fp = format!("{reason}:{truncated}");
-        if seen.contains(&fp) {
-            continue;
-        }
-        seen.insert(fp.clone());
-        let record = json!({
-            "ts": ts,
-            "reason": safe_cell(reason),
-            "event": truncated,
-            "fingerprint": fp,
-        });
-        if let Ok(encoded) = serde_json::to_string(&record) {
-            existing.push(encoded);
-        }
-    }
-    if existing.len() > DEAD_LETTER_MAX_RECORDS {
-        let drop_count = existing.len() - DEAD_LETTER_MAX_RECORDS;
-        existing.drain(0..drop_count);
-    }
-    let mut out = existing.join("\n");
-    if !out.is_empty() {
-        out.push('\n');
-    }
-    write_file_atomic_private(&dl_path, out.as_bytes())
-}
-
-fn write_stuck_marker(spool: &Path, reason: &str) {
-    let stuck_path = PathBuf::from(format!("{}.stuck.jsonl", spool.display()));
-    if fs::symlink_metadata(&stuck_path)
-        .map(|m| m.file_type().is_symlink())
-        .unwrap_or(false)
-    {
-        return;
-    }
-    let record = json!({
-        "reason": safe_cell(reason),
-        "ts": SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0),
-    });
-    if let Ok(mut line) = serde_json::to_string(&record) {
-        line.push('\n');
-        let _ = write_file_atomic_private(&stuck_path, line.as_bytes());
-    }
-}
-
-fn clear_stuck_marker(spool: &Path) {
-    let stuck_path = PathBuf::from(format!("{}.stuck.jsonl", spool.display()));
-    let _ = fs::remove_file(&stuck_path);
-}
-
-#[derive(Debug)]
-enum BatchOutcome {
-    Accepted(usize),
-    Poison(String),
-    Transient(String),
-}
-
-async fn send_event_batch(client: &FleetClient, events: &[Value]) -> BatchOutcome {
-    let body = Value::Array(events.to_vec());
-    match client.post_events(&body).await {
-        Ok(()) => BatchOutcome::Accepted(events.len()),
-        Err(err) => {
-            if events_batch_is_poison(&err) {
-                BatchOutcome::Poison(err.to_string())
-            } else {
-                BatchOutcome::Transient(err.to_string())
-            }
-        }
-    }
-}
-
-async fn flush_event_spool_async(client: &FleetClient, spool: &Path) -> Result<usize, String> {
-    if !spool.exists() {
-        return Ok(0);
-    }
-    if fs::symlink_metadata(spool)
-        .map(|m| m.file_type().is_symlink())
-        .unwrap_or(false)
-    {
-        return Err("refusing symlinked fleet event spool".to_string());
-    }
-    let _lock = acquire_spool_lock(spool)?;
-    let raw =
-        fs::read_to_string(spool).map_err(|e| format!("failed reading fleet event spool: {e}"))?;
-    let lines: Vec<String> = raw
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .map(ToString::to_string)
-        .collect();
-    if lines.is_empty() {
-        clear_stuck_marker(spool);
-        return Ok(0);
-    }
-
-    let mut parsed_records: Vec<(String, Value)> = Vec::with_capacity(lines.len());
-    let mut corrupt_lines: Vec<(String, String)> = Vec::new();
-    for line in &lines {
-        match serde_json::from_str::<Value>(line) {
-            Ok(v @ Value::Object(_)) => parsed_records.push((line.clone(), v)),
-            _ => corrupt_lines.push((line.clone(), "malformed JSON event record".to_string())),
-        }
-    }
-
-    let mut flushed = 0usize;
-    let mut hub_proven_healthy = false;
-    let mut pending_rejected: Vec<(String, String)> = Vec::new();
-    let mut confirmed_rejected: Vec<(String, String)> = corrupt_lines;
-    let mut remaining_lines: Vec<String> = Vec::new();
-    let mut transient_err: Option<String> = None;
-
-    let mut idx = 0usize;
-    while idx < parsed_records.len() {
-        let end = (idx + FLUSH_BATCH_SIZE).min(parsed_records.len());
-        let batch_slice = &parsed_records[idx..end];
-        let values: Vec<Value> = batch_slice.iter().map(|(_, v)| v.clone()).collect();
-        match send_event_batch(client, &values).await {
-            BatchOutcome::Accepted(n) => {
-                flushed += n;
-                if !hub_proven_healthy {
-                    hub_proven_healthy = true;
-                    confirmed_rejected.append(&mut pending_rejected);
-                }
-                idx = end;
-            }
-            BatchOutcome::Transient(msg) => {
-                for (line, _) in &parsed_records[idx..] {
-                    remaining_lines.push(line.clone());
-                }
-                transient_err = Some(msg);
-                break;
-            }
-            BatchOutcome::Poison(first_reason) => {
-                // Left-first bisection to isolate poison events while preserving order.
-                let mut stack: Vec<(usize, usize)> = vec![(idx, end)];
-                let mut whole_rejects = 0usize;
-                let mut aborted = false;
-                while let Some((lo, hi)) = stack.pop() {
-                    if lo >= hi {
-                        continue;
-                    }
-                    if hi - lo == 1 {
-                        let (ref raw_line, ref val) = parsed_records[lo];
-                        match send_event_batch(client, std::slice::from_ref(val)).await {
-                            BatchOutcome::Accepted(n) => {
-                                flushed += n;
-                                if !hub_proven_healthy {
-                                    hub_proven_healthy = true;
-                                    confirmed_rejected.append(&mut pending_rejected);
-                                }
-                            }
-                            BatchOutcome::Poison(reason) => {
-                                whole_rejects += 1;
-                                if hub_proven_healthy {
-                                    confirmed_rejected.push((raw_line.clone(), reason));
-                                } else {
-                                    pending_rejected.push((raw_line.clone(), reason));
-                                    if whole_rejects >= WHOLE_BATCH_REJECT_BUDGET {
-                                        // Hub rejected everything without proving it accepts valid events.
-                                        write_stuck_marker(spool, &first_reason);
-                                        return Err(format!(
-                                            "fleet hub rejected {whole_rejects} consecutive events without accepting any; spool preserved ({first_reason})"
-                                        ));
-                                    }
-                                }
-                            }
-                            BatchOutcome::Transient(msg) => {
-                                for (line, _) in &parsed_records[lo..] {
-                                    remaining_lines.push(line.clone());
-                                }
-                                transient_err = Some(msg);
-                                aborted = true;
-                                break;
-                            }
-                        }
-                    } else {
-                        let mid = lo + (hi - lo) / 2;
-                        let left_vals: Vec<Value> = parsed_records[lo..mid]
-                            .iter()
-                            .map(|(_, v)| v.clone())
-                            .collect();
-                        match send_event_batch(client, &left_vals).await {
-                            BatchOutcome::Accepted(n) => {
-                                flushed += n;
-                                if !hub_proven_healthy {
-                                    hub_proven_healthy = true;
-                                    confirmed_rejected.append(&mut pending_rejected);
-                                }
-                                stack.push((mid, hi));
-                            }
-                            BatchOutcome::Poison(_) => {
-                                stack.push((mid, hi));
-                                stack.push((lo, mid));
-                            }
-                            BatchOutcome::Transient(msg) => {
-                                for (line, _) in &parsed_records[lo..] {
-                                    remaining_lines.push(line.clone());
-                                }
-                                transient_err = Some(msg);
-                                aborted = true;
-                                break;
-                            }
-                        }
-                    }
-                }
-                if aborted {
-                    break;
-                }
-                idx = end;
-            }
-        }
-    }
-
-    if !hub_proven_healthy && !pending_rejected.is_empty() {
-        let reason = pending_rejected
-            .first()
-            .map(|(_, r)| r.as_str())
-            .unwrap_or("hub rejected batch");
-        write_stuck_marker(spool, reason);
-        return Err(format!(
-            "fleet hub rejected all spooled events without accepting any; spool preserved ({reason})"
-        ));
-    }
-
-    // Durable order: write dead-letter BEFORE rewriting the spool so no rejected
-    // event is ever silently lost.
-    if !confirmed_rejected.is_empty() {
-        append_dead_letter_records(spool, &confirmed_rejected)?;
-    }
-
-    if remaining_lines.is_empty() {
-        let _ = fs::remove_file(spool);
-        clear_stuck_marker(spool);
-    } else {
-        let mut content = remaining_lines.join("\n");
-        content.push('\n');
-        write_file_atomic_private(spool, content.as_bytes())?;
-    }
-
-    if let Some(err) = transient_err {
-        return Err(err);
-    }
-    Ok(flushed)
-}
-
-fn has_pending_message_spools(spool_dir: &Path) -> bool {
-    let Ok(entries) = fs::read_dir(spool_dir) else {
-        return false;
-    };
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let name_str = name.to_string_lossy();
-        if name_str.starts_with("messages-v1-")
-            && name_str.ends_with(".jsonl")
-            && !name_str.ends_with(".rejected.jsonl")
-            && !name_str.ends_with(".stuck.jsonl")
-        {
-            if let Ok(meta) = entry.metadata() {
-                if meta.len() > 0 {
-                    return true;
-                }
-            }
-        }
-    }
-    false
-}
+// ---------------------------------------------------------------------------
+// fleet flush (fail-closed NotPorted until fleet-client provides OS flock)
+// ---------------------------------------------------------------------------
 
 fn run_flush() -> CommandOutcome {
-    let env = Env::from_process();
-    let node_id = resolve_node_id(&env);
-    let Some(brigade_home) = env.absolute_brigade_home() else {
-        return CommandOutcome::err(1, "error: BRIGADE_HOME must be an absolute path");
-    };
-    let spool_dir = brigade_home.join("fleet-spool");
-    if fs::symlink_metadata(&spool_dir)
-        .map(|m| m.file_type().is_symlink())
-        .unwrap_or(false)
-    {
-        return CommandOutcome::err(1, "error: refusing symlinked fleet-spool directory");
-    }
-    let spool_path = spool_dir.join(format!("{}.jsonl", sanitize_spool_node_id(&node_id)));
-
-    let event_res: Result<usize, String> = if !spool_path.exists() {
-        Ok(0)
-    } else {
-        let rt = match tokio::runtime::Builder::new_current_thread()
-            .enable_io()
-            .enable_time()
-            .build()
-        {
-            Ok(rt) => rt,
-            Err(err) => {
-                return CommandOutcome::err(1, format!("error: runtime init failed: {err}"));
-            }
-        };
-        let spool_clone = spool_path.clone();
-        rt.block_on(async move {
-            let client = FleetClient::from_env(&env).map_err(|e| e.to_string())?;
-            flush_event_spool_async(&client, &spool_clone).await
-        })
-    };
-
-    let msg_error: Option<String> = if has_pending_message_spools(&spool_dir) {
-        Some(
-            "pending message spool files found; Rust message spool flush is not yet ported"
-                .to_string(),
-        )
-    } else {
-        None
-    };
-
-    let mut warnings = Vec::new();
-    let stdout_line = match &event_res {
-        Ok(count) => format!("flushed {count} spooled event(s) for node {node_id}"),
-        Err(err) => {
-            warnings.push(format!(
-                "warning: could not flush fleet events: {}",
-                safe_cell(err)
-            ));
-            format!("flushed 0 message(s) for node {node_id}")
-        }
-    };
-    if let Some(err) = &msg_error {
-        warnings.push(format!(
-            "warning: could not flush fleet messages: {}",
-            safe_cell(err)
-        ));
-    }
-
-    let exit_code = if event_res.is_err() || msg_error.is_some() {
-        1
-    } else {
-        0
-    };
-    CommandOutcome {
-        exit_code,
-        stdout: Some(stdout_line),
-        stderr: if warnings.is_empty() {
-            None
-        } else {
-            Some(warnings.join("\n"))
-        },
-    }
+    CommandOutcome::not_ported(
+        "fleet flush (requires OS flock/LockFileEx spool locking and spool/dead-letter helpers in brigade-fleet-client)",
+    )
 }

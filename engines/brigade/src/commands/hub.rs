@@ -838,6 +838,12 @@ fn write_text_atomic(path: &Path, content: &str, mode: u32) -> Result<(), ()> {
 }
 
 #[derive(Clone, Debug)]
+struct ParsedToolGrants {
+    classes: BTreeSet<String>,
+    deny: BTreeSet<String>,
+}
+
+#[derive(Clone, Debug)]
 struct RuntimeSummary {
     schema: String,
     auth_mode: String,
@@ -848,6 +854,8 @@ struct RuntimeSummary {
     workspace: PathBuf,
     fleet_config: Option<PathBuf>,
     dispatch_enabled: bool,
+    messaging_enabled: bool,
+    tool_grants: Option<ParsedToolGrants>,
     bin_brigade: PathBuf,
     hub_principal: String,
     hub_node_id: String,
@@ -1031,9 +1039,9 @@ fn validate_optional_notify(obj: &Map<String, Value>) -> Result<(), ()> {
 fn validate_optional_tool_grants(
     obj: &Map<String, Value>,
     profile_tools: &[&str],
-) -> Result<(), ()> {
+) -> Result<Option<ParsedToolGrants>, ()> {
     let Some(val) = obj.get("tool_grants") else {
-        return Ok(());
+        return Ok(None);
     };
     let policy = val.as_object().ok_or(())?;
     check_object_keys(policy, &["classes", "deny"], &[])?;
@@ -1047,7 +1055,7 @@ fn validate_optional_tool_grants(
     for c in classes {
         let s = non_empty_str(Some(c))?;
         if !matches!(s, "read" | "messaging" | "dispatch" | "memory_write")
-            || !seen_classes.insert(s)
+            || !seen_classes.insert(s.to_string())
         {
             return Err(());
         }
@@ -1055,11 +1063,14 @@ fn validate_optional_tool_grants(
     let mut seen_deny = BTreeSet::new();
     for d in deny {
         let s = non_empty_str(Some(d))?;
-        if !profile_tools.contains(&s) || !seen_deny.insert(s) {
+        if !profile_tools.contains(&s) || !seen_deny.insert(s.to_string()) {
             return Err(());
         }
     }
-    Ok(())
+    Ok(Some(ParsedToolGrants {
+        classes: seen_classes,
+        deny: seen_deny,
+    }))
 }
 
 fn validate_optional_assignments(obj: &Map<String, Value>) -> Result<(), ()> {
@@ -1157,15 +1168,20 @@ fn load_runtime_summary(
         return Err(());
     }
 
+    let messaging_enabled = if is_cloud {
+        match obj.get("messaging_enabled") {
+            Some(v) => v.as_bool().ok_or(())?,
+            None => false,
+        }
+    } else {
+        false
+    };
     let dispatch_paths_required = if is_cloud {
         check_object_keys(
             obj,
             &["schema", "auth", "paths", "hub"],
             &["notify_command", "messaging_enabled", "tool_grants"],
         )?;
-        if let Some(v) = obj.get("messaging_enabled") {
-            v.as_bool().ok_or(())?;
-        }
         false
     } else if is_dot {
         check_object_keys(
@@ -1306,7 +1322,7 @@ fn load_runtime_summary(
     } else {
         DOT_TOOLS
     };
-    validate_optional_tool_grants(obj, profile_tools)?;
+    let tool_grants = validate_optional_tool_grants(obj, profile_tools)?;
 
     let auth = obj.get("auth").and_then(Value::as_object).ok_or(())?;
     let (auth_mode, auth_token_file, auth_audience, auth_resource) = if is_cloud {
@@ -1417,6 +1433,8 @@ fn load_runtime_summary(
         workspace,
         fleet_config,
         dispatch_enabled: dispatch_paths_required,
+        messaging_enabled,
+        tool_grants,
         bin_brigade,
         hub_principal,
         hub_node_id,
@@ -2737,13 +2755,84 @@ impl AuthCooldown {
     }
 }
 
+fn tool_class_for(name: &str) -> Option<&'static str> {
+    match name {
+        "handoff_write" => Some("memory_write"),
+        "inbox_ack" | "inbox_list" | "inbox_reply" | "message_send" | "message_status" => {
+            Some("messaging")
+        }
+        "fleet_answer"
+        | "fleet_approve"
+        | "fleet_capacity"
+        | "fleet_followup"
+        | "fleet_interrupt"
+        | "fleet_recent"
+        | "fleet_report_session"
+        | "fleet_status"
+        | "fleet_submit"
+        | "fleet_wait" => Some("dispatch"),
+        "dot_t3_capabilities"
+        | "duet_capabilities"
+        | "fleet_cloud"
+        | "fleet_digest"
+        | "fleet_doctor"
+        | "fleet_hub_policy"
+        | "fleet_models"
+        | "fleet_overview"
+        | "fleet_policy"
+        | "fleet_sessions"
+        | "fleet_work_burn"
+        | "fleet_work_list"
+        | "fleet_work_next"
+        | "fleet_work_show"
+        | "memory_card"
+        | "memory_search"
+        | "skill_get"
+        | "skill_search" => Some("read"),
+        _ => None,
+    }
+}
+
+fn effective_runtime_tools(profile: &Profile, runtime: &RuntimeSummary) -> Vec<&'static str> {
+    let mut base: Vec<&'static str> = if profile.id == "cloud-agent" && runtime.messaging_enabled {
+        vec![
+            "handoff_write",
+            "inbox_ack",
+            "inbox_list",
+            "inbox_reply",
+            "memory_card",
+            "memory_search",
+            "message_send",
+        ]
+    } else if profile.id == "duet" && runtime.dispatch_enabled {
+        let mut tools = DUET_TOOLS.to_vec();
+        tools.extend_from_slice(DUET_DISPATCH_TOOLS);
+        tools.sort_unstable();
+        tools.dedup();
+        tools
+    } else {
+        profile.tools.to_vec()
+    };
+    if let Some(ref grants) = runtime.tool_grants {
+        base.retain(|name| {
+            !grants.deny.contains(*name)
+                && tool_class_for(name)
+                    .map(|cls| grants.classes.contains(cls))
+                    .unwrap_or(false)
+        });
+    }
+    base
+}
+
 struct ListenerConfig {
     profile: Profile,
     bind_host: String,
     bind_port: u16,
     allowed_hosts: Vec<String>,
     allowed_origins: Vec<String>,
-    token: Vec<u8>,
+    token_file: PathBuf,
+    hub_message_token_file: PathBuf,
+    allowed_tools: Vec<&'static str>,
 }
 
 fn run_serve(target: &Path, args: &HubConnectorServeArgs) -> CommandOutcome {
@@ -2807,22 +2896,25 @@ fn run_serve(target: &Path, args: &HubConnectorServeArgs) -> CommandOutcome {
     {
         return refused();
     }
-    let Ok(token) = validate_listener_token_file(token_file) else {
+    if validate_listener_token_file(token_file).is_err() {
         return refused();
-    };
+    }
 
     let listener = match std::net::TcpListener::bind((bind_host.as_str(), bind_port)) {
         Ok(l) => l,
         Err(_) => return refused(),
     };
 
+    let allowed_tools = effective_runtime_tools(&profile, &runtime);
     let cfg = Arc::new(ListenerConfig {
         profile,
         bind_host,
         bind_port,
         allowed_hosts: hosts_raw,
         allowed_origins: origins_raw,
-        token,
+        token_file: token_file.clone(),
+        hub_message_token_file: runtime.hub_message_token_file.clone(),
+        allowed_tools,
     });
     let cooldown = Arc::new(Mutex::new(AuthCooldown::new()));
     let active_conns = Arc::new(AtomicUsize::new(0));
@@ -2938,9 +3030,16 @@ fn allowed_transport_headers(headers: &[(String, String)], cfg: &ListenerConfig)
         .iter()
         .map(|h| h.to_ascii_lowercase())
         .collect();
+    let bind_host_lower = cfg.bind_host.to_ascii_lowercase();
+    if bind_host_lower.contains(':') && !bind_host_lower.starts_with('[') {
+        allowed.insert(format!("[{bind_host_lower}]:{}", cfg.bind_port));
+    } else {
+        allowed.insert(format!("{bind_host_lower}:{}", cfg.bind_port));
+    }
     if is_loopback(&cfg.bind_host) {
         allowed.insert(format!("localhost:{}", cfg.bind_port));
         allowed.insert(format!("127.0.0.1:{}", cfg.bind_port));
+        allowed.insert(format!("[::1]:{}", cfg.bind_port));
     }
     if !allowed.contains(&hosts[0]) {
         return false;
@@ -2980,6 +3079,7 @@ fn handle_mcp_connection(
     cfg: &ListenerConfig,
     cooldown: &Mutex<AuthCooldown>,
 ) {
+    let deadline = std::time::Instant::now() + SERVE_READ_TIMEOUT;
     let _ = stream.set_read_timeout(Some(SERVE_READ_TIMEOUT));
     let _ = stream.set_write_timeout(Some(SERVE_READ_TIMEOUT));
 
@@ -2988,6 +3088,12 @@ fn handle_mcp_connection(
     let mut header_end: Option<usize> = None;
 
     while header_end.is_none() {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            send_denied(stream, 408);
+            return;
+        }
+        let _ = stream.set_read_timeout(Some(remaining));
         match stream.read(&mut chunk) {
             Ok(0) => return,
             Ok(n) => {
@@ -3036,7 +3142,7 @@ fn handle_mcp_connection(
 
     let mut headers: Vec<(String, String)> = Vec::new();
     let mut content_length: Option<usize> = None;
-    let mut transfer_chunked = false;
+    let mut has_transfer_encoding = false;
     for line in lines {
         if headers.len() >= SERVE_MAX_HEADERS {
             send_denied(stream, 400);
@@ -3046,9 +3152,20 @@ fn handle_mcp_connection(
             send_denied(stream, 400);
             return;
         };
-        let key = k.trim().to_string();
+        if k.is_empty()
+            || k.bytes()
+                .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+        {
+            send_denied(stream, 400);
+            return;
+        }
+        let key = k.to_string();
         let val = v.trim().to_string();
         if key.eq_ignore_ascii_case("content-length") {
+            if val.is_empty() || !val.bytes().all(|b| b.is_ascii_digit()) {
+                send_denied(stream, 400);
+                return;
+            }
             let Ok(len) = val.parse::<usize>() else {
                 send_denied(stream, 400);
                 return;
@@ -3058,10 +3175,8 @@ fn handle_mcp_connection(
                 return;
             }
             content_length = Some(len);
-        } else if key.eq_ignore_ascii_case("transfer-encoding")
-            && val.to_ascii_lowercase().contains("chunked")
-        {
-            transfer_chunked = true;
+        } else if key.eq_ignore_ascii_case("transfer-encoding") {
+            has_transfer_encoding = true;
         }
         headers.push((key, val));
     }
@@ -3076,8 +3191,21 @@ fn handle_mcp_connection(
         send_denied(stream, 403);
         return;
     }
+    // Re-read token file and re-verify credential isolation per request (matching token_auth.py).
+    let live_token =
+        if require_credential_isolation(&cfg.token_file, Some(&cfg.hub_message_token_file), false)
+            .is_ok()
+        {
+            validate_listener_token_file(&cfg.token_file).ok()
+        } else {
+            None
+        };
     let now = std::time::Instant::now();
-    if !verify_bearer_header(&headers, &cfg.token) {
+    let authed = live_token
+        .as_deref()
+        .map(|tok| verify_bearer_header(&headers, tok))
+        .unwrap_or(false);
+    if !authed {
         let status = match cooldown.lock() {
             Ok(mut guard) => guard.record_failure(now),
             Err(poisoned) => poisoned.into_inner().record_failure(now),
@@ -3086,7 +3214,7 @@ fn handle_mcp_connection(
         return;
     }
 
-    if transfer_chunked {
+    if has_transfer_encoding {
         send_denied(stream, 400);
         return;
     }
@@ -3102,6 +3230,12 @@ fn handle_mcp_connection(
         return;
     }
     while body.len() < expected_len {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            send_denied(stream, 408);
+            return;
+        }
+        let _ = stream.set_read_timeout(Some(remaining));
         let to_read = (expected_len - body.len()).min(chunk.len());
         match stream.read(&mut chunk[..to_read]) {
             Ok(0) => {
@@ -3177,8 +3311,7 @@ fn handle_mcp_connection(
         }
         "tools/list" => {
             let tools: Vec<Value> = cfg
-                .profile
-                .tools
+                .allowed_tools
                 .iter()
                 .map(|name| {
                     json!({
@@ -3216,7 +3349,7 @@ fn handle_mcp_connection(
                 );
                 return;
             };
-            if !cfg.profile.tools.contains(&tool_name) {
+            if !cfg.allowed_tools.contains(&tool_name) {
                 send_jsonrpc_error(stream, 400, req_id, -32602, "tool_not_permitted");
                 return;
             }

@@ -50,7 +50,10 @@ pub fn run_pr_draft(
         Ok(p) => p,
         Err((code, msg)) => return CommandOutcome::err(code, format!("error: {msg}")),
     };
-    let effective_opf = resolve_effective_opf(base, Some(policy_spec), opf_args);
+    let effective_opf = match resolve_effective_opf(base, Some(policy_spec), opf_args) {
+        Ok(v) => v,
+        Err(msg) => return CommandOutcome::err(2, format!("error: {msg}")),
+    };
 
     let output_path = match output_arg {
         Some(p) => expand_user(Path::new(p)),
@@ -173,7 +176,8 @@ pub fn prepare_pr_body(
         .and_then(Path::parent)
         .unwrap_or_else(|| Path::new("."));
     let policy = load_cli_policy(base, Some(policy_spec))?;
-    let effective_opf = resolve_effective_opf(base, Some(policy_spec), opf_args);
+    let effective_opf =
+        resolve_effective_opf(base, Some(policy_spec), opf_args).map_err(|msg| (2, msg))?;
 
     let normalized = normalize_newlines(text);
     let (result, redacted) = scan_text_with_opf(
@@ -333,7 +337,7 @@ pub fn run_advisory_check(
 
     let policy_spec = resolve_n8n_policy(&policy_value)?;
     let policy = load_cli_policy(Path::new("."), Some(&policy_spec)).map_err(|(_, msg)| msg)?;
-    let effective_opf = resolve_effective_opf(Path::new("."), Some(&policy_spec), opf_args);
+    let effective_opf = resolve_effective_opf(Path::new("."), Some(&policy_spec), opf_args)?;
 
     let normalized = normalize_newlines(text);
     let (result, sanitized) = scan_text_with_opf(

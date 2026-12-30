@@ -642,7 +642,11 @@ fn run_scan(args: &GuardScanArgs, _label: &'static str) -> CommandOutcome {
         Ok(p) => p,
         Err((code, msg)) => return CommandOutcome::err(code, format!("error: {msg}")),
     };
-    let effective_opf = opf::resolve_effective_opf(policy_base, args.policy.as_deref(), &opf_args);
+    let effective_opf =
+        match opf::resolve_effective_opf(policy_base, args.policy.as_deref(), &opf_args) {
+            Ok(v) => v,
+            Err(msg) => return CommandOutcome::err(2, format!("error: {msg}")),
+        };
 
     if let Some(dir) = target_path.as_deref().filter(|p| p.is_dir()) {
         return scan_directory(
@@ -733,7 +737,11 @@ fn run_redact(args: &GuardRedactArgs) -> CommandOutcome {
         Ok(p) => p,
         Err((code, msg)) => return CommandOutcome::err(code, format!("error: {msg}")),
     };
-    let effective_opf = opf::resolve_effective_opf(policy_base, args.policy.as_deref(), &opf_args);
+    let effective_opf =
+        match opf::resolve_effective_opf(policy_base, args.policy.as_deref(), &opf_args) {
+            Ok(v) => v,
+            Err(msg) => return CommandOutcome::err(2, format!("error: {msg}")),
+        };
 
     if let Some(dir) = target_path.as_deref().filter(|p| p.is_dir()) {
         if !args.in_place {
@@ -903,7 +911,11 @@ fn run_diff(args: &GuardDiffArgs) -> CommandOutcome {
         Ok(p) => p,
         Err((code, msg)) => return CommandOutcome::err(code, format!("error: {msg}")),
     };
-    let effective_opf = opf::resolve_effective_opf(policy_base, args.policy.as_deref(), &opf_args);
+    let effective_opf =
+        match opf::resolve_effective_opf(policy_base, args.policy.as_deref(), &opf_args) {
+            Ok(v) => v,
+            Err(msg) => return CommandOutcome::err(2, format!("error: {msg}")),
+        };
 
     if let Some(dir) = target_path.as_deref().filter(|p| p.is_dir()) {
         let mut files = Vec::new();

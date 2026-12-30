@@ -411,7 +411,10 @@ pub fn run_audit_cmd(
         Err((code, msg)) => return CommandOutcome::err(code, format!("error: {msg}")),
     };
     let effective_opf =
-        resolve_effective_opf(&target, Some(policy_arg.unwrap_or("public-repo")), opf_args);
+        match resolve_effective_opf(&target, Some(policy_arg.unwrap_or("public-repo")), opf_args) {
+            Ok(v) => v,
+            Err(msg) => return CommandOutcome::err(2, format!("error: {msg}")),
+        };
     let baseline_path = baseline_arg.map(|p| expand_user(Path::new(p)));
 
     let report = match run_audit_with_opf(

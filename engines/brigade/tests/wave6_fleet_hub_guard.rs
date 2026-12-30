@@ -6,8 +6,6 @@ use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
 use std::process::{Child, Command, Output, Stdio};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -362,6 +360,9 @@ fn fleet_dashboard_sessions_enroll_nodes_and_preference_end_to_end() {
     let addr = listener.local_addr().unwrap();
     let hub_url = format!("http://{addr}");
 
+    const SESS_ID: &str = "ds_0123456789abcdef0123456789abcdef";
+    const ENROLL_CODE: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijk012345";
+
     let handle = thread::spawn(move || {
         for _ in 0..8 {
             let (mut stream, _) = listener.accept().unwrap();
@@ -371,35 +372,36 @@ fn fleet_dashboard_sessions_enroll_nodes_and_preference_end_to_end() {
                     write_http_json(
                         &mut stream,
                         "200 OK",
-                        r#"{"sessions":[{"session_id":"sess_12345678","label":"laptop","scope":"read-only","created_at":"2026-12-29T00:00:00Z","expires_at":"2027-01-01T00:00:00Z","revoked_at":null}],"next_after":"sess_12345678"}"#,
+                        &format!(
+                            r#"{{"sessions":[{{"session_id":"{SESS_ID}","label":"laptop","scope":"read-only","created_at":"2026-12-29T00:00:00Z","expires_at":"2027-01-01T00:00:00Z","revoked_at":null}}],"next_after":"{SESS_ID}"}}"#
+                        ),
                     );
                 }
                 ("POST", "/dashboard/sessions") => {
                     let parsed: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
                     assert_eq!(parsed["action"], "revoke", "body={body}");
-                    assert_eq!(parsed["session_id"], "sess_12345678", "body={body}");
+                    assert_eq!(parsed["session_id"], SESS_ID, "body={body}");
                     write_http_json(
                         &mut stream,
                         "200 OK",
-                        r#"{"session_id":"sess_12345678","revoked":true}"#,
+                        &format!(r#"{{"session_id":"{SESS_ID}","revoked":true}}"#),
                     );
                 }
                 ("POST", "/dashboard/enrollment") => {
                     assert!(body.contains("tablet"), "body={body}");
-                    write_http_json(&mut stream, "201 Created", r#"{"code":"enroll_abcdefgh"}"#);
+                    write_http_json(
+                        &mut stream,
+                        "201 Created",
+                        &format!(
+                            r#"{{"code":"{ENROLL_CODE}","expires_at":"2027-01-01T00:00:00Z"}}"#
+                        ),
+                    );
                 }
                 ("POST", "/nodes") => {
                     write_http_json(
                         &mut stream,
                         "201 Created",
                         r#"{"node":{"node_id":"node-new-1","label":"workstation"},"token":"node-secret-once"}"#,
-                    );
-                }
-                ("POST", "/nodes/node-new-1/revoke") => {
-                    write_http_json(
-                        &mut stream,
-                        "200 OK",
-                        r#"{"node":{"node_id":"node-new-1","revoked_at":"2026-12-29T00:00:00Z"}}"#,
                     );
                 }
                 ("PUT", "/preference") => {
@@ -435,7 +437,7 @@ fn fleet_dashboard_sessions_enroll_nodes_and_preference_end_to_end() {
     ];
 
     // Validation errors (exit 2) before contacting hub.
-    let bad1 = brigade_with_env(&["fleet", "sessions", "--revoke", "sess_12345678"], &env);
+    let bad1 = brigade_with_env(&["fleet", "sessions", "--revoke", SESS_ID], &env);
     assert_eq!(bad1.status.code(), Some(2));
     let bad2 = brigade_with_env(
         &[
@@ -443,14 +445,14 @@ fn fleet_dashboard_sessions_enroll_nodes_and_preference_end_to_end() {
             "sessions",
             "--dashboard",
             "--revoke",
-            "sess_12345678",
+            SESS_ID,
             "--all",
         ],
         &env,
     );
     assert_eq!(bad2.status.code(), Some(2));
 
-    // HTTPS hub fails closed with EXIT_NOT_PORTED (3) for dashboard sessions.
+    // HTTPS hub fails closed with EXIT_NOT_PORTED (3) for dashboard sessions listing.
     let https_dash = brigade_with_env(
         &["fleet", "sessions", "--dashboard"],
         &[
@@ -464,14 +466,14 @@ fn fleet_dashboard_sessions_enroll_nodes_and_preference_end_to_end() {
     // 1. fleet sessions --dashboard (text with pagination hint) and --json (with created_at)
     let dash = brigade_with_env(&["fleet", "sessions", "--dashboard"], &env);
     assert!(dash.status.success(), "stderr={}", stderr(&dash));
-    assert!(stdout(&dash).contains("sess_12345678"));
-    assert!(
-        stdout(&dash)
-            .contains("next page: brigade fleet sessions --dashboard --after sess_12345678")
-    );
+    assert!(stdout(&dash).contains(SESS_ID));
+    assert!(stdout(&dash).contains(&format!(
+        "next page: brigade fleet sessions --dashboard --after {SESS_ID}"
+    )));
     let dash_json = brigade_with_env(&["fleet", "sessions", "--dashboard", "--json"], &env);
     assert!(dash_json.status.success(), "stderr={}", stderr(&dash_json));
     let parsed_dash: Value = serde_json::from_str(&stdout(&dash_json)).unwrap();
+    assert_eq!(parsed_dash["sessions"][0]["session_id"], SESS_ID);
     assert_eq!(
         parsed_dash["sessions"][0]["created_at"],
         "2026-12-29T00:00:00Z"
@@ -479,17 +481,11 @@ fn fleet_dashboard_sessions_enroll_nodes_and_preference_end_to_end() {
 
     // 2. fleet sessions --dashboard --revoke
     let rev = brigade_with_env(
-        &[
-            "fleet",
-            "sessions",
-            "--dashboard",
-            "--revoke",
-            "sess_12345678",
-        ],
+        &["fleet", "sessions", "--dashboard", "--revoke", SESS_ID],
         &env,
     );
     assert!(rev.status.success(), "stderr={}", stderr(&rev));
-    assert!(stdout(&rev).contains("revoked browser session sess_12345678"));
+    assert!(stdout(&rev).contains(&format!("revoked browser session {SESS_ID}")));
 
     // 3. fleet enroll
     let enroll = brigade_with_env(
@@ -506,7 +502,7 @@ fn fleet_dashboard_sessions_enroll_nodes_and_preference_end_to_end() {
     assert!(enroll.status.success(), "stderr={}", stderr(&enroll));
     assert_eq!(
         stdout(&enroll).trim(),
-        "https://dash.example.com/enroll?code=enroll_abcdefgh"
+        format!("https://dash.example.com/enroll?code={ENROLL_CODE}")
     );
 
     // 4. fleet nodes add
@@ -589,96 +585,91 @@ fn fleet_dashboard_sessions_enroll_nodes_and_preference_end_to_end() {
 }
 
 #[test]
-fn fleet_flush_bisects_poison_events_and_preserves_stuck_spools() {
+fn fleet_flush_fails_closed_not_ported_until_fleet_client_flock() {
     let home = TempDir::new().unwrap();
     let home_str = home.path().to_str().unwrap();
 
-    // Resolve the machine node_id for this isolated BRIGADE_HOME.
-    let node_out = brigade_with_env(
-        &["node", "--machine", "--json"],
-        &[("BRIGADE_HOME", home_str)],
-    );
-    assert!(node_out.status.success());
-    let node_json: Value = serde_json::from_str(&stdout(&node_out)).unwrap();
-    let node_id = node_json["node_id"].as_str().unwrap().to_string();
-
     let spool_dir = home.path().join("fleet-spool");
     fs::create_dir_all(&spool_dir).unwrap();
-    let spool = spool_dir.join(format!("{node_id}.jsonl"));
-    fs::write(
-        &spool,
-        "{\"type\":\"good\",\"id\":1}\n{\"type\":\"poison\",\"id\":2}\n{\"type\":\"good\",\"id\":3}\n",
-    )
-    .unwrap();
+    let spool = spool_dir.join("node-1.jsonl");
+    fs::write(&spool, "{\"type\":\"good\",\"id\":1}\n").unwrap();
 
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = listener.local_addr().unwrap();
-    let hub_url = format!("http://{addr}");
-    let accepted = Arc::new(AtomicUsize::new(0));
-    let accepted_clone = Arc::clone(&accepted);
-
-    let handle = thread::spawn(move || {
-        // Bisection will send a few POST /events requests until all 3 records are resolved.
-        for _ in 0..10 {
-            let _ = listener.set_nonblocking(false);
-            let Ok((mut stream, _)) = listener.accept() else {
-                break;
-            };
-            let (_method, _target, body) = read_http_request(&mut stream);
-            let parsed: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
-            let Some(arr) = parsed.as_array() else {
-                write_http_json(
-                    &mut stream,
-                    "400 Bad Request",
-                    r#"{"error":"expected JSON array of events"}"#,
-                );
-                continue;
-            };
-            if body.contains("\"poison\"") {
-                write_http_json(
-                    &mut stream,
-                    "400 Bad Request",
-                    r#"{"error":"invalid event schema"}"#,
-                );
-            } else {
-                let count = arr.len();
-                accepted_clone.fetch_add(count, Ordering::SeqCst);
-                write_http_json(&mut stream, "200 OK", r#"{"ok":true}"#);
-                if accepted_clone.load(Ordering::SeqCst) >= 2 {
-                    break;
-                }
-            }
-        }
-    });
-
-    let env = [
-        ("BRIGADE_HOME", home_str),
-        ("BRIGADE_FLEET_HUB_URL", hub_url.as_str()),
-        ("BRIGADE_FLEET_TOKEN", "flush-token"),
-    ];
-
-    let flush = brigade_with_env(&["fleet", "flush"], &env);
-    assert!(
-        flush.status.success(),
+    let flush = brigade_with_env(&["fleet", "flush"], &[("BRIGADE_HOME", home_str)]);
+    assert_eq!(
+        flush.status.code(),
+        Some(i32::from(EXIT_NOT_PORTED)),
         "stdout={} stderr={}",
         stdout(&flush),
         stderr(&flush)
     );
-    assert!(stdout(&flush).contains("flushed 2 spooled event(s)"));
-    assert!(!spool.exists(), "spool should be cleared after flush");
-    let dl = spool_dir.join(format!("{node_id}.jsonl.rejected.jsonl"));
-    assert!(dl.is_file(), "poison event must be written to dead-letter");
-    let dl_text = fs::read_to_string(&dl).unwrap();
-    assert!(dl_text.contains("poison"));
+    assert!(
+        spool.is_file(),
+        "fail-closed NotPorted must leave spool untouched"
+    );
+}
 
-    handle.join().unwrap();
+#[test]
+fn guard_opf_malformed_policy_fails_closed_exit_2() {
+    let tmp = TempDir::new().unwrap();
+    let target = tmp.path().join("note.md");
+    fs::write(&target, "hello world\n").unwrap();
 
-    // Pending message spool fails closed with exit 1 (no fake success).
-    let msg_spool = spool_dir.join("messages-v1-abc.jsonl");
-    fs::write(&msg_spool, "{\"body\":\"hi\"}\n").unwrap();
-    let msg_flush = brigade_with_env(&["fleet", "flush"], &env);
-    assert_eq!(msg_flush.status.code(), Some(1));
-    assert!(stderr(&msg_flush).contains("could not flush fleet messages"));
+    // 1. Invalid action typo in backends.opf.action -> exit 2
+    let bad_action = tmp.path().join("bad-action.json");
+    fs::write(
+        &bad_action,
+        r#"{"extends":"public-repo","backends":{"opf":{"enabled":true,"action":"blck"}}}"#,
+    )
+    .unwrap();
+    let out1 = brigade_with_env(
+        &[
+            "guard",
+            "scan",
+            target.to_str().unwrap(),
+            "--policy",
+            bad_action.to_str().unwrap(),
+        ],
+        &[],
+    );
+    assert_eq!(out1.status.code(), Some(2), "stderr={}", stderr(&out1));
+
+    // 2. Non-object backends.opf -> exit 2
+    let bad_shape = tmp.path().join("bad-shape.json");
+    fs::write(
+        &bad_shape,
+        r#"{"extends":"public-repo","backends":{"opf":"yes"}}"#,
+    )
+    .unwrap();
+    let out2 = brigade_with_env(
+        &[
+            "guard",
+            "scan",
+            target.to_str().unwrap(),
+            "--policy",
+            bad_shape.to_str().unwrap(),
+        ],
+        &[],
+    );
+    assert_eq!(out2.status.code(), Some(2), "stderr={}", stderr(&out2));
+
+    // 3. Invalid rules.opf-pii action -> exit 2
+    let bad_rule = tmp.path().join("bad-rule.json");
+    fs::write(
+        &bad_rule,
+        r#"{"extends":"public-repo","rules":{"opf-pii":"nope"}}"#,
+    )
+    .unwrap();
+    let out3 = brigade_with_env(
+        &[
+            "guard",
+            "scan",
+            target.to_str().unwrap(),
+            "--policy",
+            bad_rule.to_str().unwrap(),
+        ],
+        &[],
+    );
+    assert_eq!(out3.status.code(), Some(2), "stderr={}", stderr(&out3));
 }
 
 // ---------------------------------------------------------------------------
@@ -768,6 +759,10 @@ fn hub_connector_serve_enforces_auth_transport_and_serves_mcp() {
                 "git": "/usr/bin/git",
                 "gh": "/usr/bin/gh",
             },
+        },
+        "tool_grants": {
+            "classes": ["read"],
+            "deny": ["memory_card"],
         },
         "hub": {
             "principal": "agent:cloud-agent",
@@ -886,7 +881,7 @@ fn hub_connector_serve_enforces_auth_transport_and_serves_mcp() {
     let init_json: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(init_json["result"]["serverInfo"]["name"], "cloud-agent");
 
-    // 5. Authenticated tools/list -> returns cloud-agent tools
+    // 5. Authenticated tools/list -> respects tool_grants (read only, memory_card denied)
     let list_req = r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#;
     let (status, body) = send_raw_http(
         &bind,
@@ -897,27 +892,91 @@ fn hub_connector_serve_enforces_auth_transport_and_serves_mcp() {
     );
     assert_eq!(status, 200, "body={body}");
     let list_json: Value = serde_json::from_str(&body).unwrap();
-    assert!(
-        list_json["result"]["tools"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|t| t["name"] == "memory_search")
-    );
+    let tool_names: Vec<&str> = list_json["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    assert_eq!(tool_names, vec!["memory_search"]);
 
-    // 6. Unpermitted tool call -> 400 tool_not_permitted
-    let bad_tool = r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"shell_exec","arguments":{}}}"#;
-    let (status, body) = send_raw_http(
+    // 6. Denied tool call (both outside class and explicitly denied) -> 400 tool_not_permitted
+    for denied in ["handoff_write", "memory_card", "shell_exec"] {
+        let bad_tool = format!(
+            r#"{{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{{"name":"{denied}","arguments":{{}}}}}}"#
+        );
+        let (status, body) = send_raw_http(
+            &bind,
+            &format!(
+                "POST /mcp HTTP/1.1\r\nHost: {bind}\r\nAuthorization: Bearer {listener_token}\r\nContent-Length: {}\r\n\r\n{bad_tool}",
+                bad_tool.len()
+            ),
+        );
+        assert_eq!(status, 400, "tool={denied} body={body}");
+        assert!(
+            body.contains("tool_not_permitted"),
+            "tool={denied} body={body}"
+        );
+    }
+
+    // 7. Strict HTTP header parsing + IPv6 loopback Host allowance
+    let (status, _) = send_raw_http(
         &bind,
         &format!(
-            "POST /mcp HTTP/1.1\r\nHost: {bind}\r\nAuthorization: Bearer {listener_token}\r\nContent-Length: {}\r\n\r\n{bad_tool}",
-            bad_tool.len()
+            "POST /mcp HTTP/1.1\r\nHost : {bind}\r\nAuthorization: Bearer {listener_token}\r\nContent-Length: 2\r\n\r\n{{}}"
         ),
     );
-    assert_eq!(status, 400, "body={body}");
-    assert!(body.contains("tool_not_permitted"));
+    assert_eq!(status, 400, "whitespace before ':' must be rejected");
 
-    // 7. `hub connector canary` against the live Rust listener -> ok: true
+    let (status, _) = send_raw_http(
+        &bind,
+        &format!(
+            "POST /mcp HTTP/1.1\r\nHost: {bind}\r\nAuthorization: Bearer {listener_token}\r\nContent-Length: +2\r\n\r\n{{}}"
+        ),
+    );
+    assert_eq!(
+        status, 400,
+        "leading '+' in Content-Length must be rejected"
+    );
+
+    let (status, _) = send_raw_http(
+        &bind,
+        &format!(
+            "POST /mcp HTTP/1.1\r\nHost: {bind}\r\nAuthorization: Bearer {listener_token}\r\nTransfer-Encoding: gzip\r\nContent-Length: 2\r\n\r\n{{}}"
+        ),
+    );
+    assert_eq!(status, 400, "any Transfer-Encoding header must be rejected");
+
+    let (status, _) = send_raw_http(
+        &bind,
+        &format!(
+            "POST /mcp HTTP/1.1\r\nHost: [::1]:{port}\r\nAuthorization: Bearer {listener_token}\r\nContent-Length: {}\r\n\r\n{init_req}",
+            init_req.len()
+        ),
+    );
+    assert_eq!(status, 200, "[::1]:<port> loopback Host must be allowed");
+
+    // 8. Per-request token rotation takes effect immediately without restart
+    let rotated_token = "rotated-secret-token-9876543210fedcba9876543210";
+    write_private(&listener_token_path, rotated_token);
+    let (status, _) = send_raw_http(
+        &bind,
+        &format!(
+            "POST /mcp HTTP/1.1\r\nHost: {bind}\r\nAuthorization: Bearer {listener_token}\r\nContent-Length: {}\r\n\r\n{init_req}",
+            init_req.len()
+        ),
+    );
+    assert_eq!(status, 401, "old token must be rejected after rotation");
+    let (status, _) = send_raw_http(
+        &bind,
+        &format!(
+            "POST /mcp HTTP/1.1\r\nHost: {bind}\r\nAuthorization: Bearer {rotated_token}\r\nContent-Length: {}\r\n\r\n{init_req}",
+            init_req.len()
+        ),
+    );
+    assert_eq!(status, 200, "rotated token must be accepted immediately");
+
+    // 9. `hub connector canary` against the live Rust listener -> ok: true
     let canary = brigade_with_env(
         &[
             "hub",
