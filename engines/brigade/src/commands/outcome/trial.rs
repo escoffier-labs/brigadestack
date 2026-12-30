@@ -767,26 +767,75 @@ fn hook_valid_events(val: Option<&Value>) -> Vec<(i64, String, Option<String>, b
     out
 }
 
+fn hook_clamp_start(val: Option<&Value>, now_micros: i64) -> i64 {
+    match val.and_then(Value::as_str).and_then(Timestamp::parse_iso) {
+        Some(ts) if ts.0 <= now_micros => ts.0,
+        _ => now_micros,
+    }
+}
+
 fn hook_bash_in_flight(state: &Map<String, Value>, now_micros: i64) -> bool {
-    if let Some(at_str) = state.get("pending_bash_at").and_then(Value::as_str) {
-        let started = Timestamp::parse_iso(at_str)
-            .map(|t| t.0)
-            .unwrap_or(now_micros);
-        return now_micros - started <= HOOK_BASH_MARKER_LIFETIME_MICROS;
+    let mut starts: Vec<i64> = Vec::new();
+    if let Some(commands) = state
+        .get("pending_bash_commands")
+        .and_then(Value::as_object)
+    {
+        for (key, value) in commands {
+            if key.is_empty() {
+                continue;
+            }
+            if let Some(arr) = value.as_array() {
+                if arr.len() == 2 && arr[0].as_str().is_some_and(|s| !s.is_empty()) {
+                    starts.push(hook_clamp_start(Some(&arr[1]), now_micros));
+                }
+            }
+        }
     }
-    if state.get("pending_bash").and_then(Value::as_bool) == Some(true) {
-        return true;
+    let has_legacy_fp = state
+        .get("pending_bash_fingerprint")
+        .is_some_and(|v| !v.is_null());
+    let has_legacy_started = state
+        .get("pending_bash_started_at")
+        .is_some_and(|v| !v.is_null());
+    if has_legacy_fp || has_legacy_started {
+        starts.push(hook_clamp_start(
+            state.get("pending_bash_started_at"),
+            now_micros,
+        ));
     }
-    if let Some(obj) = state.get("pending_bash").and_then(Value::as_object) {
-        let started = obj
-            .get("at")
-            .and_then(Value::as_str)
-            .and_then(Timestamp::parse_iso)
-            .map(|t| t.0)
-            .unwrap_or(now_micros);
-        return now_micros - started <= HOOK_BASH_MARKER_LIFETIME_MICROS;
+    starts
+        .into_iter()
+        .max()
+        .is_some_and(|started| now_micros - started <= HOOK_BASH_MARKER_LIFETIME_MICROS)
+}
+
+fn hook_pre_write_checks(state: &Map<String, Value>) -> Vec<&Map<String, Value>> {
+    let Some(arr) = state.get("dependency_checks").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in arr {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        if obj.get("phase").and_then(Value::as_str) != Some("pre_write") {
+            continue;
+        }
+        if !obj.get("checked_at").is_some_and(Value::is_string) {
+            continue;
+        }
+        if let Some(unseen) = obj.get("unseen_dependents") {
+            if !unseen.is_null()
+                && !unseen
+                    .as_array()
+                    .is_some_and(|a| a.iter().all(Value::is_string))
+            {
+                continue;
+            }
+        }
+        out.push(obj);
     }
-    false
+    out
 }
 
 fn hook_foreign_wrote(
@@ -834,21 +883,19 @@ fn hook_foreign_wrote(
         .and_then(Timestamp::parse_iso)
         .map(|t| t.0);
     let announced_since = pending_micros.map_or(since_micros, |p| since_micros.min(p));
-    if let Some(checks) = state.get("write_checks").and_then(Value::as_array) {
-        for check in checks.iter().filter_map(Value::as_object) {
-            if let Some(checked_at) = check
-                .get("checked_at")
-                .and_then(Value::as_str)
-                .and_then(Timestamp::parse_iso)
+    for check in hook_pre_write_checks(state) {
+        if let Some(checked_at) = check
+            .get("checked_at")
+            .and_then(Value::as_str)
+            .and_then(Timestamp::parse_iso)
+        {
+            if checked_at.0 >= announced_since
+                && hook_maybe_same_file(
+                    check.get("file_path").and_then(Value::as_str),
+                    subject_path,
+                )
             {
-                if checked_at.0 >= announced_since
-                    && hook_maybe_same_file(
-                        check.get("file_path").and_then(Value::as_str),
-                        subject_path,
-                    )
-                {
-                    return true;
-                }
+                return true;
             }
         }
     }
@@ -883,17 +930,13 @@ fn hook_owns_subject(
         .and_then(Value::as_str)
         == start.get("id").and_then(Value::as_str)
     {
-        for key in ["written_paths", "files_written"] {
-            if let Some(arr) = state.get(key).and_then(Value::as_array) {
-                if arr
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .any(|p| hook_same_file(Some(p), subject_path))
-                {
-                    return true;
-                }
-            }
-        }
+        return hook_pre_write_checks(state).into_iter().any(|check| {
+            check
+                .get("tool_name")
+                .and_then(Value::as_str)
+                .is_some_and(|t| matches!(t, "Edit" | "Write" | "NotebookEdit"))
+                && hook_same_file(check.get("file_path").and_then(Value::as_str), subject_path)
+        });
     }
     false
 }

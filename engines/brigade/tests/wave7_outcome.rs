@@ -1042,8 +1042,68 @@ fn hook_producer_live_ownership_rejects_bash_only_and_foreign_writes_and_accepts
         "{j2}"
     );
 
-    // Case 3: Remove foreign session -> own Edit event qualifies as eligible!
+    // Case 3: Foreign in-flight `pending_bash_commands` must also veto (`concurrent_session_ownership`).
+    fs::write(
+        &foreign_path,
+        pyjson::dumps(
+            &json!({
+                "session_fingerprint": "fedcba9876543210",
+                "target": ws.path().display().to_string(),
+                "pending_bash_commands": {
+                    "toolu_123": ["fp-abc", "2026-12-30T13:30:00+00:00"]
+                },
+            }),
+            Style::Indent2,
+        ),
+    )
+    .unwrap();
+    let out_bash = run_brigade(
+        &[
+            "outcome",
+            "backfill",
+            "scorecard",
+            "--target",
+            ws.path().to_str().unwrap(),
+            "--json",
+        ],
+        ws.path(),
+        home.path(),
+    );
+    assert_eq!(
+        out_bash.status.code(),
+        Some(0),
+        "stderr={}",
+        stderr(&out_bash)
+    );
+    let j_bash: Value = serde_json::from_str(&stdout(&out_bash)).unwrap();
+    assert_eq!(
+        j_bash["ineligible_by_reason"]["concurrent_session_ownership"], 1,
+        "foreign pending_bash_commands must veto: {j_bash}"
+    );
+
+    // Case 4: Remove foreign session and simulate write_events eviction with `dependency_checks` fallback -> eligible!
     fs::remove_file(&foreign_path).unwrap();
+    fs::write(
+        &own_state_path,
+        pyjson::dumps(
+            &json!({
+                "session_fingerprint": fp,
+                "target": ws.path().display().to_string(),
+                "start": { "id": start_id, "at": start_at, "git": git_snap },
+                "write_events": [],
+                "dependency_checks": [
+                    {
+                        "phase": "pre_write",
+                        "tool_name": "Edit",
+                        "checked_at": "2026-12-30T10:02:00+00:00",
+                        "file_path": fix.skill_rel,
+                    }
+                ],
+            }),
+            Style::Indent2,
+        ),
+    )
+    .unwrap();
     let out3 = run_brigade(
         &[
             "outcome",
@@ -1058,7 +1118,10 @@ fn hook_producer_live_ownership_rejects_bash_only_and_foreign_writes_and_accepts
     );
     assert_eq!(out3.status.code(), Some(0), "stderr={}", stderr(&out3));
     let j3: Value = serde_json::from_str(&stdout(&out3)).unwrap();
-    assert_eq!(j3["eligible"], 1, "owned Edit event must qualify: {j3}");
+    assert_eq!(
+        j3["eligible"], 1,
+        "dependency_checks pre_write Edit fallback must qualify: {j3}"
+    );
 }
 
 #[test]
