@@ -354,9 +354,10 @@ pub fn validate_contract_payload(
     match payload.get("budget").and_then(JsonValue::as_object) {
         None => errors.push("verification_contract.budget must be a JSON object".into()),
         Some(budget) => {
-            if positive_f64(budget.get("latency_seconds")).is_none() {
+            if positive_u64(budget.get("latency_seconds")).is_none() {
                 errors.push(
-                    "verification_contract.budget.latency_seconds must be a positive number".into(),
+                    "verification_contract.budget.latency_seconds must be a positive integer"
+                        .into(),
                 );
             }
             if let Some(tb) = budget.get("token_budget") {
@@ -374,7 +375,7 @@ pub fn validate_contract_payload(
                 "output_tokens",
             ] {
                 if let Some(val) = budget.get(field) {
-                    if !val.is_null() && positive_u64(Some(val)).is_none() {
+                    if positive_u64(Some(val)).is_none() {
                         errors.push(format!(
                             "verification_contract.budget.{field} must be a positive integer"
                         ));
@@ -420,7 +421,7 @@ pub fn contract_from_payload(
             .map(str::to_string),
     };
     let budget = VerificationBudget {
-        latency_seconds: positive_f64(budget_obj.get("latency_seconds")).unwrap(),
+        latency_seconds: positive_u64(budget_obj.get("latency_seconds")).unwrap() as f64,
         token_budget: non_negative_u64(budget_obj.get("token_budget")),
         wall_clock_seconds: positive_u64(budget_obj.get("wall_clock_seconds")),
         worker_dispatch_count: positive_u64(budget_obj.get("worker_dispatch_count")),
