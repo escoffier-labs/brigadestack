@@ -228,7 +228,7 @@ fn curl_json_request(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|_| "transport-failure")?;
+        .map_err(|_| "curl-unavailable")?;
     if let Some(mut stdin) = child.stdin.take() {
         let _ = stdin.write_all(cfg.as_bytes());
     }
@@ -771,6 +771,21 @@ pub(crate) fn run_cloud_launch(args: &CloudLaunchArgs) -> CommandOutcome {
     let resp = curl_json_request("POST", &endpoint, None, Some(&api_key), Some(&req_body));
     let (http_code, body) = match resp {
         Ok(pair) => pair,
+        Err("curl-unavailable") => {
+            return emit_launch_outcome(
+                json!({
+                    "ok": false,
+                    "provider": "cursor-cloud",
+                    "label": label,
+                    "prompt_hash": prompt_hash,
+                    "reason": "transport-failure",
+                    "task_id": Value::Null,
+                    "run_id": Value::Null,
+                }),
+                args.json,
+                1,
+            );
+        }
         Err(_) => {
             return emit_launch_outcome(
                 json!({
