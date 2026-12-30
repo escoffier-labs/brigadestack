@@ -10,6 +10,22 @@ use crate::CommandOutcome;
 use crate::commands::search::resolve_target_dir;
 use crate::commands::{expand_user, json_pretty, not_ported_subcommand};
 
+mod adapter;
+mod challenge;
+mod check;
+mod doctor;
+mod gate;
+mod kani;
+mod lean4;
+mod lock;
+mod policy;
+mod receipt;
+mod rust_source;
+mod sanity;
+mod summary;
+mod util;
+mod validate;
+
 const PROOF_GATE_WORKFLOW_TEMPLATE: &str =
     include_str!("../../../../src/brigade/templates/proof/proof-gate.yml");
 
@@ -224,11 +240,11 @@ pub fn dispatch(args: &ProofArgs) -> CommandOutcome {
         ProofCommand::Show(a) => cmd_show(a),
         ProofCommand::Runs(a) => cmd_runs(a),
         ProofCommand::CiInit(a) => cmd_ci_init(a),
-        ProofCommand::Doctor(a) => cmd_doctor(a),
-        ProofCommand::Check(_) => CommandOutcome::not_ported("proof check"),
-        ProofCommand::Gate(_) => CommandOutcome::not_ported("proof gate"),
-        ProofCommand::Challenge(_) => CommandOutcome::not_ported("proof challenge"),
-        ProofCommand::Sanity(_) => CommandOutcome::not_ported("proof sanity"),
+        ProofCommand::Doctor(a) => doctor::run(a),
+        ProofCommand::Check(a) => check::run(a),
+        ProofCommand::Gate(a) => gate::run(a),
+        ProofCommand::Challenge(a) => challenge::run(a),
+        ProofCommand::Sanity(a) => sanity::run(a),
         ProofCommand::Unported(rest) => not_ported_subcommand("proof", rest),
     }
 }
@@ -242,10 +258,6 @@ fn require_target_dir(raw: &Path) -> Result<PathBuf, CommandOutcome> {
         ));
     }
     Ok(resolved)
-}
-
-fn runs_root(target: &Path) -> PathBuf {
-    target.join(".brigade").join("proof").join("runs")
 }
 
 fn valid_run_id(run_id: &str) -> bool {
@@ -263,7 +275,7 @@ fn valid_run_id(run_id: &str) -> bool {
 }
 
 fn list_receipt_entries(target: &Path) -> Vec<(String, PathBuf, JsonValue)> {
-    let root = runs_root(target);
+    let root = receipt::runs_root(target);
     let Ok(read_dir) = std::fs::read_dir(&root) else {
         return Vec::new();
     };
@@ -311,78 +323,6 @@ fn list_receipt_entries(target: &Path) -> Vec<(String, PathBuf, JsonValue)> {
         kb.cmp(ka).then_with(|| b.0.cmp(&a.0))
     });
     entries
-}
-
-fn format_list_or_none(val: Option<&JsonValue>) -> String {
-    match val.and_then(JsonValue::as_array) {
-        Some(arr) if !arr.is_empty() => serde_json::to_string(arr).unwrap_or_else(|_| "[]".into()),
-        _ => "none".to_string(),
-    }
-}
-
-fn assumption_summary(doc: &JsonValue) -> String {
-    let checker = doc.get("checker").and_then(JsonValue::as_object);
-    let checker_name = checker
-        .and_then(|c| c.get("name"))
-        .and_then(JsonValue::as_str)
-        .unwrap_or("");
-    let axioms = format_list_or_none(doc.get("observed_axioms"));
-    let assumptions = format_list_or_none(doc.get("observed_assumptions"));
-    let violations = format_list_or_none(doc.get("disallowed_flags"));
-    let allowances = doc
-        .get("applied_audit_allowances")
-        .and_then(JsonValue::as_array)
-        .filter(|a| !a.is_empty());
-
-    let mut parts = if checker_name == "lean4" {
-        let kr_status = checker
-            .and_then(|c| c.get("kernel_recheck"))
-            .and_then(JsonValue::as_object)
-            .and_then(|k| k.get("status"))
-            .and_then(JsonValue::as_str)
-            .unwrap_or("unknown");
-        let disallowed_ax = format_list_or_none(doc.get("disallowed_axioms"));
-        vec![
-            format!("axioms={axioms}"),
-            format!("assumptions={assumptions}"),
-            format!("kernel_recheck={kr_status}"),
-            format!("disallowed_axioms={disallowed_ax}"),
-            format!("violations={violations}"),
-        ]
-    } else {
-        let bounds = format_list_or_none(doc.get("observed_bounds"));
-        let stubs = format_list_or_none(doc.get("observed_stubs"));
-        let solver = checker
-            .and_then(|c| c.get("solver"))
-            .filter(|v| !v.is_null())
-            .map(|v| serde_json::to_string(v).unwrap_or_else(|_| "unknown".into()))
-            .unwrap_or_else(|| "unknown".into());
-        let unwinding = checker
-            .and_then(|c| c.get("unwinding_assertions_enabled"))
-            .map(|v| v.to_string())
-            .unwrap_or_else(|| "None".into());
-        let reach = checker
-            .and_then(|c| c.get("assertion_reach_checks_enabled"))
-            .map(|v| v.to_string())
-            .unwrap_or_else(|| "None".into());
-        vec![
-            format!("bounds={bounds}"),
-            format!("stubs={stubs}"),
-            format!("assumptions={assumptions}"),
-            format!("axioms={axioms}"),
-            format!("solver={solver}"),
-            format!("unwinding_assertions={unwinding}"),
-            format!("reach_checks={reach}"),
-            format!("violations={violations}"),
-        ]
-    };
-    if let Some(arr) = allowances {
-        parts.push(format!(
-            "audit_allowances={}",
-            serde_json::to_string(arr).unwrap_or_else(|_| "[]".into())
-        ));
-    }
-    parts.join("; ")
 }
 
 fn cmd_runs(args: &ProofRunsArgs) -> CommandOutcome {
@@ -488,7 +428,12 @@ fn cmd_show(args: &ProofShowArgs) -> CommandOutcome {
                 .and_then(JsonValue::as_str)
                 .unwrap_or("None")
         ),
-        format!("ASSUMPTIONS: {}", assumption_summary(&payload)),
+        format!(
+            "ASSUMPTIONS: {}",
+            payload
+                .as_object()
+                .map_or_else(String::new, |doc| check::assumption_summary(doc, false))
+        ),
         format!(
             "STATUS: {}",
             payload
@@ -636,22 +581,4 @@ fn cmd_ci_init(args: &ProofCiInitArgs) -> CommandOutcome {
     }
     let shown = normalized.strip_prefix(&target).unwrap_or(&normalized);
     CommandOutcome::ok(format!("workflow: {} ({status})", shown.display()))
-}
-
-fn cmd_doctor(args: &ProofDoctorArgs) -> CommandOutcome {
-    if args.allow_bootstrap && args.allow_repin {
-        return CommandOutcome::err(
-            2,
-            "error: --allow-bootstrap and --allow-repin are mutually exclusive",
-        );
-    }
-    if let Some(ref explicit) = args.policy_base {
-        if explicit.starts_with('-') {
-            return CommandOutcome::err(
-                2,
-                format!("error: --policy-base must not start with '-': {explicit}"),
-            );
-        }
-    }
-    CommandOutcome::not_ported("proof doctor")
 }
