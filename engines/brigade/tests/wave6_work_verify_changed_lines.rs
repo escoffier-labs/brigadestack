@@ -577,3 +577,74 @@ fn invalid_changed_lines_flags_fail_closed_before_running_commands_or_creating_r
     assert!(!sentinel.exists());
     assert!(!repo.path().join(".brigade/work/verify-runs").exists());
 }
+
+#[cfg(unix)]
+#[test]
+fn streamed_fifo_diff_enforces_changed_lines_without_rereading() {
+    let Some(py) = python_exe() else {
+        return;
+    };
+    let repo = TempDir::new().unwrap();
+    let home = TempDir::new().unwrap();
+    let aux = TempDir::new().unwrap();
+    init_repo(repo.path());
+
+    let fifo = aux.path().join("streamed.diff");
+    let mkfifo = Command::new("mkfifo").arg(&fifo).status().unwrap();
+    assert!(mkfifo.success(), "mkfifo failed");
+
+    // Feed the FIFO exactly once in a background thread (like process substitution <(git diff ...)).
+    let fifo_writer = fifo.clone();
+    let writer = std::thread::spawn(move || {
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .open(&fifo_writer)
+            .expect("open fifo for write");
+        f.write_all(SINGLE_FILE_DIFF.as_bytes())
+            .expect("write diff to fifo");
+    });
+
+    // Cover only 1 of 3 executable lines -> 3333 bps < 8000 bps -> must fail with exit 4.
+    let script = aux.path().join("emit.py");
+    write_file(&script, EMIT_SCRIPT);
+    let payload = aux.path().join("events.jsonl");
+    write_file(
+        &payload,
+        "{\"event\":\"pass\",\"nodeid\":\"tests/test_app.py::test_one\",\"duration_s\":0.01,\"retry\":0,\"covered\":[[\"src/app.py\",10,10]]}\n",
+    );
+    let argv_json = json!([
+        py,
+        script.display().to_string(),
+        "{events}",
+        payload.display().to_string(),
+    ])
+    .to_string();
+
+    let args = vec![
+        "work".into(),
+        "verify".into(),
+        "run".into(),
+        "--target".into(),
+        repo.path().display().to_string(),
+        "--argv-json".into(),
+        argv_json,
+        "--changed-lines-diff".into(),
+        fifo.display().to_string(),
+        "--enforce-changed-lines".into(),
+        "--json".into(),
+    ];
+    let out = brigade_isolated(home.path(), &args, None);
+    writer.join().expect("fifo writer thread");
+    assert_eq!(
+        out.status.code(),
+        Some(4),
+        "streamed FIFO diff must not be reread as empty; stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    let receipt = parse_stdout_json(&out);
+    assert_eq!(receipt["status"], "failed");
+    assert_eq!(receipt["changed_lines"]["status"], "below_threshold");
+    assert_eq!(receipt["changed_lines"]["gated"]["executable_lines"], 3);
+    assert_eq!(receipt["changed_lines"]["gated"]["covered_lines"], 1);
+}

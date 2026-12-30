@@ -2439,8 +2439,11 @@ pub fn work_run(request: &WorkRunRequest) -> Result<WorkRunReport> {
         options.hermetic = request.hermetic;
         options.require_base_pinned = request.hermetic && request.require_base_pinned;
         options.enforce_control_policy = request.hermetic && request.require_base_pinned;
-        options.changed_lines = request.changed_lines.clone();
-        let gate = crate::gate::execute_gate(&gate_plan, &options)?;
+        let gate = crate::gate::execute_gate_with_prepared(
+            &gate_plan,
+            &options,
+            prepared_changed_lines.as_ref(),
+        )?;
         let changed_lines = gate.changed_lines.clone();
         let display_by_id: BTreeMap<String, String> = {
             let ids = gate

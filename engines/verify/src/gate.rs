@@ -2566,6 +2566,15 @@ fn write_command_cas_entries(
 /// optionally serve/write Phase 3A local CAS entries, and return a fail-closed
 /// gate report.
 pub fn execute_gate(plan: &GatePlan, options: &GateOptions) -> Result<GateReport> {
+    let prepared_changed_lines = prepare_changed_lines(options.changed_lines.as_ref())?;
+    execute_gate_with_prepared(plan, options, prepared_changed_lines.as_ref())
+}
+
+pub(crate) fn execute_gate_with_prepared(
+    plan: &GatePlan,
+    options: &GateOptions,
+    prepared_changed_lines: Option<&PreparedChangedLines>,
+) -> Result<GateReport> {
     plan.validate()?;
     validate_gate_options(options)?;
     if options.hermetic {
@@ -2576,7 +2585,6 @@ pub fn execute_gate(plan: &GatePlan, options: &GateOptions) -> Result<GateReport
             );
         }
     }
-    let prepared_changed_lines = prepare_changed_lines(options.changed_lines.as_ref())?;
     let root = fs::canonicalize(&options.root)
         .with_context(|| format!("resolving repository root {}", options.root.display()))?;
     if !root.is_dir() {
@@ -2904,10 +2912,8 @@ pub fn execute_gate(plan: &GatePlan, options: &GateOptions) -> Result<GateReport
         None
     };
 
-    let changed_lines_enforce = prepared_changed_lines
-        .as_ref()
-        .is_some_and(PreparedChangedLines::enforce);
-    let changed_lines_report = match &prepared_changed_lines {
+    let changed_lines_enforce = prepared_changed_lines.is_some_and(PreparedChangedLines::enforce);
+    let changed_lines_report = match prepared_changed_lines {
         Some(prepared) => Some(prepared.evaluate(&coverage)?),
         None => None,
     };

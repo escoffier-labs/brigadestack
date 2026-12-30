@@ -21,9 +21,9 @@ use brigade_memory::fsio::{MAX_STATE_BYTES, ReadError, read_bounded};
 use brigade_verify_engine::gate::CommandStatus;
 use brigade_verify_engine::work_plan::{planner_env, worktree_tree};
 use brigade_verify_engine::{
-    BLOOD_POLICY_PATH, BloodEngine, BloodPolicy, BloodPolicyMode, ChangedLinesReport,
-    ChangedLinesStatus, CoveredUnion, GateChangedLinesConfig, PreparedChangedLines, ReceiptCommand,
-    ReceiptView, ReuseRequest, WorkCommand, WorkRunRequest, blood_receipt_command, blood_report_rc,
+    BLOOD_POLICY_PATH, BloodEngine, BloodPolicy, BloodPolicyMode, ChangedLinesStatus, CoveredUnion,
+    GateChangedLinesConfig, PreparedChangedLines, ReceiptCommand, ReceiptView, ReuseRequest,
+    WorkCommand, WorkRunRequest, blood_receipt_command, blood_report_rc,
     changed_files_for_work_run, load_blood_policy, prepare_changed_lines, process_env,
     run_blood_for_policy, select_reuse_receipt, sha256_hex, stamp_gating, work_run,
 };
@@ -232,8 +232,8 @@ pub(super) fn run_verify_run(args: &WorkVerifyRunArgs) -> CommandOutcome {
     }
     let timeout_s = u64::try_from(args.timeout).unwrap_or(u64::MAX);
 
-    let (changed_lines_config, prepared_changed_lines) = match resolve_changed_lines_args(args) {
-        Ok(pair) => pair,
+    let prepared_changed_lines = match resolve_changed_lines_args(args) {
+        Ok(prepared) => prepared,
         Err(msg) => return CommandOutcome::err(2, format!("error: {msg}")),
     };
 
@@ -344,7 +344,7 @@ pub(super) fn run_verify_run(args: &WorkVerifyRunArgs) -> CommandOutcome {
         && manifest.is_none()
         && all_valid
         && active_blood_policy.is_none()
-        && changed_lines_config.is_none()
+        && prepared_changed_lines.is_none()
     {
         if let Some(fingerprint) = tree_before.as_deref() {
             let (candidate_views, candidate_sources) = load_reuse_candidates(&resolved);
@@ -400,7 +400,7 @@ pub(super) fn run_verify_run(args: &WorkVerifyRunArgs) -> CommandOutcome {
 
     if active_blood_policy.is_some() && reuse_skipped.is_none() && !args.no_reuse {
         reuse_skipped = Some("blood_policy_disables_reuse".to_string());
-    } else if changed_lines_config.is_some() && reuse_skipped.is_none() && !args.no_reuse {
+    } else if prepared_changed_lines.is_some() && reuse_skipped.is_none() && !args.no_reuse {
         reuse_skipped = Some("changed_lines_disables_reuse".to_string());
     }
     if let Some(reason) = &reuse_skipped {
@@ -420,7 +420,6 @@ pub(super) fn run_verify_run(args: &WorkVerifyRunArgs) -> CommandOutcome {
         active_blood_policy.as_ref(),
         blood_engine_override,
         args.blood,
-        changed_lines_config.as_ref(),
         prepared_changed_lines.as_ref(),
     ) {
         Ok((receipt, rc)) => finish_outcome(
@@ -1116,7 +1115,7 @@ fn try_write_reused_receipt(
 
 fn resolve_changed_lines_args(
     args: &WorkVerifyRunArgs,
-) -> Result<(Option<GateChangedLinesConfig>, Option<PreparedChangedLines>), String> {
+) -> Result<Option<PreparedChangedLines>, String> {
     if args.changed_lines_diff.is_none()
         && (args.changed_lines_policy.is_some()
             || args.changed_lines_threshold_bps.is_some()
@@ -1130,7 +1129,7 @@ fn resolve_changed_lines_args(
         );
     }
     let Some(diff_arg) = &args.changed_lines_diff else {
-        return Ok((None, None));
+        return Ok(None);
     };
     let (diff_path, diff_bytes) = if diff_arg.as_os_str() == "-" {
         let mut buf = Vec::new();
@@ -1150,8 +1149,7 @@ fn resolve_changed_lines_args(
         head: args.changed_lines_head.clone(),
         enforce: args.enforce_changed_lines,
     };
-    let prepared = prepare_changed_lines(Some(&cfg)).map_err(|err| format!("{err:#}"))?;
-    Ok((Some(cfg), prepared))
+    prepare_changed_lines(Some(&cfg)).map_err(|err| format!("{err:#}"))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1168,7 +1166,6 @@ fn execute_and_write_receipt(
     active_blood_policy: Option<&BloodPolicy>,
     blood_engine_override: Option<BloodEngine>,
     blood_required: bool,
-    changed_lines_config: Option<&GateChangedLinesConfig>,
     prepared_changed_lines: Option<&PreparedChangedLines>,
 ) -> Result<(JsonMap<String, JsonValue>, i32), String> {
     let started_sys = SystemTime::now();
@@ -1180,8 +1177,6 @@ fn execute_and_write_receipt(
     let (argv_hashes, _) = compute_argv_file_hashes(target, planned);
     let mut command_records: Vec<JsonValue> = Vec::with_capacity(planned.len());
     let mut combined_coverage = CoveredUnion::new();
-    let mut single_cmd_changed_lines: Option<ChangedLinesReport> = None;
-    let thread_changed_lines_directly = planned.len() == 1 && changed_lines_config.is_some();
     let mut rc = 0i32;
 
     // Parse and execute each command sequentially like Python: a build step
@@ -1251,19 +1246,12 @@ fn execute_and_write_receipt(
                     require_base_pinned: false,
                     blood_policy_mode: BloodPolicyMode::Off,
                     blood_engine: None,
-                    changed_lines: if thread_changed_lines_directly {
-                        changed_lines_config.cloned()
-                    } else {
-                        None
-                    },
+                    changed_lines: None,
                 };
                 let report = work_run(&req);
                 let completed_sys = SystemTime::now();
                 let record = match report {
                     Ok(report) => {
-                        if let Some(cl) = report.changed_lines.clone() {
-                            single_cmd_changed_lines = Some(cl);
-                        }
                         if let Some(gate) = report.gate.as_ref() {
                             combined_coverage.merge(&gate.covered_union);
                         }
@@ -1429,14 +1417,13 @@ fn execute_and_write_receipt(
             rc = blood_rc;
         }
     }
-    let changed_lines_report = match (single_cmd_changed_lines, prepared_changed_lines) {
-        (Some(report), _) => Some(report),
-        (None, Some(prepared)) => Some(
+    let changed_lines_report = match prepared_changed_lines {
+        Some(prepared) => Some(
             prepared
                 .evaluate(&combined_coverage)
                 .map_err(|err| format!("evaluating changed-line coverage: {err:#}"))?,
         ),
-        (None, None) => None,
+        None => None,
     };
     let changed_lines_failed = prepared_changed_lines.is_some_and(PreparedChangedLines::enforce)
         && changed_lines_report
