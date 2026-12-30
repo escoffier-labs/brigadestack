@@ -1870,22 +1870,50 @@ fn eval_ec09_guard_audit(target: &Path, run_id: Option<&str>) -> ClaimReadiness 
     if fs::symlink_metadata(&path).is_ok() {
         match read_json_object_safe(target, &path) {
             Ok(obj) => {
-                let blocked = obj.get("blocked").and_then(Value::as_bool) == Some(true)
-                    || obj.get("ok").and_then(Value::as_bool) == Some(false);
-                let mut obs = ArtifactObservation::new(
-                    relpath(target, &path),
-                    "structure_observed",
-                    if blocked {
-                        "failed"
-                    } else {
-                        "structure_observed"
+                let mut obs = match obj.get("summary").and_then(Value::as_object) {
+                    None => {
+                        let mut o = ArtifactObservation::new(
+                            relpath(target, &path),
+                            "discovered",
+                            "invalid",
+                        );
+                        o.reasons.insert("schema_missing");
+                        o
+                    }
+                    Some(summary) => match summary.get("blocked").and_then(Value::as_bool) {
+                        Some(true) => {
+                            let mut o = ArtifactObservation::new(
+                                relpath(target, &path),
+                                "structure_observed",
+                                "failed",
+                            );
+                            o.reasons.insert("guard_blocked");
+                            o
+                        }
+                        Some(false) => {
+                            let mut o = ArtifactObservation::new(
+                                relpath(target, &path),
+                                "structure_observed",
+                                "structure_observed",
+                            );
+                            o.reasons.insert("verifier_not_wired");
+                            o
+                        }
+                        None => {
+                            let mut o = ArtifactObservation::new(
+                                relpath(target, &path),
+                                "structure_observed",
+                                "incomplete",
+                            );
+                            o.reasons.insert("no_explicit_verdict");
+                            o.dimensions.insert(
+                                "population",
+                                DimState::new("unknown", Some("no_explicit_verdict")),
+                            );
+                            o
+                        }
                     },
-                );
-                if blocked {
-                    obs.reasons.insert("guard_blocked");
-                } else {
-                    obs.reasons.insert("verifier_not_wired");
-                }
+                };
                 apply_run_binding(&mut obs, run_id, None, "none");
                 observations.push(obs);
             }
