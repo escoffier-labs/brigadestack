@@ -796,7 +796,7 @@ fn verify_run_approval(
         let reason_ok = predicate
             .get("reason")
             .and_then(Value::as_str)
-            .is_some_and(|r| r.len() <= 500);
+            .is_some_and(|r| r.chars().count() <= 500);
         let Some(recorded_producer_keyids) = parse_v1_recorded_producer_keyids(predicate) else {
             return approval_result(
                 &run_id,
