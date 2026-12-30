@@ -177,6 +177,89 @@ fn push_check(checks: &mut Vec<Value>, gate: &str, code: Option<&str>, state: &s
     }));
 }
 
+fn parse_json_no_duplicate_keys(raw: &[u8]) -> Result<Value, &'static str> {
+    struct StrictValue(Value);
+
+    impl<'de> serde::Deserialize<'de> for StrictValue {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            struct StrictVisitor;
+
+            impl<'de> serde::de::Visitor<'de> for StrictVisitor {
+                type Value = StrictValue;
+
+                fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    f.write_str("a JSON value without duplicate object keys")
+                }
+
+                fn visit_bool<E>(self, v: bool) -> Result<Self::Value, E> {
+                    Ok(StrictValue(Value::Bool(v)))
+                }
+
+                fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E> {
+                    Ok(StrictValue(Value::Number(v.into())))
+                }
+
+                fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> {
+                    Ok(StrictValue(Value::Number(v.into())))
+                }
+
+                fn visit_f64<E: serde::de::Error>(self, v: f64) -> Result<Self::Value, E> {
+                    serde_json::Number::from_f64(v)
+                        .map(|n| StrictValue(Value::Number(n)))
+                        .ok_or_else(|| E::custom("non-finite float"))
+                }
+
+                fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+                    Ok(StrictValue(Value::String(v.to_string())))
+                }
+
+                fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
+                    Ok(StrictValue(Value::String(v)))
+                }
+
+                fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                    Ok(StrictValue(Value::Null))
+                }
+
+                fn visit_none<E>(self) -> Result<Self::Value, E> {
+                    Ok(StrictValue(Value::Null))
+                }
+
+                fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                    self,
+                    mut seq: A,
+                ) -> Result<Self::Value, A::Error> {
+                    let mut out = Vec::new();
+                    while let Some(elem) = seq.next_element::<StrictValue>()? {
+                        out.push(elem.0);
+                    }
+                    Ok(StrictValue(Value::Array(out)))
+                }
+
+                fn visit_map<A: serde::de::MapAccess<'de>>(
+                    self,
+                    mut map: A,
+                ) -> Result<Self::Value, A::Error> {
+                    let mut out = Map::new();
+                    while let Some((k, v)) = map.next_entry::<String, StrictValue>()? {
+                        if out.contains_key(&k) {
+                            return Err(serde::de::Error::custom("duplicate JSON key"));
+                        }
+                        out.insert(k, v.0);
+                    }
+                    Ok(StrictValue(Value::Object(out)))
+                }
+            }
+
+            deserializer.deserialize_any(StrictVisitor)
+        }
+    }
+
+    serde_json::from_slice::<StrictValue>(raw)
+        .map(|s| s.0)
+        .map_err(|_| "policy_invalid")
+}
+
 fn load_policy(
     snapshot: &mut Snapshot,
     policy_path: Option<&str>,
@@ -196,7 +279,7 @@ fn load_policy(
             }
         })?
         .ok_or("policy_invalid")?;
-    let value: Value = serde_json::from_slice(&raw).map_err(|_| "policy_invalid")?;
+    let value = parse_json_no_duplicate_keys(&raw)?;
     let obj = value.as_object().ok_or("policy_invalid")?;
     const ALLOWED_KEYS: &[&str] = &[
         "schema",
