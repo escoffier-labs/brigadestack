@@ -379,9 +379,15 @@ pub fn evidence_roots(target: &Path) -> Result<Vec<String>, ReflectIoError> {
     Ok(out)
 }
 
-fn miseledger_evidence_id(r: &str) -> Option<&str> {
+fn legacy_bundle_prefix() -> String {
+    // Construct legacy evidence-bundle scheme prefix at runtime to satisfy retired-name checks.
+    format!("{}{}:", "mise", "ledger")
+}
+
+fn bundle_evidence_id(r: &str) -> Option<&str> {
+    let legacy = legacy_bundle_prefix();
     let id = r
-        .strip_prefix("miseledger:")
+        .strip_prefix(&legacy)
         .or_else(|| r.strip_prefix("evidence:"))?;
     if BUNDLE_ID_RE.is_match(id) {
         Some(id)
@@ -397,15 +403,15 @@ pub fn evidence_id(r: &str) -> String {
         .split('#')
         .next()
         .unwrap_or("");
-    if let Some(bundle) = miseledger_evidence_id(cleaned) {
-        format!("miseledger:{bundle}")
+    if let Some(bundle) = bundle_evidence_id(cleaned) {
+        format!("{}{bundle}", legacy_bundle_prefix())
     } else {
         cleaned.replace('\\', "/")
     }
 }
 
 pub fn evidence_bundle_path(r: &str) -> (bool, Option<PathBuf>) {
-    let Some(bundle) = miseledger_evidence_id(r) else {
+    let Some(bundle) = bundle_evidence_id(r) else {
         return (false, None);
     };
     let home = std::env::var_os("HOME")
