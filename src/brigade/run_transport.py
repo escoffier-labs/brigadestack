@@ -692,17 +692,45 @@ def dispatch(
     worker_producer = "run_transport.dispatch"
     worker_memory_attempt_lock = threading.Lock()
     worker_memory_attempt_counts: dict[str, int] = {}
+    worker_memory_used_attempts: dict[str, set[str]] = {}
 
-    def _next_worker_memory_attempt_id(seat_name: str, explicit_attempt: str | None) -> str:
+    def _next_worker_memory_attempt_id(
+        session: run_worker_memory.WorkerGrantSession,
+        seat_name: str,
+        explicit_attempt: str | None,
+    ) -> str:
         with worker_memory_attempt_lock:
-            seq = worker_memory_attempt_counts.get(seat_name, 0) + 1
+            used = worker_memory_used_attempts.setdefault(seat_name, set())
+            max_seq = worker_memory_attempt_counts.get(seat_name, 0)
+            prefix = f"{seat_name}:"
+            for existing_seat, existing_attempt in session.journal.slot_states():
+                if existing_seat != seat_name:
+                    continue
+                used.add(existing_attempt)
+                if existing_attempt.startswith(prefix):
+                    suffix = existing_attempt[len(prefix) :]
+                    if suffix.isdigit():
+                        max_seq = max(max_seq, int(suffix))
+            if explicit_attempt is not None:
+                try:
+                    candidate = run_worker_memory.format_attempt_id(seat_name, explicit_attempt)
+                except run_worker_memory.WorkerMemoryError:
+                    candidate = None
+                if candidate is not None and candidate not in used:
+                    used.add(candidate)
+                    suffix = candidate[len(prefix) :]
+                    if suffix.isdigit():
+                        max_seq = max(max_seq, int(suffix))
+                    worker_memory_attempt_counts[seat_name] = max_seq
+                    return candidate
+            seq = max_seq + 1
+            candidate = run_worker_memory.format_attempt_id(seat_name, seq)
+            while candidate in used:
+                seq += 1
+                candidate = run_worker_memory.format_attempt_id(seat_name, seq)
+            used.add(candidate)
             worker_memory_attempt_counts[seat_name] = seq
-        if seq == 1 and explicit_attempt is not None:
-            try:
-                return run_worker_memory.format_attempt_id(seat_name, explicit_attempt)
-            except run_worker_memory.WorkerMemoryError:
-                pass
-        return run_worker_memory.format_attempt_id(seat_name, seq)
+            return candidate
 
     def _with_orchestrator_run_id(
         env: dict[str, str] | None, *, grant_path: Path | None = None
@@ -946,6 +974,17 @@ def dispatch(
             if resume_session_id is None:
                 recording.prompt = selected_prompt
             if selected_agent.transport == "acpx":
+                if worker_memory_for(selected_agent, roster) == "hub-read":
+                    return agents.AgentResult(
+                        text="",
+                        ok=False,
+                        detail="worker_memory='hub-read' is only supported on direct CLI workers (not acpx)",
+                        failure_phase="preflight",
+                        failure_kind="worker_memory_unsupported_transport",
+                        transport=_receipt_transport(selected_agent, appserver=appserver),
+                        requested_model=selected_agent.model,
+                        reasoning=selected_agent.reasoning,
+                    )
                 from . import acpx_adapter
 
                 acpx_kwargs: dict[str, Any] = {
@@ -982,7 +1021,9 @@ def dispatch(
                             run_dir=output_dir,
                             run_id=orchestrator_run_id or output_dir.name,
                         )
-                    grant_attempt_id = _next_worker_memory_attempt_id(selected_agent.name, assignment.attempt_id)
+                    grant_attempt_id = _next_worker_memory_attempt_id(
+                        session, selected_agent.name, assignment.attempt_id
+                    )
                     with session.acquire(
                         seat=selected_agent.name,
                         attempt_id=grant_attempt_id,
@@ -1055,6 +1096,17 @@ def dispatch(
                     )
                 )
             if selected_agent.cli == "codex" and appserver is not None:
+                if worker_memory_for(selected_agent, roster) == "hub-read":
+                    return agents.AgentResult(
+                        text="",
+                        ok=False,
+                        detail="worker_memory='hub-read' is only supported on direct CLI workers (not app-server)",
+                        failure_phase="preflight",
+                        failure_kind="worker_memory_unsupported_transport",
+                        transport=_receipt_transport(selected_agent, appserver=appserver),
+                        requested_model=selected_agent.model,
+                        reasoning=selected_agent.reasoning,
+                    )
                 approval_prompt = recording.prompt = (
                     f"{selected_prompt}\n\n"
                     "Approval correlation rule: prefix every Brigade CLI command in this turn with "

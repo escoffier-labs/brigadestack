@@ -39,6 +39,7 @@ from .run_grant_delivery import (
     DeliveryRefusal,
     GrantDeliveryBackend,
     LinuxTmpfsDeliveryBackend,
+    generate_grant_handle_name,
     is_platform_supported,
     normalize_hub_url,
     valid_worker_bearer,
@@ -398,14 +399,17 @@ class HubGrantClient:
             fields["seat"] = seat
             fields["attempt_id"] = attempt_id
         body = self._call("worker_grant_status", **fields)
-        returned_id = body.get("grant_id")
-        state = body.get("state")
-        live = body.get("live")
+        grant = body.get("grant")
+        if not isinstance(grant, dict):
+            raise WorkerMemoryError("worker_memory_malformed_reply", "malformed worker_grant_status reply")
+        returned_id = grant.get("grant_id")
+        state = grant.get("state")
+        live = grant.get("live")
         if not isinstance(returned_id, str) or not isinstance(state, str) or not isinstance(live, bool):
             raise WorkerMemoryError("worker_memory_malformed_reply", "malformed worker_grant_status reply")
-        ended_ms = body.get("ended_ms")
-        ended_reason = body.get("ended_reason")
-        enrolled_at = body.get("enrolled_at")
+        ended_ms = grant.get("ended_ms")
+        ended_reason = grant.get("ended_reason")
+        enrolled_at = grant.get("enrolled_at")
         return GrantStatus(
             grant_id=returned_id,
             state=state,
@@ -611,7 +615,7 @@ class WorkerGrantLease:
 class SlotRecoveryResult:
     seat: str
     attempt_id: str
-    status: str  # "already_closed" | "recovered" | "blocked_alive" | "blocked_hub"
+    status: str  # "already_closed" | "recovered" | "blocked_alive" | "blocked_hub" | "blocked_local"
     detail: str = ""
     grant_id: str | None = None
 
@@ -685,6 +689,8 @@ class WorkerGrantSession:
             )
 
             admitted: AdmittedGrant | None = None
+            admit_ambiguous = False
+            staging_journaled = False
             handle: DeliveryHandle | None = None
             spawned = False
             lease: WorkerGrantLease | None = None
@@ -692,17 +698,26 @@ class WorkerGrantSession:
             local_removed = False
 
             try:
-                admitted = self.hub.admit(
-                    repo=self.repo,
-                    run_id=self.run_id,
-                    seat=seat,
-                    attempt_id=normalized_attempt,
-                    harness=harness,
-                    session_id=session_id,
-                    decision_id=decision_id,
-                    reservation_id=reservation_id,
-                    ttl_ms=ttl_ms,
-                )
+                try:
+                    admitted = self.hub.admit(
+                        repo=self.repo,
+                        run_id=self.run_id,
+                        seat=seat,
+                        attempt_id=normalized_attempt,
+                        harness=harness,
+                        session_id=session_id,
+                        decision_id=decision_id,
+                        reservation_id=reservation_id,
+                        ttl_ms=ttl_ms,
+                    )
+                except WorkerMemoryError as exc:
+                    status = getattr(exc, "hub_status", None)
+                    if not isinstance(status, int) or status >= 500:
+                        admit_ambiguous = True
+                    raise
+                except BaseException:
+                    admit_ambiguous = True
+                    raise
                 self.journal.append(
                     run_id=self.run_id,
                     seat=seat,
@@ -719,6 +734,18 @@ class WorkerGrantSession:
 
                 issued = self.hub.issue(admitted.grant_id)
                 expires_ms = issued.expires_ms
+                staged_handle_name = generate_grant_handle_name()
+                self.journal.append(
+                    run_id=self.run_id,
+                    seat=seat,
+                    attempt_id=normalized_attempt,
+                    phase="staging",
+                    fields={
+                        "grant_id": admitted.grant_id,
+                        "handle_name": staged_handle_name,
+                    },
+                )
+                staging_journaled = True
                 try:
                     handle = self.delivery.stage(
                         hub_url=self.hub.hub_url,
@@ -726,6 +753,7 @@ class WorkerGrantSession:
                         grant_id=admitted.grant_id,
                         repo=self.repo,
                         expires_ms=expires_ms,
+                        handle_name=staged_handle_name,
                     )
                 finally:
                     # Drop the raw bearer reference immediately after staging.
@@ -735,20 +763,12 @@ class WorkerGrantSession:
                     run_id=self.run_id,
                     seat=seat,
                     attempt_id=normalized_attempt,
-                    phase="staging",
+                    phase="spawning",
                     fields={
                         "grant_id": admitted.grant_id,
                         "handle_name": handle.handle_name,
                         "mount_id": handle.mount_id,
                     },
-                )
-
-                self.journal.append(
-                    run_id=self.run_id,
-                    seat=seat,
-                    attempt_id=normalized_attempt,
-                    phase="spawning",
-                    fields={"grant_id": admitted.grant_id},
                 )
                 spawned = True
 
@@ -766,16 +786,19 @@ class WorkerGrantSession:
             finally:
                 try:
                     if spawned:
-                        self.journal.append(
-                            run_id=self.run_id,
-                            seat=seat,
-                            attempt_id=normalized_attempt,
-                            phase="stopped",
-                            fields={
-                                "grant_id": admitted.grant_id if admitted else None,
-                                "exit_code": lease.exit_code if lease else None,
-                            },
-                        )
+                        try:
+                            self.journal.append(
+                                run_id=self.run_id,
+                                seat=seat,
+                                attempt_id=normalized_attempt,
+                                phase="stopped",
+                                fields={
+                                    "grant_id": admitted.grant_id if admitted else None,
+                                    "exit_code": lease.exit_code if lease else None,
+                                },
+                            )
+                        except (OSError, WorkerMemoryError):
+                            pass
 
                     if admitted is not None:
                         revoke_reason = (
@@ -798,8 +821,51 @@ class WorkerGrantSession:
                                 },
                             )
                             hub_ended = True
-                        except WorkerMemoryError:
+                        except (OSError, WorkerMemoryError):
                             hub_ended = False
+                    elif admit_ambiguous:
+                        try:
+                            revoked = self.hub.revoke(
+                                run_id=self.run_id,
+                                seat=seat,
+                                attempt_id=normalized_attempt,
+                                reason="launch_failed",
+                            )
+                            self.journal.append(
+                                run_id=self.run_id,
+                                seat=seat,
+                                attempt_id=normalized_attempt,
+                                phase="hub-ended",
+                                fields={
+                                    "grant_id": revoked.grant_id,
+                                    "ended_ms": revoked.ended_ms,
+                                    "ended_reason": revoked.ended_reason,
+                                    "hub_state": revoked.state,
+                                },
+                            )
+                            hub_ended = True
+                        except WorkerMemoryError as exc:
+                            if getattr(exc, "hub_status", None) == 404:
+                                try:
+                                    self.journal.append(
+                                        run_id=self.run_id,
+                                        seat=seat,
+                                        attempt_id=normalized_attempt,
+                                        phase="hub-ended",
+                                        fields={
+                                            "ended_reason": "not_admitted",
+                                            "hub_state": "not_admitted",
+                                        },
+                                    )
+                                    hub_ended = True
+                                except (OSError, WorkerMemoryError):
+                                    hub_ended = False
+                            else:
+                                hub_ended = False
+                        except OSError:
+                            hub_ended = False
+                    else:
+                        hub_ended = True
                 finally:
                     if handle is not None:
                         try:
@@ -815,26 +881,29 @@ class WorkerGrantSession:
                                 },
                             )
                             local_removed = True
-                        except (DeliveryRefusal, OSError):
+                        except (DeliveryRefusal, OSError, WorkerMemoryError):
                             local_removed = False
                     else:
-                        local_removed = True
+                        local_removed = not staging_journaled
 
-                    if (admitted is None or hub_ended) and local_removed:
-                        self.journal.append(
-                            run_id=self.run_id,
-                            seat=seat,
-                            attempt_id=normalized_attempt,
-                            phase="closed",
-                            fields={
-                                "grant_id": admitted.grant_id if admitted else None,
-                                "outcome": (
-                                    "completed"
-                                    if (lease is not None and lease.succeeded)
-                                    else ("failed" if spawned else "aborted")
-                                ),
-                            },
-                        )
+                    if hub_ended and local_removed:
+                        try:
+                            self.journal.append(
+                                run_id=self.run_id,
+                                seat=seat,
+                                attempt_id=normalized_attempt,
+                                phase="closed",
+                                fields={
+                                    "grant_id": admitted.grant_id if admitted else None,
+                                    "outcome": (
+                                        "completed"
+                                        if (lease is not None and lease.succeeded)
+                                        else ("failed" if spawned else "aborted")
+                                    ),
+                                },
+                            )
+                        except (OSError, WorkerMemoryError):
+                            pass
 
     def recover_slot(
         self,
@@ -947,7 +1016,7 @@ class WorkerGrantSession:
         return SlotRecoveryResult(
             seat=state.seat,
             attempt_id=state.attempt_id,
-            status="blocked_hub" if not hub_ok else "blocked_alive",
+            status="blocked_hub" if not hub_ok else "blocked_local",
             detail=hub_detail if not hub_ok else local_detail,
             grant_id=state.grant_id,
         )

@@ -60,8 +60,9 @@ class _TempDeliveryBackend:
         grant_id: str,
         repo: str,
         expires_ms: int,
+        handle_name: str | None = None,
     ) -> DeliveryHandle:
-        name = f"grant-{secrets.token_hex(16)}.json"
+        name = handle_name if handle_name is not None else f"grant-{secrets.token_hex(16)}.json"
         path = self.base_dir / name
         payload = {
             "schema": "brigade.worker_memory_grant.v1",
@@ -175,17 +176,19 @@ class _FakeHub:
                 }
             if action == "worker_grant_status":
                 if self.status_override is not None:
-                    return 200, dict(self.status_override)
+                    return 200, {"grant": dict(self.status_override)}
                 row = self._find_grant(body)
                 if row is None:
                     return 404, {"code": "worker_memory_grant_not_found", "error": "not found"}
                 return 200, {
-                    "grant_id": row["grant_id"],
-                    "state": row["state"],
-                    "live": row["state"] == "active",
-                    "ended_ms": row["ended_ms"],
-                    "ended_reason": row["ended_reason"],
-                    "enrolled_at": row["enrolled_at"],
+                    "grant": {
+                        "grant_id": row["grant_id"],
+                        "state": row["state"],
+                        "live": row["state"] == "active",
+                        "ended_ms": row["ended_ms"],
+                        "ended_reason": row["ended_reason"],
+                        "enrolled_at": row["enrolled_at"],
+                    }
                 }
             return 400, {"code": "memory_request_invalid", "error": "unknown action"}
 
@@ -684,3 +687,258 @@ def test_dispatch_non_linux_fails_closed_without_invoking_worker(
     assert results[0].failure_kind == UNSUPPORTED_PLATFORM_CODE
     assert invoked["count"] == 0
     assert hub.calls == []
+
+
+def test_hub_status_requires_wrapped_grant_object() -> None:
+    def flat_transport(_url: str, _token: str, _body: dict[str, Any], _timeout: float) -> tuple[int, Any]:
+        return 200, {"grant_id": "wmg-1", "state": "expired", "live": False}
+
+    client = memory_hub_client.MemoryHubClient(
+        "http://127.0.0.1:8787",
+        "node-secret-token-for-unit-test-only",
+        transport=flat_transport,
+    )
+    with pytest.raises(WorkerMemoryError) as exc_info:
+        HubGrantClient(client).status(grant_id="wmg-1")
+    assert exc_info.value.code == "worker_memory_malformed_reply"
+
+
+def test_dispatch_repeated_calls_and_explicit_attempt_ids_do_not_collide(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    hub = _FakeHub()
+    session, _backend = _make_session(tmp_path, hub)
+
+    def fake_proc_run(argv: list[str], **kw: Any) -> agents.proc.Result:
+        out = json.dumps({"type": "result", "result": "ok"}) if "json" in argv else "ok"
+        return agents.proc.Result(0, out, "")
+
+    monkeypatch.setattr(agents.proc, "which", lambda c: f"/x/{c}.exe" if os.name == "nt" else f"/x/{c}")
+    monkeypatch.setattr(agents.proc, "run", fake_proc_run)
+
+    r = Roster(
+        orchestrator="chef",
+        agents={
+            "chef": Agent(name="chef", cli="codex", role="plan"),
+            "coder": Agent(name="coder", cli="claude", role="worker", worker_memory="hub-read"),
+        },
+    )
+    # First dispatch call uses explicit attempt_id="2" then None in same dispatch.
+    res1 = run_transport.dispatch(
+        [
+            Assignment(worker="coder", task="t1", stage=1, attempt_id="2"),
+            Assignment(worker="coder", task="t2", stage=2, attempt_id=None),
+        ],
+        r,
+        build_prompt=lambda agent, assignment, **kw: assignment.task,
+        run_appserver_worker=lambda *a, **kw: agents.AgentResult(text="", ok=False),
+        event_writer=lambda *a, **kw: None,
+        read_only=True,
+        output_dir=tmp_path / "run",
+        worker_memory_session=session,
+    )
+    assert [x.ok for x in res1] == [True, True]
+
+    # Second dispatch call against the same output_dir/session must not collide on coder:1.
+    res2 = run_transport.dispatch(
+        [Assignment(worker="coder", task="t3")],
+        r,
+        build_prompt=lambda agent, assignment, **kw: assignment.task,
+        run_appserver_worker=lambda *a, **kw: agents.AgentResult(text="", ok=False),
+        event_writer=lambda *a, **kw: None,
+        read_only=True,
+        output_dir=tmp_path / "run",
+        worker_memory_session=session,
+    )
+    assert res2[0].ok
+    admit_attempts = [c["attempt_id"] for c in hub.calls if c["action"] == "worker_grant_admit"]
+    assert len(admit_attempts) == 3
+    assert len(set(admit_attempts)) == 3
+    assert "coder:2" in admit_attempts
+
+
+def test_ambiguous_admit_failure_revokes_or_leaves_open_for_recovery(tmp_path: Path) -> None:
+    hub = _FakeHub()
+    # Hub commits the row on admit, then returns 503 (ambiguous failure).
+    orig_transport = hub.transport
+
+    def ambiguous_transport(url: str, token: str, body: dict[str, Any], timeout: float) -> tuple[int, Any]:
+        if body.get("action") == "worker_grant_admit":
+            orig_transport(url, token, body, timeout)
+            return 503, {"code": "worker_memory_unavailable", "error": "timeout after commit"}
+        return orig_transport(url, token, body, timeout)
+
+    backend = _TempDeliveryBackend(tmp_path)
+    client = memory_hub_client.MemoryHubClient(
+        "http://127.0.0.1:8787",
+        "node-secret-token-for-unit-test-only",
+        transport=ambiguous_transport,
+    )
+    session = WorkerGrantSession(
+        HubGrantClient(client),
+        backend,
+        run_dir=tmp_path / "run",
+        run_id="run-ambig",
+        repo="escoffier-labs/brigadestack",
+    )
+
+    # Case 1: revoke also fails -> slot must NOT be marked closed so recover_run() reconciles it.
+    hub.fail_revoke_status = 503
+    with pytest.raises(WorkerMemoryError):
+        with session.acquire(seat="coder", attempt_id="coder:1"):
+            pass
+    assert not session.journal.slot_states()[("coder", "coder:1")].closed
+
+    hub.fail_revoke_status = None
+    recovered = session.recover_run(grants_dir=backend.base_dir)
+    assert len(recovered) == 1
+    assert recovered[0].status == "recovered"
+    assert session.journal.slot_states()[("coder", "coder:1")].closed
+
+
+def test_staging_journaled_before_file_creation_prevents_orphan_on_crash(tmp_path: Path) -> None:
+    hub = _FakeHub()
+    session_box: dict[str, WorkerGrantSession] = {}
+    saw_staging_before_write = {"ok": False}
+
+    class _CrashingBackend(_TempDeliveryBackend):
+        def stage(
+            self,
+            *,
+            hub_url: str,
+            bearer: str,
+            grant_id: str,
+            repo: str,
+            expires_ms: int,
+            handle_name: str | None = None,
+        ) -> DeliveryHandle:
+            state = session_box["s"].journal.slot_states()[("coder", "coder:1")]
+            saw_staging_before_write["ok"] = "staging" in state.phases and state.handle_name == handle_name
+            super().stage(
+                hub_url=hub_url,
+                bearer=bearer,
+                grant_id=grant_id,
+                repo=repo,
+                expires_ms=expires_ms,
+                handle_name=handle_name,
+            )
+            raise RuntimeError("simulated crash right after file creation")
+
+    backend = _CrashingBackend(tmp_path)
+    session, _ = _make_session(tmp_path, hub, delivery=backend)
+    session_box["s"] = session
+
+    with pytest.raises(RuntimeError, match="simulated crash"):
+        with session.acquire(seat="coder", attempt_id="coder:1"):
+            pass
+
+    assert saw_staging_before_write["ok"]
+    # File was created before the crash; recover_slot finds handle_name in journal and deletes it.
+    staged_files = list(backend.base_dir.glob("grant-*.json"))
+    assert len(staged_files) == 1
+    res = session.recover_slot("coder", "coder:1", grants_dir=backend.base_dir)
+    assert res.status == "recovered"
+    assert not staged_files[0].exists()
+
+
+def test_dispatch_non_direct_transports_fail_closed_for_hub_read(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    hub = _FakeHub()
+    session, _ = _make_session(tmp_path, hub)
+    appserver_called = {"count": 0}
+
+    def fake_appserver(*args: Any, **kwargs: Any) -> agents.AgentResult:
+        appserver_called["count"] += 1
+        return agents.AgentResult(text="should not run", ok=True)
+
+    r_acpx = Roster(
+        orchestrator="chef",
+        agents={
+            "chef": Agent(name="chef", cli="codex", role="plan"),
+            "cur": Agent(
+                name="cur",
+                cli="cursor",
+                role="worker",
+                transport="acpx",
+                transport_version="0.12.0",
+                worker_memory="hub-read",
+            ),
+        },
+    )
+    res_acpx = run_transport.dispatch(
+        [Assignment(worker="cur", task="check")],
+        r_acpx,
+        build_prompt=lambda agent, assignment, **kw: assignment.task,
+        run_appserver_worker=fake_appserver,
+        event_writer=lambda *a, **kw: None,
+        read_only=True,
+        output_dir=tmp_path / "run-acpx",
+        worker_memory_session=session,
+    )
+    assert not res_acpx[0].ok
+    assert res_acpx[0].failure_phase == "preflight"
+    assert res_acpx[0].failure_kind == "worker_memory_unsupported_transport"
+
+    r_app = Roster(
+        orchestrator="chef",
+        agents={
+            "chef": Agent(name="chef", cli="codex", role="plan"),
+            "cx": Agent(name="cx", cli="codex", role="worker", worker_memory="hub-read"),
+        },
+    )
+    res_app = run_transport.dispatch(
+        [Assignment(worker="cx", task="check")],
+        r_app,
+        build_prompt=lambda agent, assignment, **kw: assignment.task,
+        run_appserver_worker=fake_appserver,
+        event_writer=lambda *a, **kw: None,
+        read_only=True,
+        appserver=object(),
+        output_dir=tmp_path / "run-app",
+        worker_memory_session=session,
+    )
+    assert not res_app[0].ok
+    assert res_app[0].failure_phase == "preflight"
+    assert res_app[0].failure_kind == "worker_memory_unsupported_transport"
+    assert appserver_called["count"] == 0
+    assert hub.calls == []
+
+
+def test_cleanup_revokes_when_stopped_journal_fails_and_recovery_reports_blocked_local(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    hub = _FakeHub()
+    session, backend = _make_session(tmp_path, hub)
+    orig_append = session.journal.append
+
+    def fail_on_stopped(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        if kwargs.get("phase") == "stopped":
+            raise OSError("disk full")
+        return orig_append(*args, **kwargs)
+
+    monkeypatch.setattr(session.journal, "append", fail_on_stopped)
+    with session.acquire(seat="coder", attempt_id="coder:1") as lease:
+        staged = lease.grant_path
+        lease.succeeded = True
+
+    # Even though phase="stopped" failed to write, Hub revoke AND local unlink both ran.
+    assert [c["action"] for c in hub.calls] == [
+        "worker_grant_admit",
+        "worker_grant_issue",
+        "worker_grant_revoke",
+    ]
+    assert not staged.exists()
+
+    # Recovery with unknown grants_dir reports "blocked_local" (not "blocked_alive").
+    monkeypatch.setattr(session.journal, "append", orig_append)
+    session.journal.append(run_id="run-001", seat="loc", attempt_id="loc:1", phase="opened")
+    session.journal.append(
+        run_id="run-001",
+        seat="loc",
+        attempt_id="loc:1",
+        phase="staging",
+        fields={"handle_name": "grant-" + ("0" * 32) + ".json"},
+    )
+    res_local = session.recover_slot("loc", "loc:1", grants_dir=None)
+    assert res_local.status == "blocked_local"

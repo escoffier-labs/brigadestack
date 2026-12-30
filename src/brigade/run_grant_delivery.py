@@ -88,6 +88,22 @@ class GrantPayload:
     schema: str = GRANT_SCHEMA
 
 
+_HANDLE_NAME_RE = re.compile(r"^grant-[0-9a-f]{32}\.json$")
+
+
+def generate_grant_handle_name() -> str:
+    """Generate a random, bearer-free filename for a staged worker grant."""
+    return f"grant-{secrets.token_hex(16)}.json"
+
+
+def _valid_handle_name(name: str) -> bool:
+    if not name or "/" in name or "\\" in name or name in {".", ".."}:
+        return False
+    if TOKEN_PREFIX in name:
+        return False
+    return _HANDLE_NAME_RE.fullmatch(name) is not None
+
+
 class GrantDeliveryBackend(Protocol):
     """OS-specific transport for staging and removing a single-attempt bearer."""
 
@@ -99,6 +115,7 @@ class GrantDeliveryBackend(Protocol):
         grant_id: str,
         repo: str,
         expires_ms: int,
+        handle_name: str | None = None,
     ) -> DeliveryHandle: ...
 
     def remove(self, handle: DeliveryHandle) -> None: ...
@@ -341,8 +358,15 @@ class LinuxTmpfsDeliveryBackend:
         grant_id: str,
         repo: str,
         expires_ms: int,
+        handle_name: str | None = None,
     ) -> DeliveryHandle:
         euid = self._require_linux()
+        if handle_name is None:
+            resolved_handle_name = generate_grant_handle_name()
+        else:
+            if not _valid_handle_name(handle_name):
+                raise DeliveryRefusal(DELIVERY_REFUSED_CODE, "invalid grant handle name")
+            resolved_handle_name = handle_name
         _, payload = _validate_grant_fields(
             hub_url=hub_url,
             bearer=bearer,
@@ -386,13 +410,12 @@ class LinuxTmpfsDeliveryBackend:
                 expected_mount_id=root_mount_id,
             )
 
-            handle_name = f"grant-{secrets.token_hex(16)}.json"
             file_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | _O_NOFOLLOW | _O_CLOEXEC
             try:
-                file_fd = os.open(handle_name, file_flags, _FILE_MODE, dir_fd=grants_dir_fd)
+                file_fd = os.open(resolved_handle_name, file_flags, _FILE_MODE, dir_fd=grants_dir_fd)
             except OSError as exc:
                 raise _map_open_error(exc, "grant file") from exc
-            created_name = handle_name
+            created_name = resolved_handle_name
 
             os.fchmod(file_fd, _FILE_MODE)
             st = os.fstat(file_fd)
@@ -414,8 +437,8 @@ class LinuxTmpfsDeliveryBackend:
 
             grants_dir_path = runtime_root / GRANTS_SUBDIR_NAME
             return DeliveryHandle(
-                handle_name=handle_name,
-                path=grants_dir_path / handle_name,
+                handle_name=resolved_handle_name,
+                path=grants_dir_path / resolved_handle_name,
                 dir_path=grants_dir_path,
                 mount_id=root_mount_id,
             )
