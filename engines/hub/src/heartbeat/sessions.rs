@@ -238,15 +238,17 @@ fn validate(raw: &Json, caller: Option<&str>) -> Result<Request> {
     if let Some(ref c) = cloud {
         super::cloud::validate_session_linkage(
             c,
-            &harness,
-            &session,
-            &repo,
-            &scope,
-            &label,
-            checkout_opt.as_deref(),
-            branch_opt.as_deref(),
-            &dirty_raw,
-            truncated,
+            &super::cloud::SessionLinkage {
+                harness: &harness,
+                session_id: &session,
+                repo_identity: &repo,
+                identity_scope: &scope,
+                repo_label: &label,
+                checkout_path: checkout_opt.as_deref(),
+                branch: branch_opt.as_deref(),
+                dirty_paths: &dirty_raw,
+                dirty_truncated: truncated,
+            },
         )?;
     }
     let link = raw.get("provider_link").unwrap_or(&Json::Null);

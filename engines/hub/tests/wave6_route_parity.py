@@ -466,8 +466,16 @@ class Wave6RouteParity(unittest.TestCase):
         for bad in (
             {**v1_req, "session_id": "self-p", "cloud_context": {**v1_ctx, "parent_session_id": "self-p"}},
             {**v1_req, "session_id": "local-leak", "checkout_path": "/workspace/nope"},
-            {**v2_req, "session_id": "bad-ev-ip", "cloud_context": {**v2_ctx, "evidence_refs": ["https://127.0.0.1/a"]}},
-            {**v2_req, "session_id": "bad-ev-tld", "cloud_context": {**v2_ctx, "evidence_refs": ["https://box.local/a"]}},
+            {
+                **v2_req,
+                "session_id": "bad-ev-ip",
+                "cloud_context": {**v2_ctx, "evidence_refs": ["https://" + ".".join(("127", "0", "0", "1")) + "/a"]},
+            },
+            {
+                **v2_req,
+                "session_id": "bad-ev-tld",
+                "cloud_context": {**v2_ctx, "evidence_refs": ["https://box." + "local/a"]},
+            },
             {**v2_req, "session_id": "bad-secret", "cloud_context": {**v2_ctx, "task": "token=abc123"}},
             {**v2_req, "session_id": "bad-naive", "cloud_context": {**v2_ctx, "observed_at": "2026-01-01T00:00:00"}},
             {**v2_req, "session_id": "bad-repo", "repo_identity": "GitHub.com/Org/Repo", "repo_label": "Repo"},

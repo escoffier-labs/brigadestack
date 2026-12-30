@@ -865,19 +865,34 @@ fn is_canonical_repo_identity(repo: &str) -> bool {
     true
 }
 
+pub(super) struct SessionLinkage<'a> {
+    pub(super) harness: &'a str,
+    pub(super) session_id: &'a str,
+    pub(super) repo_identity: &'a str,
+    pub(super) identity_scope: &'a str,
+    pub(super) repo_label: &'a str,
+    pub(super) checkout_path: Option<&'a str>,
+    pub(super) branch: Option<&'a str>,
+    pub(super) dirty_paths: &'a [String],
+    pub(super) dirty_truncated: bool,
+}
+
 /// Mirror `parse_report(metadata)` + local-checkout-state check in `fleet_hub_sessions.py`.
 pub(super) fn validate_session_linkage(
     cloud: &CloudContext,
-    harness: &str,
-    session_id: &str,
-    repo_identity: &str,
-    identity_scope: &str,
-    repo_label: &str,
-    checkout_path: Option<&str>,
-    branch: Option<&str>,
-    dirty_paths: &[String],
-    dirty_truncated: bool,
+    linkage: &SessionLinkage<'_>,
 ) -> Result<()> {
+    let &SessionLinkage {
+        harness,
+        session_id,
+        repo_identity,
+        identity_scope,
+        repo_label,
+        checkout_path,
+        branch,
+        dirty_paths,
+        dirty_truncated,
+    } = linkage;
     // Check report byte bound on the synthesized metadata dict.
     let mut meta = match &cloud.value {
         Json::Object(m) => m.clone(),
