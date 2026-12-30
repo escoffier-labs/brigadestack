@@ -520,6 +520,7 @@ fn fetch_https_jwks(team_domain: &str) -> Result<Vec<u8>, ()> {
     let url = format!("https://{team_domain}/cdn-cgi/access/certs");
     let mut child = Command::new("curl")
         .args([
+            "-q",
             "--proto",
             "=https",
             "--tlsv1.2",
@@ -574,10 +575,12 @@ fn fetch_https_jwks(team_domain: &str) -> Result<Vec<u8>, ()> {
 // Strict JSON duplicate-key scanner (matches Python object_pairs_hook=unique_object)
 // ---------------------------------------------------------------------------
 
+const MAX_JSON_DEPTH: usize = 64;
+
 fn has_duplicate_json_keys(input: &str) -> Result<bool, ()> {
     let bytes = input.as_bytes();
     let mut pos = 0usize;
-    let dup = scan_json_value(bytes, &mut pos)?;
+    let dup = scan_json_value(bytes, &mut pos, 0)?;
     skip_ws(bytes, &mut pos);
     if pos != bytes.len() {
         return Err(());
@@ -616,7 +619,10 @@ fn scan_json_string(b: &[u8], pos: &mut usize) -> Result<String, ()> {
     Err(())
 }
 
-fn scan_json_value(b: &[u8], pos: &mut usize) -> Result<bool, ()> {
+fn scan_json_value(b: &[u8], pos: &mut usize, depth: usize) -> Result<bool, ()> {
+    if depth > MAX_JSON_DEPTH {
+        return Err(());
+    }
     skip_ws(b, pos);
     if *pos >= b.len() {
         return Err(());
@@ -641,7 +647,7 @@ fn scan_json_value(b: &[u8], pos: &mut usize) -> Result<bool, ()> {
                     return Err(());
                 }
                 *pos += 1;
-                if scan_json_value(b, pos)? {
+                if scan_json_value(b, pos, depth + 1)? {
                     return Ok(true);
                 }
                 skip_ws(b, pos);
@@ -666,7 +672,7 @@ fn scan_json_value(b: &[u8], pos: &mut usize) -> Result<bool, ()> {
                 return Ok(false);
             }
             loop {
-                if scan_json_value(b, pos)? {
+                if scan_json_value(b, pos, depth + 1)? {
                     return Ok(true);
                 }
                 skip_ws(b, pos);
