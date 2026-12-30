@@ -547,13 +547,49 @@ def _read_lenient(path: Path) -> dict[str, Any] | None:
     return payload if isinstance(payload, dict) else None
 
 
-def _sort_key(payload: Mapping[str, Any], path: Path) -> tuple[str, str]:
+def _parse_utc_bounds(stamp: str) -> tuple[str, str] | None:
+    if stamp.endswith("+00:00"):
+        body = stamp[:-6]
+    elif stamp.endswith("Z"):
+        body = stamp[:-1]
+    else:
+        return None
+    if "." in body:
+        prefix, frac = body.split(".", 1)
+        if len(prefix) == 19 and frac and frac.isdigit():
+            norm = f"{prefix}.{frac[:9].ljust(9, '0')}Z"
+            return norm, norm
+        return None
+    if len(body) == 19:
+        return f"{body}.000000000Z", f"{body}.999999999Z"
+    return None
+
+
+def _normalize_sort_stamp(stamp: str) -> str:
+    bounds = _parse_utc_bounds(stamp)
+    return bounds[0] if bounds is not None else stamp
+
+
+def _raw_stamp(payload: Mapping[str, Any]) -> str:
     for key in ("started_at", "completed_at", "finished_at", "created_at"):
         value = payload.get(key)
         if isinstance(value, str) and value:
-            return value, path.parent.name
+            return value
+    return "0000"
+
+
+def _is_strictly_after(candidate_stamp: str, challenge_stamp: str) -> bool:
+    cand_bounds = _parse_utc_bounds(candidate_stamp)
+    ch_bounds = _parse_utc_bounds(challenge_stamp)
+    if cand_bounds is not None and ch_bounds is not None:
+        return cand_bounds[0] > ch_bounds[1]
+    return candidate_stamp > challenge_stamp
+
+
+def _sort_key(payload: Mapping[str, Any], path: Path) -> tuple[str, str]:
+    raw = _raw_stamp(payload)
     # Undated receipts sort oldest so a corrupt/undated receipt never wins.
-    return "0000", path.parent.name
+    return _normalize_sort_stamp(raw), path.parent.name
 
 
 def _receipt_sort_key(path: Path) -> tuple[str, str]:
@@ -577,6 +613,26 @@ def receipt_kind(payload: Mapping[str, Any]) -> str:
     return "check"
 
 
+_LOCKED_DIGEST_KEYS = ("policy_digest", "spec_digest", "build_config_digest")
+
+
+def _resolves_challenge(challenge: Mapping[str, Any], candidate: Mapping[str, Any]) -> bool:
+    if candidate.get("status") != "PROVED":
+        return False
+    if candidate.get("repin") is True or candidate.get("lock_mode") == "repin":
+        return True
+    ch_digests = challenge.get("digests_input")
+    cand_digests = candidate.get("digests_input")
+    if not isinstance(ch_digests, Mapping) or not isinstance(cand_digests, Mapping):
+        return False
+    for key in _LOCKED_DIGEST_KEYS:
+        a = ch_digests.get(key)
+        b = cand_digests.get(key)
+        if isinstance(a, str) and isinstance(b, str) and a and b and a != b:
+            return True
+    return False
+
+
 def latest_receipt_path(
     target: Path,
     *,
@@ -588,9 +644,13 @@ def latest_receipt_path(
     Corrupt receipts are not silently skipped: they participate in ordering
     (by run id) so the newest corrupt receipt fails closed on load. Receipts
     lacking ``receipt_kind`` default to ``"check"``.
+
+    When ``target_id`` is specified and challenges are not excluded, an
+    unresolved ``SPEC_CHALLENGE`` stays active until a newer valid ``PROVED``
+    receipt records a re-pin (``--allow-repin``) or changed locked digests.
     """
     excluded = frozenset(exclude_kinds)
-    best: tuple[tuple[str, str], Path] | None = None
+    entries: list[tuple[tuple[str, str], Path, dict[str, Any] | None]] = []
     for path in list_receipt_paths(target):
         payload = _read_lenient(path)
         if target_id is not None and payload is not None and payload.get("target_id") != target_id:
@@ -598,9 +658,37 @@ def latest_receipt_path(
         if excluded and payload is not None and receipt_kind(payload) in excluded:
             continue
         key = _receipt_sort_key(path)
-        if best is None or key > best[0]:
-            best = (key, path)
-    return best[1] if best else None
+        entries.append((key, path, payload))
+    if not entries:
+        return None
+    entries.sort(key=lambda item: item[0], reverse=True)
+    if entries[0][2] is None:
+        return entries[0][1]
+    if target_id is not None and "challenge" not in excluded:
+        for _, challenge_path, challenge_doc in entries:
+            if challenge_doc is None or challenge_doc.get("status") != "SPEC_CHALLENGE":
+                continue
+            challenge_stamp = _raw_stamp(challenge_doc)
+            resolved = False
+            for _, cand_path, cand_doc in entries:
+                if cand_path == challenge_path or cand_doc is None:
+                    continue
+                if not _is_strictly_after(_raw_stamp(cand_doc), challenge_stamp):
+                    continue
+                if not _resolves_challenge(challenge_doc, cand_doc):
+                    continue
+                try:
+                    verified = load_receipt(target, cand_path.parent.name)
+                except ProofReceiptError:
+                    continue
+                if _is_strictly_after(_raw_stamp(verified), challenge_stamp) and _resolves_challenge(
+                    challenge_doc, verified
+                ):
+                    resolved = True
+                    break
+            if not resolved:
+                return challenge_path
+    return entries[0][1]
 
 
 def latest_receipt(

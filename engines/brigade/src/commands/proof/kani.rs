@@ -679,41 +679,38 @@ pub(super) fn check_target(
     );
 
     let mut commands = Vec::new();
+    let mut timed_out = false;
+    let mut clean_succeeded = false;
     if clean {
         let clean_args = argv(&["cargo", "clean"]);
         let clean_started = Instant::now();
-        let failed = |text: &str| {
-            Ok(Completed {
-                code: 1,
-                stdout: String::new(),
-                stderr: text.to_string(),
-            })
-        };
-        let result = match runner.run_owned(&clean_args, seconds(timeout), root) {
-            Err(err @ RunError::Timeout { .. }) => failed(err.message()),
-            other => other,
-        };
+        let result = runner.run_owned(&clean_args, seconds(timeout), root);
         let step = Step {
             argv: &clean_args,
             cwd: root,
             log_dir,
             prefix: "00-cargo-clean",
-            timeout_note: String::new(),
+            timeout_note: format!("cargo clean timed out after {timeout}s"),
         };
-        step.record(clean_started, result, &mut commands, |err| {
+        let clean_out = step.record(clean_started, result, &mut commands, |err| {
             Ok(StepOutput {
                 code: Some(1),
                 stdout: String::new(),
                 stderr: err.message().to_string(),
             })
         })?;
+        match clean_out.code {
+            None => timed_out = true,
+            Some(0) => clean_succeeded = true,
+            Some(code) => violations.push(format!("cargo_clean_failed: exit_code={code}")),
+        }
     }
     let mut output = StepOutput {
         code: Some(0),
         stdout: String::new(),
         stderr: String::new(),
     };
-    if violations.is_empty() {
+    if violations.is_empty() && !timed_out {
         let step = Step {
             argv: &args,
             cwd: root,
@@ -724,8 +721,10 @@ pub(super) fn check_target(
         let run_started = Instant::now();
         let result = runner.run_owned(&args, seconds(timeout), root);
         output = step.record(run_started, result, &mut commands, start_error)?;
+        if output.code.is_none() {
+            timed_out = true;
+        }
     }
-    let timed_out = output.code.is_none();
     let parsed = parse_output(&output.stdout, &output.stderr);
     let mut missing = Vec::new();
     if parsed.missing_harness {
@@ -796,7 +795,7 @@ pub(super) fn check_target(
             "introspection_method": "kani.native_output_and_source_audit.v1",
         },
         "duration_seconds": round3(started.elapsed().as_secs_f64()),
-        "cache_mode": if clean { "clean" } else { "incremental" },
+        "cache_mode": if clean_succeeded { "clean" } else { "incremental" },
         "checks_summary": summary.to_json(),
         "observed_bounds": audit.bounds,
         "observed_stubs": audit.stubs,
