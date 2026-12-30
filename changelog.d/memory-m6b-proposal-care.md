@@ -1,0 +1,2 @@
+- Port `brigade memory proposal create|show|review|reject|apply` to Rust (`brigade-memory` + `brigade-cli`), preserving v1 (`merge`/`supersede`), v2 (`consolidate` with deterministic claim anchors and typed delta ops), and `replace-preference` formats, digest verification, review/reject/apply receipts, idempotent replay, and fail-closed checks.
+- Port remaining local `brigade memory care` commands to Rust: `undo`, `archive`, `recover`, `rollback-preview`, `import-issues`, `clear-read-recorder`, and `init --with-runbooks`.

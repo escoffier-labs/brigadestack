@@ -24,12 +24,13 @@ Python CLI is unchanged.
 | `memory status`, `lint` | `doctor::resolve_paths`, `doctor::collect_status`, `doctor::lint`, `doctor::scan_dead_links` | `memory_doctor_cmd.status`, `memory_doctor_cmd.lint`, `memory_doctor/{paths,status,lint,parsing}.py` |
 | `memory topology`, `inventory` | `operations::topology_payload`, `operations::inventory_payload`, `operations::detect_flags` | `memory_operations.py` |
 | `memory review` | `review::review_payload`, `review::format_review_text` | `memory_review.py` |
-| `memory care` (`init`, `scan`, `status`, `doctor`, `backfill`, `plan-fixes`, `closeout`, `tend`) | `care::{init,scan,status,backfill,plan_fixes,closeout,tend}` | `memory_cmd.py`, `memory_care_{dates,frontmatter,plan,fixes,backfill,closeout,status,tend}.py` |
+| `memory proposal` (`create`, `show`, `review`, `reject`, `apply`) | `proposals::{create_command,show_command,review_command,reject_command,apply_command}`, `proposals::ops` | `memory_proposals.py`, `memory_proposal_v2.py`, `memory_proposal_v2_ops.py`, `preference_replace.py` |
+| `memory care` (`init` incl. `--with-runbooks`, `scan`, `status`, `doctor`, `backfill`, `plan-fixes`, `closeout`, `tend`, `undo`, `archive`, `recover`, `rollback-preview`, `import-issues`, `clear-read-recorder`) | `care::{init,runbooks,scan,status,backfill,plan_fixes,closeout,tend,journal,archive,rollback_preview,import_issues}`, `card_reads::clear_disabled` | `memory_cmd.py`, `care_runbooks.py`, `memory_archive.py`, `memory_care_journal.py`, `memory_rollback_preview.py`, `memory_read_recorder_cmd.py`, `memory_care_{dates,frontmatter,plan,fixes,backfill,closeout,status,tend}.py` |
 | `memory compact` | `care::compact::run` | `memory_doctor/{compact,safety,git}.py` |
 | `memory anchor` | `care::anchor::run`, `care::anchor::anchor_text` | `memory_anchor_cmd.py`, `memory_proposal_v2_ops.anchor_text` |
 | `memory project-vault` | `vault::project::project_payload`, `vault::project::format_project_text`, `vault::project::status_payload` | `obsidian_vault.py`, `projection_kernel.py` |
 | `memory vault-index`, `vault-search`, `vault-show`, `vault-doctor`, `vault-propose` | `vault::config`, `vault::fs`, `vault::kernel`, `vault::read::{build_index,search_payload,show_payload,doctor_payload}`, `vault::propose::propose_payload` | `memory_vault.py` |
-| Signed card read recorder | `card_reads::{record,record_content,load,covered,last_read,authenticate,authenticated,coverage_policy,disabled_sentinel}` | `memory_card_reads.py` |
+| Signed card read recorder | `card_reads::{record,record_content,load,covered,last_read,authenticate,authenticated,coverage_policy,disabled_sentinel,clear_disabled}` | `memory_card_reads.py` |
 | `handoff doctor`, `issues` | `handoff::inspect`, `handoff::doctor_checks`, `handoff::collect_issues`, `handoff::issues_payload` | `handoff_cmd/{models,sources,inspect_ops,issue_ops}.py` |
 | Citation repair | `citations::load_manifest`, `citations::repair`, `citations::python_declarations` | `memory_citations.py` |
 | Anchor stripping | `strip_anchors`, `is_anchor_id` | `memory_claim_blocks.py` |
@@ -134,8 +135,8 @@ Recall caps the query at 256 characters and the result at 5 matches.
 ## Not ported
 
 - Hub-hosted memory mirror push/pull/sync (`memory hub *`), embeddings and hub-side hybrid indexing. (`memory search` in `[hub] mode = "read" | "sync"` with RRF fusion, replica fallback, refused-scope caching, and `--repair-citations` against pinned git revisions are ported.)
-- Memory care external surfaces: `memory care init --with-runbooks` (Python
-  runbook publisher), `memory care schedule` / `import`, Python-only `tend`
+- Memory care external surfaces: `memory care install` / `uninstall` scheduler
+  wrappers (owned by `commands/care.rs` lane), Python-only `tend`
   stages (`hub`, `lifecycle`, `retire`, `inbox`, `instructions`, which report
   explicit `"status": "skipped", "residual": true` in Rust), and automatic
   `missing-reviewed` git/mtime repair in `plan-fixes` (intentionally blocked

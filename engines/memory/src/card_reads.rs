@@ -851,6 +851,152 @@ fn cleared_record(resolved_target: &Path, today: i64) -> ClearedRecord {
     }
 }
 
+/// Result of attempting to clear `.brigade-read-recorder-disabled`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClearDisabledResult {
+    pub cleared: bool,
+    pub recorded: bool,
+    pub reason: Option<String>,
+}
+
+fn reset_coverage(resolved_target: &Path, today: i64) -> bool {
+    let ledger = load_at(resolved_target, today);
+    let today_str = format_iso_date(today);
+    let tracking = ledger.tracking_since.min(today);
+    let mut last_read = serde_json::Map::new();
+    for (key, day) in ledger.last_read {
+        if day <= today {
+            last_read.insert(key, Value::String(format_iso_date(day)));
+        }
+    }
+    let value = json!({
+        "tracking_since": format_iso_date(tracking),
+        "healthy_since": today_str,
+        "heartbeat": today_str,
+        "coverage_days": [today_str],
+        "last_read": Value::Object(last_read),
+    });
+    let Some(mac) = authenticate(resolved_target, READS_REL, &value) else {
+        return false;
+    };
+    let mut signed = value.as_object().cloned().unwrap_or_default();
+    signed.insert("mac".to_string(), Value::String(mac));
+    write_json_confined(resolved_target, READS_REL, &Value::Object(signed)).is_ok()
+}
+
+/// Clear a plain root sentinel after starting a fresh coverage window at UTC today.
+pub fn clear_disabled(target: &Path) -> ClearDisabledResult {
+    clear_disabled_at(target, today_utc_days())
+}
+
+/// Clear a plain root sentinel after starting a fresh coverage window at `today`.
+pub fn clear_disabled_at(target: &Path, today: i64) -> ClearDisabledResult {
+    let fail = |reason: &str| ClearDisabledResult {
+        cleared: false,
+        recorded: false,
+        reason: Some(reason.to_string()),
+    };
+    let resolved = fsio::resolve(&fsio::expand_user(target));
+    let root = match verify_dir_chain(&resolved, &[], false) {
+        Ok(r) => r,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return fail("missing"),
+        Err(_) => return fail("unreadable"),
+    };
+    let path = root.join(DISABLED_REL);
+    let entry = match fs::symlink_metadata(&path) {
+        Ok(m) => m,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return fail("missing"),
+        Err(_) => return fail("unreadable"),
+    };
+    if let Some(problem) = sentinel_problem(&entry) {
+        return fail(problem);
+    }
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    let mut file = match opts.open(&path) {
+        Ok(f) => f,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return fail("missing"),
+        Err(_) => return fail("unreadable"),
+    };
+    if verify_open_fd_within(&file, &path, &resolved).is_err() {
+        return fail("unreadable");
+    }
+    let Ok(opened) = file.metadata() else {
+        return fail("unreadable");
+    };
+    #[cfg(unix)]
+    if (opened.dev(), opened.ino()) != (entry.dev(), entry.ino()) {
+        return fail("changed");
+    }
+    if let Some(problem) = sentinel_problem(&opened) {
+        return fail(problem);
+    }
+    let mut cause = Vec::with_capacity(DISABLED_CAUSE_BYTES + 1);
+    if (&mut file)
+        .take(DISABLED_CAUSE_BYTES as u64 + 1)
+        .read_to_end(&mut cause)
+        .is_err()
+    {
+        return fail("unreadable");
+    }
+    if cause.len() > DISABLED_CAUSE_BYTES {
+        cause.truncate(DISABLED_CAUSE_BYTES);
+    }
+    drop(file);
+
+    if origin::workspace_key(&resolved).is_some() {
+        let Ok(_guard) = acquire_ledger_lock(&resolved) else {
+            return fail("coverage reset failed");
+        };
+        if !reset_coverage(&resolved, today) {
+            return fail("coverage reset failed");
+        }
+    }
+
+    let current = match fs::symlink_metadata(&path) {
+        Ok(m) => m,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return fail("missing"),
+        Err(_) => return fail("unreadable"),
+    };
+    #[cfg(unix)]
+    if (current.dev(), current.ino()) != (opened.dev(), opened.ino())
+        || sentinel_problem(&current).is_some()
+    {
+        return fail("changed");
+    }
+    #[cfg(not(unix))]
+    if sentinel_problem(&current).is_some() {
+        return fail("changed");
+    }
+    if let Err(err) = fs::remove_file(&path) {
+        if err.kind() == io::ErrorKind::NotFound {
+            return fail("missing");
+        }
+        return fail("unreadable");
+    }
+    if let Ok(dir) = fs::File::open(&root) {
+        let _ = dir.sync_all();
+    }
+
+    let recorded = write_json_confined(
+        &resolved,
+        CLEARED_REL,
+        &json!({
+            "sentinel": DISABLED_REL,
+            "day": format_iso_date(today),
+            "cause_sha256": sha256_hex(&cause),
+        }),
+    )
+    .is_ok();
+    ClearDisabledResult {
+        cleared: true,
+        recorded,
+        reason: None,
+    }
+}
+
 fn error_ledger(today: i64) -> ReadLedger {
     ReadLedger {
         tracking_since: today,

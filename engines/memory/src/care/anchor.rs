@@ -43,10 +43,11 @@ pub struct AnchorResult {
 }
 
 #[derive(Debug, Clone)]
-struct ClaimBlock {
-    end_byte: usize,
-    start_char: usize,
-    block_id: Option<String>,
+pub(crate) struct ClaimBlock {
+    pub(crate) start_byte: usize,
+    pub(crate) end_byte: usize,
+    pub(crate) start_char: usize,
+    pub(crate) block_id: Option<String>,
 }
 
 fn anchor_suffix_re() -> &'static Regex {
@@ -272,7 +273,7 @@ pub fn is_withheld(text: &str) -> bool {
 }
 
 /// Port of `memory_proposals._body_offset`: only LF/CRLF `---[ \t]*` fences delimit frontmatter.
-fn body_offset(text: &str) -> usize {
+pub(crate) fn body_offset(text: &str) -> usize {
     let first_nl = match text.find('\n') {
         Some(idx) => idx,
         None => return 0,
@@ -486,7 +487,7 @@ fn reference_end(expanded: &[String], index: usize, destination_init: &str, base
 }
 
 /// Extract structurally addressable Markdown claim blocks (`memory_claim_blocks.claim_spans`).
-fn extract_blocks(text: &str) -> Result<Vec<ClaimBlock>, &'static str> {
+pub(crate) fn extract_blocks(text: &str) -> Result<Vec<ClaimBlock>, &'static str> {
     let offset = body_offset(text);
     let body = &text[offset..];
     let raw_lines: Vec<&str> = body.split_inclusive('\n').collect();
@@ -530,6 +531,7 @@ fn extract_blocks(text: &str) -> Result<Vec<ClaimBlock>, &'static str> {
                 .map(|m| m.as_str().to_string());
             let start_char = text[..s].chars().count();
             result.push(ClaimBlock {
+                start_byte: s,
                 end_byte: stop,
                 start_char,
                 block_id: bid,
@@ -715,7 +717,7 @@ fn extract_blocks(text: &str) -> Result<Vec<ClaimBlock>, &'static str> {
     Ok(result)
 }
 
-fn read_reservations(text: &str) -> Result<BTreeSet<String>, &'static str> {
+pub(crate) fn read_reservations(text: &str) -> Result<BTreeSet<String>, &'static str> {
     let meta = validate_canonical_frontmatter(text)?;
     let mut used: BTreeSet<String> = BTreeSet::new();
     if meta.present {
