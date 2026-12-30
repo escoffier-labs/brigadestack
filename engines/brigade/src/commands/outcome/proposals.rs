@@ -1116,10 +1116,85 @@ fn collect_tree_files(root: &Path) -> Result<BTreeMap<String, Vec<u8>>, String> 
     Ok(out)
 }
 
+fn registry_bytes_fingerprint(data: Option<&[u8]>) -> String {
+    sha256_hex(data.unwrap_or(b"<missing>"))
+}
+
+fn registry_edit_fingerprint(files: &BTreeMap<String, Vec<u8>>) -> String {
+    let mut buf = Vec::new();
+    for (rel, data) in files {
+        let last = rel.rsplit('/').next().unwrap_or(rel.as_str());
+        if last == ".DS_Store" || rel == "skill.json" {
+            continue;
+        }
+        buf.extend_from_slice(rel.as_bytes());
+        buf.push(0);
+        buf.extend_from_slice(data);
+        buf.push(0);
+    }
+    sha256_hex(&buf)
+}
+
+fn registry_files_fingerprint(files: &BTreeMap<String, Vec<u8>>) -> String {
+    let mut buf = Vec::new();
+    for (rel, data) in files {
+        let last = rel.rsplit('/').next().unwrap_or(rel.as_str());
+        if last == ".DS_Store" || last == "skill.json" {
+            continue;
+        }
+        buf.extend_from_slice(rel.as_bytes());
+        buf.push(0);
+        buf.extend_from_slice(data);
+        buf.push(0);
+    }
+    sha256_hex(&buf)
+}
+
 fn local_edit_state(
     receipt: &Map<String, Value>,
     files: &BTreeMap<String, Vec<u8>>,
 ) -> &'static str {
+    let Some(skill_raw) = files.get("SKILL.md") else {
+        return "unverifiable";
+    };
+    if let Some(installed) = receipt.get("installed").and_then(Value::as_object) {
+        let skill_text = String::from_utf8_lossy(skill_raw);
+        let actual_skill_fp = sha256_hex(skill_text.as_bytes());
+        let actual_meta_fp = registry_bytes_fingerprint(files.get("skill.json").map(Vec::as_slice));
+        if installed.get("skill_fingerprint").and_then(Value::as_str)
+            != Some(actual_skill_fp.as_str())
+            || installed
+                .get("metadata_fingerprint")
+                .and_then(Value::as_str)
+                != Some(actual_meta_fp.as_str())
+        {
+            return "changed";
+        }
+        if let Some(edit_fp) = installed
+            .get("edit_fingerprint")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            return if edit_fp == registry_edit_fingerprint(files) {
+                "current"
+            } else {
+                "changed"
+            };
+        }
+        if installed.get("bundle_fingerprint").and_then(Value::as_str)
+            != Some(registry_files_fingerprint(files).as_str())
+        {
+            return "changed";
+        }
+        let has_nested_metadata = files
+            .keys()
+            .any(|rel| rel != "skill.json" && rel.rsplit('/').next() == Some("skill.json"));
+        return if has_nested_metadata {
+            "unverifiable"
+        } else {
+            "current"
+        };
+    }
     let Some(recorded) = receipt.get("files").and_then(Value::as_object) else {
         return "unverifiable";
     };

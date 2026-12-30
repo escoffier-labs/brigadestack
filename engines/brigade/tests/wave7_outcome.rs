@@ -109,6 +109,13 @@ fn install_scoped_skill_and_manifest(
     // Bundled install receipt so `outcome reconcile --proposals` classifies it as bundled.
     let installs_dir = root.join(".brigade/skills/installs");
     fs::create_dir_all(&installs_dir).unwrap();
+    let mut edit_buf = Vec::new();
+    edit_buf.extend_from_slice(b"SKILL.md");
+    edit_buf.push(0);
+    edit_buf.extend_from_slice(skill_md.as_bytes());
+    edit_buf.push(0);
+    let edit_fp = sha256_hex(&edit_buf);
+    let missing_meta_fp = sha256_hex(b"<missing>");
     let install_receipt = json!({
         "skill_id": skill_id,
         "target": "claude",
@@ -117,8 +124,11 @@ fn install_scoped_skill_and_manifest(
             "reviewed": true,
             "identity": format!("brigade://bundled-skills/{skill_id}"),
         },
-        "files": {
-            "SKILL.md": skill_fp,
+        "installed": {
+            "bundle_fingerprint": edit_fp,
+            "edit_fingerprint": edit_fp,
+            "skill_fingerprint": skill_fp,
+            "metadata_fingerprint": missing_meta_fp,
         },
     });
     fs::write(
