@@ -328,7 +328,11 @@ fn operator_sync_mcp_doctor_write_conflict_prune_and_user_scope_gate() {
             .as_array()
             .unwrap()
             .iter()
-            .any(|e| e.as_str().unwrap_or("").contains("user-scoped"))
+            .any(|e| {
+                e.as_str()
+                    .unwrap_or("")
+                    .contains("stdio MCP server(s) to user-scoped config")
+            })
     );
 
     // Removing server from canonical and passing --prune removes orphan.

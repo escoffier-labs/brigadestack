@@ -290,6 +290,59 @@ pub(crate) fn config_path(target: &Path) -> PathBuf {
     target.join(".brigade").join("tools.toml")
 }
 
+pub(crate) fn validate_tool_entry_value(item: &Value) -> Result<ToolEntry, String> {
+    let Some(obj) = item.as_object() else {
+        return Err("entry must be a table".to_string());
+    };
+    let id = match obj.get("id").and_then(Value::as_str).map(str::trim) {
+        Some(s) if !s.is_empty() => s,
+        _ => return Err("missing valid string 'id'".to_string()),
+    };
+    if let Some(name) = obj.get("name") {
+        if !name.as_str().is_some_and(|s| !s.trim().is_empty()) {
+            return Err(format!("{id}: name must be a non-empty string"));
+        }
+    }
+    if let Some(family) = obj.get("family") {
+        if !family.as_str().is_some_and(|s| !s.trim().is_empty()) {
+            return Err(format!("{id}: family must be a non-empty string"));
+        }
+    }
+    if let Some(enabled) = obj.get("enabled") {
+        if !enabled.is_boolean() {
+            return Err(format!("{id}: enabled must be true or false"));
+        }
+    }
+    for field in ["description", "source_path", "command"] {
+        if let Some(v) = obj.get(field) {
+            if !v.is_null() && !v.is_string() {
+                return Err(format!("{id}: {field} must be a string"));
+            }
+        }
+    }
+    if let Some(harnesses) = obj.get("supported_harnesses") {
+        let Some(arr) = harnesses.as_array() else {
+            return Err(format!(
+                "{id}: supported_harnesses must be a list of strings"
+            ));
+        };
+        if arr.iter().any(|v| !v.is_string()) {
+            return Err(format!(
+                "{id}: supported_harnesses must be a list of strings"
+            ));
+        }
+    }
+    if let Some(projections) = obj.get("projections") {
+        let Some(map) = projections.as_object() else {
+            return Err(format!("{id}: projections must be a table of strings"));
+        };
+        if map.values().any(|v| !v.is_string()) {
+            return Err(format!("{id}: projections must be a table of strings"));
+        }
+    }
+    ToolEntry::from_value(item).ok_or_else(|| format!("{id}: invalid tool entry"))
+}
+
 pub(crate) fn read_tool_entries(path: &Path) -> Result<Vec<ToolEntry>, Vec<String>> {
     if !path.exists() {
         return Ok(Vec::new());
@@ -320,13 +373,21 @@ pub(crate) fn read_tool_entries(path: &Path) -> Result<Vec<ToolEntry>, Vec<Strin
     };
     let mut entries = Vec::new();
     let mut errors = Vec::new();
+    let mut seen_ids = BTreeSet::new();
     for (idx, item) in items.iter().enumerate() {
-        match ToolEntry::from_value(item) {
-            Some(entry) => entries.push(entry),
-            None => errors.push(format!(
-                "{}: tool[{idx}] is missing a valid string 'id'",
-                path.display()
-            )),
+        match validate_tool_entry_value(item) {
+            Ok(entry) => {
+                if !seen_ids.insert(entry.id.clone()) {
+                    errors.push(format!(
+                        "{}: tool[{idx}] duplicate id {}",
+                        path.display(),
+                        entry.id
+                    ));
+                    continue;
+                }
+                entries.push(entry);
+            }
+            Err(err) => errors.push(format!("{}: tool[{idx}]: {err}", path.display())),
         }
     }
     if !errors.is_empty() {
@@ -934,11 +995,10 @@ fn run_defaults(target: &Path, dry_run: bool, force: bool) -> (u8, Value) {
                 }));
             }
         } else {
-            source_created_count += 1;
             source_results.push(json!({
                 "tool_id": def.id,
                 "path": src_path.display().to_string(),
-                "action": "create",
+                "action": "would_create",
             }));
         }
     }

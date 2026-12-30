@@ -115,7 +115,7 @@ fn python_json_escape(s: &str) -> String {
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
             c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
-            c if (c as u32) > 0x7e => {
+            c if (c as u32) > 0x7f => {
                 let cp = c as u32;
                 if cp <= 0xffff {
                     out.push_str(&format!("\\u{:04x}", cp));
@@ -254,13 +254,12 @@ fn has_blocked_native_keys(harness: &str, val: &Value) -> bool {
     };
     if blocked_native_keys(harness)
         .iter()
-        .any(|k| obj.get(*k).is_some_and(value_is_truthy))
+        .any(|k| obj.contains_key(*k))
     {
         return true;
     }
     let modeled = modeled_entry_keys(harness);
-    obj.keys()
-        .any(|k| !modeled.contains(&k.as_str()) && obj.get(k).is_some_and(value_is_truthy))
+    obj.keys().any(|k| !modeled.contains(&k.as_str()))
 }
 
 fn entry_fingerprint(harness: &str, val: &Value) -> String {
@@ -790,6 +789,9 @@ fn active_adapters(target: &Path, user_scope: bool) -> Vec<&'static McpAdapter> 
         if adapter.user_scope && !user_scope {
             continue;
         }
+        if adapter.harness == "cursor-user" {
+            continue;
+        }
         if adapter.harness == "vscode" && !target.join(".vscode").is_dir() {
             continue;
         }
@@ -1028,7 +1030,10 @@ fn project_server_entry(server: &CanonicalServer, adapter: &McpAdapter) -> Resul
         }
         obj.insert("enabled".to_string(), json!(server.enabled));
         if let Some(t) = server.timeout {
-            obj.insert("timeout".to_string(), json!(t * 1000));
+            let ms = t
+                .checked_mul(1000)
+                .ok_or_else(|| "OpenCode timeout milliseconds overflow".to_string())?;
+            obj.insert("timeout".to_string(), json!(ms));
         }
         return Ok(Value::Object(obj));
     }
@@ -1151,6 +1156,12 @@ fn read_native_servers(
     };
     let mut map = BTreeMap::new();
     for (k, v) in tbl {
+        if matches!(adapter.harness, "opencode" | "opencode-user")
+            && k == "timeout"
+            && !v.is_object()
+        {
+            continue;
+        }
         if !v.is_object() {
             return Err(format!(
                 "native_config_malformed: {} server '{}' must be an object/table",
@@ -1160,7 +1171,36 @@ fn read_native_servers(
         }
         map.insert(k.clone(), v.clone());
     }
+    if adapter.harness == "vscode" {
+        validate_vscode_inputs(&root, path)?;
+    }
     Ok(map)
+}
+
+fn validate_vscode_inputs(root: &Map<String, Value>, path: &Path) -> Result<(), String> {
+    if let Some(inputs) = root.get("inputs") {
+        let Some(arr) = inputs.as_array() else {
+            return Err(format!(
+                "native_config_malformed: {} 'inputs' must be an array",
+                path.display()
+            ));
+        };
+        for item in arr {
+            let Some(obj) = item.as_object() else {
+                return Err(format!(
+                    "native_config_malformed: {} 'inputs' entries must be objects",
+                    path.display()
+                ));
+            };
+            if !obj.get("id").is_some_and(Value::is_string) {
+                return Err(format!(
+                    "native_config_malformed: {} 'inputs' entry id must be a string",
+                    path.display()
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn merge_vscode_inputs(root: &mut Map<String, Value>, section: &Map<String, Value>) {
@@ -1266,6 +1306,12 @@ fn write_native_servers(
             }
         };
         for (name, val) in &section {
+            if matches!(adapter.harness, "opencode" | "opencode-user")
+                && name == "timeout"
+                && !val.is_table()
+            {
+                continue;
+            }
             if !val.is_table() {
                 return Err(format!(
                     "native_config_malformed: {} server '{}' must be a table",
@@ -1324,6 +1370,12 @@ fn write_native_servers(
         }
     };
     for (name, val) in &section {
+        if matches!(adapter.harness, "opencode" | "opencode-user")
+            && name == "timeout"
+            && !val.is_object()
+        {
+            continue;
+        }
         if !val.is_object() {
             return Err(format!(
                 "native_config_malformed: {} server '{}' must be an object",
@@ -1331,6 +1383,9 @@ fn write_native_servers(
                 name
             ));
         }
+    }
+    if adapter.harness == "vscode" {
+        validate_vscode_inputs(&root, path)?;
     }
     for name in removes {
         section.remove(name);
@@ -1551,6 +1606,49 @@ pub(crate) fn run_sync_mcp(args: &OperatorSyncMcpArgs) -> CommandOutcome {
             }
         };
 
+        if let Some(hval) = state.get("ownership").and_then(|o| o.get(adapter.harness)) {
+            if !hval.is_object() {
+                return CommandOutcome {
+                    exit_code: 1,
+                    stdout: Some(if args.json {
+                        json_pretty(&json!({
+                            "target": target.display().to_string(),
+                            "write": args.write,
+                            "error": format!("corrupt MCP ownership container for harness {}", adapter.harness),
+                        }))
+                    } else {
+                        format!(
+                            "operator sync-mcp: {}\nerror: corrupt MCP ownership container for harness {}",
+                            target.display(),
+                            adapter.harness
+                        )
+                    }),
+                    stderr: None,
+                };
+            }
+            if let Some(pval) = hval.get(adapter.path) {
+                if !pval.is_object() {
+                    return CommandOutcome {
+                        exit_code: 1,
+                        stdout: Some(if args.json {
+                            json_pretty(&json!({
+                                "target": target.display().to_string(),
+                                "write": args.write,
+                                "error": format!("corrupt MCP ownership container for {} {}", adapter.harness, adapter.path),
+                            }))
+                        } else {
+                            format!(
+                                "operator sync-mcp: {}\nerror: corrupt MCP ownership container for {} {}",
+                                target.display(),
+                                adapter.harness,
+                                adapter.path
+                            )
+                        }),
+                        stderr: None,
+                    };
+                }
+            }
+        }
         let owned_map = state
             .get("ownership")
             .and_then(|o| o.get(adapter.harness))

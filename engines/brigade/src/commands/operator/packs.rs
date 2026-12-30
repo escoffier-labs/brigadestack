@@ -10,7 +10,7 @@ use crate::commands::expand_user;
 
 use super::sync_tools::{
     ToolEntry, config_path, format_tool_entries, path_confined_no_symlinks, read_tool_entries,
-    sync_tools_json,
+    sync_tools_json, validate_tool_entry_value,
 };
 
 fn is_safe_relative(path: &Path) -> bool {
@@ -84,7 +84,11 @@ fn state_root_pack_error(target: &Path, raw_pack: &Path) -> Option<String> {
     if resolved_prefix != target_abs {
         return None;
     }
-    if !path_confined_no_symlinks(&target_abs, &raw_abs) {
+    let mut anchored = target_abs.clone();
+    for part in &parts[brigade_idx..] {
+        anchored.push(part);
+    }
+    if !path_confined_no_symlinks(&target_abs, &anchored) {
         Some(format!(
             "refusing state-root pack path through symlink or '..': {}",
             raw_abs.display()
@@ -151,12 +155,22 @@ pub(crate) fn tool_pack_import(target: &Path, raw_pack: &Path, force: bool) -> (
         .and_then(|c| c.get("entries"))
         .and_then(Value::as_array)
     {
+        let mut seen_pack_ids = std::collections::BTreeSet::new();
         for item in arr {
-            match ToolEntry::from_value(item) {
-                Some(entry) => entries.push(entry),
-                None => entry_conflicts.push(json!({
+            match validate_tool_entry_value(item) {
+                Ok(entry) => {
+                    if !seen_pack_ids.insert(entry.id.clone()) {
+                        entry_conflicts.push(json!({
+                            "tool_id": entry.id,
+                            "reason": "duplicate packed tool id",
+                        }));
+                        continue;
+                    }
+                    entries.push(entry);
+                }
+                Err(err) => entry_conflicts.push(json!({
                     "tool_id": item.get("id").and_then(Value::as_str).unwrap_or(""),
-                    "reason": "packed entry missing id",
+                    "reason": err,
                 })),
             }
         }
