@@ -534,7 +534,12 @@ fn outcome_record_explain_rank_reconcile_ratchet_fork_diff_repair_and_audits() {
         ],
         &[],
     );
-    assert_eq!(prop_out.status.code(), Some(0), "stderr={}", stderr(&prop_out));
+    assert_eq!(
+        prop_out.status.code(),
+        Some(0),
+        "stderr={}",
+        stderr(&prop_out)
+    );
     let prop_json: Value = serde_json::from_str(&stdout(&prop_out)).unwrap();
     assert!(prop_json["proposals"].is_object());
     // Unsupported flags still fail explicitly with exit 3 (NotPorted).

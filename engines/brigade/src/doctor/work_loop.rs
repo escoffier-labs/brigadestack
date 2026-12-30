@@ -244,7 +244,8 @@ mod tests {
     #[test]
     fn receipt_eligibility_normalizes_claude_hook_session_ids_and_requires_verify_manifest_id() {
         let dir = tempfile::tempdir().unwrap();
-        let patch_bytes = b"diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-old\n+new\n";
+        let patch_bytes =
+            b"diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-old\n+new\n";
         std::fs::write(dir.path().join("changes.patch"), patch_bytes).unwrap();
         let patch_sha = brigade_verify_engine::sha256_hex(patch_bytes);
         let owned_delta = brigade_verify_engine::sha256_hex(patch_bytes);
@@ -302,7 +303,8 @@ mod tests {
             if include_manifest_id {
                 obj["verify_manifest_id"] = json!("eval-suite");
             }
-            let rendered = brigade_memory::pyjson::dumps(&obj, brigade_memory::pyjson::Style::Compact);
+            let rendered =
+                brigade_memory::pyjson::dumps(&obj, brigade_memory::pyjson::Style::Compact);
             let digest = brigade_verify_engine::sha256_hex(rendered.as_bytes());
             obj["digests"] = json!({"receipt_sha256": digest});
             obj

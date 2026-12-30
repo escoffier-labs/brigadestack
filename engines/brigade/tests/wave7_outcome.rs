@@ -402,7 +402,12 @@ fn scoped_patch_qualifies_and_identical_patch_with_out_of_scope_path_is_rejected
         ws_out.path(),
         home.path(),
     );
-    assert_eq!(out_oos.status.code(), Some(0), "stderr={}", stderr(&out_oos));
+    assert_eq!(
+        out_oos.status.code(),
+        Some(0),
+        "stderr={}",
+        stderr(&out_oos)
+    );
     let json_oos: Value = serde_json::from_str(&stdout(&out_oos)).unwrap();
     assert_eq!(json_oos["total_receipts"], 1);
     assert_eq!(json_oos["eligible"], 0, "json={json_oos}");
@@ -411,10 +416,7 @@ fn scoped_patch_qualifies_and_identical_patch_with_out_of_scope_path_is_rejected
         json_oos["leading_ineligibility_reason"],
         "out_of_scope_changes"
     );
-    assert_eq!(
-        json_oos["ineligible_by_reason"]["out_of_scope_changes"],
-        1
-    );
+    assert_eq!(json_oos["ineligible_by_reason"]["out_of_scope_changes"], 1);
     assert_eq!(json_oos["latest_receipt_window"]["eligible"], 0);
     assert_eq!(
         json_oos["latest_receipt_window"]["leading_ineligibility_reason"],
@@ -423,7 +425,8 @@ fn scoped_patch_qualifies_and_identical_patch_with_out_of_scope_path_is_rejected
 }
 
 #[test]
-fn eligibility_rejects_tampered_digest_and_missing_required_utility_and_legacy_records_never_promote_skills() {
+fn eligibility_rejects_tampered_digest_and_missing_required_utility_and_legacy_records_never_promote_skills()
+ {
     let home = TempDir::new().unwrap();
     let ws = TempDir::new().unwrap();
     setup_git_workspace(ws.path());
@@ -529,7 +532,11 @@ fn eligibility_rejects_tampered_digest_and_missing_required_utility_and_legacy_r
         stderr(&reconcile)
     );
     let rec_json: Value = serde_json::from_str(&stdout(&reconcile)).unwrap();
-    assert_eq!(rec_json["applied"], json!([]), "legacy records must never promote skills");
+    assert_eq!(
+        rec_json["applied"],
+        json!([]),
+        "legacy records must never promote skills"
+    );
 }
 
 #[test]
@@ -571,7 +578,7 @@ fn shipped_weekly_outcome_ratchet_runbook_runs_end_to_end_on_native_cli() {
         false,
     );
 
-    // 2. Set up an AGENTS.md mentioning a retired tool (`graphtrail`) and a retired model
+    // 2. Set up an AGENTS.md mentioning a retired tool (`grokbot-memory`) and a retired model
     //    configured via `.brigade/memory-care.toml` so `outcome instruction-staleness --target . --report`
     //    reports findings, merges `instruction_staleness` into `ratchet-report.json`, and files
     //    `instruction-cleanup` proposals into `.brigade/skills/inbox/`.
@@ -600,7 +607,7 @@ fn shipped_weekly_outcome_ratchet_runbook_runs_end_to_end_on_native_cli() {
     .unwrap();
     fs::write(
         ws.path().join("AGENTS.md"),
-        "# Agent Instructions\nDo not use graphtrail or claude-2.1 here.\n",
+        "# Agent Instructions\nDo not use grokbot-memory or claude-2.1 here.\n",
     )
     .unwrap();
 
@@ -629,18 +636,17 @@ fn shipped_weekly_outcome_ratchet_runbook_runs_end_to_end_on_native_cli() {
         .path()
         .join(".brigade/memory-care/outcome/ratchet-report.json");
     assert!(report_path.is_file(), "ratchet-report.json must be written");
-    let report: Value =
-        serde_json::from_str(&fs::read_to_string(&report_path).unwrap()).unwrap();
+    let report: Value = serde_json::from_str(&fs::read_to_string(&report_path).unwrap()).unwrap();
     assert_eq!(report["summary"]["regression_holds"], 1, "report={report}");
-    assert_eq!(report["summary"]["proposals"]["filed"], 1, "report={report}");
+    assert_eq!(
+        report["summary"]["proposals"]["filed"], 1,
+        "report={report}"
+    );
     assert_eq!(
         report["proposals"]["proposals"][0]["artifact_id"],
         "ratchet-skill"
     );
-    assert_eq!(
-        report["proposals"]["proposals"][0]["status"],
-        "filed"
-    );
+    assert_eq!(report["proposals"]["proposals"][0]["status"], "filed");
     assert_eq!(
         report["instruction_staleness"]["total"], 2,
         "report={report}"
@@ -664,7 +670,11 @@ fn shipped_weekly_outcome_ratchet_runbook_runs_end_to_end_on_native_cli() {
             skill_proposals.push(doc);
         }
     }
-    assert_eq!(skill_proposals.len(), 1, "expected 1 skill regression proposal");
+    assert_eq!(
+        skill_proposals.len(),
+        1,
+        "expected 1 skill regression proposal"
+    );
     assert_eq!(skill_proposals[0]["skill_id"], "ratchet-skill");
     assert_eq!(skill_proposals[0]["requires_revision"], true);
     assert!(
@@ -673,7 +683,11 @@ fn shipped_weekly_outcome_ratchet_runbook_runs_end_to_end_on_native_cli() {
             .unwrap()
             .starts_with("outcome:ratchet-skill:")
     );
-    assert_eq!(cleanup_proposals.len(), 2, "expected 2 instruction-cleanup proposals");
+    assert_eq!(
+        cleanup_proposals.len(),
+        2,
+        "expected 2 instruction-cleanup proposals"
+    );
     for cp in &cleanup_proposals {
         assert!(
             cp["dedupe_key"]
@@ -685,9 +699,11 @@ fn shipped_weekly_outcome_ratchet_runbook_runs_end_to_end_on_native_cli() {
 
     // Re-running the shipped runbook must deduplicate cleanly (0 newly filed, all existing).
     execute_runbook();
-    let report2: Value =
-        serde_json::from_str(&fs::read_to_string(&report_path).unwrap()).unwrap();
-    assert_eq!(report2["summary"]["proposals"]["filed"], 0, "report2={report2}");
+    let report2: Value = serde_json::from_str(&fs::read_to_string(&report_path).unwrap()).unwrap();
+    assert_eq!(
+        report2["summary"]["proposals"]["filed"], 0,
+        "report2={report2}"
+    );
     assert_eq!(report2["summary"]["proposals"]["existing"], 1);
     assert_eq!(report2["instruction_staleness"]["counts"]["filed"], 0);
     assert_eq!(report2["instruction_staleness"]["counts"]["existing"], 2);
@@ -727,7 +743,12 @@ fn doctor_outcome_loop_rejects_out_of_scope_receipt_and_dual_gate_promotes_eligi
         false,
     );
     let doc_oos = run_brigade(
-        &["doctor", "--target", ws_oos.path().to_str().unwrap(), "--json"],
+        &[
+            "doctor",
+            "--target",
+            ws_oos.path().to_str().unwrap(),
+            "--json",
+        ],
         ws_oos.path(),
         home.path(),
     );
@@ -787,7 +808,12 @@ fn doctor_outcome_loop_rejects_out_of_scope_receipt_and_dual_gate_promotes_eligi
     );
 
     let doc_ok = run_brigade(
-        &["doctor", "--target", ws_ok.path().to_str().unwrap(), "--json"],
+        &[
+            "doctor",
+            "--target",
+            ws_ok.path().to_str().unwrap(),
+            "--json",
+        ],
         ws_ok.path(),
         home.path(),
     );

@@ -18,13 +18,24 @@ pub(crate) const DEFAULT_BYTE_BUDGET: u64 = 20_000;
 const INSPECTION_CEILING: u64 = 2 * 1024 * 1024;
 const MAX_ROWS: usize = 20;
 
-const RETIRED_TOOLS: &[&str] = &[
-    "graphtrail",
-    "miseledger",
-    "grokbot-memory",
-    "grokbot-inbox",
-    "fleet keys",
-];
+const RETIRED_TOOLS_JSON: &str =
+    include_str!("../../../../../src/brigade/templates/memory-care/retired-tools.json");
+
+fn packaged_retired_tools() -> Result<BTreeSet<String>, String> {
+    let parsed: Value = serde_json::from_str(RETIRED_TOOLS_JSON)
+        .map_err(|_| "invalid packaged retired tool names".to_string())?;
+    let Some(arr) = parsed.as_array() else {
+        return Err("invalid packaged retired tool names".to_string());
+    };
+    let mut out = BTreeSet::new();
+    for item in arr {
+        let Some(name) = item.as_str().filter(|s| !s.is_empty()) else {
+            return Err("invalid packaged retired tool names".to_string());
+        };
+        out.insert(name.to_ascii_lowercase());
+    }
+    Ok(out)
+}
 
 const ALWAYS_LOADED_NAMES: &[&str] = &[
     "AGENTS.override.md",
@@ -186,14 +197,11 @@ fn retired_models_from_config(
             return Ok((BTreeSet::new(), "unavailable"));
         };
         let family_norm = family.trim();
-        let provider_norm = provider.trim();
-        let candidate = if family_norm.is_empty() {
+        let _provider_norm = provider.trim();
+        if family_norm.is_empty() {
             return Ok((BTreeSet::new(), "unavailable"));
-        } else if provider_norm.is_empty() || family_norm.contains('/') {
-            family_norm.to_string()
-        } else {
-            family_norm.to_string()
-        };
+        }
+        let candidate = family_norm.to_string();
         if !valid_model_name(&candidate) {
             return Ok((BTreeSet::new(), "unavailable"));
         }
@@ -353,7 +361,13 @@ fn format_location(
 fn field_fmt(key: &str, value: &str) -> String {
     let clean: String = value
         .chars()
-        .map(|c| if c == '\n' || c == '\r' || c == '\t' { ' ' } else { c })
+        .map(|c| {
+            if c == '\n' || c == '\r' || c == '\t' {
+                ' '
+            } else {
+                c
+            }
+        })
         .collect();
     let escaped = clean.replace('\\', "\\\\").replace('"', "\\\"");
     format!("{key}=\"{escaped}\"")
@@ -461,7 +475,7 @@ pub(crate) fn run_instruction_staleness_scan(
     let cards = config_roots(config, "card_roots", default_cards, &target_canon)?;
 
     let (retired_models, roster_source) = retired_models_from_config(&target_canon, config)?;
-    let retired_tools: BTreeSet<String> = RETIRED_TOOLS.iter().map(|s| s.to_string()).collect();
+    let retired_tools = packaged_retired_tools()?;
 
     let always_loaded = discover_always_loaded(&workspaces, &home);
     let mut all_files = always_loaded.clone();
@@ -487,7 +501,8 @@ pub(crate) fn run_instruction_staleness_scan(
             continue;
         }
         let size = meta.len();
-        let Some((root_id, relative, label)) = format_location(&path, &target_canon, &home, &roots) else {
+        let Some((root_id, relative, label)) = format_location(&path, &target_canon, &home, &roots)
+        else {
             continue;
         };
         if always_loaded.contains(&path) && size > budget {

@@ -19,7 +19,9 @@ use serde_json::{Map, Value, json};
 use super::resolve_artifact_file;
 use super::trial::{TrialProjection, project_trial};
 use super::{ArtifactKind, wilson_lower_bound};
-use crate::commands::work_verify_lifecycle::{canonical_json_digest, file_sha256, sha256_bytes_hex};
+use crate::commands::work_verify_lifecycle::{
+    canonical_json_digest, file_sha256, sha256_bytes_hex,
+};
 
 pub(crate) const SCORECARD_POLICY_VERSION: &str = "scorecard.v1";
 pub(crate) const LATEST_RECEIPT_WINDOW: usize = 50;
@@ -113,8 +115,14 @@ pub(crate) struct ProposalOutcome {
 impl ProposalOutcome {
     pub(crate) fn to_json(&self) -> Value {
         let mut obj = Map::new();
-        obj.insert("artifact_id".into(), Value::String(self.artifact_id.clone()));
-        obj.insert("reason_code".into(), Value::String(self.reason_code.clone()));
+        obj.insert(
+            "artifact_id".into(),
+            Value::String(self.artifact_id.clone()),
+        );
+        obj.insert(
+            "reason_code".into(),
+            Value::String(self.reason_code.clone()),
+        );
         obj.insert("status".into(), Value::String(self.status.to_string()));
         if !self.detail.is_empty() {
             obj.insert("detail".into(), Value::String(self.detail.clone()));
@@ -263,9 +271,7 @@ fn evidence_unit_key(receipt: &Map<String, Value>, binding: &Map<String, Value>)
 }
 
 fn audit_receipt(receipt_path: &Path, receipt: &Value, target: &Path) -> ReceiptAudit {
-    let patch_path = receipt_path
-        .parent()
-        .map(|p| p.join("changes.patch"));
+    let patch_path = receipt_path.parent().map(|p| p.join("changes.patch"));
     let projection: TrialProjection =
         project_trial(receipt, Some(target), patch_path.as_deref(), true);
     let obj = receipt.as_object();
@@ -365,7 +371,11 @@ fn normalize_fp(fp: &str) -> &str {
     fp.strip_prefix("sha256:").unwrap_or(fp)
 }
 
-fn current_artifact_fingerprint(target: &Path, artifact_id: &str, artifact_kind: &str) -> Option<String> {
+fn current_artifact_fingerprint(
+    target: &Path,
+    artifact_id: &str,
+    artifact_kind: &str,
+) -> Option<String> {
     let kind = if artifact_kind == "card" {
         ArtifactKind::Card
     } else {
@@ -442,8 +452,14 @@ pub(crate) fn build_scorecards(target: &Path) -> Vec<SubjectScorecard> {
             .cloned()
             .collect();
         let deduped = dedupe_audits(&eligible_audits);
-        let helped = deduped.iter().filter(|a| a.effectiveness == Some(1)).count();
-        let hurt = deduped.iter().filter(|a| a.effectiveness == Some(-1)).count();
+        let helped = deduped
+            .iter()
+            .filter(|a| a.effectiveness == Some(1))
+            .count();
+        let hurt = deduped
+            .iter()
+            .filter(|a| a.effectiveness == Some(-1))
+            .count();
         let trials = helped + hurt;
         let local_trials = deduped
             .iter()
@@ -458,7 +474,10 @@ pub(crate) fn build_scorecards(target: &Path) -> Vec<SubjectScorecard> {
         let mut required_ids: Vec<String> = Vec::new();
         for audit in &audits {
             if let Some(rec) = receipts_by_path.get(&audit.receipt_path) {
-                if let Some(arr) = rec.get("required_utility_check_ids").and_then(Value::as_array) {
+                if let Some(arr) = rec
+                    .get("required_utility_check_ids")
+                    .and_then(Value::as_array)
+                {
                     for item in arr {
                         if let Some(s) = item.as_str().filter(|s| !s.is_empty()) {
                             if !required_ids.iter().any(|x| x == s) {
@@ -470,10 +489,8 @@ pub(crate) fn build_scorecards(target: &Path) -> Vec<SubjectScorecard> {
             }
         }
 
-        let mut per_check: BTreeMap<String, (usize, usize)> = required_ids
-            .iter()
-            .map(|id| (id.clone(), (0, 0)))
-            .collect();
+        let mut per_check: BTreeMap<String, (usize, usize)> =
+            required_ids.iter().map(|id| (id.clone(), (0, 0))).collect();
         let mut seen_check_units: BTreeMap<String, BTreeSet<String>> = required_ids
             .iter()
             .map(|id| (id.clone(), BTreeSet::new()))
@@ -564,13 +581,18 @@ pub(crate) fn receipt_scorecard_audit(
     let eligible = audits.iter().filter(|a| a.eligible).count();
     let unattributed = audits.iter().filter(|a| !a.attributed).count();
     let ineligible = total.saturating_sub(eligible);
-    let attributed_ineligible = audits.iter().filter(|a| a.attributed && !a.eligible).count();
+    let attributed_ineligible = audits
+        .iter()
+        .filter(|a| a.attributed && !a.eligible)
+        .count();
     let attributed = total.saturating_sub(unattributed);
 
     let mut ineligible_by_reason: BTreeMap<String, usize> = BTreeMap::new();
     for audit in &audits {
         if !audit.eligible {
-            *ineligible_by_reason.entry(audit.reason.clone()).or_insert(0) += 1;
+            *ineligible_by_reason
+                .entry(audit.reason.clone())
+                .or_insert(0) += 1;
         }
     }
     let ineligibility_rate = if total == 0 {
@@ -618,7 +640,9 @@ pub(crate) fn receipt_scorecard_audit(
     ]);
     for card in build_scorecards(target) {
         let entry = status_map.get(&card.artifact_id);
-        let status = entry.and_then(|e| e.get("status")).and_then(WorkValue::as_str);
+        let status = entry
+            .and_then(|e| e.get("status"))
+            .and_then(WorkValue::as_str);
         let marker = entry
             .and_then(|e| e.get("route_policy"))
             .and_then(|rp| rp.get("policy_version"))
@@ -878,7 +902,10 @@ pub(crate) fn has_symlinked_component(path: &Path, boundary: &Path) -> bool {
     false
 }
 
-pub(crate) fn find_proposal_by_dedupe_key(target: &Path, dedupe_key: &str) -> Option<Map<String, Value>> {
+pub(crate) fn find_proposal_by_dedupe_key(
+    target: &Path,
+    dedupe_key: &str,
+) -> Option<Map<String, Value>> {
     let inbox_dir = target.join(".brigade").join("skills").join("inbox");
     if !inbox_dir.is_dir() || has_symlinked_component(&inbox_dir, target) {
         return None;
@@ -933,8 +960,7 @@ pub(crate) fn file_cleanup_request(
     if has_symlinked_component(&inbox_dir, target) {
         return Err("symlinked skills inbox path refused".to_string());
     }
-    fs::create_dir_all(&inbox_dir)
-        .map_err(|e| format!("could not create skills inbox: {e}"))?;
+    fs::create_dir_all(&inbox_dir).map_err(|e| format!("could not create skills inbox: {e}"))?;
     if let Some(prior) = find_proposal_by_dedupe_key(target, dedupe_key) {
         let pid = prior
             .get("proposal_id")
@@ -953,8 +979,7 @@ pub(crate) fn file_cleanup_request(
     let suffix = unique_hex_suffix(dedupe_key);
     let proposal_id = format!("{stamp}-instruction-cleanup-{suffix}");
     let prop_dir = inbox_dir.join(&proposal_id);
-    fs::create_dir_all(&prop_dir)
-        .map_err(|e| format!("could not create proposal dir: {e}"))?;
+    fs::create_dir_all(&prop_dir).map_err(|e| format!("could not create proposal dir: {e}"))?;
 
     let summary = contract
         .get("addressed_failure")
@@ -1009,10 +1034,18 @@ fn read_fleet_install_receipts(target: &Path) -> BTreeMap<(String, String), Map<
         let Ok(Value::Object(parsed)) = serde_json::from_str::<Value>(&raw) else {
             continue;
         };
-        let Some(skill_id) = parsed.get("skill_id").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
+        let Some(skill_id) = parsed
+            .get("skill_id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        else {
             continue;
         };
-        let Some(harness) = parsed.get("target").and_then(Value::as_str).filter(|s| known_harnesses.contains(s)) else {
+        let Some(harness) = parsed
+            .get("target")
+            .and_then(Value::as_str)
+            .filter(|s| known_harnesses.contains(s))
+        else {
             continue;
         };
         let slug = slugify(skill_id, "skill");
@@ -1083,16 +1116,25 @@ fn collect_tree_files(root: &Path) -> Result<BTreeMap<String, Vec<u8>>, String> 
     Ok(out)
 }
 
-fn local_edit_state(receipt: &Map<String, Value>, files: &BTreeMap<String, Vec<u8>>) -> &'static str {
+fn local_edit_state(
+    receipt: &Map<String, Value>,
+    files: &BTreeMap<String, Vec<u8>>,
+) -> &'static str {
     let Some(recorded) = receipt.get("files").and_then(Value::as_object) else {
         return "unverifiable";
     };
     let mut expected: BTreeMap<String, String> = BTreeMap::new();
     for (rel, val) in recorded {
         if let Some(sha) = val.as_str() {
-            expected.insert(rel.clone(), sha.strip_prefix("sha256:").unwrap_or(sha).to_string());
+            expected.insert(
+                rel.clone(),
+                sha.strip_prefix("sha256:").unwrap_or(sha).to_string(),
+            );
         } else if let Some(sha) = val.get("sha256").and_then(Value::as_str) {
-            expected.insert(rel.clone(), sha.strip_prefix("sha256:").unwrap_or(sha).to_string());
+            expected.insert(
+                rel.clone(),
+                sha.strip_prefix("sha256:").unwrap_or(sha).to_string(),
+            );
         } else {
             return "unverifiable";
         }
@@ -1157,7 +1199,10 @@ fn files_fingerprint(files: &BTreeMap<String, Vec<u8>>, include_skill_json: bool
     sha256_bytes_hex(rendered.as_bytes())
 }
 
-fn read_failing_checks(target: &Path, receipt_path: &Path) -> (bool, Vec<(Option<String>, String)>) {
+fn read_failing_checks(
+    target: &Path,
+    receipt_path: &Path,
+) -> (bool, Vec<(Option<String>, String)>) {
     let verify_root = target.join(".brigade").join("work").join("verify-runs");
     let Ok(canon_root) = fs::canonicalize(&verify_root) else {
         return (false, Vec::new());
@@ -1196,7 +1241,8 @@ fn read_failing_checks(target: &Path, receipt_path: &Path) -> (bool, Vec<(Option
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
                 .map(|s| s.chars().take(120).collect::<String>());
-            let raw_cmd = normalized_command(cmd).unwrap_or_else(|| COMMAND_UNAVAILABLE.to_string());
+            let raw_cmd =
+                normalized_command(cmd).unwrap_or_else(|| COMMAND_UNAVAILABLE.to_string());
             let collapsed = raw_cmd.split_whitespace().collect::<Vec<_>>().join(" ");
             let cmd_text = if collapsed.len() <= MAX_COMMAND_CHARS {
                 collapsed
@@ -1241,7 +1287,12 @@ fn build_regression_contract(
         let run_id = audit
             .run_id
             .clone()
-            .or_else(|| rpath.parent().and_then(|p| p.file_name()).map(|s| s.to_string_lossy().into_owned()))
+            .or_else(|| {
+                rpath
+                    .parent()
+                    .and_then(|p| p.file_name())
+                    .map(|s| s.to_string_lossy().into_owned())
+            })
             .unwrap_or_else(|| "unknown".to_string());
         run_ids.push(run_id.clone());
         let rel = rpath
@@ -1342,7 +1393,10 @@ fn build_regression_contract(
             card.hurt, decision.artifact_id
         )),
     );
-    contract.insert("change_category".into(), Value::String("bugfix".to_string()));
+    contract.insert(
+        "change_category".into(),
+        Value::String("bugfix".to_string()),
+    );
     contract.insert("baseline_fingerprint".into(), Value::Null);
     contract.insert(
         "expected_observable_behavior".into(),
@@ -1513,8 +1567,11 @@ pub(crate) fn file_regression_proposals(
             "behavioral_contract".into(),
             Value::Object(contract.clone()),
         );
-        let meta_bytes = format!("{}\n", pyjson::dumps(&Value::Object(metadata), Style::Indent2))
-            .into_bytes();
+        let meta_bytes = format!(
+            "{}\n",
+            pyjson::dumps(&Value::Object(metadata), Style::Indent2)
+        )
+        .into_bytes();
         collected.insert("skill.json".to_string(), meta_bytes);
 
         let created = Timestamp::now().isoformat();
@@ -1608,7 +1665,8 @@ pub(crate) fn file_regression_proposals(
         });
     }
 
-    outcomes.sort_by(|a, b| (&a.artifact_id, &a.reason_code).cmp(&(&b.artifact_id, &b.reason_code)));
+    outcomes
+        .sort_by(|a, b| (&a.artifact_id, &a.reason_code).cmp(&(&b.artifact_id, &b.reason_code)));
     outcomes
 }
 
@@ -1714,7 +1772,10 @@ pub(crate) fn load_ratchet_report(target: &Path) -> Map<String, Value> {
     }
 }
 
-pub(crate) fn store_ratchet_report(target: &Path, report: &Map<String, Value>) -> Result<PathBuf, String> {
+pub(crate) fn store_ratchet_report(
+    target: &Path,
+    report: &Map<String, Value>,
+) -> Result<PathBuf, String> {
     let path = ratchet_report_path(target);
     if has_symlinked_component(&path, target) {
         return Err(format!("symlinked report path refused: {}", path.display()));
@@ -1723,7 +1784,10 @@ pub(crate) fn store_ratchet_report(target: &Path, report: &Map<String, Value>) -
         fs::create_dir_all(parent)
             .map_err(|e| format!("could not create ratchet report dir: {e}"))?;
     }
-    let body = format!("{}\n", pyjson::dumps(&Value::Object(report.clone()), Style::Indent2));
+    let body = format!(
+        "{}\n",
+        pyjson::dumps(&Value::Object(report.clone()), Style::Indent2)
+    );
     if body.len() > REPORT_MAX_BYTES {
         return Err(format!(
             "still over {REPORT_MAX_BYTES} bytes after truncation"

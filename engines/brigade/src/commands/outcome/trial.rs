@@ -90,7 +90,9 @@ impl TrialProjection {
 }
 
 fn non_empty_str<'a>(obj: &'a Map<String, Value>, key: &str) -> Option<&'a str> {
-    obj.get(key).and_then(Value::as_str).filter(|s| !s.is_empty())
+    obj.get(key)
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
 }
 
 /// Extract the 16-lowercase-hex fingerprint from `claude-hook:<fingerprint>`.
@@ -219,28 +221,26 @@ pub(crate) fn patch_changed_paths(patch_bytes: &[u8]) -> Option<Vec<String>> {
     let mut header_line = String::new();
     let mut in_header = false;
 
-    let close_block = |block: &mut Option<Vec<String>>,
-                       header_line: &str,
-                       paths: &mut Vec<String>|
-     -> bool {
-        let Some(blk) = block.take() else {
-            return true;
-        };
-        let found: Vec<String> = if blk.is_empty() {
-            diff_git_symmetric_path(header_line).into_iter().collect()
-        } else {
-            blk
-        };
-        if found.is_empty() {
-            return false;
-        }
-        for path in found {
-            if !paths.contains(&path) {
-                paths.push(path);
+    let close_block =
+        |block: &mut Option<Vec<String>>, header_line: &str, paths: &mut Vec<String>| -> bool {
+            let Some(blk) = block.take() else {
+                return true;
+            };
+            let found: Vec<String> = if blk.is_empty() {
+                diff_git_symmetric_path(header_line).into_iter().collect()
+            } else {
+                blk
+            };
+            if found.is_empty() {
+                return false;
             }
-        }
-        true
-    };
+            for path in found {
+                if !paths.contains(&path) {
+                    paths.push(path);
+                }
+            }
+            true
+        };
 
     for line in text.lines() {
         if line.starts_with("diff --git ") {
@@ -410,8 +410,7 @@ fn path_matches_scope_glob(pattern: &str, candidate: &str) -> bool {
     }
     if let Some(prefix_raw) = glob.strip_suffix("/**") {
         let prefix = prefix_raw.trim_end_matches('/');
-        return !prefix.is_empty()
-            && (path == prefix || path.starts_with(&format!("{prefix}/")));
+        return !prefix.is_empty() && (path == prefix || path.starts_with(&format!("{prefix}/")));
     }
     false
 }
@@ -494,9 +493,7 @@ fn posix_normpath(path: &str) -> String {
         if comp.is_empty() || comp == "." {
             continue;
         }
-        if comp != ".."
-            || (initial_slashes == 0 && comps.is_empty())
-            || comps.last() == Some(&"..")
+        if comp != ".." || (initial_slashes == 0 && comps.is_empty()) || comps.last() == Some(&"..")
         {
             comps.push(comp);
         } else if !comps.is_empty() {
@@ -827,7 +824,10 @@ fn shlex_quote(s: &str) -> String {
     }
     let safe = s.bytes().all(|b| {
         b.is_ascii_alphanumeric()
-            || matches!(b, b'_' | b'@' | b'%' | b'+' | b'=' | b':' | b',' | b'.' | b'/' | b'-')
+            || matches!(
+                b,
+                b'_' | b'@' | b'%' | b'+' | b'=' | b':' | b',' | b'.' | b'/' | b'-'
+            )
     });
     if safe {
         s.to_string()
@@ -1102,9 +1102,7 @@ fn validate_manifest_contract(
         return Some("verifier_identity_missing".to_string());
     }
 
-    let Some(target) = target else {
-        return None;
-    };
+    let target = target?;
 
     let Some(verify_manifest_id) = non_empty_str(receipt, "verify_manifest_id") else {
         return Some("verifier_manifest_missing".to_string());
@@ -1204,10 +1202,9 @@ fn missing_required_utility_checks(receipt: &Map<String, Value>) -> bool {
             }
         })
         .collect();
-    required.iter().any(|item| {
-        item.as_str()
-            .is_none_or(|id| !utility_ids.contains(id))
-    })
+    required
+        .iter()
+        .any(|item| item.as_str().is_none_or(|id| !utility_ids.contains(id)))
 }
 
 fn receipt_has_unclassified_failure(receipt: &Map<String, Value>) -> (bool, bool, bool) {
@@ -1259,9 +1256,13 @@ fn receipt_digest_reason(receipt: &Map<String, Value>) -> Option<&'static str> {
 }
 
 fn patch_identity_complete(receipt: &Map<String, Value>) -> bool {
-    ["baseline_commit", "tree_fingerprint", "changes_patch_sha256"]
-        .iter()
-        .all(|key| non_empty_str(receipt, key).is_some())
+    [
+        "baseline_commit",
+        "tree_fingerprint",
+        "changes_patch_sha256",
+    ]
+    .iter()
+    .all(|key| non_empty_str(receipt, key).is_some())
 }
 
 /// Infer the workspace target root from a verify run directory
@@ -1319,9 +1320,9 @@ pub(crate) fn project_trial(
             let resolved_target: Option<PathBuf> = target
                 .map(Path::to_path_buf)
                 .or_else(|| non_empty_str(obj, "target").map(PathBuf::from));
-            let patch_file: Option<PathBuf> = patch_path
-                .map(Path::to_path_buf)
-                .or_else(|| non_empty_str(obj, "path").map(|p| PathBuf::from(p).join("changes.patch")));
+            let patch_file: Option<PathBuf> = patch_path.map(Path::to_path_buf).or_else(|| {
+                non_empty_str(obj, "path").map(|p| PathBuf::from(p).join("changes.patch"))
+            });
             if let Some(pf) = patch_file {
                 if pf.is_file() {
                     patch_bytes = fs::read(&pf).unwrap_or_default();
@@ -1448,11 +1449,5 @@ pub(crate) fn receipt_is_scorecard_eligible(receipt: &Value, run_dir: Option<&Pa
             }
         }
     }
-    project_trial(
-        receipt,
-        target.as_deref(),
-        patch_path.as_deref(),
-        true,
-    )
-    .eligible
+    project_trial(receipt, target.as_deref(), patch_path.as_deref(), true).eligible
 }
