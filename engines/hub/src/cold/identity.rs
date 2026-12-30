@@ -590,6 +590,51 @@ fn validate_migration(
 
 type InstalledIdentity = (Option<PyValue>, Vec<(String, IdentityMark)>);
 
+/// Error outcomes for `require_current_hub`, shared by sealed sends and `keys_publish`.
+pub enum HubIdentityError {
+    InvalidIdentity,
+    InvalidMigration,
+    IdentityChanged,
+    FallbackPython,
+    Sql(rusqlite::Error),
+}
+
+/// Port of `fleet_hub_identity.require_current_hub`: validate installed hub identity
+/// and migration metadata under the caller's writer transaction, and verify `hub` matches.
+pub fn require_current_hub(tx: &dyn WriteTx, hub: &str) -> Result<bool, HubIdentityError> {
+    let value = match load_installed(tx) {
+        Ok((Some(v), _)) => v,
+        Ok((None, _)) => return Ok(false),
+        Err(ApplyError::Sqlite(e)) => return Err(HubIdentityError::Sql(e)),
+        Err(ApplyError::Rejected(_)) => return Err(HubIdentityError::InvalidIdentity),
+        Err(ApplyError::Refused(val)) => {
+            if val.get("fallback_python").and_then(|v| v.as_bool()) == Some(true) {
+                return Err(HubIdentityError::FallbackPython);
+            }
+            return Err(HubIdentityError::InvalidIdentity);
+        }
+    };
+    let mig_rows = tx
+        .query("SELECT value FROM hub_meta WHERE key = 'migration'", &[])
+        .map_err(HubIdentityError::Sql)?;
+    if let Some(row) = mig_rows.first() {
+        let mig_str = wire::string(&row[0]);
+        let mig_val = parse_json(mig_str)
+            .map(|v| dedup_pyvalue(&v))
+            .map_err(|_| HubIdentityError::InvalidMigration)?;
+        validate_migration(&mig_val, &value, None)
+            .map_err(|_| HubIdentityError::InvalidMigration)?;
+    }
+    let current_hub = match obj_get(&value, "hub_id") {
+        Some(PyValue::Str(s)) => s.as_str(),
+        _ => return Err(HubIdentityError::InvalidIdentity),
+    };
+    if current_hub != hub {
+        return Err(HubIdentityError::IdentityChanged);
+    }
+    Ok(true)
+}
+
 fn load_installed(tx: &dyn WriteTx) -> Result<InstalledIdentity, ApplyError> {
     let invalid = || {
         ApplyError::Refused(json!({

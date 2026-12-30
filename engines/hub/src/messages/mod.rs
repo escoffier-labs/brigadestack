@@ -8,12 +8,14 @@
 //! to an expired parent reads as null, and every sealed row acknowledged at
 //! least 7 days ago reads as its tombstone. Writer commands run Python's
 //! housekeeping inside the same transaction, the 32-row purge batch included.
+mod keys;
 mod questions;
 pub mod sealed;
 pub mod wake;
 use crate::claims::json_value;
 use crate::wire::{array, iso_us, object, py_trim, quote, valid_node};
 use crate::writer::{ApplyError, Command, ReadTx, WriteTx};
+pub use keys::PublishKey;
 use rusqlite::types::Value;
 use serde_json::{Map, Value as Json, json};
 use sha2::{Digest, Sha256};
@@ -1850,16 +1852,55 @@ impl Op<'_> {
         }
         require_recipient_cap(self.tx, &sender, &recipient, &cutoff)?;
         if let Some(value) = &envelope {
-            // An installed hub identity needs `_installed`'s signed-metadata
-            // checks, which stay with the Python upstream.
-            if exists(
-                self.tx,
-                "SELECT 1 FROM hub_meta WHERE key IN ('identity','identity_marks','migration')",
-                &[],
-            )? {
-                return Err(Fail::Python);
-            }
+            let env_hub = value["hub"].as_str().unwrap_or_default();
+            let configured_hub = match crate::cold::identity::require_current_hub(self.tx, env_hub)
+            {
+                Ok(configured) => configured,
+                Err(crate::cold::identity::HubIdentityError::InvalidIdentity) => {
+                    return Err(Fail::code(
+                        "installed Hub identity metadata is invalid",
+                        "hub_identity_invalid",
+                    ));
+                }
+                Err(crate::cold::identity::HubIdentityError::InvalidMigration) => {
+                    return Err(Fail::code(
+                        "installed Hub migration metadata is invalid",
+                        "hub_identity_invalid",
+                    ));
+                }
+                Err(crate::cold::identity::HubIdentityError::IdentityChanged) => {
+                    return Err(Fail::conflict(
+                        "Hub identity changed",
+                        "hub_identity_changed",
+                    ));
+                }
+                Err(crate::cold::identity::HubIdentityError::FallbackPython) => {
+                    return Err(Fail::Python);
+                }
+                Err(crate::cold::identity::HubIdentityError::Sql(e)) => {
+                    return Err(Fail::Sql(e));
+                }
+            };
             sealed::require_current_keys(self.tx, value)?;
+            if configured_hub {
+                for (principal, code) in [
+                    (sender.as_str(), "sender_key_stale"),
+                    (recipient.as_str(), "recipient_key_stale"),
+                ] {
+                    let row = self.tx.query(
+                        "SELECT record FROM fleet_message_keys WHERE principal_id=? AND state='active'",
+                        &[t(principal)],
+                    )?;
+                    let record_hub = row
+                        .first()
+                        .and_then(|r| text_of(&r[0]))
+                        .and_then(|s| serde_json::from_str::<Json>(s).ok())
+                        .and_then(|j| j.get("hub").and_then(Json::as_str).map(str::to_owned));
+                    if record_hub.as_deref() != Some(env_hub) {
+                        return Err(Fail::conflict("active key belongs to another Hub", code));
+                    }
+                }
+            }
             let size = raw["envelope"].as_str().unwrap().len() as i64;
             sealed::admit(self.tx, &sender, size, policy, &cutoff)?;
         }
