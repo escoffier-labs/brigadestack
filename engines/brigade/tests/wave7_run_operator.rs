@@ -1178,6 +1178,19 @@ fn run_cloud_sync_doctor_canary_launch_and_grokbot_contracts() {
         !stdout_str(&sync_reconciled).contains("holder-done-999"),
         "sync JSON must never expose holder token values"
     );
+    for key in [
+        "pending",
+        "ready-to-land",
+        "landed",
+        "stale",
+        "orphaned",
+        "needs-investigation",
+    ] {
+        assert!(
+            sync_rec_doc["classification_counts"][key].is_u64(),
+            "missing classification_counts.{key} in sync JSON"
+        );
+    }
 
     // Grokbot retired subcommands return exit 2 with removal notice; pack list/show succeed.
     let retired = run_brigade(home.path(), &["run", "cloud", "grokbot", "status"], &[]);

@@ -672,7 +672,17 @@ pub(crate) fn run_cloud_sync(args: &CloudSimpleArgs) -> CommandOutcome {
         );
     }
 
-    let mut classification_counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut classification_counts: BTreeMap<String, usize> = [
+        "pending",
+        "ready-to-land",
+        "landed",
+        "stale",
+        "orphaned",
+        "needs-investigation",
+    ]
+    .into_iter()
+    .map(|k| (k.to_string(), 0))
+    .collect();
     for row in &entries {
         if let Some(cls) = row.get("classification").and_then(Value::as_str) {
             *classification_counts.entry(cls.to_string()).or_insert(0) += 1;
