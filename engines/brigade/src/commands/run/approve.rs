@@ -40,7 +40,6 @@ struct JournalEvent {
     event_type: String,
     event_digest: String,
     payload: Map<String, Value>,
-    schema_version: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -668,16 +667,11 @@ fn read_journal(run_dir: &Path) -> Result<Vec<JournalEvent>, String> {
             .and_then(Value::as_object)
             .cloned()
             .ok_or_else(|| "lifecycle journal is corrupt".to_string())?;
-        let schema_version = obj
-            .get("schema_version")
-            .and_then(Value::as_u64)
-            .unwrap_or(2);
         events.push(JournalEvent {
             sequence: seq,
             event_type,
             event_digest: event_digest.clone(),
             payload,
-            schema_version,
         });
         expected_prev = Some(event_digest);
     }

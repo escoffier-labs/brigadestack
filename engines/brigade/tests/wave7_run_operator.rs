@@ -233,7 +233,7 @@ fn operator_sync_mcp_doctor_write_conflict_prune_and_user_scope_gate() {
     assert!(target.path().join(".mcp.json").is_file());
     assert!(target.path().join(".cursor/mcp.json").is_file());
     assert!(target.path().join(".codex/config.toml").is_file());
-    assert!(target.path().join(".brigade/mcp-state.json").is_file());
+    assert!(target.path().join(".brigade/mcp/state.json").is_file());
 
     // External edit conflict fails closed without --force.
     fs::write(

@@ -927,15 +927,15 @@ pub(crate) fn run_sync_mcp(args: &OperatorSyncMcpArgs) -> CommandOutcome {
             });
             return CommandOutcome {
                 exit_code: 1,
-                stdout: if args.json {
+                stdout: Some(if args.json {
                     json_pretty(&payload)
                 } else {
                     format!(
                         "operator sync-mcp: {}\n",
                         sync_payload["errors"][0].as_str().unwrap_or("path error")
                     )
-                },
-                stderr: String::new(),
+                }),
+                stderr: None,
             };
         }
         let existing = match read_native_servers(&dest_path, adapter) {
