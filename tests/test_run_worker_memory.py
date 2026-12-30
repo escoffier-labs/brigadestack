@@ -942,3 +942,22 @@ def test_cleanup_revokes_when_stopped_journal_fails_and_recovery_reports_blocked
     )
     res_local = session.recover_slot("loc", "loc:1", grants_dir=None)
     assert res_local.status == "blocked_local"
+
+
+def test_journal_append_rolls_back_partial_write(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    journal = WorkerGrantJournal(tmp_path / "run")
+    journal.append(run_id="r1", seat="s1", attempt_id="s1:1", phase="opened")
+
+    real_write = os.write
+
+    def short_write(fd: int, data: bytes) -> int:
+        return real_write(fd, data[:10])
+
+    monkeypatch.setattr(os, "write", short_write)
+    with pytest.raises(OSError, match="short write"):
+        journal.append(run_id="r1", seat="s1", attempt_id="s1:1", phase="closed")
+
+    monkeypatch.setattr(os, "write", real_write)
+    events = journal.read_events()
+    assert len(events) == 1
+    assert events[0]["phase"] == "opened"

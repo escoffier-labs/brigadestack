@@ -515,10 +515,18 @@ class WorkerGrantJournal:
             try:
                 if hasattr(os, "fchmod") and os.name == "posix":
                     os.fchmod(fd, _FILE_MODE)
-                written = os.write(fd, line)
-                if written != len(line):
-                    raise OSError("short write appending worker grant journal")
-                os.fsync(fd)
+                prior_size = os.fstat(fd).st_size
+                try:
+                    written = os.write(fd, line)
+                    if written != len(line):
+                        raise OSError("short write appending worker grant journal")
+                    os.fsync(fd)
+                except OSError:
+                    try:
+                        os.ftruncate(fd, prior_size)
+                    except OSError:
+                        pass
+                    raise
             finally:
                 os.close(fd)
         return record
