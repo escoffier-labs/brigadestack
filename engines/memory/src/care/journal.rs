@@ -1065,37 +1065,85 @@ pub fn resolve_prepared(target: &Path, decision_id: Option<&str>) -> Result<Vec<
             }
         }
         if let Some(op_id) = unfinished_op {
-            results.push(json!({
-                "decision_id": id,
-                "phase": "operator_required",
-                "reason": format!("unfinished kernel operation {op_id}; run brigade projection recover {op_id} --target ."),
-            }));
-            continue;
-        }
-        if drifted {
-            let mut cleanup: Vec<Change> = Vec::new();
-            let mut restorable = true;
-            for c in &changes {
-                if !prep_set.contains(&c.path) {
-                    continue;
-                }
-                let live = current(target, &c.path).ok().flatten();
-                if live == c.after {
-                    cleanup.push(Change {
-                        path: c.path.clone(),
-                        before: live,
-                        after: c.before.clone(),
-                        mode: c.mode,
+            let mut superseded = false;
+            if let Ok(op_dir) = kernel::operation_dir(target, &op_id) {
+                let can_supersede = fs::read_to_string(op_dir.join("plan.json"))
+                    .ok()
+                    .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+                    .and_then(|plan| {
+                        let muts = plan.get("mutations")?.as_array()?;
+                        let all_at_before = muts.iter().all(|m| {
+                            let Some(p) = m.get("display_path").and_then(Value::as_str) else {
+                                return false;
+                            };
+                            let Some(exp_before) = m.get("expected_before").and_then(Value::as_str)
+                            else {
+                                return false;
+                            };
+                            let live = current(target, p).ok().flatten();
+                            kernel::content_digest(live.as_deref()) == exp_before
+                        });
+                        Some(all_at_before)
+                    })
+                    .unwrap_or(false);
+                if can_supersede {
+                    let sup_receipt = json!({
+                        "operation_id": op_id,
+                        "projector": "memory-care",
+                        "terminal_state": "superseded",
                     });
-                } else if live != c.before {
-                    restorable = false;
+                    if write_bytes_atomic(
+                        &op_dir.join("receipt.json"),
+                        &json_bytes(sup_receipt.as_object().expect("object")),
+                    )
+                    .is_ok()
+                    {
+                        superseded = true;
+                    }
                 }
             }
-            if !cleanup.is_empty()
-                && (check_writable_changes(target, &cleanup).is_err()
-                    || execute_phase(target, &id, "repair", &cleanup).is_err())
-            {
-                restorable = false;
+            if !superseded {
+                results.push(json!({
+                    "decision_id": id,
+                    "phase": "operator_required",
+                    "reason": format!(
+                        "unfinished kernel operation {op_id} under .brigade/projections/operations/{op_id} with partial state; inspect before-images before retrying"
+                    ),
+                }));
+                continue;
+            }
+        }
+        if drifted {
+            let source_missing = changes.iter().any(|c| {
+                !prep_set.contains(&c.path)
+                    && c.after.is_none()
+                    && current(target, &c.path).ok().flatten().is_none()
+            });
+            let mut cleanup: Vec<Change> = Vec::new();
+            let mut restorable = !source_missing;
+            if !source_missing {
+                for c in &changes {
+                    if !prep_set.contains(&c.path) {
+                        continue;
+                    }
+                    let live = current(target, &c.path).ok().flatten();
+                    if live == c.after {
+                        cleanup.push(Change {
+                            path: c.path.clone(),
+                            before: live,
+                            after: c.before.clone(),
+                            mode: c.mode,
+                        });
+                    } else if live != c.before {
+                        restorable = false;
+                    }
+                }
+                if !cleanup.is_empty()
+                    && (check_writable_changes(target, &cleanup).is_err()
+                        || execute_phase(target, &id, "repair", &cleanup).is_err())
+                {
+                    restorable = false;
+                }
             }
             let mut abandoned = payload.clone();
             abandoned.insert("phase".to_string(), json!("abandoned"));
