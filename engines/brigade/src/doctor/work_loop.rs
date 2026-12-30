@@ -83,228 +83,12 @@ pub(super) fn mode_checks(target: &Path) -> Vec<DoctorCheck> {
     checks
 }
 
-fn non_empty_str<'a>(
-    obj: &'a serde_json::Map<String, serde_json::Value>,
-    key: &str,
-) -> Option<&'a str> {
-    obj.get(key)
-        .and_then(serde_json::Value::as_str)
-        .filter(|s| !s.is_empty())
-}
-
-/// Mirror Python `claude_hooks.producer_session._session_key`: reduce
-/// `claude-hook:<16-lowercase-hex>` to its bare 16-hex fingerprint so producer
-/// and verifier session IDs compare equal regardless of prefix spelling.
-fn session_key(session_id: &str) -> &str {
-    const HOOK_PRODUCER_PREFIX: &str = "claude-hook:";
-    if let Some(fp) = session_id.strip_prefix(HOOK_PRODUCER_PREFIX) {
-        if fp.len() == 16
-            && fp
-                .bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-        {
-            return fp;
-        }
-    }
-    session_id
-}
-
-/// Structural scorecard eligibility check aligned with Python `verify_trial.project_trial`.
+/// Full scorecard eligibility check aligned with Python `verify_trial.project_trial`.
 pub(crate) fn receipt_is_scorecard_eligible(
     receipt: &serde_json::Value,
     run_dir: Option<&Path>,
 ) -> bool {
-    let Some(obj) = receipt.as_object() else {
-        return false;
-    };
-    let Some(binding) = obj
-        .get("subject_binding")
-        .and_then(serde_json::Value::as_object)
-    else {
-        return false;
-    };
-
-    // Every command must be verifier-authored with an allowed check_role and non-empty check_id.
-    let Some(commands) = obj.get("commands").and_then(serde_json::Value::as_array) else {
-        return false;
-    };
-    if commands.is_empty() {
-        return false;
-    }
-    for cmd in commands {
-        let Some(cmd_obj) = cmd.as_object() else {
-            return false;
-        };
-        let role_ok = matches!(
-            cmd_obj
-                .get("check_role")
-                .and_then(serde_json::Value::as_str),
-            Some("effectiveness") | Some("utility_guardrail")
-        );
-        if !role_ok || non_empty_str(cmd_obj, "check_id").is_none() {
-            return false;
-        }
-    }
-
-    match binding
-        .get("binding_mode")
-        .and_then(serde_json::Value::as_str)
-    {
-        Some("patch_backed") => {
-            let Some(patch_binding) = binding
-                .get("patch_binding")
-                .and_then(serde_json::Value::as_object)
-            else {
-                return false;
-            };
-            if non_empty_str(patch_binding, "subject_path").is_none()
-                || non_empty_str(patch_binding, "subject_hash").is_none()
-            {
-                return false;
-            }
-            for key in [
-                "baseline_commit",
-                "tree_fingerprint",
-                "changes_patch_sha256",
-            ] {
-                let Some(rv) = non_empty_str(obj, key) else {
-                    return false;
-                };
-                if non_empty_str(patch_binding, key) != Some(rv) {
-                    return false;
-                }
-            }
-            let patch_path = run_dir
-                .map(|d| d.join("changes.patch"))
-                .or_else(|| non_empty_str(obj, "path").map(|p| Path::new(p).join("changes.patch")));
-            let Some(patch_bytes) = patch_path.and_then(|p| std::fs::read(p).ok()) else {
-                return false;
-            };
-            if patch_bytes.iter().all(|b| b.is_ascii_whitespace()) {
-                return false;
-            }
-            let Some(expected_patch_sha) = non_empty_str(obj, "changes_patch_sha256") else {
-                return false;
-            };
-            if brigade_verify_engine::sha256_hex(&patch_bytes) != expected_patch_sha {
-                return false;
-            }
-            let Some(producer) = binding
-                .get("producer_binding")
-                .and_then(serde_json::Value::as_object)
-            else {
-                return false;
-            };
-            if non_empty_str(producer, "work_session_id").is_none()
-                || non_empty_str(producer, "owned_delta_sha256").is_none()
-            {
-                return false;
-            }
-            if producer
-                .get("subject_clean_at_start")
-                .and_then(serde_json::Value::as_bool)
-                != Some(true)
-            {
-                return false;
-            }
-            if binding
-                .get("patch_source")
-                .and_then(serde_json::Value::as_str)
-                == Some("generated")
-            {
-                let verifier_session = binding
-                    .get("verifier_identity")
-                    .and_then(serde_json::Value::as_object)
-                    .and_then(|v| non_empty_str(v, "session_id"));
-                let producer_session = non_empty_str(producer, "work_session_id");
-                match (verifier_session, producer_session) {
-                    (Some(vs), Some(ps)) if session_key(vs) != session_key(ps) => {}
-                    _ => return false,
-                }
-            }
-        }
-        Some("fixture_eval") => {
-            let Some(fixture_binding) = binding
-                .get("fixture_binding")
-                .and_then(serde_json::Value::as_object)
-            else {
-                return false;
-            };
-            for key in ["manifest_id", "case_id", "check_id"] {
-                if non_empty_str(fixture_binding, key).is_none() {
-                    return false;
-                }
-            }
-            if non_empty_str(binding, "content_fingerprint").is_none() {
-                return false;
-            }
-        }
-        _ => return false,
-    }
-
-    // Subject identity fields.
-    for key in ["artifact_kind", "artifact_id", "content_fingerprint"] {
-        if non_empty_str(binding, key).is_none() {
-            return false;
-        }
-    }
-
-    // Manifest binding & verifier identity structure.
-    let Some(manifest_binding) = binding
-        .get("manifest_binding")
-        .and_then(serde_json::Value::as_object)
-    else {
-        return false;
-    };
-    let Some(manifest_id) = non_empty_str(manifest_binding, "manifest_id") else {
-        return false;
-    };
-    if non_empty_str(manifest_binding, "payload_sha256").is_none() {
-        return false;
-    }
-    if non_empty_str(obj, "verify_manifest_id") != Some(manifest_id) {
-        return false;
-    }
-    let Some(verifier_identity) = binding
-        .get("verifier_identity")
-        .and_then(serde_json::Value::as_object)
-    else {
-        return false;
-    };
-    if non_empty_str(verifier_identity, "verifier_id").is_none()
-        || non_empty_str(verifier_identity, "session_id").is_none()
-    {
-        return false;
-    }
-
-    // Reject unclassified failures and infrastructure failures (e.g. timeouts).
-    let receipt_status = obj.get("status").and_then(serde_json::Value::as_str);
-    if !matches!(receipt_status, None | Some("completed") | Some("running"))
-        && obj.get("failure_class").and_then(serde_json::Value::as_str) != Some("verification")
-    {
-        return false;
-    }
-    for cmd in commands {
-        let Some(cmd_obj) = cmd.as_object() else {
-            return false;
-        };
-        let cmd_ok = cmd_obj.get("status").and_then(serde_json::Value::as_str) == Some("completed")
-            && cmd_obj.get("exit_code").and_then(serde_json::Value::as_i64) == Some(0);
-        if !cmd_ok
-            && cmd_obj
-                .get("failure_class")
-                .and_then(serde_json::Value::as_str)
-                != Some("verification")
-        {
-            return false;
-        }
-    }
-
-    // Receipt digest presence.
-    obj.get("digests")
-        .and_then(serde_json::Value::as_object)
-        .and_then(|d| non_empty_str(d, "receipt_sha256"))
-        .is_some()
+    crate::commands::outcome::trial::receipt_is_scorecard_eligible(receipt, run_dir)
 }
 
 /// The dormant, half-fed, and stale findings of `_check_outcome_loop`.
@@ -328,7 +112,15 @@ pub(super) fn outcome_loop_checks(target: &Path) -> Vec<DoctorCheck> {
             let receipt_path = path.join("receipt.json");
             if let Ok(raw) = std::fs::read_to_string(&receipt_path) {
                 if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
-                    if receipt_is_scorecard_eligible(&val, Some(&path)) {
+                    let patch_path = path.join("changes.patch");
+                    if crate::commands::outcome::trial::project_trial(
+                        &val,
+                        Some(workspace.root()),
+                        Some(&patch_path),
+                        true,
+                    )
+                    .eligible
+                    {
                         eligible_count += 1;
                     }
                 }
@@ -452,9 +244,10 @@ mod tests {
     #[test]
     fn receipt_eligibility_normalizes_claude_hook_session_ids_and_requires_verify_manifest_id() {
         let dir = tempfile::tempdir().unwrap();
-        let patch_bytes = b"diff --git a/a.txt b/a.txt\n";
+        let patch_bytes = b"diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-old\n+new\n";
         std::fs::write(dir.path().join("changes.patch"), patch_bytes).unwrap();
         let patch_sha = brigade_verify_engine::sha256_hex(patch_bytes);
+        let owned_delta = brigade_verify_engine::sha256_hex(patch_bytes);
 
         let base_generated = |producer_sid: &str, verifier_sid: &str, include_manifest_id: bool| {
             let mut obj = json!({
@@ -466,7 +259,7 @@ mod tests {
                 "subject_binding": {
                     "binding_mode": "patch_backed",
                     "patch_source": "generated",
-                    "artifact_kind": "repo",
+                    "artifact_kind": "skill",
                     "artifact_id": "demo",
                     "content_fingerprint": "sha256:1111",
                     "patch_binding": {
@@ -478,8 +271,20 @@ mod tests {
                     },
                     "producer_binding": {
                         "work_session_id": producer_sid,
-                        "owned_delta_sha256": "sha256:2222",
+                        "owned_delta_sha256": owned_delta,
                         "subject_clean_at_start": true,
+                        "hook_ownership": "owned",
+                        "start_git": {
+                            "dirty_files_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+                        },
+                    },
+                    "generated_patch_quarantine": {
+                        "schema": "brigade.generated_patch_quarantine.v1",
+                        "schema_version": 1,
+                        "status": "quarantined",
+                        "candidate_count": 1,
+                        "model": "test-model",
+                        "model_version": "1.0",
                     },
                     "manifest_binding": {
                         "manifest_id": "eval-suite",
@@ -493,11 +298,13 @@ mod tests {
                 "commands": [
                     {"check_role": "effectiveness", "check_id": "chk-1", "status": "completed", "exit_code": 0}
                 ],
-                "digests": {"receipt_sha256": "sha256:4444"},
             });
             if include_manifest_id {
                 obj["verify_manifest_id"] = json!("eval-suite");
             }
+            let rendered = brigade_memory::pyjson::dumps(&obj, brigade_memory::pyjson::Style::Compact);
+            let digest = brigade_verify_engine::sha256_hex(rendered.as_bytes());
+            obj["digests"] = json!({"receipt_sha256": digest});
             obj
         };
 

@@ -1,0 +1,826 @@
+//! Wave 7 lane Outcome-O parity tests for issue #3805:
+//! - Full `verify_trial.project_trial` receipt eligibility (`scope_globs` in-scope vs out-of-scope,
+//!   canonical receipt digest, manifest payload hash, required utility checks, check roles,
+//!   generated-patch independent verifier, doctor & `latest_receipt_window` parity).
+//! - Receipt-scorecard dual-gate skill promotion (legacy `records.jsonl` never promotes skills).
+//! - End-to-end execution of the shipped `weekly-outcome-ratchet.json` runbook on the native
+//!   Rust CLI, verifying `ratchet-report.json` merge and inbox proposal filing + deduplication.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+use brigade_memory::pyjson::{self, Style};
+use brigade_verify_engine::sha256_hex;
+use serde_json::{Value, json};
+use tempfile::TempDir;
+
+fn brigade_bin() -> &'static str {
+    env!("CARGO_BIN_EXE_brigade")
+}
+
+fn repo_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .expect("engines/brigade sits two levels below repo root")
+        .to_path_buf()
+}
+
+fn run_brigade(args: &[&str], cwd: &Path, home: &Path) -> Output {
+    Command::new(brigade_bin())
+        .args(args)
+        .current_dir(cwd)
+        .env("HOME", home)
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .env("XDG_DATA_HOME", home.join(".local/share"))
+        .env("XDG_CACHE_HOME", home.join(".cache"))
+        .output()
+        .expect("spawn brigade binary")
+}
+
+fn stdout(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+fn stderr(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stderr).into_owned()
+}
+
+fn canonical_digest_excluding(obj: &Value, exclude: &[&str]) -> String {
+    let mut map = obj.as_object().cloned().unwrap_or_default();
+    for k in exclude {
+        map.remove(*k);
+    }
+    let rendered = pyjson::dumps(&Value::Object(map), Style::Compact);
+    sha256_hex(rendered.as_bytes())
+}
+
+fn setup_git_workspace(dir: &Path) {
+    let run = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .expect("git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run(&["init", "-q"]);
+    run(&["config", "user.email", "test@example.com"]);
+    run(&["config", "user.name", "Test"]);
+    fs::create_dir_all(dir.join("memory/outcome")).unwrap();
+    fs::create_dir_all(dir.join(".brigade/work/verify-runs")).unwrap();
+    fs::create_dir_all(dir.join(".brigade/work/sessions")).unwrap();
+    fs::create_dir_all(dir.join(".brigade/verify/manifests")).unwrap();
+    fs::write(dir.join(".gitignore"), ".brigade/\nmemory/\n").unwrap();
+    run(&["add", ".gitignore"]);
+    run(&["commit", "-q", "-m", "init"]);
+}
+
+struct ScopedFixture {
+    skill_rel: String,
+    skill_fp: String,
+    manifest_id: String,
+    manifest_sha: String,
+    baseline_commit: String,
+    producer_session_id: String,
+    verifier_session_id: String,
+    verifier_id: String,
+}
+
+fn install_scoped_skill_and_manifest(
+    root: &Path,
+    skill_id: &str,
+    skill_body: &str,
+    scope_globs: &[&str],
+) -> ScopedFixture {
+    let skill_dir = root.join(".claude/skills").join(skill_id);
+    fs::create_dir_all(&skill_dir).unwrap();
+    let skill_file = skill_dir.join("SKILL.md");
+    fs::write(&skill_file, skill_body).unwrap();
+    let skill_rel = format!(".claude/skills/{skill_id}/SKILL.md");
+    let skill_fp = sha256_hex(skill_body.as_bytes());
+
+    // Bundled install receipt so `outcome reconcile --proposals` classifies it as bundled.
+    let installs_dir = root.join(".brigade/skills/installs");
+    fs::create_dir_all(&installs_dir).unwrap();
+    let install_receipt = json!({
+        "skill_id": skill_id,
+        "target": "claude",
+        "source": {
+            "kind": "brigade-bundle",
+            "reviewed": true,
+            "identity": format!("brigade://bundled-skills/{skill_id}"),
+        },
+        "files": {
+            "SKILL.md": skill_fp,
+        },
+    });
+    fs::write(
+        installs_dir.join(format!("{skill_id}-claude.json")),
+        pyjson::dumps(&install_receipt, Style::Indent2),
+    )
+    .unwrap();
+
+    // Also write a clean work session at `.brigade/work/<session_id>/session.json`.
+    let producer_session_id = "ws-producer-001".to_string();
+    let baseline_commit = "1111111111111111111111111111111111111111".to_string();
+    let session_dir = root.join(".brigade/work").join(&producer_session_id);
+    fs::create_dir_all(&session_dir).unwrap();
+    let session_doc = json!({
+        "id": producer_session_id,
+        "start": {
+            "git": {
+                "head": baseline_commit,
+                "status_format": "z1",
+                "prefix": "",
+                "dirty_files": [],
+            }
+        },
+    });
+    fs::write(
+        session_dir.join("session.json"),
+        pyjson::dumps(&session_doc, Style::Indent2),
+    )
+    .unwrap();
+
+    let manifest_id = format!("manifest-{skill_id}");
+    let verifier_id = "verifier-rust-test".to_string();
+    let verifier_session_id = "vs-verifier-999".to_string();
+    let manifest = json!({
+        "schema": "brigade.verify_manifest.v1",
+        "schema_version": 1,
+        "manifest_id": manifest_id,
+        "binding_mode": "patch_backed",
+        "patch_source": "worktree",
+        "verifier_id": verifier_id,
+        "subject": {
+            "artifact_kind": "skill",
+            "artifact_id": skill_id,
+            "subject_path": skill_rel,
+        },
+        "scope_globs": scope_globs,
+        "required_utility_check_ids": ["util-lint"],
+        "checks": [
+            {
+                "check_id": "eff-main",
+                "check_role": "effectiveness",
+                "command": ["pytest", "-q"],
+            },
+            {
+                "check_id": "util-lint",
+                "check_role": "utility_guardrail",
+                "command": ["ruff", "check"],
+            }
+        ],
+    });
+    let manifest_bytes = pyjson::dumps(&manifest, Style::Indent2);
+    let manifest_sha = format!("sha256:{}", sha256_hex(manifest_bytes.as_bytes()));
+    let manifests_dir = root.join("verify/manifests");
+    fs::create_dir_all(&manifests_dir).unwrap();
+    fs::write(
+        manifests_dir.join(format!("{manifest_id}.json")),
+        &manifest_bytes,
+    )
+    .unwrap();
+    // Commit manifest so trusted base resolution finds it on HEAD/main.
+    for args in [
+        &["add", "verify/manifests"][..],
+        &["commit", "-q", "-m", "add verify manifest"][..],
+    ] {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(root)
+            .output()
+            .expect("git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    ScopedFixture {
+        skill_rel,
+        skill_fp,
+        manifest_id,
+        manifest_sha,
+        baseline_commit,
+        producer_session_id,
+        verifier_session_id,
+        verifier_id,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_patch_receipt(
+    root: &Path,
+    run_id: &str,
+    started_at: &str,
+    fix: &ScopedFixture,
+    patch_text: &str,
+    eff_exit_code: i64,
+    include_utility: bool,
+    tamper_digest: bool,
+) -> PathBuf {
+    let run_dir = root.join(".brigade/work/verify-runs").join(run_id);
+    fs::create_dir_all(&run_dir).unwrap();
+    let patch_bytes = patch_text.as_bytes();
+    fs::write(run_dir.join("changes.patch"), patch_bytes).unwrap();
+    let patch_sha = sha256_hex(patch_bytes);
+
+    let empty_dirty_sha = sha256_hex(
+        pyjson::dumps(&json!({"dirty_files": [], "prefix": ""}), Style::Default).as_bytes(),
+    );
+    let subject_hunk = format!(
+        "diff --git a/{rel} b/{rel}\n--- a/{rel}\n+++ b/{rel}\n@@ -1 +1 @@\n-old\n+new\n",
+        rel = fix.skill_rel
+    );
+    let owned_delta = sha256_hex(subject_hunk.as_bytes());
+
+    let mut commands = vec![json!({
+        "check_id": "eff-main",
+        "check_role": "effectiveness",
+        "argv": ["pytest", "-q"],
+        "status": if eff_exit_code == 0 { "completed" } else { "failed" },
+        "exit_code": eff_exit_code,
+        "failure_class": if eff_exit_code == 0 { Value::Null } else { json!("verification") },
+    })];
+    if include_utility {
+        commands.push(json!({
+            "check_id": "util-lint",
+            "check_role": "utility_guardrail",
+            "argv": ["ruff", "check"],
+            "status": "completed",
+            "exit_code": 0,
+        }));
+    }
+
+    let mut receipt = json!({
+        "run_id": run_id,
+        "started_at": started_at,
+        "status": if eff_exit_code == 0 { "completed" } else { "failed" },
+        "failure_class": if eff_exit_code == 0 { Value::Null } else { json!("verification") },
+        "baseline_commit": fix.baseline_commit,
+        "tree_fingerprint": format!("sha256:tree-{run_id}"),
+        "changes_patch_sha256": patch_sha,
+        "verify_manifest_id": fix.manifest_id,
+        "required_utility_check_ids": ["util-lint"],
+        "commands": commands,
+        "subject_binding": {
+            "binding_mode": "patch_backed",
+            "patch_source": "worktree",
+            "artifact_kind": "skill",
+            "artifact_id": fix.manifest_id.strip_prefix("manifest-").unwrap(),
+            "content_fingerprint": fix.skill_fp,
+            "patch_binding": {
+                "subject_path": fix.skill_rel,
+                "subject_hash": format!("sha256:{}", fix.skill_fp),
+                "baseline_commit": fix.baseline_commit,
+                "tree_fingerprint": format!("sha256:tree-{run_id}"),
+                "changes_patch_sha256": patch_sha,
+            },
+            "producer_binding": {
+                "work_session_id": fix.producer_session_id,
+                "owned_delta_sha256": owned_delta,
+                "subject_clean_at_start": true,
+                "start_git": {
+                    "head": fix.baseline_commit,
+                    "dirty_files": [],
+                    "dirty_files_sha256": empty_dirty_sha,
+                },
+            },
+            "manifest_binding": {
+                "manifest_id": fix.manifest_id,
+                "payload_sha256": fix.manifest_sha,
+            },
+            "verifier_identity": {
+                "verifier_id": fix.verifier_id,
+                "session_id": fix.verifier_session_id,
+            },
+        },
+    });
+
+    let mut digest = canonical_digest_excluding(&receipt, &["digests"]);
+    if tamper_digest {
+        digest = "0000000000000000000000000000000000000000000000000000000000000000".to_string();
+    }
+    receipt["digests"] = json!({"receipt_sha256": digest});
+
+    let receipt_path = run_dir.join("receipt.json");
+    fs::write(&receipt_path, pyjson::dumps(&receipt, Style::Indent2)).unwrap();
+    receipt_path
+}
+
+#[test]
+fn scoped_patch_qualifies_and_identical_patch_with_out_of_scope_path_is_rejected() {
+    let home = TempDir::new().unwrap();
+
+    // Workspace A: scoped patch touching only subject + `src/**` (in scope_globs).
+    let ws_in = TempDir::new().unwrap();
+    setup_git_workspace(ws_in.path());
+    let fix_in = install_scoped_skill_and_manifest(
+        ws_in.path(),
+        "scoped-skill",
+        "# Scoped Skill\nbody\n",
+        &["src/**"],
+    );
+    let in_scope_patch = format!(
+        "diff --git a/{rel} b/{rel}\n--- a/{rel}\n+++ b/{rel}\n@@ -1 +1 @@\n-old\n+new\n\
+         diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1 +1 @@\n-a\n+b\n",
+        rel = fix_in.skill_rel
+    );
+    write_patch_receipt(
+        ws_in.path(),
+        "run-in-scope",
+        "2026-12-30T10:00:00+00:00",
+        &fix_in,
+        &in_scope_patch,
+        0,
+        true,
+        false,
+    );
+
+    let out_in = run_brigade(
+        &[
+            "outcome",
+            "backfill",
+            "scorecard",
+            "--target",
+            ws_in.path().to_str().unwrap(),
+            "--json",
+        ],
+        ws_in.path(),
+        home.path(),
+    );
+    assert_eq!(out_in.status.code(), Some(0), "stderr={}", stderr(&out_in));
+    let json_in: Value = serde_json::from_str(&stdout(&out_in)).unwrap();
+    assert_eq!(json_in["total_receipts"], 1);
+    assert_eq!(json_in["eligible"], 1, "json={json_in}");
+    assert_eq!(json_in["ineligible"], 0);
+    assert_eq!(json_in["latest_receipt_window"]["eligible"], 1);
+    assert_eq!(json_in["latest_receipt_window"]["ineligible"], 0);
+
+    // Workspace B: identical patch PLUS an unrelated out-of-scope changed path.
+    let ws_out = TempDir::new().unwrap();
+    setup_git_workspace(ws_out.path());
+    let fix_out = install_scoped_skill_and_manifest(
+        ws_out.path(),
+        "scoped-skill",
+        "# Scoped Skill\nbody\n",
+        &["src/**"],
+    );
+    let out_of_scope_patch = format!(
+        "{in_scope_patch}diff --git a/unrelated/escape.txt b/unrelated/escape.txt\n--- a/unrelated/escape.txt\n+++ b/unrelated/escape.txt\n@@ -1 +1 @@\n-x\n+y\n"
+    );
+    write_patch_receipt(
+        ws_out.path(),
+        "run-out-of-scope",
+        "2026-12-30T10:00:00+00:00",
+        &fix_out,
+        &out_of_scope_patch,
+        0,
+        true,
+        false,
+    );
+
+    let out_oos = run_brigade(
+        &[
+            "outcome",
+            "backfill",
+            "scorecard",
+            "--target",
+            ws_out.path().to_str().unwrap(),
+            "--json",
+        ],
+        ws_out.path(),
+        home.path(),
+    );
+    assert_eq!(out_oos.status.code(), Some(0), "stderr={}", stderr(&out_oos));
+    let json_oos: Value = serde_json::from_str(&stdout(&out_oos)).unwrap();
+    assert_eq!(json_oos["total_receipts"], 1);
+    assert_eq!(json_oos["eligible"], 0, "json={json_oos}");
+    assert_eq!(json_oos["ineligible"], 1);
+    assert_eq!(
+        json_oos["leading_ineligibility_reason"],
+        "out_of_scope_changes"
+    );
+    assert_eq!(
+        json_oos["ineligible_by_reason"]["out_of_scope_changes"],
+        1
+    );
+    assert_eq!(json_oos["latest_receipt_window"]["eligible"], 0);
+    assert_eq!(
+        json_oos["latest_receipt_window"]["leading_ineligibility_reason"],
+        "out_of_scope_changes"
+    );
+}
+
+#[test]
+fn eligibility_rejects_tampered_digest_and_missing_required_utility_and_legacy_records_never_promote_skills() {
+    let home = TempDir::new().unwrap();
+    let ws = TempDir::new().unwrap();
+    setup_git_workspace(ws.path());
+    let fix = install_scoped_skill_and_manifest(
+        ws.path(),
+        "guarded-skill",
+        "# Guarded Skill\nbody\n",
+        &["src/**"],
+    );
+    let patch = format!(
+        "diff --git a/{rel} b/{rel}\n--- a/{rel}\n+++ b/{rel}\n@@ -1 +1 @@\n-old\n+new\n",
+        rel = fix.skill_rel
+    );
+
+    // Run 1: tampered canonical receipt digest -> rejected.
+    write_patch_receipt(
+        ws.path(),
+        "run-bad-digest",
+        "2026-12-30T10:00:00+00:00",
+        &fix,
+        &patch,
+        0,
+        true,
+        true,
+    );
+    // Run 2: missing required utility check -> rejected.
+    write_patch_receipt(
+        ws.path(),
+        "run-no-util",
+        "2026-12-30T10:05:00+00:00",
+        &fix,
+        &patch,
+        0,
+        false,
+        false,
+    );
+
+    let audit = run_brigade(
+        &[
+            "outcome",
+            "backfill",
+            "scorecard",
+            "--target",
+            ws.path().to_str().unwrap(),
+            "--json",
+        ],
+        ws.path(),
+        home.path(),
+    );
+    assert_eq!(audit.status.code(), Some(0), "stderr={}", stderr(&audit));
+    let audit_json: Value = serde_json::from_str(&stdout(&audit)).unwrap();
+    assert_eq!(audit_json["total_receipts"], 2);
+    assert_eq!(audit_json["eligible"], 0, "audit={audit_json}");
+    assert_eq!(
+        audit_json["ineligible_by_reason"]["receipt_digest_mismatch"],
+        1
+    );
+    assert_eq!(
+        audit_json["ineligible_by_reason"]["verifier_manifest_mismatch"],
+        1
+    );
+
+    // Record 3 legacy helped signals for the skill; reconcile --apply MUST NOT promote it!
+    for i in 1..=3 {
+        let rec = run_brigade(
+            &[
+                "outcome",
+                "record",
+                "guarded-skill",
+                "--kind",
+                "skill",
+                "--source",
+                "verify",
+                "--status",
+                "passed",
+                "--evidence",
+                &format!("run-legacy-{i}"),
+                "--target",
+                ws.path().to_str().unwrap(),
+            ],
+            ws.path(),
+            home.path(),
+        );
+        assert_eq!(rec.status.code(), Some(0), "stderr={}", stderr(&rec));
+    }
+
+    let reconcile = run_brigade(
+        &[
+            "outcome",
+            "reconcile",
+            "--apply",
+            "--target",
+            ws.path().to_str().unwrap(),
+            "--json",
+        ],
+        ws.path(),
+        home.path(),
+    );
+    assert_eq!(
+        reconcile.status.code(),
+        Some(0),
+        "stderr={}",
+        stderr(&reconcile)
+    );
+    let rec_json: Value = serde_json::from_str(&stdout(&reconcile)).unwrap();
+    assert_eq!(rec_json["applied"], json!([]), "legacy records must never promote skills");
+}
+
+#[test]
+fn shipped_weekly_outcome_ratchet_runbook_runs_end_to_end_on_native_cli() {
+    let runbook_path =
+        repo_root().join("src/brigade/templates/memory-care/runbooks/weekly-outcome-ratchet.json");
+    let runbook_raw = fs::read_to_string(&runbook_path).expect("read shipped runbook");
+    let runbook: Value = serde_json::from_str(&runbook_raw).expect("parse shipped runbook");
+    let steps = runbook["steps"]
+        .as_array()
+        .expect("runbook must have steps array");
+    assert!(!steps.is_empty(), "shipped runbook has no steps");
+
+    let home = TempDir::new().unwrap();
+    let ws = TempDir::new().unwrap();
+    setup_git_workspace(ws.path());
+
+    // 1. Set up a bundled skill with a verified failing effectiveness receipt so
+    //    `outcome reconcile --target . --report --proposals` triggers `regression_hold`
+    //    and files a skill revision proposal in `.brigade/skills/inbox/`.
+    let fix = install_scoped_skill_and_manifest(
+        ws.path(),
+        "ratchet-skill",
+        "# Ratchet Skill\nGuidance.\n",
+        &["src/**"],
+    );
+    let patch = format!(
+        "diff --git a/{rel} b/{rel}\n--- a/{rel}\n+++ b/{rel}\n@@ -1 +1 @@\n-old\n+new\n",
+        rel = fix.skill_rel
+    );
+    write_patch_receipt(
+        ws.path(),
+        "run-ratchet-hurt-1",
+        "2026-12-30T11:00:00+00:00",
+        &fix,
+        &patch,
+        1, // failing effectiveness check -> hurt=1 -> regression_hold
+        true,
+        false,
+    );
+
+    // 2. Set up an AGENTS.md mentioning a retired tool (`graphtrail`) and a retired model
+    //    configured via `.brigade/memory-care.toml` so `outcome instruction-staleness --target . --report`
+    //    reports findings, merges `instruction_staleness` into `ratchet-report.json`, and files
+    //    `instruction-cleanup` proposals into `.brigade/skills/inbox/`.
+    let roster_path = ws.path().join(".brigade/test-roster.json");
+    fs::write(
+        &roster_path,
+        pyjson::dumps(
+            &json!({
+                "retired_models": [
+                    {"provider": "anthropic", "family": "claude-2.1"}
+                ]
+            }),
+            Style::Indent2,
+        ),
+    )
+    .unwrap();
+    fs::write(
+        ws.path().join(".brigade/memory-care.toml"),
+        format!(
+            "[instruction_staleness]\nroster_file = \"{}\"\nhome_root = \"{}\"\nworkspace_roots = [\"{}\"]\n",
+            roster_path.display(),
+            home.path().display(),
+            ws.path().display()
+        ),
+    )
+    .unwrap();
+    fs::write(
+        ws.path().join("AGENTS.md"),
+        "# Agent Instructions\nDo not use graphtrail or claude-2.1 here.\n",
+    )
+    .unwrap();
+
+    // Execute every command from the actual shipped `weekly-outcome-ratchet.json` runbook!
+    let execute_runbook = || {
+        for step in steps {
+            let cmd = step["run"].as_str().expect("step.run string");
+            let parts: Vec<&str> = cmd.split_whitespace().collect();
+            assert_eq!(parts[0], "brigade", "unexpected runbook command: {cmd}");
+            let out = run_brigade(&parts[1..], ws.path(), home.path());
+            assert_eq!(
+                out.status.code(),
+                Some(0),
+                "shipped runbook step `{cmd}` failed (exit={:?})\nstdout:\n{}\nstderr:\n{}",
+                out.status.code(),
+                stdout(&out),
+                stderr(&out)
+            );
+        }
+    };
+
+    execute_runbook();
+
+    // Assert ratchet-report.json exists and contains BOTH reconcile proposals AND merged instruction_staleness.
+    let report_path = ws
+        .path()
+        .join(".brigade/memory-care/outcome/ratchet-report.json");
+    assert!(report_path.is_file(), "ratchet-report.json must be written");
+    let report: Value =
+        serde_json::from_str(&fs::read_to_string(&report_path).unwrap()).unwrap();
+    assert_eq!(report["summary"]["regression_holds"], 1, "report={report}");
+    assert_eq!(report["summary"]["proposals"]["filed"], 1, "report={report}");
+    assert_eq!(
+        report["proposals"]["proposals"][0]["artifact_id"],
+        "ratchet-skill"
+    );
+    assert_eq!(
+        report["proposals"]["proposals"][0]["status"],
+        "filed"
+    );
+    assert_eq!(
+        report["instruction_staleness"]["total"], 2,
+        "report={report}"
+    );
+    assert_eq!(report["instruction_staleness"]["counts"]["filed"], 2);
+    assert_eq!(report["instruction_staleness"]["roster"], "file");
+
+    // Assert `.brigade/skills/inbox/` has 1 regression skill proposal + 2 instruction-cleanup proposals.
+    let inbox_dir = ws.path().join(".brigade/skills/inbox");
+    let mut skill_proposals = Vec::new();
+    let mut cleanup_proposals = Vec::new();
+    for entry in fs::read_dir(&inbox_dir).unwrap().flatten() {
+        let pjson = entry.path().join("proposal.json");
+        if !pjson.is_file() {
+            continue;
+        }
+        let doc: Value = serde_json::from_str(&fs::read_to_string(&pjson).unwrap()).unwrap();
+        if doc.get("kind").and_then(Value::as_str) == Some("instruction-cleanup") {
+            cleanup_proposals.push(doc);
+        } else {
+            skill_proposals.push(doc);
+        }
+    }
+    assert_eq!(skill_proposals.len(), 1, "expected 1 skill regression proposal");
+    assert_eq!(skill_proposals[0]["skill_id"], "ratchet-skill");
+    assert_eq!(skill_proposals[0]["requires_revision"], true);
+    assert!(
+        skill_proposals[0]["dedupe_key"]
+            .as_str()
+            .unwrap()
+            .starts_with("outcome:ratchet-skill:")
+    );
+    assert_eq!(cleanup_proposals.len(), 2, "expected 2 instruction-cleanup proposals");
+    for cp in &cleanup_proposals {
+        assert!(
+            cp["dedupe_key"]
+                .as_str()
+                .unwrap()
+                .starts_with("instruction-staleness:")
+        );
+    }
+
+    // Re-running the shipped runbook must deduplicate cleanly (0 newly filed, all existing).
+    execute_runbook();
+    let report2: Value =
+        serde_json::from_str(&fs::read_to_string(&report_path).unwrap()).unwrap();
+    assert_eq!(report2["summary"]["proposals"]["filed"], 0, "report2={report2}");
+    assert_eq!(report2["summary"]["proposals"]["existing"], 1);
+    assert_eq!(report2["instruction_staleness"]["counts"]["filed"], 0);
+    assert_eq!(report2["instruction_staleness"]["counts"]["existing"], 2);
+}
+
+#[test]
+fn doctor_outcome_loop_rejects_out_of_scope_receipt_and_dual_gate_promotes_eligible_skill() {
+    let home = TempDir::new().unwrap();
+
+    // Workspace 1: strict-mode doctor with ONLY an out-of-scope receipt -> must warn `half-fed`.
+    let ws_oos = TempDir::new().unwrap();
+    setup_git_workspace(ws_oos.path());
+    fs::write(
+        ws_oos.path().join(".brigade/config.json"),
+        r#"{"version": 1, "depth": "repo", "work": {"mode": "strict"}}"#,
+    )
+    .unwrap();
+    let fix_oos = install_scoped_skill_and_manifest(
+        ws_oos.path(),
+        "doc-skill",
+        "# Doc Skill\nbody\n",
+        &["src/**"],
+    );
+    let oos_patch = format!(
+        "diff --git a/{rel} b/{rel}\n--- a/{rel}\n+++ b/{rel}\n@@ -1 +1 @@\n-old\n+new\n\
+         diff --git a/outside/file.txt b/outside/file.txt\n--- a/outside/file.txt\n+++ b/outside/file.txt\n@@ -1 +1 @@\n-a\n+b\n",
+        rel = fix_oos.skill_rel
+    );
+    write_patch_receipt(
+        ws_oos.path(),
+        "run-doc-oos",
+        "2026-12-30T12:00:00+00:00",
+        &fix_oos,
+        &oos_patch,
+        0,
+        true,
+        false,
+    );
+    let doc_oos = run_brigade(
+        &["doctor", "--target", ws_oos.path().to_str().unwrap(), "--json"],
+        ws_oos.path(),
+        home.path(),
+    );
+    let doc_oos_json: Value = serde_json::from_str(&stdout(&doc_oos)).unwrap();
+    let checks_oos = doc_oos_json["checks"].as_array().unwrap();
+    assert!(
+        checks_oos
+            .iter()
+            .any(|c| c["name"] == "outcome loop: half-fed"),
+        "out-of-scope receipt must not count as eligible in doctor: {doc_oos_json}"
+    );
+
+    // Workspace 2: strict-mode doctor with 2 distinct eligible in-scope receipts -> NOT half-fed,
+    // AND `outcome reconcile --apply` promotes the skill through the receipt-scorecard dual gate.
+    let ws_ok = TempDir::new().unwrap();
+    setup_git_workspace(ws_ok.path());
+    fs::write(
+        ws_ok.path().join(".brigade/config.json"),
+        r#"{"version": 1, "depth": "repo", "work": {"mode": "strict"}}"#,
+    )
+    .unwrap();
+    let fix_ok = install_scoped_skill_and_manifest(
+        ws_ok.path(),
+        "promotable-skill",
+        "# Promotable Skill\nbody\n",
+        &["src/**"],
+    );
+    let patch_1 = format!(
+        "diff --git a/{rel} b/{rel}\n--- a/{rel}\n+++ b/{rel}\n@@ -1 +1 @@\n-old\n+new\n\
+         diff --git a/src/a.rs b/src/a.rs\n--- a/src/a.rs\n+++ b/src/a.rs\n@@ -1 +1 @@\n-1\n+2\n",
+        rel = fix_ok.skill_rel
+    );
+    let patch_2 = format!(
+        "diff --git a/{rel} b/{rel}\n--- a/{rel}\n+++ b/{rel}\n@@ -1 +1 @@\n-old\n+new\n\
+         diff --git a/src/b.rs b/src/b.rs\n--- a/src/b.rs\n+++ b/src/b.rs\n@@ -1 +1 @@\n-3\n+4\n",
+        rel = fix_ok.skill_rel
+    );
+    write_patch_receipt(
+        ws_ok.path(),
+        "run-ok-1",
+        "2026-12-30T12:00:00+00:00",
+        &fix_ok,
+        &patch_1,
+        0,
+        true,
+        false,
+    );
+    write_patch_receipt(
+        ws_ok.path(),
+        "run-ok-2",
+        "2026-12-30T12:05:00+00:00",
+        &fix_ok,
+        &patch_2,
+        0,
+        true,
+        false,
+    );
+
+    let doc_ok = run_brigade(
+        &["doctor", "--target", ws_ok.path().to_str().unwrap(), "--json"],
+        ws_ok.path(),
+        home.path(),
+    );
+    let doc_ok_json: Value = serde_json::from_str(&stdout(&doc_ok)).unwrap();
+    let checks_ok = doc_ok_json["checks"].as_array().unwrap();
+    assert!(
+        !checks_ok
+            .iter()
+            .any(|c| c["name"] == "outcome loop: half-fed"),
+        "in-scope eligible receipts must satisfy doctor outcome loop: {doc_ok_json}"
+    );
+
+    let rec = run_brigade(
+        &[
+            "outcome",
+            "reconcile",
+            "--apply",
+            "--target",
+            ws_ok.path().to_str().unwrap(),
+            "--json",
+        ],
+        ws_ok.path(),
+        home.path(),
+    );
+    assert_eq!(rec.status.code(), Some(0), "stderr={}", stderr(&rec));
+    let rec_json: Value = serde_json::from_str(&stdout(&rec)).unwrap();
+    assert_eq!(rec_json["applied"], json!(["promotable-skill"]));
+    let status_doc: Value = serde_json::from_str(
+        &fs::read_to_string(ws_ok.path().join("memory/outcome/status.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        status_doc["artifacts"]["promotable-skill"]["status"],
+        "promoted"
+    );
+}
