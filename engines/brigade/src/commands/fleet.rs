@@ -1997,13 +1997,14 @@ fn extract_hub_error_text(body: &[u8], status: u16) -> String {
     format!("hub returned HTTP {status}")
 }
 
-/// Bounded HTTP/1.1 request over loopback TCP for methods not yet exposed on
-/// `brigade_fleet_client::transport::HubRequest` (GET/DELETE).
+/// Bounded HTTP/1.1 request over loopback TCP for dashboard endpoints not yet
+/// exposed on `brigade_fleet_client::transport::HubRequest`.
 fn loopback_http_request(
     origin: &str,
     method: &str,
     path_and_query: &str,
     token: &str,
+    body: Option<&[u8]>,
     timeout: Duration,
     max_bytes: usize,
 ) -> Result<(u16, Vec<u8>), String> {
@@ -2022,12 +2023,22 @@ fn loopback_http_request(
     }
     let _ = stream.set_write_timeout(Some(remaining));
     let _ = stream.set_read_timeout(Some(remaining));
-    let req = format!(
-        "{method} {path_and_query} HTTP/1.1\r\nHost: {host_header}\r\nAuthorization: Bearer {token}\r\nAccept: application/json\r\nConnection: close\r\n\r\n"
+    let mut req = format!(
+        "{method} {path_and_query} HTTP/1.1\r\nHost: {host_header}\r\nAuthorization: Bearer {token}\r\nAccept: application/json\r\nConnection: close\r\n"
     );
+    if let Some(payload) = body {
+        req.push_str("Content-Type: application/json\r\n");
+        req.push_str(&format!("Content-Length: {}\r\n", payload.len()));
+    }
+    req.push_str("\r\n");
     stream
         .write_all(req.as_bytes())
         .map_err(|e| format!("failed to send request to fleet hub: {e}"))?;
+    if let Some(payload) = body {
+        stream
+            .write_all(payload)
+            .map_err(|e| format!("failed to send request body to fleet hub: {e}"))?;
+    }
     let _ = stream.shutdown(Shutdown::Write);
 
     let mut buf = Vec::new();
@@ -2152,12 +2163,21 @@ fn run_dashboard_sessions(args: &FleetSessionsArgs) -> CommandOutcome {
     }
 
     if let Some(revoke_id) = args.revoke.as_deref() {
-        let path = format!("/dashboard/sessions/{}", quote(revoke_id));
+        let req_body = serde_json::to_vec(&json!({
+            "action": "revoke",
+            "session_id": revoke_id,
+        }))
+        .map_err(|e| format!("error: failed to serialize revoke request: {e}"));
+        let req_body = match req_body {
+            Ok(b) => b,
+            Err(msg) => return CommandOutcome::err(1, msg),
+        };
         let res = loopback_http_request(
             &hub,
-            "DELETE",
-            &path,
+            "POST",
+            "/dashboard/sessions",
             admin_token.expose(),
+            Some(&req_body),
             DASHBOARD_TIMEOUT,
             MAX_DASHBOARD_RESPONSE_BYTES,
         );
@@ -2180,25 +2200,25 @@ fn run_dashboard_sessions(args: &FleetSessionsArgs) -> CommandOutcome {
                 );
             }
         };
-        let session_id = payload
-            .get("session_id")
-            .and_then(Value::as_str)
-            .filter(|s| is_valid_dashboard_id(s))
-            .unwrap_or(revoke_id);
+        if payload.len() != 2
+            || payload.get("revoked") != Some(&Value::Bool(true))
+            || payload.get("session_id").and_then(Value::as_str) != Some(revoke_id)
+        {
+            return CommandOutcome::err(
+                1,
+                "error: fleet hub returned invalid dashboard revocation response",
+            );
+        }
         let mut normalized = Map::new();
         normalized.insert(
             "session_id".to_string(),
-            Value::String(session_id.to_string()),
+            Value::String(revoke_id.to_string()),
         );
-        if let Some(revoked) = payload.get("revoked") {
-            normalized.insert("revoked".to_string(), revoked.clone());
-        } else {
-            normalized.insert("revoked".to_string(), Value::Bool(true));
-        }
+        normalized.insert("revoked".to_string(), Value::Bool(true));
         if args.json {
             return CommandOutcome::ok(json_pretty(&Value::Object(normalized)));
         }
-        return CommandOutcome::ok(format!("revoked browser session {}", safe_cell(session_id)));
+        return CommandOutcome::ok(format!("revoked browser session {}", safe_cell(revoke_id)));
     }
 
     let mut params: Vec<(&str, &str)> = Vec::new();
@@ -2219,6 +2239,7 @@ fn run_dashboard_sessions(args: &FleetSessionsArgs) -> CommandOutcome {
         "GET",
         &path,
         admin_token.expose(),
+        None,
         DASHBOARD_TIMEOUT,
         MAX_DASHBOARD_RESPONSE_BYTES,
     );

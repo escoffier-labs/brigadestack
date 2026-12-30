@@ -298,7 +298,10 @@ fn fleet_dashboard_sessions_enroll_nodes_and_preference_end_to_end() {
                         r#"{"sessions":[{"session_id":"sess_12345678","label":"laptop","scope":"read","expires_at":"2027-01-01T00:00:00Z","revoked_at":null}],"next_after":"sess_12345678"}"#,
                     );
                 }
-                ("DELETE", "/dashboard/sessions/sess_12345678") => {
+                ("POST", "/dashboard/sessions") => {
+                    let parsed: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+                    assert_eq!(parsed["action"], "revoke", "body={body}");
+                    assert_eq!(parsed["session_id"], "sess_12345678", "body={body}");
                     write_http_json(
                         &mut stream,
                         "200 OK",
