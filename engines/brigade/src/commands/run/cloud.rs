@@ -581,6 +581,7 @@ pub(crate) fn run_cloud_launch(args: &CloudLaunchArgs) -> CommandOutcome {
         tags.push(launch_tag.clone());
         let mut req_body = json!({
             "prompt": prompt,
+            "repos": [repo_slug],
             "tags": tags,
         });
         if let Some(ref title) = args.devin_title {
@@ -661,7 +662,7 @@ pub(crate) fn run_cloud_launch(args: &CloudLaunchArgs) -> CommandOutcome {
                 1,
             );
         };
-        let run_id = register_launched_entry(
+        let run_id = match register_launched_entry(
             &target,
             "devin-cloud",
             &sid,
@@ -669,8 +670,26 @@ pub(crate) fn run_cloud_launch(args: &CloudLaunchArgs) -> CommandOutcome {
             &prompt_hash,
             Some(&repo_slug),
             session_url.as_deref(),
-        )
-        .ok();
+        ) {
+            Ok(id) => id,
+            Err(_) => {
+                return emit_launch_outcome(
+                    json!({
+                        "ok": false,
+                        "provider": "devin-cloud",
+                        "label": label,
+                        "prompt_hash": prompt_hash,
+                        "reason": "registry-write-failed",
+                        "task_id": sid,
+                        "run_id": Value::Null,
+                        "session_url": session_url,
+                        "launch_tag": launch_tag,
+                    }),
+                    args.json,
+                    1,
+                );
+            }
+        };
         return emit_launch_outcome(
             json!({
                 "ok": true,
@@ -723,12 +742,31 @@ pub(crate) fn run_cloud_launch(args: &CloudLaunchArgs) -> CommandOutcome {
         .map(|s| s.trim().trim_end_matches('/').to_string())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "https://api.cursor.com".to_string());
+    let canonical_repo = if args.repo.starts_with("https://") || args.repo.starts_with("http://") {
+        args.repo.clone()
+    } else if let Some(slug) = normalize_repo_slug(&args.repo) {
+        format!("https://github.com/{slug}")
+    } else {
+        return emit_launch_outcome(
+            json!({
+                "ok": false,
+                "provider": "cursor-cloud",
+                "label": label,
+                "prompt_hash": prompt_hash,
+                "reason": "bad-repo",
+            }),
+            args.json,
+            2,
+        );
+    };
+    let client_agent_id = format!("brigade-{}", &prompt_hash[..16]);
     let req_body = json!({
+        "agentId": client_agent_id,
         "prompt": {"text": prompt},
-        "source": {"repository": args.repo},
-        "target": {"autoCreatePr": args.auto_create_pr},
+        "repos": [{"url": canonical_repo}],
+        "autoCreatePR": args.auto_create_pr,
     });
-    let endpoint = format!("{base_url}/v0/agents");
+    let endpoint = format!("{base_url}/v1/agents");
     let resp = curl_json_request("POST", &endpoint, None, Some(&api_key), Some(&req_body));
     let (http_code, body) = match resp {
         Ok(pair) => pair,
@@ -769,7 +807,12 @@ pub(crate) fn run_cloud_launch(args: &CloudLaunchArgs) -> CommandOutcome {
         );
     }
     let parsed: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
-    let Some(agent_id) = parsed.get("id").and_then(Value::as_str).map(str::to_string) else {
+    let agent_id = parsed
+        .get("agent")
+        .and_then(|a| a.get("id"))
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let Some(agent_id) = agent_id else {
         return emit_launch_outcome(
             json!({
                 "ok": false,
@@ -784,7 +827,12 @@ pub(crate) fn run_cloud_launch(args: &CloudLaunchArgs) -> CommandOutcome {
             1,
         );
     };
-    let run_id = register_launched_entry(
+    let provider_run_id = parsed
+        .get("run")
+        .and_then(|r| r.get("id"))
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let run_id = match register_launched_entry(
         &target,
         "cursor-cloud",
         &agent_id,
@@ -792,8 +840,25 @@ pub(crate) fn run_cloud_launch(args: &CloudLaunchArgs) -> CommandOutcome {
         &prompt_hash,
         normalize_repo_slug(&args.repo).as_deref(),
         None,
-    )
-    .ok();
+    ) {
+        Ok(id) => id,
+        Err(_) => {
+            return emit_launch_outcome(
+                json!({
+                    "ok": false,
+                    "provider": "cursor-cloud",
+                    "label": label,
+                    "prompt_hash": prompt_hash,
+                    "reason": "registry-write-failed",
+                    "task_id": agent_id,
+                    "run_id": Value::Null,
+                    "provider_run_id": provider_run_id,
+                }),
+                args.json,
+                1,
+            );
+        }
+    };
     emit_launch_outcome(
         json!({
             "ok": true,
@@ -803,6 +868,7 @@ pub(crate) fn run_cloud_launch(args: &CloudLaunchArgs) -> CommandOutcome {
             "reason": Value::Null,
             "task_id": agent_id,
             "run_id": run_id,
+            "provider_run_id": provider_run_id,
         }),
         args.json,
         0,
@@ -832,19 +898,17 @@ pub(crate) fn run_cloud_diagnostic(
                         .map(|s| s.trim().trim_end_matches('/').to_string())
                         .filter(|s| !s.is_empty())
                         .unwrap_or_else(|| "https://api.cursor.com".to_string());
-                    let url = format!("{base}/v0/agents?limit=20");
+                    let url = format!("{base}/v1/agents");
                     match curl_json_request("GET", &url, None, Some(&key), None) {
                         Ok((code, body)) if (200..300).contains(&code) => {
                             let parsed: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
-                            let list = parsed
-                                .get("agents")
-                                .and_then(Value::as_array)
-                                .cloned()
-                                .unwrap_or_default()
-                                .into_iter()
-                                .take(20)
-                                .collect();
-                            (true, true, None, list)
+                            match parsed.get("items").and_then(Value::as_array) {
+                                Some(arr) => {
+                                    let list = arr.iter().take(20).cloned().collect();
+                                    (true, true, None, list)
+                                }
+                                None => (true, false, Some("invalid-response"), Vec::new()),
+                            }
                         }
                         Ok((401 | 403, _)) => (true, false, Some("auth-failure"), Vec::new()),
                         _ => (true, false, Some("transport-failure"), Vec::new()),
