@@ -235,14 +235,24 @@ fn operator_sync_mcp_doctor_write_conflict_prune_and_user_scope_gate() {
     assert!(state_path.is_file());
     let state: Value = serde_json::from_str(&fs::read_to_string(&state_path).unwrap()).unwrap();
     let rec = &state["ownership"]["claude"][".mcp.json"]["docs"];
-    assert!(
-        rec["canonical_fingerprint"].is_string(),
-        "missing canonical_fingerprint in state: {state}"
+    let canon_fp = rec["canonical_fingerprint"]
+        .as_str()
+        .unwrap_or_else(|| panic!("missing canonical_fingerprint in state: {state}"));
+    let proj_fp = rec["projected_fingerprint"]
+        .as_str()
+        .unwrap_or_else(|| panic!("missing projected_fingerprint in state: {state}"));
+    assert_eq!(
+        canon_fp.len(),
+        16,
+        "Python-compatible 16-hex canonical fingerprint: {canon_fp}"
     );
-    assert!(
-        rec["projected_fingerprint"].is_string(),
-        "missing projected_fingerprint in state: {state}"
+    assert_eq!(
+        proj_fp.len(),
+        16,
+        "Python-compatible 16-hex projected fingerprint: {proj_fp}"
     );
+    assert!(canon_fp.chars().all(|c| c.is_ascii_hexdigit()));
+    assert!(proj_fp.chars().all(|c| c.is_ascii_hexdigit()));
     assert!(rec.get("canon_fp").is_none() && rec.get("proj_fp").is_none());
     assert!(state["ownership"]["codex"][".codex/config.toml"]["docs"].is_object());
 
@@ -467,4 +477,5 @@ fn operator_sync_tools_refuses_symlinked_catalog_path() {
         "expected symlink refusal: {doc}"
     );
     assert!(!outside_catalog.exists());
+    assert!(!target.path().join("tools/simplify.md").exists());
 }

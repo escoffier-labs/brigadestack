@@ -182,43 +182,13 @@ fn default_projection_path(tool_id: &str, family: &str, harness: &str) -> String
             }
         }
         "cursor" => format!(".cursor/rules/{tool_id}.md"),
-        "aider" => {
-            if family == "superpower" {
-                format!(".aider/superpowers/{tool_id}.md")
-            } else {
-                format!(".aider/commands/{tool_id}.md")
-            }
-        }
-        "goose" => {
-            if family == "superpower" {
-                format!(".goose/superpowers/{tool_id}.md")
-            } else {
-                format!(".goose/commands/{tool_id}.md")
-            }
-        }
+        "aider" => format!(".aider/commands/{tool_id}.md"),
+        "goose" => format!(".goose/commands/{tool_id}.md"),
         "continue" => format!(".continue/rules/{tool_id}.md"),
         "copilot" => format!(".copilot/instructions/{tool_id}.md"),
-        "qwen" => {
-            if family == "superpower" {
-                format!(".qwen/superpowers/{tool_id}.md")
-            } else {
-                format!(".qwen/commands/{tool_id}.md")
-            }
-        }
-        "kimi" => {
-            if family == "superpower" {
-                format!(".kimi/superpowers/{tool_id}.md")
-            } else {
-                format!(".kimi/commands/{tool_id}.md")
-            }
-        }
-        "adal" => {
-            if family == "superpower" {
-                format!(".adal/superpowers/{tool_id}.md")
-            } else {
-                format!(".adal/commands/{tool_id}.md")
-            }
-        }
+        "qwen" => format!(".qwen/commands/{tool_id}.md"),
+        "kimi" => format!(".kimi/commands/{tool_id}.md"),
+        "adal" => format!(".adal/commands/{tool_id}.md"),
         "openhands" => format!(".openhands/instructions/{tool_id}.md"),
         "grok" => format!(".grok/instructions/{tool_id}.md"),
         "amp" => format!(".amp/instructions/{tool_id}.md"),
@@ -454,7 +424,7 @@ fn resolve_rel_path(target: &Path, raw: Option<&str>) -> Option<PathBuf> {
 }
 
 fn text_hash(text: &str) -> String {
-    format!("sha256:{}", sha256_hex(text.as_bytes()))
+    sha256_hex(text.as_bytes()).chars().take(16).collect()
 }
 
 fn is_codex_skill_projection(tool: &ToolEntry, harness: &str, projection_path: &Path) -> bool {
@@ -881,6 +851,15 @@ fn run_defaults(target: &Path, dry_run: bool, force: bool) -> (u8, Value) {
                 "action": "skip",
             }));
         } else if !dry_run && conflicts.is_empty() {
+            if !errors.is_empty() {
+                source_results.push(json!({
+                    "tool_id": def.id,
+                    "path": src_path.display().to_string(),
+                    "action": "skip",
+                    "detail": "tool catalog failed validation; sources not written",
+                }));
+                continue;
+            }
             let mut write_error: Option<String> = None;
             if !path_confined_no_symlinks(target, &src_path) {
                 write_error = Some(format!(

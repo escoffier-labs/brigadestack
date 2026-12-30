@@ -27,6 +27,8 @@ struct CanonicalServer {
     bearer_token_env_var: Option<String>,
     http_headers: BTreeMap<String, String>,
     env_http_headers: BTreeMap<String, String>,
+    description: String,
+    opencode_native: Option<Value>,
 }
 
 impl CanonicalServer {
@@ -43,22 +45,181 @@ impl CanonicalServer {
     }
 
     fn canonical_fingerprint(&self) -> String {
-        let doc = json!({
-            "args": self.args,
-            "bearer_token_env_var": self.bearer_token_env_var,
-            "command": self.command,
-            "enabled": self.enabled,
-            "env": self.env,
-            "env_http_headers": self.env_http_headers,
-            "headers": self.headers,
-            "http_headers": self.http_headers,
-            "timeout": self.timeout,
-            "transport": self.transport,
-            "url": self.url,
-        });
-        let raw = serde_json::to_string(&doc).unwrap_or_default();
-        format!("sha256:{}", sha256_hex(raw.as_bytes()))
+        // Matches Python mcp_adapters.server_to_dict + localio.stable_hash:
+        // only non-empty fields are serialized, compact sorted JSON, first 16 hex chars.
+        let mut out = Map::new();
+        out.insert("transport".to_string(), json!(self.transport));
+        out.insert("enabled".to_string(), json!(self.enabled));
+        if let Some(ref c) = self.command {
+            if !c.is_empty() {
+                out.insert("command".to_string(), json!(c));
+            }
+        }
+        if !self.args.is_empty() {
+            out.insert("args".to_string(), json!(self.args));
+        }
+        if !self.env.is_empty() {
+            out.insert("env".to_string(), json!(self.env));
+        }
+        if let Some(ref u) = self.url {
+            if !u.is_empty() {
+                out.insert("url".to_string(), json!(u));
+            }
+        }
+        if !self.headers.is_empty() {
+            out.insert("headers".to_string(), json!(self.headers));
+        }
+        if let Some(t) = self.timeout {
+            out.insert("timeout".to_string(), json!(t));
+        }
+        if let Some(ref t) = self.targets {
+            out.insert("targets".to_string(), json!(t));
+        }
+        if !self.description.is_empty() {
+            out.insert("description".to_string(), json!(self.description));
+        }
+        if let Some(ref native) = self.opencode_native {
+            if native.as_object().is_some_and(|m| !m.is_empty()) {
+                out.insert("opencode_native".to_string(), native.clone());
+            }
+        }
+        if !self.http_headers.is_empty() {
+            out.insert("http_headers".to_string(), json!(self.http_headers));
+        }
+        if !self.env_http_headers.is_empty() {
+            out.insert("env_http_headers".to_string(), json!(self.env_http_headers));
+        }
+        if let Some(ref b) = self.bearer_token_env_var {
+            if !b.is_empty() {
+                out.insert("bearer_token_env_var".to_string(), json!(b));
+            }
+        }
+        stable_hash(&Value::Object(out))
     }
+}
+
+fn stable_hash(val: &Value) -> String {
+    let hex = sha256_hex(python_canonical_json(val).as_bytes());
+    hex.chars().take(16).collect()
+}
+
+fn python_json_escape(s: &str) -> String {
+    let mut out = String::from("\"");
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\u{08}' => out.push_str("\\b"),
+            '\u{0c}' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c if (c as u32) > 0x7e => {
+                let cp = c as u32;
+                if cp <= 0xffff {
+                    out.push_str(&format!("\\u{:04x}", cp));
+                } else {
+                    let v = cp - 0x10000;
+                    out.push_str(&format!(
+                        "\\u{:04x}\\u{:04x}",
+                        0xd800 + (v >> 10),
+                        0xdc00 + (v & 0x3ff)
+                    ));
+                }
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn python_canonical_json(val: &Value) -> String {
+    match val {
+        Value::Null => "null".to_string(),
+        Value::Bool(b) => b.to_string(),
+        Value::Number(n) => n.to_string(),
+        Value::String(s) => python_json_escape(s),
+        Value::Array(arr) => {
+            let items: Vec<String> = arr.iter().map(python_canonical_json).collect();
+            format!("[{}]", items.join(","))
+        }
+        Value::Object(map) => {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            let items: Vec<String> = keys
+                .iter()
+                .map(|k| {
+                    format!(
+                        "{}:{}",
+                        python_json_escape(k),
+                        python_canonical_json(&map[*k])
+                    )
+                })
+                .collect();
+            format!("{{{}}}", items.join(","))
+        }
+    }
+}
+
+fn fingerprint_ignored_keys(harness: &str) -> &'static [&'static str] {
+    match harness {
+        "claude" | "claude-user" => &["headersHelper"],
+        "devin" | "devin-user" => &[
+            "disabled",
+            "disabledTools",
+            "oauthClientId",
+            "oauthClientSecret",
+            "oauthResource",
+            "oauthScopes",
+        ],
+        _ => &[],
+    }
+}
+
+fn blocked_native_keys(harness: &str) -> &'static [&'static str] {
+    match harness {
+        "codex" | "codex-user" => &["cwd", "env_vars", "oauth_resource"],
+        other => fingerprint_ignored_keys(other),
+    }
+}
+
+fn value_is_truthy(val: &Value) -> bool {
+    match val {
+        Value::Null => false,
+        Value::Bool(b) => *b,
+        Value::Number(n) => n.as_f64().is_some_and(|f| f != 0.0),
+        Value::String(s) => !s.is_empty(),
+        Value::Array(a) => !a.is_empty(),
+        Value::Object(o) => !o.is_empty(),
+    }
+}
+
+fn has_blocked_native_keys(harness: &str, val: &Value) -> bool {
+    let Some(obj) = val.as_object() else {
+        return false;
+    };
+    blocked_native_keys(harness)
+        .iter()
+        .any(|k| obj.get(*k).is_some_and(value_is_truthy))
+}
+
+fn entry_fingerprint(harness: &str, val: &Value) -> String {
+    let keys = fingerprint_ignored_keys(harness);
+    if keys.is_empty() {
+        return stable_hash(val);
+    }
+    if let Some(obj) = val.as_object() {
+        let mut stripped = Map::new();
+        for (k, v) in obj {
+            if !keys.contains(&k.as_str()) {
+                stripped.insert(k.clone(), v.clone());
+            }
+        }
+        return stable_hash(&Value::Object(stripped));
+    }
+    stable_hash(val)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -442,6 +603,15 @@ fn load_canonical(target: &Path) -> (BTreeMap<String, CanonicalServer>, Vec<Stri
             bearer_token_env_var,
             http_headers,
             env_http_headers,
+            description: obj
+                .get("description")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
+            opencode_native: obj
+                .get("opencode_native")
+                .filter(|v| v.is_object())
+                .cloned(),
         };
         servers.insert(name.clone(), server);
     }
@@ -603,13 +773,16 @@ fn project_server_entry(server: &CanonicalServer, adapter: &McpAdapter) -> Value
             }
         }
         obj.insert("enabled".to_string(), json!(server.enabled));
+        if let Some(t) = server.timeout {
+            obj.insert("timeout".to_string(), json!(t * 1000));
+        }
         return Value::Object(obj);
     }
 
     if server.is_remote() {
         if adapter.harness == "devin" || adapter.harness == "devin-user" {
             obj.insert("transport".to_string(), json!(server.transport));
-        } else if adapter.fmt == "json" {
+        } else if adapter.remote_url_key == "url" {
             obj.insert("type".to_string(), json!(server.transport));
         }
         if let Some(ref u) = server.url {
@@ -658,6 +831,9 @@ fn project_server_entry(server: &CanonicalServer, adapter: &McpAdapter) -> Value
             );
         }
     } else {
+        if adapter.harness == "vscode" {
+            obj.insert("type".to_string(), json!("stdio"));
+        }
         if let Some(ref c) = server.command {
             obj.insert("command".to_string(), json!(c));
         }
@@ -672,14 +848,47 @@ fn project_server_entry(server: &CanonicalServer, adapter: &McpAdapter) -> Value
         }
     }
     if let Some(t) = server.timeout {
-        obj.insert("timeout".to_string(), json!(t));
+        if !server.is_remote() && !matches!(adapter.harness, "vscode" | "devin" | "devin-user") {
+            obj.insert("timeout".to_string(), json!(t));
+        }
     }
     Value::Object(obj)
 }
 
-fn value_fp(val: &Value) -> String {
-    let raw = serde_json::to_string(val).unwrap_or_default();
-    format!("sha256:{}", sha256_hex(raw.as_bytes()))
+fn parse_json_object(text: &str, path: &Path) -> Result<Map<String, Value>, String> {
+    let parsed: Value = serde_json::from_str(text).map_err(|err| {
+        format!(
+            "native_config_malformed: invalid JSON in {}: {err}",
+            path.display()
+        )
+    })?;
+    parsed.as_object().cloned().ok_or_else(|| {
+        format!(
+            "native_config_malformed: {} root must be an object",
+            path.display()
+        )
+    })
+}
+
+fn toml_to_json_object(text: &str, path: &Path) -> Result<Map<String, Value>, String> {
+    let parsed: toml::Value = toml::from_str(text).map_err(|err| {
+        format!(
+            "native_config_malformed: invalid TOML in {}: {err}",
+            path.display()
+        )
+    })?;
+    let jval = serde_json::to_value(parsed).map_err(|err| {
+        format!(
+            "native_config_malformed: invalid TOML in {}: {err}",
+            path.display()
+        )
+    })?;
+    jval.as_object().cloned().ok_or_else(|| {
+        format!(
+            "native_config_malformed: {} root must be a table",
+            path.display()
+        )
+    })
 }
 
 fn read_native_servers(
@@ -691,28 +900,108 @@ fn read_native_servers(
     }
     let raw = std::fs::read_to_string(path)
         .map_err(|err| format!("failed to read {}: {err}", path.display()))?;
-    if adapter.fmt == "toml" {
-        let parsed: toml::Value = toml::from_str(&raw)
-            .map_err(|err| format!("invalid TOML in {}: {err}", path.display()))?;
-        let jval = serde_json::to_value(parsed)
-            .map_err(|err| format!("invalid TOML in {}: {err}", path.display()))?;
-        let mut map = BTreeMap::new();
-        if let Some(tbl) = jval.get(adapter.top_key).and_then(Value::as_object) {
-            for (k, v) in tbl {
-                map.insert(k.clone(), v.clone());
-            }
-        }
-        return Ok(map);
+    if raw.trim().is_empty() {
+        return Ok(BTreeMap::new());
     }
-    let parsed: Value = serde_json::from_str(&raw)
-        .map_err(|err| format!("invalid JSON in {}: {err}", path.display()))?;
+    let root = if adapter.fmt == "toml" {
+        toml_to_json_object(&raw, path)?
+    } else {
+        parse_json_object(&raw, path)?
+    };
+    if matches!(adapter.harness, "opencode" | "opencode-user")
+        && root
+            .get("mcp")
+            .and_then(Value::as_object)
+            .is_some_and(|mcp| mcp.get("servers").is_some_and(Value::is_object))
+    {
+        return Err(format!(
+            "{}: nested OpenCode mcp.servers layout is not supported by native sync-mcp; refusing to modify",
+            path.display()
+        ));
+    }
+    let Some(section_val) = root.get(adapter.top_key) else {
+        return Ok(BTreeMap::new());
+    };
+    let Some(tbl) = section_val.as_object() else {
+        return Err(format!(
+            "native_config_malformed: {} '{}' section must be an object/table",
+            path.display(),
+            adapter.top_key
+        ));
+    };
     let mut map = BTreeMap::new();
-    if let Some(tbl) = parsed.get(adapter.top_key).and_then(Value::as_object) {
-        for (k, v) in tbl {
-            map.insert(k.clone(), v.clone());
+    for (k, v) in tbl {
+        if !v.is_object() {
+            return Err(format!(
+                "native_config_malformed: {} server '{}' must be an object/table",
+                path.display(),
+                k
+            ));
         }
+        map.insert(k.clone(), v.clone());
     }
     Ok(map)
+}
+
+fn merge_vscode_inputs(root: &mut Map<String, Value>, section: &Map<String, Value>) {
+    let mut referenced = BTreeSet::new();
+    for server in section.values() {
+        let Some(obj) = server.as_object() else {
+            continue;
+        };
+        for field in ["env", "headers"] {
+            if let Some(vals) = obj.get(field).and_then(Value::as_object) {
+                for val in vals.values() {
+                    let Some(s) = val.as_str() else {
+                        continue;
+                    };
+                    let mut rest = s;
+                    while let Some(pos) = rest.find("${input:") {
+                        let after = &rest[pos + "${input:".len()..];
+                        let end = after.find('}').unwrap_or(after.len());
+                        let name = &after[..end];
+                        let valid = !name.is_empty()
+                            && name
+                                .chars()
+                                .next()
+                                .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+                            && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+                        if valid {
+                            referenced.insert(name.to_string());
+                        }
+                        rest = if end < after.len() {
+                            &after[end + 1..]
+                        } else {
+                            ""
+                        };
+                    }
+                }
+            }
+        }
+    }
+    if referenced.is_empty() {
+        return;
+    }
+    let mut inputs: Vec<Value> = root
+        .get("inputs")
+        .and_then(Value::as_array)
+        .map(|arr| arr.iter().filter(|v| v.is_object()).cloned().collect())
+        .unwrap_or_default();
+    let have: BTreeSet<String> = inputs
+        .iter()
+        .filter_map(|v| v.get("id").and_then(Value::as_str).map(str::to_string))
+        .collect();
+    for var in referenced {
+        if !have.contains(&var) {
+            inputs.push(json!({
+                "id": var,
+                "type": "promptString",
+                "description": format!("{var} for MCP"),
+                "password": true,
+            }));
+        }
+    }
+    root.insert("inputs".to_string(), Value::Array(inputs));
 }
 
 fn write_native_servers(
@@ -729,17 +1018,42 @@ fn write_native_servers(
         let mut root: toml::map::Map<String, toml::Value> = if path.exists() {
             let raw = std::fs::read_to_string(path)
                 .map_err(|err| format!("failed to read {}: {err}", path.display()))?;
-            match toml::from_str::<toml::Value>(&raw) {
-                Ok(toml::Value::Table(t)) => t,
-                _ => toml::map::Map::new(),
+            if raw.trim().is_empty() {
+                toml::map::Map::new()
+            } else {
+                match toml::from_str::<toml::Value>(&raw) {
+                    Ok(toml::Value::Table(t)) => t,
+                    _ => {
+                        return Err(format!(
+                            "native_config_malformed: invalid TOML or non-table root in {}",
+                            path.display()
+                        ));
+                    }
+                }
             }
         } else {
             toml::map::Map::new()
         };
         let mut section = match root.remove(adapter.top_key) {
             Some(toml::Value::Table(t)) => t,
-            _ => toml::map::Map::new(),
+            None => toml::map::Map::new(),
+            Some(_) => {
+                return Err(format!(
+                    "native_config_malformed: {} '{}' section must be a table",
+                    path.display(),
+                    adapter.top_key
+                ));
+            }
         };
+        for (name, val) in &section {
+            if !val.is_table() {
+                return Err(format!(
+                    "native_config_malformed: {} server '{}' must be a table",
+                    path.display(),
+                    name
+                ));
+            }
+        }
         for name in removes {
             section.remove(name);
         }
@@ -759,22 +1073,53 @@ fn write_native_servers(
     let mut root: Map<String, Value> = if path.exists() {
         let raw = std::fs::read_to_string(path)
             .map_err(|err| format!("failed to read {}: {err}", path.display()))?;
-        serde_json::from_str::<Value>(&raw)
-            .ok()
-            .and_then(|v| v.as_object().cloned())
-            .unwrap_or_default()
+        if raw.trim().is_empty() {
+            Map::new()
+        } else {
+            parse_json_object(&raw, path)?
+        }
     } else {
         Map::new()
     };
-    let mut section = root
-        .remove(adapter.top_key)
-        .and_then(|v| v.as_object().cloned())
-        .unwrap_or_default();
+    if matches!(adapter.harness, "opencode" | "opencode-user")
+        && root
+            .get("mcp")
+            .and_then(Value::as_object)
+            .is_some_and(|mcp| mcp.get("servers").is_some_and(Value::is_object))
+    {
+        return Err(format!(
+            "{}: nested OpenCode mcp.servers layout is not supported by native sync-mcp; refusing to modify",
+            path.display()
+        ));
+    }
+    let mut section = match root.remove(adapter.top_key) {
+        None => Map::new(),
+        Some(Value::Object(m)) => m,
+        Some(_) => {
+            return Err(format!(
+                "native_config_malformed: {} '{}' section must be an object",
+                path.display(),
+                adapter.top_key
+            ));
+        }
+    };
+    for (name, val) in &section {
+        if !val.is_object() {
+            return Err(format!(
+                "native_config_malformed: {} server '{}' must be an object",
+                path.display(),
+                name
+            ));
+        }
+    }
     for name in removes {
         section.remove(name);
     }
     for (name, val) in upserts {
         section.insert(name.clone(), val.clone());
+    }
+    if adapter.harness == "vscode" {
+        merge_vscode_inputs(&mut root, &section);
     }
     root.insert(adapter.top_key.to_string(), Value::Object(section));
     let rendered = format!("{}\n", json_pretty(&Value::Object(root)));
@@ -1005,7 +1350,7 @@ pub(crate) fn run_sync_mcp(args: &OperatorSyncMcpArgs) -> CommandOutcome {
                     "server": server.name,
                     "file": dest_path.display().to_string(),
                 }));
-                if !args.allow_global_stdio {
+                if args.write && !args.allow_global_stdio {
                     if !gated_harnesses.contains(&adapter.harness.to_string()) {
                         gated_harnesses.push(adapter.harness.to_string());
                     }
@@ -1013,15 +1358,15 @@ pub(crate) fn run_sync_mcp(args: &OperatorSyncMcpArgs) -> CommandOutcome {
                 }
             }
             let projected = project_server_entry(server, adapter);
-            let proj_fp = value_fp(&projected);
+            let proj_fp = entry_fingerprint(adapter.harness, &projected);
             let canon_fp = server.canonical_fingerprint();
             let owned = owned_map.get(&server.name).and_then(Value::as_object);
             let live = existing.get(&server.name);
 
-            let (status, action, detail) = match (live, owned) {
+            let (mut status, mut action, mut detail) = match (live, owned) {
                 (None, _) => ("missing", "create", ""),
                 (Some(live_val), Some(rec)) => {
-                    let live_fp = value_fp(live_val);
+                    let live_fp = entry_fingerprint(adapter.harness, live_val);
                     let rec_proj = rec
                         .get("projected_fingerprint")
                         .and_then(Value::as_str)
@@ -1047,7 +1392,7 @@ pub(crate) fn run_sync_mcp(args: &OperatorSyncMcpArgs) -> CommandOutcome {
                     }
                 }
                 (Some(live_val), None) => {
-                    let live_fp = value_fp(live_val);
+                    let live_fp = entry_fingerprint(adapter.harness, live_val);
                     if live_fp == proj_fp {
                         ("current", "unchanged", "")
                     } else if args.adopt || args.force {
@@ -1061,6 +1406,13 @@ pub(crate) fn run_sync_mcp(args: &OperatorSyncMcpArgs) -> CommandOutcome {
                     }
                 }
             };
+            if action == "update"
+                && live.is_some_and(|l| has_blocked_native_keys(adapter.harness, l))
+            {
+                status = "native-auth";
+                action = "conflict";
+                detail = "live entry carries preserved native keys; reconcile manually";
+            }
             if let Some(c) = counts.get_mut(action) {
                 *c += 1;
             }
@@ -1087,12 +1439,18 @@ pub(crate) fn run_sync_mcp(args: &OperatorSyncMcpArgs) -> CommandOutcome {
             let Some(live_val) = existing.get(owned_name) else {
                 continue;
             };
-            let live_fp = value_fp(live_val);
+            let live_fp = entry_fingerprint(adapter.harness, live_val);
             let rec_proj = rec
                 .get("projected_fingerprint")
                 .and_then(Value::as_str)
                 .unwrap_or("");
-            let (status, action, detail) = if args.prune && (live_fp == rec_proj || args.force) {
+            let (status, action, detail) = if has_blocked_native_keys(adapter.harness, live_val) {
+                (
+                    "orphan-native-auth",
+                    "conflict",
+                    "live entry carries preserved native keys; leaving untouched",
+                )
+            } else if args.prune && (live_fp == rec_proj || args.force) {
                 removes.insert(owned_name.clone());
                 ("orphan", "remove", "")
             } else if args.prune {
@@ -1173,17 +1531,18 @@ pub(crate) fn run_sync_mcp(args: &OperatorSyncMcpArgs) -> CommandOutcome {
                                 name.clone(),
                                 json!({
                                     "canonical_fingerprint": c_fp,
-                                    "projected_fingerprint": value_fp(val),
+                                    "projected_fingerprint": entry_fingerprint(adapter.harness, val),
                                 }),
                             );
                         }
                     }
                 }
             }
-        }
-        if write_error.is_none() && !files_written.is_empty() {
+            // Persist ownership for each adapter immediately so a later adapter failure
+            // never leaves an earlier write without its state record.
             if let Err(err) = save_state(&target, &state) {
                 write_error = Some(err);
+                break;
             }
         }
     }

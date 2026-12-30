@@ -63,15 +63,34 @@ pub(crate) fn tool_pack_import(target: &Path, raw_pack: &Path, force: bool) -> (
             );
         }
     };
-    let mut entries: Vec<ToolEntry> = manifest
+    let mut entry_conflicts: Vec<Value> = Vec::new();
+    let mut entries: Vec<ToolEntry> = Vec::new();
+    if let Some(arr) = manifest
         .get("portable_catalog")
         .and_then(|c| c.get("entries"))
         .and_then(Value::as_array)
-        .map(|arr| arr.iter().filter_map(ToolEntry::from_value).collect())
-        .unwrap_or_default();
-    if entries.is_empty() && pack.join("portable-tools.toml").is_file() {
-        if let Ok(from_toml) = read_tool_entries(&pack.join("portable-tools.toml")) {
-            entries = from_toml;
+    {
+        for item in arr {
+            match ToolEntry::from_value(item) {
+                Some(entry) => entries.push(entry),
+                None => entry_conflicts.push(json!({
+                    "tool_id": item.get("id").and_then(Value::as_str).unwrap_or(""),
+                    "reason": "packed entry missing id",
+                })),
+            }
+        }
+    }
+    if entries.is_empty()
+        && entry_conflicts.is_empty()
+        && pack.join("portable-tools.toml").is_file()
+    {
+        match read_tool_entries(&pack.join("portable-tools.toml")) {
+            Ok(from_toml) => entries = from_toml,
+            Err(errs) => entry_conflicts.push(json!({
+                "tool_id": Value::Null,
+                "reason": "portable-tools.toml errors",
+                "errors": errs,
+            })),
         }
     }
     let cfg_path = config_path(target);
@@ -83,7 +102,7 @@ pub(crate) fn tool_pack_import(target: &Path, raw_pack: &Path, force: bool) -> (
         .iter()
         .map(|e| (e.id.clone(), e.clone()))
         .collect();
-    let mut conflicts = Vec::new();
+    let mut conflicts = entry_conflicts;
     for entry in &entries {
         if let Some(existing) = existing_by_id.get(&entry.id) {
             if !force && stable_hash(&existing.to_value()) != stable_hash(&entry.to_value()) {
@@ -108,7 +127,7 @@ pub(crate) fn tool_pack_import(target: &Path, raw_pack: &Path, force: bool) -> (
             let packed_src = source_root.join(rel);
             let target_src = target.join(rel);
             if (packed_src.exists() || packed_src.symlink_metadata().is_ok())
-                && !path_confined_no_symlinks(&source_root, &packed_src)
+                && !path_confined_no_symlinks(&pack, &packed_src)
             {
                 conflicts.push(json!({
                     "tool_id": entry.id,
@@ -172,7 +191,7 @@ pub(crate) fn tool_pack_import(target: &Path, raw_pack: &Path, force: bool) -> (
             let packed_src = source_root.join(rel);
             let target_src = target.join(rel);
             if packed_src.exists() || packed_src.symlink_metadata().is_ok() {
-                if !path_confined_no_symlinks(&source_root, &packed_src) {
+                if !path_confined_no_symlinks(&pack, &packed_src) {
                     return (
                         1,
                         json!({
@@ -401,13 +420,59 @@ pub(crate) fn skill_pack_import(target: &Path, raw_pack: &Path, force: bool) -> 
             );
         }
     };
+    if !path_confined_no_symlinks(&pack, &skills_dir) {
+        return (
+            1,
+            json!({
+                "target": target.display().to_string(),
+                "pack": pack.display().to_string(),
+                "valid": false,
+                "imported": [],
+                "conflicts": [],
+                "errors": [format!(
+                    "skill pack skills directory escapes pack via symlink: {}",
+                    skills_dir.display()
+                )],
+            }),
+        );
+    }
     let mut skill_dirs = Vec::new();
-    if let Ok(rd) = std::fs::read_dir(&skills_dir) {
-        for entry in rd.flatten() {
-            let p = entry.path();
-            if p.is_dir() && !p.is_symlink() {
-                skill_dirs.push(p);
+    let rd = match std::fs::read_dir(&skills_dir) {
+        Ok(rd) => rd,
+        Err(err) => {
+            return (
+                1,
+                json!({
+                    "target": target.display().to_string(),
+                    "pack": pack.display().to_string(),
+                    "valid": false,
+                    "imported": [],
+                    "conflicts": [],
+                    "errors": [format!("failed to read {}: {err}", skills_dir.display())],
+                }),
+            );
+        }
+    };
+    for entry in rd {
+        let entry = match entry {
+            Ok(e) => e,
+            Err(err) => {
+                return (
+                    1,
+                    json!({
+                        "target": target.display().to_string(),
+                        "pack": pack.display().to_string(),
+                        "valid": false,
+                        "imported": [],
+                        "conflicts": [],
+                        "errors": [format!("failed to read {} entry: {err}", skills_dir.display())],
+                    }),
+                );
             }
+        };
+        let p = entry.path();
+        if p.is_dir() && !p.is_symlink() {
+            skill_dirs.push(p);
         }
     }
     skill_dirs.sort();
@@ -453,12 +518,66 @@ pub(crate) fn skill_pack_import(target: &Path, raw_pack: &Path, force: bool) -> 
     }
     let mut imported = Vec::new();
     let mut errors = Vec::new();
-    for (skill_id, src, dest) in planned {
+    if !planned.is_empty() {
+        if let Err(err) = std::fs::create_dir_all(&registry_root) {
+            return (
+                1,
+                json!({
+                    "target": target.display().to_string(),
+                    "pack": pack.display().to_string(),
+                    "valid": false,
+                    "imported": [],
+                    "conflicts": conflicts,
+                    "errors": [format!(
+                        "failed to create {}: {err}",
+                        registry_root.display()
+                    )],
+                }),
+            );
+        }
+        if !path_confined_no_symlinks(target, &registry_root) {
+            return (
+                1,
+                json!({
+                    "target": target.display().to_string(),
+                    "pack": pack.display().to_string(),
+                    "valid": false,
+                    "imported": [],
+                    "conflicts": conflicts,
+                    "errors": [format!(
+                        "refusing to write skill pack outside workspace via symlink: {}",
+                        registry_root.display()
+                    )],
+                }),
+            );
+        }
+    }
+    for (idx, (skill_id, src, dest)) in planned.into_iter().enumerate() {
         if !path_confined_no_symlinks(target, &dest) {
             errors.push(format!(
                 "refusing to write skill pack outside workspace via symlink: {}",
                 dest.display()
             ));
+            continue;
+        }
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let staging = registry_root.join(format!(
+            ".{skill_id}.staging-{}-{idx}-{nanos}",
+            std::process::id()
+        ));
+        if !path_confined_no_symlinks(target, &staging) {
+            errors.push(format!(
+                "refusing to stage skill pack outside workspace via symlink: {}",
+                staging.display()
+            ));
+            continue;
+        }
+        if let Err(err) = copy_dir_no_symlinks(&src, &staging) {
+            errors.push(err);
+            let _ = std::fs::remove_dir_all(&staging);
             continue;
         }
         if dest.exists() && force {
@@ -467,16 +586,20 @@ pub(crate) fn skill_pack_import(target: &Path, raw_pack: &Path, force: bool) -> 
                     "failed to remove existing skill {}: {err}",
                     dest.display()
                 ));
+                let _ = std::fs::remove_dir_all(&staging);
                 continue;
             }
         }
-        match copy_dir_no_symlinks(&src, &dest) {
+        match std::fs::rename(&staging, &dest) {
             Ok(()) => imported.push(json!({
                 "skill_id": skill_id,
                 "skill_dir": dest.display().to_string(),
                 "returncode": 0,
             })),
-            Err(err) => errors.push(err),
+            Err(err) => {
+                errors.push(format!("failed to install skill {}: {err}", dest.display()));
+                let _ = std::fs::remove_dir_all(&staging);
+            }
         }
     }
     let ok = errors.is_empty();
