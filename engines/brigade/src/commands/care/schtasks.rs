@@ -78,11 +78,11 @@ fn create_command(
             entry.entry_id
         ));
     }
-    if tr.len() > SCHTASKS_TR_MAX_LEN {
+    let tr_utf16_len = tr.encode_utf16().count();
+    if tr_utf16_len > SCHTASKS_TR_MAX_LEN {
         return Err(format!(
-            "schtasks /TR action for {} exceeds the {SCHTASKS_TR_MAX_LEN}-character Windows limit ({} chars)",
-            entry.entry_id,
-            tr.len()
+            "schtasks /TR action for {} exceeds the {SCHTASKS_TR_MAX_LEN}-character Windows limit ({tr_utf16_len} UTF-16 code units)",
+            entry.entry_id
         ));
     }
     let tr_arg = quote_windows_arg(&tr);
