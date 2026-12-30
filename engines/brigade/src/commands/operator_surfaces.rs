@@ -1642,26 +1642,44 @@ pub(crate) fn run_surfaces_reviews(
     CommandOutcome::ok(out.join("\n"))
 }
 
-pub(crate) fn read_work_inbox_imports(target: &Path) -> Vec<Value> {
+fn read_work_inbox_imports_strict(target: &Path) -> Result<Vec<Value>, String> {
     let rel = Path::new(".brigade/work/imports/inbox.jsonl");
     if has_symlink_under(target, rel) {
-        return Vec::new();
+        return Err(format!(
+            "refusing to read symlinked inbox: {}",
+            target.join(rel).display()
+        ));
     }
     let imports_path = target.join(rel);
-    let Ok(raw) = fs::read_to_string(&imports_path) else {
-        return Vec::new();
+    let raw = match fs::read_to_string(&imports_path) {
+        Ok(text) => text,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => {
+            return Err(format!("failed to read {}: {err}", imports_path.display()));
+        }
     };
     let mut items = Vec::new();
-    for line in raw.lines() {
+    for (idx, line) in raw.lines().enumerate() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
         }
-        if let Ok(val @ Value::Object(_)) = serde_json::from_str::<Value>(trimmed) {
+        let val: Value = serde_json::from_str(trimmed).map_err(|err| {
+            format!(
+                "invalid JSON in {} line {}: {err}",
+                imports_path.display(),
+                idx + 1
+            )
+        })?;
+        if val.is_object() {
             items.push(val);
         }
     }
-    items
+    Ok(items)
+}
+
+pub(crate) fn read_work_inbox_imports(target: &Path) -> Vec<Value> {
+    read_work_inbox_imports_strict(target).unwrap_or_default()
 }
 
 fn read_pending_operator_imports(target: &Path) -> Value {
@@ -2236,7 +2254,7 @@ fn append_work_inbox_records(
     } else {
         acquire_inbox_locks(target)?
     };
-    let mut imports = read_work_inbox_imports(target);
+    let mut imports = read_work_inbox_imports_strict(target)?;
     let mut existing_keys: BTreeSet<(String, String, String)> = BTreeSet::new();
     let mut existing_by_source: BTreeMap<(String, String, String), Value> = BTreeMap::new();
     for item in &imports {
@@ -2778,7 +2796,7 @@ fn supersede_stale_migration_imports(
     } else {
         acquire_inbox_locks(target)?
     };
-    let mut imports = read_work_inbox_imports(target);
+    let mut imports = read_work_inbox_imports_strict(target)?;
     let mut superseded = Vec::new();
     let now = now_utc_iso();
     for item in &mut imports {
@@ -2883,7 +2901,7 @@ fn supersede_stale_source_imports(
     } else {
         acquire_inbox_locks(target)?
     };
-    let mut imports = read_work_inbox_imports(target);
+    let mut imports = read_work_inbox_imports_strict(target)?;
     let mut superseded = Vec::new();
     let now = now_utc_iso();
     for item in &mut imports {
