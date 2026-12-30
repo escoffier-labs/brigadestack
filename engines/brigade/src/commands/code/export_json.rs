@@ -78,25 +78,87 @@ fn run_engine_json(binary: &Path, target: &Path, args: &[&str]) -> Option<Value>
     serde_json::from_str(&stdout).ok()
 }
 
-fn module_key(file_path: &str) -> String {
-    let clean = file_path.trim().trim_start_matches("./");
-    if clean.is_empty() {
-        return String::new();
+fn canonical_file_path(file_path: &str) -> Option<String> {
+    let mut normalized = file_path.trim().replace('\\', "/");
+    while let Some(stripped) = normalized.strip_prefix("./") {
+        normalized = stripped.to_string();
     }
-    let parts: Vec<&str> = clean.split('/').filter(|p| !p.is_empty()).collect();
-    if parts.len() <= 1 {
-        return clean.to_string();
+    let parts: Vec<&str> = normalized
+        .split('/')
+        .filter(|p| !p.is_empty() && *p != ".")
+        .collect();
+    if parts.is_empty() || parts.contains(&".worktrees") {
+        return None;
+    }
+    Some(parts.join("/"))
+}
+
+fn module_key(file_path: &str) -> String {
+    let Some(canonical) = canonical_file_path(file_path) else {
+        return String::new();
+    };
+    let parts: Vec<&str> = canonical.split('/').collect();
+    if parts.is_empty() {
+        return "(root)".to_string();
+    }
+    if let Some(idx) = parts.iter().position(|p| *p == "tests") {
+        return parts[..=idx].join("/");
+    }
+    if parts[0] == "src" && parts.len() >= 4 {
+        return parts[..3].join("/");
+    }
+    if parts[0] == "src" && parts.len() == 3 {
+        return parts[..2].join("/");
+    }
+    if parts[0] == "engines" && parts.len() >= 4 {
+        return parts[..3].join("/");
+    }
+    if parts[0] == "engines" && parts.len() == 3 {
+        return parts[..2].join("/");
     }
     if parts.len() >= 2 {
-        format!("{}/{}", parts[0], parts[1])
+        return parts[..parts.len() - 1].join("/");
+    }
+    parts[0].to_string()
+}
+
+fn module_label(module_id: &str) -> String {
+    let parts: Vec<&str> = module_id.split('/').filter(|p| !p.is_empty()).collect();
+    let name = parts.last().copied().unwrap_or(module_id);
+    if name == "tests" && parts.len() >= 2 {
+        return format!("{} tests", parts[parts.len() - 2]);
+    }
+    if name.is_empty() {
+        module_id.to_string()
     } else {
-        parts[0].to_string()
+        name.to_string()
     }
 }
 
+fn package_group(module_id: &str) -> String {
+    let parts: Vec<&str> = module_id.split('/').filter(|p| !p.is_empty()).collect();
+    if parts.is_empty() {
+        return "(root)".to_string();
+    }
+    if parts[0] == "src" {
+        return parts.get(1).copied().unwrap_or("src").to_string();
+    }
+    if parts[0] == "engines" {
+        return parts.get(1).copied().unwrap_or("engines").to_string();
+    }
+    if parts.last() == Some(&"tests") && parts.len() >= 2 {
+        return format!("{} tests", parts[parts.len() - 2]);
+    }
+    parts[0].to_string()
+}
+
+fn is_test_path(file_path: &str) -> bool {
+    file_path.split('/').any(|p| p == "tests")
+}
+
 struct FileGraph {
-    files: BTreeSet<String>,
-    edges: Vec<(String, String)>,
+    nodes: BTreeMap<String, usize>,
+    edges: Vec<(String, String, usize)>,
 }
 
 fn load_file_graph(binary: &Path, db_path: &Path, target: &Path) -> Option<FileGraph> {
@@ -104,10 +166,12 @@ fn load_file_graph(binary: &Path, db_path: &Path, target: &Path) -> Option<FileG
     let stdout = run_engine_stdout(
         binary,
         target,
-        &["export", "--db", &db_str, "--format", "jsonl"],
+        &[
+            "export", "--db", &db_str, "--format", "jsonl", "--scope", "files",
+        ],
     )?;
-    let mut files = BTreeSet::new();
-    let mut edges = Vec::new();
+    let mut nodes: BTreeMap<String, usize> = BTreeMap::new();
+    let mut edges: Vec<(String, String, usize)> = Vec::new();
     for line in stdout.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -116,65 +180,126 @@ fn load_file_graph(binary: &Path, db_path: &Path, target: &Path) -> Option<FileG
         let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(trimmed) else {
             continue;
         };
-        if let Some(path) = obj
-            .get("file")
-            .or_else(|| obj.get("path"))
-            .and_then(Value::as_str)
-        {
-            if !path.is_empty() {
-                files.insert(path.to_string());
+        let row_type = obj.get("type").and_then(Value::as_str);
+        if row_type == Some("node") {
+            if let Some(id) = obj.get("id").and_then(Value::as_str) {
+                if let Some(canonical) = canonical_file_path(id) {
+                    let syms = obj.get("symbols").and_then(Value::as_u64).unwrap_or(0) as usize;
+                    nodes.entry(canonical).or_insert(syms);
+                }
             }
+            continue;
         }
-        let src = obj
-            .get("from_file")
-            .or_else(|| obj.get("source_file"))
-            .or_else(|| obj.get("source"))
-            .and_then(Value::as_str);
-        let dst = obj
-            .get("to_file")
-            .or_else(|| obj.get("target_file"))
-            .or_else(|| obj.get("target"))
-            .and_then(Value::as_str);
-        if let (Some(s), Some(d)) = (src, dst) {
-            if !s.is_empty() && !d.is_empty() && s != d {
-                files.insert(s.to_string());
-                files.insert(d.to_string());
-                edges.push((s.to_string(), d.to_string()));
+        if row_type == Some("edge") {
+            let src = obj.get("source").and_then(Value::as_str);
+            let dst = obj.get("target").and_then(Value::as_str);
+            if let (Some(s), Some(d)) = (src, dst) {
+                if let (Some(cs), Some(cd)) = (canonical_file_path(s), canonical_file_path(d)) {
+                    if cs != cd {
+                        let weight = obj
+                            .get("calls")
+                            .or_else(|| obj.get("weight"))
+                            .and_then(Value::as_u64)
+                            .unwrap_or(1) as usize;
+                        nodes.entry(cs.clone()).or_insert(0);
+                        nodes.entry(cd.clone()).or_insert(0);
+                        edges.push((cs, cd, weight));
+                    }
+                }
             }
         }
     }
-    Some(FileGraph { files, edges })
+    Some(FileGraph { nodes, edges })
 }
 
 fn build_module_map(graph: &FileGraph, changed_files: &[String]) -> Value {
-    let changed_set: BTreeSet<&str> = changed_files.iter().map(String::as_str).collect();
-    let mut mod_files: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for f in &graph.files {
+    let changed_modules: BTreeSet<String> = changed_files
+        .iter()
+        .map(|p| module_key(p))
+        .filter(|m| !m.is_empty())
+        .collect();
+
+    let mut module_symbols: BTreeMap<String, usize> = BTreeMap::new();
+    let mut module_files: BTreeMap<String, usize> = BTreeMap::new();
+    let mut files_by_module: BTreeMap<String, Vec<(String, usize)>> = BTreeMap::new();
+    for (f, &sym_count) in &graph.nodes {
         let m = module_key(f);
-        if !m.is_empty() {
-            mod_files.entry(m).or_default().push(f.clone());
+        if m.is_empty() {
+            continue;
         }
+        *module_symbols.entry(m.clone()).or_insert(0) += sym_count;
+        *module_files.entry(m.clone()).or_insert(0) += 1;
+        files_by_module
+            .entry(m)
+            .or_default()
+            .push((f.clone(), sym_count));
     }
 
     let mut edge_counts: BTreeMap<(String, String), usize> = BTreeMap::new();
-    for (s, d) in &graph.edges {
+    let mut tests_for_module: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut seen_edge_files: BTreeSet<(String, String)> = BTreeSet::new();
+    for (s, d, w) in &graph.edges {
+        if !seen_edge_files.insert((s.clone(), d.clone())) {
+            continue;
+        }
         let ms = module_key(s);
         let md = module_key(d);
-        if !ms.is_empty() && !md.is_empty() && ms != md {
-            *edge_counts.entry((ms, md)).or_insert(0) += 1;
+        if ms.is_empty() || md.is_empty() || ms == md {
+            continue;
+        }
+        *edge_counts.entry((ms.clone(), md.clone())).or_insert(0) += *w;
+        if is_test_path(s) && !is_test_path(d) {
+            tests_for_module.entry(md).or_default().insert(s.clone());
+        } else if is_test_path(d) && !is_test_path(s) {
+            tests_for_module.entry(ms).or_default().insert(d.clone());
         }
     }
 
-    let mut modules: Vec<(String, usize, bool)> = mod_files
+    let mut inbound_mods: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut outbound_mods: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut inbound_weight: BTreeMap<String, usize> = BTreeMap::new();
+    let mut outbound_weight: BTreeMap<String, usize> = BTreeMap::new();
+    for ((s, d), &w) in &edge_counts {
+        inbound_mods.entry(d.clone()).or_default().insert(s.clone());
+        outbound_mods
+            .entry(s.clone())
+            .or_default()
+            .insert(d.clone());
+        *inbound_weight.entry(d.clone()).or_insert(0) += w;
+        *outbound_weight.entry(s.clone()).or_insert(0) += w;
+    }
+
+    let mut ranked: Vec<String> = module_symbols.keys().cloned().collect();
+    ranked.sort_by(|a, b| {
+        let deg_a = inbound_mods.get(a).map_or(0, BTreeSet::len)
+            + outbound_mods.get(a).map_or(0, BTreeSet::len);
+        let deg_b = inbound_mods.get(b).map_or(0, BTreeSet::len)
+            + outbound_mods.get(b).map_or(0, BTreeSet::len);
+        let w_a = inbound_weight.get(a).copied().unwrap_or(0)
+            + outbound_weight.get(a).copied().unwrap_or(0);
+        let w_b = inbound_weight.get(b).copied().unwrap_or(0)
+            + outbound_weight.get(b).copied().unwrap_or(0);
+        let sym_a = module_symbols.get(a).copied().unwrap_or(0);
+        let sym_b = module_symbols.get(b).copied().unwrap_or(0);
+        deg_b
+            .cmp(&deg_a)
+            .then_with(|| w_b.cmp(&w_a))
+            .then_with(|| sym_b.cmp(&sym_a))
+            .then_with(|| a.cmp(b))
+    });
+
+    let mut shown_ids: Vec<String> = ranked
         .iter()
-        .map(|(m, files)| {
-            let changed = files.iter().any(|f| changed_set.contains(f.as_str()));
-            (m.clone(), files.len(), changed)
-        })
+        .filter(|m| changed_modules.contains(*m))
+        .cloned()
         .collect();
-    modules.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    modules.truncate(MODULE_CAP);
-    let kept: BTreeSet<&str> = modules.iter().map(|(m, _, _)| m.as_str()).collect();
+    for m in &ranked {
+        if !changed_modules.contains(m) {
+            shown_ids.push(m.clone());
+        }
+    }
+    shown_ids.truncate(MODULE_CAP);
+    let kept: BTreeSet<&str> = shown_ids.iter().map(String::as_str).collect();
 
     let mut edges: Vec<((String, String), usize)> = edge_counts
         .into_iter()
@@ -183,13 +308,41 @@ fn build_module_map(graph: &FileGraph, changed_files: &[String]) -> Value {
     edges.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     edges.truncate(EDGE_CAP);
 
-    let mod_json: Vec<Value> = modules
+    let mod_json: Vec<Value> = shown_ids
         .iter()
-        .map(|(m, count, changed)| {
+        .map(|m| {
+            let mut top_files = files_by_module.get(m).cloned().unwrap_or_default();
+            top_files.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            top_files.truncate(5);
+            let inbound_set = inbound_mods.get(m);
+            let outbound_set = outbound_mods.get(m);
+            let mut dependents: Vec<String> = inbound_set
+                .map(|s| s.iter().map(|other| module_label(other)).collect())
+                .unwrap_or_default();
+            dependents.sort();
+            let tests: Vec<String> = tests_for_module
+                .get(m)
+                .map(|s| s.iter().take(5).cloned().collect())
+                .unwrap_or_default();
+            let group = package_group(m);
             json!({
                 "id": m,
-                "file_count": count,
-                "changed": changed,
+                "label": module_label(m),
+                "group": group,
+                "package": group,
+                "symbol_count": module_symbols.get(m).copied().unwrap_or(0),
+                "file_count": module_files.get(m).copied().unwrap_or(0),
+                "inbound": inbound_set.map_or(0, BTreeSet::len),
+                "outbound": outbound_set.map_or(0, BTreeSet::len),
+                "inbound_count": inbound_set.map_or(0, BTreeSet::len),
+                "dependents": dependents,
+                "top_files": top_files
+                    .into_iter()
+                    .map(|(path, symbol_count)| json!({"path": path, "symbol_count": symbol_count}))
+                    .collect::<Vec<_>>(),
+                "tests": tests,
+                "attributed_tests": tests,
+                "changed": changed_modules.contains(m),
             })
         })
         .collect();
@@ -207,8 +360,8 @@ fn build_module_map(graph: &FileGraph, changed_files: &[String]) -> Value {
     json!({
         "modules": mod_json,
         "edges": edge_json,
-        "total_modules": mod_files.len(),
-        "total_files": graph.files.len(),
+        "total_modules": module_symbols.len(),
+        "total_files": graph.nodes.len(),
     })
 }
 
@@ -221,7 +374,7 @@ fn focus_neighborhood(
 ) -> Value {
     let mut out_adj: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut in_adj: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    for (s, d) in &graph.edges {
+    for (s, d, _) in &graph.edges {
         let ms = module_key(s);
         let md = module_key(d);
         if !ms.is_empty() && !md.is_empty() && ms != md {

@@ -420,13 +420,47 @@ fn hex_decode(raw: &str) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
+#[cfg(unix)]
+fn o_nofollow_flag() -> i32 {
+    #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
+    {
+        0o100000
+    }
+    #[cfg(all(
+        target_os = "linux",
+        not(any(target_arch = "aarch64", target_arch = "arm"))
+    ))]
+    {
+        0o400000
+    }
+    #[cfg(target_os = "macos")]
+    {
+        0x0100
+    }
+    #[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+    {
+        0
+    }
+}
+
 fn load_key(workspace: &Path) -> Result<(Vec<u8>, String), String> {
     let path = key_path()?;
     reject_scanner_reachable_key_path(&path, workspace)?;
 
-    let meta = fs::symlink_metadata(&path)
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(o_nofollow_flag());
+    }
+    let mut file = opts
+        .open(&path)
         .map_err(|_| "external directory authority key is unavailable".to_string())?;
-    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+    let meta = file
+        .metadata()
+        .map_err(|_| "external directory authority key is unavailable".to_string())?;
+    if !meta.file_type().is_file() {
         return Err(format!(
             "external directory authority key is not a regular file: {}",
             path.display()
@@ -449,8 +483,6 @@ fn load_key(workspace: &Path) -> Result<(Vec<u8>, String), String> {
         }
     }
 
-    let mut file = fs::File::open(&path)
-        .map_err(|_| "external directory authority key is unavailable".to_string())?;
     let mut buf = [0u8; 256];
     let n = file
         .read(&mut buf)
@@ -647,6 +679,27 @@ fn isolation_marker_payload_well_formed(payload: &Map<String, Value>, filename: 
             }
         }
     }
+    let carried_from = payload
+        .get("carried_from_fingerprint")
+        .filter(|v| !v.is_null());
+    let transferred_at = payload.get("transferred_at").filter(|v| !v.is_null());
+    if carried_from.is_some() != transferred_at.is_some() {
+        return false;
+    }
+    if let (Some(cf), Some(ta)) = (carried_from, transferred_at) {
+        let Some(cf_str) = cf.as_str() else {
+            return false;
+        };
+        if version != ISOLATION_MARKER_SCHEMA_VERSION
+            || cf_str.len() != 64
+            || !cf_str
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+            || ta.as_str().is_none()
+        {
+            return false;
+        }
+    }
     true
 }
 
@@ -766,22 +819,23 @@ fn append_audit(record: &Value) -> Result<PathBuf, String> {
             let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
         }
     }
-    if let Ok(meta) = fs::symlink_metadata(&path) {
-        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-            return Err("authority downgrade audit is not a regular file".to_string());
-        }
-    }
     let line = format!("{}\n", canonical_dumps(record));
     let mut opts = OpenOptions::new();
     opts.create(true).append(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
+        opts.mode(0o600).custom_flags(o_nofollow_flag());
     }
     let mut file = opts
         .open(&path)
         .map_err(|_| "authority downgrade audit is unavailable".to_string())?;
+    let meta = file
+        .metadata()
+        .map_err(|_| "authority downgrade audit is unavailable".to_string())?;
+    if !meta.file_type().is_file() {
+        return Err("authority downgrade audit is not a regular file".to_string());
+    }
     file.write_all(line.as_bytes())
         .and_then(|_| file.sync_all())
         .map_err(|_| "authority downgrade audit append failed".to_string())?;
@@ -853,7 +907,36 @@ fn generate_transaction_id(fingerprint: &str, ts: &str) -> String {
     sha256_hex(seed.as_bytes())[..32].to_string()
 }
 
+struct AuthorityLockGuard(PathBuf);
+
+impl Drop for AuthorityLockGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+fn acquire_isolation_marker_lock() -> Result<AuthorityLockGuard, String> {
+    let dir = user_brigade_dir()?;
+    fs::create_dir_all(&dir)
+        .map_err(|_| "authority isolation marker lock dir is unavailable".to_string())?;
+    let lock_path = dir.join("authority-isolation.lock");
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600).custom_flags(o_nofollow_flag());
+    }
+    let mut file = opts
+        .open(&lock_path)
+        .map_err(|e| format!("authority isolation marker lock is busy or unavailable: {e}"))?;
+    let _ = writeln!(file, "{}", std::process::id());
+    let _ = file.sync_all();
+    Ok(AuthorityLockGuard(lock_path))
+}
+
 fn downgrade_external_directory_authority(workspace: &Path) -> Result<Value, String> {
+    let _lock = acquire_isolation_marker_lock()?;
     let store_path = directory_authority_store_path(workspace)?;
     let fingerprint = target_fingerprint(workspace);
     let marker_path = user_brigade_dir()?
@@ -873,7 +956,12 @@ fn downgrade_external_directory_authority(workspace: &Path) -> Result<Value, Str
     let raw_payload: Option<Map<String, Value>> = match &store_backup {
         Some(bytes) => match serde_json::from_slice::<Value>(bytes) {
             Ok(Value::Object(map)) => Some(map),
-            _ => None,
+            _ => {
+                return Err(
+                    "authority store is malformed; refusing to downgrade or delete markers"
+                        .to_string(),
+                );
+            }
         },
         None => None,
     };
@@ -881,7 +969,13 @@ fn downgrade_external_directory_authority(workspace: &Path) -> Result<Value, Str
     let mut unsigned_record: Option<Map<String, Value>> = None;
     let mut key_material: Option<(Vec<u8>, String)> = None;
     if let Some(ref payload) = raw_payload {
-        if payload.get("envelope_version").and_then(Value::as_i64) == Some(1) {
+        if let Some(env_ver_val) = payload.get("envelope_version") {
+            if env_ver_val.as_i64() != Some(1) {
+                return Err(
+                    "authority store has an unsupported envelope_version; refusing to downgrade"
+                        .to_string(),
+                );
+            }
             let (secret, loaded_id) = load_key(workspace).map_err(|_| {
                 "authority downgrade cannot unwrap the signed store because the external HMAC key is unavailable; restore the operator store-hmac.key (or BRIGADE_AUTHORITY_KEY_FILE) and retry. the store and marker were not changed".to_string()
             })?;
@@ -1012,17 +1106,25 @@ fn downgrade_external_directory_authority(workspace: &Path) -> Result<Value, Str
     };
 
     if let Err(err) = mutation_result {
-        let _ = restore_all();
+        let rollback_res = restore_all();
+        let phase = if rollback_res.is_ok() {
+            "rolled-back"
+        } else {
+            "rollback-failed"
+        };
         let _ = append_audit(&json!({
             "action": "authority-downgrade",
             "actor": actor_value,
             "created_at": utc_now_iso_z(),
-            "phase": "rolled-back",
+            "phase": phase,
             "target": resolved,
             "target_fingerprint": fingerprint,
             "transaction_id": transaction_id,
         }));
-        return Err(err);
+        return match rollback_res {
+            Ok(()) => Err(err),
+            Err(rb_err) => Err(format!("{err}; rollback failed: {rb_err}")),
+        };
     }
 
     let mut posture_fps: Vec<String> = postures_removed
@@ -1055,17 +1157,27 @@ fn downgrade_external_directory_authority(workspace: &Path) -> Result<Value, Str
             Ok(completion)
         }
         Err(_) => {
-            let _ = restore_all();
+            let rollback_res = restore_all();
+            let phase = if rollback_res.is_ok() {
+                "rolled-back"
+            } else {
+                "rollback-failed"
+            };
             let _ = append_audit(&json!({
                 "action": "authority-downgrade",
                 "actor": actor_value,
                 "created_at": utc_now_iso_z(),
-                "phase": "rolled-back",
+                "phase": phase,
                 "target": resolved,
                 "target_fingerprint": fingerprint,
                 "transaction_id": transaction_id,
             }));
-            Err("authority downgrade audit failed; marker restored".to_string())
+            match rollback_res {
+                Ok(()) => Err("authority downgrade audit failed; marker restored".to_string()),
+                Err(rb_err) => Err(format!(
+                    "authority downgrade audit failed; rollback also failed: {rb_err}"
+                )),
+            }
         }
     }
 }

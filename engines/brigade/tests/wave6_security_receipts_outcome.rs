@@ -462,7 +462,37 @@ fn outcome_record_explain_rank_reconcile_ratchet_fork_diff_repair_and_audits() {
     let rv: Value = serde_json::from_str(&stdout(&rnk)).unwrap();
     assert_eq!(rv["ranked"][0]["artifact_id"], "demo-skill");
 
-    // Reconcile --apply --report + ratchet + rebuild-status --check.
+    // Reconcile --apply --report:
+    // 1) Skills MUST NOT promote from legacy records.jsonl signals (dual gate #503).
+    // 2) Cards still promote via legacy scorer and write version=1 status.json.
+    for idx in 1..=2 {
+        let card_rec = run_brigade(
+            &[
+                "outcome",
+                "record",
+                "demo-card",
+                "--kind",
+                "card",
+                "--source",
+                "friction",
+                "--status",
+                "cleared",
+                "--evidence",
+                &format!("card-ev-{idx}"),
+                "--target",
+                target,
+                "--json",
+            ],
+            &[],
+        );
+        assert_eq!(
+            card_rec.status.code(),
+            Some(0),
+            "stderr={}",
+            stderr(&card_rec)
+        );
+    }
+
     let rec_apply = run_brigade(
         &[
             "outcome",
@@ -475,9 +505,42 @@ fn outcome_record_explain_rank_reconcile_ratchet_fork_diff_repair_and_audits() {
         ],
         &[],
     );
-    assert_eq!(rec_apply.status.code(), Some(0));
+    assert_eq!(
+        rec_apply.status.code(),
+        Some(0),
+        "stderr={}",
+        stderr(&rec_apply)
+    );
     let ra: Value = serde_json::from_str(&stdout(&rec_apply)).unwrap();
-    assert_eq!(ra["applied"], json!(["demo-skill"]));
+    assert_eq!(ra["applied"], json!(["demo-card"]));
+
+    let status_doc: Value = serde_json::from_str(
+        &fs::read_to_string(tmp.path().join("memory/outcome/status.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(status_doc["version"], 1);
+    assert_eq!(status_doc["artifacts"]["demo-card"]["status"], "promoted");
+    assert!(status_doc["artifacts"].get("demo-skill").is_none());
+
+    // Unsupported flags/subcommands fail explicitly with exit 3 (NotPorted) rather than no-oping.
+    assert_eq!(
+        run_brigade(
+            &["outcome", "reconcile", "--proposals", "--target", target],
+            &[]
+        )
+        .status
+        .code(),
+        Some(3)
+    );
+    assert_eq!(
+        run_brigade(
+            &["outcome", "rank", "--by-capability", "--target", target],
+            &[]
+        )
+        .status
+        .code(),
+        Some(3)
+    );
 
     let ratchet = run_brigade(&["outcome", "ratchet", "--target", target, "--json"], &[]);
     assert_eq!(ratchet.status.code(), Some(0));
@@ -553,7 +616,7 @@ fn outcome_record_explain_rank_reconcile_ratchet_fork_diff_repair_and_audits() {
     assert_eq!(diff.status.code(), Some(0));
     let dv: Value = serde_json::from_str(&stdout(&diff)).unwrap();
     assert_eq!(dv["identical"], false);
-    assert_eq!(dv["changed"][0]["artifact_id"], "demo-skill");
+    assert_eq!(dv["changed"][0]["artifact_id"], "demo-card");
 
     // Backfill scorecard, ledger, instruction-staleness.
     assert_eq!(
@@ -594,7 +657,7 @@ fn outcome_record_explain_rank_reconcile_ratchet_fork_diff_repair_and_audits() {
         )
         .status
         .code(),
-        Some(0)
+        Some(3)
     );
 
     // Repair: requires --operator-confirm (exit 2), then repairs a corrupted ledger (exit 0).
@@ -650,13 +713,20 @@ fn code_export_json_and_evidence_wrappers_and_wave5_passthroughs() {
         r#"
 case "$1" in
   stats)
-    echo '{"files":2,"symbols":4,"edges":1}'
+    echo '{"files":3,"symbols":10,"edges":1}'
     ;;
   export)
-    echo '{"from_file":"src/a/mod.rs","to_file":"src/b/mod.rs"}'
+    case "$*" in
+      *"--scope files"*) ;;
+      *) echo "missing --scope files" >&2; exit 2 ;;
+    esac
+    echo '{"type":"node","id":"src/pkg/alpha/mod.rs","language":"rust","symbols":3}'
+    echo '{"type":"node","id":"src/pkg/beta/mod.rs","language":"rust","symbols":5}'
+    echo '{"type":"node","id":"src/pkg/isolated/alone.rs","language":"rust","symbols":2}'
+    echo '{"type":"edge","source":"src/pkg/alpha/mod.rs","target":"src/pkg/beta/mod.rs","calls":4}'
     ;;
   impact)
-    echo '{"symbol":"foo","impacted":["src/b/mod.rs"]}'
+    echo '{"symbol":"foo","impacted":["src/pkg/beta/mod.rs"]}'
     ;;
   *)
     exit 1
@@ -673,7 +743,7 @@ esac
             target.to_str().unwrap(),
             "--json",
             "--focus",
-            "src/a",
+            "src/pkg/alpha",
             "--symbol",
             "foo",
         ],
@@ -687,8 +757,18 @@ esac
     );
     let cv: Value = serde_json::from_str(&stdout(&code_out)).unwrap();
     assert_eq!(cv["schema"], "brigade.code-graph-export.v1");
-    assert_eq!(cv["stats"]["files"], 2);
-    assert_eq!(cv["blast_radius"]["seed"], "src/a");
+    assert_eq!(cv["stats"]["files"], 3);
+    assert_eq!(cv["module_map"]["total_files"], 3);
+    assert_eq!(cv["module_map"]["total_modules"], 3);
+    let modules = cv["module_map"]["modules"].as_array().unwrap();
+    assert!(modules.iter().any(|m| m["id"] == "src/pkg/isolated"));
+    let alpha = modules.iter().find(|m| m["id"] == "src/pkg/alpha").unwrap();
+    assert_eq!(alpha["label"], "alpha");
+    assert_eq!(alpha["group"], "pkg");
+    assert_eq!(alpha["symbol_count"], 3);
+    assert_eq!(alpha["outbound"], 1);
+    assert_eq!(alpha["inbound"], 0);
+    assert_eq!(cv["blast_radius"]["seed"], "src/pkg/alpha");
     assert_eq!(cv["impact"]["symbol"], "foo");
 
     // Evidence crawl plan, export plan, controls, memory audit.
@@ -738,10 +818,7 @@ esac
         ],
         &[],
     );
-    assert_eq!(ctrl.status.code(), Some(0));
-    let crv: Value = serde_json::from_str(&stdout(&ctrl)).unwrap();
-    assert_eq!(crv["mappings"].as_array().unwrap().len(), 1);
-    assert_eq!(crv["mappings"][0]["framework_id"], "soc2");
+    assert_eq!(ctrl.status.code(), Some(3));
 
     // Memory audit detects duplicate card IDs.
     let cards_dir = target.join("memory/cards");
@@ -786,4 +863,408 @@ esac
 
     // Keep sha256_hex imported and exercised.
     assert_eq!(sha256_hex(b"").len(), 64);
+}
+
+// ---------------------------------------------------------------------------
+// 6. Targeted security & SoD regression tests (Helium review)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn security_authority_downgrade_fails_closed_on_corrupt_or_unknown_version_store() {
+    let tmp = TempDir::new().unwrap();
+    let workspace = tmp.path().join("ws");
+    let user_dir = tmp.path().join("user");
+    let xdg_data = tmp.path().join("xdg-data");
+    fs::create_dir_all(&workspace).unwrap();
+    fs::create_dir_all(user_dir.join("authority-signed")).unwrap();
+    fs::create_dir_all(xdg_data.join("brigade/directory-authority")).unwrap();
+
+    let canonical_ws = fs::canonicalize(&workspace).unwrap();
+    let fp = sha256_hex(canonical_ws.to_string_lossy().as_bytes());
+    let marker = user_dir.join("authority-signed").join(&fp);
+    fs::write(&marker, b"{}").unwrap();
+
+    // Case 1: corrupt JSON store must fail closed and NOT delete marker.
+    let store_path = xdg_data
+        .join("brigade/directory-authority")
+        .join(format!("{fp}.json"));
+    fs::write(&store_path, b"{not-valid-json").unwrap();
+    let out1 = run_brigade(
+        &[
+            "security",
+            "authority",
+            "downgrade",
+            "--target",
+            workspace.to_str().unwrap(),
+            "--confirm",
+        ],
+        &[
+            ("BRIGADE_USER_DIR", user_dir.to_str().unwrap()),
+            ("XDG_DATA_HOME", xdg_data.to_str().unwrap()),
+        ],
+    );
+    assert_eq!(out1.status.code(), Some(2), "stderr={}", stderr(&out1));
+    assert!(marker.is_file(), "marker must remain when store is corrupt");
+
+    // Case 2: unknown envelope_version must fail closed and NOT delete marker.
+    fs::write(&store_path, br#"{"envelope_version": 99}"#).unwrap();
+    let out2 = run_brigade(
+        &[
+            "security",
+            "authority",
+            "downgrade",
+            "--target",
+            workspace.to_str().unwrap(),
+            "--confirm",
+        ],
+        &[
+            ("BRIGADE_USER_DIR", user_dir.to_str().unwrap()),
+            ("XDG_DATA_HOME", xdg_data.to_str().unwrap()),
+        ],
+    );
+    assert_eq!(out2.status.code(), Some(2), "stderr={}", stderr(&out2));
+    assert!(
+        marker.is_file(),
+        "marker must remain when envelope_version is unknown"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn receipts_verify_strict_approvals_signed_v1_sod_and_krl_revocation() {
+    use std::io::Write as _;
+    use std::process::Stdio;
+
+    let tmp = TempDir::new().unwrap();
+    let target = tmp.path().join("repo");
+    fs::create_dir_all(target.join(".brigade/attestation")).unwrap();
+
+    // Generate two Ed25519 keys: approver_a and other_b.
+    let key_a = tmp.path().join("approver_a");
+    let key_b = tmp.path().join("other_b");
+    for (k, comment) in [(&key_a, "alice@example.com"), (&key_b, "bob@example.com")] {
+        let status = Command::new("ssh-keygen")
+            .args([
+                "-t",
+                "ed25519",
+                "-N",
+                "",
+                "-C",
+                comment,
+                "-f",
+                k.to_str().unwrap(),
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+
+    let get_fp = |k: &Path| -> String {
+        let out = Command::new("ssh-keygen")
+            .args(["-lf", &format!("{}.pub", k.display())])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        String::from_utf8_lossy(&out.stdout)
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .to_string()
+    };
+    let fp_a = get_fp(&key_a);
+    let fp_b = get_fp(&key_b);
+    let pub_a = fs::read_to_string(format!("{}.pub", key_a.display())).unwrap();
+    let pub_b = fs::read_to_string(format!("{}.pub", key_b.display())).unwrap();
+    let parts_a: Vec<&str> = pub_a.split_whitespace().collect();
+    let parts_b: Vec<&str> = pub_b.split_whitespace().collect();
+
+    // Put BOTH keys under principal alice@example.com so we can test keyid mismatch bypass!
+    let signers_content = format!(
+        "alice@example.com namespaces=\"brigade-attestation\" {} {}\nalice@example.com namespaces=\"brigade-attestation\" {} {}\n",
+        parts_a[0], parts_a[1], parts_b[0], parts_b[1]
+    );
+    fs::write(
+        target.join(".brigade/attestation/allowed_signers"),
+        signers_content,
+    )
+    .unwrap();
+
+    let b64_enc = |input: &[u8]| -> String {
+        const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::new();
+        for chunk in input.chunks(3) {
+            let b0 = chunk[0];
+            let b1 = if chunk.len() > 1 { chunk[1] } else { 0 };
+            let b2 = if chunk.len() > 2 { chunk[2] } else { 0 };
+            out.push(T[(b0 >> 2) as usize] as char);
+            out.push(T[(((b0 & 3) << 4) | (b1 >> 4)) as usize] as char);
+            out.push(if chunk.len() > 1 {
+                T[(((b1 & 15) << 2) | (b2 >> 6)) as usize] as char
+            } else {
+                '='
+            });
+            out.push(if chunk.len() > 2 {
+                T[(b2 & 63) as usize] as char
+            } else {
+                '='
+            });
+        }
+        out
+    };
+
+    let sign_envelope = |stmt_bytes: &[u8], signing_key: &Path, claimed_kid: &str| -> Value {
+        let pt = "application/vnd.in-toto+json";
+        let prefix = format!("DSSEv1 {} {} {} ", pt.len(), pt, stmt_bytes.len());
+        let mut pae = prefix.into_bytes();
+        pae.extend_from_slice(stmt_bytes);
+        let mut child = Command::new("ssh-keygen")
+            .args([
+                "-Y",
+                "sign",
+                "-f",
+                signing_key.to_str().unwrap(),
+                "-n",
+                "brigade-attestation",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(&pae).unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success());
+        json!({
+            "payloadType": pt,
+            "payload": b64_enc(stmt_bytes),
+            "signatures": [{
+                "keyid": claimed_kid,
+                "sig": b64_enc(&out.stdout),
+            }],
+            "brigade": {
+                "profile": "brigade.sshsig-dsse.v1",
+                "namespace": "brigade-attestation",
+            }
+        })
+    };
+
+    let canonical_digest = |val: &Value| -> String {
+        fn sort_v(v: &Value) -> Value {
+            match v {
+                Value::Object(m) => {
+                    let mut ks: Vec<&String> = m.keys().collect();
+                    ks.sort();
+                    let mut out = serde_json::Map::new();
+                    for k in ks {
+                        out.insert(k.clone(), sort_v(&m[k]));
+                    }
+                    Value::Object(out)
+                }
+                Value::Array(a) => Value::Array(a.iter().map(sort_v).collect()),
+                x => x.clone(),
+            }
+        }
+        sha256_hex(&serde_json::to_vec(&sort_v(val)).unwrap())
+    };
+
+    let tree_fp = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let nonce = "0123456789abcdef0123456789abcdef";
+    let sod_v1_text = "brigade.sod.v1\napprover.kind must be human.\napprover keyid must differ from every verify receipt signing key.\napprover principal and keyid must differ from the requester when known.\napprover keyid must differ from the workspace attestation key when present.\napproval must precede every merge or ship stage event.\nan allow decision must be unexpired at verification time.\n";
+    let sod_v1_sha = sha256_hex(sod_v1_text.as_bytes());
+
+    let write_run = |run_id: &str,
+                     run_meta: Value,
+                     pre_events: Vec<(&str, Value)>,
+                     signing_key: &Path,
+                     claimed_kid: &str| {
+        let run_dir = target.join(".brigade/runs").join(run_id);
+        fs::create_dir_all(run_dir.join("events")).unwrap();
+        fs::create_dir_all(run_dir.join("approvals")).unwrap();
+        fs::write(
+            run_dir.join("run.json"),
+            serde_json::to_string_pretty(&run_meta).unwrap(),
+        )
+        .unwrap();
+
+        let mut lines = Vec::new();
+        let mut prev_digest: Option<String> = None;
+        let mut seq = 0i64;
+        for (et, payload) in pre_events {
+            seq += 1;
+            let mut ev = json!({
+                "sequence": seq,
+                "event_type": et,
+                "previous_digest": prev_digest,
+                "recorded_at": "2026-04-01T10:00:00Z",
+                "payload": payload,
+            });
+            let d = canonical_digest(&ev);
+            ev.as_object_mut()
+                .unwrap()
+                .insert("event_digest".to_string(), json!(d));
+            prev_digest = Some(d);
+            lines.push(serde_json::to_string(&ev).unwrap());
+        }
+
+        let stmt = json!({
+            "_type": "https://in-toto.io/Statement/v1",
+            "subject": [{"name": "git:tree", "digest": {"gitTree": tree_fp}}],
+            "predicateType": "https://brigade.dev/attestation/human-approval/v1",
+            "predicate": {
+                "schemaVersion": 1,
+                "run": {"id": run_id, "journalChainHead": {"sha256": prev_digest}},
+                "decision": "allow",
+                "scope": "merge",
+                "approver": {"principal": "alice@example.com", "keyid": fp_a, "kind": "human"},
+                "decidedAt": "2026-04-01T10:05:00Z",
+                "expiresAt": "2099-01-01T00:00:00Z",
+                "nonce": nonce,
+                "reasonCode": "reviewed-diff",
+                "reason": "looks good",
+                "producers": [],
+                "policy": {"name": "brigade.sod.v1", "digest": {"sha256": sod_v1_sha}},
+            }
+        });
+        let stmt_bytes = serde_json::to_vec(&stmt).unwrap();
+        let stmt_sha = sha256_hex(&stmt_bytes);
+        let env = sign_envelope(&stmt_bytes, signing_key, claimed_kid);
+        fs::write(
+            run_dir.join(format!("approvals/{nonce}.json")),
+            serde_json::to_string_pretty(&env).unwrap(),
+        )
+        .unwrap();
+
+        seq += 1;
+        let mut app_ev = json!({
+            "sequence": seq,
+            "event_type": "approval",
+            "previous_digest": prev_digest,
+            "recorded_at": "2026-04-01T10:05:00Z",
+            "payload": {
+                "decision": "allow",
+                "scope": "merge",
+                "approver_principal": "alice@example.com",
+                "approver_keyid": fp_a,
+                "subject_tree": tree_fp,
+                "nonce": nonce,
+                "decided_at": "2026-04-01T10:05:00Z",
+                "expires_at": "2099-01-01T00:00:00Z",
+                "statement_sha256": stmt_sha,
+                "attestation_path": format!("approvals/{nonce}.json"),
+                "producer_keyids": [],
+            }
+        });
+        let d = canonical_digest(&app_ev);
+        app_ev
+            .as_object_mut()
+            .unwrap()
+            .insert("event_digest".to_string(), json!(d));
+        lines.push(serde_json::to_string(&app_ev).unwrap());
+        fs::write(
+            run_dir.join("events/lifecycle.jsonl"),
+            format!("{}\n", lines.join("\n")),
+        )
+        .unwrap();
+    };
+
+    // 1) Valid approval passes with PASSED SoD result.
+    write_run(
+        "run-ok",
+        json!({"run_id": "run-ok", "tree_fingerprint": tree_fp, "requester_principal": "bob@example.com", "requester_keyid": fp_b}),
+        vec![("run.started", json!({}))],
+        &key_a,
+        &fp_a,
+    );
+    let ok_out = run_brigade(
+        &[
+            "receipts",
+            "verify",
+            "--target",
+            target.to_str().unwrap(),
+            "--strict-approvals",
+            "--json",
+        ],
+        &[],
+    );
+    assert_eq!(ok_out.status.code(), Some(0), "stdout={}", stdout(&ok_out));
+    let ok_v: Value = serde_json::from_str(&stdout(&ok_out)).unwrap();
+    assert_eq!(ok_v["approvals"]["runs"][0]["status"], "APPROVED");
+    assert_eq!(ok_v["approvals"]["runs"][0]["sod"]["result"], "PASSED");
+
+    // 2) Self-approval via top-level requester_principal -> SOD-VIOLATION (FAILED).
+    write_run(
+        "run-self",
+        json!({"run_id": "run-self", "tree_fingerprint": tree_fp, "requester_principal": "alice@example.com", "requester_keyid": fp_a}),
+        vec![("run.started", json!({}))],
+        &key_a,
+        &fp_a,
+    );
+    // 3) Keyid mismatch (signed by key_b while claiming fp_a) -> APPROVAL-INVALID.
+    write_run(
+        "run-key-mismatch",
+        json!({"run_id": "run-key-mismatch", "tree_fingerprint": tree_fp}),
+        vec![("run.started", json!({}))],
+        &key_b,
+        "",
+    );
+    // 4) Approval after run.merge -> SOD-VIOLATION.
+    write_run(
+        "run-after-merge",
+        json!({"run_id": "run-after-merge", "tree_fingerprint": tree_fp}),
+        vec![("run.merge", json!({}))],
+        &key_a,
+        &fp_a,
+    );
+
+    let bad_out = run_brigade(
+        &[
+            "receipts",
+            "verify",
+            "--target",
+            target.to_str().unwrap(),
+            "--strict-approvals",
+            "--json",
+        ],
+        &[],
+    );
+    assert_eq!(bad_out.status.code(), Some(1));
+    let bad_v: Value = serde_json::from_str(&stdout(&bad_out)).unwrap();
+    let by_id = |id: &str| -> &Value {
+        bad_v["approvals"]["runs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["run_id"] == id)
+            .unwrap()
+    };
+    assert_eq!(by_id("run-ok")["status"], "APPROVED");
+    assert_eq!(by_id("run-self")["status"], "SOD-VIOLATION");
+    assert_eq!(by_id("run-self")["sod"]["result"], "FAILED");
+    assert_eq!(by_id("run-key-mismatch")["status"], "APPROVAL-INVALID");
+    assert_eq!(by_id("run-after-merge")["status"], "SOD-VIOLATION");
+
+    // 5) Revoke approver_a via revoked_keys -> run-ok becomes APPROVAL-INVALID!
+    fs::write(target.join(".brigade/attestation/revoked_keys"), &pub_a).unwrap();
+    let rev_out = run_brigade(
+        &[
+            "receipts",
+            "verify",
+            "--target",
+            target.to_str().unwrap(),
+            "--strict-approvals",
+            "--json",
+        ],
+        &[],
+    );
+    assert_eq!(rev_out.status.code(), Some(1));
+    let rev_v: Value = serde_json::from_str(&stdout(&rev_out)).unwrap();
+    let rev_ok = rev_v["approvals"]["runs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["run_id"] == "run-ok")
+        .unwrap();
+    assert_eq!(rev_ok["status"], "APPROVAL-INVALID");
 }

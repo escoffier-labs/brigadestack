@@ -3,8 +3,10 @@
 //! `ledger`, and `instruction-staleness`.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use brigade_work::clock::Timestamp;
 use brigade_work::json::{Value, object};
@@ -20,6 +22,7 @@ use super::{
     score_records, signal_from_status,
 };
 use crate::CommandOutcome;
+use crate::EXIT_NOT_PORTED;
 use crate::commands::work_verify_lifecycle::{canonical_json_digest, file_sha256};
 use crate::commands::{expand_user, json_pretty};
 
@@ -600,6 +603,12 @@ pub(super) fn run_rank(args: &OutcomeRankArgs) -> CommandOutcome {
         Ok(ws) => ws,
         Err(out) => return out,
     };
+    if args.by_capability {
+        return CommandOutcome::err(
+            EXIT_NOT_PORTED,
+            "error: `brigade outcome rank --by-capability` is not yet ported to native Rust (requires capability shrinkage parity)",
+        );
+    }
     let half_life_days = args
         .recency_half_life
         .or_else(|| args.recency.then_some(45.0));
@@ -612,13 +621,45 @@ pub(super) fn run_rank(args: &OutcomeRankArgs) -> CommandOutcome {
     let records = load_records(&workspace);
     let scores = score_records(&records, &aliases);
 
+    let now_ts = Timestamp::now();
+    let recency_weights: BTreeMap<String, (f64, f64)> = if let Some(hl) = half_life_days {
+        let mut acc: BTreeMap<String, (f64, f64)> = BTreeMap::new();
+        for rec in &records {
+            if rec.signal_value == 0 {
+                continue;
+            }
+            let age_days = Timestamp::parse_iso(&rec.ts)
+                .map(|t| (now_ts.0 - t.0).max(0) as f64 / 86_400.0)
+                .unwrap_or(0.0);
+            let w = 0.5_f64.powf(age_days / hl);
+            let entry = acc.entry(rec.artifact_id.clone()).or_insert((0.0, 0.0));
+            if rec.signal_value > 0 {
+                entry.0 += w;
+            } else {
+                entry.1 += w;
+            }
+        }
+        acc
+    } else {
+        BTreeMap::new()
+    };
+
     let mut ranked: Vec<SerdeValue> = scores
         .into_iter()
         .map(|s| {
+            let rank_score = if half_life_days.is_some() {
+                let (wh, wu) = recency_weights
+                    .get(&s.artifact_id)
+                    .copied()
+                    .unwrap_or((s.helped as f64, s.hurt as f64));
+                wilson_lower_bound_weighted(wh, wu, 1.96)
+            } else {
+                s.score
+            };
             json!({
                 "artifact_id": s.artifact_id,
                 "score": s.score,
-                "rank_score": s.score,
+                "rank_score": rank_score,
                 "helped": s.helped,
                 "hurt": s.hurt,
                 "neutral": s.neutral,
@@ -658,7 +699,7 @@ pub(super) fn run_rank(args: &OutcomeRankArgs) -> CommandOutcome {
                 "{}. {} score={:.3} (helped={} hurt={} total={})",
                 idx + 1,
                 item["artifact_id"].as_str().unwrap_or(""),
-                item["score"].as_f64().unwrap_or(0.0),
+                item["rank_score"].as_f64().unwrap_or(0.0),
                 item["helped"].as_u64().unwrap_or(0),
                 item["hurt"].as_u64().unwrap_or(0),
                 item["total"].as_u64().unwrap_or(0),
@@ -666,6 +707,19 @@ pub(super) fn run_rank(args: &OutcomeRankArgs) -> CommandOutcome {
         }
     }
     CommandOutcome::ok(lines.join("\n"))
+}
+
+fn wilson_lower_bound_weighted(helped: f64, hurt: f64, z: f64) -> f64 {
+    let n = helped + hurt;
+    if n <= 0.0 {
+        return 0.0;
+    }
+    let p = helped / n;
+    let z2 = z * z;
+    let denom = 1.0 + z2 / n;
+    let centre = p + z2 / (2.0 * n);
+    let margin = z * ((p * (1.0 - p) + z2 / (4.0 * n)) / n).sqrt();
+    ((centre - margin) / denom).max(0.0)
 }
 
 struct ProjectedDecision {
@@ -779,6 +833,12 @@ pub(super) fn run_reconcile(args: &OutcomeReconcileArgs) -> CommandOutcome {
         Ok(ws) => ws,
         Err(out) => return out,
     };
+    if args.proposals {
+        return CommandOutcome::err(
+            EXIT_NOT_PORTED,
+            "error: `brigade outcome reconcile --proposals` is not yet ported to native Rust",
+        );
+    }
     let config = ReconcileConfig::default();
     let aliases = load_canonical_evidence_map(workspace.root());
     let records = load_records(&workspace);
@@ -787,7 +847,24 @@ pub(super) fn run_reconcile(args: &OutcomeReconcileArgs) -> CommandOutcome {
         .iter()
         .map(|s| (s.artifact_id.clone(), (s.helped, s.hurt)))
         .collect();
+    let mut kinds: BTreeMap<String, String> = BTreeMap::new();
+    for rec in &records {
+        kinds.entry(rec.artifact_id.clone()).or_insert_with(|| {
+            if rec.artifact_kind.is_empty() {
+                "skill".to_string()
+            } else {
+                rec.artifact_kind.clone()
+            }
+        });
+    }
     let mut status_map = load_status(&workspace);
+    for (id, entry) in &status_map {
+        if let Some(k) = entry.get("artifact_kind").and_then(Value::as_str) {
+            if !k.is_empty() {
+                kinds.entry(id.clone()).or_insert_with(|| k.to_string());
+            }
+        }
+    }
 
     let mut artifact_ids: BTreeSet<String> = score_by_id.keys().cloned().collect();
     artifact_ids.extend(status_map.keys().cloned());
@@ -796,18 +873,69 @@ pub(super) fn run_reconcile(args: &OutcomeReconcileArgs) -> CommandOutcome {
     let mut applied = Vec::new();
     let mut regression_holds = 0usize;
     let mut regression_rollbacks = 0usize;
-    let now_iso = Timestamp::now().isoformat();
+    let now_ts = Timestamp::now();
+    let now_iso = now_ts.isoformat();
 
     for artifact_id in artifact_ids {
-        let prior_status = status_map
-            .get(&artifact_id)
+        let prior_entry = status_map.get(&artifact_id);
+        let prior_status = prior_entry
             .and_then(|v| v.get("status"))
             .and_then(Value::as_str)
             .unwrap_or("candidate")
             .to_string();
+        let last_action_ts = prior_entry
+            .and_then(|v| v.get("last_action_ts"))
+            .and_then(Value::as_str)
+            .and_then(Timestamp::parse_iso);
+        let artifact_kind = kinds
+            .get(&artifact_id)
+            .map(String::as_str)
+            .unwrap_or("skill");
         let (helped, hurt) = score_by_id.get(&artifact_id).copied().unwrap_or((0, 0));
 
-        let dec = decide_artifact(helped, hurt, &prior_status, &config);
+        // Skills promote ONLY through the receipt scorecard dual gate (#503);
+        // legacy records.jsonl signals never advance skill promotion.
+        let dec = if artifact_kind == "card" {
+            let mut d = decide_artifact(helped, hurt, &prior_status, &config);
+            if d.action != "hold" && d.action != "rollback" {
+                if let Some(last) = last_action_ts {
+                    if (now_ts.0 - last.0) < config.cooldown_seconds {
+                        d = ProjectedDecision {
+                            action: "hold",
+                            new_status: if prior_status == "promoted" {
+                                "promoted"
+                            } else if prior_status == "demoted" {
+                                "demoted"
+                            } else {
+                                "candidate"
+                            },
+                            reason: "cooldown active".to_string(),
+                            helped,
+                            hurt,
+                            score: d.score,
+                        };
+                    }
+                }
+            }
+            d
+        } else {
+            ProjectedDecision {
+                action: "hold",
+                new_status: if prior_status == "promoted" {
+                    "promoted"
+                } else if prior_status == "demoted" {
+                    "demoted"
+                } else {
+                    "candidate"
+                },
+                reason: "no receipt scorecard evidence; skills promote only through the receipt scorecard dual gate"
+                    .to_string(),
+                helped,
+                hurt,
+                score: wilson_lower_bound_weighted(helped as f64, hurt as f64, config.z),
+            }
+        };
+
         if dec.action == "rollback" {
             regression_rollbacks += 1;
         } else if dec.action == "hold" && dec.reason.starts_with("regression hold") {
@@ -821,7 +949,12 @@ pub(super) fn run_reconcile(args: &OutcomeReconcileArgs) -> CommandOutcome {
                     .join("memory")
                     .join("outcome")
                     .join("decisions");
-                let _ = fs::create_dir_all(&decisions_dir);
+                if let Err(e) = fs::create_dir_all(&decisions_dir) {
+                    return CommandOutcome::err(
+                        1,
+                        format!("error: could not create decisions dir: {e}"),
+                    );
+                }
                 let stamp = now_iso.replace([':', '.'], "-");
                 let safe_id: String = artifact_id
                     .chars()
@@ -834,17 +967,40 @@ pub(super) fn run_reconcile(args: &OutcomeReconcileArgs) -> CommandOutcome {
                     })
                     .collect();
                 let receipt_path = decisions_dir.join(format!("{stamp}-{safe_id}.json"));
+                let execution = if artifact_kind == "card" {
+                    "skipped: card execution is v1.1"
+                } else {
+                    "routing-only"
+                };
                 let receipt = json!({
+                    "schema_version": 1,
                     "artifact_id": artifact_id,
                     "action": dec.action,
                     "prior_status": prior_status,
                     "new_status": dec.new_status,
+                    "decided_status": dec.new_status,
                     "reason": dec.reason,
+                    "execution": execution,
                     "created_at": now_iso,
                     "ts": now_iso,
                 });
-                if let Ok(text) = serde_json::to_string_pretty(&receipt) {
-                    let _ = fs::write(&receipt_path, format!("{text}\n"));
+                let text = match serde_json::to_string_pretty(&receipt) {
+                    Ok(t) => t,
+                    Err(e) => {
+                        return CommandOutcome::err(
+                            1,
+                            format!("error: could not serialize decision receipt: {e}"),
+                        );
+                    }
+                };
+                if let Err(e) = fs::write(&receipt_path, format!("{text}\n")) {
+                    return CommandOutcome::err(
+                        1,
+                        format!(
+                            "error: could not write decision receipt {}: {e}",
+                            receipt_path.display()
+                        ),
+                    );
                 }
                 status_map.insert(
                     artifact_id.clone(),
@@ -872,10 +1028,23 @@ pub(super) fn run_reconcile(args: &OutcomeReconcileArgs) -> CommandOutcome {
     if args.apply && !applied.is_empty() {
         let status_path = workspace.outcome_status_path();
         if let Some(parent) = status_path.parent() {
-            let _ = fs::create_dir_all(parent);
+            if let Err(e) = fs::create_dir_all(parent) {
+                return CommandOutcome::err(1, format!("error: could not create status dir: {e}"));
+            }
         }
-        let val = object([("artifacts", Value::Object(status_map))]);
-        let _ = fs::write(&status_path, format!("{}\n", val.to_pretty()));
+        let val = object([
+            ("version", Value::Int("1".to_string())),
+            ("artifacts", Value::Object(status_map)),
+        ]);
+        if let Err(e) = fs::write(&status_path, format!("{}\n", val.to_pretty())) {
+            return CommandOutcome::err(
+                1,
+                format!(
+                    "error: could not write status file {}: {e}",
+                    status_path.display()
+                ),
+            );
+        }
     }
 
     if args.report {
@@ -886,7 +1055,12 @@ pub(super) fn run_reconcile(args: &OutcomeReconcileArgs) -> CommandOutcome {
             .join("outcome")
             .join("ratchet-report.json");
         if let Some(parent) = report_path.parent() {
-            let _ = fs::create_dir_all(parent);
+            if let Err(e) = fs::create_dir_all(parent) {
+                return CommandOutcome::err(
+                    1,
+                    format!("error: could not create ratchet report dir: {e}"),
+                );
+            }
         }
         let report_doc = json!({
             "generated_at": now_iso,
@@ -898,7 +1072,15 @@ pub(super) fn run_reconcile(args: &OutcomeReconcileArgs) -> CommandOutcome {
             },
             "decisions": decisions,
         });
-        let _ = fs::write(&report_path, format!("{}\n", json_pretty(&report_doc)));
+        if let Err(e) = fs::write(&report_path, format!("{}\n", json_pretty(&report_doc))) {
+            return CommandOutcome::err(
+                1,
+                format!(
+                    "error: could not write ratchet report {}: {e}",
+                    report_path.display()
+                ),
+            );
+        }
     }
 
     if args.json {
@@ -930,6 +1112,128 @@ pub(super) fn run_reconcile(args: &OutcomeReconcileArgs) -> CommandOutcome {
     CommandOutcome::ok(lines.join("\n"))
 }
 
+struct RepairLockGuard(PathBuf);
+
+impl Drop for RepairLockGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+fn acquire_repair_lock(records_path: &Path) -> Result<RepairLockGuard, String> {
+    let lock_path = PathBuf::from(format!("{}.lock", records_path.display()));
+    if let Some(parent) = lock_path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("could not create lock dir: {e}"))?;
+    }
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&lock_path)
+        .map_err(|e| format!("could not acquire ledger lock {}: {e}", lock_path.display()))?;
+    let _ = writeln!(file, "{}", std::process::id());
+    let _ = file.sync_all();
+    Ok(RepairLockGuard(lock_path))
+}
+
+fn publish_exclusive_bytes(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    if path.exists() {
+        let existing =
+            fs::read(path).map_err(|e| format!("could not read {}: {e}", path.display()))?;
+        if existing != bytes {
+            return Err(format!(
+                "repair artifact already exists with different bytes: {}",
+                path.display()
+            ));
+        }
+        return Ok(());
+    }
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .map_err(|e| format!("could not create {}: {e}", path.display()))?;
+    file.write_all(bytes)
+        .map_err(|e| format!("could not write {}: {e}", path.display()))?;
+    file.sync_all()
+        .map_err(|e| format!("could not sync {}: {e}", path.display()))?;
+    Ok(())
+}
+
+fn fsync_dir(dir: &Path) -> Result<(), String> {
+    let d = fs::File::open(dir)
+        .map_err(|e| format!("could not open directory {} for fsync: {e}", dir.display()))?;
+    // Ignore EINVAL on filesystems that don't support directory fsync
+    if let Err(e) = d.sync_all() {
+        if e.kind() != std::io::ErrorKind::InvalidInput
+            && e.kind() != std::io::ErrorKind::PermissionDenied
+        {
+            return Err(format!("could not fsync directory {}: {e}", dir.display()));
+        }
+    }
+    Ok(())
+}
+
+fn validate_repaired_body(body: &str) -> Result<(), String> {
+    let mut expected_prev: Option<String> = None;
+    for (idx, line) in body.lines().enumerate() {
+        let line_no = idx + 1;
+        let parsed: SerdeValue = serde_json::from_str(line)
+            .map_err(|e| format!("repaired line {line_no} is not valid JSON: {e}"))?;
+        let Some(obj) = parsed.as_object() else {
+            return Err(format!("repaired line {line_no} is not a JSON object"));
+        };
+        let prev = obj
+            .get("prev_digest")
+            .and_then(SerdeValue::as_str)
+            .map(String::from);
+        if prev != expected_prev {
+            return Err(format!(
+                "repaired line {line_no} prev_digest mismatch: expected {expected_prev:?}, got {prev:?}"
+            ));
+        }
+        let Some(digest) = obj.get("digest").and_then(SerdeValue::as_str) else {
+            return Err(format!("repaired line {line_no} missing digest"));
+        };
+        let expected_digest = canonical_json_digest(obj, &["digest"]);
+        if digest != expected_digest {
+            return Err(format!("repaired line {line_no} digest mismatch"));
+        }
+        expected_prev = Some(digest.to_string());
+    }
+    Ok(())
+}
+
+fn atomic_replace_file(target: &Path, body: &[u8]) -> Result<(), String> {
+    let parent = target
+        .parent()
+        .ok_or_else(|| "target path has no parent directory".to_string())?;
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp_path = parent.join(format!(
+        ".records.repair.{}.{}.tmp",
+        std::process::id(),
+        nanos
+    ));
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp_path)
+        .map_err(|e| format!("could not create temp ledger file: {e}"))?;
+    if let Err(e) = file.write_all(body).and_then(|()| file.sync_all()) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("could not write temp ledger file: {e}"));
+    }
+    drop(file);
+    if let Err(e) = fs::rename(&tmp_path, target) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("could not atomically replace ledger: {e}"));
+    }
+    fsync_dir(parent)?;
+    Ok(())
+}
+
 pub(super) fn run_repair(args: &OutcomeRepairArgs) -> CommandOutcome {
     let workspace = match open_workspace(&args.target) {
         Ok(ws) => ws,
@@ -954,6 +1258,11 @@ pub(super) fn run_repair(args: &OutcomeRepairArgs) -> CommandOutcome {
             path.display()
         ));
     }
+
+    let _lock = match acquire_repair_lock(&path) {
+        Ok(guard) => guard,
+        Err(e) => return CommandOutcome::err(1, format!("error: {e}")),
+    };
 
     if validate_ledger(&workspace).is_ok() {
         if args.json {
@@ -993,8 +1302,8 @@ pub(super) fn run_repair(args: &OutcomeRepairArgs) -> CommandOutcome {
     let invalid_path = quarantine_dir.join(format!("{op_id}-invalid.jsonl"));
     let record_path = quarantine_dir.join(format!("{op_id}-audit.json"));
 
-    if let Err(e) = fs::write(&quarantine_path, &raw) {
-        return CommandOutcome::err(1, format!("error: could not write quarantine copy: {e}"));
+    if let Err(e) = publish_exclusive_bytes(&quarantine_path, &raw) {
+        return CommandOutcome::err(1, format!("error: {e}"));
     }
 
     // Split valid prefix vs invalid segment vs re-chainable tail
@@ -1056,7 +1365,13 @@ pub(super) fn run_repair(args: &OutcomeRepairArgs) -> CommandOutcome {
         }
     }
 
-    let _ = fs::write(&invalid_path, format!("{}\n", invalid_lines.join("\n")));
+    let invalid_body = format!("{}\n", invalid_lines.join("\n"));
+    if let Err(e) = publish_exclusive_bytes(&invalid_path, invalid_body.as_bytes()) {
+        return CommandOutcome::err(1, format!("error: {e}"));
+    }
+    if let Err(e) = fsync_dir(&quarantine_dir) {
+        return CommandOutcome::err(1, format!("error: {e}"));
+    }
 
     // Append ledger-repair neutral record
     let mut repair_row = Map::new();
@@ -1091,8 +1406,16 @@ pub(super) fn run_repair(args: &OutcomeRepairArgs) -> CommandOutcome {
     } else {
         format!("{}\n", kept_lines.join("\n"))
     };
-    if let Err(e) = fs::write(&path, new_body) {
-        return CommandOutcome::err(1, format!("error: could not write repaired ledger: {e}"));
+
+    // Validate repaired bytes BEFORE atomically replacing the live ledger
+    if let Err(e) = validate_repaired_body(&new_body) {
+        return CommandOutcome::err(
+            1,
+            format!("error: repaired ledger failed pre-write verification: {e}"),
+        );
+    }
+    if let Err(e) = atomic_replace_file(&path, new_body.as_bytes()) {
+        return CommandOutcome::err(1, format!("error: {e}"));
     }
     if let Err(err) = validate_ledger(&workspace) {
         return CommandOutcome::err(
@@ -1116,7 +1439,13 @@ pub(super) fn run_repair(args: &OutcomeRepairArgs) -> CommandOutcome {
         "re_chained_record_count": rechained_count,
         "repair_digest": repair_digest,
     });
-    let _ = fs::write(&record_path, format!("{}\n", json_pretty(&audit)));
+    let audit_bytes = format!("{}\n", json_pretty(&audit));
+    if let Err(e) = publish_exclusive_bytes(&record_path, audit_bytes.as_bytes()) {
+        return CommandOutcome::err(1, format!("error: could not write repair audit: {e}"));
+    }
+    if let Err(e) = fsync_dir(&quarantine_dir) {
+        return CommandOutcome::err(1, format!("error: {e}"));
+    }
 
     if args.json {
         return CommandOutcome::ok(json_pretty(&audit));
@@ -1524,70 +1853,9 @@ pub(super) fn run_ledger(args: &OutcomeLedgerArgs) -> CommandOutcome {
     ))
 }
 
-pub(super) fn run_instruction_staleness(args: &OutcomeInstructionStalenessArgs) -> CommandOutcome {
-    let workspace = match open_workspace(&args.target) {
-        Ok(ws) => ws,
-        Err(out) => return out,
-    };
-    let candidates = ["AGENTS.md", "CLAUDE.md", "COPILOT.md", ".cursorrules"];
-    let mut findings = Vec::new();
-    let mut scanned = 0usize;
-
-    for rel in candidates {
-        let p = workspace.root().join(rel);
-        if !p.is_file() {
-            continue;
-        }
-        scanned += 1;
-        if let Ok(content) = fs::read_to_string(&p) {
-            let line_count = content.lines().count();
-            if line_count > 300 {
-                findings.push(json!({
-                    "path": rel,
-                    "kind": "oversized",
-                    "detail": format!("{rel}: {line_count} lines exceeds 300-line budget"),
-                }));
-            }
-        }
-    }
-
-    if args.report {
-        let report_path = workspace
-            .root()
-            .join(".brigade")
-            .join("memory-care")
-            .join("outcome")
-            .join("instruction-staleness.json");
-        if let Some(parent) = report_path.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
-        let doc = json!({
-            "scanned": scanned,
-            "finding_count": findings.len(),
-            "findings": findings,
-        });
-        let _ = fs::write(&report_path, format!("{}\n", json_pretty(&doc)));
-    }
-
-    let payload = json!({
-        "target": workspace.root().display().to_string(),
-        "scanned": scanned,
-        "finding_count": findings.len(),
-        "findings": findings,
-    });
-    if args.json {
-        return CommandOutcome::ok(json_pretty(&payload));
-    }
-
-    let mut lines = vec![
-        format!(
-            "outcome instruction-staleness: {}",
-            workspace.root().display()
-        ),
-        format!("scanned={scanned} findings={}", findings.len()),
-    ];
-    for f in &findings {
-        lines.push(format!("- {}", f["detail"].as_str().unwrap_or("")));
-    }
-    CommandOutcome::ok(lines.join("\n"))
+pub(super) fn run_instruction_staleness(_args: &OutcomeInstructionStalenessArgs) -> CommandOutcome {
+    CommandOutcome::err(
+        EXIT_NOT_PORTED,
+        "error: `brigade outcome instruction-staleness` is not yet ported to native Rust (requires byte-budget, memory-care.toml, retired-model/tool detection, and inbox filing parity)",
+    )
 }

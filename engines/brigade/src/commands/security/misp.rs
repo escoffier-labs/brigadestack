@@ -448,21 +448,47 @@ fn https_post_via_curl(
             .map_err(|e| format!("failed to write curl config: {e}"))?;
     }
 
-    let output = child
-        .wait_with_output()
+    let max_stdout_cap = (MAX_MISP_RESPONSE_BYTES + 17) as u64;
+    let stderr_handle = child.stderr.take().map(|err_pipe| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = err_pipe.take(16 * 1024).read_to_end(&mut buf);
+            buf
+        })
+    });
+
+    let mut stdout_buf = Vec::new();
+    if let Some(out_pipe) = child.stdout.take() {
+        out_pipe
+            .take(max_stdout_cap)
+            .read_to_end(&mut stdout_buf)
+            .map_err(|e| format!("failed to read curl response: {e}"))?;
+    }
+    if stdout_buf.len() > MAX_MISP_RESPONSE_BYTES + 16 {
+        let _ = child.kill();
+        let _ = child.wait();
+        if let Some(h) = stderr_handle {
+            let _ = h.join();
+        }
+        return Err("response body exceeded maximum allowed size".to_string());
+    }
+
+    let status = child
+        .wait()
         .map_err(|e| format!("curl execution failed: {e}"))?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    let stderr_bytes = stderr_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+
+    if !status.success() {
+        let stderr = String::from_utf8_lossy(&stderr_bytes).trim().to_string();
         return Err(if stderr.is_empty() {
-            format!("curl exited with status {}", output.status)
+            format!("curl exited with status {status}")
         } else {
             stderr
         });
     }
-    if output.stdout.len() > MAX_MISP_RESPONSE_BYTES + 16 {
-        return Err("response body exceeded maximum allowed size".to_string());
-    }
-    let text = String::from_utf8_lossy(&output.stdout);
+    let text = String::from_utf8_lossy(&stdout_buf);
     let (resp_body, code_str) = text
         .rsplit_once('\n')
         .ok_or_else(|| "malformed HTTPS response".to_string())?;
