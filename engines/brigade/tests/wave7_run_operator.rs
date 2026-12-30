@@ -1170,6 +1170,14 @@ fn run_cloud_sync_doctor_canary_launch_and_grokbot_contracts() {
     );
     assert_eq!(sync_rec_doc["released"][0]["lease_id"], json!("lease-done"));
     assert_eq!(sync_hub_seen.lock().unwrap().len(), 3);
+    assert!(
+        !stdout_str(&sync_reconciled).contains("lease_holder"),
+        "sync JSON must never expose lease_holder capabilities"
+    );
+    assert!(
+        !stdout_str(&sync_reconciled).contains("holder-done-999"),
+        "sync JSON must never expose holder token values"
+    );
 
     // Grokbot retired subcommands return exit 2 with removal notice; pack list/show succeed.
     let retired = run_brigade(home.path(), &["run", "cloud", "grokbot", "status"], &[]);

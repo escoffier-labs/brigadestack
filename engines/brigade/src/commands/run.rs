@@ -592,6 +592,7 @@ pub(super) fn build_status_payload(target: &Path) -> Result<JsonValue, String> {
         }
         let mut row = entry.clone();
         if let Some(obj) = row.as_object_mut() {
+            obj.remove("lease_holder");
             obj.insert("classification".into(), json!(cls));
         }
         rows.push(row);
@@ -715,6 +716,7 @@ fn cmd_cloud_status(args: &CloudStatusArgs) -> CommandOutcome {
         }
         let mut row = entry.clone();
         if let Some(obj) = row.as_object_mut() {
+            obj.remove("lease_holder");
             obj.insert("classification".into(), json!(cls));
         }
         rows.push(row);
@@ -1186,12 +1188,24 @@ fn cmd_cloud_sweep(args: &CloudSimpleArgs) -> CommandOutcome {
     let recoverable: Vec<JsonValue> = entries
         .iter()
         .filter(|t| matches!(classify_task(t), "ready-to-land" | "stale"))
-        .cloned()
+        .map(|t| {
+            let mut row = t.clone();
+            if let Some(obj) = row.as_object_mut() {
+                obj.remove("lease_holder");
+            }
+            row
+        })
         .collect();
     let deletable: Vec<JsonValue> = entries
         .iter()
         .filter(|t| classify_task(t) == "orphaned")
-        .cloned()
+        .map(|t| {
+            let mut row = t.clone();
+            if let Some(obj) = row.as_object_mut() {
+                obj.remove("lease_holder");
+            }
+            row
+        })
         .collect();
     let now = utc_now_iso_z();
     let stamp = now
