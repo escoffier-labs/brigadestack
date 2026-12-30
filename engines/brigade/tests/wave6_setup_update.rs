@@ -1006,9 +1006,16 @@ fn redirect_allowlist_blocks_host_confusion_ports_and_manifest_github_web() {
         orig
     ));
 
-    // Manifest redirects reject arbitrary github.com paths, while release assets allow them
+    // Manifest redirects reject arbitrary github.com paths, allow exact
+    // repository rename redirects, and release assets allow github.com.
     let other_gh = "https://github.com/attacker/repo/releases/download/v1/x";
+    let renamed_manifest = "https://github.com/escoffier-labs/brigadestack/releases/download/v0.38.2/component-manifest-v1.json";
     assert!(!is_release_asset_redirect_with(other_gh, orig, false));
+    assert!(is_release_asset_redirect_with(
+        renamed_manifest,
+        orig,
+        false
+    ));
     assert!(is_release_asset_redirect_with(other_gh, orig, true));
     assert!(is_release_asset_redirect_with(orig, orig, false));
 }

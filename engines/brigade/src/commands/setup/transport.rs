@@ -114,6 +114,29 @@ pub fn is_release_asset_redirect_with(
     {
         return false;
     }
+    // Allow exact release-asset redirects across the known repository rename
+    // (escoffier-labs/brigade <-> escoffier-labs/brigadestack) with identical
+    // tag and filename, without opening arbitrary github.com paths.
+    if let (Some(orig_suffix), Some(final_suffix)) = (
+        original
+            .strip_prefix("https://github.com/escoffier-labs/brigade/releases/download/")
+            .or_else(|| {
+                original.strip_prefix(
+                    "https://github.com/escoffier-labs/brigadestack/releases/download/",
+                )
+            }),
+        final_url
+            .strip_prefix("https://github.com/escoffier-labs/brigade/releases/download/")
+            .or_else(|| {
+                final_url.strip_prefix(
+                    "https://github.com/escoffier-labs/brigadestack/releases/download/",
+                )
+            }),
+    ) {
+        if orig_suffix == final_suffix && !orig_suffix.contains(['?', '#', '\\']) {
+            return true;
+        }
+    }
     let Some(rest) = final_url.strip_prefix("https://") else {
         return false;
     };
