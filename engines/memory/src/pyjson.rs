@@ -14,15 +14,26 @@ pub enum Style {
     Indent2,
 }
 
-/// `json.dumps(value, sort_keys=True, ...)` in the given style.
+/// `json.dumps(value, sort_keys=True, ...)` in the given style (`ensure_ascii=True`).
 pub fn dumps(value: &Value, style: Style) -> String {
     let mut out = String::new();
-    write(value, style, 0, &mut out);
+    write(value, style, true, 0, &mut out);
+    out
+}
+
+/// `json.dumps(value, sort_keys=True, ensure_ascii=False, ...)` in the given style.
+pub fn dumps_utf8(value: &Value, style: Style) -> String {
+    let mut out = String::new();
+    write(value, style, false, 0, &mut out);
     out
 }
 
 /// A string as `json.dumps` writes it with `ensure_ascii=True`.
 pub fn quote(s: &str) -> String {
+    quote_with_ascii(s, true)
+}
+
+fn quote_with_ascii(s: &str, ensure_ascii: bool) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
     for c in s.chars() {
@@ -34,7 +45,9 @@ pub fn quote(s: &str) -> String {
             '\t' => out.push_str("\\t"),
             '\u{8}' => out.push_str("\\b"),
             '\u{c}' => out.push_str("\\f"),
+            c if c < '\u{20}' => out.push_str(&format!("\\u{:04x}", c as u32)),
             ' '..='~' => out.push(c),
+            c if !ensure_ascii => out.push(c),
             _ => {
                 let mut buf = [0; 2];
                 for unit in c.encode_utf16(&mut buf) {
@@ -63,7 +76,7 @@ fn newline(style: Style, depth: usize, out: &mut String) {
     }
 }
 
-fn write(value: &Value, style: Style, depth: usize, out: &mut String) {
+fn write(value: &Value, style: Style, ensure_ascii: bool, depth: usize, out: &mut String) {
     let (item_sep, key_sep) = match style {
         Style::Default => (", ", ": "),
         Style::Compact => (",", ":"),
@@ -73,7 +86,7 @@ fn write(value: &Value, style: Style, depth: usize, out: &mut String) {
         Value::Null => out.push_str("null"),
         Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
         Value::Number(n) => out.push_str(&number(n)),
-        Value::String(s) => out.push_str(&quote(s)),
+        Value::String(s) => out.push_str(&quote_with_ascii(s, ensure_ascii)),
         Value::Array(items) => {
             if items.is_empty() {
                 out.push_str("[]");
@@ -85,7 +98,7 @@ fn write(value: &Value, style: Style, depth: usize, out: &mut String) {
                     out.push_str(item_sep);
                 }
                 newline(style, depth + 1, out);
-                write(item, style, depth + 1, out);
+                write(item, style, ensure_ascii, depth + 1, out);
             }
             newline(style, depth, out);
             out.push(']');
@@ -104,9 +117,9 @@ fn write(value: &Value, style: Style, depth: usize, out: &mut String) {
                     out.push_str(item_sep);
                 }
                 newline(style, depth + 1, out);
-                out.push_str(&quote(key));
+                out.push_str(&quote_with_ascii(key, ensure_ascii));
                 out.push_str(key_sep);
-                write(&map[key], style, depth + 1, out);
+                write(&map[key], style, ensure_ascii, depth + 1, out);
             }
             newline(style, depth, out);
             out.push('}');

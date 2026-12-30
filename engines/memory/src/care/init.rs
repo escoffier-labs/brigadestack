@@ -251,12 +251,17 @@ pub fn init(target: &Path, force: bool, update_gitignore: bool, with_runbooks: b
             ),
         };
     }
+    let mut runbook_stdout = String::new();
     if with_runbooks {
-        return InitResult {
-            exit_code: 3,
-            stdout: String::new(),
-            stderr: "error: `brigade memory care init --with-runbooks` requires the Python runbook publisher (not yet ported to Rust)\n".to_string(),
-        };
+        let published = crate::care::runbooks::ensure_memory_care_runbooks(&target, force);
+        if published.exit_code != 0 {
+            return InitResult {
+                exit_code: published.exit_code,
+                stdout: published.stdout,
+                stderr: published.stderr,
+            };
+        }
+        runbook_stdout = published.stdout;
     }
     if update_gitignore && crate::fsio::is_symlink(&target.join(".gitignore")) {
         return InitResult {
@@ -295,10 +300,11 @@ pub fn init(target: &Path, force: bool, update_gitignore: bool, with_runbooks: b
             };
         }
     }
-    let mut stdout = format!(
+    let mut stdout = runbook_stdout;
+    stdout.push_str(&format!(
         "memory_care_config: {}\noutput_path: {DEFAULT_OUTPUT_PATH}\n",
         path.display()
-    );
+    ));
     if with_runbooks {
         stdout.push_str(&format!(
             "memory_care_runbooks: {}\n",

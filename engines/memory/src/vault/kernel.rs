@@ -646,6 +646,141 @@ fn persist_receipt(
     Ok(())
 }
 
+pub fn unfinished_operations(target: &Path) -> Vec<(String, Value)> {
+    let root = operations_root(target);
+    if !root.is_dir() {
+        return Vec::new();
+    }
+    let Ok(entries) = fs::read_dir(&root) else {
+        return Vec::new();
+    };
+    let mut children: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+    children.sort();
+    let mut out = Vec::new();
+    for child in children {
+        let op_id = child
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_string();
+        if op_id.is_empty() {
+            continue;
+        }
+        let Some(journal) = read_journal(&child) else {
+            continue;
+        };
+        let status = journal.get("status").and_then(Value::as_str).unwrap_or("");
+        if UNFINISHED_STATUSES.contains(&status) {
+            out.push((op_id, journal));
+        }
+    }
+    out
+}
+
+pub fn operation_status(target: &Path, operation_id: &str) -> Option<String> {
+    let op_dir = operation_dir(target, operation_id).ok()?;
+    let journal = read_journal(&op_dir)?;
+    journal
+        .get("status")
+        .and_then(Value::as_str)
+        .map(ToString::to_string)
+}
+
+pub fn unfinished_overlap(target: &Path, rel_paths: &[String]) -> Option<String> {
+    let target_resolved = fsio::resolve(&fsio::expand_user(target));
+    let incoming: HashSet<PathBuf> = rel_paths
+        .iter()
+        .map(|p| physical_path(&target_resolved.join(p)))
+        .collect();
+    let rel_set: HashSet<&str> = rel_paths.iter().map(String::as_str).collect();
+    for (op_id, op_journal) in unfinished_operations(target) {
+        let overlaps = op_journal
+            .get("mutations")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.is_empty()
+                    || arr.iter().any(|m| {
+                        let dest_match = match m.get("destination").and_then(Value::as_str) {
+                            Some(dest) => incoming.contains(&physical_path(Path::new(dest))),
+                            None => true,
+                        };
+                        let display_match = m
+                            .get("display_path")
+                            .and_then(Value::as_str)
+                            .is_some_and(|p| rel_set.contains(p));
+                        dest_match || display_match
+                    })
+            })
+            .unwrap_or(true);
+        if overlaps {
+            return Some(op_id);
+        }
+    }
+    None
+}
+
+pub fn supersede(target: &Path, operation_id: &str) -> Result<(), ProjectionError> {
+    let op_dir = operation_dir(target, operation_id)?;
+    let Some(mut journal) = read_journal(&op_dir) else {
+        return Err(ProjectionError::new(format!(
+            "operation {operation_id} has no readable journal.json"
+        )));
+    };
+    let status = journal.get("status").and_then(Value::as_str).unwrap_or("");
+    if !UNFINISHED_STATUSES.contains(&status) {
+        return Err(ProjectionError::new(format!(
+            "operation {operation_id} is not unfinished (status={status})"
+        )));
+    }
+    let projector = journal
+        .get("projector")
+        .and_then(Value::as_str)
+        .unwrap_or("memory-care")
+        .to_string();
+    let source_digest = journal
+        .get("source_fingerprint")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let mut counts: BTreeMap<String, usize> = BTreeMap::from([
+        ("create".to_string(), 0),
+        ("replace".to_string(), 0),
+        ("remove".to_string(), 0),
+    ]);
+    let mut destinations = Vec::new();
+    if let Some(muts) = journal.get("mutations").and_then(Value::as_array) {
+        for m in muts {
+            let mut_kind = m
+                .get("mutation")
+                .and_then(Value::as_str)
+                .unwrap_or("replace");
+            *counts.entry(mut_kind.to_string()).or_insert(0) += 1;
+            destinations.push(json!({
+                "display_path": m.get("display_path").and_then(Value::as_str).unwrap_or(""),
+                "mutation": mut_kind,
+                "before_digest": m.get("expected_before").and_then(Value::as_str).unwrap_or(""),
+                "after_digest": m.get("desired_after").and_then(Value::as_str).unwrap_or(""),
+            }));
+        }
+    }
+    let receipt = Receipt {
+        schema_version: SCHEMA_VERSION,
+        operation_id: operation_id.to_string(),
+        projector,
+        source_digest,
+        destinations,
+        validator_results: Vec::new(),
+        mutation_counts: counts,
+        terminal_state: "superseded".to_string(),
+        recovery_command: None,
+    };
+    if let Some(obj) = journal.as_object_mut() {
+        obj.insert("status".into(), json!("superseded"));
+    }
+    persist_receipt(&op_dir, &receipt, &journal, true)?;
+    Ok(())
+}
+
 fn assert_no_overlap(
     target: &Path,
     incoming: &HashSet<PathBuf>,

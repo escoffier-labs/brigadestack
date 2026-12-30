@@ -25,6 +25,7 @@ pub mod hub_search;
 pub mod identity;
 pub mod kani_proofs;
 pub mod operations;
+pub mod proposals;
 pub mod pyjson;
 mod pytables;
 pub mod pytext;

@@ -25,10 +25,12 @@ use brigade_fleet_client::transport::{
     HubRequest, Transport as FleetTransport, require_encrypted_or_loopback,
 };
 use brigade_memory::Error as MemoryError;
+use brigade_memory::card_reads;
 use brigade_memory::care::{
-    anchor as care_anchor, backfill as care_backfill, closeout as care_closeout,
-    compact as care_compact, init as care_init, plan_fixes as care_plan_fixes, scan as care_scan,
-    status as care_status, tend as care_tend,
+    anchor as care_anchor, archive as care_archive, backfill as care_backfill,
+    closeout as care_closeout, compact as care_compact, import_issues as care_import_issues,
+    init as care_init, plan_fixes as care_plan_fixes, rollback_preview as care_rollback_preview,
+    scan as care_scan, status as care_status, tend as care_tend,
 };
 use brigade_memory::doctor::{DoctorOptions, collect_status, lint as doctor_lint, resolve_paths};
 use brigade_memory::fsio as memory_fsio;
@@ -40,6 +42,7 @@ use brigade_memory::operations::{
     INVENTORY_DEFAULT_LIMIT, InventoryOptions, format_inventory_text, format_topology_text,
     inventory_payload, topology_payload,
 };
+use brigade_memory::proposals as memory_proposals;
 use brigade_memory::recall::recall;
 use brigade_memory::review::{format_review_text, review_payload};
 use brigade_memory::search::{DEFAULT_LIMIT, search_with_options};
@@ -75,6 +78,8 @@ pub enum MemoryCommand {
     Inventory(MemoryInventoryArgs),
     /// List unreviewed cards ranked by observed interactive opens (read-only, offline).
     Review(MemoryReviewArgs),
+    /// Preview, review and apply bounded memory edits.
+    Proposal(MemoryProposalArgs),
     /// Manage local memory-care scanning, plans, backfill, closeout, and tend.
     Care(MemoryCareArgs),
     /// Flatten or tighten oversized MEMORY.md entries into topic cards (dry-run by default).
@@ -129,9 +134,159 @@ pub enum MemoryCareCommand {
     Closeout(MemoryCareCloseoutArgs),
     /// Run memory-care tend stages (dry-run or apply).
     Tend(MemoryCareTendArgs),
+    /// Undo a journaled memory-care decision.
+    Undo(MemoryCareDecisionArgs),
+    /// Archive cards listed in a JSONL manifest.
+    Archive(MemoryCareArchiveArgs),
+    /// Recover prepared memory-care decisions.
+    Recover(MemoryCareDecisionArgs),
+    /// Inspect local writes attributable to a causal receipt.
+    #[command(name = "rollback-preview")]
+    RollbackPreview(MemoryCareRollbackPreviewArgs),
+    /// Import memory-care refresh queue cards into the local work inbox.
+    #[command(name = "import-issues")]
+    ImportIssues(MemoryCareImportIssuesArgs),
+    /// Clear .brigade-read-recorder-disabled after fixing permissions or disk pressure.
+    #[command(name = "clear-read-recorder")]
+    ClearReadRecorder(MemoryCareClearReadRecorderArgs),
     /// Unported `memory care` subcommands (explicit exit 3).
     #[command(external_subcommand)]
     Unported(Vec<OsString>),
+}
+
+#[derive(Debug, Args)]
+pub struct MemoryProposalArgs {
+    #[command(subcommand)]
+    pub command: MemoryProposalCommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum MemoryProposalCommand {
+    /// Create an exact reviewed memory proposal.
+    Create(MemoryProposalCreateArgs),
+    /// Show an exact reviewed memory proposal.
+    Show(MemoryProposalShowArgs),
+    /// Review an exact reviewed memory proposal.
+    Review(MemoryProposalDecisionArgs),
+    /// Reject an exact reviewed memory proposal.
+    Reject(MemoryProposalDecisionArgs),
+    /// Apply an exact reviewed memory proposal.
+    Apply(MemoryProposalApplyArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct MemoryProposalCreateArgs {
+    #[arg(short = 't', long, default_value = ".")]
+    pub target: PathBuf,
+    #[arg(long)]
+    pub json: bool,
+    /// Relative handoff path for replace-preference.
+    #[arg(long)]
+    pub handoff: Option<String>,
+    /// Saved contradictory finding for a v1 pair proposal.
+    #[arg(long)]
+    pub issue: Option<String>,
+    /// Surviving card for a v1 pair proposal.
+    #[arg(long)]
+    pub survivor: Option<String>,
+    /// Proposal relation (`merge`, `supersede`, `consolidate`, `replace-preference`).
+    #[arg(long, value_parser = ["merge", "supersede", "consolidate", "replace-preference"])]
+    pub relation: String,
+    /// Canonical v2 source card. Repeat up to eight times.
+    #[arg(long = "source")]
+    pub sources: Vec<String>,
+    /// JSON list of typed v2 delta operations.
+    #[arg(long = "ops-file")]
+    pub ops_file: Option<PathBuf>,
+    /// Propose stable anchors on claim paragraphs and bullets.
+    #[arg(long = "anchor-blocks")]
+    pub anchor_blocks: bool,
+    /// Operator reason for the proposal.
+    #[arg(long)]
+    pub reason: String,
+}
+
+#[derive(Debug, Args)]
+pub struct MemoryProposalShowArgs {
+    pub proposal_id: String,
+    #[arg(short = 't', long, default_value = ".")]
+    pub target: PathBuf,
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct MemoryProposalDecisionArgs {
+    pub proposal_id: String,
+    #[arg(short = 't', long, default_value = ".")]
+    pub target: PathBuf,
+    #[arg(long)]
+    pub json: bool,
+    #[arg(long)]
+    pub digest: String,
+    #[arg(long)]
+    pub reason: String,
+}
+
+#[derive(Debug, Args)]
+pub struct MemoryProposalApplyArgs {
+    pub proposal_id: String,
+    #[arg(short = 't', long, default_value = ".")]
+    pub target: PathBuf,
+    #[arg(long)]
+    pub json: bool,
+    #[arg(long)]
+    pub digest: String,
+}
+
+#[derive(Debug, Args)]
+pub struct MemoryCareDecisionArgs {
+    pub decision_id: String,
+    #[arg(short = 't', long, default_value = ".")]
+    pub target: PathBuf,
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct MemoryCareArchiveArgs {
+    #[arg(short = 't', long, default_value = ".")]
+    pub target: PathBuf,
+    #[arg(long)]
+    pub json: bool,
+    #[arg(long = "from-file")]
+    pub from_file: PathBuf,
+    #[arg(long)]
+    pub limit: Option<i64>,
+}
+
+#[derive(Debug, Args)]
+pub struct MemoryCareRollbackPreviewArgs {
+    #[arg(value_name = "KIND:ID")]
+    pub subject: String,
+    #[arg(short = 't', long, default_value = ".")]
+    pub target: PathBuf,
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct MemoryCareImportIssuesArgs {
+    #[arg(short = 't', long, default_value = ".")]
+    pub target: PathBuf,
+    #[arg(long = "dry-run")]
+    pub dry_run: bool,
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct MemoryCareClearReadRecorderArgs {
+    #[arg(short = 't', long, default_value = ".")]
+    pub target: PathBuf,
+    /// Acknowledge that permissions or disk pressure are fixed before clearing the sentinel.
+    #[arg(long)]
+    pub confirm: bool,
 }
 
 #[derive(Debug, Args)]
@@ -523,6 +678,7 @@ pub fn dispatch(args: &MemoryArgs) -> CommandOutcome {
         MemoryCommand::Topology(a) => run_topology(a),
         MemoryCommand::Inventory(a) => run_inventory(a),
         MemoryCommand::Review(a) => run_review(a),
+        MemoryCommand::Proposal(a) => run_proposal(a),
         MemoryCommand::Care(a) => run_care(a),
         MemoryCommand::Compact(a) => run_compact(a),
         MemoryCommand::Anchor(a) => run_anchor(a),
@@ -1149,7 +1305,127 @@ fn run_care(args: &MemoryCareArgs) -> CommandOutcome {
             let res = care_tend::tend(&target, &a.stage, a.dry_run, a.json);
             outcome_from_parts(res.exit_code, res.stdout, res.stderr)
         }
+        MemoryCareCommand::Undo(a) => {
+            let target = expand_user(&a.target);
+            let res = care_archive::undo_command(&target, &a.decision_id, a.json);
+            outcome_from_parts(res.exit_code, res.stdout, res.stderr)
+        }
+        MemoryCareCommand::Archive(a) => {
+            let target = expand_user(&a.target);
+            let from_file = expand_user(&a.from_file);
+            let res = care_archive::archive_command(&target, &from_file, a.limit, a.json);
+            outcome_from_parts(res.exit_code, res.stdout, res.stderr)
+        }
+        MemoryCareCommand::Recover(a) => {
+            let target = expand_user(&a.target);
+            let res = care_archive::recover_command(&target, Some(&a.decision_id), a.json);
+            outcome_from_parts(res.exit_code, res.stdout, res.stderr)
+        }
+        MemoryCareCommand::RollbackPreview(a) => {
+            let target = expand_user(&a.target);
+            let res = care_rollback_preview::rollback_preview_command(&target, &a.subject, a.json);
+            outcome_from_parts(res.exit_code, res.stdout, res.stderr)
+        }
+        MemoryCareCommand::ImportIssues(a) => {
+            let target = expand_user(&a.target);
+            let res = care_import_issues::import_issues(&target, a.dry_run, a.json);
+            outcome_from_parts(res.exit_code, res.stdout, res.stderr)
+        }
+        MemoryCareCommand::ClearReadRecorder(a) => run_clear_read_recorder(a),
         MemoryCareCommand::Unported(rest) => not_ported_subcommand("memory care", rest),
+    }
+}
+
+fn run_clear_read_recorder(args: &MemoryCareClearReadRecorderArgs) -> CommandOutcome {
+    let target = memory_fsio::resolve(&expand_user(&args.target));
+    if !target.is_dir() {
+        return CommandOutcome::err(
+            2,
+            format!("error: --target is not a directory: {}", target.display()),
+        );
+    }
+    if !args.confirm {
+        return CommandOutcome::err(
+            2,
+            format!(
+                "error: pass --confirm to clear {}",
+                card_reads::DISABLED_REL
+            ),
+        );
+    }
+    let res = card_reads::clear_disabled(&target);
+    if !res.cleared {
+        let reason = res
+            .reason
+            .unwrap_or_else(|| "cannot clear disabled sentinel".to_string());
+        return CommandOutcome::err(1, format!("error: {reason}"));
+    }
+    if !res.recorded {
+        return CommandOutcome::err(2, "error: the cleared record could not be written");
+    }
+    let lines = [
+        format!(
+            "cleared: {}",
+            target.join(card_reads::DISABLED_REL).display()
+        ),
+        format!(
+            "receipt: {}",
+            target.join(card_reads::CLEARED_REL).display()
+        ),
+    ];
+    CommandOutcome::ok(lines.join("\n"))
+}
+
+fn run_proposal(args: &MemoryProposalArgs) -> CommandOutcome {
+    match &args.command {
+        MemoryProposalCommand::Create(a) => {
+            let opts = memory_proposals::CreateOptions {
+                target: expand_user(&a.target),
+                relation: a.relation.clone(),
+                reason: a.reason.clone(),
+                issue_id: a.issue.clone(),
+                survivor: a.survivor.clone(),
+                source_paths: a.sources.clone(),
+                ops_file: a.ops_file.as_deref().map(expand_user),
+                anchor_blocks: a.anchor_blocks,
+                handoff_path: a.handoff.clone(),
+                json_output: a.json,
+            };
+            let res = memory_proposals::create_command(&opts);
+            outcome_from_parts(res.exit_code, res.stdout, res.stderr)
+        }
+        MemoryProposalCommand::Show(a) => {
+            let target = expand_user(&a.target);
+            let res = memory_proposals::show_command(&target, &a.proposal_id, a.json);
+            outcome_from_parts(res.exit_code, res.stdout, res.stderr)
+        }
+        MemoryProposalCommand::Review(a) => {
+            let target = expand_user(&a.target);
+            let res = memory_proposals::review_command(
+                &target,
+                &a.proposal_id,
+                &a.digest,
+                &a.reason,
+                a.json,
+            );
+            outcome_from_parts(res.exit_code, res.stdout, res.stderr)
+        }
+        MemoryProposalCommand::Reject(a) => {
+            let target = expand_user(&a.target);
+            let res = memory_proposals::reject_command(
+                &target,
+                &a.proposal_id,
+                &a.digest,
+                &a.reason,
+                a.json,
+            );
+            outcome_from_parts(res.exit_code, res.stdout, res.stderr)
+        }
+        MemoryProposalCommand::Apply(a) => {
+            let target = expand_user(&a.target);
+            let res = memory_proposals::apply_command(&target, &a.proposal_id, &a.digest, a.json);
+            outcome_from_parts(res.exit_code, res.stdout, res.stderr)
+        }
     }
 }
 

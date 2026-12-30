@@ -2,13 +2,18 @@
 //! `plan-fixes`, `closeout`, `tend`), `brigade memory compact`, and `brigade memory anchor`.
 
 pub mod anchor;
+pub mod archive;
 pub mod backfill;
 pub mod closeout;
 pub mod compact;
 pub mod dates;
 pub mod frontmatter;
+pub mod import_issues;
 pub mod init;
+pub mod journal;
 pub mod plan_fixes;
+pub mod rollback_preview;
+pub mod runbooks;
 pub mod scan;
 pub mod status;
 pub mod tend;
