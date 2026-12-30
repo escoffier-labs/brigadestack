@@ -830,8 +830,13 @@ fn compose_v1(
     let other_parts: Vec<String> = other.split('/').map(ToString::to_string).collect();
     let surv_parts: Vec<String> = survivor.split('/').map(ToString::to_string).collect();
     let link_re = Regex::new(r"\]\(([^)#\s]+)(#[^)\s]*)?(\s[^)]*)?\)").expect("static regex");
-    let wiki_re = Regex::new(r"\[\[([^\]|#]+)(?:[|#][^\]]*)?\]\]").expect("static regex");
+    let wiki_re = Regex::new(r"\[\[([^\]|#]+)(#[^\]|]*)?(?:\|[^\]]*)?\]\]").expect("static regex");
     let index_set: BTreeSet<&str> = care.index_paths.iter().map(String::as_str).collect();
+    let other_stem = Path::new(&other)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    let survivor_aliases_active = crate::identity::valid_card_id(&surv_id.card_id).is_some();
     for (_card_abs, card_rel) in crate::care::scan::card_paths(target, care) {
         if card_rel == survivor || card_rel == other || index_set.contains(card_rel.as_str()) {
             continue;
@@ -909,11 +914,19 @@ fn compose_v1(
             let dest = caps[1].trim_matches(|c| c == '<' || c == '>');
             dest == rel_to_other || dest == other
         });
-        // Stem-only wiki links ([[stem]]) keep resolving via the survivor's inherited
-        // alias; only explicit path-based wiki links to the deleted file break.
+        // Stem-only wiki links ([[stem]]) keep resolving only when the survivor has a
+        // valid explicit id (so identity.rs loads its inherited aliases) and no
+        // heading fragment is dropped by supersede.
         let has_wiki_link = wiki_re.captures_iter(&prose).any(|caps| {
             let target_ref = caps[1].trim();
-            target_ref == other || target_ref == rel_to_other
+            let has_fragment = caps.get(2).is_some();
+            if target_ref == other || target_ref == rel_to_other {
+                return true;
+            }
+            if !other_stem.is_empty() && target_ref == other_stem {
+                return !survivor_aliases_active || (relation == "supersede" && has_fragment);
+            }
+            false
         });
         if has_md_link || has_wiki_link {
             return Err(ProposalError::input(format!(
