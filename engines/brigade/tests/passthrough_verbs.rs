@@ -468,25 +468,17 @@ fn guard_scan_and_check_run_in_process_engine_on_fixtures() {
     assert_eq!(dir_payload["files_scanned"], 3);
     assert_eq!(dir_payload["blocked"], true);
 
-    // 7. Unported flags and unknown subcommands still fail closed with exit 3.
-    for args in [
-        &["guard", "scan", clean.to_str().unwrap(), "--opf"][..],
-        &["guard", "redact", clean.to_str().unwrap(), "--opf"],
-        &["guard", "diff", clean.to_str().unwrap(), "--opf"],
-        &["guard", "audit", tmp.path().to_str().unwrap(), "--opf"],
-        &["guard", "future-subcmd"],
-    ] {
-        let res = brigade_cmd()
-            .args(args)
-            .output()
-            .expect("run brigade guard");
-        assert_eq!(
-            res.status.code(),
-            Some(i32::from(EXIT_NOT_PORTED)),
-            "{args:?} stderr={}",
-            stderr(&res)
-        );
-    }
+    // 7. Unknown guard subcommands still fail closed with exit 3.
+    let res = brigade_cmd()
+        .args(["guard", "future-subcmd"])
+        .output()
+        .expect("run brigade guard");
+    assert_eq!(
+        res.status.code(),
+        Some(i32::from(EXIT_NOT_PORTED)),
+        "stderr={}",
+        stderr(&res)
+    );
 }
 
 #[test]

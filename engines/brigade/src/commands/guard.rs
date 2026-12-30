@@ -5,6 +5,7 @@ mod allowlist;
 mod audit;
 mod baseline;
 mod git_ops;
+mod opf;
 mod pr_n8n;
 
 use std::borrow::Cow;
@@ -18,7 +19,7 @@ use serde_json::{Value, json};
 
 use crate::CommandOutcome;
 use crate::commands::handoff_guard::{
-    Policy, ScanFinding, ScanOptions, ScanResult, load_cli_policy, scan_text,
+    Policy, ScanFinding, ScanOptions, ScanResult, load_cli_policy,
 };
 use crate::commands::{expand_user, json_pretty, not_ported_subcommand};
 
@@ -107,14 +108,14 @@ pub struct GuardScanArgs {
     /// Path to a baseline JSON file; findings already in the baseline are suppressed.
     #[arg(long)]
     pub baseline: Option<String>,
-    /// Unported Python-only OPF backend flag (fails closed with exit 3).
-    #[arg(long, hide = true)]
+    /// Run optional OPF (Open PII Filter) backend.
+    #[arg(long)]
     pub opf: bool,
-    /// Unported Python-only OPF binary flag (fails closed with exit 3).
-    #[arg(long, hide = true)]
+    /// Path to the `opf` binary.
+    #[arg(long)]
     pub opf_bin: Option<String>,
-    /// Unported Python-only OPF device flag (fails closed with exit 3).
-    #[arg(long, hide = true)]
+    /// OPF device (`cpu`, `cuda`, etc.; defaults to policy or `cpu`).
+    #[arg(long)]
     pub opf_device: Option<String>,
 }
 
@@ -137,11 +138,14 @@ pub struct GuardRedactArgs {
     /// Ignore `content-guard: allow` comments.
     #[arg(long)]
     pub no_allow_comments: bool,
-    #[arg(long, hide = true)]
+    /// Run optional OPF (Open PII Filter) backend.
+    #[arg(long)]
     pub opf: bool,
-    #[arg(long, hide = true)]
+    /// Path to the `opf` binary.
+    #[arg(long)]
     pub opf_bin: Option<String>,
-    #[arg(long, hide = true)]
+    /// OPF device (`cpu`, `cuda`, etc.; defaults to policy or `cpu`).
+    #[arg(long)]
     pub opf_device: Option<String>,
 }
 
@@ -161,11 +165,14 @@ pub struct GuardDiffArgs {
     /// Ignore `content-guard: allow` comments.
     #[arg(long)]
     pub no_allow_comments: bool,
-    #[arg(long, hide = true)]
+    /// Run optional OPF (Open PII Filter) backend.
+    #[arg(long)]
     pub opf: bool,
-    #[arg(long, hide = true)]
+    /// Path to the `opf` binary.
+    #[arg(long)]
     pub opf_bin: Option<String>,
-    #[arg(long, hide = true)]
+    /// OPF device (`cpu`, `cuda`, etc.; defaults to policy or `cpu`).
+    #[arg(long)]
     pub opf_device: Option<String>,
 }
 
@@ -197,11 +204,14 @@ pub struct GuardAuditArgs {
     /// Ignore `content-guard: allow` comments.
     #[arg(long)]
     pub no_allow_comments: bool,
-    #[arg(long, hide = true)]
+    /// Run optional OPF (Open PII Filter) backend.
+    #[arg(long)]
     pub opf: bool,
-    #[arg(long, hide = true)]
+    /// Path to the `opf` binary.
+    #[arg(long)]
     pub opf_bin: Option<String>,
-    #[arg(long, hide = true)]
+    /// OPF device (`cpu`, `cuda`, etc.; defaults to policy or `cpu`).
+    #[arg(long)]
     pub opf_device: Option<String>,
 }
 
@@ -355,11 +365,14 @@ pub struct GuardPublishCheckArgs {
     /// Emit machine-readable combined report.
     #[arg(long)]
     pub json: bool,
-    #[arg(long, hide = true)]
+    /// Run optional OPF (Open PII Filter) backend.
+    #[arg(long)]
     pub opf: bool,
-    #[arg(long, hide = true)]
+    /// Path to the `opf` binary.
+    #[arg(long)]
     pub opf_bin: Option<String>,
-    #[arg(long, hide = true)]
+    /// OPF device (`cpu`, `cuda`, etc.; defaults to policy or `cpu`).
+    #[arg(long)]
     pub opf_device: Option<String>,
 }
 
@@ -379,11 +392,14 @@ pub struct GuardPrArgs {
     /// Return nonzero when blocked findings exist.
     #[arg(long)]
     pub strict: bool,
-    #[arg(long, hide = true)]
+    /// Run optional OPF (Open PII Filter) backend.
+    #[arg(long)]
     pub opf: bool,
-    #[arg(long, hide = true)]
+    /// Path to the `opf` binary.
+    #[arg(long)]
     pub opf_bin: Option<String>,
-    #[arg(long, hide = true)]
+    /// OPF device (`cpu`, `cuda`, etc.; defaults to policy or `cpu`).
+    #[arg(long)]
     pub opf_device: Option<String>,
 }
 
@@ -406,11 +422,14 @@ pub struct GuardPrPrepareArgs {
     /// Emit machine-readable publish handoff.
     #[arg(long)]
     pub json: bool,
-    #[arg(long, hide = true)]
+    /// Run optional OPF (Open PII Filter) backend.
+    #[arg(long)]
     pub opf: bool,
-    #[arg(long, hide = true)]
+    /// Path to the `opf` binary.
+    #[arg(long)]
     pub opf_bin: Option<String>,
-    #[arg(long, hide = true)]
+    /// OPF device (`cpu`, `cuda`, etc.; defaults to policy or `cpu`).
+    #[arg(long)]
     pub opf_device: Option<String>,
 }
 
@@ -422,11 +441,14 @@ pub struct GuardN8nAdvisoryArgs {
     /// Return nonzero when blocked findings exist.
     #[arg(long)]
     pub strict: bool,
-    #[arg(long, hide = true)]
+    /// Run optional OPF (Open PII Filter) backend.
+    #[arg(long)]
     pub opf: bool,
-    #[arg(long, hide = true)]
+    /// Path to the `opf` binary.
+    #[arg(long)]
     pub opf_bin: Option<String>,
-    #[arg(long, hide = true)]
+    /// OPF device (`cpu`, `cuda`, etc.; defaults to policy or `cpu`).
+    #[arg(long)]
     pub opf_device: Option<String>,
 }
 
@@ -440,11 +462,14 @@ pub struct GuardN8nValidateArgs {
     /// Emit machine-readable validation results.
     #[arg(long)]
     pub json: bool,
-    #[arg(long, hide = true)]
+    /// Run optional OPF (Open PII Filter) backend.
+    #[arg(long)]
     pub opf: bool,
-    #[arg(long, hide = true)]
+    /// Path to the `opf` binary.
+    #[arg(long)]
     pub opf_bin: Option<String>,
-    #[arg(long, hide = true)]
+    /// OPF device (`cpu`, `cuda`, etc.; defaults to policy or `cpu`).
+    #[arg(long)]
     pub opf_device: Option<String>,
 }
 
@@ -466,7 +491,11 @@ pub fn dispatch(args: &GuardArgs) -> CommandOutcome {
                 scan_code_blocks: !audit_args.skip_code_blocks,
                 honor_allow_comments: !audit_args.no_allow_comments,
             },
-            audit_args.opf || audit_args.opf_bin.is_some() || audit_args.opf_device.is_some(),
+            &opf::OpfArgs {
+                enabled: audit_args.opf,
+                bin: audit_args.opf_bin.clone(),
+                device: audit_args.opf_device.clone(),
+            },
         ),
         GuardCommand::Baseline(b) => match &b.command {
             GuardBaselineCommand::Init(init_args) => baseline::run_baseline_init(
@@ -514,7 +543,11 @@ pub fn dispatch(args: &GuardArgs) -> CommandOutcome {
             p.include_git_config,
             p.advisory_only,
             p.json,
-            p.opf || p.opf_bin.is_some() || p.opf_device.is_some(),
+            &opf::OpfArgs {
+                enabled: p.opf,
+                bin: p.opf_bin.clone(),
+                device: p.opf_device.clone(),
+            },
         ),
         GuardCommand::Pr(p) => pr_n8n::run_pr_draft(
             &p.target,
@@ -522,7 +555,11 @@ pub fn dispatch(args: &GuardArgs) -> CommandOutcome {
             p.output.as_deref(),
             p.report.as_deref(),
             p.strict,
-            p.opf || p.opf_bin.is_some() || p.opf_device.is_some(),
+            &opf::OpfArgs {
+                enabled: p.opf,
+                bin: p.opf_bin.clone(),
+                device: p.opf_device.clone(),
+            },
         ),
         GuardCommand::PrPrepare(p) => pr_n8n::run_pr_prepare(
             p.target.as_deref(),
@@ -531,27 +568,41 @@ pub fn dispatch(args: &GuardArgs) -> CommandOutcome {
             p.name.as_deref(),
             p.strict,
             p.json,
-            p.opf || p.opf_bin.is_some() || p.opf_device.is_some(),
+            &opf::OpfArgs {
+                enabled: p.opf,
+                bin: p.opf_bin.clone(),
+                device: p.opf_device.clone(),
+            },
         ),
         GuardCommand::N8nAdvisory(n) => pr_n8n::run_n8n_advisory(
             n.policy.as_deref(),
             n.strict,
-            n.opf || n.opf_bin.is_some() || n.opf_device.is_some(),
+            &opf::OpfArgs {
+                enabled: n.opf,
+                bin: n.opf_bin.clone(),
+                device: n.opf_device.clone(),
+            },
         ),
         GuardCommand::N8nValidate(n) => pr_n8n::run_n8n_validate(
             n.fixtures_dir.as_deref(),
             n.policy.as_deref(),
             n.json,
-            n.opf || n.opf_bin.is_some() || n.opf_device.is_some(),
+            &opf::OpfArgs {
+                enabled: n.opf,
+                bin: n.opf_bin.clone(),
+                device: n.opf_device.clone(),
+            },
         ),
         GuardCommand::Unported(rest) => not_ported_subcommand("guard", rest),
     }
 }
 
-fn run_scan(args: &GuardScanArgs, label: &'static str) -> CommandOutcome {
-    if args.opf || args.opf_bin.is_some() || args.opf_device.is_some() {
-        return CommandOutcome::not_ported(format!("{label} --opf"));
-    }
+fn run_scan(args: &GuardScanArgs, _label: &'static str) -> CommandOutcome {
+    let opf_args = opf::OpfArgs {
+        enabled: args.opf,
+        bin: args.opf_bin.clone(),
+        device: args.opf_device.clone(),
+    };
 
     let baseline_index = match &args.baseline {
         Some(raw) => {
@@ -591,9 +642,21 @@ fn run_scan(args: &GuardScanArgs, label: &'static str) -> CommandOutcome {
         Ok(p) => p,
         Err((code, msg)) => return CommandOutcome::err(code, format!("error: {msg}")),
     };
+    let effective_opf =
+        match opf::resolve_effective_opf(policy_base, args.policy.as_deref(), &opf_args) {
+            Ok(v) => v,
+            Err(msg) => return CommandOutcome::err(2, format!("error: {msg}")),
+        };
 
     if let Some(dir) = target_path.as_deref().filter(|p| p.is_dir()) {
-        return scan_directory(dir, &policy, &options, args.json, baseline_index.as_ref());
+        return scan_directory(
+            dir,
+            &policy,
+            &options,
+            &effective_opf,
+            args.json,
+            baseline_index.as_ref(),
+        );
     }
 
     let (text, display_path, rel_path) = match target_path {
@@ -622,10 +685,11 @@ fn run_scan(args: &GuardScanArgs, label: &'static str) -> CommandOutcome {
     };
 
     let normalized = normalize_newlines(&text);
-    let mut result = match scan_text(&normalized, &policy, &options) {
-        Ok(res) => res,
-        Err(msg) => return CommandOutcome::err(2, format!("error: {msg}")),
-    };
+    let (mut result, _) =
+        match opf::scan_text_with_opf(&normalized, &policy, &options, &effective_opf) {
+            Ok(res) => res,
+            Err(msg) => return CommandOutcome::err(2, format!("error: {msg}")),
+        };
     if let Some(idx) = baseline_index.as_ref() {
         result = baseline::apply_baseline(&result, idx, &rel_path);
     }
@@ -643,9 +707,11 @@ fn run_scan(args: &GuardScanArgs, label: &'static str) -> CommandOutcome {
 }
 
 fn run_redact(args: &GuardRedactArgs) -> CommandOutcome {
-    if args.opf || args.opf_bin.is_some() || args.opf_device.is_some() {
-        return CommandOutcome::not_ported("guard redact --opf");
-    }
+    let opf_args = opf::OpfArgs {
+        enabled: args.opf,
+        bin: args.opf_bin.clone(),
+        device: args.opf_device.clone(),
+    };
     let options = ScanOptions {
         scan_frontmatter: args.scan_frontmatter,
         scan_code_blocks: !args.skip_code_blocks,
@@ -671,6 +737,11 @@ fn run_redact(args: &GuardRedactArgs) -> CommandOutcome {
         Ok(p) => p,
         Err((code, msg)) => return CommandOutcome::err(code, format!("error: {msg}")),
     };
+    let effective_opf =
+        match opf::resolve_effective_opf(policy_base, args.policy.as_deref(), &opf_args) {
+            Ok(v) => v,
+            Err(msg) => return CommandOutcome::err(2, format!("error: {msg}")),
+        };
 
     if let Some(dir) = target_path.as_deref().filter(|p| p.is_dir()) {
         if !args.in_place {
@@ -734,12 +805,12 @@ fn run_redact(args: &GuardRedactArgs) -> CommandOutcome {
                 }
             };
             let normalized = normalize_newlines(&content);
-            let res = match scan_text(&normalized, &policy, &options) {
-                Ok(r) => r,
-                Err(msg) => return CommandOutcome::err(2, format!("error: {msg}")),
-            };
+            let (res, redacted) =
+                match opf::scan_text_with_opf(&normalized, &policy, &options, &effective_opf) {
+                    Ok(r) => r,
+                    Err(msg) => return CommandOutcome::err(2, format!("error: {msg}")),
+                };
             if res.changed {
-                let redacted = apply_redactions(&normalized, &res.findings);
                 if let Err(err) = std::fs::write(&file, redacted) {
                     return CommandOutcome::err(
                         2,
@@ -776,11 +847,11 @@ fn run_redact(args: &GuardRedactArgs) -> CommandOutcome {
     };
 
     let normalized = normalize_newlines(&text);
-    let result = match scan_text(&normalized, &policy, &options) {
-        Ok(res) => res,
-        Err(msg) => return CommandOutcome::err(2, format!("error: {msg}")),
-    };
-    let redacted = apply_redactions(&normalized, &result.findings);
+    let (result, redacted) =
+        match opf::scan_text_with_opf(&normalized, &policy, &options, &effective_opf) {
+            Ok(res) => res,
+            Err(msg) => return CommandOutcome::err(2, format!("error: {msg}")),
+        };
 
     if args.in_place {
         let Some(path) = file_path else {
@@ -810,9 +881,11 @@ fn run_redact(args: &GuardRedactArgs) -> CommandOutcome {
 }
 
 fn run_diff(args: &GuardDiffArgs) -> CommandOutcome {
-    if args.opf || args.opf_bin.is_some() || args.opf_device.is_some() {
-        return CommandOutcome::not_ported("guard diff --opf");
-    }
+    let opf_args = opf::OpfArgs {
+        enabled: args.opf,
+        bin: args.opf_bin.clone(),
+        device: args.opf_device.clone(),
+    };
     let options = ScanOptions {
         scan_frontmatter: args.scan_frontmatter,
         scan_code_blocks: !args.skip_code_blocks,
@@ -838,6 +911,11 @@ fn run_diff(args: &GuardDiffArgs) -> CommandOutcome {
         Ok(p) => p,
         Err((code, msg)) => return CommandOutcome::err(code, format!("error: {msg}")),
     };
+    let effective_opf =
+        match opf::resolve_effective_opf(policy_base, args.policy.as_deref(), &opf_args) {
+            Ok(v) => v,
+            Err(msg) => return CommandOutcome::err(2, format!("error: {msg}")),
+        };
 
     if let Some(dir) = target_path.as_deref().filter(|p| p.is_dir()) {
         let mut files = Vec::new();
@@ -861,13 +939,13 @@ fn run_diff(args: &GuardDiffArgs) -> CommandOutcome {
                 }
             };
             let normalized = normalize_newlines(&content);
-            let res = match scan_text(&normalized, &policy, &options) {
-                Ok(r) => r,
-                Err(msg) => return CommandOutcome::err(2, format!("error: {msg}")),
-            };
+            let (res, redacted) =
+                match opf::scan_text_with_opf(&normalized, &policy, &options, &effective_opf) {
+                    Ok(r) => r,
+                    Err(msg) => return CommandOutcome::err(2, format!("error: {msg}")),
+                };
             blocked = blocked || res.blocked;
             if res.changed {
-                let redacted = apply_redactions(&normalized, &res.findings);
                 let d = unified_diff(&normalized, &redacted, &file.to_string_lossy());
                 if !d.is_empty() {
                     diffs.push(d);
@@ -907,11 +985,11 @@ fn run_diff(args: &GuardDiffArgs) -> CommandOutcome {
     };
 
     let normalized = normalize_newlines(&text);
-    let result = match scan_text(&normalized, &policy, &options) {
-        Ok(res) => res,
-        Err(msg) => return CommandOutcome::err(2, format!("error: {msg}")),
-    };
-    let redacted = apply_redactions(&normalized, &result.findings);
+    let (result, redacted) =
+        match opf::scan_text_with_opf(&normalized, &policy, &options, &effective_opf) {
+            Ok(res) => res,
+            Err(msg) => return CommandOutcome::err(2, format!("error: {msg}")),
+        };
     let diff = unified_diff(&normalized, &redacted, &source_name);
     let stdout = if diff.is_empty() {
         None
@@ -929,6 +1007,7 @@ fn scan_directory(
     dir: &Path,
     policy: &Policy,
     options: &ScanOptions,
+    effective_opf: &opf::EffectiveOpf,
     as_json: bool,
     baseline_index: Option<&HashSet<(String, String, String)>>,
 ) -> CommandOutcome {
@@ -953,10 +1032,11 @@ fn scan_directory(
             }
         };
         let normalized = normalize_newlines(&content);
-        let mut res = match scan_text(&normalized, policy, options) {
-            Ok(r) => r,
-            Err(msg) => return CommandOutcome::err(2, format!("error: {msg}")),
-        };
+        let (mut res, _) =
+            match opf::scan_text_with_opf(&normalized, policy, options, effective_opf) {
+                Ok(r) => r,
+                Err(msg) => return CommandOutcome::err(2, format!("error: {msg}")),
+            };
         if let Some(idx) = baseline_index {
             let rel = baseline::relative_path_str(&file, dir);
             res = baseline::apply_baseline(&res, idx, &rel);

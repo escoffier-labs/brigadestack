@@ -157,9 +157,9 @@ fn fleet_read_only_commands_against_mock_hub() {
 
     handle.join().unwrap();
 
-    // Unported dashboard flag on `fleet sessions` exits 3 without contacting any hub
-    let dash = brigade_with_env(&["fleet", "sessions", "--dashboard"], &[]);
-    assert_eq!(dash.status.code(), Some(i32::from(EXIT_NOT_PORTED)));
+    // Unported `fleet` subcommand still exits 3 without contacting any hub
+    let unported = brigade_with_env(&["fleet", "future-subcmd"], &[]);
+    assert_eq!(unported.status.code(), Some(i32::from(EXIT_NOT_PORTED)));
 
     // Missing hub URL returns clean error exit 1
     let no_hub = brigade_with_env(

@@ -6,10 +6,9 @@ use std::path::{Path, PathBuf};
 use serde_json::{Map, Value, json};
 
 use crate::CommandOutcome;
-use crate::commands::guard::{
-    apply_redactions, normalize_newlines, result_to_payload, result_to_text,
-};
-use crate::commands::handoff_guard::{ScanOptions, ScanResult, load_cli_policy, scan_text};
+use crate::commands::guard::opf::{OpfArgs, resolve_effective_opf, scan_text_with_opf};
+use crate::commands::guard::{normalize_newlines, result_to_payload, result_to_text};
+use crate::commands::handoff_guard::{ScanOptions, ScanResult, load_cli_policy};
 use crate::commands::{expand_user, json_pretty};
 
 const N8N_POLICY_ALIASES: &[(&str, &str)] = &[
@@ -33,11 +32,8 @@ pub fn run_pr_draft(
     output_arg: Option<&str>,
     report_arg: Option<&str>,
     strict: bool,
-    opf_requested: bool,
+    opf_args: &OpfArgs,
 ) -> CommandOutcome {
-    if opf_requested {
-        return CommandOutcome::not_ported("guard pr --opf");
-    }
     let target = expand_user(Path::new(target_raw));
     let text = match std::fs::read_to_string(&target) {
         Ok(t) => t,
@@ -54,6 +50,10 @@ pub fn run_pr_draft(
         Ok(p) => p,
         Err((code, msg)) => return CommandOutcome::err(code, format!("error: {msg}")),
     };
+    let effective_opf = match resolve_effective_opf(base, Some(policy_spec), opf_args) {
+        Ok(v) => v,
+        Err(msg) => return CommandOutcome::err(2, format!("error: {msg}")),
+    };
 
     let output_path = match output_arg {
         Some(p) => expand_user(Path::new(p)),
@@ -65,11 +65,15 @@ pub fn run_pr_draft(
     };
 
     let normalized = normalize_newlines(&text);
-    let result = match scan_text(&normalized, &policy, &default_scan_options()) {
+    let (result, redacted) = match scan_text_with_opf(
+        &normalized,
+        &policy,
+        &default_scan_options(),
+        &effective_opf,
+    ) {
         Ok(r) => r,
         Err(msg) => return CommandOutcome::err(2, format!("error: {msg}")),
     };
-    let redacted = apply_redactions(&normalized, &result.findings);
 
     if let Err(err) = std::fs::write(&output_path, &redacted) {
         return CommandOutcome::err(
@@ -161,6 +165,7 @@ pub fn prepare_pr_body(
     out_dir: &Path,
     name: &str,
     strict: bool,
+    opf_args: &OpfArgs,
 ) -> Result<(Value, ScanResult), (u8, String)> {
     let safe = safe_name(name);
     let draft_path = out_dir.join(format!("{safe}.draft.md"));
@@ -171,10 +176,17 @@ pub fn prepare_pr_body(
         .and_then(Path::parent)
         .unwrap_or_else(|| Path::new("."));
     let policy = load_cli_policy(base, Some(policy_spec))?;
+    let effective_opf =
+        resolve_effective_opf(base, Some(policy_spec), opf_args).map_err(|msg| (2, msg))?;
 
     let normalized = normalize_newlines(text);
-    let result = scan_text(&normalized, &policy, &default_scan_options()).map_err(|e| (2u8, e))?;
-    let redacted = apply_redactions(&normalized, &result.findings);
+    let (result, redacted) = scan_text_with_opf(
+        &normalized,
+        &policy,
+        &default_scan_options(),
+        &effective_opf,
+    )
+    .map_err(|e| (2u8, e))?;
 
     std::fs::create_dir_all(out_dir)
         .map_err(|e| (2u8, format!("cannot create {}: {e}", out_dir.display())))?;
@@ -224,12 +236,8 @@ pub fn run_pr_prepare(
     name_arg: Option<&str>,
     strict: bool,
     as_json: bool,
-    opf_requested: bool,
+    opf_args: &OpfArgs,
 ) -> CommandOutcome {
-    if opf_requested {
-        return CommandOutcome::not_ported("guard pr-prepare --opf");
-    }
-
     let (text, source) = match target_raw.filter(|t| !t.is_empty() && *t != "-") {
         Some(raw) => {
             let p = expand_user(Path::new(raw));
@@ -270,6 +278,7 @@ pub fn run_pr_prepare(
         &out_dir,
         name_arg.unwrap_or(default_name),
         strict,
+        opf_args,
     ) {
         Ok(v) => v,
         Err((code, msg)) => return CommandOutcome::err(code, msg),
@@ -311,6 +320,7 @@ pub fn run_pr_prepare(
 pub fn run_advisory_check(
     request: &Value,
     default_policy_arg: Option<&str>,
+    opf_args: &OpfArgs,
 ) -> Result<Value, String> {
     let Some(obj) = request.as_object() else {
         return Err("stdin JSON must be an object".to_string());
@@ -327,10 +337,15 @@ pub fn run_advisory_check(
 
     let policy_spec = resolve_n8n_policy(&policy_value)?;
     let policy = load_cli_policy(Path::new("."), Some(&policy_spec)).map_err(|(_, msg)| msg)?;
+    let effective_opf = resolve_effective_opf(Path::new("."), Some(&policy_spec), opf_args)?;
 
     let normalized = normalize_newlines(text);
-    let result = scan_text(&normalized, &policy, &default_scan_options())?;
-    let sanitized = apply_redactions(&normalized, &result.findings);
+    let (result, sanitized) = scan_text_with_opf(
+        &normalized,
+        &policy,
+        &default_scan_options(),
+        &effective_opf,
+    )?;
 
     let source = obj
         .get("source")
@@ -369,11 +384,8 @@ fn resolve_n8n_policy(value: &str) -> Result<String, String> {
 pub fn run_n8n_advisory(
     policy_arg: Option<&str>,
     strict: bool,
-    opf_requested: bool,
+    opf_args: &OpfArgs,
 ) -> CommandOutcome {
-    if opf_requested {
-        return CommandOutcome::not_ported("guard n8n-advisory --opf");
-    }
     let mut raw = String::new();
     if let Err(err) = std::io::stdin().read_to_string(&mut raw) {
         return CommandOutcome::err(2, format!("error: cannot read stdin: {err}"));
@@ -394,7 +406,7 @@ pub fn run_n8n_advisory(
         }
     };
 
-    match run_advisory_check(&request, policy_arg) {
+    match run_advisory_check(&request, policy_arg, opf_args) {
         Ok(payload) => {
             let blocked = payload
                 .get("blocked")
@@ -431,11 +443,8 @@ pub fn run_n8n_validate(
     fixtures_dir_arg: Option<&str>,
     policy_arg: Option<&str>,
     as_json: bool,
-    opf_requested: bool,
+    opf_args: &OpfArgs,
 ) -> CommandOutcome {
-    if opf_requested {
-        return CommandOutcome::not_ported("guard n8n-validate --opf");
-    }
     let fixtures_dir = match fixtures_dir_arg {
         Some(raw) => expand_user(Path::new(raw)),
         None => default_n8n_fixtures_dir(),
@@ -468,7 +477,7 @@ pub fn run_n8n_validate(
         } else {
             let results: Vec<Value> = fixture_paths
                 .iter()
-                .map(|p| run_fixture(p, policy_arg))
+                .map(|p| run_fixture(p, policy_arg, opf_args))
                 .collect();
             let all_ok = results
                 .iter()
@@ -494,7 +503,7 @@ pub fn run_n8n_validate(
     }
 }
 
-fn run_fixture(path: &Path, default_policy_arg: Option<&str>) -> Value {
+fn run_fixture(path: &Path, default_policy_arg: Option<&str>, opf_args: &OpfArgs) -> Value {
     let inner = || -> Result<Value, String> {
         let raw = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
         let fixture: Value = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
@@ -513,7 +522,7 @@ fn run_fixture(path: &Path, default_policy_arg: Option<&str>) -> Value {
             .filter(|(k, _)| !k.starts_with('_'))
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
-        let result = run_advisory_check(&Value::Object(public_req), default_policy_arg)?;
+        let result = run_advisory_check(&Value::Object(public_req), default_policy_arg, opf_args)?;
 
         let mut failures = Vec::new();
         for key in ["blocked", "changed"] {
