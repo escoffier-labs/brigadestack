@@ -11,6 +11,8 @@ use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use brigade_fleet_client::FleetClient;
@@ -2814,21 +2816,47 @@ fn run_serve(target: &Path, args: &HubConnectorServeArgs) -> CommandOutcome {
         Err(_) => return refused(),
     };
 
-    let cfg = ListenerConfig {
+    let cfg = Arc::new(ListenerConfig {
         profile,
         bind_host,
         bind_port,
         allowed_hosts: hosts_raw,
         allowed_origins: origins_raw,
         token,
-    };
-    let mut cooldown = AuthCooldown::new();
+    });
+    let cooldown = Arc::new(Mutex::new(AuthCooldown::new()));
+    let active_conns = Arc::new(AtomicUsize::new(0));
+    const SERVE_MAX_CONCURRENT_CONNS: usize = 32;
 
     for incoming in listener.incoming() {
         let Ok(mut stream) = incoming else {
             continue;
         };
-        handle_mcp_connection(&mut stream, &cfg, &mut cooldown);
+        let prev = active_conns.fetch_add(1, Ordering::AcqRel);
+        if prev >= SERVE_MAX_CONCURRENT_CONNS {
+            active_conns.fetch_sub(1, Ordering::AcqRel);
+            drop(stream);
+            continue;
+        }
+        let cfg_clone = Arc::clone(&cfg);
+        let cooldown_clone = Arc::clone(&cooldown);
+        let active_clone = Arc::clone(&active_conns);
+        if std::thread::Builder::new()
+            .name("hub-mcp-conn".to_string())
+            .spawn(move || {
+                struct ActiveGuard(Arc<AtomicUsize>);
+                impl Drop for ActiveGuard {
+                    fn drop(&mut self) {
+                        self.0.fetch_sub(1, Ordering::AcqRel);
+                    }
+                }
+                let _guard = ActiveGuard(active_clone);
+                handle_mcp_connection(&mut stream, &cfg_clone, &cooldown_clone);
+            })
+            .is_err()
+        {
+            active_conns.fetch_sub(1, Ordering::AcqRel);
+        }
     }
 
     CommandOutcome::ok_empty()
@@ -2950,7 +2978,7 @@ fn verify_bearer_header(headers: &[(String, String)], expected: &[u8]) -> bool {
 fn handle_mcp_connection(
     stream: &mut TcpStream,
     cfg: &ListenerConfig,
-    cooldown: &mut AuthCooldown,
+    cooldown: &Mutex<AuthCooldown>,
 ) {
     let _ = stream.set_read_timeout(Some(SERVE_READ_TIMEOUT));
     let _ = stream.set_write_timeout(Some(SERVE_READ_TIMEOUT));
@@ -3050,7 +3078,10 @@ fn handle_mcp_connection(
     }
     let now = std::time::Instant::now();
     if !verify_bearer_header(&headers, &cfg.token) {
-        let status = cooldown.record_failure(now);
+        let status = match cooldown.lock() {
+            Ok(mut guard) => guard.record_failure(now),
+            Err(poisoned) => poisoned.into_inner().record_failure(now),
+        };
         send_denied(stream, status);
         return;
     }

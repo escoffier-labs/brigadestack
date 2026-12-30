@@ -766,7 +766,10 @@ fn hub_connector_serve_enforces_auth_transport_and_serves_mcp() {
     );
     assert_eq!(status, 403);
 
-    // 4. Authenticated initialize -> 200 JSON-RPC result
+    // 4. An idle unauthenticated TCP connection must not stall authenticated requests.
+    let _staller = TcpStream::connect(&bind).expect("open idle unauthenticated socket");
+
+    // 5. Authenticated initialize -> 200 JSON-RPC result
     let init_req = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#;
     let (status, body) = send_raw_http(
         &bind,
