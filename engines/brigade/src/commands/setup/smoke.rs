@@ -87,8 +87,8 @@ impl SmokeRunner for SystemSmokeRunner {
                     if start.elapsed() >= timeout {
                         let _ = child.kill();
                         let _ = child.wait();
-                        let _ = stdout_handle.join();
-                        let _ = stderr_handle.join();
+                        drop(stdout_handle);
+                        drop(stderr_handle);
                         return Err(format!("timed out after {}s", timeout.as_secs()));
                     }
                     std::thread::sleep(Duration::from_millis(10));
@@ -96,8 +96,8 @@ impl SmokeRunner for SystemSmokeRunner {
                 Err(e) => {
                     let _ = child.kill();
                     let _ = child.wait();
-                    let _ = stdout_handle.join();
-                    let _ = stderr_handle.join();
+                    drop(stdout_handle);
+                    drop(stderr_handle);
                     return Err(format!("failed waiting on {program}: {e}"));
                 }
             }
