@@ -5,9 +5,11 @@
 //! `plan`) and `--from-issue` stay on the explicit `NotPorted` path (exit 3).
 
 use std::ffi::OsString;
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use brigade_work::error::{ErrorKind, WorkError};
 use brigade_work::json::{self, Map, Value, object, py_strip};
@@ -1686,27 +1688,38 @@ fn run_plan_write(args: &WorkTaskPlanArgs) -> CommandOutcome {
     };
 
     let pid = std::process::id();
-    let json_tmp = plans_dir.join(format!(".{json_name}.tmp.{pid}"));
-    let md_tmp = plans_dir.join(format!(".{md_name}.tmp.{pid}"));
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let json_tmp = plans_dir.join(format!(".{json_name}.tmp.{pid}.{nanos}"));
+    let md_tmp = plans_dir.join(format!(".{md_name}.tmp.{pid}.{nanos}"));
     let receipt_json = Value::Object(receipt.clone()).to_pretty() + "\n";
     let md_body = render_plan_md(&receipt);
-    if let Err(err) = fs::write(&json_tmp, &receipt_json) {
+
+    // Stage into exclusive newly-created temp files (O_CREAT | O_EXCL never follows symlinks).
+    let write_excl = |path: &Path, body: &str| -> std::io::Result<()> {
+        let mut f = OpenOptions::new().write(true).create_new(true).open(path)?;
+        f.write_all(body.as_bytes())?;
+        f.sync_all()?;
+        Ok(())
+    };
+    if let Err(err) = write_excl(&json_tmp, &receipt_json) {
         let _ = fs::remove_file(&json_tmp);
         return CommandOutcome::err(1, format!("error: could not stage plan receipt: {err}"));
     }
-    if let Err(err) = fs::write(&md_tmp, &md_body) {
+    if let Err(err) = write_excl(&md_tmp, &md_body) {
         let _ = fs::remove_file(&json_tmp);
         let _ = fs::remove_file(&md_tmp);
         return CommandOutcome::err(1, format!("error: could not stage plan markdown: {err}"));
     }
-    if let Some(ledger) = updated_ledger {
-        session.ledger = ledger;
-        if let Err(err) = session.commit() {
-            let _ = fs::remove_file(&json_tmp);
-            let _ = fs::remove_file(&md_tmp);
-            return emit_edge_or_ledger_error(&err, args.json);
-        }
-    }
+
+    // Snapshot previous artifacts for rollback if session.commit() fails.
+    let prev_json = fs::read(&json_path).ok();
+    let prev_md = fs::read(&md_path).ok();
+
+    // Install plan files while still holding the ledger lock so concurrent writers cannot
+    // observe a committed binding paired with stale receipt contents.
     if let Err(err) = fs::rename(&json_tmp, &json_path) {
         let _ = fs::remove_file(&json_tmp);
         let _ = fs::remove_file(&md_tmp);
@@ -1714,7 +1727,28 @@ fn run_plan_write(args: &WorkTaskPlanArgs) -> CommandOutcome {
     }
     if let Err(err) = fs::rename(&md_tmp, &md_path) {
         let _ = fs::remove_file(&md_tmp);
+        if let Some(prev) = prev_json {
+            let _ = fs::write(&json_path, prev);
+        } else {
+            let _ = fs::remove_file(&json_path);
+        }
         return CommandOutcome::err(1, format!("error: could not commit plan markdown: {err}"));
+    }
+    if let Some(ledger) = updated_ledger {
+        session.ledger = ledger;
+        if let Err(err) = session.commit() {
+            if let Some(prev) = prev_json {
+                let _ = fs::write(&json_path, prev);
+            } else {
+                let _ = fs::remove_file(&json_path);
+            }
+            if let Some(prev) = prev_md {
+                let _ = fs::write(&md_path, prev);
+            } else {
+                let _ = fs::remove_file(&md_path);
+            }
+            return emit_edge_or_ledger_error(&err, args.json);
+        }
     }
 
     if args.json {
