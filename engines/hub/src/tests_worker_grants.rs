@@ -716,6 +716,25 @@ async fn caps_hold_per_run_and_per_node_and_admin_revokes_in_bulk() {
 }
 
 #[tokio::test]
+async fn a_long_policy_history_does_not_wedge_new_admissions() {
+    let f = Fixture::new(WorkerMode::Enforce);
+    let (_, old) = f.grant("run-1", 1).await;
+    assert_eq!(
+        f.memory(&old, search()).await.0,
+        200,
+        "caches the old range"
+    );
+    f.sql("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<1100) INSERT INTO fleet_policy_revisions(revision,schema,digest,document,actor,reason,created_at) SELECT (SELECT max(revision) FROM fleet_policy_revisions)+i,'s','d',?1,'t','t','t' FROM n", &[&delegated(&[REPO]).to_string()]);
+    f.sql("UPDATE fleet_policy_meta SET current_revision=(SELECT max(revision) FROM fleet_policy_revisions)", &[]);
+    assert_refused(&f.memory(&old, search()).await);
+    let (_, new) = f.grant("run-1", 2).await;
+    assert_eq!(f.memory(&new, search()).await.0, 200);
+    // The old grant still fails closed, and does not break the new one.
+    assert_refused(&f.memory(&old, search()).await);
+    assert_eq!(f.memory(&new, search()).await.0, 200);
+}
+
+#[tokio::test]
 async fn grants_that_cannot_serve_hold_no_slot() {
     let f = Fixture::new(WorkerMode::Enforce);
     for n in 1..=16 {

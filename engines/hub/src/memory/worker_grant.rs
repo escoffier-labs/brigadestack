@@ -429,7 +429,11 @@ impl PolicyFence {
             .unwrap()
             .get(&key)
             .copied()
-            .filter(|s| s.from <= policy_version && s.through <= current);
+            // An entry that ends before this grant began says nothing about
+            // it, and would widen the scan to every revision in between.
+            .filter(|s| {
+                s.from <= policy_version && s.through >= policy_version - 1 && s.through <= current
+            });
         let base = known.unwrap_or(Scanned {
             from: policy_version,
             through: policy_version - 1,
@@ -1269,15 +1273,22 @@ impl Store {
     /// Whether the current policy delegates the repository, checked before the
     /// first admission creates the grant table.
     pub async fn worker_delegated(&self, node: &str, repo: &str) -> Result<(), Reply> {
-        let version = self
+        let (node, key) = (node.to_string(), normalize_repository_key(repo));
+        let delegated = self
             .hub
-            .submit(|c| current_revision(&Conn(c)))
+            .submit(move |c| {
+                let tx = Conn(c);
+                Ok(match current_revision(&tx)?.filter(|n| *n > 0) {
+                    Some(n) => last_revoked(&tx, &node, &key, n - 1, n)?.is_none(),
+                    None => false,
+                })
+            })
             .await
             .map_err(|_| unavailable("policy-read"))?;
-        match self.fence(node, repo, version.unwrap_or(0)).await {
-            Ok(_) => Ok(()),
-            Err(Stop::Unavailable(reason)) => Err(unavailable(reason)),
-            Err(_) => Err(refused_for("policy_not_delegated")),
+        if delegated {
+            Ok(())
+        } else {
+            Err(refused_for("policy_not_delegated"))
         }
     }
     /// The revision through which a grant's policy still holds, scanned off

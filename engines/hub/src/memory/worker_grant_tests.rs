@@ -139,6 +139,26 @@ fn the_fence_scans_each_revision_once_and_never_forgets_a_removal() {
 }
 
 #[test]
+fn an_old_cache_entry_does_not_refuse_a_newer_grant() {
+    let db = rusqlite::Connection::open_in_memory().unwrap();
+    db.execute_batch("CREATE TABLE fleet_policy_meta(singleton,current_revision); INSERT INTO fleet_policy_meta VALUES(1,1); CREATE TABLE fleet_policy_revisions(revision INTEGER PRIMARY KEY,document);").unwrap();
+    let doc = json!({"memory": {"local_worker_reads": {"n": {"repositories": ["a/b"]}}}});
+    db.execute("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<1100) INSERT INTO fleet_policy_revisions SELECT i,?1 FROM n", [doc.to_string()]).unwrap();
+    let fence = PolicyFence::default();
+    let check = |version| fence.check(&Conn(&db), "n", "a/b", version).unwrap();
+    assert_eq!(check(1), Ok(1));
+    db.execute("UPDATE fleet_policy_meta SET current_revision=1100", [])
+        .unwrap();
+    assert_eq!(check(1), Err("policy_scan_limit"), "its own range is long");
+    assert_eq!(check(1100), Ok(1100));
+    assert_eq!(fence.scanned("n", "a/b"), Some((1100, 1100, 0)));
+    // The next revision extends the entry rather than starting again.
+    assert_eq!(check(1099), Ok(1100));
+    assert_eq!(check(1100), Ok(1100));
+    assert_eq!(fence.scanned("n", "a/b"), Some((1099, 1100, 0)));
+}
+
+#[test]
 fn the_audit_line_hashes_the_run_and_carries_no_secret() {
     let grant = json!({"grant_id": "wmg-1", "node_id": "node-1", "run_id": "secret-run",
         "attempt_id": "cook:1"});
