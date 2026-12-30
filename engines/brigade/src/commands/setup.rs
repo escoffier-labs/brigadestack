@@ -912,7 +912,7 @@ fn load_setup_manifest(
         roots,
         running_version,
         !args.offline,
-        args.offline || beta,
+        beta && !args.offline,
         http,
     )
     .map_err(|e| format!("exact release manifest setup failed: {e}"))?;
