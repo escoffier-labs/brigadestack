@@ -915,7 +915,7 @@ fn load_setup_manifest(
     let cached_manifest = load_verified_exact_release_manifest(
         roots,
         running_version,
-        !args.offline,
+        !args.offline && !args.dry_run,
         beta && !args.offline,
         http,
     )
@@ -950,8 +950,10 @@ fn load_setup_manifest(
         None,
     )
     .map_err(|e| format!("exact release manifest setup failed: {e}"))?;
-    cache_manifest(Path::new(&roots.cache_root), &release)
-        .map_err(|e| format!("exact release manifest setup failed: {e}"))?;
+    if !args.dry_run {
+        cache_manifest(Path::new(&roots.cache_root), &release)
+            .map_err(|e| format!("exact release manifest setup failed: {e}"))?;
+    }
     let manifest = validate_release_manifest_bytes(&release, false)
         .map_err(|e| format!("exact release manifest setup failed: {e}"))?;
     Ok((manifest, Some(release), None))
