@@ -225,6 +225,32 @@ fn api_probe_sends_the_key_to_loopback_and_never_prints_it() {
 }
 
 #[test]
+fn api_probe_accepts_a_query_or_fragment_after_the_host() {
+    for (user, suffix, target) in [
+        ("", "?a=b", "/?a=b/api/health"),
+        ("user:pass@", "?email=x@y", "/?email=x@y/api/health"),
+        ("", "#part", "/"),
+    ] {
+        let fixture = Fixture::new();
+        fixture.stub("code-search-api", "exit 9");
+        let (url, server) = serve_once(http("200 OK", r#"{"status":"ok"}"#));
+        let url = url.replace("http://", &format!("http://{user}")) + suffix;
+        let output = fixture
+            .command(&["search", "status", "--json"])
+            .env("CODE_SEARCH_API_URL", &url)
+            .output()
+            .unwrap();
+        let row = payload(&output)["tools"]["code-search-api"].clone();
+        assert_eq!(row["health"], "ok", "{url}: {row}");
+        let request = server.join().unwrap();
+        assert!(
+            request.starts_with(&format!("GET {target} HTTP/1.0\r\n")),
+            "{request}"
+        );
+    }
+}
+
+#[test]
 fn api_probe_failures_warn_without_url_credentials() {
     let cases = [
         (http("503 Unavailable", ""), "(HTTP Error 503)"),
@@ -348,7 +374,7 @@ fn search_alias_errors_match_python() {
         "--target is not a directory: absent",
     );
     check(fixture.run(&["search", "context", "x"]), 127, CANONICAL);
-    for invalid in ["0", "-1", "inf", "nan", "soon", ""] {
+    for invalid in ["0", "-1", "inf", "nan", "1e300", "soon", ""] {
         check(
             fixture
                 .command(&["search", "sync"])
@@ -504,6 +530,30 @@ fn a_probe_does_not_wait_for_a_background_descendant() {
     let output = fixture.run(&["tokens", "status", "--json"]);
     assert!(started.elapsed() < Duration::from_secs(20));
     assert_eq!(payload(&output)["health"], "ok");
+}
+
+#[test]
+fn a_timed_out_probe_takes_its_descendants_with_it() {
+    let fixture = Fixture::new();
+    // A `kill` on PATH must be neither required nor run.
+    fixture.stub("kill", "echo ran > \"$HOME/path-kill\"");
+    fixture.stub(
+        "usage-tracker",
+        concat!(
+            "[ \"$2\" = --help ] || exit 1\n",
+            "i=0\n",
+            "while [ $i -lt 300 ]; do echo x >> \"$HOME/beat\"; /bin/sleep 0.1; i=$((i+1)); done &\n",
+            "exec /bin/sleep 60",
+        ),
+    );
+    let output = fixture.run(&["tokens", "status", "--json"]);
+    let row = payload(&output)["tools"]["usage-tracker"].clone();
+    assert_eq!(row["summary"], "usage-tracker not runnable (exit 124)");
+    let beats = || std::fs::metadata(fixture.path("home/beat")).unwrap().len();
+    let after_exit = beats();
+    std::thread::sleep(Duration::from_secs(1));
+    assert_eq!(beats(), after_exit, "a descendant outlived the timeout");
+    assert!(!fixture.path("home/path-kill").exists());
 }
 
 #[test]

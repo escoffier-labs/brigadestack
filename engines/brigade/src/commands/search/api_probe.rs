@@ -75,9 +75,17 @@ fn resolve(host_port: String, timeout: Duration) -> Result<Vec<SocketAddr>, Stri
         .unwrap_or_else(|_| Err("timed out".to_string()))
 }
 
+fn authority_end(rest: &str) -> usize {
+    rest.find(['/', '?', '#']).unwrap_or(rest.len())
+}
+
 /// GET over cleartext HTTP. The key goes to a loopback address only.
 fn get_http(rest: &str, key: Option<&str>) -> Result<(u16, Vec<u8>), String> {
-    let (authority, base) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+    let (authority, tail) = rest.split_at(authority_end(rest));
+    // As in Python, the health path follows whatever the configured URL ends with.
+    let target = format!("{tail}/api/health");
+    let target = target.split('#').next().unwrap_or_default();
+    let root = if target.starts_with('/') { "" } else { "/" };
     let has_port = authority
         .rsplit_once(':')
         .is_some_and(|(_, port)| !port.contains(']'));
@@ -108,7 +116,7 @@ fn get_http(rest: &str, key: Option<&str>) -> Result<(u16, Vec<u8>), String> {
     let (mut stream, address) = connected.ok_or(failure)?;
     // HTTP/1.0 rules out a chunked response.
     let mut request = format!(
-        "GET {base}/api/health HTTP/1.0\r\nHost: {authority}\r\nAccept: */*\r\nConnection: close\r\n"
+        "GET {root}{target} HTTP/1.0\r\nHost: {authority}\r\nAccept: */*\r\nConnection: close\r\n"
     );
     if let Some(key) = key.filter(|_| address.ip().is_loopback()) {
         request.push_str(&format!("X-API-Key: {key}\r\n"));
@@ -217,8 +225,8 @@ pub(super) fn probe() -> ApiHealth {
         Err("invalid URL".to_string())
     } else if let Some(rest) = base.strip_prefix("http://") {
         // Drop any user info: it is not a credential this service accepts.
-        let authority_end = rest.find('/').unwrap_or(rest.len());
-        let start = rest[..authority_end].rfind('@').map_or(0, |at| at + 1);
+        let authority = &rest[..authority_end(rest)];
+        let start = authority.rfind('@').map_or(0, |at| at + 1);
         get_http(&rest[start..], key.as_deref())
     } else if base.starts_with("https://") {
         get_https(&url, key.as_deref())

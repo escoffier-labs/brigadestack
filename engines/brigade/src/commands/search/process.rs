@@ -98,21 +98,36 @@ fn launch_failure(program: &Path, err: &std::io::Error) -> Captured {
     }
 }
 
+/// `kill` by absolute path. A bare name would let `PATH` hide or replace it.
+#[cfg(unix)]
+const KILL_PROGRAMS: [&str; 2] = ["/bin/kill", "/usr/bin/kill"];
+
 /// Kill the child's group while the child is unreaped, so its id cannot be recycled.
 fn stop(child: &mut Child, own_group: bool) {
     #[cfg(unix)]
     if own_group {
-        let _ = Command::new("kill")
-            .args(["-KILL", "--", &format!("-{}", child.id())])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+        let group = format!("-{}", child.id());
+        let _ = KILL_PROGRAMS.iter().any(|program| {
+            Command::new(program)
+                .args(["-KILL", "--", &group])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|status| status.success())
+        });
     }
     #[cfg(not(unix))]
     let _ = own_group;
     let _ = child.kill();
     let _ = child.wait();
+}
+
+/// The instant `timeout_secs` from now, or `None` when the clock cannot hold it.
+pub(crate) fn deadline_after(timeout_secs: f64) -> Option<Instant> {
+    Duration::try_from_secs_f64(timeout_secs)
+        .ok()
+        .and_then(|timeout| Instant::now().checked_add(timeout))
 }
 
 fn run(mut command: Command, timeout_secs: f64, capture_limit: usize, own_group: bool) -> Captured {
@@ -137,9 +152,7 @@ fn run(mut command: Command, timeout_secs: f64, capture_limit: usize, own_group:
         .stderr
         .take()
         .map(|pipe| PipeReader::spawn(pipe, capture_limit));
-    let deadline = Duration::try_from_secs_f64(timeout_secs)
-        .ok()
-        .and_then(|timeout| Instant::now().checked_add(timeout));
+    let deadline = deadline_after(timeout_secs);
     let mut timed_out = false;
     let code = loop {
         match child.try_wait() {

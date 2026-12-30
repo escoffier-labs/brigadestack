@@ -67,50 +67,69 @@ pub(crate) fn redact_url_credentials(text: &str) -> String {
     out
 }
 
-fn is_field_boundary(c: char) -> bool {
-    c.is_whitespace() || matches!(c, ',' | ';' | '&' | '?' | '{' | '}' | '[' | ']' | '(' | ')')
+const AUTH_SCHEMES: [&str; 3] = ["bearer", "basic", "token"];
+
+/// The length of the credential at the start of `text`, or 0 when there is none.
+fn value_length(name: &str, text: &str) -> usize {
+    let line = text.find(['\r', '\n']).unwrap_or(text.len());
+    let unescaped = text.trim_start_matches('\\');
+    if unescaped.starts_with(['"', '\'']) {
+        // The closing quote carries as many backslashes as the opening one.
+        let quote = &text[..text.len() - unescaped.len() + 1];
+        return text
+            .match_indices(quote)
+            .skip(1)
+            .find(|(index, _)| !text[..*index].ends_with('\\'))
+            .map_or(text.len(), |(index, _)| index + quote.len());
+    }
+    let name = name.to_ascii_lowercase();
+    if name.ends_with("cookie") || name.ends_with("authorization") {
+        // Cookie pairs and multi-part schemes such as Digest fill the line.
+        return line;
+    }
+    text[..line].find(char::is_whitespace).unwrap_or(line)
+}
+
+fn skip_blanks(text: &str) -> usize {
+    text.len() - text.trim_start_matches([' ', '\t']).len()
 }
 
 /// Replace the value in `name=value`, `name: value` and `"name":"value"`.
+/// An unquoted value runs to the next whitespace, so it can take in later fields.
 fn redact_assignments(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
-    let mut value_expected = false;
-    let mut previous = "";
-    for piece in text.split_inclusive(is_field_boundary) {
-        let word = piece.trim_end_matches(is_field_boundary);
-        let boundary = &piece[word.len()..];
-        if word.is_empty() {
-            value_expected &= !boundary.contains('\n');
-            out.push_str(piece);
-            continue;
-        }
-        if value_expected {
-            let scheme = ["bearer", "basic", "token"]
+    let mut rest = text;
+    while let Some(separator) = rest.find(['=', ':']) {
+        let line_start = rest[..separator].rfind('\n').map_or(0, |index| index + 1);
+        let mut name = rest[line_start..separator]
+            .trim_end_matches(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '\\'));
+        let mut start = separator + 1;
+        if is_secret_name(name) {
+            start += skip_blanks(&rest[start..]);
+            let word = rest[start..]
+                .split(char::is_whitespace)
+                .next()
+                .unwrap_or_default();
+            if AUTH_SCHEMES
                 .iter()
-                .any(|scheme| word.eq_ignore_ascii_case(scheme));
-            let separator = matches!(word, "=" | ":");
-            out.push_str(if scheme || separator { word } else { REDACTED });
-            value_expected = scheme || separator;
-        } else if let Some((index, _)) = word.match_indices(['=', ':']).find(|(index, _)| {
-            // A separator that stands alone belongs to the word before it.
-            is_secret_name(if *index == 0 {
-                previous
-            } else {
-                &word[..*index]
-            })
-        }) {
-            out.push_str(&word[..=index]);
-            value_expected = index + 1 == word.len();
-            if !value_expected {
+                .any(|scheme| word.eq_ignore_ascii_case(scheme))
+            {
+                start += word.len();
+                start += skip_blanks(&rest[start..]);
+                name = "";
+            }
+            let length = value_length(name, &rest[start..]);
+            out.push_str(&rest[..start]);
+            if length > 0 {
                 out.push_str(REDACTED);
             }
+            rest = &rest[start + length..];
         } else {
-            out.push_str(word);
+            out.push_str(&rest[..start]);
+            rest = &rest[start..];
         }
-        previous = word;
-        value_expected &= !boundary.contains('\n');
-        out.push_str(boundary);
     }
+    out.push_str(rest);
     out
 }
 
@@ -168,6 +187,14 @@ mod tests {
             format!("API-Key: {value} rest"),
             format!("Authorization: Bearer {value} rest"),
             format!("{{\"access_token\":\"{value}\"}} rest"),
+            format!("api_key=\"two {value}\" rest"),
+            format!("password='it {value}' rest"),
+            format!("{{\\\"secret\\\": \\\"two {value}\\\"}} rest"),
+            format!("\"password\":\"a\\\" {value}\" rest"),
+            format!("Authorization:Bearer {value} rest"),
+            format!("authorization=basic {value} rest"),
+            format!("API Key: {value} rest"),
+            format!("password=a(b,{value} rest"),
             format!("GET /x?token={value}&page=1 rest"),
             format!("https://user:{value}@host.example/x rest"),
         ] {
@@ -178,6 +205,24 @@ mod tests {
                 "{clean}"
             );
         }
+    }
+
+    #[test]
+    fn redacts_whole_cookie_and_multi_part_authorization_headers() {
+        for header in [
+            "Cookie: a=one-value; b=two-value",
+            "Set-Cookie: sid=one-value; extra=two-value",
+            "Authorization: Digest user=one-value, response=two-value",
+            "Authorization: one-value two-value",
+        ] {
+            let clean = redact_with(&format!("> {header}\r\nnext: line"), &[]);
+            let name = header.split(' ').next().unwrap();
+            assert_eq!(clean, format!("> {name} [REDACTED]\r\nnext: line"));
+        }
+        assert_eq!(
+            redact_with(r#"{"cookie": "a=1; b=2", "x": 1"#, &[]),
+            r#"{"cookie": [REDACTED], "x": 1"#
+        );
     }
 
     #[test]

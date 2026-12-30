@@ -6,7 +6,7 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::Command;
 
-use super::process::run_foreground;
+use super::process::{deadline_after, run_foreground};
 use crate::CommandOutcome;
 use crate::commands::code::{CODE_GRAPH_BIN_ENV, CODE_GRAPH_BIN_NAME};
 use crate::commands::engine_bin::{EXIT_MISSING_BINARY, resolve_engine_bin};
@@ -49,7 +49,7 @@ fn sync_timeout() -> Option<f64> {
         .trim()
         .parse::<f64>()
         .ok()
-        .filter(|seconds| seconds.is_finite() && *seconds > 0.0)
+        .filter(|seconds| *seconds > 0.0 && deadline_after(*seconds).is_some())
 }
 
 fn rebrand(raw: &[u8]) -> Option<String> {
