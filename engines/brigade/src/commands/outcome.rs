@@ -24,6 +24,9 @@ use crate::commands::work_verify_lifecycle::{canonical_json_digest, file_sha256}
 use crate::commands::{expand_user, json_pretty, not_ported_subcommand};
 
 mod ops;
+pub(crate) mod proposals;
+pub(crate) mod staleness;
+pub(crate) mod trial;
 pub use ops::{
     OutcomeBackfillArgs, OutcomeBackfillCommand, OutcomeBackfillScorecardArgs, OutcomeDiffArgs,
     OutcomeExplainArgs, OutcomeForkArgs, OutcomeInstructionStalenessArgs, OutcomeLedgerArgs,
