@@ -939,7 +939,7 @@ pub(super) fn run_repair(args: &OutcomeRepairArgs) -> CommandOutcome {
     if !args.operator_confirm {
         return CommandOutcome::err(
             2,
-            "error: `brigade outcome repair` requires --operator-confirm",
+            "error: operator confirmation is required; see `brigade outcome repair --help`",
         );
     }
     let path = workspace.outcome_records_path();
