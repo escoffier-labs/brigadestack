@@ -156,8 +156,8 @@ pub fn evidence_refs(meta: &Frontmatter) -> Vec<String> {
 
 fn parse_frontmatter_strict(text: &str) -> (Frontmatter, bool) {
     let norm = text.replace("\r\n", "\n");
-    if !norm.starts_with("---\n") && norm != "---" {
-        return (Frontmatter::default(), true);
+    if !norm.starts_with("---\n") {
+        return (Frontmatter::default(), false);
     }
     let lines: Vec<&str> = norm.split('\n').collect();
     let Some(end) = lines.iter().skip(1).position(|l| l.trim() == "---") else {
@@ -407,7 +407,19 @@ pub fn evidence_id(r: &str) -> String {
     if let Some(bundle) = bundle_evidence_id(cleaned) {
         format!("{}{bundle}", legacy_bundle_prefix())
     } else {
-        cleaned.replace('\\', "/")
+        let slash = cleaned.replace('\\', "/");
+        let is_abs = slash.starts_with('/');
+        let parts: Vec<&str> = slash
+            .split('/')
+            .filter(|seg| !seg.is_empty() && *seg != ".")
+            .collect();
+        if is_abs {
+            format!("/{}", parts.join("/"))
+        } else if parts.is_empty() {
+            ".".to_string()
+        } else {
+            parts.join("/")
+        }
     }
 }
 
@@ -751,22 +763,88 @@ fn diff_card(card: &Card, fields: &BTreeMap<String, Value>) -> String {
 
 fn trust_labels(meta: &Frontmatter) -> BTreeSet<String> {
     let mut labels = BTreeSet::new();
-    for key in ["trust", "trust_label", "trust_state"] {
+    let mut root = Map::new();
+    for key in [
+        "trust",
+        "trust_label",
+        "trust_state",
+        "provenance",
+        "metadata",
+    ] {
         if let Some(s) = fm_str(meta, key) {
             if s.starts_with('{') {
-                if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(s) {
-                    if key == "trust" {
-                        let lbl = map
-                            .get("label")
-                            .and_then(Value::as_str)
-                            .unwrap_or("unknown");
-                        labels.insert(lbl.to_string());
-                    }
+                if let Ok(v) = serde_json::from_str::<Value>(s) {
+                    root.insert(key.to_string(), v);
                 } else {
                     labels.insert("unknown".to_string());
                 }
             } else {
-                labels.insert(s.to_string());
+                root.insert(key.to_string(), Value::String(s.to_string()));
+            }
+        }
+    }
+    let mut queue = std::collections::VecDeque::new();
+    queue.push_back(root);
+    let mut visited = 0usize;
+    while let Some(ctx) = queue.pop_front() {
+        if visited >= 8 {
+            break;
+        }
+        visited += 1;
+        for key in ["trust", "trust_label", "trust_state"] {
+            if let Some(val) = ctx.get(key) {
+                match val {
+                    Value::String(s) if !s.trim().is_empty() => {
+                        if s.trim().starts_with('{') {
+                            if let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(s) {
+                                if key == "trust" {
+                                    let lbl = obj
+                                        .get("label")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("unknown");
+                                    labels.insert(lbl.to_string());
+                                }
+                                if queue.len() + visited < 8 {
+                                    queue.push_back(obj);
+                                }
+                            } else {
+                                labels.insert("unknown".to_string());
+                            }
+                        } else {
+                            labels.insert(s.trim().to_string());
+                        }
+                    }
+                    Value::Object(obj) => {
+                        if key == "trust" {
+                            let lbl = obj
+                                .get("label")
+                                .and_then(Value::as_str)
+                                .unwrap_or("unknown");
+                            labels.insert(lbl.to_string());
+                        }
+                        if queue.len() + visited < 8 {
+                            queue.push_back(obj.clone());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        for nested_key in ["provenance", "metadata"] {
+            if let Some(val) = ctx.get(nested_key) {
+                match val {
+                    Value::Object(obj) if queue.len() + visited < 8 => {
+                        queue.push_back(obj.clone());
+                    }
+                    Value::String(s) if s.trim().starts_with('{') => {
+                        if let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(s) {
+                            if queue.len() + visited < 8 {
+                                queue.push_back(obj);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
             }
         }
     }
@@ -902,7 +980,7 @@ fn build_candidate(
     Value::Object(obj)
 }
 
-pub(super) fn pending_rows_for_meta(meta: &Frontmatter, rows: &[EvidenceRow]) -> Vec<EvidenceRow> {
+pub(crate) fn pending_rows_for_meta(meta: &Frontmatter, rows: &[EvidenceRow]) -> Vec<EvidenceRow> {
     let mut reference_str = fm_str(meta, "last_consolidated");
     let mut consolidated = reference_str.and_then(parse_timestamp_micros).is_some();
     if !consolidated {
@@ -917,6 +995,7 @@ pub(super) fn pending_rows_for_meta(meta: &Frontmatter, rows: &[EvidenceRow]) ->
     };
     let ref_days = parse_iso_date(ref_str);
     let date_only = ref_days.is_some();
+    let local_offset = super::evidence::local_utc_offset_micros();
     let machine_review = !consolidated
         && rows.iter().any(|row| {
             if row.kind != "reinforced" {
@@ -926,7 +1005,7 @@ pub(super) fn pending_rows_for_meta(meta: &Frontmatter, rows: &[EvidenceRow]) ->
                 return false;
             };
             if date_only {
-                ref_days.is_some_and(|rd| ts.div_euclid(86_400_000_000) >= rd)
+                ref_days.is_some_and(|rd| (ts + local_offset).div_euclid(86_400_000_000) >= rd)
             } else {
                 ts >= ref_micros
             }

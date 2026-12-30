@@ -1,6 +1,6 @@
 //! Translate reflect candidates into v2 consolidation proposals (`memory_proposal_v2_reflect.py`).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use serde_json::{Map, Value, json};
@@ -11,7 +11,10 @@ use crate::proposals::create_v2_from_ops;
 use crate::proposals::ops::{anchor_card_text, blocks};
 use crate::pytime::parse_timestamp_micros;
 
-use super::candidates::{evidence_id, evidence_refs};
+use super::candidates::{
+    Card, evidence_id, evidence_refs, invalid_outcome_ids, negative_outcome_bindings,
+    pending_rows_for_meta,
+};
 use super::evidence::EvidenceLog;
 use super::io;
 
@@ -19,6 +22,7 @@ pub struct CandidateTranslation {
     pub source_paths: Vec<String>,
     pub ops: Vec<Map<String, Value>>,
     pub op_classes: Vec<String>,
+    pub expected_source_sha256: BTreeMap<String, String>,
 }
 
 pub fn translate_candidate(
@@ -71,23 +75,31 @@ pub fn translate_candidate(
 
     let base_hashes = candidate.get("base_sha256").and_then(Value::as_object);
     let ledger = EvidenceLog::load_checked(target).map_err(|e| e.to_string())?;
+    if ledger.unsupported || ledger.invalid_warning_count > 0 || ledger.scan_window_truncated {
+        return Err("evidence log is incomplete or unreadable".into());
+    }
+
+    let mut expected_source_sha256 = BTreeMap::new();
+    let mut primary_live_text = String::new();
+    let mut primary_rows = Vec::new();
     for (idx, (cid_key, rel_path)) in source_paths.iter().enumerate() {
-        let live_text = if idx == 0 {
-            card_text.to_string()
-        } else {
-            io::read_text(&target.join(rel_path), io::MAX_CARD_BYTES, false, false)
-                .map_err(|e| e.to_string())?
-                .ok_or_else(|| format!("card not found: {rel_path}"))?
-        };
+        let live_text = io::read_text(&target.join(rel_path), io::MAX_CARD_BYTES, false, false)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("card not found: {rel_path}"))?;
+        if idx == 0 && !card_text.is_empty() && card_text != live_text {
+            return Err("candidate base hash drift".into());
+        }
+        let actual = io::sha256(live_text.as_bytes());
         if let Some(expected) = base_hashes
             .and_then(|m| m.get(cid_key))
             .and_then(Value::as_str)
         {
-            let actual = io::sha256(live_text.as_bytes());
             if actual != expected {
                 return Err("candidate base hash drift".into());
             }
         }
+        expected_source_sha256.insert(rel_path.clone(), actual);
+
         let card_meta = Frontmatter::parse(&live_text);
         let identity = card_identity(&card_meta, rel_path);
         let existing_refs: BTreeSet<String> = evidence_refs(&card_meta)
@@ -99,8 +111,25 @@ pub fn translate_candidate(
             .chain(identity.aliases.iter().map(String::as_str))
         {
             if let Some(rows) = ledger.by_identity.get(key) {
-                card_rows.extend(rows.iter().cloned());
+                for row in rows {
+                    let mut cloned = row.clone();
+                    cloned.evidence_id = evidence_id(&row.evidence_id);
+                    card_rows.push(cloned);
+                }
             }
+        }
+        let card = Card {
+            path: rel_path.clone(),
+            text: live_text.clone(),
+            meta: card_meta.clone(),
+            identity: identity.clone(),
+            rows: card_rows.clone(),
+        };
+        // Unconditionally refuse on any negative-outcome binding or unresolved negative-outcome receipt,
+        // even if cited in frontmatter.
+        let (neg_bindings, neg_unresolved) = negative_outcome_bindings(target, &card, None);
+        if !neg_bindings.is_empty() || !neg_unresolved.is_empty() {
+            return Err("current verification evidence needs review; refresh the candidate".into());
         }
         let has_cutoff = super::evidence::fm_str(&card_meta, "last_consolidated")
             .filter(|s| parse_timestamp_micros(s).is_some())
@@ -113,17 +142,22 @@ pub fn translate_candidate(
             })
             .is_some();
         let active_rows = if has_cutoff {
-            super::candidates::pending_rows_for_meta(&card_meta, &card_rows)
+            pending_rows_for_meta(&card_meta, &card_rows)
         } else {
-            card_rows
+            card_rows.clone()
         };
         for row in active_rows {
-            if matches!(row.kind.as_str(), "opposite-polarity" | "negative-outcome") {
-                let norm_id = evidence_id(&row.evidence_id);
-                if !existing_refs.contains(&norm_id) {
-                    return Err("live contrary or negative-outcome evidence blocks proposal".into());
-                }
+            if matches!(row.kind.as_str(), "opposite-polarity" | "near-match")
+                && !existing_refs.contains(&row.evidence_id)
+            {
+                return Err(
+                    "current evidence contradicts or needs review; refresh the candidate".into(),
+                );
             }
+        }
+        if idx == 0 {
+            primary_live_text = live_text;
+            primary_rows = card_rows;
         }
     }
 
@@ -132,57 +166,74 @@ pub fn translate_candidate(
     let ev_ids: Vec<String> = candidate
         .get("evidence_ids")
         .and_then(Value::as_array)
-        .ok_or_else(|| "reflect candidate missing evidence_ids".to_string())?
-        .iter()
-        .filter_map(Value::as_str)
-        .map(str::to_string)
-        .collect();
-    if ev_ids.is_empty() {
-        return Err("reflect candidate has no evidence_ids".into());
-    }
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(evidence_id)
+                .collect()
+        })
+        .unwrap_or_default();
 
-    let anchored = anchor_card_text(card_text, &primary_path).map_err(|e| e.message)?;
-    let addressable = blocks(&anchored).map_err(|e| e.message)?;
-    let Some(block) = addressable.first() else {
-        return Err("no addressable claim block in card".into());
+    let anchored = anchor_card_text(&primary_live_text, &primary_path).map_err(|e| e.message)?;
+    let card_blocks = blocks(&anchored).map_err(|e| e.message)?;
+    let Some(block) = card_blocks.first() else {
+        return Err("card has no anchorable claim blocks".into());
     };
     let Some(block_id) = block.block_id.as_deref() else {
-        return Err("claim block missing anchor id".into());
+        return Err("card claim block missing anchor id".into());
     };
 
-    let meta = Frontmatter::parse(card_text);
-    let existing_refs: BTreeSet<String> = evidence_refs(&meta)
+    let meta = Frontmatter::parse(&primary_live_text);
+    let existing: BTreeSet<String> = evidence_refs(&meta)
         .into_iter()
         .map(|r| evidence_id(&r))
         .collect();
-    let has_new_evidence = ev_ids.iter().any(|r| !existing_refs.contains(r));
+    let new_ev_ids: Vec<String> = ev_ids
+        .iter()
+        .filter(|id| !existing.contains(*id))
+        .cloned()
+        .collect();
 
     let mut ops: Vec<Map<String, Value>> = Vec::new();
     let mut op_classes: BTreeSet<String> = BTreeSet::new();
 
-    if kind == "stale-newer-evidence" || has_new_evidence {
+    if matches!(kind, "reinforce" | "stale-newer-evidence") {
+        let append_ids = if !new_ev_ids.is_empty() {
+            new_ev_ids
+        } else if kind == "stale-newer-evidence" && !ev_ids.is_empty() {
+            ev_ids.clone()
+        } else {
+            return Err("no new evidence ids to append".into());
+        };
         let mut op = Map::new();
         op.insert("type".into(), json!("append_evidence"));
         op.insert("card_path".into(), json!(primary_path));
         op.insert("block_id".into(), json!(block_id));
         op.insert("expected_block_hash".into(), json!(block.sha256));
-        op.insert("evidence_ids".into(), json!(ev_ids));
+        op.insert("evidence_ids".into(), json!(append_ids));
         if kind == "stale-newer-evidence" {
             let identity = card_identity(&meta, &primary_path);
-            let ev_set: BTreeSet<&str> = ev_ids.iter().map(String::as_str).collect();
+            let primary_card = Card {
+                path: primary_path.clone(),
+                text: primary_live_text.clone(),
+                meta: meta.clone(),
+                identity,
+                rows: primary_rows.clone(),
+            };
+            let ev_set: BTreeSet<String> = append_ids.iter().cloned().collect();
+            let invalid = invalid_outcome_ids(target, &primary_card, &ev_set);
             let mut best_ts: Option<(i64, String)> = None;
-            for key in std::iter::once(identity.card_id.as_str())
-                .chain(identity.aliases.iter().map(String::as_str))
-            {
-                if let Some(rows) = ledger.by_identity.get(key) {
-                    for row in rows {
-                        let norm_id = evidence_id(&row.evidence_id);
-                        if ev_set.contains(norm_id.as_str()) {
-                            let ts_micros = parse_timestamp_micros(&row.ts).unwrap_or(0);
-                            if best_ts.as_ref().is_none_or(|(b, _)| ts_micros > *b) {
-                                best_ts = Some((ts_micros, row.ts.clone()));
-                            }
-                        }
+            for row in &primary_rows {
+                if row.kind == "reinforced"
+                    || row.kind == "negative-outcome"
+                    || invalid.contains(&row.evidence_id)
+                {
+                    continue;
+                }
+                if ev_set.contains(&row.evidence_id) {
+                    let ts_micros = parse_timestamp_micros(&row.ts).unwrap_or(0);
+                    if best_ts.as_ref().is_none_or(|(b, _)| ts_micros > *b) {
+                        best_ts = Some((ts_micros, row.ts.clone()));
                     }
                 }
             }
@@ -215,31 +266,17 @@ pub fn translate_candidate(
         source_paths: source_paths.into_iter().map(|(_, p)| p).collect(),
         ops,
         op_classes: op_classes.into_iter().collect(),
+        expected_source_sha256,
     })
 }
 
 pub fn propose_candidate(
     target: &Path,
     candidate: &Value,
+    run_id: Option<&str>,
     reason: Option<&str>,
 ) -> Result<Value, String> {
-    let card_paths = candidate
-        .get("card_paths")
-        .and_then(Value::as_object)
-        .ok_or_else(|| "reflect candidate missing card_paths".to_string())?;
-    let mut paths: Vec<String> = card_paths
-        .values()
-        .filter_map(Value::as_str)
-        .map(str::to_string)
-        .collect();
-    paths.sort();
-    let Some(primary_rel) = paths.first() else {
-        return Err("reflect candidate has no card_paths".into());
-    };
-    let card_text = io::read_text(&target.join(primary_rel), io::MAX_CARD_BYTES, false, false)
-        .map_err(|e| e.to_string())?
-        .ok_or_else(|| format!("card not found: {primary_rel}"))?;
-    let translation = translate_candidate(target, candidate, &card_text)?;
+    let translation = translate_candidate(target, candidate, "")?;
     let cid = candidate
         .get("candidate_id")
         .and_then(Value::as_str)
@@ -255,5 +292,7 @@ pub fn propose_candidate(
         &translation.ops,
         effective_reason,
         true,
+        run_id.map(|r| (r, cid)),
+        Some(&translation.expected_source_sha256),
     )
 }

@@ -118,7 +118,7 @@ fn stat_signature(meta: &fs::Metadata) -> (u64, u64, u64, i64, i64, i64, i64) {
     (0, 0, meta.len(), 0, 0, 0, 0)
 }
 
-fn local_utc_offset_micros() -> i64 {
+pub(super) fn local_utc_offset_micros() -> i64 {
     let Ok(out) = std::process::Command::new("date").arg("+%z").output() else {
         return 0;
     };
@@ -445,6 +445,180 @@ fn is_native_verify_run_id(name: &str) -> bool {
             .all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'))
 }
 
+fn receipt_digest_ok(receipt: &Map<String, Value>) -> bool {
+    let Some(expected) = receipt
+        .get("digests")
+        .and_then(Value::as_object)
+        .and_then(|d| d.get("receipt_sha256"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    else {
+        return false;
+    };
+    let mut stripped = receipt.clone();
+    stripped.remove("digests");
+    let actual = io::sha256(&io::json_bytes(&Value::Object(stripped)));
+    actual == expected
+}
+
+fn manifest_binding_structure_complete(mb: &Map<String, Value>) -> bool {
+    let mid_ok = mb
+        .get("manifest_id")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.is_empty());
+    let sha_ok = mb
+        .get("payload_sha256")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.is_empty());
+    let base_ok = match mb.get("base_source") {
+        None | Some(Value::Null) => true,
+        Some(Value::String(s)) => matches!(s.as_str(), "default_branch" | "no_remote"),
+        _ => false,
+    };
+    mid_ok && sha_ok && base_ok
+}
+
+fn verifier_identity_complete(binding: &Map<String, Value>) -> bool {
+    let Some(verifier) = binding.get("verifier_identity").and_then(Value::as_object) else {
+        return false;
+    };
+    verifier
+        .get("verifier_id")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.is_empty())
+        && verifier
+            .get("session_id")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.is_empty())
+}
+
+fn verify_trial_eligible(
+    receipt: &Map<String, Value>,
+    binding: &Map<String, Value>,
+    target: &Path,
+) -> bool {
+    if !receipt_digest_ok(receipt) {
+        return false;
+    }
+    let Some(commands) = receipt.get("commands").and_then(Value::as_array) else {
+        return false;
+    };
+    if commands.is_empty()
+        || commands.iter().any(|c| {
+            c.as_object()
+                .and_then(|o| o.get("check_role"))
+                .and_then(Value::as_str)
+                .is_none_or(|s| s.trim().is_empty())
+        })
+    {
+        return false;
+    }
+    let Some(mb) = binding.get("manifest_binding").and_then(Value::as_object) else {
+        return false;
+    };
+    if !manifest_binding_structure_complete(mb) || !verifier_identity_complete(binding) {
+        return false;
+    }
+    if receipt.get("verify_manifest_id").and_then(Value::as_str)
+        != mb.get("manifest_id").and_then(Value::as_str)
+    {
+        return false;
+    }
+    match binding.get("binding_mode").and_then(Value::as_str) {
+        Some("patch_backed") => {
+            let Some(pb) = binding.get("patch_binding").and_then(Value::as_object) else {
+                return false;
+            };
+            let (Some(subject_path), Some(subject_hash)) = (
+                pb.get("subject_path")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty()),
+                pb.get("subject_hash")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty()),
+            ) else {
+                return false;
+            };
+            for key in [
+                "baseline_commit",
+                "tree_fingerprint",
+                "changes_patch_sha256",
+            ] {
+                let Some(val) = pb
+                    .get(key)
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                else {
+                    return false;
+                };
+                if receipt.get(key).and_then(Value::as_str) != Some(val) {
+                    return false;
+                }
+            }
+            let Some(receipt_dir) = receipt.get("path").and_then(Value::as_str) else {
+                return false;
+            };
+            let patch_file = Path::new(receipt_dir).join("changes.patch");
+            let Ok(Some(patch_bytes)) = io::read_bytes(&patch_file, MAX_INPUT_BYTES, false, false)
+            else {
+                return false;
+            };
+            if patch_bytes.iter().all(|b| b.is_ascii_whitespace()) {
+                return false;
+            }
+            let Some(expected_patch_sha) =
+                receipt.get("changes_patch_sha256").and_then(Value::as_str)
+            else {
+                return false;
+            };
+            if io::sha256(&patch_bytes) != expected_patch_sha {
+                return false;
+            }
+            let Some(producer) = binding.get("producer_binding").and_then(Value::as_object) else {
+                return false;
+            };
+            if binding.get("patch_source").and_then(Value::as_str) == Some("generated") {
+                let verifier_session = binding
+                    .get("verifier_identity")
+                    .and_then(Value::as_object)
+                    .and_then(|v| v.get("session_id"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let producer_session = producer
+                    .get("work_session_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if verifier_session.is_empty()
+                    || producer_session.is_empty()
+                    || verifier_session == producer_session
+                {
+                    return false;
+                }
+            }
+            let Ok(rel_subject) = io::relative(subject_path) else {
+                return false;
+            };
+            let Ok(Some(subject_bytes)) =
+                io::read_bytes(&target.join(&rel_subject), MAX_INPUT_BYTES, false, false)
+            else {
+                return false;
+            };
+            format!("sha256:{}", io::sha256(&subject_bytes)) == subject_hash
+        }
+        Some("fixture_eval") => {
+            let Some(fb) = binding.get("fixture_binding").and_then(Value::as_object) else {
+                return false;
+            };
+            ["manifest_id", "case_id", "check_id"].iter().all(|k| {
+                fb.get(*k)
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.is_empty())
+            })
+        }
+        _ => false,
+    }
+}
+
 fn generic_completed_verify(receipt: &Map<String, Value>, run_id: &str, native: bool) -> bool {
     if receipt.get("status").and_then(Value::as_str) != Some("completed")
         || receipt.get("run_id").and_then(Value::as_str) != Some(run_id)
@@ -492,12 +666,18 @@ fn generic_completed_verify(receipt: &Map<String, Value>, run_id: &str, native: 
     {
         return false;
     }
+    if (native || receipt.contains_key("digests")) && !receipt_digest_ok(receipt) {
+        return false;
+    }
     if !receipt.contains_key("subject_binding") {
         return receipt
             .get("verify_manifest_id")
             .is_none_or(|v| v.is_null() || v.as_str() == Some(""));
     }
     let Some(binding) = receipt.get("subject_binding").and_then(Value::as_object) else {
+        return false;
+    };
+    let Some(mb) = binding.get("manifest_binding").and_then(Value::as_object) else {
         return false;
     };
     binding.get("artifact_kind").and_then(Value::as_str) == Some("skill")
@@ -509,10 +689,10 @@ fn generic_completed_verify(receipt: &Map<String, Value>, run_id: &str, native: 
             .get("content_fingerprint")
             .and_then(Value::as_str)
             .is_some_and(|s| !s.is_empty())
-        && binding
-            .get("manifest_binding")
-            .and_then(Value::as_object)
-            .and_then(|m| m.get("manifest_id"))
+        && manifest_binding_structure_complete(mb)
+        && verifier_identity_complete(binding)
+        && mb
+            .get("manifest_id")
             .and_then(Value::as_str)
             .is_some_and(|mid| {
                 receipt.get("verify_manifest_id").and_then(Value::as_str) == Some(mid)
@@ -795,6 +975,9 @@ fn validate_outcome(
         if ts != stamp {
             return None;
         }
+    }
+    if !verify_trial_eligible(&receipt, binding, target) {
+        return None;
     }
     let expected_outcome = if negative { -1 } else { 1 };
     if effectiveness_outcome(&receipt) != Some(expected_outcome) {

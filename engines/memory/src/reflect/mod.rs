@@ -151,10 +151,10 @@ fn resolve_target(target: &Path) -> Result<PathBuf, String> {
     Ok(p)
 }
 
-fn hub_mode_enabled(target: &Path) -> bool {
+fn hub_mode_enabled(target: &Path) -> Result<bool, String> {
     load_workspace_hub_settings(target)
-        .ok()
-        .is_some_and(|s| s.mode != "off")
+        .map(|s| s.mode != "off")
+        .map_err(|e| e.to_string())
 }
 
 fn runs_root(target: &Path) -> PathBuf {
@@ -272,7 +272,10 @@ fn read_run_candidates(
     Ok(candidates)
 }
 
-pub fn load_candidate(target: &Path, candidate_id: &str) -> Result<Option<Value>, ReflectIoError> {
+pub fn load_candidate_with_run_id(
+    target: &Path,
+    candidate_id: &str,
+) -> Result<Option<(String, Value)>, ReflectIoError> {
     if !CANDIDATE_ID_RE.is_match(candidate_id) {
         return Err(ReflectIoError::Invalid("invalid candidate id".into()));
     }
@@ -284,57 +287,166 @@ pub fn load_candidate(target: &Path, candidate_id: &str) -> Result<Option<Value>
         let Ok(cands) = read_run_candidates(target, run) else {
             continue;
         };
+        let run_id = run
+            .get("run_id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
         for cand in cands {
             if cand.get("candidate_id").and_then(Value::as_str) == Some(candidate_id) {
-                return Ok(Some(cand));
+                return Ok(Some((run_id, cand)));
             }
         }
     }
     Ok(None)
 }
 
+pub fn load_candidate(target: &Path, candidate_id: &str) -> Result<Option<Value>, ReflectIoError> {
+    Ok(load_candidate_with_run_id(target, candidate_id)?.map(|(_, cand)| cand))
+}
+
+#[cfg(unix)]
+fn is_safe_prune_file(meta: &fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let uid = unsafe_free_current_uid();
+    meta.is_file() && meta.nlink() == 1 && uid.is_none_or(|u| meta.uid() == u)
+}
+
+#[cfg(not(unix))]
+fn is_safe_prune_file(meta: &fs::Metadata) -> bool {
+    meta.is_file()
+}
+
+#[cfg(unix)]
+fn unsafe_free_current_uid() -> Option<u32> {
+    std::fs::metadata("/proc/self")
+        .ok()
+        .map(|m| std::os::unix::fs::MetadataExt::uid(&m))
+}
+
+fn parse_run_dir_timestamp_micros(name: &str) -> Option<i64> {
+    // Format: YYYYMMDD-HHMMSS-UUUUUU-<hex>
+    let parts: Vec<&str> = name.split('-').collect();
+    if parts.len() != 4 || parts[0].len() != 8 || parts[1].len() != 6 || parts[2].len() != 6 {
+        return None;
+    }
+    let iso = format!(
+        "{}-{}-{}T{}:{}:{}.{}Z",
+        &parts[0][0..4],
+        &parts[0][4..6],
+        &parts[0][6..8],
+        &parts[1][0..2],
+        &parts[1][2..4],
+        &parts[1][4..6],
+        parts[2],
+    );
+    parse_timestamp_micros(&iso)
+}
+
 fn prune_runs(target: &Path) -> Result<usize, ReflectIoError> {
+    const ALLOWED_ARTIFACTS: &[&str] = &["receipt.json", "candidates.jsonl", "automatic.json"];
+    const IN_PROGRESS_GRACE_MICROS: i64 = 3600 * 1_000_000;
+
     let root = runs_root(target);
     if !root.exists() {
         return Ok(0);
     }
-    let (runs, _) = read_runs(target)?;
+    io::check_directory(&root, false)?;
+    let (valid_runs, _) = read_runs(target)?;
+    let latest_completed_id = valid_runs
+        .iter()
+        .find(|r| r.get("status").and_then(Value::as_str) == Some("completed"))
+        .and_then(|r| r.get("run_id").and_then(Value::as_str))
+        .map(String::from);
+
     let now_micros = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_micros() as i64)
         .unwrap_or(0);
     let cutoff_micros = now_micros - RETAIN_DAYS * 86_400 * 1_000_000;
-    let latest_completed_id = runs
-        .iter()
-        .find(|r| r.get("status").and_then(Value::as_str) == Some("completed"))
-        .and_then(|r| r.get("run_id").and_then(Value::as_str))
-        .map(String::from);
+
+    let mut names = Vec::new();
+    for entry in fs::read_dir(&root)
+        .map_err(|e| ReflectIoError::Io(format!("cannot read reflect runs: {e}")))?
+    {
+        let entry = entry.map_err(|e| ReflectIoError::Io(e.to_string()))?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !RUN_NAME_RE.is_match(&name) {
+            continue;
+        }
+        let meta = fs::symlink_metadata(entry.path())
+            .map_err(|e| ReflectIoError::Io(format!("cannot stat reflect run: {e}")))?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(ReflectIoError::Io(
+                "reflect run directory is not a regular directory".into(),
+            ));
+        }
+        names.push(name);
+    }
+    names.sort();
+    names.reverse();
+
+    let mut retained_recent = 0usize;
     let mut pruned = 0usize;
-    for (idx, run) in runs.iter().enumerate() {
-        let Some(run_id) = run.get("run_id").and_then(Value::as_str) else {
-            continue;
-        };
-        if latest_completed_id.as_deref() == Some(run_id) {
+    for name in names {
+        let dir = root.join(&name);
+        let dir_meta = fs::symlink_metadata(&dir)
+            .map_err(|e| ReflectIoError::Io(format!("cannot stat reflect run: {e}")))?;
+        let dir_mtime_micros = dir_meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_micros() as i64)
+            .unwrap_or(0);
+        if dir_mtime_micros > now_micros {
             continue;
         }
-        let over_count = idx >= RETAIN_RUNS;
-        let over_age = run
-            .get("started_at")
-            .and_then(Value::as_str)
-            .and_then(parse_timestamp_micros)
-            .is_some_and(|micros| micros < cutoff_micros);
-        if over_count || over_age {
-            let dir = root.join(run_id);
-            for artifact in ["receipt.json", "candidates.jsonl", "automatic.json"] {
-                let p = dir.join(artifact);
-                if p.exists() {
-                    let _ = fs::remove_file(&p);
-                }
-            }
-            if fs::remove_dir(&dir).is_ok() {
-                pruned += 1;
-            }
+        let started_micros = parse_run_dir_timestamp_micros(&name);
+        if started_micros.is_some_and(|s| s > now_micros) {
+            continue;
         }
+        let receipt_path = dir.join("receipt.json");
+        if !receipt_path.exists() && now_micros - dir_mtime_micros < IN_PROGRESS_GRACE_MICROS {
+            continue;
+        }
+        let over_age = started_micros.is_some_and(|s| s < cutoff_micros);
+        let over_count = retained_recent >= RETAIN_RUNS;
+        if !over_age && !over_count {
+            retained_recent += 1;
+            continue;
+        }
+        if latest_completed_id.as_deref() == Some(name.as_str()) {
+            continue;
+        }
+
+        // Verify directory contains only allowed safe regular single-link files owned by current UID.
+        let mut to_remove = Vec::new();
+        for entry in fs::read_dir(&dir)
+            .map_err(|e| ReflectIoError::Io(format!("cannot read reflect run dir: {e}")))?
+        {
+            let entry = entry.map_err(|e| ReflectIoError::Io(e.to_string()))?;
+            let fname = entry.file_name().to_string_lossy().into_owned();
+            if !ALLOWED_ARTIFACTS.contains(&fname.as_str()) {
+                return Err(ReflectIoError::Io(format!(
+                    "unexpected file in reflect run directory: {fname}"
+                )));
+            }
+            let fmeta = fs::symlink_metadata(entry.path())
+                .map_err(|e| ReflectIoError::Io(format!("cannot stat reflect artifact: {e}")))?;
+            if fmeta.file_type().is_symlink() || !is_safe_prune_file(&fmeta) {
+                return Err(ReflectIoError::Io(format!(
+                    "unsafe reflect artifact cannot be pruned: {fname}"
+                )));
+            }
+            to_remove.push(entry.path());
+        }
+        for p in to_remove {
+            fs::remove_file(&p)
+                .map_err(|e| ReflectIoError::Io(format!("cannot remove reflect artifact: {e}")))?;
+        }
+        fs::remove_dir(&dir)
+            .map_err(|e| ReflectIoError::Io(format!("cannot remove reflect run dir: {e}")))?;
+        pruned += 1;
     }
     Ok(pruned)
 }
@@ -365,7 +477,19 @@ pub fn run_command(opts: &RunOptions) -> ReflectCommandResult {
         }
     };
 
-    if opts.hub || hub_mode_enabled(&target) {
+    let hub_enabled = match hub_mode_enabled(&target) {
+        Ok(v) => v,
+        Err(e) => {
+            let payload = json!({"status": "refused", "error": e});
+            return ReflectCommandResult::from_payload(
+                &payload,
+                "run",
+                opts.dry_run,
+                opts.json_output,
+            );
+        }
+    };
+    if opts.hub || hub_enabled {
         return ReflectCommandResult::err(
             3,
             "error: memory reflect run --hub (or hub mode != off) is not yet ported to Rust (use Python CLI)\n".into(),
@@ -497,10 +621,18 @@ pub fn run_command(opts: &RunOptions) -> ReflectCommandResult {
         let automatic = policy::local_fallback(&target, &cands);
         let auto_val = Value::Array(automatic);
         payload.insert("automatic".into(), auto_val.clone());
-        let _ = io::write_exclusive(
+        if let Err(e) = io::write_exclusive(
             &target.join(format!("{ROOT}/{run_id}/automatic.json")),
             &io::json_bytes(&auto_val),
-        );
+        ) {
+            let err_payload = json!({"status": "refused", "error": e.to_string()});
+            return ReflectCommandResult::from_payload(
+                &err_payload,
+                "run",
+                opts.dry_run,
+                opts.json_output,
+            );
+        }
     }
 
     ReflectCommandResult::from_payload(
@@ -653,7 +785,7 @@ pub fn propose_command(
             return ReflectCommandResult::from_payload(&payload, "propose", false, json_output);
         }
     };
-    let cand = match load_candidate(&target, candidate_id) {
+    let (run_id, cand) = match load_candidate_with_run_id(&target, candidate_id) {
         Ok(Some(c)) => c,
         Ok(None) => {
             let payload = json!({"status": "refused", "error": "candidate not found"});
@@ -664,7 +796,12 @@ pub fn propose_command(
             return ReflectCommandResult::from_payload(&payload, "propose", false, json_output);
         }
     };
-    match propose::propose_candidate(&target, &cand, Some(reason)) {
+    let run_id_opt = if run_id.is_empty() {
+        None
+    } else {
+        Some(run_id.as_str())
+    };
+    match propose::propose_candidate(&target, &cand, Some(reason), run_id_opt) {
         Ok(proposal) => {
             ReflectCommandResult::from_payload(&proposal, "propose", false, json_output)
         }

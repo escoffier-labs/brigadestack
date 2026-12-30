@@ -1160,10 +1160,17 @@ fn resolve_v2_evidence(
     let mut digests = BTreeMap::new();
     let mut resolved = BTreeSet::new();
     for r in &explicit_refs {
-        let rel =
-            check_relative(r).map_err(|_| ProposalError::input("op evidence does not resolve"))?;
-        let Some(bytes) = read_bounded(target, &rel, MAX_CARD_BYTES, true)? else {
-            return Err(ProposalError::input("op evidence does not resolve"));
+        let bytes = if let Some(bundle_path) = crate::reflect::candidates::evidence_bundle_path(r).1
+        {
+            crate::reflect::io::read_bytes(&bundle_path, MAX_CARD_BYTES, false, false)
+                .map_err(|_| ProposalError::input("op evidence does not resolve"))?
+                .ok_or_else(|| ProposalError::input("op evidence does not resolve"))?
+        } else {
+            let trimmed = r.strip_prefix("receipt:").unwrap_or(r);
+            let rel = check_relative(trimmed)
+                .map_err(|_| ProposalError::input("op evidence does not resolve"))?;
+            read_bounded(target, &rel, MAX_CARD_BYTES, true)?
+                .ok_or_else(|| ProposalError::input("op evidence does not resolve"))?
         };
         let s = std::str::from_utf8(&bytes)
             .map_err(|_| ProposalError::input("op evidence is not valid UTF-8"))?;
@@ -2254,13 +2261,54 @@ pub fn create_command(opts: &CreateOptions) -> ProposalCommandResult {
     }
 }
 
+/// Load workspace care configuration and binding digests without mutating state (used by `reflect preflight`).
+pub(crate) fn configuration_binding(target: &Path) -> Result<(MemoryCareConfig, Value), String> {
+    let target = resolve_target(target).map_err(|e| e.message)?;
+    load_configuration(&target, true).map_err(|e| e.message)
+}
+
+fn verify_expected_source_hashes(
+    proposal: &Map<String, Value>,
+    expected_source_sha256: Option<&BTreeMap<String, String>>,
+) -> Result<(), String> {
+    let Some(expected) = expected_source_sha256 else {
+        return Ok(());
+    };
+    let Some(sources) = proposal.get("sources").and_then(Value::as_array) else {
+        return Err("proposal sources missing".to_string());
+    };
+    if sources.len() != expected.len() {
+        return Err("source card set drift".to_string());
+    }
+    for src in sources {
+        let path = src
+            .get("path")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "proposal source path missing".to_string())?;
+        let sha = src
+            .get("sha256")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "proposal source sha256 missing".to_string())?;
+        let Some(exp) = expected.get(path) else {
+            return Err("source card set drift".to_string());
+        };
+        if exp != sha {
+            return Err("source card hash drift".to_string());
+        }
+    }
+    Ok(())
+}
+
 /// Create and persist a v2 `consolidate` proposal directly from typed ops (used by `reflect propose`).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn create_v2_from_ops(
     target: &Path,
     source_paths: &[String],
     ops_list: &[Map<String, Value>],
     reason: &str,
     anchor_blocks: bool,
+    reflect_meta: Option<(&str, &str)>,
+    expected_source_sha256: Option<&BTreeMap<String, String>>,
 ) -> Result<Value, String> {
     let target = resolve_target(target).map_err(|e| e.message)?;
     let reason = check_reason(reason).map_err(|e| e.message)?;
@@ -2281,6 +2329,16 @@ pub(crate) fn create_v2_from_ops(
         &proposal_id,
     )
     .map_err(|e| e.message)?;
+    verify_expected_source_hashes(&proposal, expected_source_sha256)?;
+    if let Some((run_id, candidate_id)) = reflect_meta {
+        proposal.insert(
+            "reflect".to_string(),
+            json!({
+                "run_id": run_id,
+                "candidate_id": candidate_id,
+            }),
+        );
+    }
     proposal.insert("proposal_path".to_string(), json!(proposal_path));
     let digest = sha256_hex(&canonical_json_bytes(&Value::Object(proposal.clone())));
     proposal.insert("digest".to_string(), json!(digest));
@@ -2295,11 +2353,12 @@ pub(crate) fn preview_v2_from_ops(
     source_paths: &[String],
     ops_list: &[Map<String, Value>],
     reason: &str,
+    expected_source_sha256: Option<&BTreeMap<String, String>>,
 ) -> Result<Map<String, Value>, String> {
     let target = resolve_target(target).map_err(|e| e.message)?;
     let reason = check_reason(reason).map_err(|e| e.message)?;
     let (care, binding) = load_configuration(&target, true).map_err(|e| e.message)?;
-    compose_v2(
+    let proposal = compose_v2(
         &target,
         &care,
         &binding,
@@ -2309,7 +2368,9 @@ pub(crate) fn preview_v2_from_ops(
         &reason,
         "preflight",
     )
-    .map_err(|e| e.message)
+    .map_err(|e| e.message)?;
+    verify_expected_source_hashes(&proposal, expected_source_sha256)?;
+    Ok(proposal)
 }
 
 pub fn show_command(target: &Path, proposal_id: &str, json_output: bool) -> ProposalCommandResult {

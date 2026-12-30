@@ -92,7 +92,7 @@ pub fn local_fallback(target: &Path, candidates: &[Value]) -> Vec<Value> {
         let checks = if reason.is_some() {
             Value::Array(Vec::new())
         } else {
-            preflight_payload(target, cid, None)
+            preflight_payload(target, cid)
                 .get("checks")
                 .cloned()
                 .unwrap_or_else(|| Value::Array(Vec::new()))
