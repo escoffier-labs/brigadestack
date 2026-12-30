@@ -1020,9 +1020,16 @@ pub(super) fn run_repair(args: &OutcomeRepairArgs) -> CommandOutcome {
             Ok(SerdeValue::Object(mut obj))
                 if obj.contains_key("artifact_id") && obj.contains_key("source") =>
             {
-                if let Some(recorded_digest) = obj.get("digest").and_then(SerdeValue::as_str) {
-                    let expected_digest = canonical_json_digest(&obj, &["digest"]);
-                    if recorded_digest != expected_digest {
+                match obj.get("digest") {
+                    None | Some(SerdeValue::Null) => {}
+                    Some(SerdeValue::String(recorded_digest)) => {
+                        let expected_digest = canonical_json_digest(&obj, &["digest"]);
+                        if recorded_digest != &expected_digest {
+                            invalid_lines.push((*line).to_string());
+                            continue;
+                        }
+                    }
+                    Some(_) => {
                         invalid_lines.push((*line).to_string());
                         continue;
                     }
