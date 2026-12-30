@@ -910,14 +910,20 @@ def check_target(
     stderr_text = ""
     exit_code: int | None = 0
     timed_out = False
+    clean_succeeded = False
     if clean:
         clean_started = time.perf_counter()
         try:
             clean_result = _runner_call(["cargo", "clean"], timeout=timeout, cwd=target_root, runner=runner)
-            clean_exit = int(clean_result.returncode)
+            clean_exit: int | None = int(clean_result.returncode)
             clean_out = clean_result.stdout or ""
             clean_err = clean_result.stderr or ""
-        except (OSError, subprocess.TimeoutExpired) as exc:
+        except subprocess.TimeoutExpired as exc:
+            timed_out = True
+            clean_exit = None
+            clean_out = _decode_timeout(exc.stdout)
+            clean_err = _decode_timeout(exc.stderr) or f"cargo clean timed out after {timeout}s"
+        except OSError as exc:
             clean_exit = 1
             clean_out = ""
             clean_err = str(exc)
@@ -925,7 +931,7 @@ def check_target(
             {
                 "argv": ["cargo", "clean"],
                 "cwd": str(target_root),
-                "exit_code": clean_exit,
+                "exit_code": clean_exit if clean_exit is not None else -1,
                 "duration_seconds": round(time.perf_counter() - clean_started, 3),
                 "stdout_log": "00-cargo-clean.stdout.log",
                 "stderr_log": "00-cargo-clean.stderr.log",
@@ -935,8 +941,12 @@ def check_target(
             log_dir.mkdir(parents=True, exist_ok=True)
             (log_dir / "00-cargo-clean.stdout.log").write_text(clean_out, encoding="utf-8")
             (log_dir / "00-cargo-clean.stderr.log").write_text(clean_err, encoding="utf-8")
+        if clean_exit == 0:
+            clean_succeeded = True
+        elif not timed_out:
+            policy_violations.append(f"cargo_clean_failed: exit_code={clean_exit}")
 
-    if not policy_violations:
+    if not policy_violations and not timed_out:
         cmd_started = time.perf_counter()
         try:
             result = _runner_call(argv, timeout=timeout, cwd=target_root, runner=runner)
@@ -1057,7 +1067,7 @@ def check_target(
         policy_violations=policy_violations,
         trust_boundary=policy.trust_boundary,
         duration_seconds=round(time.perf_counter() - started, 3),
-        cache_mode="clean" if clean else "incremental",
+        cache_mode="clean" if clean_succeeded else "incremental",
         checker_info=checker_info,
         applied_audit_allowances=applied_allowances,
     )

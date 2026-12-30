@@ -1324,15 +1324,15 @@ def _lock_path_kinds(path: str, policy: ProofPolicy) -> set[str]:
 
 
 def _base_blob_map(target: Path, base: str) -> dict[str, str]:
-    result = runguard._git(target, "ls-tree", "-r", base, timeout=30.0)
+    result = runguard._git(target, "ls-tree", "-rz", base, timeout=30.0)
     if result.code != 0:
         detail = result.stderr.strip() or result.stdout.strip()
         raise ProofPolicyError(f"git ls-tree failed: {detail}")
     blobs: dict[str, str] = {}
-    for line in result.stdout.splitlines():
-        if not line:
+    for entry in result.stdout.split("\0"):
+        if not entry:
             continue
-        meta, separator, path = line.partition("\t")
+        meta, separator, path = entry.partition("\t")
         if not separator:
             continue
         fields = meta.split()

@@ -575,15 +575,45 @@ pub(super) fn stale_fields(
     stale
 }
 
+const LOCKED_DIGEST_KEYS: [&str; 3] = ["policy_digest", "spec_digest", "build_config_digest"];
+
 fn is_sanity(payload: &Payload) -> bool {
     text(payload, "receipt_kind") == Some("sanity")
         || matches!(text(payload, "status"), Some("SANITY_PASS" | "SANITY_FAIL"))
 }
 
+fn resolves_challenge(challenge: &Payload, candidate: &Payload) -> bool {
+    if text(candidate, "status") != Some("PROVED") {
+        return false;
+    }
+    if candidate.get("repin") == Some(&json!(true)) || text(candidate, "lock_mode") == Some("repin")
+    {
+        return true;
+    }
+    let (Some(ch_digests), Some(cand_digests)) = (
+        challenge
+            .get("digests_input")
+            .and_then(JsonValue::as_object),
+        candidate
+            .get("digests_input")
+            .and_then(JsonValue::as_object),
+    ) else {
+        return false;
+    };
+    LOCKED_DIGEST_KEYS.iter().any(
+        |key| match (text(ch_digests, key), text(cand_digests, key)) {
+            (Some(a), Some(b)) if !a.is_empty() && !b.is_empty() => a != b,
+            _ => false,
+        },
+    )
+}
+
 /// Load the newest check or challenge receipt for one target. A corrupt
 /// receipt takes part in the ordering by run id, so it fails closed on load.
+/// An unresolved `SPEC_CHALLENGE` stays active until a newer valid `PROVED`
+/// receipt records a re-pin (`--allow-repin`) or changed locked digests.
 pub(super) fn latest(target: &Path, target_id: &str) -> Result<Option<Payload>, String> {
-    let mut best: Option<(String, String)> = None;
+    let mut entries: Vec<((String, String), Option<Payload>)> = Vec::new();
     for entry in std::fs::read_dir(runs_root(target))
         .into_iter()
         .flatten()
@@ -596,8 +626,12 @@ pub(super) fn latest(target: &Path, target_id: &str) -> Result<Option<Payload>, 
         let run_id = entry.file_name().to_string_lossy().into_owned();
         let payload = std::fs::read(&path)
             .ok()
-            .and_then(|raw| serde_json::from_slice::<JsonValue>(&raw).ok());
-        let stamp = match payload.as_ref().and_then(JsonValue::as_object) {
+            .and_then(|raw| serde_json::from_slice::<JsonValue>(&raw).ok())
+            .and_then(|value| match value {
+                JsonValue::Object(map) => Some(map),
+                _ => None,
+            });
+        let stamp = match payload.as_ref() {
             None => run_id.clone(),
             Some(payload) => {
                 if py_str(payload.get("target_id")) != target_id || is_sanity(payload) {
@@ -610,10 +644,36 @@ pub(super) fn latest(target: &Path, target_id: &str) -> Result<Option<Payload>, 
                     .to_string()
             }
         };
-        let key = (stamp, run_id);
-        if best.as_ref().is_none_or(|current| key > *current) {
-            best = Some(key);
+        entries.push(((stamp, run_id), payload));
+    }
+    if entries.is_empty() {
+        return Ok(None);
+    }
+    entries.sort_by(|a, b| b.0.cmp(&a.0));
+    if entries[0].1.is_none() {
+        return load(target, &entries[0].0.1).map(Some);
+    }
+    if let Some(challenge_idx) = entries.iter().position(|(_, payload)| {
+        payload.as_ref().and_then(|p| text(p, "status")) == Some("SPEC_CHALLENGE")
+    }) {
+        if challenge_idx > 0 {
+            let challenge_payload = entries[challenge_idx].1.as_ref().unwrap();
+            let resolved = entries[..challenge_idx]
+                .iter()
+                .any(|((_, run_id), payload)| {
+                    let Some(cand) = payload.as_ref() else {
+                        return false;
+                    };
+                    if !resolves_challenge(challenge_payload, cand) {
+                        return false;
+                    }
+                    load(target, run_id)
+                        .is_ok_and(|verified| resolves_challenge(challenge_payload, &verified))
+                });
+            if !resolved {
+                return load(target, &entries[challenge_idx].0.1).map(Some);
+            }
         }
     }
-    best.map(|(_, run_id)| load(target, &run_id)).transpose()
+    load(target, &entries[0].0.1).map(Some)
 }

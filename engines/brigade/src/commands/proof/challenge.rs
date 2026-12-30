@@ -4,6 +4,7 @@ use std::path::Path;
 use std::time::Instant;
 
 use brigade_memory::handoff::{DraftRequest, build_draft};
+use brigade_work::json::shlex_quote;
 use serde_json::{Value as JsonValue, json};
 
 use super::adapter::seconds;
@@ -189,10 +190,26 @@ fn draft_handoff(
     let id = &args.target_id;
     let (summary, witness) = (&args.summary, &args.witness_cmd);
     let (receipt, code) = (&challenge.receipt, challenge.witness_exit_code);
+    let repro_cmd = [
+        "brigade",
+        "proof",
+        "challenge",
+        id.as_str(),
+        "--summary",
+        summary.as_str(),
+        "--witness-cmd",
+        witness.as_str(),
+        "--target",
+        ".",
+    ]
+    .iter()
+    .map(|arg| shlex_quote(arg))
+    .collect::<Vec<_>>()
+    .join(" ");
     let content = format!(
         "- target_id: {id}\n\
          - summary: {summary}\n\
-         - repro_cmd: brigade proof challenge {id} --summary \"{summary}\" --witness-cmd \"{witness}\" --target .\n\
+         - repro_cmd: {repro_cmd}\n\
          - witness_cmd: {witness}\n\
          - witness_exit_code: {code}\n\
          - receipt: {receipt}\n\

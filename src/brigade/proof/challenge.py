@@ -119,6 +119,18 @@ def create_challenge(
     completed_at = _timestamp()
     digests_input = proof_policy.policy_digests(target, policy)
     git = proof_policy.git_identity(target)
+    repro_argv = [
+        "brigade",
+        "proof",
+        "challenge",
+        target_spec.id,
+        "--summary",
+        summary,
+        "--witness-cmd",
+        witness_cmd,
+        "--target",
+        ".",
+    ]
     payload: dict[str, Any] = {
         "started_at": started_at,
         "completed_at": completed_at,
@@ -168,18 +180,7 @@ def create_challenge(
                 "stderr_log": stderr_name,
             }
         ],
-        "repro_cmd": [
-            "brigade",
-            "proof",
-            "challenge",
-            target_spec.id,
-            "--summary",
-            summary,
-            "--witness-cmd",
-            witness_cmd,
-            "--target",
-            ".",
-        ],
+        "repro_cmd": repro_argv,
     }
     if policy.checker.name == "lean4":
         payload["module"] = target_spec.module
@@ -200,7 +201,7 @@ def create_challenge(
         content_lines = [
             f"- target_id: {target_spec.id}",
             f"- summary: {summary}",
-            f'- repro_cmd: brigade proof challenge {target_spec.id} --summary "{summary}" --witness-cmd "{witness_cmd}" --target .',
+            f"- repro_cmd: {shlex.join(repro_argv)}",
             f"- witness_cmd: {witness_cmd}",
             f"- witness_exit_code: {exit_code}",
             f"- receipt: {path.relative_to(target).as_posix()}",

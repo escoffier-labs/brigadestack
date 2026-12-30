@@ -169,7 +169,7 @@ pub(super) fn resolve_base(target: &Path, explicit: Option<&str>) -> Result<Stri
 }
 
 fn blob_map(target: &Path, base: &str) -> Result<BTreeMap<String, String>, String> {
-    let result = git(target, &["ls-tree", "-r", base]);
+    let result = git(target, &["ls-tree", "-rz", base]);
     if result.code != 0 {
         return Err(format!(
             "git ls-tree failed: {}",
@@ -178,9 +178,10 @@ fn blob_map(target: &Path, base: &str) -> Result<BTreeMap<String, String>, Strin
     }
     Ok(result
         .stdout
-        .lines()
-        .filter_map(|line| {
-            let (meta, path) = line.split_once('\t')?;
+        .split('\0')
+        .filter(|entry| !entry.is_empty())
+        .filter_map(|entry| {
+            let (meta, path) = entry.split_once('\t')?;
             let fields: Vec<&str> = meta.split_whitespace().collect();
             (fields.len() >= 3 && fields[1] == "blob")
                 .then(|| (path.to_string(), fields[2].to_string()))
