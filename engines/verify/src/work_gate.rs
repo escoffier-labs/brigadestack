@@ -2397,18 +2397,13 @@ pub fn work_run(request: &WorkRunRequest) -> Result<WorkRunReport> {
             Some(prepared) => Some(prepared.evaluate(&crate::changed_lines::CoveredUnion::new())?),
             None => None,
         };
-        let changed_lines_failed = prepared_changed_lines
-            .as_ref()
-            .is_some_and(crate::gate::PreparedChangedLines::enforce)
-            && changed_lines.as_ref().is_some_and(|cl| {
-                cl.status == crate::changed_lines::ChangedLinesStatus::BelowThreshold
-            });
-        let (rc, status) = if changed_lines_failed {
-            (4i32, "failed".to_string())
-        } else {
-            (0i32, "completed".to_string())
-        };
-        (None, changed_lines, Vec::new(), rc, status)
+        (
+            None,
+            changed_lines,
+            Vec::new(),
+            0i32,
+            "completed".to_string(),
+        )
     } else {
         let specs: Vec<crate::gate::CommandSpec> = request
             .commands
@@ -2469,20 +2464,8 @@ pub fn work_run(request: &WorkRunRequest) -> Result<WorkRunReport> {
                 receipt_command(report, &display)
             })
             .collect();
-        let mut rc = receipt_rc(&gate.commands);
-        let mut status = receipt_status(&gate.commands);
-        let changed_lines_failed = prepared_changed_lines
-            .as_ref()
-            .is_some_and(crate::gate::PreparedChangedLines::enforce)
-            && changed_lines.as_ref().is_some_and(|cl| {
-                cl.status == crate::changed_lines::ChangedLinesStatus::BelowThreshold
-            });
-        if changed_lines_failed {
-            status = "failed".into();
-            if rc == 0 {
-                rc = 4;
-            }
-        }
+        let rc = receipt_rc(&gate.commands);
+        let status = receipt_status(&gate.commands);
         (Some(gate), changed_lines, cmds, rc, status)
     };
 
@@ -2515,6 +2498,19 @@ pub fn work_run(request: &WorkRunRequest) -> Result<WorkRunReport> {
                 status = "failed".into();
             }
             blood_run = Some(report);
+        }
+    }
+
+    let changed_lines_failed = prepared_changed_lines
+        .as_ref()
+        .is_some_and(crate::gate::PreparedChangedLines::enforce)
+        && changed_lines.as_ref().is_some_and(|cl| {
+            cl.status == crate::changed_lines::ChangedLinesStatus::BelowThreshold
+        });
+    if changed_lines_failed {
+        status = "failed".into();
+        if rc == 0 {
+            rc = 4;
         }
     }
 
