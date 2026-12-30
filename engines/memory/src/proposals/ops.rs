@@ -406,10 +406,16 @@ pub fn apply_v2_op(
             let mut updates = BTreeMap::new();
             updates.insert("evidence".to_string(), json!(merged_vec));
             updates.insert("proof_count".to_string(), json!(proof_count));
-            if op.contains_key("last_consolidated") {
-                return Err(ProposalError::input(
-                    "last_consolidated requires evidence-log verification (not yet ported)",
-                ));
+            if let Some(lc_val) = op.get("last_consolidated") {
+                let lc = lc_val.as_str().ok_or_else(|| {
+                    ProposalError::input("last_consolidated must be an ISO timestamp string")
+                })?;
+                if crate::pytime::parse_timestamp_micros(lc).is_none() {
+                    return Err(ProposalError::input(
+                        "last_consolidated must be a valid ISO timestamp",
+                    ));
+                }
+                updates.insert("last_consolidated".to_string(), json!(lc));
             }
             update_metadata(&text, &updates)
         }
