@@ -902,14 +902,11 @@ fn build_candidate(
     Value::Object(obj)
 }
 
-fn pending_rows(card: &Card) -> Vec<EvidenceRow> {
-    let mut reference_str = fm_str(&card.meta, "last_consolidated");
+pub(super) fn pending_rows_for_meta(meta: &Frontmatter, rows: &[EvidenceRow]) -> Vec<EvidenceRow> {
+    let mut reference_str = fm_str(meta, "last_consolidated");
     let mut consolidated = reference_str.and_then(parse_timestamp_micros).is_some();
     if !consolidated {
-        reference_str = fm_first_str(
-            &card.meta,
-            &["last_reviewed", "last_reviewed_at", "reviewed_at"],
-        );
+        reference_str = fm_first_str(meta, &["last_reviewed", "last_reviewed_at", "reviewed_at"]);
         consolidated = false;
     }
     let Some(ref_str) = reference_str else {
@@ -921,7 +918,7 @@ fn pending_rows(card: &Card) -> Vec<EvidenceRow> {
     let ref_days = parse_iso_date(ref_str);
     let date_only = ref_days.is_some();
     let machine_review = !consolidated
-        && card.rows.iter().any(|row| {
+        && rows.iter().any(|row| {
             if row.kind != "reinforced" {
                 return false;
             }
@@ -934,8 +931,7 @@ fn pending_rows(card: &Card) -> Vec<EvidenceRow> {
                 ts >= ref_micros
             }
         });
-    card.rows
-        .iter()
+    rows.iter()
         .filter(|row| {
             if machine_review {
                 return true;
@@ -951,6 +947,10 @@ fn pending_rows(card: &Card) -> Vec<EvidenceRow> {
         })
         .cloned()
         .collect()
+}
+
+fn pending_rows(card: &Card) -> Vec<EvidenceRow> {
+    pending_rows_for_meta(&card.meta, &card.rows)
 }
 
 pub fn card_window(card: &Card) -> (Card, Vec<String>, Vec<String>) {
