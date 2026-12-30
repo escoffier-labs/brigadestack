@@ -280,7 +280,22 @@ fn read_journal_report(run_dir: &Path) -> Result<JournalReport, String> {
             .or_else(|| obj.get("digest"))
             .and_then(Value::as_str)
             .map(String::from);
-        if seq != expected_seq || prev != expected_prev || digest.is_none() {
+        let digest_matches = match &digest {
+            Some(recorded) if obj.contains_key("event_digest") => {
+                let expected = crate::commands::work_verify_lifecycle::canonical_json_digest(
+                    obj,
+                    &["event_digest", "event_id"],
+                );
+                recorded == &expected
+            }
+            Some(recorded) => {
+                let expected =
+                    crate::commands::work_verify_lifecycle::canonical_json_digest(obj, &["digest"]);
+                recorded == &expected
+            }
+            None => false,
+        };
+        if seq != expected_seq || prev != expected_prev || !digest_matches {
             chain_errors = true;
         }
         expected_prev = digest;
