@@ -7,11 +7,11 @@ use clap::{Args, Subcommand};
 use serde_json::{Map, Value as JsonValue, json};
 
 use crate::CommandOutcome;
+use crate::commands::search::process::{run_json_probe, run_probe};
 use crate::commands::search::{
-    doctor_exit_code, health_rank, render_plan_md, resolve_target_dir, run_command_with_timeout,
-    run_json_probe, which_bin, write_station_plan,
+    display_scalar, doctor_exit_code, health_rank, is_truthy, now_iso, render_plan_md,
+    resolve_target_dir, which_bin, write_station_plan,
 };
-use crate::commands::security_models::utc_now_iso_z;
 use crate::commands::{json_pretty, not_ported_subcommand};
 
 const TOKEN_GLACE_DOC: &str = "https://brigade.tools/token-glace";
@@ -62,9 +62,6 @@ pub struct TokensWirePlanArgs {
 pub enum TokensWireCommand {
     /// Plan token-glace host hooks and optional usage export.
     Plan(TokensWirePlanArgs),
-    /// Unported `tokens wire` subcommand.
-    #[command(external_subcommand)]
-    Unported(Vec<OsString>),
 }
 
 #[derive(Debug, Subcommand)]
@@ -86,7 +83,6 @@ pub fn dispatch(args: &TokensArgs) -> CommandOutcome {
         TokensCommand::Doctor(a) => run_doctor(&a.target, a.json),
         TokensCommand::Wire(w) => match &w.command {
             TokensWireCommand::Plan(p) => run_wire_plan(&p.target, p.write, p.json),
-            TokensWireCommand::Unported(rest) => not_ported_subcommand("tokens wire", rest),
         },
         TokensCommand::Unported(rest) => not_ported_subcommand("tokens", rest),
     }
@@ -134,12 +130,11 @@ fn status_payload(target_raw: &Path) -> JsonValue {
             let probe = run_json_probe(bin, &["doctor", "hooks", "--format", "json"]);
             let status_str = probe
                 .get("stdout_json")
-                .and_then(JsonValue::as_object)
-                .and_then(|o| o.get("status"))
-                .and_then(JsonValue::as_str)
-                .unwrap_or("unknown");
+                .and_then(|data| data.get("status"))
+                .filter(|status| is_truthy(status))
+                .map_or_else(|| "unknown".to_string(), display_scalar);
             let exit_code = probe.get("exit_code").and_then(JsonValue::as_i64);
-            let gh = match status_str {
+            let gh = match status_str.as_str() {
                 "ok" => "ok",
                 "warn" => "warn",
                 "disabled" => "unwired",
@@ -168,13 +163,15 @@ fn status_payload(target_raw: &Path) -> JsonValue {
             let code = probe.get("exit_code").and_then(JsonValue::as_i64);
             let (th, ts) = if code == Some(0) {
                 if let Some(data) = probe.get("stdout_json").and_then(JsonValue::as_object) {
-                    let spend = data
-                        .get("total_cost_usd")
-                        .or_else(|| data.get("api_spend_usd"))
+                    // Python's `a or b or c`: the first truthy value, else the last one.
+                    let spend = ["total_cost_usd", "api_spend_usd"]
+                        .iter()
+                        .filter_map(|name| data.get(*name))
+                        .find(|value| is_truthy(value))
                         .or_else(|| data.get("totalCostUsd"))
-                        .filter(|v| !v.is_null());
+                        .filter(|value| !value.is_null());
                     let detail = match spend {
-                        Some(v) => format!("usage-tracker export ok, cost={v}"),
+                        Some(v) => format!("usage-tracker export ok, cost={}", display_scalar(v)),
                         None => "usage-tracker export ok".to_string(),
                     };
                     ("ok".to_string(), detail)
@@ -185,9 +182,7 @@ fn status_payload(target_raw: &Path) -> JsonValue {
                     )
                 }
             } else {
-                let help_code = run_command_with_timeout(bin, &["export", "--help"], 10)
-                    .map(|(code, _, _)| code)
-                    .unwrap_or(1);
+                let help_code = run_probe(bin, &["export", "--help"], 10.0).code;
                 if help_code == 0 {
                     (
                         "warn".to_string(),
@@ -254,7 +249,7 @@ fn status_payload(target_raw: &Path) -> JsonValue {
             "host output compaction hooks",
             "optional usage-tracker export --summary-json",
         ],
-        "created_at": utc_now_iso_z(),
+        "created_at": now_iso(),
     })
 }
 
@@ -377,7 +372,7 @@ fn run_wire_plan(target_raw: &Path, write: bool, json_output: bool) -> CommandOu
         "station": "tokens",
         "kind": "wire",
         "title": "tokens wire plan",
-        "created_at": utc_now_iso_z(),
+        "created_at": now_iso(),
         "installed": {
             "token-glace": which_bin("token-glace").is_some(),
             "usage-tracker": which_bin("usage-tracker").is_some(),

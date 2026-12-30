@@ -1,0 +1,552 @@
+//! `brigade search` and `brigade tokens` parity, driven by stub tools and a
+//! loopback listener. Nothing here reaches an installed tool or a live service.
+#![cfg(unix)]
+
+use std::io::{Read, Write};
+use std::net::{Ipv4Addr, TcpListener};
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use brigade_cli::EXIT_NOT_PORTED;
+use brigade_cli::commands::search::{LEGACY_CODE_GRAPH_DOC, LEGACY_CODE_GRAPH_TOOL};
+use serde_json::{Value, json};
+use tempfile::TempDir;
+
+const CANONICAL: &str = "brigade-code-graph";
+const FAKE_KEY: &str = "fixture-key-value-0001";
+
+struct Fixture {
+    root: TempDir,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let root = TempDir::new().unwrap();
+        for dir in ["bin", "home", "repo"] {
+            std::fs::create_dir(root.path().join(dir)).unwrap();
+        }
+        Self { root }
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.root.path().join(name)
+    }
+
+    fn repo(&self) -> PathBuf {
+        self.path("repo").canonicalize().unwrap()
+    }
+
+    fn stub(&self, name: &str, body: &str) -> PathBuf {
+        let path = self.path("bin").join(name);
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    fn write_index(&self, relative: &str) -> PathBuf {
+        let db = self.repo().join(relative);
+        std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+        std::fs::write(&db, "x").unwrap();
+        db
+    }
+
+    /// The only tools a command can see are this fixture's stubs. The code
+    /// graph override also hides an engine built beside the test binary.
+    fn command(&self, args: &[&str]) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_brigade"));
+        command
+            .env_clear()
+            .env("PATH", self.path("bin"))
+            .env("HOME", self.path("home"))
+            .env("BRIGADE_CODE_GRAPH_BIN", self.path("bin").join(CANONICAL))
+            .current_dir(self.repo())
+            .args(args);
+        command
+    }
+
+    fn run(&self, args: &[&str]) -> Output {
+        self.command(args).output().unwrap()
+    }
+}
+
+fn text(raw: &[u8]) -> String {
+    String::from_utf8(raw.to_vec()).unwrap()
+}
+
+fn payload(output: &Output) -> Value {
+    serde_json::from_slice(&output.stdout)
+        .unwrap_or_else(|err| panic!("{err}: {}", text(&output.stderr)))
+}
+
+/// Answer one request with `response` and return what the client sent.
+fn serve_once(response: String) -> (String, JoinHandle<String>) {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let handle = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut seen = Vec::new();
+        let mut chunk = [0u8; 1024];
+        while !seen.ends_with(b"\r\n\r\n") {
+            let read = stream.read(&mut chunk).unwrap();
+            assert!(read > 0, "client closed before finishing its request");
+            seen.extend_from_slice(&chunk[..read]);
+        }
+        stream.write_all(response.as_bytes()).unwrap();
+        String::from_utf8(seen).unwrap()
+    });
+    (url, handle)
+}
+
+fn http(status: &str, body: &str) -> String {
+    format!(
+        "HTTP/1.1 {status}\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    )
+}
+
+#[test]
+fn search_reports_missing_tools_with_legacy_keys() {
+    let fixture = Fixture::new();
+    let output = fixture.run(&["search", "status", "--json"]);
+    assert_eq!(output.status.code(), Some(0));
+    let status = payload(&output);
+    assert_eq!(status["installed"], false);
+    assert_eq!(status["health"], "missing");
+    assert_eq!(
+        status["docs"][LEGACY_CODE_GRAPH_TOOL],
+        LEGACY_CODE_GRAPH_DOC
+    );
+    assert_eq!(
+        status["tools"][LEGACY_CODE_GRAPH_TOOL],
+        status["tools"][CANONICAL]
+    );
+    assert_eq!(status["tools"][CANONICAL]["binary"], Value::Null);
+    assert_eq!(
+        fixture.run(&["search", "doctor"]).status.code(),
+        Some(0),
+        "missing tools are advisory"
+    );
+}
+
+#[test]
+fn search_finds_the_engine_index_and_repeats_its_row() {
+    let fixture = Fixture::new();
+    fixture.stub(
+        CANONICAL,
+        r#"[ "$*" = "doctor --json" ] && echo '{"ok": true}'"#,
+    );
+    let db = fixture.write_index(".brigade/code-graph/code-graph.db");
+
+    let output = fixture.run(&["search", "doctor", "--json"]);
+    assert_eq!(output.status.code(), Some(0));
+    let doctor = payload(&output);
+    assert_eq!(doctor["command"], "search doctor");
+    assert_eq!(doctor["health"], "ok");
+    let row = &doctor["tools"][CANONICAL];
+    assert_eq!(row["db_present"], true);
+    assert_eq!(row["db_path"], db.to_str().unwrap());
+    assert_eq!(row["doctor"]["stdout_json"], json!({"ok": true}));
+    assert_eq!(&doctor["tools"][LEGACY_CODE_GRAPH_TOOL], row);
+
+    for verb in ["status", "doctor"] {
+        let shown = text(&fixture.run(&["search", verb]).stdout);
+        assert!(shown.contains(&format!("- {CANONICAL}: ")), "{shown}");
+        assert!(!shown.contains(LEGACY_CODE_GRAPH_TOOL), "{shown}");
+    }
+}
+
+#[test]
+fn search_index_override_is_relative_to_the_target() {
+    let fixture = Fixture::new();
+    fixture.stub(CANONICAL, "echo '{}'");
+    let db = fixture.write_index("elsewhere/index.db");
+    let output = fixture
+        .command(&["search", "status", "--json"])
+        .env("BRIGADE_CODE_GRAPH_DB", "elsewhere/index.db")
+        .output()
+        .unwrap();
+    let row = payload(&output)["tools"][CANONICAL].clone();
+    assert_eq!(row["db_path"], db.to_str().unwrap());
+    assert_eq!(row["health"], "ok");
+}
+
+#[test]
+fn search_doctor_health_sets_the_exit_code() {
+    let fixture = Fixture::new();
+    fixture.stub(CANONICAL, "echo broken; exit 4");
+    let unwired = fixture.run(&["search", "doctor", "--json"]);
+    assert_eq!(unwired.status.code(), Some(0));
+    assert_eq!(payload(&unwired)["health"], "unwired");
+
+    fixture.write_index(".brigade/code-graph/code-graph.db");
+    let failed = fixture.run(&["search", "doctor", "--json"]);
+    assert_eq!(failed.status.code(), Some(1));
+    let failed = payload(&failed);
+    assert_eq!(failed["health"], "fail");
+    assert_eq!(failed["tools"][CANONICAL]["doctor"]["exit_code"], 4);
+    assert_eq!(
+        failed["tools"][CANONICAL]["doctor"]["stdout_unparsed"],
+        "broken\n"
+    );
+}
+
+#[test]
+fn api_probe_sends_the_key_to_loopback_and_never_prints_it() {
+    let fixture = Fixture::new();
+    fixture.stub("code-search-api", "exit 9");
+    let (url, server) = serve_once(http(
+        "200 OK",
+        &format!(r#"{{"status":"ok","version":"{FAKE_KEY}","chunks":3,"embedded":2}}"#),
+    ));
+    let output = fixture
+        .command(&["search", "status", "--json"])
+        .env("CODE_SEARCH_API_URL", format!("{url}/base/"))
+        .env("CODE_SEARCH_API_KEY", FAKE_KEY)
+        .output()
+        .unwrap();
+    let request = server.join().unwrap();
+    assert!(request.starts_with("GET /base/api/health "), "{request}");
+    assert!(request.contains(&format!("X-API-Key: {FAKE_KEY}\r\n")));
+
+    let row = payload(&output)["tools"]["code-search-api"].clone();
+    assert_eq!(row["health"], "ok");
+    assert_eq!(row["doctor_status"], "OK");
+    assert_eq!(
+        row["summary"],
+        "version=[REDACTED], chunks=3, embedded=2, summarized=0"
+    );
+    assert!(!text(&output.stdout).contains(FAKE_KEY));
+}
+
+#[test]
+fn api_probe_failures_warn_without_url_credentials() {
+    let cases = [
+        (http("503 Unavailable", ""), "(HTTP Error 503)"),
+        (http("200 OK", "<html>"), "service returned non-JSON health"),
+        (http("200 OK", "[]"), "unexpected health payload"),
+        (
+            http("200 OK", r#"{"status":"down"}"#),
+            "version=?, chunks=0",
+        ),
+        ("garbage".to_string(), "(incomplete HTTP response)"),
+    ];
+    for (response, expected) in cases {
+        let fixture = Fixture::new();
+        fixture.stub("code-search-api", "exit 9");
+        let (url, server) = serve_once(response);
+        let url = url.replace("http://", &format!("http://user:{FAKE_KEY}@"));
+        let output = fixture
+            .command(&["search", "doctor", "--json"])
+            .env("CODE_SEARCH_API_URL", url)
+            .output()
+            .unwrap();
+        server.join().unwrap();
+        assert_eq!(output.status.code(), Some(0));
+        let doctor = payload(&output);
+        assert_eq!(doctor["health"], "warn");
+        let summary = doctor["tools"]["code-search-api"]["summary"]
+            .as_str()
+            .unwrap();
+        assert!(summary.contains(expected), "{summary}");
+        assert!(!text(&output.stdout).contains(FAKE_KEY), "{summary}");
+    }
+}
+
+#[test]
+fn api_probe_gives_up_on_a_silent_service() {
+    let fixture = Fixture::new();
+    fixture.stub("code-search-api", "exit 9");
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let address = listener.local_addr().unwrap();
+    for scheme in ["http", "https"] {
+        let started = Instant::now();
+        let output = fixture
+            .command(&["search", "status", "--json"])
+            .env("CODE_SEARCH_API_URL", format!("{scheme}://{address}"))
+            .output()
+            .unwrap();
+        assert!(started.elapsed() < Duration::from_secs(20));
+        let status = payload(&output);
+        assert_eq!(status["health"], "warn", "{scheme}");
+        let summary = status["tools"]["code-search-api"]["summary"]
+            .as_str()
+            .unwrap();
+        assert!(summary.ends_with("(timed out)"), "{summary}");
+    }
+}
+
+#[test]
+fn sync_plan_is_review_only_and_each_write_is_kept() {
+    let fixture = Fixture::new();
+    fixture.stub(CANONICAL, "echo ran > \"$HOME/ran\"");
+    let mut plans = Vec::new();
+    for _ in 0..2 {
+        let output = fixture.run(&["search", "sync", "plan", "--write", "--json"]);
+        assert_eq!(output.status.code(), Some(0));
+        plans.push(payload(&output));
+    }
+    assert_ne!(plans[0]["plan_path"], plans[1]["plan_path"]);
+    let plan = &plans[0];
+    assert_eq!(plan["installed"][CANONICAL], true);
+    assert_eq!(plan["installed"][LEGACY_CODE_GRAPH_TOOL], true);
+    assert_eq!(plan["docs"][LEGACY_CODE_GRAPH_TOOL], LEGACY_CODE_GRAPH_DOC);
+    let written = std::fs::read(plan["receipt_path"].as_str().unwrap()).unwrap();
+    assert_eq!(&serde_json::from_slice::<Value>(&written).unwrap(), plan);
+    assert!(!fixture.path("home/ran").exists());
+}
+
+#[test]
+fn search_aliases_forward_arguments_and_exit_codes() {
+    let fixture = Fixture::new();
+    fixture.stub(
+        CANONICAL,
+        "echo \"$PWD|$*\"\necho 'Usage: brigade-code-graph x' >&2\nexit 7",
+    );
+    let other = fixture.path("home").canonicalize().unwrap();
+    for verb in ["sync", "context", "impact"] {
+        let output = fixture.run(&[
+            "search",
+            verb,
+            "--target",
+            other.to_str().unwrap(),
+            "--json",
+            "--",
+            "--target",
+            "kept",
+        ]);
+        assert_eq!(output.status.code(), Some(7));
+        assert_eq!(
+            text(&output.stdout),
+            format!("{}|{verb} --json -- --target kept\n", other.display())
+        );
+        assert_eq!(text(&output.stderr), "Usage: brigade code x\n");
+    }
+}
+
+#[test]
+fn search_alias_errors_match_python() {
+    let fixture = Fixture::new();
+    let check = |output: Output, code: i32, expected: &str| {
+        assert_eq!(output.status.code(), Some(code));
+        let stderr = text(&output.stderr);
+        assert!(stderr.contains(expected), "{stderr}");
+    };
+    check(
+        fixture.run(&["search", "context", "--target"]),
+        2,
+        "--target requires a directory",
+    );
+    check(
+        fixture.run(&["search", "impact", "--target=absent"]),
+        2,
+        "--target is not a directory: absent",
+    );
+    check(fixture.run(&["search", "context", "x"]), 127, CANONICAL);
+    for invalid in ["0", "-1", "inf", "nan", "soon", ""] {
+        check(
+            fixture
+                .command(&["search", "sync"])
+                .env("BRIGADE_CODE_SYNC_TIMEOUT_SECONDS", invalid)
+                .output()
+                .unwrap(),
+            2,
+            "must be a positive finite number of seconds",
+        );
+    }
+}
+
+#[test]
+fn search_sync_stops_at_the_configured_timeout() {
+    let fixture = Fixture::new();
+    fixture.stub(CANONICAL, "echo partial\nexec /bin/sleep 60");
+    let started = Instant::now();
+    let output = fixture
+        .command(&["search", "sync"])
+        .env("BRIGADE_CODE_SYNC_TIMEOUT_SECONDS", "1.5")
+        .output()
+        .unwrap();
+    assert!(started.elapsed() < Duration::from_secs(30));
+    assert_eq!(output.status.code(), Some(124));
+    assert_eq!(text(&output.stdout), "partial\n");
+    assert_eq!(text(&output.stderr), "timeout after 1.5s\n");
+}
+
+#[test]
+fn tokens_maps_hook_status_to_health_and_exit_code() {
+    for (body, health, exit) in [
+        (r#"echo '{"status":"ok"}'"#, "ok", 0),
+        (r#"echo '{"status":"warn"}'"#, "warn", 0),
+        (r#"echo '{"status":"disabled"}'"#, "unwired", 0),
+        (r#"echo '{"status":"broken"}'"#, "fail", 1),
+        ("echo '{}'", "warn", 0),
+        ("exit 5", "incomplete", 1),
+    ] {
+        let fixture = Fixture::new();
+        fixture.stub("token-glace", body);
+        let output = fixture.run(&["tokens", "doctor", "--json"]);
+        assert_eq!(output.status.code(), Some(exit), "{body}");
+        let doctor = payload(&output);
+        assert_eq!(doctor["health"], health, "{body}");
+        assert_eq!(doctor["command"], "tokens doctor");
+        assert_eq!(
+            doctor["tools"]["token-glace"]["doctor"]["command"]
+                .as_array()
+                .unwrap()[1..],
+            ["doctor", "hooks", "--format", "json"]
+        );
+    }
+}
+
+#[test]
+fn tokens_usage_summary_follows_python_fallbacks() {
+    for (body, health, summary) in [
+        (
+            r#"echo '{"total_cost_usd":1.25}'"#,
+            "ok",
+            "usage-tracker export ok, cost=1.25",
+        ),
+        (
+            r#"echo '{"total_cost_usd":0,"api_spend_usd":"2.50"}'"#,
+            "ok",
+            "usage-tracker export ok, cost=2.50",
+        ),
+        (
+            r#"echo '{"total_cost_usd":0,"totalCostUsd":0}'"#,
+            "ok",
+            "usage-tracker export ok, cost=0",
+        ),
+        (
+            r#"echo '{"total_cost_usd":0}'"#,
+            "ok",
+            "usage-tracker export ok",
+        ),
+        (
+            "echo plain",
+            "ok",
+            "usage-tracker export ok (non-JSON summary)",
+        ),
+        (
+            r#"[ "$*" = "export --help" ]"#,
+            "warn",
+            "usage-tracker installed; export --summary-json failed (see summary_probe)",
+        ),
+        (
+            "exit 3",
+            "incomplete",
+            "usage-tracker not runnable (exit 3)",
+        ),
+        (
+            "kill -9 $$",
+            "incomplete",
+            "usage-tracker not runnable (exit -9)",
+        ),
+    ] {
+        let fixture = Fixture::new();
+        fixture.stub("usage-tracker", body);
+        let output = fixture.run(&["tokens", "status", "--json"]);
+        assert_eq!(output.status.code(), Some(0));
+        let row = payload(&output)["tools"]["usage-tracker"].clone();
+        assert_eq!(row["health"], health, "{body}");
+        assert_eq!(row["summary"], summary, "{body}");
+    }
+}
+
+#[test]
+fn tokens_output_redacts_credentials_from_tools() {
+    let fixture = Fixture::new();
+    fixture.stub(
+        "token-glace",
+        "echo \"{\\\"status\\\":\\\"$SAMPLE_API_KEY\\\",\\\"auth_token\\\":\\\"plain-field-value\\\",\\\"total_tokens\\\":7}\"",
+    );
+    fixture.stub(
+        "usage-tracker",
+        "echo \"Authorization: Bearer header-value-1 $SAMPLE_API_KEY\" >&2\necho 'password=assigned-value'\nexit 1",
+    );
+    for args in [
+        vec!["tokens", "status"],
+        vec!["tokens", "status", "--json"],
+        vec!["tokens", "doctor"],
+        vec!["tokens", "doctor", "--json"],
+    ] {
+        let output = fixture
+            .command(&args)
+            .env("SAMPLE_API_KEY", FAKE_KEY)
+            .output()
+            .unwrap();
+        let shown = text(&output.stdout) + &text(&output.stderr);
+        for secret in [
+            FAKE_KEY,
+            "plain-field-value",
+            "header-value-1",
+            "assigned-value",
+        ] {
+            assert!(!shown.contains(secret), "{args:?}: {shown}");
+        }
+        assert!(shown.contains("[REDACTED]"));
+        if args.contains(&"--json") {
+            let row = &payload(&output)["tools"]["token-glace"];
+            assert_eq!(row["doctor"]["stdout_json"]["total_tokens"], 7);
+        }
+    }
+}
+
+#[test]
+fn a_probe_does_not_wait_for_a_background_descendant() {
+    let fixture = Fixture::new();
+    fixture.stub("token-glace", "/bin/sleep 25 &\necho '{\"status\":\"ok\"}'");
+    let started = Instant::now();
+    let output = fixture.run(&["tokens", "status", "--json"]);
+    assert!(started.elapsed() < Duration::from_secs(20));
+    assert_eq!(payload(&output)["health"], "ok");
+}
+
+#[test]
+fn tokens_wire_plan_writes_under_the_target_without_running_tools() {
+    let fixture = Fixture::new();
+    for tool in ["token-glace", "usage-tracker"] {
+        fixture.stub(tool, "echo ran > \"$HOME/ran\"");
+    }
+    let repo = fixture.repo();
+    let preview = fixture.run(&["tokens", "wire", "plan"]);
+    assert!(text(&preview.stdout).starts_with("# tokens wire plan\n"));
+    assert!(!repo.join(".brigade").exists());
+
+    let output = fixture.run(&["tokens", "wire", "plan", "--write"]);
+    assert_eq!(output.status.code(), Some(0));
+    let shown = text(&output.stdout);
+    let path = Path::new(
+        shown
+            .trim_end()
+            .strip_prefix("wrote tokens wire plan: ")
+            .unwrap(),
+    );
+    assert!(path.starts_with(repo.join(".brigade/tokens/plans")));
+    let plan = std::fs::read_to_string(path).unwrap();
+    assert!(plan.contains("token-glace install claude-code"));
+    assert!(path.with_file_name("plan.json").is_file());
+    assert!(!fixture.path("home/ran").exists());
+}
+
+#[test]
+fn unknown_subcommands_fail() {
+    let fixture = Fixture::new();
+    for args in [["tokens", "wire", "bogus"], ["search", "sync", "plan"]] {
+        let mut args = args.to_vec();
+        if args[0] == "search" {
+            args.push("--bogus");
+        }
+        assert_eq!(fixture.run(&args).status.code(), Some(2), "{args:?}");
+    }
+    for args in [["search", "bogus"], ["tokens", "bogus"]] {
+        assert_eq!(
+            fixture.run(&args).status.code(),
+            Some(i32::from(EXIT_NOT_PORTED))
+        );
+    }
+}

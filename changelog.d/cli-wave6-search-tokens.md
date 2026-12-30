@@ -1,0 +1,4 @@
+- `brigade search status` and `doctor` in the Rust CLI find the index that `brigade code sync` writes, honor `BRIGADE_CODE_GRAPH_DB`, and probe code-search-api at the same default URL as the Python CLI.
+- Rust `brigade search` JSON repeats the code graph tool row, install flag and docs link under the legacy key through v0.32, as Python does.
+- Rust `brigade search sync`, `context` and `impact` stop at the Python time limits, and `BRIGADE_CODE_SYNC_TIMEOUT_SECONDS` sets the sync limit.
+- Rust `brigade search` and `brigade tokens` redact credentials from station tool output, and plans written in the same second no longer overwrite each other.
