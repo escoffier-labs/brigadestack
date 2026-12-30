@@ -552,3 +552,215 @@ def test_verify_package_receipt_missing_reports_invalid_digest(tmp_path: Path, c
     result = json.loads(capsys.readouterr().out)
     assert result["receipt_digest"] == "invalid"
     assert result["ok"] is False
+
+
+def _fabricated_sidecar_run_dir(
+    tmp_path: Path,
+    *,
+    sidecar_payload: bytes = b'{"schema":"brigade.verify.changed_lines.v1","files":[]}\n',
+    detail_override: dict[str, object] | None = None,
+    write_sidecar: bool = True,
+) -> tuple[Path, dict[str, object]]:
+    run_dir, receipt = _fabricated_run_dir(tmp_path)
+    detail: dict[str, object] = {
+        "storage": "sidecar",
+        "path": "changed-lines.json",
+        "sha256": hashlib.sha256(sidecar_payload).hexdigest(),
+        "bytes": len(sidecar_payload),
+        "files_count": 0,
+        "unmeasured_files_count": 0,
+        "binary_files_count": 0,
+        "deleted_files_count": 0,
+        "unused_waivers_count": 0,
+    }
+    if detail_override is not None:
+        detail.update(detail_override)
+    receipt["changed_lines"] = {
+        "schema": "brigade.verify.changed_lines.v1",
+        "mode": "shadow",
+        "status": "pass",
+        "files": [],
+        "detail": detail,
+    }
+    receipt["digests"] = {"algorithm": "sha256"}
+    _stamp_receipt(receipt)
+    (run_dir / "receipt.json").write_text(json.dumps(receipt), encoding="utf-8")
+    if write_sidecar:
+        (run_dir / "changed-lines.json").write_bytes(sidecar_payload)
+    return run_dir, receipt
+
+
+def test_export_and_verify_changed_lines_sidecar_round_trip(tmp_path: Path, capsys) -> None:
+    sidecar_bytes = b'{"schema":"brigade.verify.changed_lines.v1","files":[{"path":"src.py"}]}\n'
+    run_dir, receipt = _fabricated_sidecar_run_dir(tmp_path, sidecar_payload=sidecar_bytes)
+    original_receipt_bytes = (run_dir / "receipt.json").read_bytes()
+    out_dir = tmp_path / "exported-sidecar-pkg"
+
+    assert (
+        evidence_package.export_package(
+            target=tmp_path,
+            run_id=str(receipt["run_id"]),
+            out_str=str(out_dir),
+            json_output=False,
+        )
+        == 0
+    )
+    capsys.readouterr()
+
+    assert (out_dir / "changed-lines.json").read_bytes() == sidecar_bytes
+    assert (out_dir / "receipt.json").read_bytes() == original_receipt_bytes
+
+    manifest = json.loads((out_dir / "manifest.json").read_text(encoding="utf-8"))
+    by_path = {entry["path"]: entry for entry in manifest["entries"]}
+    assert "changed-lines.json" in by_path
+    assert by_path["changed-lines.json"]["kind"] == "changed-lines"
+    assert by_path["changed-lines.json"]["media_type"] == "application/json"
+    assert by_path["changed-lines.json"]["bytes"] == len(sidecar_bytes)
+    assert by_path["changed-lines.json"]["sha256"] == hashlib.sha256(sidecar_bytes).hexdigest()
+
+    assert evidence_package.verify_package(directory=out_dir, json_output=True) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["ok"] is True
+    assert result["receipt_digest"] == "match"
+    assert {"path": "changed-lines.json", "state": "present"} in result["entries"]
+
+
+def test_export_preserves_inline_and_omitted_changed_lines_without_stray_sidecar(tmp_path: Path, capsys) -> None:
+    # Inline receipt (no detail) with stray changed-lines.json must NOT export the stray file.
+    run_dir, receipt = _fabricated_run_dir(tmp_path)
+    (run_dir / "changed-lines.json").write_bytes(b'{"stray":true}\n')
+    out_inline = tmp_path / "pkg-inline"
+    assert (
+        evidence_package.export_package(
+            target=tmp_path,
+            run_id=str(receipt["run_id"]),
+            out_str=str(out_inline),
+        )
+        == 0
+    )
+    assert not (out_inline / "changed-lines.json").exists()
+    assert evidence_package.verify_package(directory=out_inline, json_output=False) == 0
+
+    # Omitted receipt (storage="omitted") exports cleanly without changed-lines.json.
+    receipt["changed_lines"] = {
+        "schema": "brigade.verify.changed_lines.v1",
+        "mode": "gate",
+        "status": "pass",
+        "files": [],
+        "detail": {"storage": "omitted", "error": "exceeds sidecar limit"},
+    }
+    receipt["digests"] = {"algorithm": "sha256"}
+    _stamp_receipt(receipt)
+    (run_dir / "receipt.json").write_text(json.dumps(receipt), encoding="utf-8")
+    out_omitted = tmp_path / "pkg-omitted"
+    assert (
+        evidence_package.export_package(
+            target=tmp_path,
+            run_id=str(receipt["run_id"]),
+            out_str=str(out_omitted),
+        )
+        == 0
+    )
+    assert not (out_omitted / "changed-lines.json").exists()
+    capsys.readouterr()
+    assert evidence_package.verify_package(directory=out_omitted, json_output=True) == 0
+    assert json.loads(capsys.readouterr().out)["ok"] is True
+
+
+def test_export_fails_closed_on_missing_tampered_unsafe_or_symlink_sidecar(tmp_path: Path, capsys) -> None:
+    # 1. Missing sidecar
+    sub1 = tmp_path / "case-missing"
+    _, receipt1 = _fabricated_sidecar_run_dir(sub1, write_sidecar=False)
+    assert evidence_package.export_package(target=sub1, run_id=str(receipt1["run_id"]), out_str=str(sub1 / "out")) == 1
+    assert "missing" in capsys.readouterr().err
+
+    # 2. Digest mismatch (same byte length, altered content)
+    sub2 = tmp_path / "case-digest"
+    run_dir2, receipt2 = _fabricated_sidecar_run_dir(sub2, sidecar_payload=b'{"a":1}\n')
+    (run_dir2 / "changed-lines.json").write_bytes(b'{"a":2}\n')
+    assert evidence_package.export_package(target=sub2, run_id=str(receipt2["run_id"]), out_str=str(sub2 / "out")) == 1
+    assert "sha256 mismatch" in capsys.readouterr().err
+
+    # 3. Size mismatch
+    sub3 = tmp_path / "case-size"
+    run_dir3, receipt3 = _fabricated_sidecar_run_dir(sub3, sidecar_payload=b'{"a":1}\n')
+    (run_dir3 / "changed-lines.json").write_bytes(b'{"a":100}\n')
+    assert evidence_package.export_package(target=sub3, run_id=str(receipt3["run_id"]), out_str=str(sub3 / "out")) == 1
+    assert "size mismatch" in capsys.readouterr().err
+
+    # 4. Unsupported/traversal sidecar path
+    sub4 = tmp_path / "case-path"
+    _, receipt4 = _fabricated_sidecar_run_dir(sub4, detail_override={"path": "../escape.json"})
+    assert evidence_package.export_package(target=sub4, run_id=str(receipt4["run_id"]), out_str=str(sub4 / "out")) == 1
+    assert "unsupported" in capsys.readouterr().err
+
+    # 5. Oversized recorded byte length (> 32 MiB)
+    sub5 = tmp_path / "case-oversized"
+    _, receipt5 = _fabricated_sidecar_run_dir(
+        sub5,
+        detail_override={"bytes": evidence_package.MAX_CHANGED_LINES_SIDECAR_BYTES + 1},
+    )
+    assert evidence_package.export_package(target=sub5, run_id=str(receipt5["run_id"]), out_str=str(sub5 / "out")) == 1
+    assert "byte length" in capsys.readouterr().err
+
+    # 6. Symlinked sidecar (POSIX)
+    sub6 = tmp_path / "case-symlink"
+    run_dir6, receipt6 = _fabricated_sidecar_run_dir(sub6, write_sidecar=False)
+    outside = sub6 / "outside.json"
+    outside.write_bytes(b'{"schema":"brigade.verify.changed_lines.v1","files":[]}\n')
+    try:
+        (run_dir6 / "changed-lines.json").symlink_to(outside)
+    except OSError:
+        pytest.skip("symlinks unavailable on this platform")
+    assert evidence_package.export_package(target=sub6, run_id=str(receipt6["run_id"]), out_str=str(sub6 / "out")) == 1
+    assert "symlink" in capsys.readouterr().err
+
+
+def test_verify_fails_closed_when_package_omits_or_mismatches_referenced_sidecar(tmp_path: Path, capsys) -> None:
+    sidecar_bytes = b'{"schema":"brigade.verify.changed_lines.v1","files":[]}\n'
+    _, receipt = _fabricated_sidecar_run_dir(tmp_path, sidecar_payload=sidecar_bytes)
+    out_dir = tmp_path / "exported-pkg"
+    assert (
+        evidence_package.export_package(
+            target=tmp_path,
+            run_id=str(receipt["run_id"]),
+            out_str=str(out_dir),
+        )
+        == 0
+    )
+
+    # 1. Remove changed-lines.json from both disk AND manifest (with valid recomputed entries_sha256).
+    manifest = json.loads((out_dir / "manifest.json").read_text(encoding="utf-8"))
+    manifest["entries"] = [e for e in manifest["entries"] if e["path"] != "changed-lines.json"]
+    manifest["entries_sha256"] = localio.canonical_json_digest(manifest["entries"])
+    (out_dir / "manifest.json").write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    (out_dir / "changed-lines.json").unlink()
+
+    capsys.readouterr()
+    assert evidence_package.verify_package(directory=out_dir, json_output=True) == 1
+    result = json.loads(capsys.readouterr().out)
+    assert result["ok"] is False
+    assert {"path": "changed-lines.json", "state": "missing"} in result["entries"]
+
+    # 2. Replace changed-lines.json AND update manifest entry/entries_sha256 to a different payload
+    #    so manifest self-consistency passes, but receipt.changed_lines.detail.sha256 disagrees.
+    tampered = b'{"schema":"brigade.verify.changed_lines.v1","files":[{"path":"evil.py"}]}\n'
+    (out_dir / "changed-lines.json").write_bytes(tampered)
+    manifest["entries"].append(
+        {
+            "path": "changed-lines.json",
+            "sha256": hashlib.sha256(tampered).hexdigest(),
+            "bytes": len(tampered),
+            "media_type": "application/json",
+            "kind": "changed-lines",
+        }
+    )
+    manifest["entries"].sort(key=lambda item: item["path"])
+    manifest["entries_sha256"] = localio.canonical_json_digest(manifest["entries"])
+    (out_dir / "manifest.json").write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+    capsys.readouterr()
+    assert evidence_package.verify_package(directory=out_dir, json_output=True) == 1
+    result = json.loads(capsys.readouterr().out)
+    assert result["ok"] is False
+    assert {"path": "changed-lines.json", "state": "mismatch"} in result["entries"]
