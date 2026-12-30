@@ -9,6 +9,7 @@ use serde_json::{Map, Value, json};
 
 use crate::CommandOutcome;
 use crate::commands::guard::audit::{ScanFile, read_scan_file};
+use crate::commands::guard::opf::OpfArgs;
 use crate::commands::guard::pr_n8n::prepare_pr_body;
 use crate::commands::guard::{
     apply_redactions, counts_by_action, counts_by_category, normalize_newlines, result_to_text,
@@ -863,11 +864,8 @@ pub fn run_publish_check(
     include_git_config: bool,
     advisory_only: bool,
     as_json: bool,
-    opf_requested: bool,
+    opf_args: &OpfArgs,
 ) -> CommandOutcome {
-    if opf_requested {
-        return CommandOutcome::not_ported("guard publish-check --opf");
-    }
     if rev_range.is_some() && all_commits {
         return CommandOutcome::err(2, "--commit-range and --all-commits are mutually exclusive");
     }
@@ -907,6 +905,7 @@ pub fn run_publish_check(
             &out_dir_path,
             name.unwrap_or(stem),
             false,
+            opf_args,
         ) {
             Ok(v) => v,
             Err((code, msg)) => return CommandOutcome::err(code, msg),

@@ -1,0 +1,3 @@
+- Close Rust CLI parity gaps for `brigade fleet` (`sessions --dashboard`, `enroll`, `nodes add`, `preference get`/`set`/`pull`, and durable event spool `flush` with bisection and dead-lettering).
+- Implement `brigade hub connector serve` loopback authenticated MCP HTTP/1.1 listener for token-authenticated `cloud-agent` profiles (failing closed on `access`/JWKS profiles and non-loopback binds).
+- Port `--opf`, `--opf-bin`, and `--opf-device` across `brigade guard` subcommands using the external `opf` CLI contract with fail-safe unavailability and error findings.

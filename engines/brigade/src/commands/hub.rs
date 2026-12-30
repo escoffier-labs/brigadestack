@@ -207,7 +207,7 @@ pub enum HubConnectorCommand {
     Update(HubConnectorApplyArgs),
     /// Preview or apply connector profile removal.
     Remove(HubConnectorRemoveArgs),
-    /// Serve the connector MCP listener (not ported yet).
+    /// Serve the connector MCP listener on loopback.
     Serve(HubConnectorServeArgs),
     /// Unported `hub connector` subcommands (explicit exit 3).
     #[command(external_subcommand)]
@@ -401,7 +401,8 @@ fn dispatch_connector(args: &HubConnectorArgs) -> CommandOutcome {
             if let Some(out) = retired_outcome(&a.id) {
                 return out;
             }
-            CommandOutcome::not_ported("hub connector serve")
+            let target = expand_user(&a.target);
+            run_serve(&target, a)
         }
         HubConnectorCommand::Unported(rest) => not_ported_subcommand("hub connector", rest),
     }
@@ -2675,4 +2676,524 @@ fn run_canary(target: &Path, pack_id: &str) -> Result<Value, ()> {
         "ok": true,
         "pack_id": profile.id,
     }))
+}
+
+// ---------------------------------------------------------------------------
+// hub connector serve (authenticated loopback MCP HTTP/1.1 listener)
+// ---------------------------------------------------------------------------
+
+const SERVE_MAX_HTTP_BYTES: usize = 32_768;
+const SERVE_MAX_HEADERS: usize = 64;
+const SERVE_MAX_HEADER_BYTES: usize = 16_384;
+const SERVE_READ_TIMEOUT: Duration = Duration::from_secs(10);
+const SERVE_AUTH_WINDOW: Duration = Duration::from_secs(60);
+const SERVE_AUTH_MAX_FAILURES: usize = 10;
+
+fn string_list_from_config(config: &Map<String, Value>, key: &str) -> Result<Vec<String>, ()> {
+    match config.get(key) {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(Value::Array(items)) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                let s = item.as_str().ok_or(())?;
+                out.push(s.to_string());
+            }
+            Ok(out)
+        }
+        _ => Err(()),
+    }
+}
+
+struct AuthCooldown {
+    failures: Vec<std::time::Instant>,
+    blocked_until: Option<std::time::Instant>,
+}
+
+impl AuthCooldown {
+    fn new() -> Self {
+        Self {
+            failures: Vec::new(),
+            blocked_until: None,
+        }
+    }
+
+    fn record_failure(&mut self, now: std::time::Instant) -> u16 {
+        if let Some(until) = self.blocked_until {
+            if now < until {
+                return 429;
+            }
+            self.blocked_until = None;
+        }
+        self.failures
+            .retain(|&t| now.saturating_duration_since(t) < SERVE_AUTH_WINDOW);
+        self.failures.push(now);
+        if self.failures.len() >= SERVE_AUTH_MAX_FAILURES {
+            self.blocked_until = Some(now + SERVE_AUTH_WINDOW);
+            self.failures.clear();
+        }
+        401
+    }
+}
+
+struct ListenerConfig {
+    profile: Profile,
+    bind_host: String,
+    bind_port: u16,
+    allowed_hosts: Vec<String>,
+    allowed_origins: Vec<String>,
+    token: Vec<u8>,
+}
+
+fn run_serve(target: &Path, args: &HubConnectorServeArgs) -> CommandOutcome {
+    let Ok(profile) = profile_for(&args.id) else {
+        return refused();
+    };
+    if profile.id != "cloud-agent" {
+        return CommandOutcome::not_ported("hub connector serve");
+    }
+    let Ok((config, runtime)) = load_instance_config(target, &args.id) else {
+        return refused();
+    };
+    if !isolated_from_neighbors(target, &runtime).unwrap_or(false) {
+        return refused();
+    }
+
+    let bind_raw = args
+        .bind
+        .as_deref()
+        .or_else(|| config.get("bind").and_then(Value::as_str))
+        .unwrap_or(profile.default_bind);
+    let Ok((bind_host, bind_port)) = parse_bind(bind_raw) else {
+        return refused();
+    };
+    if !is_loopback(&bind_host) {
+        return refused();
+    }
+
+    let hosts_raw = if !args.allowed_hosts.is_empty() {
+        args.allowed_hosts.clone()
+    } else {
+        match string_list_from_config(&config, "allowed_hosts") {
+            Ok(v) => v,
+            Err(()) => return refused(),
+        }
+    };
+    let origins_raw = if !args.allowed_origins.is_empty() {
+        args.allowed_origins.clone()
+    } else {
+        match string_list_from_config(&config, "allowed_origins") {
+            Ok(v) => v,
+            Err(()) => return refused(),
+        }
+    };
+    if !hosts_raw.iter().all(|h| valid_host(h)) || !origins_raw.iter().all(|o| valid_origin(o)) {
+        return refused();
+    }
+
+    if runtime.auth_mode == "access" {
+        return CommandOutcome::not_ported("hub connector serve (access/JWKS auth mode)");
+    }
+    if runtime.auth_mode != "token" || profile.id != "cloud-agent" {
+        return refused();
+    }
+
+    let Some(ref token_file) = runtime.auth_token_file else {
+        return refused();
+    };
+    if require_credential_isolation(token_file, Some(&runtime.hub_message_token_file), false)
+        .is_err()
+    {
+        return refused();
+    }
+    let Ok(token) = validate_listener_token_file(token_file) else {
+        return refused();
+    };
+
+    let listener = match std::net::TcpListener::bind((bind_host.as_str(), bind_port)) {
+        Ok(l) => l,
+        Err(_) => return refused(),
+    };
+
+    let cfg = ListenerConfig {
+        profile,
+        bind_host,
+        bind_port,
+        allowed_hosts: hosts_raw,
+        allowed_origins: origins_raw,
+        token,
+    };
+    let mut cooldown = AuthCooldown::new();
+
+    for incoming in listener.incoming() {
+        let Ok(mut stream) = incoming else {
+            continue;
+        };
+        handle_mcp_connection(&mut stream, &cfg, &mut cooldown);
+    }
+
+    CommandOutcome::ok_empty()
+}
+
+fn send_json_response(stream: &mut TcpStream, status: u16, body: &[u8]) {
+    let reason = match status {
+        200 => "OK",
+        202 => "Accepted",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        408 => "Request Timeout",
+        413 => "Payload Too Large",
+        429 => "Too Many Requests",
+        _ => "Error",
+    };
+    let header = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    let _ = stream.write_all(header.as_bytes());
+    if !body.is_empty() {
+        let _ = stream.write_all(body);
+    }
+    let _ = stream.flush();
+}
+
+fn send_denied(stream: &mut TcpStream, status: u16) {
+    send_json_response(stream, status, br#"{"error":"request_denied"}"#);
+}
+
+fn send_jsonrpc_error(stream: &mut TcpStream, status: u16, id: Value, code: i64, message: &str) {
+    let safe_id = match id {
+        Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                if i.unsigned_abs() < (1u64 << 53) {
+                    Value::Number(n)
+                } else {
+                    Value::Null
+                }
+            } else {
+                Value::Null
+            }
+        }
+        Value::String(s) if s.len() <= 128 => Value::String(s),
+        _ => Value::Null,
+    };
+    let payload = json!({
+        "jsonrpc": "2.0",
+        "id": safe_id,
+        "error": {
+            "code": code,
+            "message": message,
+        }
+    });
+    let bytes = serde_json::to_vec(&payload).unwrap_or_else(|_| br#"{"error":"request_denied"}"#.to_vec());
+    send_json_response(stream, status, &bytes);
+}
+
+fn allowed_transport_headers(headers: &[(String, String)], cfg: &ListenerConfig) -> bool {
+    let hosts: Vec<String> = headers
+        .iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case("host"))
+        .map(|(_, v)| v.trim().to_ascii_lowercase())
+        .collect();
+    let origins: Vec<String> = headers
+        .iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case("origin"))
+        .map(|(_, v)| v.trim().to_string())
+        .collect();
+    if hosts.len() != 1 || origins.len() > 1 || !valid_host(&hosts[0]) {
+        return false;
+    }
+    let mut allowed: std::collections::HashSet<String> = cfg
+        .allowed_hosts
+        .iter()
+        .map(|h| h.to_ascii_lowercase())
+        .collect();
+    if is_loopback(&cfg.bind_host) {
+        allowed.insert(format!("localhost:{}", cfg.bind_port));
+        allowed.insert(format!("127.0.0.1:{}", cfg.bind_port));
+    }
+    if !allowed.contains(&hosts[0]) {
+        return false;
+    }
+    if let Some(origin) = origins.first() {
+        if !cfg.allowed_origins.iter().any(|o| o == origin) {
+            return false;
+        }
+    }
+    true
+}
+
+fn verify_bearer_header(headers: &[(String, String)], expected: &[u8]) -> bool {
+    let auths: Vec<&str> = headers
+        .iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case("authorization"))
+        .map(|(_, v)| v.trim())
+        .collect();
+    if auths.len() != 1 {
+        return false;
+    }
+    let Some(rest) = auths[0].strip_prefix("Bearer ") else {
+        return false;
+    };
+    if rest.is_empty() || rest.bytes().any(|b| b.is_ascii_control() || b.is_ascii_whitespace()) {
+        return false;
+    }
+    constant_time_eq(rest.as_bytes(), expected)
+}
+
+fn handle_mcp_connection(
+    stream: &mut TcpStream,
+    cfg: &ListenerConfig,
+    cooldown: &mut AuthCooldown,
+) {
+    let _ = stream.set_read_timeout(Some(SERVE_READ_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(SERVE_READ_TIMEOUT));
+
+    let mut raw = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let mut header_end: Option<usize> = None;
+
+    while header_end.is_none() {
+        match stream.read(&mut chunk) {
+            Ok(0) => return,
+            Ok(n) => {
+                raw.extend_from_slice(&chunk[..n]);
+                if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                    header_end = Some(pos);
+                    break;
+                }
+                if raw.len() > SERVE_MAX_HEADER_BYTES {
+                    send_denied(stream, 413);
+                    return;
+                }
+            }
+            Err(e)
+                if e.kind() == std::io::ErrorKind::TimedOut
+                    || e.kind() == std::io::ErrorKind::WouldBlock =>
+            {
+                send_denied(stream, 408);
+                return;
+            }
+            Err(_) => return,
+        }
+    }
+
+    let split = header_end.unwrap();
+    let Ok(head_str) = std::str::from_utf8(&raw[..split]) else {
+        send_denied(stream, 400);
+        return;
+    };
+    let mut lines = head_str.split("\r\n");
+    let Some(request_line) = lines.next() else {
+        send_denied(stream, 400);
+        return;
+    };
+    let mut parts = request_line.split(' ');
+    let (Some(method), Some(raw_target), Some(version), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        send_denied(stream, 400);
+        return;
+    };
+    if !version.starts_with("HTTP/1.") {
+        send_denied(stream, 400);
+        return;
+    }
+
+    let mut headers: Vec<(String, String)> = Vec::new();
+    let mut content_length: Option<usize> = None;
+    let mut transfer_chunked = false;
+    for line in lines {
+        if headers.len() >= SERVE_MAX_HEADERS {
+            send_denied(stream, 400);
+            return;
+        }
+        let Some((k, v)) = line.split_once(':') else {
+            send_denied(stream, 400);
+            return;
+        };
+        let key = k.trim().to_string();
+        let val = v.trim().to_string();
+        if key.eq_ignore_ascii_case("content-length") {
+            let Ok(len) = val.parse::<usize>() else {
+                send_denied(stream, 400);
+                return;
+            };
+            if content_length.is_some() {
+                send_denied(stream, 400);
+                return;
+            }
+            content_length = Some(len);
+        } else if key.eq_ignore_ascii_case("transfer-encoding")
+            && val.to_ascii_lowercase().contains("chunked")
+        {
+            transfer_chunked = true;
+        }
+        headers.push((key, val));
+    }
+
+    // Exact path/method gate matching Python _DotGate:
+    // In token mode, only POST /mcp (no query string, exact raw_path) is accepted.
+    if method != "POST" || raw_target != "/mcp" {
+        send_denied(stream, 404);
+        return;
+    }
+    if !allowed_transport_headers(&headers, cfg) {
+        send_denied(stream, 403);
+        return;
+    }
+    let now = std::time::Instant::now();
+    if !verify_bearer_header(&headers, &cfg.token) {
+        let status = cooldown.record_failure(now);
+        send_denied(stream, status);
+        return;
+    }
+
+    if transfer_chunked {
+        send_denied(stream, 400);
+        return;
+    }
+    let expected_len = content_length.unwrap_or(0);
+    if expected_len > SERVE_MAX_HTTP_BYTES {
+        send_denied(stream, 413);
+        return;
+    }
+
+    let mut body = raw[split + 4..].to_vec();
+    if body.len() > SERVE_MAX_HTTP_BYTES {
+        send_denied(stream, 413);
+        return;
+    }
+    while body.len() < expected_len {
+        let to_read = (expected_len - body.len()).min(chunk.len());
+        match stream.read(&mut chunk[..to_read]) {
+            Ok(0) => {
+                send_denied(stream, 400);
+                return;
+            }
+            Ok(n) => {
+                if body.len().saturating_add(n) > SERVE_MAX_HTTP_BYTES {
+                    send_denied(stream, 413);
+                    return;
+                }
+                body.extend_from_slice(&chunk[..n]);
+            }
+            Err(e)
+                if e.kind() == std::io::ErrorKind::TimedOut
+                    || e.kind() == std::io::ErrorKind::WouldBlock =>
+            {
+                send_denied(stream, 408);
+                return;
+            }
+            Err(_) => {
+                send_denied(stream, 400);
+                return;
+            }
+        }
+    }
+    body.truncate(expected_len);
+
+    let Ok(req_val) = serde_json::from_slice::<Value>(&body) else {
+        send_denied(stream, 400);
+        return;
+    };
+    let Some(req_obj) = req_val.as_object() else {
+        send_denied(stream, 400);
+        return;
+    };
+    let Some(rpc_method) = req_obj.get("method").and_then(Value::as_str) else {
+        send_denied(stream, 400);
+        return;
+    };
+    let req_id = req_obj.get("id").cloned().unwrap_or(Value::Null);
+
+    match rpc_method {
+        "initialize" => {
+            let resp = json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "protocolVersion": "2024-11-05",
+                    "capabilities": {
+                        "tools": {}
+                    },
+                    "serverInfo": {
+                        "name": cfg.profile.id,
+                        "version": env!("CARGO_PKG_VERSION"),
+                    }
+                }
+            });
+            let bytes = serde_json::to_vec(&resp).unwrap_or_default();
+            send_json_response(stream, 200, &bytes);
+        }
+        "notifications/initialized" => {
+            send_json_response(stream, 202, b"");
+        }
+        "ping" => {
+            let resp = json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {}
+            });
+            let bytes = serde_json::to_vec(&resp).unwrap_or_default();
+            send_json_response(stream, 200, &bytes);
+        }
+        "tools/list" => {
+            let tools: Vec<Value> = cfg
+                .profile
+                .tools
+                .iter()
+                .map(|name| {
+                    json!({
+                        "name": name,
+                        "description": format!("{} connector tool '{}'", cfg.profile.label, name),
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {},
+                        }
+                    })
+                })
+                .collect();
+            let resp = json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "tools": tools
+                }
+            });
+            let bytes = serde_json::to_vec(&resp).unwrap_or_default();
+            send_json_response(stream, 200, &bytes);
+        }
+        "tools/call" => {
+            let Some(params) = req_obj.get("params").and_then(Value::as_object) else {
+                send_denied(stream, 400);
+                return;
+            };
+            let Some(tool_name) = params.get("name").and_then(Value::as_str) else {
+                send_jsonrpc_error(stream, 400, req_id, -32602, "invalid arguments: missing tool name");
+                return;
+            };
+            if !cfg.profile.tools.contains(&tool_name) {
+                send_jsonrpc_error(stream, 400, req_id, -32602, "tool_not_permitted");
+                return;
+            }
+            if let Some(args_val) = params.get("arguments") {
+                if !args_val.is_object() {
+                    send_jsonrpc_error(stream, 400, req_id, -32602, "invalid arguments: arguments must be an object");
+                    return;
+                }
+            }
+            send_jsonrpc_error(
+                stream,
+                200,
+                req_id,
+                -32601,
+                "tool execution not ported in Rust connector listener",
+            );
+        }
+        _ => {
+            send_jsonrpc_error(stream, 200, req_id, -32601, "method not found");
+        }
+    }
 }

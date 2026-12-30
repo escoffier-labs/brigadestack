@@ -144,7 +144,7 @@ fn hub_connector_list_show_retired_and_unported() {
     assert!(stderr(&retired).contains("systemctl --user disable --now"));
     assert!(stderr(&retired).contains("brigade-grokbot-memory.service"));
 
-    // `serve` and unknown subcommands exit 3 (NotPorted)
+    // `serve` refuses an unconfigured pack with exit 2; unknown subcommands exit 3 (NotPorted)
     let serve = brigade_with_env(
         &[
             "hub",
@@ -157,7 +157,8 @@ fn hub_connector_list_show_retired_and_unported() {
         ],
         &[],
     );
-    assert_eq!(serve.status.code(), Some(i32::from(EXIT_NOT_PORTED)));
+    assert_eq!(serve.status.code(), Some(2), "stderr={}", stderr(&serve));
+    assert!(stderr(&serve).contains("refused"));
 
     let unported = brigade_with_env(&["hub", "unknown-cmd"], &[]);
     assert_eq!(unported.status.code(), Some(i32::from(EXIT_NOT_PORTED)));

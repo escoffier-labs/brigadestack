@@ -9,8 +9,11 @@ use serde_json::{Value, json};
 use crate::CommandOutcome;
 use crate::commands::guard::baseline::{apply_baseline, load_baseline, relative_path_str};
 use crate::commands::guard::git_ops::{load_repo_policy, tracked_files};
+use crate::commands::guard::opf::{
+    EffectiveOpf, OpfArgs, resolve_effective_opf, scan_text_with_opf,
+};
 use crate::commands::guard::{DEFAULT_EXCLUDE_DIR_NAMES, normalize_newlines};
-use crate::commands::handoff_guard::{Policy, ScanOptions, ScanResult, scan_text};
+use crate::commands::handoff_guard::{Policy, ScanOptions, ScanResult};
 use crate::commands::{expand_user, json_pretty};
 
 #[derive(Clone, Debug)]
@@ -240,12 +243,13 @@ pub fn read_scan_file(file: &ScanFile) -> Result<Option<String>, (u8, String)> {
     }
 }
 
-pub fn run_audit(
+pub fn run_audit_with_opf(
     target: &Path,
     policy: &Policy,
     scope: &str,
     options: &ScanOptions,
     baseline_path: Option<&Path>,
+    effective_opf: &EffectiveOpf,
 ) -> Result<AuditReport, (u8, String)> {
     let baseline = match baseline_path {
         Some(p) => Some(load_baseline(p).map_err(|e| (2u8, e))?),
@@ -282,7 +286,8 @@ pub fn run_audit(
             continue;
         };
         let normalized = normalize_newlines(&text);
-        let mut result = scan_text(&normalized, policy, options).map_err(|e| (2u8, e))?;
+        let (mut result, _) =
+            scan_text_with_opf(&normalized, policy, options, effective_opf).map_err(|e| (2u8, e))?;
         let rel = relative_path_str(&file.path, target);
         if let Some(idx) = &baseline_index {
             result = apply_baseline(&result, idx, &rel);
@@ -385,11 +390,8 @@ pub fn run_audit_cmd(
     as_json: bool,
     strict: bool,
     options: &ScanOptions,
-    opf_requested: bool,
+    opf_args: &OpfArgs,
 ) -> CommandOutcome {
-    if opf_requested {
-        return CommandOutcome::not_ported("guard audit --opf");
-    }
     let target = expand_user(Path::new(target_raw));
     if !target.exists() {
         return CommandOutcome::err(
@@ -408,9 +410,18 @@ pub fn run_audit_cmd(
         Ok(p) => p,
         Err((code, msg)) => return CommandOutcome::err(code, format!("error: {msg}")),
     };
+    let effective_opf =
+        resolve_effective_opf(&target, Some(policy_arg.unwrap_or("public-repo")), opf_args);
     let baseline_path = baseline_arg.map(|p| expand_user(Path::new(p)));
 
-    let report = match run_audit(&target, &policy, scope, options, baseline_path.as_deref()) {
+    let report = match run_audit_with_opf(
+        &target,
+        &policy,
+        scope,
+        options,
+        baseline_path.as_deref(),
+        &effective_opf,
+    ) {
         Ok(r) => r,
         Err((code, msg)) => return CommandOutcome::err(code, msg),
     };
