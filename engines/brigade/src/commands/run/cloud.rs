@@ -670,6 +670,7 @@ pub(crate) fn run_cloud_launch(args: &CloudLaunchArgs) -> CommandOutcome {
             &prompt_hash,
             Some(&repo_slug),
             session_url.as_deref(),
+            None,
         ) {
             Ok(id) => id,
             Err(_) => {
@@ -759,7 +760,7 @@ pub(crate) fn run_cloud_launch(args: &CloudLaunchArgs) -> CommandOutcome {
             2,
         );
     };
-    let client_agent_id = format!("brigade-{}", &prompt_hash[..16]);
+    let client_agent_id = new_cursor_client_agent_id();
     let req_body = json!({
         "agentId": client_agent_id,
         "prompt": {"text": prompt},
@@ -840,6 +841,7 @@ pub(crate) fn run_cloud_launch(args: &CloudLaunchArgs) -> CommandOutcome {
         &prompt_hash,
         normalize_repo_slug(&args.repo).as_deref(),
         None,
+        provider_run_id.as_deref(),
     ) {
         Ok(id) => id,
         Err(_) => {
@@ -872,6 +874,49 @@ pub(crate) fn run_cloud_launch(args: &CloudLaunchArgs) -> CommandOutcome {
         }),
         args.json,
         0,
+    )
+}
+
+fn new_cursor_client_agent_id() -> String {
+    let mut b = [0u8; 16];
+    let mut filled = false;
+    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+        use std::io::Read;
+        if f.read_exact(&mut b).is_ok() {
+            filled = true;
+        }
+    }
+    if !filled {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let digest = sha256_hex(format!("{nanos}:{}", std::process::id()).as_bytes());
+        for (i, slot) in b.iter_mut().enumerate() {
+            *slot = u8::from_str_radix(&digest[i * 2..i * 2 + 2], 16).unwrap_or(0);
+        }
+    }
+    // Set RFC 4122 version 4 and variant bits.
+    b[6] = (b[6] & 0x0f) | 0x40;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    format!(
+        "bc-{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        b[0],
+        b[1],
+        b[2],
+        b[3],
+        b[4],
+        b[5],
+        b[6],
+        b[7],
+        b[8],
+        b[9],
+        b[10],
+        b[11],
+        b[12],
+        b[13],
+        b[14],
+        b[15]
     )
 }
 

@@ -612,6 +612,7 @@ pub(super) fn build_status_payload(target: &Path) -> Result<JsonValue, String> {
     }))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn register_launched_entry(
     target: &Path,
     provider: &str,
@@ -620,6 +621,7 @@ pub(super) fn register_launched_entry(
     prompt_hash: &str,
     repo: Option<&str>,
     session_url: Option<&str>,
+    provider_run_id: Option<&str>,
 ) -> Result<String, String> {
     let _lock = acquire_registry_lock(target)?;
     let mut reg = load_registry(target)?;
@@ -642,6 +644,9 @@ pub(super) fn register_launched_entry(
     }
     if let Some(u) = session_url {
         entry["session_url"] = json!(u);
+    }
+    if let Some(rid) = provider_run_id {
+        entry["provider_run_id"] = json!(rid);
     }
     if provider == "devin-cloud" {
         entry["session_id"] = json!(task_id);
