@@ -588,6 +588,15 @@ async fn losing_the_node_or_the_policy_ends_the_grant() {
         assert_eq!(reply.0, 403, "{name}: {}", reply.1);
         assert_refused(&reply);
     }
+    // A retried admission must not hand back a grant that issue would refuse.
+    let f = Fixture::new(WorkerMode::Enforce);
+    let (id, _) = f.grant("run-1", 1).await;
+    assert_eq!(f.admit("run-1", 1).await.0, 200);
+    assert_eq!(f.grant_state(&id).await["live"], true);
+    f.policy(&json!({}));
+    f.policy(&delegated(&[REPO]));
+    assert_eq!(f.admit("run-1", 1).await.0, 409);
+    assert_eq!(f.grant_state(&id).await["live"], false);
     // An unrelated revision keeps the grant alive.
     let f = Fixture::new(WorkerMode::Enforce);
     let (_, bearer) = f.grant("run-1", 1).await;

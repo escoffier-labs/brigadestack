@@ -314,10 +314,11 @@ impl Grant {
         }
         self.authority(now_ms)
     }
-    pub fn public(&self, now_ms: i64) -> Json {
+    /// `fenced`: the policy still delegates the repository.
+    pub fn public(&self, now_ms: i64, fenced: bool) -> Json {
         json!({
             "grant_id": self.grant_id, "state": self.state,
-            "live": self.state == "active" && self.authority(now_ms).is_ok(),
+            "live": fenced && self.state == "active" && self.authority(now_ms).is_ok(),
             "node_id": self.node_id, "repo": self.repo, "run_id": self.run_id,
             "seat": self.seat, "attempt_id": self.attempt_id, "harness": self.harness,
             "session_id": self.session_id, "decision_id": self.decision_id,
@@ -723,6 +724,7 @@ pub struct Admit {
     pub admin: String,
     pub grant_id: String,
     pub request: Admission,
+    pub fence: Arc<PolicyFence>,
     pub now_ms: i64,
 }
 impl Command for Admit {
@@ -765,7 +767,11 @@ impl Command for Admit {
                 && g.session_id == r.session_id
                 && g.harness == r.harness
                 && g.decision_id == r.decision_id
-                && g.reservation_id == r.reservation_id;
+                && g.reservation_id == r.reservation_id
+                && self
+                    .fence
+                    .check(tx, &node, &g.repo, g.policy_version)?
+                    .is_ok();
             if !same_binding {
                 return refuse(
                     error(
@@ -1184,6 +1190,9 @@ impl Store {
     pub fn clock(&self) -> &ids::Clock {
         &self.clock
     }
+    pub fn worker_fence(&self) -> Arc<PolicyFence> {
+        self.worker_fence.clone()
+    }
     pub fn admin_digest(&self) -> &str {
         &self.admin
     }
@@ -1295,11 +1304,26 @@ impl Store {
     pub async fn worker_status(&self, credential: &Credential, selector: Selector) -> Reply {
         let owner = (*credential != Credential::Admin).then(|| credential.principal().to_string());
         let now_ms = self.clock.now_ms();
-        match self.hub.submit(move |c| selector.load(&Conn(c))).await {
-            Ok(grant) => match grant.filter(|g| owner.as_ref().is_none_or(|id| *id == g.node_id)) {
-                Some(g) => Reply::new(200, json!({"grant": g.public(now_ms)})),
-                None => not_found(),
-            },
+        let fence = self.worker_fence.clone();
+        let found = self
+            .hub
+            .submit(move |c| {
+                let tx = Conn(c);
+                let grant = selector.load(&tx)?;
+                let Some(g) = grant.filter(|g| owner.as_ref().is_none_or(|id| *id == g.node_id))
+                else {
+                    return Ok(None);
+                };
+                let fenced = !g.terminal()
+                    && fence
+                        .check(&tx, &g.node_id, &g.repo, g.policy_version)?
+                        .is_ok();
+                Ok(Some(g.public(now_ms, fenced)))
+            })
+            .await;
+        match found {
+            Ok(Some(grant)) => Reply::new(200, json!({"grant": grant})),
+            Ok(None) => not_found(),
             Err(_) => unavailable("grant-read"),
         }
     }

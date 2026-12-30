@@ -393,6 +393,7 @@ impl WorkerGrants {
             admin: self.store.admin_digest().into(),
             grant_id: format!("wmg-{}", brigade_hub::memory::ids::mint(now_ms)),
             request,
+            fence: self.store.worker_fence(),
             now_ms,
         })
         .await
