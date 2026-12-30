@@ -2293,16 +2293,51 @@ fn outcome_status_json(target: &Path) -> Value {
     let verify_run_count = fs::read_dir(&runs_root)
         .map(|entries| entries.flatten().filter(|e| e.path().is_dir()).count())
         .unwrap_or(0);
-    let receipts = scan_verify_receipts(target);
-    let eligibility: Vec<bool> = receipts
-        .iter()
-        .map(|(_, receipt_file, obj)| {
-            crate::doctor::receipt_is_scorecard_eligible(
-                &Value::Object(obj.clone()),
-                receipt_file.parent(),
-            )
-        })
-        .collect();
+    // Audit every receipt.json file under verify-runs, including malformed or unreadable ones,
+    // matching Python `scorecard.audit_all_verify_receipts`.
+    let mut audited: Vec<(String, String, String, bool)> = Vec::new();
+    if let Ok(entries) = fs::read_dir(&runs_root) {
+        for entry in entries.flatten() {
+            let run_dir = entry.path();
+            if !run_dir.is_dir() {
+                continue;
+            }
+            let receipt_file = run_dir.join("receipt.json");
+            if !receipt_file.exists() && fs::symlink_metadata(&receipt_file).is_err() {
+                continue;
+            }
+            let run_id = entry.file_name().to_string_lossy().to_string();
+            let path_key = receipt_file.display().to_string();
+            let parsed = fs::read_to_string(&receipt_file)
+                .ok()
+                .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+                .and_then(|val| val.as_object().cloned());
+            match parsed {
+                Some(obj) => {
+                    let started_at = obj
+                        .get("started_at")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    let rid = obj
+                        .get("run_id")
+                        .and_then(Value::as_str)
+                        .unwrap_or(&run_id)
+                        .to_string();
+                    let eligible = crate::doctor::receipt_is_scorecard_eligible(
+                        &Value::Object(obj),
+                        Some(&run_dir),
+                    );
+                    audited.push((started_at, rid, path_key, eligible));
+                }
+                None => {
+                    audited.push((String::new(), run_id, path_key, false));
+                }
+            }
+        }
+    }
+    audited.sort_by(|a, b| (&b.0, &b.1, &b.2).cmp(&(&a.0, &a.1, &a.2)));
+    let eligibility: Vec<bool> = audited.iter().map(|entry| entry.3).collect();
     let eligible_count = eligibility.iter().filter(|&&e| e).count();
     let total_receipts = eligibility.len();
     let ineligible_count = total_receipts.saturating_sub(eligible_count);
@@ -2349,7 +2384,7 @@ fn outcome_status_json(target: &Path) -> Value {
                 "{verify_run_count} verify run(s) but 0 eligible receipt(s); ad-hoc --command/--argv-json receipts are audit-only and never score"
             ),
         }));
-    } else if verify_run_count == 0 && receipts.is_empty() {
+    } else if verify_run_count == 0 && total_receipts == 0 {
         issues.push(json!({
             "status": "warn",
             "name": "outcome_loop_dormant",
