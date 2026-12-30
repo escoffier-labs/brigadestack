@@ -17,7 +17,7 @@ use crate::proposals::{configuration_binding, preview_v2_from_ops};
 
 use super::candidates::{
     Card, card_window, evidence_bundle_path, evidence_id, evidence_refs, evidence_roots,
-    invalid_outcome_ids, live_evidence, negative_outcome_bindings, resolved,
+    invalid_outcome_ids, live_evidence, negative_outcome_bindings, resolved, trust_labels,
 };
 use super::evidence::{EvidenceLog, LOG_PATH, MAX_SCAN_BYTES, verify_outcome_ref};
 use super::io;
@@ -1002,6 +1002,16 @@ pub fn preflight_payload_with_policy(
                 .ok_or("source_invalid")?;
             let text = String::from_utf8(raw.clone()).map_err(|_| "source_invalid")?;
             let meta = Frontmatter::parse(&text);
+            let labels = trust_labels(&meta);
+            if labels.iter().any(|l| {
+                matches!(
+                    l.to_ascii_lowercase().as_str(),
+                    "quarantined" | "untrusted" | "rejected" | "blocked" | "revoked"
+                )
+            }) || crate::untrusted::scan_untrusted(&text).warning_count > 0
+            {
+                return Err("card_trust_denied");
+            }
             let ident = card_identity(&meta, rel);
             let sha = io::sha256(&raw);
             source_id_to_path.insert(ident.card_id.clone(), rel.clone());

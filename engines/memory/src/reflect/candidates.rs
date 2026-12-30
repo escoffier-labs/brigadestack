@@ -761,7 +761,7 @@ fn diff_card(card: &Card, fields: &BTreeMap<String, Value>) -> String {
     )
 }
 
-fn trust_labels(meta: &Frontmatter) -> BTreeSet<String> {
+pub(super) fn trust_labels(meta: &Frontmatter) -> BTreeSet<String> {
     let mut labels = BTreeSet::new();
     let mut root = Map::new();
     for key in [
