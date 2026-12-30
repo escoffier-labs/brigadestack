@@ -457,7 +457,8 @@ fn receipt_digest_ok(receipt: &Map<String, Value>) -> bool {
     };
     let mut stripped = receipt.clone();
     stripped.remove("digests");
-    let actual = io::sha256(&io::json_bytes(&Value::Object(stripped)));
+    let rendered = crate::pyjson::dumps(&Value::Object(stripped), crate::pyjson::Style::Compact);
+    let actual = io::sha256(rendered.as_bytes());
     actual == expected
 }
 
