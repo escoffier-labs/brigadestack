@@ -903,6 +903,8 @@ pub(super) fn run_reconcile(args: &OutcomeReconcileArgs) -> CommandOutcome {
     artifact_ids.extend(scorecard_by_id.keys().cloned());
 
     let mut decisions = Vec::new();
+    let mut regressions = Vec::new();
+    let mut regression_hold_ids = Vec::new();
     let mut applied = Vec::new();
     let mut regression_holds = 0usize;
     let mut regression_rollbacks = 0usize;
@@ -993,8 +995,27 @@ pub(super) fn run_reconcile(args: &OutcomeReconcileArgs) -> CommandOutcome {
 
         if decision_code == Some(super::proposals::REGRESSION_ROLLBACK) {
             regression_rollbacks += 1;
+            regressions.push(json!({
+                "artifact_id": artifact_id,
+                "artifact_kind": artifact_kind,
+                "reason_code": super::proposals::REGRESSION_ROLLBACK,
+                "action": dec.action,
+                "prior_status": prior_status,
+                "new_status": dec.new_status,
+                "reason": dec.reason,
+            }));
         } else if decision_code == Some(super::proposals::REGRESSION_HOLD) {
             regression_holds += 1;
+            regression_hold_ids.push(artifact_id.clone());
+            regressions.push(json!({
+                "artifact_id": artifact_id,
+                "artifact_kind": artifact_kind,
+                "reason_code": super::proposals::REGRESSION_HOLD,
+                "action": dec.action,
+                "prior_status": prior_status,
+                "new_status": dec.new_status,
+                "reason": dec.reason,
+            }));
         }
 
         if dec.action != "hold" {
@@ -1141,6 +1162,7 @@ pub(super) fn run_reconcile(args: &OutcomeReconcileArgs) -> CommandOutcome {
         let mut summary = serde_json::Map::new();
         summary.insert("decisions".into(), json!(decisions.len()));
         summary.insert("regression_holds".into(), json!(regression_holds));
+        summary.insert("regression_hold_ids".into(), json!(regression_hold_ids));
         summary.insert("regression_rollbacks".into(), json!(regression_rollbacks));
         if args.proposals {
             summary.insert(
@@ -1150,6 +1172,7 @@ pub(super) fn run_reconcile(args: &OutcomeReconcileArgs) -> CommandOutcome {
         }
         report_doc.insert("summary".into(), SerdeValue::Object(summary));
         report_doc.insert("decisions".into(), SerdeValue::Array(decisions.clone()));
+        report_doc.insert("regressions".into(), SerdeValue::Array(regressions));
         if args.proposals {
             report_doc.insert(
                 "proposals".into(),
