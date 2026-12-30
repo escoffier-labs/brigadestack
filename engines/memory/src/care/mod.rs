@@ -10,6 +10,7 @@ pub mod dates;
 pub mod frontmatter;
 pub mod import_issues;
 pub mod init;
+pub mod init_git;
 pub mod journal;
 pub mod plan_fixes;
 pub mod rollback_preview;

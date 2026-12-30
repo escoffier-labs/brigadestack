@@ -31,6 +31,7 @@ mod pytables;
 pub mod pytext;
 pub mod pytime;
 pub mod recall;
+pub mod reflect;
 pub mod review;
 pub mod search;
 pub mod search_log;
