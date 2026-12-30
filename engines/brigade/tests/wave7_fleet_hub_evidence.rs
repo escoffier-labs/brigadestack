@@ -659,7 +659,10 @@ fn evidence_controls_v2_evaluates_honestly_and_never_emits_false_evidenced_passe
     );
     let canonical = serde_json::to_string(&Value::Object(receipt.clone())).unwrap();
     let digest = sha256_hex(canonical.as_bytes());
-    receipt.insert("digests".into(), json!({"receipt_sha256": digest}));
+    receipt.insert(
+        "digests".into(),
+        json!({"algorithm": "sha256", "receipt_sha256": digest}),
+    );
     let receipt_bytes = serde_json::to_string_pretty(&Value::Object(receipt)).unwrap();
     std::fs::write(run_dir.join("receipt.json"), &receipt_bytes).unwrap();
 
@@ -676,7 +679,9 @@ fn evidence_controls_v2_evaluates_honestly_and_never_emits_false_evidenced_passe
     let mut ev1 = serde_json::Map::new();
     ev1.insert("event_type".into(), json!("run.started"));
     ev1.insert("previous_digest".into(), Value::Null);
+    ev1.insert("recorded_at".into(), json!("2026-01-01T00:00:00Z"));
     ev1.insert("run_id".into(), json!("run-ok"));
+    ev1.insert("schema_version".into(), json!(1));
     ev1.insert("sequence".into(), json!(1));
     let ev1_digest = sha256_hex(
         serde_json::to_string(&Value::Object(ev1.clone()))
@@ -799,7 +804,7 @@ fn evidence_controls_v2_evaluates_honestly_and_never_emits_false_evidenced_passe
     // 8. Tampered EC-01 `digests.receipt_sha256` -> rejected / evidenced_failed.
     std::fs::write(
         run_dir.join("receipt.json"),
-        r#"{"run_id":"run-ok","status":"completed","planned_commands":["cargo test"],"commands":[{"command":"cargo test","status":"completed","exit_code":0}],"digests":{"receipt_sha256":"0000000000000000000000000000000000000000000000000000000000000000"}}"#,
+        r#"{"run_id":"run-ok","status":"completed","planned_commands":["cargo test"],"commands":[{"command":"cargo test","status":"completed","exit_code":0}],"digests":{"algorithm":"sha256","receipt_sha256":"0000000000000000000000000000000000000000000000000000000000000000"}}"#,
     )
     .unwrap();
     let bad_out = brigade_cmd(home)

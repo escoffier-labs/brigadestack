@@ -2177,6 +2177,7 @@ fn eval_ec12_evidence_package(target: &Path, run_id: Option<&str>) -> ClaimReadi
     let mut manifests = Vec::new();
     let mut truncated = false;
 
+    let mut observations = Vec::new();
     let top = root.join("manifest.json");
     if fs::symlink_metadata(&top).is_ok() {
         manifests.push(top);
@@ -2184,19 +2185,32 @@ fn eval_ec12_evidence_package(target: &Path, run_id: Option<&str>) -> ClaimReadi
     if let Ok((kids, t)) = bounded_sorted_children(target, &root) {
         truncated = t;
         for kid in kids {
-            if fs::symlink_metadata(&kid)
-                .map(|m| m.is_dir() && !m.file_type().is_symlink())
-                .unwrap_or(false)
-            {
-                let m = kid.join("manifest.json");
-                if fs::symlink_metadata(&m).is_ok() {
-                    manifests.push(m);
+            match fs::symlink_metadata(&kid) {
+                Ok(m) if m.file_type().is_symlink() => {
+                    let mut obs = ArtifactObservation::new(
+                        relpath(target, &kid),
+                        "claim_validated",
+                        "rejected",
+                    );
+                    obs.reasons.insert("entry_path_unsafe");
+                    obs.dimensions.insert(
+                        "integrity",
+                        DimState::new("failed", Some("entry_path_unsafe")),
+                    );
+                    apply_run_binding(&mut obs, run_id, None, "none");
+                    observations.push(obs);
                 }
+                Ok(m) if m.is_dir() => {
+                    let m = kid.join("manifest.json");
+                    if fs::symlink_metadata(&m).is_ok() {
+                        manifests.push(m);
+                    }
+                }
+                _ => {}
             }
         }
     }
 
-    let mut observations = Vec::new();
     for mpath in manifests {
         match read_json_object_safe(target, &mpath) {
             Ok(obj) => {
@@ -2223,8 +2237,9 @@ fn eval_ec12_evidence_package(target: &Path, run_id: Option<&str>) -> ClaimReadi
 
                 if let Some(entries) = obj.get("entries").and_then(Value::as_array) {
                     let stored_entries_sha = obj.get("entries_sha256").and_then(Value::as_str);
-                    let computed_entries_sha =
-                        sha256_hex(encode_python_json(&Value::Array(entries.clone())).as_bytes());
+                    let computed_entries_sha = sha256_hex(
+                        encode_canonical_json_ascii(&Value::Array(entries.clone())).as_bytes(),
+                    );
                     if stored_entries_sha != Some(computed_entries_sha.as_str()) {
                         obs.level = "claim_validated";
                         obs.proposed = "rejected";
@@ -2235,6 +2250,8 @@ fn eval_ec12_evidence_package(target: &Path, run_id: Option<&str>) -> ClaimReadi
                         );
                     } else {
                         let mut failed = false;
+                        let mut seen_paths = BTreeSet::new();
+                        let mut saw_receipt = false;
                         for entry in entries {
                             let Some(entry_obj) = entry.as_object() else {
                                 obs.level = "discovered";
@@ -2258,6 +2275,13 @@ fn eval_ec12_evidence_package(target: &Path, run_id: Option<&str>) -> ClaimReadi
                                     "integrity",
                                     DimState::new("failed", Some("entry_path_unsafe")),
                                 );
+                                failed = true;
+                                break;
+                            }
+                            if !seen_paths.insert(epath.to_string()) {
+                                obs.level = "discovered";
+                                obs.proposed = "invalid";
+                                obs.reasons.insert("schema_missing");
                                 failed = true;
                                 break;
                             }
@@ -2372,6 +2396,7 @@ fn eval_ec12_evidence_package(target: &Path, run_id: Option<&str>) -> ClaimReadi
                                 break;
                             }
                             if epath == "receipt.json" {
+                                saw_receipt = true;
                                 let Ok(Value::Object(rec)) =
                                     serde_json::from_slice::<Value>(&bytes)
                                 else {
@@ -2381,15 +2406,51 @@ fn eval_ec12_evidence_package(target: &Path, run_id: Option<&str>) -> ClaimReadi
                                     failed = true;
                                     break;
                                 };
-                                let stored_rec_sha = rec
-                                    .get("digests")
-                                    .and_then(Value::as_object)
-                                    .and_then(|d| d.get("receipt_sha256"))
-                                    .and_then(Value::as_str);
+                                receipt_producer = rec
+                                    .get("producer_run_id")
+                                    .and_then(Value::as_str)
+                                    .map(ToOwned::to_owned);
+                                receipt_run = rec
+                                    .get("run_id")
+                                    .and_then(Value::as_str)
+                                    .map(ToOwned::to_owned);
+                                let mut stored_rec_sha: Option<&str> = None;
+                                if let Some(dval) = rec.get("digests") {
+                                    let Some(dmap) = dval.as_object() else {
+                                        obs.level = "discovered";
+                                        obs.proposed = "invalid";
+                                        obs.reasons.insert("schema_missing");
+                                        failed = true;
+                                        break;
+                                    };
+                                    if let Some(alg) = dmap.get("algorithm") {
+                                        if alg.as_str() != Some("sha256") {
+                                            obs.level = "discovered";
+                                            obs.proposed = "invalid";
+                                            obs.reasons.insert("schema_missing");
+                                            failed = true;
+                                            break;
+                                        }
+                                    }
+                                    if let Some(raw_sha) = dmap.get("receipt_sha256") {
+                                        let alg_ok = dmap.get("algorithm").and_then(Value::as_str)
+                                            == Some("sha256");
+                                        let sha_str = raw_sha.as_str().filter(|s| is_hex64(s));
+                                        if !alg_ok || sha_str.is_none() {
+                                            obs.level = "discovered";
+                                            obs.proposed = "invalid";
+                                            obs.reasons.insert("schema_missing");
+                                            failed = true;
+                                            break;
+                                        }
+                                        stored_rec_sha = sha_str;
+                                    }
+                                }
                                 let mut rec_no_digests = rec.clone();
                                 rec_no_digests.remove("digests");
                                 let computed_rec_sha = sha256_hex(
-                                    encode_python_json(&Value::Object(rec_no_digests)).as_bytes(),
+                                    encode_canonical_json_ascii(&Value::Object(rec_no_digests))
+                                        .as_bytes(),
                                 );
                                 if let Some(s) = stored_rec_sha {
                                     if s != computed_rec_sha {
@@ -2406,14 +2467,6 @@ fn eval_ec12_evidence_package(target: &Path, run_id: Option<&str>) -> ClaimReadi
                                         failed = true;
                                         break;
                                     }
-                                    receipt_producer = rec
-                                        .get("producer_run_id")
-                                        .and_then(Value::as_str)
-                                        .map(ToOwned::to_owned);
-                                    receipt_run = rec
-                                        .get("run_id")
-                                        .and_then(Value::as_str)
-                                        .map(ToOwned::to_owned);
                                 }
                                 if let Some(src_rec_sha) = source
                                     .and_then(|s| s.get("receipt_sha256"))
@@ -2434,6 +2487,65 @@ fn eval_ec12_evidence_package(target: &Path, run_id: Option<&str>) -> ClaimReadi
                                         break;
                                     }
                                 }
+                            }
+                        }
+                        if !failed && !saw_receipt {
+                            obs.level = "discovered";
+                            obs.proposed = "invalid";
+                            obs.reasons.insert("schema_missing");
+                            failed = true;
+                        }
+                        // Reject unlisted files in the package directory.
+                        if !failed {
+                            match fs::read_dir(pkg_dir) {
+                                Ok(rd) => {
+                                    for item in rd.flatten() {
+                                        let fname = item.file_name().to_string_lossy().into_owned();
+                                        if fname != "manifest.json" && !seen_paths.contains(&fname)
+                                        {
+                                            obs.level = "claim_validated";
+                                            obs.proposed = "rejected";
+                                            obs.reasons.insert("package_snapshot_mismatch");
+                                            obs.dimensions.insert(
+                                                "integrity",
+                                                DimState::new(
+                                                    "failed",
+                                                    Some("package_snapshot_mismatch"),
+                                                ),
+                                            );
+                                            failed = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                                Err(_) => {
+                                    obs.level = "discovered";
+                                    obs.proposed = "unavailable";
+                                    obs.reasons.insert("discovery_unreadable");
+                                    failed = true;
+                                }
+                            }
+                        }
+                        // Reject manifest/receipt run-ID disagreement.
+                        if !failed {
+                            let verify_mismatch = source_verify.is_some()
+                                && receipt_run.is_some()
+                                && source_verify != receipt_run.as_deref();
+                            let producer_mismatch = source_producer.is_some()
+                                && receipt_producer.is_some()
+                                && source_producer != receipt_producer.as_deref();
+                            let top_run_mismatch = top_run.is_some()
+                                && receipt_run.is_some()
+                                && top_run != receipt_run.as_deref();
+                            if verify_mismatch || producer_mismatch || top_run_mismatch {
+                                obs.level = "claim_validated";
+                                obs.proposed = "rejected";
+                                obs.reasons.insert("run_binding_mismatch");
+                                obs.dimensions.insert(
+                                    "subject",
+                                    DimState::new("failed", Some("run_binding_mismatch")),
+                                );
+                                failed = true;
                             }
                         }
                         if !failed {
@@ -2458,15 +2570,21 @@ fn eval_ec12_evidence_package(target: &Path, run_id: Option<&str>) -> ClaimReadi
                     obs.source_digest_sha256 = manifest_sha256;
                 }
 
-                let candidates = [
-                    ("source.producer_run_id", source_producer),
-                    ("source.verify_run_id", source_verify),
-                    ("receipt.producer_run_id", receipt_producer.as_deref()),
-                    ("receipt.run_id", receipt_run.as_deref()),
-                    ("run_id", top_run),
-                    ("verify_run_id", top_verify),
-                ];
-                apply_multi_run_binding(&mut obs, run_id, &candidates);
+                if receipt_producer.is_some() || receipt_run.is_some() {
+                    let candidates = [
+                        ("receipt.producer_run_id", receipt_producer.as_deref()),
+                        ("receipt.run_id", receipt_run.as_deref()),
+                    ];
+                    apply_multi_run_binding(&mut obs, run_id, &candidates);
+                } else {
+                    let candidates = [
+                        ("source.producer_run_id", source_producer),
+                        ("source.verify_run_id", source_verify),
+                        ("run_id", top_run),
+                        ("verify_run_id", top_verify),
+                    ];
+                    apply_multi_run_binding(&mut obs, run_id, &candidates);
+                }
                 observations.push(obs);
             }
             Err(reason) => {
