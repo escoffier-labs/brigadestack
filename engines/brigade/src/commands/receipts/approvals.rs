@@ -1648,14 +1648,14 @@ fn derive_test_name(cmd: &Map<String, Value>) -> String {
     cleaned[0] = Path::new(&cleaned[0])
         .file_name()
         .and_then(|n| n.to_str())
-        .unwrap_or(&cleaned[0])
+        .unwrap_or("")
         .to_string();
     for tok in cleaned.iter_mut().skip(1) {
         if tok.contains('/') || tok.contains(std::path::MAIN_SEPARATOR) {
             *tok = Path::new(tok.as_str())
                 .file_name()
                 .and_then(|n| n.to_str())
-                .unwrap_or(tok.as_str())
+                .unwrap_or("")
                 .to_string();
         }
     }
