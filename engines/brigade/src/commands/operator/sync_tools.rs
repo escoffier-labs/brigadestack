@@ -440,6 +440,15 @@ pub(crate) fn config_path(target: &Path) -> PathBuf {
     target.join(".brigade").join("tools.toml")
 }
 
+fn contains_json_null(val: &Value) -> bool {
+    match val {
+        Value::Null => true,
+        Value::Array(arr) => arr.iter().any(contains_json_null),
+        Value::Object(map) => map.values().any(contains_json_null),
+        _ => false,
+    }
+}
+
 pub(crate) fn validate_tool_entry_value(item: &Value) -> Result<ToolEntry, String> {
     let Some(obj) = item.as_object() else {
         return Err("entry must be a table".to_string());
@@ -465,10 +474,15 @@ pub(crate) fn validate_tool_entry_value(item: &Value) -> Result<ToolEntry, Strin
     }
     for field in ["description", "source_path", "command"] {
         if let Some(v) = obj.get(field) {
-            if !v.is_null() && !v.is_string() {
+            if !v.is_string() {
                 return Err(format!("{id}: {field} must be a string"));
             }
         }
+    }
+    if obj.values().any(contains_json_null) {
+        return Err(format!(
+            "{id}: null values are not supported in tool entries"
+        ));
     }
     if let Some(harnesses) = obj.get("supported_harnesses") {
         let Some(arr) = harnesses.as_array() else {

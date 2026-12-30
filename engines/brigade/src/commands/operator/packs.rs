@@ -308,84 +308,8 @@ pub(crate) fn tool_pack_import(target: &Path, raw_pack: &Path, force: bool) -> (
 
     let mut merged = existing_by_id.clone();
     let mut imported = Vec::new();
-    let mut copied_sources = Vec::new();
     let mut skipped_existing = Vec::new();
-    let mut copy_errors: Vec<String> = Vec::new();
     for entry in &entries {
-        if let Some(ref sp) = entry.source_path {
-            let rel = Path::new(sp);
-            let source_root = pack.join("source-files");
-            let packed_src = source_root.join(rel);
-            let target_src = target.join(rel);
-            if packed_src.exists() || packed_src.symlink_metadata().is_ok() {
-                if !path_confined_no_symlinks(&pack, &packed_src) {
-                    return (
-                        1,
-                        json!({
-                            "target": target.display().to_string(),
-                            "pack": pack.display().to_string(),
-                            "valid": false,
-                            "errors": [format!("packed source escapes pack directory: {sp}")],
-                            "imported": [],
-                            "copied_sources": [],
-                            "skipped_existing": [],
-                            "conflicts": [],
-                        }),
-                    );
-                }
-                if !path_confined_no_symlinks(target, &target_src) {
-                    return (
-                        1,
-                        json!({
-                            "target": target.display().to_string(),
-                            "pack": pack.display().to_string(),
-                            "valid": false,
-                            "errors": [format!("target source path escapes workspace: {sp}")],
-                            "imported": [],
-                            "copied_sources": [],
-                            "skipped_existing": [],
-                            "conflicts": [],
-                        }),
-                    );
-                }
-                if packed_src.is_file() {
-                    if let Some(parent) = target_src.parent() {
-                        if let Err(err) = std::fs::create_dir_all(parent) {
-                            copy_errors
-                                .push(format!("failed to create {}: {err}", parent.display()));
-                        }
-                    }
-                    if !path_confined_no_symlinks(target, &target_src) {
-                        return (
-                            1,
-                            json!({
-                                "target": target.display().to_string(),
-                                "pack": pack.display().to_string(),
-                                "valid": false,
-                                "errors": [format!("target source path escapes workspace: {sp}")],
-                                "imported": [],
-                                "copied_sources": [],
-                                "skipped_existing": [],
-                                "conflicts": [],
-                            }),
-                        );
-                    }
-                    match std::fs::read(&packed_src) {
-                        Ok(bytes) => match std::fs::write(&target_src, bytes) {
-                            Ok(()) => copied_sources.push(json!({
-                                "tool_id": entry.id,
-                                "source_path": sp,
-                                "target_path": target_src.display().to_string(),
-                            })),
-                            Err(err) => copy_errors
-                                .push(format!("failed to write {}: {err}", target_src.display())),
-                        },
-                        Err(err) => copy_errors
-                            .push(format!("failed to read {}: {err}", packed_src.display())),
-                    }
-                }
-            }
-        }
         if existing_by_id.contains_key(&entry.id) && !force {
             skipped_existing.push(json!({
                 "tool_id": entry.id,
@@ -400,21 +324,6 @@ pub(crate) fn tool_pack_import(target: &Path, raw_pack: &Path, force: bool) -> (
             "source_path": entry.source_path,
         }));
     }
-    if !copy_errors.is_empty() {
-        return (
-            1,
-            json!({
-                "target": target.display().to_string(),
-                "pack": pack.display().to_string(),
-                "valid": false,
-                "errors": copy_errors,
-                "imported": [],
-                "copied_sources": copied_sources,
-                "skipped_existing": [],
-                "conflicts": [],
-            }),
-        );
-    }
     if !path_confined_no_symlinks(target, &cfg_path) {
         return (
             1,
@@ -426,6 +335,108 @@ pub(crate) fn tool_pack_import(target: &Path, raw_pack: &Path, force: bool) -> (
                     "refusing to write tool catalog outside workspace via symlink: {}",
                     cfg_path.display()
                 )],
+            }),
+        );
+    }
+    let merged_vec: Vec<ToolEntry> = merged.into_values().collect();
+    let rendered = match format_tool_entries(&merged_vec) {
+        Ok(s) => s,
+        Err(err) => {
+            return (
+                1,
+                json!({
+                    "target": target.display().to_string(),
+                    "pack": pack.display().to_string(),
+                    "valid": false,
+                    "errors": [err],
+                    "imported": [],
+                    "copied_sources": [],
+                    "skipped_existing": [],
+                    "conflicts": [],
+                }),
+            );
+        }
+    };
+    // Stage every packed source in memory before mutating the target.
+    let mut copy_plan = Vec::new();
+    let mut copy_errors: Vec<String> = Vec::new();
+    for entry in &entries {
+        let Some(ref sp) = entry.source_path else {
+            continue;
+        };
+        let rel = Path::new(sp);
+        let packed_src = pack.join("source-files").join(rel);
+        let target_src = target.join(rel);
+        if !(packed_src.exists() || packed_src.symlink_metadata().is_ok()) {
+            continue;
+        }
+        if !path_confined_no_symlinks(&pack, &packed_src) {
+            copy_errors.push(format!("packed source escapes pack directory: {sp}"));
+            continue;
+        }
+        if !path_confined_no_symlinks(target, &target_src) {
+            copy_errors.push(format!("target source path escapes workspace: {sp}"));
+            continue;
+        }
+        if packed_src.is_file() {
+            match std::fs::read(&packed_src) {
+                Ok(bytes) => copy_plan.push((entry.id.clone(), sp.clone(), target_src, bytes)),
+                Err(err) => {
+                    copy_errors.push(format!("failed to read {}: {err}", packed_src.display()))
+                }
+            }
+        }
+    }
+    if !copy_errors.is_empty() {
+        return (
+            1,
+            json!({
+                "target": target.display().to_string(),
+                "pack": pack.display().to_string(),
+                "valid": false,
+                "errors": copy_errors,
+                "imported": [],
+                "copied_sources": [],
+                "skipped_existing": [],
+                "conflicts": [],
+            }),
+        );
+    }
+    let mut copied_sources = Vec::new();
+    for (tool_id, sp, target_src, bytes) in copy_plan {
+        if let Some(parent) = target_src.parent() {
+            if let Err(err) = std::fs::create_dir_all(parent) {
+                copy_errors.push(format!("failed to create {}: {err}", parent.display()));
+                continue;
+            }
+        }
+        if !path_confined_no_symlinks(target, &target_src) {
+            copy_errors.push(format!("target source path escapes workspace: {sp}"));
+            continue;
+        }
+        match std::fs::write(&target_src, bytes) {
+            Ok(()) => copied_sources.push(json!({
+                "tool_id": tool_id,
+                "source_path": sp,
+                "target_path": target_src.display().to_string(),
+            })),
+            Err(err) => {
+                copy_errors.push(format!("failed to write {}: {err}", target_src.display()))
+            }
+        }
+    }
+    if !copy_errors.is_empty() {
+        return (
+            1,
+            json!({
+                "target": target.display().to_string(),
+                "pack": pack.display().to_string(),
+                "valid": false,
+                "errors": copy_errors,
+                "imported": [],
+                "copied_sources": [],
+                "skipped_existing": [],
+                "conflicts": [],
             }),
         );
     }
@@ -456,21 +467,6 @@ pub(crate) fn tool_pack_import(target: &Path, raw_pack: &Path, force: bool) -> (
             }),
         );
     }
-    let merged_vec: Vec<ToolEntry> = merged.into_values().collect();
-    let rendered = match format_tool_entries(&merged_vec) {
-        Ok(s) => s,
-        Err(err) => {
-            return (
-                1,
-                json!({
-                    "target": target.display().to_string(),
-                    "pack": pack.display().to_string(),
-                    "valid": false,
-                    "errors": [err],
-                }),
-            );
-        }
-    };
     if let Err(err) = std::fs::write(&cfg_path, rendered) {
         return (
             1,
@@ -544,6 +540,22 @@ pub(crate) fn skill_pack_import(target: &Path, raw_pack: &Path, force: bool) -> 
         std::fs::canonicalize(expand_user(raw_pack)).unwrap_or_else(|_| expand_user(raw_pack));
     let manifest_path = pack.join("skill-pack.json");
     let skills_dir = pack.join("skills");
+    if skills_dir.symlink_metadata().is_ok() && !path_confined_no_symlinks(&pack, &skills_dir) {
+        return (
+            1,
+            json!({
+                "target": target.display().to_string(),
+                "pack": pack.display().to_string(),
+                "valid": false,
+                "imported": [],
+                "conflicts": [],
+                "errors": [format!(
+                    "skill pack skills directory escapes pack via symlink: {}",
+                    skills_dir.display()
+                )],
+            }),
+        );
+    }
     if !path_confined_no_symlinks(&pack, &manifest_path) {
         return (
             1,
@@ -792,7 +804,11 @@ pub(crate) fn skill_pack_import(target: &Path, raw_pack: &Path, force: bool) -> 
         match std::fs::rename(&staging, &dest) {
             Ok(()) => {
                 if let Some(ref backup_path) = backup {
-                    let _ = std::fs::remove_dir_all(backup_path);
+                    if backup_path.is_dir() {
+                        let _ = std::fs::remove_dir_all(backup_path);
+                    } else {
+                        let _ = std::fs::remove_file(backup_path);
+                    }
                 }
                 imported.push(json!({
                     "skill_id": skill_id,

@@ -1347,7 +1347,7 @@ fn toml_split_path(inner: &str) -> Vec<String> {
 
 fn codex_table_server_name(header: &str, top_key: &str) -> Option<String> {
     let trimmed = header.trim_start();
-    if !trimmed.starts_with('[') || trimmed.starts_with("[[") {
+    if !trimmed.starts_with('[') {
         return None;
     }
     let chars: Vec<char> = trimmed.chars().collect();
@@ -1371,7 +1371,10 @@ fn codex_table_server_name(header: &str, top_key: &str) -> Option<String> {
         idx += 1;
     }
     let close = close?;
-    let inner: String = chars[1..close].iter().collect();
+    let mut inner: String = chars[1..close].iter().collect();
+    if let Some(stripped) = inner.strip_prefix('[') {
+        inner = stripped.to_string();
+    }
     let parts = toml_split_path(&inner);
     if parts.len() < 2 || parts[0] != top_key {
         return None;
@@ -1379,12 +1382,50 @@ fn codex_table_server_name(header: &str, top_key: &str) -> Option<String> {
     Some(parts[1].clone())
 }
 
-fn toml_triple_quote_delta(line: &str) -> i32 {
-    let mut delta = 0;
-    for pat in ["\"\"\"", "'''"] {
-        delta += line.matches(pat).count() as i32;
+fn toml_scan_line(line: &str, multiline: &mut Option<char>) {
+    let chars: Vec<char> = line.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        if let Some(q) = *multiline {
+            if q == '"' && chars[i] == '\\' {
+                i += 2;
+                continue;
+            }
+            if i + 2 < chars.len() && chars[i] == q && chars[i + 1] == q && chars[i + 2] == q {
+                *multiline = None;
+                i += 3;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        let c = chars[i];
+        if c == '#' {
+            break;
+        }
+        if c == '"' || c == '\'' {
+            if i + 2 < chars.len() && chars[i + 1] == c && chars[i + 2] == c {
+                *multiline = Some(c);
+                i += 3;
+                continue;
+            }
+            let q = c;
+            i += 1;
+            while i < chars.len() {
+                if q == '"' && chars[i] == '\\' {
+                    i += 2;
+                    continue;
+                }
+                if chars[i] == q {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        i += 1;
     }
-    delta
 }
 
 fn render_surgical_toml(
@@ -1399,9 +1440,9 @@ fn render_surgical_toml(
         let mut blocks: Vec<(Option<String>, String)> = Vec::new();
         let mut preamble = String::new();
         let mut current: Option<(Option<String>, String)> = None;
-        let mut in_multiline = false;
+        let mut multiline: Option<char> = None;
         for line in text.split_inclusive('\n') {
-            let starts_header = !in_multiline && line.trim_start().starts_with('[');
+            let starts_header = multiline.is_none() && line.trim_start().starts_with('[');
             if starts_header {
                 if let Some(block) = current.take() {
                     blocks.push(block);
@@ -1413,8 +1454,13 @@ fn render_surgical_toml(
             } else {
                 preamble.push_str(line);
             }
-            if toml_triple_quote_delta(line) % 2 != 0 {
-                in_multiline = !in_multiline;
+            if multiline.is_none() || starts_header {
+                // scan only content lines/headers; a header line has no multiline string
+                if !starts_header {
+                    toml_scan_line(line, &mut multiline);
+                }
+            } else {
+                toml_scan_line(line, &mut multiline);
             }
         }
         if let Some(block) = current.take() {
@@ -1617,19 +1663,22 @@ fn write_native_servers(
     Ok(())
 }
 
-fn load_state(target: &Path) -> Value {
+fn load_state(target: &Path) -> Result<Value, String> {
     let path = state_path(target);
     if !path_confined_no_symlinks(target, &path) {
-        return json!({"version": 1, "ownership": {}});
+        return Err(format!(
+            "refusing to read MCP state outside workspace via symlink: {}",
+            path.display()
+        ));
     }
     if let Ok(raw) = std::fs::read_to_string(&path) {
         if let Ok(val) = serde_json::from_str::<Value>(&raw) {
             if val.get("ownership").is_some_and(Value::is_object) {
-                return val;
+                return Ok(val);
             }
         }
     }
-    json!({"version": 1, "ownership": {}})
+    Ok(json!({"version": 1, "ownership": {}}))
 }
 
 fn save_state(target: &Path, state: &Value) -> Result<(), String> {
@@ -1727,7 +1776,36 @@ pub(crate) fn run_sync_mcp(args: &OperatorSyncMcpArgs) -> CommandOutcome {
     }
 
     let adapters = active_adapters(&target, args.user_scope);
-    let mut state = load_state(&target);
+    let mut state = match load_state(&target) {
+        Ok(v) => v,
+        Err(err) => {
+            let payload = json!({
+                "target": target.display().to_string(),
+                "write": args.write,
+                "doctor": {
+                    "valid": doctor_payload["valid"],
+                    "server_count": doctor_payload["server_count"],
+                },
+                "sync": {
+                    "target": target.display().to_string(),
+                    "wrote": false,
+                    "files_written": [],
+                    "errors": [err.clone()],
+                    "terminal_state": "error",
+                },
+                "status": "warn",
+            });
+            return CommandOutcome {
+                exit_code: 1,
+                stdout: Some(if args.json {
+                    json_pretty(&payload)
+                } else {
+                    format!("operator sync-mcp: {}\nerror: {err}", target.display())
+                }),
+                stderr: None,
+            };
+        }
+    };
     let mut items = Vec::new();
     let mut counts = BTreeMap::from([
         ("create", 0usize),
@@ -1749,6 +1827,71 @@ pub(crate) fn run_sync_mcp(args: &OperatorSyncMcpArgs) -> CommandOutcome {
     );
     let mut planned_writes: Vec<PlannedMcpWrite> = Vec::new();
     let mut dead_ownership: Vec<(String, String, Vec<String>)> = Vec::new();
+
+    if args.user_scope {
+        for adapter in &adapters {
+            destination_files.push(adapter_file_path(&target, adapter).display().to_string());
+            if !adapter.user_scope {
+                continue;
+            }
+            for server in servers.values() {
+                if server.enabled
+                    && !server.is_remote()
+                    && server.targets_harness(adapter.harness)
+                    && !gated_harnesses.contains(&adapter.harness.to_string())
+                {
+                    gated_harnesses.push(adapter.harness.to_string());
+                }
+            }
+        }
+        let mut errors = vec![
+            "refusing unported user-scoped targets openclaw, hermes; native sync-mcp is fail-closed for them"
+                .to_string(),
+        ];
+        if !gated_harnesses.is_empty() {
+            errors.push(format!(
+                "refusing to write stdio MCP server(s) to user-scoped config ({}); operator review required",
+                gated_harnesses.join(", ")
+            ));
+        }
+        let terminal_state = "error";
+        let sync_payload = json!({
+            "target": target.display().to_string(),
+            "source_catalog": canonical_path(&target).display().to_string(),
+            "destination_files": destination_files,
+            "harnesses": adapters.iter().map(|a| a.harness).collect::<Vec<_>>(),
+            "wrote": false,
+            "files_written": [],
+            "stdio_exposures": stdio_exposures,
+            "items": items,
+            "counts": counts,
+            "errors": errors,
+            "terminal_state": terminal_state,
+        });
+        let payload = json!({
+            "target": target.display().to_string(),
+            "write": args.write,
+            "doctor": {
+                "valid": doctor_payload["valid"],
+                "server_count": doctor_payload["server_count"],
+            },
+            "sync": sync_payload,
+            "status": "warn",
+        });
+        return CommandOutcome {
+            exit_code: 1,
+            stdout: Some(if args.json {
+                json_pretty(&payload)
+            } else {
+                let mut lines = vec![format!("operator sync-mcp: {}", target.display())];
+                for e in &errors {
+                    lines.push(format!("error: {e}"));
+                }
+                lines.join("\n")
+            }),
+            stderr: None,
+        };
+    }
 
     for adapter in &adapters {
         let dest_path = adapter_file_path(&target, adapter);
@@ -2080,53 +2223,6 @@ pub(crate) fn run_sync_mcp(args: &OperatorSyncMcpArgs) -> CommandOutcome {
     } else {
         None
     };
-    let unported_user_scope_error = if args.user_scope {
-        Some(
-            "refusing unported user-scoped targets openclaw, hermes; native sync-mcp is fail-closed for them"
-                .to_string(),
-        )
-    } else {
-        None
-    };
-    if let Some(ref e) = unported_user_scope_error {
-        let mut errors = vec![e.clone()];
-        if let Some(ref g) = gate_error {
-            errors.push(g.clone());
-        }
-        let sync_payload = json!({
-            "target": target.display().to_string(),
-            "source_catalog": canonical_path(&target).display().to_string(),
-            "destination_files": destination_files,
-            "harnesses": adapters.iter().map(|a| a.harness).collect::<Vec<_>>(),
-            "wrote": false,
-            "files_written": [],
-            "stdio_exposures": stdio_exposures,
-            "items": items,
-            "counts": counts,
-            "errors": errors,
-            "terminal_state": if args.write { "error" } else { "planned" },
-        });
-        let payload = json!({
-            "target": target.display().to_string(),
-            "write": args.write,
-            "doctor": {
-                "valid": doctor_payload["valid"],
-                "server_count": doctor_payload["server_count"],
-            },
-            "sync": sync_payload,
-            "status": "warn",
-        });
-        return CommandOutcome {
-            exit_code: 1,
-            stdout: Some(if args.json {
-                json_pretty(&payload)
-            } else {
-                format!("operator sync-mcp: {}\nerror: {}", target.display(), e)
-            }),
-            stderr: None,
-        };
-    }
-
     let mut write_error: Option<String> = None;
     if args.write && gate_error.is_none() && counts["conflict"] == 0 {
         let sp = state_path(&target);
