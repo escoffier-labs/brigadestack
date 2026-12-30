@@ -343,8 +343,23 @@ fn default_card_roots(workspaces: &[PathBuf]) -> Vec<PathBuf> {
     out
 }
 
-fn discover_always_loaded(workspaces: &[PathBuf], home: &Path) -> BTreeSet<PathBuf> {
+fn repository_root(workspace: &Path) -> PathBuf {
+    let mut cur = Some(workspace);
+    while let Some(dir) = cur {
+        if dir.join(".git").exists() {
+            return dir.to_path_buf();
+        }
+        cur = dir.parent();
+    }
+    workspace.to_path_buf()
+}
+
+fn discover_always_loaded(
+    workspaces: &[PathBuf],
+    home: &Path,
+) -> (BTreeSet<PathBuf>, Vec<PathBuf>) {
     let mut out = BTreeSet::new();
+    let mut inherited_roots = Vec::new();
     for name in ["AGENTS.md", "CLAUDE.md"] {
         let p = home.join(name);
         if p.is_file() && !p.is_symlink() {
@@ -363,8 +378,33 @@ fn discover_always_loaded(workspaces: &[PathBuf], home: &Path) -> BTreeSet<PathB
                 out.insert(p);
             }
         }
+        if !ws.is_dir() {
+            continue;
+        }
+        let project = repository_root(ws);
+        let mut parent = ws.parent();
+        while let Some(dir) = parent {
+            if !dir.starts_with(&project) {
+                break;
+            }
+            for rel in ALWAYS_LOADED_NAMES {
+                let p = dir.join(rel);
+                if p.is_file() && !p.is_symlink() {
+                    if let Ok(resolved) = fs::canonicalize(&p) {
+                        if resolved == p {
+                            out.insert(p);
+                        }
+                    }
+                }
+            }
+            if dir == project || workspaces.iter().any(|w| w == dir) || dir == home {
+                inherited_roots.push(dir.to_path_buf());
+                break;
+            }
+            parent = dir.parent();
+        }
     }
-    out
+    (out, inherited_roots)
 }
 
 fn format_location(
@@ -507,7 +547,7 @@ pub(crate) fn run_instruction_staleness_scan(
     let (retired_models, roster_source) = retired_models_from_config(&target_canon, config)?;
     let retired_tools = packaged_retired_tools()?;
 
-    let always_loaded = discover_always_loaded(&workspaces, &home);
+    let (always_loaded, inherited_roots) = discover_always_loaded(&workspaces, &home);
     let mut all_files = always_loaded.clone();
     for root in rules.iter().chain(skills.iter()).chain(cards.iter()) {
         walk_markdown_files(root, &mut all_files);
@@ -515,6 +555,7 @@ pub(crate) fn run_instruction_staleness_scan(
 
     let mut roots = Vec::new();
     roots.extend(workspaces.iter().cloned());
+    roots.extend(inherited_roots);
     roots.extend(rules.iter().cloned());
     roots.extend(skills.iter().cloned());
     roots.extend(cards.iter().cloned());
