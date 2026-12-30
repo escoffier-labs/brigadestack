@@ -801,7 +801,7 @@ pub fn propose_command(
     } else {
         Some(run_id.as_str())
     };
-    match propose::propose_candidate(&target, &cand, Some(reason), run_id_opt) {
+    match propose::propose_candidate(&target, &cand, run_id_opt, Some(reason)) {
         Ok(proposal) => {
             ReflectCommandResult::from_payload(&proposal, "propose", false, json_output)
         }
