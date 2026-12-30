@@ -1796,6 +1796,9 @@ pub(crate) fn file_regression_proposals(
             continue;
         };
         let mut contract = build_regression_contract(target, decision, card);
+        let baseline_id = baseline_identity_for_skill(target, &skill_id);
+        let baseline_val = baseline_id.clone().map_or(Value::Null, Value::String);
+        contract.insert("baseline_fingerprint".into(), baseline_val.clone());
         let mut metadata = collected
             .get("skill.json")
             .and_then(|b| serde_json::from_slice::<Value>(b).ok())
@@ -1859,9 +1862,6 @@ pub(crate) fn file_regression_proposals(
         }
         let body_fp = registry_files_fingerprint(&collected);
         let cand_id = package_identity_from_files(&collected);
-        let baseline_id = baseline_identity_for_skill(target, &skill_id);
-        let baseline_val = baseline_id.clone().map_or(Value::Null, Value::String);
-        contract.insert("baseline_fingerprint".into(), baseline_val.clone());
         let contract_identity = canonical_json_digest(&contract, &[]);
         let summary = format!(
             "Outcome ratchet {code} for {artifact_id} (helped={} hurt={}); review request only, the staged text is the unrevised skill.",

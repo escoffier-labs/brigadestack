@@ -1202,6 +1202,14 @@ fn proposal_identity_matches_python_registry_schema_and_populates_baseline_and_r
         doc["behavioral_contract"]["baseline_fingerprint"],
         doc["baseline_identity"]
     );
+    let staged_meta: Value = serde_json::from_str(
+        &fs::read_to_string(pjson.parent().unwrap().join("skill/skill.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        staged_meta["behavioral_contract"]["baseline_fingerprint"], doc["baseline_identity"],
+        "staged skill.json contract baseline_fingerprint must match proposal baseline_identity: {staged_meta}"
+    );
 
     // Replace install receipt with a legacy `files`-only receipt (no `installed`/`render`/`schema_version`):
     // must classify as `other` (skipped) rather than vouching for a bundled copy.
