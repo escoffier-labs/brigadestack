@@ -719,31 +719,51 @@ fn append_journal_event(
     line.push(b'\n');
 
     let events_dir = run_dir.join("events");
-    let lock_path = events_dir.join(".lifecycle.lock");
     let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&lock_path)
-        {
-            Ok(_) => break,
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-                if Instant::now() >= deadline {
-                    return Err("timed out waiting for lifecycle journal lock".to_string());
+    #[cfg(unix)]
+    let _guard = {
+        let dir = crate::hooks::unix_io::AnchoredDir::ensure_chain(run_dir, &["events"], None)
+            .map_err(|err| format!("failed to open lifecycle events dir: {err}"))?;
+        loop {
+            match dir.lock_exclusive(".lifecycle.lock") {
+                Ok(file) => break file,
+                Err(err) if err.contains("busy") => {
+                    if Instant::now() >= deadline {
+                        return Err("timed out waiting for lifecycle journal lock".to_string());
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
                 }
-                std::thread::sleep(Duration::from_millis(20));
+                Err(err) => return Err(format!("failed to lock lifecycle journal: {err}")),
             }
-            Err(err) => return Err(format!("failed to lock lifecycle journal: {err}")),
         }
-    }
-    struct LockGuard(PathBuf);
-    impl Drop for LockGuard {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_file(&self.0);
+    };
+    #[cfg(not(unix))]
+    let _guard = {
+        let lock_path = events_dir.join(".lifecycle.lock");
+        loop {
+            match OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&lock_path)
+            {
+                Ok(_) => break,
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                    if Instant::now() >= deadline {
+                        return Err("timed out waiting for lifecycle journal lock".to_string());
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Err(err) => return Err(format!("failed to lock lifecycle journal: {err}")),
+            }
         }
-    }
-    let _guard = LockGuard(lock_path);
+        struct LockGuard(PathBuf);
+        impl Drop for LockGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+        LockGuard(lock_path)
+    };
 
     let live_events = read_journal(run_dir)?;
     let live_last = live_events
