@@ -545,21 +545,13 @@ fn run_cloud_registry_and_unported_subcommands() {
     assert!(std::path::Path::new(cmp_val["report_path"].as_str().unwrap()).is_file());
 
     let approve = brigade()
-        .args(["run", "approve", "run-1", "--decision", "allow", "--target"])
-        .arg(tmp.path())
+        .args(["run", "approve", "run-1", "--decision", "allow"])
         .output()
         .unwrap();
-    assert_eq!(approve.status.code(), Some(2));
+    assert_eq!(approve.status.code(), Some(3));
 
-    let sync = brigade()
-        .args(["run", "cloud", "sync", "--target"])
-        .arg(tmp.path())
-        .arg("--json")
-        .output()
-        .unwrap();
-    assert!(sync.status.success());
-    let sync_val: JsonValue = serde_json::from_slice(&sync.stdout).unwrap();
-    assert_eq!(sync_val["schema"], "brigade.run.cloud.sync.v1");
+    let sync = brigade().args(["run", "cloud", "sync"]).output().unwrap();
+    assert_eq!(sync.status.code(), Some(3));
 }
 
 #[test]

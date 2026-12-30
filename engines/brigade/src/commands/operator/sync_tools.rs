@@ -339,12 +339,12 @@ pub(crate) fn read_tool_entries(path: &Path) -> Result<Vec<ToolEntry>, Vec<Strin
     let Some(obj) = json_val.as_object() else {
         return Err(vec![format!("{} must be a TOML table", path.display())]);
     };
-    let Some(arr) = obj.get("tools") else {
+    let Some(arr) = obj.get("tool") else {
         return Ok(Vec::new());
     };
     let Some(items) = arr.as_array() else {
         return Err(vec![format!(
-            "{}: 'tools' must be an array of tables",
+            "{}: 'tool' must be an array of tables",
             path.display()
         )]);
     };
@@ -354,7 +354,7 @@ pub(crate) fn read_tool_entries(path: &Path) -> Result<Vec<ToolEntry>, Vec<Strin
         match ToolEntry::from_value(item) {
             Some(entry) => entries.push(entry),
             None => errors.push(format!(
-                "{}: tools[{idx}] is missing a valid string 'id'",
+                "{}: tool[{idx}] is missing a valid string 'id'",
                 path.display()
             )),
         }
@@ -365,14 +365,17 @@ pub(crate) fn read_tool_entries(path: &Path) -> Result<Vec<ToolEntry>, Vec<Strin
     Ok(entries)
 }
 
-pub(crate) fn format_tool_entries(entries: &[ToolEntry]) -> String {
+pub(crate) fn format_tool_entries(entries: &[ToolEntry]) -> Result<String, String> {
     let mut root = toml::map::Map::new();
-    let arr: Vec<toml::Value> = entries
-        .iter()
-        .filter_map(|e| toml::Value::try_from(e.to_value()).ok())
-        .collect();
-    root.insert("tools".to_string(), toml::Value::Array(arr));
-    toml::to_string_pretty(&toml::Value::Table(root)).unwrap_or_default()
+    let mut arr = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let value = toml::Value::try_from(entry.to_value())
+            .map_err(|err| format!("failed to serialize tool {}: {err}", entry.id))?;
+        arr.push(value);
+    }
+    root.insert("tool".to_string(), toml::Value::Array(arr));
+    toml::to_string_pretty(&toml::Value::Table(root))
+        .map_err(|err| format!("failed to serialize tool catalog: {err}"))
 }
 
 fn projection_scope(target: &Path) -> Option<BTreeSet<String>> {
@@ -830,11 +833,39 @@ fn run_defaults(target: &Path, dry_run: bool, force: bool) -> (u8, Value) {
         }
     }
     let created = !path.exists();
+    let mut errors: Vec<String> = Vec::new();
     if !dry_run && conflicts.is_empty() {
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
+        if !path_confined_no_symlinks(target, &path) {
+            errors.push(format!(
+                "refusing to write tool catalog outside workspace via symlink: {}",
+                path.display()
+            ));
+        } else {
+            match format_tool_entries(&merged) {
+                Err(err) => errors.push(err),
+                Ok(rendered) => {
+                    let mut can_write = true;
+                    if let Some(parent) = path.parent() {
+                        if let Err(err) = std::fs::create_dir_all(parent) {
+                            errors.push(format!("failed to create {}: {err}", parent.display()));
+                            can_write = false;
+                        }
+                    }
+                    if can_write && !path_confined_no_symlinks(target, &path) {
+                        errors.push(format!(
+                            "refusing to write tool catalog outside workspace via symlink: {}",
+                            path.display()
+                        ));
+                        can_write = false;
+                    }
+                    if can_write {
+                        if let Err(err) = std::fs::write(&path, rendered) {
+                            errors.push(format!("failed to write {}: {err}", path.display()));
+                        }
+                    }
+                }
+            }
         }
-        let _ = std::fs::write(&path, format_tool_entries(&merged));
     }
     let mut source_results = Vec::new();
     let mut source_created_count = 0usize;
@@ -849,14 +880,50 @@ fn run_defaults(target: &Path, dry_run: bool, force: bool) -> (u8, Value) {
                 "path": src_path.display().to_string(),
                 "action": "skip",
             }));
+        } else if !dry_run && conflicts.is_empty() {
+            let mut write_error: Option<String> = None;
+            if !path_confined_no_symlinks(target, &src_path) {
+                write_error = Some(format!(
+                    "refusing to write tool source outside workspace via symlink: {}",
+                    src_path.display()
+                ));
+            } else {
+                if let Some(parent) = src_path.parent() {
+                    if let Err(err) = std::fs::create_dir_all(parent) {
+                        write_error = Some(format!("failed to create {}: {err}", parent.display()));
+                    }
+                }
+                if write_error.is_none() && !path_confined_no_symlinks(target, &src_path) {
+                    write_error = Some(format!(
+                        "refusing to write tool source outside workspace via symlink: {}",
+                        src_path.display()
+                    ));
+                }
+                if write_error.is_none() {
+                    if let Err(err) = std::fs::write(&src_path, default_source_text(&def.id)) {
+                        write_error =
+                            Some(format!("failed to write {}: {err}", src_path.display()));
+                    }
+                }
+            }
+            if let Some(err) = write_error {
+                errors.push(err.clone());
+                source_results.push(json!({
+                    "tool_id": def.id,
+                    "path": src_path.display().to_string(),
+                    "action": "error",
+                    "detail": err,
+                }));
+            } else {
+                source_created_count += 1;
+                source_results.push(json!({
+                    "tool_id": def.id,
+                    "path": src_path.display().to_string(),
+                    "action": "create",
+                }));
+            }
         } else {
             source_created_count += 1;
-            if !dry_run && conflicts.is_empty() {
-                if let Some(parent) = src_path.parent() {
-                    let _ = std::fs::create_dir_all(parent);
-                }
-                let _ = std::fs::write(&src_path, default_source_text(&def.id));
-            }
             source_results.push(json!({
                 "tool_id": def.id,
                 "path": src_path.display().to_string(),
@@ -864,12 +931,12 @@ fn run_defaults(target: &Path, dry_run: bool, force: bool) -> (u8, Value) {
             }));
         }
     }
-    let valid = conflicts.is_empty();
+    let valid = conflicts.is_empty() && errors.is_empty();
     let payload = json!({
         "target": target.display().to_string(),
         "config_path": path.display().to_string(),
         "valid": valid,
-        "errors": [],
+        "errors": errors,
         "dry_run": dry_run,
         "force": force,
         "created": created,

@@ -744,9 +744,9 @@ fn write_native_servers(
             section.remove(name);
         }
         for (name, val) in upserts {
-            if let Ok(tv) = toml::Value::try_from(val.clone()) {
-                section.insert(name.clone(), tv);
-            }
+            let tv = toml::Value::try_from(val.clone())
+                .map_err(|err| format!("failed to convert MCP server {name} to TOML: {err}"))?;
+            section.insert(name.clone(), tv);
         }
         root.insert(adapter.top_key.to_string(), toml::Value::Table(section));
         let rendered = toml::to_string_pretty(&toml::Value::Table(root))
@@ -985,6 +985,7 @@ pub(crate) fn run_sync_mcp(args: &OperatorSyncMcpArgs) -> CommandOutcome {
         let owned_map = state
             .get("ownership")
             .and_then(|o| o.get(adapter.harness))
+            .and_then(|h| h.get(adapter.path))
             .and_then(Value::as_object)
             .cloned()
             .unwrap_or_default();
@@ -1021,17 +1022,28 @@ pub(crate) fn run_sync_mcp(args: &OperatorSyncMcpArgs) -> CommandOutcome {
                 (None, _) => ("missing", "create", ""),
                 (Some(live_val), Some(rec)) => {
                     let live_fp = value_fp(live_val);
-                    let rec_proj = rec.get("proj_fp").and_then(Value::as_str).unwrap_or("");
-                    if live_fp == proj_fp {
-                        ("current", "unchanged", "")
-                    } else if live_fp == rec_proj || args.force {
+                    let rec_proj = rec
+                        .get("projected_fingerprint")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let rec_canon = rec
+                        .get("canonical_fingerprint")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    if live_fp != rec_proj {
+                        if args.force {
+                            ("edited", "update", "")
+                        } else {
+                            (
+                                "edited",
+                                "conflict",
+                                "edited outside Brigade; reconcile manually",
+                            )
+                        }
+                    } else if live_fp != proj_fp || rec_canon != canon_fp {
                         ("stale", "update", "")
                     } else {
-                        (
-                            "edited",
-                            "conflict",
-                            "edited outside Brigade; reconcile manually",
-                        )
+                        ("current", "unchanged", "")
                     }
                 }
                 (Some(live_val), None) => {
@@ -1076,7 +1088,10 @@ pub(crate) fn run_sync_mcp(args: &OperatorSyncMcpArgs) -> CommandOutcome {
                 continue;
             };
             let live_fp = value_fp(live_val);
-            let rec_proj = rec.get("proj_fp").and_then(Value::as_str).unwrap_or("");
+            let rec_proj = rec
+                .get("projected_fingerprint")
+                .and_then(Value::as_str)
+                .unwrap_or("");
             let (status, action, detail) = if args.prune && (live_fp == rec_proj || args.force) {
                 removes.insert(owned_name.clone());
                 ("orphan", "remove", "")
@@ -1142,18 +1157,26 @@ pub(crate) fn run_sync_mcp(args: &OperatorSyncMcpArgs) -> CommandOutcome {
                     .entry(adapter.harness.to_string())
                     .or_insert_with(|| Value::Object(Map::new()));
                 if let Some(h_map) = h_entry.as_object_mut() {
-                    for r in removes {
-                        h_map.remove(r);
-                    }
-                    for (name, val) in upserts {
-                        let c_fp = servers
-                            .get(name)
-                            .map(CanonicalServer::canonical_fingerprint)
-                            .unwrap_or_default();
-                        h_map.insert(
-                            name.clone(),
-                            json!({"canon_fp": c_fp, "proj_fp": value_fp(val)}),
-                        );
+                    let p_entry = h_map
+                        .entry(adapter.path.to_string())
+                        .or_insert_with(|| Value::Object(Map::new()));
+                    if let Some(p_map) = p_entry.as_object_mut() {
+                        for r in removes {
+                            p_map.remove(r);
+                        }
+                        for (name, val) in upserts {
+                            let c_fp = servers
+                                .get(name)
+                                .map(CanonicalServer::canonical_fingerprint)
+                                .unwrap_or_default();
+                            p_map.insert(
+                                name.clone(),
+                                json!({
+                                    "canonical_fingerprint": c_fp,
+                                    "projected_fingerprint": value_fp(val),
+                                }),
+                            );
+                        }
                     }
                 }
             }

@@ -1,3 +1,1 @@
-- Implement native Rust `brigade run approve` with signed in-toto/DSSE `human-approval/v2` attestations, `allowed_signers` verification, `brigade.sod.v2` separation-of-duties evaluation, chained lifecycle journal appends, and `run.json` projection updates.
-- Implement native Rust `brigade run cloud sync`, `launch`, `doctor`, `canary`, and `grokbot` (retired-command compatibility plus connector pack inspection) with bounded timeouts, fail-closed validation, and no secret or prompt leakage.
-- Implement native Rust `brigade operator sync-tools`, `brigade operator sync-mcp`, and `brigade operator quickstart --tool-pack` / `--skill-pack` / `--full` portable bootstrap while preserving Wave 6 fail-closed checkup behavior.
+- Port `brigade operator sync-tools`, `operator sync-mcp`, and `operator quickstart --tool-pack/--skill-pack` to the Rust CLI with Python-compatible TOML/MCP state schemas, symlink-safe workspace confinement, and managed pack imports.

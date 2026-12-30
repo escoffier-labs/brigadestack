@@ -5,10 +5,12 @@
 //! `reviews`), and migration (`status`, `doctor`) commands from
 //! `src/brigade/cli/operator.py` and `src/brigade/operator_cmd/`.
 //!
-//! Explicit residuals that still require Python-only subsystems (`sync-tools`,
-//! `sync-mcp`, `quickstart`, `adopt import-issues`, `surfaces import-issues`,
-//! `migration import-issues`, `migration consolidate`) preserve their exact
-//! clap flags/help and return `CommandOutcome::not_ported(...)` (exit 3).
+//! Native `sync-tools`, `sync-mcp`, and `quickstart --tool-pack/--skill-pack`
+//! are ported in the `operator` submodules. Explicit residuals that still
+//! require Python-only subsystems (`adopt import-issues`,
+//! `surfaces import-issues`, `migration import-issues`, `migration consolidate`)
+//! preserve their exact clap flags/help and return
+//! `CommandOutcome::not_ported(...)` (exit 3).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
