@@ -646,6 +646,81 @@ fn persist_receipt(
     Ok(())
 }
 
+pub fn unfinished_operations(target: &Path) -> Vec<(String, Value)> {
+    let root = operations_root(target);
+    if !root.is_dir() {
+        return Vec::new();
+    }
+    let Ok(entries) = fs::read_dir(&root) else {
+        return Vec::new();
+    };
+    let mut children: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+    children.sort();
+    let mut out = Vec::new();
+    for child in children {
+        let op_id = child
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_string();
+        if op_id.is_empty() {
+            continue;
+        }
+        let Some(journal) = read_journal(&child) else {
+            continue;
+        };
+        let status = journal.get("status").and_then(Value::as_str).unwrap_or("");
+        if UNFINISHED_STATUSES.contains(&status) {
+            out.push((op_id, journal));
+        }
+    }
+    out
+}
+
+pub fn supersede(target: &Path, operation_id: &str) -> Result<(), ProjectionError> {
+    let op_dir = operation_dir(target, operation_id)?;
+    let Some(mut journal) = read_journal(&op_dir) else {
+        return Err(ProjectionError::new(format!(
+            "operation {operation_id} has no readable journal.json"
+        )));
+    };
+    let status = journal.get("status").and_then(Value::as_str).unwrap_or("");
+    if !UNFINISHED_STATUSES.contains(&status) {
+        return Err(ProjectionError::new(format!(
+            "operation {operation_id} is not unfinished (status={status})"
+        )));
+    }
+    let projector = journal
+        .get("projector")
+        .and_then(Value::as_str)
+        .unwrap_or("memory-care")
+        .to_string();
+    let source_digest = journal
+        .get("source_fingerprint")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let receipt = json!({
+        "schema_version": SCHEMA_VERSION,
+        "operation_id": operation_id,
+        "projector": projector,
+        "source_digest": source_digest,
+        "destinations": [],
+        "validator_results": [],
+        "mutation_counts": {"create": 0, "replace": 0, "remove": 0},
+        "terminal_state": "superseded",
+        "recovery_command": Value::Null,
+    });
+    let receipt_text = format!("{}\n", pyjson::dumps(&receipt, Style::Indent2));
+    vfs::write_owner_only(&op_dir.join("receipt.json"), &receipt_text)
+        .map_err(|e| ProjectionError::new(format!("write superseded receipt failed: {e}")))?;
+    if let Some(obj) = journal.as_object_mut() {
+        obj.insert("status".into(), json!("superseded"));
+    }
+    write_journal(&op_dir, &journal)?;
+    Ok(())
+}
+
 fn assert_no_overlap(
     target: &Path,
     incoming: &HashSet<PathBuf>,

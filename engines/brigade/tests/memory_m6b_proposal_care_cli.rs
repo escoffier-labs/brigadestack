@@ -930,3 +930,307 @@ fn helium_regressions_archive_frontmatter_journal_mode_import_hash_inbox_and_rec
     );
     assert!(err.contains("could not be written"), "err: {err}");
 }
+
+#[test]
+fn helium_rereview_regressions_recovery_kernel_ops_proposals_and_rollback_chain() {
+    let (home, target) = temp_fixture("helium_rereview");
+    let t = target.to_str().unwrap();
+    let cards_dir = target.join("memory/cards");
+    fs::create_dir_all(&cards_dir).unwrap();
+    fs::create_dir_all(target.join(".brigade")).unwrap();
+    fs::write(
+        target.join(".brigade/memory-care.toml"),
+        "card_roots = [\"memory/cards\"]\nindex_paths = [\"MEMORY.md\"]\n",
+    )
+    .unwrap();
+
+    // 1. Finding #1: prepared archive where archive copy precedes deleted source in paths
+    // must preserve the archive safety copy and record restorable=false.
+    let arch_dir = target.join("memory/archive");
+    fs::create_dir_all(&arch_dir).unwrap();
+    let safety_bytes = b"---\nid: card-lost\n---\n\nSafe copy.\n";
+    fs::write(arch_dir.join("lost.md"), safety_bytes).unwrap();
+    let dec_id = "20261229T200000Z-archive-00000001";
+    let dec_dir = target.join(format!(".brigade/memory-care/journal/{dec_id}"));
+    fs::create_dir_all(dec_dir.join("before")).unwrap();
+    fs::write(dec_dir.join("before/1"), safety_bytes).unwrap();
+    let safety_b64 = "LS0tCmlkOiBjYXJkLWxvc3QKLS0tCgpTYWZlIGNvcHkuCg==";
+    let safety_sha = brigade_memory::vault::kernel::content_digest(Some(safety_bytes));
+    let dec_json = serde_json::json!({
+        "schema": "brigade.memory-care-decision.v1",
+        "decision_id": dec_id,
+        "kind": "archive",
+        "reason": "test archive",
+        "card_id": null,
+        "undoes": null,
+        "undone_by": null,
+        "hub": null,
+        "phase": "prepared",
+        "status": "prepared",
+        "created_at": "2026-12-29T20:00:00Z",
+        "paths": ["memory/archive/lost.md", "memory/cards/lost.md"],
+        "prepared_paths": ["memory/archive/lost.md"],
+        "before_absent": [true, false],
+        "after_sha256": {
+            "memory/archive/lost.md": safety_sha,
+            "memory/cards/lost.md": null,
+        },
+        "after_bytes": [safety_b64, null],
+        "modes": {},
+    });
+    fs::write(
+        dec_dir.join("decision.json"),
+        serde_json::to_string_pretty(&dec_json).unwrap(),
+    )
+    .unwrap();
+    let resolved = brigade_memory::care::journal::resolve_prepared(&target, None).unwrap();
+    assert!(
+        arch_dir.join("lost.md").exists(),
+        "archive safety copy must not be deleted when source card is missing"
+    );
+    let entry = resolved
+        .iter()
+        .find(|e| e["decision_id"] == dec_id)
+        .expect("resolved entry");
+    assert_eq!(entry["phase"], "abandoned");
+    assert_eq!(entry["restorable"], false);
+
+    // 2. Finding #2: unfinished kernel op in .brigade/projection/operations with
+    // recovery-required journal.json + receipt.json is superseded when at expected_before.
+    let dec_id2 = "20261229T200100Z-archive-00000002";
+    let dec_dir2 = target.join(format!(".brigade/memory-care/journal/{dec_id2}"));
+    fs::create_dir_all(dec_dir2.join("before")).unwrap();
+    fs::write(cards_dir.join("stay.md"), safety_bytes).unwrap();
+    fs::write(arch_dir.join("stay.md"), safety_bytes).unwrap();
+    fs::write(dec_dir2.join("before/1"), safety_bytes).unwrap();
+    let dec_json2 = serde_json::json!({
+        "schema": "brigade.memory-care-decision.v1",
+        "decision_id": dec_id2,
+        "kind": "archive",
+        "reason": "test archive 2",
+        "card_id": null,
+        "undoes": null,
+        "undone_by": null,
+        "hub": null,
+        "phase": "prepared",
+        "status": "prepared",
+        "created_at": "2026-12-29T20:01:00Z",
+        "paths": ["memory/archive/stay.md", "memory/cards/stay.md"],
+        "prepared_paths": ["memory/archive/stay.md"],
+        "before_absent": [true, false],
+        "after_sha256": {
+            "memory/archive/stay.md": safety_sha,
+            "memory/cards/stay.md": null,
+        },
+        "after_bytes": [safety_b64, null],
+        "modes": {},
+    });
+    fs::write(
+        dec_dir2.join("decision.json"),
+        serde_json::to_string_pretty(&dec_json2).unwrap(),
+    )
+    .unwrap();
+    let op_dir = target.join(format!(
+        ".brigade/projection/operations/care-{dec_id2}-finish"
+    ));
+    fs::create_dir_all(&op_dir).unwrap();
+    fs::write(
+        op_dir.join("journal.json"),
+        serde_json::to_string_pretty(&serde_json::json!({
+            "schema_version": 1,
+            "operation_id": format!("care-{dec_id2}-finish"),
+            "projector": "memory-care",
+            "status": "recovery-required",
+            "mutations": [{
+                "display_path": "memory/cards/stay.md",
+                "destination": cards_dir.join("stay.md").to_str().unwrap(),
+                "expected_before": safety_sha,
+            }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        op_dir.join("receipt.json"),
+        "{\"terminal_state\":\"recovery-required\"}\n",
+    )
+    .unwrap();
+    let resolved2 = brigade_memory::care::journal::resolve_prepared(&target, None).unwrap();
+    assert!(
+        resolved2.iter().any(|e| e["decision_id"] == dec_id2),
+        "expected {dec_id2} to be resolved, got: {resolved2:?}"
+    );
+    let j_after: Value =
+        serde_json::from_str(&fs::read_to_string(op_dir.join("journal.json")).unwrap()).unwrap();
+    assert_eq!(j_after["status"], "superseded");
+
+    // 3. Findings #3 & #4: v1 proposal inbound stem wiki link refusal when other has
+    // explicit id != stem, index <...> rewrite skipping inline code, and overlapping
+    // recovery-required kernel op refusal on apply.
+    fs::write(
+        cards_dir.join("surv.md"),
+        "---\nid: card-surv\ntitle: Surv\n---\n\nMain body.\n",
+    )
+    .unwrap();
+    fs::write(
+        cards_dir.join("other-file.md"),
+        "---\nid: explicit-other-id\ntitle: Other\n---\n\nExtra body.\n",
+    )
+    .unwrap();
+    fs::write(
+        cards_dir.join("linker.md"),
+        "---\nid: card-linker\n---\n\nSee [[other-file]].\n",
+    )
+    .unwrap();
+    let decay_dir = target.join(".brigade/memory-care/decay");
+    fs::create_dir_all(&decay_dir).unwrap();
+    fs::write(
+        decay_dir.join("scan-latest.json"),
+        serde_json::json!({
+            "target": t,
+            "issues": [
+                {
+                    "id": "rereview-001",
+                    "issue_type": "contradictory",
+                    "source_fingerprint": "fp-rereview-001",
+                    "evidence_references": ["memory/cards/surv.md", "memory/cards/other-file.md"]
+                }
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let (code, _, err) = run_brigade(
+        &home,
+        &[
+            "memory",
+            "proposal",
+            "create",
+            "--issue",
+            "rereview-001",
+            "--target",
+            t,
+            "--relation",
+            "merge",
+            "--survivor",
+            "memory/cards/surv.md",
+            "--reason",
+            "merge test",
+        ],
+    );
+    assert_ne!(
+        code, 0,
+        "stem wiki link must block when stem not in aliases"
+    );
+    assert!(err.contains("links to losing card"), "err: {err}");
+
+    // Remove linker, test index <...> + inline code preservation, then block apply via
+    // unfinished kernel op in .brigade/projection/operations/.
+    fs::remove_file(cards_dir.join("linker.md")).unwrap();
+    fs::write(
+        target.join("MEMORY.md"),
+        "# Index\n- [Other](<memory/cards/other-file.md>)\n- Example `[x](memory/cards/other-file.md)`\n",
+    )
+    .unwrap();
+    let (code, create_out, err) = run_brigade(
+        &home,
+        &[
+            "memory",
+            "proposal",
+            "create",
+            "--issue",
+            "rereview-001",
+            "--target",
+            t,
+            "--relation",
+            "merge",
+            "--survivor",
+            "memory/cards/surv.md",
+            "--reason",
+            "merge test",
+            "--json",
+        ],
+    );
+    assert_eq!(code, 0, "stderr: {err}\nstdout: {create_out}");
+    let pv: Value = serde_json::from_str(&create_out).unwrap();
+    let pid = pv["id"].as_str().unwrap().to_string();
+    let dig = pv["digest"].as_str().unwrap().to_string();
+    let idx_mut = pv["mutations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["path"] == "MEMORY.md")
+        .expect("MEMORY.md mutation");
+    let idx_after = idx_mut["after"].as_str().unwrap();
+    assert!(
+        idx_after.contains("(<memory/cards/surv.md>)"),
+        "idx_after: {idx_after}"
+    );
+    assert!(
+        idx_after.contains("`[x](memory/cards/other-file.md)`"),
+        "inline code in index must not be rewritten: {idx_after}"
+    );
+
+    let (code, _, err) = run_brigade(
+        &home,
+        &[
+            "memory",
+            "proposal",
+            "review",
+            &pid,
+            "--target",
+            t,
+            "--digest",
+            &dig,
+            "--reason",
+            "approved for test",
+        ],
+    );
+    assert_eq!(code, 0, "review stderr: {err}");
+
+    let overlap_dir = target.join(".brigade/projection/operations/op-overlap-test");
+    fs::create_dir_all(&overlap_dir).unwrap();
+    fs::write(
+        overlap_dir.join("journal.json"),
+        serde_json::to_string_pretty(&serde_json::json!({
+            "schema_version": 1,
+            "operation_id": "op-overlap-test",
+            "projector": "memory-care",
+            "status": "recovery-required",
+            "mutations": [{
+                "display_path": "memory/cards/surv.md",
+                "destination": cards_dir.join("surv.md").to_str().unwrap(),
+            }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        overlap_dir.join("receipt.json"),
+        "{\"terminal_state\":\"recovery-required\"}\n",
+    )
+    .unwrap();
+    let (code, _, err) = run_brigade(
+        &home,
+        &[
+            "memory", "proposal", "apply", &pid, "--target", t, "--digest", &dig,
+        ],
+    );
+    assert_ne!(
+        code, 0,
+        "overlapping recovery-required kernel op must block apply"
+    );
+    assert!(err.contains("op-overlap-test"), "err: {err}");
+
+    // 4. Finding #4 (load_proposal): missing sources[*].text fails closed on show.
+    let rev_path = target.join(format!(".brigade/memory/proposals/{pid}/revision-1.json"));
+    let mut rev_val: Value = serde_json::from_str(&fs::read_to_string(&rev_path).unwrap()).unwrap();
+    rev_val["sources"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("text");
+    fs::write(&rev_path, serde_json::to_string_pretty(&rev_val).unwrap()).unwrap();
+    let (code, _, err) = run_brigade(&home, &["memory", "proposal", "show", &pid, "--target", t]);
+    assert_ne!(code, 0, "v1 proposal missing source text must fail closed");
+    assert!(err.contains("missing text"), "err: {err}");
+}

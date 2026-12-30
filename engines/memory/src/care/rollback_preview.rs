@@ -429,13 +429,16 @@ fn branch_parent(target: &Path, run_id: &str) -> (Option<String>, bool) {
     if !safe_local_id(parent) || !safe_local_id(point) || parent == run_id || parent.contains('/') {
         return (None, false);
     }
-    let parse_journal = |rel: &str| -> Option<Vec<Map<String, Value>>> {
+    let parse_journal = |rel: &str, expected_run: &str| -> Option<Vec<Map<String, Value>>> {
         let bytes = read_bounded_no_symlink(target, rel, MAX_ARTIFACT_BYTES).ok()?;
         let text = std::str::from_utf8(&bytes).ok()?;
         if !text.is_empty() && !text.ends_with('\n') {
             return None;
         }
         let mut events = Vec::new();
+        let mut last_sequence: i64 = 0;
+        let mut last_digest: Option<String> = None;
+        let mut seen_keys: BTreeSet<String> = BTreeSet::new();
         for line in text.lines() {
             if line.trim().is_empty() {
                 continue;
@@ -444,15 +447,51 @@ fn branch_parent(target: &Path, run_id: &str) -> (Option<String>, bool) {
                 .ok()?
                 .as_object()?
                 .clone();
+            let seq = obj.get("sequence").and_then(Value::as_i64)?;
+            if seq != last_sequence + 1 {
+                return None;
+            }
+            let ev_run = obj.get("run_id").and_then(Value::as_str)?;
+            if ev_run != expected_run {
+                return None;
+            }
+            let prev = obj.get("previous_digest");
+            if seq == 1 {
+                if !matches!(prev, Some(Value::Null) | None) {
+                    return None;
+                }
+            } else if prev.and_then(Value::as_str) != last_digest.as_deref() {
+                return None;
+            }
+            let ev_digest = obj.get("event_digest").and_then(Value::as_str)?;
+            let mut subset = obj.clone();
+            subset.remove("event_digest");
+            subset.remove("event_id");
+            let canonical = pyjson::dumps_utf8(&Value::Object(subset), Style::Compact);
+            let recomputed = content_digest(Some(canonical.as_bytes()));
+            if recomputed != ev_digest {
+                return None;
+            }
+            let ev_id = obj.get("event_id").and_then(Value::as_str)?;
+            if ev_digest.len() < 12 || ev_id != format!("{ev_run}-{seq:06}-{}", &ev_digest[..12]) {
+                return None;
+            }
+            let idem = obj.get("idempotency_key").and_then(Value::as_str)?;
+            if !seen_keys.insert(idem.to_string()) {
+                return None;
+            }
+            last_sequence = seq;
+            last_digest = Some(ev_digest.to_string());
             events.push(obj);
         }
         Some(events)
     };
     let child_j = format!(".brigade/runs/{run_id}/events/lifecycle.jsonl");
     let parent_j = format!(".brigade/runs/{parent}/events/lifecycle.jsonl");
-    let (Some(child_events), Some(parent_events)) =
-        (parse_journal(&child_j), parse_journal(&parent_j))
-    else {
+    let (Some(child_events), Some(parent_events)) = (
+        parse_journal(&child_j, run_id),
+        parse_journal(&parent_j, parent),
+    ) else {
         return (None, false);
     };
     if child_events.is_empty() {
@@ -528,17 +567,20 @@ fn walk_ancestors(
             }
             resolutions += 1;
             if let Some(parent_receipt) = resolve_local_receipt(target, k, id) {
-                if let Some(expected_digest) = p.get("digest").and_then(Value::as_str) {
-                    let canonical =
-                        pyjson::dumps_utf8(&Value::Object(parent_receipt.clone()), Style::Compact);
-                    let actual_digest = content_digest(Some(canonical.as_bytes()));
-                    let ascii_canonical =
-                        pyjson::dumps(&Value::Object(parent_receipt.clone()), Style::Compact);
-                    let ascii_digest = content_digest(Some(ascii_canonical.as_bytes()));
-                    if expected_digest != actual_digest && expected_digest != ascii_digest {
-                        missing = true;
-                        continue;
-                    }
+                if p.get("link").and_then(Value::as_str) != Some("recorded") {
+                    missing = true;
+                    continue;
+                }
+                let Some(expected_digest) = p.get("digest").and_then(Value::as_str) else {
+                    missing = true;
+                    continue;
+                };
+                let canonical =
+                    pyjson::dumps_utf8(&Value::Object(parent_receipt.clone()), Style::Compact);
+                let actual_digest = content_digest(Some(canonical.as_bytes()));
+                if expected_digest != actual_digest {
+                    missing = true;
+                    continue;
                 }
                 available.insert(key);
                 stack.push(parent_receipt);

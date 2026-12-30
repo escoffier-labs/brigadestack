@@ -841,8 +841,15 @@ fn compose_v1(
         if card_rel == survivor || card_rel == other || index_set.contains(card_rel.as_str()) {
             continue;
         }
-        let Ok(Some(card_text)) = read_text_bounded(target, &card_rel, MAX_CARD_BYTES, true) else {
-            continue;
+        let card_text = match read_text_bounded(target, &card_rel, MAX_CARD_BYTES, true) {
+            Ok(Some(text)) => text,
+            Ok(None) => continue,
+            Err(err) => {
+                return Err(ProposalError::input(format!(
+                    "cannot inspect inbound links in {card_rel}: {}",
+                    err.message
+                )));
+            }
         };
         let card_dir = Path::new(&card_rel)
             .parent()
@@ -915,8 +922,10 @@ fn compose_v1(
             dest == rel_to_other || dest == other
         });
         // Stem-only wiki links ([[stem]]) keep resolving only when the survivor has a
-        // valid explicit id (so identity.rs loads its inherited aliases) and no
-        // heading fragment is dropped by supersede.
+        // valid explicit id (so identity.rs loads its inherited aliases), the stem is
+        // actually in the survivor's inherited aliases, and no heading fragment is
+        // dropped by supersede.
+        let stem_in_aliases = !other_stem.is_empty() && aliases.contains(other_stem);
         let has_wiki_link = wiki_re.captures_iter(&prose).any(|caps| {
             let target_ref = caps[1].trim();
             let has_fragment = caps.get(2).is_some();
@@ -924,7 +933,9 @@ fn compose_v1(
                 return true;
             }
             if !other_stem.is_empty() && target_ref == other_stem {
-                return !survivor_aliases_active || (relation == "supersede" && has_fragment);
+                return !survivor_aliases_active
+                    || !stem_in_aliases
+                    || (relation == "supersede" && has_fragment);
             }
             false
         });
@@ -963,18 +974,88 @@ fn compose_v1(
                 .collect();
             let rel_other = posix_relpath(&idx_parts, &other_parts);
             let rel_surv = posix_relpath(&idx_parts, &surv_parts);
-            let rewritten = link_re
-                .replace_all(&idx_text, |caps: &regex::Captures<'_>| {
-                    let dest = &caps[1];
-                    let frag = caps.get(2).map(|m| m.as_str()).unwrap_or("");
-                    let suffix = caps.get(3).map(|m| m.as_str()).unwrap_or("");
-                    if dest == rel_other || dest == other {
-                        format!("]({rel_surv}{frag}{suffix})")
-                    } else {
-                        caps[0].to_string()
+            let mut rewritten = String::with_capacity(idx_text.len());
+            let mut in_fence: Option<(char, usize)> = None;
+            let rewrite_segment = |seg: &str| -> String {
+                link_re
+                    .replace_all(seg, |caps: &regex::Captures<'_>| {
+                        let raw_dest = &caps[1];
+                        let wrapped = raw_dest.starts_with('<') && raw_dest.ends_with('>');
+                        let dest = raw_dest.trim_matches(|c| c == '<' || c == '>');
+                        let frag = caps.get(2).map(|m| m.as_str()).unwrap_or("");
+                        let suffix = caps.get(3).map(|m| m.as_str()).unwrap_or("");
+                        if dest == rel_other || dest == other {
+                            if wrapped {
+                                format!("](<{rel_surv}>{frag}{suffix})")
+                            } else {
+                                format!("]({rel_surv}{frag}{suffix})")
+                            }
+                        } else {
+                            caps[0].to_string()
+                        }
+                    })
+                    .into_owned()
+            };
+            for line in idx_text.split_inclusive('\n') {
+                let (body, nl) = match line.strip_suffix('\n') {
+                    Some(b) => (b, "\n"),
+                    None => (line, ""),
+                };
+                let trimmed = body.trim_start();
+                if let Some((ch, len)) = in_fence {
+                    let count = trimmed.chars().take_while(|&c| c == ch).count();
+                    if count >= len && trimmed[count..].trim().is_empty() {
+                        in_fence = None;
                     }
-                })
-                .into_owned();
+                    rewritten.push_str(line);
+                    continue;
+                }
+                if let Some(first) = trimmed.chars().next().filter(|&c| c == '`' || c == '~') {
+                    let count = trimmed.chars().take_while(|&c| c == first).count();
+                    if count >= 3 {
+                        in_fence = Some((first, count));
+                        rewritten.push_str(line);
+                        continue;
+                    }
+                }
+                let bytes = body.as_bytes();
+                let mut i = 0;
+                while i < bytes.len() {
+                    if bytes[i] == b'`' {
+                        let start = i;
+                        while i < bytes.len() && bytes[i] == b'`' {
+                            i += 1;
+                        }
+                        let tick_len = i - start;
+                        let mut j = i;
+                        let mut closed = false;
+                        while j < bytes.len() {
+                            if bytes[j] == b'`' {
+                                let c_start = j;
+                                while j < bytes.len() && bytes[j] == b'`' {
+                                    j += 1;
+                                }
+                                if j - c_start == tick_len {
+                                    rewritten.push_str(&body[start..j]);
+                                    i = j;
+                                    closed = true;
+                                    break;
+                                }
+                            } else {
+                                j += 1;
+                            }
+                        }
+                        if !closed {
+                            rewritten.push_str(&body[start..i]);
+                        }
+                    } else {
+                        let next = body[i..].find('`').map(|p| i + p).unwrap_or(bytes.len());
+                        rewritten.push_str(&rewrite_segment(&body[i..next]));
+                        i = next;
+                    }
+                }
+                rewritten.push_str(nl);
+            }
             if rewritten != idx_text {
                 mutations.push(make_change(
                     target,
@@ -1536,12 +1617,30 @@ fn load_proposal(
     if obj.get("id").and_then(Value::as_str) != Some(proposal_id) {
         return Err(ProposalError::state("proposal ID mismatch"));
     }
-    if let Some(sources) = obj.get("sources").and_then(Value::as_array) {
+    if schema == SCHEMA_V1 {
+        let Some(sources) = obj.get("sources").and_then(Value::as_array) else {
+            return Err(ProposalError::state("v1 proposal missing sources"));
+        };
+        if sources.is_empty() {
+            return Err(ProposalError::state("v1 proposal has empty sources"));
+        }
         for s in sources {
-            if let (Some(text), Some(expected_sha)) = (
-                s.get("text").and_then(Value::as_str),
-                s.get("sha256").and_then(Value::as_str),
-            ) {
+            let Some(text) = s.get("text").and_then(Value::as_str) else {
+                return Err(ProposalError::state("v1 proposal source missing text"));
+            };
+            let Some(expected_sha) = s.get("sha256").and_then(Value::as_str) else {
+                return Err(ProposalError::state("v1 proposal source missing sha256"));
+            };
+            if sha256_hex(text.as_bytes()) != expected_sha {
+                return Err(ProposalError::state("proposal source digest mismatch"));
+            }
+        }
+    } else if let Some(sources) = obj.get("sources").and_then(Value::as_array) {
+        for s in sources {
+            if let Some(text) = s.get("text").and_then(Value::as_str) {
+                let Some(expected_sha) = s.get("sha256").and_then(Value::as_str) else {
+                    return Err(ProposalError::state("proposal source missing sha256"));
+                };
                 if sha256_hex(text.as_bytes()) != expected_sha {
                     return Err(ProposalError::state("proposal source digest mismatch"));
                 }
@@ -2327,37 +2426,23 @@ pub fn apply_command(
         } else {
             None
         };
-        let ops_root = resolved.join(".brigade/projections/operations");
-        if ops_root.is_dir() {
-            let target_set: BTreeSet<String> = mut_paths.iter().cloned().collect();
-            if let Ok(entries) = fs::read_dir(&ops_root) {
-                for entry in entries.flatten() {
-                    let op_dir = entry.path();
-                    if !op_dir.is_dir() || op_dir.join("receipt.json").exists() {
-                        continue;
-                    }
-                    if let Ok(plan_raw) = fs::read_to_string(op_dir.join("plan.json")) {
-                        if let Ok(plan_val) = serde_json::from_str::<Value>(&plan_raw) {
-                            let overlaps = plan_val
-                                .get("mutations")
-                                .and_then(Value::as_array)
-                                .map(|arr| {
-                                    arr.iter().any(|m| {
-                                        m.get("display_path")
-                                            .and_then(Value::as_str)
-                                            .is_some_and(|p| target_set.contains(p))
-                                    })
-                                })
-                                .unwrap_or(true);
-                            if overlaps {
-                                let op_name = entry.file_name().to_string_lossy().to_string();
-                                return Err(ProposalError::state(format!(
-                                    "unfinished overlapping kernel operation {op_name}; run brigade projection recover {op_name} --target ."
-                                )));
-                            }
-                        }
-                    }
-                }
+        let target_set: BTreeSet<String> = mut_paths.iter().cloned().collect();
+        for (op_name, op_journal) in kernel::unfinished_operations(&resolved) {
+            let overlaps = op_journal
+                .get("mutations")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter().any(|m| {
+                        m.get("display_path")
+                            .and_then(Value::as_str)
+                            .is_some_and(|p| target_set.contains(p))
+                    })
+                })
+                .unwrap_or(true);
+            if overlaps {
+                return Err(ProposalError::state(format!(
+                    "unfinished overlapping kernel operation {op_name} under .brigade/projection/operations/{op_name}"
+                )));
             }
         }
         refuse_read_only(&care, &mut_paths).map_err(|e| e.with_exit(1))?;

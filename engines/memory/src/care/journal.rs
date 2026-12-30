@@ -1004,120 +1004,112 @@ pub fn resolve_prepared(target: &Path, decision_id: Option<&str>) -> Result<Vec<
 
         for (idx, path) in d.paths.iter().enumerate() {
             let live = match current(target, path) {
-                Ok(v) => v,
+                Ok(v) => Some(v),
                 Err(err) => {
-                    drifted = true;
-                    drift_reason = err;
-                    break;
+                    if !drifted {
+                        drifted = true;
+                        drift_reason = err;
+                    }
+                    None
                 }
             };
             let before = match before_bytes(target, &d, path) {
-                Ok(v) => v,
+                Ok(v) => Some(v),
                 Err(err) => {
-                    drifted = true;
-                    drift_reason = err;
-                    break;
+                    if !drifted {
+                        drifted = true;
+                        drift_reason = err;
+                    }
+                    None
                 }
             };
             let after = match after_bytes_arr.get(idx) {
                 Some(Value::String(encoded)) => match b64_decode(encoded) {
-                    Ok(bytes) => Some(bytes),
+                    Ok(bytes) => Some(Some(bytes)),
                     Err(err) => {
-                        drifted = true;
-                        drift_reason = err;
-                        break;
+                        if !drifted {
+                            drifted = true;
+                            drift_reason = err;
+                        }
+                        None
                     }
                 },
-                _ => None,
+                _ => Some(None),
             };
-            if prep_set.contains(path) {
-                if live != after {
+            if let (Some(live_val), Some(before_val), Some(after_val)) = (live, before, after) {
+                if prep_set.contains(path) {
+                    if live_val != after_val && !drifted {
+                        drifted = true;
+                        drift_reason = format!("{path} changed while prepared");
+                    }
+                } else if live_val != before_val && !drifted {
                     drifted = true;
                     drift_reason = format!("{path} changed while prepared");
-                    break;
                 }
-            } else if live != before {
-                drifted = true;
-                drift_reason = format!("{path} changed while prepared");
-                break;
+                let mode = modes
+                    .and_then(|m| m.get(path))
+                    .and_then(Value::as_u64)
+                    .map(|v| v as u32);
+                changes.push(Change {
+                    path: path.clone(),
+                    before: before_val,
+                    after: after_val,
+                    mode,
+                });
             }
-            let mode = modes
-                .and_then(|m| m.get(path))
-                .and_then(Value::as_u64)
-                .map(|v| v as u32);
-            changes.push(Change {
-                path: path.clone(),
-                before,
-                after,
-                mode,
-            });
         }
 
         let decision_rel = format!("{JOURNAL_REL}/{id}/decision.json");
-        let mut unfinished_op: Option<String> = None;
-        for phase_suffix in ["prepare", "finish", "repair", "apply"] {
-            let op_id = format!("care-{id}-{phase_suffix}");
-            if let Ok(op_dir) = kernel::operation_dir(target, &op_id) {
-                if op_dir.is_dir() && !op_dir.join("receipt.json").exists() {
-                    unfinished_op = Some(op_id);
-                    break;
-                }
-            }
-        }
-        if let Some(op_id) = unfinished_op {
-            let mut superseded = false;
-            if let Ok(op_dir) = kernel::operation_dir(target, &op_id) {
-                let can_supersede = fs::read_to_string(op_dir.join("plan.json"))
-                    .ok()
-                    .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
-                    .and_then(|plan| {
-                        let muts = plan.get("mutations")?.as_array()?;
-                        let all_at_before = muts.iter().all(|m| {
-                            let Some(p) = m.get("display_path").and_then(Value::as_str) else {
-                                return false;
-                            };
-                            let Some(exp_before) = m.get("expected_before").and_then(Value::as_str)
-                            else {
-                                return false;
-                            };
-                            let live = current(target, p).ok().flatten();
-                            kernel::content_digest(live.as_deref()) == exp_before
-                        });
-                        Some(all_at_before)
+        let matching_unfinished =
+            kernel::unfinished_operations(target)
+                .into_iter()
+                .find(|(op_id, _)| {
+                    *op_id == id
+                        || ["prepare", "finish", "repair", "apply"]
+                            .iter()
+                            .any(|suffix| *op_id == format!("care-{id}-{suffix}"))
+                });
+        if let Some((op_id, op_journal)) = matching_unfinished {
+            let can_supersede = op_journal
+                .get("mutations")
+                .and_then(Value::as_array)
+                .map(|muts| {
+                    muts.iter().all(|m| {
+                        let Some(p) = m.get("display_path").and_then(Value::as_str) else {
+                            return false;
+                        };
+                        let Some(exp_before) = m.get("expected_before").and_then(Value::as_str)
+                        else {
+                            return false;
+                        };
+                        let live = current(target, p).ok().flatten();
+                        kernel::content_digest(live.as_deref()) == exp_before
                     })
-                    .unwrap_or(false);
-                if can_supersede {
-                    let sup_receipt = json!({
-                        "operation_id": op_id,
-                        "projector": "memory-care",
-                        "terminal_state": "superseded",
-                    });
-                    if write_bytes_atomic(
-                        &op_dir.join("receipt.json"),
-                        &json_bytes(sup_receipt.as_object().expect("object")),
-                    )
-                    .is_ok()
-                    {
-                        superseded = true;
-                    }
-                }
-            }
+                })
+                .unwrap_or(false);
+            let superseded = can_supersede && kernel::supersede(target, &op_id).is_ok();
             if !superseded {
                 results.push(json!({
                     "decision_id": id,
                     "phase": "operator_required",
                     "reason": format!(
-                        "unfinished kernel operation {op_id} under .brigade/projections/operations/{op_id} with partial state; inspect before-images before retrying"
+                        "unfinished kernel operation {op_id} under .brigade/projection/operations/{op_id} with partial state; inspect before-images before retrying"
                     ),
                 }));
                 continue;
             }
         }
         if drifted {
-            let source_missing = changes.iter().any(|c| {
-                !prep_set.contains(&c.path)
-                    && c.after.is_none()
-                    && current(target, &c.path).ok().flatten().is_none()
+            let source_missing = d.paths.iter().enumerate().any(|(idx, path)| {
+                if prep_set.contains(path) {
+                    return false;
+                }
+                let scheduled_removal = !matches!(after_bytes_arr.get(idx), Some(Value::String(_)));
+                scheduled_removal
+                    && match current(target, path) {
+                        Ok(None) | Err(_) => true,
+                        Ok(Some(_)) => false,
+                    }
             });
             let mut cleanup: Vec<Change> = Vec::new();
             let mut restorable = !source_missing;
