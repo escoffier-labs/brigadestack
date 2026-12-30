@@ -1427,7 +1427,7 @@ pub(super) fn run_backfill_scorecard(args: &OutcomeBackfillScorecardArgs) -> Com
 }
 
 fn read_committed_ledger_json(root: &Path, rel: &str) -> Option<(SerdeValue, String)> {
-    for rev in ["main", "origin/main"] {
+    for rev in ["origin/main", "main"] {
         let spec = format!("{rev}:{rel}");
         let Ok(out) = std::process::Command::new("git")
             .args(["show", &spec])
