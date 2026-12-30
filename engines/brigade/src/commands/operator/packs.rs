@@ -32,9 +32,9 @@ fn slug(raw: &str) -> String {
     let mut out = String::new();
     let mut prev_dash = false;
     for ch in raw.trim().to_ascii_lowercase().chars() {
-        if ch.is_ascii_alphanumeric() {
+        if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-') {
             out.push(ch);
-            prev_dash = false;
+            prev_dash = ch == '-';
         } else if !prev_dash && !out.is_empty() {
             out.push('-');
             prev_dash = true;
@@ -43,7 +43,48 @@ fn slug(raw: &str) -> String {
     out.trim_matches('-').to_string()
 }
 
+fn lexical_abs(path: &Path) -> std::path::PathBuf {
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|_| std::path::PathBuf::from("."))
+            .join(path)
+    }
+}
+
+/// Refuse lexical state-root pack paths that traverse symlinks (Python serves those only
+/// through its anchored state-root snapshot, which is not ported here).
+fn state_root_pack_error(target: &Path, raw_pack: &Path) -> Option<String> {
+    let target_abs = std::fs::canonicalize(target).unwrap_or_else(|_| target.to_path_buf());
+    let raw_abs = lexical_abs(&expand_user(raw_pack));
+    let state_root = target_abs.join(".brigade");
+    if raw_abs.starts_with(&state_root) && !path_confined_no_symlinks(&target_abs, &raw_abs) {
+        Some(format!(
+            "refusing symlinked state-root pack path: {}",
+            raw_abs.display()
+        ))
+    } else {
+        None
+    }
+}
+
 pub(crate) fn tool_pack_import(target: &Path, raw_pack: &Path, force: bool) -> (u8, Value) {
+    if let Some(err) = state_root_pack_error(target, raw_pack) {
+        return (
+            1,
+            json!({
+                "target": target.display().to_string(),
+                "pack": lexical_abs(&expand_user(raw_pack)).display().to_string(),
+                "valid": false,
+                "errors": [err],
+                "imported": [],
+                "copied_sources": [],
+                "skipped_existing": [],
+                "conflicts": [],
+            }),
+        );
+    }
     let pack =
         std::fs::canonicalize(expand_user(raw_pack)).unwrap_or_else(|_| expand_user(raw_pack));
     let manifest_path = pack.join("tool-pack.json");
@@ -94,6 +135,24 @@ pub(crate) fn tool_pack_import(target: &Path, raw_pack: &Path, force: bool) -> (
         }
     }
     let cfg_path = config_path(target);
+    if !path_confined_no_symlinks(target, &cfg_path) {
+        return (
+            1,
+            json!({
+                "target": target.display().to_string(),
+                "pack": pack.display().to_string(),
+                "valid": false,
+                "errors": [format!(
+                    "refusing to read/write tool catalog outside workspace via symlink: {}",
+                    cfg_path.display()
+                )],
+                "imported": [],
+                "copied_sources": [],
+                "skipped_existing": [],
+                "conflicts": [],
+            }),
+        );
+    }
     let (current_entries, errors) = match read_tool_entries(&cfg_path) {
         Ok(e) => (e, Vec::new()),
         Err(errs) => (Vec::new(), errs),
@@ -400,6 +459,19 @@ fn copy_dir_no_symlinks(src: &Path, dst: &Path) -> Result<(), String> {
 }
 
 pub(crate) fn skill_pack_import(target: &Path, raw_pack: &Path, force: bool) -> (u8, Value) {
+    if let Some(err) = state_root_pack_error(target, raw_pack) {
+        return (
+            1,
+            json!({
+                "target": target.display().to_string(),
+                "pack": lexical_abs(&expand_user(raw_pack)).display().to_string(),
+                "valid": false,
+                "imported": [],
+                "conflicts": [],
+                "errors": [err],
+            }),
+        );
+    }
     let pack =
         std::fs::canonicalize(expand_user(raw_pack)).unwrap_or_else(|_| expand_user(raw_pack));
     let manifest_path = pack.join("skill-pack.json");

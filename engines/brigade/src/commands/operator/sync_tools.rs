@@ -356,11 +356,22 @@ fn projection_scope(target: &Path) -> Option<BTreeSet<String>> {
     let mut set = BTreeSet::new();
     for h in harnesses {
         if let Some(s) = h.as_str() {
-            if KNOWN_HARNESSES.contains(&s) {
-                set.insert(s.to_string());
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                set.insert(trimmed.to_string());
             }
         }
     }
+    if set.is_empty() {
+        return None;
+    }
+    if let Some(owner) = val.get("owner").and_then(Value::as_str) {
+        let trimmed = owner.trim();
+        if !trimmed.is_empty() {
+            set.insert(trimmed.to_string());
+        }
+    }
+    set.insert("scripts".to_string());
     Some(set)
 }
 
@@ -742,6 +753,27 @@ fn projection_item(
 
 fn run_defaults(target: &Path, dry_run: bool, force: bool) -> (u8, Value) {
     let path = config_path(target);
+    if !path_confined_no_symlinks(target, &path) {
+        return (
+            1,
+            json!({
+                "target": target.display().to_string(),
+                "config_path": path.display().to_string(),
+                "valid": false,
+                "errors": [format!(
+                    "refusing to read tool catalog outside workspace via symlink: {}",
+                    path.display()
+                )],
+                "dry_run": dry_run,
+                "force": force,
+                "created": false,
+                "added": [],
+                "updated": [],
+                "skipped": [],
+                "conflicts": [],
+            }),
+        );
+    }
     let entries = match read_tool_entries(&path) {
         Ok(e) => e,
         Err(errors) => {
@@ -937,9 +969,19 @@ fn run_defaults(target: &Path, dry_run: bool, force: bool) -> (u8, Value) {
 
 fn run_apply(target: &Path, dry_run: bool, force: bool) -> (u8, Value) {
     let path = config_path(target);
-    let (tools, errors) = match read_tool_entries(&path) {
-        Ok(t) => (t, Vec::new()),
-        Err(e) => (Vec::new(), e),
+    let (tools, errors) = if !path_confined_no_symlinks(target, &path) {
+        (
+            Vec::new(),
+            vec![format!(
+                "refusing to read tool catalog outside workspace via symlink: {}",
+                path.display()
+            )],
+        )
+    } else {
+        match read_tool_entries(&path) {
+            Ok(t) => (t, Vec::new()),
+            Err(e) => (Vec::new(), e),
+        }
     };
     let generated_at = utc_now_iso_z();
     let mut applied = Vec::new();
@@ -1023,9 +1065,19 @@ fn run_apply(target: &Path, dry_run: bool, force: bool) -> (u8, Value) {
 
 pub(crate) fn tool_health(target: &Path) -> Value {
     let path = config_path(target);
-    let (tools, errors) = match read_tool_entries(&path) {
-        Ok(t) => (t, Vec::new()),
-        Err(e) => (Vec::new(), e),
+    let (tools, errors) = if !path_confined_no_symlinks(target, &path) {
+        (
+            Vec::new(),
+            vec![format!(
+                "refusing to read tool catalog outside workspace via symlink: {}",
+                path.display()
+            )],
+        )
+    } else {
+        match read_tool_entries(&path) {
+            Ok(t) => (t, Vec::new()),
+            Err(e) => (Vec::new(), e),
+        }
     };
     let generated_at = utc_now_iso_z();
     let mut issues = Vec::new();

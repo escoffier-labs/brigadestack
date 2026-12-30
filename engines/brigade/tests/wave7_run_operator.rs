@@ -231,6 +231,11 @@ fn operator_sync_mcp_doctor_write_conflict_prune_and_user_scope_gate() {
     assert!(target.path().join(".mcp.json").is_file());
     assert!(target.path().join(".cursor/mcp.json").is_file());
     assert!(target.path().join(".codex/config.toml").is_file());
+    let codex_toml = fs::read_to_string(target.path().join(".codex/config.toml")).unwrap();
+    assert!(
+        codex_toml.contains("${DOCS_API_KEY}"),
+        "Codex passthrough env must retain ${{VAR}} references:\n{codex_toml}"
+    );
     let state_path = target.path().join(".brigade/mcp/state.json");
     assert!(state_path.is_file());
     let state: Value = serde_json::from_str(&fs::read_to_string(&state_path).unwrap()).unwrap();
@@ -255,6 +260,15 @@ fn operator_sync_mcp_doctor_write_conflict_prune_and_user_scope_gate() {
     assert!(proj_fp.chars().all(|c| c.is_ascii_hexdigit()));
     assert!(rec.get("canon_fp").is_none() && rec.get("proj_fp").is_none());
     assert!(state["ownership"]["codex"][".codex/config.toml"]["docs"].is_object());
+    // Rust updates preserve Python provenance fields on existing ownership records.
+    let mut state_with_provenance = state.clone();
+    state_with_provenance["ownership"]["claude"][".mcp.json"]["docs"]["generic_header_fingerprints"] =
+        json!({"X-Test": "abcd1234abcd1234"});
+    fs::write(
+        &state_path,
+        serde_json::to_string_pretty(&state_with_provenance).unwrap(),
+    )
+    .unwrap();
 
     // External edit conflict fails closed without --force.
     fs::write(
@@ -284,6 +298,14 @@ fn operator_sync_mcp_doctor_write_conflict_prune_and_user_scope_gate() {
         &[],
     );
     assert_eq!(forced.status.code(), Some(0));
+    let state_after_force: Value =
+        serde_json::from_str(&fs::read_to_string(&state_path).unwrap()).unwrap();
+    assert_eq!(
+        state_after_force["ownership"]["claude"][".mcp.json"]["docs"]["generic_header_fingerprints"]
+            ["X-Test"],
+        json!("abcd1234abcd1234"),
+        "provenance fields must survive ownership updates: {state_after_force}"
+    );
 
     // --user-scope refuses stdio server without --allow-global-stdio.
     let gated = run_brigade(
@@ -367,19 +389,19 @@ fn operator_quickstart_imports_tool_and_skill_packs_and_full_bootstrap() {
     .unwrap();
 
     // Build a valid skill pack fixture.
-    fs::create_dir_all(skill_pack.path().join("skills/my-skill")).unwrap();
+    fs::create_dir_all(skill_pack.path().join("skills/my_skill.v2")).unwrap();
     fs::write(
         skill_pack.path().join("skill-pack.json"),
         serde_json::to_string_pretty(&json!({"pack_id": "test-skills"})).unwrap(),
     )
     .unwrap();
     fs::write(
-        skill_pack.path().join("skills/my-skill/skill.json"),
-        serde_json::to_string_pretty(&json!({"id": "my-skill", "name": "My Skill"})).unwrap(),
+        skill_pack.path().join("skills/my_skill.v2/skill.json"),
+        serde_json::to_string_pretty(&json!({"id": "my_skill.v2", "name": "My Skill"})).unwrap(),
     )
     .unwrap();
     fs::write(
-        skill_pack.path().join("skills/my-skill/SKILL.md"),
+        skill_pack.path().join("skills/my_skill.v2/SKILL.md"),
         "# My Skill\n",
     )
     .unwrap();
@@ -439,7 +461,7 @@ fn operator_quickstart_imports_tool_and_skill_packs_and_full_bootstrap() {
     assert!(
         target
             .path()
-            .join(".brigade/skills/registry/my-skill/SKILL.md")
+            .join(".brigade/skills/registry/my_skill.v2/SKILL.md")
             .is_file()
     );
 }
@@ -478,4 +500,114 @@ fn operator_sync_tools_refuses_symlinked_catalog_path() {
     );
     assert!(!outside_catalog.exists());
     assert!(!target.path().join("tools/simplify.md").exists());
+
+    // Dry-run/read paths also refuse to follow the symlinked catalog.
+    let dry = run_brigade(
+        home.path(),
+        &[
+            "operator",
+            "sync-tools",
+            "--target",
+            target.path().to_str().unwrap(),
+            "--dry-run",
+            "--json",
+        ],
+        &[],
+    );
+    assert_eq!(dry.status.code(), Some(1), "stdout={}", stdout_str(&dry));
+    let dry_doc = parse_json(&dry);
+    assert!(
+        dry_doc["defaults"]["errors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e.as_str().unwrap_or("").contains("symlink")),
+        "expected symlink refusal on dry-run: {dry_doc}"
+    );
+}
+
+#[test]
+fn operator_sync_mcp_projects_native_auth_and_refuses_unrepresentable_headers() {
+    let home = TempDir::new().unwrap();
+    let target = TempDir::new().unwrap();
+    init_workspace(home.path(), target.path());
+    let t = target.path().to_str().unwrap();
+    let mcp_cfg = json!({
+        "version": 1,
+        "servers": {
+            "remote-docs": {
+                "transport": "http",
+                "url": "https://mcp.example.com/mcp",
+                "headers": {
+                    "X-Generic": {"ref": "GEN_TOKEN"},
+                    "X-Promo": {"literal": "${PROMO_TOKEN}"},
+                    "X-Api-Key": {"literal": "static-key"}
+                },
+                "http_headers": {"X-Static": "static"},
+                "env_http_headers": {"X-Env": "ENV_TOKEN"},
+                "bearer_token_env_var": "BEARER_TOKEN",
+                "timeout": 30
+            }
+        }
+    });
+    fs::write(
+        target.path().join(".brigade/mcp.json"),
+        serde_json::to_string_pretty(&mcp_cfg).unwrap(),
+    )
+    .unwrap();
+    let out = run_brigade(
+        home.path(),
+        &["operator", "sync-mcp", "--target", t, "--write", "--json"],
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(0), "stdout={}", stdout_str(&out));
+    let claude: Value =
+        serde_json::from_str(&fs::read_to_string(target.path().join(".mcp.json")).unwrap())
+            .unwrap();
+    let headers = &claude["mcpServers"]["remote-docs"]["headers"];
+    assert_eq!(headers["X-Generic"], json!("${GEN_TOKEN}"));
+    assert_eq!(headers["X-Static"], json!("static"));
+    assert_eq!(headers["X-Env"], json!("${ENV_TOKEN}"));
+    assert_eq!(headers["Authorization"], json!("Bearer ${BEARER_TOKEN}"));
+    let codex_toml = fs::read_to_string(target.path().join(".codex/config.toml")).unwrap();
+    assert!(
+        codex_toml.contains("PROMO_TOKEN")
+            && codex_toml.contains("type = \"http\"")
+            && codex_toml.contains("X-Promo = \"PROMO_TOKEN\"")
+            && codex_toml.contains("X-Api-Key = \"static-key\"")
+            && codex_toml.contains("X-Env = \"ENV_TOKEN\"")
+            && codex_toml.contains("X-Static = \"static\"")
+            && codex_toml.contains("bearer_token_env_var = \"BEARER_TOKEN\""),
+        "Codex remote auth/type projection:\n{codex_toml}"
+    );
+
+    // Unrepresentable duplicate native auth carrier fails closed as a conflict.
+    let bad_cfg = json!({
+        "version": 1,
+        "servers": {
+            "bad": {
+                "transport": "http",
+                "url": "https://mcp.example.com/mcp",
+                "http_headers": {"X-Dup": "a"},
+                "env_http_headers": {"x-dup": "DUP_TOKEN"},
+                "timeout": 30
+            }
+        }
+    });
+    fs::write(
+        target.path().join(".brigade/mcp.json"),
+        serde_json::to_string_pretty(&bad_cfg).unwrap(),
+    )
+    .unwrap();
+    let refused = run_brigade(
+        home.path(),
+        &["operator", "sync-mcp", "--target", t, "--write", "--json"],
+        &[],
+    );
+    assert_eq!(refused.status.code(), Some(1));
+    let refused_doc = parse_json(&refused);
+    assert!(
+        refused_doc["sync"]["counts"]["conflict"].as_u64().unwrap() >= 1,
+        "{refused_doc}"
+    );
 }

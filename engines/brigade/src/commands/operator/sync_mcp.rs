@@ -723,17 +723,19 @@ fn adapter_file_path(target: &Path, adapter: &McpAdapter) -> PathBuf {
     }
 }
 
+fn render_env_ref(var: &str, env_style: &str) -> String {
+    match env_style {
+        "vscode-inputs" => format!("${{input:{var}}}"),
+        "expand-env" => format!("${{env:{var}}}"),
+        _ => format!("${{{var}}}"),
+    }
+}
+
 fn emit_env_map(map: &BTreeMap<String, Value>, env_style: &str) -> Map<String, Value> {
     let mut out = Map::new();
     for (k, v) in map {
         if let Some(r) = v.get("ref").and_then(Value::as_str) {
-            let rendered = match env_style {
-                "vscode-inputs" => format!("${{input:{r}}}"),
-                "expand-env" => format!("${{env:{r}}}"),
-                "passthrough" => r.to_string(),
-                _ => format!("${{{r}}}"),
-            };
-            out.insert(k.clone(), json!(rendered));
+            out.insert(k.clone(), json!(render_env_ref(r, env_style)));
         } else if let Some(l) = v.get("literal").and_then(Value::as_str) {
             out.insert(k.clone(), json!(l));
         }
@@ -741,7 +743,146 @@ fn emit_env_map(map: &BTreeMap<String, Value>, env_style: &str) -> Map<String, V
     out
 }
 
-fn project_server_entry(server: &CanonicalServer, adapter: &McpAdapter) -> Value {
+/// Shared projection of server headers + Codex-native auth carriers for non-Codex harnesses.
+/// Mirrors Python mcp_adapters._emit_headers and refuses unrepresentable native semantics.
+fn emit_headers(server: &CanonicalServer, env_style: &str) -> Result<Map<String, Value>, String> {
+    let mut native_names: Vec<String> = Vec::new();
+    for k in server
+        .http_headers
+        .keys()
+        .chain(server.env_http_headers.keys())
+    {
+        native_names.push(k.to_ascii_lowercase());
+    }
+    if server.bearer_token_env_var.is_some() {
+        native_names.push("authorization".to_string());
+    }
+    let unique: BTreeSet<String> = native_names.iter().cloned().collect();
+    if unique.len() != native_names.len() || server.http_headers.values().any(|v| v.contains("${"))
+    {
+        return Err(
+            "cannot preserve Codex native header semantics in this harness; scope the server to Codex"
+                .to_string(),
+        );
+    }
+    let mut out = Map::new();
+    let generic = server
+        .headers
+        .iter()
+        .filter(|(k, _)| !unique.contains(&k.to_ascii_lowercase()))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect::<BTreeMap<_, _>>();
+    for (k, v) in emit_env_map(&generic, env_style) {
+        out.insert(k, v);
+    }
+    for (k, v) in &server.http_headers {
+        out.insert(k.clone(), json!(v));
+    }
+    for (k, v) in &server.env_http_headers {
+        out.insert(k.clone(), json!(render_env_ref(v, env_style)));
+    }
+    if let Some(ref b) = server.bearer_token_env_var {
+        out.insert(
+            "Authorization".to_string(),
+            json!(format!("Bearer {}", render_env_ref(b, env_style))),
+        );
+    }
+    Ok(out)
+}
+
+fn parse_ref_template(text: &str) -> Option<&str> {
+    let inner = text.strip_prefix("${")?.strip_suffix('}')?;
+    let var = inner.strip_prefix("input:").unwrap_or(inner);
+    if is_valid_env_name(var) {
+        Some(var)
+    } else {
+        None
+    }
+}
+
+fn project_codex_remote(
+    server: &CanonicalServer,
+    adapter: &McpAdapter,
+    obj: &mut Map<String, Value>,
+) -> Result<(), String> {
+    let native_http = server.http_headers.clone();
+    let native_env = server.env_http_headers.clone();
+    let native_bearer = server.bearer_token_env_var.clone();
+    let mut explicit: BTreeSet<String> = native_http
+        .keys()
+        .chain(native_env.keys())
+        .map(|k| k.to_ascii_lowercase())
+        .collect();
+    if native_bearer.is_some() {
+        explicit.insert("authorization".to_string());
+    }
+    let mut static_headers: BTreeMap<String, String> = BTreeMap::new();
+    let mut env_headers: BTreeMap<String, String> = BTreeMap::new();
+    let mut generic_bearer: Option<String> = None;
+    for (k, v) in &server.headers {
+        if explicit.contains(&k.to_ascii_lowercase()) {
+            continue;
+        }
+        if let Some(r) = v.get("ref").and_then(Value::as_str) {
+            if !is_valid_env_name(r) {
+                return Err(
+                    "Codex header ref requires an environment variable name; interpolation is unsupported"
+                        .to_string(),
+                );
+            }
+            env_headers.insert(k.clone(), r.to_string());
+            continue;
+        }
+        let literal = v.get("literal").and_then(Value::as_str).unwrap_or("");
+        if let Some(var) = parse_ref_template(literal) {
+            if !literal.starts_with("${input:") {
+                env_headers.insert(k.clone(), var.to_string());
+                continue;
+            }
+            return Err(
+                "Codex headers contain unsupported interpolation; use native header or bearer environment references"
+                    .to_string(),
+            );
+        }
+        if k.eq_ignore_ascii_case("authorization") {
+            if let Some(rest) = literal.strip_prefix("Bearer ") {
+                if let Some(var) = parse_ref_template(rest) {
+                    if !rest.starts_with("${input:") {
+                        generic_bearer = Some(var.to_string());
+                        continue;
+                    }
+                }
+            }
+        }
+        if literal.contains("${") {
+            return Err(
+                "Codex headers contain unsupported interpolation; use native header or bearer environment references"
+                    .to_string(),
+            );
+        }
+        static_headers.insert(k.clone(), literal.to_string());
+    }
+    for (k, v) in &native_http {
+        static_headers.insert(k.clone(), v.clone());
+    }
+    for (k, v) in &native_env {
+        env_headers.insert(k.clone(), v.clone());
+    }
+    let token = native_bearer.or(generic_bearer);
+    if let Some(ref bv) = token {
+        obj.insert("bearer_token_env_var".to_string(), json!(bv));
+    }
+    if !static_headers.is_empty() {
+        obj.insert("http_headers".to_string(), json!(static_headers));
+    }
+    if !env_headers.is_empty() {
+        obj.insert("env_http_headers".to_string(), json!(env_headers));
+    }
+    let _ = adapter;
+    Ok(())
+}
+
+fn project_server_entry(server: &CanonicalServer, adapter: &McpAdapter) -> Result<Value, String> {
     let mut obj = Map::new();
     if adapter.harness == "opencode" || adapter.harness == "opencode-user" {
         if server.is_remote() {
@@ -749,11 +890,9 @@ fn project_server_entry(server: &CanonicalServer, adapter: &McpAdapter) -> Value
             if let Some(ref u) = server.url {
                 obj.insert("url".to_string(), json!(u));
             }
-            if !server.headers.is_empty() {
-                obj.insert(
-                    "headers".to_string(),
-                    Value::Object(emit_env_map(&server.headers, adapter.env_style)),
-                );
+            let headers = emit_headers(server, adapter.env_style)?;
+            if !headers.is_empty() {
+                obj.insert("headers".to_string(), Value::Object(headers));
             }
         } else {
             obj.insert("type".to_string(), json!("local"));
@@ -776,7 +915,7 @@ fn project_server_entry(server: &CanonicalServer, adapter: &McpAdapter) -> Value
         if let Some(t) = server.timeout {
             obj.insert("timeout".to_string(), json!(t * 1000));
         }
-        return Value::Object(obj);
+        return Ok(Value::Object(obj));
     }
 
     if server.is_remote() {
@@ -789,46 +928,12 @@ fn project_server_entry(server: &CanonicalServer, adapter: &McpAdapter) -> Value
             obj.insert(adapter.remote_url_key.to_string(), json!(u));
         }
         if adapter.harness == "codex" || adapter.harness == "codex-user" {
-            let mut http_headers = server.http_headers.clone();
-            let mut env_http_headers = server.env_http_headers.clone();
-            let mut bearer = server.bearer_token_env_var.clone();
-            for (k, v) in &server.headers {
-                if let Some(r) = v.get("ref").and_then(Value::as_str) {
-                    if !(k.eq_ignore_ascii_case("authorization") && bearer.is_some()) {
-                        env_http_headers
-                            .entry(k.clone())
-                            .or_insert_with(|| r.to_string());
-                    }
-                } else if let Some(l) = v.get("literal").and_then(Value::as_str) {
-                    if k.eq_ignore_ascii_case("authorization") && bearer.is_none() {
-                        if let Some(inner) = l
-                            .strip_prefix("Bearer ${")
-                            .and_then(|s| s.strip_suffix('}'))
-                            .filter(|s| is_valid_env_name(s))
-                        {
-                            bearer = Some(inner.to_string());
-                            continue;
-                        }
-                    }
-                    http_headers
-                        .entry(k.clone())
-                        .or_insert_with(|| l.to_string());
-                }
+            project_codex_remote(server, adapter, &mut obj)?;
+        } else {
+            let headers = emit_headers(server, adapter.env_style)?;
+            if !headers.is_empty() {
+                obj.insert("headers".to_string(), Value::Object(headers));
             }
-            if let Some(ref bv) = bearer {
-                obj.insert("bearer_token_env_var".to_string(), json!(bv));
-            }
-            if !http_headers.is_empty() {
-                obj.insert("http_headers".to_string(), json!(http_headers));
-            }
-            if !env_http_headers.is_empty() {
-                obj.insert("env_http_headers".to_string(), json!(env_http_headers));
-            }
-        } else if !server.headers.is_empty() {
-            obj.insert(
-                "headers".to_string(),
-                Value::Object(emit_env_map(&server.headers, adapter.env_style)),
-            );
         }
     } else {
         if adapter.harness == "vscode" {
@@ -852,7 +957,7 @@ fn project_server_entry(server: &CanonicalServer, adapter: &McpAdapter) -> Value
             obj.insert("timeout".to_string(), json!(t));
         }
     }
-    Value::Object(obj)
+    Ok(Value::Object(obj))
 }
 
 fn parse_json_object(text: &str, path: &Path) -> Result<Map<String, Value>, String> {
@@ -1256,6 +1361,7 @@ pub(crate) fn run_sync_mcp(args: &OperatorSyncMcpArgs) -> CommandOutcome {
         BTreeSet<String>,
     );
     let mut planned_writes: Vec<PlannedMcpWrite> = Vec::new();
+    let mut dead_ownership: Vec<(String, String, Vec<String>)> = Vec::new();
 
     for adapter in &adapters {
         let dest_path = adapter_file_path(&target, adapter);
@@ -1357,7 +1463,23 @@ pub(crate) fn run_sync_mcp(args: &OperatorSyncMcpArgs) -> CommandOutcome {
                     continue;
                 }
             }
-            let projected = project_server_entry(server, adapter);
+            let projected = match project_server_entry(server, adapter) {
+                Ok(v) => v,
+                Err(err) => {
+                    if let Some(c) = counts.get_mut("conflict") {
+                        *c += 1;
+                    }
+                    items.push(json!({
+                        "harness": adapter.harness,
+                        "file": dest_path.display().to_string(),
+                        "server": server.name,
+                        "status": "invalid",
+                        "action": "conflict",
+                        "detail": err,
+                    }));
+                    continue;
+                }
+            };
             let proj_fp = entry_fingerprint(adapter.harness, &projected);
             let canon_fp = server.canonical_fingerprint();
             let owned = owned_map.get(&server.name).and_then(Value::as_object);
@@ -1432,11 +1554,13 @@ pub(crate) fn run_sync_mcp(args: &OperatorSyncMcpArgs) -> CommandOutcome {
         }
 
         // Check for orphaned managed servers.
+        let mut dead_owned: Vec<String> = Vec::new();
         for (owned_name, rec) in &owned_map {
             if active_names.contains(owned_name) {
                 continue;
             }
             let Some(live_val) = existing.get(owned_name) else {
+                dead_owned.push(owned_name.clone());
                 continue;
             };
             let live_fp = entry_fingerprint(adapter.harness, live_val);
@@ -1475,6 +1599,13 @@ pub(crate) fn run_sync_mcp(args: &OperatorSyncMcpArgs) -> CommandOutcome {
             }));
         }
 
+        if !dead_owned.is_empty() {
+            dead_ownership.push((
+                adapter.harness.to_string(),
+                adapter.path.to_string(),
+                dead_owned,
+            ));
+        }
         if !upserts.is_empty() || !removes.is_empty() {
             planned_writes.push((adapter, dest_path, upserts, removes));
         }
@@ -1527,13 +1658,17 @@ pub(crate) fn run_sync_mcp(args: &OperatorSyncMcpArgs) -> CommandOutcome {
                                 .get(name)
                                 .map(CanonicalServer::canonical_fingerprint)
                                 .unwrap_or_default();
-                            p_map.insert(
-                                name.clone(),
-                                json!({
-                                    "canonical_fingerprint": c_fp,
-                                    "projected_fingerprint": entry_fingerprint(adapter.harness, val),
-                                }),
+                            let mut rec = p_map
+                                .get(name)
+                                .and_then(Value::as_object)
+                                .cloned()
+                                .unwrap_or_default();
+                            rec.insert("canonical_fingerprint".to_string(), json!(c_fp));
+                            rec.insert(
+                                "projected_fingerprint".to_string(),
+                                json!(entry_fingerprint(adapter.harness, val)),
                             );
+                            p_map.insert(name.clone(), Value::Object(rec));
                         }
                     }
                 }
@@ -1543,6 +1678,26 @@ pub(crate) fn run_sync_mcp(args: &OperatorSyncMcpArgs) -> CommandOutcome {
             if let Err(err) = save_state(&target, &state) {
                 write_error = Some(err);
                 break;
+            }
+        }
+        if write_error.is_none() && !dead_ownership.is_empty() {
+            if let Some(own) = state
+                .as_object_mut()
+                .and_then(|o| o.get_mut("ownership"))
+                .and_then(Value::as_object_mut)
+            {
+                for (harness, path, names) in &dead_ownership {
+                    if let Some(h_map) = own.get_mut(harness).and_then(Value::as_object_mut) {
+                        if let Some(p_map) = h_map.get_mut(path).and_then(Value::as_object_mut) {
+                            for name in names {
+                                p_map.remove(name);
+                            }
+                        }
+                    }
+                }
+            }
+            if let Err(err) = save_state(&target, &state) {
+                write_error = Some(err);
             }
         }
     }
@@ -1560,13 +1715,13 @@ pub(crate) fn run_sync_mcp(args: &OperatorSyncMcpArgs) -> CommandOutcome {
         "source_catalog": canonical_path(&target).display().to_string(),
         "destination_files": destination_files,
         "harnesses": adapters.iter().map(|a| a.harness).collect::<Vec<_>>(),
-        "wrote": args.write && ok && !files_written.is_empty(),
+        "wrote": args.write && !files_written.is_empty(),
         "files_written": files_written,
         "stdio_exposures": stdio_exposures,
         "items": items,
         "counts": counts,
         "errors": errors,
-        "terminal_state": if !args.write { "planned" } else if files_written.is_empty() { "unchanged" } else if ok { "committed" } else { "error" },
+        "terminal_state": if !args.write { "planned" } else if !ok { "error" } else if files_written.is_empty() { "unchanged" } else { "committed" },
     });
     let payload = json!({
         "target": target.display().to_string(),
