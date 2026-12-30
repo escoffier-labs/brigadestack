@@ -275,7 +275,11 @@ fn read_journal_report(run_dir: &Path) -> Result<JournalReport, String> {
             .get("previous_digest")
             .and_then(Value::as_str)
             .map(String::from);
-        let digest = obj.get("digest").and_then(Value::as_str).map(String::from);
+        let digest = obj
+            .get("event_digest")
+            .or_else(|| obj.get("digest"))
+            .and_then(Value::as_str)
+            .map(String::from);
         if seq != expected_seq || prev != expected_prev || digest.is_none() {
             chain_errors = true;
         }
