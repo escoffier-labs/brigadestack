@@ -2318,6 +2318,32 @@ fn scan_verify_receipts(target: &Path) -> Vec<(String, PathBuf, Map<String, Valu
     rows
 }
 
+fn receipt_is_scorecard_eligible(obj: &Map<String, Value>) -> bool {
+    let has_binding = obj
+        .get("subject_binding")
+        .and_then(Value::as_object)
+        .is_some_and(|b| !b.is_empty());
+    if !has_binding {
+        return false;
+    }
+    let has_command_role = obj
+        .get("commands")
+        .and_then(Value::as_array)
+        .is_some_and(|cmds| {
+            cmds.iter().any(|cmd| {
+                matches!(
+                    cmd.get("check_role").and_then(Value::as_str),
+                    Some("effectiveness") | Some("utility_guardrail")
+                )
+            })
+        });
+    let has_top_role = obj
+        .get("check_role")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty());
+    has_command_role || has_top_role
+}
+
 fn outcome_status_json(target: &Path) -> Value {
     use crate::commands::outcome::{OutcomeArgs, OutcomeCommand, OutcomeStatusArgs};
     let out = crate::commands::outcome::dispatch(&OutcomeArgs {
@@ -2326,10 +2352,57 @@ fn outcome_status_json(target: &Path) -> Value {
             json: true,
         }),
     });
-    out.stdout
+    let mut base = out
+        .stdout
         .as_deref()
         .and_then(|s| serde_json::from_str::<Value>(s).ok())
-        .unwrap_or_else(|| json!({}))
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default();
+
+    let runs_root = target.join(".brigade").join("work").join("verify-runs");
+    let verify_run_count = fs::read_dir(&runs_root)
+        .map(|entries| entries.flatten().filter(|e| e.path().is_dir()).count())
+        .unwrap_or(0);
+    let receipts = scan_verify_receipts(target);
+    let eligible_count = receipts
+        .iter()
+        .filter(|(_, _, obj)| receipt_is_scorecard_eligible(obj))
+        .count();
+
+    let mut issues: Vec<Value> = Vec::new();
+    if base.get("chain_valid").and_then(Value::as_bool) == Some(false) {
+        let detail = base
+            .get("chain_error")
+            .and_then(Value::as_str)
+            .unwrap_or("outcome ledger hash chain invalid");
+        issues.push(json!({
+            "status": "fail",
+            "name": "outcome_ledger_chain_invalid",
+            "detail": detail,
+        }));
+    }
+    if verify_run_count > 0 && eligible_count == 0 {
+        issues.push(json!({
+            "status": "warn",
+            "name": "outcome_loop_half_fed",
+            "detail": format!(
+                "{verify_run_count} verify run(s) but 0 eligible receipt(s); ad-hoc --command/--argv-json receipts are audit-only and never score"
+            ),
+        }));
+    } else if verify_run_count == 0 && receipts.is_empty() {
+        issues.push(json!({
+            "status": "warn",
+            "name": "outcome_loop_dormant",
+            "detail": "no verify runs yet; the receipt-only verified-learning loop is not running",
+        }));
+    }
+    let top_issue = issues.first().cloned().unwrap_or(Value::Null);
+    base.insert("verify_run_count".to_string(), json!(verify_run_count));
+    base.insert("eligible_receipt_count".to_string(), json!(eligible_count));
+    base.insert("issue_count".to_string(), json!(issues.len()));
+    base.insert("top_issue".to_string(), top_issue);
+    base.insert("issues".to_string(), Value::Array(issues));
+    Value::Object(base)
 }
 
 fn checkup_work_surface(target: &Path) -> CheckupSurfaceResult {
