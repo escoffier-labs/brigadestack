@@ -26,6 +26,7 @@
 //! No error, log line or `Debug` output of this crate contains a credential.
 pub mod claims;
 pub mod client;
+pub mod cloud;
 pub mod error;
 pub mod home;
 pub mod messages;
@@ -41,6 +42,10 @@ pub use claims::{
     Lease,
 };
 pub use client::{Credential, FleetClient, JsonObject};
+pub use cloud::{
+    CLOUD_ADMIT_TTL_SECONDS, CLOUD_BOUND_TTL_SECONDS, CLOUD_TIMEOUT, CloudAdmitRequest,
+    CloudDecision, CloudSnapshot, MAX_CLOUD_RESPONSE_BYTES,
+};
 pub use error::{ErrorKind, FleetError, Result};
 pub use home::{Env, FleetSettings, Secret, SettingsRequest};
 pub use messages::{MessageAuthority, MessageCredential, MessagePage, SentQuery};
