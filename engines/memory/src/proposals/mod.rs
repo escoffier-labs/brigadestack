@@ -1132,6 +1132,25 @@ fn compose_v1(
     Ok(proposal)
 }
 
+fn read_evidence_ref_bytes(target: &Path, r: &str) -> Result<Option<Vec<u8>>, ProposalError> {
+    if let (true, bundle_opt) = crate::reflect::candidates::evidence_bundle_path(r) {
+        let Some(bundle_path) = bundle_opt else {
+            return Ok(None);
+        };
+        return crate::reflect::io::read_bytes(&bundle_path, MAX_CARD_BYTES, true, false)
+            .map_err(|_| ProposalError::input("op evidence does not resolve"));
+    }
+    let trimmed = r
+        .strip_prefix("receipt:")
+        .unwrap_or(r)
+        .split('#')
+        .next()
+        .unwrap_or("");
+    let rel = check_relative(trimmed)
+        .map_err(|_| ProposalError::input("op evidence does not resolve"))?;
+    read_bounded(target, &rel, MAX_CARD_BYTES, true)
+}
+
 fn resolve_v2_evidence(
     target: &Path,
     ops: &[Map<String, Value>],
@@ -1160,18 +1179,8 @@ fn resolve_v2_evidence(
     let mut digests = BTreeMap::new();
     let mut resolved = BTreeSet::new();
     for r in &explicit_refs {
-        let bytes = if let Some(bundle_path) = crate::reflect::candidates::evidence_bundle_path(r).1
-        {
-            crate::reflect::io::read_bytes(&bundle_path, MAX_CARD_BYTES, false, false)
-                .map_err(|_| ProposalError::input("op evidence does not resolve"))?
-                .ok_or_else(|| ProposalError::input("op evidence does not resolve"))?
-        } else {
-            let trimmed = r.strip_prefix("receipt:").unwrap_or(r);
-            let rel = check_relative(trimmed)
-                .map_err(|_| ProposalError::input("op evidence does not resolve"))?;
-            read_bounded(target, &rel, MAX_CARD_BYTES, true)?
-                .ok_or_else(|| ProposalError::input("op evidence does not resolve"))?
-        };
+        let bytes = read_evidence_ref_bytes(target, r)?
+            .ok_or_else(|| ProposalError::input("op evidence does not resolve"))?;
         let s = std::str::from_utf8(&bytes)
             .map_err(|_| ProposalError::input("op evidence is not valid UTF-8"))?;
         check_clean(s)?;
@@ -1204,13 +1213,11 @@ fn resolve_v2_evidence(
                     if digests.contains_key(&r) {
                         continue;
                     }
-                    if let Ok(rel) = check_relative(&r) {
-                        if let Ok(Some(bytes)) = read_bounded(target, &rel, MAX_CARD_BYTES, true) {
-                            if let Ok(s) = std::str::from_utf8(&bytes) {
-                                if check_clean(s).is_ok() {
-                                    digests.insert(r.clone(), sha256_hex(&bytes));
-                                    resolved.insert(r);
-                                }
+                    if let Ok(Some(bytes)) = read_evidence_ref_bytes(target, &r) {
+                        if let Ok(s) = std::str::from_utf8(&bytes) {
+                            if check_clean(s).is_ok() {
+                                digests.insert(r.clone(), sha256_hex(&bytes));
+                                resolved.insert(r);
                             }
                         }
                     }
@@ -1772,9 +1779,7 @@ fn validate_live(target: &Path, proposal: &Map<String, Value>) -> Result<(), Pro
             let Some(expected_sha) = expected_val.as_str() else {
                 continue;
             };
-            check_relative(ev_path).map_err(|e| e.with_exit(1))?;
-            let raw =
-                read_bounded(target, ev_path, MAX_CARD_BYTES, true).map_err(|e| e.with_exit(1))?;
+            let raw = read_evidence_ref_bytes(target, ev_path).map_err(|e| e.with_exit(1))?;
             let live_sha = match raw {
                 Some(bytes) => sha256_hex(&bytes),
                 None => "absent".to_string(),
