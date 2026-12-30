@@ -51,12 +51,7 @@ impl ReflectCommandResult {
         }
     }
 
-    fn from_payload(
-        payload: &Value,
-        command: &str,
-        dry_run: bool,
-        json_output: bool,
-    ) -> Self {
+    fn from_payload(payload: &Value, command: &str, dry_run: bool, json_output: bool) -> Self {
         let exit_code = match payload.get("status").and_then(Value::as_str) {
             Some("failed") => 1,
             Some("refused") => 2,
@@ -118,7 +113,8 @@ fn format_human(payload: &Value, command: &str, dry_run: bool) -> String {
         out.push_str(&dumps_utf8(payload, Style::Indent2));
         out.push('\n');
     }
-    let cands: Vec<&Value> = if let Some(arr) = payload.get("candidates").and_then(Value::as_array) {
+    let cands: Vec<&Value> = if let Some(arr) = payload.get("candidates").and_then(Value::as_array)
+    {
         arr.iter().collect()
     } else if payload.get("candidate_id").is_some() {
         vec![payload]
@@ -126,7 +122,10 @@ fn format_human(payload: &Value, command: &str, dry_run: bool) -> String {
         Vec::new()
     };
     for cand in cands {
-        let cid = cand.get("candidate_id").and_then(Value::as_str).unwrap_or("");
+        let cid = cand
+            .get("candidate_id")
+            .and_then(Value::as_str)
+            .unwrap_or("");
         let kind = cand.get("kind").and_then(Value::as_str).unwrap_or("");
         let summary = cand.get("summary").and_then(Value::as_str).unwrap_or("");
         out.push_str(&terminal_text(&format!("{cid} {kind}: {summary}\n")));
@@ -248,12 +247,16 @@ fn read_run_candidates(
                 "invalid retained reflect candidate".into(),
             ));
         };
-        if obj.get("schema").and_then(Value::as_str) != Some("brigade.memory-reflect-candidate.v1") {
+        if obj.get("schema").and_then(Value::as_str) != Some("brigade.memory-reflect-candidate.v1")
+        {
             return Err(ReflectIoError::Invalid(
                 "invalid retained reflect candidate".into(),
             ));
         }
-        let stored_id = obj.get("candidate_id").and_then(Value::as_str).unwrap_or("");
+        let stored_id = obj
+            .get("candidate_id")
+            .and_then(Value::as_str)
+            .unwrap_or("");
         let mut content = obj.clone();
         content.remove("candidate_id");
         let expected_id = format!(
@@ -339,7 +342,12 @@ pub fn run_command(opts: &RunOptions) -> ReflectCommandResult {
         Ok(t) => t,
         Err(e) => {
             let payload = json!({"status": "refused", "error": e});
-            return ReflectCommandResult::from_payload(&payload, "run", opts.dry_run, opts.json_output);
+            return ReflectCommandResult::from_payload(
+                &payload,
+                "run",
+                opts.dry_run,
+                opts.json_output,
+            );
         }
     };
 
@@ -481,7 +489,12 @@ pub fn run_command(opts: &RunOptions) -> ReflectCommandResult {
         );
     }
 
-    ReflectCommandResult::from_payload(&Value::Object(payload), "run", opts.dry_run, opts.json_output)
+    ReflectCommandResult::from_payload(
+        &Value::Object(payload),
+        "run",
+        opts.dry_run,
+        opts.json_output,
+    )
 }
 
 pub fn status_command(target: &Path, json_output: bool) -> ReflectCommandResult {
@@ -596,7 +609,8 @@ pub fn auto_apply_command(target: &Path, mode: &str, json_output: bool) -> Refle
         "on" => true,
         "off" => false,
         _ => {
-            let payload = json!({"status": "refused", "error": format!("invalid auto-apply mode: {mode}")});
+            let payload =
+                json!({"status": "refused", "error": format!("invalid auto-apply mode: {mode}")});
             return ReflectCommandResult::from_payload(&payload, "auto-apply", false, json_output);
         }
     };
@@ -637,7 +651,9 @@ pub fn propose_command(
         }
     };
     match propose::propose_candidate(&target, &cand, Some(reason)) {
-        Ok(proposal) => ReflectCommandResult::from_payload(&proposal, "propose", false, json_output),
+        Ok(proposal) => {
+            ReflectCommandResult::from_payload(&proposal, "propose", false, json_output)
+        }
         Err(e) => {
             let payload = json!({"status": "refused", "error": e});
             ReflectCommandResult::from_payload(&payload, "propose", false, json_output)

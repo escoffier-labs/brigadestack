@@ -9,11 +9,7 @@ use super::preflight::preflight_payload;
 
 pub const PATH: &str = ".brigade/memory/reflect/policy.json";
 pub const SCHEMA: &str = "brigade.memory-reflect-policy.v1";
-pub const CLASSES: &[&str] = &[
-    "append_evidence",
-    "merge_exact_duplicates",
-    "anchor_blocks",
-];
+pub const CLASSES: &[&str] = &["append_evidence", "merge_exact_duplicates", "anchor_blocks"];
 
 pub fn default_policy() -> Value {
     json!({

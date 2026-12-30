@@ -27,9 +27,6 @@ use brigade_fleet_client::transport::{
     HubRequest, Transport as FleetTransport, require_encrypted_or_loopback,
 };
 use brigade_memory::Error as MemoryError;
-use brigade_memory::reflect::{
-    self, DEFAULT_LIMIT as REFLECT_DEFAULT_LIMIT, RunOptions as ReflectRunOptions,
-};
 use brigade_memory::card_reads;
 use brigade_memory::care::{
     anchor as care_anchor, archive as care_archive, backfill as care_backfill,
@@ -50,6 +47,9 @@ use brigade_memory::operations::{
 };
 use brigade_memory::proposals as memory_proposals;
 use brigade_memory::recall::recall;
+use brigade_memory::reflect::{
+    self, DEFAULT_LIMIT as REFLECT_DEFAULT_LIMIT, RunOptions as ReflectRunOptions,
+};
 use brigade_memory::review::{format_review_text, review_payload};
 use brigade_memory::search::{DEFAULT_LIMIT, search_with_options};
 use brigade_memory::search_log;

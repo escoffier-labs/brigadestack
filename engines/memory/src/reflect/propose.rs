@@ -26,12 +26,11 @@ pub fn translate_candidate(
     candidate: &Value,
     card_text: &str,
 ) -> Result<CandidateTranslation, String> {
-    let kind = candidate
-        .get("kind")
-        .and_then(Value::as_str)
-        .unwrap_or("");
+    let kind = candidate.get("kind").and_then(Value::as_str).unwrap_or("");
     if !matches!(kind, "reinforce" | "stale-newer-evidence" | "duplicate") {
-        return Err(format!("no valid deterministic ops for candidate kind: {kind}"));
+        return Err(format!(
+            "no valid deterministic ops for candidate kind: {kind}"
+        ));
     }
     let contrary_empty = candidate
         .get("contrary_ids")

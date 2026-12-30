@@ -19,9 +19,7 @@ use super::evidence::{
     EvidenceLog, EvidenceRow, fm_first_str, fm_str, negative_outcome_binding,
     outcome_ref_requires_support, validate_outcome_support, verify_outcome_ref,
 };
-use super::io::{
-    self, MAX_CARD_BYTES, MAX_CORPUS_BYTES, MAX_FILES, MAX_LIST, ReflectIoError,
-};
+use super::io::{self, MAX_CARD_BYTES, MAX_CORPUS_BYTES, MAX_FILES, MAX_LIST, ReflectIoError};
 
 static PUNCT_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[^\w\s]+").expect("punct regex"));
 static WS_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\s+").expect("ws regex"));
@@ -306,7 +304,9 @@ pub fn evidence_roots(target: &Path) -> Result<Vec<String>, ReflectIoError> {
             .and_then(Value::as_array)
             .ok_or_else(|| ReflectIoError::Invalid("invalid handoff sources list".into()))?;
         if sources.len() > MAX_LIST {
-            return Err(ReflectIoError::Invalid("invalid handoff sources list".into()));
+            return Err(ReflectIoError::Invalid(
+                "invalid handoff sources list".into(),
+            ));
         }
         let default_inboxes = [
             ".codex/memory-handoffs",
@@ -360,7 +360,8 @@ pub fn evidence_roots(target: &Path) -> Result<Vec<String>, ReflectIoError> {
                     continue;
                 }
                 let expanded = crate::fsio::expand_user(Path::new(root));
-                let joined = crate::care::normalize_lexical(&target.join(expanded).join(&normalized));
+                let joined =
+                    crate::care::normalize_lexical(&target.join(expanded).join(&normalized));
                 if let Ok(rel) = joined.strip_prefix(target) {
                     let rel_str = rel
                         .components()
@@ -423,7 +424,12 @@ pub fn evidence_bundle_path(r: &str) -> (bool, Option<PathBuf>) {
         .unwrap_or_else(|| home.join(".cache"));
     (
         true,
-        Some(cache.join("brigade").join("evidence-bundles").join(format!("{bundle}.json"))),
+        Some(
+            cache
+                .join("brigade")
+                .join("evidence-bundles")
+                .join(format!("{bundle}.json")),
+        ),
     )
 }
 
@@ -466,7 +472,11 @@ pub fn resolved(
     Ok(out)
 }
 
-pub fn invalid_outcome_ids(target: &Path, card: &Card, refs: &BTreeSet<String>) -> BTreeSet<String> {
+pub fn invalid_outcome_ids(
+    target: &Path,
+    card: &Card,
+    refs: &BTreeSet<String>,
+) -> BTreeSet<String> {
     let mut stamps: HashMap<String, BTreeSet<String>> = HashMap::new();
     let mut negative: BTreeSet<String> = BTreeSet::new();
     for row in &card.rows {
@@ -490,7 +500,13 @@ pub fn invalid_outcome_ids(target: &Path, card: &Card, refs: &BTreeSet<String>) 
         if values.is_none() && !outcome_ref_requires_support(target, r) {
             continue;
         }
-        let single_ts = values.and_then(|s| if s.len() == 1 { s.iter().next().map(String::as_str) } else { None });
+        let single_ts = values.and_then(|s| {
+            if s.len() == 1 {
+                s.iter().next().map(String::as_str)
+            } else {
+                None
+            }
+        });
         let multi = values.is_some_and(|s| s.len() != 1);
         if multi || !validate_outcome_support(target, &card.path, &card.text, r, single_ts) {
             invalid.insert(r.clone());
@@ -580,7 +596,13 @@ fn structured_preview(card: &Card) -> bool {
         if line.starts_with(|c: char| c.is_whitespace()) || line.starts_with("- ") {
             if matches!(
                 active,
-                "evidence" | "sources" | "source" | "refs" | "links" | "proof_count" | "last_consolidated"
+                "evidence"
+                    | "sources"
+                    | "source"
+                    | "refs"
+                    | "links"
+                    | "proof_count"
+                    | "last_consolidated"
             ) {
                 return true;
             }
@@ -605,9 +627,12 @@ fn upsert_frontmatter_fields(header: &str, fields: &BTreeMap<String, Value>) -> 
     if lines.len() < 2 {
         return header.to_string();
     }
-    let Some(closing) = lines.iter().enumerate().skip(1).find_map(|(i, l)| {
-        if l.trim() == "---" { Some(i) } else { None }
-    }) else {
+    let Some(closing) = lines
+        .iter()
+        .enumerate()
+        .skip(1)
+        .find_map(|(i, l)| if l.trim() == "---" { Some(i) } else { None })
+    else {
         return header.to_string();
     };
     let mut remaining = fields.clone();
@@ -828,7 +853,10 @@ fn build_candidate(
     }
 
     let mut payload = Map::new();
-    payload.insert("schema".into(), json!("brigade.memory-reflect-candidate.v1"));
+    payload.insert(
+        "schema".into(),
+        json!("brigade.memory-reflect-candidate.v1"),
+    );
     payload.insert("kind".into(), json!(kind));
     payload.insert("card_ids".into(), Value::Array(card_ids));
     payload.insert("card_paths".into(), Value::Object(card_paths_map));
@@ -968,12 +996,14 @@ pub fn live_evidence(
     card: &Card,
     refs: &[String],
     selected: &[String],
-) -> (Card, Vec<String>, BTreeSet<String>, Vec<String>, Vec<String>) {
-    let all_check: BTreeSet<String> = selected
-        .iter()
-        .chain(refs.iter())
-        .cloned()
-        .collect();
+) -> (
+    Card,
+    Vec<String>,
+    BTreeSet<String>,
+    Vec<String>,
+    Vec<String>,
+) {
+    let all_check: BTreeSet<String> = selected.iter().chain(refs.iter()).cloned().collect();
     let mut invalid = invalid_outcome_ids(target, card, &all_check);
     for row in &card.rows {
         if row.kind == "negative-outcome" {
@@ -998,7 +1028,9 @@ pub fn live_evidence(
     let pending = pending_rows(&filtered);
     let contrary: Vec<String> = pending
         .iter()
-        .filter(|r| r.kind == "opposite-polarity" && !valid_ref_set.contains(r.evidence_id.as_str()))
+        .filter(|r| {
+            r.kind == "opposite-polarity" && !valid_ref_set.contains(r.evidence_id.as_str())
+        })
         .map(|r| r.evidence_id.clone())
         .collect::<BTreeSet<_>>()
         .into_iter()
@@ -1073,10 +1105,8 @@ pub fn negative_outcome_bindings(
         }
     }
     let mut bindings = BTreeMap::new();
-    let mut unresolved: BTreeSet<String> = pending_ids
-        .difference(&selected_owned)
-        .cloned()
-        .collect();
+    let mut unresolved: BTreeSet<String> =
+        pending_ids.difference(&selected_owned).cloned().collect();
     for (r, stamps) in negative_stamps {
         if !pending_ids.contains(&r) {
             continue;
@@ -1167,7 +1197,8 @@ pub fn generate(
             .into_iter()
             .collect();
 
-        let unconsolidated = ledger.unconsolidated_refs(&finding_config, &card.identity, &card.meta);
+        let unconsolidated =
+            ledger.unconsolidated_refs(&finding_config, &card.identity, &card.meta);
         let stale_ids: Vec<String> = unconsolidated
             .into_iter()
             .map(|r| evidence_id(&r))

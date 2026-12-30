@@ -12,7 +12,9 @@ use crate::frontmatter::{Frontmatter, Lit, Value as FmValue};
 use crate::identity::{CardIdentity, valid_card_id};
 use crate::pytime::{parse_iso_date, parse_timestamp_micros};
 
-use super::io::{self, MAX_CARD_BYTES, MAX_CORPUS_BYTES, MAX_FILES, MAX_INPUT_BYTES, ReflectIoError};
+use super::io::{
+    self, MAX_CARD_BYTES, MAX_CORPUS_BYTES, MAX_FILES, MAX_INPUT_BYTES, ReflectIoError,
+};
 
 pub const LOG_PATH: &str = ".brigade/memory/reflect/evidence-log.jsonl";
 pub const MAX_LINE_BYTES: usize = 4096;
@@ -245,8 +247,8 @@ impl EvidenceLog {
         let after = file
             .metadata()
             .map_err(|e| ReflectIoError::Io(e.to_string()))?;
-        let live = fs::symlink_metadata(&log_path)
-            .map_err(|e| ReflectIoError::Io(e.to_string()))?;
+        let live =
+            fs::symlink_metadata(&log_path).map_err(|e| ReflectIoError::Io(e.to_string()))?;
         let sig_before = stat_signature(&before);
         if sig_before != stat_signature(&after) || sig_before != stat_signature(&live) {
             return Err(ReflectIoError::Invalid(
@@ -329,11 +331,10 @@ impl EvidenceLog {
             return Vec::new();
         }
         let mut reference_str = fm_str(meta, "last_consolidated");
-        let mut consolidated = reference_str
-            .and_then(parse_timestamp_micros)
-            .is_some();
+        let mut consolidated = reference_str.and_then(parse_timestamp_micros).is_some();
         if !consolidated {
-            reference_str = fm_first_str(meta, &["last_reviewed", "last_reviewed_at", "reviewed_at"]);
+            reference_str =
+                fm_first_str(meta, &["last_reviewed", "last_reviewed_at", "reviewed_at"]);
             consolidated = false;
         }
         let Some(ref_str) = reference_str else {
@@ -357,14 +358,12 @@ impl EvidenceLog {
                 }
             }
         }
-        let local_offset = if date_only
-            && !consolidated
-            && matching.iter().any(|(r, _)| r.kind == "reinforced")
-        {
-            local_utc_offset_micros()
-        } else {
-            0
-        };
+        let local_offset =
+            if date_only && !consolidated && matching.iter().any(|(r, _)| r.kind == "reinforced") {
+                local_utc_offset_micros()
+            } else {
+                0
+            };
         let machine_review = !consolidated
             && matching.iter().any(|(row, ts)| {
                 if row.kind != "reinforced" {
@@ -683,7 +682,10 @@ fn snapshot_fingerprint(
 ) -> Option<String> {
     safe_card_id_component(artifact_id)?;
     let rel = io::relative(card_path).ok()?;
-    let path = target.join("memory").join("cards").join(format!("{artifact_id}.md"));
+    let path = target
+        .join("memory")
+        .join("cards")
+        .join(format!("{artifact_id}.md"));
     if path != target.join(&rel) {
         return None;
     }
@@ -734,7 +736,9 @@ fn effectiveness_outcome(receipt: &Map<String, Value>) -> Option<i32> {
         let any_failed = commands.iter().any(|c| {
             c.as_object().is_some_and(|o| {
                 o.get("status").and_then(Value::as_str) == Some("failed")
-                    || o.get("exit_code").and_then(Value::as_i64).is_some_and(|ec| ec != 0)
+                    || o.get("exit_code")
+                        .and_then(Value::as_i64)
+                        .is_some_and(|ec| ec != 0)
             })
         });
         if any_failed { Some(-1) } else { None }

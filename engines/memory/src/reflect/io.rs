@@ -64,7 +64,10 @@ pub fn relative(value: &str) -> Result<String, ReflectIoError> {
         ));
     }
     let parts: Vec<&str> = value.split('/').collect();
-    if parts.iter().any(|p| p.is_empty() || *p == "." || *p == "..") {
+    if parts
+        .iter()
+        .any(|p| p.is_empty() || *p == "." || *p == "..")
+    {
         return Err(ReflectIoError::Invalid(
             "path must be canonical and relative without traversal".into(),
         ));

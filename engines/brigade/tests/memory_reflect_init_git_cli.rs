@@ -190,14 +190,23 @@ fn reflect_end_to_end_local_workflow() {
     let run_json: Value = serde_json::from_slice(&run.stdout).expect("run json");
     assert_eq!(run_json["status"], "completed");
     let run_id = run_json["run_id"].as_str().expect("run_id");
-    assert!(dir.path().join(format!(".brigade/memory/reflect/runs/{run_id}/receipt.json")).is_file());
-    assert!(dir.path().join(format!(".brigade/memory/reflect/runs/{run_id}/candidates.jsonl")).is_file());
+    assert!(
+        dir.path()
+            .join(format!(
+                ".brigade/memory/reflect/runs/{run_id}/receipt.json"
+            ))
+            .is_file()
+    );
+    assert!(
+        dir.path()
+            .join(format!(
+                ".brigade/memory/reflect/runs/{run_id}/candidates.jsonl"
+            ))
+            .is_file()
+    );
 
     let cands = run_json["candidates"].as_array().expect("candidates array");
-    let kinds: Vec<&str> = cands
-        .iter()
-        .filter_map(|c| c["kind"].as_str())
-        .collect();
+    let kinds: Vec<&str> = cands.iter().filter_map(|c| c["kind"].as_str()).collect();
     assert!(kinds.contains(&"reinforce"), "kinds: {kinds:?}");
     assert!(kinds.contains(&"stale-newer-evidence"), "kinds: {kinds:?}");
     assert!(kinds.contains(&"opposite-polarity"), "kinds: {kinds:?}");
@@ -221,10 +230,7 @@ fn reflect_end_to_end_local_workflow() {
     );
 
     // Pick a Tier 0 reinforce candidate and a Tier 2 opposite-polarity candidate.
-    let reinforce_id = cands
-        .iter()
-        .find(|c| c["kind"] == "reinforce")
-        .unwrap()["candidate_id"]
+    let reinforce_id = cands.iter().find(|c| c["kind"] == "reinforce").unwrap()["candidate_id"]
         .as_str()
         .unwrap();
     let contra_id = cands
@@ -357,18 +363,18 @@ fn reflect_end_to_end_local_workflow() {
 
     // 9. run --apply in local mode records automatic.json with local_authority_unbound.
     let run_apply = run_brigade(&[
-        "memory",
-        "reflect",
-        "run",
-        "--apply",
-        "--target",
-        t,
-        "--json",
+        "memory", "reflect", "run", "--apply", "--target", t, "--json",
     ]);
     assert_eq!(run_apply.status.code(), Some(0));
     let apply_json: Value = serde_json::from_slice(&run_apply.stdout).expect("apply run json");
     let apply_run_id = apply_json["run_id"].as_str().unwrap();
-    assert!(dir.path().join(format!(".brigade/memory/reflect/runs/{apply_run_id}/automatic.json")).is_file());
+    assert!(
+        dir.path()
+            .join(format!(
+                ".brigade/memory/reflect/runs/{apply_run_id}/automatic.json"
+            ))
+            .is_file()
+    );
     let auto_arr = apply_json["automatic"].as_array().expect("automatic array");
     assert!(
         auto_arr
@@ -379,14 +385,7 @@ fn reflect_end_to_end_local_workflow() {
 
     // 10. Invalid limit refuses with exit 2.
     let bad_limit = run_brigade(&[
-        "memory",
-        "reflect",
-        "run",
-        "--limit",
-        "0",
-        "--target",
-        t,
-        "--json",
+        "memory", "reflect", "run", "--limit", "0", "--target", t, "--json",
     ]);
     assert_eq!(bad_limit.status.code(), Some(2));
 

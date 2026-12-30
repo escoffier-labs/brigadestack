@@ -46,10 +46,7 @@ fn valid_pins(val: &Value) -> bool {
             let Some(p) = pin.as_array() else {
                 return false;
             };
-            p.len() == 3
-                && p[0].is_string()
-                && p[1].is_string()
-                && p[2].as_u64().is_some()
+            p.len() == 3 && p[0].is_string() && p[1].is_string() && p[2].as_u64().is_some()
         })
 }
 
