@@ -351,6 +351,9 @@ fn repository_root(workspace: &Path) -> PathBuf {
         if dir.join(".git").exists() {
             return dir.to_path_buf();
         }
+        if dir.join(".brigade").is_dir() {
+            return dir.to_path_buf();
+        }
         cur = dir.parent();
     }
     workspace.to_path_buf()
