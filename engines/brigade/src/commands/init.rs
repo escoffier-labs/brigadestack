@@ -400,6 +400,50 @@ fn care_not_run(reason: &str) -> Value {
     })
 }
 
+pub(crate) fn extract_care_install_error(out: &CommandOutcome, fallback: &str) -> String {
+    if let Some(line) = out
+        .stderr
+        .as_deref()
+        .and_then(|s| s.lines().find(|l| !l.trim().is_empty()))
+        .map(str::trim)
+    {
+        return line.to_string();
+    }
+    if let Some(stdout) = out.stdout.as_deref() {
+        if let Ok(val) = serde_json::from_str::<Value>(stdout) {
+            if let Some(errors) = val.get("systemctl_errors").and_then(Value::as_array) {
+                let msgs: Vec<&str> = errors
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                if !msgs.is_empty() {
+                    return msgs.join("; ");
+                }
+            }
+            for key in ["error", "reason", "detail"] {
+                if let Some(msg) = val
+                    .get(key)
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    return msg.to_string();
+                }
+            }
+        }
+        if let Some(line) = stdout
+            .lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty() && !matches!(*l, "{" | "}" | "[" | "]"))
+        {
+            return line.to_string();
+        }
+    }
+    fallback.to_string()
+}
+
 fn care_run(target: &Path) -> Value {
     use crate::commands::care::{CareArgs, CareBackend, CareCommand, CareInstallArgs};
     let out = crate::commands::care::dispatch(&CareArgs {
@@ -424,14 +468,7 @@ fn care_run(target: &Path) -> Value {
             }
         });
     }
-    let reason = out
-        .stderr
-        .as_deref()
-        .or(out.stdout.as_deref())
-        .and_then(|s| s.lines().find(|l| !l.trim().is_empty()))
-        .unwrap_or("care schedule install failed")
-        .trim()
-        .to_string();
+    let reason = extract_care_install_error(&out, "care schedule install failed");
     json!({
         "care": {
             "status": "failed",
@@ -2069,5 +2106,20 @@ mod tests {
         .unwrap();
         let err = seed_new_workspace_reflect_policy(dir.path()).unwrap_err();
         assert!(err.contains("symlink"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn extract_care_install_error_parses_json_systemctl_errors() {
+        let out = CommandOutcome {
+            exit_code: 1,
+            stdout: Some(
+                "{\n  \"status\": \"installed\",\n  \"systemctl_errors\": [\n    \"systemctl --user daemon-reload failed\"\n  ]\n}"
+                    .to_string(),
+            ),
+            stderr: Some(String::new()),
+        };
+        let reason = extract_care_install_error(&out, "fallback");
+        assert_eq!(reason, "systemctl --user daemon-reload failed");
+        assert_ne!(reason, "{");
     }
 }

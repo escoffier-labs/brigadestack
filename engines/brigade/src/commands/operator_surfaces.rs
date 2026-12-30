@@ -3075,7 +3075,10 @@ pub(crate) fn run_migration_consolidate(
             Err(err) => return CommandOutcome::err(1, format!("error: {err}")),
         }
     };
-    let mut imports = read_work_inbox_imports(&target);
+    let mut imports = match read_work_inbox_imports_strict(&target) {
+        Ok(items) => items,
+        Err(err) => return CommandOutcome::err(1, format!("error: {err}")),
+    };
     let rollup_ids: Vec<String> = imports
         .iter()
         .filter(|item| {

@@ -1158,6 +1158,66 @@ fn render_plan_md(receipt: &Map) -> String {
     lines.join("\n")
 }
 
+fn verify_plans_path_confined(
+    workspace_root: &Path,
+    json_path: &Path,
+    md_path: &Path,
+    create_dirs: bool,
+) -> Result<(), String> {
+    let canonical_root = fs::canonicalize(workspace_root)
+        .map_err(|err| format!("error: could not canonicalize workspace: {err}"))?;
+    let mut cur = workspace_root.to_path_buf();
+    for dir in [".brigade", "work", "plans"] {
+        cur.push(dir);
+        if let Ok(meta) = fs::symlink_metadata(&cur) {
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "error: refusing to follow symlink in plans path: {}",
+                    cur.display()
+                ));
+            }
+            if !meta.is_dir() {
+                return Err(format!(
+                    "error: expected directory in plans path: {}",
+                    cur.display()
+                ));
+            }
+            let c = fs::canonicalize(&cur)
+                .map_err(|err| format!("error: could not canonicalize plans dir: {err}"))?;
+            if !c.starts_with(&canonical_root) {
+                return Err(format!(
+                    "error: plans path escapes workspace boundary: {}",
+                    cur.display()
+                ));
+            }
+        } else if create_dirs {
+            fs::create_dir(&cur)
+                .map_err(|err| format!("error: could not create plans dir: {err}"))?;
+            let c = fs::canonicalize(&cur)
+                .map_err(|err| format!("error: could not canonicalize plans dir: {err}"))?;
+            if !c.starts_with(&canonical_root) {
+                return Err(format!(
+                    "error: plans path escapes workspace boundary: {}",
+                    cur.display()
+                ));
+            }
+        } else {
+            return Ok(());
+        }
+    }
+    for dest in [json_path, md_path] {
+        if let Ok(meta) = fs::symlink_metadata(dest) {
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "error: refusing to follow symlinked plan file: {}",
+                    dest.display()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn run_plan_write(args: &WorkTaskPlanArgs) -> CommandOutcome {
     if args.from_research.is_some() {
         return CommandOutcome::not_ported("work task plan --write --from-research");
@@ -1172,26 +1232,37 @@ fn run_plan_write(args: &WorkTaskPlanArgs) -> CommandOutcome {
         Err(err) => return emit_edge_or_ledger_error(&err, args.json),
     };
 
-    let matching_indices: Vec<usize> = session
+    let exact_idx = session
         .ledger
         .tasks()
         .iter()
-        .enumerate()
-        .filter_map(|(idx, t)| {
-            t.get("id")
-                .and_then(Value::as_str)
-                .filter(|id| *id == args.task_id || id.starts_with(&args.task_id))
-                .map(|_| idx)
-        })
-        .collect();
-    let task_idx = match matching_indices.as_slice() {
-        [single] => *single,
-        [] => return CommandOutcome::err(1, format!("error: task not found: {}", args.task_id)),
-        _ => {
-            return CommandOutcome::err(
-                1,
-                format!("error: ambiguous task id prefix: {}", args.task_id),
-            );
+        .position(|t| t.get("id").and_then(Value::as_str) == Some(args.task_id.as_str()));
+    let task_idx = if let Some(idx) = exact_idx {
+        idx
+    } else {
+        let matching_indices: Vec<usize> = session
+            .ledger
+            .tasks()
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, t)| {
+                t.get("id")
+                    .and_then(Value::as_str)
+                    .filter(|id| id.starts_with(&args.task_id))
+                    .map(|_| idx)
+            })
+            .collect();
+        match matching_indices.as_slice() {
+            [single] => *single,
+            [] => {
+                return CommandOutcome::err(1, format!("error: task not found: {}", args.task_id));
+            }
+            _ => {
+                return CommandOutcome::err(
+                    1,
+                    format!("error: ambiguous task id prefix: {}", args.task_id),
+                );
+            }
         }
     };
     let task = session.ledger.tasks()[task_idx].clone();
@@ -1214,8 +1285,12 @@ fn run_plan_write(args: &WorkTaskPlanArgs) -> CommandOutcome {
             format!("{resolved_id}.plan.md"),
         )
     };
-    let json_path = plans_dir.join(json_name);
-    let md_path = plans_dir.join(md_name);
+    let json_path = plans_dir.join(&json_name);
+    let md_path = plans_dir.join(&md_name);
+
+    if let Err(msg) = verify_plans_path_confined(workspace.root(), &json_path, &md_path, false) {
+        return CommandOutcome::err(1, msg);
+    }
 
     let existing: Option<Map> = if json_path.is_file() {
         let raw = match fs::read_to_string(&json_path) {
@@ -1492,6 +1567,7 @@ fn run_plan_write(args: &WorkTaskPlanArgs) -> CommandOutcome {
         .unwrap_or_default();
 
     let mut generation: i64 = 1;
+    let mut generation_from_binding = false;
     if let Some(binding_raw) = task.get("plan_receipt") {
         let Some(binding) = binding_raw.as_object() else {
             return CommandOutcome::err(2, "error: task plan_receipt binding is malformed");
@@ -1517,12 +1593,16 @@ fn run_plan_write(args: &WorkTaskPlanArgs) -> CommandOutcome {
                 );
             };
             generation = g + 1;
+            generation_from_binding = true;
         }
-    } else if let Some(ref ex) = existing {
-        if let Some(Value::Int(s)) = ex.get("generation") {
-            if let Ok(g) = s.parse::<i64>() {
-                if g >= 1 {
-                    generation = g + 1;
+    }
+    if !generation_from_binding {
+        if let Some(ref ex) = existing {
+            if let Some(Value::Int(s)) = ex.get("generation") {
+                if let Ok(g) = s.parse::<i64>() {
+                    if g >= 1 {
+                        generation = g + 1;
+                    }
                 }
             }
         }
@@ -1574,79 +1654,11 @@ fn run_plan_write(args: &WorkTaskPlanArgs) -> CommandOutcome {
     receipt.insert("generation".into(), Value::int(generation));
     receipt.insert("digest".into(), Value::str(digest.clone()));
 
-    let canonical_root = match fs::canonicalize(workspace.root()) {
-        Ok(r) => r,
-        Err(err) => {
-            return CommandOutcome::err(
-                1,
-                format!("error: could not canonicalize workspace: {err}"),
-            );
-        }
-    };
-    let mut cur = workspace.root().to_path_buf();
-    for dir in [".brigade", "work", "plans"] {
-        cur.push(dir);
-        if let Ok(meta) = fs::symlink_metadata(&cur) {
-            if meta.file_type().is_symlink() {
-                return CommandOutcome::err(
-                    1,
-                    format!(
-                        "error: refusing to follow symlink in plans path: {}",
-                        cur.display()
-                    ),
-                );
-            }
-            if !meta.is_dir() {
-                return CommandOutcome::err(
-                    1,
-                    format!("error: expected directory in plans path: {}", cur.display()),
-                );
-            }
-        } else if let Err(err) = fs::create_dir(&cur) {
-            return CommandOutcome::err(1, format!("error: could not create plans dir: {err}"));
-        }
-        match fs::canonicalize(&cur) {
-            Ok(c) if c.starts_with(&canonical_root) => {}
-            Ok(_) => {
-                return CommandOutcome::err(
-                    1,
-                    format!(
-                        "error: plans path escapes workspace boundary: {}",
-                        cur.display()
-                    ),
-                );
-            }
-            Err(err) => {
-                return CommandOutcome::err(
-                    1,
-                    format!("error: could not canonicalize plans dir: {err}"),
-                );
-            }
-        }
-    }
-    for dest in [&json_path, &md_path] {
-        if let Ok(meta) = fs::symlink_metadata(dest) {
-            if meta.file_type().is_symlink() {
-                return CommandOutcome::err(
-                    1,
-                    format!(
-                        "error: refusing to overwrite symlinked plan file: {}",
-                        dest.display()
-                    ),
-                );
-            }
-        }
-    }
-    let receipt_json = Value::Object(receipt.clone()).to_pretty() + "\n";
-    if let Err(err) = fs::write(&json_path, receipt_json) {
-        return CommandOutcome::err(1, format!("error: could not write plan receipt: {err}"));
-    }
-    let md_body = render_plan_md(&receipt);
-    if let Err(err) = fs::write(&md_path, md_body) {
-        return CommandOutcome::err(1, format!("error: could not write plan markdown: {err}"));
+    if let Err(msg) = verify_plans_path_confined(workspace.root(), &json_path, &md_path, true) {
+        return CommandOutcome::err(1, msg);
     }
 
-    if kind == "plan" {
+    let updated_ledger = if kind == "plan" {
         let mut root_val = session.ledger.to_value();
         if let Some(Value::Array(tasks_arr)) =
             root_val.as_object_mut().and_then(|o| o.get_mut("tasks"))
@@ -1665,15 +1677,44 @@ fn run_plan_write(args: &WorkTaskPlanArgs) -> CommandOutcome {
                 task_obj.insert("updated_at".into(), Value::str(now));
             }
         }
-        let updated_ledger =
-            match Ledger::from_value(root_val, &workspace.tasks_path().display().to_string()) {
-                Ok(l) => l,
-                Err(err) => return emit_edge_or_ledger_error(&err, args.json),
-            };
-        session.ledger = updated_ledger;
+        match Ledger::from_value(root_val, &workspace.tasks_path().display().to_string()) {
+            Ok(l) => Some(l),
+            Err(err) => return emit_edge_or_ledger_error(&err, args.json),
+        }
+    } else {
+        None
+    };
+
+    let pid = std::process::id();
+    let json_tmp = plans_dir.join(format!(".{json_name}.tmp.{pid}"));
+    let md_tmp = plans_dir.join(format!(".{md_name}.tmp.{pid}"));
+    let receipt_json = Value::Object(receipt.clone()).to_pretty() + "\n";
+    let md_body = render_plan_md(&receipt);
+    if let Err(err) = fs::write(&json_tmp, &receipt_json) {
+        let _ = fs::remove_file(&json_tmp);
+        return CommandOutcome::err(1, format!("error: could not stage plan receipt: {err}"));
+    }
+    if let Err(err) = fs::write(&md_tmp, &md_body) {
+        let _ = fs::remove_file(&json_tmp);
+        let _ = fs::remove_file(&md_tmp);
+        return CommandOutcome::err(1, format!("error: could not stage plan markdown: {err}"));
+    }
+    if let Some(ledger) = updated_ledger {
+        session.ledger = ledger;
         if let Err(err) = session.commit() {
+            let _ = fs::remove_file(&json_tmp);
+            let _ = fs::remove_file(&md_tmp);
             return emit_edge_or_ledger_error(&err, args.json);
         }
+    }
+    if let Err(err) = fs::rename(&json_tmp, &json_path) {
+        let _ = fs::remove_file(&json_tmp);
+        let _ = fs::remove_file(&md_tmp);
+        return CommandOutcome::err(1, format!("error: could not commit plan receipt: {err}"));
+    }
+    if let Err(err) = fs::rename(&md_tmp, &md_path) {
+        let _ = fs::remove_file(&md_tmp);
+        return CommandOutcome::err(1, format!("error: could not commit plan markdown: {err}"));
     }
 
     if args.json {

@@ -9,6 +9,8 @@ mod memory;
 mod report;
 pub(crate) mod stations;
 mod work_loop;
+
+pub(crate) use work_loop::receipt_is_scorecard_eligible;
 mod workspace;
 
 use std::path::{Path, PathBuf};

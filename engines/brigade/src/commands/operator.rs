@@ -1836,8 +1836,20 @@ fn run_single_checkup_surface(target: &Path, profile: OperatorProfile, surface: 
             }
             Err(_) => ("brigade handoff doctor --target .", false, 1, Some(1), None),
         },
-        "tools" => checkup_tools_surface(target),
-        "skills" => checkup_skills_surface(target),
+        "tools" => (
+            "brigade tools doctor --target .",
+            false,
+            crate::EXIT_NOT_PORTED,
+            Some(1),
+            None,
+        ),
+        "skills" => (
+            "brigade skills doctor --target .",
+            false,
+            crate::EXIT_NOT_PORTED,
+            Some(1),
+            None,
+        ),
         "security" => checkup_security_surface(target),
         "work" => checkup_work_surface(target),
         "graph" => checkup_graph_surface(target),
@@ -2204,64 +2216,6 @@ fn hermes_adapter_checks(target: &Path, inbox_rel: &str) -> Vec<Value> {
 
 type CheckupSurfaceResult = (&'static str, bool, u8, Option<usize>, Option<Value>);
 
-fn checkup_tools_surface(target: &Path) -> CheckupSurfaceResult {
-    let config_path = target.join(".brigade").join("tools.toml");
-    if !config_path.exists() {
-        return ("brigade tools doctor --target .", true, 0, Some(0), None);
-    }
-    let mut issues = 0usize;
-    match fs::read_to_string(&config_path) {
-        Ok(raw) => match raw.parse::<toml::Table>() {
-            Ok(table) => {
-                if let Some(tools) = table.get("tools") {
-                    if !tools.is_array() && !tools.is_table() {
-                        issues += 1;
-                    }
-                }
-            }
-            Err(_) => issues += 1,
-        },
-        Err(_) => issues += 1,
-    }
-    let ready = issues == 0;
-    (
-        "brigade tools doctor --target .",
-        ready,
-        if ready { 0 } else { 1 },
-        Some(issues),
-        None,
-    )
-}
-
-fn checkup_skills_surface(target: &Path) -> CheckupSurfaceResult {
-    let registry_root = target.join(".brigade").join("skills").join("registry");
-    if !registry_root.is_dir() {
-        return ("brigade skills doctor --target .", true, 0, Some(0), None);
-    }
-    let mut issues = 0usize;
-    if let Ok(entries) = fs::read_dir(&registry_root) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_dir() {
-                let skill_md = path.join("SKILL.md");
-                if !skill_md.is_file() || fs::read_to_string(&skill_md).is_err() {
-                    issues += 1;
-                }
-            }
-        }
-    } else {
-        issues += 1;
-    }
-    let ready = issues == 0;
-    (
-        "brigade skills doctor --target .",
-        ready,
-        if ready { 0 } else { 1 },
-        Some(issues),
-        None,
-    )
-}
-
 fn checkup_security_surface(target: &Path) -> CheckupSurfaceResult {
     use crate::commands::security::{SecurityArgs, SecurityCommand, SecurityTargetJsonArgs};
     let out = crate::commands::security::dispatch(&SecurityArgs {
@@ -2296,7 +2250,7 @@ fn checkup_security_surface(target: &Path) -> CheckupSurfaceResult {
 }
 
 fn scan_verify_receipts(target: &Path) -> Vec<(String, PathBuf, Map<String, Value>)> {
-    let dir = target.join(".brigade").join("work").join("verify");
+    let dir = target.join(".brigade").join("work").join("verify-runs");
     let mut rows = Vec::new();
     let Ok(entries) = fs::read_dir(&dir) else {
         return rows;
@@ -2318,32 +2272,6 @@ fn scan_verify_receipts(target: &Path) -> Vec<(String, PathBuf, Map<String, Valu
     }
     rows.sort_by(|a, b| b.0.cmp(&a.0));
     rows
-}
-
-fn receipt_is_scorecard_eligible(obj: &Map<String, Value>) -> bool {
-    let has_binding = obj
-        .get("subject_binding")
-        .and_then(Value::as_object)
-        .is_some_and(|b| !b.is_empty());
-    if !has_binding {
-        return false;
-    }
-    let has_command_role = obj
-        .get("commands")
-        .and_then(Value::as_array)
-        .is_some_and(|cmds| {
-            cmds.iter().any(|cmd| {
-                matches!(
-                    cmd.get("check_role").and_then(Value::as_str),
-                    Some("effectiveness") | Some("utility_guardrail")
-                )
-            })
-        });
-    let has_top_role = obj
-        .get("check_role")
-        .and_then(Value::as_str)
-        .is_some_and(|s| !s.trim().is_empty());
-    has_command_role || has_top_role
 }
 
 fn outcome_status_json(target: &Path) -> Value {
@@ -2368,7 +2296,12 @@ fn outcome_status_json(target: &Path) -> Value {
     let receipts = scan_verify_receipts(target);
     let eligible_count = receipts
         .iter()
-        .filter(|(_, _, obj)| receipt_is_scorecard_eligible(obj))
+        .filter(|(_, receipt_file, obj)| {
+            crate::doctor::receipt_is_scorecard_eligible(
+                &Value::Object(obj.clone()),
+                receipt_file.parent(),
+            )
+        })
         .count();
 
     let mut issues: Vec<Value> = Vec::new();
@@ -2422,10 +2355,19 @@ fn checkup_work_surface(target: &Path) -> CheckupSurfaceResult {
         .as_deref()
         .and_then(|s| serde_json::from_str::<Value>(s).ok())
         .unwrap_or_else(|| json!({}));
-    let artifacts = verify_json
+    let artifacts: Vec<Value> = verify_json
         .get("artifacts")
         .and_then(Value::as_array)
-        .cloned()
+        .map(|rows| {
+            rows.iter()
+                .filter(|row| {
+                    row.get("artifact_type")
+                        .and_then(Value::as_str)
+                        .is_some_and(|t| t.starts_with("work-verify-"))
+                })
+                .cloned()
+                .collect()
+        })
         .unwrap_or_default();
     let integrity_failures = artifacts
         .iter()
@@ -2436,10 +2378,6 @@ fn checkup_work_surface(target: &Path) -> CheckupSurfaceResult {
                     crate::commands::receipts::STATUS_MISMATCH
                         | crate::commands::receipts::STATUS_MISSING
                         | crate::commands::receipts::STATUS_SIGNATURE_MISMATCH
-                        | crate::commands::receipts::STATUS_UNVERIFIABLE_SIGNATURE
-                        | "mismatch"
-                        | "missing"
-                        | "signature_mismatch"
                 )
             )
         })
@@ -2963,15 +2901,10 @@ fn run_quickstart_care_step(target: &Path, enabled: bool, dry_run: bool) -> (Val
             Vec::new(),
         )
     } else {
-        let reason = out
-            .stderr
-            .as_deref()
-            .or(out.stdout.as_deref())
-            .unwrap_or("care schedule install unavailable")
-            .lines()
-            .next()
-            .unwrap_or("care schedule install unavailable")
-            .to_string();
+        let reason = crate::commands::init::extract_care_install_error(
+            &out,
+            "care schedule install unavailable",
+        );
         (
             json!({
                 "id": "care-schedule",
@@ -3220,17 +3153,31 @@ fn run_quickstart(args: &OperatorQuickstartArgs) -> CommandOutcome {
             "return_code": 0,
         }));
     } else {
-        let rc = if write_confined_file(
-            &target,
-            &[".brigade", "dogfood.toml"],
-            "# Brigade dogfood configuration (created by operator quickstart)\nversion = 1\n",
-        )
-        .is_ok()
-        {
-            0
-        } else {
-            1
-        };
+        let artifacts_dir = target.join(".brigade").join("runs");
+        let handoff_inbox = target.join(".codex").join("memory-handoffs");
+        let mut dogfood_body = String::new();
+        for (k, v) in [
+            ("target", target.display().to_string()),
+            ("artifacts_dir", artifacts_dir.display().to_string()),
+            ("agent_cli", "codex".to_string()),
+        ] {
+            let escaped = serde_json::to_string(&v).unwrap_or_else(|_| format!("\"{v}\""));
+            dogfood_body.push_str(&format!("{k} = {escaped}\n"));
+        }
+        dogfood_body.push_str("handoff = true\n");
+        let inbox_str = handoff_inbox.display().to_string();
+        let inbox_escaped =
+            serde_json::to_string(&inbox_str).unwrap_or_else(|_| format!("\"{inbox_str}\""));
+        dogfood_body.push_str(&format!("handoff_inbox = {inbox_escaped}\n"));
+        dogfood_body.push_str("inspect = true\n");
+        dogfood_body.push_str("native_read_only_sandbox = false\n");
+        dogfood_body.push_str("timeout_seconds = 600.0\n");
+        let rc =
+            if write_confined_file(&target, &[".brigade", "dogfood.toml"], &dogfood_body).is_ok() {
+                0
+            } else {
+                1
+            };
         steps.push(json!({
             "id": "dogfood-init",
             "status": if rc == 0 { "ok" } else { "error" },

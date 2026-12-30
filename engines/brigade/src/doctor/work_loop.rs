@@ -83,30 +83,178 @@ pub(super) fn mode_checks(target: &Path) -> Vec<DoctorCheck> {
     checks
 }
 
-fn receipt_is_scorecard_eligible(receipt: &serde_json::Value) -> bool {
-    let has_binding = receipt
+fn non_empty_str<'a>(
+    obj: &'a serde_json::Map<String, serde_json::Value>,
+    key: &str,
+) -> Option<&'a str> {
+    obj.get(key)
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| !s.is_empty())
+}
+
+/// Structural scorecard eligibility check aligned with Python `verify_trial.project_trial`.
+pub(crate) fn receipt_is_scorecard_eligible(
+    receipt: &serde_json::Value,
+    run_dir: Option<&Path>,
+) -> bool {
+    let Some(obj) = receipt.as_object() else {
+        return false;
+    };
+    let Some(binding) = obj
         .get("subject_binding")
         .and_then(serde_json::Value::as_object)
-        .is_some_and(|b| !b.is_empty());
-    if !has_binding {
+    else {
+        return false;
+    };
+
+    // Every command must be verifier-authored with an allowed check_role and non-empty check_id.
+    let Some(commands) = obj.get("commands").and_then(serde_json::Value::as_array) else {
+        return false;
+    };
+    if commands.is_empty() {
         return false;
     }
-    let has_command_role = receipt
-        .get("commands")
-        .and_then(serde_json::Value::as_array)
-        .is_some_and(|cmds| {
-            cmds.iter().any(|cmd| {
-                matches!(
-                    cmd.get("check_role").and_then(serde_json::Value::as_str),
-                    Some("effectiveness") | Some("utility_guardrail")
-                )
-            })
-        });
-    let has_top_role = receipt
-        .get("check_role")
+    for cmd in commands {
+        let Some(cmd_obj) = cmd.as_object() else {
+            return false;
+        };
+        let role_ok = matches!(
+            cmd_obj
+                .get("check_role")
+                .and_then(serde_json::Value::as_str),
+            Some("effectiveness") | Some("utility_guardrail")
+        );
+        if !role_ok || non_empty_str(cmd_obj, "check_id").is_none() {
+            return false;
+        }
+    }
+
+    match binding
+        .get("binding_mode")
         .and_then(serde_json::Value::as_str)
-        .is_some_and(|s| !s.trim().is_empty());
-    has_command_role || has_top_role
+    {
+        Some("patch_backed") => {
+            let Some(patch_binding) = binding
+                .get("patch_binding")
+                .and_then(serde_json::Value::as_object)
+            else {
+                return false;
+            };
+            if non_empty_str(patch_binding, "subject_path").is_none()
+                || non_empty_str(patch_binding, "subject_hash").is_none()
+            {
+                return false;
+            }
+            for key in [
+                "baseline_commit",
+                "tree_fingerprint",
+                "changes_patch_sha256",
+            ] {
+                let Some(rv) = non_empty_str(obj, key) else {
+                    return false;
+                };
+                if non_empty_str(patch_binding, key) != Some(rv) {
+                    return false;
+                }
+            }
+            let patch_path = run_dir
+                .map(|d| d.join("changes.patch"))
+                .or_else(|| non_empty_str(obj, "path").map(|p| Path::new(p).join("changes.patch")));
+            let Some(patch_bytes) = patch_path.and_then(|p| std::fs::read(p).ok()) else {
+                return false;
+            };
+            if patch_bytes.iter().all(|b| b.is_ascii_whitespace()) {
+                return false;
+            }
+            let Some(expected_patch_sha) = non_empty_str(obj, "changes_patch_sha256") else {
+                return false;
+            };
+            if brigade_verify_engine::sha256_hex(&patch_bytes) != expected_patch_sha {
+                return false;
+            }
+            let Some(producer) = binding
+                .get("producer_binding")
+                .and_then(serde_json::Value::as_object)
+            else {
+                return false;
+            };
+            if binding
+                .get("patch_source")
+                .and_then(serde_json::Value::as_str)
+                == Some("generated")
+            {
+                let verifier_session = binding
+                    .get("verifier_identity")
+                    .and_then(serde_json::Value::as_object)
+                    .and_then(|v| non_empty_str(v, "session_id"));
+                let producer_session = non_empty_str(producer, "work_session_id");
+                match (verifier_session, producer_session) {
+                    (Some(vs), Some(ps)) if vs != ps => {}
+                    _ => return false,
+                }
+            }
+        }
+        Some("fixture_eval") => {
+            let Some(fixture_binding) = binding
+                .get("fixture_binding")
+                .and_then(serde_json::Value::as_object)
+            else {
+                return false;
+            };
+            for key in ["manifest_id", "case_id", "check_id"] {
+                if non_empty_str(fixture_binding, key).is_none() {
+                    return false;
+                }
+            }
+            if non_empty_str(binding, "content_fingerprint").is_none() {
+                return false;
+            }
+        }
+        _ => return false,
+    }
+
+    // Subject identity fields.
+    for key in ["artifact_kind", "artifact_id", "content_fingerprint"] {
+        if non_empty_str(binding, key).is_none() {
+            return false;
+        }
+    }
+
+    // Manifest binding & verifier identity structure.
+    let Some(manifest_binding) = binding
+        .get("manifest_binding")
+        .and_then(serde_json::Value::as_object)
+    else {
+        return false;
+    };
+    let Some(manifest_id) = non_empty_str(manifest_binding, "manifest_id") else {
+        return false;
+    };
+    if non_empty_str(manifest_binding, "payload_sha256").is_none() {
+        return false;
+    }
+    if let Some(verify_manifest_id) = non_empty_str(obj, "verify_manifest_id") {
+        if verify_manifest_id != manifest_id {
+            return false;
+        }
+    }
+    let Some(verifier_identity) = binding
+        .get("verifier_identity")
+        .and_then(serde_json::Value::as_object)
+    else {
+        return false;
+    };
+    if non_empty_str(verifier_identity, "verifier_id").is_none()
+        || non_empty_str(verifier_identity, "session_id").is_none()
+    {
+        return false;
+    }
+
+    // Receipt digest presence.
+    obj.get("digests")
+        .and_then(serde_json::Value::as_object)
+        .and_then(|d| non_empty_str(d, "receipt_sha256"))
+        .is_some()
 }
 
 /// The dormant, half-fed, and stale findings of `_check_outcome_loop`.
@@ -130,7 +278,7 @@ pub(super) fn outcome_loop_checks(target: &Path) -> Vec<DoctorCheck> {
             let receipt_path = path.join("receipt.json");
             if let Ok(raw) = std::fs::read_to_string(&receipt_path) {
                 if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
-                    if receipt_is_scorecard_eligible(&val) {
+                    if receipt_is_scorecard_eligible(&val, Some(&path)) {
                         eligible_count += 1;
                     }
                 }
