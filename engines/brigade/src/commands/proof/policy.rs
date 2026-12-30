@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value as JsonValue, json};
 
-use super::util::{TempDir, git, os_error, posix, rel_posix};
+use super::util::{TempDir, git, os_error, posix, rel_posix, resolves_inside};
 use super::validate::{self, normalize_glob};
 use crate::commands::work_verify_lifecycle as lifecycle;
 use crate::commands::work_verify_push_gate_hook::py_repr;
@@ -244,7 +244,7 @@ pub(super) fn glob_files(globs: &[String], root: &Path) -> Result<Vec<PathBuf>, 
     let mut matched = repo_files(root)?;
     matched.retain(|path| any_glob(globs, &rel_posix(path, root)));
     for path in &matched {
-        if !brigade_memory::fsio::resolve(path).starts_with(root) {
+        if !resolves_inside(path, root) {
             return Err(format!(
                 "glob matched path resolves outside target root: {}",
                 path.display()

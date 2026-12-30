@@ -5,7 +5,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -21,6 +21,8 @@ use serde_json::Value as JsonValue;
 use crate::CommandOutcome;
 use crate::commands::work_verify_push_gate_hook::py_repr;
 
+/// Linux refuses a path with more links than this.
+const MAX_LINKS: usize = 40;
 const GIT_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Key order of the dicts the Python proof adapters build. A receipt that was
@@ -256,6 +258,47 @@ pub(super) fn write_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
             .map_err(|err| os_error(&err, &parent.display().to_string()))?;
     }
     std::fs::write(path, bytes).map_err(|err| os_error(&err, &path.display().to_string()))
+}
+
+/// Follow every link in an absolute path, including a link whose target does
+/// not exist. `None` for a link loop.
+fn follow_links(path: &Path) -> Option<PathBuf> {
+    let mut out = PathBuf::new();
+    let mut pending: Vec<PathBuf> = vec![path.to_path_buf()];
+    let mut links = 0;
+    while let Some(next) = pending.pop() {
+        let mut parts = next.components();
+        let Some(part) = parts.next() else { continue };
+        pending.push(parts.as_path().to_path_buf());
+        match part {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::Prefix(_) | Component::RootDir => out.push(part),
+            Component::Normal(name) => {
+                let step = out.join(name);
+                match std::fs::read_link(&step) {
+                    Ok(_) if links == MAX_LINKS => return None,
+                    Ok(target) => {
+                        links += 1;
+                        pending.push(target);
+                    }
+                    Err(_) => out = step,
+                }
+            }
+        }
+    }
+    Some(out)
+}
+
+/// Whether `path` resolves inside `root`, which must already be resolved.
+/// `fsio::resolve` keeps the name of a dangling link, so it cannot decide this.
+pub(super) fn resolves_inside(path: &Path, root: &Path) -> bool {
+    if path.exists() {
+        return fsio::resolve(path).starts_with(root);
+    }
+    follow_links(path).is_some_and(|found| found.starts_with(root))
 }
 
 /// A private temp directory, removed on drop unless it is kept.

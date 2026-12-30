@@ -15,7 +15,7 @@ use super::receipt::{self, Envelope, Payload};
 use super::rust_source::{body_candidates, harness_span, strip_comments};
 use super::util::{
     Report, Runner, TempDir, decode_error, find_all, is_match, os_error, py_str, random_hex6,
-    rel_posix, round3, run_stamp, write_file,
+    rel_posix, resolves_inside, round3, run_stamp, write_file,
 };
 use super::validate::{is_harness, is_safe_rel_path, normalize_glob};
 use super::{ProofSanityArgs, kani, require_target_dir};
@@ -125,7 +125,7 @@ fn copy_workspace(root: &Path, dest: &Path) -> Result<(), String> {
                 continue;
             }
             if kind.is_symlink() {
-                if !fsio::resolve(&path).starts_with(root) {
+                if !resolves_inside(&path, root) {
                     return Err(format!("symlink escapes target root: {rel}"));
                 }
                 if !path.is_file() {
@@ -341,7 +341,7 @@ impl Lab<'_> {
             return Ok(self.fail(violation));
         }
         let file = self.repo.join(path);
-        let inside = fsio::resolve(&file).starts_with(self.repo);
+        let inside = resolves_inside(&file, self.repo);
         if !inside || !file.is_file() || file.is_symlink() {
             return Ok(self.fail(format!("body_break_file_missing: {path}")));
         }
