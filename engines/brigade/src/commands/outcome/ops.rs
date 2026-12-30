@@ -655,7 +655,8 @@ pub(super) fn run_rank(args: &OutcomeRankArgs) -> CommandOutcome {
             if rec.signal_value == 0 {
                 continue;
             }
-            if rec.signal_value > 0 && rec.attribution_source == AttributionSource::SessionObserved {
+            if rec.signal_value > 0 && rec.attribution_source == AttributionSource::SessionObserved
+            {
                 continue;
             }
             let age_days = Timestamp::parse_iso(&rec.ts)
