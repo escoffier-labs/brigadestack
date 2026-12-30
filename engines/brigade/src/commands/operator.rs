@@ -2575,7 +2575,8 @@ fn checkup_ledger_surface(target: &Path) -> CheckupSurfaceResult {
         .ok()
         .flatten()
         .and_then(|obj| {
-            obj.get("exported_hashes")
+            obj.get("raw_hashes")
+                .or_else(|| obj.get("exported_hashes"))
                 .and_then(Value::as_array)
                 .cloned()
         })
@@ -2588,10 +2589,28 @@ fn checkup_ledger_surface(target: &Path) -> CheckupSurfaceResult {
 
     let receipts = scan_verify_receipts(target);
     let mut pending_count = 0usize;
-    for (_, path, _) in &receipts {
-        if let Ok(bytes) = fs::read(path) {
-            let hex = brigade_verify_engine::sha256_hex(&bytes);
-            if !cursor_hashes.contains(&hex) {
+    for (_, path, obj) in &receipts {
+        let receipt_hash = obj
+            .get("digests")
+            .and_then(Value::as_object)
+            .and_then(|d| d.get("receipt_sha256"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(|raw| {
+                if raw.starts_with("sha256:") {
+                    raw.to_string()
+                } else {
+                    format!("sha256:{raw}")
+                }
+            })
+            .or_else(|| {
+                fs::read(path)
+                    .ok()
+                    .map(|bytes| format!("sha256:{}", brigade_verify_engine::sha256_hex(&bytes)))
+            });
+        if let Some(prefixed) = receipt_hash {
+            let bare = prefixed.strip_prefix("sha256:").unwrap_or(&prefixed);
+            if !cursor_hashes.contains(&prefixed) && !cursor_hashes.contains(bare) {
                 pending_count += 1;
             }
         }
