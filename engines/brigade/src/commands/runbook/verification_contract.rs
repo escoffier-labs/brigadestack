@@ -454,14 +454,14 @@ pub fn contract_from_payload(
         timeout_seconds: positive_f64(verifier_obj.get("timeout_seconds")),
         cwd: non_empty_str(verifier_obj.get("cwd")),
     };
-    let explicit_rb_argv = non_empty_str_list(rollback_obj.get("argv"));
-    let (rollback_command, rollback_argv) = if explicit_rb_argv.is_some() {
-        (non_empty_str(rollback_obj.get("command")), explicit_rb_argv)
-    } else if let Some(cmd_list) = non_empty_str_list(rollback_obj.get("command")) {
-        (None, Some(cmd_list))
-    } else {
-        (non_empty_str(rollback_obj.get("command")), None)
-    };
+    let (rollback_command, rollback_argv) =
+        if let Some(cmd_list) = non_empty_str_list(rollback_obj.get("command")) {
+            (None, Some(cmd_list))
+        } else if let Some(cmd_str) = non_empty_str(rollback_obj.get("command")) {
+            (Some(cmd_str), None)
+        } else {
+            (None, non_empty_str_list(rollback_obj.get("argv")))
+        };
     let rollback = VerificationRollback {
         policy: non_empty_str(rollback_obj.get("policy")).unwrap(),
         command: rollback_command,
