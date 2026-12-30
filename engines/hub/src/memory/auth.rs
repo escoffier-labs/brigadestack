@@ -21,14 +21,30 @@ pub const RIGHTS: &[&str] = &[
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Credential {
     Admin,
-    Node { id: String, digest: String },
-    Principal { id: String, digest: String },
+    Node {
+        id: String,
+        digest: String,
+    },
+    Principal {
+        id: String,
+        digest: String,
+    },
+    /// A dispatched worker's `brw.*` grant (#2615). It holds no right of its
+    /// own: `worker_grant` serves its two reads and everything else refuses it.
+    Worker {
+        grant_id: String,
+        node_id: String,
+        repo: String,
+        digest: String,
+    },
 }
 impl Credential {
     pub fn principal(&self) -> &str {
         match self {
             Credential::Admin => ADMIN,
             Credential::Node { id, .. } | Credential::Principal { id, .. } => id,
+            // Never a valid principal id, so no grant row can name it.
+            Credential::Worker { .. } => "hub:worker",
         }
     }
     pub fn class(&self) -> &'static str {
@@ -36,6 +52,7 @@ impl Credential {
             Credential::Admin => "admin",
             Credential::Node { .. } => "node",
             Credential::Principal { .. } => "principal",
+            Credential::Worker { .. } => "worker",
         }
     }
 }
@@ -103,6 +120,7 @@ pub fn still_valid<T: ReadTx + ?Sized>(
     let digest = match credential {
         Credential::Admin => return Ok(Ok(())),
         Credential::Node { digest, .. } | Credential::Principal { digest, .. } => digest,
+        Credential::Worker { .. } => return Ok(Err(super::worker_grant::refused())),
     };
     Ok(match resolve(hub, digest, admin)? {
         Ok(current) if &current == credential => Ok(()),
@@ -168,7 +186,7 @@ pub fn has_right<T: ReadTx + ?Sized>(
     if *credential == Credential::Admin {
         return Ok(true);
     }
-    if right == "admin" {
+    if right == "admin" || matches!(credential, Credential::Worker { .. }) {
         return Ok(false);
     }
     let principal = credential.principal();
@@ -384,6 +402,9 @@ pub fn reserved_reflect_scopes_capped<T: ReadTx + ?Sized>(
 
 /// The answer for a scope when the grant rows cannot change it.
 fn without_grants(credential: &Credential, scope: &str, right: &str) -> Option<bool> {
+    if matches!(credential, Credential::Worker { .. }) {
+        return Some(false);
+    }
     if let Some(owner) = scope.strip_prefix("principal:") {
         if owner != credential.principal() {
             return Some(false);
@@ -409,6 +430,9 @@ pub fn has_exact_rights<T: ReadTx + ?Sized>(
 ) -> rusqlite::Result<bool> {
     if *credential == Credential::Admin {
         return Ok(true);
+    }
+    if matches!(credential, Credential::Worker { .. }) {
+        return Ok(false);
     }
     if scope
         .strip_prefix("principal:")

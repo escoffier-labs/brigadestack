@@ -19,6 +19,7 @@ pub enum Sweep {
     HubRetention,
     MemoryRetention,
     VectorCleanup,
+    WorkerGrants,
 }
 /// S4a implements this with try_send to its bounded command queue. False means
 /// retry next tick. Each command runs bounded work inside the owning writer.
@@ -400,6 +401,7 @@ impl Maintenance {
                         Sweep::HubRetention,
                         Sweep::MemoryRetention,
                         Sweep::VectorCleanup,
+                        Sweep::WorkerGrants,
                     ] {
                         if !writer.schedule(command) {
                             m.lock().unwrap().sweeps_rejected += 1;

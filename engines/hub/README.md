@@ -678,6 +678,60 @@ characters as Python does.
 Acceptance drives can use `--test-clock-file PATH` to share a deterministic
 clock with the managed Python upstream. This flag is for throwaway fixtures.
 
+### Worker memory grants (`--worker-grants`, H4)
+
+A grant lets one dispatched worker attempt read one repository's memory for at
+most an hour, without the node token (#2615, [design](../../docs/proposals/hub-worker-memory-grants.md)).
+It needs `memory=native` and two switches, both off by default:
+
+- `--worker-grants=off|shadow|enforce`. `off` admits and issues nothing and
+  refuses every worker token. `shadow` admits grants but issues no token.
+  `enforce` serves live grants. Ending a grant and asking for its status work in
+  every mode.
+- `memory.local_worker_reads.<node_id>.repositories` in the fleet policy. It
+  names the repositories a node may delegate, compared without case and one
+  trailing `.git`. Two entries that compare equal are refused.
+
+`POST /memory` takes four grant actions from a node token. The admin token can
+use the last two:
+
+| Action | Fields | Answer |
+| --- | --- | --- |
+| `worker_grant_admit` | `repo`, `run_id`, `seat`, `attempt_id` (`<seat>:<n>`), optional `session_id`, `harness`, `ttl_ms`, and `decision_id` with `reservation_id` | `201 admitted`, or `200 already_admitted` for the same binding |
+| `worker_grant_issue` | `grant_id` | `201 issued` with the `brw.` bearer once, then `200 already_issued` without it |
+| `worker_grant_revoke` | `grant_id`, or `run_id`, `seat` and `attempt_id`; optional `reason`. Admin can name a whole `node_id` or `run_id` | `200` with how the grant ended |
+| `worker_grant_status` | `grant_id`, or `run_id`, `seat` and `attempt_id` | `200` with the grant, never its digest |
+
+A node holds at most 64 live grants, and 16 for one run (`429`). A supervisor
+that loses the issue reply cannot recover the bearer: it revokes the grant and
+admits a new attempt. Only the bearer's SHA-256 digest is stored.
+
+A worker token reads `search` and `card` in the granted `repo:` scope and gets
+`403 worker_memory_refused`, with no reason, for anything else, including every
+route but `/memory`. Search hits pass the content scanner as prompt text does,
+so a flagged card arrives as a `blocked` placeholder. Worker reads never write
+retrieval history or read counts. The hub checks the grant before and after each
+read. It ends for good when the node is revoked, rotated or enrolled again, when
+its reservation ends, or when any policy revision since admission stops
+delegating the repository, even if a later one adds it back.
+
+Any request with two `Authorization` headers is refused, with `400`, or `403`
+when one holds a worker token.
+
+Once a minute the hub expires overdue grants and deletes those that ended seven
+days ago, 256 rows at a time. `/metrics` adds `brigade_hub_worker_grants_total`,
+`brigade_hub_worker_reads_total` and `brigade_hub_worker_grant_cap_refusals_total`.
+Each change and refusal writes one `worker_memory_grant` log line with hashed run
+identity.
+
+To stop every grant, restart with `--worker-grants=off` or publish a policy
+without `memory.local_worker_reads`. Remove that key before installing an older
+hub, which refuses a policy that has it. `brigade run` does not use grants yet:
+delivery to the worker and the CLI come in later changes.
+
+The table is created by the first admission and is readable by the Python
+engine. `tests/worker_grants.py` drives the binary end to end.
+
 ### Native heartbeat (S6)
 
 Heartbeat runs natively by default; `--route-mode heartbeat=proxy` rolls it

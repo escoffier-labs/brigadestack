@@ -16,6 +16,8 @@ pub const MAX_DOCUMENT_BYTES: usize = 262144;
 pub const MAX_CONCURRENCY: i64 = 256;
 pub const MAX_PRIORITY: i64 = 1000;
 pub const MAX_TIMEOUT_SECONDS: i64 = 86400;
+/// `repo:<identity>` memory scopes hold at most 200 identity characters.
+pub const MAX_WORKER_REPOSITORY: usize = 200;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DocError(pub String);
@@ -664,6 +666,75 @@ pub fn parse_bindings(
 
 // --- Memory document section ------------------------------------------------
 
+/// The comparison form of a repository identity: casefolded, one trailing
+/// `.git` removed. Identities are ASCII (`valid_identity`, `ids::valid_scope`),
+/// where Python's `casefold` is ASCII lowercasing.
+pub fn normalize_repository_key(identity: &str) -> String {
+    let mut key = identity.to_ascii_lowercase();
+    if key.ends_with(".git") {
+        key.truncate(key.len() - 4);
+    }
+    key
+}
+
+/// Nodes allowed to mint per-run worker read grants, and for which repositories.
+fn parse_local_worker_reads(raw: &PyValue) -> Result<PyValue, DocError> {
+    let where_ = "memory.local_worker_reads";
+    let mut nodes = records(raw, where_)?;
+    nodes.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut parsed = Vec::with_capacity(nodes.len());
+    for (key, value) in &nodes {
+        let node = required_name(Some(&PyValue::s(key)), &format!("{where_} node"))?;
+        if node == "unknown" {
+            return doc_err(format!(
+                "fleet policy {where_} must not name the node 'unknown'"
+            ));
+        }
+        let entry_where = format!("{where_}.{node}");
+        let entry = mapping(value, &entry_where)?;
+        reject_unknown(entry, &["repositories"], &entry_where)?;
+        let field_name = format!("{entry_where}.repositories");
+        let Some(items) = get(entry, "repositories")
+            .and_then(PyValue::as_array)
+            .filter(|items| items.len() <= MAX_LIST_ITEMS)
+        else {
+            return doc_err(format!("fleet policy {field_name} must be a bounded list"));
+        };
+        let mut repositories = Vec::with_capacity(items.len());
+        for item in items {
+            repositories.push(identity(Some(item), &field_name)?);
+        }
+        repositories.sort();
+        let mut seen: BTreeMap<String, &String> = BTreeMap::new();
+        for name in &repositories {
+            if name.len() > MAX_WORKER_REPOSITORY {
+                return doc_err(format!(
+                    "fleet policy {field_name} identities must be at most {MAX_WORKER_REPOSITORY} characters"
+                ));
+            }
+            let normalized = normalize_repository_key(name);
+            if normalized.is_empty() {
+                return doc_err(format!(
+                    "fleet policy {field_name} identity {} is empty after normalization",
+                    py_repr(name)
+                ));
+            }
+            if let Some(previous) = seen.insert(normalized, name) {
+                return doc_err(format!(
+                    "fleet policy {field_name} identities {} and {} collide after normalization",
+                    py_repr(previous),
+                    py_repr(name)
+                ));
+            }
+        }
+        parsed.push((
+            node,
+            obj(vec![field("repositories", names_py(&repositories))]),
+        ));
+    }
+    Ok(obj(parsed))
+}
+
 pub fn parse_memory(raw: &PyValue) -> Result<PyValue, DocError> {
     let body = mapping(raw, "memory")?;
     reject_unknown(
@@ -676,6 +747,7 @@ pub fn parse_memory(raw: &PyValue) -> Result<PyValue, DocError> {
             "evidence_freshness_seconds",
             "retrieval_eval",
             "rollback_watch_seconds",
+            "local_worker_reads",
         ],
         "memory",
     )?;
@@ -743,6 +815,12 @@ pub fn parse_memory(raw: &PyValue) -> Result<PyValue, DocError> {
         parsed.push((
             "retrieval_eval".to_string(),
             PyValue::Object(evaluation.to_vec()),
+        ));
+    }
+    if let Some(value) = get(body, "local_worker_reads") {
+        parsed.push(field(
+            "local_worker_reads",
+            parse_local_worker_reads(value)?,
         ));
     }
     let mut tier0: Vec<String> = Vec::new();
@@ -2361,10 +2439,7 @@ pub fn parse_document(raw: &PyValue) -> Result<PyValue, DocError> {
             Some(&PyValue::Str((*identity_key).clone())),
             "repository identity",
         )?;
-        let mut normalized = name.to_ascii_lowercase();
-        if normalized.ends_with(".git") {
-            normalized.truncate(normalized.len() - 4);
-        }
+        let normalized = normalize_repository_key(&name);
         if let Some(previous) = seen_repos.get(&normalized) {
             return doc_err(format!(
                 "fleet policy repository identities {} and {} collide after normalization",
@@ -3294,6 +3369,51 @@ mod tests {
 
     fn parse(raw: &str) -> Result<PyValue, DocError> {
         parse_document(&parse_json(raw).unwrap())
+    }
+
+    fn worker_reads(value: &serde_json::Value) -> Result<serde_json::Value, String> {
+        let doc = serde_json::json!({"schema": "brigade.fleet_policy.v1",
+            "memory": {"local_worker_reads": value}});
+        let parsed = parse(&doc.to_string()).map_err(|e| e.0)?;
+        let canonical: serde_json::Value = serde_json::from_str(&canonical_json(&parsed)).unwrap();
+        Ok(canonical["memory"]["local_worker_reads"].clone())
+    }
+
+    /// `tests/test_fleet_policy_worker_reads.py` runs the same file.
+    #[test]
+    fn local_worker_reads_match_the_shared_python_cases() {
+        let cases: serde_json::Value =
+            serde_json::from_str(include_str!("../tests/worker_grants_policy.json")).unwrap();
+        for case in cases["cases"].as_array().unwrap() {
+            let name = &case["name"];
+            match (worker_reads(&case["value"]), case["error"].as_str()) {
+                (Ok(canonical), None) => assert_eq!(canonical, case["canonical"], "{name}"),
+                (Err(error), Some(expected)) => {
+                    assert!(error.contains(expected), "{name}: {error}")
+                }
+                (got, expected) => panic!("{name}: {got:?}, expected {expected:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn local_worker_reads_bounds_match_python() {
+        let nodes = |n: usize| {
+            (0..n)
+                .map(|i| (format!("n{i}"), serde_json::json!({"repositories": []})))
+                .collect::<serde_json::Map<_, _>>()
+                .into()
+        };
+        let repos = |names: Vec<String>| serde_json::json!({"n": {"repositories": names}});
+        let numbered = |n: usize| repos((0..n).map(|i| format!("r{i}")).collect());
+        assert!(worker_reads(&nodes(MAX_RECORDS)).is_ok());
+        assert!(worker_reads(&nodes(MAX_RECORDS + 1)).is_err());
+        assert!(worker_reads(&numbered(MAX_LIST_ITEMS)).is_ok());
+        assert!(worker_reads(&numbered(MAX_LIST_ITEMS + 1)).is_err());
+        assert!(worker_reads(&repos(vec!["a".repeat(MAX_WORKER_REPOSITORY)])).is_ok());
+        assert!(worker_reads(&repos(vec!["a".repeat(MAX_WORKER_REPOSITORY + 1)])).is_err());
+        let absent = parse(r#"{"schema":"brigade.fleet_policy.v1","memory":{}}"#).unwrap();
+        assert!(!canonical_json(&absent).contains("local_worker_reads"));
     }
 
     #[test]

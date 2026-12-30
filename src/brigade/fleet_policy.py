@@ -43,6 +43,8 @@ MAX_DOCUMENT_BYTES = 262144
 MAX_CONCURRENCY = 256
 MAX_PRIORITY = 1000
 MAX_TIMEOUT_SECONDS = 86400
+# ``repo:<identity>`` memory scopes hold at most 200 identity characters.
+MAX_WORKER_REPOSITORY = 200
 
 NAME_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 IDENTITY_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/@:-]{0,255}$")
@@ -829,6 +831,40 @@ def parse_routing(raw: Any) -> dict[str, Any]:
     }
 
 
+def _parse_local_worker_reads(raw: Any) -> dict[str, dict[str, list[str]]]:
+    """Nodes allowed to mint per-run worker read grants, and for which repositories."""
+    where = "memory.local_worker_reads"
+    nodes = _records(raw, where)
+    parsed: dict[str, dict[str, list[str]]] = {}
+    for key in sorted(nodes):
+        node = _required_name(key, f"{where} node")
+        if node == "unknown":
+            raise FleetPolicyError(f"fleet policy {where} must not name the node 'unknown'")
+        entry = _mapping(nodes[key], f"{where}.{node}")
+        _reject_unknown(entry, ("repositories",), f"{where}.{node}")
+        field = f"{where}.{node}.repositories"
+        values = entry.get("repositories")
+        if not isinstance(values, list) or len(values) > MAX_LIST_ITEMS:
+            raise FleetPolicyError(f"fleet policy {field} must be a bounded list")
+        repositories = [_identity(value, field) for value in values]
+        seen: dict[str, str] = {}
+        for name in sorted(repositories):
+            if len(name) > MAX_WORKER_REPOSITORY:
+                raise FleetPolicyError(
+                    f"fleet policy {field} identities must be at most {MAX_WORKER_REPOSITORY} characters"
+                )
+            normalized = normalize_repository_key(name)
+            if not normalized:
+                raise FleetPolicyError(f"fleet policy {field} identity {name!r} is empty after normalization")
+            if normalized in seen:
+                raise FleetPolicyError(
+                    f"fleet policy {field} identities {seen[normalized]!r} and {name!r} collide after normalization"
+                )
+            seen[normalized] = name
+        parsed[node] = {"repositories": sorted(repositories)}
+    return parsed
+
+
 def parse_memory(raw: Any) -> dict[str, Any]:
     """Digest-bound curation and evidence authority for hub memory."""
     body = _mapping(raw, "memory")
@@ -842,6 +878,7 @@ def parse_memory(raw: Any) -> dict[str, Any]:
             "evidence_freshness_seconds",
             "retrieval_eval",
             "rollback_watch_seconds",
+            "local_worker_reads",
         ),
         "memory",
     )
@@ -873,6 +910,8 @@ def parse_memory(raw: Any) -> dict[str, Any]:
         ):
             raise FleetPolicyError("fleet policy memory.retrieval_eval.fixture_digest must be lowercase SHA-256 hex")
         parsed["retrieval_eval"] = dict(evaluation)
+    if "local_worker_reads" in body:
+        parsed["local_worker_reads"] = _parse_local_worker_reads(body["local_worker_reads"])
     for field in ("tier0_op_classes", "reflect_principals"):
         values = body.get(field, [])
         if not isinstance(values, list) or len(values) > MAX_LIST_ITEMS:

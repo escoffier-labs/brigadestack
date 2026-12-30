@@ -233,6 +233,9 @@ struct Config {
     /// BRIGADE_VERIFY_CAS_CONFIG when not passed on the command line.
     #[arg(long)]
     verify_cas_config: Option<String>,
+    /// Per-run worker memory grants. `off` refuses every `brw.` worker token.
+    #[arg(long, value_enum, default_value_t = memory_route::WorkerMode::Off)]
+    worker_grants: memory_route::WorkerMode,
     #[arg(long)]
     host: String,
     /// Acceptance-only clock, shared with the Python upstream.
@@ -537,6 +540,8 @@ struct App {
     messages: Option<messages_route::Messages>,
     /// None: memory is not configured and `/memory` is proxied like any unknown path.
     memory: Option<memory_route::MemoryRoute>,
+    /// Some whenever the native memory store serves, whatever the mode.
+    workers: Option<Arc<memory_route::WorkerGrants>>,
     /// None: verify-cas is not configured and default Hub behavior is unchanged.
     verify_cas: Option<brigade_hub::verify_cas_route::VerifyCasRoute>,
     /// Managed-front lazy-family pre-ensure for proxied requests. None for
@@ -571,6 +576,7 @@ impl App {
             heartbeat: None,
             messages: None,
             memory: None,
+            workers: None,
             verify_cas: None,
             schema_front: None,
             trust_identity,
@@ -778,7 +784,8 @@ async fn handle(State(app): State<App>, mut req: Request<Body>) -> Response<Body
         && !req.headers().contains_key("transfer-encoding")
         && req.headers().get_all("content-length").iter().count() <= 1
         && req.headers().get("content-length").is_none_or(|v| v == "0")
-        && app.modes.get("health") == Mode::Shadow;
+        && app.modes.get("health") == Mode::Shadow
+        && matches!(worker_token(req.headers()), Presented::Other);
     let response = if shadowed {
         // Each comparison owns one dedicated watch connection across all samples.
         // Read-only + query_only means no Rust housekeeping can write here.
@@ -883,6 +890,47 @@ async fn handle(State(app): State<App>, mut req: Request<Body>) -> Response<Body
     );
     Response::from_parts(parts, Body::from_stream(stream))
 }
+use brigade_hub::memory::worker_grant::{self, Presented};
+fn worker_token(headers: &axum::http::HeaderMap) -> Presented<'_> {
+    worker_grant::presented(
+        headers
+            .get_all("authorization")
+            .iter()
+            .map(|v| v.as_bytes()),
+    )
+}
+/// Runs before every route: a worker token goes nowhere but an enforcing
+/// `/memory`, however its header is spelled. `Ok(Some)` is a live grant.
+async fn worker_guard(
+    app: &App,
+    headers: &axum::http::HeaderMap,
+    path: &str,
+) -> Result<Option<brigade_hub::memory::Credential>, Box<Response<Body>>> {
+    let token = match worker_token(headers) {
+        Presented::Other => return Ok(None),
+        Presented::Duplicate => {
+            return Err(Box::new(json(
+                StatusCode::BAD_REQUEST,
+                serde_json::json!({"error":"duplicate Authorization header"}),
+            )));
+        }
+        Presented::Worker(token) => Some(token),
+        Presented::Mixed => None,
+    };
+    let Some(workers) = &app.workers else {
+        return Err(Box::new(memory_route::respond(worker_grant::refused())));
+    };
+    if path != "/memory" {
+        return Err(Box::new(workers.refuse("route")));
+    }
+    if workers.mode != memory_route::WorkerMode::Enforce {
+        return Err(Box::new(workers.refuse("not_enforcing")));
+    }
+    match token {
+        Some(token) => workers.authenticate(token).await.map(Some),
+        None => Err(Box::new(workers.refuse("mixed_credentials"))),
+    }
+}
 async fn handle_inner(State(app): State<App>, req: Request<Body>) -> Response<Body> {
     use brigade_hub::telemetry::{Stage, StageSlot};
     // The request log names the phase this request reached when its line is
@@ -924,6 +972,10 @@ async fn handle_inner(State(app): State<App>, req: Request<Body>) -> Response<Bo
             .body(Body::from("Dashboard request refused.\n"))
             .unwrap();
     }
+    let worker = match worker_guard(&app, req.headers(), req.uri().path()).await {
+        Ok(worker) => worker,
+        Err(refusal) => return *refusal,
+    };
     if req.method() == "GET"
         && req.uri().path() == "/health"
         && app.modes.get("health") == brigade_hub::modes::Mode::Native
@@ -984,6 +1036,9 @@ async fn handle_inner(State(app): State<App>, req: Request<Body>) -> Response<Bo
             ));
             text += &store.lock_metrics();
             text += &store.read_count_metrics();
+            if let Some(workers) = &app.workers {
+                text += &workers.metrics.render();
+            }
             let index = store.index();
             let snapshot = index.current();
             let i = index.metrics.lock().unwrap().clone();
@@ -1079,7 +1134,20 @@ async fn handle_inner(State(app): State<App>, req: Request<Body>) -> Response<Bo
     if app.lookup.is_some() {
         mark(Stage::CredentialLookup);
     }
+    // A live grant has its own admission share, as a node token does.
+    let worker_key = match &worker {
+        Some(brigade_hub::memory::Credential::Worker { digest, .. }) => Some(digest.clone()),
+        _ => None,
+    };
+    if let (Some(_), Some(slot)) = (
+        &worker_key,
+        req.extensions()
+            .get::<Arc<std::sync::OnceLock<&'static str>>>(),
+    ) {
+        let _ = slot.set("worker");
+    }
     let credential = match &app.lookup {
+        _ if worker_key.is_some() => worker_key,
         Some(lookup) => match lookup
             .credential(
                 req.headers()
@@ -1249,7 +1317,7 @@ async fn handle_inner(State(app): State<App>, req: Request<Body>) -> Response<Bo
         .as_ref()
         .filter(|_| parts.uri.path() == "/memory")
     {
-        Some(route) => match route.admit(&parts).await {
+        Some(route) => match route.admit_with(&parts, worker).await {
             Ok(credential) => Some((route, credential)),
             Err(refusal) => return *refusal,
         },
@@ -1308,6 +1376,11 @@ async fn handle_inner(State(app): State<App>, req: Request<Body>) -> Response<Bo
             .and_then(|s| brigade_hub::memory::pressure_refusal(&s.disk, &body))
         {
             return busy(reason);
+        }
+        if let Some(workers) = &app.workers {
+            if let Some(reply) = workers.handle(&credential, &body).await {
+                return memory_route::respond(reply);
+            }
         }
         return route.handle(&credential, &body).await;
     }
@@ -1952,6 +2025,9 @@ async fn start_and_serve(
     let message_sweeps: Arc<
         std::sync::OnceLock<Box<dyn brigade_hub::maintenance::WriterCommands>>,
     > = Arc::default();
+    // Filled once the hub writer starts, when worker grants are not off.
+    let worker_sweeps: Arc<std::sync::OnceLock<Box<dyn brigade_hub::maintenance::WriterCommands>>> =
+        Arc::default();
     let connections = Arc::new(Semaphore::new(config.max_connections as usize));
     let memory_config_path = config
         .memory_config
@@ -2035,6 +2111,11 @@ async fn start_and_serve(
                 _ => None,
             },
             messages: message_sweeps.clone(),
+            last: Mutex::new(None),
+        });
+        let sweeps: Arc<dyn brigade_hub::maintenance::WriterCommands> = Arc::new(WorkerSweeps {
+            hub: sweeps,
+            workers: worker_sweeps.clone(),
             last: Mutex::new(None),
         });
         Some(brigade_hub::maintenance::Maintenance::start(
@@ -2146,6 +2227,18 @@ async fn start_and_serve(
         store.attach_generation(std::sync::Arc::new(
             brigade_hub::memory_verifier_generation::HubGeneration::new(writer.clone()),
         ));
+    }
+    if let Some(store) = &memory_store {
+        let workers = memory_route::WorkerGrants::new(
+            config.worker_grants,
+            store.clone(),
+            writer.clone(),
+            state.storage.clone(),
+        );
+        if let Some(sweep) = workers.sweep() {
+            let _ = worker_sweeps.set(sweep);
+        }
+        state.workers = Some(Arc::new(workers));
     }
     if native("registration") {
         state.registration = Some(registration::Registration {
@@ -2383,6 +2476,18 @@ struct HubSweeps {
     messages: Arc<std::sync::OnceLock<Box<dyn brigade_hub::maintenance::WriterCommands>>>,
     last: Mutex<Option<std::time::Instant>>,
 }
+/// Schedules at most once a minute. True also means "not due yet".
+fn each_minute(last: &Mutex<Option<std::time::Instant>>, schedule: impl FnOnce() -> bool) -> bool {
+    let mut last = last.lock().unwrap();
+    if last.is_some_and(|at| at.elapsed() < Duration::from_secs(60)) {
+        return true;
+    }
+    let scheduled = schedule();
+    if scheduled {
+        *last = Some(std::time::Instant::now());
+    }
+    scheduled
+}
 impl brigade_hub::maintenance::WriterCommands for HubSweeps {
     fn schedule(&self, sweep: brigade_hub::maintenance::Sweep) -> bool {
         use brigade_hub::maintenance::Sweep;
@@ -2397,18 +2502,29 @@ impl brigade_hub::maintenance::WriterCommands for HubSweeps {
                 else {
                     return false;
                 };
-                let mut last = self.last.lock().unwrap();
-                if last.is_some_and(|at| at.elapsed() < Duration::from_secs(60)) {
-                    return true;
-                }
-                let scheduled = messages.schedule(sweep);
-                if scheduled {
-                    *last = Some(std::time::Instant::now());
-                }
-                scheduled
+                each_minute(&self.last, || messages.schedule(sweep))
             }
             _ => false,
         }
+    }
+}
+/// Worker grants expire and purge on their own minute. Every other sweep goes on
+/// to the hub.
+struct WorkerSweeps {
+    hub: Arc<dyn brigade_hub::maintenance::WriterCommands>,
+    workers: Arc<std::sync::OnceLock<Box<dyn brigade_hub::maintenance::WriterCommands>>>,
+    last: Mutex<Option<std::time::Instant>>,
+}
+impl brigade_hub::maintenance::WriterCommands for WorkerSweeps {
+    fn schedule(&self, sweep: brigade_hub::maintenance::Sweep) -> bool {
+        if sweep != brigade_hub::maintenance::Sweep::WorkerGrants {
+            return self.hub.schedule(sweep);
+        }
+        // Nothing to sweep is not a refused sweep. The audit pauses this too.
+        self.workers
+            .get()
+            .filter(|_| !brigade_hub::schema::audit::enabled())
+            .is_none_or(|workers| each_minute(&self.last, || workers.schedule(sweep)))
     }
 }
 fn front_peer(bind: IpAddr, peer: IpAddr) -> bool {
@@ -2980,3 +3096,6 @@ mod tests_pools;
 
 #[cfg(test)]
 mod tests_verifier;
+
+#[cfg(test)]
+mod tests_worker_grants;
