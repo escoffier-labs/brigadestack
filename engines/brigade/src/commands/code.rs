@@ -9,6 +9,8 @@ use crate::CommandOutcome;
 use crate::commands::engine_bin::{EXIT_MISSING_BINARY, resolve_engine_bin, run_passthrough};
 use crate::commands::expand_user;
 
+mod export_json;
+
 pub const CODE_GRAPH_BIN_NAME: &str = "brigade-code-graph";
 pub const CODE_GRAPH_BIN_ENV: &str = "BRIGADE_CODE_GRAPH_BIN";
 
@@ -194,10 +196,8 @@ pub fn dispatch(args: &CodeArgs) -> CommandOutcome {
         }
     };
 
-    // Python's `brigade code export --json` runs a Python-only Center JSON exporter
-    // that the native `brigade-code-graph export` command does not implement.
     if verb == "export" && has_flag_before_separator(&forwarded, "--json") {
-        return CommandOutcome::not_ported("code export --json");
+        return export_json::run_export_json(target, &forwarded);
     }
 
     let cwd = match target {

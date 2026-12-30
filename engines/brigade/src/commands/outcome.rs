@@ -23,6 +23,14 @@ use crate::commands::receipts::verify_payload;
 use crate::commands::work_verify_lifecycle::{canonical_json_digest, file_sha256};
 use crate::commands::{expand_user, json_pretty, not_ported_subcommand};
 
+mod ops;
+pub use ops::{
+    OutcomeBackfillArgs, OutcomeBackfillCommand, OutcomeBackfillScorecardArgs, OutcomeDiffArgs,
+    OutcomeExplainArgs, OutcomeForkArgs, OutcomeInstructionStalenessArgs, OutcomeLedgerArgs,
+    OutcomeRankArgs, OutcomeRatchetArgs, OutcomeRebuildStatusArgs, OutcomeReconcileArgs,
+    OutcomeRecordArgs, OutcomeRepairArgs,
+};
+
 #[derive(Debug, Args)]
 pub struct OutcomeArgs {
     #[command(subcommand)]
@@ -41,6 +49,32 @@ pub enum OutcomeCommand {
     Capture(OutcomeCaptureArgs),
     /// Score artifacts from recorded outcome evidence.
     Score(OutcomeScoreArgs),
+    /// Record an explicit (non-verify) outcome signal for an artifact.
+    Record(OutcomeRecordArgs),
+    /// Show the per-signal trail behind an artifact's score.
+    Explain(OutcomeExplainArgs),
+    /// Rebuild status.json from decision receipts and report any drift.
+    #[command(name = "rebuild-status")]
+    RebuildStatus(OutcomeRebuildStatusArgs),
+    /// Print the last advisory outcome ratchet report (read-only).
+    Ratchet(OutcomeRatchetArgs),
+    /// Rank learned skills by verified outcome, most-proven first.
+    Rank(OutcomeRankArgs),
+    /// Apply verified promote/rollback decisions (dry-run by default).
+    Reconcile(OutcomeReconcileArgs),
+    /// Quarantine a broken completed outcome ledger and re-chain from the last valid record.
+    Repair(OutcomeRepairArgs),
+    /// Project what the ratchet would decide under a hypothetical config (read-only).
+    Fork(OutcomeForkArgs),
+    /// Compare two outcome fork projections.
+    Diff(OutcomeDiffArgs),
+    /// Read-only verify-receipt scorecard audits.
+    Backfill(OutcomeBackfillArgs),
+    /// Show the CI promotion ledger on main.
+    Ledger(OutcomeLedgerArgs),
+    /// Scan instruction files for stale names and size.
+    #[command(name = "instruction-staleness")]
+    InstructionStaleness(OutcomeInstructionStalenessArgs),
     /// Unported `outcome` subcommands (explicit exit 3).
     #[command(external_subcommand)]
     Unported(Vec<OsString>),
@@ -140,6 +174,20 @@ pub fn dispatch(args: &OutcomeArgs) -> CommandOutcome {
         OutcomeCommand::Doctor(a) => run_doctor(a),
         OutcomeCommand::Capture(a) => run_capture(a),
         OutcomeCommand::Score(a) => run_score(a),
+        OutcomeCommand::Record(a) => ops::run_record(a),
+        OutcomeCommand::Explain(a) => ops::run_explain(a),
+        OutcomeCommand::RebuildStatus(a) => ops::run_rebuild_status(a),
+        OutcomeCommand::Ratchet(a) => ops::run_ratchet(a),
+        OutcomeCommand::Rank(a) => ops::run_rank(a),
+        OutcomeCommand::Reconcile(a) => ops::run_reconcile(a),
+        OutcomeCommand::Repair(a) => ops::run_repair(a),
+        OutcomeCommand::Fork(a) => ops::run_fork(a),
+        OutcomeCommand::Diff(a) => ops::run_diff(a),
+        OutcomeCommand::Backfill(a) => match &a.command {
+            OutcomeBackfillCommand::Scorecard(s) => ops::run_backfill_scorecard(s),
+        },
+        OutcomeCommand::Ledger(a) => ops::run_ledger(a),
+        OutcomeCommand::InstructionStaleness(a) => ops::run_instruction_staleness(a),
         OutcomeCommand::Unported(rest) => not_ported_subcommand("outcome", rest),
     }
 }

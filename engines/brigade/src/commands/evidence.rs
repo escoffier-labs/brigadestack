@@ -11,6 +11,12 @@ use crate::commands::engine_bin::{
 };
 use crate::commands::not_ported_subcommand;
 
+mod wrappers;
+pub use wrappers::{
+    EvidenceControlsArgs, EvidenceExportArgs, EvidenceExportCommand, EvidenceMemoryArgs,
+    EvidenceMemoryAuditArgs, EvidenceMemoryCommand, EvidencePlanArgs,
+};
+
 pub const EVIDENCE_BIN_NAME: &str = "brigade-evidence";
 pub const EVIDENCE_BIN_ENV: &str = "BRIGADE_EVIDENCE_BIN";
 pub const EVIDENCE_GITLOG_BIN_NAME: &str = "brigade-evidence-gitlog";
@@ -71,13 +77,28 @@ pub enum EvidenceCommand {
     /// Print the Brigade Evidence engine version.
     #[command(disable_help_flag = true)]
     Version(EvidencePassthroughArgs),
-    /// Crawl sources into the evidence ledger (engine passthrough; `crawl plan` is not ported).
+    /// Inspect or discover local harness session sources (Evidence Wave 5).
+    #[command(disable_help_flag = true)]
+    Sources(EvidencePassthroughArgs),
+    /// Inspect or manage evidence injection/secret scans (Evidence Wave 5).
+    #[command(disable_help_flag = true)]
+    Scans(EvidencePassthroughArgs),
+    /// Diff evidence snapshots or scan runs (Evidence Wave 5).
+    #[command(disable_help_flag = true)]
+    Diff(EvidencePassthroughArgs),
+    /// Crawl sources into the evidence ledger, or `crawl plan` to preview it.
     #[command(disable_help_flag = true)]
     Crawl(EvidencePassthroughArgs),
+    /// Versioned control crosswalk and evidence-state index.
+    Controls(EvidenceControlsArgs),
+    /// Plan receipt export into the evidence ledger without executing it.
+    Export(EvidenceExportArgs),
+    /// Memory identity audit without invoking Brigade Evidence.
+    Memory(EvidenceMemoryArgs),
     /// Run the standalone `brigade-evidence-gitlog` emitter.
     #[command(disable_help_flag = true)]
     Gitlog(EvidencePassthroughArgs),
-    /// Unported Python-only `brigade evidence` subcommands (controls, export, memory, ...).
+    /// Unported `brigade evidence` subcommands.
     #[command(external_subcommand)]
     Unported(Vec<OsString>),
 }
@@ -88,10 +109,17 @@ pub fn dispatch(args: &EvidenceArgs) -> CommandOutcome {
         EvidenceCommand::Gitlog(pass) => dispatch_gitlog(&pass.args),
         EvidenceCommand::Crawl(pass) => {
             if pass.args.first().is_some_and(|arg| arg == "plan") {
-                return CommandOutcome::not_ported("evidence crawl plan");
+                return wrappers::run_crawl_plan_from_raw(&pass.args[1..]);
             }
             dispatch_evidence("crawl", &pass.args)
         }
+        EvidenceCommand::Controls(a) => wrappers::run_controls(a),
+        EvidenceCommand::Export(a) => match &a.command {
+            EvidenceExportCommand::Plan(p) => wrappers::run_export_plan(p),
+        },
+        EvidenceCommand::Memory(a) => match &a.command {
+            EvidenceMemoryCommand::Audit(m) => wrappers::run_memory_audit(m),
+        },
         other => {
             let (verb, raw_args) = match other {
                 EvidenceCommand::Init(a) => ("init", &a.args),
@@ -106,7 +134,13 @@ pub fn dispatch(args: &EvidenceArgs) -> CommandOutcome {
                 EvidenceCommand::Doctor(a) => ("doctor", &a.args),
                 EvidenceCommand::Trust(a) => ("trust", &a.args),
                 EvidenceCommand::Version(a) => ("version", &a.args),
+                EvidenceCommand::Sources(a) => ("sources", &a.args),
+                EvidenceCommand::Scans(a) => ("scans", &a.args),
+                EvidenceCommand::Diff(a) => ("diff", &a.args),
                 EvidenceCommand::Crawl(_)
+                | EvidenceCommand::Controls(_)
+                | EvidenceCommand::Export(_)
+                | EvidenceCommand::Memory(_)
                 | EvidenceCommand::Gitlog(_)
                 | EvidenceCommand::Unported(_) => unreachable!(),
             };

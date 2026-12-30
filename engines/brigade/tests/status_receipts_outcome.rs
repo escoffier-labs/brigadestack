@@ -8,7 +8,6 @@ use std::fs;
 use std::path::Path;
 use std::process::{Command, Output};
 
-use brigade_cli::EXIT_NOT_PORTED;
 use brigade_cli::commands::receipts::{
     EVIDENCE_ADAPTER_SCHEMA, EVIDENCE_CURSOR_REL, EVIDENCE_CURSOR_SCHEMA,
     EVIDENCE_EXPORT_RESULT_SCHEMA,
@@ -445,7 +444,7 @@ fn receipts_export_evidence_malformed_and_usage_errors_fail_closed() {
     ]);
     assert_eq!(json_stdout.status.code(), Some(2));
 
-    // `--fleet` -> exit 3 (NotPorted).
+    // `--fleet` without `.brigade/repos.toml` -> exit 2.
     let fleet = brigade(&[
         "receipts",
         "export",
@@ -457,7 +456,7 @@ fn receipts_export_evidence_malformed_and_usage_errors_fail_closed() {
         "--json",
         "--fleet",
     ]);
-    assert_eq!(fleet.status.code(), Some(i32::from(EXIT_NOT_PORTED)));
+    assert_eq!(fleet.status.code(), Some(2));
 
     // `--import` with missing binary fails closed (exit 1) and does not advance cursor.
     fs::remove_dir_all(&bad_dir).unwrap();
@@ -733,7 +732,7 @@ fn cli_help_exposes_c2_commands() {
 }
 
 #[test]
-fn receipts_verify_strict_approvals_returns_not_ported() {
+fn receipts_verify_strict_approvals_succeeds_on_empty_workspace() {
     let dir = TempDir::new().unwrap();
     let target = dir.path().to_str().unwrap();
     let out = brigade(&[
@@ -742,8 +741,11 @@ fn receipts_verify_strict_approvals_returns_not_ported() {
         "--target",
         target,
         "--strict-approvals",
+        "--json",
     ]);
-    assert_eq!(out.status.code(), Some(3));
+    assert_eq!(out.status.code(), Some(0));
+    let payload: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(payload["approvals"]["runs"].as_array().unwrap().len(), 0);
 }
 
 #[test]
