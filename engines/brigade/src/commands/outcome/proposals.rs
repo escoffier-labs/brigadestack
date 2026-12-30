@@ -87,6 +87,7 @@ pub(crate) struct SubjectScorecard {
     #[allow(dead_code)]
     pub attested_trials: usize,
     pub required_utility_check_ids: Vec<String>,
+    pub utility_passing_trials: usize,
     pub utility_per_check: BTreeMap<String, (usize, usize)>,
     pub receipt_trail: Vec<ReceiptAudit>,
 }
@@ -551,6 +552,8 @@ pub(crate) fn build_scorecards(target: &Path) -> Vec<SubjectScorecard> {
             .iter()
             .map(|id| (id.clone(), BTreeSet::new()))
             .collect();
+        let mut seen_trial_units: BTreeSet<String> = BTreeSet::new();
+        let mut passing_trials = 0usize;
         for audit in &deduped {
             if !audit.eligible || audit.reused {
                 continue;
@@ -583,6 +586,14 @@ pub(crate) fn build_scorecards(target: &Path) -> Vec<SubjectScorecard> {
                     }
                 }
             }
+            let trial_key = format!("{fp}\x1e{unit}");
+            if seen_trial_units.insert(trial_key)
+                && required_ids
+                    .iter()
+                    .all(|cid| outcomes.get(cid) == Some(&true))
+            {
+                passing_trials += 1;
+            }
         }
 
         cards.push(SubjectScorecard {
@@ -595,6 +606,7 @@ pub(crate) fn build_scorecards(target: &Path) -> Vec<SubjectScorecard> {
             local_trials,
             attested_trials,
             required_utility_check_ids: required_ids,
+            utility_passing_trials: passing_trials,
             utility_per_check: per_check,
             receipt_trail: audits,
         });
@@ -624,14 +636,8 @@ fn classify_band(
     if trials == 0 || card.helped == 0 {
         return "unseen";
     }
-    let utility_complete = card.required_utility_check_ids.is_empty()
-        || card
-            .utility_per_check
-            .values()
-            .map(|(passing, _)| *passing)
-            .min()
-            .unwrap_or(0)
-            >= 2;
+    let utility_complete =
+        card.required_utility_check_ids.is_empty() || card.utility_passing_trials >= 2;
     if card.helped >= 2 && !utility_complete {
         return "provisional";
     }
@@ -1230,16 +1236,66 @@ fn valid_receipt_contract(receipt: &Map<String, Value>, skill_id: &str, harness:
     let Some(source) = receipt.get("source").and_then(Value::as_object) else {
         return false;
     };
+    if source.get("schema_version").and_then(Value::as_i64) != Some(1) {
+        return false;
+    }
     if source
-        .get("kind")
+        .get("fingerprint")
         .and_then(Value::as_str)
         .is_none_or(str::is_empty)
         || source
-            .get("identity")
+            .get("metadata_fingerprint")
             .and_then(Value::as_str)
             .is_none_or(str::is_empty)
     {
         return false;
+    }
+    let Some(kind) = source.get("kind").and_then(Value::as_str) else {
+        return false;
+    };
+    let Some(identity) = source.get("identity").and_then(Value::as_str) else {
+        return false;
+    };
+    let Some(reviewed) = source.get("reviewed").and_then(Value::as_bool) else {
+        return false;
+    };
+    if source
+        .get("skill_version")
+        .and_then(Value::as_str)
+        .is_none()
+    {
+        return false;
+    }
+    match kind {
+        "brigade-bundle" => {
+            if identity != format!("{BUNDLED_SOURCE_PREFIX}{skill_id}")
+                || !reviewed
+                || source
+                    .get("brigade_version")
+                    .and_then(Value::as_str)
+                    .is_none_or(str::is_empty)
+            {
+                return false;
+            }
+        }
+        "registry" => {
+            if identity != format!("registry://skills/{skill_id}") || reviewed {
+                return false;
+            }
+        }
+        "path" => {
+            let Some(source_path) = identity.strip_prefix("path:") else {
+                return false;
+            };
+            if source_path == identity
+                || reviewed
+                || source_path.is_empty()
+                || !Path::new(source_path).is_absolute()
+            {
+                return false;
+            }
+        }
+        _ => return false,
     }
     let Some(render) = receipt.get("render").and_then(Value::as_object) else {
         return false;
@@ -1272,6 +1328,13 @@ fn valid_receipt_contract(receipt: &Map<String, Value>, skill_id: &str, harness:
     if render.get("identity").and_then(Value::as_str) != Some(expected_identity.as_str()) {
         return false;
     }
+    let Some(render_fingerprint) = render
+        .get("fingerprint")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    else {
+        return false;
+    };
     let Some(installed) = receipt.get("installed").and_then(Value::as_object) else {
         return false;
     };
@@ -1288,7 +1351,7 @@ fn valid_receipt_contract(receipt: &Map<String, Value>, skill_id: &str, harness:
             return false;
         }
     }
-    true
+    installed.get("skill_fingerprint").and_then(Value::as_str) == Some(render_fingerprint)
 }
 
 fn local_edit_state(

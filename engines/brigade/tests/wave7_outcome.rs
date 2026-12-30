@@ -131,15 +131,21 @@ fn install_scoped_skill_and_manifest(
         "skill_id": skill_id,
         "target": "claude",
         "source": {
+            "schema_version": 1,
             "kind": "brigade-bundle",
             "reviewed": true,
             "identity": format!("brigade://bundled-skills/{skill_id}"),
+            "skill_version": "1.0.0",
+            "fingerprint": edit_fp,
+            "metadata_fingerprint": missing_meta_fp,
+            "brigade_version": "0.38.2",
         },
         "render": {
             "schema_version": 1,
             "harness": "claude",
             "format": "skill-md",
             "identity": render_identity,
+            "fingerprint": skill_fp,
         },
         "installed": {
             "bundle_fingerprint": edit_fp,

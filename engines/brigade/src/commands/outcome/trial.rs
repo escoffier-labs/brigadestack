@@ -572,15 +572,18 @@ fn hook_sessions_dir(target: &Path) -> PathBuf {
         .join("sessions")
 }
 
-fn hook_state_matches(state: &Map<String, Value>, fp: &str, session_id: &str) -> bool {
-    state
-        .get("session_fingerprint")
-        .and_then(Value::as_str)
-        .is_some_and(|s| s == fp)
-        || state
-            .get("session_id")
-            .and_then(Value::as_str)
-            .is_some_and(|s| s == fp || s == session_id)
+fn hook_state_matches(state: &Map<String, Value>, fp: &str, _session_id: &str) -> bool {
+    if state.get("session_fingerprint").and_then(Value::as_str) != Some(fp) {
+        return false;
+    }
+    match state.get("session_id") {
+        None | Some(Value::Null) => true,
+        Some(Value::String(id)) => {
+            let rendered = pyjson::dumps(&json!({"claude_session_id": id}), Style::Compact);
+            sha256_bytes_hex(rendered.as_bytes())[..16] == *fp
+        }
+        Some(_) => false,
+    }
 }
 
 fn valid_hook_start(val: Option<&Value>) -> Option<Map<String, Value>> {
