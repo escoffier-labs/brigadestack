@@ -825,7 +825,7 @@ fn work_task_plan_exact_id_prefix_and_repeated_meta_generation() {
         stderr(&inspect1)
     );
     let i1_json: Value = serde_json::from_str(&stdout(&inspect1)).unwrap();
-    assert_eq!(i1_json["task_id"], "t-1");
+    assert_eq!(i1_json["id"], "t-1");
 
     // Repeated --meta writes while a `plan` binding exists must increment generation 1 -> 2.
     let meta1 = run_brigade(
