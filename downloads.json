@@ -1,33 +1,33 @@
 {
   "schemaVersion": 1,
   "label": "downloads/month",
-  "message": "9,313",
+  "message": "8,877",
   "color": "blue",
-  "total": 9313,
+  "total": 8877,
   "sources": {
     "pypi": {
       "package": "brigadestack",
-      "downloads": 5770,
+      "downloads": 5654,
       "mirrors": false,
       "packages": {
-        "brigadestack": 3290,
-        "brigade-cli": 2480
+        "brigadestack": 3223,
+        "brigade-cli": 2431
       }
     },
     "npm": {
       "package": "brigadestack",
-      "downloads": 3543,
+      "downloads": 3223,
       "packages": {
-        "brigadestack": 1877,
-        "@escoffier-labs/brigade": 1666
+        "brigadestack": 1708,
+        "@escoffier-labs/brigade": 1515
       }
     }
   },
   "period": {
-    "start": "2026-11-29",
-    "end": "2026-12-28",
+    "start": "2026-11-30",
+    "end": "2026-12-29",
     "days": 30,
     "timezone": "UTC"
   },
-  "updatedAt": "2026-12-29T20:11:26Z"
+  "updatedAt": "2026-12-30T19:44:07Z"
 }
