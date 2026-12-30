@@ -423,8 +423,8 @@ fn branch_parent(target: &Path, run_id: &str) -> (Option<String>, bool) {
     if !safe_local_id(parent) || parent == run_id || parent.contains('/') {
         return (None, false);
     }
-    let child_j = format!(".brigade/runs/{run_id}/journal.jsonl");
-    let parent_j = format!(".brigade/runs/{parent}/journal.jsonl");
+    let child_j = format!(".brigade/runs/{run_id}/events/lifecycle.jsonl");
+    let parent_j = format!(".brigade/runs/{parent}/events/lifecycle.jsonl");
     if read_bounded_no_symlink(target, &child_j, MAX_ARTIFACT_BYTES).is_err()
         || read_bounded_no_symlink(target, &parent_j, MAX_ARTIFACT_BYTES).is_err()
     {
