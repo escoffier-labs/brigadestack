@@ -271,16 +271,166 @@ fn default_tools(scope: Option<&BTreeSet<String>>) -> Vec<ToolEntry> {
 fn default_source_text(tool_id: &str) -> &'static str {
     match tool_id {
         "simplify" => {
-            "# Simplify\n\nUse this cross-harness tool source when a repo needs a concise explanation, cleanup plan, or smaller version of a complex artifact.\n"
+            r####"# Simplify
+
+Use this cross-harness tool source when a repo needs a concise explanation, cleanup plan, or smaller version of a complex artifact.
+
+## Intent
+
+Turn dense local context into a clear, actionable summary without changing files, running commands, or hiding important uncertainty.
+
+## Use When
+
+- A plan, issue, design note, or handoff is too broad to act on.
+- A user asks for a shorter version of existing local material.
+- A harness needs the same simplification behavior projected into its native command or skill format.
+
+## Procedure
+
+1. Identify the source material and the target audience.
+2. Preserve concrete facts, commands, file paths, blockers, and decisions.
+3. Remove repetition, speculation, and incidental implementation detail.
+4. Keep unresolved questions explicit.
+5. End with the next concrete action when one is known.
+
+## Boundaries
+
+- Do not invent missing facts.
+- Do not remove safety, privacy, approval, or verification requirements.
+- Do not edit source files unless the user explicitly asks.
+- Do not run commands only to simplify text.
+
+## Output Shape
+
+Prefer:
+
+- one short answer-first paragraph
+- a short list of material facts or decisions
+- a final next action when useful
+"####
         }
         "superpowers" => {
-            "# Superpowers\n\nUse this cross-harness tool source to expose repo-reviewed workflows, skills, and repeatable operating patterns to any agent harness.\n"
+            r####"# Superpowers
+
+Use this cross-harness tool source to expose repo-reviewed workflows, skills, and repeatable operating patterns to any agent harness.
+
+## Intent
+
+Make higher-level capabilities discoverable across Claude, Codex, OpenCode, OpenClaw, Hermes, scripts, MCP adapters, and future harnesses without treating any one harness as canonical.
+
+## Use When
+
+- A repo has a reviewed workflow that should be reused by more than one harness.
+- A command, skill, checklist, or operating pattern needs a single source document before projection.
+- Agents need to know which local capability to use before starting work.
+
+## Procedure
+
+1. Start from the tracked source document in `tools/`.
+2. Project only reviewed content into harness-specific locations.
+3. Keep generated projections local unless the repo intentionally tracks them.
+4. Re-run the relevant Brigade health check after changing source or projections.
+5. Write a handoff when the available cross-harness capability changes in a durable way.
+
+## Boundaries
+
+- Do not auto-install harness plugins or skills.
+- Do not overwrite harness-specific files without an explicit command.
+- Do not store secrets, private host paths, tokens, or user-specific credentials in shared source docs.
+- Do not use projections to bypass repo guidance, approvals, or safety rules.
+
+## Useful Commands
+
+```bash
+brigade tools doctor --target .
+brigade tools list --target .
+brigade tools plan --target .
+```
+
+Use `brigade tools apply` only when the operator explicitly wants reviewed projections written.
+"####
         }
         "frontend" => {
-            "# Frontend\n\nUse this cross-harness tool source when implementing, reviewing, or polishing a user-facing frontend.\n"
+            r####"# Frontend
+
+Use this cross-harness tool source when implementing, reviewing, or polishing a user-facing frontend.
+
+## Intent
+
+Build interfaces that are usable, coherent, responsive, and visually appropriate for the product context instead of generic demo screens.
+
+## Use When
+
+- A task changes a web, mobile, dashboard, game, or interactive UI.
+- A feature needs layout, components, interaction states, or responsive behavior.
+- A frontend should be checked for visual quality before handoff.
+
+## Procedure
+
+1. Read the existing app structure, design system, routes, and component patterns before inventing new UI.
+2. Identify the primary user workflow and make the first screen useful for that workflow.
+3. Use established local components, icons, spacing, colors, and state patterns where they exist.
+4. Build complete controls and states: loading, empty, error, active, disabled, hover, focus, and mobile layouts when relevant.
+5. Keep text fitted to its containers and check for overlap at common desktop and mobile sizes.
+6. Verify with the smallest meaningful browser or screenshot check when the app can run locally.
+
+## Boundaries
+
+- Do not create a landing page when the user asked for an app, tool, game, or workflow screen.
+- Do not add decorative gradients, blobs, cards, or large hero sections unless they serve the product.
+- Do not introduce new UI dependencies unless the task explicitly requires them or the repo already uses them.
+- Do not leave placeholder controls, fake actions, or unreachable states when the user expects a working experience.
+
+## Output Shape
+
+Prefer:
+
+- the implemented UI change
+- the verification command or browser check
+- any remaining responsive or asset caveat
+"####
         }
         "antislop" => {
-            "# Anti-Slop\n\nUse this cross-harness tool source to remove vague, low-quality, performative, or unfinished work before handoff.\n"
+            r####"# Anti-Slop
+
+Use this cross-harness tool source to remove vague, low-quality, performative, or unfinished work before handoff.
+
+## Intent
+
+Force the work to become specific, testable, and useful. Replace generic filler with concrete behavior, evidence, and clear next actions.
+
+## Use When
+
+- An answer, plan, UI, document, or code change feels generic or padded.
+- A task claims success without enough verification.
+- A workflow has placeholders, fake completeness, weak assumptions, or unexplained tradeoffs.
+- A user asks for sharper, less sloppy, or more production-ready work.
+
+## Procedure
+
+1. Name the actual goal in one sentence.
+2. Remove decorative text, vague praise, generic best practices, and unsupported certainty.
+3. Check whether every claim is backed by a file, command, source, screenshot, test, or explicit assumption.
+4. Replace placeholders with working behavior, or label the blocker and the exact missing input.
+5. Prefer root-cause fixes over cosmetic patches.
+6. Run the smallest meaningful verification step before saying the work is done.
+7. Report only the changes, evidence, caveats, and next action that matter.
+
+## Boundaries
+
+- Do not use anti-slop as an excuse to broaden scope.
+- Do not rewrite user intent into a different task.
+- Do not hide uncertainty, skipped verification, or known gaps.
+- Do not make prose terse at the cost of losing required technical detail.
+
+## Output Shape
+
+Prefer:
+
+- concise answer first
+- concrete evidence or verification
+- explicit caveats only when they affect the user
+"####
         }
         _ => "# Tool\n",
     }

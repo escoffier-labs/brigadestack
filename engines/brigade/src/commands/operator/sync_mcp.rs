@@ -199,17 +199,7 @@ fn value_is_truthy(val: &Value) -> bool {
 fn modeled_entry_keys(harness: &str) -> &'static [&'static str] {
     match harness {
         "codex" | "codex-user" => &[
-            "command",
-            "args",
-            "env",
-            "timeout",
-            "url",
-            "type",
-            "transport",
-            "headers",
-            "http_headers",
-            "env_http_headers",
-            "bearer_token_env_var",
+            "command", "args", "env", "timeout", "url", "type", "headers",
         ],
         "opencode" | "opencode-user" => &[
             "type",
@@ -220,18 +210,7 @@ fn modeled_entry_keys(harness: &str) -> &'static [&'static str] {
             "enabled",
             "timeout",
         ],
-        "devin" | "devin-user" => &[
-            "command",
-            "args",
-            "env",
-            "url",
-            "transport",
-            "headers",
-            "type",
-            "http_headers",
-            "env_http_headers",
-            "bearer_token_env_var",
-        ],
+        "devin" | "devin-user" => &["command", "args", "env", "url", "transport", "headers"],
         "antigravity" => &[
             "command",
             "args",
@@ -556,6 +535,15 @@ fn load_canonical(target: &Path) -> (BTreeMap<String, CanonicalServer>, Vec<Stri
             warnings.push(format!("{name}: not an object, skipped"));
             continue;
         };
+        if let Some(native) = obj.get("opencode_native") {
+            if !native.is_null() && !native.is_object() {
+                return (
+                    BTreeMap::new(),
+                    vec![format!("{name}: opencode_native must be an object")],
+                    warnings,
+                );
+            }
+        }
         let mut transport = obj
             .get("transport")
             .and_then(Value::as_str)
@@ -1218,7 +1206,9 @@ fn merge_vscode_inputs(root: &mut Map<String, Value>, section: &Map<String, Valu
                     let mut rest = s;
                     while let Some(pos) = rest.find("${input:") {
                         let after = &rest[pos + "${input:".len()..];
-                        let end = after.find('}').unwrap_or(after.len());
+                        let Some(end) = after.find('}') else {
+                            break;
+                        };
                         let name = &after[..end];
                         let valid = !name.is_empty()
                             && name
@@ -1264,73 +1254,207 @@ fn merge_vscode_inputs(root: &mut Map<String, Value>, section: &Map<String, Valu
     root.insert("inputs".to_string(), Value::Array(inputs));
 }
 
+fn toml_quote_key(key: &str) -> String {
+    if !key.is_empty()
+        && key
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    {
+        key.to_string()
+    } else {
+        serde_json::to_string(key).unwrap_or_else(|_| "\"\"".to_string())
+    }
+}
+
+fn toml_inline_value(val: &Value) -> Result<String, String> {
+    match val {
+        Value::String(s) => Ok(serde_json::to_string(s).unwrap_or_else(|_| "\"\"".to_string())),
+        Value::Bool(b) => Ok(b.to_string()),
+        Value::Number(n) => Ok(n.to_string()),
+        Value::Array(arr) => {
+            let mut parts = Vec::new();
+            for item in arr {
+                parts.push(toml_inline_value(item)?);
+            }
+            Ok(format!("[{}]", parts.join(", ")))
+        }
+        Value::Object(map) => {
+            let mut parts = Vec::new();
+            for (k, v) in map {
+                parts.push(format!("{} = {}", toml_quote_key(k), toml_inline_value(v)?));
+            }
+            Ok(format!("{{ {} }}", parts.join(", ")))
+        }
+        Value::Null => Err("null cannot be represented in TOML".to_string()),
+    }
+}
+
+fn render_toml_table(key: &str, name: &str, val: &Value) -> Result<String, String> {
+    let obj = val
+        .as_object()
+        .ok_or_else(|| format!("MCP server {name} projection must be an object"))?;
+    let mut out = format!("[{}.{}]\n", key, toml_quote_key(name));
+    for (field, value) in obj {
+        out.push_str(&format!(
+            "{} = {}\n",
+            toml_quote_key(field),
+            toml_inline_value(value)?
+        ));
+    }
+    Ok(out)
+}
+
+fn codex_table_server_name(header: &str, top_key: &str) -> Option<String> {
+    let trimmed = header.trim_start();
+    if !trimmed.starts_with('[') || trimmed.starts_with("[[") {
+        return None;
+    }
+    let close = trimmed.find(']')?;
+    let inner = trimmed[1..close].trim();
+    let parts = inner.split('.').map(str::trim).collect::<Vec<_>>();
+    if parts.len() < 2 || parts[0].trim_matches('"') != top_key {
+        return None;
+    }
+    Some(parts[1].trim_matches('"').to_string())
+}
+
+fn render_surgical_toml(
+    existing: Option<&str>,
+    top_key: &str,
+    upserts: &BTreeMap<String, Value>,
+    removes: &BTreeSet<String>,
+) -> Result<String, String> {
+    let mut kept: Vec<String> = Vec::new();
+    let mut insert_at: Option<usize> = None;
+    if let Some(text) = existing {
+        let mut blocks: Vec<(Option<String>, String)> = Vec::new();
+        let mut preamble = String::new();
+        let mut current: Option<(Option<String>, String)> = None;
+        for line in text.split_inclusive('\n') {
+            let starts_header = line.trim_start().starts_with('[');
+            if starts_header {
+                if let Some(block) = current.take() {
+                    blocks.push(block);
+                }
+                let name = codex_table_server_name(line, top_key);
+                current = Some((name, line.to_string()));
+            } else if let Some((_, ref mut body)) = current {
+                body.push_str(line);
+            } else {
+                preamble.push_str(line);
+            }
+        }
+        if let Some(block) = current.take() {
+            blocks.push(block);
+        }
+        for (name, body) in blocks {
+            if let Some(ref server_name) = name {
+                if upserts.contains_key(server_name) || removes.contains(server_name) {
+                    if insert_at.is_none() {
+                        insert_at = Some(kept.len());
+                    }
+                    continue;
+                }
+            }
+            kept.push(body.trim_end_matches('\n').to_string());
+        }
+        if !preamble.trim().is_empty() {
+            let preamble_trim = preamble.trim_end_matches('\n').to_string();
+            let mut combined = vec![preamble_trim];
+            combined.extend(kept);
+            kept = combined;
+        }
+    }
+    let mut rendered_tables = Vec::new();
+    for (name, val) in upserts {
+        rendered_tables.push(render_toml_table(top_key, name, val)?);
+    }
+    let idx = insert_at.unwrap_or(kept.len()).min(kept.len());
+    let mut kept_trim: Vec<String> = kept
+        .into_iter()
+        .map(|b| b.trim_end_matches('\n').to_string())
+        .filter(|b| !b.trim().is_empty())
+        .collect();
+    let insert_idx = idx.min(kept_trim.len());
+    let table_sections: Vec<String> = rendered_tables
+        .into_iter()
+        .map(|t| t.trim_end_matches('\n').to_string())
+        .collect();
+    kept_trim.splice(insert_idx..insert_idx, table_sections);
+    if kept_trim.is_empty() {
+        Ok(String::new())
+    } else {
+        Ok(format!("{}\n", kept_trim.join("\n\n")))
+    }
+}
+
 fn write_native_servers(
+    target: &Path,
     path: &Path,
     adapter: &McpAdapter,
     upserts: &BTreeMap<String, Value>,
     removes: &BTreeSet<String>,
 ) -> Result<(), String> {
+    if !adapter.user_scope && !path_confined_no_symlinks(target, path) {
+        return Err(format!(
+            "refusing to write MCP config outside workspace via symlink: {}",
+            path.display()
+        ));
+    }
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
             .map_err(|err| format!("failed to create {}: {err}", parent.display()))?;
     }
+    if !adapter.user_scope && !path_confined_no_symlinks(target, path) {
+        return Err(format!(
+            "refusing to write MCP config outside workspace via symlink: {}",
+            path.display()
+        ));
+    }
     if adapter.fmt == "toml" {
-        let mut root: toml::map::Map<String, toml::Value> = if path.exists() {
+        let existing_raw = if path.exists() {
             let raw = std::fs::read_to_string(path)
                 .map_err(|err| format!("failed to read {}: {err}", path.display()))?;
             if raw.trim().is_empty() {
-                toml::map::Map::new()
+                None
             } else {
-                match toml::from_str::<toml::Value>(&raw) {
-                    Ok(toml::Value::Table(t)) => t,
-                    _ => {
-                        return Err(format!(
-                            "native_config_malformed: invalid TOML or non-table root in {}",
-                            path.display()
-                        ));
+                let parsed: toml::Value = toml::from_str(&raw).map_err(|err| {
+                    format!(
+                        "native_config_malformed: invalid TOML in {}: {err}",
+                        path.display()
+                    )
+                })?;
+                let root = parsed.as_table().ok_or_else(|| {
+                    format!(
+                        "native_config_malformed: non-table root in {}",
+                        path.display()
+                    )
+                })?;
+                if let Some(section) = root.get(adapter.top_key) {
+                    let table = section.as_table().ok_or_else(|| {
+                        format!(
+                            "native_config_malformed: {} '{}' section must be a table",
+                            path.display(),
+                            adapter.top_key
+                        )
+                    })?;
+                    for (name, val) in table {
+                        if !val.is_table() {
+                            return Err(format!(
+                                "native_config_malformed: {} server '{}' must be a table",
+                                path.display(),
+                                name
+                            ));
+                        }
                     }
                 }
+                Some(raw)
             }
         } else {
-            toml::map::Map::new()
+            None
         };
-        let mut section = match root.remove(adapter.top_key) {
-            Some(toml::Value::Table(t)) => t,
-            None => toml::map::Map::new(),
-            Some(_) => {
-                return Err(format!(
-                    "native_config_malformed: {} '{}' section must be a table",
-                    path.display(),
-                    adapter.top_key
-                ));
-            }
-        };
-        for (name, val) in &section {
-            if matches!(adapter.harness, "opencode" | "opencode-user")
-                && name == "timeout"
-                && !val.is_table()
-            {
-                continue;
-            }
-            if !val.is_table() {
-                return Err(format!(
-                    "native_config_malformed: {} server '{}' must be a table",
-                    path.display(),
-                    name
-                ));
-            }
-        }
-        for name in removes {
-            section.remove(name);
-        }
-        for (name, val) in upserts {
-            let tv = toml::Value::try_from(val.clone())
-                .map_err(|err| format!("failed to convert MCP server {name} to TOML: {err}"))?;
-            section.insert(name.clone(), tv);
-        }
-        root.insert(adapter.top_key.to_string(), toml::Value::Table(section));
-        let rendered = toml::to_string_pretty(&toml::Value::Table(root))
-            .map_err(|err| format!("failed to render TOML: {err}"))?;
+        let rendered =
+            render_surgical_toml(existing_raw.as_deref(), adapter.top_key, upserts, removes)?;
         std::fs::write(path, rendered)
             .map_err(|err| format!("failed to write {}: {err}", path.display()))?;
         return Ok(());
@@ -1391,6 +1515,15 @@ fn write_native_servers(
         section.remove(name);
     }
     for (name, val) in upserts {
+        if matches!(adapter.harness, "opencode" | "opencode-user")
+            && name == "timeout"
+            && section.get(name).is_some_and(|v| !v.is_object())
+        {
+            return Err(format!(
+                "{}: OpenCode server 'timeout' would overwrite scalar mcp.timeout setting",
+                path.display()
+            ));
+        }
         section.insert(name.clone(), val.clone());
     }
     if adapter.harness == "vscode" {
@@ -1754,7 +1887,7 @@ pub(crate) fn run_sync_mcp(args: &OperatorSyncMcpArgs) -> CommandOutcome {
                     let live_fp = entry_fingerprint(adapter.harness, live_val);
                     if live_fp == proj_fp {
                         ("current", "unchanged", "")
-                    } else if args.adopt || args.force {
+                    } else if args.adopt {
                         ("foreign", "update", "adopted")
                     } else {
                         (
@@ -1805,7 +1938,16 @@ pub(crate) fn run_sync_mcp(args: &OperatorSyncMcpArgs) -> CommandOutcome {
                 .get("projected_fingerprint")
                 .and_then(Value::as_str)
                 .unwrap_or("");
-            let (status, action, detail) = if has_blocked_native_keys(adapter.harness, live_val) {
+            let record_native_meta = ["native_auth_keys", "opencode_native_keys"]
+                .iter()
+                .any(|k| rec.get(*k).is_some_and(value_is_truthy));
+            let (status, action, detail) = if record_native_meta {
+                (
+                    "orphan-native-metadata",
+                    "conflict",
+                    "ownership record carries Python native metadata; reconcile manually",
+                )
+            } else if has_blocked_native_keys(adapter.harness, live_val) {
                 (
                     "orphan-native-auth",
                     "conflict",
@@ -1915,7 +2057,7 @@ pub(crate) fn run_sync_mcp(args: &OperatorSyncMcpArgs) -> CommandOutcome {
     }
     if args.write && gate_error.is_none() && counts["conflict"] == 0 && write_error.is_none() {
         for (adapter, dest_path, upserts, removes) in &planned_writes {
-            if let Err(err) = write_native_servers(dest_path, adapter, upserts, removes) {
+            if let Err(err) = write_native_servers(&target, dest_path, adapter, upserts, removes) {
                 write_error = Some(err);
                 break;
             }

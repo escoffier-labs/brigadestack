@@ -178,21 +178,22 @@ pub(crate) fn tool_pack_import(target: &Path, raw_pack: &Path, force: bool) -> (
     let portable_catalog = pack.join("portable-tools.toml");
     if entries.is_empty()
         && entry_conflicts.is_empty()
-        && portable_catalog.is_file()
-        && !path_confined_no_symlinks(&pack, &portable_catalog)
+        && portable_catalog.symlink_metadata().is_ok()
     {
-        entry_conflicts.push(json!({
-            "tool_id": Value::Null,
-            "reason": "portable-tools.toml escapes pack via symlink",
-        }));
-    } else if entries.is_empty() && entry_conflicts.is_empty() && portable_catalog.is_file() {
-        match read_tool_entries(&portable_catalog) {
-            Ok(from_toml) => entries = from_toml,
-            Err(errs) => entry_conflicts.push(json!({
+        if !path_confined_no_symlinks(&pack, &portable_catalog) {
+            entry_conflicts.push(json!({
                 "tool_id": Value::Null,
-                "reason": "portable-tools.toml errors",
-                "errors": errs,
-            })),
+                "reason": "portable-tools.toml escapes pack via symlink",
+            }));
+        } else if portable_catalog.is_file() {
+            match read_tool_entries(&portable_catalog) {
+                Ok(from_toml) => entries = from_toml,
+                Err(errs) => entry_conflicts.push(json!({
+                    "tool_id": Value::Null,
+                    "reason": "portable-tools.toml errors",
+                    "errors": errs,
+                })),
+            }
         }
     }
     let cfg_path = config_path(target);
@@ -625,8 +626,18 @@ pub(crate) fn skill_pack_import(target: &Path, raw_pack: &Path, force: bool) -> 
     let registry_root = target.join(".brigade").join("skills").join("registry");
     let mut conflicts = Vec::new();
     let mut planned = Vec::new();
+    let mut seen_skill_ids = std::collections::BTreeSet::new();
     for sdir in &skill_dirs {
-        let meta: Value = std::fs::read_to_string(sdir.join("skill.json"))
+        let meta_path = sdir.join("skill.json");
+        if meta_path.symlink_metadata().is_ok() && !path_confined_no_symlinks(&pack, &meta_path) {
+            conflicts.push(json!({
+                "skill_id": sdir.file_name().and_then(|n| n.to_str()).unwrap_or(""),
+                "reason": "skill.json escapes pack via symlink",
+                "source": sdir.display().to_string(),
+            }));
+            continue;
+        }
+        let meta: Value = std::fs::read_to_string(&meta_path)
             .ok()
             .and_then(|s| serde_json::from_str::<Value>(&s).ok())
             .unwrap_or(Value::Null);
@@ -646,6 +657,14 @@ pub(crate) fn skill_pack_import(target: &Path, raw_pack: &Path, force: bool) -> 
             conflicts.push(json!({
                 "skill_id": skill_id,
                 "reason": "invalid skill id",
+                "source": sdir.display().to_string(),
+            }));
+            continue;
+        }
+        if !seen_skill_ids.insert(skill_id.clone()) {
+            conflicts.push(json!({
+                "skill_id": skill_id,
+                "reason": "duplicate skill id in pack",
                 "source": sdir.display().to_string(),
             }));
             continue;
