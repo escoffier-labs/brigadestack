@@ -629,7 +629,7 @@ pub(super) fn run_rank(args: &OutcomeRankArgs) -> CommandOutcome {
                 continue;
             }
             let age_days = Timestamp::parse_iso(&rec.ts)
-                .map(|t| (now_ts.0 - t.0).max(0) as f64 / 86_400.0)
+                .map(|t| (now_ts.0 - t.0).max(0) as f64 / 86_400_000_000.0)
                 .unwrap_or(0.0);
             let w = 0.5_f64.powf(age_days / hl);
             let entry = acc.entry(rec.artifact_id.clone()).or_insert((0.0, 0.0));
@@ -899,7 +899,7 @@ pub(super) fn run_reconcile(args: &OutcomeReconcileArgs) -> CommandOutcome {
             let mut d = decide_artifact(helped, hurt, &prior_status, &config);
             if d.action != "hold" && d.action != "rollback" {
                 if let Some(last) = last_action_ts {
-                    if (now_ts.0 - last.0) < config.cooldown_seconds {
+                    if (now_ts.0 - last.0) < config.cooldown_seconds.saturating_mul(1_000_000) {
                         d = ProjectedDecision {
                             action: "hold",
                             new_status: if prior_status == "promoted" {
