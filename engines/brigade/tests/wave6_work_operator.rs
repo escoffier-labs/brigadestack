@@ -456,7 +456,7 @@ fn operator_import_issues_migration_consolidate_and_quickstart() {
     assert!(dogfood_raw.contains("native_read_only_sandbox = false"));
     assert!(dogfood_raw.contains("timeout_seconds = 600.0"));
 
-    // Quickstart with --tool-pack stays fail-closed exit 3.
+    // Quickstart with an invalid --tool-pack path now runs portable-bootstrap and fails closed (exit 1).
     let qs_pack = run_brigade(
         home.path(),
         &[
@@ -468,7 +468,7 @@ fn operator_import_issues_migration_consolidate_and_quickstart() {
             "pack.json",
         ],
     );
-    assert_eq!(qs_pack.status.code(), Some(3));
+    assert_eq!(qs_pack.status.code(), Some(1));
 
     // Adopt, surfaces, and migration import-issues all succeed and write/dedupe inbox.jsonl.
     let adopt_imp = run_brigade(

@@ -1,0 +1,1 @@
+- Port `brigade operator sync-tools`, `operator sync-mcp`, and `operator quickstart --tool-pack/--skill-pack` to the Rust CLI with Python-compatible TOML/MCP state schemas, symlink-safe workspace confinement, and managed pack imports.

@@ -5,10 +5,12 @@
 //! `reviews`), and migration (`status`, `doctor`) commands from
 //! `src/brigade/cli/operator.py` and `src/brigade/operator_cmd/`.
 //!
-//! Explicit residuals that still require Python-only subsystems (`sync-tools`,
-//! `sync-mcp`, `quickstart`, `adopt import-issues`, `surfaces import-issues`,
-//! `migration import-issues`, `migration consolidate`) preserve their exact
-//! clap flags/help and return `CommandOutcome::not_ported(...)` (exit 3).
+//! Native `sync-tools`, `sync-mcp`, and `quickstart --tool-pack/--skill-pack`
+//! are ported in the `operator` submodules. Explicit residuals that still
+//! require Python-only subsystems (`adopt import-issues`,
+//! `surfaces import-issues`, `migration import-issues`, `migration consolidate`)
+//! preserve their exact clap flags/help and return
+//! `CommandOutcome::not_ported(...)` (exit 3).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
@@ -33,6 +35,10 @@ use crate::commands::operator_surfaces::{
     run_surfaces_list, run_surfaces_review, run_surfaces_reviews,
 };
 use crate::commands::{expand_user, json_pretty, not_ported_subcommand};
+
+mod packs;
+mod sync_mcp;
+mod sync_tools;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum OperatorProfile {
@@ -477,8 +483,10 @@ pub fn dispatch(args: &OperatorArgs) -> CommandOutcome {
                 not_ported_subcommand("operator migration", rest)
             }
         },
-        OperatorCommand::SyncTools(_) => CommandOutcome::not_ported("operator sync-tools"),
-        OperatorCommand::SyncMcp(_) => CommandOutcome::not_ported("operator sync-mcp"),
+        OperatorCommand::SyncTools(s) => {
+            sync_tools::run_sync_tools(&s.target, s.dry_run, s.force, s.json)
+        }
+        OperatorCommand::SyncMcp(s) => sync_mcp::run_sync_mcp(s),
         OperatorCommand::Quickstart(q) => run_quickstart(q),
         OperatorCommand::Unported(rest) => not_ported_subcommand("operator", rest),
     }
@@ -2992,9 +3000,6 @@ fn run_quickstart_care_step(target: &Path, enabled: bool, dry_run: bool) -> (Val
 }
 
 fn run_quickstart(args: &OperatorQuickstartArgs) -> CommandOutcome {
-    if args.tool_pack.is_some() || args.skill_pack.is_some() {
-        return CommandOutcome::not_ported("operator quickstart --tool-pack/--skill-pack");
-    }
     let target = resolve(&expand_user(&args.target));
     let selected_harnesses = match parse_quickstart_harnesses(&args.harnesses) {
         Ok(h) => h,
@@ -3148,13 +3153,32 @@ fn run_quickstart(args: &OperatorQuickstartArgs) -> CommandOutcome {
     }));
 
     // portable-bootstrap
-    if args.full || args.depth == DepthChoice::Workspace {
+    let run_portable = args.full
+        || args.depth == DepthChoice::Workspace
+        || args.tool_pack.is_some()
+        || args.skill_pack.is_some();
+    let portable_rc = if run_portable {
+        let (rc, portable_payload) = packs::bootstrap_portable(
+            &target,
+            args.tool_pack.as_deref(),
+            args.skill_pack.as_deref(),
+            args.dry_run,
+            args.force,
+        );
+        let portable_status = if args.dry_run && rc == 0 {
+            "planned"
+        } else if rc == 0 {
+            "ok"
+        } else {
+            "error"
+        };
         steps.push(json!({
             "id": "portable-bootstrap",
-            "status": "skipped",
-            "return_code": 0,
-            "reason": "tool/skill pack projection requires unported `brigade tools`/`brigade skills` commands",
+            "status": portable_status,
+            "return_code": rc,
+            "payload": portable_payload,
         }));
+        rc
     } else {
         steps.push(json!({
             "id": "portable-bootstrap",
@@ -3162,7 +3186,8 @@ fn run_quickstart(args: &OperatorQuickstartArgs) -> CommandOutcome {
             "return_code": 0,
             "reason": "minimal install; pass --full to project the default tool packs",
         }));
-    }
+        0
+    };
 
     // mcp-init
     let mcp_catalog = target.join(".brigade/mcp.json");
@@ -3331,7 +3356,7 @@ fn run_quickstart(args: &OperatorQuickstartArgs) -> CommandOutcome {
     }
 
     let ok = if args.dry_run {
-        init_outcome.exit_code == 0 && operator_init_rc == 0
+        init_outcome.exit_code == 0 && operator_init_rc == 0 && portable_rc == 0
     } else {
         steps.iter().all(|s| {
             let st = s.get("status").and_then(Value::as_str).unwrap_or("");
