@@ -1270,6 +1270,7 @@ fn execute_plan(
                     let verifier_timeout = contract
                         .verifier
                         .timeout_seconds
+                        .map(|t| t.min(contract.budget.latency_seconds))
                         .unwrap_or(contract.budget.latency_seconds);
                     let verify_start = Instant::now();
                     let (v_rc, v_timed_out, v_stdout, v_stderr) = run_command_with_timeout(
