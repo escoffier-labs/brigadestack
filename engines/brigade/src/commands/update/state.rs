@@ -208,6 +208,19 @@ impl UpdateLock {
                 format!("failed to create lock directory {}: {e}", parent.display())
             })?;
         }
+        let meta_name = format!(
+            "{}.reclaim",
+            path.file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("update.lock")
+        );
+        let meta_lock_path = path.with_file_name(meta_name);
+        let _reclaim_guard = brigade_memory::fsio::FileLock::acquire(
+            &meta_lock_path,
+            std::time::Duration::from_secs(5),
+        )
+        .map_err(|_| format!("another brigade update owns lock {}", path.display()))?;
+
         for attempt in 0..2 {
             let mut opts = fs::OpenOptions::new();
             opts.write(true).create_new(true);
