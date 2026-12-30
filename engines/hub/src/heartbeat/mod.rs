@@ -1,4 +1,5 @@
 //! S6 heartbeat routes. All mutations use the hub's single FULL writer.
+mod cloud;
 mod events;
 mod sessions;
 mod status;
@@ -195,11 +196,9 @@ impl writer::Command for Mutation {
 }
 impl Heartbeat {
     pub fn route(method: &str, path: &str) -> bool {
-        // GET /sessions stays on Python: its body carries the T3 observer health view
-        // (`nodes_unknown`), which has no native projection. Add it back with one.
         matches!(
             (method, path),
-            ("POST", "/events" | "/sessions") | ("GET", "/status")
+            ("POST", "/events" | "/sessions") | ("GET", "/status" | "/sessions")
         )
     }
     /// The token check before any handler read. It runs on the lookup pool, so
@@ -227,6 +226,15 @@ impl Heartbeat {
     pub async fn handle(&self, parts: &Parts, body: &[u8]) -> Option<Response<Body>> {
         let key = bearer(parts).unwrap();
         if parts.method == "GET" {
+            let is_sessions = parts.uri.path() == "/sessions";
+            if is_sessions
+                && parts.uri.query().is_some_and(|q| {
+                    url::form_urlencoded::parse(q.as_bytes())
+                        .any(|(name, _)| name == "limit" || name == "cursor")
+                })
+            {
+                return None;
+            }
             let route = self.clone();
             let all = parts
                 .uri
@@ -247,7 +255,12 @@ impl Heartbeat {
                         return Ok(Some(Reply { status, body }));
                     }
                     let now = epoch(route.clock.as_deref());
-                    match status::list(&tx, all, now, route.stale_after) {
+                    let res = if is_sessions {
+                        sessions::list(&tx, all, now)
+                    } else {
+                        status::list(&tx, all, now, route.stale_after)
+                    };
+                    match res {
                         Ok(r) => Ok(r),
                         Err(Error::Refusal(r)) => Ok(Some(r)),
                         Err(Error::Sql(_) | Error::Python) => Ok(None),

@@ -1,7 +1,6 @@
-//! S8 messages seam. S9 selects it for the messages family. `who`, `claims`
-//! and `keys_publish` stay on the Python upstream: the station reads build
-//! paging snapshots over sessions and claims, and a key record is stored in
-//! the client's key order, which serde_json does not keep.
+//! S8 messages seam. S9 selects it for the messages family. `who` and
+//! `claims` stay on the Python upstream (they build paging snapshots over
+//! sessions and claims), and `events_*` belongs to the `cold` route family.
 use crate::registration::{Reply, digest, parse_body, quote};
 use axum::{
     body::{Body, Bytes},
@@ -61,9 +60,9 @@ fn key(parts: &Parts) -> Option<String> {
         .filter(|s| !s.is_empty())
         .map(digest)
 }
-/// Actions the Python upstream keeps answering in native mode.
+/// Actions the Python upstream (or `cold` family for `events_*`) keeps answering.
 fn proxied(action: &str) -> bool {
-    matches!(action, "who" | "claims" | "keys_publish") || action.starts_with("events_")
+    matches!(action, "who" | "claims") || action.starts_with("events_")
 }
 /// The response for a packed writer answer, or `None` to leave the request to
 /// the Python upstream. An unavailable random source keeps main's route answer
@@ -211,6 +210,21 @@ impl Messages {
                 mark(parts, Stage::Writer);
                 left(self.write(caller, key, raw, size).await, body)
             }
+            "keys_publish" => {
+                if brigade_hub::cold::contains_oversized_int(&body) {
+                    return Err(body);
+                }
+                let Ok(body_str) = std::str::from_utf8(&body) else {
+                    return Err(body);
+                };
+                let Ok(parsed) = brigade_hub::policy::parse_json(body_str) else {
+                    return Err(body);
+                };
+                let deduped = brigade_hub::cold::dedup_pyvalue(&parsed);
+                let size = body.len();
+                mark(parts, Stage::Writer);
+                left(self.publish_key(caller, key, deduped, size).await, body)
+            }
             _ => Ok(reply(
                 Fail::error(
                     "action must be send, list, sent, count, ack, reply, who, claims, or identity",
@@ -278,6 +292,39 @@ impl Messages {
             // A valid write carries at most a 96 KiB envelope or a 64 KiB body; larger
             // bodies are refused by validation, so the reservation stays under the cap.
             bytes: (size + 256 * 1024).min(8 * 1024 * 1024),
+            durable: true,
+            deadline: Instant::now() + Duration::from_secs(10),
+        };
+        let result = match self.writer.submit(command, budget).await {
+            Ok(rx) => rx.await.unwrap_or(Err(writer::Failure {
+                status: 503,
+                reason: "writer-stopped",
+            })),
+            Err(e) => Err(e),
+        };
+        Some(match result {
+            Ok(v) => match packed_response(v) {
+                Some(response) => response,
+                None => return None,
+            },
+            Err(e) => Reply::new(
+                e.status,
+                &[("error", quote("hub busy")), ("reason", quote(e.reason))],
+            )
+            .response(),
+        })
+    }
+    async fn publish_key(
+        &self,
+        caller: String,
+        key: String,
+        raw: brigade_hub::policy::PyValue,
+        size: usize,
+    ) -> Option<Response<Body>> {
+        let command = messages::PublishKey { caller, key, raw };
+        let budget = writer::Budget {
+            events: 1,
+            bytes: (size + 64 * 1024).min(8 * 1024 * 1024),
             durable: true,
             deadline: Instant::now() + Duration::from_secs(10),
         };

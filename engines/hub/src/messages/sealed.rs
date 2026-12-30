@@ -169,26 +169,35 @@ pub(crate) fn civil<'a>(
 }
 /// `fleet_hub_message_keys.timestamp`: the mesh timestamp pattern, then a real date.
 pub fn timestamp(value: &Json) -> bool {
-    let Some(text) = value.as_str() else {
-        return false;
-    };
+    value.as_str().and_then(timestamp_us).is_some()
+}
+/// Parse a strict mesh timestamp (`fleet_hub_message_keys.timestamp`) to UTC epoch microseconds.
+pub fn timestamp_us(text: &str) -> Option<i64> {
     let bytes = text.as_bytes();
     if bytes.len() > 32 {
-        return false;
+        return None;
     }
-    let Some((_, _, rest)) = civil(bytes, &[3, 6]) else {
-        return false;
-    };
-    match rest {
-        b"Z" => true,
-        [b'+' | b'-', h1, h2, b':', m1, m2] => {
-            let (Some(h), Some(m)) = (digits(&[*h1, *h2]), digits(&[*m1, *m2])) else {
-                return false;
-            };
-            h <= 23 && m <= 59
+    let ([year, month, day, hour, minute, second], micros, rest) = civil(bytes, &[3, 6])?;
+    let offset_seconds = match rest {
+        b"Z" => 0i64,
+        [sign @ (b'+' | b'-'), h1, h2, b':', m1, m2] => {
+            let (h, m) = (digits(&[*h1, *h2])?, digits(&[*m1, *m2])?);
+            if h > 23 || m > 59 {
+                return None;
+            }
+            let off = h * 3600 + m * 60;
+            if *sign == b'-' { -off } else { off }
         }
-        _ => false,
-    }
+        _ => return None,
+    };
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400);
+    let doy = (153 * (month + if month > 2 { -3 } else { 9 }) + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    let utc_seconds = days * 86_400 + hour * 3600 + minute * 60 + second - offset_seconds;
+    Some(utc_seconds * 1_000_000 + micros)
 }
 fn principal(value: &Json) -> bool {
     let Some(s) = value.as_str() else {
