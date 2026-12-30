@@ -11,7 +11,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 #[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
@@ -440,27 +439,6 @@ fn resolve_step_argv0(argv0: &str, cwd: &Path) -> Option<PathBuf> {
     None
 }
 
-fn run_version_cmd(resolved: &Path, version_cmd: &str) -> String {
-    let Some(tokens) = command_tokens(version_cmd) else {
-        return String::new();
-    };
-    let mut cmd = Command::new(resolved);
-    if tokens.len() > 1 {
-        cmd.args(&tokens[1..]);
-    }
-    match cmd.output() {
-        Ok(out) => {
-            let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            if !stdout.is_empty() {
-                stdout
-            } else {
-                String::from_utf8_lossy(&out.stderr).trim().to_string()
-            }
-        }
-        Err(_) => String::new(),
-    }
-}
-
 fn pin_payload_from_runbook(
     target: &Path,
     payload: &Map<String, Value>,
@@ -531,11 +509,12 @@ fn pin_payload_from_runbook(
                 .and_then(Value::as_str)
                 .filter(|s| !s.trim().is_empty())
             {
+                // Preserve operator-configured version_cmd metadata without executing
+                // untrusted commands sourced from an existing checkout file.
                 entry.insert("version_cmd".to_string(), json!(vcmd));
-                entry.insert(
-                    "version".to_string(),
-                    json!(run_version_cmd(&resolved, vcmd)),
-                );
+                if let Some(prev_ver) = existing.get("version").and_then(Value::as_str) {
+                    entry.insert("version".to_string(), json!(prev_ver));
+                }
             }
         }
         pins.push(Value::Object(entry));
