@@ -990,6 +990,24 @@ fn publish_auto_setup_release_state(
     )
 }
 
+fn acquire_setup_lock(roots: &SetupRoots) -> Result<brigade_memory::fsio::FileLock, String> {
+    let lock_path = PathBuf::from(&roots.data_root)
+        .join("brigade")
+        .join("setup.lock");
+    if let Some(parent) = lock_path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
+    }
+    brigade_memory::fsio::FileLock::acquire(&lock_path, std::time::Duration::from_secs(30)).map_err(
+        |e| {
+            format!(
+                "another brigade setup or rollback owns lock {}: {e}",
+                lock_path.display()
+            )
+        },
+    )
+}
+
 pub fn run_setup_with(
     args: &SetupArgs,
     env: &BTreeMap<String, String>,
@@ -1019,31 +1037,8 @@ pub fn run_setup_with(
             None => manifest::platform_key(None, None)?,
         };
 
-        let _setup_lock = if args.dry_run {
-            None
-        } else {
-            let lock_path = PathBuf::from(&roots.data_root)
-                .join("brigade")
-                .join("setup.lock");
-            if let Some(parent) = lock_path.parent() {
-                fs::create_dir_all(parent)
-                    .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
-            }
-            Some(
-                brigade_memory::fsio::FileLock::acquire(
-                    &lock_path,
-                    std::time::Duration::from_secs(30),
-                )
-                .map_err(|e| {
-                    format!(
-                        "another brigade setup or rollback owns lock {}: {e}",
-                        lock_path.display()
-                    )
-                })?,
-            )
-        };
-
         if args.rollback {
+            let _setup_lock = acquire_setup_lock(&roots)?;
             run_rollback(&roots, &platform, smoke_runner)?;
             return Ok(None);
         }
@@ -1071,9 +1066,9 @@ pub fn run_setup_with(
 
         let current_state_path = PathBuf::from(installed_state_path(&roots.data_root));
         let previous_state_path = PathBuf::from(installed_previous_state_path(&roots.data_root));
-        let current_state = load_installed_state(&current_state_path);
 
         if args.dry_run {
+            let current_state = load_installed_state(&current_state_path);
             let opt_in = setup_opt_in(&requested, current_state.as_ref());
             let plan = build_setup_plan(&manifest_obj, &platform, &roots, &opt_in)?;
             return Ok(Some(render_setup_dry_run(
@@ -1083,6 +1078,9 @@ pub fn run_setup_with(
                 &plan,
             )));
         }
+
+        let _setup_lock = acquire_setup_lock(&roots)?;
+        let current_state = load_installed_state(&current_state_path);
 
         if current_state_path.exists() && current_state.is_none() {
             return Err(format!(
