@@ -2,6 +2,7 @@
 
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 mod alias;
 mod api_probe;
@@ -19,7 +20,7 @@ use crate::commands::work_verify_push_gate_log::{format_utc_iso_py, now_utc_part
 use crate::commands::{expand_user, json_pretty, not_ported_subcommand};
 
 pub use legacy::{LEGACY_CODE_GRAPH_DOC, LEGACY_CODE_GRAPH_TOOL};
-use process::run_json_probe;
+use process::json_probe;
 
 const CODE_GRAPH_DOC: &str = "https://brigade.tools/code-graph";
 const CODE_SEARCH_DOC: &str = "https://brigade.tools/code-search";
@@ -330,9 +331,22 @@ fn code_graph_db(target: &Path) -> PathBuf {
     }
 }
 
+/// Check the index at `db` from inside `target`, wherever the caller is.
+fn engine_doctor(binary: &Path, target: &Path, db: &Path) -> JsonValue {
+    let mut command = Command::new(binary);
+    command
+        .args(["doctor", "--json", "--db"])
+        .arg(db)
+        .current_dir(target);
+    json_probe(command)
+}
+
 fn status_payload(target_raw: &Path) -> JsonValue {
     let target = resolve_target_dir(target_raw);
-    let code_graph_bin = resolve_engine_bin(CODE_GRAPH_BIN_NAME, CODE_GRAPH_BIN_ENV, &[]).ok();
+    // The doctor runs in another directory, so a relative override must be anchored first.
+    let code_graph_bin = resolve_engine_bin(CODE_GRAPH_BIN_NAME, CODE_GRAPH_BIN_ENV, &[])
+        .ok()
+        .map(|bin| std::path::absolute(&bin).unwrap_or(bin));
     let api_bin = which_bin("code-search-api");
     let mcp_bin = which_bin("code-search-mcp");
 
@@ -387,7 +401,7 @@ fn status_payload(target_raw: &Path) -> JsonValue {
         let mut parts: Vec<String> = Vec::new();
 
         if let Some(ref bin) = code_graph_bin {
-            let doctor_res = run_json_probe(bin, &["doctor", "--json"]);
+            let doctor_res = engine_doctor(bin, &target, &db);
             let (gh, gs) = if !db_present {
                 (
                     "unwired".to_string(),

@@ -199,9 +199,18 @@ pub(crate) fn run_foreground(command: Command, timeout_secs: f64) -> Captured {
 
 /// Run a probe and report it as JSON with credentials redacted.
 pub(crate) fn run_json_probe(program: &Path, args: &[&str]) -> JsonValue {
-    let mut argv = vec![program.display().to_string()];
-    argv.extend(args.iter().map(|arg| (*arg).to_string()));
-    let result = run_probe(program, args, PROBE_TIMEOUT_SECS);
+    let mut command = Command::new(program);
+    command.args(args);
+    json_probe(command)
+}
+
+/// Run `command` as given, working directory included, like [`run_json_probe`].
+pub(crate) fn json_probe(command: Command) -> JsonValue {
+    let argv: Vec<String> = std::iter::once(command.get_program())
+        .chain(command.get_args())
+        .map(|part| part.to_string_lossy().into_owned())
+        .collect();
+    let result = run(command, PROBE_TIMEOUT_SECS, PROBE_CAPTURE_BYTES, true);
     let clip = |raw: &[u8]| {
         redact_text(&String::from_utf8_lossy(raw))
             .chars()

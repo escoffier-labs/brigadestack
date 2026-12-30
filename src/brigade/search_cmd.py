@@ -9,6 +9,7 @@ fail-open when optional search tools are absent.
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 from typing import Any
 
@@ -42,9 +43,31 @@ BOUNDARIES = [
 ]
 
 
+def _engine_doctor(binary: str, target: Path, db: Path) -> dict[str, Any]:
+    """Check the index at ``db`` from inside ``target``, wherever the caller is."""
+    command = [binary, "doctor", "--json", "--db", str(db)]
+    result = proc.run(command, timeout=30.0, cwd=target)
+    data = result.json()
+    parsed = data if isinstance(data, dict) else None
+    # Same fields as station_health.run_json, which takes no working directory.
+    return {
+        "command": command,
+        "exit_code": result.code,
+        "stdout_json": parsed,
+        "stdout_unparsed": None if parsed is not None else (result.stdout or "")[:500],
+        "stderr": (result.stderr or "")[:500],
+    }
+
+
+def _resolve_engine() -> str | None:
+    """Anchor a relative override, because the doctor runs in another directory."""
+    binary = component_bins.resolve("brigade-code-graph")
+    return os.path.abspath(binary) if binary and not Path(binary).root else binary
+
+
 def status_payload(target: Path) -> dict[str, Any]:
     target = target.expanduser().resolve()
-    graphtrail_bin = component_bins.resolve("brigade-code-graph")
+    graphtrail_bin = _resolve_engine()
     api_bin = proc.which("code-search-api")
     mcp_bin = proc.which("code-search-mcp")
     try:
@@ -114,9 +137,9 @@ def status_payload(target: Path) -> dict[str, Any]:
             graph_summary = (
                 db_error or f"{Path(graphtrail_bin).name} installed; run `{graphtrail_bin} sync` to build {db}"
             )
-            graph_doctor = health.run_json([graphtrail_bin, "doctor", "--json"], timeout=30.0)
+            graph_doctor = _engine_doctor(graphtrail_bin, target, db)
         else:
-            graph_doctor = health.run_json([graphtrail_bin, "doctor", "--json"], timeout=30.0)
+            graph_doctor = _engine_doctor(graphtrail_bin, target, db)
             code_graph_row["doctor"] = graph_doctor
             exit_code = int(graph_doctor.get("exit_code") or 0)
             if exit_code == 124:

@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import json
 import os
+from pathlib import Path
+
+import pytest
 
 from brigade import search_cmd
 
@@ -129,3 +132,45 @@ def test_search_status_with_only_the_canonical_executable_names_it(monkeypatch, 
     assert f"run `{resolved} sync`" in payload["summary"]
     assert f"`{search_cmd.LEGACY_CODE_GRAPH_TOOL} sync`" not in payload["summary"]
     assert f"{resolved} sync" in payload["next_commands"]
+
+
+@pytest.mark.parametrize("override", [None, os.path.join("custom", "index.db")])
+@pytest.mark.parametrize(
+    ("target_state", "parent_state", "health", "exit_code"),
+    [("healthy", None, "ok", 0), ("healthy", "stale", "ok", 0), ("stale", "healthy", "fail", 1)],
+)
+def test_search_checks_the_target_from_another_directory(
+    monkeypatch, tmp_path, override, target_state, parent_state, health, exit_code
+):
+    parent = tmp_path.resolve()
+    repo = parent / "repo"
+    index = override or str(search_cmd.engine_paths.CODE_GRAPH_DB)
+    for root, state in ((repo, target_state), (parent, parent_state)):
+        (root / index).parent.mkdir(parents=True)
+        if state is not None:
+            (root / index).write_text(state)
+    if override is None:
+        monkeypatch.delenv("BRIGADE_CODE_GRAPH_DB", raising=False)
+    else:
+        monkeypatch.setenv("BRIGADE_CODE_GRAPH_DB", override)
+    monkeypatch.chdir(parent)
+    monkeypatch.setattr(search_cmd.proc, "which", lambda cmd: None)
+    relative = os.path.join("bin", search_cmd.CODE_GRAPH_TOOL)
+    monkeypatch.setattr(search_cmd.component_bins, "resolve", lambda name, **kw: relative)
+    calls = []
+
+    def engine(args, *, cwd=None, **kw):
+        # Resolve the database as the engine would: relative to its working directory.
+        calls.append((args, Path(cwd)))
+        db = Path(cwd) / args[args.index("--db") + 1]
+        return search_cmd.proc.Result(0 if db.read_text() == "healthy" else 1, "{}", "")
+
+    monkeypatch.setattr(search_cmd.proc, "run", engine)
+
+    payload = search_cmd.status_payload(Path("./repo"))
+    assert payload["health"] == health
+    assert search_cmd.doctor(target=Path("./repo"), json_output=True) == exit_code
+
+    db = payload["tools"][search_cmd.CODE_GRAPH_TOOL]["db_path"]
+    assert db == str(repo / index)
+    assert calls == [([str(parent / relative), "doctor", "--json", "--db", db], repo)] * 2

@@ -139,7 +139,7 @@ fn search_finds_the_engine_index_and_repeats_its_row() {
     let fixture = Fixture::new();
     fixture.stub(
         CANONICAL,
-        r#"[ "$*" = "doctor --json" ] && echo '{"ok": true}'"#,
+        r#"[ "$1 $2 $3" = "doctor --json --db" ] && echo '{"ok": true}'"#,
     );
     let db = fixture.write_index(".brigade/code-graph/code-graph.db");
 
@@ -174,6 +174,64 @@ fn search_index_override_is_relative_to_the_target() {
     let row = payload(&output)["tools"][CANONICAL].clone();
     assert_eq!(row["db_path"], db.to_str().unwrap());
     assert_eq!(row["health"], "ok");
+}
+
+/// The engine's own view: healthy only for the index and directory it was given.
+#[test]
+fn search_checks_the_target_from_another_directory() {
+    for (override_db, index) in [
+        (None, ".brigade/code-graph/code-graph.db"),
+        (Some("custom/index.db"), "custom/index.db"),
+    ] {
+        let fixture = Fixture::new();
+        fixture.stub(
+            CANONICAL,
+            concat!(
+                "[ \"$1 $2 $3\" = \"doctor --json --db\" ] || exit 9\n",
+                "printf '{\"cwd\":\"%s\",\"db\":\"%s\"}' \"$PWD\" \"$4\"\n",
+                "read -r state < \"$4\" && [ \"$state\" = healthy ]",
+            ),
+        );
+        let parent = fixture.root.path().canonicalize().unwrap();
+        let target_db = fixture.write_index(index);
+        let parent_db = parent.join(index);
+        std::fs::create_dir_all(parent_db.parent().unwrap()).unwrap();
+
+        for (target_state, parent_state, health, exit) in [
+            ("healthy\n", None, "ok", 0),
+            ("healthy\n", Some("stale\n"), "ok", 0),
+            ("stale\n", Some("healthy\n"), "fail", 1),
+        ] {
+            std::fs::write(&target_db, target_state).unwrap();
+            let _ = std::fs::remove_file(&parent_db);
+            if let Some(state) = parent_state {
+                std::fs::write(&parent_db, state).unwrap();
+            }
+            for verb in ["status", "doctor"] {
+                let mut command =
+                    fixture.command(&["search", verb, "--target", "./repo", "--json"]);
+                command
+                    .current_dir(&parent)
+                    .env("BRIGADE_CODE_GRAPH_BIN", format!("./bin/{CANONICAL}"));
+                if let Some(value) = override_db {
+                    command.env("BRIGADE_CODE_GRAPH_DB", value);
+                }
+                let output = command.output().unwrap();
+                let expected_exit = if verb == "doctor" { exit } else { 0 };
+                assert_eq!(output.status.code(), Some(expected_exit));
+                let shown = payload(&output);
+                assert_eq!(shown["health"], health, "{verb} {index}");
+                let row = &shown["tools"][CANONICAL];
+                assert_eq!(row["db_path"], target_db.to_str().unwrap());
+                assert_eq!(
+                    row["doctor"]["stdout_json"],
+                    json!({"cwd": fixture.repo(), "db": target_db})
+                );
+                let program = row["doctor"]["command"][0].as_str().unwrap();
+                assert!(Path::new(program).is_absolute(), "{program}");
+            }
+        }
+    }
 }
 
 #[test]
