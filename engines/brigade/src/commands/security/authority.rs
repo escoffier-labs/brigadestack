@@ -907,32 +907,13 @@ fn generate_transaction_id(fingerprint: &str, ts: &str) -> String {
     sha256_hex(seed.as_bytes())[..32].to_string()
 }
 
-struct AuthorityLockGuard(PathBuf);
-
-impl Drop for AuthorityLockGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
-    }
-}
-
-fn acquire_isolation_marker_lock() -> Result<AuthorityLockGuard, String> {
+fn acquire_isolation_marker_lock() -> Result<brigade_memory::fsio::FileLock, String> {
     let dir = user_brigade_dir()?;
     fs::create_dir_all(&dir)
         .map_err(|_| "authority isolation marker lock dir is unavailable".to_string())?;
-    let lock_path = dir.join("authority-isolation.lock");
-    let mut opts = OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600).custom_flags(o_nofollow_flag());
-    }
-    let mut file = opts
-        .open(&lock_path)
-        .map_err(|e| format!("authority isolation marker lock is busy or unavailable: {e}"))?;
-    let _ = writeln!(file, "{}", std::process::id());
-    let _ = file.sync_all();
-    Ok(AuthorityLockGuard(lock_path))
+    let lock_path = dir.join(".authority-isolation.lock");
+    brigade_memory::fsio::FileLock::acquire(&lock_path, std::time::Duration::from_secs(5))
+        .map_err(|e| format!("authority isolation marker lock is busy or unavailable: {e}"))
 }
 
 fn downgrade_external_directory_authority(workspace: &Path) -> Result<Value, String> {

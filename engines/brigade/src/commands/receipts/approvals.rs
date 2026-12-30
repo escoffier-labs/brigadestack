@@ -1596,6 +1596,206 @@ fn parse_v1_signed_subjects(
     Some((tree?, receipts))
 }
 
+fn is_env_assignment_token(token: &str) -> bool {
+    let Some((name, _)) = token.split_once('=') else {
+        return false;
+    };
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn derive_test_name(cmd: &Map<String, Value>) -> String {
+    if let Some(check_id) = cmd.get("check_id") {
+        let s = match check_id {
+            Value::String(v) => v.trim().to_string(),
+            Value::Null => String::new(),
+            other => other.to_string().trim().to_string(),
+        };
+        if !s.is_empty() {
+            return s;
+        }
+    }
+    let tokens: Vec<String> = if let Some(arr) = cmd.get("argv").and_then(Value::as_array) {
+        if !arr.is_empty() {
+            arr.iter()
+                .map(|v| match v {
+                    Value::String(s) => s.clone(),
+                    other => other.to_string(),
+                })
+                .collect()
+        } else {
+            Vec::new()
+        }
+    } else {
+        let raw = cmd
+            .get("command")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        raw.split_whitespace().map(String::from).collect()
+    };
+
+    let mut cleaned: Vec<String> = tokens
+        .into_iter()
+        .filter(|t| !is_env_assignment_token(t))
+        .collect();
+    if cleaned.is_empty() {
+        return "command".to_string();
+    }
+    cleaned[0] = Path::new(&cleaned[0])
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(&cleaned[0])
+        .to_string();
+    for tok in cleaned.iter_mut().skip(1) {
+        if tok.contains('/') || tok.contains(std::path::MAIN_SEPARATOR) {
+            *tok = Path::new(tok.as_str())
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(tok.as_str())
+                .to_string();
+        }
+    }
+    cleaned.join(" ")
+}
+
+fn extract_statement_run_id(statement: &Map<String, Value>) -> Option<String> {
+    let pred = statement.get("predicate").and_then(Value::as_object)?;
+    if let Some(url) = pred.get("url").and_then(Value::as_str) {
+        if let Some(candidate) = url.strip_prefix("urn:brigade:verify:") {
+            if is_valid_run_id(candidate) {
+                return Some(candidate.to_string());
+            }
+        }
+    }
+    if let Some(run_ref) = pred.get("run").and_then(Value::as_object) {
+        if let Some(candidate) = run_ref.get("id").and_then(Value::as_str) {
+            if is_valid_run_id(candidate) {
+                return Some(candidate.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn build_test_result_statement(
+    receipt: &Map<String, Value>,
+    receipt_sha256: &str,
+) -> Option<Value> {
+    let tree_fingerprint = receipt.get("tree_fingerprint").filter(|v| !v.is_null())?;
+    let changes_patch_sha256 = receipt
+        .get("changes_patch_sha256")
+        .filter(|v| !v.is_null())?;
+    let run_id = match receipt.get("run_id") {
+        Some(Value::String(s)) => s.trim().to_string(),
+        Some(Value::Null) | None => String::new(),
+        Some(other) => other.to_string().trim().to_string(),
+    };
+
+    let mut passed_tests = Vec::new();
+    let mut failed_tests = Vec::new();
+    if let Some(commands) = receipt.get("commands").and_then(Value::as_array) {
+        for cmd_val in commands {
+            let Some(cmd) = cmd_val.as_object() else {
+                continue;
+            };
+            let test_name = derive_test_name(cmd);
+            if cmd.get("exit_code").and_then(Value::as_i64) == Some(0) {
+                passed_tests.push(Value::String(test_name));
+            } else {
+                failed_tests.push(Value::String(test_name));
+            }
+        }
+    }
+
+    let result_passed = receipt.get("status").and_then(Value::as_str) == Some("completed")
+        && failed_tests.is_empty();
+    let predicate_result = if result_passed { "PASSED" } else { "FAILED" };
+
+    let mut brigade_annotations = Map::new();
+    for key in ["run_id", "baseline_commit", "producer_run_id"] {
+        if let Some(v) = receipt.get(key).filter(|v| !v.is_null()) {
+            brigade_annotations.insert(key.to_string(), v.clone());
+        }
+    }
+
+    let mut config_descriptor = Map::new();
+    config_descriptor.insert(
+        "name".to_string(),
+        Value::String("receipt.json".to_string()),
+    );
+    config_descriptor.insert(
+        "uri".to_string(),
+        Value::String(format!("urn:brigade:verify:{run_id}:receipt")),
+    );
+    config_descriptor.insert("digest".to_string(), json!({ "sha256": receipt_sha256 }));
+    config_descriptor.insert(
+        "mediaType".to_string(),
+        Value::String("application/json".to_string()),
+    );
+    if !brigade_annotations.is_empty() {
+        config_descriptor.insert(
+            "annotations".to_string(),
+            json!({ "brigade": Value::Object(brigade_annotations) }),
+        );
+    }
+
+    Some(json!({
+        "_type": IN_TOTO_STATEMENT_TYPE,
+        "subject": [
+            { "name": "git:tree", "digest": { "gitTree": tree_fingerprint } },
+            { "name": "changes.patch", "digest": { "sha256": changes_patch_sha256 } },
+        ],
+        "predicateType": IN_TOTO_TEST_RESULT_PREDICATE_TYPE,
+        "predicate": {
+            "result": predicate_result,
+            "configuration": [Value::Object(config_descriptor)],
+            "url": format!("urn:brigade:verify:{run_id}"),
+            "passedTests": Value::Array(passed_tests),
+            "warnedTests": [],
+            "failedTests": Value::Array(failed_tests),
+        },
+    }))
+}
+
+fn canonical_statement_bytes(statement: &Value) -> Vec<u8> {
+    fn sort_val(v: &Value) -> Value {
+        match v {
+            Value::Object(map) => {
+                let mut keys: Vec<&String> = map.keys().collect();
+                keys.sort();
+                let mut out = Map::new();
+                for k in keys {
+                    out.insert(k.clone(), sort_val(&map[k]));
+                }
+                Value::Object(out)
+            }
+            Value::Array(arr) => Value::Array(arr.iter().map(sort_val).collect()),
+            other => other.clone(),
+        }
+    }
+    serde_json::to_vec(&sort_val(statement)).unwrap_or_default()
+}
+
+fn verify_test_result_rederivation(
+    receipt: &Map<String, Value>,
+    receipt_sha256: &str,
+    verify_run_id: &str,
+    statement: &Map<String, Value>,
+    payload_bytes: &[u8],
+) -> bool {
+    if extract_statement_run_id(statement).as_deref() != Some(verify_run_id) {
+        return false;
+    }
+    let Some(rederived) = build_test_result_statement(receipt, receipt_sha256) else {
+        return false;
+    };
+    canonical_statement_bytes(&rederived) == payload_bytes
+}
+
 fn collect_v1_verify_receipts(
     target: &Path,
     producer_run_id: &str,
@@ -1661,14 +1861,24 @@ fn collect_v1_verify_receipts(
                 .and_then(|v| v.as_object().cloned())
                 .and_then(|env| {
                     let (stmt, stmt_bytes) = decode_dsse_statement(&env)?;
-                    verify_attestation_envelope(
+                    let verified = verify_attestation_envelope(
                         target,
                         &env,
                         &stmt,
                         &stmt_bytes,
                         None,
                         IN_TOTO_TEST_RESULT_PREDICATE_TYPE,
-                    )
+                    )?;
+                    if !verify_test_result_rederivation(
+                        &receipt,
+                        &receipt_sha256,
+                        &verify_run_id,
+                        &stmt,
+                        &stmt_bytes,
+                    ) {
+                        return None;
+                    }
+                    Some(verified)
                 });
             if let Some(v) = verified_att {
                 keyids.insert(v.keyid);
@@ -2080,7 +2290,7 @@ fn collect_v2_test_result_evidence(
         if receipt.get("producer_run_id").and_then(Value::as_str) != Some(producer_run_id) {
             continue;
         }
-        let _receipt_sha = snapshot_stored_receipt(&receipt)?;
+        let receipt_sha256 = snapshot_stored_receipt(&receipt)?;
         let tree_fp = receipt
             .get("tree_fingerprint")
             .and_then(Value::as_str)
@@ -2143,6 +2353,18 @@ fn collect_v2_test_result_evidence(
             IN_TOTO_TEST_RESULT_PREDICATE_TYPE,
         )
         .ok_or_else(|| "Test Result attestation failed verification".to_string())?;
+        if !verify_test_result_rederivation(
+            &receipt,
+            &receipt_sha256,
+            verify_run_id,
+            &statement,
+            &payload_bytes,
+        ) {
+            return Err(
+                "Test Result attestation failed receipt re-derivation or run_id binding"
+                    .to_string(),
+            );
+        }
         let predicate = statement
             .get("predicate")
             .and_then(Value::as_object)

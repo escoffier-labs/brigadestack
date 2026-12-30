@@ -1268,3 +1268,575 @@ fn receipts_verify_strict_approvals_signed_v1_sod_and_krl_revocation() {
         .unwrap();
     assert_eq!(rev_ok["status"], "APPROVAL-INVALID");
 }
+
+#[cfg(unix)]
+#[test]
+fn receipts_verify_strict_approvals_v2_accepts_rederived_and_rejects_swapped_test_result() {
+    use std::io::Write as _;
+    use std::process::Stdio;
+
+    let tmp = TempDir::new().unwrap();
+    let target = tmp.path().join("repo");
+    fs::create_dir_all(target.join(".brigade/attestation")).unwrap();
+
+    let key_approver = tmp.path().join("approver");
+    let key_producer = tmp.path().join("producer");
+    let key_requester = tmp.path().join("requester");
+    for (k, comment) in [
+        (&key_approver, "alice@example.com"),
+        (&key_producer, "ci@example.com"),
+        (&key_requester, "bot@example.com"),
+    ] {
+        let status = Command::new("ssh-keygen")
+            .args([
+                "-t",
+                "ed25519",
+                "-N",
+                "",
+                "-C",
+                comment,
+                "-f",
+                k.to_str().unwrap(),
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+
+    let get_fp = |k: &Path| -> String {
+        let out = Command::new("ssh-keygen")
+            .args(["-lf", &format!("{}.pub", k.display())])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        String::from_utf8_lossy(&out.stdout)
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .to_string()
+    };
+    let fp_approver = get_fp(&key_approver);
+    let fp_producer = get_fp(&key_producer);
+    let fp_requester = get_fp(&key_requester);
+
+    let mut signers = String::new();
+    for (principal, k) in [
+        ("alice@example.com", &key_approver),
+        ("ci@example.com", &key_producer),
+        ("bot@example.com", &key_requester),
+    ] {
+        let pub_line = fs::read_to_string(format!("{}.pub", k.display())).unwrap();
+        let parts: Vec<&str> = pub_line.split_whitespace().collect();
+        signers.push_str(&format!(
+            "{principal} namespaces=\"brigade-attestation\" {} {}\n",
+            parts[0], parts[1]
+        ));
+    }
+    fs::write(target.join(".brigade/attestation/allowed_signers"), signers).unwrap();
+
+    let b64_enc = |input: &[u8]| -> String {
+        const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::new();
+        for chunk in input.chunks(3) {
+            let b0 = chunk[0];
+            let b1 = if chunk.len() > 1 { chunk[1] } else { 0 };
+            let b2 = if chunk.len() > 2 { chunk[2] } else { 0 };
+            out.push(T[(b0 >> 2) as usize] as char);
+            out.push(T[(((b0 & 3) << 4) | (b1 >> 4)) as usize] as char);
+            out.push(if chunk.len() > 1 {
+                T[(((b1 & 15) << 2) | (b2 >> 6)) as usize] as char
+            } else {
+                '='
+            });
+            out.push(if chunk.len() > 2 {
+                T[(b2 & 63) as usize] as char
+            } else {
+                '='
+            });
+        }
+        out
+    };
+
+    let canonical_bytes = |val: &Value| -> Vec<u8> {
+        fn sort_v(v: &Value) -> Value {
+            match v {
+                Value::Object(m) => {
+                    let mut ks: Vec<&String> = m.keys().collect();
+                    ks.sort();
+                    let mut out = serde_json::Map::new();
+                    for k in ks {
+                        out.insert(k.clone(), sort_v(&m[k]));
+                    }
+                    Value::Object(out)
+                }
+                Value::Array(a) => Value::Array(a.iter().map(sort_v).collect()),
+                x => x.clone(),
+            }
+        }
+        serde_json::to_vec(&sort_v(val)).unwrap()
+    };
+
+    let sign_envelope = |stmt_bytes: &[u8], signing_key: &Path, kid: &str| -> Value {
+        let pt = "application/vnd.in-toto+json";
+        let prefix = format!("DSSEv1 {} {} {} ", pt.len(), pt, stmt_bytes.len());
+        let mut pae = prefix.into_bytes();
+        pae.extend_from_slice(stmt_bytes);
+        let mut child = Command::new("ssh-keygen")
+            .args([
+                "-Y",
+                "sign",
+                "-f",
+                signing_key.to_str().unwrap(),
+                "-n",
+                "brigade-attestation",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(&pae).unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success());
+        json!({
+            "payloadType": pt,
+            "payload": b64_enc(stmt_bytes),
+            "signatures": [{
+                "keyid": kid,
+                "sig": b64_enc(&out.stdout),
+            }],
+            "brigade": {
+                "profile": "brigade.sshsig-dsse.v1",
+                "namespace": "brigade-attestation",
+            }
+        })
+    };
+
+    let tree_fp = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    let baseline = "1111111111111111111111111111111111111111";
+    let patch_bytes = b"diff --git a/x b/x\n";
+    let patch_sha = sha256_hex(patch_bytes);
+
+    let run_id = "run-v2-ok";
+    let make_verify_run =
+        |vrun_id: &str, vtree: &str, vpatch_sha: &str| -> (Value, Vec<u8>, Value) {
+            let mut receipt = json!({
+                "run_id": vrun_id,
+                "producer_run_id": run_id,
+                "status": "completed",
+                "tree_fingerprint": vtree,
+                "baseline_commit": baseline,
+                "changes_patch_sha256": vpatch_sha,
+                "commands": [{"check_id": "unit", "exit_code": 0}],
+            });
+            let receipt_sha = sha256_hex(&canonical_bytes(&receipt));
+            receipt.as_object_mut().unwrap().insert(
+                "digests".to_string(),
+                json!({
+                    "algorithm": "sha256",
+                    "logs": {},
+                    "receipt_sha256": receipt_sha,
+                }),
+            );
+            let stmt = json!({
+                "_type": "https://in-toto.io/Statement/v1",
+                "subject": [
+                    {"name": "git:tree", "digest": {"gitTree": vtree}},
+                    {"name": "changes.patch", "digest": {"sha256": vpatch_sha}},
+                ],
+                "predicateType": "https://in-toto.io/attestation/test-result/v0.1",
+                "predicate": {
+                    "result": "PASSED",
+                    "configuration": [{
+                        "name": "receipt.json",
+                        "uri": format!("urn:brigade:verify:{vrun_id}:receipt"),
+                        "digest": {"sha256": receipt_sha},
+                        "mediaType": "application/json",
+                        "annotations": {
+                            "brigade": {
+                                "run_id": vrun_id,
+                                "baseline_commit": baseline,
+                                "producer_run_id": run_id,
+                            }
+                        }
+                    }],
+                    "url": format!("urn:brigade:verify:{vrun_id}"),
+                    "passedTests": ["unit"],
+                    "warnedTests": [],
+                    "failedTests": [],
+                }
+            });
+            let stmt_bytes = canonical_bytes(&stmt);
+            let env = sign_envelope(&stmt_bytes, &key_producer, &fp_producer);
+            (receipt, stmt_bytes, env)
+        };
+
+    // Write valid verify run vrun-good.
+    let vrun_dir = target.join(".brigade/work/verify-runs/vrun-good");
+    fs::create_dir_all(&vrun_dir).unwrap();
+    fs::write(vrun_dir.join("changes.patch"), patch_bytes).unwrap();
+    let (good_receipt, good_tr_bytes, good_tr_env) =
+        make_verify_run("vrun-good", tree_fp, &patch_sha);
+    fs::write(
+        vrun_dir.join("receipt.json"),
+        serde_json::to_string_pretty(&good_receipt).unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        vrun_dir.join("attestation.json"),
+        serde_json::to_string_pretty(&good_tr_env).unwrap(),
+    )
+    .unwrap();
+
+    // Build v2 approval run with signed agent-request and signed human-approval/v2.
+    let run_dir = target.join(".brigade/runs").join(run_id);
+    fs::create_dir_all(run_dir.join("events")).unwrap();
+    fs::create_dir_all(run_dir.join("approvals")).unwrap();
+    fs::create_dir_all(run_dir.join("requests")).unwrap();
+
+    let nonce = "fedcba9876543210fedcba9876543210";
+    let req_nonce = "11223344556677889900aabbccddeeff";
+    let task_sha = sha256_hex(b"task-description");
+    let reason_text = "verified v2 tests";
+    let mut reason_msg = Vec::new();
+    reason_msg.extend_from_slice(nonce.as_bytes());
+    reason_msg.push(0);
+    reason_msg.extend_from_slice(reason_text.as_bytes());
+    let reason_sha = sha256_hex(&reason_msg);
+    let req_stmt = json!({
+        "_type": "https://in-toto.io/Statement/v1",
+        "subject": [
+            {"name": "git:baseline", "digest": {"gitCommit": baseline}},
+        ],
+        "predicateType": "https://brigade.dev/attestation/agent-request/v1",
+        "predicate": {
+            "schemaVersion": 1,
+            "run": {"id": run_id},
+            "taskSha256": task_sha,
+            "requestedAt": "2026-04-01T10:00:00Z",
+            "nonce": req_nonce,
+        }
+    });
+    let req_bytes = canonical_bytes(&req_stmt);
+    let req_stmt_sha = sha256_hex(&req_bytes);
+    let req_env = sign_envelope(&req_bytes, &key_requester, &fp_requester);
+    let req_env_sha = sha256_hex(&canonical_bytes(&req_env));
+    fs::write(
+        run_dir.join(format!("requests/{req_nonce}.json")),
+        serde_json::to_string_pretty(&req_env).unwrap(),
+    )
+    .unwrap();
+
+    fs::write(
+        run_dir.join("run.json"),
+        serde_json::to_string_pretty(&json!({
+            "run_id": run_id,
+            "tree_fingerprint": tree_fp,
+            "approval": { "reason": reason_text },
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let mut ev1 = json!({
+        "sequence": 1,
+        "event_type": "request.signed",
+        "previous_digest": Value::Null,
+        "recorded_at": "2026-04-01T10:00:00Z",
+        "payload": {
+            "nonce": req_nonce,
+            "attestation_path": format!("requests/{req_nonce}.json"),
+            "requester_principal": "bot@example.com",
+            "requester_keyid": fp_requester,
+            "baseline_commit": baseline,
+            "task_sha256": task_sha,
+            "statement_sha256": req_stmt_sha,
+        },
+    });
+    let d1 = sha256_hex(&canonical_bytes(&ev1));
+    ev1.as_object_mut()
+        .unwrap()
+        .insert("event_digest".to_string(), json!(d1));
+
+    let sod_v2_text = "brigade.sod.v2\napprover.kind must be human.\napprover keyid must differ from every verified Test Result producer key.\nrequester identity must be verified from the signed request evidence.\napprover principal and keyid must differ from the verified requester.\napprover keyid must differ from the workspace attestation key when present.\napproval journal sequence must precede every merge or ship stage event.\nan allow decision must be unexpired at verification time.\n";
+    let sod_v2_sha = sha256_hex(sod_v2_text.as_bytes());
+    let tr_payload_sha = sha256_hex(&good_tr_bytes);
+    let tr_env_sha = sha256_hex(&canonical_bytes(&good_tr_env));
+
+    let v2_stmt = json!({
+        "_type": "https://in-toto.io/Statement/v1",
+        "subject": [
+            {"name": "git:tree", "digest": {"gitTree": tree_fp}},
+            {"name": "changes.patch", "digest": {"sha256": patch_sha}},
+            {"name": "test-result:vrun-good", "digest": {"sha256": tr_payload_sha}},
+        ],
+        "predicateType": "https://brigade.dev/attestation/human-approval/v2",
+        "predicate": {
+            "schemaVersion": 2,
+            "run": {"id": run_id, "journalChainHead": {"sha256": d1}},
+            "decision": "allow",
+            "scope": "merge",
+            "approver": {"principal": "alice@example.com", "keyid": fp_approver, "kind": "human"},
+            "requester": {
+                "status": "verified",
+                "principal": "bot@example.com",
+                "keyid": fp_requester,
+                "baselineCommit": baseline,
+                "statementSha256": req_stmt_sha,
+                "envelopeSha256": req_env_sha,
+            },
+            "decidedAt": "2026-04-01T10:05:00Z",
+            "expiresAt": "2099-01-01T00:00:00Z",
+            "nonce": nonce,
+            "reasonCode": "reviewed-tests",
+            "reasonSha256": reason_sha,
+            "evidence": {
+                "baselineCommit": baseline,
+                "changesPatchSha256": patch_sha,
+                "testResultPayloadSha256": [tr_payload_sha],
+                "envelopes": [{
+                    "verifyRunId": "vrun-good",
+                    "payloadSha256": tr_payload_sha,
+                    "envelopeSha256": tr_env_sha,
+                    "profile": "brigade.sshsig-dsse.v1",
+                    "signerKeyid": fp_producer,
+                    "producerKeyids": [fp_producer],
+                }],
+            },
+            "policy": {"name": "brigade.sod.v2", "digest": {"sha256": sod_v2_sha}},
+        }
+    });
+    let v2_stmt_bytes = canonical_bytes(&v2_stmt);
+    let v2_stmt_sha = sha256_hex(&v2_stmt_bytes);
+    let v2_env = sign_envelope(&v2_stmt_bytes, &key_approver, &fp_approver);
+    fs::write(
+        run_dir.join(format!("approvals/{nonce}.json")),
+        serde_json::to_string_pretty(&v2_env).unwrap(),
+    )
+    .unwrap();
+
+    let mut ev2 = json!({
+        "sequence": 2,
+        "event_type": "approval",
+        "previous_digest": d1,
+        "recorded_at": "2026-04-01T10:05:00Z",
+        "payload": {
+            "decision": "allow",
+            "scope": "merge",
+            "approver_principal": "alice@example.com",
+            "approver_keyid": fp_approver,
+            "subject_tree": tree_fp,
+            "nonce": nonce,
+            "decided_at": "2026-04-01T10:05:00Z",
+            "expires_at": "2099-01-01T00:00:00Z",
+            "statement_sha256": v2_stmt_sha,
+            "attestation_path": format!("approvals/{nonce}.json"),
+            "producer_keyids": [fp_producer],
+        }
+    });
+    let d2 = sha256_hex(&canonical_bytes(&ev2));
+    ev2.as_object_mut()
+        .unwrap()
+        .insert("event_digest".to_string(), json!(d2));
+    fs::write(
+        run_dir.join("events/lifecycle.jsonl"),
+        format!(
+            "{}\n{}\n",
+            serde_json::to_string(&ev1).unwrap(),
+            serde_json::to_string(&ev2).unwrap()
+        ),
+    )
+    .unwrap();
+
+    // 1) Genuine re-derived v2 approval passes!
+    let pass_out = run_brigade(
+        &[
+            "receipts",
+            "verify",
+            "--target",
+            target.to_str().unwrap(),
+            "--strict-approvals",
+            "--json",
+        ],
+        &[],
+    );
+    assert_eq!(
+        pass_out.status.code(),
+        Some(0),
+        "stdout={}",
+        stdout(&pass_out)
+    );
+    let pv: Value = serde_json::from_str(&stdout(&pass_out)).unwrap();
+    assert_eq!(pv["approvals"]["runs"][0]["status"], "APPROVED");
+    assert_eq!(pv["approvals"]["runs"][0]["sod"]["result"], "PASSED");
+
+    // 2) Swap vrun-good/attestation.json with a valid signed PASSED Test Result from an unrelated verify run!
+    let (_other_receipt, _other_bytes, other_tr_env) = make_verify_run(
+        "vrun-unrelated",
+        "cccccccccccccccccccccccccccccccccccccccc",
+        &sha256_hex(b"unrelated patch"),
+    );
+    fs::write(
+        vrun_dir.join("attestation.json"),
+        serde_json::to_string_pretty(&other_tr_env).unwrap(),
+    )
+    .unwrap();
+
+    let swap_out = run_brigade(
+        &[
+            "receipts",
+            "verify",
+            "--target",
+            target.to_str().unwrap(),
+            "--strict-approvals",
+            "--json",
+        ],
+        &[],
+    );
+    assert_eq!(
+        swap_out.status.code(),
+        Some(1),
+        "swapped attestation must fail strict-approvals: stdout={}",
+        stdout(&swap_out)
+    );
+    let sv: Value = serde_json::from_str(&stdout(&swap_out)).unwrap();
+    // Matches Python approval_verification.py:299-329: failed live Test Result
+    // evidence collection (including swapped attestation.json failing re-derivation
+    // or run_id binding) marks the run APPROVAL-STALE and exits 1.
+    assert_eq!(sv["approvals"]["runs"][0]["status"], "APPROVAL-STALE");
+}
+
+#[test]
+fn outcome_repair_uses_dot_records_lock_without_unlink_on_drop() {
+    let tmp = TempDir::new().unwrap();
+    let target = tmp.path().to_str().unwrap();
+
+    assert_eq!(
+        run_brigade(
+            &[
+                "outcome",
+                "record",
+                "lock-card",
+                "--kind",
+                "card",
+                "--source",
+                "friction",
+                "--status",
+                "cleared",
+                "--target",
+                target,
+            ],
+            &[],
+        )
+        .status
+        .code(),
+        Some(0)
+    );
+
+    let records_path = tmp.path().join("memory/outcome/records.jsonl");
+    let mut raw = fs::read_to_string(&records_path).unwrap();
+    raw.push_str("{corrupt\n");
+    fs::write(&records_path, raw).unwrap();
+
+    let rep = run_brigade(
+        &[
+            "outcome",
+            "repair",
+            "--operator-confirm",
+            "--target",
+            target,
+            "--json",
+        ],
+        &[],
+    );
+    assert_eq!(rep.status.code(), Some(0), "stderr={}", stderr(&rep));
+    assert!(
+        tmp.path().join("memory/outcome/.records.lock").is_file(),
+        "repair must lock .records.lock and not unlink on drop"
+    );
+    assert!(
+        !tmp.path()
+            .join("memory/outcome/records.jsonl.lock")
+            .exists(),
+        "repair must not create records.jsonl.lock"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn security_authority_downgrade_uses_dot_lock_and_fails_closed_on_tamper_or_wrong_key() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDir::new().unwrap();
+    let workspace = tmp.path().join("ws");
+    let user_dir = tmp.path().join("user");
+    let xdg_data = tmp.path().join("xdg-data");
+    fs::create_dir_all(&workspace).unwrap();
+    fs::create_dir_all(user_dir.join("authority-signed")).unwrap();
+    fs::create_dir_all(xdg_data.join("brigade/directory-authority")).unwrap();
+
+    let canonical_ws = fs::canonicalize(&workspace).unwrap();
+    let fp = sha256_hex(canonical_ws.to_string_lossy().as_bytes());
+    let marker = user_dir.join("authority-signed").join(&fp);
+    fs::write(&marker, b"{}").unwrap();
+
+    // Write a 32-byte authority key (0o600) and a tampered envelope_version=1 store.
+    let key_path = tmp.path().join("authority.key");
+    fs::write(&key_path, "00".repeat(32)).unwrap();
+    fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let store_path = xdg_data
+        .join("brigade/directory-authority")
+        .join(format!("{fp}.json"));
+    fs::write(
+        &store_path,
+        serde_json::to_string_pretty(&json!({
+            "envelope_version": 1,
+            "payload": {
+                "target": canonical_ws.to_string_lossy(),
+                "target_fingerprint": fp,
+                "sequence": 1,
+            },
+            "hmac_sha256": "deadbeef".repeat(8),
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let env = [
+        ("BRIGADE_USER_DIR", user_dir.to_str().unwrap()),
+        ("XDG_DATA_HOME", xdg_data.to_str().unwrap()),
+        ("BRIGADE_AUTHORITY_KEY_FILE", key_path.to_str().unwrap()),
+    ];
+    let tampered = run_brigade(
+        &[
+            "security",
+            "authority",
+            "downgrade",
+            "--target",
+            workspace.to_str().unwrap(),
+            "--confirm",
+        ],
+        &env,
+    );
+    assert_eq!(
+        tampered.status.code(),
+        Some(2),
+        "stderr={}",
+        stderr(&tampered)
+    );
+    assert!(
+        marker.is_file(),
+        "tampered HMAC must preserve signed marker"
+    );
+    assert!(
+        user_dir.join(".authority-isolation.lock").is_file(),
+        "authority downgrade must use .authority-isolation.lock without unlink-on-drop"
+    );
+    assert!(
+        !user_dir.join("authority-isolation.lock").exists(),
+        "authority downgrade must not create authority-isolation.lock"
+    );
+}

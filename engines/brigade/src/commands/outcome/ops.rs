@@ -1143,27 +1143,15 @@ pub(super) fn run_reconcile(args: &OutcomeReconcileArgs) -> CommandOutcome {
     CommandOutcome::ok(lines.join("\n"))
 }
 
-struct RepairLockGuard(PathBuf);
-
-impl Drop for RepairLockGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
-    }
-}
-
-fn acquire_repair_lock(records_path: &Path) -> Result<RepairLockGuard, String> {
-    let lock_path = PathBuf::from(format!("{}.lock", records_path.display()));
+fn acquire_repair_lock(
+    lock_path: &Path,
+    wait: std::time::Duration,
+) -> Result<brigade_memory::fsio::FileLock, String> {
     if let Some(parent) = lock_path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("could not create lock dir: {e}"))?;
     }
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&lock_path)
-        .map_err(|e| format!("could not acquire ledger lock {}: {e}", lock_path.display()))?;
-    let _ = writeln!(file, "{}", std::process::id());
-    let _ = file.sync_all();
-    Ok(RepairLockGuard(lock_path))
+    brigade_memory::fsio::FileLock::acquire(lock_path, wait)
+        .map_err(|e| format!("could not acquire ledger lock {}: {e}", lock_path.display()))
 }
 
 fn publish_exclusive_bytes(path: &Path, bytes: &[u8]) -> Result<(), String> {
@@ -1312,7 +1300,10 @@ pub(super) fn run_repair(args: &OutcomeRepairArgs) -> CommandOutcome {
         ));
     }
 
-    let _lock = match acquire_repair_lock(&path) {
+    let _lock = match acquire_repair_lock(
+        &workspace.outcome_lock_path(),
+        workspace.outcome_lock_wait(),
+    ) {
         Ok(guard) => guard,
         Err(e) => return CommandOutcome::err(1, format!("error: {e}")),
     };
