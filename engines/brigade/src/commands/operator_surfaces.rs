@@ -2109,3 +2109,1071 @@ pub(crate) fn run_migration_doctor(target_raw: &Path, json_output: bool) -> Comm
         stderr: None,
     }
 }
+
+#[cfg(unix)]
+fn acquire_inbox_locks(target: &Path) -> Result<Vec<fs::File>, String> {
+    let imports_dir = target.join(".brigade").join("work").join("imports");
+    fs::create_dir_all(&imports_dir)
+        .map_err(|e| format!("failed to create {}: {e}", imports_dir.display()))?;
+    let anchored =
+        crate::hooks::unix_io::AnchoredDir::open_chain(target, &[".brigade", "work", "imports"])
+            .map_err(|e| format!("unsafe imports directory: {e}"))?
+            .ok_or_else(|| "imports directory disappeared".to_string())?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let acquire = |name: &str| -> Result<fs::File, String> {
+        loop {
+            match anchored.lock_exclusive(name) {
+                Ok(file) => return Ok(file),
+                Err(err) if err.contains("busy") && std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(25));
+                }
+                Err(err) => return Err(format!("failed to lock {name}: {err}")),
+            }
+        }
+    };
+    let mut held = Vec::new();
+    let inside_run = std::env::var_os("BRIGADE_SCANNER_RUN_ID").is_some_and(|v| !v.is_empty());
+    if !inside_run {
+        held.push(acquire("inbox.jsonl.lock")?);
+    }
+    held.push(acquire("inbox.jsonl.writer.lock")?);
+    Ok(held)
+}
+
+#[cfg(not(unix))]
+fn acquire_inbox_locks(_target: &Path) -> Result<Vec<fs::File>, String> {
+    Ok(Vec::new())
+}
+
+fn write_work_inbox_imports(target: &Path, items: &[Value]) -> Result<(), String> {
+    let rel = Path::new(".brigade/work/imports/inbox.jsonl");
+    if has_symlink_under(target, rel) {
+        return Err("refusing to write through symlinked inbox path".to_string());
+    }
+    let path = target.join(rel);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let mut rendered = String::new();
+    for item in items {
+        let line = pyjson::dumps(item, Style::Compact);
+        rendered.push_str(&line);
+        rendered.push('\n');
+    }
+    write_text_atomic(&path, &rendered).map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+    }
+    Ok(())
+}
+
+fn import_record_key(item: &Value) -> (String, String, String) {
+    let kind = item
+        .get("kind")
+        .and_then(Value::as_str)
+        .unwrap_or("task")
+        .trim()
+        .to_lowercase();
+    let source = item
+        .get("source")
+        .and_then(Value::as_str)
+        .unwrap_or("external")
+        .trim()
+        .to_lowercase();
+    let text = item
+        .get("text")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase();
+    (kind, source, text)
+}
+
+fn import_source_identity(item: &Value) -> Option<(String, String, String)> {
+    let kind = item
+        .get("kind")
+        .and_then(Value::as_str)
+        .unwrap_or("task")
+        .trim()
+        .to_lowercase();
+    let source = item
+        .get("source")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_lowercase();
+    let key = item
+        .get("metadata")
+        .and_then(Value::as_object)
+        .and_then(|m| m.get("source_item_key"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    Some((kind, source, key.to_string()))
+}
+
+fn import_fingerprint(item: &Value) -> Option<String> {
+    item.get("metadata")
+        .and_then(Value::as_object)
+        .and_then(|m| m.get("source_fingerprint"))
+        .and_then(Value::as_str)
+        .map(str::to_string)
+}
+
+fn append_work_inbox_records(
+    target: &Path,
+    records: &[Value],
+    dry_run: bool,
+) -> Result<(Vec<Value>, Vec<Value>, Vec<Value>), String> {
+    let _locks = if dry_run {
+        Vec::new()
+    } else {
+        acquire_inbox_locks(target)?
+    };
+    let mut imports = read_work_inbox_imports(target);
+    let mut existing_keys: BTreeSet<(String, String, String)> = BTreeSet::new();
+    let mut existing_by_source: BTreeMap<(String, String, String), Value> = BTreeMap::new();
+    for item in &imports {
+        let status = item
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or("pending");
+        if matches!(status, "pending" | "promoted") {
+            existing_keys.insert(import_record_key(item));
+        }
+        if let Some(id) = import_source_identity(item) {
+            existing_by_source.insert(id, item.clone());
+        }
+    }
+
+    let now = now_utc_iso();
+    let mut imported = Vec::new();
+    let mut skipped = Vec::new();
+    let mut skipped_dismissed = Vec::new();
+
+    for (idx, record) in records.iter().enumerate() {
+        let key = import_record_key(record);
+        let identity = import_source_identity(record);
+        let fp = import_fingerprint(record);
+        if let Some(ref id) = identity {
+            if let Some(existing) = existing_by_source.get(id) {
+                let existing_status = existing
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .unwrap_or("pending");
+                let existing_fp = import_fingerprint(existing);
+                if existing_fp == fp {
+                    if existing_status == "dismissed" {
+                        skipped_dismissed.push(record.clone());
+                    } else {
+                        skipped.push(record.clone());
+                    }
+                    continue;
+                }
+            }
+        }
+        if existing_keys.contains(&key) {
+            skipped.push(record.clone());
+            continue;
+        }
+        let mut row = record.as_object().cloned().unwrap_or_default();
+        let id_seed = json!({
+            "source": row.get("source"),
+            "text": row.get("text"),
+            "idx": idx,
+            "at": now,
+        });
+        let id_hash = stable_hash(&id_seed);
+        let short_id = format!("imp-{}", &id_hash[..12.min(id_hash.len())]);
+        row.entry("id").or_insert_with(|| Value::String(short_id));
+        row.entry("status")
+            .or_insert_with(|| Value::String("pending".to_string()));
+        row.entry("imported_at")
+            .or_insert_with(|| Value::String(now.clone()));
+        let row_val = Value::Object(row);
+        existing_keys.insert(key);
+        if let Some(id) = identity {
+            existing_by_source.insert(id, row_val.clone());
+        }
+        imported.push(row_val.clone());
+        imports.push(row_val);
+    }
+
+    if !dry_run && !imported.is_empty() {
+        write_work_inbox_imports(target, &imports)?;
+    }
+    Ok((imported, skipped, skipped_dismissed))
+}
+
+fn adoption_workspace_counts(workspace: Option<&Value>) -> Value {
+    let Some(ws) = workspace.and_then(Value::as_object) else {
+        return json!({});
+    };
+    json!({
+        "guidance_present": ws.get("guidance").and_then(|g| g.get("present_count")).cloned().unwrap_or(Value::Null),
+        "harness_roots": ws.get("harnesses").and_then(|h| h.get("root_count")).cloned().unwrap_or(Value::Null),
+        "handoff_inboxes": ws.get("harnesses").and_then(|h| h.get("handoff_inbox_count")).cloned().unwrap_or(Value::Null),
+        "local_state": ws.get("local_state").and_then(|l| l.get("present_count")).cloned().unwrap_or(Value::Null),
+    })
+}
+
+fn adoption_import_records(plan: &Value) -> Vec<Value> {
+    let mut records = Vec::new();
+    let surface_counts: Map<String, Value> = plan
+        .get("surfaces")
+        .and_then(Value::as_object)
+        .map(|s| {
+            s.iter()
+                .filter_map(|(k, v)| {
+                    v.as_object()
+                        .map(|o| (k.clone(), o.get("count").cloned().unwrap_or(Value::Null)))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let ws_counts = adoption_workspace_counts(plan.get("workspace"));
+    let capture_path = plan.get("target").and_then(Value::as_str).map(|t| {
+        Path::new(t)
+            .join(".brigade/operator/adoption/latest.json")
+            .display()
+            .to_string()
+    });
+    for issue in plan
+        .get("issues")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let Some(obj) = issue.as_object() else {
+            continue;
+        };
+        let name = obj
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or("operator_adoption_issue");
+        let detail = obj.get("detail").and_then(Value::as_str).unwrap_or(name);
+        let severity = obj
+            .get("severity")
+            .and_then(Value::as_str)
+            .unwrap_or("warn");
+        let suggested = obj
+            .get("suggested_next_command")
+            .and_then(Value::as_str)
+            .unwrap_or("brigade operator adopt plan --target . --json");
+        let fingerprint = stable_hash(&json!({
+            "source": "operator-adoption",
+            "name": name,
+            "detail": detail,
+            "status": plan.get("status"),
+            "surface_counts": surface_counts,
+            "workspace_counts": ws_counts,
+        }));
+        records.push(json!({
+            "text": format!("Bridge operator adoption gap: {detail}"),
+            "kind": "task",
+            "source": "operator-adoption",
+            "type": "workflow",
+            "priority": if severity == "warn" { "high" } else { "normal" },
+            "template": "vertical-slice",
+            "acceptance": [
+                "The adoption gap is resolved, deferred, or documented with an explicit local reason.",
+                "A fresh `brigade operator adopt plan --target . --json` no longer reports this issue unchanged.",
+                "No raw scheduler lines, process names, private paths, hostnames, tokens, or environment values are committed or pasted into public docs.",
+            ],
+            "metadata": {
+                "issue_type": name,
+                "safe_summary": detail,
+                "severity": severity,
+                "adoption_status": plan.get("status"),
+                "suggested_next_command": suggested,
+                "source_item_key": format!("operator-adoption:{name}"),
+                "source_fingerprint": fingerprint,
+                "capture_fingerprint": plan.get("source_fingerprint"),
+                "capture_path": capture_path,
+            },
+        }));
+    }
+    records
+}
+
+pub(crate) fn run_adopt_import_issues(
+    target_raw: &Path,
+    dry_run: bool,
+    json_output: bool,
+) -> CommandOutcome {
+    let target = resolve_target(target_raw);
+    if !target.is_dir() {
+        return CommandOutcome::err(
+            2,
+            format!("error: --target is not a directory: {}", target.display()),
+        );
+    }
+    let latest_rel = Path::new(".brigade/operator/adoption/latest.json");
+    let latest_path = target.join(latest_rel);
+    let plan = read_json_object_under(&target, latest_rel)
+        .map(Value::Object)
+        .unwrap_or_else(|| adoption_plan_payload(&target));
+    let records = adoption_import_records(&plan);
+    let (imported, skipped, dismissed) = match append_work_inbox_records(&target, &records, dry_run)
+    {
+        Ok(res) => res,
+        Err(err) => return CommandOutcome::err(1, format!("error: {err}")),
+    };
+    let payload = json!({
+        "target": target.display().to_string(),
+        "source": "operator-adoption",
+        "dry_run": dry_run,
+        "status": plan.get("status"),
+        "capture_path": if latest_path.exists() { Value::String(latest_path.display().to_string()) } else { Value::Null },
+        "candidate_count": records.len(),
+        "imported": imported.len(),
+        "skipped": skipped.len(),
+        "dismissed": dismissed.len(),
+        "imports": imported,
+    });
+    if json_output {
+        return CommandOutcome::ok(json_pretty(&payload));
+    }
+    let mut lines = vec![
+        format!("operator adoption imports: {}", target.display()),
+        format!(
+            "status: {}",
+            plan.get("status").and_then(Value::as_str).unwrap_or("")
+        ),
+        format!("dry_run: {dry_run}"),
+        format!("candidates: {}", records.len()),
+        format!("imported: {}", imported.len()),
+        format!("skipped: {}", skipped.len()),
+    ];
+    if !dismissed.is_empty() {
+        lines.push(format!("dismissed: {}", dismissed.len()));
+    }
+    for item in &imported {
+        lines.push(format!(
+            "- {}: {}",
+            item.get("id").and_then(Value::as_str).unwrap_or(""),
+            item.get("text").and_then(Value::as_str).unwrap_or("")
+        ));
+    }
+    CommandOutcome::ok(lines.join("\n"))
+}
+
+fn surface_import_records(target: &Path, capture: &Map<String, Value>) -> Vec<Value> {
+    let mut records = Vec::new();
+    let captured_records = capture
+        .get("records")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let mut record_counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut fps_by_surface: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for rec in &captured_records {
+        if let Some(surf) = rec.get("surface").and_then(Value::as_str) {
+            *record_counts.entry(surf.to_string()).or_insert(0) += 1;
+            if let Some(fp) = rec.get("source_fingerprint").and_then(Value::as_str) {
+                fps_by_surface
+                    .entry(surf.to_string())
+                    .or_default()
+                    .push(fp.to_string());
+            }
+        }
+    }
+    let capture_fp = capture
+        .get("source_fingerprint")
+        .cloned()
+        .unwrap_or(Value::Null);
+    let capture_path = surfaces_latest_path(target).display().to_string();
+    if let Some(surfaces) = capture.get("surfaces").and_then(Value::as_object) {
+        let mut keys: Vec<&String> = surfaces.keys().collect();
+        keys.sort();
+        for surface_id in keys {
+            let Some(summary) = surfaces.get(surface_id).and_then(Value::as_object) else {
+                continue;
+            };
+            let count = summary.get("count").and_then(Value::as_u64).unwrap_or(0) as usize;
+            if count == 0 {
+                continue;
+            }
+            let label = surface_id.replace('_', " ");
+            let mut fps = fps_by_surface.remove(surface_id).unwrap_or_default();
+            fps.sort();
+            let rec_count = record_counts.get(surface_id).copied().unwrap_or(0);
+            let fingerprint = stable_hash(&json!({
+                "source": "operator-surface",
+                "surface": surface_id,
+                "count": count,
+                "record_count": rec_count,
+                "record_fingerprints": fps,
+                "capture_fingerprint": capture_fp,
+            }));
+            records.push(json!({
+                "text": format!("Review external operator surface coverage: {label} has {count} item(s) outside Brigade management"),
+                "kind": "task",
+                "source": "operator-surface",
+                "type": "workflow",
+                "priority": "normal",
+                "template": "vertical-slice",
+                "acceptance": [
+                    "The surface is documented as externally owned, migrated into a Brigade-managed runbook, or explicitly deferred.",
+                    "A fresh `brigade operator surfaces doctor --target . --json` reports a current redacted capture.",
+                    "No raw scheduler lines, process names, job names, command paths, hostnames, tokens, or environment values are committed or pasted into public docs.",
+                ],
+                "metadata": {
+                    "surface": surface_id,
+                    "surface_count": count,
+                    "record_count": rec_count,
+                    "capture_fingerprint": capture_fp,
+                    "capture_path": capture_path,
+                    "source_item_key": format!("operator-surface:{surface_id}"),
+                    "source_fingerprint": fingerprint,
+                    "private_fields_omitted": [
+                        "raw_crontab_lines",
+                        "job_names",
+                        "process_names",
+                        "command_paths",
+                        "environment_values",
+                        "host_details",
+                    ],
+                },
+            }));
+        }
+    }
+
+    let review_summary = surface_review_summary(target, Some(capture), None);
+    let actionable = [
+        "brigade-runbook-candidate",
+        "retire-candidate",
+        "needs-owner",
+    ];
+    for surface_row in review_summary
+        .get("surfaces")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let surf = surface_row
+            .get("surface")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        for rec in surface_row
+            .get("reviewed_records")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            let status = rec
+                .get("review_status")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if !actionable.contains(&status) {
+                continue;
+            }
+            let label = rec
+                .get("record_label")
+                .and_then(Value::as_str)
+                .unwrap_or("surface-record");
+            let reason = rec.get("reason").cloned().unwrap_or(Value::Null);
+            let fingerprint = stable_hash(&json!({
+                "source": "operator-surface-review",
+                "surface": surf,
+                "record_label": label,
+                "review_status": status,
+                "reason": reason,
+                "capture_fingerprint": capture_fp,
+            }));
+            records.push(json!({
+                "text": format!("Resolve operator surface review: {surf} {label} is {status}"),
+                "kind": "task",
+                "source": "operator-surface-review",
+                "type": "workflow",
+                "priority": if status == "needs-owner" { "high" } else { "normal" },
+                "template": "vertical-slice",
+                "acceptance": [
+                    "The reviewed redacted surface record is converted into a Brigade runbook candidate, retired with explicit operator approval, assigned an owner, or deferred with a local reason.",
+                    "The follow-up uses only the redacted record label and surface fingerprint, not raw scheduler lines, process names, job names, command paths, hostnames, tokens, or environment values.",
+                    "A fresh `brigade operator surfaces doctor --target . --json` reports the relevant surface review state accurately.",
+                ],
+                "metadata": {
+                    "surface": surf,
+                    "record_label": label,
+                    "review_status": status,
+                    "review_reason": reason,
+                    "capture_fingerprint": capture_fp,
+                    "source_item_key": format!("operator-surface-review:{surf}:{label}:{status}"),
+                    "source_fingerprint": fingerprint,
+                    "private_fields_omitted": [
+                        "raw_crontab_lines",
+                        "job_names",
+                        "process_names",
+                        "command_paths",
+                        "environment_values",
+                        "host_details",
+                    ],
+                },
+            }));
+        }
+    }
+    records
+}
+
+pub(crate) fn run_surfaces_import_issues(
+    target_raw: &Path,
+    dry_run: bool,
+    json_output: bool,
+) -> CommandOutcome {
+    let target = resolve_target(target_raw);
+    if !target.is_dir() {
+        return CommandOutcome::err(
+            2,
+            format!("error: --target is not a directory: {}", target.display()),
+        );
+    }
+    let capture = read_latest_surfaces_capture(&target);
+    let records = capture
+        .as_ref()
+        .map(|c| surface_import_records(&target, c))
+        .unwrap_or_default();
+    let (imported, skipped, dismissed) = match append_work_inbox_records(&target, &records, dry_run)
+    {
+        Ok(res) => res,
+        Err(err) => return CommandOutcome::err(1, format!("error: {err}")),
+    };
+    let status = if capture.is_some() {
+        "captured"
+    } else {
+        "missing-capture"
+    };
+    let next_command = if capture.is_none() {
+        "brigade operator surfaces capture --target . --json"
+    } else {
+        "brigade work imports --target ."
+    };
+    let payload = json!({
+        "target": target.display().to_string(),
+        "source": "operator-surface",
+        "dry_run": dry_run,
+        "status": status,
+        "capture_path": capture.as_ref().map(|_| surfaces_latest_path(&target).display().to_string()),
+        "candidate_count": records.len(),
+        "imported": imported.len(),
+        "skipped": skipped.len(),
+        "dismissed": dismissed.len(),
+        "imports": imported,
+        "next_command": next_command,
+    });
+    if json_output {
+        return CommandOutcome::ok(json_pretty(&payload));
+    }
+    let mut lines = vec![
+        format!("operator surface imports: {}", target.display()),
+        format!("status: {status}"),
+        format!("dry_run: {dry_run}"),
+        format!("candidates: {}", records.len()),
+        format!("imported: {}", imported.len()),
+        format!("skipped: {}", skipped.len()),
+    ];
+    if !dismissed.is_empty() {
+        lines.push(format!("dismissed: {}", dismissed.len()));
+    }
+    for item in &imported {
+        lines.push(format!(
+            "- {}: {}",
+            item.get("id").and_then(Value::as_str).unwrap_or(""),
+            item.get("text").and_then(Value::as_str).unwrap_or("")
+        ));
+    }
+    CommandOutcome::ok(lines.join("\n"))
+}
+
+fn migration_import_records(payload: &Value) -> Vec<Value> {
+    let mut records = Vec::new();
+    for gap in payload
+        .pointer("/gaps/items")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let Some(obj) = gap.as_object() else {
+            continue;
+        };
+        let name = obj
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or("operator_migration_gap");
+        if name == "operator_migration_imports_pending" {
+            continue;
+        }
+        let priority = if obj.get("severity").and_then(Value::as_str) == Some("blocker") {
+            "high"
+        } else {
+            "normal"
+        };
+        let detail = obj.get("detail").and_then(Value::as_str).unwrap_or(name);
+        let fingerprint = stable_hash(&json!({
+            "source": "operator-migration",
+            "name": name,
+            "detail": detail,
+            "status": payload.get("status"),
+            "surface_record_count": payload.pointer("/surfaces/record_count"),
+            "surface_reviewed_count": payload.pointer("/surfaces/reviewed_count"),
+            "surface_unreviewed_count": payload.pointer("/surfaces/unreviewed_count"),
+        }));
+        records.push(json!({
+            "text": format!("Resolve operator migration gap: {detail}"),
+            "kind": "task",
+            "source": "operator-migration",
+            "type": "workflow",
+            "priority": priority,
+            "template": "vertical-slice",
+            "acceptance": [
+                "A fresh `brigade operator migration status --target . --json` shows this gap resolved, reduced, explicitly deferred, or documented with a local reason.",
+                "The resolution uses redacted adoption/surface/work metadata and does not expose raw scheduler lines, job names, process names, command paths, host details, tokens, or environment values.",
+                "Daily status continues to select the next replacement follow-up without status-section issues.",
+            ],
+            "metadata": {
+                "gap_name": name,
+                "safe_summary": detail,
+                "migration_status": payload.get("status"),
+                "suggested_next_command": obj.get("suggested_next_command"),
+                "source_item_key": format!("operator-migration:{name}"),
+                "source_fingerprint": fingerprint,
+                "private_fields_omitted": [
+                    "raw_crontab_lines",
+                    "job_names",
+                    "process_names",
+                    "command_paths",
+                    "environment_values",
+                    "host_details",
+                ],
+            },
+        }));
+    }
+    records
+}
+
+fn supersede_stale_migration_imports(
+    target: &Path,
+    records: &[Value],
+    dry_run: bool,
+) -> Result<Vec<String>, String> {
+    let mut current_by_id: BTreeMap<(String, String, String), String> = BTreeMap::new();
+    for rec in records {
+        if let (Some(id), Some(fp)) = (import_source_identity(rec), import_fingerprint(rec)) {
+            current_by_id.insert(id, fp);
+        }
+    }
+    if current_by_id.is_empty() {
+        return Ok(Vec::new());
+    }
+    let _locks = if dry_run {
+        Vec::new()
+    } else {
+        acquire_inbox_locks(target)?
+    };
+    let mut imports = read_work_inbox_imports(target);
+    let mut superseded = Vec::new();
+    let now = now_utc_iso();
+    for item in &mut imports {
+        let status = item
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or("pending");
+        if status != "pending"
+            || item.get("source").and_then(Value::as_str) != Some("operator-migration")
+        {
+            continue;
+        }
+        let Some(id) = import_source_identity(item) else {
+            continue;
+        };
+        let Some(current) = current_by_id.get(&id) else {
+            continue;
+        };
+        if import_fingerprint(item).as_deref() == Some(current.as_str()) {
+            continue;
+        }
+        if let Some(item_id) = item.get("id").and_then(Value::as_str) {
+            if !item_id.is_empty() {
+                superseded.push(item_id.to_string());
+            }
+        }
+        if !dry_run {
+            if let Some(obj) = item.as_object_mut() {
+                obj.insert("status".to_string(), Value::String("dismissed".to_string()));
+                obj.insert("dismissed_at".to_string(), Value::String(now.clone()));
+                obj.insert(
+                    "dismiss_reason".to_string(),
+                    Value::String("superseded-by-current-migration-rollup".to_string()),
+                );
+                let mut meta = obj
+                    .get("metadata")
+                    .and_then(Value::as_object)
+                    .cloned()
+                    .unwrap_or_default();
+                meta.insert(
+                    "superseded_by_source".to_string(),
+                    Value::String("operator-migration".to_string()),
+                );
+                meta.insert(
+                    "current_source_fingerprint".to_string(),
+                    Value::String(current.clone()),
+                );
+                obj.insert("metadata".to_string(), Value::Object(meta));
+            }
+        }
+    }
+    if !superseded.is_empty() && !dry_run {
+        write_work_inbox_imports(target, &imports)?;
+    }
+    Ok(superseded)
+}
+
+fn supersede_stale_source_imports(
+    target: &Path,
+    payload: &Value,
+    dry_run: bool,
+) -> Result<Vec<String>, String> {
+    let current_adoption_keys: BTreeSet<String> = payload
+        .pointer("/adoption/issues")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|i| i.get("name").and_then(Value::as_str))
+        .map(|n| format!("operator-adoption:{n}"))
+        .collect();
+    let mut reviewed_surfaces: BTreeSet<String> = BTreeSet::new();
+    for row in payload
+        .pointer("/surfaces/surfaces")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        if let Some(surf) = row.get("surface").and_then(Value::as_str) {
+            let rec_count = row.get("record_count").and_then(Value::as_u64).unwrap_or(0);
+            let unrev = row
+                .get("unreviewed_count")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let stale = row
+                .get("stale_review_count")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            if rec_count > 0 && unrev == 0 && stale == 0 {
+                reviewed_surfaces.insert(surf.to_string());
+            }
+        }
+    }
+    let has_surface_rollup = payload
+        .pointer("/gaps/items")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .any(|g| g.get("name").and_then(Value::as_str) == Some("surface_records_need_owner"));
+
+    let _locks = if dry_run {
+        Vec::new()
+    } else {
+        acquire_inbox_locks(target)?
+    };
+    let mut imports = read_work_inbox_imports(target);
+    let mut superseded = Vec::new();
+    let now = now_utc_iso();
+    for item in &mut imports {
+        let status = item
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or("pending");
+        if status != "pending" {
+            continue;
+        }
+        let source = item.get("source").and_then(Value::as_str).unwrap_or("");
+        let meta_ro = item.get("metadata").and_then(Value::as_object);
+        let source_key = meta_ro
+            .and_then(|m| m.get("source_item_key"))
+            .and_then(Value::as_str);
+        let mut should = false;
+        let mut reason = "superseded-by-current-migration-status";
+        if source == "operator-adoption" {
+            if let Some(sk) = source_key {
+                if !current_adoption_keys.contains(sk) {
+                    should = true;
+                }
+            }
+        } else if source == "operator-surface" && has_surface_rollup {
+            if let Some(surf) = meta_ro
+                .and_then(|m| m.get("surface"))
+                .and_then(Value::as_str)
+            {
+                if reviewed_surfaces.contains(surf) {
+                    should = true;
+                    reason = "superseded-by-reviewed-surface-rollup";
+                }
+            }
+        }
+        if !should {
+            continue;
+        }
+        if let Some(item_id) = item.get("id").and_then(Value::as_str) {
+            if !item_id.is_empty() {
+                superseded.push(item_id.to_string());
+            }
+        }
+        if !dry_run {
+            if let Some(obj) = item.as_object_mut() {
+                obj.insert("status".to_string(), Value::String("dismissed".to_string()));
+                obj.insert("dismissed_at".to_string(), Value::String(now.clone()));
+                obj.insert(
+                    "dismiss_reason".to_string(),
+                    Value::String(reason.to_string()),
+                );
+                let mut meta = obj
+                    .get("metadata")
+                    .and_then(Value::as_object)
+                    .cloned()
+                    .unwrap_or_default();
+                meta.insert(
+                    "superseded_by_source".to_string(),
+                    Value::String("operator-migration".to_string()),
+                );
+                obj.insert("metadata".to_string(), Value::Object(meta));
+            }
+        }
+    }
+    if !superseded.is_empty() && !dry_run {
+        write_work_inbox_imports(target, &imports)?;
+    }
+    Ok(superseded)
+}
+
+pub(crate) fn run_migration_import_issues(
+    target_raw: &Path,
+    dry_run: bool,
+    json_output: bool,
+) -> CommandOutcome {
+    let target = resolve_target(target_raw);
+    if !target.is_dir() {
+        return CommandOutcome::err(
+            2,
+            format!("error: --target is not a directory: {}", target.display()),
+        );
+    }
+    let payload = migration_status_payload(&target);
+    let records = migration_import_records(&payload);
+    let (imported, skipped, dismissed) = match append_work_inbox_records(&target, &records, dry_run)
+    {
+        Ok(res) => res,
+        Err(err) => return CommandOutcome::err(1, format!("error: {err}")),
+    };
+    let superseded = match supersede_stale_migration_imports(&target, &records, dry_run) {
+        Ok(res) => res,
+        Err(err) => return CommandOutcome::err(1, format!("error: {err}")),
+    };
+    let superseded_sources = match supersede_stale_source_imports(&target, &payload, dry_run) {
+        Ok(res) => res,
+        Err(err) => return CommandOutcome::err(1, format!("error: {err}")),
+    };
+    let result = json!({
+        "target": target.display().to_string(),
+        "source": "operator-migration",
+        "status": payload.get("status"),
+        "dry_run": dry_run,
+        "candidate_count": records.len(),
+        "imported": imported.len(),
+        "skipped": skipped.len(),
+        "dismissed": dismissed.len(),
+        "superseded": superseded.len(),
+        "superseded_import_ids": superseded,
+        "superseded_source_imports": superseded_sources.len(),
+        "superseded_source_import_ids": superseded_sources,
+        "imports": imported,
+    });
+    if json_output {
+        return CommandOutcome::ok(json_pretty(&result));
+    }
+    let mut lines = vec![
+        format!("operator migration imports: {}", target.display()),
+        format!(
+            "status: {}",
+            payload.get("status").and_then(Value::as_str).unwrap_or("")
+        ),
+        format!("candidates: {}", records.len()),
+        format!("imported: {}", imported.len()),
+        format!("skipped: {}", skipped.len()),
+    ];
+    if !dismissed.is_empty() {
+        lines.push(format!("dismissed: {}", dismissed.len()));
+    }
+    if !superseded.is_empty() {
+        lines.push(format!("superseded: {}", superseded.len()));
+    }
+    if !superseded_sources.is_empty() {
+        lines.push(format!(
+            "superseded_source_imports: {}",
+            superseded_sources.len()
+        ));
+    }
+    for item in &imported {
+        lines.push(format!(
+            "- {}: {}",
+            item.get("id").and_then(Value::as_str).unwrap_or(""),
+            item.get("text").and_then(Value::as_str).unwrap_or("")
+        ));
+    }
+    CommandOutcome::ok(lines.join("\n"))
+}
+
+pub(crate) fn run_migration_consolidate(
+    target_raw: &Path,
+    surface: Option<&str>,
+    review_status: Option<&str>,
+    reason_raw: &str,
+    dry_run: bool,
+    json_output: bool,
+) -> CommandOutcome {
+    let target = resolve_target(target_raw);
+    if !target.is_dir() {
+        return CommandOutcome::err(
+            2,
+            format!("error: --target is not a directory: {}", target.display()),
+        );
+    }
+    let reason = match validate_safe_review_reason(reason_raw) {
+        Ok(r) => r,
+        Err(err) => return CommandOutcome::err(2, format!("error: {err}")),
+    };
+    let _locks = if dry_run {
+        Vec::new()
+    } else {
+        match acquire_inbox_locks(&target) {
+            Ok(l) => l,
+            Err(err) => return CommandOutcome::err(1, format!("error: {err}")),
+        }
+    };
+    let mut imports = read_work_inbox_imports(&target);
+    let rollup_ids: Vec<String> = imports
+        .iter()
+        .filter(|item| {
+            item.get("status")
+                .and_then(Value::as_str)
+                .unwrap_or("pending")
+                == "pending"
+                && item.get("source").and_then(Value::as_str) == Some("operator-migration")
+                && matches!(
+                    item.pointer("/metadata/gap_name").and_then(Value::as_str),
+                    Some("surface_reviews_missing") | Some("surface_records_need_owner")
+                )
+        })
+        .filter_map(|item| item.get("id").and_then(Value::as_str).map(str::to_string))
+        .collect();
+
+    let now = now_utc_iso();
+    let mut candidate_indices = Vec::new();
+    for (idx, item) in imports.iter().enumerate() {
+        if item
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or("pending")
+            != "pending"
+            || item.get("source").and_then(Value::as_str) != Some("operator-surface-review")
+        {
+            continue;
+        }
+        let meta = item.get("metadata").and_then(Value::as_object);
+        if let Some(s) = surface {
+            if meta.and_then(|m| m.get("surface")).and_then(Value::as_str) != Some(s) {
+                continue;
+            }
+        }
+        if let Some(rs) = review_status {
+            if meta
+                .and_then(|m| m.get("review_status"))
+                .and_then(Value::as_str)
+                != Some(rs)
+            {
+                continue;
+            }
+        }
+        candidate_indices.push(idx);
+    }
+
+    let dismissed_count = if !rollup_ids.is_empty() && !dry_run {
+        let rollup_id = rollup_ids[0].clone();
+        for &idx in &candidate_indices {
+            if let Some(obj) = imports[idx].as_object_mut() {
+                obj.insert("status".to_string(), Value::String("dismissed".to_string()));
+                obj.insert("dismissed_at".to_string(), Value::String(now.clone()));
+                obj.insert("dismiss_reason".to_string(), Value::String(reason.clone()));
+                let mut meta = obj
+                    .get("metadata")
+                    .and_then(Value::as_object)
+                    .cloned()
+                    .unwrap_or_default();
+                meta.insert(
+                    "superseded_by_import_id".to_string(),
+                    Value::String(rollup_id.clone()),
+                );
+                meta.insert(
+                    "superseded_by_source".to_string(),
+                    Value::String("operator-migration".to_string()),
+                );
+                obj.insert("metadata".to_string(), Value::Object(meta));
+            }
+        }
+        if !candidate_indices.is_empty() {
+            if let Err(err) = write_work_inbox_imports(&target, &imports) {
+                return CommandOutcome::err(1, format!("error: {err}"));
+            }
+        }
+        candidate_indices.len()
+    } else {
+        0
+    };
+
+    let blocked = rollup_ids.is_empty();
+    let blocker = if blocked {
+        Some("no pending operator-migration rollup import found")
+    } else {
+        None
+    };
+    let result = json!({
+        "target": target.display().to_string(),
+        "surface": surface,
+        "review_status": review_status,
+        "dry_run": dry_run,
+        "reason": reason,
+        "rollup_import_count": rollup_ids.len(),
+        "rollup_import_id": rollup_ids.first(),
+        "candidate_count": candidate_indices.len(),
+        "dismissed": dismissed_count,
+        "blocked": blocked,
+        "blocker": blocker,
+    });
+    let exit_code = if blocked { 1 } else { 0 };
+    if json_output {
+        return CommandOutcome {
+            exit_code,
+            stdout: Some(json_pretty(&result)),
+            stderr: None,
+        };
+    }
+    let mut lines = vec![
+        format!("operator migration consolidate: {}", target.display()),
+        format!("surface: {}", surface.unwrap_or("all")),
+        format!("review_status: {}", review_status.unwrap_or("all")),
+        format!("rollup_imports: {}", rollup_ids.len()),
+        format!("candidates: {}", candidate_indices.len()),
+        format!("dismissed: {dismissed_count}"),
+    ];
+    if let Some(b) = blocker {
+        lines.push(format!("blocker: {b}"));
+    }
+    CommandOutcome {
+        exit_code,
+        stdout: Some(lines.join("\n")),
+        stderr: None,
+    }
+}

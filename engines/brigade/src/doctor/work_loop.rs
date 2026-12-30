@@ -83,7 +83,7 @@ pub(super) fn mode_checks(target: &Path) -> Vec<DoctorCheck> {
     checks
 }
 
-/// The dormant and stale findings of `_check_outcome_loop`; half-fed needs receipt scoring.
+/// The dormant, half-fed, and stale findings of `_check_outcome_loop`.
 pub(super) fn outcome_loop_checks(target: &Path) -> Vec<DoctorCheck> {
     if resolve_mode(target) != MODE_STRICT {
         return Vec::new();
@@ -100,6 +100,33 @@ pub(super) fn outcome_loop_checks(target: &Path) -> Vec<DoctorCheck> {
             "outcome loop: dormant",
             format!("wired but no verify run ever captured; {CAPTURE_HINT}"),
         ));
+    } else {
+        use crate::commands::outcome::{OutcomeArgs, OutcomeCommand, OutcomeStatusArgs};
+        let out = crate::commands::outcome::dispatch(&OutcomeArgs {
+            command: OutcomeCommand::Status(OutcomeStatusArgs {
+                target: target.to_path_buf(),
+                json: true,
+            }),
+        });
+        if let Some(val) = out
+            .stdout
+            .as_deref()
+            .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
+        {
+            if let Some(issues) = val.get("issues").and_then(serde_json::Value::as_array) {
+                for issue in issues {
+                    if issue.get("name").and_then(serde_json::Value::as_str)
+                        == Some("outcome_loop_half_fed")
+                    {
+                        let detail = issue
+                            .get("detail")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or("verify receipts exist without outcome capture");
+                        checks.push(check(Warn, "outcome loop: half-fed", detail));
+                    }
+                }
+            }
+        }
     }
     let stale = "outcome loop: ledger stale";
     let latest = load_records(&workspace).pop().map(|record| record.ts);

@@ -292,7 +292,10 @@ fn operator_status_doctor_and_verify_harness_match_python_contracts() {
         ],
         &[],
     );
-    assert_eq!(vh_hermes.status.code(), Some(3));
+    assert_eq!(vh_hermes.status.code(), Some(1));
+    let vh_hermes_json: Value = serde_json::from_str(&stdout(&vh_hermes)).unwrap();
+    assert_eq!(vh_hermes_json["harness"], "hermes");
+    assert_eq!(vh_hermes_json["ready"], false);
 
     // Initialize workspace and verify codex writer harness.
     let init = run_brigade(
@@ -524,11 +527,11 @@ fn operator_checkup_catalog_conflicts_empty_selection_and_schema() {
     assert_eq!(run_json["overall_ready"], Value::Null);
     assert_eq!(run_json["selected_surfaces"], serde_json::json!(["work"]));
     assert_eq!(run_json["surfaces"][0]["name"], "work");
-    assert_eq!(run_json["surfaces"][0]["exit_code"], 3);
+    assert_eq!(run_json["surfaces"][0]["exit_code"], 1);
     assert!(run_json["surfaces"][0]["details"].is_object());
 
-    // Unported default surface (tools) reports exit_code 3, not a false pass.
-    let unported = run_brigade(
+    // Ported default surface (tools) passes on a clean workspace without broken tools.json.
+    let tools_surface = run_brigade(
         home.path(),
         &[
             "operator",
@@ -541,10 +544,10 @@ fn operator_checkup_catalog_conflicts_empty_selection_and_schema() {
         ],
         &[],
     );
-    assert_eq!(unported.status.code(), Some(1));
-    let unported_json: Value = serde_json::from_str(&stdout(&unported)).unwrap();
-    assert_eq!(unported_json["surfaces"][0]["ready"], false);
-    assert_eq!(unported_json["surfaces"][0]["exit_code"], 3);
+    assert_eq!(tools_surface.status.code(), Some(0));
+    let tools_json: Value = serde_json::from_str(&stdout(&tools_surface)).unwrap();
+    assert_eq!(tools_json["surfaces"][0]["ready"], true);
+    assert_eq!(tools_json["surfaces"][0]["exit_code"], 0);
 
     // Unscoped default checkup populates `loop` with graph, ledger, and context_eval.
     let full = run_brigade(

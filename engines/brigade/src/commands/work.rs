@@ -121,13 +121,13 @@ pub struct ReadyArgs {
     /// Repo or workspace to inspect.
     #[arg(short = 't', long, default_value = ".")]
     pub target: PathBuf,
-    /// Aggregate ready work across a named campaign lens (not ported yet).
+    /// Aggregate ready work across a named campaign lens.
     #[arg(long)]
     pub campaign: Option<String>,
     /// Include blocked tasks, blocker paths, and cycles.
     #[arg(long)]
     pub explain: bool,
-    /// Partition the ready set into dispatch waves (not ported yet).
+    /// Partition the ready set into dispatch waves.
     #[arg(long)]
     pub parallel_safe: bool,
     /// Print machine-readable JSON.
@@ -385,8 +385,8 @@ fn run_tasks(args: &TasksArgs) -> CommandOutcome {
 }
 
 fn run_ready(args: &ReadyArgs) -> CommandOutcome {
-    if args.campaign.is_some() {
-        return CommandOutcome::not_ported("work ready --campaign");
+    if let Some(ref campaign) = args.campaign {
+        return run_ready_campaign(args, campaign);
     }
     let workspace = match open_workspace(&args.target) {
         Ok(ws) => ws,
@@ -898,4 +898,919 @@ fn partition_ready_waves(ready: &[ReadyTask], tasks: &[Value]) -> Vec<(Vec<Ready
         .into_iter()
         .map(|(items, _, exclusive)| (items, exclusive))
         .collect()
+}
+
+struct CampaignErr {
+    message: String,
+    reason: &'static str,
+    details: Map,
+    exit_code: u8,
+}
+
+impl CampaignErr {
+    fn new(message: impl Into<String>, reason: &'static str, exit_code: u8) -> Self {
+        Self {
+            message: message.into(),
+            reason,
+            details: Map::new(),
+            exit_code,
+        }
+    }
+
+    fn with_detail(mut self, key: &str, value: Value) -> Self {
+        self.details.insert(key.into(), value);
+        self
+    }
+
+    fn emit(&self, json_output: bool) -> CommandOutcome {
+        if json_output {
+            let mut obj = self.details.clone();
+            obj.insert("error".into(), Value::str(self.message.clone()));
+            obj.insert("reason".into(), Value::str(self.reason));
+            return CommandOutcome {
+                exit_code: self.exit_code,
+                stdout: Some(Value::Object(obj).to_pretty()),
+                stderr: None,
+            };
+        }
+        let mut lines = vec![format!("error: {}", self.message)];
+        let member_errors = self
+            .details
+            .get("member_errors")
+            .or_else(|| self.details.get("errors"))
+            .and_then(Value::as_array);
+        if let Some(errs) = member_errors.filter(|a| !a.is_empty()) {
+            lines.push(format!("member_errors: {}", errs.len()));
+        }
+        if let Some(dangling) = self
+            .details
+            .get("dangling_endpoints")
+            .and_then(Value::as_array)
+            .filter(|a| !a.is_empty())
+        {
+            lines.push(format!("dangling_endpoints: {}", dangling.len()));
+        }
+        CommandOutcome::err(self.exit_code, lines.join("\n"))
+    }
+}
+
+struct CampaignMember {
+    id: String,
+    path: String,
+    label: Option<String>,
+}
+
+struct CampaignEdge {
+    source: String,
+    target: String,
+    edge_type: String,
+}
+
+struct CampaignConfig {
+    version: i64,
+    name: String,
+    members: Vec<CampaignMember>,
+    edges: Vec<CampaignEdge>,
+}
+
+fn split_qualified_id(qualified: &str) -> Option<(&str, &str)> {
+    let (member_id, local_id) = qualified.split_once(':')?;
+    let m = member_id.trim();
+    let l = local_id.trim();
+    if m.is_empty() || l.is_empty() {
+        None
+    } else {
+        Some((m, l))
+    }
+}
+
+fn resolve_campaign_path(workspace: &Path, campaign: &str) -> Result<PathBuf, CampaignErr> {
+    let value = campaign.trim();
+    if value.is_empty() {
+        return Err(
+            CampaignErr::new("campaign name is required", "invalid_campaign", 2)
+                .with_detail("campaign", Value::str(campaign)),
+        );
+    }
+    let raw = expand_user(Path::new(value));
+    let resolved = if raw.is_absolute() {
+        brigade_memory::fsio::resolve(&raw)
+    } else if value.contains('/') || value.contains('\\') || value.ends_with(".json") {
+        brigade_memory::fsio::resolve(&workspace.join(raw))
+    } else {
+        brigade_memory::fsio::resolve(
+            &workspace
+                .join(".brigade")
+                .join("campaigns")
+                .join(format!("{value}.json")),
+        )
+    };
+    Ok(resolved)
+}
+
+fn load_campaign(
+    workspace: &Path,
+    campaign: &str,
+) -> Result<(CampaignConfig, PathBuf), CampaignErr> {
+    let path = resolve_campaign_path(workspace, campaign)?;
+    if !path.is_file() {
+        return Err(CampaignErr::new(
+            format!("campaign not found: {}", path.display()),
+            "missing_campaign",
+            1,
+        )
+        .with_detail("campaign_path", Value::str(path.display().to_string())));
+    }
+    let raw_text = std::fs::read_to_string(&path).map_err(|err| {
+        CampaignErr::new(
+            format!("could not read campaign: {err}"),
+            "invalid_campaign",
+            2,
+        )
+        .with_detail("campaign_path", Value::str(path.display().to_string()))
+    })?;
+    let raw = brigade_work::json::parse(&raw_text).map_err(|err| {
+        CampaignErr::new(
+            format!("could not read campaign: {err}"),
+            "invalid_campaign",
+            2,
+        )
+        .with_detail("campaign_path", Value::str(path.display().to_string()))
+    })?;
+    let name_hint = if path.extension().and_then(|e| e.to_str()) == Some("json") {
+        path.file_stem().and_then(|s| s.to_str()).unwrap_or("")
+    } else {
+        path.file_name().and_then(|s| s.to_str()).unwrap_or("")
+    };
+    let config = normalize_campaign(&raw, name_hint)?;
+    Ok((config, path))
+}
+
+fn normalize_campaign(raw: &Value, name_hint: &str) -> Result<CampaignConfig, CampaignErr> {
+    let Some(obj) = raw.as_object() else {
+        return Err(CampaignErr::new(
+            "campaign config must be a JSON object",
+            "invalid_campaign",
+            2,
+        ));
+    };
+    let version = match obj.get("version") {
+        None | Some(Value::Null) => 1,
+        Some(Value::Int(s)) if s == "1" => 1,
+        Some(other) => {
+            return Err(CampaignErr::new(
+                format!(
+                    "unsupported campaign version: {} (expected 1)",
+                    other.py_str()
+                ),
+                "invalid_campaign",
+                2,
+            )
+            .with_detail("version", other.clone()));
+        }
+    };
+    let resolved_name = match obj.get("name") {
+        None | Some(Value::Null) if !name_hint.trim().is_empty() => name_hint.trim().to_string(),
+        Some(Value::Str(s)) if !s.trim().is_empty() => s.trim().to_string(),
+        _ => {
+            return Err(CampaignErr::new(
+                "campaign: name must be a non-empty string",
+                "invalid_campaign",
+                2,
+            )
+            .with_detail("field", Value::str("name")));
+        }
+    };
+
+    let Some(raw_members) = obj.get("members").and_then(Value::as_array) else {
+        return Err(CampaignErr::new(
+            "campaign members must be a non-empty list",
+            "invalid_campaign",
+            2,
+        ));
+    };
+    if raw_members.is_empty() {
+        return Err(CampaignErr::new(
+            "campaign members must be a non-empty list",
+            "invalid_campaign",
+            2,
+        ));
+    }
+
+    let mut members = Vec::with_capacity(raw_members.len());
+    let mut seen_ids = std::collections::BTreeSet::new();
+    for (idx, item) in raw_members.iter().enumerate() {
+        let label = format!("members[{idx}]");
+        let Some(m) = item.as_object() else {
+            return Err(CampaignErr::new(
+                format!("{label}: expected object"),
+                "invalid_campaign",
+                2,
+            )
+            .with_detail("index", Value::int(idx as i64)));
+        };
+        let member_id = match m.get("id").and_then(Value::as_str).map(str::trim) {
+            Some(s) if !s.is_empty() => s.to_string(),
+            _ => {
+                return Err(CampaignErr::new(
+                    format!("{label}: id must be a non-empty string"),
+                    "invalid_campaign",
+                    2,
+                )
+                .with_detail("field", Value::str("id")));
+            }
+        };
+        if member_id.contains(':') {
+            return Err(CampaignErr::new(
+                format!("{label}: id cannot contain ':'"),
+                "invalid_campaign",
+                2,
+            )
+            .with_detail("id", Value::str(member_id)));
+        }
+        if !seen_ids.insert(member_id.clone()) {
+            return Err(CampaignErr::new(
+                format!("duplicate campaign member id: {member_id}"),
+                "invalid_campaign",
+                2,
+            )
+            .with_detail("id", Value::str(member_id)));
+        }
+        let path = match m.get("path").and_then(Value::as_str).map(str::trim) {
+            Some(s) if !s.is_empty() => s.to_string(),
+            _ => {
+                return Err(CampaignErr::new(
+                    format!("{label}: path must be a non-empty string"),
+                    "invalid_campaign",
+                    2,
+                )
+                .with_detail("field", Value::str("path")));
+            }
+        };
+        let member_label = m
+            .get("label")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        members.push(CampaignMember {
+            id: member_id,
+            path,
+            label: member_label,
+        });
+    }
+
+    let raw_edges = match obj.get("edges") {
+        None | Some(Value::Null) => &[][..],
+        Some(Value::Array(arr)) => arr.as_slice(),
+        Some(_) => {
+            return Err(CampaignErr::new(
+                "campaign edges must be a list when present",
+                "invalid_campaign",
+                2,
+            ));
+        }
+    };
+    let mut edges = Vec::new();
+    let mut seen_edges = std::collections::BTreeSet::new();
+    for (idx, item) in raw_edges.iter().enumerate() {
+        let label = format!("edges[{idx}]");
+        let Some(e) = item.as_object() else {
+            return Err(CampaignErr::new(
+                format!("{label}: expected object"),
+                "invalid_campaign",
+                2,
+            )
+            .with_detail("index", Value::int(idx as i64)));
+        };
+        let edge_type = match e.get("type") {
+            None => "blocks".to_string(),
+            Some(Value::Str(s)) if s.trim() == "blocks" => "blocks".to_string(),
+            Some(other) => {
+                return Err(CampaignErr::new(
+                    format!(
+                        "{label}: type must be one of: blocks (cross-repo campaign edges are blocks-only)"
+                    ),
+                    "invalid_campaign",
+                    2,
+                )
+                .with_detail("type", other.clone())
+                .with_detail("allowed", Value::Array(vec![Value::str("blocks")])));
+            }
+        };
+        let source = match e.get("source").and_then(Value::as_str).map(str::trim) {
+            Some(s) if !s.is_empty() => s.to_string(),
+            _ => {
+                return Err(CampaignErr::new(
+                    format!("{label}: source must be a non-empty string"),
+                    "invalid_campaign",
+                    2,
+                )
+                .with_detail("field", Value::str("source")));
+            }
+        };
+        let target = match e.get("target").and_then(Value::as_str).map(str::trim) {
+            Some(s) if !s.is_empty() => s.to_string(),
+            _ => {
+                return Err(CampaignErr::new(
+                    format!("{label}: target must be a non-empty string"),
+                    "invalid_campaign",
+                    2,
+                )
+                .with_detail("field", Value::str("target")));
+            }
+        };
+        for (endpoint_name, endpoint) in [("source", &source), ("target", &target)] {
+            let Some((member_id, _)) = split_qualified_id(endpoint) else {
+                return Err(CampaignErr::new(
+                    format!("{label}: {endpoint_name} must be repo-qualified as member_id:task_id"),
+                    "invalid_campaign",
+                    2,
+                )
+                .with_detail(endpoint_name, Value::str(endpoint.clone())));
+            };
+            if !seen_ids.contains(member_id) {
+                return Err(CampaignErr::new(
+                    format!("{label}: {endpoint_name} references unknown member '{member_id}'"),
+                    "invalid_campaign",
+                    2,
+                )
+                .with_detail(endpoint_name, Value::str(endpoint.clone()))
+                .with_detail("member_id", Value::str(member_id)));
+            }
+        }
+        let key = (source.clone(), target.clone(), edge_type.clone());
+        if seen_edges.insert(key) {
+            edges.push(CampaignEdge {
+                source,
+                target,
+                edge_type,
+            });
+        }
+    }
+
+    Ok(CampaignConfig {
+        version,
+        name: resolved_name,
+        members,
+        edges,
+    })
+}
+
+fn annotate_qualified_item(item: &mut Value) {
+    if let Some(obj) = item.as_object_mut() {
+        let qualified = obj
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .unwrap_or_default();
+        if let Some((repo, local_id)) = split_qualified_id(&qualified) {
+            obj.insert("repo".into(), Value::str(repo));
+            obj.insert("local_id".into(), Value::str(local_id));
+        }
+    }
+}
+
+fn run_ready_campaign(args: &ReadyArgs, campaign: &str) -> CommandOutcome {
+    let workspace = match open_workspace(&args.target) {
+        Ok(ws) => ws,
+        Err(err) => return emit_work_error(&err, args.json),
+    };
+    let (config, campaign_path) = match load_campaign(workspace.root(), campaign) {
+        Ok(pair) => pair,
+        Err(err) => return err.emit(args.json),
+    };
+
+    let mut synthetic_tasks: Vec<Value> = Vec::new();
+    let mut synthetic_edges: Vec<Value> = Vec::new();
+    let mut members_info: Vec<Value> = Vec::new();
+    let mut member_errors: Vec<Value> = Vec::new();
+    let mut member_ids_ordered: Vec<String> = Vec::new();
+
+    for member in &config.members {
+        let raw_path = expand_user(Path::new(&member.path));
+        let member_target = brigade_memory::fsio::resolve(&if raw_path.is_absolute() {
+            raw_path
+        } else {
+            workspace.root().join(raw_path)
+        });
+        let mut info = Map::new();
+        info.insert("id".into(), Value::str(member.id.clone()));
+        info.insert("path".into(), Value::str(member.path.clone()));
+        info.insert(
+            "target".into(),
+            Value::str(member_target.display().to_string()),
+        );
+        info.insert("ok".into(), Value::Bool(false));
+        if let Some(ref lbl) = member.label {
+            info.insert("label".into(), Value::str(lbl.clone()));
+        }
+
+        if !member_target.is_dir() {
+            let msg = format!(
+                "campaign member path is not a directory: {}",
+                member_target.display()
+            );
+            let err_obj = object([
+                ("reason", Value::str("missing_member")),
+                ("member_id", Value::str(member.id.clone())),
+                ("path", Value::str(member.path.clone())),
+                ("target", Value::str(member_target.display().to_string())),
+                ("error", Value::str(msg.clone())),
+            ]);
+            info.insert("error".into(), Value::str(msg));
+            member_errors.push(err_obj);
+            members_info.push(Value::Object(info));
+            continue;
+        }
+
+        let tasks_path = member_target
+            .join(".brigade")
+            .join("work")
+            .join("tasks.json");
+        let ledger = if !tasks_path.exists() {
+            Ledger::empty()
+        } else {
+            let raw_text = match std::fs::read_to_string(&tasks_path) {
+                Ok(t) => t,
+                Err(err) => {
+                    let msg = format!(
+                        "campaign member ledger unreadable: {}: {err}",
+                        tasks_path.display()
+                    );
+                    let err_obj = object([
+                        ("reason", Value::str("unreadable_member")),
+                        ("member_id", Value::str(member.id.clone())),
+                        ("path", Value::str(member.path.clone())),
+                        ("target", Value::str(member_target.display().to_string())),
+                        ("tasks_path", Value::str(tasks_path.display().to_string())),
+                        ("error", Value::str(msg.clone())),
+                    ]);
+                    info.insert("error".into(), Value::str(msg));
+                    member_errors.push(err_obj);
+                    members_info.push(Value::Object(info));
+                    continue;
+                }
+            };
+            let parsed = match brigade_work::json::parse(&raw_text) {
+                Ok(v) if v.as_object().is_some() => v,
+                Ok(_) => {
+                    let msg = format!(
+                        "campaign member ledger must be a JSON object: {}",
+                        tasks_path.display()
+                    );
+                    let err_obj = object([
+                        ("reason", Value::str("unreadable_member")),
+                        ("member_id", Value::str(member.id.clone())),
+                        ("path", Value::str(member.path.clone())),
+                        ("target", Value::str(member_target.display().to_string())),
+                        ("tasks_path", Value::str(tasks_path.display().to_string())),
+                        ("error", Value::str(msg.clone())),
+                    ]);
+                    info.insert("error".into(), Value::str(msg));
+                    member_errors.push(err_obj);
+                    members_info.push(Value::Object(info));
+                    continue;
+                }
+                Err(err) => {
+                    let msg = format!(
+                        "campaign member ledger unreadable: {}: {err}",
+                        tasks_path.display()
+                    );
+                    let err_obj = object([
+                        ("reason", Value::str("unreadable_member")),
+                        ("member_id", Value::str(member.id.clone())),
+                        ("path", Value::str(member.path.clone())),
+                        ("target", Value::str(member_target.display().to_string())),
+                        ("tasks_path", Value::str(tasks_path.display().to_string())),
+                        ("error", Value::str(msg.clone())),
+                    ]);
+                    info.insert("error".into(), Value::str(msg));
+                    member_errors.push(err_obj);
+                    members_info.push(Value::Object(info));
+                    continue;
+                }
+            };
+            match Ledger::from_value(parsed, &tasks_path.display().to_string()) {
+                Ok(l) => l,
+                Err(err) => {
+                    let msg = format!(
+                        "campaign member ledger unreadable: {}: {}",
+                        tasks_path.display(),
+                        err.message
+                    );
+                    let err_obj = object([
+                        ("reason", Value::str("unreadable_member")),
+                        ("member_id", Value::str(member.id.clone())),
+                        ("path", Value::str(member.path.clone())),
+                        ("target", Value::str(member_target.display().to_string())),
+                        ("tasks_path", Value::str(tasks_path.display().to_string())),
+                        ("error", Value::str(msg.clone())),
+                    ]);
+                    info.insert("error".into(), Value::str(msg));
+                    member_errors.push(err_obj);
+                    members_info.push(Value::Object(info));
+                    continue;
+                }
+            }
+        };
+
+        let mut task_count = 0usize;
+        for task in ledger.tasks() {
+            if let Some(obj) = task.as_object() {
+                task_count += 1;
+                let mut qualified = obj.clone();
+                if let Some(local_id) = obj
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    qualified.insert("id".into(), Value::str(format!("{}:{local_id}", member.id)));
+                    qualified.insert("repo".into(), Value::str(member.id.clone()));
+                    qualified.insert("local_id".into(), Value::str(local_id));
+                    qualified.insert(
+                        "target".into(),
+                        Value::str(member_target.display().to_string()),
+                    );
+                }
+                synthetic_tasks.push(Value::Object(qualified));
+            }
+        }
+        let local_edges = ledger.edges();
+        for edge in &local_edges {
+            let mut e = Map::new();
+            e.insert(
+                "source".into(),
+                Value::str(format!("{}:{}", member.id, edge.source)),
+            );
+            e.insert(
+                "target".into(),
+                Value::str(format!("{}:{}", member.id, edge.target)),
+            );
+            e.insert("type".into(), Value::str(edge.edge_type.clone()));
+            if let Some(ref id) = edge.id {
+                e.insert("id".into(), Value::str(id.clone()));
+            }
+            if let Some(ref created) = edge.created_at {
+                e.insert("created_at".into(), Value::str(created.clone()));
+            }
+            e.insert("repo".into(), Value::str(member.id.clone()));
+            synthetic_edges.push(Value::Object(e));
+        }
+
+        info.insert("ok".into(), Value::Bool(true));
+        info.insert("task_count".into(), Value::int(task_count as i64));
+        info.insert("edge_count".into(), Value::int(local_edges.len() as i64));
+        info.insert(
+            "tasks_path".into(),
+            Value::str(tasks_path.display().to_string()),
+        );
+        members_info.push(Value::Object(info));
+        member_ids_ordered.push(member.id.clone());
+    }
+
+    if !member_errors.is_empty() {
+        let has_missing = member_errors
+            .iter()
+            .any(|e| e.get("reason").and_then(Value::as_str) == Some("missing_member"));
+        let err = CampaignErr::new(
+            "campaign members missing or unreadable",
+            if has_missing {
+                "missing_member"
+            } else {
+                "unreadable_member"
+            },
+            1,
+        )
+        .with_detail("members", Value::Array(members_info))
+        .with_detail("member_errors", Value::Array(member_errors.clone()))
+        .with_detail("errors", Value::Array(member_errors));
+        return err.emit(args.json);
+    }
+
+    let mut known_task_ids = std::collections::BTreeSet::new();
+    for task in &synthetic_tasks {
+        if let Some(id) = task
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            known_task_ids.insert(id.to_string());
+        }
+    }
+    let mut dangling = Vec::new();
+    for (idx, edge) in config.edges.iter().enumerate() {
+        for (ep_name, ep_val) in [("source", &edge.source), ("target", &edge.target)] {
+            if !known_task_ids.contains(ep_val) {
+                dangling.push(object([
+                    ("index", Value::int(idx as i64)),
+                    ("endpoint", Value::str(ep_name)),
+                    ("id", Value::str(ep_val.clone())),
+                    ("type", Value::str(edge.edge_type.clone())),
+                ]));
+            }
+        }
+    }
+    if !dangling.is_empty() {
+        let err = CampaignErr::new(
+            "campaign edge endpoints must name existing member tasks",
+            "dangling_campaign_edge",
+            1,
+        )
+        .with_detail("dangling_endpoints", Value::Array(dangling));
+        return err.emit(args.json);
+    }
+
+    let campaign_edges_json: Vec<Value> = config
+        .edges
+        .iter()
+        .map(|e| {
+            object([
+                ("source", Value::str(e.source.clone())),
+                ("target", Value::str(e.target.clone())),
+                ("type", Value::str(e.edge_type.clone())),
+            ])
+        })
+        .collect();
+    for edge in &config.edges {
+        synthetic_edges.push(object([
+            ("source", Value::str(edge.source.clone())),
+            ("target", Value::str(edge.target.clone())),
+            ("type", Value::str(edge.edge_type.clone())),
+            ("campaign", Value::Bool(true)),
+        ]));
+    }
+
+    let synthetic_val = object([
+        ("version", Value::int(2)),
+        ("tasks", Value::Array(synthetic_tasks)),
+        ("edges", Value::Array(synthetic_edges)),
+    ]);
+    let synthetic_ledger =
+        match Ledger::from_value(synthetic_val, &campaign_path.display().to_string()) {
+            Ok(l) => l,
+            Err(err) => return emit_work_error(&err, args.json),
+        };
+
+    let mut readiness = resolve_readiness(&synthetic_ledger);
+    for orphan in &mut readiness.orphans {
+        orphan.repair_commands.clear();
+    }
+    let explain = args.explain || args.json;
+    let Value::Object(mut payload) = readiness.to_json(explain) else {
+        unreachable!("Readiness::to_json always returns an object");
+    };
+    if let Some(Value::Array(ready_arr)) = payload.get_mut("ready") {
+        for item in ready_arr {
+            annotate_qualified_item(item);
+        }
+    }
+    if explain {
+        if let Some(Value::Array(blocked_arr)) = payload.get_mut("blocked") {
+            for item in blocked_arr {
+                annotate_qualified_item(item);
+            }
+        }
+    }
+    if let Some(Value::Array(orphans_arr)) = payload.get_mut("orphans") {
+        for item in orphans_arr {
+            if let Some(obj) = item.as_object_mut() {
+                obj.remove("repair_commands");
+            }
+        }
+    }
+
+    let edges_json: Vec<Value> = synthetic_ledger
+        .edges()
+        .iter()
+        .map(|e| e.to_json())
+        .collect();
+    payload.insert(
+        "target".into(),
+        Value::str(workspace.root().display().to_string()),
+    );
+    payload.insert("campaign".into(), Value::str(config.name.clone()));
+    payload.insert(
+        "campaign_path".into(),
+        Value::str(campaign_path.display().to_string()),
+    );
+    payload.insert("campaign_version".into(), Value::int(config.version));
+    payload.insert("member_count".into(), Value::int(members_info.len() as i64));
+    payload.insert("members".into(), Value::Array(members_info));
+    payload.insert("campaign_edges".into(), Value::Array(campaign_edges_json));
+    payload.insert("edges".into(), Value::Array(edges_json));
+    payload.insert(
+        "pending_count".into(),
+        Value::int(pending_tasks(&synthetic_ledger).len() as i64),
+    );
+    payload.insert("member_errors".into(), Value::Array(Vec::new()));
+    payload.insert("member_error_count".into(), Value::int(0));
+
+    let waves_info = if args.parallel_safe {
+        let mut composed_tasks: Vec<Vec<ReadyTask>> = Vec::new();
+        let mut composed_exclusive: Vec<bool> = Vec::new();
+        let mut member_partitions: Vec<Value> = Vec::new();
+        let mut degrade_reasons: Vec<String> = Vec::new();
+
+        for member_id in &member_ids_ordered {
+            let member_ready: Vec<ReadyTask> = readiness
+                .ready
+                .iter()
+                .filter(|item| {
+                    split_qualified_id(&item.id).is_some_and(|(m, _)| m == member_id.as_str())
+                })
+                .cloned()
+                .collect();
+            if member_ready.is_empty() {
+                continue;
+            }
+            let local_waves = partition_ready_waves(&member_ready, synthetic_ledger.tasks());
+            member_partitions.push(object([
+                ("member_id", Value::str(member_id.clone())),
+                ("partition_mode", Value::str("file_overlap")),
+                ("partition_degraded", Value::Bool(true)),
+                (
+                    "partition_degraded_reason",
+                    Value::str("code-graph symbol impact unavailable"),
+                ),
+                ("wave_count", Value::int(local_waves.len() as i64)),
+            ]));
+            degrade_reasons.push(format!("{member_id}: code-graph symbol impact unavailable"));
+            for (idx, (items, local_exclusive)) in local_waves.into_iter().enumerate() {
+                if items.is_empty() {
+                    continue;
+                }
+                while composed_tasks.len() <= idx {
+                    composed_tasks.push(Vec::new());
+                    composed_exclusive.push(false);
+                }
+                if composed_tasks[idx].is_empty() && local_exclusive && items.len() == 1 {
+                    composed_exclusive[idx] = true;
+                }
+                composed_tasks[idx].extend(items);
+                if composed_tasks[idx].len() > 1 {
+                    composed_exclusive[idx] = false;
+                }
+            }
+        }
+
+        let waves_pairs: Vec<(Vec<ReadyTask>, bool)> =
+            composed_tasks.into_iter().zip(composed_exclusive).collect();
+        let wave_values: Vec<Value> = waves_pairs
+            .iter()
+            .enumerate()
+            .map(|(idx, (items, exclusive))| {
+                let task_ids: Vec<Value> = items.iter().map(|i| Value::str(i.id.clone())).collect();
+                let tasks_json: Vec<Value> = items
+                    .iter()
+                    .map(|i| {
+                        let mut m = Map::new();
+                        m.insert("id".into(), Value::str(i.id.clone()));
+                        m.insert("text".into(), Value::str(i.text.clone()));
+                        m.insert("status".into(), Value::str(i.status.clone()));
+                        m.insert("source".into(), i.source.clone());
+                        m.insert("type".into(), i.task_type.clone());
+                        m.insert("priority".into(), i.priority.clone());
+                        if let Some((repo, local_id)) = split_qualified_id(&i.id) {
+                            m.insert("repo".into(), Value::str(repo));
+                            m.insert("local_id".into(), Value::str(local_id));
+                        }
+                        if let Some(ref seat) = i.seat_class {
+                            m.insert("seat_class".into(), Value::str(seat.clone()));
+                        }
+                        if let Some(ref spend) = i.spend_by {
+                            m.insert("spend_by".into(), Value::str(spend.clone()));
+                        }
+                        Value::Object(m)
+                    })
+                    .collect();
+                object([
+                    ("index", Value::int(idx as i64)),
+                    ("task_ids", Value::Array(task_ids)),
+                    ("tasks", Value::Array(tasks_json)),
+                    ("exclusive", Value::Bool(*exclusive)),
+                ])
+            })
+            .collect();
+        payload.insert("parallel_safe".into(), Value::Bool(true));
+        payload.insert("wave_count".into(), Value::int(wave_values.len() as i64));
+        payload.insert("waves".into(), Value::Array(wave_values));
+        payload.insert("partition_mode".into(), Value::str("file_overlap"));
+        payload.insert(
+            "partition_degraded".into(),
+            Value::Bool(!degrade_reasons.is_empty()),
+        );
+        if !degrade_reasons.is_empty() {
+            payload.insert(
+                "partition_degraded_reason".into(),
+                Value::str(degrade_reasons.join("; ")),
+            );
+        }
+        payload.insert("member_partitions".into(), Value::Array(member_partitions));
+        Some((waves_pairs, degrade_reasons))
+    } else {
+        None
+    };
+
+    if args.json {
+        return CommandOutcome::ok(Value::Object(payload).to_pretty());
+    }
+
+    let mut lines = vec![
+        format!(
+            "work ready campaign: {} ({})",
+            config.name,
+            workspace.root().display()
+        ),
+        format!("members: {}", config.members.len()),
+        format!("ready: {}", readiness.ready.len()),
+        format!("blocked: {}", readiness.blocked.len()),
+        format!("cycles: {}", readiness.cycles.len()),
+    ];
+    if readiness.unknown_type_count > 0 {
+        let suffix = if readiness.unknown_types.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", readiness.unknown_types.join(","))
+        };
+        lines.push(format!(
+            "unknown_type_count: {}{suffix}",
+            readiness.unknown_type_count
+        ));
+    }
+    if let Some((waves, degrade_reasons)) = waves_info {
+        lines.push(format!("waves: {}", waves.len()));
+        lines.push("partition_mode: file_overlap".to_string());
+        if !degrade_reasons.is_empty() {
+            lines.push(format!(
+                "partition_degraded: {}",
+                degrade_reasons.join("; ")
+            ));
+        }
+        for (idx, (items, exclusive)) in waves.iter().enumerate() {
+            let ex = if *exclusive { " exclusive" } else { "" };
+            lines.push(format!("wave {idx}{ex}:"));
+            for item in items {
+                lines.push(format!(
+                    "  - {} {}{}",
+                    item.id,
+                    short_text(&item.text, 88),
+                    ready_annotations(item)
+                ));
+            }
+        }
+    } else {
+        for item in &readiness.ready {
+            lines.push(format!(
+                "- {} {}{}",
+                item.id,
+                short_text(&item.text, 88),
+                ready_annotations(item)
+            ));
+        }
+    }
+    if args.explain {
+        for item in &readiness.blocked {
+            lines.push(format!(
+                "- blocked {} reason={} blockers={} {}",
+                item.id,
+                item.reason,
+                item.blockers.len(),
+                short_text(&item.title, 88)
+            ));
+            if item.has_dependency_lists {
+                for blocker in &item.blocking_dependencies {
+                    lines.push(format!(
+                        "    blocking_dependency: {} [{}] via={}",
+                        blocker.id,
+                        blocker.status,
+                        py_repr_list(&blocker.via)
+                    ));
+                }
+                for dependency in &item.missing_dependencies {
+                    lines.push(format!(
+                        "    missing_dependency: {} via={}",
+                        dependency.id,
+                        py_repr_list(&dependency.via)
+                    ));
+                }
+            }
+        }
+        for cycle in &readiness.cycles {
+            lines.push(format!(
+                "- cycle reason=dependency_cycle nodes={}",
+                cycle.nodes.join(",")
+            ));
+        }
+        for orphan in &readiness.orphans {
+            lines.push(format!(
+                "- orphan {} via={}",
+                orphan.id,
+                py_repr_list(&orphan.via)
+            ));
+        }
+    }
+    CommandOutcome::ok(lines.join("\n"))
 }

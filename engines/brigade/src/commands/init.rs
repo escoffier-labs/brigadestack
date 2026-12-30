@@ -400,11 +400,42 @@ fn care_not_run(reason: &str) -> Value {
     })
 }
 
-fn care_unported_fail_open(target: &Path) -> Value {
+fn care_run(target: &Path) -> Value {
+    use crate::commands::care::{CareArgs, CareBackend, CareCommand, CareInstallArgs};
+    let out = crate::commands::care::dispatch(&CareArgs {
+        command: CareCommand::Install(CareInstallArgs {
+            target: target.to_path_buf(),
+            backend: CareBackend::Auto,
+            dry_run: false,
+            no_enable: false,
+            adopt: false,
+            json: true,
+            entry_ids: Vec::new(),
+            schedule_specs: Vec::new(),
+            reflect_auto_apply: false,
+            scope: None,
+        }),
+    });
+    if out.exit_code == 0 {
+        return json!({
+            "care": {
+                "status": "installed",
+                "command": care_command(target),
+            }
+        });
+    }
+    let reason = out
+        .stderr
+        .as_deref()
+        .or(out.stdout.as_deref())
+        .and_then(|s| s.lines().find(|l| !l.trim().is_empty()))
+        .unwrap_or("care schedule install failed")
+        .trim()
+        .to_string();
     json!({
         "care": {
             "status": "failed",
-            "reason": "care schedule install is not ported to the Rust CLI yet",
+            "reason": reason,
             "command": care_command(target),
         }
     })
@@ -421,6 +452,9 @@ fn append_care_report(care_obj: &Value, stdout: &mut Vec<String>, stderr: &mut V
         .and_then(Value::as_str)
         .unwrap_or("unknown error");
     match status {
+        "installed" => {
+            stdout.push(format!("brigade: care schedule installed ({command})"));
+        }
         "dry-run" => {
             stdout.push(format!(
                 "brigade: [dry-run] would install the care schedule ({command}); skip with --no-care"
@@ -1983,7 +2017,7 @@ pub fn dispatch(args: &InitArgs) -> CommandOutcome {
     } else if args.dry_run {
         care_plan(&target)
     } else {
-        care_unported_fail_open(&target)
+        care_run(&target)
     };
 
     if args.json {

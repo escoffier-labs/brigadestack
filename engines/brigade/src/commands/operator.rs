@@ -27,9 +27,10 @@ use crate::CommandOutcome;
 use crate::commands::doctor::{DoctorArgs, DoctorHarness, dispatch as doctor_dispatch};
 use crate::commands::init::{DepthChoice, KNOWN_HARNESSES, writer_inbox};
 use crate::commands::operator_surfaces::{
-    local_operator_config_paths, run_adopt_capture, run_adopt_plan, run_migration_doctor,
-    run_migration_status, run_surfaces_capture, run_surfaces_doctor, run_surfaces_list,
-    run_surfaces_review, run_surfaces_reviews,
+    local_operator_config_paths, run_adopt_capture, run_adopt_import_issues, run_adopt_plan,
+    run_migration_consolidate, run_migration_doctor, run_migration_import_issues,
+    run_migration_status, run_surfaces_capture, run_surfaces_doctor, run_surfaces_import_issues,
+    run_surfaces_list, run_surfaces_review, run_surfaces_reviews,
 };
 use crate::commands::{expand_user, json_pretty, not_ported_subcommand};
 
@@ -428,8 +429,8 @@ pub fn dispatch(args: &OperatorArgs) -> CommandOutcome {
         OperatorCommand::Adopt(a) => match &a.command {
             OperatorAdoptCommand::Plan(p) => run_adopt_plan(&p.target, p.json),
             OperatorAdoptCommand::Capture(c) => run_adopt_capture(&c.target, c.json),
-            OperatorAdoptCommand::ImportIssues(_) => {
-                CommandOutcome::not_ported("operator adopt import-issues")
+            OperatorAdoptCommand::ImportIssues(i) => {
+                run_adopt_import_issues(&i.target, i.dry_run, i.json)
             }
             OperatorAdoptCommand::Unported(rest) => not_ported_subcommand("operator adopt", rest),
         },
@@ -451,8 +452,8 @@ pub fn dispatch(args: &OperatorArgs) -> CommandOutcome {
             OperatorSurfacesCommand::Reviews(r) => {
                 run_surfaces_reviews(&r.target, r.surface.as_deref(), r.json)
             }
-            OperatorSurfacesCommand::ImportIssues(_) => {
-                CommandOutcome::not_ported("operator surfaces import-issues")
+            OperatorSurfacesCommand::ImportIssues(i) => {
+                run_surfaces_import_issues(&i.target, i.dry_run, i.json)
             }
             OperatorSurfacesCommand::Unported(rest) => {
                 not_ported_subcommand("operator surfaces", rest)
@@ -461,19 +462,24 @@ pub fn dispatch(args: &OperatorArgs) -> CommandOutcome {
         OperatorCommand::Migration(m) => match &m.command {
             OperatorMigrationCommand::Status(s) => run_migration_status(&s.target, s.json),
             OperatorMigrationCommand::Doctor(d) => run_migration_doctor(&d.target, d.json),
-            OperatorMigrationCommand::ImportIssues(_) => {
-                CommandOutcome::not_ported("operator migration import-issues")
+            OperatorMigrationCommand::ImportIssues(i) => {
+                run_migration_import_issues(&i.target, i.dry_run, i.json)
             }
-            OperatorMigrationCommand::Consolidate(_) => {
-                CommandOutcome::not_ported("operator migration consolidate")
-            }
+            OperatorMigrationCommand::Consolidate(c) => run_migration_consolidate(
+                &c.target,
+                c.surface.as_deref(),
+                c.review_status.map(SurfaceReviewStatus::as_str),
+                &c.reason,
+                c.dry_run,
+                c.json,
+            ),
             OperatorMigrationCommand::Unported(rest) => {
                 not_ported_subcommand("operator migration", rest)
             }
         },
         OperatorCommand::SyncTools(_) => CommandOutcome::not_ported("operator sync-tools"),
         OperatorCommand::SyncMcp(_) => CommandOutcome::not_ported("operator sync-mcp"),
-        OperatorCommand::Quickstart(_) => CommandOutcome::not_ported("operator quickstart"),
+        OperatorCommand::Quickstart(q) => run_quickstart(q),
         OperatorCommand::Unported(rest) => not_ported_subcommand("operator", rest),
     }
 }
@@ -1283,13 +1289,6 @@ fn run_verify_harness(target_raw: &Path, harness: &str, json_output: bool) -> Co
         };
     };
 
-    if harness == "hermes" {
-        return CommandOutcome::err(
-            crate::EXIT_NOT_PORTED,
-            "error: operator verify-harness --harness hermes adapter verification is not ported to the Rust CLI yet",
-        );
-    }
-
     let mut checks = Vec::new();
     let mut push_check = |name: &str, status: &str, detail: String| {
         checks.push(json!({
@@ -1346,6 +1345,19 @@ fn run_verify_harness(target_raw: &Path, harness: &str, json_output: bool) -> Co
                             format!("{inbox_rel} is not watched by .brigade/handoff-sources.json"),
                         );
                     }
+                }
+            }
+
+            if harness == "hermes" {
+                for item in hermes_adapter_checks(&target, inbox_rel) {
+                    let name = item.get("name").and_then(Value::as_str).unwrap_or("hermes");
+                    let status = item.get("status").and_then(Value::as_str).unwrap_or("warn");
+                    let detail = item
+                        .get("detail")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    push_check(name, status, detail);
                 }
             }
 
@@ -1441,9 +1453,22 @@ repo-local un-ignore rules (see docs/new-user-quickstart.md)."
                 .iter()
                 .filter(|c| c.get("status").and_then(Value::as_str) == Some("warn"))
                 .count();
+            let hermes_adapter_issues = checks.iter().any(|c| {
+                c.get("name")
+                    .and_then(Value::as_str)
+                    .is_some_and(|n| n.starts_with("hermes_adapter_"))
+                    && matches!(
+                        c.get("status").and_then(Value::as_str),
+                        Some("fail") | Some("warn")
+                    )
+            });
             let next_command = if issue_count > 0 {
                 if harness == "claude" && template_shadowed {
                     format!("git check-ignore -v {inbox_rel}/TEMPLATE.md")
+                } else if harness == "hermes" && hermes_adapter_issues && !inbox_exists {
+                    "brigade init --target . --depth workspace --harnesses hermes".to_string()
+                } else if harness == "hermes" && hermes_adapter_issues {
+                    "brigade harness fragments --harness hermes --out .brigade/hermes".to_string()
                 } else if !inbox_exists || !inbox_path.exists() {
                     format!(
                         "brigade handoff draft --inbox {harness} --target . --title <title> --summary <summary> --content <content>"
@@ -1811,38 +1836,13 @@ fn run_single_checkup_surface(target: &Path, profile: OperatorProfile, surface: 
             }
             Err(_) => ("brigade handoff doctor --target .", false, 1, Some(1), None),
         },
-        "tools" | "skills" | "security" => (
-            match surface {
-                "tools" => "brigade tools doctor --target .",
-                "skills" => "brigade skills doctor --target .",
-                _ => "brigade security doctor --target .",
-            },
-            false,
-            crate::EXIT_NOT_PORTED,
-            Some(1),
-            None,
-        ),
-        "work" | "graph" | "ledger" | "outcome" => {
-            let cmd = match surface {
-                "work" => "brigade operator checkup --target . --surface work",
-                "graph" => "brigade operator checkup --target . --surface graph",
-                "ledger" => "brigade operator checkup --target . --surface ledger",
-                _ => "brigade operator checkup --target . --surface outcome",
-            };
-            (
-                cmd,
-                false,
-                crate::EXIT_NOT_PORTED,
-                Some(1),
-                Some(json!({
-                    "surface": surface,
-                    "ready": false,
-                    "status": "not_ported",
-                    "issue_count": 1,
-                    "summary": format!("operator checkup optional surface '{surface}' is not ported to the Rust CLI yet"),
-                })),
-            )
-        }
+        "tools" => checkup_tools_surface(target),
+        "skills" => checkup_skills_surface(target),
+        "security" => checkup_security_surface(target),
+        "work" => checkup_work_surface(target),
+        "graph" => checkup_graph_surface(target),
+        "ledger" => checkup_ledger_surface(target),
+        "outcome" => checkup_outcome_surface(target),
         _ => ("unknown", false, 2, Some(1), None),
     };
 
@@ -2077,6 +2077,1198 @@ fn run_checkup(args: &OperatorCheckupArgs) -> CommandOutcome {
     lines.push(format!("blocking_surfaces: {blocking_count}"));
     if let Some(next) = payload.get("next_command").and_then(Value::as_str) {
         lines.push(format!("next: {next}"));
+    }
+    CommandOutcome {
+        exit_code,
+        stdout: Some(lines.join("\n")),
+        stderr: None,
+    }
+}
+
+const HERMES_FRAGMENT_FILES: [&str; 4] = [
+    "workspace.harness.json",
+    "memory-handoff.harness.json",
+    "model-lanes.harness.json",
+    "README.md",
+];
+
+fn read_json_object_file(path: &Path) -> Result<Option<Map<String, Value>>, String> {
+    if !path.is_file() {
+        return Ok(None);
+    }
+    let raw = fs::read_to_string(path).map_err(|err| format!("unreadable: {err}"))?;
+    let val: Value = serde_json::from_str(&raw).map_err(|err| format!("invalid JSON: {err}"))?;
+    match val {
+        Value::Object(map) => Ok(Some(map)),
+        _ => Err("expected JSON object".to_string()),
+    }
+}
+
+fn hermes_adapter_checks(target: &Path, inbox_rel: &str) -> Vec<Value> {
+    let fragments_dir = target.join(".brigade").join("hermes");
+    let mut checks = Vec::new();
+    for name in HERMES_FRAGMENT_FILES {
+        let path = fragments_dir.join(name);
+        if path.is_file() {
+            checks.push(json!({
+                "status": "ok",
+                "name": format!("hermes_adapter_{name}"),
+                "detail": path.display().to_string(),
+            }));
+        } else {
+            checks.push(json!({
+                "status": "warn",
+                "name": format!("hermes_adapter_{name}"),
+                "detail": format!(
+                    "missing at {}; run `brigade harness fragments --harness hermes --out .brigade/hermes`",
+                    path.display()
+                ),
+            }));
+        }
+    }
+
+    let processed_rel = format!("{inbox_rel}/processed");
+    match read_json_object_file(&fragments_dir.join("workspace.harness.json")) {
+        Ok(Some(ws_obj)) => {
+            let handoff_inbox = ws_obj
+                .get("workspace")
+                .and_then(Value::as_object)
+                .and_then(|w| w.get("handoff_inbox"));
+            if handoff_inbox.and_then(Value::as_str) == Some(inbox_rel) {
+                checks.push(json!({
+                    "status": "ok",
+                    "name": "hermes_adapter_workspace_handoff_inbox",
+                    "detail": inbox_rel,
+                }));
+            } else {
+                checks.push(json!({
+                    "status": "fail",
+                    "name": "hermes_adapter_workspace_handoff_inbox",
+                    "detail": format!("expected {inbox_rel}, found {handoff_inbox:?}"),
+                }));
+            }
+        }
+        Ok(None) => {}
+        Err(err) => {
+            checks.push(json!({
+                "status": "fail",
+                "name": "hermes_adapter_workspace_json",
+                "detail": err,
+            }));
+        }
+    }
+
+    match read_json_object_file(&fragments_dir.join("memory-handoff.harness.json")) {
+        Ok(Some(mh_obj)) => {
+            let mh = mh_obj.get("memory_handoff").and_then(Value::as_object);
+            let configured_inbox = mh.and_then(|m| m.get("inbox_dir"));
+            let configured_processed = mh.and_then(|m| m.get("processed_dir"));
+            if configured_inbox.and_then(Value::as_str) == Some(inbox_rel) {
+                checks.push(json!({
+                    "status": "ok",
+                    "name": "hermes_adapter_memory_handoff_inbox",
+                    "detail": inbox_rel,
+                }));
+            } else {
+                checks.push(json!({
+                    "status": "fail",
+                    "name": "hermes_adapter_memory_handoff_inbox",
+                    "detail": format!("expected {inbox_rel}, found {configured_inbox:?}"),
+                }));
+            }
+            if configured_processed.and_then(Value::as_str) == Some(processed_rel.as_str()) {
+                checks.push(json!({
+                    "status": "ok",
+                    "name": "hermes_adapter_processed_handoff_inbox",
+                    "detail": processed_rel,
+                }));
+            } else {
+                checks.push(json!({
+                    "status": "fail",
+                    "name": "hermes_adapter_processed_handoff_inbox",
+                    "detail": format!("expected {processed_rel}, found {configured_processed:?}"),
+                }));
+            }
+        }
+        Ok(None) => {}
+        Err(err) => {
+            checks.push(json!({
+                "status": "fail",
+                "name": "hermes_adapter_memory_handoff_json",
+                "detail": err,
+            }));
+        }
+    }
+    checks
+}
+
+type CheckupSurfaceResult = (&'static str, bool, u8, Option<usize>, Option<Value>);
+
+fn checkup_tools_surface(target: &Path) -> CheckupSurfaceResult {
+    let config_path = target.join(".brigade").join("tools.json");
+    if !config_path.exists() {
+        return ("brigade tools doctor --target .", true, 0, Some(0), None);
+    }
+    let mut issues = 0usize;
+    match read_json_object_file(&config_path) {
+        Ok(Some(obj)) => {
+            if let Some(tools) = obj.get("tools") {
+                if !tools.is_array() {
+                    issues += 1;
+                }
+            }
+        }
+        Ok(None) => {}
+        Err(_) => issues += 1,
+    }
+    let ready = issues == 0;
+    (
+        "brigade tools doctor --target .",
+        ready,
+        if ready { 0 } else { 1 },
+        Some(issues),
+        None,
+    )
+}
+
+fn checkup_skills_surface(target: &Path) -> CheckupSurfaceResult {
+    let registry_root = target.join(".brigade").join("skills");
+    if !registry_root.is_dir() {
+        return ("brigade skills doctor --target .", true, 0, Some(0), None);
+    }
+    let mut issues = 0usize;
+    if let Ok(entries) = fs::read_dir(&registry_root) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                let skill_md = path.join("SKILL.md");
+                if !skill_md.is_file() || fs::read_to_string(&skill_md).is_err() {
+                    issues += 1;
+                }
+            }
+        }
+    } else {
+        issues += 1;
+    }
+    let ready = issues == 0;
+    (
+        "brigade skills doctor --target .",
+        ready,
+        if ready { 0 } else { 1 },
+        Some(issues),
+        None,
+    )
+}
+
+fn checkup_security_surface(target: &Path) -> CheckupSurfaceResult {
+    use crate::commands::security::{SecurityArgs, SecurityCommand, SecurityTargetJsonArgs};
+    let out = crate::commands::security::dispatch(&SecurityArgs {
+        command: SecurityCommand::Doctor(SecurityTargetJsonArgs {
+            target: target.to_path_buf(),
+            json: true,
+        }),
+    });
+    let issues = out
+        .stdout
+        .as_deref()
+        .and_then(|s| serde_json::from_str::<Value>(s).ok())
+        .and_then(|v| {
+            v.get("issue_count")
+                .and_then(Value::as_u64)
+                .map(|n| n as usize)
+                .or_else(|| {
+                    v.get("checks").and_then(Value::as_array).map(|arr| {
+                        arr.iter()
+                            .filter(|c| c.get("status").and_then(Value::as_str) != Some("ok"))
+                            .count()
+                    })
+                })
+        });
+    (
+        "brigade security doctor --target .",
+        out.exit_code == 0,
+        out.exit_code,
+        issues,
+        None,
+    )
+}
+
+fn scan_verify_receipts(target: &Path) -> Vec<(String, PathBuf, Map<String, Value>)> {
+    let dir = target.join(".brigade").join("work").join("verify");
+    let mut rows = Vec::new();
+    let Ok(entries) = fs::read_dir(&dir) else {
+        return rows;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let receipt_file = path.join("receipt.json");
+        if let Ok(Some(obj)) = read_json_object_file(&receipt_file) {
+            let stamp = obj
+                .get("started_at")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .unwrap_or_else(|| entry.file_name().to_string_lossy().to_string());
+            rows.push((stamp, receipt_file, obj));
+        }
+    }
+    rows.sort_by(|a, b| b.0.cmp(&a.0));
+    rows
+}
+
+fn outcome_status_json(target: &Path) -> Value {
+    use crate::commands::outcome::{OutcomeArgs, OutcomeCommand, OutcomeStatusArgs};
+    let out = crate::commands::outcome::dispatch(&OutcomeArgs {
+        command: OutcomeCommand::Status(OutcomeStatusArgs {
+            target: target.to_path_buf(),
+            json: true,
+        }),
+    });
+    out.stdout
+        .as_deref()
+        .and_then(|s| serde_json::from_str::<Value>(s).ok())
+        .unwrap_or_else(|| json!({}))
+}
+
+fn checkup_work_surface(target: &Path) -> CheckupSurfaceResult {
+    use crate::commands::receipts::{ReceiptsArgs, ReceiptsCommand, ReceiptsVerifyArgs};
+    let verify_out = crate::commands::receipts::dispatch(&ReceiptsArgs {
+        command: ReceiptsCommand::Verify(ReceiptsVerifyArgs {
+            target: target.to_path_buf(),
+            json: true,
+            strict_approvals: false,
+            commit: None,
+        }),
+    });
+    let verify_json = verify_out
+        .stdout
+        .as_deref()
+        .and_then(|s| serde_json::from_str::<Value>(s).ok())
+        .unwrap_or_else(|| json!({}));
+    let artifacts = verify_json
+        .get("artifacts")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let integrity_failures = artifacts
+        .iter()
+        .filter(|row| {
+            matches!(
+                row.get("status").and_then(Value::as_str),
+                Some("mismatch") | Some("missing") | Some("signature_mismatch")
+            )
+        })
+        .count();
+
+    let receipts = scan_verify_receipts(target);
+    let latest = receipts.first().map(|(_, _, obj)| obj);
+    let outcomes = outcome_status_json(target);
+    let outcome_issue_count = outcomes
+        .get("issue_count")
+        .and_then(Value::as_u64)
+        .unwrap_or(0) as usize;
+    let missing_receipt_issue = usize::from(latest.is_none() && outcome_issue_count == 0);
+    let issue_count = integrity_failures + outcome_issue_count + missing_receipt_issue;
+    let ready = issue_count == 0;
+    let latest_receipt = latest.map(|r| {
+        json!({
+            "run_id": r.get("run_id").cloned().unwrap_or(Value::Null),
+            "status": r.get("status").cloned().unwrap_or(Value::Null),
+            "started_at": r.get("started_at").cloned().unwrap_or(Value::Null),
+        })
+    });
+    let next_command = if integrity_failures > 0 {
+        Some("brigade receipts verify --target .")
+    } else if latest.is_none() || outcome_issue_count > 0 {
+        Some("brigade work verify run --target . --manifest <verifier-manifest-id>")
+    } else {
+        None
+    };
+    let details = json!({
+        "status": if ready { "ok" } else { "warn" },
+        "ready": ready,
+        "summary": if ready {
+            "work receipts and outcome capture are healthy".to_string()
+        } else {
+            format!("work evidence loop has {issue_count} issue(s)")
+        },
+        "issue_count": issue_count,
+        "receipt_count": receipts.len(),
+        "latest_receipt": latest_receipt,
+        "receipt_integrity": {
+            "artifact_count": artifacts.len(),
+            "failure_count": integrity_failures,
+        },
+        "outcome_capture": outcomes,
+        "next_command": next_command,
+    });
+    (
+        "brigade operator checkup --target . --surface work",
+        ready,
+        if ready { 0 } else { 1 },
+        Some(issue_count),
+        Some(details),
+    )
+}
+
+fn checkup_graph_surface(target: &Path) -> CheckupSurfaceResult {
+    use crate::commands::search::{SearchArgs, SearchCommand, SearchStatusArgs};
+    let status_out = crate::commands::search::dispatch(&SearchArgs {
+        command: SearchCommand::Status(SearchStatusArgs {
+            target: target.to_path_buf(),
+            json: true,
+        }),
+    });
+    let station = status_out
+        .stdout
+        .as_deref()
+        .and_then(|s| serde_json::from_str::<Value>(s).ok())
+        .unwrap_or_else(|| json!({}));
+    let tools = station.get("tools").and_then(Value::as_object);
+    let gt = tools
+        .and_then(|t| t.get("brigade-code-graph"))
+        .and_then(Value::as_object);
+    let gt_installed = gt.and_then(|g| g.get("installed")).and_then(Value::as_bool) == Some(true);
+    let gt_db_present = gt
+        .and_then(|g| g.get("db_present"))
+        .and_then(Value::as_bool)
+        == Some(true);
+    let gt_health = gt.and_then(|g| g.get("health")).and_then(Value::as_str);
+    let graph_ready = gt_installed && gt_db_present && gt_health == Some("ok");
+
+    let receipts = scan_verify_receipts(target);
+    let latest = receipts.first().map(|(_, _, obj)| obj);
+    let delta = latest
+        .and_then(|r| r.get("code_graph_delta"))
+        .and_then(Value::as_object);
+    let delta_ready = delta.is_some_and(|d| {
+        d.get("status").and_then(Value::as_str) == Some("ok")
+            && d.get("stale_graph_used").and_then(Value::as_bool) != Some(true)
+    });
+    let issue_count = usize::from(!graph_ready) + usize::from(!delta_ready);
+    let ready = issue_count == 0;
+    let cg_summary = json!({
+        "installed": gt.and_then(|g| g.get("installed")).cloned().unwrap_or(Value::Null),
+        "db_present": gt.and_then(|g| g.get("db_present")).cloned().unwrap_or(Value::Null),
+        "health": gt.and_then(|g| g.get("health")).cloned().unwrap_or(Value::Null),
+        "summary": gt.and_then(|g| g.get("summary")).cloned().unwrap_or(Value::Null),
+    });
+    let next_command = if ready {
+        None
+    } else if !graph_ready {
+        Some("brigade search doctor --target .")
+    } else {
+        Some("brigade work verify run --target . --command '<check>' --capture auto")
+    };
+    let details = json!({
+        "status": if ready { "ok" } else { "warn" },
+        "ready": ready,
+        "summary": if ready {
+            "code-graph and the latest work receipt delta are healthy".to_string()
+        } else {
+            format!("code-graph evidence has {issue_count} issue(s)")
+        },
+        "issue_count": issue_count,
+        "latest_receipt": latest.and_then(|r| r.get("run_id")).cloned().unwrap_or(Value::Null),
+        "code_graph_delta": delta.map(|d| Value::Object(d.clone())).unwrap_or(Value::Null),
+        "code_graph": cg_summary,
+        "next_command": next_command,
+    });
+    (
+        "brigade operator checkup --target . --surface graph",
+        ready,
+        if ready { 0 } else { 1 },
+        Some(issue_count),
+        Some(details),
+    )
+}
+
+fn checkup_ledger_surface(target: &Path) -> CheckupSurfaceResult {
+    let installed = crate::commands::search::which_bin("brigade-evidence").is_some();
+    let health = if installed { "ok" } else { "missing" };
+    let cursor_path = target.join(crate::commands::receipts::EVIDENCE_CURSOR_REL);
+    let export_cursor_present = cursor_path.is_file();
+    let cursor_hashes: BTreeSet<String> = read_json_object_file(&cursor_path)
+        .ok()
+        .flatten()
+        .and_then(|obj| {
+            obj.get("exported_hashes")
+                .and_then(Value::as_array)
+                .cloned()
+        })
+        .map(|arr| {
+            arr.into_iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let receipts = scan_verify_receipts(target);
+    let mut pending_count = 0usize;
+    for (_, path, _) in &receipts {
+        if let Ok(bytes) = fs::read(path) {
+            let hex = brigade_verify_engine::sha256_hex(&bytes);
+            if !cursor_hashes.contains(&hex) {
+                pending_count += 1;
+            }
+        }
+    }
+    let station_ready = installed;
+    let import_ready = receipts.is_empty() || (export_cursor_present && pending_count == 0);
+    let issue_count = usize::from(!station_ready) + usize::from(!import_ready);
+    let ready = issue_count == 0;
+    let ev_summary = json!({
+        "installed": installed,
+        "health": health,
+        "summary": if installed { "evidence binary on PATH" } else { "brigade-evidence not on PATH" },
+        "export_cursor_present": export_cursor_present,
+    });
+    let next_command = if ready {
+        None
+    } else if !station_ready {
+        Some("brigade evidence doctor --target .")
+    } else {
+        Some("brigade receipts export evidence --target . --new-only --import")
+    };
+    let details = json!({
+        "status": if ready { "ok" } else { "warn" },
+        "ready": ready,
+        "summary": if ready {
+            "evidence ledger is healthy and all work receipts are imported".to_string()
+        } else {
+            format!("evidence ledger import health has {issue_count} issue(s)")
+        },
+        "issue_count": issue_count,
+        "work_receipt_count": receipts.len(),
+        "pending_work_receipt_count": pending_count,
+        "evidence": ev_summary,
+        "next_command": next_command,
+    });
+    (
+        "brigade operator checkup --target . --surface ledger",
+        ready,
+        if ready { 0 } else { 1 },
+        Some(issue_count),
+        Some(details),
+    )
+}
+
+fn checkup_outcome_surface(target: &Path) -> CheckupSurfaceResult {
+    let health = outcome_status_json(target);
+    let mut issues: Vec<Value> = Vec::new();
+    let top_issue = health.get("top_issue").and_then(Value::as_object);
+    let is_half_fed = top_issue
+        .and_then(|t| t.get("name"))
+        .and_then(Value::as_str)
+        == Some("outcome_loop_half_fed");
+    if is_half_fed {
+        if let Some(ti) = top_issue {
+            issues.push(Value::Object(ti.clone()));
+        }
+    }
+    let latest_window = health
+        .get("latest_receipt_window")
+        .and_then(Value::as_object);
+    let latest_count = latest_window
+        .and_then(|w| w.get("count"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let latest_rate = latest_window
+        .and_then(|w| w.get("ineligibility_rate"))
+        .and_then(Value::as_f64)
+        .unwrap_or(0.0);
+    if latest_count > 0 && latest_rate > 0.5 {
+        let leading = latest_window
+            .and_then(|w| w.get("leading_ineligibility_reason"))
+            .and_then(Value::as_str)
+            .unwrap_or("unknown");
+        issues.push(json!({
+            "status": "warn",
+            "name": "outcome_receipt_ineligibility_high",
+            "detail": format!(">50% of the latest receipts are ineligible (leading reason: {leading})"),
+        }));
+    }
+    let issue_count = issues.len();
+    let ready = issue_count == 0;
+    let next_command = if is_half_fed {
+        Some("brigade work verify run --target . --manifest <verifier-manifest-id>")
+    } else if issue_count > 0 {
+        Some("brigade outcome backfill scorecard --target . --json")
+    } else {
+        None
+    };
+    let details = json!({
+        "status": if ready { "ok" } else { "warn" },
+        "ready": ready,
+        "summary": if ready {
+            "receipt-only outcome loop is healthy".to_string()
+        } else {
+            format!("receipt-only outcome loop has {issue_count} issue(s)")
+        },
+        "issue_count": issue_count,
+        "issues": issues,
+        "verify_run_count": health.get("verify_run_count").cloned().unwrap_or(Value::Null),
+        "attributed_receipt_count": health.get("attributed_receipt_count").cloned().unwrap_or(Value::Null),
+        "unattributed_receipt_count": health.get("unattributed_receipt_count").cloned().unwrap_or(Value::Null),
+        "eligible_receipt_count": health.get("eligible_receipt_count").cloned().unwrap_or(Value::Null),
+        "ineligible_receipt_count": health.get("ineligible_receipt_count").cloned().unwrap_or(Value::Null),
+        "attributed_ineligible_receipt_count": health.get("attributed_ineligible_receipt_count").cloned().unwrap_or(Value::Null),
+        "ineligibility_rate": health.get("ineligibility_rate").cloned().unwrap_or(Value::Null),
+        "leading_ineligibility_reason": health.get("leading_ineligibility_reason").cloned().unwrap_or(Value::Null),
+        "exploration_bands": health.get("exploration_bands").cloned().unwrap_or(Value::Null),
+        "latest_receipt_window": latest_window.map(|w| Value::Object(w.clone())).unwrap_or_else(|| json!({})),
+        "legacy_records_audit_only": health.get("legacy_records_audit_only").cloned().unwrap_or(Value::Null),
+        "legacy_records_note": health.get("legacy_records_note").cloned().unwrap_or(Value::Null),
+        "next_command": next_command,
+    });
+    (
+        "brigade operator checkup --target . --surface outcome",
+        ready,
+        if ready { 0 } else { 1 },
+        Some(issue_count),
+        Some(details),
+    )
+}
+
+fn parse_quickstart_harnesses(raw: &str) -> Result<Vec<String>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(vec!["codex".to_string()]);
+    }
+    if trimmed == "none" {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    let mut unknown = Vec::new();
+    for item in trimmed.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        if !KNOWN_HARNESSES.contains(&item) {
+            unknown.push(item.to_string());
+        } else if !out.iter().any(|existing| existing == item) {
+            out.push(item.to_string());
+        }
+    }
+    if !unknown.is_empty() {
+        return Err(format!("unknown harness: {}", unknown.join(", ")));
+    }
+    Ok(out)
+}
+
+fn resolve_quickstart_owner(
+    harnesses: &[String],
+    override_owner: Option<&str>,
+) -> Result<String, String> {
+    if let Some(o) = override_owner {
+        let trimmed = o.trim();
+        if trimmed == "this-repo" || harnesses.iter().any(|h| h == trimmed) {
+            return Ok(trimmed.to_string());
+        }
+        return Err(format!(
+            "invalid --owner {trimmed:?}: must be 'this-repo' or one of --harnesses"
+        ));
+    }
+    if harnesses.iter().any(|h| h == "openclaw") {
+        return Ok("openclaw".to_string());
+    }
+    Ok("this-repo".to_string())
+}
+
+fn quickstart_local_notes() -> Vec<&'static str> {
+    vec![
+        ".brigade/ stores local config, receipts, scans, reports, waivers, and run artifacts.",
+        "Generated harness projections and handoff inboxes are local ignored state.",
+        "Brigade does not start daemons, activate hooks (the pre-push hook file ships inactive), publish, push, tag, or mutate remotes from quickstart.",
+    ]
+}
+
+fn quickstart_next_commands(harnesses: &[String], dry_run: bool) -> Vec<String> {
+    if dry_run {
+        return vec!["rerun without --dry-run after reviewing planned writes".to_string()];
+    }
+    let mut commands = vec![
+        "brigade operator doctor --target . --profile local-operator".to_string(),
+        "brigade tools list --target .".to_string(),
+        "brigade skills doctor --target .".to_string(),
+        "brigade mcp init --target .".to_string(),
+        "brigade mcp sync --write --target .".to_string(),
+        "brigade security scan --target . --output-dir .brigade/security/latest".to_string(),
+    ];
+    for h in harnesses {
+        if writer_inbox(h).is_some() {
+            commands.push(format!(
+                "brigade operator verify-harness --target . --harness {h}"
+            ));
+        }
+    }
+    if harnesses.iter().any(|h| h == "claude") {
+        commands.push(
+            "brigade work hooks install --scope user  # once per machine: every repo the agent opens self-wires"
+                .to_string(),
+        );
+    }
+    commands
+}
+
+fn quickstart_issue_report(payload: &Value) -> Value {
+    let mut summaries = Vec::new();
+    for step in payload
+        .get("steps")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let mut item = Map::new();
+        item.insert(
+            "id".to_string(),
+            step.get("id").cloned().unwrap_or(Value::Null),
+        );
+        item.insert(
+            "status".to_string(),
+            step.get("status").cloned().unwrap_or(Value::Null),
+        );
+        item.insert(
+            "return_code".to_string(),
+            step.get("return_code").cloned().unwrap_or(Value::Null),
+        );
+        if let Some(po) = step.get("payload").and_then(Value::as_object) {
+            let ps = po
+                .get("status")
+                .or_else(|| po.get("ready"))
+                .cloned()
+                .unwrap_or(Value::Null);
+            item.insert("payload_status".to_string(), ps);
+            if let Some(top) = po.get("top_issue").and_then(Value::as_object) {
+                item.insert(
+                    "top_issue".to_string(),
+                    json!({
+                        "name": top.get("name"),
+                        "detail": top.get("detail"),
+                    }),
+                );
+            }
+        }
+        summaries.push(Value::Object(item));
+    }
+    json!({
+        "brigade_version": env!("CARGO_PKG_VERSION"),
+        "status": payload.get("status"),
+        "depth": payload.get("depth"),
+        "harnesses": payload.get("harnesses"),
+        "dry_run": payload.get("dry_run"),
+        "steps": summaries,
+    })
+}
+
+fn run_quickstart_care_step(target: &Path, enabled: bool, dry_run: bool) -> (Value, Vec<String>) {
+    use crate::commands::care::{CareArgs, CareBackend, CareCommand, CareInstallArgs};
+    let cmd = format!("brigade care install --target {}", target.display());
+    if !enabled {
+        return (
+            json!({
+                "id": "care-schedule",
+                "status": "skipped",
+                "return_code": 0,
+                "care": {
+                    "status": "skipped",
+                    "reason": "--no-care",
+                    "command": cmd,
+                },
+            }),
+            vec![cmd],
+        );
+    }
+    if dry_run {
+        return (
+            json!({
+                "id": "care-schedule",
+                "status": "planned",
+                "return_code": 0,
+                "care": {
+                    "status": "dry-run",
+                    "command": cmd,
+                },
+            }),
+            Vec::new(),
+        );
+    }
+    let out = crate::commands::care::dispatch(&CareArgs {
+        command: CareCommand::Install(CareInstallArgs {
+            target: target.to_path_buf(),
+            backend: CareBackend::Auto,
+            dry_run: false,
+            no_enable: false,
+            adopt: false,
+            json: true,
+            entry_ids: Vec::new(),
+            schedule_specs: Vec::new(),
+            reflect_auto_apply: false,
+            scope: None,
+        }),
+    });
+    if out.exit_code == 0 {
+        (
+            json!({
+                "id": "care-schedule",
+                "status": "ok",
+                "return_code": 0,
+                "care": {
+                    "status": "installed",
+                    "command": cmd,
+                },
+            }),
+            Vec::new(),
+        )
+    } else {
+        let reason = out
+            .stderr
+            .as_deref()
+            .or(out.stdout.as_deref())
+            .unwrap_or("care schedule install unavailable")
+            .lines()
+            .next()
+            .unwrap_or("care schedule install unavailable")
+            .to_string();
+        (
+            json!({
+                "id": "care-schedule",
+                "status": "skipped",
+                "return_code": 0,
+                "note": format!("care schedule not installed ({reason}); run `{cmd}` later"),
+                "follow_ups": [cmd.clone()],
+                "care": {
+                    "status": "skipped",
+                    "reason": reason,
+                    "command": cmd,
+                },
+            }),
+            vec![cmd],
+        )
+    }
+}
+
+fn run_quickstart(args: &OperatorQuickstartArgs) -> CommandOutcome {
+    if args.tool_pack.is_some() || args.skill_pack.is_some() {
+        return CommandOutcome::not_ported("operator quickstart --tool-pack/--skill-pack");
+    }
+    let target = resolve(&expand_user(&args.target));
+    let selected_harnesses = match parse_quickstart_harnesses(&args.harnesses) {
+        Ok(h) => h,
+        Err(err) => return CommandOutcome::err(2, format!("error: {err}")),
+    };
+    let memory_owner = match resolve_quickstart_owner(&selected_harnesses, args.owner.as_deref()) {
+        Ok(o) => o,
+        Err(err) => return CommandOutcome::err(2, format!("error: {err}")),
+    };
+
+    let mut steps: Vec<Value> = Vec::new();
+    let includes = if args.full && args.depth == DepthChoice::Repo {
+        vec!["repo-extras".to_string()]
+    } else {
+        Vec::new()
+    };
+
+    let init_outcome = crate::commands::init::dispatch(&crate::commands::init::InitArgs {
+        target: target.clone(),
+        force: args.force,
+        allow_home: false,
+        no_gitignore: false,
+        no_wire: false,
+        git_exclude: false,
+        dry_run: args.dry_run,
+        no_care: true,
+        json: false,
+        profile: None,
+        depth: Some(args.depth),
+        harnesses: Some(if selected_harnesses.is_empty() {
+            "none".to_string()
+        } else {
+            selected_harnesses.join(",")
+        }),
+        owner: Some(memory_owner.clone()),
+        includes,
+        full: args.full,
+        off: false,
+        strict: false,
+        observe: false,
+    });
+    let init_lines: Vec<String> = init_outcome
+        .stdout
+        .as_deref()
+        .unwrap_or("")
+        .lines()
+        .map(str::to_string)
+        .collect();
+    let install_status = if args.dry_run && init_outcome.exit_code == 0 {
+        "planned"
+    } else if init_outcome.exit_code == 0 {
+        "ok"
+    } else {
+        "error"
+    };
+    steps.push(json!({
+        "id": "brigade-init",
+        "status": install_status,
+        "return_code": init_outcome.exit_code,
+        "output": init_lines,
+    }));
+    if init_outcome.exit_code != 0 {
+        let mut payload = json!({
+            "target": target.display().to_string(),
+            "depth": args.depth.as_str(),
+            "harnesses": selected_harnesses,
+            "owner": memory_owner,
+            "owner_override": args.owner.is_some(),
+            "dry_run": args.dry_run,
+            "force": args.force,
+            "steps": steps,
+            "status": "blocked",
+            "next_commands": [format!("brigade doctor --target {}", target.display())],
+            "local_only_notes": quickstart_local_notes(),
+        });
+        let report = quickstart_issue_report(&payload);
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert("issue_report".to_string(), report);
+        }
+        return format_quickstart_outcome(&payload, 1, args.json);
+    }
+
+    // operator-init: write .brigade/handoff-sources.json and .brigade/operator/config.json
+    let selected_inboxes: Vec<(String, String)> = selected_harnesses
+        .iter()
+        .filter_map(|h| writer_inbox(h).map(|rel| (h.clone(), rel.to_string())))
+        .collect();
+    let handoff_sources_path = target.join(".brigade/handoff-sources.json");
+    let operator_cfg_path = target.join(".brigade/operator/config.json");
+    let mut operator_init_rc = 0u8;
+    let mut planned_writes = Vec::new();
+    let mut written_files = Vec::new();
+    if args.dry_run {
+        planned_writes.push(json!({
+            "path": handoff_sources_path.display().to_string(),
+            "action": if handoff_sources_path.exists() && !args.force { "skip" } else { "write" },
+        }));
+        planned_writes.push(json!({
+            "path": operator_cfg_path.display().to_string(),
+            "action": if operator_cfg_path.exists() && !args.force { "skip" } else { "write" },
+        }));
+    } else {
+        if !handoff_sources_path.exists() || args.force {
+            let sources: Vec<Value> = selected_inboxes
+                .iter()
+                .map(|(h, rel)| json!({"path": rel, "harness": h}))
+                .collect();
+            let hs = json!({"version": 1, "sources": sources});
+            if let Some(parent) = handoff_sources_path.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            if fs::write(&handoff_sources_path, format!("{}\n", json_pretty(&hs))).is_ok() {
+                written_files.push(handoff_sources_path.display().to_string());
+            } else {
+                operator_init_rc = 1;
+            }
+        }
+        if !operator_cfg_path.exists() || args.force {
+            let cfg = json!({"version": 1, "profile": "local-operator"});
+            if let Some(parent) = operator_cfg_path.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            if fs::write(&operator_cfg_path, format!("{}\n", json_pretty(&cfg))).is_ok() {
+                written_files.push(operator_cfg_path.display().to_string());
+            } else {
+                operator_init_rc = 1;
+            }
+        }
+    }
+    steps.push(json!({
+        "id": "operator-init",
+        "status": if args.dry_run && operator_init_rc == 0 {
+            "planned"
+        } else if operator_init_rc == 0 {
+            "ok"
+        } else {
+            "error"
+        },
+        "return_code": operator_init_rc,
+        "payload": {
+            "profile": "local-operator",
+            "planned_writes": planned_writes,
+            "written": written_files,
+        },
+    }));
+
+    // portable-bootstrap
+    if args.full || args.depth == DepthChoice::Workspace {
+        steps.push(json!({
+            "id": "portable-bootstrap",
+            "status": "skipped",
+            "return_code": 0,
+            "reason": "tool/skill pack projection requires unported `brigade tools`/`brigade skills` commands",
+        }));
+    } else {
+        steps.push(json!({
+            "id": "portable-bootstrap",
+            "status": "skipped",
+            "return_code": 0,
+            "reason": "minimal install; pass --full to project the default tool packs",
+        }));
+    }
+
+    // mcp-init
+    let mcp_catalog = target.join(".brigade/mcp.json");
+    if args.dry_run {
+        steps.push(json!({
+            "id": "mcp-init",
+            "status": "planned",
+            "return_code": 0,
+            "planned_writes": [{
+                "path": mcp_catalog.display().to_string(),
+                "action": if mcp_catalog.exists() { "skip" } else { "write" },
+            }],
+            "next_command": "brigade mcp init --target .",
+        }));
+    } else if mcp_catalog.exists() && !args.force {
+        steps.push(json!({
+            "id": "mcp-init",
+            "status": "skipped",
+            "return_code": 0,
+            "payload": {"path": mcp_catalog.display().to_string(), "status": "exists"},
+        }));
+    } else {
+        if let Some(parent) = mcp_catalog.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let mcp_doc = json!({"version": 1, "servers": {}});
+        let rc = if fs::write(&mcp_catalog, format!("{}\n", json_pretty(&mcp_doc))).is_ok() {
+            0
+        } else {
+            1
+        };
+        steps.push(json!({
+            "id": "mcp-init",
+            "status": if rc == 0 { "ok" } else { "error" },
+            "return_code": rc,
+            "payload": {"path": mcp_catalog.display().to_string(), "status": if rc == 0 { "created" } else { "error" }},
+        }));
+    }
+
+    // dogfood-init
+    let dogfood_cfg = target.join(".brigade/dogfood.toml");
+    if args.dry_run {
+        steps.push(json!({
+            "id": "dogfood-init",
+            "status": "planned",
+            "return_code": 0,
+            "next_command": "brigade dogfood init --target .",
+        }));
+    } else if dogfood_cfg.exists() && !args.force {
+        steps.push(json!({
+            "id": "dogfood-init",
+            "status": "skipped",
+            "return_code": 0,
+        }));
+    } else {
+        if let Some(parent) = dogfood_cfg.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let rc = if fs::write(
+            &dogfood_cfg,
+            "# Brigade dogfood configuration (created by operator quickstart)\nversion = 1\n",
+        )
+        .is_ok()
+        {
+            0
+        } else {
+            1
+        };
+        steps.push(json!({
+            "id": "dogfood-init",
+            "status": if rc == 0 { "ok" } else { "error" },
+            "return_code": rc,
+            "output": [format!("wrote {}", dogfood_cfg.display())],
+        }));
+    }
+
+    // care-schedule
+    let (care_step, care_follow_ups) =
+        run_quickstart_care_step(&target, !args.no_care, args.dry_run);
+    steps.push(care_step);
+
+    // verify-<harness>
+    let mut recoveries: Vec<String> = Vec::new();
+    for harness in &selected_harnesses {
+        if writer_inbox(harness).is_none() {
+            if !args.dry_run {
+                steps.push(json!({
+                    "id": format!("verify-{harness}"),
+                    "status": "skipped",
+                    "reason": "no Brigade handoff writer inbox for this harness",
+                }));
+            }
+            continue;
+        }
+        if args.dry_run {
+            steps.push(json!({
+                "id": format!("verify-{harness}"),
+                "status": "planned",
+                "return_code": 0,
+                "next_command": format!(
+                    "brigade operator verify-harness --harness {harness} --target {}",
+                    target.display()
+                ),
+            }));
+        } else {
+            let v_out = run_verify_harness(&target, harness, true);
+            let v_json: Value = v_out
+                .stdout
+                .as_deref()
+                .and_then(|s| serde_json::from_str(s).ok())
+                .unwrap_or_else(|| json!({}));
+            let mut step = Map::new();
+            step.insert("id".to_string(), Value::String(format!("verify-{harness}")));
+            step.insert(
+                "status".to_string(),
+                Value::String(if v_out.exit_code == 0 { "ok" } else { "warn" }.to_string()),
+            );
+            step.insert("return_code".to_string(), json!(v_out.exit_code));
+            let warnings = v_json
+                .get("warning_count")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            if v_out.exit_code == 0 && warnings > 0 {
+                step.insert("advisory_count".to_string(), json!(warnings));
+                step.insert(
+                    "advisory_next_command".to_string(),
+                    Value::String(format!(
+                        "brigade operator verify-harness --harness {harness} --target ."
+                    )),
+                );
+            }
+            if v_out.exit_code != 0 {
+                if let Some(nc) = v_json
+                    .get("next_command")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    step.insert(
+                        "recovery_command".to_string(),
+                        Value::String(nc.to_string()),
+                    );
+                    if !recoveries.iter().any(|r| r == nc) {
+                        recoveries.push(nc.to_string());
+                    }
+                }
+            }
+            step.insert("payload".to_string(), v_json);
+            steps.push(Value::Object(step));
+        }
+    }
+
+    let ok = if args.dry_run {
+        init_outcome.exit_code == 0 && operator_init_rc == 0
+    } else {
+        steps.iter().all(|s| {
+            let st = s.get("status").and_then(Value::as_str).unwrap_or("");
+            if matches!(st, "skipped" | "planned") {
+                true
+            } else {
+                s.get("return_code").and_then(Value::as_u64).unwrap_or(0) == 0
+            }
+        })
+    };
+
+    let mut next_commands = Vec::new();
+    if !args.dry_run && !ok {
+        for r in recoveries {
+            if !next_commands.contains(&r) {
+                next_commands.push(r);
+            }
+        }
+    }
+    for c in quickstart_next_commands(&selected_harnesses, args.dry_run) {
+        if !next_commands.contains(&c) {
+            next_commands.push(c);
+        }
+    }
+    if !args.dry_run {
+        for f in care_follow_ups {
+            if !next_commands.contains(&f) {
+                next_commands.push(f);
+            }
+        }
+    }
+
+    let mut payload = json!({
+        "target": target.display().to_string(),
+        "depth": args.depth.as_str(),
+        "harnesses": selected_harnesses,
+        "owner": memory_owner,
+        "owner_override": args.owner.is_some(),
+        "dry_run": args.dry_run,
+        "force": args.force,
+        "steps": steps,
+        "status": if ok { "ok" } else { "warn" },
+        "next_commands": next_commands,
+        "local_only_notes": quickstart_local_notes(),
+    });
+    if !args.dry_run {
+        let mode = crate::work_mode::resolve_mode(&target);
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert(
+                "work_mode".to_string(),
+                Value::String(mode.as_str().to_string()),
+            );
+        }
+    }
+    let report = quickstart_issue_report(&payload);
+    if let Some(obj) = payload.as_object_mut() {
+        obj.insert("issue_report".to_string(), report);
+    }
+    format_quickstart_outcome(&payload, if ok { 0 } else { 1 }, args.json)
+}
+
+fn format_quickstart_outcome(payload: &Value, exit_code: u8, json_output: bool) -> CommandOutcome {
+    if json_output {
+        return CommandOutcome {
+            exit_code,
+            stdout: Some(json_pretty(payload)),
+            stderr: None,
+        };
+    }
+    let mut lines = vec![
+        format!(
+            "operator quickstart: {}",
+            payload.get("target").and_then(Value::as_str).unwrap_or("")
+        ),
+        format!(
+            "status: {}",
+            payload.get("status").and_then(Value::as_str).unwrap_or("")
+        ),
+        format!(
+            "depth: {}",
+            payload.get("depth").and_then(Value::as_str).unwrap_or("")
+        ),
+    ];
+    for step in payload
+        .get("steps")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        lines.push(format!(
+            "- {}: {}",
+            step.get("id").and_then(Value::as_str).unwrap_or(""),
+            step.get("status").and_then(Value::as_str).unwrap_or("")
+        ));
+    }
+    if let Some(first_next) = payload
+        .get("next_commands")
+        .and_then(Value::as_array)
+        .and_then(|arr| arr.first())
+        .and_then(Value::as_str)
+    {
+        lines.push(format!("next: {first_next}"));
     }
     CommandOutcome {
         exit_code,
