@@ -227,7 +227,7 @@ fn modeled_entry_keys(harness: &str) -> &'static [&'static str] {
     }
 }
 
-fn has_blocked_native_keys(harness: &str, val: &Value) -> bool {
+fn has_blocked_native_keys(harness: &str, val: &Value, owned_clean: bool) -> bool {
     let Some(obj) = val.as_object() else {
         return false;
     };
@@ -238,6 +238,18 @@ fn has_blocked_native_keys(harness: &str, val: &Value) -> bool {
         return true;
     }
     let modeled = modeled_entry_keys(harness);
+    let owned_codex_auth = owned_clean
+        && matches!(harness, "codex" | "codex-user")
+        && obj.keys().all(|k| {
+            modeled.contains(&k.as_str())
+                || matches!(
+                    k.as_str(),
+                    "http_headers" | "env_http_headers" | "bearer_token_env_var"
+                )
+        });
+    if owned_codex_auth {
+        return false;
+    }
     obj.keys().any(|k| !modeled.contains(&k.as_str()))
 }
 
@@ -783,7 +795,7 @@ fn active_adapters(target: &Path, user_scope: bool) -> Vec<&'static McpAdapter> 
         if adapter.harness == "vscode" && !target.join(".vscode").is_dir() {
             continue;
         }
-        if !adapter.user_scope {
+        if !adapter.user_scope && adapter.harness != "vscode" {
             if let Some(ref cfg) = configured {
                 let base = adapter
                     .harness
@@ -1304,18 +1316,75 @@ fn render_toml_table(key: &str, name: &str, val: &Value) -> Result<String, Strin
     Ok(out)
 }
 
+fn toml_split_path(inner: &str) -> Vec<String> {
+    let mut parts = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    let mut chars = inner.chars().peekable();
+    while let Some(c) = chars.next() {
+        if let Some(q) = quote {
+            if q == '"' && c == '\\' {
+                if let Some(next) = chars.next() {
+                    cur.push(next);
+                }
+            } else if c == q {
+                quote = None;
+            } else {
+                cur.push(c);
+            }
+        } else if c == '"' || c == '\'' {
+            quote = Some(c);
+        } else if c == '.' {
+            parts.push(cur.trim().to_string());
+            cur.clear();
+        } else {
+            cur.push(c);
+        }
+    }
+    parts.push(cur.trim().to_string());
+    parts
+}
+
 fn codex_table_server_name(header: &str, top_key: &str) -> Option<String> {
     let trimmed = header.trim_start();
     if !trimmed.starts_with('[') || trimmed.starts_with("[[") {
         return None;
     }
-    let close = trimmed.find(']')?;
-    let inner = trimmed[1..close].trim();
-    let parts = inner.split('.').map(str::trim).collect::<Vec<_>>();
-    if parts.len() < 2 || parts[0].trim_matches('"') != top_key {
+    let chars: Vec<char> = trimmed.chars().collect();
+    let mut quote: Option<char> = None;
+    let mut close = None;
+    let mut idx = 1;
+    while idx < chars.len() {
+        let c = chars[idx];
+        if let Some(q) = quote {
+            if q == '"' && c == '\\' {
+                idx += 1;
+            } else if c == q {
+                quote = None;
+            }
+        } else if c == '"' || c == '\'' {
+            quote = Some(c);
+        } else if c == ']' {
+            close = Some(idx);
+            break;
+        }
+        idx += 1;
+    }
+    let close = close?;
+    let inner: String = chars[1..close].iter().collect();
+    let parts = toml_split_path(&inner);
+    if parts.len() < 2 || parts[0] != top_key {
         return None;
     }
-    Some(parts[1].trim_matches('"').to_string())
+    Some(parts[1].clone())
+}
+
+fn toml_triple_quote_delta(line: &str) -> i32 {
+    let mut delta = 0;
+    for pat in ["\"\"\"", "'''"] {
+        delta += line.matches(pat).count() as i32;
+    }
+    delta
 }
 
 fn render_surgical_toml(
@@ -1330,8 +1399,9 @@ fn render_surgical_toml(
         let mut blocks: Vec<(Option<String>, String)> = Vec::new();
         let mut preamble = String::new();
         let mut current: Option<(Option<String>, String)> = None;
+        let mut in_multiline = false;
         for line in text.split_inclusive('\n') {
-            let starts_header = line.trim_start().starts_with('[');
+            let starts_header = !in_multiline && line.trim_start().starts_with('[');
             if starts_header {
                 if let Some(block) = current.take() {
                     blocks.push(block);
@@ -1342,6 +1412,9 @@ fn render_surgical_toml(
                 body.push_str(line);
             } else {
                 preamble.push_str(line);
+            }
+            if toml_triple_quote_delta(line) % 2 != 0 {
+                in_multiline = !in_multiline;
             }
         }
         if let Some(block) = current.take() {
@@ -1381,11 +1454,19 @@ fn render_surgical_toml(
         .map(|t| t.trim_end_matches('\n').to_string())
         .collect();
     kept_trim.splice(insert_idx..insert_idx, table_sections);
-    if kept_trim.is_empty() {
-        Ok(String::new())
+    let rendered = if kept_trim.is_empty() {
+        String::new()
     } else {
-        Ok(format!("{}\n", kept_trim.join("\n\n")))
+        format!("{}\n", kept_trim.join("\n\n"))
+    };
+    if !rendered.trim().is_empty() {
+        toml::from_str::<toml::Value>(&rendered).map_err(|err| {
+            format!(
+                "surgical TOML rewrite would produce invalid TOML; refusing to overwrite: {err}"
+            )
+        })?;
     }
+    Ok(rendered)
 }
 
 fn write_native_servers(
@@ -1899,7 +1980,8 @@ pub(crate) fn run_sync_mcp(args: &OperatorSyncMcpArgs) -> CommandOutcome {
                 }
             };
             if action == "update"
-                && live.is_some_and(|l| has_blocked_native_keys(adapter.harness, l))
+                && live
+                    .is_some_and(|l| has_blocked_native_keys(adapter.harness, l, owned.is_some()))
             {
                 status = "native-auth";
                 action = "conflict";
@@ -1947,7 +2029,7 @@ pub(crate) fn run_sync_mcp(args: &OperatorSyncMcpArgs) -> CommandOutcome {
                     "conflict",
                     "ownership record carries Python native metadata; reconcile manually",
                 )
-            } else if has_blocked_native_keys(adapter.harness, live_val) {
+            } else if has_blocked_native_keys(adapter.harness, live_val, !record_native_meta) {
                 (
                     "orphan-native-auth",
                     "conflict",

@@ -73,29 +73,35 @@ fn state_root_pack_error(target: &Path, raw_pack: &Path) -> Option<String> {
             _ => {}
         }
     }
-    let brigade_idx = parts
+    for brigade_idx in parts
         .iter()
-        .position(|part| part.to_string_lossy().eq_ignore_ascii_case(".brigade"))?;
-    let mut prefix = std::path::PathBuf::from(std::path::MAIN_SEPARATOR_STR);
-    for part in &parts[..brigade_idx] {
-        prefix.push(part);
-    }
-    let resolved_prefix = std::fs::canonicalize(&prefix).ok()?;
-    if resolved_prefix != target_abs {
+        .enumerate()
+        .filter(|(_, part)| part.to_string_lossy().eq_ignore_ascii_case(".brigade"))
+        .map(|(idx, _)| idx)
+    {
+        let mut prefix = std::path::PathBuf::from(std::path::MAIN_SEPARATOR_STR);
+        for part in &parts[..brigade_idx] {
+            prefix.push(part);
+        }
+        let Ok(resolved_prefix) = std::fs::canonicalize(&prefix) else {
+            continue;
+        };
+        if resolved_prefix != target_abs {
+            continue;
+        }
+        let mut anchored = target_abs.clone();
+        for part in &parts[brigade_idx..] {
+            anchored.push(part);
+        }
+        if !path_confined_no_symlinks(&target_abs, &anchored) {
+            return Some(format!(
+                "refusing state-root pack path through symlink or '..': {}",
+                raw_abs.display()
+            ));
+        }
         return None;
     }
-    let mut anchored = target_abs.clone();
-    for part in &parts[brigade_idx..] {
-        anchored.push(part);
-    }
-    if !path_confined_no_symlinks(&target_abs, &anchored) {
-        Some(format!(
-            "refusing state-root pack path through symlink or '..': {}",
-            raw_abs.display()
-        ))
-    } else {
-        None
-    }
+    None
 }
 
 pub(crate) fn tool_pack_import(target: &Path, raw_pack: &Path, force: bool) -> (u8, Value) {
@@ -670,7 +676,16 @@ pub(crate) fn skill_pack_import(target: &Path, raw_pack: &Path, force: bool) -> 
             continue;
         }
         let dest = registry_root.join(&skill_id);
-        if dest.exists() && !force {
+        if !path_confined_no_symlinks(target, &dest) {
+            conflicts.push(json!({
+                "skill_id": skill_id,
+                "reason": "target skill path escapes workspace via symlink",
+                "existing": dest.display().to_string(),
+                "source": sdir.display().to_string(),
+            }));
+            continue;
+        }
+        if dest.symlink_metadata().is_ok() && !force {
             conflicts.push(json!({
                 "skill_id": skill_id,
                 "existing": dest.display().to_string(),
@@ -756,23 +771,39 @@ pub(crate) fn skill_pack_import(target: &Path, raw_pack: &Path, force: bool) -> 
             let _ = std::fs::remove_dir_all(&staging);
             continue;
         }
-        if dest.exists() && force {
-            if let Err(err) = std::fs::remove_dir_all(&dest) {
-                errors.push(format!(
-                    "failed to remove existing skill {}: {err}",
-                    dest.display()
-                ));
-                let _ = std::fs::remove_dir_all(&staging);
-                continue;
+        let mut backup: Option<std::path::PathBuf> = None;
+        if dest.symlink_metadata().is_ok() && force {
+            let backup_path = registry_root.join(format!(
+                ".{skill_id}.backup-{}-{idx}-{nanos}",
+                std::process::id()
+            ));
+            match std::fs::rename(&dest, &backup_path) {
+                Ok(()) => backup = Some(backup_path),
+                Err(err) => {
+                    errors.push(format!(
+                        "failed to stage existing skill {} for replacement: {err}",
+                        dest.display()
+                    ));
+                    let _ = std::fs::remove_dir_all(&staging);
+                    continue;
+                }
             }
         }
         match std::fs::rename(&staging, &dest) {
-            Ok(()) => imported.push(json!({
-                "skill_id": skill_id,
-                "skill_dir": dest.display().to_string(),
-                "returncode": 0,
-            })),
+            Ok(()) => {
+                if let Some(ref backup_path) = backup {
+                    let _ = std::fs::remove_dir_all(backup_path);
+                }
+                imported.push(json!({
+                    "skill_id": skill_id,
+                    "skill_dir": dest.display().to_string(),
+                    "returncode": 0,
+                }));
+            }
             Err(err) => {
+                if let Some(ref backup_path) = backup {
+                    let _ = std::fs::rename(backup_path, &dest);
+                }
                 errors.push(format!("failed to install skill {}: {err}", dest.display()));
                 let _ = std::fs::remove_dir_all(&staging);
             }

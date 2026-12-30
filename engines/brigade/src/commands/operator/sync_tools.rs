@@ -871,7 +871,13 @@ fn projection_item(
         ));
         return (item, None);
     }
-    let Some(src_path) = source_path.as_ref().filter(|p| p.is_file()) else {
+    let source_confined = source_path
+        .as_ref()
+        .is_some_and(|p| path_confined_no_symlinks(target, p));
+    let Some(src_path) = source_path
+        .as_ref()
+        .filter(|_| source_confined && source_path.as_ref().is_some_and(|p| p.is_file()))
+    else {
         item["status"] = json!("missing_source");
         item["action"] = json!("skip");
         item["detail"] = json!(format!(

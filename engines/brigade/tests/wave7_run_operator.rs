@@ -585,6 +585,65 @@ fn operator_sync_mcp_projects_native_auth_and_refuses_unrepresentable_headers() 
         "Codex remote auth/type projection:\n{codex_toml}"
     );
 
+    // Owned Codex remote auth entries can be updated and pruned without --force.
+    let updated_cfg = json!({
+        "version": 1,
+        "servers": {
+            "remote-docs": {
+                "transport": "http",
+                "url": "https://mcp.example.com/mcp",
+                "headers": {
+                    "X-Generic": {"ref": "GEN_TOKEN"},
+                    "X-Promo": {"literal": "${PROMO_TOKEN}"},
+                    "X-Api-Key": {"literal": "static-key"}
+                },
+                "http_headers": {"X-Static": "static"},
+                "env_http_headers": {"X-Env": "ENV_TOKEN"},
+                "bearer_token_env_var": "BEARER_TOKEN",
+                "timeout": 31
+            }
+        }
+    });
+    fs::write(
+        target.path().join(".brigade/mcp.json"),
+        serde_json::to_string_pretty(&updated_cfg).unwrap(),
+    )
+    .unwrap();
+    let updated = run_brigade(
+        home.path(),
+        &["operator", "sync-mcp", "--target", t, "--write", "--json"],
+        &[],
+    );
+    assert_eq!(
+        updated.status.code(),
+        Some(0),
+        "stdout={}",
+        stdout_str(&updated)
+    );
+    fs::write(
+        target.path().join(".brigade/mcp.json"),
+        r#"{"version":1,"servers":{}}"#,
+    )
+    .unwrap();
+    let pruned = run_brigade(
+        home.path(),
+        &[
+            "operator", "sync-mcp", "--target", t, "--write", "--prune", "--json",
+        ],
+        &[],
+    );
+    assert_eq!(
+        pruned.status.code(),
+        Some(0),
+        "stdout={}",
+        stdout_str(&pruned)
+    );
+    assert!(
+        !fs::read_to_string(target.path().join(".codex/config.toml"))
+            .unwrap()
+            .contains("remote-docs")
+    );
+
     // Unrepresentable duplicate native auth carrier fails closed as a conflict.
     let bad_cfg = json!({
         "version": 1,
