@@ -82,8 +82,10 @@ pub(crate) fn misp_enrich(
             }
         };
 
-        cache.insert(cache_key, result.clone());
-        changed = true;
+        if result.get("status").and_then(Value::as_str) != Some("error") {
+            cache.insert(cache_key, result.clone());
+            changed = true;
+        }
         results.push(result);
     }
 
