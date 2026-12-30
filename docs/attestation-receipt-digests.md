@@ -198,6 +198,36 @@ a value, when the records do not establish:
 A matching name, a trusted signature, or a `COMPLETE-OK` result does not turn an
 unknown into a known.
 
+### Three kinds of time evidence
+
+A timestamp in an evidence packet can be one of three things. They are not
+interchangeable:
+
+| Kind | What it shows | Synthetic example |
+| --- | --- | --- |
+| **Local declared timestamp** | A local tool or record wrote this time. Nothing independent checked it | `completed_at: 2026-03-02T10:00:00Z` in an unsigned verify receipt |
+| **Authenticated source assertion** | The signer or authenticated source asserted this time. It does not show that their clock was correct | `decidedAt: 2026-03-02T10:05:00Z` in a decision signed by `synthetic-approver` |
+| **Independently anchored time** | An external, independent record fixed the evidence at this time, so the evidence existed by then | An outside timestamping service's record of the decision file's digest at `2026-03-02T10:06:00Z` |
+
+A signature protects a timestamp from later changes. It does not check the
+clock that produced it. The same holds for a signed timestamp from a
+destination, such as a deployment system's signed release record: it
+authenticates what the destination asserted, and does not independently
+establish that its clock was correct.
+
+Brigade provides the first two kinds and no independent anchoring.
+Agent-change verification always reports `timestamp-absent`. For an approval,
+`decidedAt` comes from the clock of the machine that signs, and the lifecycle
+journal records that same value. A match between the two shows consistency, not
+a second time source.
+
+If your review depends on when something happened, obtain an independent record
+yourself, check that it covers the digest of the exact evidence file, and keep
+it with the packet. An anchor shows that the evidence existed by that time. It
+does not show when the evidence was first created, or that a time written inside
+it is correct. Without such a record, write `unknown` for the independently
+established time.
+
 ### Worked example: evidence-packet sampling and rejection
 
 During a change-control review, an assessor samples completed, failed, and
