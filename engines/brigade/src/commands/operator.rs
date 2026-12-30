@@ -2430,7 +2430,15 @@ fn checkup_work_surface(target: &Path) -> CheckupSurfaceResult {
         .filter(|row| {
             matches!(
                 row.get("status").and_then(Value::as_str),
-                Some("mismatch") | Some("missing") | Some("signature_mismatch")
+                Some(
+                    crate::commands::receipts::STATUS_MISMATCH
+                        | crate::commands::receipts::STATUS_MISSING
+                        | crate::commands::receipts::STATUS_SIGNATURE_MISMATCH
+                        | crate::commands::receipts::STATUS_UNVERIFIABLE_SIGNATURE
+                        | "mismatch"
+                        | "missing"
+                        | "signature_mismatch"
+                )
             )
         })
         .count();
