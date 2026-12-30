@@ -285,7 +285,7 @@ fn operator_sync_mcp_doctor_write_conflict_prune_and_user_scope_gate() {
             .as_array()
             .unwrap()
             .iter()
-            .any(|e| e.as_str().unwrap_or("").contains("allow-global-stdio"))
+            .any(|e| e.as_str().unwrap_or("").contains("user-scoped"))
     );
 
     // Removing server from canonical and passing --prune removes orphan.

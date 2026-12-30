@@ -993,7 +993,11 @@ pub(crate) fn run_sync_mcp(args: &OperatorSyncMcpArgs) -> CommandOutcome {
                     } else if live_fp == rec_proj || args.force {
                         ("stale", "update", "")
                     } else {
-                        ("edited", "conflict", "edited outside Brigade; pass --force")
+                        (
+                            "edited",
+                            "conflict",
+                            "edited outside Brigade; reconcile manually",
+                        )
                     }
                 }
                 (Some(live_val), None) => {
@@ -1006,7 +1010,7 @@ pub(crate) fn run_sync_mcp(args: &OperatorSyncMcpArgs) -> CommandOutcome {
                         (
                             "foreign",
                             "conflict",
-                            "foreign server exists; pass --adopt or --force",
+                            "foreign server exists; reconcile manually or adopt explicitly",
                         )
                     }
                 }
@@ -1046,7 +1050,7 @@ pub(crate) fn run_sync_mcp(args: &OperatorSyncMcpArgs) -> CommandOutcome {
                 (
                     "orphan-edited",
                     "conflict",
-                    "orphan edited outside Brigade; pass --force",
+                    "orphan edited outside Brigade; reconcile manually",
                 )
             } else {
                 ("orphan", "skip", "pass --prune to remove")
@@ -1071,7 +1075,7 @@ pub(crate) fn run_sync_mcp(args: &OperatorSyncMcpArgs) -> CommandOutcome {
 
     let gate_error = if !gated_harnesses.is_empty() {
         Some(format!(
-            "refusing to write stdio MCP server(s) to user-scoped config ({}) without --allow-global-stdio",
+            "refusing to write stdio MCP server(s) to user-scoped config ({}); operator review required",
             gated_harnesses.join(", ")
         ))
     } else {
