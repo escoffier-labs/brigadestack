@@ -142,7 +142,12 @@ fn extract_policy_meta(base: &Path, spec: &str, depth: usize) -> PolicyOpfMeta {
             meta.default_pii_action = Some(pii);
         }
     }
-    if let Some(backend) = obj.get("opf_backend").and_then(Value::as_object) {
+    if let Some(backend) = obj
+        .get("backends")
+        .and_then(Value::as_object)
+        .and_then(|b| b.get("opf"))
+        .and_then(Value::as_object)
+    {
         if let Some(enabled) = backend.get("enabled").and_then(Value::as_bool) {
             meta.enabled = enabled;
         }
@@ -166,6 +171,7 @@ fn extract_policy_meta(base: &Path, spec: &str, depth: usize) -> PolicyOpfMeta {
             .and_then(parse_action)
         {
             meta.opf_backend_action = Some(action);
+            meta.explicit_opf_rule_action = Some(action);
         }
     }
     if let Some(rules) = obj.get("rules").and_then(Value::as_object) {

@@ -274,6 +274,41 @@ sed 's/Alice Example/[PERSON]/g' "$4"
             .any(|f| f["rule_id"] == "opf-error"),
         "expected opf-error finding: {e_json}"
     );
+
+    // Policy-enabled backends.opf triggers OPF scan & redaction even without --opf on CLI.
+    let backend_policy = tmp.path().join("opf-backend-policy.json");
+    let backend_policy_json = serde_json::json!({
+        "extends": "public-content",
+        "backends": {
+            "opf": {
+                "enabled": true,
+                "bin": mock_opf.to_str().unwrap(),
+                "device": "cpu",
+                "action": "redact"
+            }
+        }
+    });
+    fs::write(
+        &backend_policy,
+        serde_json::to_string(&backend_policy_json).unwrap(),
+    )
+    .unwrap();
+    let policy_redact = brigade_with_env(
+        &[
+            "guard",
+            "redact",
+            doc.to_str().unwrap(),
+            "--policy",
+            backend_policy.to_str().unwrap(),
+        ],
+        &[],
+    );
+    assert!(
+        policy_redact.status.success(),
+        "stderr={}",
+        stderr(&policy_redact)
+    );
+    assert_eq!(stdout(&policy_redact), "Contact [PERSON] for the deploy.\n");
 }
 
 // ---------------------------------------------------------------------------
