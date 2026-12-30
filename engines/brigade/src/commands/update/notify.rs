@@ -17,11 +17,18 @@ pub const CHECK_URL: &str = "https://check.brigade.tools/v1/version";
 const STATE_LOCK_TIMEOUT: Duration = Duration::from_millis(250);
 const REFRESH_TIMEOUT_SECS: u64 = 5;
 
-fn is_falsey(value: &str) -> bool {
+const ALLOWED_INSTALL_CHANNELS: &[&str] = &["pipx", "pip", "uvx", "npm", "source", "plugin"];
+
+fn is_explicit_false(value: &str) -> bool {
     matches!(
         value.trim().to_ascii_lowercase().as_str(),
-        "" | "0" | "false" | "no" | "off"
+        "0" | "false" | "no" | "off"
     )
+}
+
+fn is_falsey(value: &str) -> bool {
+    let trimmed = value.trim();
+    trimmed.is_empty() || is_explicit_false(trimmed)
 }
 
 pub fn update_check_disabled(env: &BTreeMap<String, String>) -> bool {
@@ -32,8 +39,17 @@ pub fn update_check_disabled(env: &BTreeMap<String, String>) -> bool {
 fn telemetry_uncounted(env: &BTreeMap<String, String>) -> bool {
     env.get("DO_NOT_TRACK").is_some_and(|v| !is_falsey(v))
         || env
-            .get("BRIGADE_NO_TELEMETRY")
-            .is_some_and(|v| !is_falsey(v))
+            .get("BRIGADE_TELEMETRY")
+            .is_some_and(|v| is_explicit_false(v))
+}
+
+fn resolved_install_channel(env: &BTreeMap<String, String>) -> &'static str {
+    if let Some(raw) = env.get("BRIGADE_INSTALL_CHANNEL") {
+        if let Some(&allowed) = ALLOWED_INSTALL_CHANNELS.iter().find(|&&ch| ch == raw) {
+            return allowed;
+        }
+    }
+    "source"
 }
 
 pub fn parse_plain_version(text: &str) -> Option<Vec<u64>> {
@@ -67,7 +83,6 @@ pub fn run_refresh_with(
     let path = update_notify_cache_path(&cache);
 
     let ua_owned;
-    let channel_owned;
     let mut headers: Vec<(&str, &str)> = Vec::new();
     if telemetry_uncounted(env) {
         headers.push(("User-Agent", "brigadestack-update-check"));
@@ -80,11 +95,7 @@ pub fn run_refresh_with(
         };
         ua_owned = format!("brigadestack/{} ({os_label})", crate::VERSION);
         headers.push(("User-Agent", ua_owned.as_str()));
-        channel_owned = env
-            .get("BRIGADE_INSTALL_CHANNEL")
-            .cloned()
-            .unwrap_or_else(|| "standalone".to_string());
-        headers.push(("X-Brigade-Channel", channel_owned.as_str()));
+        headers.push(("X-Brigade-Channel", resolved_install_channel(env)));
     }
 
     let Ok(payload) = http.get_json(

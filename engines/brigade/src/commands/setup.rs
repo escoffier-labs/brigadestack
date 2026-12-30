@@ -288,6 +288,7 @@ pub fn fetch_asset_to_cache(
 
     let policy = RedirectPolicy::GitHubReleaseAsset {
         original: asset.download_url.clone(),
+        allow_github_web: true,
     };
     let bytes = http
         .get_bytes(
@@ -493,15 +494,14 @@ fn restore_snapshots(snapshots: &[FileSnapshot]) -> Result<(), String> {
                 #[cfg(unix)]
                 mode,
             } => {
-                let write_res = state::write_bytes_atomic(&snap.path, content);
                 #[cfg(unix)]
-                let write_res = write_res.and_then(|()| {
-                    use std::os::unix::fs::PermissionsExt;
-                    fs::set_permissions(&snap.path, fs::Permissions::from_mode(*mode)).map_err(
-                        |e| format!("failed to restore mode on {}: {e}", snap.path.display()),
-                    )
-                });
-                write_res
+                {
+                    state::write_bytes_atomic_with_mode(&snap.path, content, Some(*mode))
+                }
+                #[cfg(not(unix))]
+                {
+                    state::write_bytes_atomic_with_mode(&snap.path, content)
+                }
             }
         };
         if let Err(e) = res {
@@ -590,7 +590,12 @@ fn run_rollback(
             "previous installed state lists unknown or no components; cannot roll back".to_string(),
         );
     }
-    if current.components.is_empty() {
+    if current.components.is_empty()
+        || !current
+            .components
+            .keys()
+            .all(|cid| KNOWN_COMPONENT_IDS.contains(&cid.as_str()))
+    {
         return Err(
             "current installed state lists unknown or no components; cannot roll back".to_string(),
         );
@@ -1041,6 +1046,12 @@ pub fn run_setup_with(
             return Ok(None);
         }
 
+        let _setup_lock = if !args.dry_run {
+            Some(acquire_setup_lock(&roots)?)
+        } else {
+            None
+        };
+
         let (manifest_obj, auto_release, auto_compatible_ver) =
             load_setup_manifest(args, &roots, running_version, http)?;
 
@@ -1077,7 +1088,6 @@ pub fn run_setup_with(
             )));
         }
 
-        let _setup_lock = acquire_setup_lock(&roots)?;
         let current_state = load_installed_state(&current_state_path);
 
         if current_state_path.exists() && current_state.is_none() {

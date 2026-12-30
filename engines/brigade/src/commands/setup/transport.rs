@@ -20,6 +20,7 @@ pub enum RedirectPolicy {
     },
     GitHubReleaseAsset {
         original: String,
+        allow_github_web: bool,
     },
 }
 
@@ -98,22 +99,49 @@ pub trait HttpTransport {
     }
 }
 
-pub fn is_release_asset_redirect(final_url: &str, original: &str) -> bool {
+pub fn is_release_asset_redirect_with(
+    final_url: &str,
+    original: &str,
+    allow_github_web: bool,
+) -> bool {
     if final_url == original {
         return true;
+    }
+    if !final_url.is_ascii()
+        || final_url
+            .bytes()
+            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+    {
+        return false;
     }
     let Some(rest) = final_url.strip_prefix("https://") else {
         return false;
     };
-    let authority = rest.split('/').next().unwrap_or("");
+    let authority = rest.split(['/', '?', '#', '\\']).next().unwrap_or("");
     if authority.is_empty() || authority.contains('@') {
         return false;
     }
-    let host = authority.split(':').next().unwrap_or("");
-    host == "github.com"
-        || host == "release-assets.githubusercontent.com"
+    let host_raw = match authority.split_once(':') {
+        Some((h, port)) => {
+            if port != "443" {
+                return false;
+            }
+            h
+        }
+        None => authority,
+    };
+    let host = host_raw.to_ascii_lowercase();
+    if host.is_empty() || host.starts_with('.') || host.ends_with('.') || host.contains("..") {
+        return false;
+    }
+    host == "release-assets.githubusercontent.com"
         || host == "objects.githubusercontent.com"
         || host.ends_with(".githubusercontent.com")
+        || (allow_github_web && host == "github.com")
+}
+
+pub fn is_release_asset_redirect(final_url: &str, original: &str) -> bool {
+    is_release_asset_redirect_with(final_url, original, false)
 }
 
 pub fn is_verified_rename_redirect(original: &str, final_url: &str) -> bool {
@@ -227,6 +255,14 @@ fn create_private_temp_file(prefix: &str) -> Result<std::path::PathBuf, Transpor
     ))
 }
 
+struct TempFileGuard(std::path::PathBuf);
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
 impl DefaultCurlTransport {
     fn fetch_once(
         url: &str,
@@ -235,14 +271,10 @@ impl DefaultCurlTransport {
         max_bytes: Option<u64>,
         timeout_secs: u64,
     ) -> Result<RawHttpResponse, TransportError> {
-        let hdr_path = create_private_temp_file("brigade-http-hdr")?;
-        let body_path = match create_private_temp_file("brigade-http-body") {
-            Ok(p) => p,
-            Err(e) => {
-                let _ = fs::remove_file(&hdr_path);
-                return Err(e);
-            }
-        };
+        let hdr_guard = TempFileGuard(create_private_temp_file("brigade-http-hdr")?);
+        let body_guard = TempFileGuard(create_private_temp_file("brigade-http-body")?);
+        let hdr_path = &hdr_guard.0;
+        let body_path = &body_guard.0;
 
         let mut cfg = String::new();
         cfg.push_str("proto = \"=https\"\n");
@@ -303,11 +335,6 @@ impl DefaultCurlTransport {
             .wait_with_output()
             .map_err(|e| TransportError::Io(format!("{url}: curl failed: {e}")))?;
 
-        let raw_hdrs = fs::read_to_string(&hdr_path).unwrap_or_default();
-        let body = fs::read(&body_path).unwrap_or_default();
-        let _ = fs::remove_file(&hdr_path);
-        let _ = fs::remove_file(&body_path);
-
         if !output.status.success() {
             if output.status.code() == Some(63) {
                 if let Some(limit) = max_bytes {
@@ -318,6 +345,18 @@ impl DefaultCurlTransport {
             let clean = err_text.trim();
             return Err(TransportError::Io(format!("{url}: {clean}")));
         }
+
+        if let Some(limit) = max_bytes {
+            let meta = fs::metadata(body_path).map_err(|e| {
+                TransportError::Io(format!("{url}: failed to stat response body: {e}"))
+            })?;
+            if meta.len() > limit {
+                return Err(TransportError::SizeExceeded { limit });
+            }
+        }
+
+        let raw_hdrs = fs::read_to_string(hdr_path).unwrap_or_default();
+        let body = fs::read(body_path).unwrap_or_default();
 
         if let Some(limit) = max_bytes {
             if body.len() as u64 > limit {
@@ -387,8 +426,11 @@ impl HttpTransport for DefaultCurlTransport {
                             detail: "request redirected outside its exact expected URL".to_string(),
                         });
                     }
-                    RedirectPolicy::GitHubReleaseAsset { original } => {
-                        if !is_release_asset_redirect(location, original) {
+                    RedirectPolicy::GitHubReleaseAsset {
+                        original,
+                        allow_github_web,
+                    } => {
+                        if !is_release_asset_redirect_with(location, original, *allow_github_web) {
                             return Err(TransportError::RedirectRefused {
                                 url: url.to_string(),
                                 status: resp.status,

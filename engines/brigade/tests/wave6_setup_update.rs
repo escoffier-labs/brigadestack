@@ -13,11 +13,11 @@ use brigade_cli::commands::setup::paths::{
     managed_executable_path, update_lock_path, update_notify_cache_path, update_state_path,
     verified_manifest_path,
 };
-use brigade_cli::commands::setup::smoke::{SmokeOutput, SmokeRunner};
-use brigade_cli::commands::setup::state::load_installed_state;
+use brigade_cli::commands::setup::smoke::{SmokeOutput, SmokeRunner, SystemSmokeRunner};
+use brigade_cli::commands::setup::state::{is_valid_iso_datetime, load_installed_state};
 use brigade_cli::commands::setup::transport::{
     HttpTransport, RedirectPolicy, TransportError, is_release_asset_redirect,
-    is_verified_rename_redirect,
+    is_release_asset_redirect_with, is_verified_rename_redirect,
 };
 use brigade_cli::commands::setup::{ManifestSource, OptInComponent, SetupArgs, run_setup_with};
 use brigade_cli::commands::update::notify::{CHECK_URL, run_refresh_with};
@@ -404,6 +404,8 @@ fn cli_flag_validation_dry_run_offline_and_npm_refusal() {
     );
 
     // Valid schema v1 manifest with --dry-run => exit 0 and zero writes
+    let dry_data = tmp.path().join("dry-data");
+    let dry_cache = tmp.path().join("dry-cache");
     let (manifest_bytes, _) = build_fixture_manifest(brigade_cli::VERSION, TEST_COMMIT, true, "v1");
     let manifest_path = tmp.path().join("manifest-v1.json");
     fs::write(&manifest_path, &manifest_bytes).unwrap();
@@ -411,8 +413,8 @@ fn cli_flag_validation_dry_run_offline_and_npm_refusal() {
     let dry = brigade_bin()
         .args(["setup", "--dry-run", "--manifest"])
         .arg(&manifest_path)
-        .env("XDG_DATA_HOME", &xdg_data)
-        .env("XDG_CACHE_HOME", &xdg_cache)
+        .env("XDG_DATA_HOME", &dry_data)
+        .env("XDG_CACHE_HOME", &dry_cache)
         .output()
         .unwrap();
     assert!(
@@ -426,8 +428,8 @@ fn cli_flag_validation_dry_run_offline_and_npm_refusal() {
         assert!(stdout.contains(&format!("component: {cid}")));
     }
     assert!(!stdout.contains("component: brigade-hub"));
-    assert!(!xdg_data.exists());
-    assert!(!xdg_cache.exists());
+    assert!(!dry_data.exists());
+    assert!(!dry_cache.exists());
 
     // With --component brigade-hub => includes brigade-hub
     let dry_hub = brigade_bin()
@@ -955,5 +957,417 @@ fn update_stable_beta_channel_ownership_rename_lock_and_notify() {
     assert_eq!(
         run_refresh_with(&notify_env, 1700000001.0, &MockHttp::default()),
         0
+    );
+}
+
+#[test]
+fn redirect_allowlist_blocks_host_confusion_ports_and_manifest_github_web() {
+    let orig = "https://github.com/escoffier-labs/brigade/releases/download/v0.38.2/component-manifest-v1.json";
+
+    // Host confusion via ?, #, and backslash must be rejected
+    assert!(!is_release_asset_redirect(
+        "https://attacker.example?.githubusercontent.com/asset",
+        orig
+    ));
+    assert!(!is_release_asset_redirect(
+        "https://attacker.example#.githubusercontent.com/asset",
+        orig
+    ));
+    assert!(!is_release_asset_redirect(
+        "https://attacker.example\\.githubusercontent.com/asset",
+        orig
+    ));
+    assert!(!is_release_asset_redirect(
+        "https://.githubusercontent.com/asset",
+        orig
+    ));
+
+    // Non-443 ports and malformed ports must be rejected; explicit :443 allowed
+    assert!(!is_release_asset_redirect(
+        "https://objects.githubusercontent.com:8443/asset",
+        orig
+    ));
+    assert!(!is_release_asset_redirect(
+        "https://objects.githubusercontent.com:/asset",
+        orig
+    ));
+    assert!(is_release_asset_redirect(
+        "https://objects.githubusercontent.com:443/asset",
+        orig
+    ));
+    assert!(is_release_asset_redirect(
+        "https://OBJECTS.GITHUBUSERCONTENT.COM/asset",
+        orig
+    ));
+
+    // Control/whitespace chars rejected
+    assert!(!is_release_asset_redirect(
+        "https://objects.githubusercontent.com/asset\nX-Injected: 1",
+        orig
+    ));
+
+    // Manifest redirects reject arbitrary github.com paths, while release assets allow them
+    let other_gh = "https://github.com/attacker/repo/releases/download/v1/x";
+    assert!(!is_release_asset_redirect_with(other_gh, orig, false));
+    assert!(is_release_asset_redirect_with(other_gh, orig, true));
+    assert!(is_release_asset_redirect_with(orig, orig, false));
+}
+
+#[cfg(unix)]
+#[test]
+fn system_smoke_runner_drains_large_output_without_deadlocking() {
+    let runner = SystemSmokeRunner;
+    // Emit > 128 KiB to stdout and > 64 KiB to stderr (exceeds Linux 64 KiB pipe buffer).
+    let argv = vec![
+        "sh".to_string(),
+        "-c".to_string(),
+        "head -c 140000 /dev/zero | tr '\\0' 'a'; head -c 70000 /dev/zero | tr '\\0' 'b' >&2"
+            .to_string(),
+    ];
+    let out = runner
+        .run(&argv, None, Duration::from_secs(10))
+        .expect("large output should not deadlock");
+    assert_eq!(out.exit_code, 0);
+    assert_eq!(out.stdout.len(), 140_000);
+    assert_eq!(out.stderr.len(), 70_000);
+}
+
+#[test]
+fn notify_respects_brigade_telemetry_opt_out_and_channel_allowlist() {
+    struct HeaderRecordingHttp {
+        last_headers: Arc<Mutex<Vec<(String, String)>>>,
+    }
+    impl HttpTransport for HeaderRecordingHttp {
+        fn get_bytes(
+            &self,
+            _url: &str,
+            headers: &[(&str, &str)],
+            _bearer_token: Option<&str>,
+            _max_bytes: Option<u64>,
+            _timeout_secs: u64,
+            _policy: &RedirectPolicy,
+        ) -> Result<Vec<u8>, TransportError> {
+            *self.last_headers.lock().unwrap() = headers
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect();
+            Ok(br#"{"latest":"0.39.0"}"#.to_vec())
+        }
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let base_env = temp_env(&tmp);
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let http = HeaderRecordingHttp {
+        last_headers: Arc::clone(&recorded),
+    };
+
+    // BRIGADE_TELEMETRY=0 / false / off / no all disable version/OS/channel headers
+    for val in ["0", "false", "OFF", " no "] {
+        let mut env = base_env.clone();
+        env.insert("BRIGADE_TELEMETRY".to_string(), val.to_string());
+        env.insert("BRIGADE_INSTALL_CHANNEL".to_string(), "pipx".to_string());
+        assert_eq!(run_refresh_with(&env, 1700000000.0, &http), 0);
+        let hdrs = recorded.lock().unwrap().clone();
+        assert_eq!(
+            hdrs,
+            vec![(
+                "User-Agent".to_string(),
+                "brigadestack-update-check".to_string()
+            )]
+        );
+    }
+
+    // Unrecognized BRIGADE_INSTALL_CHANNEL is never forwarded; falls back to "source"
+    let mut env_bad_ch = base_env.clone();
+    env_bad_ch.insert(
+        "BRIGADE_INSTALL_CHANNEL".to_string(),
+        "attacker-custom-value".to_string(),
+    );
+    assert_eq!(run_refresh_with(&env_bad_ch, 1700000001.0, &http), 0);
+    let hdrs = recorded.lock().unwrap().clone();
+    assert!(
+        hdrs.iter()
+            .any(|(k, v)| k == "X-Brigade-Channel" && v == "source"),
+        "expected fallback channel 'source', got {hdrs:?}"
+    );
+
+    // Allowlisted channel is forwarded verbatim
+    let mut env_pipx = base_env.clone();
+    env_pipx.insert("BRIGADE_INSTALL_CHANNEL".to_string(), "pipx".to_string());
+    assert_eq!(run_refresh_with(&env_pipx, 1700000002.0, &http), 0);
+    let hdrs = recorded.lock().unwrap().clone();
+    assert!(
+        hdrs.iter()
+            .any(|(k, v)| k == "X-Brigade-Channel" && v == "pipx"),
+        "expected allowlisted channel 'pipx', got {hdrs:?}"
+    );
+}
+
+#[test]
+fn iso_datetime_validation_and_rollback_unknown_current_component() {
+    // Strict ISO-8601 datetime checks
+    assert!(is_valid_iso_datetime("2026-07-19T12:00:00Z"));
+    assert!(is_valid_iso_datetime("2026-07-19T12:00:00.123456+00:00"));
+    assert!(is_valid_iso_datetime("2026-07-19 12:00:00+02:00"));
+    assert!(!is_valid_iso_datetime("2026-07-19"));
+    assert!(!is_valid_iso_datetime("2026-07-19T99:99:99Z"));
+    assert!(!is_valid_iso_datetime("2026-07-19T12:00:00garbage"));
+    assert!(!is_valid_iso_datetime("2026-07-19T12:00:00+00:00garbage"));
+
+    // run_rollback must reject an unknown component ID in current installed.json
+    let tmp = TempDir::new().unwrap();
+    let env = temp_env(&tmp);
+    let dr = data_root(&env, None).unwrap();
+
+    let (m1_bytes, p1) = build_fixture_manifest("0.38.2", TEST_COMMIT, false, "v1");
+    let (m2_bytes, p2) = build_fixture_manifest("0.38.2", TEST_COMMIT_V2, false, "v2");
+    let m1_path = tmp.path().join("m1.json");
+    let m2_path = tmp.path().join("m2.json");
+    fs::write(&m1_path, &m1_bytes).unwrap();
+    fs::write(&m2_path, &m2_bytes).unwrap();
+
+    let http1 = MockHttp::default();
+    for (u, b) in p1 {
+        http1.insert_bytes(u, b);
+    }
+    let http2 = MockHttp::default();
+    for (u, b) in p2 {
+        http2.insert_bytes(u, b);
+    }
+    let smoke = MockSmoke::ok();
+
+    let run1 = run_setup_with(
+        &SetupArgs {
+            manifest: Some(m1_path.clone()),
+            manifest_source: ManifestSource::Auto,
+            allow_compatible_stable_manifest: None,
+            components: vec![],
+            dry_run: false,
+            offline: false,
+            rollback: false,
+        },
+        &env,
+        "0.38.2",
+        Some("linux-amd64"),
+        &http1,
+        &smoke,
+    );
+    assert_eq!(run1.exit_code, 0, "stderr={:?}", run1.stderr);
+    let run2 = run_setup_with(
+        &SetupArgs {
+            manifest: Some(m2_path.clone()),
+            manifest_source: ManifestSource::Auto,
+            allow_compatible_stable_manifest: None,
+            components: vec![],
+            dry_run: false,
+            offline: false,
+            rollback: false,
+        },
+        &env,
+        "0.38.2",
+        Some("linux-amd64"),
+        &http2,
+        &smoke,
+    );
+    assert_eq!(run2.exit_code, 0, "stderr={:?}", run2.stderr);
+
+    // Inject an unknown component ID into current installed.json
+    let cur_path = PathBuf::from(installed_state_path(&dr));
+    let mut cur_json: Value =
+        serde_json::from_str(&fs::read_to_string(&cur_path).unwrap()).unwrap();
+    let sample_rec = cur_json["components"]["sessionfind"].clone();
+    cur_json["components"]
+        .as_object_mut()
+        .unwrap()
+        .insert("unknown-rogue-bin".to_string(), sample_rec);
+    fs::write(&cur_path, serde_json::to_string_pretty(&cur_json).unwrap()).unwrap();
+
+    let rb = run_setup_with(
+        &SetupArgs {
+            manifest: None,
+            manifest_source: ManifestSource::Auto,
+            allow_compatible_stable_manifest: None,
+            components: vec![],
+            dry_run: false,
+            offline: false,
+            rollback: true,
+        },
+        &env,
+        "0.38.2",
+        Some("linux-amd64"),
+        &http2,
+        &smoke,
+    );
+    assert_eq!(rb.exit_code, 1);
+    assert!(
+        rb.stderr
+            .as_deref()
+            .unwrap()
+            .contains("current installed state lists unknown or no components")
+    );
+}
+
+#[test]
+fn update_repair_matching_engines_noop_missing_binary_and_preserve_newer() {
+    let tmp = TempDir::new().unwrap();
+    let env = temp_env(&tmp);
+    let dr = PathBuf::from(data_root(&env, None).unwrap());
+    let cr = PathBuf::from(cache_root(&env, None).unwrap());
+    let paths = UpdatePaths {
+        data_root: dr.clone(),
+        cache_root: cr.clone(),
+        brigade_executable: tmp.path().join("bin").join("brigade"),
+        pipx_executable: "pipx".to_string(),
+    };
+
+    let (m_bytes, payloads) = build_fixture_manifest("0.38.2", TEST_COMMIT, false, "v1");
+    let http = MockHttp::default();
+    wire_github_release(&http, REPOSITORY, "0.38.2", TEST_COMMIT, &m_bytes, false);
+    for (u, b) in payloads {
+        http.insert_bytes(u, b);
+    }
+
+    // First install managed components via setup so installed.json + binaries exist
+    let m_path = tmp.path().join("manifest.json");
+    fs::write(&m_path, &m_bytes).unwrap();
+    let setup_out = run_setup_with(
+        &SetupArgs {
+            manifest: Some(m_path.clone()),
+            manifest_source: ManifestSource::Auto,
+            allow_compatible_stable_manifest: None,
+            components: vec![],
+            dry_run: false,
+            offline: false,
+            rollback: false,
+        },
+        &env,
+        "0.38.2",
+        Some("linux-amd64"),
+        &http,
+        &MockSmoke::ok(),
+    );
+    assert_eq!(setup_out.exit_code, 0, "stderr={:?}", setup_out.stderr);
+
+    let now = || "2026-07-19T12:00:00Z".to_string();
+    let alive = |_: u32| false;
+    let live_args = UpdateArgs {
+        channel: UpdateChannel::Stable,
+        dry_run: false,
+        switch_channel: false,
+        notify_refresh: false,
+    };
+
+    // Initial update writes update-state.json for 0.38.2
+    let (runner1, _) = MockRunner::ok();
+    let out1 = run_update_with(
+        &live_args,
+        &env,
+        Some(paths.clone()),
+        Some("linux-amd64"),
+        &http,
+        &runner1,
+        &now,
+        &alive,
+    );
+    assert_eq!(out1.exit_code, 0, "stderr={:?}", out1.stderr);
+
+    // 1. Same-coordinate no-op: all managed binaries intact -> 0 subprocesses run
+    let (runner_noop, cmds_noop) = MockRunner::ok();
+    let noop_out = run_update_with(
+        &live_args,
+        &env,
+        Some(paths.clone()),
+        Some("linux-amd64"),
+        &http,
+        &runner_noop,
+        &now,
+        &alive,
+    );
+    assert_eq!(noop_out.exit_code, 0, "stderr={:?}", noop_out.stderr);
+    assert!(cmds_noop.lock().unwrap().is_empty());
+    assert!(
+        noop_out
+            .stdout
+            .as_deref()
+            .unwrap()
+            .contains("already owns 0.38.2; no changes")
+    );
+
+    // 2. Same-coordinate missing-binary repair: delete one managed binary -> runs setup (not pipx)
+    let sessionfind_bin = PathBuf::from(managed_executable_path(
+        &dr.display().to_string(),
+        "sessionfind",
+    ));
+    fs::remove_file(&sessionfind_bin).unwrap();
+    let (runner_repair, cmds_repair) = MockRunner::ok();
+    let repair_out = run_update_with(
+        &live_args,
+        &env,
+        Some(paths.clone()),
+        Some("linux-amd64"),
+        &http,
+        &runner_repair,
+        &now,
+        &alive,
+    );
+    assert_eq!(repair_out.exit_code, 0, "stderr={:?}", repair_out.stderr);
+    let repair_cmds = cmds_repair.lock().unwrap().clone();
+    assert_eq!(repair_cmds.len(), 1);
+    assert_eq!(repair_cmds[0][1], "setup");
+
+    // 3. Preserve newer managed engine release when installed manifest_revision > target release
+    // Restore sessionfind binary and bump installed.json to a newer intact release (0.39.0)
+    let setup_restore = run_setup_with(
+        &SetupArgs {
+            manifest: Some(m_path.clone()),
+            manifest_source: ManifestSource::Auto,
+            allow_compatible_stable_manifest: None,
+            components: vec![],
+            dry_run: false,
+            offline: false,
+            rollback: false,
+        },
+        &env,
+        "0.38.2",
+        Some("linux-amd64"),
+        &http,
+        &MockSmoke::ok(),
+    );
+    assert_eq!(setup_restore.exit_code, 0);
+    let inst_path = PathBuf::from(installed_state_path(&dr.display().to_string()));
+    let mut inst_json: Value =
+        serde_json::from_str(&fs::read_to_string(&inst_path).unwrap()).unwrap();
+    inst_json["brigade_version"] = json!("0.39.0");
+    inst_json["manifest_revision"] = json!(format!("v0.39.0+{TEST_COMMIT_V2}"));
+    fs::write(
+        &inst_path,
+        serde_json::to_string_pretty(&inst_json).unwrap(),
+    )
+    .unwrap();
+
+    let (runner_preserve, cmds_preserve) = MockRunner::ok();
+    let preserve_out = run_update_with(
+        &live_args,
+        &env,
+        Some(paths),
+        Some("linux-amd64"),
+        &http,
+        &runner_preserve,
+        &now,
+        &alive,
+    );
+    assert_eq!(
+        preserve_out.exit_code, 0,
+        "stderr={:?}",
+        preserve_out.stderr
+    );
+    assert!(cmds_preserve.lock().unwrap().is_empty());
+    assert!(
+        preserve_out
+            .stdout
+            .as_deref()
+            .unwrap()
+            .contains("preserving newer managed engine release v0.39.0")
     );
 }

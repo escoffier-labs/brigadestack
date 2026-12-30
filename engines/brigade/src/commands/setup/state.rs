@@ -92,28 +92,46 @@ fn parse_record(val: &Value) -> Option<InstalledComponentRecord> {
 }
 
 pub fn is_valid_iso_datetime(text: &str) -> bool {
-    // Accept ISO-8601 UTC / offset timestamps (e.g. `2026-07-19T12:00:00Z`,
-    // `2026-07-19T12:00:00.123456+00:00`).
+    // Accept ISO-8601 date-time timestamps (e.g. `2026-07-19T12:00:00Z`,
+    // `2026-07-19T12:00:00.123456+00:00`) using strict field and offset checks.
     let trimmed = text.trim();
-    let Some((date_part, rest)) = trimmed.split_once('T').or_else(|| trimmed.split_once('t'))
+    if trimmed.is_empty() || !trimmed.is_ascii() {
+        return false;
+    }
+    let Some(sep_idx) = trimmed
+        .char_indices()
+        .find(|(i, c)| *i >= 8 && matches!(c, 'T' | 't' | ' '))
+        .map(|(i, _)| i)
     else {
         return false;
     };
-    if brigade_memory::pytime::parse_iso_date(date_part).is_none() {
+    let time_part = &trimmed[sep_idx + 1..];
+    if time_part.is_empty()
+        || !time_part.bytes().all(|b| {
+            b.is_ascii_digit() || matches!(b, b':' | b'.' | b',' | b'+' | b'-' | b'Z' | b'z')
+        })
+    {
         return false;
     }
-    if rest.len() < 8 {
-        return false;
+    let mut normalized = trimmed.to_string();
+    if normalized.as_bytes()[sep_idx] == b't' {
+        normalized.replace_range(sep_idx..=sep_idx, "T");
     }
-    let b = rest.as_bytes();
-    b[0].is_ascii_digit()
-        && b[1].is_ascii_digit()
-        && b[2] == b':'
-        && b[3].is_ascii_digit()
-        && b[4].is_ascii_digit()
-        && b[5] == b':'
-        && b[6].is_ascii_digit()
-        && b[7].is_ascii_digit()
+    if normalized.ends_with('z') {
+        normalized.pop();
+        normalized.push('Z');
+    }
+    if let Some(off_idx) = normalized[sep_idx + 1..].find(['+', '-']) {
+        let off = &normalized[sep_idx + 1 + off_idx + 1..];
+        let valid_off = match off.split_once(':') {
+            Some((h, m)) => h.len() == 2 && m.len() == 2,
+            None => off.len() == 2 || off.len() == 4,
+        };
+        if !valid_off {
+            return false;
+        }
+    }
+    brigade_memory::pytime::parse_timestamp_micros(&normalized).is_some()
 }
 
 pub fn load_installed_state(path: &Path) -> Option<InstalledState> {
@@ -196,7 +214,11 @@ pub fn should_rotate_previous(current: Option<&InstalledState>, next: &Installed
     state_digest_map(current) != state_digest_map(next)
 }
 
-pub fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+pub fn write_bytes_atomic_with_mode(
+    path: &Path,
+    bytes: &[u8],
+    #[cfg(unix)] mode: Option<u32>,
+) -> Result<(), String> {
     let parent = path
         .parent()
         .ok_or_else(|| format!("invalid path without parent: {}", path.display()))?;
@@ -217,6 +239,14 @@ pub fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
                     let _ = fs::remove_file(&candidate);
                     return Err(format!("failed to write {}: {err}", path.display()));
                 }
+                #[cfg(unix)]
+                if let Some(m) = mode {
+                    use std::os::unix::fs::PermissionsExt;
+                    if let Err(err) = file.set_permissions(fs::Permissions::from_mode(m)) {
+                        let _ = fs::remove_file(&candidate);
+                        return Err(format!("failed to set mode on {}: {err}", path.display()));
+                    }
+                }
                 break candidate;
             }
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -235,6 +265,17 @@ pub fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
         return Err(format!("failed to replace {}: {err}", path.display()));
     }
     Ok(())
+}
+
+pub fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        write_bytes_atomic_with_mode(path, bytes, None)
+    }
+    #[cfg(not(unix))]
+    {
+        write_bytes_atomic_with_mode(path, bytes)
+    }
 }
 
 pub fn write_installed_state(path: &Path, state: &InstalledState) -> Result<(), String> {

@@ -335,6 +335,7 @@ pub fn resolve_release(
             let headers = [("Accept", "application/octet-stream")];
             let policy = RedirectPolicy::GitHubReleaseAsset {
                 original: url.to_string(),
+                allow_github_web: false,
             };
             http.get_bytes(url, &headers, None, Some(size), HTTP_TIMEOUT_SECS, &policy)
                 .map_err(|e| format!("GitHub request failed: {e}"))?

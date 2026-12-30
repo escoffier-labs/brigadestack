@@ -171,8 +171,14 @@ pub fn default_pid_alive(pid: u32) -> bool {
     {
         Command::new("kill")
             .args(["-0", &pid.to_string()])
-            .status()
-            .is_ok_and(|s| s.success())
+            .output()
+            .is_ok_and(|out| {
+                if out.status.success() {
+                    return true;
+                }
+                let stderr = String::from_utf8_lossy(&out.stderr).to_ascii_lowercase();
+                stderr.contains("not permitted") || stderr.contains("eperm")
+            })
     }
     #[cfg(windows)]
     {
