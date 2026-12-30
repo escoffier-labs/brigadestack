@@ -648,3 +648,51 @@ fn streamed_fifo_diff_enforces_changed_lines_without_rereading() {
     assert_eq!(receipt["changed_lines"]["gated"]["executable_lines"], 3);
     assert_eq!(receipt["changed_lines"]["gated"]["covered_lines"], 1);
 }
+
+#[test]
+fn busy_exit_75_preserves_busy_status_and_infrastructure_taxonomy_under_enforce() {
+    let Some(py) = python_exe() else {
+        return;
+    };
+    let repo = TempDir::new().unwrap();
+    let home = TempDir::new().unwrap();
+    let aux = TempDir::new().unwrap();
+    init_repo(repo.path());
+
+    let diff_file = aux.path().join("change.diff");
+    write_file(&diff_file, SINGLE_FILE_DIFF);
+    let argv_json = json!([
+        py,
+        "-c",
+        "import sys; print('brigade-verify: busy', file=sys.stderr); sys.exit(75)"
+    ])
+    .to_string();
+
+    let args = vec![
+        "work".into(),
+        "verify".into(),
+        "run".into(),
+        "--target".into(),
+        repo.path().display().to_string(),
+        "--argv-json".into(),
+        argv_json,
+        "--changed-lines-diff".into(),
+        diff_file.display().to_string(),
+        "--enforce-changed-lines".into(),
+        "--json".into(),
+    ];
+    let out = brigade_isolated(home.path(), &args, None);
+    assert_eq!(
+        out.status.code(),
+        Some(75),
+        "busy exit 75 must not be overwritten; stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    let receipt = parse_stdout_json(&out);
+    assert_eq!(receipt["status"], "busy");
+    assert_eq!(receipt["failure_class"], "infrastructure");
+    assert_eq!(receipt["failure_kind"], "busy");
+    assert_eq!(receipt["changed_lines"]["status"], "below_threshold");
+    assert_eq!(receipt["changed_lines"]["mode"], "gate");
+}

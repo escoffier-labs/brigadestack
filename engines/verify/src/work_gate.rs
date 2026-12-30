@@ -2507,7 +2507,7 @@ pub fn work_run(request: &WorkRunRequest) -> Result<WorkRunReport> {
         && changed_lines.as_ref().is_some_and(|cl| {
             cl.status == crate::changed_lines::ChangedLinesStatus::BelowThreshold
         });
-    if changed_lines_failed {
+    if changed_lines_failed && status == "completed" {
         status = "failed".into();
         if rc == 0 {
             rc = 4;

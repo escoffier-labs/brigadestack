@@ -1429,10 +1429,8 @@ fn execute_and_write_receipt(
         && changed_lines_report
             .as_ref()
             .is_some_and(|cl| cl.status == ChangedLinesStatus::BelowThreshold);
-    if changed_lines_failed {
-        if status != "rejected" {
-            status = "failed";
-        }
+    if changed_lines_failed && status == "completed" {
+        status = "failed";
         if rc == 0 {
             rc = 4;
         }

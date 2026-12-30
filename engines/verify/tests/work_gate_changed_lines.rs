@@ -7,8 +7,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use brigade_verify_engine::{
-    BloodPolicyMode, CHANGED_LINES_POLICY_SCHEMA, CHANGED_LINES_SCHEMA, ChangedLinesStatus,
-    GateChangedLinesConfig, WorkCommand, WorkRunReport, WorkRunRequest, work_run,
+    BLOOD_POLICY_PATH, BLOOD_POLICY_SCHEMA, BloodPolicyMode, CHANGED_LINES_POLICY_SCHEMA,
+    CHANGED_LINES_SCHEMA, ChangedLinesStatus, GateChangedLinesConfig, WorkCommand, WorkRunReport,
+    WorkRunRequest, work_run,
 };
 use serde_json::{Value, json};
 
@@ -548,4 +549,116 @@ fn gate_work_run_cli_thin_caller_json_with_changed_lines() {
     assert_eq!(payload["receipt_status"], "failed");
     assert_eq!(payload["changed_lines"]["status"], "below_threshold");
     assert_eq!(payload["changed_lines"]["mode"], "gate");
+}
+
+#[test]
+fn work_run_busy_exit_75_preserves_busy_status_under_enforce() {
+    let Some(py) = python_exe() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    init_repo(tmp.path());
+    let diff_file = tmp.path().join("change.diff");
+    write(&diff_file, SINGLE_FILE_DIFF);
+
+    let req = WorkRunRequest {
+        root: tmp.path().to_path_buf(),
+        commands: vec![WorkCommand {
+            display: "busy-slot".to_string(),
+            argv: vec![
+                py,
+                "-c".to_string(),
+                "import sys; print('brigade-verify: busy', file=sys.stderr); sys.exit(75)"
+                    .to_string(),
+            ],
+            env: BTreeMap::new(),
+            nodeids: Vec::new(),
+        }],
+        timeout_s: Some(30),
+        blood_policy_mode: BloodPolicyMode::Off,
+        changed_lines: Some(GateChangedLinesConfig {
+            diff_path: Some(diff_file),
+            enforce: true,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+
+    let report = work_run(&req).unwrap();
+    assert_eq!(report.rc, 75);
+    assert_eq!(report.receipt_status, "busy");
+    let cl = report.changed_lines.as_ref().unwrap();
+    assert_eq!(cl.status, ChangedLinesStatus::BelowThreshold);
+    assert_eq!(cl.mode, "gate");
+}
+
+#[cfg(unix)]
+#[test]
+fn work_run_blood_failure_exit_takes_precedence_over_enforced_changed_lines() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempfile::tempdir().unwrap();
+    init_repo(tmp.path());
+
+    let fake_blood = tmp.path().join("fake-blood-fail");
+    write(
+        &fake_blood,
+        concat!(
+            "#!/bin/sh\n",
+            "printf '{\"schema\":\"blood.test-report.v1\",\"engine\":\"vm\",\"passed\":0,\"failed\":1,\"tests\":[{\"name\":\"probe.math_tests.adds\",\"status\":\"failed\"}]}\\n'\n",
+            "exit 1\n",
+        ),
+    );
+    let mut perms = std::fs::metadata(&fake_blood).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&fake_blood, perms).unwrap();
+
+    write(
+        &tmp.path().join("src/math_tests.blood"),
+        "namespace probe.math_tests;\n\ntest \"adds\" {\n    assert(1 == 2);\n}\n",
+    );
+    write(
+        &tmp.path().join(BLOOD_POLICY_PATH),
+        &serde_json::to_string_pretty(&json!({
+            "schema": BLOOD_POLICY_SCHEMA,
+            "enabled": true,
+            "blood_bin": fake_blood.to_str().unwrap(),
+            "engine": "vm"
+        }))
+        .unwrap(),
+    );
+    git(tmp.path(), &["add", "-A"]);
+    git(tmp.path(), &["commit", "-q", "-m", "add blood policy"]);
+    let head = git(tmp.path(), &["rev-parse", "HEAD"]);
+    git(
+        tmp.path(),
+        &["update-ref", "refs/remotes/origin/main", &head],
+    );
+
+    let diff_file = tmp.path().join("change.diff");
+    write(&diff_file, SINGLE_FILE_DIFF);
+
+    let req = WorkRunRequest {
+        root: tmp.path().to_path_buf(),
+        commands: Vec::new(),
+        timeout_s: Some(30),
+        blood_policy_mode: BloodPolicyMode::Require,
+        changed_lines: Some(GateChangedLinesConfig {
+            diff_path: Some(diff_file),
+            enforce: true,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+
+    let report = work_run(&req).unwrap();
+    assert_eq!(
+        report.rc, 1,
+        "Blood failure exit 1 must take precedence over changed-lines exit 4"
+    );
+    assert_eq!(report.receipt_status, "failed");
+    assert!(report.blood_run.is_some());
+    let cl = report.changed_lines.as_ref().unwrap();
+    assert_eq!(cl.status, ChangedLinesStatus::BelowThreshold);
+    assert_eq!(cl.mode, "gate");
 }
