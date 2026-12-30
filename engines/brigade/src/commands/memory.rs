@@ -6,8 +6,10 @@
 //! and `--repair-citations` pinned source citations), `recall` (bounded
 //! session-start recall), `status`, `lint`, `topology`, `inventory`, `review`,
 //! `care` (`init`, `scan`, `status`, `doctor`, `backfill`, `plan-fixes`,
-//! `closeout`, `tend`), `compact`, `anchor`, `project-vault`, `vault-index`,
-//! `vault-search`, `vault-show`, `vault-doctor`, and `vault-propose`.
+//! `closeout`, `tend`), `compact`, `init-git`, `anchor`, `project-vault`, `vault-index`,
+//! `vault-search`, `vault-show`, `vault-doctor`, `vault-propose`, and `reflect`
+//! (`run`, `status`, `candidates`, `show`, `propose`, `preflight`, `auto-apply`,
+//! plus explicit exit-3 `rollback` and `--hub`).
 //! Remaining unported subcommands return `NotPorted` (exit 3).
 
 use std::ffi::OsString;
@@ -25,12 +27,16 @@ use brigade_fleet_client::transport::{
     HubRequest, Transport as FleetTransport, require_encrypted_or_loopback,
 };
 use brigade_memory::Error as MemoryError;
+use brigade_memory::reflect::{
+    self, DEFAULT_LIMIT as REFLECT_DEFAULT_LIMIT, RunOptions as ReflectRunOptions,
+};
 use brigade_memory::card_reads;
 use brigade_memory::care::{
     anchor as care_anchor, archive as care_archive, backfill as care_backfill,
     closeout as care_closeout, compact as care_compact, import_issues as care_import_issues,
-    init as care_init, plan_fixes as care_plan_fixes, rollback_preview as care_rollback_preview,
-    scan as care_scan, status as care_status, tend as care_tend,
+    init as care_init, init_git as care_init_git, plan_fixes as care_plan_fixes,
+    rollback_preview as care_rollback_preview, scan as care_scan, status as care_status,
+    tend as care_tend,
 };
 use brigade_memory::doctor::{DoctorOptions, collect_status, lint as doctor_lint, resolve_paths};
 use brigade_memory::fsio as memory_fsio;
@@ -84,6 +90,9 @@ pub enum MemoryCommand {
     Care(MemoryCareArgs),
     /// Flatten or tighten oversized MEMORY.md entries into topic cards (dry-run by default).
     Compact(MemoryCompactArgs),
+    /// Initialize the memory dir as a git repo with one initial commit.
+    #[command(name = "init-git")]
+    InitGit(MemoryInitGitArgs),
     /// Mint deterministic ^c-xxxxxx claim anchors on local memory cards (dry-run by default).
     Anchor(MemoryAnchorArgs),
     /// Project canonical memory one-way into an Obsidian vault (Brigade Memory/).
@@ -104,6 +113,8 @@ pub enum MemoryCommand {
     /// Write an additive proposal note into an allowlisted operator-vault inbox.
     #[command(name = "vault-propose")]
     VaultPropose(MemoryVaultProposeArgs),
+    /// Derive cited memory candidates without editing cards.
+    Reflect(MemoryReflectArgs),
     /// Unported `memory` subcommands (explicit exit 3).
     #[command(external_subcommand)]
     Unported(Vec<OsString>),
@@ -421,6 +432,25 @@ pub struct MemoryCompactArgs {
 }
 
 #[derive(Debug, Args)]
+pub struct MemoryInitGitArgs {
+    /// Repo or workspace (uses memory/ + handoff inboxes).
+    #[arg(short = 't', long)]
+    pub target: Option<PathBuf>,
+    /// Memory dir (cards + MEMORY.md).
+    #[arg(long)]
+    pub memory_dir: Option<String>,
+    /// Handoffs dir.
+    #[arg(long)]
+    pub handoffs_dir: Option<String>,
+    /// MEMORY.md line threshold.
+    #[arg(long)]
+    pub max_lines: Option<i64>,
+    /// MEMORY.md byte threshold.
+    #[arg(long)]
+    pub max_bytes: Option<i64>,
+}
+
+#[derive(Debug, Args)]
 pub struct MemoryAnchorArgs {
     /// Repo or workspace to scan for claim anchors.
     #[arg(short = 't', long, default_value = ".")]
@@ -669,6 +699,137 @@ pub struct MemoryVaultProposeArgs {
     pub json: bool,
 }
 
+#[derive(Debug, Args)]
+pub struct MemoryReflectArgs {
+    #[command(subcommand)]
+    pub command: MemoryReflectCommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum MemoryReflectCommand {
+    /// Run deterministic memory reflection candidates.
+    Run(MemoryReflectRunArgs),
+    /// Status deterministic memory reflection candidates.
+    Status(MemoryReflectTargetJsonArgs),
+    /// Candidates deterministic memory reflection candidates.
+    Candidates(MemoryReflectTargetJsonArgs),
+    /// Show deterministic memory reflection candidates.
+    Show(MemoryReflectShowArgs),
+    /// Propose deterministic memory reflection candidates.
+    Propose(MemoryReflectProposeArgs),
+    /// Preflight deterministic memory reflection candidates.
+    Preflight(MemoryReflectPreflightArgs),
+    /// Rollback deterministic memory reflection candidates.
+    Rollback(MemoryReflectRollbackArgs),
+    /// Toggle automatic Tier 0 application policy.
+    #[command(name = "auto-apply")]
+    AutoApply(MemoryReflectAutoApplyArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct MemoryReflectTargetJsonArgs {
+    /// Target workspace directory.
+    #[arg(short = 't', long, default_value = ".")]
+    pub target: PathBuf,
+    /// Print machine-readable JSON.
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct MemoryReflectRunArgs {
+    /// Target workspace directory.
+    #[arg(short = 't', long, default_value = ".")]
+    pub target: PathBuf,
+    /// Print machine-readable JSON.
+    #[arg(long)]
+    pub json: bool,
+    /// Require hub memory, never fall back to local cards.
+    #[arg(long)]
+    pub hub: bool,
+    /// Skip a hub run paused after three failures.
+    #[arg(long)]
+    pub scheduled: bool,
+    /// Exact card frontmatter scope (missing scope means repo).
+    #[arg(long)]
+    pub scope: Option<String>,
+    /// Candidate limit from 1 to 100.
+    #[arg(long, default_value_t = REFLECT_DEFAULT_LIMIT)]
+    pub limit: usize,
+    /// Attempt policy-gated Tier 0 application.
+    #[arg(long)]
+    pub apply: bool,
+    /// Print metadata diffs and duplicate summaries.
+    #[arg(long)]
+    pub dry_run: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct MemoryReflectShowArgs {
+    /// Candidate ID (`candidate-<24hex>`).
+    pub candidate_id: String,
+    /// Target workspace directory.
+    #[arg(short = 't', long, default_value = ".")]
+    pub target: PathBuf,
+    /// Print machine-readable JSON.
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct MemoryReflectProposeArgs {
+    /// Candidate ID (`candidate-<24hex>`).
+    pub candidate_id: String,
+    /// Human reason for the proposal.
+    #[arg(long)]
+    pub reason: String,
+    /// Target workspace directory.
+    #[arg(short = 't', long, default_value = ".")]
+    pub target: PathBuf,
+    /// Print machine-readable JSON.
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct MemoryReflectPreflightArgs {
+    /// Candidate ID (`candidate-<24hex>`).
+    pub candidate_id: String,
+    /// Target-relative diagnostic policy JSON.
+    #[arg(long)]
+    pub policy: Option<String>,
+    /// Target workspace directory.
+    #[arg(short = 't', long, default_value = ".")]
+    pub target: PathBuf,
+    /// Print machine-readable JSON.
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct MemoryReflectRollbackArgs {
+    /// Applied hub proposal to compensate.
+    pub proposal_id: String,
+    /// Target workspace directory.
+    #[arg(short = 't', long, default_value = ".")]
+    pub target: PathBuf,
+    /// Print machine-readable JSON.
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct MemoryReflectAutoApplyArgs {
+    /// Auto-apply mode (`on` or `off`).
+    pub mode: String,
+    /// Target workspace directory.
+    #[arg(short = 't', long, default_value = ".")]
+    pub target: PathBuf,
+    /// Print machine-readable JSON.
+    #[arg(long)]
+    pub json: bool,
+}
+
 pub fn dispatch(args: &MemoryArgs) -> CommandOutcome {
     match &args.command {
         MemoryCommand::Search(a) => run_search(a),
@@ -681,6 +842,7 @@ pub fn dispatch(args: &MemoryArgs) -> CommandOutcome {
         MemoryCommand::Proposal(a) => run_proposal(a),
         MemoryCommand::Care(a) => run_care(a),
         MemoryCommand::Compact(a) => run_compact(a),
+        MemoryCommand::InitGit(a) => run_init_git(a),
         MemoryCommand::Anchor(a) => run_anchor(a),
         MemoryCommand::ProjectVault(a) => run_project_vault(a),
         MemoryCommand::VaultIndex(a) => run_vault_index(a),
@@ -688,6 +850,7 @@ pub fn dispatch(args: &MemoryArgs) -> CommandOutcome {
         MemoryCommand::VaultShow(a) => run_vault_show(a),
         MemoryCommand::VaultDoctor(a) => run_vault_doctor(a),
         MemoryCommand::VaultPropose(a) => run_vault_propose(a),
+        MemoryCommand::Reflect(a) => run_reflect(a),
         MemoryCommand::Unported(rest) => not_ported_subcommand("memory", rest),
     }
 }
@@ -1456,6 +1619,23 @@ fn run_compact(args: &MemoryCompactArgs) -> CommandOutcome {
     outcome_from_parts(res.exit_code, res.stdout, res.stderr)
 }
 
+fn run_init_git(args: &MemoryInitGitArgs) -> CommandOutcome {
+    let target = args.target.as_deref().map(expand_user);
+    let cfg = match resolve_paths(&DoctorOptions {
+        memory_dir: args.memory_dir.as_deref(),
+        handoffs_dir: args.handoffs_dir.as_deref(),
+        max_lines: args.max_lines,
+        max_bytes: args.max_bytes,
+        target: target.as_deref(),
+        require_handoffs: false,
+    }) {
+        Ok(c) => c,
+        Err(err) => return emit_doctor_error(&err),
+    };
+    let res = care_init_git::run(&cfg);
+    outcome_from_parts(res.exit_code, res.stdout, res.stderr)
+}
+
 fn run_anchor(args: &MemoryAnchorArgs) -> CommandOutcome {
     let target = expand_user(&args.target);
     let res = care_anchor::run(&target, args.apply, &args.path, args.limit, args.json);
@@ -1637,5 +1817,72 @@ fn run_vault_propose(args: &MemoryVaultProposeArgs) -> CommandOutcome {
         CommandOutcome::ok(json_pretty(&payload))
     } else {
         CommandOutcome::ok(vault_propose::format_propose_text(&payload))
+    }
+}
+
+fn reflect_outcome(res: reflect::ReflectCommandResult) -> CommandOutcome {
+    CommandOutcome {
+        exit_code: u8::try_from(res.exit_code).unwrap_or(1),
+        stdout: if res.stdout.is_empty() {
+            None
+        } else {
+            Some(res.stdout)
+        },
+        stderr: if res.stderr.is_empty() {
+            None
+        } else {
+            Some(res.stderr)
+        },
+    }
+}
+
+fn run_reflect(args: &MemoryReflectArgs) -> CommandOutcome {
+    match &args.command {
+        MemoryReflectCommand::Run(a) => {
+            let opts = ReflectRunOptions {
+                target: expand_user(&a.target),
+                scope: a.scope.clone(),
+                limit: a.limit,
+                apply: a.apply,
+                dry_run: a.dry_run,
+                hub: a.hub,
+                scheduled: a.scheduled,
+                json_output: a.json,
+            };
+            reflect_outcome(reflect::run_command(&opts))
+        }
+        MemoryReflectCommand::Status(a) => {
+            reflect_outcome(reflect::status_command(&expand_user(&a.target), a.json))
+        }
+        MemoryReflectCommand::Candidates(a) => {
+            reflect_outcome(reflect::candidates_command(&expand_user(&a.target), a.json))
+        }
+        MemoryReflectCommand::Show(a) => reflect_outcome(reflect::show_command(
+            &expand_user(&a.target),
+            &a.candidate_id,
+            a.json,
+        )),
+        MemoryReflectCommand::Propose(a) => reflect_outcome(reflect::propose_command(
+            &expand_user(&a.target),
+            &a.candidate_id,
+            &a.reason,
+            a.json,
+        )),
+        MemoryReflectCommand::Preflight(a) => reflect_outcome(reflect::preflight_command(
+            &expand_user(&a.target),
+            &a.candidate_id,
+            a.policy.as_deref(),
+            a.json,
+        )),
+        MemoryReflectCommand::Rollback(a) => reflect_outcome(reflect::rollback_command(
+            &expand_user(&a.target),
+            &a.proposal_id,
+            a.json,
+        )),
+        MemoryReflectCommand::AutoApply(a) => reflect_outcome(reflect::auto_apply_command(
+            &expand_user(&a.target),
+            &a.mode,
+            a.json,
+        )),
     }
 }

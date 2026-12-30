@@ -2254,6 +2254,64 @@ pub fn create_command(opts: &CreateOptions) -> ProposalCommandResult {
     }
 }
 
+/// Create and persist a v2 `consolidate` proposal directly from typed ops (used by `reflect propose`).
+pub(crate) fn create_v2_from_ops(
+    target: &Path,
+    source_paths: &[String],
+    ops_list: &[Map<String, Value>],
+    reason: &str,
+    anchor_blocks: bool,
+) -> Result<Value, String> {
+    let target = resolve_target(target).map_err(|e| e.message)?;
+    let reason = check_reason(reason).map_err(|e| e.message)?;
+    let _lock = acquire_proposal_lock(&target).map_err(|e| e.message)?;
+    let hex32 = fsio::random_hex(16).map_err(|_| "cannot generate proposal id".to_string())?;
+    let proposal_id = format!("proposal-{hex32}");
+    let proposal_path = format!("{STATE_REL}/{proposal_id}/revision-1.json");
+    let (care, binding) = load_configuration(&target, true).map_err(|e| e.message)?;
+    outside_roots(&target.join(STATE_REL), &target, &care).map_err(|e| e.message)?;
+    let mut proposal = compose_v2(
+        &target,
+        &care,
+        &binding,
+        source_paths,
+        ops_list,
+        anchor_blocks,
+        &reason,
+        &proposal_id,
+    )
+    .map_err(|e| e.message)?;
+    proposal.insert("proposal_path".to_string(), json!(proposal_path));
+    let digest = sha256_hex(&canonical_json_bytes(&Value::Object(proposal.clone())));
+    proposal.insert("digest".to_string(), json!(digest));
+    let bytes = canonical_json_bytes(&Value::Object(proposal.clone()));
+    write_exclusive_private(&target.join(&proposal_path), &bytes).map_err(|e| e.message)?;
+    Ok(Value::Object(proposal))
+}
+
+/// Dry-run compose a v2 `consolidate` proposal without persisting (used by `reflect preflight`).
+pub(crate) fn preview_v2_from_ops(
+    target: &Path,
+    source_paths: &[String],
+    ops_list: &[Map<String, Value>],
+    reason: &str,
+) -> Result<Map<String, Value>, String> {
+    let target = resolve_target(target).map_err(|e| e.message)?;
+    let reason = check_reason(reason).map_err(|e| e.message)?;
+    let (care, binding) = load_configuration(&target, true).map_err(|e| e.message)?;
+    compose_v2(
+        &target,
+        &care,
+        &binding,
+        source_paths,
+        ops_list,
+        true,
+        &reason,
+        "preflight",
+    )
+    .map_err(|e| e.message)
+}
+
 pub fn show_command(target: &Path, proposal_id: &str, json_output: bool) -> ProposalCommandResult {
     let result: Result<Value, ProposalError> = (|| {
         validate_proposal_id(proposal_id)?;
