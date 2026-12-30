@@ -1423,24 +1423,63 @@ pub(super) fn run_ledger(args: &OutcomeLedgerArgs) -> CommandOutcome {
         Ok(ws) => ws,
         Err(out) => return out,
     };
-    let ledger_path = workspace
-        .root()
-        .join(".brigade")
-        .join("memory-care")
-        .join("outcome")
-        .join("ci-ledger.json");
-    let entries: Vec<SerdeValue> = fs::read_to_string(&ledger_path)
+    let ledger_path = workspace.root().join("outcome-ledger").join("skills.json");
+    let raw_val = fs::read_to_string(&ledger_path)
         .ok()
-        .and_then(|s| serde_json::from_str::<SerdeValue>(&s).ok())
-        .and_then(|v| v.get("entries").and_then(SerdeValue::as_array).cloned())
+        .and_then(|s| serde_json::from_str::<SerdeValue>(&s).ok());
+    let subjects_obj = raw_val
+        .as_ref()
+        .and_then(|v| v.get("subjects"))
+        .and_then(SerdeValue::as_object)
+        .cloned()
         .unwrap_or_default();
+    let schema = raw_val
+        .as_ref()
+        .and_then(|v| v.get("schema"))
+        .and_then(SerdeValue::as_str)
+        .unwrap_or("brigade.outcome_ledger.v1");
+
+    let mut planned_changes: Vec<SerdeValue> = Vec::new();
+    if args.plan {
+        for (subject_id, info) in &subjects_obj {
+            let current_fp = info
+                .get("current")
+                .and_then(|c| c.get("fingerprint"))
+                .and_then(SerdeValue::as_str)
+                .unwrap_or("");
+            let approved_fps: Vec<&str> = info
+                .get("approved")
+                .and_then(SerdeValue::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|e| e.get("fingerprint").and_then(SerdeValue::as_str))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let band = info
+                .get("band")
+                .and_then(SerdeValue::as_str)
+                .unwrap_or("candidate");
+            let pending = !current_fp.is_empty() && !approved_fps.contains(&current_fp);
+            if pending {
+                planned_changes.push(json!({
+                    "subject": subject_id,
+                    "band": band,
+                    "current_fingerprint": current_fp,
+                    "status": "pending_approval",
+                }));
+            }
+        }
+    }
 
     let payload = json!({
         "target": workspace.root().display().to_string(),
+        "schema": schema,
         "plan": args.plan,
         "ledger_path": ledger_path.display().to_string(),
-        "entry_count": entries.len(),
-        "entries": entries,
+        "subject_count": subjects_obj.len(),
+        "subjects": subjects_obj,
+        "planned_changes": planned_changes,
     });
     if args.json {
         return CommandOutcome::ok(json_pretty(&payload));
@@ -1448,9 +1487,9 @@ pub(super) fn run_ledger(args: &OutcomeLedgerArgs) -> CommandOutcome {
 
     let mode = if args.plan { " (plan)" } else { "" };
     CommandOutcome::ok(format!(
-        "outcome ledger{mode}: {}\nentries: {}",
+        "outcome ledger{mode}: {}\nsubjects: {}",
         workspace.root().display(),
-        entries.len()
+        subjects_obj.len()
     ))
 }
 
