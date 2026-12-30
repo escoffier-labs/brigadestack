@@ -371,6 +371,57 @@ fn normalize_fp(fp: &str) -> &str {
     fp.strip_prefix("sha256:").unwrap_or(fp)
 }
 
+fn skill_bundle_fingerprint(skill_dir: &Path) -> Option<String> {
+    let root = fs::canonicalize(skill_dir).ok()?;
+    if !root.is_dir() {
+        return None;
+    }
+    let mut files: Vec<(String, PathBuf)> = Vec::new();
+    fn walk(base: &Path, root: &Path, dir: &Path, out: &mut Vec<(String, PathBuf)>) {
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
+        };
+        let mut items: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+        items.sort();
+        for path in items {
+            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if matches!(name, ".DS_Store" | "skill.json") {
+                continue;
+            }
+            let Ok(resolved) = fs::canonicalize(&path) else {
+                continue;
+            };
+            if !resolved.starts_with(root) {
+                continue;
+            }
+            if resolved.is_dir() {
+                walk(base, root, &path, out);
+            } else if resolved.is_file() {
+                if let Ok(rel) = path.strip_prefix(base) {
+                    out.push((rel.to_string_lossy().replace('\\', "/"), resolved));
+                }
+            }
+        }
+    }
+    walk(skill_dir, &root, skill_dir, &mut files);
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    if files.is_empty() {
+        return None;
+    }
+    if files.len() == 1 && files[0].0 == "SKILL.md" {
+        return file_sha256(&files[0].1).ok();
+    }
+    let mut buf = Vec::new();
+    for (rel, resolved) in files {
+        let bytes = fs::read(&resolved).ok()?;
+        buf.extend_from_slice(rel.as_bytes());
+        buf.push(0);
+        buf.extend_from_slice(sha256_hex(&bytes).as_bytes());
+        buf.push(0);
+    }
+    Some(sha256_hex(&buf))
+}
+
 fn current_artifact_fingerprint(
     target: &Path,
     artifact_id: &str,
@@ -382,7 +433,12 @@ fn current_artifact_fingerprint(
         ArtifactKind::Skill
     };
     let path = resolve_artifact_file(target, kind, artifact_id)?;
-    file_sha256(&path).ok()
+    if artifact_kind == "card" {
+        file_sha256(&path).ok()
+    } else {
+        let skill_dir = path.parent()?;
+        skill_bundle_fingerprint(skill_dir)
+    }
 }
 
 pub(crate) fn build_scorecards(target: &Path) -> Vec<SubjectScorecard> {
