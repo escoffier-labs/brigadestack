@@ -186,12 +186,19 @@ fn code_missing_binary_fails_closed_with_actionable_error() {
 
 #[test]
 fn code_export_json_and_bad_target_fail_explicitly() {
+    let tmp = TempDir::new().unwrap();
     let output = brigade_cmd()
-        .args(["code", "export", "--json"])
+        .args(["code", "export", "--json", "--target"])
+        .arg(tmp.path())
         .output()
         .expect("run brigade code export --json");
-    assert_eq!(output.status.code(), Some(i32::from(EXIT_NOT_PORTED)));
-    assert!(stderr(&output).contains("not ported yet"));
+    assert_eq!(output.status.code(), Some(1));
+    let body = stdout(&output);
+    assert!(
+        body.contains("\"error\"") && body.contains("code-graph"),
+        "stdout={body} stderr={}",
+        stderr(&output)
+    );
 
     let bad_target = brigade_cmd()
         .args(["code", "stats", "--target"])
@@ -300,19 +307,40 @@ fn evidence_missing_binary_and_unported_subcommands_fail_closed() {
     assert!(stdout(&output).is_empty());
     assert!(stderr(&output).contains("BRIGADE_EVIDENCE_BIN"));
 
+    // Ported wrapper subcommands succeed on a temp workspace.
     for args in [
         &["evidence", "crawl", "plan"][..],
-        &["evidence", "controls"],
         &["evidence", "export", "plan"],
     ] {
-        let res = brigade_cmd().args(args).output().expect("run brigade");
+        let res = brigade_cmd()
+            .args(args)
+            .arg("--target")
+            .arg(tmp.path())
+            .output()
+            .expect("run brigade");
         assert_eq!(
             res.status.code(),
-            Some(i32::from(EXIT_NOT_PORTED)),
-            "{args:?}"
+            Some(0),
+            "{args:?} stderr={}",
+            stderr(&res)
         );
-        assert!(stderr(&res).contains("not ported yet"));
     }
+
+    // Unported evidence subcommands still fail closed with EXIT_NOT_PORTED.
+    let controls_res = brigade_cmd()
+        .args(["evidence", "controls"])
+        .output()
+        .expect("run brigade evidence controls");
+    assert_eq!(
+        controls_res.status.code(),
+        Some(i32::from(EXIT_NOT_PORTED)),
+        "evidence controls"
+    );
+    assert!(
+        stderr(&controls_res).contains("not yet ported"),
+        "stderr={}",
+        stderr(&controls_res)
+    );
 }
 
 #[test]
