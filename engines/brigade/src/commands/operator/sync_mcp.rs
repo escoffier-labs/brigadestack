@@ -1,0 +1,1144 @@
+//! Native Rust implementation of `brigade operator sync-mcp`.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+
+use brigade_verify_engine::sha256_hex;
+use serde_json::{Map, Value, json};
+
+use crate::CommandOutcome;
+use crate::commands::{expand_user, json_pretty};
+
+use super::OperatorSyncMcpArgs;
+
+#[derive(Debug, Clone)]
+struct CanonicalServer {
+    name: String,
+    transport: String,
+    command: Option<String>,
+    args: Vec<String>,
+    env: BTreeMap<String, Value>,
+    url: Option<String>,
+    headers: BTreeMap<String, Value>,
+    timeout: Option<i64>,
+    enabled: bool,
+    targets: Option<Vec<String>>,
+    bearer_token_env_var: Option<String>,
+    http_headers: BTreeMap<String, String>,
+    env_http_headers: BTreeMap<String, String>,
+}
+
+impl CanonicalServer {
+    fn is_remote(&self) -> bool {
+        matches!(
+            self.transport.as_str(),
+            "http" | "sse" | "streamable-http"
+        )
+    }
+
+    fn targets_harness(&self, harness: &str) -> bool {
+        let Some(ref targets) = self.targets else {
+            return true;
+        };
+        let base = harness.strip_suffix("-user").unwrap_or(harness);
+        targets.iter().any(|t| t == harness || t == base)
+    }
+
+    fn canonical_fingerprint(&self) -> String {
+        let doc = json!({
+            "args": self.args,
+            "bearer_token_env_var": self.bearer_token_env_var,
+            "command": self.command,
+            "enabled": self.enabled,
+            "env": self.env,
+            "env_http_headers": self.env_http_headers,
+            "headers": self.headers,
+            "http_headers": self.http_headers,
+            "timeout": self.timeout,
+            "transport": self.transport,
+            "url": self.url,
+        });
+        let raw = serde_json::to_string(&doc).unwrap_or_default();
+        format!("sha256:{}", sha256_hex(raw.as_bytes()))
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct McpAdapter {
+    harness: &'static str,
+    path: &'static str,
+    fmt: &'static str,
+    top_key: &'static str,
+    user_scope: bool,
+    env_style: &'static str,
+    remote_url_key: &'static str,
+}
+
+const ADAPTERS: &[McpAdapter] = &[
+    McpAdapter {
+        harness: "claude",
+        path: ".mcp.json",
+        fmt: "json",
+        top_key: "mcpServers",
+        user_scope: false,
+        env_style: "expand",
+        remote_url_key: "url",
+    },
+    McpAdapter {
+        harness: "cursor",
+        path: ".cursor/mcp.json",
+        fmt: "json",
+        top_key: "mcpServers",
+        user_scope: false,
+        env_style: "expand",
+        remote_url_key: "url",
+    },
+    McpAdapter {
+        harness: "codex",
+        path: ".codex/config.toml",
+        fmt: "toml",
+        top_key: "mcp_servers",
+        user_scope: false,
+        env_style: "passthrough",
+        remote_url_key: "url",
+    },
+    McpAdapter {
+        harness: "grok",
+        path: ".grok/config.toml",
+        fmt: "toml",
+        top_key: "mcp_servers",
+        user_scope: false,
+        env_style: "passthrough",
+        remote_url_key: "url",
+    },
+    McpAdapter {
+        harness: "vscode",
+        path: ".vscode/mcp.json",
+        fmt: "json",
+        top_key: "servers",
+        user_scope: false,
+        env_style: "vscode-inputs",
+        remote_url_key: "url",
+    },
+    McpAdapter {
+        harness: "opencode",
+        path: "opencode.json",
+        fmt: "json",
+        top_key: "mcp",
+        user_scope: false,
+        env_style: "expand",
+        remote_url_key: "url",
+    },
+    McpAdapter {
+        harness: "devin",
+        path: ".devin/mcp_config.json",
+        fmt: "json",
+        top_key: "mcpServers",
+        user_scope: false,
+        env_style: "expand-env",
+        remote_url_key: "url",
+    },
+    McpAdapter {
+        harness: "antigravity",
+        path: "~/.gemini/config/mcp_config.json",
+        fmt: "json",
+        top_key: "mcpServers",
+        user_scope: true,
+        env_style: "expand",
+        remote_url_key: "serverUrl",
+    },
+    McpAdapter {
+        harness: "claude-user",
+        path: "~/.claude.json",
+        fmt: "json",
+        top_key: "mcpServers",
+        user_scope: true,
+        env_style: "expand",
+        remote_url_key: "url",
+    },
+    McpAdapter {
+        harness: "opencode-user",
+        path: "~/.config/opencode/opencode.json",
+        fmt: "json",
+        top_key: "mcp",
+        user_scope: true,
+        env_style: "expand",
+        remote_url_key: "url",
+    },
+    McpAdapter {
+        harness: "codex-user",
+        path: "~/.codex/config.toml",
+        fmt: "toml",
+        top_key: "mcp_servers",
+        user_scope: true,
+        env_style: "passthrough",
+        remote_url_key: "url",
+    },
+    McpAdapter {
+        harness: "devin-user",
+        path: "~/.config/devin/mcp_config.json",
+        fmt: "json",
+        top_key: "mcpServers",
+        user_scope: true,
+        env_style: "expand-env",
+        remote_url_key: "url",
+    },
+];
+
+fn canonical_path(target: &Path) -> PathBuf {
+    target.join(".brigade").join("mcp.json")
+}
+
+fn state_path(target: &Path) -> PathBuf {
+    target.join(".brigade").join("mcp-state.json")
+}
+
+fn is_valid_env_name(s: &str) -> bool {
+    let mut chars = s.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn is_high_risk_command(cmd: &str) -> bool {
+    let lower = cmd.to_ascii_lowercase();
+    lower.contains("rm -rf")
+        || lower.contains("sudo ")
+        || lower == "sudo"
+        || lower.contains("sh -c")
+        || lower.contains("bash -c")
+        || (lower.contains("curl ") && (lower.contains("| sh") || lower.contains("| bash")))
+}
+
+fn is_unsafe_field_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.contains("password")
+        || lower.contains("secret")
+        || lower.contains("token")
+        || lower.contains("credential")
+        || lower.contains("api_key")
+        || lower.contains("apikey")
+        || lower.contains("api-key")
+}
+
+fn is_sensitive_header(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "authorization" | "proxy-authorization" | "cookie" | "set-cookie"
+    ) || is_unsafe_field_name(&lower)
+}
+
+fn normalize_env_map(raw: Option<&Value>) -> (BTreeMap<String, Value>, Vec<String>) {
+    let mut out = BTreeMap::new();
+    let mut warns = Vec::new();
+    let Some(obj) = raw.and_then(Value::as_object) else {
+        return (out, warns);
+    };
+    for (k, v) in obj {
+        if let Some(m) = v.as_object() {
+            if let Some(r) = m.get("ref").and_then(Value::as_str) {
+                out.insert(k.clone(), json!({"ref": r}));
+                continue;
+            }
+            if let Some(l) = m.get("literal").and_then(Value::as_str) {
+                out.insert(k.clone(), json!({"literal": l}));
+                continue;
+            }
+        }
+        if let Some(s) = v.as_str() {
+            out.insert(k.clone(), json!({"literal": s}));
+        } else {
+            warns.push(format!("env/header {k} has unsupported value shape"));
+        }
+    }
+    (out, warns)
+}
+
+fn load_canonical(target: &Path) -> (BTreeMap<String, CanonicalServer>, Vec<String>, Vec<String>) {
+    let path = canonical_path(target);
+    let mut servers = BTreeMap::new();
+    let mut warnings = Vec::new();
+    if !path.exists() {
+        return (
+            servers,
+            vec![format!("{}: not found (run `brigade mcp init`)", path.display())],
+            warnings,
+        );
+    }
+    let raw = match std::fs::read_to_string(&path) {
+        Ok(s) => s,
+        Err(_) => {
+            return (
+                servers,
+                vec![format!("{}: not a valid JSON object", path.display())],
+                warnings,
+            );
+        }
+    };
+    let doc: Value = match serde_json::from_str::<Value>(&raw) {
+        Ok(v) if v.is_object() => v,
+        _ => {
+            return (
+                servers,
+                vec![format!("{}: not a valid JSON object", path.display())],
+                warnings,
+            );
+        }
+    };
+    let Some(raw_servers) = doc.get("servers").and_then(Value::as_object) else {
+        return (
+            servers,
+            vec![format!("{}: missing a 'servers' object", path.display())],
+            warnings,
+        );
+    };
+    for (name, val) in raw_servers {
+        let Some(obj) = val.as_object() else {
+            warnings.push(format!("{name}: not an object, skipped"));
+            continue;
+        };
+        let mut transport = obj
+            .get("transport")
+            .and_then(Value::as_str)
+            .unwrap_or("stdio")
+            .to_string();
+        if !matches!(
+            transport.as_str(),
+            "stdio" | "http" | "sse" | "streamable-http"
+        ) {
+            warnings.push(format!(
+                "{name}: unknown transport '{transport}', defaulting to stdio"
+            ));
+            transport = "stdio".to_string();
+        }
+        let (env, env_w) = normalize_env_map(obj.get("env"));
+        let (headers, hdr_w) = normalize_env_map(obj.get("headers"));
+        for w in env_w.into_iter().chain(hdr_w) {
+            warnings.push(format!("{name}: {w}"));
+        }
+        let bearer_token_env_var = match obj.get("bearer_token_env_var") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) if !s.is_empty() => {
+                if !is_valid_env_name(s.as_str()) {
+                    return (
+                        BTreeMap::new(),
+                        vec![format!(
+                            "{name}: Codex bearer_token_env_var requires an environment variable name"
+                        )],
+                        warnings,
+                    );
+                }
+                Some(s.clone())
+            }
+            Some(Value::String(_)) => None,
+            _ => {
+                return (
+                    BTreeMap::new(),
+                    vec![format!(
+                        "{name}: Codex bearer_token_env_var requires an environment variable name"
+                    )],
+                    warnings,
+                );
+            }
+        };
+        let mut http_headers = BTreeMap::new();
+        if let Some(hh) = obj.get("http_headers") {
+            if !hh.is_null() {
+                let Some(map) = hh.as_object() else {
+                    return (
+                        BTreeMap::new(),
+                        vec![format!("{name}: Codex http_headers requires a string map")],
+                        warnings,
+                    );
+                };
+                for (k, v) in map {
+                    let Some(s) = v.as_str() else {
+                        return (
+                            BTreeMap::new(),
+                            vec![format!("{name}: Codex http_headers requires a string map")],
+                            warnings,
+                        );
+                    };
+                    http_headers.insert(k.clone(), s.to_string());
+                }
+            }
+        }
+        let mut env_http_headers = BTreeMap::new();
+        if let Some(eh) = obj.get("env_http_headers") {
+            if !eh.is_null() {
+                let Some(map) = eh.as_object() else {
+                    return (
+                        BTreeMap::new(),
+                        vec![format!(
+                            "{name}: Codex env_http_headers requires a string map"
+                        )],
+                        warnings,
+                    );
+                };
+                for (k, v) in map {
+                    let Some(s) = v.as_str() else {
+                        return (
+                            BTreeMap::new(),
+                            vec![format!(
+                                "{name}: Codex env_http_headers requires a string map"
+                            )],
+                            warnings,
+                        );
+                    };
+                    if !is_valid_env_name(s) {
+                        return (
+                            BTreeMap::new(),
+                            vec![format!(
+                                "{name}: Codex env_http_headers requires environment variable names; interpolation is unsupported"
+                            )],
+                            warnings,
+                        );
+                    }
+                    env_http_headers.insert(k.clone(), s.to_string());
+                }
+            }
+        }
+        let args = obj
+            .get("args")
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .map(|v| {
+                        v.as_str()
+                            .map_or_else(|| v.to_string(), str::to_string)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let targets = obj.get("targets").and_then(Value::as_array).map(|a| {
+            a.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        });
+        let timeout = obj
+            .get("timeout")
+            .and_then(|v| v.as_i64().or_else(|| v.as_f64().map(|f| f as i64)));
+        let server = CanonicalServer {
+            name: name.clone(),
+            transport,
+            command: obj
+                .get("command")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+            args,
+            env,
+            url: obj
+                .get("url")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+            headers,
+            timeout,
+            enabled: obj.get("enabled").and_then(Value::as_bool).unwrap_or(true),
+            targets,
+            bearer_token_env_var,
+            http_headers,
+            env_http_headers,
+        };
+        servers.insert(name.clone(), server);
+    }
+    (servers, Vec::new(), warnings)
+}
+
+fn validate_server(server: &CanonicalServer) -> Vec<(&'static str, String)> {
+    let mut issues = Vec::new();
+    if server.is_remote() {
+        if server.url.is_none() {
+            issues.push((
+                "error",
+                format!("{}: remote transport requires a url", server.name),
+            ));
+        }
+    } else {
+        match server.command.as_deref() {
+            None => issues.push((
+                "error",
+                format!("{}: stdio transport requires a command", server.name),
+            )),
+            Some(cmd) if is_high_risk_command(cmd) => issues.push((
+                "error",
+                format!("{}: command shape is high risk", server.name),
+            )),
+            _ => {}
+        }
+    }
+    if server.timeout.is_none() {
+        issues.push(("warn", format!("{}: no timeout set", server.name)));
+    }
+    for (k, v) in &server.env {
+        if v.get("literal").is_some() && is_unsafe_field_name(k) {
+            issues.push((
+                "warn",
+                format!(
+                    "{}: env {} is an inlined secret; prefer {{\"ref\": ...}}",
+                    server.name, k
+                ),
+            ));
+        }
+    }
+    for (k, v) in &server.headers {
+        if v.get("literal").is_some() && is_sensitive_header(k) {
+            issues.push((
+                "warn",
+                format!(
+                    "{}: headers {} is an inlined secret; prefer {{\"ref\": ...}}",
+                    server.name, k
+                ),
+            ));
+        }
+    }
+    for k in server.http_headers.keys() {
+        if is_sensitive_header(k) {
+            issues.push((
+                "warn",
+                format!(
+                    "{}: http_headers {} is an inlined secret; prefer env_http_headers",
+                    server.name, k
+                ),
+            ));
+        }
+    }
+    issues
+}
+
+fn configured_harnesses(target: &Path) -> Option<BTreeSet<String>> {
+    let raw = std::fs::read_to_string(target.join(".brigade").join("config.json")).ok()?;
+    let val: Value = serde_json::from_str(&raw).ok()?;
+    let arr = val.get("harnesses")?.as_array()?;
+    Some(
+        arr.iter()
+            .filter_map(Value::as_str)
+            .map(str::to_string)
+            .collect(),
+    )
+}
+
+fn active_adapters(target: &Path, user_scope: bool) -> Vec<&'static McpAdapter> {
+    let configured = configured_harnesses(target);
+    let mut out = Vec::new();
+    for adapter in ADAPTERS {
+        if adapter.user_scope && !user_scope {
+            continue;
+        }
+        if adapter.harness == "vscode" && !target.join(".vscode").is_dir() {
+            continue;
+        }
+        if let Some(ref cfg) = configured {
+            let base = adapter
+                .harness
+                .strip_suffix("-user")
+                .unwrap_or(adapter.harness);
+            if !cfg.contains(adapter.harness) && !cfg.contains(base) {
+                continue;
+            }
+        }
+        out.push(adapter);
+    }
+    out
+}
+
+fn adapter_file_path(target: &Path, adapter: &McpAdapter) -> PathBuf {
+    if adapter.path.starts_with("~/") {
+        expand_user(Path::new(adapter.path))
+    } else {
+        target.join(adapter.path)
+    }
+}
+
+fn emit_env_map(map: &BTreeMap<String, Value>, env_style: &str) -> Map<String, Value> {
+    let mut out = Map::new();
+    for (k, v) in map {
+        if let Some(r) = v.get("ref").and_then(Value::as_str) {
+            let rendered = match env_style {
+                "vscode-inputs" => format!("${{input:{r}}}"),
+                "expand-env" => format!("${{env:{r}}}"),
+                "passthrough" => r.to_string(),
+                _ => format!("${{{r}}}"),
+            };
+            out.insert(k.clone(), json!(rendered));
+        } else if let Some(l) = v.get("literal").and_then(Value::as_str) {
+            out.insert(k.clone(), json!(l));
+        }
+    }
+    out
+}
+
+fn project_server_entry(server: &CanonicalServer, adapter: &McpAdapter) -> Value {
+    let mut obj = Map::new();
+    if adapter.harness == "opencode" || adapter.harness == "opencode-user" {
+        if server.is_remote() {
+            obj.insert("type".to_string(), json!("remote"));
+            if let Some(ref u) = server.url {
+                obj.insert("url".to_string(), json!(u));
+            }
+            if !server.headers.is_empty() {
+                obj.insert(
+                    "headers".to_string(),
+                    Value::Object(emit_env_map(&server.headers, adapter.env_style)),
+                );
+            }
+        } else {
+            obj.insert("type".to_string(), json!("local"));
+            let mut cmd_vec = Vec::new();
+            if let Some(ref c) = server.command {
+                cmd_vec.push(json!(c));
+            }
+            for a in &server.args {
+                cmd_vec.push(json!(a));
+            }
+            obj.insert("command".to_string(), Value::Array(cmd_vec));
+            if !server.env.is_empty() {
+                obj.insert(
+                    "environment".to_string(),
+                    Value::Object(emit_env_map(&server.env, adapter.env_style)),
+                );
+            }
+        }
+        obj.insert("enabled".to_string(), json!(server.enabled));
+        return Value::Object(obj);
+    }
+
+    if server.is_remote() {
+        if adapter.harness == "devin" || adapter.harness == "devin-user" {
+            obj.insert("transport".to_string(), json!(server.transport));
+        } else if adapter.fmt == "json" {
+            obj.insert("type".to_string(), json!(server.transport));
+        }
+        if let Some(ref u) = server.url {
+            obj.insert(adapter.remote_url_key.to_string(), json!(u));
+        }
+        if !server.headers.is_empty() {
+            obj.insert(
+                "headers".to_string(),
+                Value::Object(emit_env_map(&server.headers, adapter.env_style)),
+            );
+        }
+        if adapter.harness == "codex" || adapter.harness == "codex-user" {
+            if let Some(ref bv) = server.bearer_token_env_var {
+                obj.insert("bearer_token_env_var".to_string(), json!(bv));
+            }
+            if !server.http_headers.is_empty() {
+                obj.insert("http_headers".to_string(), json!(server.http_headers));
+            }
+            if !server.env_http_headers.is_empty() {
+                obj.insert(
+                    "env_http_headers".to_string(),
+                    json!(server.env_http_headers),
+                );
+            }
+        }
+    } else {
+        if let Some(ref c) = server.command {
+            obj.insert("command".to_string(), json!(c));
+        }
+        if !server.args.is_empty() {
+            obj.insert("args".to_string(), json!(server.args));
+        }
+        if !server.env.is_empty() {
+            obj.insert(
+                "env".to_string(),
+                Value::Object(emit_env_map(&server.env, adapter.env_style)),
+            );
+        }
+    }
+    if let Some(t) = server.timeout {
+        obj.insert("timeout".to_string(), json!(t));
+    }
+    Value::Object(obj)
+}
+
+fn value_fp(val: &Value) -> String {
+    let raw = serde_json::to_string(val).unwrap_or_default();
+    format!("sha256:{}", sha256_hex(raw.as_bytes()))
+}
+
+fn read_native_servers(
+    path: &Path,
+    adapter: &McpAdapter,
+) -> Result<BTreeMap<String, Value>, String> {
+    if !path.exists() {
+        return Ok(BTreeMap::new());
+    }
+    let raw = std::fs::read_to_string(path)
+        .map_err(|err| format!("failed to read {}: {err}", path.display()))?;
+    if adapter.fmt == "toml" {
+        let parsed: toml::Value = toml::from_str(&raw)
+            .map_err(|err| format!("invalid TOML in {}: {err}", path.display()))?;
+        let jval = serde_json::to_value(parsed)
+            .map_err(|err| format!("invalid TOML in {}: {err}", path.display()))?;
+        let mut map = BTreeMap::new();
+        if let Some(tbl) = jval.get(adapter.top_key).and_then(Value::as_object) {
+            for (k, v) in tbl {
+                map.insert(k.clone(), v.clone());
+            }
+        }
+        return Ok(map);
+    }
+    let parsed: Value = serde_json::from_str(&raw)
+        .map_err(|err| format!("invalid JSON in {}: {err}", path.display()))?;
+    let mut map = BTreeMap::new();
+    if let Some(tbl) = parsed.get(adapter.top_key).and_then(Value::as_object) {
+        for (k, v) in tbl {
+            map.insert(k.clone(), v.clone());
+        }
+    }
+    Ok(map)
+}
+
+fn write_native_servers(
+    path: &Path,
+    adapter: &McpAdapter,
+    upserts: &BTreeMap<String, Value>,
+    removes: &BTreeSet<String>,
+) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|err| format!("failed to create {}: {err}", parent.display()))?;
+    }
+    if adapter.fmt == "toml" {
+        let mut root: toml::map::Map<String, toml::Value> = if path.exists() {
+            let raw = std::fs::read_to_string(path)
+                .map_err(|err| format!("failed to read {}: {err}", path.display()))?;
+            match toml::from_str::<toml::Value>(&raw) {
+                Ok(toml::Value::Table(t)) => t,
+                _ => toml::map::Map::new(),
+            }
+        } else {
+            toml::map::Map::new()
+        };
+        let mut section = match root.remove(adapter.top_key) {
+            Some(toml::Value::Table(t)) => t,
+            _ => toml::map::Map::new(),
+        };
+        for name in removes {
+            section.remove(name);
+        }
+        for (name, val) in upserts {
+            if let Ok(tv) = toml::Value::try_from(val.clone()) {
+                section.insert(name.clone(), tv);
+            }
+        }
+        root.insert(adapter.top_key.to_string(), toml::Value::Table(section));
+        let rendered = toml::to_string_pretty(&toml::Value::Table(root))
+            .map_err(|err| format!("failed to render TOML: {err}"))?;
+        std::fs::write(path, rendered)
+            .map_err(|err| format!("failed to write {}: {err}", path.display()))?;
+        return Ok(());
+    }
+
+    let mut root: Map<String, Value> = if path.exists() {
+        let raw = std::fs::read_to_string(path)
+            .map_err(|err| format!("failed to read {}: {err}", path.display()))?;
+        serde_json::from_str::<Value>(&raw)
+            .ok()
+            .and_then(|v| v.as_object().cloned())
+            .unwrap_or_default()
+    } else {
+        Map::new()
+    };
+    let mut section = root
+        .remove(adapter.top_key)
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default();
+    for name in removes {
+        section.remove(name);
+    }
+    for (name, val) in upserts {
+        section.insert(name.clone(), val.clone());
+    }
+    root.insert(adapter.top_key.to_string(), Value::Object(section));
+    let rendered = format!("{}\n", json_pretty(&Value::Object(root)));
+    std::fs::write(path, rendered)
+        .map_err(|err| format!("failed to write {}: {err}", path.display()))?;
+    Ok(())
+}
+
+fn load_state(target: &Path) -> Value {
+    let path = state_path(target);
+    if let Ok(raw) = std::fs::read_to_string(&path) {
+        if let Ok(val) = serde_json::from_str::<Value>(&raw) {
+            if val.get("ownership").is_some_and(Value::is_object) {
+                return val;
+            }
+        }
+    }
+    json!({"version": 1, "ownership": {}})
+}
+
+fn save_state(target: &Path, state: &Value) -> Result<(), String> {
+    let path = state_path(target);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|err| format!("failed to create {}: {err}", parent.display()))?;
+    }
+    std::fs::write(&path, format!("{}\n", json_pretty(state)))
+        .map_err(|err| format!("failed to write {}: {err}", path.display()))
+}
+
+fn run_doctor(target: &Path) -> (u8, Value, BTreeMap<String, CanonicalServer>) {
+    let (servers, errors, warnings) = load_canonical(target);
+    let mut issues = Vec::new();
+    for e in errors {
+        issues.push(json!({"severity": "error", "message": e}));
+    }
+    for w in warnings {
+        issues.push(json!({"severity": "warn", "message": w}));
+    }
+    for server in servers.values() {
+        for (sev, msg) in validate_server(server) {
+            issues.push(json!({"severity": sev, "message": msg}));
+        }
+    }
+    let valid = !issues
+        .iter()
+        .any(|i| i.get("severity").and_then(Value::as_str) == Some("error"));
+    let payload = json!({
+        "valid": valid,
+        "canonical_path": canonical_path(target).display().to_string(),
+        "server_count": servers.len(),
+        "issues": issues,
+    });
+    (if valid { 0 } else { 1 }, payload, servers)
+}
+
+pub(crate) fn run_sync_mcp(args: &OperatorSyncMcpArgs) -> CommandOutcome {
+    let target = std::fs::canonicalize(expand_user(&args.target))
+        .unwrap_or_else(|_| expand_user(&args.target));
+    if !target.is_dir() {
+        return CommandOutcome::err(
+            2,
+            format!("error: --target is not a directory: {}", target.display()),
+        );
+    }
+    let (doctor_rc, doctor_payload, servers) = run_doctor(&target);
+    if doctor_rc != 0 {
+        let payload = json!({
+            "target": target.display().to_string(),
+            "write": args.write,
+            "doctor": doctor_payload,
+            "sync": Value::Null,
+            "status": "warn",
+        });
+        if args.json {
+            return CommandOutcome {
+                exit_code: 1,
+                stdout: Some(json_pretty(&payload)),
+                stderr: None,
+            };
+        }
+        let mut lines = vec![
+            format!("operator sync-mcp: {}", target.display()),
+            "doctor: failed".to_string(),
+        ];
+        if let Some(issues) = payload["doctor"]["issues"].as_array() {
+            for issue in issues {
+                if issue.get("severity").and_then(Value::as_str) == Some("error") {
+                    lines.push(format!(
+                        "error: {}",
+                        issue.get("message").and_then(Value::as_str).unwrap_or("")
+                    ));
+                }
+            }
+        }
+        return CommandOutcome {
+            exit_code: 1,
+            stdout: Some(lines.join("\n")),
+            stderr: None,
+        };
+    }
+
+    let adapters = active_adapters(&target, args.user_scope);
+    let mut state = load_state(&target);
+    let mut items = Vec::new();
+    let mut counts = BTreeMap::from([
+        ("create", 0usize),
+        ("update", 0usize),
+        ("conflict", 0usize),
+        ("remove", 0usize),
+        ("unchanged", 0usize),
+        ("skip", 0usize),
+    ]);
+    let mut files_written = Vec::new();
+    let mut destination_files = Vec::new();
+    let mut stdio_exposures = Vec::new();
+    let mut gated_harnesses = Vec::new();
+    let mut planned_writes: Vec<(&'static McpAdapter, PathBuf, BTreeMap<String, Value>, BTreeSet<String>)> = Vec::new();
+
+    for adapter in &adapters {
+        let dest_path = adapter_file_path(&target, adapter);
+        destination_files.push(dest_path.display().to_string());
+        let existing = match read_native_servers(&dest_path, adapter) {
+            Ok(m) => m,
+            Err(err) => {
+                let sync_payload = json!({
+                    "target": target.display().to_string(),
+                    "errors": [err],
+                    "counts": counts,
+                    "items": items,
+                    "files_written": [],
+                });
+                let payload = json!({
+                    "target": target.display().to_string(),
+                    "write": args.write,
+                    "doctor": {
+                        "valid": doctor_payload["valid"],
+                        "server_count": doctor_payload["server_count"],
+                    },
+                    "sync": sync_payload,
+                    "status": "warn",
+                });
+                return CommandOutcome {
+                    exit_code: 1,
+                    stdout: Some(if args.json {
+                        json_pretty(&payload)
+                    } else {
+                        format!("operator sync-mcp: {}\nerror: {err}", target.display())
+                    }),
+                    stderr: None,
+                };
+            }
+        };
+
+        let owned_map = state
+            .get("ownership")
+            .and_then(|o| o.get(adapter.harness))
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+
+        let mut upserts = BTreeMap::new();
+        let mut removes = BTreeSet::new();
+        let mut active_names = BTreeSet::new();
+
+        for server in servers.values() {
+            if !server.enabled || !server.targets_harness(adapter.harness) {
+                continue;
+            }
+            active_names.insert(server.name.clone());
+            if adapter.user_scope && !server.is_remote() {
+                stdio_exposures.push(json!({
+                    "harness": adapter.harness,
+                    "server": server.name,
+                    "file": dest_path.display().to_string(),
+                }));
+                if !args.allow_global_stdio {
+                    if !gated_harnesses.contains(&adapter.harness.to_string()) {
+                        gated_harnesses.push(adapter.harness.to_string());
+                    }
+                    continue;
+                }
+            }
+            let projected = project_server_entry(server, adapter);
+            let proj_fp = value_fp(&projected);
+            let canon_fp = server.canonical_fingerprint();
+            let owned = owned_map.get(&server.name).and_then(Value::as_object);
+            let live = existing.get(&server.name);
+
+            let (status, action, detail) = match (live, owned) {
+                (None, _) => ("missing", "create", ""),
+                (Some(live_val), Some(rec)) => {
+                    let live_fp = value_fp(live_val);
+                    let rec_proj = rec.get("proj_fp").and_then(Value::as_str).unwrap_or("");
+                    if live_fp == proj_fp {
+                        ("current", "unchanged", "")
+                    } else if live_fp == rec_proj || args.force {
+                        ("stale", "update", "")
+                    } else {
+                        ("edited", "conflict", "edited outside Brigade; pass --force")
+                    }
+                }
+                (Some(live_val), None) => {
+                    let live_fp = value_fp(live_val);
+                    if live_fp == proj_fp {
+                        ("current", "unchanged", "")
+                    } else if args.adopt || args.force {
+                        ("foreign", "update", "adopted")
+                    } else {
+                        (
+                            "foreign",
+                            "conflict",
+                            "foreign server exists; pass --adopt or --force",
+                        )
+                    }
+                }
+            };
+            if let Some(c) = counts.get_mut(action) {
+                *c += 1;
+            }
+            if action == "create" || action == "update" {
+                upserts.insert(server.name.clone(), projected);
+            }
+            items.push(json!({
+                "harness": adapter.harness,
+                "file": dest_path.display().to_string(),
+                "server": server.name,
+                "status": status,
+                "action": action,
+                "canon_fp": canon_fp,
+                "proj_fp": proj_fp,
+                "detail": detail,
+            }));
+        }
+
+        // Check for orphaned managed servers.
+        for (owned_name, rec) in &owned_map {
+            if active_names.contains(owned_name) {
+                continue;
+            }
+            let Some(live_val) = existing.get(owned_name) else {
+                continue;
+            };
+            let live_fp = value_fp(live_val);
+            let rec_proj = rec
+                .get("proj_fp")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let (status, action, detail) = if args.prune && (live_fp == rec_proj || args.force) {
+                removes.insert(owned_name.clone());
+                ("orphan", "remove", "")
+            } else if args.prune {
+                (
+                    "orphan-edited",
+                    "conflict",
+                    "orphan edited outside Brigade; pass --force",
+                )
+            } else {
+                ("orphan", "skip", "pass --prune to remove")
+            };
+            if let Some(c) = counts.get_mut(action) {
+                *c += 1;
+            }
+            items.push(json!({
+                "harness": adapter.harness,
+                "file": dest_path.display().to_string(),
+                "server": owned_name,
+                "status": status,
+                "action": action,
+                "detail": detail,
+            }));
+        }
+
+        if !upserts.is_empty() || !removes.is_empty() {
+            planned_writes.push((adapter, dest_path, upserts, removes));
+        }
+    }
+
+    let gate_error = if !gated_harnesses.is_empty() {
+        Some(format!(
+            "refusing to write stdio MCP server(s) to user-scoped config ({}) without --allow-global-stdio",
+            gated_harnesses.join(", ")
+        ))
+    } else {
+        None
+    };
+
+    let mut write_error: Option<String> = None;
+    if args.write && gate_error.is_none() && counts["conflict"] == 0 {
+        for (adapter, dest_path, upserts, removes) in &planned_writes {
+            if let Err(err) = write_native_servers(dest_path, adapter, upserts, removes) {
+                write_error = Some(err);
+                break;
+            }
+            files_written.push(dest_path.display().to_string());
+            let ownership = state
+                .as_object_mut()
+                .and_then(|o| o.get_mut("ownership"))
+                .and_then(Value::as_object_mut);
+            if let Some(own) = ownership {
+                let h_entry = own
+                    .entry(adapter.harness.to_string())
+                    .or_insert_with(|| Value::Object(Map::new()));
+                if let Some(h_map) = h_entry.as_object_mut() {
+                    for r in removes {
+                        h_map.remove(r);
+                    }
+                    for (name, val) in upserts {
+                        let c_fp = servers
+                            .get(name)
+                            .map(CanonicalServer::canonical_fingerprint)
+                            .unwrap_or_default();
+                        h_map.insert(
+                            name.clone(),
+                            json!({"canon_fp": c_fp, "proj_fp": value_fp(val)}),
+                        );
+                    }
+                }
+            }
+        }
+        if write_error.is_none() && !files_written.is_empty() {
+            if let Err(err) = save_state(&target, &state) {
+                write_error = Some(err);
+            }
+        }
+    }
+
+    let mut errors = Vec::new();
+    if let Some(ref e) = gate_error {
+        errors.push(e.clone());
+    }
+    if let Some(ref e) = write_error {
+        errors.push(e.clone());
+    }
+    let ok = errors.is_empty() && counts["conflict"] == 0;
+    let sync_payload = json!({
+        "target": target.display().to_string(),
+        "source_catalog": canonical_path(&target).display().to_string(),
+        "destination_files": destination_files,
+        "harnesses": adapters.iter().map(|a| a.harness).collect::<Vec<_>>(),
+        "wrote": args.write && ok && !files_written.is_empty(),
+        "files_written": files_written,
+        "stdio_exposures": stdio_exposures,
+        "items": items,
+        "counts": counts,
+        "errors": errors,
+        "terminal_state": if !args.write { "planned" } else if files_written.is_empty() { "unchanged" } else if ok { "committed" } else { "error" },
+    });
+    let payload = json!({
+        "target": target.display().to_string(),
+        "write": args.write,
+        "doctor": {
+            "valid": doctor_payload["valid"],
+            "server_count": doctor_payload["server_count"],
+        },
+        "sync": sync_payload,
+        "status": if ok { "ok" } else { "warn" },
+    });
+    let exit_code = if ok { 0 } else { 1 };
+    if args.json {
+        return CommandOutcome {
+            exit_code,
+            stdout: Some(json_pretty(&payload)),
+            stderr: None,
+        };
+    }
+    let mut lines = vec![
+        format!("operator sync-mcp: {}", target.display()),
+        format!("write: {}", if args.write { "True" } else { "False" }),
+        format!("servers: {}", servers.len()),
+        format!("created: {}", counts["create"]),
+        format!("updated: {}", counts["update"]),
+        format!("conflicts: {}", counts["conflict"]),
+        format!("removed: {}", counts["remove"]),
+    ];
+    for path in &files_written {
+        lines.push(format!("- wrote: {path}"));
+    }
+    for err in &errors {
+        lines.push(format!("error: {err}"));
+    }
+    CommandOutcome {
+        exit_code,
+        stdout: Some(lines.join("\n")),
+        stderr: None,
+    }
+}

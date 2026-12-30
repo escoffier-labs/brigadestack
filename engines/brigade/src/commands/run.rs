@@ -15,6 +15,9 @@ use crate::commands::search::resolve_target_dir;
 use crate::commands::security_models::utc_now_iso_z;
 use crate::commands::{json_pretty, not_ported_subcommand};
 
+mod approve;
+mod cloud;
+
 const REGISTRY_SCHEMA: &str = "brigade.run.cloud.registry.v1";
 const STATUS_SCHEMA: &str = "brigade.run.cloud.status.v1";
 const SWEEP_SCHEMA: &str = "brigade.run.cloud.sweep.v1";
@@ -323,20 +326,18 @@ pub enum RunCommand {
 
 pub fn dispatch(args: &RunArgs) -> CommandOutcome {
     match &args.command {
-        RunCommand::Approve(_) => CommandOutcome::not_ported("run approve"),
+        RunCommand::Approve(a) => approve::run_approve(a),
         RunCommand::Cloud(cloud) => match &cloud.command {
             RunCloudCommand::Status(a) => cmd_cloud_status(a),
             RunCloudCommand::Register(a) => cmd_cloud_register(a),
             RunCloudCommand::Adopt(a) => cmd_cloud_adopt(a),
             RunCloudCommand::Sweep(a) => cmd_cloud_sweep(a),
             RunCloudCommand::Compact(a) => cmd_cloud_compact(a),
-            RunCloudCommand::Sync(_) => CommandOutcome::not_ported("run cloud sync"),
-            RunCloudCommand::Launch(_) => CommandOutcome::not_ported("run cloud launch"),
-            RunCloudCommand::Doctor(_) => CommandOutcome::not_ported("run cloud doctor"),
-            RunCloudCommand::Canary(_) => CommandOutcome::not_ported("run cloud canary"),
-            RunCloudCommand::Grokbot(rest) => {
-                not_ported_subcommand("run cloud grokbot", &rest.args)
-            }
+            RunCloudCommand::Sync(a) => cloud::run_cloud_sync(a),
+            RunCloudCommand::Launch(a) => cloud::run_cloud_launch(a),
+            RunCloudCommand::Doctor(a) => cloud::run_cloud_diagnostic(a, false),
+            RunCloudCommand::Canary(a) => cloud::run_cloud_diagnostic(a, true),
+            RunCloudCommand::Grokbot(rest) => cloud::run_cloud_grokbot(&rest.args),
             RunCloudCommand::Unported(rest) => not_ported_subcommand("run cloud", rest),
         },
         RunCommand::Unported(rest) => not_ported_subcommand("run", rest),
@@ -566,6 +567,90 @@ fn classify_task(task: &JsonValue) -> &'static str {
         | "timed_out" | "timeout" => "needs-investigation",
         _ => "pending",
     }
+}
+
+pub(super) fn build_status_payload(target: &Path) -> Result<JsonValue, String> {
+    let reg = load_registry(target)?;
+    let entries = reg
+        .get("entries")
+        .and_then(JsonValue::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let mut counts = json!({
+        "pending": 0,
+        "ready-to-land": 0,
+        "landed": 0,
+        "stale": 0,
+        "orphaned": 0,
+        "needs-investigation": 0,
+    });
+    let mut rows = Vec::new();
+    for entry in &entries {
+        let cls = classify_task(entry);
+        if let Some(c) = counts.get(cls).and_then(JsonValue::as_u64) {
+            counts[cls] = json!(c + 1);
+        }
+        let mut row = entry.clone();
+        if let Some(obj) = row.as_object_mut() {
+            obj.insert("classification".into(), json!(cls));
+        }
+        rows.push(row);
+    }
+    let now = utc_now_iso_z();
+    Ok(json!({
+        "schema": STATUS_SCHEMA,
+        "target": target.display().to_string(),
+        "observed_at": now,
+        "stale_ready_hours": reg.get("stale_ready_hours").and_then(JsonValue::as_i64).unwrap_or(DEFAULT_STALE_READY_HOURS),
+        "sources": {
+            "registry": {"wired": true, "authority": "local"},
+        },
+        "entry_count": rows.len(),
+        "counts": counts,
+        "entries": rows,
+        "generated_at": now,
+    }))
+}
+
+pub(super) fn register_launched_entry(
+    target: &Path,
+    provider: &str,
+    task_id: &str,
+    label: &str,
+    prompt_hash: &str,
+    repo: Option<&str>,
+    session_url: Option<&str>,
+) -> Result<String, String> {
+    let _lock = acquire_registry_lock(target)?;
+    let mut reg = load_registry(target)?;
+    let now = utc_now_iso_z();
+    let entry_id = new_entry_id(task_id);
+    let mut entry = json!({
+        "id": entry_id,
+        "provider": provider,
+        "task_id": task_id,
+        "label": label,
+        "source": "launch",
+        "registered_at": now,
+        "updated_at": now,
+        "prompt_hash": prompt_hash,
+        "status": "pending",
+        "artifact_kind": "diff",
+    });
+    if let Some(r) = repo {
+        entry["repo"] = json!(r);
+    }
+    if let Some(u) = session_url {
+        entry["session_url"] = json!(u);
+    }
+    if provider == "devin-cloud" {
+        entry["session_id"] = json!(task_id);
+    }
+    if let Some(arr) = reg.get_mut("entries").and_then(JsonValue::as_array_mut) {
+        arr.push(entry);
+    }
+    save_registry(target, &reg)?;
+    Ok(entry_id)
 }
 
 fn cmd_cloud_status(args: &CloudStatusArgs) -> CommandOutcome {

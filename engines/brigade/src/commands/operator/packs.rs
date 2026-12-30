@@ -1,0 +1,420 @@
+//! Native Rust portable tool/skill pack import for `operator quickstart --tool-pack/--skill-pack`.
+
+use std::collections::BTreeMap;
+use std::path::{Component, Path};
+
+use brigade_verify_engine::sha256_hex;
+use serde_json::{Value, json};
+
+use crate::commands::expand_user;
+
+use super::sync_tools::{
+    ToolEntry, config_path, format_tool_entries, read_tool_entries, sync_tools_json,
+};
+
+fn is_safe_relative(path: &Path) -> bool {
+    !path.is_absolute()
+        && !path
+            .components()
+            .any(|c| matches!(c, Component::ParentDir | Component::RootDir | Component::Prefix(_)))
+}
+
+fn stable_hash(val: &Value) -> String {
+    let raw = serde_json::to_string(val).unwrap_or_default();
+    sha256_hex(raw.as_bytes())
+}
+
+fn slug(raw: &str) -> String {
+    let mut out = String::new();
+    let mut prev_dash = false;
+    for ch in raw.trim().to_ascii_lowercase().chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch);
+            prev_dash = false;
+        } else if !prev_dash && !out.is_empty() {
+            out.push('-');
+            prev_dash = true;
+        }
+    }
+    out.trim_matches('-').to_string()
+}
+
+pub(crate) fn tool_pack_import(target: &Path, raw_pack: &Path, force: bool) -> (u8, Value) {
+    let pack = std::fs::canonicalize(expand_user(raw_pack))
+        .unwrap_or_else(|_| expand_user(raw_pack));
+    let manifest_path = pack.join("tool-pack.json");
+    let manifest: Value = match std::fs::read_to_string(&manifest_path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+    {
+        Some(v) if v.is_object() => v,
+        _ => {
+            return (
+                2,
+                json!({
+                    "valid": false,
+                    "errors": [format!("not a tool pack: {}", pack.display())],
+                    "pack": pack.display().to_string(),
+                }),
+            );
+        }
+    };
+    let mut entries: Vec<ToolEntry> = manifest
+        .get("portable_catalog")
+        .and_then(|c| c.get("entries"))
+        .and_then(Value::as_array)
+        .map(|arr| arr.iter().filter_map(ToolEntry::from_value).collect())
+        .unwrap_or_default();
+    if entries.is_empty() && pack.join("portable-tools.toml").is_file() {
+        if let Ok(from_toml) = read_tool_entries(&pack.join("portable-tools.toml")) {
+            entries = from_toml;
+        }
+    }
+    let cfg_path = config_path(target);
+    let (current_entries, errors) = match read_tool_entries(&cfg_path) {
+        Ok(e) => (e, Vec::new()),
+        Err(errs) => (Vec::new(), errs),
+    };
+    let existing_by_id: BTreeMap<String, ToolEntry> = current_entries
+        .iter()
+        .map(|e| (e.id.clone(), e.clone()))
+        .collect();
+    let mut conflicts = Vec::new();
+    for entry in &entries {
+        if let Some(existing) = existing_by_id.get(&entry.id) {
+            if !force && stable_hash(&existing.to_value()) != stable_hash(&entry.to_value()) {
+                conflicts.push(json!({
+                    "tool_id": entry.id,
+                    "reason": "tool id already exists with different definition",
+                    "existing_source_path": existing.source_path,
+                }));
+            }
+        }
+        if let Some(ref sp) = entry.source_path {
+            let rel = Path::new(sp);
+            if !is_safe_relative(rel) {
+                conflicts.push(json!({
+                    "tool_id": entry.id,
+                    "reason": "source path is not repo-relative",
+                    "source_path": sp,
+                }));
+                continue;
+            }
+            let packed_src = pack.join("source-files").join(rel);
+            let target_src = target.join(rel);
+            if packed_src.is_file()
+                && target_src.is_file()
+                && !force
+                && std::fs::read(&packed_src).ok() != std::fs::read(&target_src).ok()
+            {
+                conflicts.push(json!({
+                    "tool_id": entry.id,
+                    "reason": "source file already exists with different content",
+                    "source_path": sp,
+                }));
+            }
+        }
+    }
+    if !errors.is_empty() {
+        conflicts.push(json!({
+            "tool_id": Value::Null,
+            "reason": "existing catalog errors",
+            "errors": errors,
+        }));
+    }
+    if !conflicts.is_empty() {
+        return (
+            1,
+            json!({
+                "target": target.display().to_string(),
+                "pack": pack.display().to_string(),
+                "valid": false,
+                "imported": [],
+                "copied_sources": [],
+                "skipped_existing": [],
+                "conflicts": conflicts,
+            }),
+        );
+    }
+
+    let mut merged = existing_by_id.clone();
+    let mut imported = Vec::new();
+    let mut copied_sources = Vec::new();
+    let mut skipped_existing = Vec::new();
+    for entry in &entries {
+        if let Some(ref sp) = entry.source_path {
+            let rel = Path::new(sp);
+            let packed_src = pack.join("source-files").join(rel);
+            let target_src = target.join(rel);
+            if packed_src.is_file() {
+                if let Some(parent) = target_src.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                if let Ok(bytes) = std::fs::read(&packed_src) {
+                    if std::fs::write(&target_src, bytes).is_ok() {
+                        copied_sources.push(json!({
+                            "tool_id": entry.id,
+                            "source_path": sp,
+                            "target_path": target_src.display().to_string(),
+                        }));
+                    }
+                }
+            }
+        }
+        if existing_by_id.contains_key(&entry.id) && !force {
+            skipped_existing.push(json!({
+                "tool_id": entry.id,
+                "reason": "identical entry already exists",
+                "source_path": entry.source_path,
+            }));
+            continue;
+        }
+        merged.insert(entry.id.clone(), entry.clone());
+        imported.push(json!({
+            "tool_id": entry.id,
+            "source_path": entry.source_path,
+        }));
+    }
+    if let Some(parent) = cfg_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let merged_vec: Vec<ToolEntry> = merged.into_values().collect();
+    if let Err(err) = std::fs::write(&cfg_path, format_tool_entries(&merged_vec)) {
+        return (
+            1,
+            json!({
+                "target": target.display().to_string(),
+                "pack": pack.display().to_string(),
+                "valid": false,
+                "errors": [format!("failed to write {}: {err}", cfg_path.display())],
+            }),
+        );
+    }
+    (
+        0,
+        json!({
+            "target": target.display().to_string(),
+            "pack": pack.display().to_string(),
+            "pack_id": manifest.get("pack_id").cloned().unwrap_or(Value::Null),
+            "valid": true,
+            "imported_count": imported.len(),
+            "imported": imported,
+            "copied_sources": copied_sources,
+            "skipped_existing": skipped_existing,
+            "skipped_existing_count": skipped_existing.len(),
+            "next_command": "brigade tools plan --target .",
+        }),
+    )
+}
+
+fn copy_dir_no_symlinks(src: &Path, dst: &Path) -> Result<(), String> {
+    std::fs::create_dir_all(dst)
+        .map_err(|err| format!("failed to create {}: {err}", dst.display()))?;
+    for entry in std::fs::read_dir(src)
+        .map_err(|err| format!("failed to read {}: {err}", src.display()))?
+    {
+        let entry = entry.map_err(|err| format!("dir entry error: {err}"))?;
+        let ft = entry
+            .file_type()
+            .map_err(|err| format!("file type error: {err}"))?;
+        if ft.is_symlink() {
+            return Err(format!("symlink not permitted in skill pack: {}", entry.path().display()));
+        }
+        let target_path = dst.join(entry.file_name());
+        if ft.is_dir() {
+            copy_dir_no_symlinks(&entry.path(), &target_path)?;
+        } else if ft.is_file() {
+            std::fs::copy(entry.path(), &target_path)
+                .map_err(|err| format!("failed to copy {}: {err}", target_path.display()))?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn skill_pack_import(target: &Path, raw_pack: &Path, force: bool) -> (u8, Value) {
+    let pack = std::fs::canonicalize(expand_user(raw_pack))
+        .unwrap_or_else(|_| expand_user(raw_pack));
+    let manifest_path = pack.join("skill-pack.json");
+    let skills_dir = pack.join("skills");
+    let manifest: Value = match std::fs::read_to_string(&manifest_path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+    {
+        Some(v) if v.is_object() && skills_dir.is_dir() => v,
+        _ => {
+            return (
+                2,
+                json!({
+                    "valid": false,
+                    "errors": [format!("not a skill pack: {}", pack.display())],
+                    "pack": pack.display().to_string(),
+                }),
+            );
+        }
+    };
+    let mut skill_dirs = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(&skills_dir) {
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if p.is_dir() && !p.is_symlink() {
+                skill_dirs.push(p);
+            }
+        }
+    }
+    skill_dirs.sort();
+    let registry_root = target.join(".brigade").join("skills").join("registry");
+    let mut conflicts = Vec::new();
+    let mut planned = Vec::new();
+    for sdir in &skill_dirs {
+        let meta: Value = std::fs::read_to_string(sdir.join("skill.json"))
+            .ok()
+            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+            .unwrap_or(Value::Null);
+        let raw_id = meta
+            .get("id")
+            .and_then(Value::as_str)
+            .or_else(|| sdir.file_name().and_then(|n| n.to_str()))
+            .unwrap_or("");
+        let skill_id = slug(raw_id);
+        if skill_id.is_empty() {
+            continue;
+        }
+        let dest = registry_root.join(&skill_id);
+        if dest.exists() && !force {
+            conflicts.push(json!({
+                "skill_id": skill_id,
+                "existing": dest.display().to_string(),
+                "source": sdir.display().to_string(),
+            }));
+        }
+        planned.push((skill_id, sdir.clone(), dest));
+    }
+    if !conflicts.is_empty() {
+        return (
+            1,
+            json!({
+                "target": target.display().to_string(),
+                "pack": pack.display().to_string(),
+                "imported": [],
+                "conflicts": conflicts,
+                "errors": [],
+                "valid": false,
+            }),
+        );
+    }
+    let mut imported = Vec::new();
+    let mut errors = Vec::new();
+    for (skill_id, src, dest) in planned {
+        if dest.exists() && force {
+            let _ = std::fs::remove_dir_all(&dest);
+        }
+        match copy_dir_no_symlinks(&src, &dest) {
+            Ok(()) => imported.push(json!({
+                "skill_id": skill_id,
+                "skill_dir": dest.display().to_string(),
+                "returncode": 0,
+            })),
+            Err(err) => errors.push(err),
+        }
+    }
+    let ok = errors.is_empty();
+    (
+        if ok { 0 } else { 1 },
+        json!({
+            "target": target.display().to_string(),
+            "pack": pack.display().to_string(),
+            "pack_id": manifest.get("pack_id").cloned().unwrap_or(Value::Null),
+            "valid": ok,
+            "imported_count": imported.len(),
+            "imported": imported,
+            "conflicts": conflicts,
+            "errors": errors,
+        }),
+    )
+}
+
+pub(crate) fn bootstrap_portable(
+    target: &Path,
+    tool_pack: Option<&Path>,
+    skill_pack: Option<&Path>,
+    dry_run: bool,
+    force: bool,
+) -> (u8, Value) {
+    let mut steps = Vec::new();
+    if let Some(tp) = tool_pack {
+        if dry_run {
+            steps.push(json!({
+                "id": "tools-pack-import",
+                "status": "skipped",
+                "reason": "dry-run",
+                "pack": tp.display().to_string(),
+            }));
+        } else {
+            let (rc, payload) = tool_pack_import(target, tp, force);
+            steps.push(json!({
+                "id": "tools-pack-import",
+                "status": if rc == 0 { "ok" } else { "error" },
+                "return_code": rc,
+                "pack": tp.display().to_string(),
+                "payload": payload,
+            }));
+        }
+    }
+    if let Some(sp) = skill_pack {
+        if dry_run {
+            steps.push(json!({
+                "id": "skills-pack-import",
+                "status": "skipped",
+                "reason": "dry-run",
+                "pack": sp.display().to_string(),
+            }));
+        } else {
+            let (rc, payload) = skill_pack_import(target, sp, force);
+            steps.push(json!({
+                "id": "skills-pack-import",
+                "status": if rc == 0 { "ok" } else { "error" },
+                "return_code": rc,
+                "pack": sp.display().to_string(),
+                "payload": payload,
+            }));
+        }
+    }
+    let (mut sync_rc, sync_payload) = sync_tools_json(target, dry_run, force);
+    let mut sync_status = if sync_rc == 0 { "ok" } else { "error" };
+    if dry_run
+        && sync_payload
+            .get("defaults")
+            .and_then(|d| d.get("valid"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+    {
+        sync_rc = 0;
+        sync_status = "planned";
+    }
+    steps.push(json!({
+        "id": "operator-sync-tools",
+        "status": sync_status,
+        "return_code": sync_rc,
+        "payload": sync_payload,
+    }));
+
+    let ok = steps.iter().all(|s| {
+        s.get("status").and_then(Value::as_str) == Some("skipped")
+            || s.get("return_code").and_then(Value::as_u64).unwrap_or(0) == 0
+    });
+    let payload = json!({
+        "target": target.display().to_string(),
+        "dry_run": dry_run,
+        "force": force,
+        "tool_pack": tool_pack.map(|p| p.display().to_string()),
+        "skill_pack": skill_pack.map(|p| p.display().to_string()),
+        "steps": steps,
+        "status": if ok { "ok" } else { "warn" },
+        "next_commands": [
+            "brigade tools list --target .",
+            "brigade skills doctor --target .",
+            "brigade security scan --target . --output-dir .brigade/security/latest",
+        ],
+    });
+    (if ok { 0 } else { 1 }, payload)
+}
