@@ -1375,10 +1375,11 @@ fn read_failing_checks(
             let raw_cmd =
                 normalized_command(cmd).unwrap_or_else(|| COMMAND_UNAVAILABLE.to_string());
             let collapsed = raw_cmd.split_whitespace().collect::<Vec<_>>().join(" ");
-            let cmd_text = if collapsed.len() <= MAX_COMMAND_CHARS {
+            let cmd_text = if collapsed.chars().count() <= MAX_COMMAND_CHARS {
                 collapsed
             } else {
-                format!("{}...", &collapsed[..MAX_COMMAND_CHARS - 3])
+                let prefix: String = collapsed.chars().take(MAX_COMMAND_CHARS - 3).collect();
+                format!("{prefix}...")
             };
             rows.push((check_id, cmd_text));
             if rows.len() >= MAX_CHECKS_PER_RECEIPT {
