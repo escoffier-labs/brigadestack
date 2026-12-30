@@ -1068,7 +1068,10 @@ pub(super) fn run_reconcile(args: &OutcomeReconcileArgs) -> CommandOutcome {
                 receipt_map.insert("execution".into(), json!(execution));
                 receipt_map.insert("created_at".into(), json!(now_iso));
                 receipt_map.insert("ts".into(), json!(now_iso));
-                if artifact_kind != "card" {
+                let stamp_route_policy = artifact_kind != "card"
+                    && dec.new_status == "promoted"
+                    && matches!(dec.action, "install" | "bump");
+                if stamp_route_policy {
                     receipt_map.insert(
                         "route_policy".into(),
                         json!({
@@ -1099,7 +1102,7 @@ pub(super) fn run_reconcile(args: &OutcomeReconcileArgs) -> CommandOutcome {
                     ("status", Value::str(dec.new_status)),
                     ("last_action_ts", Value::str(now_iso.clone())),
                 ];
-                if artifact_kind != "card" {
+                if stamp_route_policy {
                     status_fields.push((
                         "route_policy",
                         object([(
