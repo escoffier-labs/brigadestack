@@ -1731,45 +1731,112 @@ fn eval_ec08_commit_trailers(target: &Path, run_id: Option<&str>) -> ClaimReadin
         };
         with_trailer += 1;
         let mut obs = ArtifactObservation::new(
-            format!("git:commit:{sha}"),
-            "structure_observed",
+            format!("git-commit:{}", &sha[..sha.len().min(12)]),
+            "discovered",
             "incomplete",
         );
-        apply_run_binding(&mut obs, run_id, Some(&brun), "Brigade-Run");
-        let receipt_path = target
-            .join(".brigade/verify/runs")
-            .join(&brun)
-            .join("receipt.json");
-        if fs::symlink_metadata(&receipt_path).is_err() {
-            obs.reasons.insert("evidence_missing");
-            obs.dimensions.insert(
-                "integrity",
-                DimState::new("unknown", Some("evidence_missing")),
-            );
-        } else if let Ok(rec) = read_json_object_safe(target, &receipt_path) {
-            let stored = rec
-                .get("digest")
-                .and_then(Value::as_str)
-                .map(|s| s.strip_prefix("sha256:").unwrap_or(s));
-            let trailer_clean = breceipt.strip_prefix("sha256:").unwrap_or(&breceipt);
-            if stored == Some(trailer_clean) {
+        apply_run_binding(&mut obs, run_id, Some(&brun), "brigade_run_trailer");
+        if !is_safe_run_id(&brun) {
+            obs.proposed = "invalid";
+            obs.reasons.insert("schema_missing");
+            observations.push(obs);
+            continue;
+        }
+        let receipt_path = target.join(".brigade/runs").join(&brun).join("run.json");
+        let trailer_clean = breceipt.strip_prefix("sha256:").unwrap_or(&breceipt);
+        match fs::symlink_metadata(&receipt_path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                obs.reasons.insert("entry_missing");
                 obs.dimensions
-                    .insert("integrity", DimState::new("passed", None));
-                obs.dimensions
-                    .insert("subject", DimState::new("passed", None));
-                obs.level = "claim_validated";
-                obs.proposed = "validated";
-            } else {
+                    .insert("integrity", DimState::new("unknown", Some("entry_missing")));
+            }
+            Err(_) => {
+                obs.reasons.insert("discovery_unreadable");
+                obs.proposed = "unavailable";
                 obs.dimensions.insert(
                     "integrity",
-                    DimState::new("failed", Some("trailer_digest_mismatch")),
+                    DimState::new("unavailable", Some("discovery_unreadable")),
                 );
-                obs.reasons.insert("trailer_digest_mismatch");
-                obs.proposed = "rejected";
             }
-        } else {
-            obs.reasons.insert("invalid_json");
-            obs.proposed = "invalid";
+            Ok(meta) if meta.file_type().is_symlink() => {
+                obs.reasons.insert("symlink_refused");
+                obs.proposed = "invalid";
+                obs.dimensions.insert(
+                    "integrity",
+                    DimState::new("unknown", Some("symlink_refused")),
+                );
+            }
+            Ok(meta) if !meta.is_file() => {
+                obs.reasons.insert("entry_missing");
+                obs.dimensions
+                    .insert("integrity", DimState::new("unknown", Some("entry_missing")));
+            }
+            Ok(_) => match read_json_object_safe(target, &receipt_path) {
+                Ok(rec) => {
+                    let recorded_run = rec.get("run_id").and_then(Value::as_str);
+                    let identity_valid = recorded_run.is_some_and(is_safe_run_id);
+                    let subject_ok = recorded_run == Some(brun.as_str());
+                    let actual_digest =
+                        sha256_hex(encode_python_json(&Value::Object(rec)).as_bytes());
+                    if actual_digest != trailer_clean {
+                        obs.level = "claim_validated";
+                        obs.proposed = "rejected";
+                        obs.reasons.insert("trailer_digest_mismatch");
+                        obs.dimensions.insert(
+                            "integrity",
+                            DimState::new("failed", Some("trailer_digest_mismatch")),
+                        );
+                        if !identity_valid {
+                            obs.dimensions.insert(
+                                "subject",
+                                DimState::new("unknown", Some("schema_missing")),
+                            );
+                        } else if subject_ok {
+                            obs.dimensions
+                                .insert("subject", DimState::new("passed", None));
+                        } else {
+                            obs.dimensions.insert(
+                                "subject",
+                                DimState::new("failed", Some("run_binding_mismatch")),
+                            );
+                        }
+                    } else if !identity_valid {
+                        obs.level = "structure_observed";
+                        obs.proposed = "invalid";
+                        obs.reasons.insert("schema_missing");
+                        obs.dimensions
+                            .insert("integrity", DimState::new("passed", None));
+                        obs.dimensions
+                            .insert("subject", DimState::new("unknown", Some("schema_missing")));
+                    } else if !subject_ok {
+                        obs.level = "claim_validated";
+                        obs.proposed = "rejected";
+                        obs.reasons.insert("run_binding_mismatch");
+                        obs.dimensions
+                            .insert("integrity", DimState::new("passed", None));
+                        obs.dimensions.insert(
+                            "subject",
+                            DimState::new("failed", Some("run_binding_mismatch")),
+                        );
+                    } else {
+                        obs.level = "claim_validated";
+                        obs.proposed = "validated";
+                        obs.dimensions
+                            .insert("integrity", DimState::new("passed", None));
+                        obs.dimensions
+                            .insert("subject", DimState::new("passed", None));
+                    }
+                }
+                Err(reason) => {
+                    obs.level = if reason == "invalid_json" {
+                        "structure_observed"
+                    } else {
+                        "discovered"
+                    };
+                    obs.reasons.insert(reason);
+                    obs.proposed = "invalid";
+                }
+            },
         }
         observations.push(obs);
     }
