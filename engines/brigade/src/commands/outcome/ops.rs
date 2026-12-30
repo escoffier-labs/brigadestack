@@ -1343,10 +1343,21 @@ pub(super) fn run_backfill_scorecard(args: &OutcomeBackfillScorecardArgs) -> Com
                 let has_binding = obj
                     .get("subject_binding")
                     .is_some_and(SerdeValue::is_object);
-                let has_role = obj
+                let has_top_role = obj
                     .get("check_role")
                     .and_then(SerdeValue::as_str)
                     .is_some_and(|s| !s.is_empty());
+                let has_cmd_role = obj
+                    .get("commands")
+                    .and_then(SerdeValue::as_array)
+                    .is_some_and(|cmds| {
+                        cmds.iter().any(|c| {
+                            c.get("check_role")
+                                .and_then(SerdeValue::as_str)
+                                .is_some_and(|s| !s.is_empty())
+                        })
+                    });
+                let has_role = has_top_role || has_cmd_role;
                 if !has_binding {
                     unattributed += 1;
                     ineligible += 1;
