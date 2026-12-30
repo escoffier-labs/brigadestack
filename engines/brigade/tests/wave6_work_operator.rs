@@ -813,6 +813,20 @@ fn work_task_plan_exact_id_prefix_and_repeated_meta_generation() {
     assert_eq!(p1_json["task_id"], "t-1");
     assert_eq!(p1_json["generation"], 1);
 
+    // Inspecting exact match "t-1" also succeeds when "t-10" exists.
+    let inspect1 = run_brigade(
+        home.path(),
+        &["work", "task", "plan", "t-1", "--target", t, "--json"],
+    );
+    assert_eq!(
+        inspect1.status.code(),
+        Some(0),
+        "stderr={}",
+        stderr(&inspect1)
+    );
+    let i1_json: Value = serde_json::from_str(&stdout(&inspect1)).unwrap();
+    assert_eq!(i1_json["task"]["id"], "t-1");
+
     // Repeated --meta writes while a `plan` binding exists must increment generation 1 -> 2.
     let meta1 = run_brigade(
         home.path(),

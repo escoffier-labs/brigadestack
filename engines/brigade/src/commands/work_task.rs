@@ -620,23 +620,33 @@ fn run_plan(args: &WorkTaskPlanArgs) -> CommandOutcome {
         Ok(l) => l,
         Err(err) => return emit_edge_or_ledger_error(&err, args.json),
     };
-    let matches: Vec<&Value> = ledger
+    let task = if let Some(exact) = ledger
         .tasks()
         .iter()
-        .filter(|t| {
-            t.get("id")
-                .and_then(Value::as_str)
-                .is_some_and(|id| id == args.task_id || id.starts_with(&args.task_id))
-        })
-        .collect();
-    let task = match matches.as_slice() {
-        [single] => *single,
-        [] => return CommandOutcome::err(1, format!("error: task not found: {}", args.task_id)),
-        _ => {
-            return CommandOutcome::err(
-                1,
-                format!("error: ambiguous task id prefix: {}", args.task_id),
-            );
+        .find(|t| t.get("id").and_then(Value::as_str) == Some(args.task_id.as_str()))
+    {
+        exact
+    } else {
+        let matches: Vec<&Value> = ledger
+            .tasks()
+            .iter()
+            .filter(|t| {
+                t.get("id")
+                    .and_then(Value::as_str)
+                    .is_some_and(|id| id.starts_with(&args.task_id))
+            })
+            .collect();
+        match matches.as_slice() {
+            [single] => *single,
+            [] => {
+                return CommandOutcome::err(1, format!("error: task not found: {}", args.task_id));
+            }
+            _ => {
+                return CommandOutcome::err(
+                    1,
+                    format!("error: ambiguous task id prefix: {}", args.task_id),
+                );
+            }
         }
     };
 
