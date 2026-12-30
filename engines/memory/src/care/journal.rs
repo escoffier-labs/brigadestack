@@ -16,11 +16,14 @@ use std::sync::LazyLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub const JOURNAL_REL: &str = ".brigade/memory-care/journal";
+pub const FIX_JOURNAL_REL: &str = ".brigade/memory-care/fix-journal";
 pub const CARE_LOCK_REL: &str = ".brigade/memory-care/care.lock";
 const LOCK_DEADLINE: Duration = Duration::from_secs(2);
 
-static DECISION_ID_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^[0-9]{8}T[0-9]{6}Z-[a-z]+-[0-9a-f]{8}$").expect("static regex"));
+static DECISION_ID_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^(?:[0-9]{8}T[0-9]{6}Z-[a-z]+-[0-9a-f]{8}|fix-[0-9a-f]{12})$")
+        .expect("static regex")
+});
 
 static KIND_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[a-z]+$").expect("static regex"));
 
@@ -97,25 +100,85 @@ pub fn safe_path(target: &Path, rel: &str) -> Result<PathBuf, String> {
     Ok(target.join(rel))
 }
 
+fn journal_rel_for(decision_id: &str) -> &'static str {
+    if decision_id.starts_with("fix-") {
+        FIX_JOURNAL_REL
+    } else {
+        JOURNAL_REL
+    }
+}
+
 pub fn decision_dir(target: &Path, decision_id: &str) -> Result<PathBuf, String> {
     if !DECISION_ID_RE.is_match(decision_id) {
         return Err("invalid decision id".to_string());
     }
-    safe_path(target, &format!("{JOURNAL_REL}/{decision_id}"))
+    let root = journal_rel_for(decision_id);
+    safe_path(target, &format!("{root}/{decision_id}"))
 }
 
 pub fn load_payload(target: &Path, decision_id: &str) -> Result<Map<String, Value>, String> {
     decision_dir(target, decision_id)?;
-    let path = safe_path(
-        target,
-        &format!("{JOURNAL_REL}/{decision_id}/decision.json"),
-    )?;
+    let root = journal_rel_for(decision_id);
+    let path = safe_path(target, &format!("{root}/{decision_id}/decision.json"))?;
     let raw = fs::read_to_string(&path).map_err(|_| "decision not found".to_string())?;
     let val: Value =
         serde_json::from_str(&raw).map_err(|_| "invalid decision record: json".to_string())?;
-    val.as_object()
+    let mut obj = val
+        .as_object()
         .cloned()
-        .ok_or_else(|| "decision not found".to_string())
+        .ok_or_else(|| "decision not found".to_string())?;
+    if decision_id.starts_with("fix-") && obj.get("paths").is_none() {
+        let file = obj
+            .get("file")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "invalid decision record: file".to_string())?
+            .to_string();
+        let after_sha = obj
+            .get("after_sha256")
+            .and_then(Value::as_str)
+            .map(ToString::to_string);
+        let issue_type = obj
+            .get("issue_type")
+            .and_then(Value::as_str)
+            .unwrap_or("fix")
+            .to_string();
+        let field = obj
+            .get("field")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let created_at = obj
+            .get("applied_at")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let mut after_map = Map::new();
+        after_map.insert(
+            file.clone(),
+            after_sha.map(Value::String).unwrap_or(Value::Null),
+        );
+        let status = obj
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or("committed");
+        let phase = if status == "undone" {
+            "undone"
+        } else {
+            "committed"
+        };
+        obj.insert("kind".to_string(), json!("fix"));
+        obj.insert("reason".to_string(), json!(format!("{issue_type}:{field}")));
+        obj.insert("card_id".to_string(), Value::Null);
+        obj.insert("created_at".to_string(), json!(created_at));
+        obj.insert("phase".to_string(), json!(phase));
+        obj.insert("paths".to_string(), json!([file]));
+        obj.insert("after_sha256".to_string(), Value::Object(after_map));
+        obj.insert("before_absent".to_string(), json!([false]));
+        obj.insert("hub".to_string(), Value::Null);
+        obj.entry("undoes".to_string()).or_insert(Value::Null);
+        obj.entry("undone_by".to_string()).or_insert(Value::Null);
+    }
+    Ok(obj)
 }
 
 pub fn validate_record(p: &Map<String, Value>) -> Result<(), String> {
@@ -275,9 +338,12 @@ pub fn before_bytes(
     if absent {
         return Ok(None);
     }
-    let bin_path = decision_dir(target, &decision.decision_id)?
-        .join("before")
-        .join(format!("{index}.bin"));
+    let ddir = decision_dir(target, &decision.decision_id)?;
+    let bin_path = if decision.decision_id.starts_with("fix-") {
+        ddir.join("before.md")
+    } else {
+        ddir.join("before").join(format!("{index}.bin"))
+    };
     fs::read(&bin_path)
         .map(Some)
         .map_err(|e| format!("missing before-image for {path}: {e}"))
@@ -296,14 +362,37 @@ pub fn index_paths_from_payload(p: &Map<String, Value>) -> BTreeSet<String> {
 }
 
 fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+        }
     }
     let tmp = path.with_extension(format!(
         "tmp.{}",
         fsio::random_hex(6).unwrap_or_else(|_| "000000".to_string())
     ));
-    fs::write(&tmp, bytes)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+    }
+    #[cfg(not(unix))]
+    {
+        let mut f = fs::File::create(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+    }
     fs::rename(&tmp, path)
 }
 
@@ -726,6 +815,9 @@ pub fn mark_undone(target: &Path, decision_id: &str, undone_by: &str) -> Result<
     let mut updates = Map::new();
     updates.insert("undone_by".to_string(), json!(undone_by));
     updates.insert("phase".to_string(), json!("undone"));
+    if decision_id.starts_with("fix-") {
+        updates.insert("status".to_string(), json!("undone"));
+    }
     annotate(target, decision_id, updates)
 }
 
@@ -961,6 +1053,14 @@ pub fn resolve_prepared(target: &Path, decision_id: Option<&str>) -> Result<Vec<
                     mode: None,
                 });
             }
+        }
+        if let Err(err) = check_writable_changes(target, &pending) {
+            results.push(json!({
+                "decision_id": id,
+                "phase": "operator_required",
+                "reason": err,
+            }));
+            continue;
         }
         let final_phase = if d.kind == "undo" {
             "undone"
