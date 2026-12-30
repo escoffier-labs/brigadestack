@@ -11,7 +11,7 @@ use std::collections::HashSet;
 use std::ffi::OsString;
 use std::fs;
 use std::io::{Read, Write};
-use std::net::{Shutdown, TcpStream, ToSocketAddrs};
+use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::process::Command as ProcessCommand;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -2039,7 +2039,7 @@ fn loopback_http_request(
             .write_all(payload)
             .map_err(|e| format!("failed to send request body to fleet hub: {e}"))?;
     }
-    let _ = stream.shutdown(Shutdown::Write);
+    let _ = stream.flush();
 
     let mut buf = Vec::new();
     let cap = max_bytes.saturating_add(64 * 1024);
