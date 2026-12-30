@@ -324,20 +324,29 @@ pub fn append_import_records(
     };
 
     #[cfg(unix)]
-    let mut existing_items = match anchored_dir.as_ref() {
-        Some(dir) => match dir.read_regular("inbox.jsonl", 64 * 1024 * 1024)? {
-            Some(bytes) => {
-                let raw = String::from_utf8(bytes).map_err(|err| {
-                    format!(
-                        "import inbox {} is not valid UTF-8: {err}",
-                        inbox_path.display()
-                    )
-                })?;
-                parse_inbox_jsonl(&raw, &inbox_path.display().to_string())?
-            }
+    let mut existing_items = {
+        const MAX_INBOX_BYTES: usize = 64 * 1024 * 1024;
+        match anchored_dir.as_ref() {
+            Some(dir) => match dir.read_regular("inbox.jsonl", MAX_INBOX_BYTES + 1)? {
+                Some(bytes) => {
+                    if bytes.len() > MAX_INBOX_BYTES {
+                        return Err(format!(
+                            "import inbox {} exceeds maximum supported size ({MAX_INBOX_BYTES} bytes)",
+                            inbox_path.display()
+                        ));
+                    }
+                    let raw = String::from_utf8(bytes).map_err(|err| {
+                        format!(
+                            "import inbox {} is not valid UTF-8: {err}",
+                            inbox_path.display()
+                        )
+                    })?;
+                    parse_inbox_jsonl(&raw, &inbox_path.display().to_string())?
+                }
+                None => Vec::new(),
+            },
             None => Vec::new(),
-        },
-        None => Vec::new(),
+        }
     };
     #[cfg(not(unix))]
     let mut existing_items = read_inbox_items(&inbox_path)?;
