@@ -6,8 +6,8 @@ use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
 use std::process::{Child, Command, Output, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -117,7 +117,12 @@ fn guard_opf_flags_scan_redact_diff_audit_and_unavailable() {
         ],
         &[],
     );
-    assert_eq!(unavail.status.code(), Some(0), "stderr={}", stderr(&unavail));
+    assert_eq!(
+        unavail.status.code(),
+        Some(0),
+        "stderr={}",
+        stderr(&unavail)
+    );
     let u_json: Value = serde_json::from_str(&stdout(&unavail)).unwrap();
     assert_eq!(u_json["blocked"], false);
     assert!(
@@ -354,7 +359,14 @@ fn fleet_dashboard_sessions_enroll_nodes_and_preference_end_to_end() {
     let bad1 = brigade_with_env(&["fleet", "sessions", "--revoke", "sess_12345678"], &env);
     assert_eq!(bad1.status.code(), Some(2));
     let bad2 = brigade_with_env(
-        &["fleet", "sessions", "--dashboard", "--revoke", "sess_12345678", "--all"],
+        &[
+            "fleet",
+            "sessions",
+            "--dashboard",
+            "--revoke",
+            "sess_12345678",
+            "--all",
+        ],
         &env,
     );
     assert_eq!(bad2.status.code(), Some(2));
@@ -374,11 +386,20 @@ fn fleet_dashboard_sessions_enroll_nodes_and_preference_end_to_end() {
     let dash = brigade_with_env(&["fleet", "sessions", "--dashboard"], &env);
     assert!(dash.status.success(), "stderr={}", stderr(&dash));
     assert!(stdout(&dash).contains("sess_12345678"));
-    assert!(stdout(&dash).contains("next page: brigade fleet sessions --dashboard --after sess_12345678"));
+    assert!(
+        stdout(&dash)
+            .contains("next page: brigade fleet sessions --dashboard --after sess_12345678")
+    );
 
     // 2. fleet sessions --dashboard --revoke
     let rev = brigade_with_env(
-        &["fleet", "sessions", "--dashboard", "--revoke", "sess_12345678"],
+        &[
+            "fleet",
+            "sessions",
+            "--dashboard",
+            "--revoke",
+            "sess_12345678",
+        ],
         &env,
     );
     assert!(rev.status.success(), "stderr={}", stderr(&rev));
@@ -404,7 +425,14 @@ fn fleet_dashboard_sessions_enroll_nodes_and_preference_end_to_end() {
 
     // 4. fleet nodes add
     let add = brigade_with_env(
-        &["fleet", "nodes", "add", "node-new-1", "--label", "workstation"],
+        &[
+            "fleet",
+            "nodes",
+            "add",
+            "node-new-1",
+            "--label",
+            "workstation",
+        ],
         &env,
     );
     assert!(add.status.success(), "stderr={}", stderr(&add));
@@ -413,7 +441,16 @@ fn fleet_dashboard_sessions_enroll_nodes_and_preference_end_to_end() {
 
     // 5. fleet preference set (with deprecated --chef warning)
     let pset = brigade_with_env(
-        &["fleet", "preference", "set", "--impl", "codex", "--chef", "claude", "--json"],
+        &[
+            "fleet",
+            "preference",
+            "set",
+            "--impl",
+            "codex",
+            "--chef",
+            "claude",
+            "--json",
+        ],
         &env,
     );
     assert!(pset.status.success(), "stderr={}", stderr(&pset));
@@ -461,7 +498,10 @@ fn fleet_flush_bisects_poison_events_and_preserves_stuck_spools() {
     let home_str = home.path().to_str().unwrap();
 
     // Resolve the machine node_id for this isolated BRIGADE_HOME.
-    let node_out = brigade_with_env(&["node", "--machine", "--json"], &[("BRIGADE_HOME", home_str)]);
+    let node_out = brigade_with_env(
+        &["node", "--machine", "--json"],
+        &[("BRIGADE_HOME", home_str)],
+    );
     assert!(node_out.status.success());
     let node_json: Value = serde_json::from_str(&stdout(&node_out)).unwrap();
     let node_id = node_json["node_id"].as_str().unwrap().to_string();
@@ -490,7 +530,11 @@ fn fleet_flush_bisects_poison_events_and_preserves_stuck_spools() {
             };
             let (_method, _target, body) = read_http_request(&mut stream);
             if body.contains("\"poison\"") {
-                write_http_json(&mut stream, "400 Bad Request", r#"{"error":"invalid event schema"}"#);
+                write_http_json(
+                    &mut stream,
+                    "400 Bad Request",
+                    r#"{"error":"invalid event schema"}"#,
+                );
             } else {
                 let parsed: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
                 let count = parsed["events"].as_array().map_or(0, Vec::len);
@@ -510,7 +554,12 @@ fn fleet_flush_bisects_poison_events_and_preserves_stuck_spools() {
     ];
 
     let flush = brigade_with_env(&["fleet", "flush"], &env);
-    assert!(flush.status.success(), "stdout={} stderr={}", stdout(&flush), stderr(&flush));
+    assert!(
+        flush.status.success(),
+        "stdout={} stderr={}",
+        stdout(&flush),
+        stderr(&flush)
+    );
     assert!(stdout(&flush).contains("flushed 2 spooled event(s)"));
     assert!(!spool.exists(), "spool should be cleared after flush");
     let dl = spool_dir.join(format!("{node_id}.jsonl.rejected.jsonl"));
@@ -774,7 +823,12 @@ fn hub_connector_serve_enforces_auth_transport_and_serves_mcp() {
         ],
         &env,
     );
-    assert!(canary.status.success(), "stdout={} stderr={}", stdout(&canary), stderr(&canary));
+    assert!(
+        canary.status.success(),
+        "stdout={} stderr={}",
+        stdout(&canary),
+        stderr(&canary)
+    );
     let c_json: Value = serde_json::from_str(&stdout(&canary)).unwrap();
     assert_eq!(c_json["ok"], true);
 }

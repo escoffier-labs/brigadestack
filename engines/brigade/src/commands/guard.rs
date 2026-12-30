@@ -681,11 +681,11 @@ fn run_scan(args: &GuardScanArgs, _label: &'static str) -> CommandOutcome {
     };
 
     let normalized = normalize_newlines(&text);
-    let (mut result, _) = match opf::scan_text_with_opf(&normalized, &policy, &options, &effective_opf)
-    {
-        Ok(res) => res,
-        Err(msg) => return CommandOutcome::err(2, format!("error: {msg}")),
-    };
+    let (mut result, _) =
+        match opf::scan_text_with_opf(&normalized, &policy, &options, &effective_opf) {
+            Ok(res) => res,
+            Err(msg) => return CommandOutcome::err(2, format!("error: {msg}")),
+        };
     if let Some(idx) = baseline_index.as_ref() {
         result = baseline::apply_baseline(&result, idx, &rel_path);
     }
@@ -1020,11 +1020,11 @@ fn scan_directory(
             }
         };
         let normalized = normalize_newlines(&content);
-        let (mut res, _) = match opf::scan_text_with_opf(&normalized, policy, options, effective_opf)
-        {
-            Ok(r) => r,
-            Err(msg) => return CommandOutcome::err(2, format!("error: {msg}")),
-        };
+        let (mut res, _) =
+            match opf::scan_text_with_opf(&normalized, policy, options, effective_opf) {
+                Ok(r) => r,
+                Err(msg) => return CommandOutcome::err(2, format!("error: {msg}")),
+            };
         if let Some(idx) = baseline_index {
             let rel = baseline::relative_path_str(&file, dir);
             res = baseline::apply_baseline(&res, idx, &rel);

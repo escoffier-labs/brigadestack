@@ -2886,7 +2886,8 @@ fn send_jsonrpc_error(stream: &mut TcpStream, status: u16, id: Value, code: i64,
             "message": message,
         }
     });
-    let bytes = serde_json::to_vec(&payload).unwrap_or_else(|_| br#"{"error":"request_denied"}"#.to_vec());
+    let bytes =
+        serde_json::to_vec(&payload).unwrap_or_else(|_| br#"{"error":"request_denied"}"#.to_vec());
     send_json_response(stream, status, &bytes);
 }
 
@@ -2936,7 +2937,11 @@ fn verify_bearer_header(headers: &[(String, String)], expected: &[u8]) -> bool {
     let Some(rest) = auths[0].strip_prefix("Bearer ") else {
         return false;
     };
-    if rest.is_empty() || rest.bytes().any(|b| b.is_ascii_control() || b.is_ascii_whitespace()) {
+    if rest.is_empty()
+        || rest
+            .bytes()
+            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+    {
         return false;
     }
     constant_time_eq(rest.as_bytes(), expected)
@@ -3171,7 +3176,13 @@ fn handle_mcp_connection(
                 return;
             };
             let Some(tool_name) = params.get("name").and_then(Value::as_str) else {
-                send_jsonrpc_error(stream, 400, req_id, -32602, "invalid arguments: missing tool name");
+                send_jsonrpc_error(
+                    stream,
+                    400,
+                    req_id,
+                    -32602,
+                    "invalid arguments: missing tool name",
+                );
                 return;
             };
             if !cfg.profile.tools.contains(&tool_name) {
@@ -3180,7 +3191,13 @@ fn handle_mcp_connection(
             }
             if let Some(args_val) = params.get("arguments") {
                 if !args_val.is_object() {
-                    send_jsonrpc_error(stream, 400, req_id, -32602, "invalid arguments: arguments must be an object");
+                    send_jsonrpc_error(
+                        stream,
+                        400,
+                        req_id,
+                        -32602,
+                        "invalid arguments: arguments must be an object",
+                    );
                     return;
                 }
             }

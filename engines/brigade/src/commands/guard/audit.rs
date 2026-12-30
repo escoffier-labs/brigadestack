@@ -286,8 +286,8 @@ pub fn run_audit_with_opf(
             continue;
         };
         let normalized = normalize_newlines(&text);
-        let (mut result, _) =
-            scan_text_with_opf(&normalized, policy, options, effective_opf).map_err(|e| (2u8, e))?;
+        let (mut result, _) = scan_text_with_opf(&normalized, policy, options, effective_opf)
+            .map_err(|e| (2u8, e))?;
         let rel = relative_path_str(&file.path, target);
         if let Some(idx) = &baseline_index {
             result = apply_baseline(&result, idx, &rel);

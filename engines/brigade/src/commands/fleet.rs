@@ -265,7 +265,9 @@ pub fn dispatch(args: &FleetArgs) -> CommandOutcome {
             FleetPreferenceCommand::Get(get_args) => run_preference_get(get_args),
             FleetPreferenceCommand::Set(set_args) => run_preference_set(set_args),
             FleetPreferenceCommand::Pull(pull_args) => run_preference_pull(pull_args),
-            FleetPreferenceCommand::Unported(rest) => not_ported_subcommand("fleet preference", rest),
+            FleetPreferenceCommand::Unported(rest) => {
+                not_ported_subcommand("fleet preference", rest)
+            }
         },
         FleetCommand::Flush => run_flush(),
         FleetCommand::Unported(rest) => not_ported_subcommand("fleet", rest),
@@ -1768,10 +1770,7 @@ fn run_nodes_add(args: &FleetNodesAddArgs) -> CommandOutcome {
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
         .unwrap_or("-");
-    let token = payload
-        .get("token")
-        .and_then(Value::as_str)
-        .unwrap_or("");
+    let token = payload.get("token").and_then(Value::as_str).unwrap_or("");
     let out = format!(
         "enrolled node {} (label {})\nnode token (shown once; the hub keeps only its hash — store it as that machine's node_token_file):\n{}",
         safe_cell(enrolled_id),
@@ -1798,7 +1797,10 @@ fn is_valid_dashboard_id(value: &str) -> bool {
 }
 
 fn validate_dashboard_origin(raw: &str, label: &str) -> Result<String, String> {
-    if raw.is_empty() || raw.chars().any(|c| c.is_control() || c.is_whitespace()) || raw.contains('\\') {
+    if raw.is_empty()
+        || raw.chars().any(|c| c.is_control() || c.is_whitespace())
+        || raw.contains('\\')
+    {
         return Err(format!("{label} must be an HTTPS or loopback HTTP origin"));
     }
     let trimmed = raw.trim_end_matches('/');
@@ -1815,7 +1817,9 @@ fn validate_dashboard_origin(raw: &str, label: &str) -> Result<String, String> {
         || rest.contains('#')
         || rest.contains('@')
     {
-        return Err(format!("{label} must be a bare origin without path, query, fragment, or userinfo"));
+        return Err(format!(
+            "{label} must be a bare origin without path, query, fragment, or userinfo"
+        ));
     }
     let host = extract_host_from_authority(rest)
         .ok_or_else(|| format!("{label} has an invalid host/port"))?;
@@ -1904,8 +1908,8 @@ fn validate_dashboard_label(label: Option<&str>) -> Result<Option<String>, Strin
 
 fn load_dashboard_config() -> Result<(String, brigade_fleet_client::Secret), String> {
     let env = Env::from_process();
-    let settings = load_fleet_settings(&env, SettingsRequest::default())
-        .map_err(|e| e.to_string())?;
+    let settings =
+        load_fleet_settings(&env, SettingsRequest::default()).map_err(|e| e.to_string())?;
     if settings.hub_url.is_empty() {
         return Err("no fleet hub URL configured".to_string());
     }
@@ -1913,12 +1917,7 @@ fn load_dashboard_config() -> Result<(String, brigade_fleet_client::Secret), Str
     if settings.admin_token.is_empty() {
         return Err("no fleet admin token configured".to_string());
     }
-    if settings
-        .admin_token
-        .expose()
-        .chars()
-        .any(char::is_control)
-    {
+    if settings.admin_token.expose().chars().any(char::is_control) {
         return Err("fleet admin token contains control characters".to_string());
     }
     Ok((hub, settings.admin_token))
@@ -1969,7 +1968,10 @@ fn run_enroll(args: &FleetEnrollArgs) -> CommandOutcome {
         Err(err) => return CommandOutcome::err(1, format!("error: {err}")),
     };
     if !resp.is_success() {
-        return CommandOutcome::err(1, format!("error: {}", extract_hub_error_text(&resp.body, resp.status)));
+        return CommandOutcome::err(
+            1,
+            format!("error: {}", extract_hub_error_text(&resp.body, resp.status)),
+        );
     }
     let payload = match resp.json() {
         Some(Value::Object(obj)) => obj,
@@ -2164,7 +2166,10 @@ fn run_dashboard_sessions(args: &FleetSessionsArgs) -> CommandOutcome {
             Err(msg) => return CommandOutcome::err(1, format!("error: {msg}")),
         };
         if !(200..300).contains(&status) {
-            return CommandOutcome::err(1, format!("error: {}", extract_hub_error_text(&body, status)));
+            return CommandOutcome::err(
+                1,
+                format!("error: {}", extract_hub_error_text(&body, status)),
+            );
         }
         let payload: Map<String, Value> = match serde_json::from_slice::<Value>(&body) {
             Ok(Value::Object(obj)) => obj,
@@ -2181,7 +2186,10 @@ fn run_dashboard_sessions(args: &FleetSessionsArgs) -> CommandOutcome {
             .filter(|s| is_valid_dashboard_id(s))
             .unwrap_or(revoke_id);
         let mut normalized = Map::new();
-        normalized.insert("session_id".to_string(), Value::String(session_id.to_string()));
+        normalized.insert(
+            "session_id".to_string(),
+            Value::String(session_id.to_string()),
+        );
         if let Some(revoked) = payload.get("revoked") {
             normalized.insert("revoked".to_string(), revoked.clone());
         } else {
@@ -2219,7 +2227,10 @@ fn run_dashboard_sessions(args: &FleetSessionsArgs) -> CommandOutcome {
         Err(msg) => return CommandOutcome::err(1, format!("error: {msg}")),
     };
     if !(200..300).contains(&status) {
-        return CommandOutcome::err(1, format!("error: {}", extract_hub_error_text(&body, status)));
+        return CommandOutcome::err(
+            1,
+            format!("error: {}", extract_hub_error_text(&body, status)),
+        );
     }
     let payload: Map<String, Value> = match serde_json::from_slice::<Value>(&body) {
         Ok(Value::Object(obj)) => obj,
@@ -2231,16 +2242,16 @@ fn run_dashboard_sessions(args: &FleetSessionsArgs) -> CommandOutcome {
         }
     };
     let Some(raw_sessions) = payload.get("sessions").and_then(Value::as_array) else {
-        return CommandOutcome::err(1, "error: fleet hub dashboard response missing sessions list");
+        return CommandOutcome::err(
+            1,
+            "error: fleet hub dashboard response missing sessions list",
+        );
     };
     let next_after = match payload.get("next_after") {
         None | Some(Value::Null) => None,
         Some(Value::String(s)) if is_valid_dashboard_id(s) => Some(s.clone()),
         _ => {
-            return CommandOutcome::err(
-                1,
-                "error: fleet hub returned invalid next_after cursor",
-            );
+            return CommandOutcome::err(1, "error: fleet hub returned invalid next_after cursor");
         }
     };
 
@@ -2254,7 +2265,10 @@ fn run_dashboard_sessions(args: &FleetSessionsArgs) -> CommandOutcome {
             .and_then(Value::as_str)
             .filter(|s| is_valid_dashboard_id(s))
         else {
-            return CommandOutcome::err(1, "error: dashboard session entry missing valid session_id");
+            return CommandOutcome::err(
+                1,
+                "error: dashboard session entry missing valid session_id",
+            );
         };
         let Some(scope) = obj
             .get("scope")
@@ -2286,10 +2300,16 @@ fn run_dashboard_sessions(args: &FleetSessionsArgs) -> CommandOutcome {
             }
         };
         let mut s_map = Map::new();
-        s_map.insert("session_id".to_string(), Value::String(session_id.to_string()));
+        s_map.insert(
+            "session_id".to_string(),
+            Value::String(session_id.to_string()),
+        );
         s_map.insert("label".to_string(), label);
         s_map.insert("scope".to_string(), Value::String(scope.to_string()));
-        s_map.insert("expires_at".to_string(), Value::String(expires_at.to_string()));
+        s_map.insert(
+            "expires_at".to_string(),
+            Value::String(expires_at.to_string()),
+        );
         s_map.insert("revoked_at".to_string(), revoked_at);
         normalized_sessions.push(Value::Object(s_map));
     }
@@ -2422,10 +2442,14 @@ fn parse_and_validate_preference(raw: &JsonObject) -> Result<Map<String, Value>,
             }
             Some(Value::String(s)) => {
                 if s.chars().any(char::is_control) {
-                    return Err(format!("preference field '{field}' must not contain control characters"));
+                    return Err(format!(
+                        "preference field '{field}' must not contain control characters"
+                    ));
                 }
                 if is_forbidden_pref_value(s) {
-                    return Err(format!("preference field '{field}' contains forbidden secret or path material"));
+                    return Err(format!(
+                        "preference field '{field}' contains forbidden secret or path material"
+                    ));
                 }
                 if field == "notes" {
                     if s.chars().count() > PREF_MAX_NOTES_CHARS {
@@ -2521,7 +2545,11 @@ fn write_cached_preference(env: &Env, full: &Map<String, Value>) {
     {
         return;
     }
-    let mut lines = vec![format!("schema = \"{PREF_SCHEMA}\""), String::new(), "[preference]".to_string()];
+    let mut lines = vec![
+        format!("schema = \"{PREF_SCHEMA}\""),
+        String::new(),
+        "[preference]".to_string(),
+    ];
     for &field in PREF_ALLOWED_FIELDS {
         if let Some(Value::String(s)) = full.get(field) {
             let encoded = toml::Value::String(s.clone()).to_string();
@@ -2548,16 +2576,17 @@ fn render_preference_text(payload: &Map<String, Value>, source: &str) -> String 
 
 fn run_preference_get(args: &FleetPreferenceGetArgs) -> CommandOutcome {
     let env = Env::from_process();
-    let (payload, source) = match with_client(|client| async move { client.fetch_run_preference().await })
-        .ok()
-        .and_then(|raw| parse_and_validate_preference(&raw).ok())
-    {
-        Some(parsed) => {
-            write_cached_preference(&env, &parsed);
-            (parsed, "hub")
-        }
-        None => (load_cached_preference(&env), "cached"),
-    };
+    let (payload, source) =
+        match with_client(|client| async move { client.fetch_run_preference().await })
+            .ok()
+            .and_then(|raw| parse_and_validate_preference(&raw).ok())
+        {
+            Some(parsed) => {
+                write_cached_preference(&env, &parsed);
+                (parsed, "hub")
+            }
+            None => (load_cached_preference(&env), "cached"),
+        };
     if args.json {
         return CommandOutcome::ok(json_pretty(&json!({
             "preference": Value::Object(payload),
@@ -2611,7 +2640,8 @@ fn run_preference_set(args: &FleetPreferenceSetArgs) -> CommandOutcome {
         Err(msg) => return CommandOutcome::err(2, format!("error: {msg}")),
     };
     let to_put = preference_compact_payload(&parsed);
-    let stored = match with_client(|client| async move { client.put_run_preference(&to_put).await }) {
+    let stored = match with_client(|client| async move { client.put_run_preference(&to_put).await })
+    {
         Ok(s) => s,
         Err(out) => return out,
     };
@@ -2730,10 +2760,7 @@ fn write_file_atomic_private(path: &Path, data: &[u8]) -> Result<(), String> {
     let parent = path
         .parent()
         .ok_or_else(|| "cannot resolve parent directory".to_string())?;
-    let name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("tmp");
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("tmp");
     let nonce = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
@@ -2877,10 +2904,7 @@ async fn send_event_batch(client: &FleetClient, events: &[Value]) -> BatchOutcom
     }
 }
 
-async fn flush_event_spool_async(
-    client: &FleetClient,
-    spool: &Path,
-) -> Result<usize, String> {
+async fn flush_event_spool_async(client: &FleetClient, spool: &Path) -> Result<usize, String> {
     if !spool.exists() {
         return Ok(0);
     }
@@ -2891,8 +2915,8 @@ async fn flush_event_spool_async(
         return Err("refusing symlinked fleet event spool".to_string());
     }
     let _lock = acquire_spool_lock(spool)?;
-    let raw = fs::read_to_string(spool)
-        .map_err(|e| format!("failed reading fleet event spool: {e}"))?;
+    let raw =
+        fs::read_to_string(spool).map_err(|e| format!("failed reading fleet event spool: {e}"))?;
     let lines: Vec<String> = raw
         .lines()
         .map(str::trim)

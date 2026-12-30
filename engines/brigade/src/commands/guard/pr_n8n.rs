@@ -62,11 +62,15 @@ pub fn run_pr_draft(
     };
 
     let normalized = normalize_newlines(&text);
-    let (result, redacted) =
-        match scan_text_with_opf(&normalized, &policy, &default_scan_options(), &effective_opf) {
-            Ok(r) => r,
-            Err(msg) => return CommandOutcome::err(2, format!("error: {msg}")),
-        };
+    let (result, redacted) = match scan_text_with_opf(
+        &normalized,
+        &policy,
+        &default_scan_options(),
+        &effective_opf,
+    ) {
+        Ok(r) => r,
+        Err(msg) => return CommandOutcome::err(2, format!("error: {msg}")),
+    };
 
     if let Err(err) = std::fs::write(&output_path, &redacted) {
         return CommandOutcome::err(
@@ -172,9 +176,13 @@ pub fn prepare_pr_body(
     let effective_opf = resolve_effective_opf(base, Some(policy_spec), opf_args);
 
     let normalized = normalize_newlines(text);
-    let (result, redacted) =
-        scan_text_with_opf(&normalized, &policy, &default_scan_options(), &effective_opf)
-            .map_err(|e| (2u8, e))?;
+    let (result, redacted) = scan_text_with_opf(
+        &normalized,
+        &policy,
+        &default_scan_options(),
+        &effective_opf,
+    )
+    .map_err(|e| (2u8, e))?;
 
     std::fs::create_dir_all(out_dir)
         .map_err(|e| (2u8, format!("cannot create {}: {e}", out_dir.display())))?;
@@ -328,8 +336,12 @@ pub fn run_advisory_check(
     let effective_opf = resolve_effective_opf(Path::new("."), Some(&policy_spec), opf_args);
 
     let normalized = normalize_newlines(text);
-    let (result, sanitized) =
-        scan_text_with_opf(&normalized, &policy, &default_scan_options(), &effective_opf)?;
+    let (result, sanitized) = scan_text_with_opf(
+        &normalized,
+        &policy,
+        &default_scan_options(),
+        &effective_opf,
+    )?;
 
     let source = obj
         .get("source")
