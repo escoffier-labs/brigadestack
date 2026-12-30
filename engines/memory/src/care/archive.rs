@@ -119,10 +119,16 @@ fn split_lines_keepends(s: &str) -> Vec<String> {
 }
 
 fn is_canonical_posix_rel(rel: &str) -> bool {
-    if rel.is_empty() || rel.starts_with('/') || rel.ends_with('/') || rel.contains("//") || rel.contains('\\') {
+    if rel.is_empty()
+        || rel.starts_with('/')
+        || rel.ends_with('/')
+        || rel.contains("//")
+        || rel.contains('\\')
+    {
         return false;
     }
-    !rel.split('/').any(|seg| seg == "." || seg == ".." || seg.is_empty())
+    !rel.split('/')
+        .any(|seg| seg == "." || seg == ".." || seg.is_empty())
 }
 
 fn file_mode(target: &Path, rel: &str) -> Option<u32> {
@@ -162,10 +168,10 @@ pub fn archive_card(
     if is_archived_path(card_rel) || is_read_only(cfg, card_rel) {
         return Err(format!("{card_rel}: archived or read-only"));
     }
-    let before = journal::current(target, card_rel)?
-        .ok_or_else(|| format!("{card_rel}: missing card"))?;
-    let text = String::from_utf8(before.clone())
-        .map_err(|e| format!("{card_rel}: invalid utf-8: {e}"))?;
+    let before =
+        journal::current(target, card_rel)?.ok_or_else(|| format!("{card_rel}: missing card"))?;
+    let text =
+        String::from_utf8(before.clone()).map_err(|e| format!("{card_rel}: invalid utf-8: {e}"))?;
     if let Some(refusal) = frontmatter_refusal(&text) {
         return Err(format!("{card_rel}: {refusal}"));
     }
@@ -198,8 +204,8 @@ pub fn archive_card(
     let mut index_paths_touched: BTreeSet<String> = BTreeSet::new();
 
     let escaped = regex::escape(card_rel);
-    let link_re = Regex::new(&format!(r"\[[^\]]*\]\({escaped}(?:#[^)]*)?\)"))
-        .map_err(|e| e.to_string())?;
+    let link_re =
+        Regex::new(&format!(r"\[[^\]]*\]\({escaped}(?:#[^)]*)?\)")).map_err(|e| e.to_string())?;
     let full_link_re = Regex::new(&format!(
         r"^\s*(?:[-+*] |[0-9]+[.)] )?\[[^\]]*\]\({escaped}(?:#[^)]*)?\)\s*$"
     ))
@@ -212,8 +218,8 @@ pub fn archive_card(
         let Some(data) = journal::current(target, index)? else {
             continue;
         };
-        let idx_text = String::from_utf8(data.clone())
-            .map_err(|e| format!("{index}: invalid utf-8: {e}"))?;
+        let idx_text =
+            String::from_utf8(data.clone()).map_err(|e| format!("{index}: invalid utf-8: {e}"))?;
         let lines = split_lines_keepends(&idx_text);
         let mut removed: BTreeSet<usize> = BTreeSet::new();
         for (n, line) in lines.iter().enumerate() {
@@ -373,15 +379,19 @@ pub fn restore(target: &Path, decision: &Decision) -> Result<Decision, String> {
             });
             continue;
         }
-        let live_text = String::from_utf8(live.clone())
-            .map_err(|e| format!("{index}: invalid utf-8: {e}"))?;
+        let live_text =
+            String::from_utf8(live.clone()).map_err(|e| format!("{index}: invalid utf-8: {e}"))?;
         let mut lines = split_lines_keepends(&live_text);
         let rows: Vec<&Value> = index_lines_arr
             .iter()
             .filter(|r| r.get("path").and_then(Value::as_str) == Some(index.as_str()))
             .collect();
         for row in rows.into_iter().rev() {
-            let Some(mut line) = row.get("line").and_then(Value::as_str).map(ToString::to_string) else {
+            let Some(mut line) = row
+                .get("line")
+                .and_then(Value::as_str)
+                .map(ToString::to_string)
+            else {
                 continue;
             };
             if lines.iter().any(|l| l == &line) {
@@ -452,7 +462,10 @@ pub fn undo_command(target: &Path, decision_id: &str, json_output: bool) -> Care
             for item in recovery {
                 let phase = item.get("phase").and_then(Value::as_str).unwrap_or("");
                 if matches!(phase, "abandoned" | "quarantined" | "unreadable") {
-                    let id = item.get("decision_id").and_then(Value::as_str).unwrap_or("");
+                    let id = item
+                        .get("decision_id")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
                     let reason = item.get("reason").and_then(Value::as_str).unwrap_or("");
                     stderr.push_str(&format!("memory care: {phase} {id}: {reason}\n"));
                 }
@@ -475,7 +488,11 @@ pub fn undo_command(target: &Path, decision_id: &str, json_output: bool) -> Care
         if let Some(ref undone_by) = d.undone_by {
             if journal::load_payload(&resolved, undone_by)
                 .ok()
-                .and_then(|p| p.get("phase").and_then(Value::as_str).map(ToString::to_string))
+                .and_then(|p| {
+                    p.get("phase")
+                        .and_then(Value::as_str)
+                        .map(ToString::to_string)
+                })
                 .as_deref()
                 != Some("abandoned")
             {
@@ -491,7 +508,11 @@ pub fn undo_command(target: &Path, decision_id: &str, json_output: bool) -> Care
     match result {
         Ok(decision) => {
             let payload = decision.to_json();
-            let style = if json_output { Style::Compact } else { Style::Indent2 };
+            let style = if json_output {
+                Style::Compact
+            } else {
+                Style::Indent2
+            };
             CareCommandResult {
                 exit_code: 0,
                 stdout: format!("{}\n", pyjson::dumps(&payload, style)),
@@ -528,7 +549,11 @@ pub fn recover_command(
     match journal::resolve_prepared(&resolved, decision_id) {
         Ok(recovery) => {
             let payload = json!({ "recovery": recovery });
-            let style = if json_output { Style::Compact } else { Style::Indent2 };
+            let style = if json_output {
+                Style::Compact
+            } else {
+                Style::Indent2
+            };
             CareCommandResult {
                 exit_code: 0,
                 stdout: format!("{}\n", pyjson::dumps(&payload, style)),
@@ -630,10 +655,7 @@ pub fn archive_command(
                     warnings.extend(w.iter().cloned());
                 }
             }
-            hub_results.insert(
-                d.decision_id.clone(),
-                d.hub.clone().unwrap_or(Value::Null),
-            );
+            hub_results.insert(d.decision_id.clone(), d.hub.clone().unwrap_or(Value::Null));
             decisions.push(d.decision_id);
             Ok(())
         })();
@@ -658,7 +680,11 @@ pub fn archive_command(
         "warnings": warnings,
         "hub": Value::Object(hub_map),
     });
-    let style = if json_output { Style::Compact } else { Style::Indent2 };
+    let style = if json_output {
+        Style::Compact
+    } else {
+        Style::Indent2
+    };
     CareCommandResult {
         exit_code: if failed > 0 { 1 } else { 0 },
         stdout: format!("{}\n", pyjson::dumps(&payload, style)),

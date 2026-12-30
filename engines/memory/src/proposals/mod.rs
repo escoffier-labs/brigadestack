@@ -131,13 +131,18 @@ fn read_bounded(
                 return Err(ProposalError::input(format!("not a regular file: {rel}")));
             }
             if meta.len() as usize > limit {
-                return Err(ProposalError::input(format!("file exceeds size limit: {rel}")));
+                return Err(ProposalError::input(format!(
+                    "file exceeds size limit: {rel}"
+                )));
             }
         }
     }
-    let data = fs::read(&path).map_err(|_| ProposalError::input(format!("unreadable path: {rel}")))?;
+    let data =
+        fs::read(&path).map_err(|_| ProposalError::input(format!("unreadable path: {rel}")))?;
     if data.len() > limit {
-        return Err(ProposalError::input(format!("file exceeds size limit: {rel}")));
+        return Err(ProposalError::input(format!(
+            "file exceeds size limit: {rel}"
+        )));
     }
     Ok(Some(data))
 }
@@ -180,7 +185,8 @@ fn acquire_proposal_lock(target: &Path) -> Result<FileLock, ProposalError> {
     }
     let lock_path = target.join(&lock_rel);
     if let Some(parent) = lock_path.parent() {
-        fs::create_dir_all(parent).map_err(|_| ProposalError::state("cannot create proposal state"))?;
+        fs::create_dir_all(parent)
+            .map_err(|_| ProposalError::state("cannot create proposal state"))?;
     }
     FileLock::acquire(&lock_path, LOCK_DEADLINE)
         .map_err(|_| ProposalError::state("proposal lock busy"))
@@ -188,7 +194,8 @@ fn acquire_proposal_lock(target: &Path) -> Result<FileLock, ProposalError> {
 
 fn write_exclusive_private(path: &Path, bytes: &[u8]) -> Result<(), ProposalError> {
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|_| ProposalError::state("cannot create proposal directory"))?;
+        fs::create_dir_all(parent)
+            .map_err(|_| ProposalError::state("cannot create proposal directory"))?;
     }
     let mut opts = OpenOptions::new();
     opts.write(true).create_new(true);
@@ -229,7 +236,8 @@ fn load_workspace_owner_and_scope(target: &Path) -> (String, String, Vec<String>
     let mut owner = "this-repo".to_string();
     let mut depth = "repo".to_string();
     let mut harnesses = Vec::new();
-    if let Ok(Some(raw)) = read_text_bounded(target, ".brigade/config.json", MAX_STATE_BYTES, true) {
+    if let Ok(Some(raw)) = read_text_bounded(target, ".brigade/config.json", MAX_STATE_BYTES, true)
+    {
         if let Ok(val) = serde_json::from_str::<Value>(&raw) {
             if let Some(sel) = val.get("selection").and_then(Value::as_object) {
                 if let Some(o) = sel.get("owner").and_then(Value::as_str) {
@@ -285,12 +293,16 @@ fn load_configuration(
     }
     check_relative(&care.output_path)?;
     if care.index_paths.len() > MAX_INDEXES || care.card_roots.is_empty() {
-        return Err(ProposalError::input("card roots or index count unsupported"));
+        return Err(ProposalError::input(
+            "card roots or index count unsupported",
+        ));
     }
     if require_card_roots {
         for root in &care.card_roots {
             if has_symlink_component(target, root) || !target.join(root).is_dir() {
-                return Err(ProposalError::input(format!("card root missing or symlink: {root}")));
+                return Err(ProposalError::input(format!(
+                    "card root missing or symlink: {root}"
+                )));
             }
         }
     }
@@ -331,7 +343,11 @@ fn refuse_read_only(care: &MemoryCareConfig, paths: &[String]) -> Result<(), Pro
     Ok(())
 }
 
-fn outside_roots(state_dir: &Path, target: &Path, care: &MemoryCareConfig) -> Result<(), ProposalError> {
+fn outside_roots(
+    state_dir: &Path,
+    target: &Path,
+    care: &MemoryCareConfig,
+) -> Result<(), ProposalError> {
     for root in &care.card_roots {
         if state_dir.starts_with(target.join(root)) {
             return Err(ProposalError::input(
@@ -378,11 +394,7 @@ fn scan_path(target: &Path, care: &MemoryCareConfig) -> PathBuf {
         return primary;
     }
     let legacy = target.join(LEGACY_OUTPUT_PATH).join("scan-latest.json");
-    if legacy.is_file() {
-        legacy
-    } else {
-        primary
-    }
+    if legacy.is_file() { legacy } else { primary }
 }
 
 fn load_finding(
@@ -413,7 +425,9 @@ fn load_finding(
         .and_then(Value::as_array)
         .ok_or_else(|| ProposalError::input("saved finding list invalid or oversized"))?;
     if issues.len() > MAX_FILES {
-        return Err(ProposalError::input("saved finding list invalid or oversized"));
+        return Err(ProposalError::input(
+            "saved finding list invalid or oversized",
+        ));
     }
     let found: Vec<&Map<String, Value>> = issues
         .iter()
@@ -423,7 +437,9 @@ fn load_finding(
     if found.len() != 1
         || found[0].get("issue_type").and_then(Value::as_str) != Some("contradictory")
     {
-        return Err(ProposalError::input("one saved contradictory finding is required"));
+        return Err(ProposalError::input(
+            "one saved contradictory finding is required",
+        ));
     }
     let issue = found[0];
     let refs = issue
@@ -460,6 +476,7 @@ fn load_finding(
     Ok(issue.clone())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn compose_v1(
     target: &Path,
     care: &MemoryCareConfig,
@@ -481,7 +498,9 @@ fn compose_v1(
         .collect();
     pair.sort();
     if pair.len() != 2 || !pair.iter().any(|p| p == survivor) {
-        return Err(ProposalError::input("survivor must be one of the two finding cards"));
+        return Err(ProposalError::input(
+            "survivor must be one of the two finding cards",
+        ));
     }
     let other = pair
         .iter()
@@ -495,7 +514,9 @@ fn compose_v1(
     }
     let allowed: BTreeSet<String> = discovered.into_iter().map(|(_, rel)| rel).collect();
     if !allowed.contains(survivor) || !allowed.contains(&other) {
-        return Err(ProposalError::input("source is outside canonical card allowlist"));
+        return Err(ProposalError::input(
+            "source is outside canonical card allowlist",
+        ));
     }
     refuse_read_only(care, &[survivor.to_string(), other.clone()])?;
 
@@ -540,9 +561,19 @@ fn compose_v1(
 
     let mut mutations = Vec::new();
     if surv_after != surv_text {
-        mutations.push(make_change(target, survivor, Some(&surv_text), Some(&surv_after)));
+        mutations.push(make_change(
+            target,
+            survivor,
+            Some(&surv_text),
+            Some(&surv_after),
+        ));
     }
-    mutations.push(make_change(target, &other, Some(&other_text), Some(&other_after)));
+    mutations.push(make_change(
+        target,
+        &other,
+        Some(&other_text),
+        Some(&other_after),
+    ));
 
     let sources = json!([
         {
@@ -638,6 +669,7 @@ fn resolve_v2_evidence(
     Ok((digests, resolved))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn compose_v2(
     target: &Path,
     care: &MemoryCareConfig,
@@ -675,7 +707,9 @@ fn compose_v2(
     for name in &sorted_names {
         check_relative(name)?;
         if !allowed.contains(name) {
-            return Err(ProposalError::input("source is outside canonical card allowlist"));
+            return Err(ProposalError::input(
+                "source is outside canonical card allowlist",
+            ));
         }
         let matching_roots: Vec<String> = care
             .card_roots
@@ -808,9 +842,7 @@ fn compose_preference(
         .cloned()
         .unwrap_or_default();
     for line in [&old, &new] {
-        if line.trim().is_empty()
-            || line.lines().count() != 1
-            || line.trim_start().starts_with('#')
+        if line.trim().is_empty() || line.lines().count() != 1 || line.trim_start().starts_with('#')
         {
             return Err(ProposalError::input(
                 "old and new preferences must each be one nonempty non-heading line",
@@ -819,15 +851,16 @@ fn compose_preference(
         check_clean(line)?;
     }
     if old == new {
-        return Err(ProposalError::input("old and new preferences are identical"));
+        return Err(ProposalError::input(
+            "old and new preferences are identical",
+        ));
     }
 
     let (care, binding) = load_configuration(target, false)?;
     outside_roots(&target.join(STATE_REL), target, &care)?;
-    let before = read_text_bounded(target, "USER.md", MAX_CARD_BYTES, true)?
-        .ok_or_else(|| {
-            ProposalError::input("preference target line no longer exists in USER.md, nothing changed")
-        })?;
+    let before = read_text_bounded(target, "USER.md", MAX_CARD_BYTES, true)?.ok_or_else(|| {
+        ProposalError::input("preference target line no longer exists in USER.md, nothing changed")
+    })?;
     let mut lines: Vec<String> = Vec::new();
     let mut start = 0;
     for (idx, b) in before.bytes().enumerate() {
@@ -965,8 +998,8 @@ fn load_proposal(
 fn validate_owner(target: &Path, proposal: &Map<String, Value>) -> Result<(), ProposalError> {
     let schema = proposal.get("schema").and_then(Value::as_str).unwrap_or("");
     let require_roots = schema != SCHEMA_PREF;
-    let (_care, current_binding) = load_configuration(target, require_roots)
-        .map_err(|e| e.with_exit(1))?;
+    let (_care, current_binding) =
+        load_configuration(target, require_roots).map_err(|e| e.with_exit(1))?;
     let expected_owner = proposal
         .get("binding")
         .and_then(|b| b.get("owner"))
@@ -990,8 +1023,8 @@ fn validate_owner(target: &Path, proposal: &Map<String, Value>) -> Result<(), Pr
 fn validate_live(target: &Path, proposal: &Map<String, Value>) -> Result<(), ProposalError> {
     let schema = proposal.get("schema").and_then(Value::as_str).unwrap_or("");
     let require_roots = schema != SCHEMA_PREF;
-    let (_care, current_binding) = load_configuration(target, require_roots)
-        .map_err(|e| e.with_exit(1))?;
+    let (_care, current_binding) =
+        load_configuration(target, require_roots).map_err(|e| e.with_exit(1))?;
     if proposal.get("binding") != Some(&current_binding) {
         return Err(ProposalError::state(
             "workspace configuration or binding changed",
@@ -1101,12 +1134,11 @@ fn find_decision(
             && ev.get("to_label").and_then(Value::as_str) == Some(label)
             && ev.get("envelope_content_hash").and_then(Value::as_str) == Some(expected_digest)
         {
-            if let (Some(actual_ev), Some(exp_map)) =
-                (ev.get("evidence").and_then(Value::as_object), expected_ev_map)
-            {
-                let all_match = exp_map
-                    .iter()
-                    .all(|(k, v)| actual_ev.get(k) == Some(v));
+            if let (Some(actual_ev), Some(exp_map)) = (
+                ev.get("evidence").and_then(Value::as_object),
+                expected_ev_map,
+            ) {
+                let all_match = exp_map.iter().all(|(k, v)| actual_ev.get(k) == Some(v));
                 let has_reason = actual_ev
                     .get("reason")
                     .and_then(Value::as_str)
@@ -1153,8 +1185,8 @@ fn already_applied(
     let proposal_id = proposal.get("id").and_then(Value::as_str).unwrap_or("");
     let digest = proposal.get("digest").and_then(Value::as_str).unwrap_or("");
     let receipt_rel = format!("{STATE_REL}/{proposal_id}/apply-receipt.json");
-    let Some(data) = read_bounded(target, &receipt_rel, MAX_STATE_BYTES, true)
-        .map_err(|e| e.with_exit(1))?
+    let Some(data) =
+        read_bounded(target, &receipt_rel, MAX_STATE_BYTES, true).map_err(|e| e.with_exit(1))?
     else {
         return Ok(None);
     };
@@ -1216,8 +1248,7 @@ fn already_applied(
         for m in muts {
             let p = m.get("path").and_then(Value::as_str).unwrap_or("");
             let expected_sha = m.get("after_sha256").and_then(Value::as_str).unwrap_or("");
-            let live = read_bounded(target, p, MAX_CARD_BYTES, true)
-                .map_err(|e| e.with_exit(1))?;
+            let live = read_bounded(target, p, MAX_CARD_BYTES, true).map_err(|e| e.with_exit(1))?;
             let actual_sha = match live {
                 Some(bytes) => sha256_hex(&bytes),
                 None => "absent".to_string(),
@@ -1343,10 +1374,9 @@ pub fn create_command(opts: &CreateOptions) -> ProposalCommandResult {
 
         let mut proposal = match opts.relation.as_str() {
             "replace-preference" => {
-                let hp = opts
-                    .handoff_path
-                    .as_deref()
-                    .ok_or_else(|| ProposalError::input("replace-preference requires a handoff path"))?;
+                let hp = opts.handoff_path.as_deref().ok_or_else(|| {
+                    ProposalError::input("replace-preference requires a handoff path")
+                })?;
                 let hp = check_relative(hp)?;
                 let handoff_text = read_text_bounded(&target, &hp, MAX_CARD_BYTES, false)?
                     .ok_or_else(|| ProposalError::input("handoff not found"))?;
@@ -1385,14 +1415,12 @@ pub fn create_command(opts: &CreateOptions) -> ProposalCommandResult {
                         "handoff requires relation replace-preference",
                     ));
                 }
-                let issue_id = opts
-                    .issue_id
-                    .as_deref()
-                    .ok_or_else(|| ProposalError::input("issue and survivor are required for v1"))?;
-                let survivor_raw = opts
-                    .survivor
-                    .as_deref()
-                    .ok_or_else(|| ProposalError::input("issue and survivor are required for v1"))?;
+                let issue_id = opts.issue_id.as_deref().ok_or_else(|| {
+                    ProposalError::input("issue and survivor are required for v1")
+                })?;
+                let survivor_raw = opts.survivor.as_deref().ok_or_else(|| {
+                    ProposalError::input("issue and survivor are required for v1")
+                })?;
                 let survivor = check_relative(survivor_raw)?;
                 let (care, binding) = load_configuration(&target, true)?;
                 outside_roots(&target.join(STATE_REL), &target, &care)?;
@@ -1435,11 +1463,7 @@ pub fn create_command(opts: &CreateOptions) -> ProposalCommandResult {
     }
 }
 
-pub fn show_command(
-    target: &Path,
-    proposal_id: &str,
-    json_output: bool,
-) -> ProposalCommandResult {
+pub fn show_command(target: &Path, proposal_id: &str, json_output: bool) -> ProposalCommandResult {
     let result: Result<Value, ProposalError> = (|| {
         validate_proposal_id(proposal_id)?;
         let resolved = resolve_target(target).map_err(|e| e.with_exit(1))?;
@@ -1495,7 +1519,11 @@ fn review_or_reject(
                 "proposal digest was rejected; rejection is terminal",
             ));
         }
-        let label = if reject { "edit-rejected" } else { "edit-accepted" };
+        let label = if reject {
+            "edit-rejected"
+        } else {
+            "edit-accepted"
+        };
         if find_decision(&resolved, &proposal, label)?.is_none() {
             let mut ev = decision_evidence(&proposal)
                 .as_object()
@@ -1589,7 +1617,11 @@ pub fn apply_command(
             .ok_or_else(|| ProposalError::state("proposal missing mutations"))?;
         let mut_paths: Vec<String> = muts
             .iter()
-            .filter_map(|m| m.get("path").and_then(Value::as_str).map(ToString::to_string))
+            .filter_map(|m| {
+                m.get("path")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string)
+            })
             .collect();
         refuse_read_only(&care, &mut_paths).map_err(|e| e.with_exit(1))?;
         validate_live(&resolved, &proposal)?;
@@ -1679,8 +1711,8 @@ pub fn apply_command(
             &resolved,
         )
         .map_err(|e| ProposalError::state(e.diagnostic))?;
-        let receipt = kernel::execute(&plan, &resolved)
-            .map_err(|e| ProposalError::state(e.diagnostic))?;
+        let receipt =
+            kernel::execute(&plan, &resolved).map_err(|e| ProposalError::state(e.diagnostic))?;
         Ok(json!({
             "status": receipt.terminal_state,
             "id": proposal_id,

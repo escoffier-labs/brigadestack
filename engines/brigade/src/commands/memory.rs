@@ -32,7 +32,6 @@ use brigade_memory::care::{
     init as care_init, plan_fixes as care_plan_fixes, rollback_preview as care_rollback_preview,
     scan as care_scan, status as care_status, tend as care_tend,
 };
-use brigade_memory::proposals as memory_proposals;
 use brigade_memory::doctor::{DoctorOptions, collect_status, lint as doctor_lint, resolve_paths};
 use brigade_memory::fsio as memory_fsio;
 use brigade_memory::hub_search::{
@@ -43,6 +42,7 @@ use brigade_memory::operations::{
     INVENTORY_DEFAULT_LIMIT, InventoryOptions, format_inventory_text, format_topology_text,
     inventory_payload, topology_payload,
 };
+use brigade_memory::proposals as memory_proposals;
 use brigade_memory::recall::recall;
 use brigade_memory::review::{format_review_text, review_payload};
 use brigade_memory::search::{DEFAULT_LIMIT, search_with_options};
@@ -1420,8 +1420,7 @@ fn run_proposal(args: &MemoryProposalArgs) -> CommandOutcome {
         }
         MemoryProposalCommand::Apply(a) => {
             let target = expand_user(&a.target);
-            let res =
-                memory_proposals::apply_command(&target, &a.proposal_id, &a.digest, a.json);
+            let res = memory_proposals::apply_command(&target, &a.proposal_id, &a.digest, a.json);
             outcome_from_parts(res.exit_code, res.stdout, res.stderr)
         }
     }

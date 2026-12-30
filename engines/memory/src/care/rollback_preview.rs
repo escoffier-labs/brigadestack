@@ -19,14 +19,12 @@ const MAX_PATHS_PER_DECISION: usize = 64;
 const MAX_BRANCH_DEPTH: usize = 16;
 const MAX_ARTIFACT_BYTES: usize = 1024 * 1024;
 
-static DECISION_ID_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^[0-9]{8}T[0-9]{6}Z-[a-z]+-[0-9a-f]{8}$").expect("static regex")
-});
+static DECISION_ID_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^[0-9]{8}T[0-9]{6}Z-[a-z]+-[0-9a-f]{8}$").expect("static regex"));
 static SHA256_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[0-9a-f]{64}$").expect("static regex"));
-static SAFE_LOCAL_ID_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,199}$").expect("static regex")
-});
+static SAFE_LOCAL_ID_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,199}$").expect("static regex"));
 
 const ARTIFACT_KINDS: &[&str] = &[
     "plan",
@@ -62,7 +60,11 @@ fn parse_local_subject(subject: &str) -> Result<(String, String), String> {
     Ok((kind.to_string(), artifact_id.to_string()))
 }
 
-fn read_bounded_no_symlink(root: &Path, rel: &str, max_bytes: usize) -> Result<Vec<u8>, std::io::Error> {
+fn read_bounded_no_symlink(
+    root: &Path,
+    rel: &str,
+    max_bytes: usize,
+) -> Result<Vec<u8>, std::io::Error> {
     if has_symlink_component(root, rel) {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -131,8 +133,14 @@ fn validate_row(row: &Map<String, Value>, name: &str) -> Result<(), ()> {
     if paths.is_empty() || paths.len() > MAX_PATHS_PER_DECISION {
         return Err(());
     }
-    let after = row.get("after_sha256").and_then(Value::as_object).ok_or(())?;
-    let absent = row.get("before_absent").and_then(Value::as_array).ok_or(())?;
+    let after = row
+        .get("after_sha256")
+        .and_then(Value::as_object)
+        .ok_or(())?;
+    let absent = row
+        .get("before_absent")
+        .and_then(Value::as_array)
+        .ok_or(())?;
     if absent.len() != paths.len() || !absent.iter().all(Value::is_boolean) {
         return Err(());
     }
@@ -256,7 +264,11 @@ fn checked_handoff_shape(receipt: Option<&Value>) -> Option<&Map<String, Value>>
     Some(obj)
 }
 
-fn resolve_local_receipt(target: &Path, kind: &str, artifact_id: &str) -> Option<Map<String, Value>> {
+fn resolve_local_receipt(
+    target: &Path,
+    kind: &str,
+    artifact_id: &str,
+) -> Option<Map<String, Value>> {
     let rel = match kind {
         "run" => format!(".brigade/runs/{artifact_id}/run.json"),
         "plan" => format!(".brigade/runs/{artifact_id}/plan.json"),
@@ -467,10 +479,7 @@ fn build_revision(
         .and_then(|arr| arr.get(idx))
         .and_then(Value::as_bool)
         .unwrap_or(true);
-    let decision_id = row
-        .get("decision_id")
-        .and_then(Value::as_str)
-        .unwrap_or("");
+    let decision_id = row.get("decision_id").and_then(Value::as_str).unwrap_or("");
     let created_at = row.get("created_at").and_then(Value::as_str).unwrap_or("");
     let after_sha256 = row
         .get("after_sha256")
@@ -522,13 +531,17 @@ fn build_paths(
         }
     }
 
-    let mut timeline: BTreeMap<String, Vec<(&Map<String, Value>, &'static str)>> = BTreeMap::new();
+    type PathTimeline<'a> = BTreeMap<String, Vec<(&'a Map<String, Value>, &'static str)>>;
+    let mut timeline: PathTimeline<'_> = BTreeMap::new();
     for (row, status) in records {
         if let Some(paths) = row.get("paths").and_then(Value::as_array) {
             for p in paths {
                 if let Some(s) = p.as_str() {
                     if matched_paths.contains(s) {
-                        timeline.entry(s.to_string()).or_default().push((row, *status));
+                        timeline
+                            .entry(s.to_string())
+                            .or_default()
+                            .push((row, *status));
                     }
                 }
             }

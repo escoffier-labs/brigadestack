@@ -19,9 +19,8 @@ pub const JOURNAL_REL: &str = ".brigade/memory-care/journal";
 pub const CARE_LOCK_REL: &str = ".brigade/memory-care/care.lock";
 const LOCK_DEADLINE: Duration = Duration::from_secs(2);
 
-static DECISION_ID_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^[0-9]{8}T[0-9]{6}Z-[a-z]+-[0-9a-f]{8}$").expect("static regex")
-});
+static DECISION_ID_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^[0-9]{8}T[0-9]{6}Z-[a-z]+-[0-9a-f]{8}$").expect("static regex"));
 
 static KIND_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[a-z]+$").expect("static regex"));
 
@@ -107,7 +106,10 @@ pub fn decision_dir(target: &Path, decision_id: &str) -> Result<PathBuf, String>
 
 pub fn load_payload(target: &Path, decision_id: &str) -> Result<Map<String, Value>, String> {
     decision_dir(target, decision_id)?;
-    let path = safe_path(target, &format!("{JOURNAL_REL}/{decision_id}/decision.json"))?;
+    let path = safe_path(
+        target,
+        &format!("{JOURNAL_REL}/{decision_id}/decision.json"),
+    )?;
     let raw = fs::read_to_string(&path).map_err(|_| "decision not found".to_string())?;
     let val: Value =
         serde_json::from_str(&raw).map_err(|_| "invalid decision record: json".to_string())?;
@@ -215,7 +217,10 @@ pub fn decision_from_payload(p: &Map<String, Value>) -> Result<Decision, String>
             .and_then(Value::as_str)
             .ok_or_else(|| "invalid decision record: reason".to_string())?
             .to_string(),
-        card_id: p.get("card_id").and_then(Value::as_str).map(ToString::to_string),
+        card_id: p
+            .get("card_id")
+            .and_then(Value::as_str)
+            .map(ToString::to_string),
         created_at: p
             .get("created_at")
             .and_then(Value::as_str)
@@ -223,8 +228,13 @@ pub fn decision_from_payload(p: &Map<String, Value>) -> Result<Decision, String>
             .to_string(),
         paths,
         after_sha256,
-        hub: p.get("hub").and_then(|v| if v.is_null() { None } else { Some(v.clone()) }),
-        undoes: p.get("undoes").and_then(Value::as_str).map(ToString::to_string),
+        hub: p
+            .get("hub")
+            .and_then(|v| if v.is_null() { None } else { Some(v.clone()) }),
+        undoes: p
+            .get("undoes")
+            .and_then(Value::as_str)
+            .map(ToString::to_string),
         undone_by: p
             .get("undone_by")
             .and_then(Value::as_str)
@@ -245,7 +255,11 @@ pub fn current(target: &Path, rel: &str) -> Result<Option<Vec<u8>>, String> {
     fs::read(&path).map(Some).map_err(|e| format!("{rel}: {e}"))
 }
 
-pub fn before_bytes(target: &Path, decision: &Decision, path: &str) -> Result<Option<Vec<u8>>, String> {
+pub fn before_bytes(
+    target: &Path,
+    decision: &Decision,
+    path: &str,
+) -> Result<Option<Vec<u8>>, String> {
     let index = decision
         .paths
         .iter()
@@ -407,7 +421,7 @@ fn execute_phase(
 
 fn b64_encode(bytes: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity((bytes.len() + 2) / 3 * 4);
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
     for chunk in bytes.chunks(3) {
         let b0 = chunk[0] as u32;
         let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
@@ -483,6 +497,7 @@ fn check_writable_changes(target: &Path, changes: &[Change]) -> Result<(), Strin
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn commit(
     target: &Path,
     kind: &str,
@@ -672,7 +687,11 @@ pub fn commit_phased(
             mode: None,
         });
     }
-    let final_phase = if kind == "undo" { "undone" } else { "committed" };
+    let final_phase = if kind == "undo" {
+        "undone"
+    } else {
+        "committed"
+    };
     let mut final_payload = payload.clone();
     final_payload.insert("phase".to_string(), json!(final_phase));
     final_payload.insert("status".to_string(), json!("committed"));
@@ -718,7 +737,11 @@ pub fn revert(target: &Path, decision_id: &str, reason: &str) -> Result<Decision
     if let Some(ref existing_undo) = d.undone_by {
         if load_payload(target, existing_undo)
             .ok()
-            .and_then(|p| p.get("phase").and_then(Value::as_str).map(ToString::to_string))
+            .and_then(|p| {
+                p.get("phase")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string)
+            })
             .as_deref()
             != Some("abandoned")
         {
@@ -764,10 +787,7 @@ pub fn revert(target: &Path, decision_id: &str, reason: &str) -> Result<Decision
     Ok(undo_decision)
 }
 
-pub fn resolve_prepared(
-    target: &Path,
-    decision_id: Option<&str>,
-) -> Result<Vec<Value>, String> {
+pub fn resolve_prepared(target: &Path, decision_id: Option<&str>) -> Result<Vec<Value>, String> {
     let root = target.join(JOURNAL_REL);
     if !root.exists() {
         return Ok(Vec::new());
@@ -942,7 +962,11 @@ pub fn resolve_prepared(
                 });
             }
         }
-        let final_phase = if d.kind == "undo" { "undone" } else { "committed" };
+        let final_phase = if d.kind == "undo" {
+            "undone"
+        } else {
+            "committed"
+        };
         let mut final_payload = payload.clone();
         final_payload.insert("phase".to_string(), json!(final_phase));
         final_payload.insert("status".to_string(), json!("committed"));

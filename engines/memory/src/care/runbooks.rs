@@ -68,7 +68,11 @@ pub struct PublishResult {
 fn sha256_hex(data: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(data);
-    hasher.finalize().iter().map(|b| format!("{b:02x}")).collect()
+    hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
 
 fn sha256_file(path: &Path) -> io::Result<String> {
@@ -82,7 +86,11 @@ fn sha256_file(path: &Path) -> io::Result<String> {
         }
         hasher.update(&buf[..n]);
     }
-    Ok(hasher.finalize().iter().map(|b| format!("{b:02x}")).collect())
+    Ok(hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect())
 }
 
 fn shipped_specs() -> Result<Vec<RunbookSpec>, (i32, String)> {
@@ -196,9 +204,7 @@ fn read_regular_file(path: &Path, limit: usize) -> io::Result<Vec<u8>> {
         )));
     }
     let mut out = Vec::with_capacity(info.len() as usize);
-    (&mut file)
-        .take(limit as u64 + 1)
-        .read_to_end(&mut out)?;
+    (&mut file).take(limit as u64 + 1).read_to_end(&mut out)?;
     if out.len() > limit {
         return Err(io::Error::other(format!(
             "file exceeds {limit} bytes: {}",
@@ -298,10 +304,7 @@ fn pins_survive_refresh(spec: &RunbookSpec, raw: &[u8]) -> bool {
             .and_then(Value::as_str)
             .is_some_and(|s| !s.is_empty())
         {
-            let cmd = obj
-                .get("command")
-                .and_then(Value::as_str)
-                .unwrap_or("");
+            let cmd = obj.get("command").and_then(Value::as_str).unwrap_or("");
             let name = Path::new(cmd)
                 .file_name()
                 .and_then(|s| s.to_str())
@@ -399,10 +402,8 @@ fn is_executable_file(path: &Path) -> bool {
 
 fn resolve_step_argv0(argv0: &str, cwd: &Path) -> Option<PathBuf> {
     let expanded = fsio::expand_user(Path::new(argv0));
-    let explicit = expanded.is_absolute()
-        || expanded
-            .parent()
-            .is_some_and(|p| !p.as_os_str().is_empty());
+    let explicit =
+        expanded.is_absolute() || expanded.parent().is_some_and(|p| !p.as_os_str().is_empty());
     let candidates: Vec<PathBuf> = if explicit {
         vec![if expanded.is_absolute() {
             expanded
@@ -474,7 +475,9 @@ fn pin_payload_from_runbook(
         let step_num = idx + 1;
         let run_str = step.get("run").and_then(Value::as_str).unwrap_or("");
         let Some(tokens) = command_tokens(run_str) else {
-            return Err(format!("runbook step {step_num} command could not be parsed"));
+            return Err(format!(
+                "runbook step {step_num} command could not be parsed"
+            ));
         };
         let argv0 = &tokens[0];
         let command = Path::new(argv0)
@@ -498,9 +501,8 @@ fn pin_payload_from_runbook(
                 "runbook step {step_num} argv[0] could not be resolved: {argv0}"
             ));
         };
-        let sha256 = sha256_file(&resolved).map_err(|exc| {
-            format!("runbook step {step_num} argv[0] could not be hashed: {exc}")
-        })?;
+        let sha256 = sha256_file(&resolved)
+            .map_err(|exc| format!("runbook step {step_num} argv[0] could not be hashed: {exc}"))?;
         if let Some(prev) = seen.get(&command) {
             if prev != &sha256 {
                 return Err(format!(
@@ -517,15 +519,12 @@ fn pin_payload_from_runbook(
         );
         entry.insert("sha256".to_string(), json!(sha256));
         if let Some(existing) = existing_pins.iter().find(|p| {
-            p.get("command")
-                .and_then(Value::as_str)
-                .map(|c| {
-                    Path::new(c)
-                        .file_name()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or(c)
-                })
-                == Some(command.as_str())
+            p.get("command").and_then(Value::as_str).map(|c| {
+                Path::new(c)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(c)
+            }) == Some(command.as_str())
         }) {
             if let Some(vcmd) = existing
                 .get("version_cmd")
@@ -533,7 +532,10 @@ fn pin_payload_from_runbook(
                 .filter(|s| !s.trim().is_empty())
             {
                 entry.insert("version_cmd".to_string(), json!(vcmd));
-                entry.insert("version".to_string(), json!(run_version_cmd(&resolved, vcmd)));
+                entry.insert(
+                    "version".to_string(),
+                    json!(run_version_cmd(&resolved, vcmd)),
+                );
             }
         }
         pins.push(Value::Object(entry));
@@ -558,7 +560,11 @@ fn backup_file(dest: &Path, stamp: &str) -> io::Result<PathBuf> {
         };
         let backup = parent.join(backup_name);
         let bytes = read_regular_file(dest, MAX_INSTALLED_BYTES)?;
-        match OpenOptions::new().write(true).create_new(true).open(&backup) {
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&backup)
+        {
             Ok(mut out) => {
                 out.write_all(&bytes)?;
                 out.sync_all()?;
@@ -743,7 +749,10 @@ pub fn ensure_memory_care_runbooks(target: &Path, refresh: bool) -> PublishResul
             return PublishResult {
                 exit_code: 2,
                 stdout,
-                stderr: format!("error: invalid runbook destination: {}\n", item.dest.display()),
+                stderr: format!(
+                    "error: invalid runbook destination: {}\n",
+                    item.dest.display()
+                ),
             };
         };
         let stage_dir = if let Some(existing) = stage_dirs.get(&dest_parent) {
@@ -832,7 +841,8 @@ pub fn ensure_memory_care_runbooks(target: &Path, refresh: bool) -> PublishResul
         if let Some(parent) = dest.parent() {
             if let Err(err) = fs::create_dir_all(parent) {
                 cleanup(&stage_dirs);
-                let mut stderr = format!("error: cannot publish runbook {}: {err}\n", dest.display());
+                let mut stderr =
+                    format!("error: cannot publish runbook {}: {err}\n", dest.display());
                 if !done.is_empty() {
                     stderr.push_str(&format!(
                         "already published before the failure: {}\n",
@@ -847,8 +857,10 @@ pub fn ensure_memory_care_runbooks(target: &Path, refresh: bool) -> PublishResul
             }
             if let Some(problem) = dir_problem(target, parent) {
                 cleanup(&stage_dirs);
-                let mut stderr =
-                    format!("error: cannot publish runbook {}: {problem}\n", dest.display());
+                let mut stderr = format!(
+                    "error: cannot publish runbook {}: {problem}\n",
+                    dest.display()
+                );
                 if !done.is_empty() {
                     stderr.push_str(&format!(
                         "already published before the failure: {}\n",
@@ -888,7 +900,8 @@ pub fn ensure_memory_care_runbooks(target: &Path, refresh: bool) -> PublishResul
             Ok(None) => {}
             Err(err) => {
                 cleanup(&stage_dirs);
-                let mut stderr = format!("error: cannot publish runbook {}: {err}\n", dest.display());
+                let mut stderr =
+                    format!("error: cannot publish runbook {}: {err}\n", dest.display());
                 if !done.is_empty() {
                     stderr.push_str(&format!(
                         "already published before the failure: {}\n",

@@ -20,8 +20,10 @@ fn brigade_bin() -> &'static str {
 
 fn temp_fixture(label: &str) -> (PathBuf, PathBuf) {
     let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-    let root =
-        std::env::temp_dir().join(format!("brigade-cli-m6b-{label}-{}-{n}", std::process::id()));
+    let root = std::env::temp_dir().join(format!(
+        "brigade-cli-m6b-{label}-{}-{n}",
+        std::process::id()
+    ));
     let _ = fs::remove_dir_all(&root);
     let home = root.join("home");
     let target = root.join("target");
@@ -155,7 +157,10 @@ fn proposal_v2_consolidate_anchor_review_apply_and_idempotent_replay() {
     let app: Value = serde_json::from_str(&app_out).unwrap();
     assert_eq!(app["status"], "committed");
     let updated_card = fs::read_to_string(cards_dir.join("alpha.md")).unwrap();
-    assert!(updated_card.contains("^c-"), "card should have anchor: {updated_card}");
+    assert!(
+        updated_card.contains("^c-"),
+        "card should have anchor: {updated_card}"
+    );
 
     // Second apply is idempotent ("already-applied")
     let (code, replay_out, err) = run_brigade(
@@ -172,7 +177,11 @@ fn proposal_v2_consolidate_anchor_review_apply_and_idempotent_replay() {
 #[test]
 fn proposal_reject_is_terminal_and_preference_replace_works() {
     let (home, target) = temp_fixture("proposal-pref-reject");
-    fs::write(target.join("USER.md"), "# User\n\nPrefer concise replies.\n").unwrap();
+    fs::write(
+        target.join("USER.md"),
+        "# User\n\nPrefer concise replies.\n",
+    )
+    .unwrap();
     fs::create_dir_all(target.join("handoffs")).unwrap();
     fs::write(
         target.join("handoffs/pref.md"),
@@ -209,17 +218,8 @@ fn proposal_reject_is_terminal_and_preference_replace_works() {
     let (code, rej_out, err) = run_brigade(
         &home,
         &[
-            "memory",
-            "proposal",
-            "reject",
-            &pid,
-            "--target",
-            t,
-            "--digest",
-            &digest,
-            "--reason",
-            "not now",
-            "--json",
+            "memory", "proposal", "reject", &pid, "--target", t, "--digest", &digest, "--reason",
+            "not now", "--json",
         ],
     );
     assert_eq!(code, 0, "stderr: {err}");
@@ -282,15 +282,23 @@ fn care_init_with_runbooks_and_clear_read_recorder() {
     let err = String::from_utf8_lossy(&out_cmd.stderr).to_string();
     assert_eq!(code, 0, "stderr: {err}\nstdout: {out}");
     assert!(out.contains("memory_care_runbooks:"));
-    assert!(target
-        .join(".brigade/memory-care/runbooks/daily-care-pass.json")
-        .is_file());
-    assert!(target
-        .join(".brigade/memory-care/runbooks/lesson-review.json")
-        .is_file());
+    assert!(
+        target
+            .join(".brigade/memory-care/runbooks/daily-care-pass.json")
+            .is_file()
+    );
+    assert!(
+        target
+            .join(".brigade/memory-care/runbooks/lesson-review.json")
+            .is_file()
+    );
 
     // clear-read-recorder requires --confirm
-    fs::write(target.join(".brigade-read-recorder-disabled"), "disk full\n").unwrap();
+    fs::write(
+        target.join(".brigade-read-recorder-disabled"),
+        "disk full\n",
+    )
+    .unwrap();
     let (code, _, err) = run_brigade(
         &home,
         &["memory", "care", "clear-read-recorder", "--target", t],
@@ -312,9 +320,11 @@ fn care_init_with_runbooks_and_clear_read_recorder() {
     );
     assert_eq!(code, 0, "stderr: {err}\nstdout: {out}");
     assert!(!target.join(".brigade-read-recorder-disabled").exists());
-    assert!(target
-        .join(".brigade/memory/read-recorder-cleared.json")
-        .is_file());
+    assert!(
+        target
+            .join(".brigade/memory/read-recorder-cleared.json")
+            .is_file()
+    );
 }
 
 #[test]
@@ -400,7 +410,15 @@ fn care_import_issues_archive_undo_recover_and_rollback_preview() {
     // recover on committed decision returns empty recovery list cleanly
     let (code, rec_out, err) = run_brigade(
         &home,
-        &["memory", "care", "recover", &decision_id, "--target", t, "--json"],
+        &[
+            "memory",
+            "care",
+            "recover",
+            &decision_id,
+            "--target",
+            t,
+            "--json",
+        ],
     );
     assert_eq!(code, 0, "stderr: {err}");
     let rec: Value = serde_json::from_str(&rec_out).unwrap();
@@ -409,7 +427,15 @@ fn care_import_issues_archive_undo_recover_and_rollback_preview() {
     // undo restores stale.md and MEMORY.md link
     let (code, undo_out, err) = run_brigade(
         &home,
-        &["memory", "care", "undo", &decision_id, "--target", t, "--json"],
+        &[
+            "memory",
+            "care",
+            "undo",
+            &decision_id,
+            "--target",
+            t,
+            "--json",
+        ],
     );
     assert_eq!(code, 0, "stderr: {err}\nstdout: {undo_out}");
     assert!(cards_dir.join("stale.md").is_file());
@@ -420,7 +446,14 @@ fn care_import_issues_archive_undo_recover_and_rollback_preview() {
     // rollback-preview invalid subject exits 2
     let (code, _, _) = run_brigade(
         &home,
-        &["memory", "care", "rollback-preview", "bad-subject", "--target", t],
+        &[
+            "memory",
+            "care",
+            "rollback-preview",
+            "bad-subject",
+            "--target",
+            t,
+        ],
     );
     assert_eq!(code, 2);
 
@@ -508,17 +541,8 @@ fn proposal_v1_merge_and_stale_drift_refusal() {
     let (code, _, err) = run_brigade(
         &home,
         &[
-            "memory",
-            "proposal",
-            "review",
-            &pid,
-            "--target",
-            t,
-            "--digest",
-            &digest,
-            "--reason",
-            "approved",
-            "--json",
+            "memory", "proposal", "review", &pid, "--target", t, "--digest", &digest, "--reason",
+            "approved", "--json",
         ],
     );
     assert_eq!(code, 0, "stderr: {err}");
@@ -536,7 +560,11 @@ fn proposal_v1_merge_and_stale_drift_refusal() {
         ],
     );
     assert_eq!(code, 1);
-    assert!(drift_out.contains("drift") || drift_out.contains("changed") || drift_out.contains("mismatch"));
+    assert!(
+        drift_out.contains("drift")
+            || drift_out.contains("changed")
+            || drift_out.contains("mismatch")
+    );
 
     // Restoring original bytes allows apply to succeed
     fs::write(

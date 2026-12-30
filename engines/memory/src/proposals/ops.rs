@@ -70,7 +70,9 @@ pub fn canonical_json_bytes(value: &Value) -> Vec<u8> {
 
 pub fn check_clean(text: &str) -> Result<(), ProposalError> {
     if INJECTION_RE.is_match(text) {
-        return Err(ProposalError::input("injection scan denied proposed material"));
+        return Err(ProposalError::input(
+            "injection scan denied proposed material",
+        ));
     }
     Ok(())
 }
@@ -91,11 +93,15 @@ pub fn check_relative(rel: &str) -> Result<String, ProposalError> {
         || rel.contains("//")
         || rel.contains('\0')
     {
-        return Err(ProposalError::input("path must be a clean relative POSIX path"));
+        return Err(ProposalError::input(
+            "path must be a clean relative POSIX path",
+        ));
     }
     for seg in rel.split('/') {
         if seg.is_empty() || seg == "." || seg == ".." {
-            return Err(ProposalError::input("path must not contain traversal segments"));
+            return Err(ProposalError::input(
+                "path must not contain traversal segments",
+            ));
         }
     }
     Ok(rel.to_string())
@@ -111,7 +117,8 @@ pub struct ClaimBlockView {
 }
 
 pub fn blocks(text: &str) -> Result<Vec<ClaimBlockView>, ProposalError> {
-    let raw = extract_blocks(text).map_err(|e| ProposalError::input(format!("invalid claim blocks: {e}")))?;
+    let raw = extract_blocks(text)
+        .map_err(|e| ProposalError::input(format!("invalid claim blocks: {e}")))?;
     let mut out = Vec::with_capacity(raw.len());
     for b in raw {
         let slice = text[b.start_byte..b.end_byte].to_string();
@@ -185,7 +192,11 @@ pub fn update_metadata(text: &str, fields: &BTreeMap<String, Value>) -> String {
     } else {
         "---\n---\n"
     };
-    let ending = if header.starts_with("---\r\n") { "\r\n" } else { "\n" };
+    let ending = if header.starts_with("---\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
     let norm = header.replace("\r\n", "\n");
     let trimmed = norm.strip_suffix('\n').unwrap_or(&norm);
     let mut lines: Vec<String> = trimmed.split('\n').map(str::to_string).collect();
@@ -223,7 +234,10 @@ pub fn append_history(text: &str, old: &str, now: Option<&str>) -> String {
         Some(n) => format!(", now {n}"),
         None => String::new(),
     };
-    format!("{}\n\npreviously {flat}{suffix}\n", text.trim_end_matches(['\r', '\n']))
+    format!(
+        "{}\n\npreviously {flat}{suffix}\n",
+        text.trim_end_matches(['\r', '\n'])
+    )
 }
 
 fn evidence_refs_from_meta(meta: &Frontmatter) -> Vec<String> {
@@ -309,7 +323,9 @@ pub fn apply_v2_op(
         .and_then(Value::as_str)
         .ok_or_else(|| ProposalError::input("op block id is not a valid claim anchor"))?;
     if !ANCHOR_ID_RE.is_match(block_id) {
-        return Err(ProposalError::input("op block id is not a valid claim anchor"));
+        return Err(ProposalError::input(
+            "op block id is not a valid claim anchor",
+        ));
     }
     let expected_hash = op
         .get("expected_block_hash")
@@ -321,7 +337,9 @@ pub fn apply_v2_op(
         .filter(|b| b.block_id.as_deref() == Some(block_id))
         .collect();
     if matching.len() != 1 || matching[0].sha256 != expected_hash {
-        return Err(ProposalError::input("block id or expected block hash mismatch"));
+        return Err(ProposalError::input(
+            "block id or expected block hash mismatch",
+        ));
     }
     let block = matching[0].clone();
 
@@ -335,7 +353,9 @@ pub fn apply_v2_op(
         }
         check_clean(wording)?;
         if wording.contains('\n') || wording.contains('\r') || wording.contains('^') {
-            return Err(ProposalError::input("claim wording must be one unanchored block"));
+            return Err(ProposalError::input(
+                "claim wording must be one unanchored block",
+            ));
         }
         let parsed = blocks(wording)?;
         if parsed.len() != 1 || parsed[0].text != wording {
@@ -409,7 +429,9 @@ pub fn apply_v2_op(
                 .ok_or_else(|| ProposalError::input("op requires another retained source card"))?;
             let other = check_relative(other_raw)?;
             if other == path || !texts.get(&other).is_some_and(Option::is_some) {
-                return Err(ProposalError::input("op requires another retained source card"));
+                return Err(ProposalError::input(
+                    "op requires another retained source card",
+                ));
             }
             let mut updates = BTreeMap::new();
             updates.insert("status".to_string(), json!("superseded"));
@@ -423,20 +445,27 @@ pub fn apply_v2_op(
                 .ok_or_else(|| ProposalError::input("op requires another retained source card"))?;
             let other = check_relative(other_raw)?;
             if other == path {
-                return Err(ProposalError::input("op requires another retained source card"));
+                return Err(ProposalError::input(
+                    "op requires another retained source card",
+                ));
             }
             let other_text = texts
                 .get(&other)
                 .and_then(|opt| opt.as_ref())
                 .cloned()
                 .ok_or_else(|| ProposalError::input("op requires another retained source card"))?;
-            let norm_a: String = claim_body(&text).split_whitespace().collect::<Vec<_>>().join(" ");
+            let norm_a: String = claim_body(&text)
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
             let norm_b: String = claim_body(&other_text)
                 .split_whitespace()
                 .collect::<Vec<_>>()
                 .join(" ");
             if norm_a != norm_b {
-                return Err(ProposalError::input("merge requires exact duplicate claims"));
+                return Err(ProposalError::input(
+                    "merge requires exact duplicate claims",
+                ));
             }
             let mut updates = BTreeMap::new();
             updates.insert("status".to_string(), json!("merged"));

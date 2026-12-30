@@ -101,15 +101,15 @@ fn queue_path(target: &Path, cfg: &MemoryCareConfig) -> PathBuf {
         return primary;
     }
     let legacy = target.join(LEGACY_OUTPUT_PATH).join("refresh-queue.json");
-    if legacy.is_file() {
-        legacy
-    } else {
-        primary
-    }
+    if legacy.is_file() { legacy } else { primary }
 }
 
 fn imports_path(target: &Path) -> PathBuf {
-    target.join(".brigade").join("work").join("imports").join("inbox.jsonl")
+    target
+        .join(".brigade")
+        .join("work")
+        .join("imports")
+        .join("inbox.jsonl")
 }
 
 struct LocalIdentityIndex {
@@ -129,7 +129,8 @@ impl LocalIdentityIndex {
         }
         match self.entries.get(key) {
             None => {
-                self.entries.insert(key.to_string(), Some(value.to_string()));
+                self.entries
+                    .insert(key.to_string(), Some(value.to_string()));
             }
             Some(Some(existing)) if existing == value => {}
             Some(_) => {
@@ -245,9 +246,7 @@ fn parse_refresh_cards(
             errors.push(format!("{label} requires file"));
             continue;
         };
-        let card_id = explicit
-            .or(raw_id)
-            .unwrap_or_else(|| card_file_str.clone());
+        let card_id = explicit.or(raw_id).unwrap_or_else(|| card_file_str.clone());
         let reason = string_field(card.get("refresh_reason"))
             .or_else(|| string_field(card.get("reason")))
             .or_else(|| string_field(card.get("category")))
@@ -318,11 +317,7 @@ fn parse_refresh_cards(
         record.insert("source".to_string(), json!("memory-care"));
         record.insert(
             "type".to_string(),
-            json!(
-                card.get("type")
-                    .and_then(Value::as_str)
-                    .unwrap_or("docs")
-            ),
+            json!(card.get("type").and_then(Value::as_str).unwrap_or("docs")),
         );
         record.insert(
             "priority".to_string(),
@@ -421,7 +416,10 @@ pub fn import_issues(target: &Path, dry_run: bool, json_output: bool) -> ImportI
         return ImportIssuesResult {
             exit_code: 2,
             stdout: String::new(),
-            stderr: format!("error: --target is not a directory: {}\n", resolved.display()),
+            stderr: format!(
+                "error: --target is not a directory: {}\n",
+                resolved.display()
+            ),
         };
     }
     let cfg = match config::load_config(&resolved) {
@@ -539,7 +537,10 @@ pub fn import_issues(target: &Path, dry_run: bool, json_output: bool) -> ImportI
     let mut dismissed_keys: BTreeSet<(String, String)> = BTreeSet::new();
     let mut fallback_keys: BTreeSet<(String, String, String)> = BTreeSet::new();
     for item in &existing {
-        let status = item.get("status").and_then(Value::as_str).unwrap_or("pending");
+        let status = item
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or("pending");
         if let Some(dk) = dedupe_key(item) {
             if status == "dismissed" {
                 dismissed_keys.insert(dk);
@@ -658,7 +659,10 @@ pub fn import_issues(target: &Path, dry_run: bool, json_output: bool) -> ImportI
     ));
     stdout.push_str(&format!("queued_cards: {}\n", records.len()));
     stdout.push_str(&format!("imported: {}\n", imported.len()));
-    stdout.push_str(&format!("skipped_duplicates: {}\n", skipped_duplicates.len()));
+    stdout.push_str(&format!(
+        "skipped_duplicates: {}\n",
+        skipped_duplicates.len()
+    ));
     if !skipped_dismissed.is_empty() {
         stdout.push_str(&format!("skipped_dismissed: {}\n", skipped_dismissed.len()));
     }
