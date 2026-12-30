@@ -2758,9 +2758,7 @@ impl AuthCooldown {
 fn tool_class_for(name: &str) -> Option<&'static str> {
     match name {
         "handoff_write" => Some("memory_write"),
-        "inbox_ack" | "inbox_list" | "inbox_reply" | "message_send" | "message_status" => {
-            Some("messaging")
-        }
+        "inbox_ack" | "inbox_reply" | "message_send" => Some("messaging"),
         "fleet_answer"
         | "fleet_approve"
         | "fleet_capacity"
@@ -2785,8 +2783,10 @@ fn tool_class_for(name: &str) -> Option<&'static str> {
         | "fleet_work_list"
         | "fleet_work_next"
         | "fleet_work_show"
+        | "inbox_list"
         | "memory_card"
         | "memory_search"
+        | "message_status"
         | "skill_get"
         | "skill_search" => Some("read"),
         _ => None,
