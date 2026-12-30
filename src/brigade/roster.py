@@ -18,6 +18,7 @@ from . import agents as agent_adapters
 SANDBOX_CHOICES = ("read-only", "workspace-write", "danger-full-access")
 CODEX_TRANSPORT_CHOICES = ("exec", "app-server")
 AGENT_TRANSPORT_CHOICES = ("direct", "acpx")
+WORKER_MEMORY_CHOICES = ("off", "hub-read")
 ACPX_TRANSPORT_VERSION = "0.12.0"
 RosterSource = Literal["explicit", "workspace", "worktree-parent", "user"]
 
@@ -60,6 +61,7 @@ class Agent:
     stats: dict[str, str] | None = None
     caveats: tuple[str, ...] = ()
     capabilities: tuple[str, ...] = ()
+    worker_memory: str | None = None
 
     def effective_capabilities(self) -> tuple[str, ...]:
         if self.capabilities:
@@ -85,6 +87,7 @@ class Roster:
     sandbox: str | None = None
     scheduler: str | None = None
     codex_transport: str = "exec"
+    worker_memory: str = "off"
     resolution: RosterResolution | None = None
     # Run-local admission evidence, carried on the effective roster so that
     # subsequent run.json rewrites cannot discard a routing decision.
@@ -328,6 +331,10 @@ def timeout_for(agent: Agent, roster: Roster) -> float:
     return agent.timeout_seconds if agent.timeout_seconds is not None else roster.timeout_seconds
 
 
+def worker_memory_for(agent: Agent, roster: Roster) -> str:
+    return agent.worker_memory if agent.worker_memory is not None else roster.worker_memory
+
+
 def _allowed(cli_ref: str, patterns: tuple[str, ...]) -> bool:
     if not patterns:
         return True
@@ -468,6 +475,11 @@ def load_roster(path: Path, *, resolution: RosterResolution | None = None, text:
         choices = ", ".join(CODEX_TRANSPORT_CHOICES)
         raise ValueError(f"codex_transport must be one of: {choices}")
 
+    worker_memory = data.get("worker_memory", "off")
+    if not isinstance(worker_memory, str) or worker_memory not in WORKER_MEMORY_CHOICES:
+        choices = ", ".join(WORKER_MEMORY_CHOICES)
+        raise ValueError(f"worker_memory must be one of: {choices}")
+
     raw_allow_models = limits.get("allow_models", [])
     if raw_allow_models is None:
         raw_allow_models = []
@@ -535,6 +547,14 @@ def load_roster(path: Path, *, resolution: RosterResolution | None = None, text:
         caveats = _as_string_list(raw_agent.get("caveats"), f"agents.{agent_name}.caveats")
         capabilities = _as_capabilities(raw_agent.get("capabilities"), f"agents.{agent_name}.capabilities")
         command = _as_command(raw_agent.get("command"), f"agents.{agent_name}.command")
+        agent_worker_memory_raw = raw_agent.get("worker_memory")
+        if agent_worker_memory_raw is None:
+            agent_worker_memory = None
+        elif isinstance(agent_worker_memory_raw, str) and agent_worker_memory_raw in WORKER_MEMORY_CHOICES:
+            agent_worker_memory = agent_worker_memory_raw
+        else:
+            choices = ", ".join(WORKER_MEMORY_CHOICES)
+            raise ValueError(f"agents.{agent_name}.worker_memory must be one of: {choices}")
 
         cli_raw = raw_agent.get("cli")
         has_endpoint = endpoint is not None and model is not None
@@ -613,6 +633,7 @@ def load_roster(path: Path, *, resolution: RosterResolution | None = None, text:
             stats=stats,
             caveats=caveats,
             capabilities=capabilities,
+            worker_memory=agent_worker_memory,
         )
 
     if orchestrator not in parsed_agents:
@@ -676,6 +697,7 @@ def load_roster(path: Path, *, resolution: RosterResolution | None = None, text:
         sandbox=sandbox,
         scheduler=scheduler,
         codex_transport=codex_transport,
+        worker_memory=worker_memory,
         resolution=resolution,
         t3_targets=t3_targets,
         orca_targets=orca_targets,
