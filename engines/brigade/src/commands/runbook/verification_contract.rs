@@ -26,19 +26,32 @@ impl CommandSpec {
 
 #[derive(Debug, Clone)]
 pub struct VerificationBudget {
-    pub max_latency_seconds: f64,
-    pub max_tokens: Option<u64>,
+    pub latency_seconds: f64,
+    pub token_budget: Option<u64>,
+    pub wall_clock_seconds: Option<u64>,
+    pub worker_dispatch_count: Option<u64>,
+    pub input_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
 }
 
 impl VerificationBudget {
     pub fn to_json(&self) -> JsonValue {
         let mut obj = Map::new();
-        obj.insert(
-            "max_latency_seconds".into(),
-            number_json(self.max_latency_seconds),
-        );
-        if let Some(max_tokens) = self.max_tokens {
-            obj.insert("max_tokens".into(), json!(max_tokens));
+        obj.insert("latency_seconds".into(), number_json(self.latency_seconds));
+        if let Some(token_budget) = self.token_budget {
+            obj.insert("token_budget".into(), json!(token_budget));
+        }
+        if let Some(wall_clock_seconds) = self.wall_clock_seconds {
+            obj.insert("wall_clock_seconds".into(), json!(wall_clock_seconds));
+        }
+        if let Some(worker_dispatch_count) = self.worker_dispatch_count {
+            obj.insert("worker_dispatch_count".into(), json!(worker_dispatch_count));
+        }
+        if let Some(input_tokens) = self.input_tokens {
+            obj.insert("input_tokens".into(), json!(input_tokens));
+        }
+        if let Some(output_tokens) = self.output_tokens {
+            obj.insert("output_tokens".into(), json!(output_tokens));
         }
         JsonValue::Object(obj)
     }
@@ -177,6 +190,14 @@ fn positive_f64(val: Option<&JsonValue>) -> Option<f64> {
     } else {
         None
     }
+}
+
+fn non_negative_u64(val: Option<&JsonValue>) -> Option<u64> {
+    let v = val?;
+    if v.is_boolean() {
+        return None;
+    }
+    v.as_u64()
 }
 
 fn positive_u64(val: Option<&JsonValue>) -> Option<u64> {
@@ -333,17 +354,31 @@ pub fn validate_contract_payload(
     match payload.get("budget").and_then(JsonValue::as_object) {
         None => errors.push("verification_contract.budget must be a JSON object".into()),
         Some(budget) => {
-            if positive_f64(budget.get("max_latency_seconds")).is_none() {
+            if positive_f64(budget.get("latency_seconds")).is_none() {
                 errors.push(
-                    "verification_contract.budget.max_latency_seconds must be a positive number"
-                        .into(),
+                    "verification_contract.budget.latency_seconds must be a positive number".into(),
                 );
             }
-            if let Some(mt) = budget.get("max_tokens") {
-                if !mt.is_null() && positive_u64(Some(mt)).is_none() {
+            if let Some(tb) = budget.get("token_budget") {
+                if !tb.is_null() && non_negative_u64(Some(tb)).is_none() {
                     errors.push(
-                        "verification_contract.budget.max_tokens must be a positive integer".into(),
+                        "verification_contract.budget.token_budget must be a non-negative integer"
+                            .into(),
                     );
+                }
+            }
+            for field in [
+                "wall_clock_seconds",
+                "worker_dispatch_count",
+                "input_tokens",
+                "output_tokens",
+            ] {
+                if let Some(val) = budget.get(field) {
+                    if !val.is_null() && positive_u64(Some(val)).is_none() {
+                        errors.push(format!(
+                            "verification_contract.budget.{field} must be a positive integer"
+                        ));
+                    }
                 }
             }
         }
@@ -385,8 +420,12 @@ pub fn contract_from_payload(
             .map(str::to_string),
     };
     let budget = VerificationBudget {
-        max_latency_seconds: positive_f64(budget_obj.get("max_latency_seconds")).unwrap(),
-        max_tokens: positive_u64(budget_obj.get("max_tokens")),
+        latency_seconds: positive_f64(budget_obj.get("latency_seconds")).unwrap(),
+        token_budget: non_negative_u64(budget_obj.get("token_budget")),
+        wall_clock_seconds: positive_u64(budget_obj.get("wall_clock_seconds")),
+        worker_dispatch_count: positive_u64(budget_obj.get("worker_dispatch_count")),
+        input_tokens: positive_u64(budget_obj.get("input_tokens")),
+        output_tokens: positive_u64(budget_obj.get("output_tokens")),
     };
     Ok(VerificationContract {
         schema: VERIFICATION_CONTRACT_SCHEMA.to_string(),
@@ -516,25 +555,31 @@ pub fn budget_use_payload(
     tokens_used: Option<u64>,
 ) -> JsonValue {
     let rounded = (latency_seconds_used * 10000.0).round() / 10000.0;
+    let mut exhausted = latency_seconds_used > contract.budget.latency_seconds;
+    if let (Some(used), Some(limit)) = (tokens_used, contract.budget.token_budget) {
+        if used > limit {
+            exhausted = true;
+        }
+    }
     let mut obj = Map::new();
     obj.insert(
-        "max_latency_seconds".into(),
-        number_json(contract.budget.max_latency_seconds),
+        "latency_seconds_budget".into(),
+        number_json(contract.budget.latency_seconds),
     );
     obj.insert("latency_seconds_used".into(), json!(rounded));
     obj.insert(
-        "latency_within_budget".into(),
-        json!(latency_seconds_used <= contract.budget.max_latency_seconds),
+        "token_budget".into(),
+        contract
+            .budget
+            .token_budget
+            .map(|n| json!(n))
+            .unwrap_or(JsonValue::Null),
     );
-    if let Some(max_tokens) = contract.budget.max_tokens {
-        obj.insert("max_tokens".into(), json!(max_tokens));
-        if let Some(used) = tokens_used {
-            obj.insert("tokens_used".into(), json!(used));
-            obj.insert("tokens_within_budget".into(), json!(used <= max_tokens));
-        }
-    } else if let Some(used) = tokens_used {
-        obj.insert("tokens_used".into(), json!(used));
-    }
+    obj.insert(
+        "tokens_used".into(),
+        tokens_used.map(|n| json!(n)).unwrap_or(JsonValue::Null),
+    );
+    obj.insert("exhausted".into(), json!(exhausted));
     JsonValue::Object(obj)
 }
 

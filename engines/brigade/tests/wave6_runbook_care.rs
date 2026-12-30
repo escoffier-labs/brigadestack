@@ -87,7 +87,7 @@ fn runbook_verification_contract_passing_command_and_argv() {
                     "policy": "none"
                 },
                 "budget": {
-                    "max_latency_seconds": 30
+                    "latency_seconds": 30
                 }
             }
         }))
@@ -125,7 +125,8 @@ fn runbook_verification_contract_passing_command_and_argv() {
     assert_eq!(receipt["model_completion"]["status"], "completed");
     assert_eq!(receipt["verification"]["status"], "passed");
     assert_eq!(receipt["verification"]["exit_code"], 0);
-    assert_eq!(receipt["budget_use"]["latency_within_budget"], true);
+    assert_eq!(receipt["budget_use"]["latency_seconds_budget"], 30);
+    assert_eq!(receipt["budget_use"]["exhausted"], false);
     assert!(receipt["digests"]["logs"]["verification.stdout.log"].is_string());
     assert!(receipt["digests"]["logs"]["verification.stderr.log"].is_string());
 
@@ -146,7 +147,7 @@ fn runbook_verification_contract_passing_command_and_argv() {
                     "policy": "manual"
                 },
                 "budget": {
-                    "max_latency_seconds": 30
+                    "latency_seconds": 30
                 }
             }
         }))
@@ -187,7 +188,7 @@ fn runbook_verification_contract_failure_triggers_rollback_and_timeout() {
                     "command": "rm created-by-step.txt"
                 },
                 "budget": {
-                    "max_latency_seconds": 30
+                    "latency_seconds": 30
                 }
             }
         }))
@@ -234,7 +235,7 @@ fn runbook_verification_contract_failure_triggers_rollback_and_timeout() {
                     "policy": "manual"
                 },
                 "budget": {
-                    "max_latency_seconds": 30
+                    "latency_seconds": 30
                 }
             }
         }))

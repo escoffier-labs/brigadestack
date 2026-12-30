@@ -1261,7 +1261,7 @@ fn execute_plan(
                     let verifier_timeout = contract
                         .verifier
                         .timeout_seconds
-                        .unwrap_or(contract.budget.max_latency_seconds);
+                        .unwrap_or(contract.budget.latency_seconds);
                     let verify_start = Instant::now();
                     let (v_rc, v_timed_out, v_stdout, v_stderr) = run_command_with_timeout(
                         &verifier_cmd,
@@ -1280,17 +1280,14 @@ fn execute_plan(
                     log_digests.insert(v_stdout_name, json!(sha256_hex(&v_stdout)));
                     log_digests.insert(v_stderr_name, json!(sha256_hex(&v_stderr)));
 
-                    let within_budget = verify_elapsed <= contract.budget.max_latency_seconds;
+                    let within_budget = verify_elapsed <= contract.budget.latency_seconds;
                     let (v_status, v_detail) = if v_timed_out {
                         ("timed_out", Some("verifier timed out"))
                     } else if v_rc == 0 && within_budget {
                         verification_passed = true;
                         ("passed", None)
                     } else if v_rc == 0 {
-                        (
-                            "failed",
-                            Some("verifier exceeded budget max_latency_seconds"),
-                        )
+                        ("failed", Some("verifier exceeded budget latency_seconds"))
                     } else {
                         ("failed", Some("verifier exited with non-zero status"))
                     };
