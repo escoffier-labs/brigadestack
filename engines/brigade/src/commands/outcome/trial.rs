@@ -563,7 +563,11 @@ fn load_hook_session_payload(
     start_id: Option<&str>,
 ) -> Option<Map<String, Value>> {
     let fp = fingerprint_from_producer_id(session_id)?;
-    let hooks_dir = target.join(".brigade").join("hooks").join("claude");
+    let hooks_dir = target
+        .join(".brigade")
+        .join("work")
+        .join("claude-hooks")
+        .join("sessions");
     let entries = fs::read_dir(&hooks_dir).ok()?;
     let resolved_target = fs::canonicalize(target).unwrap_or_else(|_| target.to_path_buf());
     let mut matches: Vec<Map<String, Value>> = Vec::new();
