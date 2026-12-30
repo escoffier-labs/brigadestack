@@ -556,7 +556,7 @@ fn work_task_done_and_edge_remove_end_to_end() {
         unported_task.status.code(),
         Some(i32::from(EXIT_NOT_PORTED))
     );
-    let unported_plan_write = brigade(
+    let plan_write = brigade(
         home.path(),
         &[
             "work",
@@ -568,8 +568,24 @@ fn work_task_done_and_edge_remove_end_to_end() {
             "--write",
         ],
     );
+    assert_eq!(plan_write.status.code(), Some(0));
+    assert!(stdout(&plan_write).contains("wrote plan:"));
+    let unported_plan_research = brigade(
+        home.path(),
+        &[
+            "work",
+            "task",
+            "plan",
+            "20260809-140000-parent-aaa111",
+            "-t",
+            target,
+            "--write",
+            "--from-research",
+            "run-1",
+        ],
+    );
     assert_eq!(
-        unported_plan_write.status.code(),
+        unported_plan_research.status.code(),
         Some(i32::from(EXIT_NOT_PORTED))
     );
     let unported_edge = brigade(home.path(), &["work", "task", "edge", "add", "-t", target]);

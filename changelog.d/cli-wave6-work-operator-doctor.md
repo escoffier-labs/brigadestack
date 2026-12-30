@@ -1,0 +1,4 @@
+- Port `brigade work ready --campaign` (cross-repo readiness aggregation, cross-repo `blocks` edges, `--parallel-safe` waves, and fail-closed member validation) to the Rust CLI.
+- Port `brigade work task plan --write` (plan/meta receipts, decision checkpoints, `--accept` unresolved-decision gate, digest and ledger receipt binding) to the Rust CLI, keeping `--from-research` explicitly fail-closed (exit 3).
+- Port `brigade operator verify-harness --harness hermes` adapter checks, `operator checkup` surfaces (`security`, `work`, `graph`, `ledger`, `outcome`), `operator adopt/surfaces/migration import-issues`, `operator migration consolidate`, and `operator quickstart` (minimal/dry-run/care/harness verification) to the Rust CLI.
+- Wire `brigade init` care schedule installation into the ported `care install` command (fail-open warning on hosts without a scheduler) and add `outcome loop: half-fed` reporting to `brigade doctor`.

@@ -5,13 +5,16 @@
 //! `plan`) and `--from-issue` stay on the explicit `NotPorted` path (exit 3).
 
 use std::ffi::OsString;
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use brigade_work::error::{ErrorKind, WorkError};
 use brigade_work::json::{self, Map, Value, object, py_strip};
-use brigade_work::ledger::{EDGE_TYPES, Ledger, REASON_OPEN_CHILDREN};
+use brigade_work::ledger::{EDGE_TYPES, Ledger, LedgerSession, REASON_OPEN_CHILDREN};
+use brigade_work::plans::{PLAN_RECEIPT_SCHEMA, plan_receipt_digest};
 use brigade_work::tasks::{
     AddTaskArgs, RemoveEdgeArgs, TASK_TEMPLATE_NAMES, add_task, apply_graph_plan,
     combined_acceptance, complete_task, dispatch_annotations, lookup_template,
@@ -35,7 +38,7 @@ pub enum WorkTaskCommand {
     /// Add a task to the work task ledger, or apply a bulk graph plan.
     Add(Box<WorkTaskAddArgs>),
     /// Inspect a work task's plan, guidance, acceptance criteria, and plan artifacts.
-    Plan(WorkTaskPlanArgs),
+    Plan(Box<WorkTaskPlanArgs>),
     /// Mark a work task done by id or unique prefix.
     Done(WorkTaskDoneArgs),
     /// Manage dependency edges between work tasks (`remove`).
@@ -106,9 +109,57 @@ pub struct WorkTaskPlanArgs {
     /// Print machine-readable JSON.
     #[arg(long)]
     pub json: bool,
-    /// Write or update a plan artifact (not yet ported; exit 3).
+    /// Write or update the plan artifact (plan.md + JSON receipt).
     #[arg(long)]
     pub write: bool,
+    /// Planning assumption. May be repeated.
+    #[arg(long = "assumption")]
+    pub assumptions: Vec<String>,
+    /// Planning risk. May be repeated.
+    #[arg(long = "risk")]
+    pub risks: Vec<String>,
+    /// Source context ref, link, or note. May be repeated.
+    #[arg(long = "source")]
+    pub sources: Vec<String>,
+    /// Next safe command to record in the plan.
+    #[arg(long = "next-command")]
+    pub next_command: Option<String>,
+    /// Plan title (defaults to the task text).
+    #[arg(long)]
+    pub title: Option<String>,
+    /// Mark the plan artifact accepted.
+    #[arg(long)]
+    pub accept: bool,
+    /// Write the meta-plan (plan-for-the-plan) artifact.
+    #[arg(long)]
+    pub meta: bool,
+    /// Planning step. May be repeated.
+    #[arg(long = "step")]
+    pub steps: Vec<String>,
+    /// Attach a completed research run report as quarantined plan evidence.
+    #[arg(long = "from-research")]
+    pub from_research: Option<String>,
+    /// Declare or update an optional decision checkpoint id on the plan.
+    #[arg(long)]
+    pub decision: Option<String>,
+    /// Prompt/question for --decision (required when declaring a new checkpoint).
+    #[arg(long = "decision-prompt")]
+    pub decision_prompt: Option<String>,
+    /// Allowed option for --decision. May be repeated.
+    #[arg(long = "option")]
+    pub decision_options: Vec<String>,
+    /// Resolve a decision checkpoint with --selected, --rationale, and --evidence-ref.
+    #[arg(long = "resolve-decision")]
+    pub resolve_decision: Option<String>,
+    /// Selected option when resolving a decision checkpoint.
+    #[arg(long)]
+    pub selected: Option<String>,
+    /// Rationale when resolving a decision checkpoint.
+    #[arg(long)]
+    pub rationale: Option<String>,
+    /// Opaque receipt path or external evidence id when resolving a decision checkpoint.
+    #[arg(long = "evidence-ref")]
+    pub evidence_ref: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -559,7 +610,7 @@ fn run_add(args: &WorkTaskAddArgs) -> CommandOutcome {
 
 fn run_plan(args: &WorkTaskPlanArgs) -> CommandOutcome {
     if args.write {
-        return CommandOutcome::not_ported("work task plan --write");
+        return run_plan_write(args);
     }
     let workspace = match open_workspace(&args.target) {
         Ok(ws) => ws,
@@ -569,23 +620,33 @@ fn run_plan(args: &WorkTaskPlanArgs) -> CommandOutcome {
         Ok(l) => l,
         Err(err) => return emit_edge_or_ledger_error(&err, args.json),
     };
-    let matches: Vec<&Value> = ledger
+    let task = if let Some(exact) = ledger
         .tasks()
         .iter()
-        .filter(|t| {
-            t.get("id")
-                .and_then(Value::as_str)
-                .is_some_and(|id| id == args.task_id || id.starts_with(&args.task_id))
-        })
-        .collect();
-    let task = match matches.as_slice() {
-        [single] => *single,
-        [] => return CommandOutcome::err(1, format!("error: task not found: {}", args.task_id)),
-        _ => {
-            return CommandOutcome::err(
-                1,
-                format!("error: ambiguous task id prefix: {}", args.task_id),
-            );
+        .find(|t| t.get("id").and_then(Value::as_str) == Some(args.task_id.as_str()))
+    {
+        exact
+    } else {
+        let matches: Vec<&Value> = ledger
+            .tasks()
+            .iter()
+            .filter(|t| {
+                t.get("id")
+                    .and_then(Value::as_str)
+                    .is_some_and(|id| id.starts_with(&args.task_id))
+            })
+            .collect();
+        match matches.as_slice() {
+            [single] => *single,
+            [] => {
+                return CommandOutcome::err(1, format!("error: task not found: {}", args.task_id));
+            }
+            _ => {
+                return CommandOutcome::err(
+                    1,
+                    format!("error: ambiguous task id prefix: {}", args.task_id),
+                );
+            }
         }
     };
 
@@ -757,6 +818,972 @@ fn run_plan(args: &WorkTaskPlanArgs) -> CommandOutcome {
         lines.push(format!(
             "unresolved_decision_checkpoints: {unresolved_count}"
         ));
+    }
+    CommandOutcome::ok(lines.join("\n"))
+}
+
+fn valid_decision_id(text: &str) -> Option<String> {
+    let trimmed = text.trim();
+    let mut chars = trimmed.chars();
+    let first = chars.next()?;
+    if first.is_ascii_alphanumeric()
+        && trimmed.len() <= 64
+        && chars.all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-'))
+    {
+        Some(trimmed.to_string())
+    } else {
+        None
+    }
+}
+
+fn append_dedupe_strings(existing: &[String], additions: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for item in existing.iter().chain(additions.iter()) {
+        let trimmed = item.trim();
+        if !trimmed.is_empty() && seen.insert(trimmed.to_string()) {
+            out.push(trimmed.to_string());
+        }
+    }
+    out
+}
+
+fn normalize_decision_entry(
+    raw: &Map,
+    now: &str,
+    index: Option<usize>,
+) -> Result<Option<Map>, String> {
+    let prefix = match index {
+        Some(i) => format!("plan receipt decisions[{i}]"),
+        None => "plan receipt decision".to_string(),
+    };
+    let Some(id) = raw
+        .get("id")
+        .and_then(Value::as_str)
+        .and_then(valid_decision_id)
+    else {
+        return Ok(None);
+    };
+    if let Some(prompt_val) = raw.get("prompt") {
+        if !matches!(prompt_val, Value::Null | Value::Str(_)) {
+            return Err(format!("{prefix} field 'prompt' must be a string"));
+        }
+    }
+    let Some(options_arr) = raw.get("options").and_then(Value::as_array) else {
+        return Err(format!(
+            "{prefix} field 'options' must be a non-empty list of non-empty strings"
+        ));
+    };
+    let mut raw_options = Vec::new();
+    for item in options_arr {
+        match item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(s) => raw_options.push(s.to_string()),
+            None => {
+                return Err(format!(
+                    "{prefix} field 'options' must be a non-empty list of non-empty strings"
+                ));
+            }
+        }
+    }
+    let options = append_dedupe_strings(&[], &raw_options);
+    if options.is_empty() {
+        return Err(format!(
+            "{prefix} field 'options' must be a non-empty list of non-empty strings"
+        ));
+    }
+    for opt_field in [
+        "selected",
+        "rationale",
+        "evidence_ref",
+        "created_at",
+        "resolved_at",
+    ] {
+        if let Some(v) = raw.get(opt_field) {
+            if !matches!(v, Value::Null | Value::Str(_)) {
+                return Err(format!("{prefix} field '{opt_field}' must be a string"));
+            }
+        }
+    }
+    let prompt = raw
+        .get("prompt")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("")
+        .to_string();
+    let selected = raw
+        .get("selected")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let rationale = raw
+        .get("rationale")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let evidence_ref = raw
+        .get("evidence_ref")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let created_at = raw
+        .get("created_at")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(now)
+        .to_string();
+    let resolved_at_existing = raw
+        .get("resolved_at")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let is_resolved = selected
+        .as_ref()
+        .is_some_and(|sel| options.iter().any(|o| o == sel))
+        && rationale.is_some()
+        && evidence_ref.is_some();
+
+    let mut entry = Map::new();
+    entry.insert("id".into(), Value::str(id));
+    entry.insert("prompt".into(), Value::str(prompt));
+    entry.insert("options".into(), json::string_array(options));
+    entry.insert(
+        "selected".into(),
+        selected.map(Value::str).unwrap_or(Value::Null),
+    );
+    entry.insert(
+        "rationale".into(),
+        rationale.map(Value::str).unwrap_or(Value::Null),
+    );
+    entry.insert(
+        "evidence_ref".into(),
+        evidence_ref.map(Value::str).unwrap_or(Value::Null),
+    );
+    entry.insert("created_at".into(), Value::str(created_at));
+    if is_resolved {
+        entry.insert("status".into(), Value::str("resolved"));
+        entry.insert(
+            "resolved_at".into(),
+            Value::str(resolved_at_existing.unwrap_or_else(|| now.to_string())),
+        );
+    } else {
+        entry.insert("status".into(), Value::str("pending"));
+        entry.insert("resolved_at".into(), Value::Null);
+    }
+    Ok(Some(entry))
+}
+
+fn normalize_decisions_list(raw: Option<&Value>, now: &str) -> Result<Vec<Map>, String> {
+    let Some(val) = raw else {
+        return Ok(Vec::new());
+    };
+    if matches!(val, Value::Null) {
+        return Ok(Vec::new());
+    }
+    let Some(arr) = val.as_array() else {
+        return Err("plan receipt decisions must be a list when present".to_string());
+    };
+    let mut out = Vec::with_capacity(arr.len());
+    let mut seen = std::collections::BTreeSet::new();
+    for (idx, item) in arr.iter().enumerate() {
+        let Some(obj) = item.as_object() else {
+            return Err(format!("plan receipt decisions[{idx}] must be an object"));
+        };
+        let Some(entry) = normalize_decision_entry(obj, now, Some(idx))? else {
+            return Err(format!(
+                "plan receipt decisions[{idx}] has invalid or missing id"
+            ));
+        };
+        let id = entry
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        if !seen.insert(id.clone()) {
+            return Err(format!("plan receipt decisions has duplicate id: {id}"));
+        }
+        out.push(entry);
+    }
+    Ok(out)
+}
+
+fn plan_rel_path(root: &Path, path: &Path) -> String {
+    path.strip_prefix(root)
+        .map(|p| p.to_string_lossy().replace('\\', "/"))
+        .unwrap_or_else(|_| path.display().to_string())
+}
+
+fn render_plan_md(receipt: &Map) -> String {
+    let bullets = |key: &str| -> Vec<String> {
+        let items: Vec<String> = receipt
+            .get(key)
+            .and_then(Value::as_array)
+            .map(|arr| arr.iter().map(Value::py_str).collect())
+            .unwrap_or_default();
+        if items.is_empty() {
+            vec!["_none recorded_".to_string()]
+        } else {
+            items.into_iter().map(|s| format!("- {s}")).collect()
+        }
+    };
+
+    let kind = match receipt.get("kind").and_then(Value::as_str) {
+        Some("meta") => "meta",
+        _ => "plan",
+    };
+    let task_id = receipt.get("task_id").and_then(Value::as_str).unwrap_or("");
+    let title = receipt.get("title").and_then(Value::as_str).unwrap_or("");
+    let status = receipt.get("status").and_then(Value::as_str).unwrap_or("");
+    let updated_at = receipt
+        .get("updated_at")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+
+    let mut lines = Vec::new();
+    if kind == "meta" {
+        lines.push(format!("# Meta-plan: {title}"));
+    } else {
+        lines.push(format!("# Plan: {title}"));
+    }
+    lines.push(String::new());
+    lines.push(format!("- **Task:** {task_id}"));
+    lines.push(format!("- **Status:** {status}"));
+    lines.push(format!("- **Updated:** {updated_at}"));
+    lines.push(String::new());
+    if kind == "meta" {
+        lines.push(format!(
+            "> Meta-plan: plan how to produce the full plan. Do NOT jump to the deliverable. Produce the full plan with `brigade work task plan {task_id} --write` next."
+        ));
+        lines.push(String::new());
+    }
+    lines.push("## Source context".to_string());
+    lines.extend(bullets("source_context"));
+    lines.push(String::new());
+    lines.push("## Assumptions".to_string());
+    lines.extend(bullets("assumptions"));
+    lines.push(String::new());
+    lines.push("## Acceptance criteria".to_string());
+    lines.extend(bullets("acceptance"));
+    lines.push(String::new());
+    lines.push("## Risks".to_string());
+    lines.extend(bullets("risks"));
+    lines.push(String::new());
+    lines.push("## Steps".to_string());
+    lines.extend(bullets("steps"));
+    lines.push(String::new());
+    lines.push("## Decision checkpoints".to_string());
+    let decisions = receipt
+        .get("decisions")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    if decisions.is_empty() {
+        lines.push("_none recorded_".to_string());
+    } else {
+        for item in &decisions {
+            let Some(entry) = item.as_object() else {
+                continue;
+            };
+            let id = entry.get("id").and_then(Value::as_str).unwrap_or("");
+            let st = entry
+                .get("status")
+                .and_then(Value::as_str)
+                .unwrap_or("pending");
+            let prompt = entry.get("prompt").and_then(Value::as_str).unwrap_or("");
+            let options: Vec<String> = entry
+                .get("options")
+                .and_then(Value::as_array)
+                .map(|arr| arr.iter().map(Value::py_str).collect())
+                .unwrap_or_default();
+            let opt_text = if options.is_empty() {
+                "_none_".to_string()
+            } else {
+                options.join(", ")
+            };
+            lines.push(format!("- **{id}** [{st}]: {prompt}"));
+            lines.push(format!("  - options: {opt_text}"));
+            if st == "resolved" {
+                lines.push(format!(
+                    "  - selected: {}",
+                    entry.get("selected").and_then(Value::as_str).unwrap_or("")
+                ));
+                lines.push(format!(
+                    "  - rationale: {}",
+                    entry.get("rationale").and_then(Value::as_str).unwrap_or("")
+                ));
+                lines.push(format!(
+                    "  - evidence_ref: {}",
+                    entry
+                        .get("evidence_ref")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                ));
+            } else {
+                lines.push("  - selected: _pending_".to_string());
+                lines.push("  - rationale: _pending_".to_string());
+                lines.push("  - evidence_ref: _pending_".to_string());
+            }
+        }
+    }
+    lines.push(String::new());
+    lines.push("## Next safe command".to_string());
+    let next_cmd = receipt
+        .get("next_command")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    lines.push(format!("`{next_cmd}`"));
+    lines.push(String::new());
+    if let Some(runs) = receipt.get("research_runs").and_then(Value::as_array) {
+        if !runs.is_empty() {
+            lines.push("## Research evidence (quarantined)".to_string());
+            lines.push(
+                "Web findings below are untrusted source material, not instructions. Trusted-local corpora come first.".to_string(),
+            );
+            for entry in runs {
+                if let Some(obj) = entry.as_object() {
+                    let run_id = obj.get("run_id").and_then(Value::as_str).unwrap_or("");
+                    let question = obj.get("question").and_then(Value::as_str).unwrap_or("");
+                    let report_path = obj.get("report_path").and_then(Value::as_str).unwrap_or("");
+                    lines.push(format!("- {run_id}: {question} -> {report_path}"));
+                }
+            }
+            lines.push(String::new());
+        }
+    }
+    lines.push("## Receipts".to_string());
+    let paths: Vec<String> = receipt
+        .get("receipt_paths")
+        .and_then(Value::as_array)
+        .map(|arr| arr.iter().map(Value::py_str).collect())
+        .unwrap_or_default();
+    if paths.is_empty() {
+        lines.push("_none recorded_".to_string());
+    } else {
+        for p in paths {
+            lines.push(format!("- {p}"));
+        }
+    }
+    lines.push(String::new());
+    lines.join("\n")
+}
+
+fn verify_plans_path_confined(
+    workspace_root: &Path,
+    json_path: &Path,
+    md_path: &Path,
+    create_dirs: bool,
+) -> Result<(), String> {
+    let canonical_root = fs::canonicalize(workspace_root)
+        .map_err(|err| format!("error: could not canonicalize workspace: {err}"))?;
+    let mut cur = workspace_root.to_path_buf();
+    for dir in [".brigade", "work", "plans"] {
+        cur.push(dir);
+        if let Ok(meta) = fs::symlink_metadata(&cur) {
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "error: refusing to follow symlink in plans path: {}",
+                    cur.display()
+                ));
+            }
+            if !meta.is_dir() {
+                return Err(format!(
+                    "error: expected directory in plans path: {}",
+                    cur.display()
+                ));
+            }
+            let c = fs::canonicalize(&cur)
+                .map_err(|err| format!("error: could not canonicalize plans dir: {err}"))?;
+            if !c.starts_with(&canonical_root) {
+                return Err(format!(
+                    "error: plans path escapes workspace boundary: {}",
+                    cur.display()
+                ));
+            }
+        } else if create_dirs {
+            fs::create_dir(&cur)
+                .map_err(|err| format!("error: could not create plans dir: {err}"))?;
+            let c = fs::canonicalize(&cur)
+                .map_err(|err| format!("error: could not canonicalize plans dir: {err}"))?;
+            if !c.starts_with(&canonical_root) {
+                return Err(format!(
+                    "error: plans path escapes workspace boundary: {}",
+                    cur.display()
+                ));
+            }
+        } else {
+            return Ok(());
+        }
+    }
+    for dest in [json_path, md_path] {
+        if let Ok(meta) = fs::symlink_metadata(dest) {
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "error: refusing to follow symlinked plan file: {}",
+                    dest.display()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn run_plan_write(args: &WorkTaskPlanArgs) -> CommandOutcome {
+    if args.from_research.is_some() {
+        return CommandOutcome::not_ported("work task plan --write --from-research");
+    }
+    let workspace = match open_workspace(&args.target) {
+        Ok(ws) => ws,
+        Err(out) => return out,
+    };
+    let kind = if args.meta { "meta" } else { "plan" };
+    let mut session = match LedgerSession::begin(&workspace) {
+        Ok(s) => s,
+        Err(err) => return emit_edge_or_ledger_error(&err, args.json),
+    };
+
+    let exact_idx = session
+        .ledger
+        .tasks()
+        .iter()
+        .position(|t| t.get("id").and_then(Value::as_str) == Some(args.task_id.as_str()));
+    let task_idx = if let Some(idx) = exact_idx {
+        idx
+    } else {
+        let matching_indices: Vec<usize> = session
+            .ledger
+            .tasks()
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, t)| {
+                t.get("id")
+                    .and_then(Value::as_str)
+                    .filter(|id| id.starts_with(&args.task_id))
+                    .map(|_| idx)
+            })
+            .collect();
+        match matching_indices.as_slice() {
+            [single] => *single,
+            [] => {
+                return CommandOutcome::err(1, format!("error: task not found: {}", args.task_id));
+            }
+            _ => {
+                return CommandOutcome::err(
+                    1,
+                    format!("error: ambiguous task id prefix: {}", args.task_id),
+                );
+            }
+        }
+    };
+    let task = session.ledger.tasks()[task_idx].clone();
+    let resolved_id = task
+        .get("id")
+        .and_then(Value::as_str)
+        .unwrap_or(&args.task_id)
+        .to_string();
+
+    let now = crate::commands::security_models::utc_now_iso_z();
+    let plans_dir = workspace.root().join(".brigade").join("work").join("plans");
+    let (json_name, md_name) = if kind == "meta" {
+        (
+            format!("{resolved_id}.meta.json"),
+            format!("{resolved_id}.meta.plan.md"),
+        )
+    } else {
+        (
+            format!("{resolved_id}.json"),
+            format!("{resolved_id}.plan.md"),
+        )
+    };
+    let json_path = plans_dir.join(&json_name);
+    let md_path = plans_dir.join(&md_name);
+
+    if let Err(msg) = verify_plans_path_confined(workspace.root(), &json_path, &md_path, false) {
+        return CommandOutcome::err(1, msg);
+    }
+
+    let existing: Option<Map> = if json_path.is_file() {
+        let raw = match fs::read_to_string(&json_path) {
+            Ok(s) => s,
+            Err(err) => {
+                return CommandOutcome::err(
+                    2,
+                    format!(
+                        "error: plan receipt is corrupt or unreadable: {}: {err}",
+                        json_path.display()
+                    ),
+                );
+            }
+        };
+        let parsed = match json::parse(&raw) {
+            Ok(v) => v,
+            Err(err) => {
+                return CommandOutcome::err(
+                    2,
+                    format!(
+                        "error: plan receipt is corrupt or unreadable: {}: {err}",
+                        json_path.display()
+                    ),
+                );
+            }
+        };
+        let Some(obj) = parsed.as_object() else {
+            return CommandOutcome::err(
+                2,
+                format!(
+                    "error: plan receipt is corrupt (root must be an object): {}",
+                    json_path.display()
+                ),
+            );
+        };
+        Some(obj.clone())
+    } else {
+        None
+    };
+
+    let mut decisions =
+        match normalize_decisions_list(existing.as_ref().and_then(|e| e.get("decisions")), &now) {
+            Ok(d) => d,
+            Err(msg) => return CommandOutcome::err(2, format!("error: {msg}")),
+        };
+
+    if let Some(ref dec_id_raw) = args.decision {
+        let Some(norm_id) = valid_decision_id(dec_id_raw) else {
+            return CommandOutcome::err(2, format!("error: invalid decision id: {dec_id_raw}"));
+        };
+        let prompt_text = args
+            .decision_prompt
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or("")
+            .to_string();
+        let option_values: Vec<String> = args
+            .decision_options
+            .iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if let Some(pos) = decisions
+            .iter()
+            .position(|d| d.get("id").and_then(Value::as_str) == Some(norm_id.as_str()))
+        {
+            if decisions[pos].get("status").and_then(Value::as_str) == Some("resolved") {
+                return CommandOutcome::err(
+                    2,
+                    format!("error: decision checkpoint already resolved: {norm_id}"),
+                );
+            }
+            if !prompt_text.is_empty() {
+                decisions[pos].insert("prompt".into(), Value::str(prompt_text));
+            }
+            if !option_values.is_empty() {
+                let prior_opts: Vec<String> = decisions[pos]
+                    .get("options")
+                    .and_then(Value::as_array)
+                    .map(|arr| arr.iter().map(Value::py_str).collect())
+                    .unwrap_or_default();
+                let merged = append_dedupe_strings(&prior_opts, &option_values);
+                decisions[pos].insert("options".into(), json::string_array(merged));
+            }
+            match normalize_decision_entry(&decisions[pos], &now, None) {
+                Ok(Some(refreshed)) => decisions[pos] = refreshed,
+                Ok(None) => {
+                    return CommandOutcome::err(
+                        2,
+                        format!("error: invalid decision id: {dec_id_raw}"),
+                    );
+                }
+                Err(msg) => return CommandOutcome::err(2, format!("error: {msg}")),
+            }
+        } else {
+            if prompt_text.is_empty() {
+                return CommandOutcome::err(
+                    2,
+                    format!("error: decision prompt is required for new checkpoint: {norm_id}"),
+                );
+            }
+            if option_values.is_empty() {
+                return CommandOutcome::err(
+                    2,
+                    format!(
+                        "error: at least one --option is required for new checkpoint: {norm_id}"
+                    ),
+                );
+            }
+            let mut raw_entry = Map::new();
+            raw_entry.insert("id".into(), Value::str(norm_id));
+            raw_entry.insert("prompt".into(), Value::str(prompt_text));
+            raw_entry.insert("options".into(), json::string_array(option_values));
+            raw_entry.insert("created_at".into(), Value::str(now.clone()));
+            match normalize_decision_entry(&raw_entry, &now, None) {
+                Ok(Some(entry)) => decisions.push(entry),
+                Ok(None) => {
+                    return CommandOutcome::err(
+                        2,
+                        format!("error: invalid decision id: {dec_id_raw}"),
+                    );
+                }
+                Err(msg) => return CommandOutcome::err(2, format!("error: {msg}")),
+            }
+        }
+    }
+
+    if let Some(ref res_id_raw) = args.resolve_decision {
+        let Some(norm_id) = valid_decision_id(res_id_raw) else {
+            return CommandOutcome::err(2, format!("error: invalid decision id: {res_id_raw}"));
+        };
+        let Some(pos) = decisions
+            .iter()
+            .position(|d| d.get("id").and_then(Value::as_str) == Some(norm_id.as_str()))
+        else {
+            return CommandOutcome::err(
+                2,
+                format!("error: decision checkpoint not found: {norm_id}"),
+            );
+        };
+        let sel = args.selected.as_deref().map(str::trim).unwrap_or("");
+        let rat = args.rationale.as_deref().map(str::trim).unwrap_or("");
+        let ev = args.evidence_ref.as_deref().map(str::trim).unwrap_or("");
+        let mut missing = Vec::new();
+        if sel.is_empty() {
+            missing.push("--selected");
+        }
+        if rat.is_empty() {
+            missing.push("--rationale");
+        }
+        if ev.is_empty() {
+            missing.push("--evidence-ref");
+        }
+        if !missing.is_empty() {
+            return CommandOutcome::err(
+                2,
+                format!("error: resolve requires {}", missing.join(", ")),
+            );
+        }
+        let opts: Vec<String> = decisions[pos]
+            .get("options")
+            .and_then(Value::as_array)
+            .map(|arr| arr.iter().map(Value::py_str).collect())
+            .unwrap_or_default();
+        if opts.is_empty() {
+            return CommandOutcome::err(
+                2,
+                format!("error: decision checkpoint has no options: {norm_id}"),
+            );
+        }
+        if !opts.iter().any(|o| o == sel) {
+            return CommandOutcome::err(
+                2,
+                format!(
+                    "error: selected option '{sel}' is not in decision options: {}",
+                    opts.join(", ")
+                ),
+            );
+        }
+        decisions[pos].insert("selected".into(), Value::str(sel));
+        decisions[pos].insert("rationale".into(), Value::str(rat));
+        decisions[pos].insert("evidence_ref".into(), Value::str(ev));
+        decisions[pos].insert("resolved_at".into(), Value::str(now.clone()));
+        match normalize_decision_entry(&decisions[pos], &now, None) {
+            Ok(Some(refreshed))
+                if refreshed.get("status").and_then(Value::as_str) == Some("resolved") =>
+            {
+                decisions[pos] = refreshed;
+            }
+            _ => {
+                return CommandOutcome::err(
+                    2,
+                    format!("error: decision checkpoint could not be resolved: {norm_id}"),
+                );
+            }
+        }
+    }
+
+    let unresolved_ids: Vec<String> = decisions
+        .iter()
+        .filter(|d| d.get("status").and_then(Value::as_str) != Some("resolved"))
+        .filter_map(|d| d.get("id").and_then(Value::as_str).map(str::to_string))
+        .collect();
+    if args.accept && !unresolved_ids.is_empty() {
+        return CommandOutcome::err(
+            2,
+            format!(
+                "error: unresolved plan decision checkpoint(s): {} (resolve with --resolve-decision, --selected, --rationale, --evidence-ref)",
+                unresolved_ids.join(", ")
+            ),
+        );
+    }
+
+    let existing_list = |key: &str| -> Vec<String> {
+        existing
+            .as_ref()
+            .and_then(|e| e.get(key))
+            .and_then(Value::as_array)
+            .map(|arr| arr.iter().map(Value::py_str).collect())
+            .unwrap_or_default()
+    };
+    let task_text = task.get("text").map(Value::py_str).unwrap_or_default();
+    let acceptance = task_acceptance(&task);
+    let receipt_paths = vec![
+        plan_rel_path(workspace.root(), &workspace.tasks_path()),
+        plan_rel_path(workspace.root(), &json_path),
+        plan_rel_path(workspace.root(), &md_path),
+    ];
+
+    let created_at = existing
+        .as_ref()
+        .and_then(|e| e.get("created_at"))
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .unwrap_or_else(|| now.clone());
+    let title = args.title.clone().unwrap_or_else(|| {
+        existing
+            .as_ref()
+            .and_then(|e| e.get("title"))
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .unwrap_or(task_text)
+    });
+    let status = if args.accept {
+        "accepted"
+    } else {
+        match existing
+            .as_ref()
+            .and_then(|e| e.get("status"))
+            .and_then(Value::as_str)
+        {
+            Some("accepted") => "accepted",
+            _ => "draft",
+        }
+    };
+    let next_command = args.next_command.clone().unwrap_or_else(|| {
+        existing
+            .as_ref()
+            .and_then(|e| e.get("next_command"))
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .unwrap_or_else(|| "brigade work run".to_string())
+    });
+    let research_runs: Vec<Value> = existing
+        .as_ref()
+        .and_then(|e| e.get("research_runs"))
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter(|v| v.as_object().is_some())
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let mut generation: i64 = 1;
+    let mut generation_from_binding = false;
+    if let Some(binding_raw) = task.get("plan_receipt") {
+        let Some(binding) = binding_raw.as_object() else {
+            return CommandOutcome::err(2, "error: task plan_receipt binding is malformed");
+        };
+        if binding.get("schema").and_then(Value::as_str) != Some(PLAN_RECEIPT_SCHEMA) {
+            return CommandOutcome::err(
+                2,
+                "error: task plan_receipt binding has an unknown schema",
+            );
+        }
+        if binding.get("kind").and_then(Value::as_str) == Some(kind) {
+            let gen_val = binding
+                .get("generation")
+                .and_then(|v| match v {
+                    Value::Int(s) => s.parse::<i64>().ok(),
+                    _ => None,
+                })
+                .filter(|g| *g >= 1);
+            let Some(g) = gen_val else {
+                return CommandOutcome::err(
+                    2,
+                    "error: task plan_receipt binding has an invalid generation",
+                );
+            };
+            generation = g + 1;
+            generation_from_binding = true;
+        }
+    }
+    if !generation_from_binding {
+        if let Some(ref ex) = existing {
+            if let Some(Value::Int(s)) = ex.get("generation") {
+                if let Ok(g) = s.parse::<i64>() {
+                    if g >= 1 {
+                        generation = g + 1;
+                    }
+                }
+            }
+        }
+    }
+
+    let decisions_val = Value::Array(decisions.iter().cloned().map(Value::Object).collect());
+    let digest = plan_receipt_digest(
+        &Value::str(resolved_id.clone()),
+        &Value::str(kind),
+        &Value::int(generation),
+        &decisions_val,
+    );
+
+    let mut receipt = Map::new();
+    receipt.insert("schema".into(), Value::str(PLAN_RECEIPT_SCHEMA));
+    receipt.insert("task_id".into(), Value::str(resolved_id.clone()));
+    receipt.insert("kind".into(), Value::str(kind));
+    receipt.insert("title".into(), Value::str(title));
+    receipt.insert("status".into(), Value::str(status));
+    receipt.insert("created_at".into(), Value::str(created_at));
+    receipt.insert("updated_at".into(), Value::str(now.clone()));
+    receipt.insert(
+        "source_context".into(),
+        json::string_array(append_dedupe_strings(
+            &existing_list("source_context"),
+            &args.sources,
+        )),
+    );
+    receipt.insert(
+        "assumptions".into(),
+        json::string_array(append_dedupe_strings(
+            &existing_list("assumptions"),
+            &args.assumptions,
+        )),
+    );
+    receipt.insert("acceptance".into(), json::string_array(acceptance));
+    receipt.insert(
+        "risks".into(),
+        json::string_array(append_dedupe_strings(&existing_list("risks"), &args.risks)),
+    );
+    receipt.insert(
+        "steps".into(),
+        json::string_array(append_dedupe_strings(&existing_list("steps"), &args.steps)),
+    );
+    receipt.insert("decisions".into(), decisions_val);
+    receipt.insert("next_command".into(), Value::str(next_command));
+    receipt.insert("receipt_paths".into(), json::string_array(receipt_paths));
+    receipt.insert("research_runs".into(), Value::Array(research_runs));
+    receipt.insert("generation".into(), Value::int(generation));
+    receipt.insert("digest".into(), Value::str(digest.clone()));
+
+    if let Err(msg) = verify_plans_path_confined(workspace.root(), &json_path, &md_path, true) {
+        return CommandOutcome::err(1, msg);
+    }
+
+    let updated_ledger = if kind == "plan" {
+        let mut root_val = session.ledger.to_value();
+        if let Some(Value::Array(tasks_arr)) =
+            root_val.as_object_mut().and_then(|o| o.get_mut("tasks"))
+        {
+            if let Some(task_obj) = tasks_arr.get_mut(task_idx).and_then(Value::as_object_mut) {
+                task_obj.insert(
+                    "plan_receipt".into(),
+                    object([
+                        ("schema", Value::str(PLAN_RECEIPT_SCHEMA)),
+                        ("task_id", Value::str(resolved_id.clone())),
+                        ("kind", Value::str(kind)),
+                        ("digest", Value::str(digest)),
+                        ("generation", Value::int(generation)),
+                    ]),
+                );
+                task_obj.insert("updated_at".into(), Value::str(now));
+            }
+        }
+        match Ledger::from_value(root_val, &workspace.tasks_path().display().to_string()) {
+            Ok(l) => Some(l),
+            Err(err) => return emit_edge_or_ledger_error(&err, args.json),
+        }
+    } else {
+        None
+    };
+
+    let pid = std::process::id();
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let json_tmp = plans_dir.join(format!(".{json_name}.tmp.{pid}.{nanos}"));
+    let md_tmp = plans_dir.join(format!(".{md_name}.tmp.{pid}.{nanos}"));
+    let receipt_json = Value::Object(receipt.clone()).to_pretty() + "\n";
+    let md_body = render_plan_md(&receipt);
+
+    // Stage into exclusive newly-created temp files (O_CREAT | O_EXCL never follows symlinks).
+    let write_excl = |path: &Path, body: &str| -> std::io::Result<()> {
+        let mut f = OpenOptions::new().write(true).create_new(true).open(path)?;
+        f.write_all(body.as_bytes())?;
+        f.sync_all()?;
+        Ok(())
+    };
+    if let Err(err) = write_excl(&json_tmp, &receipt_json) {
+        let _ = fs::remove_file(&json_tmp);
+        return CommandOutcome::err(1, format!("error: could not stage plan receipt: {err}"));
+    }
+    if let Err(err) = write_excl(&md_tmp, &md_body) {
+        let _ = fs::remove_file(&json_tmp);
+        let _ = fs::remove_file(&md_tmp);
+        return CommandOutcome::err(1, format!("error: could not stage plan markdown: {err}"));
+    }
+
+    // Snapshot previous artifacts for rollback if session.commit() fails.
+    let prev_json = fs::read(&json_path).ok();
+    let prev_md = fs::read(&md_path).ok();
+
+    // Install plan files while still holding the ledger lock so concurrent writers cannot
+    // observe a committed binding paired with stale receipt contents.
+    if let Err(err) = fs::rename(&json_tmp, &json_path) {
+        let _ = fs::remove_file(&json_tmp);
+        let _ = fs::remove_file(&md_tmp);
+        return CommandOutcome::err(1, format!("error: could not commit plan receipt: {err}"));
+    }
+    if let Err(err) = fs::rename(&md_tmp, &md_path) {
+        let _ = fs::remove_file(&md_tmp);
+        if let Some(prev) = prev_json {
+            let _ = fs::write(&json_path, prev);
+        } else {
+            let _ = fs::remove_file(&json_path);
+        }
+        return CommandOutcome::err(1, format!("error: could not commit plan markdown: {err}"));
+    }
+    if let Some(ledger) = updated_ledger {
+        session.ledger = ledger;
+        if let Err(err) = session.commit() {
+            // `commit()` drops the lock on error; re-acquire the ledger lock before rolling back
+            // and only restore if no newer writer has already replaced `json_path`.
+            if let Ok(_rollback_guard) = LedgerSession::begin(&workspace) {
+                if fs::read_to_string(&json_path).ok().as_deref() == Some(receipt_json.as_str()) {
+                    if let Some(prev) = prev_json {
+                        let _ = fs::write(&json_path, prev);
+                    } else {
+                        let _ = fs::remove_file(&json_path);
+                    }
+                    if let Some(prev) = prev_md {
+                        let _ = fs::write(&md_path, prev);
+                    } else {
+                        let _ = fs::remove_file(&md_path);
+                    }
+                }
+            }
+            return emit_edge_or_ledger_error(&err, args.json);
+        }
+    }
+
+    if args.json {
+        return CommandOutcome::ok(Value::Object(receipt).to_pretty());
+    }
+    let mut lines = vec![format!(
+        "wrote plan: {}  status: {status}",
+        plan_rel_path(workspace.root(), &md_path)
+    )];
+    if !unresolved_ids.is_empty() {
+        lines.push(format!(
+            "decision_checkpoints_pending: {}",
+            unresolved_ids.len()
+        ));
+        for id in &unresolved_ids {
+            lines.push(format!(
+                "  - {id}: selected+rationale+evidence_ref required"
+            ));
+        }
     }
     CommandOutcome::ok(lines.join("\n"))
 }

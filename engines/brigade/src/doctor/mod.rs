@@ -9,6 +9,8 @@ mod memory;
 mod report;
 pub(crate) mod stations;
 mod work_loop;
+
+pub(crate) use work_loop::receipt_is_scorecard_eligible;
 mod workspace;
 
 use std::path::{Path, PathBuf};
@@ -27,11 +29,10 @@ use crate::hooks::state::resolve_memory_recall_target;
 use stations::{CheckScope, CheckStatus, ScopedCheck};
 
 /// Python's checks that remain unported in the Rust CLI.
-pub const DEFERRED: [&str; 15] = [
+pub const DEFERRED: [&str; 14] = [
     "claude work loop dormancy and session integrity",
     "observed-check recording",
     "run recovery, lock, journal and lineage",
-    "outcome loop half-fed and dormant receipt audit",
     "directory authority",
     "proof policy and toolchain",
     "memory care, schedule and read recorder",
