@@ -339,11 +339,25 @@ pub fn before_bytes(
         return Ok(None);
     }
     let ddir = decision_dir(target, &decision.decision_id)?;
+    let root = journal_rel_for(&decision.decision_id);
+    let rel_bin = if decision.decision_id.starts_with("fix-") {
+        format!("{root}/{}/before.md", decision.decision_id)
+    } else {
+        format!("{root}/{}/before/{index}.bin", decision.decision_id)
+    };
+    if has_symlink_component(target, &rel_bin) {
+        return Err(format!("symlink path: {rel_bin}"));
+    }
     let bin_path = if decision.decision_id.starts_with("fix-") {
         ddir.join("before.md")
     } else {
         ddir.join("before").join(format!("{index}.bin"))
     };
+    let meta = fs::symlink_metadata(&bin_path)
+        .map_err(|e| format!("missing before-image for {path}: {e}"))?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err(format!("before-image is not a regular file: {rel_bin}"));
+    }
     fs::read(&bin_path)
         .map(Some)
         .map_err(|e| format!("missing before-image for {path}: {e}"))
