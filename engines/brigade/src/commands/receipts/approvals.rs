@@ -67,10 +67,7 @@ pub(super) fn run_verify_with_approvals(
                 if strict_approvals
                     && matches!(
                         status,
-                        "APPROVAL-STALE"
-                            | "APPROVAL-EXPIRED"
-                            | "SOD-INDETERMINATE"
-                            | "UNAPPROVED"
+                        "APPROVAL-STALE" | "APPROVAL-EXPIRED" | "SOD-INDETERMINATE" | "UNAPPROVED"
                     )
                 {
                     return true;
@@ -101,11 +98,7 @@ pub(super) fn run_verify_with_approvals(
         let status = item.get("status").and_then(Value::as_str).unwrap_or("");
         if matches!(
             status,
-            "MISMATCH"
-                | "MISSING"
-                | "LEGACY"
-                | "SIGNATURE-MISMATCH"
-                | "UNVERIFIABLE-SIGNATURE"
+            "MISMATCH" | "MISSING" | "LEGACY" | "SIGNATURE-MISMATCH" | "UNVERIFIABLE-SIGNATURE"
         ) {
             let id = item
                 .get("artifact_id")
@@ -256,10 +249,10 @@ fn read_journal_report(run_dir: &Path) -> Result<JournalReport, String> {
     let mut events = Vec::new();
     let mut partial_tail = false;
     let mut chain_errors = false;
-    let mut expected_seq = 1i64;
     let mut expected_prev: Option<String> = None;
 
     for (idx, line) in raw_lines[..count].iter().enumerate() {
+        let expected_seq = (idx as i64) + 1;
         let is_last = idx + 1 == count;
         let line_clean = line.strip_suffix('\r').unwrap_or(line);
         let parsed: Value = match serde_json::from_str(line_clean) {
@@ -282,14 +275,10 @@ fn read_journal_report(run_dir: &Path) -> Result<JournalReport, String> {
             .get("previous_digest")
             .and_then(Value::as_str)
             .map(String::from);
-        let digest = obj
-            .get("digest")
-            .and_then(Value::as_str)
-            .map(String::from);
+        let digest = obj.get("digest").and_then(Value::as_str).map(String::from);
         if seq != expected_seq || prev != expected_prev || digest.is_none() {
             chain_errors = true;
         }
-        expected_seq += 1;
         expected_prev = digest;
 
         let event_type = obj
@@ -318,6 +307,7 @@ fn read_journal_report(run_dir: &Path) -> Result<JournalReport, String> {
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn approval_result(
     run_id: &str,
     status: &str,
@@ -457,7 +447,11 @@ fn verify_run_approval(
         );
     };
     let expected_rel = format!("approvals/{nonce}.json");
-    if latest.payload.get("attestation_path").and_then(Value::as_str) != Some(expected_rel.as_str())
+    if latest
+        .payload
+        .get("attestation_path")
+        .and_then(Value::as_str)
+        != Some(expected_rel.as_str())
     {
         return approval_result(
             &run_id,
@@ -608,7 +602,13 @@ fn verify_run_approval(
         .join(".brigade")
         .join("attestation")
         .join("allowed_signers");
-    if !verify_dsse_sshsig(&envelope, &statement_bytes, &allowed_signers, principal, approver_keyid) {
+    if !verify_dsse_sshsig(
+        &envelope,
+        &statement_bytes,
+        &allowed_signers,
+        principal,
+        approver_keyid,
+    ) {
         return approval_result(
             &run_id,
             "APPROVAL-INVALID",
@@ -630,21 +630,32 @@ fn verify_run_approval(
         .and_then(Value::as_str);
     let decided_at = predicate.get("decidedAt").and_then(Value::as_str);
     let expires_at = predicate.get("expiresAt").and_then(Value::as_str);
-    let reason_code = predicate.get("reasonCode").and_then(Value::as_str).unwrap_or("");
+    let reason_code = predicate
+        .get("reasonCode")
+        .and_then(Value::as_str)
+        .unwrap_or("");
 
-    let bindings_ok = statement.get("_type").and_then(Value::as_str) == Some(IN_TOTO_STATEMENT_TYPE)
+    let bindings_ok = statement.get("_type").and_then(Value::as_str)
+        == Some(IN_TOTO_STATEMENT_TYPE)
         && run_ref.get("id").and_then(Value::as_str) == Some(run_id.as_str())
         && chain_head_sha == latest.previous_digest.as_deref()
         && predicate.get("schemaVersion").and_then(Value::as_i64) == Some(expected_schema_ver)
         && predicate.get("decision").and_then(Value::as_str) == decision_value
         && predicate.get("scope").and_then(Value::as_str)
             == latest.payload.get("scope").and_then(Value::as_str)
-        && Some(principal) == latest.payload.get("approver_principal").and_then(Value::as_str)
+        && Some(principal)
+            == latest
+                .payload
+                .get("approver_principal")
+                .and_then(Value::as_str)
         && Some(approver_keyid) == latest.payload.get("approver_keyid").and_then(Value::as_str)
         && predicate.get("nonce").and_then(Value::as_str) == Some(nonce)
         && expires_at == latest.payload.get("expires_at").and_then(Value::as_str)
         && Some(statement_sha.as_str())
-            == latest.payload.get("statement_sha256").and_then(Value::as_str)
+            == latest
+                .payload
+                .get("statement_sha256")
+                .and_then(Value::as_str)
         && REASON_CODES.contains(&reason_code)
         && decided_at.and_then(Timestamp::parse_iso).is_some()
         && expires_at.and_then(Timestamp::parse_iso).is_some();
@@ -700,8 +711,8 @@ fn verify_run_approval(
         );
     }
 
-    let comparison_tree = live_tree
-        .or_else(|| run_meta.get("tree_fingerprint").and_then(Value::as_str));
+    let comparison_tree =
+        live_tree.or_else(|| run_meta.get("tree_fingerprint").and_then(Value::as_str));
     let Some(comparison_tree) = comparison_tree.filter(|s| !s.is_empty()) else {
         return approval_result(
             &run_id,
@@ -747,12 +758,11 @@ fn verify_run_approval(
         .get("requester")
         .and_then(|r| r.get("keyid"))
         .and_then(Value::as_str);
-    let differs_from_requester = requester_principal != Some(principal)
-        && requester_keyid != Some(approver_keyid);
+    let differs_from_requester =
+        requester_principal != Some(principal) && requester_keyid != Some(approver_keyid);
 
     let precedes_merge_or_ship = !report.events.iter().any(|ev| {
-        ev.sequence < latest.sequence
-            && matches!(ev.event_type.as_str(), "merge" | "ship")
+        ev.sequence < latest.sequence && matches!(ev.event_type.as_str(), "merge" | "ship")
     });
 
     let checks = vec![
@@ -884,7 +894,7 @@ fn verify_dsse_sshsig(
         let tmp_dir = std::env::temp_dir().join(format!(
             "brigade-sshsig-verify-{}-{}",
             std::process::id(),
-            sha256_hex(&sig_bytes)[..12].to_string()
+            &sha256_hex(&sig_bytes)[..12]
         ));
         if fs::create_dir_all(&tmp_dir).is_err() {
             continue;
@@ -960,10 +970,7 @@ fn load_workspace_attestation_keyid(target: &Path) -> Option<String> {
 }
 
 fn base64_decode(input: &str) -> Option<Vec<u8>> {
-    let clean: Vec<u8> = input
-        .bytes()
-        .filter(|b| !b.is_ascii_whitespace())
-        .collect();
+    let clean: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
     if clean.len() % 4 != 0 {
         return None;
     }

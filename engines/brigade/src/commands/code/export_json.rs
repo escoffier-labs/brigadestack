@@ -49,7 +49,6 @@ fn find_code_graph_db(target: &Path) -> Option<PathBuf> {
     for rel in [
         ".brigade/code-graph/graph.db",
         ".brigade/code-graph.db",
-        ".graphtrail/graph.db",
         ".brigade/work/code-graph.db",
     ] {
         let p = target.join(rel);
@@ -362,7 +361,7 @@ pub(super) fn run_export_json(target: Option<PathBuf>, forwarded: &[OsString]) -
     }
 
     let Ok(binary) = resolve_engine_bin(CODE_GRAPH_BIN_NAME, CODE_GRAPH_BIN_ENV, &[]) else {
-        let payload = error_payload("graphtrail is not installed; run `brigade setup`");
+        let payload = error_payload("brigade-code-graph is not installed; run `brigade setup`");
         return CommandOutcome {
             exit_code: 1,
             stdout: Some(json_pretty(&payload)),
@@ -409,17 +408,16 @@ pub(super) fn run_export_json(target: Option<PathBuf>, forwarded: &[OsString]) -
     payload.insert("schema".to_string(), json!(SCHEMA));
     payload.insert("schema_version".to_string(), json!(SCHEMA_VERSION));
     payload.insert("target".to_string(), json!("."));
-    payload.insert("generated_at".to_string(), json!(Timestamp::now().isoformat()));
+    payload.insert(
+        "generated_at".to_string(),
+        json!(Timestamp::now().isoformat()),
+    );
     payload.insert("stats".to_string(), stats);
     payload.insert("module_map".to_string(), module_map);
 
     if let Some(sym) = symbol.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        let impact = run_engine_json(
-            &binary,
-            &root,
-            &["impact", sym, "--db", &db_str, "--json"],
-        )
-        .unwrap_or_else(|| json!({"symbol": sym, "error": "impact unavailable"}));
+        let impact = run_engine_json(&binary, &root, &["impact", sym, "--db", &db_str, "--json"])
+            .unwrap_or_else(|| json!({"symbol": sym, "error": "impact unavailable"}));
         payload.insert("impact".to_string(), impact);
     }
 

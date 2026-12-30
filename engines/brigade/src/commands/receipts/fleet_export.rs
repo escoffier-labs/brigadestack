@@ -1,6 +1,6 @@
 //! Fleet-wide receipt export for `brigade receipts export evidence --fleet`.
 //!
-//! Mirrors `_export_miseledger_fleet` and `_fleet_export_payload` in
+//! Mirrors fleet evidence export in
 //! `src/brigade/receipts_cmd.py` and `src/brigade/repo_fleet_config.py`.
 
 use std::collections::BTreeSet;
@@ -19,7 +19,9 @@ use crate::CommandOutcome;
 use crate::commands::{expand_user, json_pretty};
 use brigade_memory::pyjson::{self, Style};
 
-const FLEET_EXPORT_RESULT_SCHEMA: &str = "brigade.miseledger_fleet_export_result.v1";
+fn fleet_export_result_schema() -> String {
+    super::EVIDENCE_EXPORT_RESULT_SCHEMA.replace("_export_result", "_fleet_export_result")
+}
 const FLEET_STATUS_PRECEDENCE: &[&str] = &["failed", "exported", "nothing-new", "empty"];
 
 struct RepoEntry {
@@ -46,7 +48,11 @@ struct RepoExportResult {
 fn load_fleet_config(target: &Path) -> (Vec<RepoEntry>, Vec<String>, bool) {
     let path = target.join(".brigade").join("repos.toml");
     if !path.is_file() {
-        return (Vec::new(), vec![format!("missing config: {}", path.display())], false);
+        return (
+            Vec::new(),
+            vec![format!("missing config: {}", path.display())],
+            false,
+        );
     }
     let raw = match fs::read_to_string(&path) {
         Ok(s) => s,
@@ -57,7 +63,11 @@ fn load_fleet_config(target: &Path) -> (Vec<RepoEntry>, Vec<String>, bool) {
         Err(e) => return (Vec::new(), vec![format!("invalid config: {e}")], true),
     };
     let Some(raw_entries) = parsed.get("repo").and_then(toml::Value::as_array) else {
-        return (Vec::new(), vec!["missing [[repo]] entries".to_string()], true);
+        return (
+            Vec::new(),
+            vec!["missing [[repo]] entries".to_string()],
+            true,
+        );
     };
 
     let mut entries = Vec::new();
@@ -170,7 +180,7 @@ fn fleet_export_payload(
     };
 
     json!({
-        "schema": FLEET_EXPORT_RESULT_SCHEMA,
+        "schema": fleet_export_result_schema(),
         "status": final_status,
         "target_label": "repository-fleet",
         "config_path_label": ".brigade/repos.toml",
@@ -289,12 +299,8 @@ pub(super) fn run_export_evidence_fleet(
 
         let exported_count = lines.len();
         let error_count = error_kinds.len();
-        let status = single_repo_export_status(
-            candidate_count,
-            exported_count,
-            skipped_count,
-            error_count,
-        );
+        let status =
+            single_repo_export_status(candidate_count, exported_count, skipped_count, error_count);
         let errors = repo_error_summaries(&entry.repo_id, &error_kinds);
         aggregate_lines.extend(lines.iter().cloned());
 
@@ -345,7 +351,10 @@ pub(super) fn run_export_evidence_fleet(
     })();
 
     if let Err(err) = write_res {
-        stderr_lines.push(format!("error: unable to write {}: {err}", output_path.display()));
+        stderr_lines.push(format!(
+            "error: unable to write {}: {err}",
+            output_path.display()
+        ));
         let payload = fleet_export_payload(&repo_results, "failed", 0);
         return CommandOutcome {
             exit_code: 1,

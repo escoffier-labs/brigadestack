@@ -54,14 +54,8 @@ pub(crate) fn misp_enrich(
     let mut changed = false;
 
     for indicator in indicators {
-        let ind_type = indicator
-            .get("type")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        let ind_value = indicator
-            .get("value")
-            .and_then(Value::as_str)
-            .unwrap_or("");
+        let ind_type = indicator.get("type").and_then(Value::as_str).unwrap_or("");
+        let ind_value = indicator.get("value").and_then(Value::as_str).unwrap_or("");
         let cache_key = format!("misp:{}:{}", ind_type, ind_value.to_ascii_lowercase());
 
         if let Some(Value::Object(cached_obj)) = cache.get(&cache_key) {
@@ -169,14 +163,8 @@ fn misp_query_indicator(
     timeout_secs: u64,
     indicator: &Value,
 ) -> Result<Value, String> {
-    let ind_type = indicator
-        .get("type")
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    let ind_value = indicator
-        .get("value")
-        .and_then(Value::as_str)
-        .unwrap_or("");
+    let ind_type = indicator.get("type").and_then(Value::as_str).unwrap_or("");
+    let ind_value = indicator.get("value").and_then(Value::as_str).unwrap_or("");
 
     let endpoint = format!("{}/attributes/restSearch", base_url.trim_end_matches('/'));
     let body = serde_json::to_vec(&json!({
@@ -248,23 +236,27 @@ fn parse_http_authority_and_path(rest: &str) -> Result<(String, u16, String, Str
     if authority.is_empty() || authority.contains('@') {
         return Err("invalid HTTP URL authority".to_string());
     }
-    let (host, port) = if let Some(bracket_end) = authority.strip_prefix('[').and_then(|s| s.find(']')) {
-        let host_part = &authority[1..1 + bracket_end];
-        let after = &authority[2 + bracket_end..];
-        let port = if let Some(p) = after.strip_prefix(':') {
-            p.parse::<u16>().map_err(|_| "invalid HTTP port".to_string())?
-        } else if after.is_empty() {
-            80
+    let (host, port) =
+        if let Some(bracket_end) = authority.strip_prefix('[').and_then(|s| s.find(']')) {
+            let host_part = &authority[1..1 + bracket_end];
+            let after = &authority[2 + bracket_end..];
+            let port = if let Some(p) = after.strip_prefix(':') {
+                p.parse::<u16>()
+                    .map_err(|_| "invalid HTTP port".to_string())?
+            } else if after.is_empty() {
+                80
+            } else {
+                return Err("invalid IPv6 URL authority".to_string());
+            };
+            (host_part.to_string(), port)
+        } else if let Some((h, p)) = authority.rsplit_once(':') {
+            let port = p
+                .parse::<u16>()
+                .map_err(|_| "invalid HTTP port".to_string())?;
+            (h.to_string(), port)
         } else {
-            return Err("invalid IPv6 URL authority".to_string());
+            (authority.to_string(), 80)
         };
-        (host_part.to_string(), port)
-    } else if let Some((h, p)) = authority.rsplit_once(':') {
-        let port = p.parse::<u16>().map_err(|_| "invalid HTTP port".to_string())?;
-        (h.to_string(), port)
-    } else {
-        (authority.to_string(), 80)
-    };
     if host.is_empty() {
         return Err("empty HTTP host".to_string());
     }
@@ -286,8 +278,8 @@ fn http_post_plain(
         return Err("no socket address resolved for MISP host".to_string());
     };
 
-    let mut stream = TcpStream::connect_timeout(addr, timeout)
-        .map_err(|e| format!("connection error: {e}"))?;
+    let mut stream =
+        TcpStream::connect_timeout(addr, timeout).map_err(|e| format!("connection error: {e}"))?;
     stream
         .set_read_timeout(Some(timeout))
         .map_err(|e| format!("failed to set read timeout: {e}"))?;
@@ -363,8 +355,8 @@ fn decode_chunked_body(input: &[u8]) -> Result<Vec<u8>, String> {
         let size_line = std::str::from_utf8(&input[pos..pos + rel_end])
             .map_err(|_| "invalid chunk size encoding".to_string())?;
         let size_hex = size_line.split(';').next().unwrap_or("").trim();
-        let size = usize::from_str_radix(size_hex, 16)
-            .map_err(|_| "invalid chunk size".to_string())?;
+        let size =
+            usize::from_str_radix(size_hex, 16).map_err(|_| "invalid chunk size".to_string())?;
         pos += rel_end + 2;
         if size == 0 {
             break;
@@ -403,7 +395,8 @@ fn https_post_via_curl(
     body: &[u8],
     timeout: Duration,
 ) -> Result<String, String> {
-    let body_text = std::str::from_utf8(body).map_err(|_| "invalid UTF-8 request body".to_string())?;
+    let body_text =
+        std::str::from_utf8(body).map_err(|_| "invalid UTF-8 request body".to_string())?;
     let mut child = Command::new("curl")
         .args([
             "--silent",

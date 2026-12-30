@@ -208,7 +208,9 @@ fn security_enrich_misp_local_fixture_hit_cache_and_secret_redaction() {
     assert_eq!(parsed["provider"], "misp");
     let results = parsed["results"].as_array().unwrap();
     assert!(
-        results.iter().any(|r| r["status"] == "hit" && r["match_count"] == 1),
+        results
+            .iter()
+            .any(|r| r["status"] == "hit" && r["match_count"] == 1),
         "expected hit result, got {results:?}"
     );
     assert!(
@@ -234,7 +236,13 @@ fn security_authority_downgrade_fails_closed_without_signed_store_and_without_co
     fs::create_dir_all(&user_dir).unwrap();
 
     let no_confirm = run_brigade(
-        &["security", "authority", "downgrade", "--target", target.to_str().unwrap()],
+        &[
+            "security",
+            "authority",
+            "downgrade",
+            "--target",
+            target.to_str().unwrap(),
+        ],
         &[("BRIGADE_USER_DIR", user_dir.to_str().unwrap())],
     );
     assert_eq!(no_confirm.status.code(), Some(2));
@@ -349,7 +357,9 @@ fn receipts_export_evidence_fleet_aggregates_enabled_repos_and_advances_cursors(
     );
     assert_eq!(first.status.code(), Some(0), "stderr={}", stderr(&first));
     let p1: Value = serde_json::from_str(&stdout(&first)).unwrap();
-    assert_eq!(p1["schema"], "brigade.miseledger_fleet_export_result.v1");
+    let expected_fleet_schema = brigade_cli::commands::receipts::EVIDENCE_EXPORT_RESULT_SCHEMA
+        .replace("_export_result", "_fleet_export_result");
+    assert_eq!(p1["schema"], expected_fleet_schema);
     assert_eq!(p1["status"], "exported");
     assert_eq!(p1["repo_count"], 2);
     assert_eq!(p1["exported_count"], 1);
@@ -432,7 +442,14 @@ fn outcome_record_explain_rank_reconcile_ratchet_fork_diff_repair_and_audits() {
 
     // Explain & rank.
     let exp = run_brigade(
-        &["outcome", "explain", "demo-skill", "--target", target, "--json"],
+        &[
+            "outcome",
+            "explain",
+            "demo-skill",
+            "--target",
+            target,
+            "--json",
+        ],
         &[],
     );
     assert_eq!(exp.status.code(), Some(0));
@@ -468,7 +485,14 @@ fn outcome_record_explain_rank_reconcile_ratchet_fork_diff_repair_and_audits() {
     assert_eq!(rtv["summary"]["decisions"], 1);
 
     let reb = run_brigade(
-        &["outcome", "rebuild-status", "--check", "--target", target, "--json"],
+        &[
+            "outcome",
+            "rebuild-status",
+            "--check",
+            "--target",
+            target,
+            "--json",
+        ],
         &[],
     );
     assert_eq!(reb.status.code(), Some(0), "stdout={}", stdout(&reb));
@@ -533,20 +557,39 @@ fn outcome_record_explain_rank_reconcile_ratchet_fork_diff_repair_and_audits() {
 
     // Backfill scorecard, ledger, instruction-staleness.
     assert_eq!(
-        run_brigade(&["outcome", "backfill", "scorecard", "--target", target, "--json"], &[])
-            .status
-            .code(),
-        Some(0)
-    );
-    assert_eq!(
-        run_brigade(&["outcome", "ledger", "--plan", "--target", target, "--json"], &[])
-            .status
-            .code(),
+        run_brigade(
+            &[
+                "outcome",
+                "backfill",
+                "scorecard",
+                "--target",
+                target,
+                "--json"
+            ],
+            &[]
+        )
+        .status
+        .code(),
         Some(0)
     );
     assert_eq!(
         run_brigade(
-            &["outcome", "instruction-staleness", "--target", target, "--json"],
+            &["outcome", "ledger", "--plan", "--target", target, "--json"],
+            &[]
+        )
+        .status
+        .code(),
+        Some(0)
+    );
+    assert_eq!(
+        run_brigade(
+            &[
+                "outcome",
+                "instruction-staleness",
+                "--target",
+                target,
+                "--json"
+            ],
             &[],
         )
         .status
@@ -564,12 +607,29 @@ fn outcome_record_explain_rank_reconcile_ratchet_fork_diff_repair_and_audits() {
     fs::write(&records_path, raw).unwrap();
 
     let repaired = run_brigade(
-        &["outcome", "repair", "--operator-confirm", "--target", target, "--json"],
+        &[
+            "outcome",
+            "repair",
+            "--operator-confirm",
+            "--target",
+            target,
+            "--json",
+        ],
         &[],
     );
-    assert_eq!(repaired.status.code(), Some(0), "stderr={}", stderr(&repaired));
+    assert_eq!(
+        repaired.status.code(),
+        Some(0),
+        "stderr={}",
+        stderr(&repaired)
+    );
     let rep_json: Value = serde_json::from_str(&stdout(&repaired)).unwrap();
-    assert!(rep_json["operation_id"].as_str().unwrap().starts_with("repair-"));
+    assert!(
+        rep_json["operation_id"]
+            .as_str()
+            .unwrap()
+            .starts_with("repair-")
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -619,7 +679,12 @@ esac
         ],
         &[("BRIGADE_CODE_GRAPH_BIN", code_stub.to_str().unwrap())],
     );
-    assert_eq!(code_out.status.code(), Some(0), "stderr={}", stderr(&code_out));
+    assert_eq!(
+        code_out.status.code(),
+        Some(0),
+        "stderr={}",
+        stderr(&code_out)
+    );
     let cv: Value = serde_json::from_str(&stdout(&code_out)).unwrap();
     assert_eq!(cv["schema"], "brigade.code-graph-export.v1");
     assert_eq!(cv["stats"]["files"], 2);
@@ -684,7 +749,13 @@ esac
     fs::write(cards_dir.join("a.md"), "---\nid: dup-card\n---\nBody A\n").unwrap();
     fs::write(cards_dir.join("b.md"), "---\nid: dup-card\n---\nBody B\n").unwrap();
     let ma = run_brigade(
-        &["evidence", "memory", "audit", target.to_str().unwrap(), "--json"],
+        &[
+            "evidence",
+            "memory",
+            "audit",
+            target.to_str().unwrap(),
+            "--json",
+        ],
         &[],
     );
     assert_eq!(ma.status.code(), Some(0));
@@ -694,11 +765,7 @@ esac
     assert_eq!(mav["alias_readiness"]["ready"], false);
 
     // Evidence Wave 5 passthroughs: sources, scans, diff.
-    let ev_stub = write_exec_script(
-        tmp.path(),
-        "brigade-evidence",
-        r#"printf 'ev:%s\n' "$*""#,
-    );
+    let ev_stub = write_exec_script(tmp.path(), "brigade-evidence", r#"printf 'ev:%s\n' "$*""#);
     for (verb, arg) in [
         ("sources", "discover"),
         ("scans", "list"),
@@ -708,7 +775,12 @@ esac
             &["evidence", verb, arg],
             &[("BRIGADE_EVIDENCE_BIN", ev_stub.to_str().unwrap())],
         );
-        assert_eq!(res.status.code(), Some(0), "verb={verb} stderr={}", stderr(&res));
+        assert_eq!(
+            res.status.code(),
+            Some(0),
+            "verb={verb} stderr={}",
+            stderr(&res)
+        );
         assert_eq!(stdout(&res).trim(), format!("ev:{verb} {arg}"));
     }
 

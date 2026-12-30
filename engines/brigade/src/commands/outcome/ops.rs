@@ -15,8 +15,9 @@ use clap::{Args, Subcommand};
 use serde_json::{Map, Value as SerdeValue, json};
 
 use super::{
-    ArtifactKind, canonicalize_evidence_ref, diagnose_completed_ledger, load_canonical_evidence_map,
-    open_workspace, projection_report, resolve_artifact_file, score_records, signal_from_status,
+    ArtifactKind, canonicalize_evidence_ref, diagnose_completed_ledger,
+    load_canonical_evidence_map, open_workspace, projection_report, resolve_artifact_file,
+    score_records, signal_from_status,
 };
 use crate::CommandOutcome;
 use crate::commands::work_verify_lifecycle::{canonical_json_digest, file_sha256};
@@ -162,7 +163,10 @@ pub struct OutcomeForkArgs {
     #[arg(long)]
     pub effective_wilson_min: Option<f64>,
     /// Override independent passing units required per utility guardrail check.
-    #[arg(long = "utility-check-min-passing-units", alias = "utility-min-passing-units")]
+    #[arg(
+        long = "utility-check-min-passing-units",
+        alias = "utility-min-passing-units"
+    )]
     pub utility_min_passing_units: Option<usize>,
     /// Repo or workspace to inspect.
     #[arg(short = 't', long, default_value = ".")]
@@ -303,7 +307,11 @@ fn explicit_signal_value(source: &str, status: &str) -> i64 {
     }
 }
 
-fn artifact_content_fingerprint(root: &Path, kind: ArtifactKind, artifact_id: &str) -> Option<String> {
+fn artifact_content_fingerprint(
+    root: &Path,
+    kind: ArtifactKind,
+    artifact_id: &str,
+) -> Option<String> {
     let path = resolve_artifact_file(root, kind, artifact_id)?;
     file_sha256(&path).ok().map(|hex| format!("sha256:{hex}"))
 }
@@ -328,7 +336,7 @@ pub(super) fn run_record(args: &OutcomeRecordArgs) -> CommandOutcome {
         ..OutcomeRecord::default()
     };
 
-    if let Err(err) = append_records(&workspace, &[rec.clone()]) {
+    if let Err(err) = append_records(&workspace, std::slice::from_ref(&rec)) {
         return CommandOutcome::err(1, format!("error: {}", err.message));
     }
 
@@ -683,7 +691,8 @@ fn decide_artifact(
         let z = config.z;
         let denom = 1.0 + z * z / total as f64;
         let centre = phat + z * z / (2.0 * total as f64);
-        let margin = z * ((phat * (1.0 - phat) + z * z / (4.0 * total as f64)) / total as f64).sqrt();
+        let margin =
+            z * ((phat * (1.0 - phat) + z * z / (4.0 * total as f64)) / total as f64).sqrt();
         ((centre - margin) / denom).max(0.0)
     };
 
@@ -692,7 +701,10 @@ fn decide_artifact(
             return ProjectedDecision {
                 action: "rollback",
                 new_status: "demoted",
-                reason: format!("verified regression (hurt={hurt} >= {})", config.revert_min_hurt),
+                reason: format!(
+                    "verified regression (hurt={hurt} >= {})",
+                    config.revert_min_hurt
+                ),
                 helped,
                 hurt,
                 score,
@@ -721,8 +733,15 @@ fn decide_artifact(
     if hurt >= config.revert_min_hurt {
         return ProjectedDecision {
             action: "hold",
-            new_status: if prior_status == "demoted" { "demoted" } else { "candidate" },
-            reason: format!("regression hold (hurt={hurt} >= {})", config.revert_min_hurt),
+            new_status: if prior_status == "demoted" {
+                "demoted"
+            } else {
+                "candidate"
+            },
+            reason: format!(
+                "regression hold (hurt={hurt} >= {})",
+                config.revert_min_hurt
+            ),
             helped,
             hurt,
             score,
@@ -732,7 +751,10 @@ fn decide_artifact(
         return ProjectedDecision {
             action: "install",
             new_status: "promoted",
-            reason: format!("verified (helped={helped} >= {}, score={score:.3})", config.install_min_helped),
+            reason: format!(
+                "verified (helped={helped} >= {}, score={score:.3})",
+                config.install_min_helped
+            ),
             helped,
             hurt,
             score,
@@ -740,7 +762,11 @@ fn decide_artifact(
     }
     ProjectedDecision {
         action: "hold",
-        new_status: if prior_status == "demoted" { "demoted" } else { "candidate" },
+        new_status: if prior_status == "demoted" {
+            "demoted"
+        } else {
+            "candidate"
+        },
         reason: "insufficient evidence".to_string(),
         helped,
         hurt,
@@ -799,7 +825,13 @@ pub(super) fn run_reconcile(args: &OutcomeReconcileArgs) -> CommandOutcome {
                 let stamp = now_iso.replace([':', '.'], "-");
                 let safe_id: String = artifact_id
                     .chars()
-                    .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+                    .map(|c| {
+                        if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                            c
+                        } else {
+                            '_'
+                        }
+                    })
                     .collect();
                 let receipt_path = decisions_dir.join(format!("{stamp}-{safe_id}.json"));
                 let receipt = json!({
@@ -949,10 +981,7 @@ pub(super) fn run_repair(args: &OutcomeRepairArgs) -> CommandOutcome {
         Ok(b) => b,
         Err(e) => return CommandOutcome::err(1, format!("error: unable to read ledger: {e}")),
     };
-    let op_id = format!(
-        "repair-{}",
-        &brigade_verify_engine::sha256_hex(&raw)[..12]
-    );
+    let op_id = format!("repair-{}", &brigade_verify_engine::sha256_hex(&raw)[..12]);
     let quarantine_dir = workspace
         .root()
         .join("memory")
@@ -1036,7 +1065,10 @@ pub(super) fn run_repair(args: &OutcomeRepairArgs) -> CommandOutcome {
             .unwrap_or(SerdeValue::Null),
     );
     let repair_digest = canonical_json_digest(&repair_row, &["digest"]);
-    repair_row.insert("digest".to_string(), SerdeValue::String(repair_digest.clone()));
+    repair_row.insert(
+        "digest".to_string(),
+        SerdeValue::String(repair_digest.clone()),
+    );
     if let Ok(line) = serde_json::to_string(&SerdeValue::Object(repair_row)) {
         kept_lines.push(line);
     }
@@ -1052,7 +1084,10 @@ pub(super) fn run_repair(args: &OutcomeRepairArgs) -> CommandOutcome {
     if let Err(err) = validate_ledger(&workspace) {
         return CommandOutcome::err(
             1,
-            format!("error: repaired ledger failed verification: {}", err.message),
+            format!(
+                "error: repaired ledger failed verification: {}",
+                err.message
+            ),
         );
     }
 
@@ -1154,7 +1189,10 @@ pub(super) fn run_fork(args: &OutcomeForkArgs) -> CommandOutcome {
         }
     }
     if let Err(e) = fs::write(&out_path, format!("{}\n", json_pretty(&projection))) {
-        return CommandOutcome::err(1, format!("error: unable to write {}: {e}", out_path.display()));
+        return CommandOutcome::err(
+            1,
+            format!("error: unable to write {}: {e}", out_path.display()),
+        );
     }
 
     if args.json {
@@ -1297,7 +1335,9 @@ pub(super) fn run_backfill_scorecard(args: &OutcomeBackfillScorecardArgs) -> Com
                     *reasons.entry("malformed_receipt").or_insert(0) += 1;
                     continue;
                 };
-                let has_binding = obj.get("subject_binding").is_some_and(SerdeValue::is_object);
+                let has_binding = obj
+                    .get("subject_binding")
+                    .is_some_and(SerdeValue::is_object);
                 let has_role = obj
                     .get("check_role")
                     .and_then(SerdeValue::as_str)
@@ -1321,10 +1361,7 @@ pub(super) fn run_backfill_scorecard(args: &OutcomeBackfillScorecardArgs) -> Com
     } else {
         ineligible as f64 / total_receipts as f64
     };
-    let leading_reason = reasons
-        .iter()
-        .max_by_key(|(_, c)| **c)
-        .map(|(k, _)| *k);
+    let leading_reason = reasons.iter().max_by_key(|(_, c)| **c).map(|(k, _)| *k);
 
     let payload = json!({
         "target": resolved.display().to_string(),

@@ -207,8 +207,12 @@ fn write_plan_files(target: &Path, mut payload: Value) -> Result<Value, String> 
         .join("evidence")
         .join("plans")
         .join(format!("{created}-{kind}"));
-    fs::create_dir_all(&plan_dir)
-        .map_err(|e| format!("unable to create plan directory {}: {e}", plan_dir.display()))?;
+    fs::create_dir_all(&plan_dir).map_err(|e| {
+        format!(
+            "unable to create plan directory {}: {e}",
+            plan_dir.display()
+        )
+    })?;
     let json_path = plan_dir.join("plan.json");
     let md_path = plan_dir.join("PLAN.md");
     if let Some(obj) = payload.as_object_mut() {
@@ -216,7 +220,10 @@ fn write_plan_files(target: &Path, mut payload: Value) -> Result<Value, String> 
             "plan_id".to_string(),
             json!(plan_dir.file_name().unwrap_or_default().to_string_lossy()),
         );
-        obj.insert("plan_path".to_string(), json!(md_path.display().to_string()));
+        obj.insert(
+            "plan_path".to_string(),
+            json!(md_path.display().to_string()),
+        );
         obj.insert(
             "receipt_path".to_string(),
             json!(json_path.display().to_string()),
@@ -400,10 +407,7 @@ pub(super) fn run_crawl_plan(args: &EvidencePlanArgs) -> CommandOutcome {
 
 pub(super) fn run_export_plan(args: &EvidencePlanArgs) -> CommandOutcome {
     let target = resolve(&expand_user(&args.target));
-    let cursor = target
-        .join(".brigade")
-        .join("work")
-        .join("miseledger-export-cursor.json");
+    let cursor = target.join(crate::commands::receipts::EVIDENCE_CURSOR_REL);
     let mut payload = json!({
         "target": target.display().to_string(),
         "kind": "export",
@@ -572,7 +576,10 @@ pub(super) fn run_memory_audit(args: &EvidenceMemoryAuditArgs) -> CommandOutcome
         format!(
             "memory identity audit: cards={cards} explicit_ids={explicit_ids} path_fallbacks={path_fallbacks} malformed_ids={malformed_ids} collisions={collisions}"
         ),
-        format!("alias_readiness: {}", if ready { "ready" } else { "blocked" }),
+        format!(
+            "alias_readiness: {}",
+            if ready { "ready" } else { "blocked" }
+        ),
     ];
     for reason in &blocking_reasons {
         lines.push(format!("- {reason}"));
@@ -599,10 +606,7 @@ pub(super) fn run_controls(args: &EvidenceControlsArgs) -> CommandOutcome {
     ];
     if let Some(ref fw) = args.framework {
         if !frameworks.iter().any(|(id, _)| id == &fw.as_str()) {
-            return CommandOutcome::err(
-                2,
-                format!("error: unknown framework id: {fw}"),
-            );
+            return CommandOutcome::err(2, format!("error: unknown framework id: {fw}"));
         }
     }
 
@@ -688,10 +692,16 @@ pub(super) fn run_controls(args: &EvidenceControlsArgs) -> CommandOutcome {
             ));
         }
         if let Err(e) = fs::write(&resolved_doc, format!("{}\n", md.join("\n"))) {
-            return CommandOutcome::err(1, format!("error: unable to write {}: {e}", resolved_doc.display()));
+            return CommandOutcome::err(
+                1,
+                format!("error: unable to write {}: {e}", resolved_doc.display()),
+            );
         }
         if !args.json {
-            return CommandOutcome::ok(format!("wrote control crosswalk: {}", resolved_doc.display()));
+            return CommandOutcome::ok(format!(
+                "wrote control crosswalk: {}",
+                resolved_doc.display()
+            ));
         }
     }
 

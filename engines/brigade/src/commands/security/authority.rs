@@ -42,7 +42,10 @@ pub(crate) fn run_authority_downgrade(target: &Path, confirm: bool) -> CommandOu
         );
     }
     if io::stdin().is_terminal() {
-        print!("Downgrade signed authority for {}? [y/N]: ", workspace.display());
+        print!(
+            "Downgrade signed authority for {}? [y/N]: ",
+            workspace.display()
+        );
         let _ = io::stdout().flush();
         let mut answer = String::new();
         if io::stdin().read_line(&mut answer).is_err() {
@@ -81,8 +84,14 @@ pub(crate) fn run_authority_downgrade(target: &Path, confirm: bool) -> CommandOu
     if unwrapped {
         lines.push("authority downgrade: converted signed store to an unsigned record".to_string());
     }
-    lines.push(format!("actor: {}", payload["actor"].as_str().unwrap_or("")));
-    lines.push(format!("target: {}", payload["target"].as_str().unwrap_or("")));
+    lines.push(format!(
+        "actor: {}",
+        payload["actor"].as_str().unwrap_or("")
+    ));
+    lines.push(format!(
+        "target: {}",
+        payload["target"].as_str().unwrap_or("")
+    ));
     lines.push(format!(
         "created_at: {}",
         payload["created_at"].as_str().unwrap_or("")
@@ -134,7 +143,9 @@ fn config_root() -> Result<PathBuf, String> {
             .ok()
             .filter(|s| !s.is_empty())
             .ok_or_else(|| "external directory authority key is unavailable".to_string())?;
-        Ok(PathBuf::from(home).join("Library").join("Application Support"))
+        Ok(PathBuf::from(home)
+            .join("Library")
+            .join("Application Support"))
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -158,7 +169,9 @@ fn data_root() -> Result<PathBuf, String> {
             .ok()
             .filter(|s| !s.is_empty())
             .ok_or_else(|| "external directory authority storage is unavailable".to_string())?;
-        Ok(PathBuf::from(home).join("Library").join("Application Support"))
+        Ok(PathBuf::from(home)
+            .join("Library")
+            .join("Application Support"))
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -445,8 +458,8 @@ fn load_key(workspace: &Path) -> Result<(Vec<u8>, String), String> {
     let raw = std::str::from_utf8(&buf[..n])
         .map_err(|_| "external directory authority key is malformed".to_string())?
         .trim();
-    let key = hex_decode(raw)
-        .map_err(|_| "external directory authority key is malformed".to_string())?;
+    let key =
+        hex_decode(raw).map_err(|_| "external directory authority key is malformed".to_string())?;
     if key.len() != KEY_BYTES {
         return Err("external directory authority key must be 32 bytes".to_string());
     }
@@ -474,9 +487,7 @@ fn verify_store_envelope(
         return Err("authority store envelope uses an unknown MAC algorithm".to_string());
     }
     if signature.get("key_id").and_then(Value::as_str) != Some(expected_key_id) {
-        return Err(
-            "authority store envelope key_id does not match the loaded key".to_string(),
-        );
+        return Err("authority store envelope key_id does not match the loaded key".to_string());
     }
     let sequence = signature
         .get("sequence")
@@ -527,9 +538,7 @@ fn drop_sequence(target_digest: &str, secret: &[u8], key_id: &str) -> Result<boo
         .and_then(Value::as_object)
         .ok_or_else(|| "authority sequence file is malformed".to_string())?;
     if sig.get("key_id").and_then(Value::as_str) != Some(key_id) {
-        return Err(
-            "authority sequence file key_id does not match the loaded key".to_string(),
-        );
+        return Err("authority sequence file key_id does not match the loaded key".to_string());
     }
     let expected_mac = sig
         .get("mac")
@@ -583,8 +592,9 @@ fn workspace_identity(workspace: &Path) -> Result<(u64, u64), String> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        let meta = fs::metadata(workspace)
-            .map_err(|_| "authority downgrade cannot identify the workspace posture markers".to_string())?;
+        let meta = fs::metadata(workspace).map_err(|_| {
+            "authority downgrade cannot identify the workspace posture markers".to_string()
+        })?;
         Ok((meta.dev(), meta.ino()))
     }
     #[cfg(not(unix))]
@@ -604,7 +614,11 @@ fn isolation_marker_payload_well_formed(payload: &Map<String, Value>, filename: 
     if payload.get("kind").and_then(Value::as_str) != Some("isolation-posture") {
         return false;
     }
-    let Some(target) = payload.get("target").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
+    let Some(target) = payload
+        .get("target")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    else {
         return false;
     };
     if payload.get("target_fingerprint").and_then(Value::as_str) != Some(filename) {
@@ -740,7 +754,9 @@ fn write_private_bytes(path: &Path, data: &[u8]) -> Result<(), String> {
 }
 
 fn append_audit(record: &Value) -> Result<PathBuf, String> {
-    let path = user_brigade_dir()?.join(SIGNED_MARKER_DIRNAME).join(AUDIT_NAME);
+    let path = user_brigade_dir()?
+        .join(SIGNED_MARKER_DIRNAME)
+        .join(AUDIT_NAME);
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)
             .map_err(|_| "authority downgrade audit is unavailable".to_string())?;
