@@ -6,6 +6,7 @@ import inspect
 import os
 import secrets
 import sys
+import threading
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -15,8 +16,20 @@ from pathlib import Path
 from typing import Any, Callable, Protocol
 from urllib.parse import urlparse
 
-from . import agents, localio, message_envelope, proc, receipt_schema, run_budget, run_cassette, run_control, runguard
-from .roster import Agent, Roster, is_cli_allowed, timeout_for
+from . import (
+    agents,
+    localio,
+    message_envelope,
+    proc,
+    receipt_schema,
+    run_budget,
+    run_cassette,
+    run_control,
+    run_worker_memory,
+    runguard,
+)
+from .roster import Agent, Roster, is_cli_allowed, timeout_for, worker_memory_for
+from .run_grant_delivery import DeliveryRefusal
 from .seat_health_policy import SeatQuarantineState, decide_retry, failure_for_worker_result
 
 # Re-export the stable worker env key so transport tests and callers document
@@ -630,6 +643,7 @@ def dispatch(
     allow_reinvocation: bool = True,
     policy_workspace: Path | None = None,
     recording_policy_workspace: Path | None = None,
+    worker_memory_session: run_worker_memory.WorkerGrantSession | None = None,
 ) -> list[WorkerResult]:
     """Dispatch staged assignments while keeping transport policy in one module.
 
@@ -676,13 +690,56 @@ def dispatch(
         orchestrator_run_id = output_dir.name
     orchestrator_seat = roster.orchestrator
     worker_producer = "run_transport.dispatch"
+    worker_memory_attempt_lock = threading.Lock()
+    worker_memory_attempt_counts: dict[str, int] = {}
+    worker_memory_used_attempts: dict[str, set[str]] = {}
 
-    def _with_orchestrator_run_id(env: dict[str, str] | None) -> dict[str, str] | None:
-        if orchestrator_run_id is None:
-            return env
-        merged = dict(env) if env is not None else {}
-        merged[BRIGADE_RUN_ID_ENV] = orchestrator_run_id
-        return merged
+    def _next_worker_memory_attempt_id(
+        session: run_worker_memory.WorkerGrantSession,
+        seat_name: str,
+        explicit_attempt: str | None,
+    ) -> str:
+        with worker_memory_attempt_lock:
+            used = worker_memory_used_attempts.setdefault(seat_name, set())
+            max_seq = worker_memory_attempt_counts.get(seat_name, 0)
+            prefix = f"{seat_name}:"
+            for existing_seat, existing_attempt in session.journal.slot_states():
+                if existing_seat != seat_name:
+                    continue
+                used.add(existing_attempt)
+                if existing_attempt.startswith(prefix):
+                    suffix = existing_attempt[len(prefix) :]
+                    if suffix.isdigit():
+                        max_seq = max(max_seq, int(suffix))
+            if explicit_attempt is not None:
+                try:
+                    candidate = run_worker_memory.format_attempt_id(seat_name, explicit_attempt)
+                except run_worker_memory.WorkerMemoryError:
+                    candidate = None
+                if candidate is not None and candidate not in used:
+                    used.add(candidate)
+                    suffix = candidate[len(prefix) :]
+                    if suffix.isdigit():
+                        max_seq = max(max_seq, int(suffix))
+                    worker_memory_attempt_counts[seat_name] = max_seq
+                    return candidate
+            seq = max_seq + 1
+            candidate = run_worker_memory.format_attempt_id(seat_name, seq)
+            while candidate in used:
+                seq += 1
+                candidate = run_worker_memory.format_attempt_id(seat_name, seq)
+            used.add(candidate)
+            worker_memory_attempt_counts[seat_name] = seq
+            return candidate
+
+    def _with_orchestrator_run_id(
+        env: dict[str, str] | None, *, grant_path: Path | None = None
+    ) -> dict[str, str] | None:
+        return run_worker_memory.build_worker_env_overrides(
+            env,
+            grant_path=grant_path,
+            run_id=orchestrator_run_id,
+        )
 
     def run_direct_agent(*args: Any, **kwargs: Any) -> agents.AgentResult:
         runner = agents.run_agent
@@ -696,6 +753,7 @@ def dispatch(
         accepts_session_binding = accepts_var_keyword or any(
             parameter.name == "session_binding_id" for parameter in parameters
         )
+        grant_path: Path | None = kwargs.pop("_worker_grant_path", None)
         if not (accepts_var_keyword or any(parameter.name == "local_batch_output" for parameter in parameters)):
             kwargs.pop("local_batch_output", None)
         if not accepts_registry:
@@ -704,11 +762,12 @@ def dispatch(
             kwargs.pop("cloud_safe_mode", None)
         if not accepts_session_binding:
             kwargs.pop("session_binding_id", None)
-        if orchestrator_run_id is not None:
+        merged_env = _with_orchestrator_run_id(kwargs.get("env"), grant_path=grant_path)
+        if merged_env is not None:
             # Real agents.run_agent accepts env=; legacy fixed-signature test
-            # doubles do not. Mirror the process_registry gate so BRIGADE_RUN_ID
-            # still reaches production workers without crashing the doubles.
-            merged_env = _with_orchestrator_run_id(kwargs.get("env"))
+            # doubles do not. Mirror the process_registry gate so BRIGADE_RUN_ID,
+            # env scrubbing, and BRIGADE_WORKER_GRANT_PATH still reach production
+            # workers without crashing the doubles.
             if accepts_env:
                 kwargs["env"] = merged_env
             else:
@@ -915,6 +974,17 @@ def dispatch(
             if resume_session_id is None:
                 recording.prompt = selected_prompt
             if selected_agent.transport == "acpx":
+                if worker_memory_for(selected_agent, roster) == "hub-read":
+                    return agents.AgentResult(
+                        text="",
+                        ok=False,
+                        detail="worker_memory='hub-read' is only supported on direct CLI workers (not acpx)",
+                        failure_phase="preflight",
+                        failure_kind="worker_memory_unsupported_transport",
+                        transport=_receipt_transport(selected_agent, appserver=appserver),
+                        requested_model=selected_agent.model,
+                        reasoning=selected_agent.reasoning,
+                    )
                 from . import acpx_adapter
 
                 acpx_kwargs: dict[str, Any] = {
@@ -932,22 +1002,73 @@ def dispatch(
                 if worker_env is not None:
                     acpx_kwargs["env"] = worker_env
                 return acpx_adapter.run_cursor(selected_prompt, **acpx_kwargs)
+
+            def _run_direct_with_worker_memory(
+                call_direct: Callable[[str, Path | None], agents.AgentResult],
+            ) -> agents.AgentResult:
+                if worker_memory_for(selected_agent, roster) != "hub-read":
+                    return call_direct(selected_prompt, None)
+                try:
+                    session = worker_memory_session
+                    if session is None:
+                        if output_dir is None:
+                            raise run_worker_memory.WorkerMemoryError(
+                                "worker_memory_no_run_dir",
+                                "worker_memory='hub-read' requires output_dir for grant recovery journaling",
+                            )
+                        session = run_worker_memory.resolve_session_for_workspace(
+                            workspace=worker_cwd or cwd or Path.cwd(),
+                            run_dir=output_dir,
+                            run_id=orchestrator_run_id or output_dir.name,
+                        )
+                    grant_attempt_id = _next_worker_memory_attempt_id(
+                        session, selected_agent.name, assignment.attempt_id
+                    )
+                    with session.acquire(
+                        seat=selected_agent.name,
+                        attempt_id=grant_attempt_id,
+                        harness=cli_ref,
+                    ) as lease:
+                        hint = run_worker_memory.worker_memory_prompt_hint(
+                            repo=lease.repo,
+                            grant_path=lease.grant_path,
+                        )
+                        prompt_with_hint = f"{selected_prompt}\n\n{hint}"
+                        result = call_direct(prompt_with_hint, lease.grant_path)
+                        lease.succeeded = result.ok
+                        lease.exit_code = result.exit_code
+                        return result
+                except (DeliveryRefusal, run_worker_memory.WorkerMemoryError) as exc:
+                    return agents.AgentResult(
+                        text="",
+                        ok=False,
+                        detail=str(exc)[:200],
+                        failure_phase="preflight",
+                        failure_kind=exc.code,
+                        transport=_receipt_transport(selected_agent, appserver=appserver),
+                        requested_model=selected_agent.model,
+                        reasoning=selected_agent.reasoning,
+                    )
+
             if resume_session_id is not None:
-                return run_direct_agent(
-                    cli_ref,
-                    selected_prompt,
-                    timeout=timeout_for(selected_agent, roster),
-                    cwd=worker_cwd,
-                    read_only=effective_read_only,
-                    sandbox=sandbox,
-                    model=selected_agent.model,
-                    reasoning=selected_agent.reasoning,
-                    env=dict(selected_agent.env) if selected_agent.env is not None else None,
-                    **direct_command_kwargs(selected_agent),
-                    resume_session_id=resume_session_id,
-                    session_binding_id=session_binding_id,
-                    process_registry=seat_process_registry,
-                    **dispatch_kwargs,
+                return _run_direct_with_worker_memory(
+                    lambda effective_prompt, grant_path: run_direct_agent(
+                        cli_ref,
+                        effective_prompt,
+                        timeout=timeout_for(selected_agent, roster),
+                        cwd=worker_cwd,
+                        read_only=effective_read_only,
+                        sandbox=sandbox,
+                        model=selected_agent.model,
+                        reasoning=selected_agent.reasoning,
+                        env=dict(selected_agent.env) if selected_agent.env is not None else None,
+                        _worker_grant_path=grant_path,
+                        **direct_command_kwargs(selected_agent),
+                        resume_session_id=resume_session_id,
+                        session_binding_id=session_binding_id,
+                        process_registry=seat_process_registry,
+                        **dispatch_kwargs,
+                    )
                 )
             if selected_agent.env is not None:
                 # Env seats use direct CLI because app-server cannot apply per-seat env.
@@ -958,20 +1079,34 @@ def dispatch(
                     env_kwargs["model"] = selected_agent.model
                 if selected_agent.reasoning is not None:
                     env_kwargs["reasoning"] = selected_agent.reasoning
-                return run_direct_agent(
-                    cli_ref,
-                    selected_prompt,
-                    timeout=timeout_for(selected_agent, roster),
-                    cwd=worker_cwd,
-                    read_only=effective_read_only,
-                    env=dict(selected_agent.env),
-                    process_registry=seat_process_registry,
-                    **dispatch_kwargs,
-                    **direct_command_kwargs(selected_agent),
-                    **env_kwargs,
-                    session_binding_id=session_binding_id,
+                return _run_direct_with_worker_memory(
+                    lambda effective_prompt, grant_path: run_direct_agent(
+                        cli_ref,
+                        effective_prompt,
+                        timeout=timeout_for(selected_agent, roster),
+                        cwd=worker_cwd,
+                        read_only=effective_read_only,
+                        env=dict(selected_agent.env or {}),
+                        _worker_grant_path=grant_path,
+                        process_registry=seat_process_registry,
+                        **dispatch_kwargs,
+                        **direct_command_kwargs(selected_agent),
+                        **env_kwargs,
+                        session_binding_id=session_binding_id,
+                    )
                 )
             if selected_agent.cli == "codex" and appserver is not None:
+                if worker_memory_for(selected_agent, roster) == "hub-read":
+                    return agents.AgentResult(
+                        text="",
+                        ok=False,
+                        detail="worker_memory='hub-read' is only supported on direct CLI workers (not app-server)",
+                        failure_phase="preflight",
+                        failure_kind="worker_memory_unsupported_transport",
+                        transport=_receipt_transport(selected_agent, appserver=appserver),
+                        requested_model=selected_agent.model,
+                        reasoning=selected_agent.reasoning,
+                    )
                 approval_prompt = recording.prompt = (
                     f"{selected_prompt}\n\n"
                     "Approval correlation rule: prefix every Brigade CLI command in this turn with "
@@ -1025,115 +1160,27 @@ def dispatch(
                 )
 
             timeout = timeout_for(selected_agent, roster)
-            if sandbox is None and selected_agent.model is None and selected_agent.reasoning is None:
-                return run_direct_agent(
+            direct_extra_kwargs: dict[str, Any] = {}
+            if sandbox is not None:
+                direct_extra_kwargs["sandbox"] = sandbox
+            if selected_agent.model is not None:
+                direct_extra_kwargs["model"] = selected_agent.model
+            if selected_agent.reasoning is not None:
+                direct_extra_kwargs["reasoning"] = selected_agent.reasoning
+            return _run_direct_with_worker_memory(
+                lambda effective_prompt, grant_path: run_direct_agent(
                     cli_ref,
-                    selected_prompt,
+                    effective_prompt,
                     timeout=timeout,
                     cwd=worker_cwd,
                     read_only=effective_read_only,
+                    _worker_grant_path=grant_path,
                     process_registry=seat_process_registry,
                     **dispatch_kwargs,
                     **direct_command_kwargs(selected_agent),
+                    **direct_extra_kwargs,
                     session_binding_id=session_binding_id,
                 )
-            if sandbox is not None and selected_agent.model is None and selected_agent.reasoning is None:
-                return run_direct_agent(
-                    cli_ref,
-                    selected_prompt,
-                    timeout=timeout,
-                    cwd=worker_cwd,
-                    read_only=effective_read_only,
-                    sandbox=sandbox,
-                    process_registry=seat_process_registry,
-                    **dispatch_kwargs,
-                    **direct_command_kwargs(selected_agent),
-                    session_binding_id=session_binding_id,
-                )
-            if sandbox is None and selected_agent.model is not None and selected_agent.reasoning is None:
-                return run_direct_agent(
-                    cli_ref,
-                    selected_prompt,
-                    timeout=timeout,
-                    cwd=worker_cwd,
-                    read_only=effective_read_only,
-                    model=selected_agent.model,
-                    process_registry=seat_process_registry,
-                    **dispatch_kwargs,
-                    **direct_command_kwargs(selected_agent),
-                    session_binding_id=session_binding_id,
-                )
-            if sandbox is None and selected_agent.model is None and selected_agent.reasoning is not None:
-                return run_direct_agent(
-                    cli_ref,
-                    selected_prompt,
-                    timeout=timeout,
-                    cwd=worker_cwd,
-                    read_only=effective_read_only,
-                    reasoning=selected_agent.reasoning,
-                    process_registry=seat_process_registry,
-                    **dispatch_kwargs,
-                    **direct_command_kwargs(selected_agent),
-                    session_binding_id=session_binding_id,
-                )
-            if sandbox is not None and selected_agent.model is not None and selected_agent.reasoning is None:
-                return run_direct_agent(
-                    cli_ref,
-                    selected_prompt,
-                    timeout=timeout,
-                    cwd=worker_cwd,
-                    read_only=effective_read_only,
-                    sandbox=sandbox,
-                    model=selected_agent.model,
-                    process_registry=seat_process_registry,
-                    **dispatch_kwargs,
-                    **direct_command_kwargs(selected_agent),
-                    session_binding_id=session_binding_id,
-                )
-            if sandbox is not None and selected_agent.model is None and selected_agent.reasoning is not None:
-                return run_direct_agent(
-                    cli_ref,
-                    selected_prompt,
-                    timeout=timeout,
-                    cwd=worker_cwd,
-                    read_only=effective_read_only,
-                    sandbox=sandbox,
-                    reasoning=selected_agent.reasoning,
-                    process_registry=seat_process_registry,
-                    **dispatch_kwargs,
-                    **direct_command_kwargs(selected_agent),
-                    session_binding_id=session_binding_id,
-                )
-            if sandbox is None and selected_agent.model is not None and selected_agent.reasoning is not None:
-                return run_direct_agent(
-                    cli_ref,
-                    selected_prompt,
-                    timeout=timeout,
-                    cwd=worker_cwd,
-                    read_only=effective_read_only,
-                    model=selected_agent.model,
-                    reasoning=selected_agent.reasoning,
-                    process_registry=seat_process_registry,
-                    **dispatch_kwargs,
-                    **direct_command_kwargs(selected_agent),
-                    session_binding_id=session_binding_id,
-                )
-            assert sandbox is not None
-            assert selected_agent.model is not None
-            assert selected_agent.reasoning is not None
-            return run_direct_agent(
-                cli_ref,
-                selected_prompt,
-                timeout=timeout,
-                cwd=worker_cwd,
-                read_only=effective_read_only,
-                sandbox=sandbox,
-                model=selected_agent.model,
-                reasoning=selected_agent.reasoning,
-                process_registry=seat_process_registry,
-                **dispatch_kwargs,
-                **direct_command_kwargs(selected_agent),
-                session_binding_id=session_binding_id,
             )
 
         def invoke(

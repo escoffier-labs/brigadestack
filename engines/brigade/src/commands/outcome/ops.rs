@@ -864,12 +864,6 @@ pub(super) fn run_reconcile(args: &OutcomeReconcileArgs) -> CommandOutcome {
         Ok(ws) => ws,
         Err(out) => return out,
     };
-    if args.proposals {
-        return CommandOutcome::err(
-            EXIT_NOT_PORTED,
-            "error: `brigade outcome reconcile --proposals` is not yet ported to native Rust",
-        );
-    }
     let config = ReconcileConfig::default();
     let aliases = load_canonical_evidence_map(workspace.root());
     let records = load_records(&workspace);
@@ -897,13 +891,24 @@ pub(super) fn run_reconcile(args: &OutcomeReconcileArgs) -> CommandOutcome {
         }
     }
 
+    let skill_scorecards = super::proposals::build_scorecards(workspace.root());
+    let scorecard_by_id: BTreeMap<String, &super::proposals::SubjectScorecard> = skill_scorecards
+        .iter()
+        .filter(|c| c.artifact_kind != "card")
+        .map(|c| (c.artifact_id.clone(), c))
+        .collect();
+
     let mut artifact_ids: BTreeSet<String> = score_by_id.keys().cloned().collect();
     artifact_ids.extend(status_map.keys().cloned());
+    artifact_ids.extend(scorecard_by_id.keys().cloned());
 
     let mut decisions = Vec::new();
+    let mut regressions = Vec::new();
+    let mut regression_hold_ids = Vec::new();
     let mut applied = Vec::new();
     let mut regression_holds = 0usize;
     let mut regression_rollbacks = 0usize;
+    let mut skill_decisions_for_proposals: Vec<super::proposals::ScorecardDecision> = Vec::new();
     let now_ts = Timestamp::now();
     let now_iso = now_ts.isoformat();
 
@@ -926,7 +931,7 @@ pub(super) fn run_reconcile(args: &OutcomeReconcileArgs) -> CommandOutcome {
 
         // Skills promote ONLY through the receipt scorecard dual gate (#503);
         // legacy records.jsonl signals never advance skill promotion.
-        let dec = if artifact_kind == "card" {
+        let (dec, decision_code) = if artifact_kind == "card" {
             let mut d = decide_artifact(helped, hurt, &prior_status, &config);
             if d.action != "hold" && d.action != "rollback" {
                 if let Some(last) = last_action_ts {
@@ -948,29 +953,77 @@ pub(super) fn run_reconcile(args: &OutcomeReconcileArgs) -> CommandOutcome {
                     }
                 }
             }
-            d
+            let code = if d.action == "rollback" {
+                Some(super::proposals::REGRESSION_ROLLBACK)
+            } else if d.action == "hold" && d.reason.starts_with("regression hold") {
+                Some(super::proposals::REGRESSION_HOLD)
+            } else {
+                None
+            };
+            (d, code)
         } else {
-            ProjectedDecision {
-                action: "hold",
-                new_status: if prior_status == "promoted" {
-                    "promoted"
-                } else if prior_status == "demoted" {
-                    "demoted"
-                } else {
-                    "candidate"
-                },
-                reason: "no receipt scorecard evidence; skills promote only through the receipt scorecard dual gate"
-                    .to_string(),
-                helped,
-                hurt,
-                score: wilson_lower_bound_weighted(helped as f64, hurt as f64, config.z),
+            let card_opt = scorecard_by_id.get(&artifact_id).copied();
+            let sd = super::proposals::decide_scorecard(
+                card_opt,
+                &artifact_id,
+                &prior_status,
+                last_action_ts,
+                now_ts,
+                config.install_min_helped,
+                config.bump_min_helped,
+                config.cooldown_seconds,
+                config.effective_wilson_min,
+                config.utility_min_passing_units,
+            );
+            let pd = ProjectedDecision {
+                action: sd.action,
+                new_status: sd.new_status,
+                reason: sd.reason.clone(),
+                helped: sd.helped,
+                hurt: sd.hurt,
+                score: sd.score,
+            };
+            let code = sd.code;
+            if matches!(
+                code,
+                Some(super::proposals::REGRESSION_HOLD | super::proposals::REGRESSION_ROLLBACK)
+            ) {
+                skill_decisions_for_proposals.push(sd);
             }
+            (pd, code)
         };
 
-        if dec.action == "rollback" {
+        if decision_code == Some(super::proposals::REGRESSION_ROLLBACK) {
             regression_rollbacks += 1;
-        } else if dec.action == "hold" && dec.reason.starts_with("regression hold") {
+            regressions.push(json!({
+                "artifact_id": artifact_id,
+                "artifact_kind": artifact_kind,
+                "reason_code": super::proposals::REGRESSION_ROLLBACK,
+                "action": dec.action,
+                "prior_state": prior_status,
+                "prior_status": prior_status,
+                "new_status": dec.new_status,
+                "reason": dec.reason,
+                "helped": dec.helped,
+                "hurt": dec.hurt,
+                "score": dec.score,
+            }));
+        } else if decision_code == Some(super::proposals::REGRESSION_HOLD) {
             regression_holds += 1;
+            regression_hold_ids.push(artifact_id.clone());
+            regressions.push(json!({
+                "artifact_id": artifact_id,
+                "artifact_kind": artifact_kind,
+                "reason_code": super::proposals::REGRESSION_HOLD,
+                "action": dec.action,
+                "prior_state": prior_status,
+                "prior_status": prior_status,
+                "new_status": dec.new_status,
+                "reason": dec.reason,
+                "helped": dec.helped,
+                "hurt": dec.hurt,
+                "score": dec.score,
+            }));
         }
 
         if dec.action != "hold" {
@@ -1003,18 +1056,31 @@ pub(super) fn run_reconcile(args: &OutcomeReconcileArgs) -> CommandOutcome {
                 } else {
                     "routing-only"
                 };
-                let receipt = json!({
-                    "schema_version": 1,
-                    "artifact_id": artifact_id,
-                    "action": dec.action,
-                    "prior_status": prior_status,
-                    "new_status": dec.new_status,
-                    "decided_status": dec.new_status,
-                    "reason": dec.reason,
-                    "execution": execution,
-                    "created_at": now_iso,
-                    "ts": now_iso,
-                });
+                let mut receipt_map = serde_json::Map::new();
+                receipt_map.insert("schema_version".into(), json!(1));
+                receipt_map.insert("artifact_id".into(), json!(artifact_id));
+                receipt_map.insert("action".into(), json!(dec.action));
+                receipt_map.insert("prior_status".into(), json!(prior_status));
+                receipt_map.insert("new_status".into(), json!(dec.new_status));
+                receipt_map.insert("decided_status".into(), json!(dec.new_status));
+                receipt_map.insert("reason".into(), json!(dec.reason));
+                receipt_map.insert("code".into(), json!(decision_code));
+                receipt_map.insert("execution".into(), json!(execution));
+                receipt_map.insert("created_at".into(), json!(now_iso));
+                receipt_map.insert("ts".into(), json!(now_iso));
+                let stamp_route_policy = artifact_kind != "card"
+                    && dec.new_status == "promoted"
+                    && matches!(dec.action, "install" | "bump");
+                if stamp_route_policy {
+                    receipt_map.insert(
+                        "route_policy".into(),
+                        json!({
+                            "policy_version": super::proposals::SCORECARD_POLICY_VERSION,
+                            "route_authority": "full",
+                        }),
+                    );
+                }
+                let receipt = SerdeValue::Object(receipt_map);
                 let text = match serde_json::to_string_pretty(&receipt) {
                     Ok(t) => t,
                     Err(e) => {
@@ -1033,13 +1099,23 @@ pub(super) fn run_reconcile(args: &OutcomeReconcileArgs) -> CommandOutcome {
                         ),
                     );
                 }
-                status_map.insert(
-                    artifact_id.clone(),
-                    object([
-                        ("status", Value::str(dec.new_status)),
-                        ("last_action_ts", Value::str(now_iso.clone())),
-                    ]),
-                );
+                let mut status_fields = vec![
+                    ("status", Value::str(dec.new_status)),
+                    ("last_action_ts", Value::str(now_iso.clone())),
+                ];
+                if stamp_route_policy {
+                    status_fields.push((
+                        "route_policy",
+                        object([
+                            (
+                                "policy_version",
+                                Value::str(super::proposals::SCORECARD_POLICY_VERSION),
+                            ),
+                            ("route_authority", Value::str("full")),
+                        ]),
+                    ));
+                }
+                status_map.insert(artifact_id.clone(), object(status_fields));
                 applied.push(artifact_id.clone());
             }
 
@@ -1049,6 +1125,7 @@ pub(super) fn run_reconcile(args: &OutcomeReconcileArgs) -> CommandOutcome {
                 "prior_status": prior_status,
                 "new_status": dec.new_status,
                 "reason": dec.reason,
+                "code": decision_code,
                 "helped": dec.helped,
                 "hurt": dec.hurt,
                 "score": dec.score,
@@ -1078,51 +1155,72 @@ pub(super) fn run_reconcile(args: &OutcomeReconcileArgs) -> CommandOutcome {
         }
     }
 
+    let proposal_outcomes = if args.proposals {
+        let triggered: Vec<(
+            &super::proposals::ScorecardDecision,
+            Option<&super::proposals::SubjectScorecard>,
+        )> = skill_decisions_for_proposals
+            .iter()
+            .map(|sd| (sd, scorecard_by_id.get(&sd.artifact_id).copied()))
+            .collect();
+        super::proposals::file_regression_proposals(workspace.root(), &triggered)
+    } else {
+        Vec::new()
+    };
+
+    let mut report_warning: Option<String> = None;
     if args.report {
-        let report_path = workspace
-            .root()
-            .join(".brigade")
-            .join("memory-care")
-            .join("outcome")
-            .join("ratchet-report.json");
-        if let Some(parent) = report_path.parent() {
-            if let Err(e) = fs::create_dir_all(parent) {
-                return CommandOutcome::err(
-                    1,
-                    format!("error: could not create ratchet report dir: {e}"),
-                );
+        let prior_report = super::proposals::load_ratchet_report(workspace.root());
+        let mut report_doc = serde_json::Map::new();
+        report_doc.insert("version".into(), json!(1));
+        report_doc.insert("generated_at".into(), json!(now_iso));
+        report_doc.insert("apply".into(), json!(args.apply));
+        let mut summary = serde_json::Map::new();
+        summary.insert("decisions".into(), json!(decisions.len()));
+        summary.insert("regression_holds".into(), json!(regression_holds));
+        summary.insert("regression_hold_ids".into(), json!(regression_hold_ids));
+        summary.insert("regression_rollbacks".into(), json!(regression_rollbacks));
+        if args.proposals {
+            summary.insert(
+                "outcome_proposals".into(),
+                SerdeValue::Object(super::proposals::count_proposals(&proposal_outcomes)),
+            );
+        }
+        report_doc.insert("summary".into(), SerdeValue::Object(summary));
+        report_doc.insert("decisions".into(), SerdeValue::Array(decisions.clone()));
+        report_doc.insert("regressions".into(), SerdeValue::Array(regressions));
+        for preserved_key in ["skill_drift", "instruction_staleness"] {
+            if let Some(val) = prior_report.get(preserved_key) {
+                report_doc.insert(preserved_key.to_string(), val.clone());
             }
         }
-        let report_doc = json!({
-            "generated_at": now_iso,
-            "apply": args.apply,
-            "summary": {
-                "decisions": decisions.len(),
-                "regression_holds": regression_holds,
-                "regression_rollbacks": regression_rollbacks,
-            },
-            "decisions": decisions,
-        });
-        if let Err(e) = fs::write(&report_path, format!("{}\n", json_pretty(&report_doc))) {
-            return CommandOutcome::err(
-                1,
-                format!(
-                    "error: could not write ratchet report {}: {e}",
-                    report_path.display()
-                ),
-            );
+        if let Err(e) = super::proposals::store_ratchet_report(workspace.root(), &report_doc) {
+            report_warning = Some(format!("warning: could not write ratchet report: {e}"));
         }
     }
 
     if args.json {
-        let payload = json!({
-            "target": workspace.root().display().to_string(),
-            "apply": args.apply,
-            "proposals": args.proposals,
-            "applied": applied,
-            "decisions": decisions,
-        });
-        return CommandOutcome::ok(json_pretty(&payload));
+        let mut payload = serde_json::Map::new();
+        payload.insert(
+            "target".into(),
+            json!(workspace.root().display().to_string()),
+        );
+        payload.insert("apply".into(), json!(args.apply));
+        payload.insert(
+            "proposals".into(),
+            if args.proposals {
+                super::proposals::proposal_payload_rows(&proposal_outcomes)
+            } else {
+                json!(false)
+            },
+        );
+        payload.insert("applied".into(), json!(applied));
+        payload.insert("decisions".into(), SerdeValue::Array(decisions));
+        return CommandOutcome {
+            exit_code: 0,
+            stdout: Some(json_pretty(&SerdeValue::Object(payload))),
+            stderr: report_warning,
+        };
     }
 
     let mode = if args.apply { "apply" } else { "dry-run" };
@@ -1140,7 +1238,17 @@ pub(super) fn run_reconcile(args: &OutcomeReconcileArgs) -> CommandOutcome {
             dec["reason"].as_str().unwrap_or(""),
         ));
     }
-    CommandOutcome::ok(lines.join("\n"))
+    if args.proposals {
+        lines.extend(super::proposals::proposal_text_lines(
+            &proposal_outcomes,
+            args.apply,
+        ));
+    }
+    CommandOutcome {
+        exit_code: 0,
+        stdout: Some(lines.join("\n")),
+        stderr: report_warning,
+    }
 }
 
 fn acquire_repair_lock(
@@ -1696,97 +1804,33 @@ pub(super) fn run_backfill_scorecard(args: &OutcomeBackfillScorecardArgs) -> Com
         );
     }
 
-    let runs_root = resolved.join(".brigade").join("work").join("verify-runs");
-    let mut total_receipts = 0usize;
-    let mut eligible = 0usize;
-    let mut unattributed = 0usize;
-    let mut ineligible = 0usize;
-    let mut reasons: BTreeMap<&'static str, usize> = BTreeMap::new();
-
-    if runs_root.is_dir() {
-        if let Ok(entries) = fs::read_dir(&runs_root) {
-            for entry in entries.flatten() {
-                let receipt_path = entry.path().join("receipt.json");
-                if !receipt_path.is_file() {
-                    continue;
-                }
-                total_receipts += 1;
-                let Ok(raw) = fs::read_to_string(&receipt_path) else {
-                    ineligible += 1;
-                    *reasons.entry("unreadable_receipt").or_insert(0) += 1;
-                    continue;
-                };
-                let Ok(SerdeValue::Object(obj)) = serde_json::from_str::<SerdeValue>(&raw) else {
-                    ineligible += 1;
-                    *reasons.entry("malformed_receipt").or_insert(0) += 1;
-                    continue;
-                };
-                let has_binding = obj
-                    .get("subject_binding")
-                    .is_some_and(SerdeValue::is_object);
-                let has_top_role = obj
-                    .get("check_role")
-                    .and_then(SerdeValue::as_str)
-                    .is_some_and(|s| !s.is_empty());
-                let has_cmd_role = obj
-                    .get("commands")
-                    .and_then(SerdeValue::as_array)
-                    .is_some_and(|cmds| {
-                        cmds.iter().any(|c| {
-                            c.get("check_role")
-                                .and_then(SerdeValue::as_str)
-                                .is_some_and(|s| !s.is_empty())
-                        })
-                    });
-                let has_role = has_top_role || has_cmd_role;
-                if !has_binding {
-                    unattributed += 1;
-                    ineligible += 1;
-                    *reasons.entry("missing_subject_binding").or_insert(0) += 1;
-                } else if !has_role {
-                    ineligible += 1;
-                    *reasons.entry("missing_check_role").or_insert(0) += 1;
-                } else {
-                    eligible += 1;
-                }
-            }
-        }
-    }
-
-    let ineligibility_rate = if total_receipts == 0 {
-        0.0
-    } else {
-        ineligible as f64 / total_receipts as f64
-    };
-    let leading_reason = reasons.iter().max_by_key(|(_, c)| **c).map(|(k, _)| *k);
-
-    let payload = json!({
-        "target": resolved.display().to_string(),
-        "total_receipts": total_receipts,
-        "eligible": eligible,
-        "attributed": total_receipts.saturating_sub(unattributed),
-        "unattributed": unattributed,
-        "ineligible": ineligible,
-        "ineligibility_rate": (ineligibility_rate * 10000.0).round() / 10000.0,
-        "leading_ineligibility_reason": leading_reason,
-        "exploration_bands": {
-            "unseen": 0,
-            "candidate": 0,
-            "provisional": 0,
-            "promoted": 0,
-        },
-        "legacy_records_note": "Outcome ledger rows in records.jsonl are audit-only; they cannot be backfilled into receipt scorecards.",
-    });
+    let status_map = open_workspace(&args.target)
+        .map(|ws| load_status(&ws))
+        .unwrap_or_default();
+    let audit = super::proposals::receipt_scorecard_audit(&resolved, &status_map);
+    let mut payload = audit.as_object().cloned().unwrap_or_default();
+    payload.insert("target".into(), json!(resolved.display().to_string()));
+    payload.insert(
+        "legacy_records_note".into(),
+        json!("Outcome ledger rows in records.jsonl are audit-only; they cannot be backfilled into receipt scorecards."),
+    );
+    let payload_val = SerdeValue::Object(payload);
 
     if args.json {
-        return CommandOutcome::ok(json_pretty(&payload));
+        return CommandOutcome::ok(json_pretty(&payload_val));
     }
+
+    let total_receipts = payload_val["total_receipts"].as_u64().unwrap_or(0);
+    let eligible = payload_val["eligible"].as_u64().unwrap_or(0);
+    let unattributed = payload_val["unattributed"].as_u64().unwrap_or(0);
+    let ineligible = payload_val["ineligible"].as_u64().unwrap_or(0);
+    let leading_reason = payload_val["leading_ineligibility_reason"].as_str();
 
     let mut lines = vec![
         format!("outcome backfill scorecard: {}", resolved.display()),
         format!(
             "receipts: total={total_receipts} eligible={eligible} unattributed={unattributed} ineligible={ineligible} ineligibility_rate={}",
-            payload["ineligibility_rate"]
+            payload_val["ineligibility_rate"]
         ),
     ];
     if let Some(reason) = leading_reason {
@@ -1897,9 +1941,24 @@ pub(super) fn run_ledger(args: &OutcomeLedgerArgs) -> CommandOutcome {
     ))
 }
 
-pub(super) fn run_instruction_staleness(_args: &OutcomeInstructionStalenessArgs) -> CommandOutcome {
-    CommandOutcome::err(
-        EXIT_NOT_PORTED,
-        "error: `brigade outcome instruction-staleness` is not yet ported to native Rust (requires byte-budget, memory-care.toml, retired-model/tool detection, and inbox filing parity)",
-    )
+pub(super) fn run_instruction_staleness(args: &OutcomeInstructionStalenessArgs) -> CommandOutcome {
+    let target = expand_user(&args.target);
+    let resolved = brigade_memory::fsio::resolve(&target);
+    if !resolved.is_dir() {
+        return CommandOutcome::err(
+            2,
+            format!("error: --target is not a directory: {}", resolved.display()),
+        );
+    }
+    match super::staleness::run_instruction_staleness_scan(&resolved, args.report, args.json) {
+        Ok(code) => CommandOutcome {
+            exit_code: code as u8,
+            stdout: None,
+            stderr: None,
+        },
+        Err(err) => CommandOutcome::err(
+            2,
+            format!("error: instruction staleness scan failed (reason=\"{err}\")"),
+        ),
+    }
 }

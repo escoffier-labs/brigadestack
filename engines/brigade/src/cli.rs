@@ -25,7 +25,7 @@ use crate::commands::{
 #[derive(Debug, Parser)]
 #[command(
     name = "brigade",
-    version,
+    version = crate::VERSION,
     about = "BrigadeStack control plane (Rust CLI; all 28 kept verbs wired)"
 )]
 pub struct Cli {

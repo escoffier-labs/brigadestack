@@ -1,0 +1,2 @@
+- Ported `brigade memory init-git` to Rust (`brigade-memory` + `brigade-cli`), initializing standalone memory directories as Git repositories on `main` with a Python-compatible initial commit.
+- Ported local `brigade memory reflect` (`run`, `status`, `candidates`, `show`, `propose`, `preflight`, `auto-apply`) to Rust with Python-compatible run receipts, candidate JSONL digests, Tier 0 preflight checks, and v2 consolidation proposal creation; hub-backed `reflect run --hub` and `reflect rollback` return explicit `NotPorted` (exit 3).

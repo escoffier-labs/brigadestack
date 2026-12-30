@@ -27,7 +27,9 @@ Python CLI is unchanged.
 | `memory proposal` (`create`, `show`, `review`, `reject`, `apply`) | `proposals::{create_command,show_command,review_command,reject_command,apply_command}`, `proposals::ops` | `memory_proposals.py`, `memory_proposal_v2.py`, `memory_proposal_v2_ops.py`, `preference_replace.py` |
 | `memory care` (`init` incl. `--with-runbooks`, `scan`, `status`, `doctor`, `backfill`, `plan-fixes`, `closeout`, `tend`, `undo`, `archive`, `recover`, `rollback-preview`, `import-issues`, `clear-read-recorder`) | `care::{init,runbooks,scan,status,backfill,plan_fixes,closeout,tend,journal,archive,rollback_preview,import_issues}`, `card_reads::clear_disabled` | `memory_cmd.py`, `care_runbooks.py`, `memory_archive.py`, `memory_care_journal.py`, `memory_rollback_preview.py`, `memory_read_recorder_cmd.py`, `memory_care_{dates,frontmatter,plan,fixes,backfill,closeout,status,tend}.py` |
 | `memory compact` | `care::compact::run` | `memory_doctor/{compact,safety,git}.py` |
+| `memory init-git` | `care::init_git::run` | `memory_doctor/init_git.py` |
 | `memory anchor` | `care::anchor::run`, `care::anchor::anchor_text` | `memory_anchor_cmd.py`, `memory_proposal_v2_ops.anchor_text` |
+| `memory reflect` (`run`, `status`, `candidates`, `show`, `propose`, `preflight`, `auto-apply`; explicit exit-3 `rollback` and `--hub`) | `reflect::{run_command,status_command,candidates_command,show_command,propose_command,preflight_command,auto_apply_command,rollback_command}` | `memory_reflect.py`, `memory_reflect_candidates.py`, `memory_reflect_policy.py`, `memory_reflect_anchors.py`, `memory_proposal_v2_reflect.py`, `memory_tier0_preflight.py` |
 | `memory project-vault` | `vault::project::project_payload`, `vault::project::format_project_text`, `vault::project::status_payload` | `obsidian_vault.py`, `projection_kernel.py` |
 | `memory vault-index`, `vault-search`, `vault-show`, `vault-doctor`, `vault-propose` | `vault::config`, `vault::fs`, `vault::kernel`, `vault::read::{build_index,search_payload,show_payload,doctor_payload}`, `vault::propose::propose_payload` | `memory_vault.py` |
 | Signed card read recorder | `card_reads::{record,record_content,load,covered,last_read,authenticate,authenticated,coverage_policy,disabled_sentinel,clear_disabled}` | `memory_card_reads.py` |
@@ -73,6 +75,10 @@ prints text, `to_text()`. Errors are `Error::Invalid` (exit 2 in Python),
 | `.brigade/read-recorder-failures/*.json` | Coalesced daily failure markers (mode 0600) | create, read, remove |
 | `.brigade-read-recorder-disabled` | Workspace-root stop sentinel | read, create |
 | `.brigade/projection/operations/<id>/*` | Transaction journal, before-images, receipt | create, read, write |
+| `.brigade/memory/reflect/runs/<run_id>/{receipt.json,candidates.jsonl,automatic.json}` | JSON / JSONL reflection run receipts, candidates, local auto-apply fallback (mode 0600 in 0700 dir) | create, read, prune |
+| `.brigade/memory/reflect/policy.json` | JSON Tier 0 auto-apply policy (mode 0600) | read, write |
+| `.brigade/memory/reflect/evidence-log.jsonl` | JSONL evidence ledger | read |
+| `.brigade/memory/reflect/schedule.json` | JSON hub reflection schedule state | read |
 
 Local search keeps no index: like Python, it rebuilds BM25 in memory on each
 call. Nothing here uses SQLite.
@@ -143,6 +149,9 @@ Recall caps the query at 256 characters and the result at 5 matches.
   fail-closed with `requires-current-evidence-review` in Rust; use `backfill`
   for git/mtime review-date derivation).
 - The MCP server and the hook installers.
+- `memory reflect run --hub` (and workspaces with `[hub] mode != "off"`) and
+  `memory reflect rollback` remain `NotPorted` (exit 3) pending the Hub API
+  transport slice.
 - `handoff import-issues`, `handoff sync-issues`, `handoff draft --causal-parent`,
   and `handoff rescue` remain `NotPorted` (exit 3).
 

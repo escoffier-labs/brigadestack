@@ -53,6 +53,15 @@ pub const DEFAULT_THRESHOLD_BPS: u32 = 8000;
 /// Identifier of the executable-line rule documented in the module docs.
 pub const EXECUTABLE_RULE: &str =
     "v1: measured .py/.rs/.go; excludes blank, line-comment, and punctuation-only lines";
+/// Default filename for spilled changed-line coverage detail inside a verify run directory.
+pub const CHANGED_LINES_SIDECAR_FILENAME: &str = "changed-lines.json";
+/// Maximum serialized byte size of `changed_lines` embedded inline inside `receipt.json`.
+///
+/// Kept well below the Stop hook's 1 MiB `MAX_VERIFY_RECEIPT_BYTES` cap so large-diff
+/// passing receipts never get dropped by the receipt loader.
+pub const MAX_INLINE_CHANGED_LINES_BYTES: usize = 256 * 1024;
+/// Maximum serialized byte size of a `changed-lines.json` sidecar file on disk.
+pub const MAX_CHANGED_LINES_SIDECAR_BYTES: usize = 32 * 1024 * 1024;
 
 const PUNCTUATION_ONLY: &str = "{}()[],;:";
 
@@ -946,6 +955,93 @@ pub struct DiffProvenance {
     pub head: Option<String>,
 }
 
+/// Storage state for spilled or omitted changed-line detail arrays.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChangedLinesDetailStorage {
+    /// Full report was spilled to `path` inside the verify run directory.
+    Sidecar,
+    /// Full detail was omitted at write time (e.g. exceeded sidecar cap or write failed).
+    Omitted,
+    /// Sidecar reference was present in the receipt, but loading or verifying it failed closed.
+    Unavailable,
+}
+
+/// Metadata describing where full changed-line detail arrays live when not embedded inline.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChangedLinesDetail {
+    pub storage: ChangedLinesDetailStorage,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bytes: Option<u64>,
+    pub files_count: usize,
+    pub unmeasured_files_count: usize,
+    pub binary_files_count: usize,
+    pub deleted_files_count: usize,
+    pub unused_waivers_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+impl ChangedLinesDetail {
+    pub fn sidecar(
+        report: &ChangedLinesReport,
+        path: impl Into<String>,
+        sha256: impl Into<String>,
+        bytes: u64,
+    ) -> Self {
+        Self {
+            storage: ChangedLinesDetailStorage::Sidecar,
+            path: Some(path.into()),
+            sha256: Some(sha256.into()),
+            bytes: Some(bytes),
+            files_count: report.files.len(),
+            unmeasured_files_count: report.unmeasured_files.len(),
+            binary_files_count: report.binary_files.len(),
+            deleted_files_count: report.deleted_files.len(),
+            unused_waivers_count: report.unused_waivers.len(),
+            error: None,
+        }
+    }
+
+    pub fn omitted(
+        report: &ChangedLinesReport,
+        bytes: Option<u64>,
+        error: impl Into<String>,
+    ) -> Self {
+        Self {
+            storage: ChangedLinesDetailStorage::Omitted,
+            path: None,
+            sha256: None,
+            bytes,
+            files_count: report.files.len(),
+            unmeasured_files_count: report.unmeasured_files.len(),
+            binary_files_count: report.binary_files.len(),
+            deleted_files_count: report.deleted_files.len(),
+            unused_waivers_count: report.unused_waivers.len(),
+            error: Some(error.into()),
+        }
+    }
+}
+
+/// Returns true iff `name` is a single plain filename safe to resolve inside a run directory.
+pub fn is_safe_sidecar_filename(name: &str) -> bool {
+    if name.is_empty() || name == "." || name == ".." {
+        return false;
+    }
+    if name.contains('/') || name.contains('\\') || name.contains('\0') {
+        return false;
+    }
+    if name.chars().any(char::is_control) {
+        return false;
+    }
+    let mut comps = std::path::Path::new(name).components();
+    matches!(comps.next(), Some(std::path::Component::Normal(_))) && comps.next().is_none()
+}
+
 /// Deterministic changed-line coverage report.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChangedLinesReport {
@@ -969,6 +1065,48 @@ pub struct ChangedLinesReport {
     pub diff: Option<DiffProvenance>,
     #[serde(default)]
     pub policy: Option<PolicyProvenance>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<ChangedLinesDetail>,
+}
+
+impl ChangedLinesReport {
+    /// Return a bounded summary copy with empty detail arrays and attached `detail` metadata.
+    pub fn summary_only(&self, detail: ChangedLinesDetail) -> Self {
+        Self {
+            schema: self.schema.clone(),
+            mode: self.mode.clone(),
+            status: self.status,
+            threshold_bps: self.threshold_bps,
+            threshold_source: self.threshold_source,
+            executable_rule: self.executable_rule.clone(),
+            gated: self.gated.clone(),
+            all_measured: self.all_measured.clone(),
+            files: Vec::new(),
+            unmeasured_files: Vec::new(),
+            binary_files: Vec::new(),
+            deleted_files: Vec::new(),
+            unused_waivers: Vec::new(),
+            coverage: self.coverage.clone(),
+            diff: self.diff.clone(),
+            policy: self.policy.clone(),
+            detail: Some(detail),
+        }
+    }
+
+    /// True iff all summary, verdict, totals, and provenance fields match `other`.
+    pub fn matches_summary(&self, other: &Self) -> bool {
+        self.schema == other.schema
+            && self.mode == other.mode
+            && self.status == other.status
+            && self.threshold_bps == other.threshold_bps
+            && self.threshold_source == other.threshold_source
+            && self.executable_rule == other.executable_rule
+            && self.gated == other.gated
+            && self.all_measured == other.all_measured
+            && self.coverage == other.coverage
+            && self.diff == other.diff
+            && self.policy == other.policy
+    }
 }
 
 fn rate_bps(covered: u64, executable: u64) -> Option<u32> {
@@ -1095,6 +1233,7 @@ pub fn changed_line_coverage(
         coverage: coverage.inputs(),
         diff: None,
         policy: None,
+        detail: None,
     })
 }
 
@@ -1583,5 +1722,67 @@ mod tests {
         let text = serde_json::to_string(&r).unwrap();
         let decoded: ChangedLinesReport = serde_json::from_str(&text).unwrap();
         assert_eq!(decoded, r);
+    }
+
+    #[test]
+    fn summary_only_and_detail_round_trip_preserve_legacy_json() {
+        let report = report_for(&[("src/a.py", 2, 2), ("src/a.py", 8, 8)], None);
+        let inline_val = serde_json::to_value(&report).unwrap();
+        assert!(
+            inline_val.get("detail").is_none(),
+            "inline reports must omit detail for backward compatibility"
+        );
+        // Legacy JSON without `detail` deserializes cleanly.
+        let decoded_legacy: ChangedLinesReport = serde_json::from_value(inline_val).unwrap();
+        assert_eq!(decoded_legacy.detail, None);
+
+        let detail = ChangedLinesDetail::sidecar(
+            &report,
+            CHANGED_LINES_SIDECAR_FILENAME,
+            "c".repeat(64),
+            1234,
+        );
+        let summary = report.summary_only(detail);
+        assert!(summary.files.is_empty());
+        assert!(summary.unmeasured_files.is_empty());
+        assert!(summary.binary_files.is_empty());
+        assert!(summary.deleted_files.is_empty());
+        assert!(summary.unused_waivers.is_empty());
+        assert!(summary.matches_summary(&report));
+        assert_eq!(
+            summary.detail.as_ref().unwrap().files_count,
+            report.files.len()
+        );
+        assert_eq!(
+            summary.detail.as_ref().unwrap().storage,
+            ChangedLinesDetailStorage::Sidecar
+        );
+
+        let mut altered = report.clone();
+        altered.status = ChangedLinesStatus::Pass;
+        assert!(!summary.matches_summary(&altered));
+
+        let summary_json = serde_json::to_string(&summary).unwrap();
+        let summary_round_trip: ChangedLinesReport = serde_json::from_str(&summary_json).unwrap();
+        assert_eq!(summary_round_trip, summary);
+    }
+
+    #[test]
+    fn safe_sidecar_filename_rejects_traversal_and_control_chars() {
+        assert!(is_safe_sidecar_filename(CHANGED_LINES_SIDECAR_FILENAME));
+        assert!(is_safe_sidecar_filename("detail.json"));
+        for bad in [
+            "",
+            ".",
+            "..",
+            "../changed-lines.json",
+            "sub/changed-lines.json",
+            "sub\\changed-lines.json",
+            "/etc/passwd",
+            "changed-lines.json\0",
+            "changed-lines\n.json",
+        ] {
+            assert!(!is_safe_sidecar_filename(bad), "must reject {bad:?}");
+        }
     }
 }

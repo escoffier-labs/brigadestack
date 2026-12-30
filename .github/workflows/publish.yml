@@ -295,6 +295,8 @@ jobs:
           toolchain: stable
       - name: Build exact native brigade CLI and hook binaries
         if: runner.os != 'Windows'
+        env:
+          BRIGADE_RELEASE_TAG: ${{ github.ref_name }}
         run: cargo build --release --locked -p brigade-cli --bin brigade --bin brigade-hook
       - name: Stage native brigade CLI and hook binaries
         if: runner.os != 'Windows'
@@ -304,13 +306,21 @@ jobs:
           cp target/release/brigade-hook "$GITHUB_WORKSPACE/release-assets/brigade-hook-${{ matrix.platform }}"
       - name: Smoke staged brigade CLI and hook binaries
         if: runner.os != 'Windows'
+        env:
+          TAG: ${{ github.ref_name }}
         run: |
-          "$GITHUB_WORKSPACE/release-assets/brigade-${{ matrix.platform }}" --version
+          reported="$("$GITHUB_WORKSPACE/release-assets/brigade-${{ matrix.platform }}" --version)"
+          if [ "$reported" != "brigade ${TAG#v}" ]; then
+            echo "::error::release binary reports '$reported', expected 'brigade ${TAG#v}'"
+            exit 1
+          fi
           "$GITHUB_WORKSPACE/release-assets/brigade-${{ matrix.platform }}" --help >/dev/null
           "$GITHUB_WORKSPACE/release-assets/brigade-hook-${{ matrix.platform }}" --help >/dev/null
       - name: Build exact native brigade CLI and hook binaries
         if: runner.os == 'Windows'
         shell: pwsh
+        env:
+          BRIGADE_RELEASE_TAG: ${{ github.ref_name }}
         run: cargo build --release --locked -p brigade-cli --bin brigade --bin brigade-hook
       - name: Stage native brigade CLI and hook binaries
         if: runner.os == 'Windows'
@@ -322,9 +332,16 @@ jobs:
       - name: Smoke staged brigade CLI and hook binaries
         if: runner.os == 'Windows'
         shell: pwsh
+        env:
+          TAG: ${{ github.ref_name }}
         run: |
-          & "$env:GITHUB_WORKSPACE/release-assets/brigade-${{ matrix.platform }}.exe" --version
+          $reported = & "$env:GITHUB_WORKSPACE/release-assets/brigade-${{ matrix.platform }}.exe" --version
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $expected = "brigade $($env:TAG.Substring(1))"
+          if ($reported -cne $expected) {
+            Write-Output "::error::release binary reports '$reported', expected '$expected'"
+            exit 1
+          }
           & "$env:GITHUB_WORKSPACE/release-assets/brigade-${{ matrix.platform }}.exe" --help | Out-Null
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & "$env:GITHUB_WORKSPACE/release-assets/brigade-hook-${{ matrix.platform }}.exe" --help | Out-Null

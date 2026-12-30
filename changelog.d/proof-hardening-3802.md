@@ -1,0 +1,4 @@
+- Harden `brigade proof check --clean` for Kani in both Rust and Python so failed or timed-out `cargo clean` fails the check (`POLICY_VIOLATION` / `TIMEOUT`), skips verification, and only reports `cache_mode: clean` after successful cleanup.
+- Read Git tree entries with NUL-delimited `git ls-tree -rz` in Rust and Python proof lock checks so unchanged tracked non-ASCII spec paths are not falsely reported as lock violations.
+- Prevent unresolved `SPEC_CHALLENGE` receipts from being bypassed by subsequent non-repin `proof check` or `proof gate --verify-fresh` runs until human review (`--allow-repin`) or a locked spec/policy/build-config digest change.
+- Shell-quote all arguments in `brigade proof challenge` handoff `repro_cmd` lines in both Rust and Python so copying the command cannot execute unintended shell metacharacters.

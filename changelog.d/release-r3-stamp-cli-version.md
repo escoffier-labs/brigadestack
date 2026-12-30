@@ -1,0 +1,1 @@
+- Rust `brigade` release binaries now report the release version they were built from, so `brigade --version` matches the release and `brigade setup` requests and accepts that release's component manifest instead of looking for `v0.1.0`.

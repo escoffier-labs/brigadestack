@@ -36,7 +36,9 @@ use crate::CommandOutcome;
 #[path = "work_verify_capture.rs"]
 pub(crate) mod capture;
 
-use crate::commands::work_verify::{py_field, resolve_existing_dir, verify_runs_root};
+use crate::commands::work_verify::{
+    prepare_changed_lines_receipt_value, py_field, resolve_existing_dir, verify_runs_root,
+};
 use crate::commands::work_verify_lifecycle::{
     capture_verify_identity, prune_verify_runs, stamp_receipt_digests_and_signatures,
     write_verify_markdown,
@@ -1465,7 +1467,7 @@ fn execute_and_write_receipt(
         "schema_version".into(),
         JsonValue::from(VERIFY_RECEIPT_SCHEMA_VERSION),
     );
-    receipt.insert("run_id".into(), JsonValue::String(run_id));
+    receipt.insert("run_id".into(), JsonValue::String(run_id.clone()));
     receipt.insert(
         "target".into(),
         JsonValue::String(target.display().to_string()),
@@ -1494,8 +1496,7 @@ fn execute_and_write_receipt(
         receipt.insert("blood_run".into(), blood_val);
     }
     if let Some(cl) = &changed_lines_report {
-        let cl_val = serde_json::to_value(cl)
-            .map_err(|err| format!("serializing changed_lines report: {err}"))?;
+        let cl_val = prepare_changed_lines_receipt_value(target, &run_dir, &run_id, cl)?;
         receipt.insert("changed_lines".into(), cl_val);
     }
     receipt.insert("argv_file_hashes".into(), argv_hashes_to_json(argv_hashes));

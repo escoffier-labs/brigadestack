@@ -117,6 +117,7 @@ def _write_receipt(
     run_id: str = "20261219-120000-proof-kani-aaaaaa",
     started_at: str = "2026-12-19T12:00:00Z",
     harness_result: str = "successful",
+    repin: bool = False,
 ) -> Path:
     policy = proof_policy.load_policy(root)
     digests = proof_policy.policy_digests(root, policy)
@@ -133,6 +134,9 @@ def _write_receipt(
         "observed_assumptions": [],
         "observed_axioms": [],
     }
+    if repin:
+        fields["repin"] = True
+        fields["lock_mode"] = "repin"
     doc = proof_receipt.build_receipt(
         fields,
         run_id=run_id,
@@ -374,6 +378,17 @@ def test_work_closeout_blocks_until_fresh_proved_receipt(tmp_path, capsys):
         status="PROVED",
         run_id="20261219-130000-proof-kani-bbbbbb",
         started_at="2026-12-19T13:00:00Z",
+    )
+    assert work_cmd.closeout(target=target, session_id="latest", json_output=True) == 1
+    payload = json.loads(capsys.readouterr().out)
+    assert any("SPEC_CHALLENGE" in blocker for blocker in payload["blockers"])
+
+    _write_receipt(
+        target,
+        status="PROVED",
+        run_id="20261219-140000-proof-kani-cccccc",
+        started_at="2026-12-19T14:00:00Z",
+        repin=True,
     )
     assert work_cmd.closeout(target=target, session_id="latest", json_output=True) == 0
     payload = json.loads(capsys.readouterr().out)

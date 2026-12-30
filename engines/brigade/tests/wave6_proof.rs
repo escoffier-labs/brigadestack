@@ -10,7 +10,13 @@ use serde_json::{Value as JsonValue, json};
 use tempfile::TempDir;
 
 const CARGO: &str = r#"#!/bin/sh
-if [ "$1" = clean ]; then exit 0; fi
+if [ "$1" = clean ]; then
+  case ${STUB_CLEAN_MODE:-ok} in
+  ok) exit 0 ;;
+  fail) echo "clean failed" >&2; exit 7 ;;
+  sleep) exec sleep 30 ;;
+  esac
+fi
 if [ "$2" = --version ]; then echo "cargo-kani ${STUB_KANI_VERSION:-0.61.0}"; exit 0; fi
 mode=${STUB_MODE:-ok}
 if grep -rq brigade_sanity src; then mode=${STUB_MUTANT:-fail}; fi
@@ -625,4 +631,291 @@ fn lean_targets_need_the_pinned_statement_and_allowed_axioms() {
     fixture
         .proof(&["sanity"])
         .expect(2, "currently supported for 'kani' policies only");
+}
+
+#[test]
+fn clean_mode_fails_when_cargo_clean_fails_or_times_out() {
+    let fixture = Fixture::kani();
+    let failed = fixture
+        .run(
+            &["check", "--clean", "--json"],
+            &[("STUB_CLEAN_MODE", "fail")],
+            true,
+        )
+        .expect(1, "cargo_clean_failed: exit_code=7")
+        .json();
+    assert_eq!(failed["results"][0]["status"], "POLICY_VIOLATION");
+    let receipt_path = fixture
+        .repo
+        .join(failed["results"][0]["receipt"].as_str().unwrap());
+    let receipt: JsonValue =
+        serde_json::from_slice(&std::fs::read(&receipt_path).unwrap()).unwrap();
+    assert_eq!(receipt["cache_mode"], "incremental");
+    assert_eq!(receipt["commands"].as_array().unwrap().len(), 1);
+    assert_eq!(receipt["commands"][0]["argv"], json!(["cargo", "clean"]));
+    assert_eq!(receipt["commands"][0]["exit_code"], 7);
+    fixture.proof(&["gate"]).expect(1, "GATE: FAIL");
+
+    let timed_out = fixture
+        .run(
+            &["check", "--clean", "--timeout", "1", "--json"],
+            &[("STUB_CLEAN_MODE", "sleep")],
+            true,
+        )
+        .expect(1, "TIMEOUT")
+        .json();
+    assert_eq!(timed_out["results"][0]["status"], "TIMEOUT");
+    let timeout_path = fixture
+        .repo
+        .join(timed_out["results"][0]["receipt"].as_str().unwrap());
+    let timeout_receipt: JsonValue =
+        serde_json::from_slice(&std::fs::read(&timeout_path).unwrap()).unwrap();
+    assert_eq!(timeout_receipt["cache_mode"], "incremental");
+
+    let ok = fixture
+        .proof(&["check", "--clean", "--json"])
+        .expect(0, "PROVED")
+        .json();
+    let ok_path = fixture
+        .repo
+        .join(ok["results"][0]["receipt"].as_str().unwrap());
+    let ok_receipt: JsonValue = serde_json::from_slice(&std::fs::read(&ok_path).unwrap()).unwrap();
+    assert_eq!(ok_receipt["cache_mode"], "clean");
+    fixture.proof(&["gate"]).expect(0, "GATE: PASS");
+}
+
+#[test]
+fn unchanged_unicode_locked_spec_passes_lock_check() {
+    let rel = "specs/sp\u{00e9}c_\u{65e5}\u{672c}\u{8a9e}.rs";
+    let fixture = Fixture::new("kani-ledger", |repo| {
+        let path = repo.join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "// locked unicode spec\n").unwrap();
+        edit_policy(repo, |policy| {
+            policy["spec_globs"] = json!(["src/kani_proofs.rs", "specs/**/*.rs"]);
+        });
+    });
+    let checked = fixture
+        .proof(&["check", "--json"])
+        .expect(0, "PROVED")
+        .json();
+    assert_eq!(checked["results"][0]["status"], "PROVED");
+    fixture.proof(&["gate"]).expect(0, "GATE: PASS");
+    let doctor = fixture
+        .proof(&["doctor", "--json"])
+        .expect(0, "\"ready\": true")
+        .json();
+    assert_eq!(doctor["ready"], true);
+
+    fixture.append(rel, "// modified\n");
+    fixture.commit();
+    fixture.proof(&["gate"]).expect(
+        1,
+        &format!("spec_lock_violation: {rel} changed in spec_globs"),
+    );
+}
+
+#[test]
+fn unresolved_spec_challenge_blocks_gate_and_verify_fresh_until_repin() {
+    let fixture = Fixture::kani();
+    fixture
+        .proof(&[
+            "challenge",
+            "balance_never_underflows",
+            "--summary",
+            "spec is too weak",
+            "--witness-cmd",
+            "sh -c 'exit 3'",
+            "--json",
+        ])
+        .expect(0, "SPEC_CHALLENGE");
+    // Remove the untracked handoff so the worktree is clean and --verify-fresh actually runs.
+    let _ = std::fs::remove_dir_all(fixture.repo.join(".codex"));
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+
+    // A normal check writes a newer PROVED receipt, which must not bypass the challenge.
+    fixture.proof(&["check"]).expect(0, "STATUS: PROVED");
+    let gate = fixture
+        .proof(&["gate"])
+        .expect(1, "spec_challenge: balance_never_underflows");
+    assert!(!gate.stdout.contains("dirty_worktree"));
+    let fresh_gate = fixture
+        .proof(&["gate", "--verify-fresh"])
+        .expect(1, "spec_challenge: balance_never_underflows");
+    assert!(
+        !fresh_gate
+            .stdout
+            .contains("verify_fresh_requires_clean_worktree")
+    );
+    let doctor = fixture.proof(&["doctor", "--json"]).json();
+    let receipts_check = doctor["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["name"] == "proof: receipts")
+        .unwrap();
+    assert_eq!(receipts_check["status"], "MANUAL");
+    assert!(
+        receipts_check["detail"]
+            .as_str()
+            .unwrap()
+            .contains("SPEC_CHALLENGE")
+    );
+
+    // Explicit human re-pin resolves the challenge.
+    fixture
+        .proof(&["gate", "--verify-fresh", "--allow-repin"])
+        .expect(0, "GATE: PASS");
+
+    // A subsequent challenge blocks again until locked spec/policy is re-pinned.
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    fixture
+        .proof(&[
+            "challenge",
+            "balance_never_underflows",
+            "--summary",
+            "second challenge",
+            "--witness-cmd",
+            "sh -c 'exit 3'",
+        ])
+        .expect(0, "SPEC_CHALLENGE");
+    let _ = std::fs::remove_dir_all(fixture.repo.join(".codex"));
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    let blocked = fixture
+        .proof(&["gate", "--verify-fresh"])
+        .expect(1, "spec_challenge: balance_never_underflows");
+    assert!(
+        !blocked
+            .stdout
+            .contains("verify_fresh_requires_clean_worktree")
+    );
+
+    // Updating the locked spec on the base branch changes spec_digest and resolves it.
+    fixture.git(&["checkout", "-q", "main"]);
+    fixture.append("src/kani_proofs.rs", "\n// human re-pinned spec\n");
+    fixture.commit();
+    fixture.git(&["checkout", "-q", "work"]);
+    fixture.git(&["merge", "-q", "main"]);
+    fixture
+        .proof(&["gate", "--verify-fresh"])
+        .expect(0, "GATE: PASS");
+}
+
+#[test]
+fn challenge_handoff_repro_cmd_is_shell_quoted() {
+    let fixture = Fixture::kani();
+    let summary = r#"bad $(touch pwned) `touch pwned2` "spec" 'quote' ; echo $HOME"#;
+    let witness = r#"sh -c 'echo "hi $HOME" $(uname); exit 3'"#;
+    let out = fixture
+        .proof(&[
+            "challenge",
+            "balance_never_underflows",
+            "--summary",
+            summary,
+            "--witness-cmd",
+            witness,
+            "--json",
+        ])
+        .expect(0, "SPEC_CHALLENGE")
+        .json();
+    let handoff_path = fixture.repo.join(out["handoff"].as_str().unwrap());
+    let handoff = std::fs::read_to_string(&handoff_path).unwrap();
+    let repro_line = handoff
+        .lines()
+        .find_map(|line| line.strip_prefix("- repro_cmd: "))
+        .unwrap_or_else(|| panic!("missing repro_cmd in:\n{handoff}"));
+    // Execute the repro_cmd in a real POSIX shell with `brigade` shadowed by a
+    // function that prints argv NUL-delimited; no side-effect files may be created.
+    let script = format!("brigade() {{ printf '%s\\0' \"$@\"; }}\n{repro_line}\n");
+    let eval_dir = fixture.base.join("tmp");
+    let eval = Command::new("/bin/sh")
+        .current_dir(&eval_dir)
+        .arg("-c")
+        .arg(&script)
+        .output()
+        .unwrap();
+    assert!(eval.status.success(), "{eval:?}");
+    assert!(
+        !eval_dir.join("pwned").exists(),
+        "command substitution ran!"
+    );
+    assert!(
+        !eval_dir.join("pwned2").exists(),
+        "backtick substitution ran!"
+    );
+    let argv: Vec<String> = eval
+        .stdout
+        .split(|b| *b == 0)
+        .filter(|slice| !slice.is_empty())
+        .map(|slice| String::from_utf8(slice.to_vec()).unwrap())
+        .collect();
+    assert_eq!(
+        argv,
+        vec![
+            "proof",
+            "challenge",
+            "balance_never_underflows",
+            "--summary",
+            summary,
+            "--witness-cmd",
+            witness,
+            "--target",
+            ".",
+        ]
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn unrelated_non_utf8_filename_in_base_does_not_block_gate() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let fixture = Fixture::kani();
+    fixture.git(&["checkout", "-q", "main"]);
+    let raw_name = OsStr::from_bytes(b"unrelated_\xff_notes.txt");
+    std::fs::write(fixture.repo.join(raw_name), b"notes\n").unwrap();
+    fixture.git(&["add", "-A"]);
+    fixture.git(&["commit", "-q", "-m", "add unrelated non-utf8 file"]);
+    fixture.git(&["checkout", "-q", "work"]);
+    fixture.git(&["merge", "-q", "main"]);
+
+    fixture.proof(&["check"]).expect(0, "STATUS: PROVED");
+    fixture.proof(&["gate"]).expect(0, "GATE: PASS");
+}
+
+#[test]
+fn same_second_repin_resolves_spec_challenge() {
+    let fixture = Fixture::kani();
+    fixture
+        .proof(&[
+            "challenge",
+            "balance_never_underflows",
+            "--summary",
+            "same-second challenge",
+            "--witness-cmd",
+            "sh -c 'exit 3'",
+        ])
+        .expect(0, "SPEC_CHALLENGE");
+    let _ = std::fs::remove_dir_all(fixture.repo.join(".codex"));
+    // Immediately re-pin with no sleep so both receipts can land in the same UTC second.
+    fixture
+        .proof(&["gate", "--verify-fresh", "--allow-repin"])
+        .expect(0, "GATE: PASS");
+
+    // Inverse (fail-closed): an immediate challenge after a same-second repin must block.
+    fixture
+        .proof(&[
+            "challenge",
+            "balance_never_underflows",
+            "--summary",
+            "same-second challenge after repin",
+            "--witness-cmd",
+            "sh -c 'exit 3'",
+        ])
+        .expect(0, "SPEC_CHALLENGE");
+    let _ = std::fs::remove_dir_all(fixture.repo.join(".codex"));
+    fixture
+        .proof(&["gate"])
+        .expect(1, "spec_challenge: balance_never_underflows");
 }
