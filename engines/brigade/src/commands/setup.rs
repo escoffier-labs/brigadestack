@@ -763,7 +763,8 @@ fn check_saved_beta_pin(
 fn load_verified_exact_release_manifest(
     roots: &SetupRoots,
     running_version: &str,
-    online_stable_cache_repair: bool,
+    offline: bool,
+    allow_cache_repair: bool,
     authenticate_for_setup: bool,
     http: &dyn HttpTransport,
 ) -> Result<Option<(ComponentManifest, PathBuf)>, String> {
@@ -789,7 +790,7 @@ fn load_verified_exact_release_manifest(
         &roots.cache_root,
         &state.component_manifest_sha256,
     )?);
-    let tolerate_repair = online_stable_cache_repair && state.channel == "stable";
+    let tolerate_repair = allow_cache_repair && state.channel == "stable";
 
     if !cached.is_file() {
         if tolerate_repair {
@@ -829,12 +830,8 @@ fn load_verified_exact_release_manifest(
         manifest_bytes: cached_bytes.clone(),
     };
     if authenticate_for_setup {
-        release = authenticate_release_manifest(
-            &cached_bytes,
-            &state.component_tag,
-            !online_stable_cache_repair,
-            http,
-        )?;
+        release =
+            authenticate_release_manifest(&cached_bytes, &state.component_tag, offline, http)?;
         if release.target_commit != state.component_target_commit {
             return Err("cached manifest release commit does not match update state".to_string());
         }
@@ -915,6 +912,7 @@ fn load_setup_manifest(
     let cached_manifest = load_verified_exact_release_manifest(
         roots,
         running_version,
+        args.offline,
         !args.offline && !args.dry_run,
         beta && !args.offline,
         http,
