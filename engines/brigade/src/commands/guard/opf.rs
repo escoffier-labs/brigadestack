@@ -148,22 +148,22 @@ fn extract_policy_meta(base: &Path, spec: &str, depth: usize) -> Result<PolicyOp
             meta.default_pii_action = Some(pii);
         }
     }
-    if let Some(rules_val) = obj.get("rules") {
+    if let Some(rules_val) = obj.get("rules").filter(|v| !v.is_null()) {
         let Some(rules) = rules_val.as_object() else {
             return Err(format!("policy '{spec}': 'rules' must be a JSON object"));
         };
-        if let Some(opf_rule_val) = rules.get("opf-pii") {
+        if let Some(opf_rule_val) = rules.get("opf-pii").filter(|v| !v.is_null()) {
             let Some(action) = opf_rule_val.as_str().and_then(parse_action) else {
                 return Err(format!("policy '{spec}': invalid action for rules.opf-pii"));
             };
             meta.explicit_opf_rule_action = Some(action);
         }
     }
-    if let Some(backends_val) = obj.get("backends") {
+    if let Some(backends_val) = obj.get("backends").filter(|v| !v.is_null()) {
         let Some(backends) = backends_val.as_object() else {
             return Err(format!("policy '{spec}': 'backends' must be a JSON object"));
         };
-        if let Some(opf_val) = backends.get("opf") {
+        if let Some(opf_val) = backends.get("opf").filter(|v| !v.is_null()) {
             let Some(backend) = opf_val.as_object() else {
                 return Err(format!(
                     "policy '{spec}': 'backends.opf' must be a JSON object"
@@ -177,7 +177,7 @@ fn extract_policy_meta(base: &Path, spec: &str, depth: usize) -> Result<PolicyOp
                     return Err(format!("policy '{spec}': unknown key 'backends.opf.{key}'"));
                 }
             }
-            if let Some(enabled_val) = backend.get("enabled") {
+            if let Some(enabled_val) = backend.get("enabled").filter(|v| !v.is_null()) {
                 let Some(enabled) = enabled_val.as_bool() else {
                     return Err(format!(
                         "policy '{spec}': 'backends.opf.enabled' must be a boolean"
@@ -185,17 +185,15 @@ fn extract_policy_meta(base: &Path, spec: &str, depth: usize) -> Result<PolicyOp
                 };
                 meta.enabled = enabled;
             }
-            if let Some(bin_val) = backend.get("bin") {
-                if !bin_val.is_null() {
-                    let Some(bin) = bin_val.as_str().filter(|s| !s.is_empty()) else {
-                        return Err(format!(
-                            "policy '{spec}': 'backends.opf.bin' must be a non-empty string"
-                        ));
-                    };
-                    meta.bin = Some(bin.to_string());
-                }
+            if let Some(bin_val) = backend.get("bin").filter(|v| !v.is_null()) {
+                let Some(bin) = bin_val.as_str().filter(|s| !s.is_empty()) else {
+                    return Err(format!(
+                        "policy '{spec}': 'backends.opf.bin' must be a non-empty string"
+                    ));
+                };
+                meta.bin = Some(bin.to_string());
             }
-            if let Some(device_val) = backend.get("device") {
+            if let Some(device_val) = backend.get("device").filter(|v| !v.is_null()) {
                 let Some(device) = device_val.as_str().filter(|s| !s.is_empty()) else {
                     return Err(format!(
                         "policy '{spec}': 'backends.opf.device' must be a non-empty string"
@@ -203,7 +201,7 @@ fn extract_policy_meta(base: &Path, spec: &str, depth: usize) -> Result<PolicyOp
                 };
                 meta.device = Some(device.to_string());
             }
-            if let Some(action_val) = backend.get("action") {
+            if let Some(action_val) = backend.get("action").filter(|v| !v.is_null()) {
                 let Some(action) = action_val.as_str().and_then(parse_action) else {
                     return Err(format!(
                         "policy '{spec}': invalid action for 'backends.opf.action'"
