@@ -263,6 +263,16 @@ fn parse_http_authority_and_path(rest: &str) -> Result<(String, u16, String, Str
     Ok((host, port, authority.to_string(), path.to_string()))
 }
 
+fn is_loopback_host(host: &str) -> bool {
+    let trimmed = host.trim().trim_start_matches('[').trim_end_matches(']');
+    if trimmed.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    trimmed
+        .parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback())
+}
+
 fn http_post_plain(
     rest: &str,
     api_key: &str,
@@ -270,6 +280,12 @@ fn http_post_plain(
     timeout: Duration,
 ) -> Result<String, String> {
     let (host, port, host_header, path) = parse_http_authority_and_path(rest)?;
+    if !is_loopback_host(&host) {
+        return Err(
+            "plaintext http:// MISP endpoint is only allowed for loopback hosts; use https://"
+                .to_string(),
+        );
+    }
     let addrs: Vec<_> = (host.as_str(), port)
         .to_socket_addrs()
         .map_err(|e| format!("unable to resolve host: {e}"))?
