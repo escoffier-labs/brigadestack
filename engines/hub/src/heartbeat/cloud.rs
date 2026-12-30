@@ -276,7 +276,6 @@ fn contains_credential(value: &str) -> bool {
     }
     // Long secret assignment: (api[_-]?key|secret|password|passwd|access[_-]?token|auth[_-]?token|token)["']?\s*[:=]\s*["']?[A-Za-z0-9_\-./+=]{16,}
     let lower = value.to_ascii_lowercase();
-    let lb = lower.as_bytes();
     for kw in [
         "api_key",
         "api-key",
@@ -294,22 +293,17 @@ fn contains_credential(value: &str) -> bool {
     ] {
         let mut start = 0;
         while let Some(pos) = lower[start..].find(kw) {
-            let mut idx = start + pos + kw.len();
-            if idx < lb.len() && matches!(lb[idx], b'"' | b'\'') {
-                idx += 1;
+            let mut rest = &lower[start + pos + kw.len()..];
+            if let Some(stripped) = rest.strip_prefix('"').or_else(|| rest.strip_prefix('\'')) {
+                rest = stripped;
             }
-            while idx < lb.len() && lb[idx].is_ascii_whitespace() {
-                idx += 1;
-            }
-            if idx < lb.len() && matches!(lb[idx], b':' | b'=') {
-                idx += 1;
-                while idx < lb.len() && lb[idx].is_ascii_whitespace() {
-                    idx += 1;
+            rest = rest.trim_start();
+            if let Some(after_sep) = rest.strip_prefix(':').or_else(|| rest.strip_prefix('=')) {
+                let mut val = after_sep.trim_start();
+                if let Some(stripped) = val.strip_prefix('"').or_else(|| val.strip_prefix('\'')) {
+                    val = stripped;
                 }
-                if idx < lb.len() && matches!(lb[idx], b'"' | b'\'') {
-                    idx += 1;
-                }
-                let val_len = run_len(lb, idx, |c| {
+                let val_len = run_len(val.as_bytes(), 0, |c| {
                     c.is_ascii_alphanumeric()
                         || matches!(c, b'_' | b'-' | b'.' | b'/' | b'+' | b'=')
                 });
@@ -338,18 +332,14 @@ fn safe_text(value: &str, field: &str, limit: usize) -> Result<()> {
 
 fn has_secret_assignment(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
-    let bytes = lower.as_bytes();
     let keywords = [
         "token", "secret", "password", "api_key", "api-key", "apikey",
     ];
     for kw in keywords {
         let mut start = 0;
         while let Some(pos) = lower[start..].find(kw) {
-            let mut idx = start + pos + kw.len();
-            while idx < bytes.len() && bytes[idx].is_ascii_whitespace() {
-                idx += 1;
-            }
-            if idx < bytes.len() && matches!(bytes[idx], b':' | b'=') {
+            let rest = lower[start + pos + kw.len()..].trim_start();
+            if rest.starts_with(':') || rest.starts_with('=') {
                 return true;
             }
             start += pos + 1;
@@ -362,20 +352,26 @@ fn is_word_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
 }
 
+fn is_word_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
 fn has_auth_header_or_scheme(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
-    let bytes = lower.as_bytes();
     for scheme in ["bearer", "basic"] {
         let mut start = 0;
         while let Some(pos) = lower[start..].find(scheme) {
             let abs = start + pos;
-            let boundary_ok = abs == 0 || !is_word_byte(bytes[abs - 1]);
-            let after = abs + scheme.len();
-            if boundary_ok && after < bytes.len() && bytes[after].is_ascii_whitespace() {
-                let rest = &bytes[after..];
-                if rest.iter().any(|b| !b.is_ascii_whitespace()) {
-                    return true;
-                }
+            let boundary_ok = lower[..abs]
+                .chars()
+                .next_back()
+                .is_none_or(|c| !is_word_char(c));
+            let after = &lower[abs + scheme.len()..];
+            if boundary_ok
+                && after.chars().next().is_some_and(char::is_whitespace)
+                && !after.trim_start().is_empty()
+            {
+                return true;
             }
             start = abs + 1;
         }
@@ -389,15 +385,12 @@ fn has_auth_header_or_scheme(text: &str) -> bool {
         let mut start = 0;
         while let Some(pos) = lower[start..].find(header) {
             let abs = start + pos;
-            let boundary_ok = abs == 0 || !is_word_byte(bytes[abs - 1]);
-            let mut idx = abs + header.len();
-            if boundary_ok {
-                while idx < bytes.len() && bytes[idx].is_ascii_whitespace() {
-                    idx += 1;
-                }
-                if idx < bytes.len() && bytes[idx] == b':' {
-                    return true;
-                }
+            let boundary_ok = lower[..abs]
+                .chars()
+                .next_back()
+                .is_none_or(|c| !is_word_char(c));
+            if boundary_ok && lower[abs + header.len()..].trim_start().starts_with(':') {
+                return true;
             }
             start = abs + 1;
         }

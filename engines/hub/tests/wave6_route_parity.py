@@ -252,8 +252,26 @@ class Wave6RouteParity(unittest.TestCase):
             },
         )
 
+        status, body = self._compare("GET", "/sessions")
+        self.assertEqual(status, 200)
+        self.assertEqual(body["nodes_unknown"], [])
+        self.assertEqual([s["session_id"] for s in body["sessions"]], ["claude-1", "t3-standalone"])
+
+        # End claude-1 -> t3-linked becomes visible on active GET /sessions; ?all=1 includes ended claude-1.
+        self._compare(
+            "POST",
+            "/sessions",
+            {
+                "action": "end",
+                "harness": "claude",
+                "session_id": "claude-1",
+                "repo_identity": "github.com/acme/demo",
+            },
+        )
+
         # Populate fleet_t3_observations with fresh, stale, invalid, and NULL timestamps
-        # using the exact schema owned by fleet_t3_health.
+        # using the exact schema owned by fleet_t3_health (after all writer mutations so
+        # external DDL does not bump SQLite schema_version under the running writer).
         from brigade import fleet_t3_health
 
         for hub in self.hubs:
@@ -272,24 +290,9 @@ class Wave6RouteParity(unittest.TestCase):
                 )
                 conn.commit()
 
-        status, body = self._compare("GET", "/sessions")
-        self.assertEqual(status, 200)
-        self.assertEqual(body["nodes_unknown"], ["bad-node", "null-node", "stale-node"])
-        self.assertEqual([s["session_id"] for s in body["sessions"]], ["claude-1", "t3-standalone"])
-
-        # End claude-1 -> t3-linked becomes visible on active GET /sessions; ?all=1 includes ended claude-1.
-        self._compare(
-            "POST",
-            "/sessions",
-            {
-                "action": "end",
-                "harness": "claude",
-                "session_id": "claude-1",
-                "repo_identity": "github.com/acme/demo",
-            },
-        )
         status, active = self._compare("GET", "/sessions")
         self.assertEqual(status, 200)
+        self.assertEqual(active["nodes_unknown"], ["bad-node", "null-node", "stale-node"])
         self.assertEqual([s["session_id"] for s in active["sessions"]], ["t3-linked", "t3-standalone"])
 
         status, all_rows = self._compare("GET", "/sessions?all=1")
@@ -477,6 +480,9 @@ class Wave6RouteParity(unittest.TestCase):
                 "cloud_context": {**v2_ctx, "evidence_refs": ["https://box." + "local/a"]},
             },
             {**v2_req, "session_id": "bad-secret", "cloud_context": {**v2_ctx, "task": "token=abc123"}},
+            {**v2_req, "session_id": "bad-secret-nbsp", "cloud_context": {**v2_ctx, "task": "token\u00a0=abc123"}},
+            {**v2_req, "session_id": "bad-bearer-nbsp", "cloud_context": {**v2_ctx, "task": "Bearer\u00a0xyz"}},
+            {**v2_req, "session_id": "bad-auth-nbsp", "cloud_context": {**v2_ctx, "task": "Authorization\u00a0: xyz"}},
             {**v2_req, "session_id": "bad-naive", "cloud_context": {**v2_ctx, "observed_at": "2026-01-01T00:00:00"}},
             {**v2_req, "session_id": "bad-repo", "repo_identity": "GitHub.com/Org/Repo", "repo_label": "Repo"},
             {**v2_req, "session_id": "bad-v2-src", "cloud_context": {k: v for k, v in v2_ctx.items() if k != "source"}},
