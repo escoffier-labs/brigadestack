@@ -4,6 +4,8 @@ use std::fs;
 use std::path::Path;
 use std::process::{Command, Output};
 
+use brigade_memory::pyjson::{self, Style};
+use brigade_verify_engine::sha256_hex;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
@@ -706,42 +708,100 @@ fn checkup_and_doctor_scan_verify_runs_and_enforce_strict_eligibility() {
         0
     );
 
-    // Now add a fully eligible fixture_eval receipt -> eligible_receipt_count becomes 1
-    // and doctor no longer flags `outcome loop: half-fed`.
+    // Now add a genuinely eligible fixture_eval receipt backed by a committed verify manifest
+    // and canonical receipt digest -> eligible_receipt_count becomes 1 and doctor no longer flags
+    // `outcome loop: half-fed`.
+    let manifest_dir = target.path().join("verify/manifests");
+    fs::create_dir_all(&manifest_dir).unwrap();
+    let manifest_bytes = serde_json::to_vec_pretty(&json!({
+        "schema": "brigade.verify_manifest.v1",
+        "schema_version": 1,
+        "manifest_id": "eval-suite",
+        "binding_mode": "fixture_eval",
+        "verifier_id": "ver-1",
+        "subject": {
+            "artifact_kind": "skill",
+            "artifact_id": "brigade-work",
+            "content_fingerprint": "sha256:1234"
+        },
+        "fixture": {
+            "manifest_id": "eval-suite",
+            "case_id": "case-1",
+            "check_id": "chk-1"
+        },
+        "checks": [
+            {
+                "check_id": "chk-1",
+                "check_role": "effectiveness",
+                "command": ["true"]
+            }
+        ]
+    }))
+    .unwrap();
+    fs::write(manifest_dir.join("eval-suite.json"), &manifest_bytes).unwrap();
+    for args in [
+        &["init", "-q"][..],
+        &["config", "user.email", "test@example.com"][..],
+        &["config", "user.name", "Test"][..],
+        &["add", "verify/manifests/eval-suite.json"][..],
+        &["commit", "-q", "-m", "add eval-suite verify manifest"][..],
+    ] {
+        let st = Command::new("git")
+            .args(args)
+            .current_dir(target.path())
+            .status()
+            .expect("git");
+        assert!(st.success(), "git {args:?} failed");
+    }
+    let manifest_sha = format!("sha256:{}", sha256_hex(&manifest_bytes));
+
     let run2_dir = target.path().join(".brigade/work/verify-runs/run-eligible");
     fs::create_dir_all(&run2_dir).unwrap();
+    let mut receipt_val = json!({
+        "run_id": "run-eligible",
+        "status": "completed",
+        "started_at": "2026-12-29T01:00:00Z",
+        "verify_manifest_id": "eval-suite",
+        "required_utility_check_ids": [],
+        "subject_binding": {
+            "binding_mode": "fixture_eval",
+            "artifact_kind": "skill",
+            "artifact_id": "brigade-work",
+            "content_fingerprint": "sha256:1234",
+            "fixture_binding": {
+                "manifest_id": "eval-suite",
+                "case_id": "case-1",
+                "check_id": "chk-1"
+            },
+            "manifest_binding": {
+                "manifest_id": "eval-suite",
+                "source_path": "verify/manifests/eval-suite.json",
+                "payload_sha256": manifest_sha
+            },
+            "verifier_identity": {
+                "verifier_id": "ver-1",
+                "session_id": "sess-1"
+            }
+        },
+        "commands": [
+            {
+                "check_role": "effectiveness",
+                "check_id": "chk-1",
+                "argv": ["true"],
+                "status": "completed",
+                "exit_code": 0
+            }
+        ]
+    });
+    let canon = pyjson::dumps(&receipt_val, Style::Compact);
+    let receipt_sha = sha256_hex(canon.as_bytes());
+    receipt_val
+        .as_object_mut()
+        .unwrap()
+        .insert("digests".into(), json!({"receipt_sha256": receipt_sha}));
     fs::write(
         run2_dir.join("receipt.json"),
-        serde_json::to_string_pretty(&serde_json::json!({
-            "run_id": "run-eligible",
-            "status": "completed",
-            "started_at": "2026-12-29T01:00:00Z",
-            "verify_manifest_id": "eval-suite",
-            "subject_binding": {
-                "binding_mode": "fixture_eval",
-                "artifact_kind": "skill",
-                "artifact_id": "brigade-work",
-                "content_fingerprint": "sha256:1234",
-                "fixture_binding": {
-                    "manifest_id": "eval-suite",
-                    "case_id": "case-1",
-                    "check_id": "chk-1"
-                },
-                "manifest_binding": {
-                    "manifest_id": "eval-suite",
-                    "payload_sha256": "sha256:5678"
-                },
-                "verifier_identity": {
-                    "verifier_id": "ver-1",
-                    "session_id": "sess-1"
-                }
-            },
-            "commands": [
-                {"check_role": "effectiveness", "check_id": "chk-1", "status": "completed", "exit_code": 0}
-            ],
-            "digests": {"receipt_sha256": "sha256:bbbb"}
-        }))
-        .unwrap(),
+        serde_json::to_string_pretty(&receipt_val).unwrap(),
     )
     .unwrap();
 
@@ -760,7 +820,10 @@ fn checkup_and_doctor_scan_verify_runs_and_enforce_strict_eligibility() {
     let outcome_after_json: Value = serde_json::from_str(&stdout(&outcome_after)).unwrap();
     let outcome_details = &outcome_after_json["surfaces"][0]["details"];
     assert_eq!(outcome_details["verify_run_count"], 2);
-    assert_eq!(outcome_details["eligible_receipt_count"], 1);
+    assert_eq!(
+        outcome_details["eligible_receipt_count"], 1,
+        "outcome_details={outcome_details}"
+    );
     let window = &outcome_details["latest_receipt_window"];
     assert_eq!(window["limit"], 50);
     assert_eq!(window["count"], 2);

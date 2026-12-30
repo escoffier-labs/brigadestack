@@ -9,7 +9,7 @@ use super::policy::{
     self, CheckerName, POLICY_PATH_REL, PRUNE_DIR_NAMES, Policy, any_glob, first_text,
     glob_matches, is_tracked, repo_files,
 };
-use super::util::{git, rel_posix};
+use super::util::{git, git_bytes, rel_posix};
 use crate::commands::work_verify_push_gate_hook::py_repr;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -169,21 +169,28 @@ pub(super) fn resolve_base(target: &Path, explicit: Option<&str>) -> Result<Stri
 }
 
 fn blob_map(target: &Path, base: &str) -> Result<BTreeMap<String, String>, String> {
-    let result = git(target, &["ls-tree", "-r", base]);
+    let result = git_bytes(target, &["ls-tree", "-rz", base]);
     if result.code != 0 {
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        let stdout = String::from_utf8_lossy(&result.stdout);
         return Err(format!(
             "git ls-tree failed: {}",
-            first_text(&[&result.stderr, &result.stdout])
+            first_text(&[stderr.as_ref(), stdout.as_ref()])
         ));
     }
     Ok(result
         .stdout
-        .lines()
-        .filter_map(|line| {
-            let (meta, path) = line.split_once('\t')?;
+        .split(|byte| *byte == 0)
+        .filter(|entry| !entry.is_empty())
+        .filter_map(|entry| {
+            let tab = entry.iter().position(|byte| *byte == b'\t')?;
+            let meta = std::str::from_utf8(&entry[..tab]).ok()?;
             let fields: Vec<&str> = meta.split_whitespace().collect();
-            (fields.len() >= 3 && fields[1] == "blob")
-                .then(|| (path.to_string(), fields[2].to_string()))
+            if fields.len() < 3 || fields[1] != "blob" {
+                return None;
+            }
+            let path = String::from_utf8_lossy(&entry[tab + 1..]).into_owned();
+            Some((path, fields[2].to_string()))
         })
         .collect())
 }

@@ -401,15 +401,144 @@ pub fn apply_v2_op(
             if new_refs.len() > MAX_LIST {
                 return Err(ProposalError::input("evidence list limit exceeded"));
             }
-            let proof_count = new_refs.iter().filter(|r| resolved.contains(*r)).count();
+            let proof_count = new_refs
+                .iter()
+                .filter(|r| resolved.contains(*r))
+                .map(|r| crate::reflect::candidates::evidence_id(r))
+                .collect::<BTreeSet<_>>()
+                .len();
             let merged_vec: Vec<String> = new_refs.into_iter().collect();
             let mut updates = BTreeMap::new();
             updates.insert("evidence".to_string(), json!(merged_vec));
             updates.insert("proof_count".to_string(), json!(proof_count));
-            if op.contains_key("last_consolidated") {
-                return Err(ProposalError::input(
-                    "last_consolidated requires evidence-log verification (not yet ported)",
-                ));
+            if let Some(lc_val) = op.get("last_consolidated") {
+                let lc = lc_val.as_str().ok_or_else(|| {
+                    ProposalError::input("last_consolidated must be an ISO timestamp string")
+                })?;
+                let lc_boundary = consolidation_boundary_micros(lc).ok_or_else(|| {
+                    ProposalError::input("last_consolidated must be a valid ISO timestamp")
+                })?;
+                let ledger = crate::reflect::evidence::EvidenceLog::load_checked(target)
+                    .map_err(|e| ProposalError::input(format!("last_consolidated: {e}")))?;
+                if ledger.unsupported
+                    || ledger.invalid_warning_count > 0
+                    || ledger.scan_window_truncated
+                {
+                    return Err(ProposalError::input(
+                        "last_consolidated: evidence log is incomplete or unreadable",
+                    ));
+                }
+                let identity = crate::identity::card_identity(&meta, &path);
+                let mut raw_rows = Vec::new();
+                for key in std::iter::once(identity.card_id.as_str())
+                    .chain(identity.aliases.iter().map(String::as_str))
+                {
+                    if let Some(rows) = ledger.by_identity.get(key) {
+                        for row in rows {
+                            let mut cloned = row.clone();
+                            cloned.evidence_id =
+                                crate::reflect::candidates::evidence_id(&row.evidence_id);
+                            raw_rows.push(cloned);
+                        }
+                    }
+                }
+                let support: BTreeSet<String> = refs
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(crate::reflect::candidates::evidence_id)
+                    .collect();
+                let cited: BTreeSet<String> = evidence_refs_from_meta(&meta)
+                    .into_iter()
+                    .map(|r| crate::reflect::candidates::evidence_id(&r))
+                    .collect();
+                let mut newest = raw_rows.clone();
+                newest.sort_by(|a, b| {
+                    b.ts.cmp(&a.ts)
+                        .then_with(|| b.evidence_id.cmp(&a.evidence_id))
+                });
+                let mut check_ids: BTreeSet<String> = BTreeSet::new();
+                for row in newest.iter().take(MAX_LIST) {
+                    check_ids.insert(row.evidence_id.clone());
+                }
+                check_ids.extend(cited.iter().cloned());
+                check_ids.extend(support.iter().cloned());
+                let raw_card = crate::reflect::candidates::Card {
+                    path: path.clone(),
+                    text: text.clone(),
+                    meta: meta.clone(),
+                    identity: identity.clone(),
+                    rows: raw_rows.clone(),
+                };
+                let invalid =
+                    crate::reflect::candidates::invalid_outcome_ids(target, &raw_card, &check_ids);
+                let valid_rows: Vec<_> = raw_rows
+                    .iter()
+                    .filter(|r| !invalid.contains(&r.evidence_id))
+                    .cloned()
+                    .collect();
+                let has_support_row = valid_rows.iter().any(|r| {
+                    r.kind != "reinforced"
+                        && r.kind != "negative-outcome"
+                        && support.contains(&r.evidence_id)
+                        && r.ts == lc
+                });
+                if !has_support_row {
+                    return Err(ProposalError::input(
+                        "last_consolidated does not match a valid non-reinforced evidence-log row",
+                    ));
+                }
+                let has_cutoff = crate::reflect::evidence::fm_str(&meta, "last_consolidated")
+                    .and_then(crate::pytime::parse_timestamp_micros)
+                    .is_some()
+                    || crate::reflect::evidence::fm_first_str(
+                        &meta,
+                        &["last_reviewed", "last_reviewed_at", "reviewed_at"],
+                    )
+                    .and_then(crate::pytime::parse_timestamp_micros)
+                    .is_some();
+                let mut pending = if has_cutoff {
+                    let mut p =
+                        crate::reflect::candidates::pending_rows_for_meta(&meta, &valid_rows);
+                    p.extend(
+                        crate::reflect::candidates::pending_rows_for_meta(&meta, &raw_rows)
+                            .into_iter()
+                            .filter(|r| r.kind == "negative-outcome"),
+                    );
+                    p
+                } else {
+                    let mut p = valid_rows.clone();
+                    p.extend(
+                        raw_rows
+                            .iter()
+                            .filter(|r| r.kind == "negative-outcome")
+                            .cloned(),
+                    );
+                    p
+                };
+                let accounted: BTreeSet<String> = support.union(&cited).cloned().collect();
+                let hides_pending = pending.drain(..).any(|row| {
+                    if row.kind == "reinforced" {
+                        return false;
+                    }
+                    let ts = crate::pytime::parse_timestamp_micros(&row.ts).unwrap_or(0);
+                    ts <= lc_boundary
+                        && (row.kind == "negative-outcome" || !accounted.contains(&row.evidence_id))
+                });
+                if hides_pending {
+                    return Err(ProposalError::input(
+                        "last_consolidated would hide uncited pending evidence",
+                    ));
+                }
+                let mut final_lc = lc.to_string();
+                if let Some(existing) = crate::reflect::evidence::fm_str(&meta, "last_consolidated")
+                {
+                    if let Some(existing_boundary) = consolidation_boundary_micros(existing) {
+                        if existing_boundary >= lc_boundary {
+                            final_lc = existing.to_string();
+                        }
+                    }
+                }
+                updates.insert("last_consolidated".to_string(), json!(final_lc));
             }
             update_metadata(&text, &updates)
         }
@@ -506,7 +635,9 @@ pub fn apply_v2_op(
                             && !crate::care::has_symlink_component(target, r)
                             && target.join(r).is_file())
                 })
-                .count();
+                .map(|r| crate::reflect::candidates::evidence_id(r))
+                .collect::<BTreeSet<_>>()
+                .len();
             let mut merged_anchors = reservations(&text)?;
             for a in reservations(&other_text)? {
                 merged_anchors.insert(a);
@@ -562,4 +693,13 @@ pub fn parse_handoff_sections(text: &str) -> BTreeMap<String, String> {
         sections.insert(key, buf.join("\n").trim().to_string());
     }
     sections
+}
+
+fn consolidation_boundary_micros(value: &str) -> Option<i64> {
+    let stamp = crate::pytime::parse_timestamp_micros(value)?;
+    if let Some(days) = crate::pytime::parse_iso_date(value) {
+        Some((days + 1) * 86_400_000_000 - 1)
+    } else {
+        Some(stamp)
+    }
 }

@@ -24,8 +24,9 @@ use clap::Parser;
 
 pub use cli::{Cli, Command};
 
-/// Version of the `brigade` binary.
-pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+/// Version of the `brigade` binary: the release tag's version in release builds,
+/// otherwise the Cargo package version (see `build.rs`).
+pub const VERSION: &str = env!("BRIGADE_CLI_VERSION");
 
 /// Exit code for a verb or subcommand that has no Rust implementation yet.
 /// It differs from clap's usage-error code (2) so callers can tell the two apart.

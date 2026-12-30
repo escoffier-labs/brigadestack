@@ -1128,3 +1128,37 @@ def test_runtime_unsupported_primitives_after_capability_admission_close_descrip
 
     assert reached
     assert not active
+
+
+def test_snapshot_package_binds_changed_lines_sidecar(tmp_path: Path) -> None:
+    from tests.test_evidence_package import _fabricated_sidecar_run_dir, _stamp_receipt
+
+    run_dir, receipt = _fabricated_sidecar_run_dir(tmp_path / "source-run")
+    receipt["tree_fingerprint"] = "1" * 40
+    receipt["baseline_commit"] = "2" * 40
+    receipt["changes_patch_sha256"] = _sha256((run_dir / "changes.patch").read_bytes())
+    _stamp_receipt(receipt)
+    (run_dir / "receipt.json").write_text(json.dumps(receipt), encoding="utf-8")
+    package_dir = tmp_path / "package"
+    assert (
+        evidence_package.export_package(
+            target=tmp_path / "source-run", run_id=str(receipt["run_id"]), out_str=str(package_dir)
+        )
+        == 0
+    )
+    snapshot = snapshot_package(package_dir)
+    assert "changed-lines.json" in {entry.path for entry in snapshot.entries}
+
+    manifest_path = package_dir / "manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    tampered = b'{"schema":"brigade.verify.changed_lines.v1","files":[{"path":"tampered.py"}]}\n'
+    (package_dir / "changed-lines.json").write_bytes(tampered)
+    for entry in manifest["entries"]:
+        if entry["path"] == "changed-lines.json":
+            entry["bytes"] = len(tampered)
+            entry["sha256"] = _sha256(tampered)
+    manifest["entries_sha256"] = localio.canonical_json_digest(manifest["entries"])
+    manifest_path.write_text(json.dumps(manifest, sort_keys=True), encoding="utf-8")
+    with pytest.raises(PackageSnapshotError) as excinfo:
+        snapshot_package(package_dir)
+    assert excinfo.value.code == "mismatch"

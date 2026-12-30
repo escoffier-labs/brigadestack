@@ -1,6 +1,7 @@
 from datetime import datetime, timezone
 from pathlib import Path
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -267,6 +268,49 @@ def test_cli_native_build_covers_every_platform():
     assert '"$GITHUB_WORKSPACE/release-assets/brigade-hook-${{ matrix.platform }}" --help' in section
     assert '& "$env:GITHUB_WORKSPACE/release-assets/brigade-${{ matrix.platform }}.exe" --version' in section
     assert '& "$env:GITHUB_WORKSPACE/release-assets/brigade-hook-${{ matrix.platform }}.exe" --help' in section
+
+
+def _cli_native_steps(name_prefix: str) -> list[dict]:
+    workflow = _load_workflow_yaml(ROOT / ".github" / "workflows" / "publish.yml")
+    steps = [
+        step
+        for step in workflow["jobs"]["build-cli-native"]["steps"]
+        if str(step.get("name", "")).startswith(name_prefix)
+    ]
+    assert [step["if"] for step in steps] == ["runner.os != 'Windows'", "runner.os == 'Windows'"]
+    return steps
+
+
+def test_cli_native_builds_stamp_the_release_tag():
+    for step in _cli_native_steps("Build exact native brigade CLI"):
+        assert step["env"] == {"BRIGADE_RELEASE_TAG": "${{ github.ref_name }}"}
+        assert step["run"].startswith("cargo build --release --locked -p brigade-cli ")
+
+    build_script = (ROOT / "engines" / "brigade" / "build.rs").read_text()
+    assert 'const TAG_ENV: &str = "BRIGADE_RELEASE_TAG";' in build_script
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="runs the Unix smoke step")
+@pytest.mark.parametrize(("reported", "exit_code"), [("0.38.2", 0), ("0.1.0", 1), ("0.38.20", 1)])
+def test_cli_native_smoke_requires_the_tagged_version(tmp_path, reported, exit_code):
+    unix, windows = _cli_native_steps("Smoke staged brigade CLI")
+    assert unix["env"] == windows["env"] == {"TAG": "${{ github.ref_name }}"}
+    assert '$expected = "brigade $($env:TAG.Substring(1))"' in windows["run"]
+    assert "if ($reported -cne $expected) {" in windows["run"]
+
+    assets = tmp_path / "release-assets"
+    assets.mkdir()
+    for name in ("brigade", "brigade-hook"):
+        binary = assets / f"{name}-linux-amd64"
+        binary.write_text(f"#!/bin/sh\necho 'brigade {reported}'\n")
+        binary.chmod(0o755)
+    result = subprocess.run(
+        ["bash", "-e", "-c", unix["run"].replace("${{ matrix.platform }}", "linux-amd64")],
+        env={**os.environ, "GITHUB_WORKSPACE": str(tmp_path), "TAG": "v0.38.2"},
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == exit_code, result.stdout + result.stderr
 
 
 def test_publish_acceptance_covers_native_arm64_and_rosetta_without_self_hosted_runner():

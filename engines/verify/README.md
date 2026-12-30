@@ -97,7 +97,19 @@ preserve shadow/opt-in semantics and backward compatibility):
   receipt reuse with `changed_lines_disables_reuse`, failing closed before any
   command runs, attaching `changed_lines` to `WorkRunReport` and
   `receipt.json`, and setting `status = "failed"` / exit 4 / non-gating when
-  enforced and `below_threshold`). Legacy CI selection scripts (`scripts/ci_*`)
+  enforced and `below_threshold`). To keep `receipt.json` under the Stop hook's
+  1 MiB `MAX_VERIFY_RECEIPT_BYTES` limit on large diffs, `brigade work verify run`
+  spills per-file/per-line detail arrays to an owner-only (`0600`), symlink-safe,
+  SHA-256-verified `changed-lines.json` sidecar in the run directory whenever
+  serialized `changed_lines` exceeds `MAX_INLINE_CHANGED_LINES_BYTES` (256 KiB)
+  and is within `MAX_CHANGED_LINES_SIDECAR_BYTES` (32 MiB), keeping a bounded
+  summary (`ChangedLinesReport::summary_only`) and `detail` metadata inline.
+  `brigade work verify show` hydrates verified sidecar detail on demand and fails
+  closed (`detail.storage = "unavailable"`) on missing, tampered, unsafe, or
+  summary-mismatched sidecars without losing the receipt verdict; sidecar write
+  failures or over-cap detail record `detail.storage = "omitted"` while keeping
+  the bounded summary. Legacy receipts without `detail` continue to parse.
+  Legacy CI selection scripts (`scripts/ci_*`)
   remain unchanged.
 
 The `gate work` subcommands are the production cutover of the Python

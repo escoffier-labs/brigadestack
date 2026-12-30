@@ -4,6 +4,7 @@ use std::path::Path;
 use std::time::Instant;
 
 use brigade_memory::handoff::{DraftRequest, build_draft};
+use brigade_work::json::shlex_quote;
 use serde_json::{Value as JsonValue, json};
 
 use super::adapter::seconds;
@@ -12,7 +13,7 @@ use super::policy::{self, CheckerName, Policy, Target};
 use super::receipt::{self, Envelope, Payload};
 use super::util::{
     Completed, Report, RunError, os_error, random_hex6, rel_posix, round3, run_process, run_stamp,
-    timestamp_seconds, write_file,
+    timestamp_micros, write_file,
 };
 use super::{ProofChallengeArgs, require_target_dir};
 use crate::CommandOutcome;
@@ -83,7 +84,7 @@ fn record(
     let run_dir = receipt::run_dir(root, &run_id);
     std::fs::create_dir_all(&run_dir)
         .map_err(|err| os_error(&err, &run_dir.display().to_string()))?;
-    let started_at = timestamp_seconds();
+    let started_at = timestamp_micros();
     let started = Instant::now();
     let witness = run_witness(&argv, root, args.timeout)?;
     let duration = round3(started.elapsed().as_secs_f64());
@@ -97,7 +98,7 @@ fn record(
     };
     let mut payload = json!({
         "started_at": started_at,
-        "completed_at": timestamp_seconds(),
+        "completed_at": timestamp_micros(),
         "duration_seconds": duration,
         "package": target.package,
         "harness_result": "undetermined",
@@ -189,10 +190,26 @@ fn draft_handoff(
     let id = &args.target_id;
     let (summary, witness) = (&args.summary, &args.witness_cmd);
     let (receipt, code) = (&challenge.receipt, challenge.witness_exit_code);
+    let repro_cmd = [
+        "brigade",
+        "proof",
+        "challenge",
+        id.as_str(),
+        "--summary",
+        summary.as_str(),
+        "--witness-cmd",
+        witness.as_str(),
+        "--target",
+        ".",
+    ]
+    .iter()
+    .map(|arg| shlex_quote(arg))
+    .collect::<Vec<_>>()
+    .join(" ");
     let content = format!(
         "- target_id: {id}\n\
          - summary: {summary}\n\
-         - repro_cmd: brigade proof challenge {id} --summary \"{summary}\" --witness-cmd \"{witness}\" --target .\n\
+         - repro_cmd: {repro_cmd}\n\
          - witness_cmd: {witness}\n\
          - witness_exit_code: {code}\n\
          - receipt: {receipt}\n\

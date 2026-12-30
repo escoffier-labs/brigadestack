@@ -221,6 +221,18 @@ pub(super) fn timestamp_seconds() -> String {
     pytime::iso_offset_from_seconds(pytime::now_seconds()).replace("+00:00", "Z")
 }
 
+/// `YYYY-MM-DDTHH:MM:SS.ffffffZ` for the current UTC instant.
+pub(super) fn timestamp_micros() -> String {
+    let dur = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    let secs = dur.as_secs() as f64;
+    let micros = dur.subsec_micros();
+    let base = pytime::iso_offset_from_seconds(secs);
+    let prefix = base.strip_suffix("+00:00").unwrap_or(&base);
+    format!("{prefix}.{micros:06}Z")
+}
+
 pub(super) fn random_hex6() -> Result<String, String> {
     fsio::random_hex(3).map_err(|err| format!("cannot generate a proof run id: {err}"))
 }
@@ -435,13 +447,18 @@ pub(super) fn decode_error(bytes: &[u8], err: std::str::Utf8Error) -> String {
     format!("'utf-8' codec can't decode {place}: {reason}")
 }
 
-/// `subprocess.run(argv, stdin=DEVNULL, text=True, shell=False, timeout=...)`.
-pub(super) fn run_process(
+pub(super) struct RawCompleted {
+    pub code: i64,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+}
+
+fn run_process_raw(
     argv: &[String],
     cwd: &Path,
     timeout: Duration,
     configure: impl FnOnce(&mut Command),
-) -> Result<Completed, RunError> {
+) -> Result<RawCompleted, RunError> {
     let program = argv.first().map(String::as_str).unwrap_or_default();
     let spawn_error = |err: std::io::Error| {
         let text = os_error(&err, program);
@@ -482,15 +499,30 @@ pub(super) fn run_process(
             ),
         });
     };
+    Ok(RawCompleted {
+        code,
+        stdout,
+        stderr,
+    })
+}
+
+/// `subprocess.run(argv, stdin=DEVNULL, text=True, shell=False, timeout=...)`.
+pub(super) fn run_process(
+    argv: &[String],
+    cwd: &Path,
+    timeout: Duration,
+    configure: impl FnOnce(&mut Command),
+) -> Result<Completed, RunError> {
+    let raw = run_process_raw(argv, cwd, timeout, configure)?;
     let decode = |bytes: Vec<u8>| {
         String::from_utf8(bytes)
             .map(|text| fsio::universal_newlines(&text))
             .map_err(|err| RunError::Decode(decode_error(err.as_bytes(), err.utf8_error())))
     };
     Ok(Completed {
-        code,
-        stdout: decode(stdout)?,
-        stderr: decode(stderr)?,
+        code: raw.code,
+        stdout: decode(raw.stdout)?,
+        stderr: decode(raw.stderr)?,
     })
 }
 
@@ -531,5 +563,16 @@ pub(super) fn git(target: &Path, args: &[&str]) -> Completed {
         code: 127,
         stdout: String::new(),
         stderr: err.message().to_string(),
+    })
+}
+
+/// Raw-bytes variant of `git` preserving `GIT_TIMEOUT` and `Stdio::null()`.
+pub(super) fn git_bytes(target: &Path, args: &[&str]) -> RawCompleted {
+    let mut argv = vec!["git".to_string()];
+    argv.extend(args.iter().map(|arg| (*arg).to_string()));
+    run_process_raw(&argv, target, GIT_TIMEOUT, |_| {}).unwrap_or_else(|err| RawCompleted {
+        code: 127,
+        stdout: Vec::new(),
+        stderr: err.message().as_bytes().to_vec(),
     })
 }

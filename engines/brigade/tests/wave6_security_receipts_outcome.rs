@@ -522,16 +522,27 @@ fn outcome_record_explain_rank_reconcile_ratchet_fork_diff_repair_and_audits() {
     assert_eq!(status_doc["artifacts"]["demo-card"]["status"], "promoted");
     assert!(status_doc["artifacts"].get("demo-skill").is_none());
 
-    // Unsupported flags/subcommands fail explicitly with exit 3 (NotPorted) rather than no-oping.
-    assert_eq!(
-        run_brigade(
-            &["outcome", "reconcile", "--proposals", "--target", target],
-            &[]
-        )
-        .status
-        .code(),
-        Some(3)
+    // `outcome reconcile --proposals` is natively ported (Wave 7 #3805).
+    let prop_out = run_brigade(
+        &[
+            "outcome",
+            "reconcile",
+            "--proposals",
+            "--target",
+            target,
+            "--json",
+        ],
+        &[],
     );
+    assert_eq!(
+        prop_out.status.code(),
+        Some(0),
+        "stderr={}",
+        stderr(&prop_out)
+    );
+    let prop_json: Value = serde_json::from_str(&stdout(&prop_out)).unwrap();
+    assert!(prop_json["proposals"].is_object());
+    // Unsupported flags still fail explicitly with exit 3 (NotPorted).
     assert_eq!(
         run_brigade(
             &["outcome", "rank", "--by-capability", "--target", target],
@@ -644,21 +655,24 @@ fn outcome_record_explain_rank_reconcile_ratchet_fork_diff_repair_and_audits() {
         .code(),
         Some(0)
     );
-    assert_eq!(
-        run_brigade(
-            &[
-                "outcome",
-                "instruction-staleness",
-                "--target",
-                target,
-                "--json"
-            ],
-            &[],
-        )
-        .status
-        .code(),
-        Some(3)
+    let stale_out = run_brigade(
+        &[
+            "outcome",
+            "instruction-staleness",
+            "--target",
+            target,
+            "--json",
+        ],
+        &[],
     );
+    assert_eq!(
+        stale_out.status.code(),
+        Some(0),
+        "stderr={}",
+        stderr(&stale_out)
+    );
+    let stale_json: Value = serde_json::from_str(&stdout(&stale_out)).unwrap();
+    assert!(stale_json.get("findings").is_some());
 
     // Repair: requires --operator-confirm (exit 2), then repairs a corrupted ledger (exit 0).
     let no_conf = run_brigade(&["outcome", "repair", "--target", target], &[]);

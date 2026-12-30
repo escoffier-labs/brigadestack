@@ -37,10 +37,17 @@ _LIMITATIONS = ["receipt-contains-local-paths", "integrity-only"]
 _SUPPORTED_RECEIPT_SCHEMA_VERSIONS = frozenset({1, 2})
 _ALLOWED = {name: (kind, media_type) for name, kind, media_type in evidence_package.PACKAGE_FILES}
 _PACKAGE_NAMES = frozenset({"manifest.json", *_ALLOWED})
-MAX_PACKAGE_BYTES = _MANIFEST_MAX_BYTES + sum(
-    attestation_input.MAX_JSON_BYTES if name == "receipt.json" else evidence_package.MAX_ENTRY_BYTES
-    for name in _ALLOWED
-)
+
+
+def _entry_limit(name: str) -> int:
+    if name == "receipt.json":
+        return attestation_input.MAX_JSON_BYTES
+    if name == evidence_package.CHANGED_LINES_SIDECAR_FILENAME:
+        return evidence_package.MAX_CHANGED_LINES_SIDECAR_BYTES
+    return evidence_package.MAX_ENTRY_BYTES
+
+
+MAX_PACKAGE_BYTES = _MANIFEST_MAX_BYTES + sum(_entry_limit(name) for name in _ALLOWED)
 
 
 class PackageSnapshotError(ValueError):
@@ -305,9 +312,7 @@ def _validate_manifest(value: object) -> tuple[dict[str, Any], dict[str, Any], l
             not isinstance(path, str)
             or path not in _ALLOWED
             or type(size) is not int
-            or not 0
-            <= size
-            <= (attestation_input.MAX_JSON_BYTES if path == "receipt.json" else evidence_package.MAX_ENTRY_BYTES)
+            or not 0 <= size <= _entry_limit(path)
         ):
             _error("malformed")
         if not _is_digest(entry["sha256"], nullable=False) or (entry["kind"], entry["media_type"]) != _ALLOWED[path]:
@@ -349,7 +354,7 @@ def _final_child_checks(root_fd: int, observed: dict[str, _Observation], expecte
             _error("changed")
 
 
-def _validate_receipt(data: bytes, source: dict[str, Any]) -> str:
+def _parse_and_validate_receipt(data: bytes, source: dict[str, Any]) -> tuple[str, dict[str, Any]]:
     try:
         parsed = attestation_input.strict_json_loads(data, max_bytes=attestation_input.MAX_JSON_BYTES)
     except attestation_input.AttestationInputError:
@@ -374,7 +379,11 @@ def _validate_receipt(data: bytes, source: dict[str, Any]) -> str:
             _error("mismatch")
     if source["receipt_sha256"] != receipt_snapshot.digest:
         _error("mismatch")
-    return receipt_snapshot.digest
+    return receipt_snapshot.digest, parsed
+
+
+def _validate_receipt(data: bytes, source: dict[str, Any]) -> str:
+    return _parse_and_validate_receipt(data, source)[0]
 
 
 def snapshot_package(directory: Path) -> PackageSnapshot:
@@ -423,12 +432,13 @@ def snapshot_package(directory: Path) -> PackageSnapshot:
         entry_values: list[PackageEntry] = []
         patch_digest: str | None = None
         receipt_digest: str | None = None
+        receipt_parsed: dict[str, Any] | None = None
         for entry in entries:
             name = entry["path"]
             data, digest, observation = _read_child(
                 root_fd,
                 name,
-                limit=attestation_input.MAX_JSON_BYTES if name == "receipt.json" else evidence_package.MAX_ENTRY_BYTES,
+                limit=_entry_limit(name),
                 declared_size=entry["bytes"],
                 capture=name == "receipt.json",
                 held_descriptors=held_descriptors,
@@ -441,12 +451,28 @@ def snapshot_package(directory: Path) -> PackageSnapshot:
                 patch_digest = digest
             if name == "receipt.json":
                 assert data is not None
-                receipt_digest = _validate_receipt(data, source)
+                receipt_digest, receipt_parsed = _parse_and_validate_receipt(data, source)
                 del data
 
-        assert receipt_digest is not None
+        assert receipt_digest is not None and receipt_parsed is not None
         if patch_digest is not None and patch_digest != source["changes_patch_sha256"]:
             _error("mismatch")
+        try:
+            sidecar_ref = evidence_package._referenced_changed_lines_sidecar(receipt_parsed)
+        except evidence_package.EvidencePackageError:
+            _error("malformed")
+        sidecar_present = any(entry["path"] == evidence_package.CHANGED_LINES_SIDECAR_FILENAME for entry in entries)
+        if sidecar_ref is None:
+            if sidecar_present:
+                _error("malformed")
+        else:
+            expected_path, expected_bytes, expected_sha256 = sidecar_ref
+            entry_by_path = {entry["path"]: entry for entry in entries}
+            if expected_path not in entry_by_path:
+                _error("mismatch")
+            sidecar_entry = entry_by_path[expected_path]
+            if sidecar_entry["bytes"] != expected_bytes or sidecar_entry["sha256"] != expected_sha256:
+                _error("mismatch")
 
         _final_child_checks(root_fd, observed, expected_names)
         try:

@@ -12,7 +12,7 @@ use super::lock::{self, LockCheck, LockFlags, Mode};
 use super::policy::{self, CheckerName, Policy, Target};
 use super::receipt::{self, Envelope, Payload};
 use super::summary::truthy;
-use super::util::{Report, py_str, random_hex6, rel_posix, repr, run_stamp};
+use super::util::{Report, py_str, random_hex6, rel_posix, repr, run_stamp, timestamp_micros};
 use super::{ProofCheckArgs, kani, lean4, require_target_dir};
 use crate::CommandOutcome;
 use crate::commands::json_pretty;
@@ -139,7 +139,7 @@ pub(super) fn run_target(
     target: &Target,
     options: &RunOptions,
 ) -> Result<(Payload, PathBuf), String> {
-    let started_at = utc_now_iso_z();
+    let started_at = timestamp_micros();
     let checker = policy.checker.name;
     let run_id = format!(
         "{}-proof-{}-{}",
@@ -200,7 +200,7 @@ pub(super) fn run_target(
     policy_issues.extend(lock::coverage_violations(root, policy));
     for (key, value) in [
         ("started_at", json!(started_at)),
-        ("completed_at", json!(utc_now_iso_z())),
+        ("completed_at", json!(timestamp_micros())),
         ("package", json!(target.package)),
         ("trust_boundary", json!(policy.trust_boundary)),
         ("trust_boundary_note", json!(policy.trust_boundary_note)),

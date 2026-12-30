@@ -67,6 +67,10 @@ use crate::hooks::write_detect::{
 const COMPACT_RESTORE_PREFIX: &str =
     "[Brigade] Context was compacted; the workflow rules below are restored.";
 const STOP_POLICY_BUDGET_MS: u64 = 4_000;
+/// Maximum `receipt.json` size accepted by the Stop hook receipt loader.
+/// Large `changed_lines` detail arrays spill to a `changed-lines.json` sidecar
+/// above `MAX_INLINE_CHANGED_LINES_BYTES` (256 KiB) so passing large-diff
+/// receipts stay well under this 1 MiB bound.
 const MAX_VERIFY_RECEIPT_BYTES: usize = 1_048_576;
 #[cfg(unix)]
 const VERIFY_RUNS_COMPONENTS: &[&str] = &[".brigade", "work", "verify-runs"];
