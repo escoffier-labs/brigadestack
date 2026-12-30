@@ -441,6 +441,10 @@ async fn a_worker_token_stops_before_every_other_route() {
         }
     }
     let worker = format!("Bearer {bearer}");
+    for method in ["GET", "HEAD", "PUT", "DELETE", "OPTIONS"] {
+        let (status, _) = f.send(method, "/memory", &[&worker], "").await;
+        assert_eq!(status, 403, "{method} /memory");
+    }
     let admin = format!("Bearer {ADMIN}");
     let body = search().to_string();
     for pair in [

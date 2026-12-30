@@ -904,6 +904,7 @@ fn worker_token(headers: &axum::http::HeaderMap) -> Presented<'_> {
 async fn worker_guard(
     app: &App,
     headers: &axum::http::HeaderMap,
+    method: &axum::http::Method,
     path: &str,
 ) -> Result<Option<brigade_hub::memory::Credential>, Box<Response<Body>>> {
     let token = match worker_token(headers) {
@@ -922,6 +923,9 @@ async fn worker_guard(
     };
     if path != "/memory" {
         return Err(Box::new(workers.refuse("route")));
+    }
+    if method != "POST" {
+        return Err(Box::new(workers.refuse("method")));
     }
     if workers.mode != memory_route::WorkerMode::Enforce {
         return Err(Box::new(workers.refuse("not_enforcing")));
@@ -972,7 +976,7 @@ async fn handle_inner(State(app): State<App>, req: Request<Body>) -> Response<Bo
             .body(Body::from("Dashboard request refused.\n"))
             .unwrap();
     }
-    let worker = match worker_guard(&app, req.headers(), req.uri().path()).await {
+    let worker = match worker_guard(&app, req.headers(), req.method(), req.uri().path()).await {
         Ok(worker) => worker,
         Err(refusal) => return *refusal,
     };
