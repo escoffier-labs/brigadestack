@@ -2632,6 +2632,47 @@ fn checkup_outcome_surface(target: &Path) -> CheckupSurfaceResult {
     )
 }
 
+fn write_confined_file(root: &Path, rel: &[&str], content: &str) -> Result<PathBuf, String> {
+    let canonical_root = fs::canonicalize(root)
+        .map_err(|err| format!("failed to canonicalize {}: {err}", root.display()))?;
+    let mut cur = root.to_path_buf();
+    if let Some((file_name, dirs)) = rel.split_last() {
+        for dir in dirs {
+            cur.push(dir);
+            if let Ok(meta) = fs::symlink_metadata(&cur) {
+                if meta.file_type().is_symlink() {
+                    return Err(format!("refusing to follow symlink: {}", cur.display()));
+                }
+                if !meta.is_dir() {
+                    return Err(format!("expected directory: {}", cur.display()));
+                }
+            } else {
+                fs::create_dir(&cur)
+                    .map_err(|err| format!("failed to create {}: {err}", cur.display()))?;
+            }
+            let canon = fs::canonicalize(&cur)
+                .map_err(|err| format!("failed to canonicalize {}: {err}", cur.display()))?;
+            if !canon.starts_with(&canonical_root) {
+                return Err(format!(
+                    "path escapes workspace boundary: {}",
+                    cur.display()
+                ));
+            }
+        }
+        cur.push(file_name);
+        if let Ok(meta) = fs::symlink_metadata(&cur) {
+            if meta.file_type().is_symlink() {
+                return Err(format!("refusing to overwrite symlink: {}", cur.display()));
+            }
+        }
+        fs::write(&cur, content)
+            .map_err(|err| format!("failed to write {}: {err}", cur.display()))?;
+        Ok(cur)
+    } else {
+        Err("empty relative path".to_string())
+    }
+}
+
 fn parse_quickstart_harnesses(raw: &str) -> Result<Vec<String>, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -2959,10 +3000,13 @@ fn run_quickstart(args: &OperatorQuickstartArgs) -> CommandOutcome {
                 .map(|(h, rel)| json!({"path": rel, "harness": h}))
                 .collect();
             let hs = json!({"version": 1, "sources": sources});
-            if let Some(parent) = handoff_sources_path.parent() {
-                let _ = fs::create_dir_all(parent);
-            }
-            if fs::write(&handoff_sources_path, format!("{}\n", json_pretty(&hs))).is_ok() {
+            if write_confined_file(
+                &target,
+                &[".brigade", "handoff-sources.json"],
+                &format!("{}\n", json_pretty(&hs)),
+            )
+            .is_ok()
+            {
                 written_files.push(handoff_sources_path.display().to_string());
             } else {
                 operator_init_rc = 1;
@@ -2970,10 +3014,13 @@ fn run_quickstart(args: &OperatorQuickstartArgs) -> CommandOutcome {
         }
         if !operator_cfg_path.exists() || args.force {
             let cfg = json!({"version": 1, "profile": "local-operator"});
-            if let Some(parent) = operator_cfg_path.parent() {
-                let _ = fs::create_dir_all(parent);
-            }
-            if fs::write(&operator_cfg_path, format!("{}\n", json_pretty(&cfg))).is_ok() {
+            if write_confined_file(
+                &target,
+                &[".brigade", "operator", "config.json"],
+                &format!("{}\n", json_pretty(&cfg)),
+            )
+            .is_ok()
+            {
                 written_files.push(operator_cfg_path.display().to_string());
             } else {
                 operator_init_rc = 1;
@@ -3035,11 +3082,14 @@ fn run_quickstart(args: &OperatorQuickstartArgs) -> CommandOutcome {
             "payload": {"path": mcp_catalog.display().to_string(), "status": "exists"},
         }));
     } else {
-        if let Some(parent) = mcp_catalog.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
         let mcp_doc = json!({"version": 1, "servers": {}});
-        let rc = if fs::write(&mcp_catalog, format!("{}\n", json_pretty(&mcp_doc))).is_ok() {
+        let rc = if write_confined_file(
+            &target,
+            &[".brigade", "mcp.json"],
+            &format!("{}\n", json_pretty(&mcp_doc)),
+        )
+        .is_ok()
+        {
             0
         } else {
             1
@@ -3068,11 +3118,9 @@ fn run_quickstart(args: &OperatorQuickstartArgs) -> CommandOutcome {
             "return_code": 0,
         }));
     } else {
-        if let Some(parent) = dogfood_cfg.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
-        let rc = if fs::write(
-            &dogfood_cfg,
+        let rc = if write_confined_file(
+            &target,
+            &[".brigade", "dogfood.toml"],
             "# Brigade dogfood configuration (created by operator quickstart)\nversion = 1\n",
         )
         .is_ok()
