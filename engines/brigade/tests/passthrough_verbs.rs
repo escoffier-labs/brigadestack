@@ -326,40 +326,20 @@ fn evidence_missing_binary_and_unported_subcommands_fail_closed() {
         );
     }
 
-    // `evidence controls` is ported to native Rust (brigade.evidence_controls.v2).
+    // Unported evidence subcommands still fail closed with EXIT_NOT_PORTED.
     let controls_res = brigade_cmd()
-        .args(["evidence", "controls", "--target"])
-        .arg(tmp.path())
-        .arg("--json")
+        .args(["evidence", "controls"])
         .output()
         .expect("run brigade evidence controls");
     assert_eq!(
         controls_res.status.code(),
-        Some(0),
-        "evidence controls stderr={}",
-        stderr(&controls_res)
-    );
-    let controls_json: serde_json::Value =
-        serde_json::from_str(&stdout(&controls_res)).expect("controls json");
-    assert_eq!(
-        controls_json["schema"].as_str(),
-        Some("brigade.evidence_controls.v2")
-    );
-
-    // Unported evidence subcommands still fail closed with EXIT_NOT_PORTED.
-    let unported_res = brigade_cmd()
-        .args(["evidence", "future-unported"])
-        .output()
-        .expect("run brigade evidence future-unported");
-    assert_eq!(
-        unported_res.status.code(),
         Some(i32::from(EXIT_NOT_PORTED)),
-        "evidence future-unported"
+        "evidence controls"
     );
     assert!(
-        stderr(&unported_res).contains("not ported yet"),
+        stderr(&controls_res).contains("not yet ported"),
         "stderr={}",
-        stderr(&unported_res)
+        stderr(&controls_res)
     );
 }
 

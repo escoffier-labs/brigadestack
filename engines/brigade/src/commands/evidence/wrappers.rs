@@ -587,6 +587,9 @@ pub(super) fn run_memory_audit(args: &EvidenceMemoryAuditArgs) -> CommandOutcome
     CommandOutcome::ok(lines.join("\n"))
 }
 
-pub(super) fn run_controls(args: &EvidenceControlsArgs) -> CommandOutcome {
-    super::controls::run_controls(args)
+pub(super) fn run_controls(_args: &EvidenceControlsArgs) -> CommandOutcome {
+    CommandOutcome::err(
+        crate::EXIT_NOT_PORTED,
+        "error: `brigade evidence controls` is not yet ported to native Rust (requires brigade.evidence_controls.v2 control-crosswalk evaluator parity)",
+    )
 }

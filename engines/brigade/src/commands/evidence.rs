@@ -11,7 +11,6 @@ use crate::commands::engine_bin::{
 };
 use crate::commands::not_ported_subcommand;
 
-mod controls;
 mod wrappers;
 pub use wrappers::{
     EvidenceControlsArgs, EvidenceExportArgs, EvidenceExportCommand, EvidenceMemoryArgs,

@@ -31,8 +31,6 @@ use serde_json::{Map, Value, json};
 use crate::CommandOutcome;
 use crate::commands::{expand_user, json_pretty, not_ported_subcommand};
 
-mod access_auth;
-
 const INSTANCE_SCHEMA: &str = "brigade.grokbot.connector-instance.v1";
 const PACK_SCHEMA: &str = "brigade.grokbot.connector-pack.v1";
 const PACK_VERSION: &str = "1.0.0";
@@ -40,7 +38,7 @@ const MAX_CONFIG_BYTES: u64 = 65_536;
 const REMOVED_IN: &str = "0.32.0";
 const REPLACEMENT: &str =
     "Use brigade hub connector setup --id cloud-agent with independent credentials.";
-const METADATA_PATH: &str = access_auth::ACCESS_METADATA_PATH;
+const METADATA_PATH: &str = "/.well-known/oauth-protected-resource";
 const RESERVED_PORTS: &[u16] = &[8766, 8767, 8768, 8771, 8773, 8777, 8778, 8781, 8782];
 const RETIRED_PROFILES: &[&str] = &["grokbot-memory", "grokbot-inbox"];
 const RETIRED_PACKS: &[&str] = &[
@@ -850,9 +848,6 @@ struct RuntimeSummary {
     schema: String,
     auth_mode: String,
     auth_token_file: Option<PathBuf>,
-    auth_team_domain: Option<String>,
-    auth_issuer: Option<String>,
-    auth_approved_email: Option<String>,
     auth_audience: Option<String>,
     auth_resource: Option<String>,
     state_dir: PathBuf,
@@ -991,18 +986,10 @@ fn valid_email(s: &str) -> bool {
         && !s.chars().any(char::is_whitespace)
 }
 
-struct ParsedAccessAuth {
-    team_domain: String,
-    issuer: String,
-    audience: String,
-    approved_email: String,
-    resource: String,
-}
-
 fn parse_access_auth(
     auth: &Map<String, Value>,
     allow_mode_key: bool,
-) -> Result<ParsedAccessAuth, ()> {
+) -> Result<(String, String), ()> {
     let required = [
         "issuer",
         "team_domain",
@@ -1033,13 +1020,7 @@ fn parse_access_auth(
         return Err(());
     }
     let resource = valid_https_url(non_empty_str(auth.get("resource"))?)?;
-    Ok(ParsedAccessAuth {
-        team_domain: team_domain.to_string(),
-        issuer,
-        audience: audience.to_string(),
-        approved_email: approved_email.to_string(),
-        resource,
-    })
+    Ok((audience.to_string(), resource))
 }
 
 fn validate_optional_notify(obj: &Map<String, Value>) -> Result<(), ()> {
@@ -1344,15 +1325,7 @@ fn load_runtime_summary(
     let tool_grants = validate_optional_tool_grants(obj, profile_tools)?;
 
     let auth = obj.get("auth").and_then(Value::as_object).ok_or(())?;
-    let (
-        auth_mode,
-        auth_token_file,
-        auth_team_domain,
-        auth_issuer,
-        auth_approved_email,
-        auth_audience,
-        auth_resource,
-    ) = if is_cloud {
+    let (auth_mode, auth_token_file, auth_audience, auth_resource) = if is_cloud {
         let mode = match auth.get("mode") {
             Some(v) => v.as_str().ok_or(())?,
             None => "token",
@@ -1364,33 +1337,17 @@ fn load_runtime_summary(
                 if !planned_token {
                     validate_listener_token_file(&tf)?;
                 }
-                ("token".to_string(), Some(tf), None, None, None, None, None)
+                ("token".to_string(), Some(tf), None, None)
             }
             "access" => {
-                let parsed = parse_access_auth(auth, true)?;
-                (
-                    "access".to_string(),
-                    None,
-                    Some(parsed.team_domain),
-                    Some(parsed.issuer),
-                    Some(parsed.approved_email),
-                    Some(parsed.audience),
-                    Some(parsed.resource),
-                )
+                let (aud, res) = parse_access_auth(auth, true)?;
+                ("access".to_string(), None, Some(aud), Some(res))
             }
             _ => return Err(()),
         }
     } else {
-        let parsed = parse_access_auth(auth, false)?;
-        (
-            "access".to_string(),
-            None,
-            Some(parsed.team_domain),
-            Some(parsed.issuer),
-            Some(parsed.approved_email),
-            Some(parsed.audience),
-            Some(parsed.resource),
-        )
+        let (aud, res) = parse_access_auth(auth, false)?;
+        ("access".to_string(), None, Some(aud), Some(res))
     };
 
     let paths = obj.get("paths").and_then(Value::as_object).ok_or(())?;
@@ -1470,9 +1427,6 @@ fn load_runtime_summary(
         schema: schema.to_string(),
         auth_mode,
         auth_token_file,
-        auth_team_domain,
-        auth_issuer,
-        auth_approved_email,
         auth_audience,
         auth_resource,
         state_dir,
@@ -2870,26 +2824,14 @@ fn effective_runtime_tools(profile: &Profile, runtime: &RuntimeSummary) -> Vec<&
     base
 }
 
-enum ListenerAuth {
-    Token {
-        token_file: PathBuf,
-        hub_message_token_file: PathBuf,
-    },
-    Access {
-        verifier: Arc<access_auth::AccessVerifier>,
-        authorization_server: String,
-        metadata_url: String,
-        resource: String,
-    },
-}
-
 struct ListenerConfig {
     profile: Profile,
     bind_host: String,
     bind_port: u16,
     allowed_hosts: Vec<String>,
     allowed_origins: Vec<String>,
-    auth: ListenerAuth,
+    token_file: PathBuf,
+    hub_message_token_file: PathBuf,
     allowed_tools: Vec<&'static str>,
 }
 
@@ -2897,7 +2839,7 @@ fn run_serve(target: &Path, args: &HubConnectorServeArgs) -> CommandOutcome {
     let Ok(profile) = profile_for(&args.id) else {
         return refused();
     };
-    if !matches!(profile.id, "cloud-agent" | "duet" | "dot") {
+    if profile.id != "cloud-agent" {
         return CommandOutcome::not_ported("hub connector serve");
     }
     let Ok((config, runtime)) = load_instance_config(target, &args.id) else {
@@ -2939,78 +2881,24 @@ fn run_serve(target: &Path, args: &HubConnectorServeArgs) -> CommandOutcome {
         return refused();
     }
 
-    let listener_auth = match runtime.auth_mode.as_str() {
-        "token" => {
-            let Some(ref token_file) = runtime.auth_token_file else {
-                return refused();
-            };
-            if require_credential_isolation(
-                token_file,
-                Some(&runtime.hub_message_token_file),
-                false,
-            )
-            .is_err()
-            {
-                return refused();
-            }
-            if validate_listener_token_file(token_file).is_err() {
-                return refused();
-            }
-            ListenerAuth::Token {
-                token_file: token_file.clone(),
-                hub_message_token_file: runtime.hub_message_token_file.clone(),
-            }
-        }
-        "access" => {
-            let (
-                Some(team_domain),
-                Some(issuer),
-                Some(audience),
-                Some(approved_email),
-                Some(resource),
-            ) = (
-                runtime.auth_team_domain.clone(),
-                runtime.auth_issuer.clone(),
-                runtime.auth_audience.clone(),
-                runtime.auth_approved_email.clone(),
-                runtime.auth_resource.clone(),
-            )
-            else {
-                return refused();
-            };
-            let jwks_url_override = match std::env::var("BRIGADE_CONNECTOR_JWKS_URL") {
-                Ok(raw) if !raw.trim().is_empty() => {
-                    let Some(validated) = access_auth::validate_loopback_jwks_override(raw.trim())
-                    else {
-                        return refused();
-                    };
-                    Some(validated)
-                }
-                _ => None,
-            };
-            let access_cfg = access_auth::AccessAuthConfig {
-                team_domain,
-                issuer,
-                audience,
-                approved_email,
-                resource: resource.clone(),
-                jwks_url_override,
-            };
-            let Some(authorization_server) = access_cfg.authorization_server() else {
-                return refused();
-            };
-            let Some(metadata_url) = access_cfg.metadata_url() else {
-                return refused();
-            };
-            ListenerAuth::Access {
-                verifier: Arc::new(access_auth::AccessVerifier::new(access_cfg)),
-                authorization_server,
-                metadata_url,
-                resource,
-            }
-        }
-        _ => return refused(),
+    if runtime.auth_mode == "access" {
+        return CommandOutcome::not_ported("hub connector serve (access/JWKS auth mode)");
+    }
+    if runtime.auth_mode != "token" || profile.id != "cloud-agent" {
+        return refused();
+    }
+
+    let Some(ref token_file) = runtime.auth_token_file else {
+        return refused();
     };
+    if require_credential_isolation(token_file, Some(&runtime.hub_message_token_file), false)
+        .is_err()
+    {
+        return refused();
+    }
+    if validate_listener_token_file(token_file).is_err() {
+        return refused();
+    }
 
     let listener = match std::net::TcpListener::bind((bind_host.as_str(), bind_port)) {
         Ok(l) => l,
@@ -3024,7 +2912,8 @@ fn run_serve(target: &Path, args: &HubConnectorServeArgs) -> CommandOutcome {
         bind_port,
         allowed_hosts: hosts_raw,
         allowed_origins: origins_raw,
-        auth: listener_auth,
+        token_file: token_file.clone(),
+        hub_message_token_file: runtime.hub_message_token_file.clone(),
         allowed_tools,
     });
     let cooldown = Arc::new(Mutex::new(AuthCooldown::new()));
@@ -3091,23 +2980,6 @@ fn send_json_response(stream: &mut TcpStream, status: u16, body: &[u8]) {
 
 fn send_denied(stream: &mut TcpStream, status: u16) {
     send_json_response(stream, status, br#"{"error":"request_denied"}"#);
-}
-
-fn send_denied_with_www_auth(stream: &mut TcpStream, status: u16, metadata_url: Option<&str>) {
-    if status == 401 {
-        if let Some(meta) = metadata_url {
-            let body = br#"{"error":"request_denied"}"#;
-            let header = format!(
-                "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nWWW-Authenticate: Bearer resource_metadata=\"{meta}\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                body.len()
-            );
-            let _ = stream.write_all(header.as_bytes());
-            let _ = stream.write_all(body);
-            let _ = stream.flush();
-            return;
-        }
-    }
-    send_denied(stream, status);
 }
 
 fn send_jsonrpc_error(stream: &mut TcpStream, status: u16, id: Value, code: i64, message: &str) {
@@ -3310,13 +3182,8 @@ fn handle_mcp_connection(
     }
 
     // Exact path/method gate matching Python _DotGate:
-    // - In token mode, only POST /mcp is accepted.
-    // - In access mode, GET /.well-known/oauth-protected-resource/mcp (unauthenticated metadata)
-    //   and POST /mcp (authenticated via CF-Access-JWT-Assertion) are accepted.
-    let is_metadata = matches!(&cfg.auth, ListenerAuth::Access { .. })
-        && method == "GET"
-        && raw_target == METADATA_PATH;
-    if !is_metadata && (method != "POST" || raw_target != "/mcp") {
+    // In token mode, only POST /mcp (no query string, exact raw_path) is accepted.
+    if method != "POST" || raw_target != "/mcp" {
         send_denied(stream, 404);
         return;
     }
@@ -3324,58 +3191,26 @@ fn handle_mcp_connection(
         send_denied(stream, 403);
         return;
     }
-    if is_metadata {
-        if let ListenerAuth::Access {
-            authorization_server,
-            resource,
-            ..
-        } = &cfg.auth
+    // Re-read token file and re-verify credential isolation per request (matching token_auth.py).
+    let live_token =
+        if require_credential_isolation(&cfg.token_file, Some(&cfg.hub_message_token_file), false)
+            .is_ok()
         {
-            let payload = json!({
-                "authorization_servers": [authorization_server],
-                "resource": resource,
-            });
-            let bytes = serde_json::to_vec(&payload).unwrap_or_default();
-            send_json_response(stream, 200, &bytes);
-        }
-        return;
-    }
+            validate_listener_token_file(&cfg.token_file).ok()
+        } else {
+            None
+        };
     let now = std::time::Instant::now();
-    let (authed, metadata_url) = match &cfg.auth {
-        ListenerAuth::Token {
-            token_file,
-            hub_message_token_file,
-        } => {
-            // Re-read token file and re-verify credential isolation per request (matching token_auth.py).
-            let live_token =
-                if require_credential_isolation(token_file, Some(hub_message_token_file), false)
-                    .is_ok()
-                {
-                    validate_listener_token_file(token_file).ok()
-                } else {
-                    None
-                };
-            let ok = live_token
-                .as_deref()
-                .map(|tok| verify_bearer_header(&headers, tok))
-                .unwrap_or(false);
-            (ok, None)
-        }
-        ListenerAuth::Access {
-            verifier,
-            metadata_url,
-            ..
-        } => (
-            verifier.verify_headers(&headers).is_ok(),
-            Some(metadata_url.as_str()),
-        ),
-    };
+    let authed = live_token
+        .as_deref()
+        .map(|tok| verify_bearer_header(&headers, tok))
+        .unwrap_or(false);
     if !authed {
         let status = match cooldown.lock() {
             Ok(mut guard) => guard.record_failure(now),
             Err(poisoned) => poisoned.into_inner().record_failure(now),
         };
-        send_denied_with_www_auth(stream, status, metadata_url);
+        send_denied(stream, status);
         return;
     }
 
